@@ -2596,6 +2596,11 @@ struct CompiledRule {
     validator: Option<Validator>,
     allowlist: AllowList,
     replace: Replace,
+    /// Source-independent replacement bytes: a literal's length, a template's
+    /// expanded length, a token's framed digest length, or a capture mask's
+    /// length. Computed once so a later-round growth check never renders to
+    /// learn how large the replacement will be.
+    replacement_len: usize,
     /// Whether `replace` targets the capture span for literal/template/token
     /// (`kv`'s `preserve_key`).
     replace_capture: bool,
@@ -3654,7 +3659,7 @@ impl CompiledRedactor {
                     // The round budget is spent on rounds that changed bytes.
                     // One non-recording pass proves the text is a fixed point;
                     // anything else is the round-limit refusal.
-                    self.confirm_raw(&current, self.max_rounds)?;
+                    self.confirm_raw(&current, self.max_rounds, &ceiling)?;
                     break;
                 }
                 let Some((next, _)) = self.raw_round(&current, caps, &mut ledger)? else {
@@ -3722,16 +3727,21 @@ impl CompiledRedactor {
     /// spliced copy: the pass stops at the first stage that would change
     /// anything, and in a real round every stage before that one splices
     /// nothing, so the text it would have scanned is this same `text`.
-    fn confirm_raw(&self, text: &str, rounds: usize) -> Result<()> {
+    fn confirm_raw(&self, text: &str, rounds: usize, ceiling: &GrowthCeiling) -> Result<()> {
         for stage in 0..=3u8 {
             let candidates = self.candidates(stage, text);
             if candidates.is_empty() {
                 continue;
             }
             let resolved = resolve(candidates, &self.rules);
-            confirm_unchanged(text, &resolved, rounds, |span, out| {
-                self.render(span, text, out)
-            })?;
+            confirm_unchanged(
+                text,
+                &resolved,
+                rounds,
+                ceiling,
+                |span| rendered_span_len(&self.rules, span),
+                |span, out| self.render(span, text, out),
+            )?;
         }
         Ok(())
     }
@@ -3964,7 +3974,7 @@ impl CompiledRedactor {
                 // that same fold, so no iteration pays for two folds.
                 fold = detach_fold(fold_args.apply(&out, &next_mask)?);
                 if changed_rounds >= self.max_rounds {
-                    self.confirm_folded(&out, fold.as_ref(), self.max_rounds)?;
+                    self.confirm_folded(&out, fold.as_ref(), self.max_rounds, &ceiling)?;
                     break;
                 }
                 let Some((next, mask_next, _)) =
@@ -4026,16 +4036,27 @@ impl CompiledRedactor {
     /// As in `confirm_raw`, every stage reads the same `text` and the same
     /// fold, which is the text and fold a real round would hand it up to the
     /// first stage that changes anything.
-    fn confirm_folded(&self, text: &str, fold: Option<&MutatedFold>, rounds: usize) -> Result<()> {
+    fn confirm_folded(
+        &self,
+        text: &str,
+        fold: Option<&MutatedFold>,
+        rounds: usize,
+        ceiling: &GrowthCeiling,
+    ) -> Result<()> {
         for stage in 0..=3u8 {
             let surviving = self.stage_candidates(text, stage, fold);
             if surviving.is_empty() {
                 continue;
             }
             let resolved = resolve(surviving, &self.rules);
-            confirm_unchanged(text, &resolved, rounds, |span, out| {
-                self.render(span, text, out)
-            })?;
+            confirm_unchanged(
+                text,
+                &resolved,
+                rounds,
+                ceiling,
+                |span| rendered_span_len(&self.rules, span),
+                |span, out| self.render(span, text, out),
+            )?;
         }
         Ok(())
     }
@@ -4553,16 +4574,41 @@ impl CompiledRedactor {
                 rendered_start = out.len();
                 window = self.render(span, text, &mut out);
             } else {
+                let source_len = span.end - span.start;
+                let rendered_len = rendered_span_len(&self.rules, span);
+                let projected_len = out
+                    .len()
+                    .saturating_add(span.start - cursor)
+                    .saturating_add(rendered_len);
+                let mut charged = false;
+                if !caps.record_all && rendered_len != source_len {
+                    // Different lengths prove a changing edit, so preserve the
+                    // span budget's precedence before checking growth. The
+                    // length check itself allocates nothing.
+                    ledger.charge(self, 1)?;
+                    charged = true;
+                    if let Some(ceiling) = caps.ceiling {
+                        ceiling.check(projected_len)?;
+                    }
+                }
                 scratch.clear();
                 window = self.render(span, text, &mut scratch);
                 let differs = scratch.as_bytes() != &text.as_bytes()[span.start..span.end];
-                if !caps.record_all && !differs {
-                    continue;
+                if !caps.record_all {
+                    if !differs {
+                        continue;
+                    }
+                    if !charged {
+                        // Equal-length replacements are bounded by the source
+                        // span, so rendering cannot run away. Charge and check
+                        // only now that the bytes prove a real edit.
+                        ledger.charge(self, 1)?;
+                        if let Some(ceiling) = caps.ceiling {
+                            ceiling.check(projected_len)?;
+                        }
+                    }
                 }
                 changed |= differs;
-                if !caps.record_all {
-                    ledger.charge(self, 1)?;
-                }
                 push_stage_slice(&mut out, &text[cursor..span.start], caps.ceiling)?;
                 rendered_start = out.len();
                 push_stage_slice(&mut out, &scratch, caps.ceiling)?;
@@ -4723,17 +4769,29 @@ fn push_stage_slice(out: &mut String, chunk: &str, ceiling: Option<&GrowthCeilin
 /// Refuse `rounds` when any of `resolved` still changes bytes in `text`.
 ///
 /// The confirmation pass behind a spent round budget: it records nothing and
-/// charges nothing, renders each span into one reused scratch buffer, and
-/// stops at the first span whose replacement differs from the slice it
-/// replaces.
+/// charges nothing, and stops at the first changing span. A different rendered
+/// length proves change without rendering. Equal-length replacements render
+/// into one reused scratch buffer bounded by the source span.
 fn confirm_unchanged(
     text: &str,
     resolved: &[Resolved],
     rounds: usize,
+    ceiling: &GrowthCeiling,
+    mut rendered_len: impl FnMut(&Resolved) -> usize,
     mut render: impl FnMut(&Resolved, &mut String) -> (usize, usize),
 ) -> Result<()> {
     let mut scratch = String::new();
     for span in resolved {
+        let source_len = span.end - span.start;
+        let replacement_len = rendered_len(span);
+        if replacement_len != source_len {
+            ceiling.check(
+                text.len()
+                    .saturating_sub(source_len)
+                    .saturating_add(replacement_len),
+            )?;
+            return Err(RedactorError::round_limit_exceeded(rounds));
+        }
         scratch.clear();
         render(span, &mut scratch);
         if scratch.as_bytes() != &text.as_bytes()[span.start..span.end] {
@@ -4743,6 +4801,44 @@ fn confirm_unchanged(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Expanded template bytes produced by the render under test.
+    static TEMPLATE_RENDERED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The source window a rule replaces, shared by rendering and the exact
+/// rendered-length calculation.
+fn render_window(rule: &CompiledRule, span: &Resolved) -> (usize, usize) {
+    let winner = span.winner;
+    let expanded = span.start != winner.start || span.end != winner.end;
+    // Frame-preserving rules replace only their capture. A fail-closed merge
+    // beyond the winning candidate makes the whole union the window instead.
+    let targets_capture = !expanded
+        && match &rule.replace {
+            Replace::MaskCapture(_) => true,
+            // KV's Drop deliberately removes the whole pair; a context Drop
+            // still honours its independent value/full target.
+            Replace::Drop => rule.replace_capture && matches!(rule.kind, RuleKind::Context { .. }),
+            _ => rule.replace_capture,
+        };
+    match winner.cap {
+        Some(cap) if targets_capture => cap,
+        _ => (span.start, span.end),
+    }
+}
+
+/// Exact rendered bytes for `span`, including any preserved frame but without
+/// allocating the replacement. Template expansion was measured at compile
+/// time, so this is arithmetic over the rule and the render window.
+fn rendered_span_len(rules: &[CompiledRule], span: &Resolved) -> usize {
+    let rule = &rules[span.winner.rule];
+    let (window_start, window_end) = render_window(rule, span);
+    (window_start - span.start)
+        .saturating_add(rule.replacement_len)
+        .saturating_add(span.end - window_end)
+}
+
 fn render_span(
     rules: &[CompiledRule],
     salt: &str,
@@ -4750,44 +4846,19 @@ fn render_span(
     text: &str,
     out: &mut String,
 ) -> (usize, usize) {
-    let winner = span.winner;
-    let rule = &rules[winner.rule];
-    let expanded = span.start != winner.start || span.end != winner.end;
+    let rule = &rules[span.winner.rule];
+    let (window_start, window_end) = render_window(rule, span);
     if let Replace::MaskCapture(mask) = &rule.replace {
-        return match winner.cap {
-            Some(cap) if !expanded => {
-                out.push_str(&text[span.start..cap.0]);
-                out.push_str(mask);
-                out.push_str(&text[cap.1..span.end]);
-                cap
-            }
-            // A fail-closed merge grew past the winning rule's own bounds,
-            // so the capture frame no longer describes the union: mask it.
-            _ => {
-                out.push_str(mask);
-                (span.start, span.end)
-            }
-        };
+        out.push_str(&text[span.start..window_start]);
+        out.push_str(mask);
+        out.push_str(&text[window_end..span.end]);
+        return (window_start, window_end);
     }
-    // The slice the replacement targets: the capture for a frame-preserving
-    // rule (`context` redact_target="value", `kv` preserve_key), the whole
-    // resolved span otherwise — including the fail-closed union a merge
-    // produced. KV's Drop deliberately removes the whole pair; a context
-    // Drop still honours its independent value/full target.
-    let targets_capture = rule.replace_capture
-        && !expanded
-        && match rule.replace {
-            Replace::Drop => matches!(rule.kind, RuleKind::Context { .. }),
-            Replace::MaskCapture(_) => false,
-            _ => true,
-        };
-    let (window_start, window_end) = match winner.cap {
-        Some(cap) if targets_capture => cap,
-        _ => (span.start, span.end),
-    };
     let value = match &rule.replace {
         Replace::Literal(value) => value.clone(),
-        Replace::Template(template) => render_template(template, &rule.label, &rule.name),
+        Replace::Template(template) => {
+            render_template(template, &rule.label, &rule.name, rule.replacement_len)
+        }
         Replace::Token(prefix) => {
             let digest = pii_impl::token_digest(salt, &text[window_start..window_end]);
             format!("{}~{digest}", prefix.as_deref().unwrap_or(""))
@@ -4795,16 +4866,44 @@ fn render_span(
         Replace::Drop => String::new(),
         Replace::MaskCapture(_) => unreachable!("handled above"),
     };
+    #[cfg(test)]
+    if matches!(&rule.replace, Replace::Template(_)) {
+        TEMPLATE_RENDERED_BYTES.with(|bytes| bytes.set(value.len()));
+    }
     out.push_str(&text[span.start..window_start]);
     out.push_str(&value);
     out.push_str(&text[window_end..span.end]);
     (window_start, window_end)
 }
 
+/// Exact bytes `render_template` will return, without building that string.
+/// Compilation validates the placeholders; the fallback cases mirror the
+/// renderer's verbatim suffix handling so the two length calculations agree.
+fn rendered_template_len(template: &str, label: &str, rule: &str) -> usize {
+    let mut len = template.len();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            return len;
+        };
+        let replacement_len = match &after[..close] {
+            "label" => label.len(),
+            "rule" => rule.len(),
+            _ => return len,
+        };
+        len = len
+            .saturating_sub(close + 2)
+            .saturating_add(replacement_len);
+        rest = &after[close + 1..];
+    }
+    len
+}
+
 /// Render placeholders recognized in the template itself. Metadata is copied
 /// verbatim: a label such as `{rule}` is data, not another substitution pass.
-fn render_template(template: &str, label: &str, rule: &str) -> String {
-    let mut out = String::with_capacity(template.len() + label.len() + rule.len());
+fn render_template(template: &str, label: &str, rule: &str, rendered_len: usize) -> String {
+    let mut out = String::with_capacity(rendered_len);
     let mut rest = template;
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
@@ -5545,6 +5644,13 @@ fn compile_rule(spec: RuleSpec, index: usize) -> Result<(CompiledRule, usize)> {
     replace
         .validate()
         .map_err(|err| RedactorError::new(context(err.message())))?;
+    let replacement_len = match &replace {
+        Replace::Literal(value) => value.len(),
+        Replace::Template(template) => rendered_template_len(template, &label, &name),
+        Replace::Token(prefix) => prefix.as_deref().unwrap_or("").len() + 13,
+        Replace::Drop => 0,
+        Replace::MaskCapture(mask) => mask.len(),
+    };
     spec_bytes += replace.spec_bytes();
 
     let (kind, has_capture, replace_capture) = compile_kind(kind, &name, &mut spec_bytes)?;
@@ -5582,6 +5688,7 @@ fn compile_rule(spec: RuleSpec, index: usize) -> Result<(CompiledRule, usize)> {
             validator,
             allowlist: AllowList::new(&allow_exact, &allow_prefixes, allow_case_insensitive),
             replace,
+            replacement_len,
             replace_capture,
             kind,
         },
@@ -10534,6 +10641,67 @@ mod tests {
             "the diagnostic names N, L0, and B: {}",
             error.message()
         );
+    }
+
+    fn assert_template_growth_refusal_before_render(redactor: &CompiledRedactor, text: &str) {
+        for folded in [false, true] {
+            TEMPLATE_RENDERED_BYTES.with(|bytes| bytes.set(0));
+            let error = if folded {
+                redactor
+                    .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                    .expect_err("the template crosses the growth ceiling")
+            } else {
+                redactor
+                    .scrub(text)
+                    .expect_err("the template crosses the growth ceiling")
+            };
+            assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
+            assert_eq!(
+                TEMPLATE_RENDERED_BYTES.with(|bytes| bytes.get()),
+                0,
+                "the growth check must run before allocating the expanded template (folded={folded})"
+            );
+        }
+    }
+
+    #[test]
+    fn later_round_growth_is_checked_before_template_expansion() {
+        let name = "r".repeat(128);
+        let mut expand = rewrite(&name, 0, "XY", "");
+        expand.replace = Some(Replace::Template("{rule}".repeat(600)));
+        let redactor = with_rounds(vec![rewrite("grow", 1, "G", "XY"), expand], 2);
+
+        assert_template_growth_refusal_before_render(&redactor, "G");
+    }
+
+    #[test]
+    fn confirmation_growth_is_checked_before_template_expansion() {
+        let name = "r".repeat(128);
+        let mut expand = rewrite(&name, 0, "TRIGGER", "");
+        expand.replace = Some(Replace::Template("{rule}".repeat(600)));
+        let redactor = with_rounds(
+            vec![
+                rewrite("grow", 1, "G", "XY"),
+                rewrite("reveal", 1, "XY", "TRIGGER"),
+                expand,
+            ],
+            2,
+        );
+
+        assert_template_growth_refusal_before_render(&redactor, "G");
+    }
+
+    #[test]
+    fn template_expansion_admits_the_exact_growth_ceiling() {
+        let name = "r".repeat(128);
+        let mut expand = rewrite(&name, 0, "XY", "");
+        expand.replace = Some(Replace::Template("{rule}".repeat(512)));
+        let redactor = with_rounds(vec![rewrite("grow", 1, "G", "XY"), expand], 2);
+
+        TEMPLATE_RENDERED_BYTES.with(|bytes| bytes.set(0));
+        let out = redactor.scrub("G").expect("the exact ceiling fits");
+        assert_eq!(out.len(), 65_536);
+        assert_eq!(TEMPLATE_RENDERED_BYTES.with(|bytes| bytes.get()), 65_536);
     }
 
     #[test]

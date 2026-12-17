@@ -682,8 +682,8 @@ fn parse_rules(rules: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<
 /// keyword and quietly restore the default. Int extraction is the shared
 /// `__index__` walk, which refuses `bool` rather than laundering it into `1`
 /// and refuses a non-int with `TypeError`; the one accepted range is named
-/// here, and every refusal carries `.kind == "refused"` like the rest of the
-/// constructor's options.
+/// here, and every `ValueError` refusal carries `.kind == "refused"` like the
+/// rest of the constructor's options (a `TypeError` carries no `.kind`).
 fn extract_max_rounds(value: &Bound<'_, PyAny>) -> PyResult<usize> {
     let py = value.py();
     let rounds = extract_usize(value, "max_rounds", UsizeFloor::NonNegative)

@@ -1237,12 +1237,12 @@ class CompiledRedactor:
     ``contains``/``contains_folded`` return ``True``. Because ``"***"`` is
     also the default rule replacement, configure a distinct
     ``overflow_replacement`` (such as ``"[too long]"``) if callers need to
-    distinguish overflow from a normal redaction. The round limit is a limit
-    like any other, so the same policy answers a non-converging scan. Span
-    reports (``find_spans``, ``find_spans_folded``, ``scrub_report``) and the
-    classifications (``matched_labels``, ``matched_labels_folded``) always
-    raise, because an answer that could not be completed from the text must
-    never look clean.
+    distinguish overflow from a normal redaction. The round limit follows the
+    same policy on the scrub methods, while span reports (``find_spans``,
+    ``find_spans_folded``, ``scrub_report``) always raise because a report
+    cannot be fabricated from a scan that did not converge. Classifications
+    and unresolved span reports inspect only the original input and do not run
+    later rounds.
 
     Every ``ValueError`` raised by ``CompiledRedactor`` carries a ``.kind``
     attribute: ``"refused"``, ``"input_limit_exceeded"``,

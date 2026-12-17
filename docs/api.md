@@ -4490,7 +4490,7 @@ file or database row can carry; `tors.Rule`, `tors.Seg`, and
 `tors.Replace` are typed builders for the same mappings).
 
 The engine is a **closed declarative vocabulary, not a pattern
-language**: six rule kinds compiled to finite-state walkers over
+language**: seven rule kinds compiled to finite-state walkers over
 `aho-corasick` + `memchr`, with no user regex, no callbacks, and no
 backtracking. Automaton walks are linear in the input for every compiled
 spec, and an adversarial near-miss flood cannot make a rule quadratic.
@@ -4556,18 +4556,78 @@ deletes the whole remainder, answering `https://***`. When composing built-in
 match, raise `max_rounds`, or use `scrub_log_text` directly: it iterates its
 own ordered chain to a fixed point in one call.
 
+`max_rounds` is validated at compile time and must be an `int` in `1..=32`;
+`0`, a negative value, and a value past 32 are refused with `ValueError`
+(`.kind == "refused"`), while an explicit `None` or a `bool`, `float`, or
+`str` value is refused with `TypeError`. On
+rounds past the first, an edit whose replacement reproduces its source bytes
+is suppressed: a rule re-firing on its own `***`, for example, charges no
+additional span or round budget by itself, and no span is reported twice. A
+round with no changing edits stops the scan early without paying the
+remaining rounds. When the text is still changing after `max_rounds`
+value-changing rounds, one final non-recording confirmation pass runs, and if
+it too would change the text the
+scan fails closed with `ValueError` carrying
+`.kind == "round_limit_exceeded"`: a partly redacted answer is never
+returned. A later round's expansion is also bounded by a pre-allocation
+growth ceiling, `max(8 * input_bytes, 65536, 2 * first_round_output_bytes)`,
+enforced with checked arithmetic before every later round's splice append, so
+a rule that keeps doubling its own output is refused at the ceiling instead
+of allocating without bound (`.kind == "round_limit_exceeded"` too, never a
+silent truncation). The growth ceiling and the round budget both route
+through `on_limit_exceeded`: `"redact"` answers `overflow_replacement` on
+`scrub`/`scrub_folded`, while
+`scrub_report`, `find_spans`, and `find_spans_folded` always refuse, because
+a report cannot be fabricated from a scan that did not converge. The
+single-input methods (`contains`, `contains_folded`, `matched_labels`,
+`matched_labels_folded`, and the unresolved `find_spans` /
+`find_spans_folded` with `resolve_overlaps=False`) keep reporting on the
+original input's coordinates: they inspect the argument, not any later
+round's output. `max_input_chars` bounds the input only; intermediate and
+final outputs of later rounds are never re-checked against it.
+
+```python
+import tors
+from tors import Rule
+
+def cascade():
+    return [
+        Rule.literals("origin", ["PLACEHOLDER"], stage=1, replace="http://b.test"),
+        Rule.url("link", replace=tors.Replace.drop()),
+    ]
+
+tors.CompiledRedactor(cascade()).scrub("PLACEHOLDER")
+# 'http://b.test'   (one pass: stage 1 spells the URL, no pass runs after it)
+tors.CompiledRedactor(cascade(), max_rounds=2).scrub("PLACEHOLDER")
+# ''                (round 2 redacts the URL the first round exposed)
+
+doubler_rules = [
+    {"kind": "literals", "name": "double", "literals": ["a"], "replace": "aa"}
+]
+doubler = tors.CompiledRedactor(doubler_rules, max_rounds=2)
+doubler.scrub("a")
+# ValueError: max_rounds exceeded: still changing after 2 rounds
+tors.CompiledRedactor(
+    doubler_rules,
+    max_rounds=2,
+    on_limit_exceeded="redact",
+    overflow_replacement="[overflow]",
+).scrub("a")
+# '[overflow]'
+```
+
 ### The rule mapping
 
 Every rule takes the same common fields:
 
 | field | type | default | meaning |
 | --- | --- | --- | --- |
-| `kind` | `"builtin" \| "prefix" \| "segment" \| "context" \| "kv" \| "literals"` | required | which compiler |
+| `kind` | `"builtin" \| "prefix" \| "segment" \| "context" \| "kv" \| "literals" \| "url"` | required | which compiler |
 | `name` | `str` (non-empty) | required | the rule's identity in `counts`/`spans` and the `{rule}` template |
 | `label` | `str \| None` | `name` | the human label in `spans` and the `{label}` template |
 | `priority` | `int` in `-32768..=32767` | `0` | higher wins overlaps |
 | `stage` | `int` in `0..=3` | `0` | stages run sequentially, each over the previous stage's output |
-| `validator` | one of the nine names, or `None` | `None` | the closed predicate filter (refused on `builtin`) |
+| `validator` | one of the nine names, or `None` | `None` | the closed predicate filter (refused on `builtin` and `url`) |
 | `allow_prefixes` | `Sequence[str]` | `[]` | exempt candidates whose match starts with one of these (for `kv`, the unquoted value; on `log:api_key_headers` and `log:auth_headers_strict`, a whole-candidate prefix match splits bare comma-OWS list elements so non-exempt elements still redact; max 128) |
 | `allow_exact` | `Sequence[str]` | `[]` | exempt candidates whose match equals one of these (for `kv`, the unquoted value; max 128) |
 | `allow_case_insensitive` | `bool` | `False` | compare the two allowlists under ASCII case folding (`Bearer`, `bAsIc`, `Token`); `null` is refused, not defaulted |
@@ -4837,6 +4897,72 @@ position, increasing per-position work even though the horizon bounds buffered
 starts. Two literals that partially overlap, say `"foo_bar"` and `"bar_baz"`
 on `"foo_bar_baz"`, resolve as a fail-closed union like any other rule's spans.
 
+**Kind `url`**: `schemes` (1..=32 RFC 3986 scheme spellings, at most 64
+ASCII bytes each, matched ASCII-case-insensitively, lowercased and deduplicated;
+default `("http", "https")`) and `allow_hosts` (0..=128 host patterns; default
+none). The match is the whole RFC 3986 ASCII URL token, from the scheme's
+first byte through the path, query, and fragment, so a URL is redacted or
+exempted as one token and the scanner stays a linear `memmem("://")` walk
+with no regex anywhere in it. The token boundary is prose-aware: a `#fragment`
+joins the match directly, a stray `%` that is not a valid escape fails closed
+into the match, JSON escapes and balanced brackets are honored, trailing
+sentence punctuation is left behind, and the scan stops at the first non-ASCII
+scalar.
+
+```python
+import tors
+from tors import Rule
+
+redactor = tors.CompiledRedactor([Rule.url("link")])
+redactor.scrub("GET https://example.com/a?b=1#c then http://other.test/x")
+# 'GET *** then ***'
+redactor.scrub("http://a.test/x ftp://b.test/y https://c.test/z")
+# '*** ftp://b.test/y ***'   (the default schemes are http and https)
+```
+
+`allow_hosts` names the hosts whose URL tokens stay in the clear. An entry is
+an exact hostname (ASCII-case-insensitive, one optional trailing FQDN dot
+normalized), an IPv4 or IPv6 address compared by address value, or a leading
+`*.domain` wildcard that matches one or more whole subdomain labels and never
+the bare domain. Four boundaries are fixed and not configurable:
+
+- **userinfo is never exempt.** A URL carrying `userinfo@` is always
+  redacted, even when its host is on the list, so a credential cannot ride an
+  allowlisted host.
+- **folded scans judge the host on the original text.**
+  `scrub_folded` evaluates `allow_hosts` against the original stage text, so
+  an invisible character that the fold would splice into the host name cannot
+  borrow an exemption.
+- **non-canonical hosts fail closed.** A percent-encoded or otherwise
+  non-canonical host spelling (a `%2e` lookalike or repeated trailing dot) is
+  not matched against the list; it is redacted like any other host.
+- **an exemption covers the whole matched token.** Matching is leftmost
+  non-overlapping on the whole URL token: allowing an outer URL's host keeps
+  the entire token in the clear, including any second URL embedded in its
+  query string, and redacting that outer token redacts the embedded URL with
+  it.
+
+```python
+internal = tors.CompiledRedactor([
+    Rule.url("link", allow_hosts=["docs.example.com", "*.internal.test"]),
+])
+internal.scrub("see https://docs.example.com/a?b=1 now")
+# 'see https://docs.example.com/a?b=1 now'   (exact host, in the clear)
+internal.scrub("see https://a.b.internal.test/x now")
+# 'see https://a.b.internal.test/x now'      (the wildcard spans subdomains)
+internal.scrub("see https://internal.test/x now")
+# 'see *** now'   (the wildcard never matches the bare domain)
+internal.scrub("see https://admin:hunter2@docs.example.com/ now")
+# 'see *** now'   (userinfo is never exempt)
+internal.scrub("see https://docs.example.com.evil.com/x now")
+# 'see *** now'   (a suffix spoof is a different host)
+```
+
+There is no capture and no generic validator to apply to a whole URL, so a
+`url` rule refuses `validator`, a `capture` field, and
+`Replace.mask_capture()` at compile time; use `allow_exact` for one reviewed
+credentialed URL instead.
+
 ### The pipeline
 
 Every scan runs the stages `0`, `1`, `2`, `3` in order, each over the
@@ -4882,7 +5008,9 @@ that is what `mask_capture` preserves a frame around:
   may not carry the flag; mark the `repeat` itself instead;
 - `builtin` — no capture at all, so `mask_capture` on a `builtin` rule
   is refused at compile time;
-- `literals`: no capture at all, so `mask_capture` is refused there too.
+- `literals`: no capture at all, so `mask_capture` is refused there too;
+- `url`: no capture either (a whole URL has no sub-span to frame), so
+  `mask_capture` is refused on it as well.
 
 ### Replacements
 
@@ -4937,14 +5065,17 @@ non-empty names, prefixes, phrases, keys, literal entries, and allowlist entries
 str-sequence argument is extracted with the bounded walk (a bare `str`
 is refused: it is structurally a sequence, and splitting it into
 characters is never what the caller meant). Runtime enforces
-`max_spans`, `max_input_chars`, and each folded call's `max_chars`. Invalid
+`max_spans`, `max_input_chars`, each folded call's `max_chars`, and the
+multi-round round budget and growth ceiling (the Rounds paragraph above). Invalid
 arguments raise `ValueError`/`TypeError`; an exceeded budget follows
 `on_limit_exceeded`, and no scan silently truncates.
 Every `ValueError` raised by `CompiledRedactor` carries a machine-readable
 `.kind` attribute: `"refused"` for spec/option refusals,
 `"span_limit_exceeded"` when `max_spans` is exceeded, `"char_limit_exceeded"`
-when a folded scan exceeds `max_chars`, or `"input_limit_exceeded"` when the
-text reaches past `max_input_chars`.
+when a folded scan exceeds `max_chars`, `"input_limit_exceeded"` when the
+text reaches past `max_input_chars`, or `"round_limit_exceeded"` when a
+multi-round scan does not converge within `max_rounds` or a later round
+passes its growth ceiling.
 
 ```python
 import tors

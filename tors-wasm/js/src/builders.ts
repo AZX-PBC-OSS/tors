@@ -961,8 +961,8 @@ export const Rule = {
    * The match runs from the scheme's first byte through the path, query and fragment,
    * so a URL is redacted or exempted as one token. `allowHosts` names the hosts that
    * stay in the clear; a URL carrying userinfo is never exempt, a folded scan judges
-   * the host on the original text, and a percent-encoded authority fails closed, so
-   * neither credentials nor a lookalike spelling can borrow an exemption.
+   * the host on the original text, and a percent-encoded host fails closed, so neither
+   * credentials nor a lookalike spelling can borrow an exemption.
    *
    * A URL has no capture and no generic validator asks about a whole token, so the
    * engine refuses `validator` and `Replace.maskCapture()` on this kind at compile

@@ -107,10 +107,56 @@ token suffix (`Authorization: Bearer *** secretmaterial`,
 credential behind an already-masked one
 (`Authorization: Bearer *** Bearer 1234567890`), a nested unknown scheme
 (`Authorization: Bearer CustomScheme secret-value`), a non-ASCII homoglyph key,
-and the difference between one-shot staged `CompiledRedactor` passes and the
-public multi-round fixed point. Those are expected behaviour at the documented
-boundary, not vulnerabilities; under-redaction outside the disclosed
-boundaries is in scope.
+and the difference between default one-round staged `CompiledRedactor` passes
+and `scrub_log_text`'s ordered multi-round fixed point. Those are expected
+behaviour at the documented boundary, not vulnerabilities; under-redaction
+outside the disclosed boundaries is in scope.
+
+The compiled redactor's multi-round mode is fail-closed by construction.
+`max_rounds` (default `1`, accepted range `1..=32`) bounds how many
+value-changing rounds one scan may run; a scan whose text is still changing
+after the last round fails with the `round_limit_exceeded` error kind
+instead of returning a
+partly redacted answer, and a later round's expansion is capped at
+`max(8 * input_bytes, 65536, 2 * first_round_output_bytes)`, refused with the
+same kind before the bytes are copied. On later rounds, an edit whose
+replacement reproduces its source bytes charges nothing, so a rule that
+merely re-fires on its own `***` cannot exhaust the budget. A round with no
+changing edits stops successfully. Both refusals route through the configured
+limit policy, and report and resolved span answers refuse under either policy,
+because a report cannot be fabricated from a scan that did not converge.
+Single-input inspections (`contains`, `matched_labels`, and unresolved span
+reports) never run later rounds.
+A partly redacted result is therefore never returned as if it were clean;
+the caller sees the error, names the rule interaction that caused it, and
+can raise `max_rounds` deliberately.
+
+The `url` rule's `allow_hosts` field carries its own disclosed boundaries.
+The rule matches a whole RFC 3986 ASCII URL token (scheme through path,
+query, and fragment) by a linear, regex-free scan, and `allow_hosts` (an
+exact hostname, an IPv4/IPv6 address, or a `*.domain` wildcard matching one
+or more subdomain labels but never the bare domain) keeps a matching host's
+tokens in the clear. Four security boundaries are fixed:
+
+- A URL carrying `userinfo@` is never exempt, even on an allowlisted host,
+  so credentials cannot ride an allowlisted host.
+- A folded scan (`scrub_folded`, `contains_folded`, and the other folded
+  lanes) evaluates `allow_hosts` against the original stage text, so an
+  invisible character the fold would splice into the host name cannot borrow
+  an exemption (`docs.exa\u200bmple.com` does not match
+  `docs.example.com`).
+- A non-canonical or percent-encoded host fails closed: a `%2e` lookalike
+  or repeated trailing-dot spelling is redacted rather than matched against
+  the list.
+- Matching is leftmost non-overlapping on the whole URL token, so allowing an
+  outer URL's host exempts the entire matched token, including a second URL
+  embedded in its query string (`https://metrics.example.com/r?next=https://secret.test/x`
+  stays in the clear in full when `metrics.example.com` is allowlisted, and
+  is redacted in full otherwise). Allowlist an outer URL only when its whole
+  token, embedded URLs included, is safe to expose.
+
+Behaviour those entries document is expected, not a vulnerability;
+under-redaction outside them is in scope.
 
 When reporting, include:
 

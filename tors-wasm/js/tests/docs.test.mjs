@@ -680,3 +680,72 @@ test("docs limits, overflow, and folded-span examples match runtime behavior", (
     },
   );
 });
+
+test("docs url-rule examples match runtime behavior", () => {
+  withHandle(CompiledRedactor.fromRules([Rule.url("link")]), (redactor) => {
+    assert.equal(
+      redactor.scrub("GET https://example.com/a?b=1#c then http://other.test/x"),
+      "GET *** then ***",
+    );
+    assert.equal(
+      redactor.scrub("http://a.test/x ftp://b.test/y https://c.test/z"),
+      "*** ftp://b.test/y ***",
+    );
+  });
+
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.url("link", { allowHosts: ["docs.example.com", "*.internal.test"] }),
+    ]),
+    (internal) => {
+      assert.equal(
+        internal.scrub("see https://docs.example.com/a?b=1 now"),
+        "see https://docs.example.com/a?b=1 now",
+      );
+      assert.equal(internal.scrub("see https://internal.test/x now"), "see *** now");
+      assert.equal(
+        internal.scrub("see https://admin:hunter2@docs.example.com/ now"),
+        "see *** now",
+      );
+      assert.equal(
+        internal.scrub("see https://docs.example.com.evil.com/x now"),
+        "see *** now",
+      );
+      // An outer host exemption covers its whole token, embedded URL included.
+      const allowedOuter = "bounce https://docs.example.com/r?next=https://secret.test/x end";
+      assert.equal(internal.scrub(allowedOuter), allowedOuter);
+      // An unlisted outer host redacts that same whole token as one span.
+      assert.equal(
+        internal.scrub("bounce https://metrics.example.com/r?next=https://secret.test/x end"),
+        "bounce *** end",
+      );
+    },
+  );
+});
+
+test("docs maxRounds examples match runtime behavior", () => {
+  // Stage 1 spells a URL and stage 0 redacts URLs, so the pair converges only
+  // on a second round.
+  withHandle(
+    CompiledRedactor.fromRules(
+      [
+        Rule.literals("origin", ["PLACEHOLDER"], { stage: 1, replace: "http://b.test" }),
+        Rule.url("link", { replace: Replace.drop() }),
+      ],
+      { maxRounds: 2 },
+    ),
+    (twoRounds) => {
+      assert.equal(twoRounds.scrub("PLACEHOLDER"), "");
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([Rule.literals("double", ["a"], { replace: "aa" })], {
+      maxRounds: 2,
+    }),
+    (doubler) => {
+      const error = refused("round_limit_exceeded", () => doubler.scrub("a"));
+      assert.match(error.message, /still changing after 2 rounds/);
+    },
+  );
+});

@@ -486,6 +486,35 @@ try {
 }
 ```
 
+`Rule.url` redacts each whole RFC 3986 ASCII URL token, scheme through path,
+query, and fragment, as one span, by a linear regex-free scanner. `schemes`
+selects the accepted schemes (default `["http", "https"]`), and `allowHosts`
+names the hosts whose tokens stay in the clear: an exact hostname, an IPv4 or
+IPv6 address, or a `*.domain` wildcard matching one or more subdomain labels
+but never the bare domain. The boundaries are fixed: a URL carrying userinfo
+is never exempt, a folded scan judges the host on the original text, a
+percent-encoded host fails closed, and an exemption covers the whole matched
+token, embedded URLs included. `validator`, a `capture` field, and
+`Replace.maskCapture()` are refused on this kind at compile time; use
+`allowExact` for one reviewed credentialed URL.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const internal = CompiledRedactor.fromRules([
+  Rule.url("link", { allowHosts: ["docs.example.com", "*.internal.test"] }),
+]);
+try {
+  internal.scrub("see https://docs.example.com/a?b=1 now");
+  // "see https://docs.example.com/a?b=1 now"
+  internal.scrub("see https://admin:hunter2@docs.example.com/ now");
+  // "see *** now"  (userinfo is never exempt)
+} finally {
+  internal.free();
+}
+```
+
 A compiled handle holds memory on the WebAssembly heap the garbage collector
 cannot reclaim, so release it explicitly: `free()` in a `finally` (above), which
 every supported runtime parses, or a `using` block where the runtime has
@@ -541,6 +570,40 @@ every span report and matched-label classification still throws.
 is never taken from a rule's `replace`; because `"***"` is also the default
 rule replacement, configure a distinct marker (such as `"[too long]"`) if
 callers need to distinguish overflow from a normal redaction.
+
+`fromRules` also takes `maxRounds` (portable `"max_rounds"`), the value-changing
+round budget, `1..=32` and defaulting to `1`, the single pass every earlier
+release shipped. A larger budget repeats the stages over the previous round's
+output until the text stops changing, so a redaction that exposes a later match
+converges inside one call. On later rounds, an edit that reproduces its
+source bytes charges nothing, and a round with no changing edits stops early.
+A scan still changing after the last round throws `round_limit_exceeded`
+rather than returning a partly redacted answer. A later round's expansion is
+also capped at `max(8 * inputBytes, 65536, 2 * firstRoundOutputBytes)`. Both
+refusals route through `onLimitExceeded`: report and resolved span answers
+refuse under either policy, while the single-input answers (`contains`,
+`matchedLabels`, and unresolved `findSpans`) inspect only the original text
+and never run later rounds.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule, Replace } from "@azx-pbc/tors/builders";
+
+// Stage 1 spells a URL and stage 0 redacts URLs, so the pair converges only
+// on a second round.
+const cascade = CompiledRedactor.fromRules(
+  [
+    Rule.literals("origin", ["PLACEHOLDER"], { stage: 1, replace: "http://b.test" }),
+    Rule.url("link", { replace: Replace.drop() }),
+  ],
+  { maxRounds: 2 },
+);
+try {
+  cascade.scrub("PLACEHOLDER"); // ""
+} finally {
+  cascade.free();
+}
+```
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";

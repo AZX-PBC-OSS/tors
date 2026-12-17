@@ -2832,10 +2832,25 @@ def test_url_allow_hosts_exempts_only_the_named_hosts() -> None:
         "see https://admin:hunter2@docs.example.com/ now",
     ]:
         assert redactor.scrub(redacted) == "see *** now", redacted
-    # A percent-encoded authority cannot borrow the allowlisted prefix.
+    # A percent-encoded host cannot borrow the allowlisted prefix.
     assert redactor.scrub("see https://docs.example.com%2eevil.test/x now") == (
         "see ***%2eevil.test/x now"
     )
+
+
+def test_url_allow_hosts_refuses_noncanonical_trailing_dots_at_token_end() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.url("link", allow_hosts=["docs.example.com"])]
+    )
+
+    # Prose trimming may shorten the candidate, but exemption reparses the
+    # original host. Repeated trailing dots are not a canonical FQDN dot.
+    for text, expected in [
+        ("https://docs.example.com..", "***.."),
+        ("https://docs.example.com..?", "***..?"),
+    ]:
+        assert redactor.scrub(text) == expected, text
+        assert redactor.contains(text) is True, text
 
 
 def test_url_allow_hosts_is_judged_on_the_original_lane_in_a_folded_scan() -> None:

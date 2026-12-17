@@ -1438,6 +1438,69 @@ class TestCompiledRedactorExamples:
         assert len(closed.scrub("\U0001f510" * 8)) == 8
         assert closed.scrub("\U0001f510" * 9) == "[too long]"
 
+    def test_url_rule_examples(self) -> None:
+        # docs/api.md's Kind `url` section, every output literal pinned.
+        redactor = tors.CompiledRedactor([tors.Rule.url("link")])
+        assert redactor.scrub("GET https://example.com/a?b=1#c then http://other.test/x") == (
+            "GET *** then ***"
+        )
+        assert redactor.scrub("http://a.test/x ftp://b.test/y https://c.test/z") == (
+            "*** ftp://b.test/y ***"
+        )
+
+        internal = tors.CompiledRedactor(
+            [tors.Rule.url("link", allow_hosts=["docs.example.com", "*.internal.test"])]
+        )
+        assert internal.scrub("see https://docs.example.com/a?b=1 now") == (
+            "see https://docs.example.com/a?b=1 now"
+        )
+        assert internal.scrub("see https://a.b.internal.test/x now") == (
+            "see https://a.b.internal.test/x now"
+        )
+        assert internal.scrub("see https://internal.test/x now") == "see *** now"
+        assert internal.scrub("see https://admin:hunter2@docs.example.com/ now") == "see *** now"
+        assert internal.scrub("see https://docs.example.com.evil.com/x now") == "see *** now"
+        allowed_outer = "bounce https://docs.example.com/r?next=https://secret.test/x end"
+        assert internal.scrub(allowed_outer) == allowed_outer
+        assert (
+            internal.scrub("bounce https://metrics.example.com/r?next=https://secret.test/x end")
+            == "bounce *** end"
+        )
+
+    def test_rounds_examples(self) -> None:
+        # docs/api.md's Rounds section, the cascade and the two refusals.
+        def cascade(max_rounds: int) -> tors.CompiledRedactor:
+            return tors.CompiledRedactor(
+                [
+                    tors.Rule.literals(
+                        "origin", ["PLACEHOLDER"], stage=1, replace="http://b.test"
+                    ),
+                    tors.Rule.url("link", replace=tors.Replace.drop()),
+                ],
+                max_rounds=max_rounds,
+            )
+
+        assert cascade(1).scrub("PLACEHOLDER") == "http://b.test"
+        assert cascade(2).scrub("PLACEHOLDER") == ""
+
+        doubler_specs = [
+            {"kind": "literals", "name": "double", "literals": ["a"], "replace": "aa"}
+        ]
+        doubler = tors.CompiledRedactor(doubler_specs, max_rounds=2)
+        with pytest.raises(ValueError, match="still changing after 2 rounds") as refused:
+            doubler.scrub("a")
+        assert refused.value.kind == "round_limit_exceeded"
+        redacting = tors.CompiledRedactor(
+            doubler_specs,
+            max_rounds=2,
+            on_limit_exceeded="redact",
+            overflow_replacement="[overflow]",
+        )
+        assert redacting.scrub("a") == "[overflow]"
+        with pytest.raises(ValueError) as report_refused:
+            redacting.scrub_report("a")
+        assert report_refused.value.kind == "round_limit_exceeded"
+
     def test_find_spans_folded_example(self) -> None:
         cennan = tors.CompiledRedactor(
             [

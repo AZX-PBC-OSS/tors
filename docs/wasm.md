@@ -784,6 +784,59 @@ JS folded scans default to `"ascii_printable"`, whereas Python's folded scans
 default to `"nfkc_invisible"`, so pass `mode` explicitly when porting code
 between surfaces).
 
+`Rule.url` redacts each whole RFC 3986 ASCII URL token, scheme through path,
+query, and fragment, as one span. The scanner is a linear `memmem("://")`
+walk with no regex in it: it honors JSON escapes and balanced brackets, keeps
+a direct `#fragment`, fails closed on a stray `%`, strips trailing sentence
+punctuation, and stops at the first non-ASCII scalar. `schemes` selects the
+accepted schemes (`1..=32` spellings of at most 64 ASCII bytes each, matched
+case-insensitively; absent means `["http", "https"]`, and an explicit `null`
+is refused rather than read as that default). A URL has no capture and no
+generic validator, so `validator`, a `capture` field, and
+`Replace.maskCapture()` are refused on this kind at compile time; use
+`allowExact` for one reviewed credentialed URL.
+
+`allowHosts` names the hosts whose URL tokens stay in the clear: an exact
+hostname (ASCII-case-insensitive, one optional trailing FQDN dot normalized),
+an IPv4 or IPv6 address compared by address value, or a leading `*.domain`
+wildcard matching one or more subdomain labels and never the bare domain.
+The security boundaries are fixed: a URL carrying userinfo is never exempt,
+a folded scan judges the host on the original text (an invisible character
+cannot borrow an exemption), a percent-encoded or otherwise non-canonical
+host fails closed, and an exemption covers the whole matched token, embedded
+URLs included.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const redactor = CompiledRedactor.fromRules([Rule.url("link")]);
+try {
+  redactor.scrub("GET https://example.com/a?b=1#c then http://other.test/x");
+  // "GET *** then ***"
+  redactor.scrub("http://a.test/x ftp://b.test/y https://c.test/z");
+  // "*** ftp://b.test/y ***"  (the default schemes are http and https)
+} finally {
+  redactor.free();
+}
+
+const internal = CompiledRedactor.fromRules([
+  Rule.url("link", { allowHosts: ["docs.example.com", "*.internal.test"] }),
+]);
+try {
+  internal.scrub("see https://docs.example.com/a?b=1 now");
+  // "see https://docs.example.com/a?b=1 now"  (exact host, in the clear)
+  internal.scrub("see https://internal.test/x now");
+  // "see *** now"  (the wildcard never matches the bare domain)
+  internal.scrub("see https://admin:hunter2@docs.example.com/ now");
+  // "see *** now"  (userinfo is never exempt)
+  internal.scrub("bounce https://metrics.example.com/r?next=https://secret.test/x end");
+  // "bounce *** end"  (an unlisted host redacts the whole token, embedded URL included)
+} finally {
+  internal.free();
+}
+```
+
 ### Limits and overflow
 
 A spec can bound each scan's input and choose what a scan past a limit does.
@@ -847,6 +900,65 @@ const portable = CompiledRedactor.fromJson(
 );
 portable.scrub("sk-abc123"); // "[too long]"
 portable.free();
+```
+
+### Rounds
+
+`fromRules` takes one more budget, `maxRounds` (portable `"max_rounds"`):
+how many value-changing rounds one scan may run, `1..=32`, defaulting to `1`
+(the single pass every earlier release shipped, with no confirmation pass and
+no overhead). A larger budget repeats the stages over the previous round's
+output until the text stops changing, so a redaction that exposes a later
+match converges inside one call. On later rounds, an edit whose replacement
+reproduces its source bytes charges nothing, so a rule re-firing on its own
+`***` cannot exhaust the budget by itself. A round with no changing edits
+stops the scan early without paying the remaining rounds. When the text is
+still changing after `maxRounds` value-changing rounds, one final
+non-recording confirmation pass runs, and a scan that would
+still change the text throws `round_limit_exceeded` instead of returning a
+partly redacted answer. A later round's expansion is also capped at
+`max(8 * inputBytes, 65536, 2 * firstRoundOutputBytes)`, refused with the same
+code before the bytes are copied. Both refusals route through
+`onLimitExceeded`: `"redact"` answers `overflowReplacement` on
+`scrub`/`scrubFolded`, while every span report still throws, because a report
+cannot be fabricated from a scan that did not converge. The single-input
+answers (`contains`, `containsFolded`, `matchedLabels`, `matchedLabelsFolded`,
+and the unresolved `findSpans`/`findSpansFolded` with `resolveOverlaps: false`)
+keep reporting on the original input's coordinates, and `maxInputChars` bounds
+the input only,
+never a later round's intermediate or final output.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule, Replace } from "@azx-pbc/tors/builders";
+
+// Stage 1 spells a URL and stage 0 redacts URLs, so the pair converges only
+// on a second round.
+const twoRounds = CompiledRedactor.fromRules(
+  [
+    Rule.literals("origin", ["PLACEHOLDER"], { stage: 1, replace: "http://b.test" }),
+    Rule.url("link", { replace: Replace.drop() }),
+  ],
+  { maxRounds: 2 },
+);
+try {
+  twoRounds.scrub("PLACEHOLDER"); // ""
+} finally {
+  twoRounds.free();
+}
+
+// A rule that keeps doubling its own output never converges; fail closed.
+const doubler = CompiledRedactor.fromRules(
+  [Rule.literals("double", ["a"], { replace: "aa" })],
+  { maxRounds: 2 },
+);
+try {
+  doubler.scrub("a"); // throws round_limit_exceeded
+} catch (error) {
+  // TorsError: max_rounds exceeded: still changing after 2 rounds
+} finally {
+  doubler.free();
+}
 ```
 
 ### Folded spans
