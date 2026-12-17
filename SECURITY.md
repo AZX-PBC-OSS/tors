@@ -146,10 +146,11 @@ tokens in the clear. Five security boundaries are fixed:
   invisible character the fold would splice into the host name cannot borrow
   an exemption (`docs.exa\u200bmple.com` does not match
   `docs.example.com`).
-- A non-canonical or percent-encoded host, or an empty RFC 3986 port before
-  `/`, `?`, or `#`, fails closed: a `%2e` lookalike, sub-delim host, empty
-  port, or repeated trailing-dot spelling redacts the whole URL token rather
-  than matching against `allow_hosts`.
+- A non-canonical or percent-encoded host, an empty RFC 3986 port before
+  `/`, `?`, or `#`, or non-framing authority residue after a host or port fails
+  closed: a `%2e` lookalike, sub-delim host, empty port, port or host residue,
+  or repeated trailing-dot spelling redacts the whole URL token rather than
+  matching against `allow_hosts`.
 - Matching is leftmost non-overlapping on the whole URL token, so allowing an
   outer URL's host exempts the entire matched token, including a second URL
   embedded in its query string (`https://metrics.example.com/r?next=https://secret.test/x`

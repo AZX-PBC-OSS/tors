@@ -927,7 +927,8 @@ still change the text throws `round_limit_exceeded` (naming the rule and stage
 still firing without including matched input bytes) instead of returning a
 partly redacted answer. A later round's expansion is also capped at
 `max(8 * inputBytes, 65536, 2 * firstRoundOutputBytes)`, refused with the same
-code before the bytes are copied. Both refusals route through
+code (naming the offending rule and stage without including matched input bytes)
+before the bytes are copied. Both refusals route through
 `onLimitExceeded`: `"redact"` answers `overflowReplacement` on
 `scrub`/`scrubFolded`, while every span report still throws, because a report
 cannot be fabricated from a scan that did not converge. The single-input

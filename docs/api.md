@@ -4575,7 +4575,8 @@ returned. A later round's expansion is also bounded by a pre-allocation
 growth ceiling, `max(8 * input_bytes, 65536, 2 * first_round_output_bytes)`,
 enforced with checked arithmetic before every later round's splice append, so
 a rule that keeps doubling its own output is refused at the ceiling instead
-of allocating without bound (`.kind == "round_limit_exceeded"` too, never a
+of allocating without bound (`.kind == "round_limit_exceeded"` too, naming
+the offending rule and stage without including matched input bytes, never a
 silent truncation). The growth ceiling and the round budget both route
 through `on_limit_exceeded`: `"redact"` answers `overflow_replacement` on
 `scrub`/`scrub_folded`, while

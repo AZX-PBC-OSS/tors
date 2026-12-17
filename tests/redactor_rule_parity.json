@@ -1,5 +1,5 @@
 {
-  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, redactor-level options, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, a namespace preset builtin with its allowlist, a `url` rule with its scheme and host lists, or a round and limit option; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive`, a `literals` set's `case_insensitive` and `literals`, a `url` rule's `schemes` and `allow_hosts`, and `max_rounds`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label; non-empty `spans` offsets are ASCII, where codepoints and UTF-16 code units agree, and astral cases omit `spans`), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, `labels` (the `matched_labels` classification, sorted and deduplicated), and, under `fold_mode`, `scrub_folded`, `spans_folded`, `contains_folded`, and `labels_folded` (the `matched_labels_folded` classification). Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A case may instead expect a runtime refusal: `runtime_error` names the code every scanning method must answer, while `report_error` names the code the report and span methods must answer when the limit policy lets the two scrubs return `scrub` and `scrub_folded` instead. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
+  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, redactor-level options, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in tests/redactor_parity.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, a namespace preset builtin with its allowlist, a `url` rule with its scheme and host lists, or a round and limit option; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive`, a `literals` set's `case_insensitive` and `literals`, a `url` rule's `schemes` and `allow_hosts`, and `max_rounds`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label; non-empty `spans` offsets are ASCII, where codepoints and UTF-16 code units agree, and astral cases omit `spans`), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, `labels` (the `matched_labels` classification, sorted and deduplicated), and, under `fold_mode`, `scrub_folded`, `spans_folded`, `contains_folded`, and `labels_folded` (the `matched_labels_folded` classification). Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A case may instead expect a runtime refusal: `runtime_error` names the code every scanning method must answer, while `report_error` names the code the report and span methods must answer when the limit policy lets the two scrubs return `scrub` and `scrub_folded` instead. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
   "cases": [
     {
       "name": "allow-prefixes-exempt-the-kv-value",
@@ -1820,6 +1820,55 @@
         {"start": 0, "end": 41, "rule": "link", "label": "link"}
       ],
       "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-redacts-port-percent-residue-whole-and-refuses-allow-hosts",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["example.com"]}
+      ],
+      "text": "https://example.com:8080%2f/path?token=SECRET123",
+      "scrub": "***",
+      "spans": [
+        {"start": 0, "end": 48, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-redacts-port-alpha-residue-whole-and-refuses-allow-hosts",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["example.com"]}
+      ],
+      "text": "https://example.com:8080O?token=SECRET123",
+      "scrub": "***",
+      "spans": [
+        {"start": 0, "end": 41, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-redacts-port-percent-domain-residue-whole-and-refuses-allow-hosts",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["docs.example.com"]}
+      ],
+      "text": "https://docs.example.com:80%2fevil.test/x",
+      "scrub": "***",
+      "spans": [
+        {"start": 0, "end": 41, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-redacts-host-pipe-residue-whole-and-refuses-allow-hosts",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["a.com", "docs.example.com"]}
+      ],
+      "text": "https://a%61.com|x?token=SECRET123 https://docs.example.com|x?token=SECRET123",
+      "scrub": "*** ***",
+      "spans": [
+        {"start": 0, "end": 34, "rule": "link", "label": "link"},
+        {"start": 35, "end": 77, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 2}
     },
     {
       "name": "url-preserves-kv-delimiter-framing",

@@ -40,11 +40,16 @@
 //! non-delimiter sub-delims (`%`, `~`, `$`, `!`, `*`, `+`, still requiring at
 //! least one alphanumeric, no leading dot, and no empty label, and never
 //! eligible for `allow_hosts`). Log and key-value delimiters (`&`, `,`, `;`,
-//! `=`, brackets, parens, braces) stay outside the host class so surrounding
-//! framing survives intact. A port is the RFC 3986 `*DIGIT` spelling,
-//! including an empty port before `/`, `?`, or `#` (which redacts the whole
-//! URL and fails closed on `allow_hosts`); a trailing colon in prose or before
-//! non-digit text ends the URL before it.
+//! `=`, brackets, parens, braces) stay outside the host and authority-residue
+//! classes so surrounding framing survives intact. A port is the RFC 3986
+//! `*DIGIT` spelling, including an empty port before `/`, `?`, or `#` (which
+//! redacts the whole URL and fails closed on `allow_hosts`); non-framing
+//! authority residue after a host or port (such as `:8080%2f/path`,
+//! `:8080O?token=…`, or `|x?token=…`) stays inside the token so trailing
+//! components cannot leak in the clear, while failing closed on `allow_hosts`.
+//! Trailing prose punctuation (`.`, `!`, `:`) not followed by a component, or
+//! a colon before non-digit text without a following component, ends the URL
+//! before it.
 //!
 //! Two spellings are special. `file:///` with an empty authority and at least
 //! one non-slash path byte before any query or fragment is a URL, and every
@@ -410,13 +415,13 @@ impl UrlScanner {
                 charge(scan_end - host_end);
             }
             let raw_host = &bytes[host_start..host_end];
+            let Some(trimmed) = trim_host_shape(raw_host) else {
+                return ParseOutcome::Rejected(scan_end);
+            };
             if raw_host.iter().all(|&byte| is_host_byte(byte)) {
-                let Some(name) = reg_name(raw_host) else {
-                    return ParseOutcome::Rejected(scan_end);
-                };
                 (
                     host_end,
-                    host_start + name.len(),
+                    host_start + trimmed.len(),
                     Some(HostSpan {
                         start: host_start,
                         end: host_end,
@@ -425,29 +430,19 @@ impl UrlScanner {
                     false,
                 )
             } else {
-                let mut trimmed_end = raw_host.len();
-                while trimmed_end > 0 && raw_host[trimmed_end - 1] == b'.' {
-                    trimmed_end -= 1;
-                }
-                let trimmed = &raw_host[..trimmed_end];
-                if trimmed.is_empty()
-                    || trimmed[0] == b'.'
-                    || trimmed.windows(2).any(|label_gap| label_gap == b"..")
-                    || !trimmed.iter().any(u8::is_ascii_alphanumeric)
-                {
-                    return ParseOutcome::Rejected(scan_end);
-                }
                 (host_end, host_start + trimmed.len(), None, true)
             }
         };
-        // A byte the host grammar does not hold ends the URL as prose, except
-        // the port separator: `https://x.test, next` is one URL, and
-        // `https://x.test:abc` ends before its colon. An empty RFC 3986 port
-        // (`*DIGIT`) directly before `/`, `?`, or `#` stays part of the token
-        // so query/fragment secrets are redacted whole, while failing closed
-        // on `allow_hosts`.
+        // A framing byte outside the host grammar ends the URL so log and prose
+        // delimiters survive intact (`https://x.test, next`,
+        // `url=https://x.test&k=v`). A colon starts a digit port or an empty
+        // RFC 3986 port before `/`, `?`, or `#`; non-framing authority residue
+        // after a host or port stays inside the token so trailing paths,
+        // queries, and fragments redact whole while failing closed on
+        // `allow_hosts`.
         let mut end = host_end;
         let mut empty_port = false;
+        let mut has_port = false;
         if host_end < auth_end && bytes[host_end] == b':' {
             let mut port_end = host_end + 1;
             while port_end < auth_end && bytes[port_end].is_ascii_digit() {
@@ -456,6 +451,7 @@ impl UrlScanner {
             charge(port_end - host_end);
             if port_end > host_end + 1 {
                 end = port_end;
+                has_port = true;
             } else if port_end == auth_end
                 && bytes
                     .get(auth_end)
@@ -465,12 +461,48 @@ impl UrlScanner {
                 empty_port = true;
             }
         }
-        // Non-canonical hosts, empty RFC 3986 ports, and non-framing bytes left
-        // inside the authority make the authority ineligible for host
-        // exemptions. Ordinary prose punctuation and unmatched closing
-        // delimiters remain framing.
+        let mut has_authority_residue = false;
+        if end < auth_end {
+            let mut residue_end = end;
+            while residue_end < auth_end && !is_authority_framing(bytes[residue_end]) {
+                residue_end += 1;
+            }
+            charge(residue_end - end);
+            let followed_by_component = residue_end == auth_end
+                && bytes
+                    .get(auth_end)
+                    .is_some_and(|&byte| is_component_start(byte));
+            let non_digit_colon = !has_port && !empty_port && bytes[end] == b':';
+            if non_digit_colon {
+                // A colon with no digits is prose unless non-framing residue
+                // carries straight into a path, query, or fragment
+                // (`https://x.test:pass` ends before `:`, while
+                // `https://x.test:%2f/path?token=SECRET` redacts whole).
+                if followed_by_component {
+                    end = residue_end;
+                    has_authority_residue = true;
+                }
+            } else {
+                let trimmed_from = residue_end;
+                if !followed_by_component {
+                    while residue_end > end && is_prose_punctuation(bytes[residue_end - 1]) {
+                        residue_end -= 1;
+                    }
+                    charge(trimmed_from - residue_end);
+                }
+                if residue_end > end {
+                    end = residue_end;
+                    has_authority_residue = true;
+                }
+            }
+        }
+        // Non-canonical hosts, empty RFC 3986 ports, residual non-framing
+        // authority bytes, and non-framing bytes left inside the authority make
+        // the authority ineligible for host exemptions. Ordinary prose
+        // punctuation and unmatched closing delimiters remain framing.
         let authority_has_noncanonical = host_noncanonical
             || empty_port
+            || has_authority_residue
             || bytes[end..auth_end]
                 .iter()
                 .any(|&byte| !is_prose_punctuation(byte) && !matches!(byte, b')' | b']' | b'}'));
@@ -671,26 +703,48 @@ fn canonical_host(host: &str) -> Option<HostId> {
     if let Ok(address) = host.parse::<Ipv6Addr>() {
         return Some(HostId::V6(address));
     }
-    reg_name(host.as_bytes())?;
+    if !is_reg_name(host.as_bytes()) {
+        return None;
+    }
     Some(HostId::Name(host.to_ascii_lowercase().into_boxed_str()))
 }
 
-/// The registered name the scanner accepts, without its trailing FQDN dots.
-fn reg_name(bytes: &[u8]) -> Option<&[u8]> {
+/// Strip trailing FQDN dots and validate the host label shape shared by
+/// canonical and non-canonical registered names: non-empty, at least one ASCII
+/// alphanumeric, no leading dot, and no empty label (`..`).
+fn trim_host_shape(bytes: &[u8]) -> Option<&[u8]> {
     let mut end = bytes.len();
     while end > 0 && bytes[end - 1] == b'.' {
         end -= 1;
     }
     let name = &bytes[..end];
-    is_reg_name(name).then_some(name)
+    is_valid_host_shape(name).then_some(name)
+}
+
+/// Shared label-shape predicate for canonical and non-canonical hosts:
+/// non-empty, no leading dot, no empty label (`..`), and at least one ASCII
+/// alphanumeric.
+fn is_valid_host_shape(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes[0] != b'.'
+        && !bytes.windows(2).any(|label_gap| label_gap == b"..")
+        && bytes.iter().any(u8::is_ascii_alphanumeric)
 }
 
 /// Is this a registered name: the host byte class the userinfo scrubber also
 /// reads, spelled as RFC 3986 requires (no leading dot, no empty label)?
 fn is_reg_name(bytes: &[u8]) -> bool {
-    is_valid_host_prefix(bytes)
-        && bytes[0] != b'.'
-        && !bytes.windows(2).any(|label_gap| label_gap == b"..")
+    is_valid_host_prefix(bytes) && is_valid_host_shape(bytes)
+}
+
+/// Log, key-value, and bracket delimiters that terminate authority residue so
+/// surrounding framing survives intact.
+#[inline]
+fn is_authority_framing(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'&' | b',' | b';' | b'=' | b'(' | b')' | b'[' | b']' | b'{' | b'}'
+    )
 }
 
 /// The canonical host class plus the non-canonical ASCII sub-delims and
@@ -1139,10 +1193,39 @@ mod tests {
             "https://example.com:/path?token=SECRET123",
             "https://example.com:?query=1",
             "https://example.com:#fragment",
+            "https://example.com:8080%2f/path?token=SECRET123",
+            "https://example.com:8080O?token=SECRET123",
+            "https://example.com:%2f/path?token=SECRET123",
+            "https://example.com:8080./path?token=SECRET123",
+            "https://example.com:8080!/path?token=SECRET123",
+            "https://a%61.com|x?token=SECRET123",
+            "https://example.com|x?token=SECRET123",
+            "https://example.com^x?token=SECRET123",
+            "https://[2001:db8::1]:8080%2f/path?token=SECRET123",
+            "https://[2001:db8::1]|x?token=SECRET123",
         ] {
             assert_eq!(tokens(&web(), text), [text], "{text:?}");
             assert!(!exempts_url(&allowed, text), "{text:?}");
         }
+        // Framing delimiters and trailing prose punctuation after a port stay
+        // outside the URL token.
+        for (text, want) in [
+            ("https://example.com:8080,", "https://example.com:8080"),
+            ("https://example.com:8080.", "https://example.com:8080"),
+            ("https://example.com:8080!", "https://example.com:8080"),
+            ("(https://example.com:8080!)", "https://example.com:8080"),
+            (
+                "url=https://example.com:8080&status=500",
+                "https://example.com:8080",
+            ),
+            ("https://example.com:8080;x=1", "https://example.com:8080"),
+        ] {
+            assert_eq!(tokens(&web(), text), [want], "{text:?}");
+        }
+        assert_eq!(
+            tokens(&web(), "https://a.com:8080,https://b.com"),
+            ["https://a.com:8080", "https://b.com"]
+        );
     }
 
     #[test]
@@ -1303,6 +1386,11 @@ mod tests {
             "https://docs.example.com!/secret",
             "https://docs.example.com!:8080/secret",
             "https://docs.example.com:/secret",
+            "https://docs.example.com:80%2fevil.test/x",
+            "https://docs.example.com:80!evil.test/",
+            "https://docs.example.com:8080O?token=SECRET123",
+            "https://docs.example.com|x?token=SECRET123",
+            "https://docs.example.com^x?token=SECRET123",
         ] {
             assert_eq!(tokens(&scan, url), [url], "{url:?}");
             assert!(!exempts_url(&scan, url), "{url:?}");
@@ -1336,6 +1424,22 @@ mod tests {
             ("https://docs.example.com!", "https://docs.example.com"),
             ("https://docs.example.com!!", "https://docs.example.com"),
             ("(https://docs.example.com!)", "https://docs.example.com"),
+            (
+                "https://docs.example.com:8080,",
+                "https://docs.example.com:8080",
+            ),
+            (
+                "https://docs.example.com:8080.",
+                "https://docs.example.com:8080",
+            ),
+            (
+                "https://docs.example.com:8080!",
+                "https://docs.example.com:8080",
+            ),
+            (
+                "(https://docs.example.com:8080!)",
+                "https://docs.example.com:8080",
+            ),
         ] {
             let start = usize::from(stage.starts_with('('));
             assert!(
@@ -1429,7 +1533,7 @@ mod tests {
 
     /// Every adversarial shape the walk must survive: each one is a spelling
     /// a careless scanner rescans.
-    const ADVERSARIAL_SHAPES: [&str; 10] = [
+    const ADVERSARIAL_SHAPES: [&str; 13] = [
         "nested-authorities",
         "nested-anchors",
         "percent-flood",
@@ -1439,22 +1543,33 @@ mod tests {
         "prose-authorities",
         "userinfo-flood",
         "percent-only-hosts",
+        "bang-only-hosts",
         "noncanonical-hosts",
+        "port-residue",
+        "host-residue",
     ];
 
-    /// One adversarial shape, repeated `n` times.
-    fn adversarial_shape(name: &str, n: usize) -> String {
+    /// One adversarial shape, repeated `n` times, paired with the exact number
+    /// of spans the scanner must emit so a shape cannot silently collapse to a
+    /// single whole-text token.
+    fn adversarial_shape(name: &str, n: usize) -> (String, usize) {
         match name {
-            "nested-authorities" => "http://a,".repeat(n),
-            "nested-anchors" => "a://".repeat(n),
-            "percent-flood" => format!("https://a.test/{}", "%".repeat(n)),
-            "unclosed-ipv6" => format!("https://[{} ", "a:".repeat(n)),
-            "near-miss-schemes" => format!("{}://x ", "a".repeat(MAX_SCHEME_BYTES)).repeat(n),
-            "rejected-hosts" => "https://.".repeat(n),
-            "prose-authorities" => "http://a,a=x".repeat(n),
-            "userinfo-flood" => format!("https://{}@a.test ", "@".repeat(n)),
-            "percent-only-hosts" => "https://%".repeat(n),
-            "noncanonical-hosts" => "https://a%61".repeat(n),
+            "nested-authorities" => ("http://a,".repeat(n), n),
+            "nested-anchors" => ("a://".repeat(n), 0),
+            "percent-flood" => (format!("https://a.test/{}", "%".repeat(n)), 1),
+            "unclosed-ipv6" => (format!("https://[{} ", "a:".repeat(n)), 0),
+            "near-miss-schemes" => (
+                format!("{}://x ", "a".repeat(MAX_SCHEME_BYTES)).repeat(n),
+                0,
+            ),
+            "rejected-hosts" => ("https://.".repeat(n), 0),
+            "prose-authorities" => ("http://a,a=x ".repeat(n), n),
+            "userinfo-flood" => (format!("https://{}@a.test ", "@".repeat(n)), 1),
+            "percent-only-hosts" => ("https://% ".repeat(n), 0),
+            "bang-only-hosts" => ("https://! ".repeat(n), 0),
+            "noncanonical-hosts" => ("https://a%61 ".repeat(n), n),
+            "port-residue" => ("https://a:80%2f ".repeat(n), n),
+            "host-residue" => ("https://a|x ".repeat(n), n),
             other => panic!("unknown adversarial shape {other:?}"),
         }
     }
@@ -1462,10 +1577,22 @@ mod tests {
     #[test]
     fn every_adversarial_shape_does_linear_work() {
         for name in ADVERSARIAL_SHAPES {
-            let small = adversarial_shape(name, 200);
-            let large = adversarial_shape(name, 2_000);
-            let (_, small_work) = measured(&web(), &small);
-            let (_, large_work) = measured(&web(), &large);
+            let (small, expected_small) = adversarial_shape(name, 200);
+            let (large, expected_large) = adversarial_shape(name, 2_000);
+            let (small_spans, small_work) = measured(&web(), &small);
+            let (large_spans, large_work) = measured(&web(), &large);
+            assert_eq!(
+                small_spans.len(),
+                expected_small,
+                "{name}: small input emitted {} spans, expected {expected_small}",
+                small_spans.len()
+            );
+            assert_eq!(
+                large_spans.len(),
+                expected_large,
+                "{name}: large input emitted {} spans, expected {expected_large}",
+                large_spans.len()
+            );
             assert!(
                 small_work <= 16 * small.len(),
                 "{name}: {} bytes of work over {} bytes",

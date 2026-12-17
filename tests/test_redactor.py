@@ -2872,6 +2872,11 @@ def test_url_allow_hosts_does_not_exempt_a_prefix_of_a_noncanonical_authority() 
         "https://docs.example.com!/secret",
         "https://docs.example.com!:8080/secret",
         "https://docs.example.com:/path?token=SECRET123",
+        "https://docs.example.com:80%2fevil.test/x",
+        "https://docs.example.com:8080%2f/path?token=SECRET123",
+        "https://docs.example.com:8080O?token=SECRET123",
+        "https://docs.example.com|x?token=SECRET123",
+        "https://a%61.com|x?token=SECRET123",
     ):
         assert redactor.scrub(noncanonical) == "***", noncanonical
         assert redactor.contains(noncanonical) is True, noncanonical
@@ -2882,6 +2887,10 @@ def test_url_allow_hosts_does_not_exempt_a_prefix_of_a_noncanonical_authority() 
         "https://docs.example.com!",
         "https://docs.example.com!!",
         "(https://docs.example.com!)",
+        "https://docs.example.com:8080,",
+        "https://docs.example.com:8080.",
+        "https://docs.example.com:8080!",
+        "(https://docs.example.com:8080!)",
     ):
         assert redactor.scrub(honest) == honest, honest
         assert redactor.contains(honest) is False, honest
@@ -3836,10 +3845,34 @@ def test_the_growth_ceiling_refuses_a_runaway_later_round() -> None:
         return [_rewrite("grow", 1, "G", "XY"), _rewrite("expand", 0, "XY", expansion)]
 
     assert len(tors.CompiledRedactor(specs("z" * 65_437), max_rounds=2).scrub(text)) == 65_536
-    with pytest.raises(ValueError, match="growth ceiling") as refused:
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"max_rounds growth ceiling exceeded: 65536 bytes from a 100-byte input "
+            r'and a 101-byte first round \(rule "expand" in stage 0\)'
+        ),
+    ) as refused:
         tors.CompiledRedactor(specs("z" * 65_438), max_rounds=2).scrub(text)
     assert getattr(refused.value, "kind", None) == "round_limit_exceeded"
-    assert "65536" in str(refused.value)
+
+    # The growth-ceiling diagnostic names the offending rule and stage without
+    # echoing matched input bytes.
+    secret = "SECRET_GROWTH_TOKEN_987654"
+    secret_growth = tors.CompiledRedactor(
+        [
+            _rewrite("seed", 2, secret, "TRIGGER"),
+            _rewrite("burst", 1, "TRIGGER", "Z" * 35_000),
+        ],
+        max_rounds=2,
+    )
+    with pytest.raises(
+        ValueError,
+        match=r'max_rounds growth ceiling exceeded: .*\(rule "burst" in stage 1\)',
+    ) as secret_refused:
+        secret_growth.scrub(f"{secret} {secret}")
+    assert getattr(secret_refused.value, "kind", None) == "round_limit_exceeded"
+    assert secret not in str(secret_refused.value)
+    assert "TRIGGER" not in str(secret_refused.value)
 
 
 @pytest.mark.parametrize(

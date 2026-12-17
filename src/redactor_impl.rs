@@ -3216,12 +3216,14 @@ impl GrowthCeiling {
         }
     }
 
-    fn check(&self, len: usize) -> Result<()> {
+    fn check(&self, len: usize, rule: &str, stage: u8) -> Result<()> {
         if len > self.limit {
             return Err(RedactorError::growth_ceiling_exceeded(
                 self.input_bytes,
                 self.round0_bytes,
                 self.limit,
+                rule,
+                stage,
             ));
         }
         Ok(())
@@ -3714,7 +3716,8 @@ impl CompiledRedactor {
                 continue;
             }
             let resolved = resolve(candidates, &self.rules);
-            let Some(splice) = self.splice_stage(source, &resolved, &[], caps, ledger)? else {
+            let Some(splice) = self.splice_stage(source, stage, &resolved, &[], caps, ledger)?
+            else {
                 continue;
             };
             // A stage can undo an earlier stage's bytes, and disjoint edits
@@ -3743,15 +3746,7 @@ impl CompiledRedactor {
                 continue;
             }
             let resolved = resolve(candidates, &self.rules);
-            confirm_unchanged(
-                text,
-                &self.rules,
-                &resolved,
-                stage,
-                rounds,
-                ceiling,
-                |span, out| self.render(span, text, out),
-            )?;
+            self.confirm_unchanged(text, &resolved, stage, rounds, ceiling)?;
         }
         Ok(())
     }
@@ -4052,15 +4047,7 @@ impl CompiledRedactor {
                 continue;
             }
             let resolved = resolve(surviving, &self.rules);
-            confirm_unchanged(
-                text,
-                &self.rules,
-                &resolved,
-                stage,
-                rounds,
-                ceiling,
-                |span, out| self.render(span, text, out),
-            )?;
+            self.confirm_unchanged(text, &resolved, stage, rounds, ceiling)?;
         }
         Ok(())
     }
@@ -4084,7 +4071,7 @@ impl CompiledRedactor {
             return Ok(None);
         }
         let resolved = resolve(surviving, &self.rules);
-        self.splice_stage(text, &resolved, mask, caps, ledger)
+        self.splice_stage(text, stage, &resolved, mask, caps, ledger)
     }
 
     /// One stage's surviving candidates, in ORIGINAL `text` byte coordinates:
@@ -4546,6 +4533,7 @@ impl CompiledRedactor {
     fn splice_stage(
         &self,
         text: &str,
+        stage: u8,
         resolved: &[Resolved],
         mask: PrintabilityMask<'_>,
         caps: RoundCaps<'_>,
@@ -4573,14 +4561,23 @@ impl CompiledRedactor {
         let mut kept = 0usize;
         let mut changed = false;
         let mut cursor = 0usize;
+        let mut growth_rule: Option<&str> = None;
+        let mut last_rule: Option<&str> = None;
         for span in resolved {
+            let rule_name = self.rules[span.winner.rule].name.as_str();
             let rendered_start;
             let window;
             if record_all && self.max_rounds == 1 {
                 // Keep the single-pass path's direct render and allocation
                 // shape. Multi-round scans render through scratch below so
                 // they can detect edits that cancel within one stage.
-                push_stage_slice(&mut out, &text[cursor..span.start], ceiling)?;
+                push_stage_slice(
+                    &mut out,
+                    &text[cursor..span.start],
+                    ceiling,
+                    rule_name,
+                    stage,
+                )?;
                 rendered_start = out.len();
                 window = self.render(span, text, &mut out);
             } else {
@@ -4598,7 +4595,7 @@ impl CompiledRedactor {
                     ledger.charge(self, 1)?;
                     charged = true;
                     if let Some(ceiling) = ceiling {
-                        ceiling.check(projected_len)?;
+                        ceiling.check(projected_len, rule_name, stage)?;
                     }
                 }
                 scratch.clear();
@@ -4614,14 +4611,23 @@ impl CompiledRedactor {
                         // only now that the bytes prove a real edit.
                         ledger.charge(self, 1)?;
                         if let Some(ceiling) = ceiling {
-                            ceiling.check(projected_len)?;
+                            ceiling.check(projected_len, rule_name, stage)?;
                         }
                     }
                 }
                 changed |= differs;
-                push_stage_slice(&mut out, &text[cursor..span.start], ceiling)?;
+                if rendered_len > source_len {
+                    growth_rule = Some(rule_name);
+                }
+                push_stage_slice(
+                    &mut out,
+                    &text[cursor..span.start],
+                    ceiling,
+                    rule_name,
+                    stage,
+                )?;
                 rendered_start = out.len();
-                push_stage_slice(&mut out, &scratch, ceiling)?;
+                push_stage_slice(&mut out, &scratch, ceiling, rule_name, stage)?;
             }
             if !mask.is_empty() {
                 replaced_windows.push(window);
@@ -4638,6 +4644,7 @@ impl CompiledRedactor {
                 }
                 lengths.push(out.len() - rendered_start);
             }
+            last_rule = Some(rule_name);
             kept += 1;
             cursor = span.end;
         }
@@ -4645,7 +4652,10 @@ impl CompiledRedactor {
             debug_assert!(!record_all, "the first round keeps every resolved span");
             return Ok(None);
         }
-        push_stage_slice(&mut out, &text[cursor..], ceiling)?;
+        let tail_rule = growth_rule
+            .or(last_rule)
+            .unwrap_or_else(|| self.rules[resolved[0].winner.rule].name.as_str());
+        push_stage_slice(&mut out, &text[cursor..], ceiling, tail_rule, stage)?;
         let carried = if mask.is_empty() {
             Vec::new()
         } else {
@@ -4657,6 +4667,49 @@ impl CompiledRedactor {
             mask: carried,
             changed,
         }))
+    }
+
+    /// Refuse `rounds` when any of `resolved` still changes bytes in `text`.
+    ///
+    /// The confirmation pass behind a spent round budget: it records nothing
+    /// and charges nothing, and stops at the first changing span. A different
+    /// rendered length proves change without rendering. Equal-length
+    /// replacements render into one reused scratch buffer bounded by the source
+    /// span.
+    fn confirm_unchanged(
+        &self,
+        text: &str,
+        resolved: &[Resolved],
+        stage: u8,
+        rounds: usize,
+        ceiling: &GrowthCeiling,
+    ) -> Result<()> {
+        let mut scratch = String::new();
+        for span in resolved {
+            let source_len = span.end - span.start;
+            let replacement_len = rendered_span_len(&self.rules, span);
+            let rule_name = self.rules[span.winner.rule].name.as_str();
+            if replacement_len != source_len {
+                ceiling.check(
+                    text.len()
+                        .saturating_sub(source_len)
+                        .saturating_add(replacement_len),
+                    rule_name,
+                    stage,
+                )?;
+                return Err(RedactorError::round_limit_exceeded(
+                    rounds, rule_name, stage,
+                ));
+            }
+            scratch.clear();
+            self.render(span, text, &mut scratch);
+            if scratch.as_bytes() != &text.as_bytes()[span.start..span.end] {
+                return Err(RedactorError::round_limit_exceeded(
+                    rounds, rule_name, stage,
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -4769,52 +4822,17 @@ fn mutated_fold<'a, 't>(folded: &'a fold_impl::Folded<'t>) -> Option<&'a fold_im
 /// `saturating_add` keeps the check total: a sum this side of the address
 /// space would saturate far above any representable ceiling and so fail closed
 /// rather than wrap into an apparently small length.
-fn push_stage_slice(out: &mut String, chunk: &str, ceiling: Option<&GrowthCeiling>) -> Result<()> {
+fn push_stage_slice(
+    out: &mut String,
+    chunk: &str,
+    ceiling: Option<&GrowthCeiling>,
+    rule: &str,
+    stage: u8,
+) -> Result<()> {
     if let Some(ceiling) = ceiling {
-        ceiling.check(out.len().saturating_add(chunk.len()))?;
+        ceiling.check(out.len().saturating_add(chunk.len()), rule, stage)?;
     }
     out.push_str(chunk);
-    Ok(())
-}
-
-/// Refuse `rounds` when any of `resolved` still changes bytes in `text`.
-///
-/// The confirmation pass behind a spent round budget: it records nothing and
-/// charges nothing, and stops at the first changing span. A different rendered
-/// length proves change without rendering. Equal-length replacements render
-/// into one reused scratch buffer bounded by the source span.
-fn confirm_unchanged(
-    text: &str,
-    rules: &[CompiledRule],
-    resolved: &[Resolved],
-    stage: u8,
-    rounds: usize,
-    ceiling: &GrowthCeiling,
-    mut render: impl FnMut(&Resolved, &mut String) -> (usize, usize),
-) -> Result<()> {
-    let mut scratch = String::new();
-    for span in resolved {
-        let source_len = span.end - span.start;
-        let replacement_len = rendered_span_len(rules, span);
-        let rule_name = rules[span.winner.rule].name.as_str();
-        if replacement_len != source_len {
-            ceiling.check(
-                text.len()
-                    .saturating_sub(source_len)
-                    .saturating_add(replacement_len),
-            )?;
-            return Err(RedactorError::round_limit_exceeded(
-                rounds, rule_name, stage,
-            ));
-        }
-        scratch.clear();
-        render(span, &mut scratch);
-        if scratch.as_bytes() != &text.as_bytes()[span.start..span.end] {
-            return Err(RedactorError::round_limit_exceeded(
-                rounds, rule_name, stage,
-            ));
-        }
-    }
     Ok(())
 }
 
@@ -8793,10 +8811,14 @@ mod tests {
         for (text, expected) in [
             ("https://docs.example.com%2eevil.test/x", "***"),
             ("https://docs.example.com.%2eevil.test/x", "***"),
+            ("https://docs.example.com:80%2fevil.test/x", "***"),
             (
-                "https://docs.example.com:80%2fevil.test/x",
-                "***%2fevil.test/x",
+                "https://docs.example.com:8080%2f/path?token=SECRET123",
+                "***",
             ),
+            ("https://docs.example.com:8080O?token=SECRET123", "***"),
+            ("https://docs.example.com|x?token=SECRET123", "***"),
+            ("https://a%61.com|x?token=SECRET123", "***"),
             ("https://docs.example.com:/path?token=SECRET123", "***"),
         ] {
             assert_eq!(scrub(&redactor, text), expected, "{text:?}");
@@ -10670,12 +10692,9 @@ mod tests {
             .scrub(&text)
             .expect_err("one past the ceiling");
         assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
-        assert!(
-            error.message().contains("65536")
-                && error.message().contains("100-byte input")
-                && error.message().contains("101-byte first round"),
-            "the diagnostic names N, L0, and B: {}",
-            error.message()
+        assert_eq!(
+            error.message(),
+            "max_rounds growth ceiling exceeded: 65536 bytes from a 100-byte input and a 101-byte first round (rule \"expand\" in stage 0)"
         );
     }
 
@@ -11058,30 +11077,68 @@ mod tests {
         );
         back.stage = 2;
         back.replace = Some(Replace::Literal(secret.to_owned()));
-        let redactor = with_rounds(vec![forward, back], 2);
+        let raw_redactor = with_rounds(vec![forward, back], 2);
 
-        for error in [
-            redactor.scrub(secret).expect_err("raw refuses"),
-            redactor
-                .scrub_folded(secret, fold_impl::Mode::AsciiPrintable, false, None)
-                .expect_err("folded refuses"),
-        ] {
-            assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
-            assert_eq!(
-                error.message(),
-                "max_rounds exceeded: still changing after 2 rounds (rule \"token_forward\" in stage 1)"
-            );
-            assert!(
-                !error.message().contains("SUPERSECRET") && !error.message().contains("ALTSECRET"),
-                "round-limit message must never echo matched bytes: {}",
-                error.message()
-            );
-        }
+        let raw_error = raw_redactor.scrub(secret).expect_err("raw refuses");
+        assert_eq!(raw_error.kind(), RedactorErrorKind::RoundLimitExceeded);
+        assert_eq!(
+            raw_error.message(),
+            "max_rounds exceeded: still changing after 2 rounds (rule \"token_forward\" in stage 1)"
+        );
+        assert!(
+            !raw_error.message().contains("SUPERSECRET")
+                && !raw_error.message().contains("ALTSECRET"),
+            "round-limit message must never echo matched bytes: {}",
+            raw_error.message()
+        );
+
+        // Non-ASCII folded ping-pong so `mutated_fold` is `Some` on every round
+        // and on the confirmation pass: only the folded lane can match
+        // `folded_secret`.
+        let folded_secret = "sk-live-\u{200b}SUPERSECRET987654";
+        let folded_alt = "sk-live-ALTSECRET00000000000";
+        assert_eq!(folded_secret.len(), folded_alt.len());
+        let mut folded_forward = rule(
+            "token_forward",
+            RuleSpecKind::Literals {
+                literals: vec![secret.to_owned()],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        folded_forward.stage = 1;
+        folded_forward.replace = Some(Replace::Literal(folded_alt.to_owned()));
+        let mut folded_back = rule(
+            "token_back",
+            RuleSpecKind::Literals {
+                literals: vec![folded_alt.to_owned()],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        folded_back.stage = 2;
+        folded_back.replace = Some(Replace::Literal(folded_secret.to_owned()));
+        let folded_redactor = with_rounds(vec![folded_forward, folded_back], 2);
+        let folded_error = folded_redactor
+            .scrub_folded(folded_secret, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect_err("folded refuses");
+        assert_eq!(folded_error.kind(), RedactorErrorKind::RoundLimitExceeded);
+        assert_eq!(
+            folded_error.message(),
+            "max_rounds exceeded: still changing after 2 rounds (rule \"token_forward\" in stage 1)"
+        );
+        assert!(
+            !folded_error.message().contains("SUPERSECRET")
+                && !folded_error.message().contains("ALTSECRET"),
+            "round-limit message must never echo matched bytes: {}",
+            folded_error.message()
+        );
 
         // Length-changing confirmation failure also names the offending rule
         // and stage without including matched input bytes.
-        let mut grow = rewrite("grow_loop", 2, "SECRET", "SECRETSECRET");
-        grow.stage = 2;
+        let grow = rewrite("grow_loop", 2, "SECRET", "SECRETSECRET");
         let growing = with_rounds(vec![grow], 2);
         let error = growing.scrub(secret).expect_err("length-changing refuses");
         assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
@@ -11094,6 +11151,42 @@ mod tests {
             "round-limit message must never echo matched bytes: {}",
             error.message()
         );
+
+        // Growth-ceiling refusals also name the offending rule and stage
+        // without echoing matched secret bytes, on both raw and folded lanes.
+        let growth_redactor = with_rounds(
+            vec![
+                rewrite("seed_stage", 2, secret, "TRIGGER"),
+                rewrite("burst_expand", 1, "TRIGGER", &"Z".repeat(35_000)),
+            ],
+            2,
+        );
+        let growth_raw = format!("{secret} {secret}");
+        let growth_folded = format!("{folded_secret} {folded_secret}");
+        for growth_error in [
+            growth_redactor
+                .scrub(&growth_raw)
+                .expect_err("raw growth refuses"),
+            growth_redactor
+                .scrub_folded(&growth_folded, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect_err("folded growth refuses"),
+        ] {
+            assert_eq!(growth_error.kind(), RedactorErrorKind::RoundLimitExceeded);
+            assert!(
+                growth_error
+                    .message()
+                    .ends_with("(rule \"burst_expand\" in stage 1)"),
+                "growth-ceiling message must name rule and stage: {}",
+                growth_error.message()
+            );
+            assert!(
+                !growth_error.message().contains("SUPERSECRET")
+                    && !growth_error.message().contains("TRIGGER")
+                    && !growth_error.message().contains("sk-live"),
+                "growth-ceiling message must never echo matched bytes: {}",
+                growth_error.message()
+            );
+        }
     }
 
     #[test]
@@ -14918,775 +15011,5 @@ mod tests {
         assert_eq!(scrub(&redactor, "sk-sk-sk-"), "sk-sk-sk-");
         // A valid inner tail is enough: the union still starts leftmost.
         assert_eq!(scrub(&redactor, "sk-sk-9"), "***");
-    }
-
-    // --- cross-surface rule parity -----------------------------------------
-    //
-    // The shared matrix at tests/redactor_rule_parity.json is the one document
-    // every surface's hermetic suite consumes: this adapter maps a portable rule
-    // document onto `RuleSpec` (the same defaults the binding layers apply,
-    // mirrored rather than imported, because the core has no production JSON
-    // API). Every flag is read strictly, so a `null` the surfaces' parsers must
-    // refuse is refused here too. serde_json is a `full` dependency, so the lean
-    // redaction lane (which shares the file but not the JSON edge) leaves this
-    // cell out.
-    #[cfg(feature = "full")]
-    fn parity_opt_strings(value: &serde_json::Value, field: &str) -> Option<Vec<String>> {
-        value.get(field).map(|items| {
-            // `null` is the binding layers' explicit empty list (`anchors`
-            // already reads it that way); a required list that cannot be
-            // empty is then refused by the compiler, exactly as there.
-            if items.is_null() {
-                return Vec::new();
-            }
-            items
-                .as_array()
-                .unwrap_or_else(|| panic!("{field} must be an array"))
-                .iter()
-                .map(|item| {
-                    item.as_str()
-                        .unwrap_or_else(|| panic!("{field} entries must be strings"))
-                        .to_owned()
-                })
-                .collect()
-        })
-    }
-
-    #[cfg(feature = "full")]
-    fn parity_strings(value: &serde_json::Value, field: &str) -> Vec<String> {
-        parity_opt_strings(value, field).unwrap_or_default()
-    }
-
-    #[cfg(feature = "full")]
-    fn parity_str(value: &serde_json::Value, field: &str) -> Option<String> {
-        value.get(field).map(|entry| {
-            entry
-                .as_str()
-                .unwrap_or_else(|| panic!("{field} must be a string"))
-                .to_owned()
-        })
-    }
-
-    /// An optional string field: absence and an explicit `null` both mean
-    /// "not configured", the way the binding layers read the two limit
-    /// halves.
-    #[cfg(feature = "full")]
-    fn parity_opt_str(value: &serde_json::Value, field: &str) -> Result<Option<String>> {
-        match value.get(field) {
-            None | Some(serde_json::Value::Null) => Ok(None),
-            Some(entry) => entry
-                .as_str()
-                .map(|entry| Some(entry.to_owned()))
-                .ok_or_else(|| RedactorError::new(format!("{field} must be a string or null"))),
-        }
-    }
-
-    /// A list field whose absence selects `default` and whose explicit `null`
-    /// is refused. A `url` rule's `schemes` has a documented default, and its
-    /// `allow_hosts` decides what stays in the clear, so `null` must never be
-    /// read as either one.
-    #[cfg(feature = "full")]
-    fn parity_defaulted_strings(
-        value: &serde_json::Value,
-        field: &str,
-        default: &[&str],
-    ) -> Result<Vec<String>> {
-        match value.get(field) {
-            None => Ok(default.iter().map(|entry| (*entry).to_owned()).collect()),
-            Some(serde_json::Value::Null) => Err(RedactorError::new(format!(
-                "{field} must be an array of strings, not null: omit the field to select its default"
-            ))),
-            Some(entry) => entry
-                .as_array()
-                .ok_or_else(|| RedactorError::new(format!("{field} must be an array of strings")))?
-                .iter()
-                .map(|item| {
-                    item.as_str().map(str::to_owned).ok_or_else(|| {
-                        RedactorError::new(format!("{field} entries must be strings"))
-                    })
-                })
-                .collect(),
-        }
-    }
-
-    /// One replacement spelling: a literal string, or the descriptor mapping
-    /// every binding accepts.
-    #[cfg(feature = "full")]
-    fn parity_replace(value: &serde_json::Value) -> Result<Replace> {
-        if let Some(literal) = value.as_str() {
-            return Ok(Replace::Literal(literal.to_owned()));
-        }
-        let fields = value
-            .as_object()
-            .ok_or_else(|| RedactorError::new("replace must be a string or a descriptor"))?;
-        let known = ["mode", "value", "template", "prefix", "mask"];
-        if let Some(unknown) = fields.keys().find(|key| !known.contains(&key.as_str())) {
-            return Err(RedactorError::new(format!(
-                "unknown replace field {unknown}"
-            )));
-        }
-        let replace = match value.get("mode").and_then(serde_json::Value::as_str) {
-            Some("literal") => Replace::Literal(
-                parity_str(value, "value")
-                    .ok_or_else(|| RedactorError::new("a literal replace needs a value"))?,
-            ),
-            Some("template") => Replace::Template(
-                parity_str(value, "template")
-                    .ok_or_else(|| RedactorError::new("a template replace needs a template"))?,
-            ),
-            Some("token") => Replace::Token(parity_str(value, "prefix")),
-            Some("drop") => Replace::Drop,
-            Some("mask_capture") => {
-                Replace::MaskCapture(parity_str(value, "mask").unwrap_or_else(|| "***".to_owned()))
-            }
-            _ => {
-                return Err(RedactorError::new(
-                    "replace mode must be one of ('literal', 'template', 'token', 'drop', 'mask_capture')",
-                ));
-            }
-        };
-        Ok(replace)
-    }
-
-    /// The replacement that rules without their own `replace` use.
-    #[cfg(feature = "full")]
-    fn parity_default_replace(value: &serde_json::Value) -> Result<Replace> {
-        match value.get("default_replace") {
-            None | Some(serde_json::Value::Null) => Ok(Replace::Literal("***".to_owned())),
-            Some(entry) => parity_replace(entry),
-        }
-    }
-
-    /// An optional non-negative integer field where `null` means "no limit".
-    #[cfg(feature = "full")]
-    fn parity_opt_usize(value: &serde_json::Value, field: &str) -> Result<Option<usize>> {
-        match value.get(field) {
-            None | Some(serde_json::Value::Null) => Ok(None),
-            Some(entry) => entry
-                .as_u64()
-                .and_then(|entry| usize::try_from(entry).ok())
-                .map(Some)
-                .ok_or_else(|| RedactorError::new(format!("{field} must be an integer or null"))),
-        }
-    }
-
-    /// The spec's limit pair as the engine's policy, with the bindings' rules:
-    /// `"throw"` refuses a configured replacement, and `"redact"` defaults it
-    /// to `"***"`.
-    #[cfg(feature = "full")]
-    fn parity_limit_policy(value: &serde_json::Value) -> Result<LimitPolicy> {
-        match parity_opt_str(value, "on_limit_exceeded")?.as_deref() {
-            None | Some("throw") => match parity_opt_str(value, "overflow_replacement")? {
-                None => Ok(LimitPolicy::Throw),
-                Some(_) => Err(RedactorError::new(
-                    "overflow_replacement requires on_limit_exceeded \"redact\"",
-                )),
-            },
-            Some("redact") => Ok(LimitPolicy::Redact(
-                parity_opt_str(value, "overflow_replacement")?.unwrap_or_else(|| "***".to_owned()),
-            )),
-            Some(other) => Err(RedactorError::new(format!(
-                "on_limit_exceeded must be one of (\"throw\", \"redact\"), not {other:?}"
-            ))),
-        }
-    }
-
-    /// The redactor-level options a parity case carries. Every surface reads
-    /// the same keys, so a case that configures one exercises it everywhere.
-    #[cfg(feature = "full")]
-    fn parity_options(value: &serde_json::Value) -> Result<CompiledRedactorOptions> {
-        Ok(CompiledRedactorOptions {
-            salt: None,
-            max_spans: parity_opt_usize(value, "max_spans")?,
-            max_input_chars: parity_opt_usize(value, "max_input_chars")?,
-            limit_policy: parity_limit_policy(value)?,
-            max_rounds: parity_usize(value, "max_rounds", 1)?,
-        })
-    }
-
-    #[cfg(feature = "full")]
-    fn parity_bool(value: &serde_json::Value, field: &str, default: bool) -> Result<bool> {
-        match value.get(field) {
-            None => Ok(default),
-            Some(entry) => entry
-                .as_bool()
-                .map(Ok)
-                .unwrap_or_else(|| Err(RedactorError::new(format!("{field} must be a bool")))),
-        }
-    }
-
-    #[cfg(feature = "full")]
-    fn parity_named<T>(
-        value: &serde_json::Value,
-        field: &str,
-        names: &[&str],
-        parse: fn(&str) -> Option<T>,
-    ) -> Result<Option<T>> {
-        match parity_str(value, field) {
-            None => Ok(None),
-            Some(name) => parse(&name)
-                .map(Some)
-                .ok_or_else(|| RedactorError::new(format!("{field} must be one of {names:?}"))),
-        }
-    }
-
-    #[cfg(feature = "full")]
-    fn parity_enum<T>(
-        value: &serde_json::Value,
-        field: &str,
-        names: &[&str],
-        parse: fn(&str) -> Option<T>,
-        default: T,
-    ) -> Result<T> {
-        Ok(parity_named(value, field, names, parse)?.unwrap_or(default))
-    }
-
-    #[cfg(feature = "full")]
-    fn parity_stage(value: &serde_json::Value) -> Result<u8> {
-        match value.get("stage") {
-            None => Ok(0),
-            Some(entry) => entry
-                .as_u64()
-                .filter(|stage| *stage <= 3)
-                .map(|stage| stage as u8)
-                .ok_or_else(|| RedactorError::new("stage must be in 0..=3")),
-        }
-    }
-
-    #[cfg(feature = "full")]
-    fn parity_usize(value: &serde_json::Value, field: &str, default: usize) -> Result<usize> {
-        match value.get(field) {
-            None => Ok(default),
-            Some(entry) => entry
-                .as_u64()
-                .map(|entry| entry as usize)
-                .ok_or_else(|| RedactorError::new(format!("{field} must be an integer"))),
-        }
-    }
-
-    #[cfg(feature = "full")]
-    fn parity_segments(value: &serde_json::Value, field: &str) -> Result<Vec<Seg>> {
-        value
-            .get(field)
-            .and_then(|entry| entry.as_array())
-            .into_iter()
-            .flatten()
-            .map(|segment| {
-                let kind = parity_str(segment, "kind").expect("a segment kind");
-                if kind != "literal" {
-                    return Err(RedactorError::new(format!(
-                        "parity adapter does not support segment kind {kind:?}"
-                    )));
-                }
-                Ok(Seg::Literal {
-                    value: parity_str(segment, "value").expect("a literal value"),
-                    case_insensitive: parity_bool(segment, "case_insensitive", false)?,
-                    capture: parity_bool(segment, "capture", false)?,
-                })
-            })
-            .collect()
-    }
-
-    #[cfg(feature = "full")]
-    fn parity_rule(value: &serde_json::Value, default_replace: &Replace) -> Result<RuleSpec> {
-        let known = [
-            "kind",
-            "name",
-            "label",
-            "priority",
-            "stage",
-            "allow_prefixes",
-            "allow_exact",
-            "allow_case_insensitive",
-            "builtin",
-            "keys",
-            "key_match",
-            "separators",
-            "anchors",
-            "allow_spaces",
-            "quote_modes",
-            "case_insensitive",
-            "split_camel_case",
-            "separator_equivalence",
-            "case_fold",
-            "preserve_key",
-            "literals",
-            "prefixes",
-            "min_tail",
-            "max_tail",
-            "maximal",
-            "tail_charset",
-            "escape_carveouts",
-            "segments",
-            "phrases",
-            "value_segments",
-            "sep_chars",
-            "max_sep_bytes",
-            "redact_target",
-            "left_boundary",
-            "right_boundary",
-            "schemes",
-            "allow_hosts",
-            "replace",
-            "validator",
-        ];
-        let fields = value.as_object().expect("a rule must be a mapping");
-        if let Some(unknown) = fields.keys().find(|key| !known.contains(&key.as_str())) {
-            return Err(RedactorError::new(format!("unknown rule field {unknown}")));
-        }
-        let kind_name = parity_str(value, "builtin");
-        let kind = match parity_str(value, "kind").as_deref().expect("a kind") {
-            "builtin" => {
-                let spec = kind_name.expect("a builtin rule names its built-in spec");
-                RuleSpecKind::Builtin {
-                    builtin: BuiltinRule::parse(&spec)
-                        .ok_or_else(|| RedactorError::new(format!("unknown builtin {spec:?}")))?,
-                }
-            }
-            "kv" => RuleSpecKind::Kv {
-                keys: parity_strings(value, "keys"),
-                key_match: parity_enum(
-                    value,
-                    "key_match",
-                    &KeyMatch::NAMES,
-                    KeyMatch::from_name,
-                    KeyMatch::Exact,
-                )?,
-                separators: parity_str(value, "separators").unwrap_or_else(|| "._-".to_owned()),
-                anchors: match parity_opt_strings(value, "anchors") {
-                    None => vec![Anchor::Query, Anchor::Conninfo],
-                    Some(names) => names
-                        .iter()
-                        .map(|name| {
-                            Anchor::from_name(name).ok_or_else(|| {
-                                RedactorError::new(format!("unknown anchor {name:?}"))
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                },
-                allow_spaces: parity_bool(value, "allow_spaces", false)?,
-                quote_modes: match parity_opt_strings(value, "quote_modes") {
-                    None => vec![QuoteMode::Single, QuoteMode::Double, QuoteMode::Unquoted],
-                    Some(names) => names
-                        .iter()
-                        .map(|name| {
-                            QuoteMode::from_name(name).ok_or_else(|| {
-                                RedactorError::new(format!("unknown quote mode {name:?}"))
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                },
-                case_insensitive: parity_bool(value, "case_insensitive", true)?,
-                split_camel_case: parity_bool(value, "split_camel_case", false)?,
-                separator_equivalence: parity_bool(value, "separator_equivalence", false)?,
-                case_fold: parity_enum(
-                    value,
-                    "case_fold",
-                    &KeyCaseFold::NAMES,
-                    KeyCaseFold::from_name,
-                    KeyCaseFold::Ascii,
-                )?,
-                preserve_key: parity_bool(value, "preserve_key", true)?,
-            },
-            "prefix" => RuleSpecKind::Prefix {
-                prefixes: parity_strings(value, "prefixes"),
-                min_tail: parity_usize(value, "min_tail", 8)?,
-                max_tail: value
-                    .get("max_tail")
-                    .and_then(|entry| entry.as_u64())
-                    .map(|entry| entry as usize),
-                maximal: parity_bool(value, "maximal", true)?,
-                tail_charset: parity_enum(
-                    value,
-                    "tail_charset",
-                    &Charset::NAMES,
-                    Charset::from_name,
-                    Charset::Token,
-                )?,
-                case_insensitive: parity_bool(value, "case_insensitive", false)?,
-                left: parity_enum(
-                    value,
-                    "left_boundary",
-                    &Boundary::NAMES,
-                    Boundary::from_name,
-                    Boundary::Token,
-                )?,
-                right: parity_enum(
-                    value,
-                    "right_boundary",
-                    &Boundary::NAMES,
-                    Boundary::from_name,
-                    Boundary::None,
-                )?,
-                escape_carveouts: parity_bool(value, "escape_carveouts", false)?,
-            },
-            "segment" => RuleSpecKind::Segment {
-                segments: parity_segments(value, "segments")?,
-                case_insensitive: parity_bool(value, "case_insensitive", false)?,
-                left: parity_enum(
-                    value,
-                    "left_boundary",
-                    &Boundary::NAMES,
-                    Boundary::from_name,
-                    Boundary::Word,
-                )?,
-                right: parity_enum(
-                    value,
-                    "right_boundary",
-                    &Boundary::NAMES,
-                    Boundary::from_name,
-                    Boundary::Word,
-                )?,
-            },
-            "context" => RuleSpecKind::Context {
-                phrases: parity_strings(value, "phrases"),
-                value_segments: parity_segments(value, "value_segments")?,
-                sep_chars: parity_str(value, "sep_chars").unwrap_or_else(|| " \t:#-.".to_owned()),
-                max_sep_bytes: parity_usize(value, "max_sep_bytes", 8)?,
-                case_insensitive: parity_bool(value, "case_insensitive", true)?,
-                left: parity_enum(
-                    value,
-                    "left_boundary",
-                    &Boundary::NAMES,
-                    Boundary::from_name,
-                    Boundary::Word,
-                )?,
-                right: parity_enum(
-                    value,
-                    "right_boundary",
-                    &Boundary::NAMES,
-                    Boundary::from_name,
-                    Boundary::Word,
-                )?,
-                target: parity_enum(
-                    value,
-                    "redact_target",
-                    &RedactTarget::NAMES,
-                    RedactTarget::from_name,
-                    RedactTarget::Value,
-                )?,
-            },
-            "literals" => RuleSpecKind::Literals {
-                literals: parity_strings(value, "literals"),
-                case_insensitive: parity_bool(value, "case_insensitive", false)?,
-                left: parity_enum(
-                    value,
-                    "left_boundary",
-                    &Boundary::NAMES,
-                    Boundary::from_name,
-                    Boundary::None,
-                )?,
-                right: parity_enum(
-                    value,
-                    "right_boundary",
-                    &Boundary::NAMES,
-                    Boundary::from_name,
-                    Boundary::None,
-                )?,
-            },
-            "url" => RuleSpecKind::Url {
-                schemes: parity_defaulted_strings(value, "schemes", &["http", "https"])?,
-                allow_hosts: parity_defaulted_strings(value, "allow_hosts", &[])?,
-            },
-            other => return Err(RedactorError::new(format!("unknown kind {other:?}"))),
-        };
-        let validator = match value.get("validator") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(entry) => {
-                let name = entry
-                    .as_str()
-                    .ok_or_else(|| RedactorError::new("validator must be a string"))?;
-                Some(Validator::from_name(name).ok_or_else(|| {
-                    RedactorError::new(format!("validator must be one of {:?}", Validator::NAMES))
-                })?)
-            }
-        };
-        Ok(RuleSpec {
-            name: parity_str(value, "name").expect("a name"),
-            label: parity_str(value, "label"),
-            priority: value
-                .get("priority")
-                .map(|entry| {
-                    entry
-                        .as_i64()
-                        .and_then(|priority| i16::try_from(priority).ok())
-                        .expect("priority must be in -32768..=32767")
-                })
-                .unwrap_or(0),
-            stage: parity_stage(value)?,
-            validator,
-            allow_prefixes: parity_strings(value, "allow_prefixes"),
-            allow_exact: parity_strings(value, "allow_exact"),
-            allow_case_insensitive: parity_bool(value, "allow_case_insensitive", false)?,
-            replace: Some(match value.get("replace") {
-                None | Some(serde_json::Value::Null) => default_replace.clone(),
-                Some(entry) => parity_replace(entry)?,
-            }),
-            kind,
-        })
-    }
-
-    #[cfg(feature = "full")]
-    fn parity_redactor(case: &serde_json::Value) -> Result<CompiledRedactor> {
-        let default_replace = parity_default_replace(case)?;
-        let specs = case["rules"]
-            .as_array()
-            .expect("a rule sequence")
-            .iter()
-            .map(|rule| parity_rule(rule, &default_replace))
-            .collect::<Result<Vec<_>>>()?;
-        CompiledRedactor::compile_with_options(specs, parity_options(case)?)
-    }
-
-    /// A case's expected span list as `(start, end, rule, label)`, the shape
-    /// every surface's span report carries.
-    #[cfg(feature = "full")]
-    fn parity_expected_spans(value: &serde_json::Value) -> Vec<(usize, usize, String, String)> {
-        value
-            .as_array()
-            .expect("a span list")
-            .iter()
-            .map(|span| {
-                (
-                    span["start"].as_u64().expect("a span start") as usize,
-                    span["end"].as_u64().expect("a span end") as usize,
-                    span["rule"].as_str().expect("a span rule").to_owned(),
-                    span["label"].as_str().expect("a span label").to_owned(),
-                )
-            })
-            .collect()
-    }
-
-    #[cfg(feature = "full")]
-    fn parity_spans(spans: &[SpanInfo]) -> Vec<(usize, usize, String, String)> {
-        spans
-            .iter()
-            .map(|span| (span.start, span.end, span.rule.clone(), span.label.clone()))
-            .collect()
-    }
-
-    /// A case's expected label list, the shape every surface's classification
-    /// answers with.
-    #[cfg(feature = "full")]
-    fn parity_labels(value: &serde_json::Value) -> Vec<String> {
-        value
-            .as_array()
-            .expect("a label list")
-            .iter()
-            .map(|label| label.as_str().expect("a label").to_owned())
-            .collect()
-    }
-
-    #[cfg(feature = "full")]
-    fn parity_fold_mode(case: &serde_json::Value, name: &str) -> fold_impl::Mode {
-        let mode_name = case["fold_mode"].as_str().unwrap_or("ascii_printable");
-        fold_impl::Mode::from_name(mode_name)
-            .unwrap_or_else(|| panic!("parity case {name}: unknown fold mode {mode_name:?}"))
-    }
-
-    /// One scan per method that reads the full pipeline, so a runtime refusal
-    /// is asserted at every entry point that must not answer a partial result.
-    #[cfg(feature = "full")]
-    fn parity_pipeline_scans(
-        redactor: &CompiledRedactor,
-        text: &str,
-        mode: fold_impl::Mode,
-    ) -> Vec<(&'static str, Result<()>)> {
-        let fullstop = mode.folds_fullstop();
-        vec![
-            ("scrub", redactor.scrub(text).map(|_| ())),
-            (
-                "scrub_folded",
-                redactor
-                    .scrub_folded(text, mode, fullstop, None)
-                    .map(|_| ()),
-            ),
-            ("scrub_report", redactor.scrub_report(text).map(|_| ())),
-            ("find_spans", redactor.find_spans(text, true).map(|_| ())),
-            (
-                "find_spans_folded",
-                redactor
-                    .find_spans_folded(text, mode, fullstop, None, true)
-                    .map(|_| ()),
-            ),
-        ]
-    }
-
-    /// The report methods that can never answer a fail-closed value.
-    #[cfg(feature = "full")]
-    fn parity_report_scans(
-        redactor: &CompiledRedactor,
-        text: &str,
-        mode: fold_impl::Mode,
-    ) -> Vec<(&'static str, Result<()>)> {
-        let fullstop = mode.folds_fullstop();
-        vec![
-            ("scrub_report", redactor.scrub_report(text).map(|_| ())),
-            ("find_spans", redactor.find_spans(text, true).map(|_| ())),
-            (
-                "find_spans_folded",
-                redactor
-                    .find_spans_folded(text, mode, fullstop, None, true)
-                    .map(|_| ()),
-            ),
-        ]
-    }
-
-    #[cfg(feature = "full")]
-    #[test]
-    fn rules_match_the_cross_surface_parity_matrix() {
-        let matrix: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/redactor_rule_parity.json"))
-                .expect("the matrix parses");
-        for case in matrix["cases"].as_array().expect("match cases") {
-            let name = case["name"].as_str().expect("a case name");
-            let redactor = parity_redactor(case)
-                .unwrap_or_else(|err| panic!("parity case {name} refused: {}", err.message()));
-            let text = case["text"].as_str().expect("a text");
-            if let Some(code) = case["runtime_error"].as_str() {
-                for (method, result) in
-                    parity_pipeline_scans(&redactor, text, parity_fold_mode(case, name))
-                {
-                    let error = result.err().unwrap_or_else(|| {
-                        panic!("parity case {name}: {method} answered instead of refusing")
-                    });
-                    assert_eq!(
-                        error.kind().as_str(),
-                        code,
-                        "parity case {name}: {method} refused for another reason: {}",
-                        error.message()
-                    );
-                }
-                continue;
-            }
-            let expected = case["scrub"].as_str().expect("an expected output");
-            assert_eq!(
-                redactor.scrub(text).expect("the scan runs").into_owned(),
-                expected,
-                "parity case {name}"
-            );
-            if let Some(code) = case["report_error"].as_str() {
-                let mode = parity_fold_mode(case, name);
-                if let Some(folded) = case.get("scrub_folded") {
-                    assert_eq!(
-                        redactor
-                            .scrub_folded(text, mode, mode.folds_fullstop(), None)
-                            .expect("the policy answers")
-                            .into_owned(),
-                        folded.as_str().expect("an expected folded output"),
-                        "parity case {name}: scrub_folded"
-                    );
-                }
-                for (method, result) in parity_report_scans(&redactor, text, mode) {
-                    let error = result.err().unwrap_or_else(|| {
-                        panic!("parity case {name}: {method} answered instead of refusing")
-                    });
-                    assert_eq!(
-                        error.kind().as_str(),
-                        code,
-                        "parity case {name}: {method} refused for another reason: {}",
-                        error.message()
-                    );
-                }
-                continue;
-            }
-            // A combined case carries the wider scan expectations; each one is
-            // asserted when present, so a surface that wires only the plain
-            // scrub cannot pass the document.
-            if let Some(expected) = case.get("contains") {
-                assert_eq!(
-                    redactor.contains(text).expect("the scan runs"),
-                    expected.as_bool().expect("a contains flag"),
-                    "parity case {name}: contains"
-                );
-            }
-            let expected_spans = case.get("spans").map(parity_expected_spans);
-            if let Some(expected_spans) = &expected_spans {
-                assert_eq!(
-                    parity_spans(&redactor.find_spans(text, true).expect("the scan runs")),
-                    *expected_spans,
-                    "parity case {name}: find_spans"
-                );
-            }
-            if let Some(labels) = case.get("labels") {
-                assert_eq!(
-                    redactor.matched_labels(text).expect("the scan runs"),
-                    parity_labels(labels),
-                    "parity case {name}: matched_labels"
-                );
-            }
-            if let Some(counts) = case.get("report_counts") {
-                let expected_spans = expected_spans
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("parity case {name}: report_counts needs spans"));
-                let report = redactor.scrub_report(text).expect("the scan runs");
-                assert_eq!(report.text, expected, "parity case {name}: report text");
-                assert_eq!(
-                    parity_spans(&report.spans),
-                    *expected_spans,
-                    "parity case {name}: report spans"
-                );
-                let reported: BTreeMap<&str, usize> = report
-                    .counts
-                    .iter()
-                    .map(|(rule, count)| (rule.as_str(), *count))
-                    .collect();
-                let declared: BTreeMap<&str, usize> = counts
-                    .as_object()
-                    .expect("a count map")
-                    .iter()
-                    .map(|(rule, count)| (rule.as_str(), count.as_u64().expect("a count") as usize))
-                    .collect();
-                assert_eq!(reported, declared, "parity case {name}: report counts");
-            }
-            if let Some(expected) = case.get("scrub_folded") {
-                let mode_name = case["fold_mode"].as_str().expect("a fold mode");
-                let mode = fold_impl::Mode::from_name(mode_name)
-                    .unwrap_or_else(|| panic!("parity case {name}: unknown fold mode"));
-                let fullstop = mode.folds_fullstop();
-                assert_eq!(
-                    redactor
-                        .scrub_folded(text, mode, fullstop, None)
-                        .expect("the scan runs")
-                        .into_owned(),
-                    expected.as_str().expect("an expected output"),
-                    "parity case {name}: scrub_folded"
-                );
-                assert_eq!(
-                    redactor
-                        .contains_folded(text, mode, fullstop, None)
-                        .expect("the scan runs"),
-                    case["contains_folded"]
-                        .as_bool()
-                        .expect("a contains_folded flag"),
-                    "parity case {name}: contains_folded"
-                );
-                assert_eq!(
-                    parity_spans(
-                        &redactor
-                            .find_spans_folded(text, mode, fullstop, None, true)
-                            .expect("the scan runs"),
-                    ),
-                    parity_expected_spans(&case["spans_folded"]),
-                    "parity case {name}: find_spans_folded"
-                );
-                if let Some(labels) = case.get("labels_folded") {
-                    assert_eq!(
-                        redactor
-                            .matched_labels_folded(text, mode, fullstop, None)
-                            .expect("the scan runs"),
-                        parity_labels(labels),
-                        "parity case {name}: matched_labels_folded"
-                    );
-                }
-            }
-        }
-        for case in matrix["refusals"].as_array().expect("refusal cases") {
-            let name = case["name"].as_str().expect("a case name");
-            let err = parity_redactor(case)
-                .err()
-                .unwrap_or_else(|| panic!("parity refusal {name} was accepted"));
-            assert!(!err.message().is_empty(), "a refusal carried no message");
-        }
     }
 }

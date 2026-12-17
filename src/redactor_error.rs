@@ -104,16 +104,19 @@ impl RedactorError {
 
     /// The refusal for a later-round splice that would pass the growth
     /// ceiling `limit`, derived from a `input_bytes`-byte input and a
-    /// `round0_bytes`-byte first round.
+    /// `round0_bytes`-byte first round. Names the offending rule and stage
+    /// without including matched input bytes.
     pub(crate) fn growth_ceiling_exceeded(
         input_bytes: usize,
         round0_bytes: usize,
         limit: usize,
+        rule: &str,
+        stage: u8,
     ) -> Self {
         Self {
             kind: RedactorErrorKind::RoundLimitExceeded,
             message: format!(
-                "max_rounds growth ceiling exceeded: {limit} bytes from a {input_bytes}-byte input and a {round0_bytes}-byte first round"
+                "max_rounds growth ceiling exceeded: {limit} bytes from a {input_bytes}-byte input and a {round0_bytes}-byte first round (rule {rule:?} in stage {stage})"
             ),
         }
     }
@@ -207,7 +210,7 @@ mod tests {
     fn every_round_refusal_is_a_limit_overflow() {
         for error in [
             RedactorError::round_limit_exceeded(2, "double", 0),
-            RedactorError::growth_ceiling_exceeded(10, 20, 30),
+            RedactorError::growth_ceiling_exceeded(10, 20, 30, "expand", 1),
             RedactorError::growth_ceiling_overflow(usize::MAX, 0),
         ] {
             assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
@@ -217,6 +220,11 @@ mod tests {
         assert_eq!(
             error.message(),
             "max_rounds exceeded: still changing after 3 rounds (rule \"expand\" in stage 1)"
+        );
+        let ceiling = RedactorError::growth_ceiling_exceeded(100, 101, 65536, "expand", 2);
+        assert_eq!(
+            ceiling.message(),
+            "max_rounds growth ceiling exceeded: 65536 bytes from a 100-byte input and a 101-byte first round (rule \"expand\" in stage 2)"
         );
     }
 }
