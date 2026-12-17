@@ -753,6 +753,38 @@ fn a_mixed_crossing_row_still_declines_beside_a_table() {
 }
 
 #[test]
+fn a_mixed_crossing_row_declines_against_each_two_column_band_gutter() {
+    // The two article bands have overlapping but shifted gutters: 250..320
+    // and 300..370. The banner's narrow runs straddle the first band's centre
+    // (285), but both end left of the union centre (310). Checking only the
+    // union would miss the ambiguous row and publish the page.
+    let wide = PdfPageFrame {
+        visible: (0.0, 0.0, 1000.0, 792.0),
+        rotation: 0,
+    };
+    let mut spans = two_column_prose(8, 700.0);
+    spans.push(run("quarterly engineering report", 50.0, 590.0, 100.0));
+    spans.push(run("quarterly engineering report", 200.0, 590.0, 100.0));
+    spans.push(run(
+        "annual quarterly engineering program review",
+        320.0,
+        590.0,
+        620.0,
+    ));
+    spans.extend(two_column_prose(8, 560.0).into_iter().map(|span| {
+        let (x, y, width, height) = span.bbox;
+        SpanInput {
+            bbox: (x + 50.0, y, width, height),
+            ..span
+        }
+    }));
+    spans.extend(stacked_records(400.0, 4));
+
+    assert_eq!(analyze_page_spans(&wide, &spans), None);
+    assert_eq!(render_visual_page_text(&wide, &spans), None);
+}
+
+#[test]
 fn a_table_at_the_exact_crossing_cap_keeps_the_two_column_verdict() {
     // Six prose rows carry 312 alphabetic scalars and four table descriptions
     // carry 104, so the table is exactly one quarter of the page's text.
@@ -803,6 +835,27 @@ fn an_off_centre_wrapped_table_still_rebuilds_its_records() {
         Some(expected.as_str()),
         "a table outside the prose corridor band keeps its wrapped records"
     );
+}
+
+#[test]
+fn an_off_centre_dense_prose_grid_declines() {
+    // The whole-page corridor sweep cannot see this grid outside the central
+    // band. Its own band still has three prose-floor columns, so it must not
+    // delegate back to that sweep and publish a row-wise single flow.
+    let wide = PdfPageFrame {
+        visible: (0.0, 0.0, 2000.0, 792.0),
+        rotation: 0,
+    };
+    let mut spans = Vec::new();
+    for row in 0..6 {
+        let y = 700.0 - 12.0 * row as f32;
+        for x in [50.0f32, 230.0, 410.0] {
+            spans.push(run("quarterly engineering report", x + 1450.0, y, 150.0));
+        }
+    }
+
+    assert_eq!(analyze_page_spans(&wide, &spans), None);
+    assert_eq!(render_visual_page_text(&wide, &spans), None);
 }
 
 #[test]
@@ -1185,6 +1238,26 @@ fn an_unverified_two_row_table_does_not_fall_back_to_whole_page_rules() {
         spans.extend(table_row(
             628.0 - 12.0 * row as f32,
             &[(text, DESCRIPTION_X, 250.0), (price, PRICE_X, 70.0)],
+        ));
+    }
+
+    assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn an_unverified_two_row_scalar_table_does_not_fall_back_to_whole_page_rules() {
+    // A status column is scalar without being numeric. It is still a T1 value
+    // column, so the two-row verification floor applies just as it does beside
+    // a price: the article above must not read the statuses as a prose rail.
+    let mut spans = two_column_prose(6, 700.0);
+    for (row, (text, status)) in [(DESC_A, "Open"), (DESC_C, "Closed")]
+        .into_iter()
+        .enumerate()
+    {
+        spans.extend(table_row(
+            628.0 - 12.0 * row as f32,
+            &[(text, DESCRIPTION_X, 250.0), (status, PRICE_X, 70.0)],
         ));
     }
 

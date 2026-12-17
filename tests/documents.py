@@ -3675,8 +3675,8 @@ def generate_pdf_layout_sideways_columns(*, rotate: int | None = None) -> bytes:
     shorter, so the swapped render-left/render-right counts a half-turned
     reading frame reports are visible.
 
-    Each row carries its own text because the engine reports only one of two
-    rotated runs that repeat identical text on neighbouring baselines."""
+    Each row carries its own text because the engine can collapse repeated
+    rotated runs on neighbouring baselines before the analysis sees them."""
     ops = [
         pdf_sideways_run(f"left column line {row} of the report", x=50, baseline=600 - 12 * row)
         for row in range(8)

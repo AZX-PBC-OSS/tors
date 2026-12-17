@@ -20,12 +20,12 @@
 use std::collections::BTreeMap;
 
 use super::{
-    BANNER_WIDTH_SHARE, ColumnLayout, CorridorScan, FONT_BUCKET_PT, LineFlow, MAX_CROSSING_RATIO,
-    MAX_SOFT_PITCH_FACTOR, MIN_SIDE_ALPHA_CHARS, MIN_SIDE_MEDIAN_ALPHA_CHARS,
+    BANNER_WIDTH_SHARE, ColumnLayout, CorridorScan, CrossingBodyIndex, FONT_BUCKET_PT, LineFlow,
+    MAX_CROSSING_RATIO, MAX_SOFT_PITCH_FACTOR, MIN_SIDE_ALPHA_CHARS, MIN_SIDE_MEDIAN_ALPHA_CHARS,
     MIN_SIDE_MEDIAN_WIDTH_PT, MIN_SIDE_ROWS, OrientationFrame, PlacedSpan, PrimaryFlow, Row,
     Segment, SpanInput, VisualLine, candidate_analysis, corridor_candidates,
-    crossing_rows_mix_body, has_fused_column_corridor, has_ink, line_starts_marker, median_f32,
-    median_usize, narrow_extent, narrow_gutter_analysis, share, single_column, vertical_gap_breaks,
+    has_fused_column_corridor, has_ink, line_starts_marker, median_f32, median_usize,
+    narrow_extent, narrow_gutter_analysis, share, single_column, vertical_gap_breaks,
 };
 
 /// The narrowest gap between two table columns. Ink closer than this belongs to
@@ -506,8 +506,13 @@ fn verify_band(
             if band.columns.len() >= 2 {
                 // A table's own columns can all sit outside the page-wide
                 // central corridor band. The coarse schema still has to be
-                // verified rather than read as one prose flow.
-                return table();
+                // verified rather than read as one prose flow. A dense prose
+                // grid cannot delegate either: the whole-page sweep cannot
+                // see its corridors and would publish it as a single flow.
+                return match verify_table(band, rows, placed, spans, body_font_size) {
+                    TableVerdict::DenseProse if !band.title => BandVerdict::Invalid,
+                    verdict => verdict.into_verdict(),
+                };
             }
             if !inline_row_resolves(index, bands, frame, spans) {
                 return BandVerdict::Invalid;
@@ -870,6 +875,9 @@ enum TableVerdict {
     Table(VerifiedBand),
     /// Shaped like a table, but no rule verifies it.
     Invalid,
+    /// At least two columns clear the prose floor. Whether this can delegate
+    /// depends on whether the whole-page rules can see the band's corridors.
+    DenseProse,
     /// Not shaped like a table: prose the caller reads its own way.
     Prose,
 }
@@ -880,7 +888,7 @@ impl TableVerdict {
         match self {
             TableVerdict::Table(band) => BandVerdict::Verified(band),
             TableVerdict::Invalid => BandVerdict::Invalid,
-            TableVerdict::Prose => BandVerdict::ProseFragment,
+            TableVerdict::DenseProse | TableVerdict::Prose => BandVerdict::ProseFragment,
         }
     }
 }
@@ -906,7 +914,7 @@ fn verify_table(
         .filter(|&column| stats[column].clears_prose_floor())
         .collect();
     if prose.len() >= 2 {
-        return TableVerdict::Prose;
+        return TableVerdict::DenseProse;
     }
     // A band shaped like a table is a table the rules cannot verify, not prose,
     // however few rows it has: a description beside a price stays a table when it
@@ -951,8 +959,8 @@ fn verify_table(
 ///
 /// Measured per column, so the answer does not depend on the band's row count,
 /// which is what separates a short table from a short block of prose: a
-/// description beside a numeric column is a table at any length, while two
-/// columns of text are prose.
+/// description beside a scalar or numeric column is a table at any length,
+/// while two columns of text are prose.
 fn table_shaped(stats: &[ColumnStats]) -> bool {
     if stats.len() < 2 {
         return false;
@@ -961,7 +969,15 @@ fn table_shaped(stats: &[ColumnStats]) -> bool {
         .iter()
         .filter(|column| column.is_scalar() || column.is_numeric())
         .count();
-    stats.iter().any(ColumnStats::is_numeric) || values >= 2
+    let description_with_value = stats
+        .iter()
+        .position(|column| !column.is_scalar() && !column.is_numeric())
+        .is_some_and(|description| {
+            stats[description + 1..]
+                .iter()
+                .any(|column| column.is_scalar() || column.is_numeric())
+        });
+    stats.iter().any(ColumnStats::is_numeric) || values >= 2 || description_with_value
 }
 
 /// T1 (description + scalar/numeric columns): one prose description column, at
@@ -1343,9 +1359,16 @@ fn assemble(bands: Vec<VerifiedBand>, minor_alpha: usize, rows: &[Row]) -> Optio
     };
 
     // Title rows are bands of their own, so the per-band two-column check
-    // cannot see a banner that also carries body text on both sides. Reapply
-    // that v1 guard across the primary frame before publishing its gutter.
-    if crossing_rows_mix_body(rows, (gutter.0 + gutter.1) * 0.5) {
+    // cannot see a banner that also carries body text on both sides. Test the
+    // published union and each band's own gutter: overlapping shifted gutters
+    // can hide a mixed row from the union's centre alone.
+    let crossing = CrossingBodyIndex::new(rows);
+    if crossing.mixes((gutter.0 + gutter.1) * 0.5)
+        || bands.iter().any(|band| match band.kind {
+            BandKind::Prose2Col(gutter) => crossing.mixes((gutter.0 + gutter.1) * 0.5),
+            _ => false,
+        })
+    {
         return None;
     }
     let total_alpha: usize = bands.iter().map(|band| band.alpha_chars).sum::<usize>() + minor_alpha;

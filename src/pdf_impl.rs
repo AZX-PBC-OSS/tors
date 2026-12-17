@@ -18897,6 +18897,71 @@ mod tests {
         }
     }
 
+    /// Every content quarter turn crosses the real engine's span normalization,
+    /// not only the detector's synthetic boxes. Distinct equal-width rows make
+    /// any misplaced origin or reading-order reversal visible.
+    #[test]
+    fn every_cardinal_content_turn_reads_through_every_page_turn() {
+        // Helvetica's A and digits advance 667 and 556 thousandths of an em.
+        // At 10 pt every `A0` ... `A7` row therefore has this exact advance.
+        let advance = 12.23;
+        for page_rotation in [0, 90, 180, 270] {
+            for content_rotation in [0, 90, 180, 270] {
+                let mut content = String::new();
+                for row in 0..8 {
+                    let local = (50.0, 500.0 - 12.0 * row as f32, advance, 10.0);
+                    let raw = crate::pdf_page_analysis_impl::emitted_box(
+                        local,
+                        (612.0, 792.0),
+                        page_rotation,
+                        content_rotation,
+                    );
+                    let (a, b, c, d) = match content_rotation {
+                        90 => (0, 1, -1, 0),
+                        180 => (-1, 0, 0, -1),
+                        270 => (0, -1, 1, 0),
+                        _ => (1, 0, 0, 1),
+                    };
+                    content.push_str(&format!(
+                        "BT /F1 10 Tf {a} {b} {c} {d} {} {} Tm (A{row}) Tj ET\n",
+                        raw.0, raw.1
+                    ));
+                }
+                let extras = match page_rotation {
+                    90 => "/Rotate 90",
+                    180 => "/Rotate 180",
+                    270 => "/Rotate 270",
+                    _ => "",
+                };
+                let bytes = layout_pdf(&content, extras);
+                let label = format!("page {page_rotation}, content {content_rotation}");
+                let analyzed = page_layout_with_analysis(bytes.clone(), None, None, "pdf")
+                    .unwrap_or_else(|error| panic!("{label}: layout failed: {error}"))
+                    .remove(0);
+                let columns = analyzed
+                    .columns
+                    .unwrap_or_else(|| panic!("{label}: the rows must analyze"));
+                assert_eq!(columns.column_count, 1, "{label}");
+                assert_eq!(columns.left_line_count, 8, "{label}");
+                let order = analyzed.visual_order.expect("an order for the rows");
+                let ordered: Vec<&str> = order
+                    .iter()
+                    .map(|&index| analyzed.layout.spans[index].text.as_str())
+                    .collect();
+                assert_eq!(
+                    ordered,
+                    ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7"],
+                    "{label}"
+                );
+                assert_eq!(
+                    page_text_in(bytes, PdfTextLayout::Visual),
+                    "A0\nA1\nA2\nA3\nA4\nA5\nA6\nA7",
+                    "{label}"
+                );
+            }
+        }
+    }
+
     /// A /Rotate 180 page publishes the gutter in render-X, where the
     /// reading-left column is the render-right one, and swaps the public
     /// render-left/render-right row counts to match.

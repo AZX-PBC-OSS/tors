@@ -246,7 +246,7 @@ fn clip_to_frame(box_: (f32, f32, f32, f32), extent: (f32, f32)) -> (f32, f32, f
 /// It is the inverse of [`DisplayFrame::project`], so a fixture can state the
 /// reading layout it wants and let the page geometry place the run.
 #[cfg(test)]
-pub(super) fn emitted_box(
+pub(crate) fn emitted_box(
     local: (f32, f32, f32, f32),
     visible: (f32, f32),
     page_rotation: i32,

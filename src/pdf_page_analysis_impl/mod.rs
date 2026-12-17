@@ -28,6 +28,8 @@ mod tables;
 
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+pub(crate) use frames::emitted_box;
 pub(crate) use frames::rotate_box_forward;
 use frames::{DisplayBox, DisplayFrame, SpanProjection, project_span};
 use tables::{BandFlow, detect_band_flow};
@@ -1771,25 +1773,74 @@ fn vertical_overlap(left: &SideEvidence, right: &SideEvidence) -> f32 {
     ((left_top.min(right_top) - left_bottom.max(right_bottom)) / shorter).clamp(0.0, 1.0)
 }
 
-/// Whether a crossing row also carries independently body-sized narrow runs on
-/// both sides: such a row mixes a band with column body, so the gutter it
-/// crosses cannot be trusted.
-fn crossing_rows_mix_body(rows: &[Row], centre: f32) -> bool {
-    rows.iter().filter(|row| row.is_crossing()).any(|row| {
-        let mut left = 0usize;
-        let mut right = 0usize;
-        for segment in &row.segments {
-            if segment.is_banner {
-                continue;
-            }
-            if segment.x1 <= centre {
-                left += segment.alpha_chars;
-            } else {
-                right += segment.alpha_chars;
+/// The gutter centres at which a crossing row also carries independently
+/// body-sized narrow runs on both sides. Such a row mixes a band with column
+/// body, so a gutter it crosses cannot be trusted.
+///
+/// The starts and furthest ends form an interval-stabbing index. Building it
+/// once lets stacked bands each test their own gutter without rescanning every
+/// row per band.
+struct CrossingBodyIndex {
+    starts: Vec<f32>,
+    furthest_ends: Vec<f32>,
+}
+
+impl CrossingBodyIndex {
+    fn new(rows: &[Row]) -> Self {
+        let mut intervals: Vec<(f32, f32)> = Vec::new();
+        for row in rows.iter().filter(|row| row.is_crossing()) {
+            let mut segments: Vec<(f32, usize)> = row
+                .segments
+                .iter()
+                .filter(|segment| !segment.is_banner)
+                .map(|segment| (segment.x1, segment.alpha_chars))
+                .collect();
+            segments.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+            let mut left = 0usize;
+            let start = segments.iter().find_map(|&(end, alpha)| {
+                left += alpha;
+                (left >= MIN_SIDE_MEDIAN_ALPHA_CHARS).then_some(end)
+            });
+            let mut right = 0usize;
+            let end = segments.iter().rev().find_map(|&(end, alpha)| {
+                right += alpha;
+                (right >= MIN_SIDE_MEDIAN_ALPHA_CHARS).then_some(end)
+            });
+            if let (Some(start), Some(end)) = (start, end)
+                && start < end
+            {
+                // At `start` the left side reaches the floor; before `end`
+                // the right side still reaches it. Between them both hold.
+                intervals.push((start, end));
             }
         }
-        left >= MIN_SIDE_MEDIAN_ALPHA_CHARS && right >= MIN_SIDE_MEDIAN_ALPHA_CHARS
-    })
+        intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut starts = Vec::with_capacity(intervals.len());
+        let mut furthest_ends = Vec::with_capacity(intervals.len());
+        let mut furthest = f32::NEG_INFINITY;
+        for (start, end) in intervals {
+            starts.push(start);
+            furthest = furthest.max(end);
+            furthest_ends.push(furthest);
+        }
+        Self {
+            starts,
+            furthest_ends,
+        }
+    }
+
+    /// Whether any crossing row mixes body on both sides of `centre`.
+    fn mixes(&self, centre: f32) -> bool {
+        let candidates = self.starts.partition_point(|&start| start <= centre);
+        candidates > 0 && self.furthest_ends[candidates - 1] > centre
+    }
+}
+
+/// Whether a crossing row also carries independently body-sized narrow runs on
+/// both sides of the gutter centre.
+fn crossing_rows_mix_body(rows: &[Row], centre: f32) -> bool {
+    CrossingBodyIndex::new(rows).mixes(centre)
 }
 
 /// Accept a failed candidate gutter as a single-column page only when the

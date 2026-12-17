@@ -133,13 +133,19 @@ fn check_analysis_contract(pages: &[AnalyzedPageLayout]) {
         }
         for ratio in [columns.vertical_overlap_ratio, columns.crossing_ratio] {
             match ratio {
-                Some(ratio) => assert!(
-                    ratio.is_finite() && (0.0..=1.0).contains(&ratio),
-                    "the evidence share {ratio} is not a finite fraction"
-                ),
+                Some(ratio) => {
+                    assert_eq!(
+                        columns.column_count, 2,
+                        "a one-column page reports two-column evidence"
+                    );
+                    assert!(
+                        ratio.is_finite() && (0.0..=1.0).contains(&ratio),
+                        "the evidence share {ratio} is not a finite fraction"
+                    );
+                }
                 None => assert_eq!(
                     columns.column_count, 1,
-                    "the two-column evidence shares are present exactly when the page is two columns"
+                    "a two-column page is missing its evidence shares"
                 ),
             }
         }
