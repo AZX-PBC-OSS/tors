@@ -19,8 +19,9 @@
 
 use std::time::{Duration, Instant};
 
+use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
-use pyo3::types::PyList;
+use pyo3::types::{PyInt, PyList};
 
 mod _borrow;
 mod _limit;
@@ -50,20 +51,78 @@ const GIL_YIELD_INTERVAL: Duration = Duration::from_millis(7);
 /// `(usize, usize)` (`CompiledRegex.find_spans`, `grapheme_bounds`,
 /// `word_bounds`).
 pub(crate) trait SliceListItem: Copy {
-    fn into_list_item<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>>;
+    /// Per-call scratch carried from one item to the next, so a Python object
+    /// the next item needs can be handed over instead of built twice.
+    type State<'py>;
+
+    /// The scratch a fresh call starts with. The caller allocates it once
+    /// before the fill loop, never per item.
+    fn init_state<'py>() -> Self::State<'py>;
+
+    /// Convert one item into its Python object. `next` is the item that will
+    /// follow, or `None` for the last one, so an item can decide whether
+    /// keeping a value alive in `state` would be used or wasted.
+    fn into_list_item<'py>(
+        self,
+        py: Python<'py>,
+        next: Option<Self>,
+        state: &mut Self::State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>>;
 }
 
 impl SliceListItem for usize {
+    type State<'py> = ();
+
     #[inline]
-    fn into_list_item<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn init_state<'py>() -> Self::State<'py> {}
+
+    #[inline]
+    fn into_list_item<'py>(
+        self,
+        py: Python<'py>,
+        _next: Option<Self>,
+        _state: &mut Self::State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         Ok(self.into_pyobject(py)?.into_any())
     }
 }
 
 impl SliceListItem for (usize, usize) {
+    /// The previous span's `end` object, kept only when the next span starts
+    /// exactly where it ended, in which case the next span's `start` reuses
+    /// this same int instead of allocating an equal one.
+    type State<'py> = Option<Bound<'py, PyInt>>;
+
     #[inline]
-    fn into_list_item<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let tuple = self.into_pyobject(py)?;
+    fn init_state<'py>() -> Self::State<'py> {
+        None
+    }
+
+    #[inline]
+    fn into_list_item<'py>(
+        self,
+        py: Python<'py>,
+        next: Option<Self>,
+        previous_end: &mut Self::State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (start, end) = self;
+        let start_obj = match previous_end.take() {
+            Some(reused) => reused,
+            None => start.into_pyobject(py)?,
+        };
+        // A zero-width span (an empty regex match) has one value, so one int
+        // serves both slots. Python ints are immutable, so sharing is free of
+        // observable difference beyond the identity Python callers must not
+        // rely on.
+        let end_obj = if end == start {
+            start_obj.clone()
+        } else {
+            end.into_pyobject(py)?
+        };
+        if next.is_some_and(|(next_start, _)| next_start == end) {
+            *previous_end = Some(end_obj.clone());
+        }
+        let tuple = (start_obj, end_obj).into_pyobject(py)?;
         // PyTuple_New registers every newly created tuple with the cyclic GC.
         // A 2-tuple of Python ints is immutable and atomic, so it can never
         // participate in a reference cycle; untracking it matches CPython's
@@ -81,47 +140,80 @@ impl SliceListItem for (usize, usize) {
     }
 }
 
-#[repr(transparent)]
-struct ListItem<T>(T);
-
-impl<'py, T: SliceListItem> IntoPyObject<'py> for ListItem<T> {
-    type Target = PyAny;
-    type Output = Bound<'py, PyAny>;
-    type Error = PyErr;
-
-    #[inline]
-    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
-        self.0.into_list_item(py)
-    }
-}
-
 /// Marshal a slice of copyable Python-convertible items as a fresh Python
-/// list, releasing the GIL once per `GIL_YIELD_INTERVAL` (checked every
-/// `GIL_YIELD_CHUNK` items) on large lists.
+/// list of exactly `items.len()` entries, releasing the GIL once per
+/// `GIL_YIELD_INTERVAL` (checked every `GIL_YIELD_CHUNK` items) on large
+/// lists.
 ///
 /// Shared by `FoldedText.origins`, `FoldedText.origin_ends`,
 /// `CompiledRegex.find_spans`, `grapheme_bounds`, and `word_bounds`, so the
-/// chunking policy cannot drift across them. Small inputs build the list in
-/// one shot, with no detach or clock read at all. `sentence_bounds` keeps its
+/// chunking policy cannot drift across them. The list is allocated once at its
+/// final size instead of grown by repeated `append`, which is the difference
+/// between one item-buffer allocation and a run of list resize reallocations on
+/// the million-entry results these callers produce. The empty slice returns
+/// before the sized allocation and fill loop. `sentence_bounds` keeps its
 /// plain `Vec` marshalling: sentences are far sparser than the families above,
 /// so its O(sentences) residue is proportionally smaller.
+///
+/// GC contract, and the reason this is the crate's only list filled slot by
+/// slot: `PyList_New` registers the new list with the cyclic GC while all `len`
+/// slots are still NULL. The list is untracked immediately and re-tracked only
+/// once every slot holds a real object, so no garbage collection (the item
+/// tuples are container allocations, which can start one) and no other thread
+/// running `gc.get_objects()` across the `py.detach` below can ever read a slot
+/// that is still empty. On any error or unwind the list is dropped while still
+/// untracked, and its dealloc untracks again (idempotent) and releases every
+/// slot, which is NULL-safe.
 pub(crate) fn slice_to_list<'py, T>(py: Python<'py>, items: &[T]) -> PyResult<Py<PyList>>
 where
     T: SliceListItem,
 {
-    if items.len() <= GIL_YIELD_CHUNK {
-        return Ok(PyList::new(py, items.iter().copied().map(ListItem))?.unbind());
+    if items.is_empty() {
+        return Ok(PyList::empty(py).unbind());
     }
-    let list = PyList::empty(py);
-    let mut last_yield = Instant::now();
-    for (index, chunk) in items.chunks(GIL_YIELD_CHUNK).enumerate() {
-        if index > 0 && last_yield.elapsed() >= GIL_YIELD_INTERVAL {
+    let len = pyo3::ffi::Py_ssize_t::try_from(items.len())
+        .map_err(|_| PyOverflowError::new_err("more items than a Python list can hold"))?;
+    #[expect(
+        unsafe_code,
+        reason = "CPython stable-ABI PyList_New returns a new strong reference (or NULL with an exception set) to a list whose slots are all NULL, which from_owned_ptr_or_err takes ownership of"
+    )]
+    let list = unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyList_New(len)) }?
+        .cast_into::<PyList>()?;
+    // SAFETY: the list was just created, nothing else holds a reference to it,
+    // and every slot is still NULL, so untracking it here hides it from the
+    // cyclic GC and from any other thread until the fill loop below has
+    // populated all `len` slots. `PyObject_GC_UnTrack` is idempotent on an
+    // untracked object and this list is tracked on return from `PyList_New`.
+    #[expect(
+        unsafe_code,
+        reason = "CPython stable-ABI PyObject_GC_UnTrack on a freshly allocated, still-empty list that must stay invisible to the cyclic GC until fully populated"
+    )]
+    unsafe {
+        pyo3::ffi::PyObject_GC_UnTrack(list.as_ptr().cast());
+    }
+    // No clock read and no detach at all for lists of one chunk or less.
+    let mut last_yield = (items.len() > GIL_YIELD_CHUNK).then(Instant::now);
+    let mut state = T::init_state();
+    for (index, &item) in items.iter().enumerate() {
+        if index != 0
+            && index.is_multiple_of(GIL_YIELD_CHUNK)
+            && last_yield.is_some_and(|last| last.elapsed() >= GIL_YIELD_INTERVAL)
+        {
             py.detach(std::thread::yield_now);
-            last_yield = Instant::now();
+            last_yield = Some(Instant::now());
         }
-        for &item in chunk {
-            list.append(ListItem(item))?;
-        }
+        let py_item = item.into_list_item(py, items.get(index + 1).copied(), &mut state)?;
+        list.set_item(index, py_item)?;
+    }
+    // SAFETY: every slot 0..len now holds a valid object the list owns, so the
+    // list is safe to expose to the cyclic GC again. Tracking it once is the
+    // inverse of the untrack above; nothing else tracked it in between.
+    #[expect(
+        unsafe_code,
+        reason = "CPython stable-ABI PyObject_GC_Track restoring a fully populated list to the cyclic GC so callers can build reference cycles through it"
+    )]
+    unsafe {
+        pyo3::ffi::PyObject_GC_Track(list.as_ptr().cast());
     }
     Ok(list.unbind())
 }
