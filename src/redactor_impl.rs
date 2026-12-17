@@ -4556,7 +4556,11 @@ impl CompiledRedactor {
         }
         let mut out = String::with_capacity(if caps.record_all { text.len() } else { 0 });
         let mut edits: Vec<Resolved> = Vec::new();
-        let mut lengths: Vec<usize> = Vec::new();
+        let mut lengths: Vec<usize> = if collect {
+            Vec::with_capacity(resolved.len())
+        } else {
+            Vec::new()
+        };
         let mut replaced_windows: Vec<(usize, usize)> = Vec::new();
         let mut replacement_chars: Vec<usize> = Vec::new();
         let mut scratch = String::new();
@@ -4621,7 +4625,11 @@ impl CompiledRedactor {
                 replacement_chars.push(rendered_chars - preserved_chars);
             }
             if collect {
-                edits.push(*span);
+                // Round zero already has the complete resolved slice. Only a
+                // later round needs a separate buffer for its changing edits.
+                if !caps.record_all {
+                    edits.push(*span);
+                }
                 lengths.push(out.len() - rendered_start);
             }
             kept += 1;
@@ -4640,7 +4648,11 @@ impl CompiledRedactor {
         } else {
             carried_mask(text, &replaced_windows, &replacement_chars, mask)
         };
-        ledger.record_stage(kept, &edits, &lengths);
+        ledger.record_stage(
+            kept,
+            if caps.record_all { resolved } else { &edits },
+            &lengths,
+        );
         Ok(Some(StageSplice {
             text: out,
             mask: carried,
@@ -8796,6 +8808,30 @@ mod tests {
     }
 
     #[test]
+    fn url_host_exemptions_refuse_a_non_ascii_authority_prefix() {
+        let redactor = compile(vec![url_rule("link", &["https"], &["docs.example.com"])]);
+        for (text, expected) in [
+            (
+                "https://docs.example.com\u{200b}.evil.test/secret",
+                "***\u{200b}.evil.test/secret",
+            ),
+            (
+                "https://docs.example.com.\u{200b}.evil.test/secret",
+                "***.\u{200b}.evil.test/secret",
+            ),
+        ] {
+            assert_eq!(scrub(&redactor, text), expected, "{text:?}");
+            assert!(redactor.contains(text).expect("runs"), "{text:?}");
+        }
+
+        // Non-ASCII path text is outside the authority and does not change an
+        // honest host exemption.
+        let honest = "https://docs.example.com/café";
+        assert_eq!(scrub(&redactor, honest), honest);
+        assert!(!redactor.contains(honest).expect("runs"));
+    }
+
+    #[test]
     fn url_host_exemptions_never_cover_userinfo() {
         let redactor = compile(vec![url_rule("link", &["https"], &["docs.example.com"])]);
         // The host is exempt, but the credentials beside it are not, so the
@@ -10702,6 +10738,37 @@ mod tests {
         let out = redactor.scrub("G").expect("the exact ceiling fits");
         assert_eq!(out.len(), 65_536);
         assert_eq!(TEMPLATE_RENDERED_BYTES.with(|bytes| bytes.get()), 65_536);
+    }
+
+    #[test]
+    fn capture_and_token_growth_checks_match_rendered_lengths() {
+        let cases = [
+            (Replace::MaskCapture("m".repeat(15)), true),
+            (Replace::MaskCapture("m".repeat(16)), false),
+            (Replace::Token(Some("t".repeat(4))), true),
+            (Replace::Token(Some("t".repeat(5))), false),
+        ];
+        // N = 10,000 bytes and L0 = 45,000 bytes, so B = 90,000.
+        // Each exact replacement is 17 bytes plus the preserved separator.
+        let text = "G ".repeat(5_000);
+        for (replace, fits) in cases {
+            let mut capture = prefix("capture", &["XY"], 6);
+            capture.replace = Some(replace);
+            let redactor = with_rounds(vec![rewrite("grow", 1, "G", "XYabcdef"), capture], 2);
+            let result = redactor.scrub(&text);
+            if fits {
+                assert_eq!(
+                    result.expect("the exact ceiling fits").len(),
+                    90_000,
+                    "the rendered length and the precomputed length agree"
+                );
+            } else {
+                assert_eq!(
+                    result.expect_err("one byte past the ceiling").kind(),
+                    RedactorErrorKind::RoundLimitExceeded
+                );
+            }
+        }
     }
 
     #[test]

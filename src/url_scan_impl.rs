@@ -2,9 +2,9 @@
 //! `url` rule.
 //!
 //! A `url` rule names the schemes it accepts and, optionally, hosts whose
-//! whole URL tokens are exempt. Detection is one forward walk per scan: no
-//! regex engine, no automaton, nothing allocated, and every byte is examined
-//! a bounded number of times whatever the input's shape.
+//! whole URL tokens are exempt. Detection is one forward walk per scan with
+//! no regex engine or automaton, and every byte is examined a bounded number
+//! of times whatever the input's shape.
 //!
 //! # Why this is not an existing URL library
 //!
@@ -235,10 +235,9 @@ impl UrlScanner {
 
     /// Is `candidate` in the full stage `original` an exempt URL?
     ///
-    /// The full stage matters when the scanner ended a candidate at a
-    /// percent-encoded authority. The candidate's own prefix can look like an
-    /// allowlisted host, but the authority it came from is non-canonical and
-    /// must not be exempt.
+    /// The full stage matters when the scanner ended a candidate inside a
+    /// non-canonical authority. The candidate's own prefix can look like an
+    /// allowlisted host, but the authority it came from must not be exempt.
     pub(crate) fn exempts_candidate(&self, original: &str, candidate: UrlSpan) -> bool {
         if self.hosts.is_empty()
             || candidate.start >= candidate.end
@@ -261,7 +260,8 @@ impl UrlScanner {
             ParseOutcome::Url(url) => {
                 url.end == candidate.end
                     && !url.userinfo
-                    && !url.authority_has_percent
+                    && !url.authority_has_noncanonical
+                    && !url.authority_has_non_ascii
                     && url
                         .host
                         .as_ref()
@@ -334,8 +334,6 @@ impl UrlScanner {
             auth_end += 1;
         }
         charge(auth_end - auth_start);
-        let authority_has_percent =
-            !self.hosts.is_empty() && bytes[auth_start..auth_end].contains(&b'%');
         let userinfo = last_at.is_some();
         let host_start = last_at.map_or(auth_start, |at| at + 1);
         if host_start == auth_end {
@@ -372,7 +370,8 @@ impl UrlScanner {
                 end,
                 host: None,
                 userinfo,
-                authority_has_percent,
+                authority_has_noncanonical: false,
+                authority_has_non_ascii: auth_end < bytes.len() && !bytes[auth_end].is_ascii(),
             });
         }
         let (host_end, floor, host) = if bytes[host_start] == b'[' {
@@ -432,6 +431,12 @@ impl UrlScanner {
                 end = port_end;
             }
         }
+        // Non-framing bytes the host/port grammar did not consume make the
+        // accepted token only a prefix of a non-canonical authority. Ordinary
+        // prose punctuation and unmatched closing delimiters remain framing.
+        let authority_has_noncanonical = bytes[end..auth_end]
+            .iter()
+            .any(|&byte| !is_prose_punctuation(byte) && !matches!(byte, b')' | b']' | b'}'));
         let component_start = end == auth_end
             && bytes
                 .get(auth_end)
@@ -446,7 +451,8 @@ impl UrlScanner {
             end,
             host: Some(host),
             userinfo,
-            authority_has_percent,
+            authority_has_noncanonical,
+            authority_has_non_ascii: auth_end < bytes.len() && !bytes[auth_end].is_ascii(),
         })
     }
 }
@@ -458,7 +464,11 @@ struct ParsedUrl {
     end: usize,
     host: Option<HostSpan>,
     userinfo: bool,
-    authority_has_percent: bool,
+    /// The host/port parser left non-framing bytes inside the authority.
+    authority_has_noncanonical: bool,
+    /// A non-ASCII scalar inside the authority ended the ASCII-only token.
+    /// The prefix before it is not a complete canonical host to exempt.
+    authority_has_non_ascii: bool,
 }
 
 /// Where a URL's host sits, and whether it was spelled `[...]`.
@@ -1189,6 +1199,46 @@ mod tests {
         let scan = scanner(&["https"], &["docs.example.com"]);
         // The host does not parse at all, so it cannot match.
         assert!(!scan.exempts_url("https://docs%2eexample.com/"));
+        for (stage, prefix) in [
+            (
+                "https://docs.example.com!evil.test/",
+                "https://docs.example.com",
+            ),
+            (
+                "https://docs.example.com:80!evil.test/",
+                "https://docs.example.com:80",
+            ),
+            ("https://docs.example.com:pass", "https://docs.example.com"),
+        ] {
+            assert!(
+                !scan.exempts_candidate(
+                    stage,
+                    UrlSpan {
+                        start: 0,
+                        end: prefix.len(),
+                    },
+                ),
+                "an allowlisted prefix must not exempt a non-canonical authority: {stage:?}"
+            );
+        }
+        assert!(scan.exempts_url("https://docs.example.com:8080/"));
+        for (stage, prefix) in [
+            ("https://docs.example.com, then", "https://docs.example.com"),
+            ("(https://docs.example.com)", "https://docs.example.com"),
+            ("https://docs.example.com!", "https://docs.example.com"),
+        ] {
+            let start = usize::from(stage.starts_with('('));
+            assert!(
+                scan.exempts_candidate(
+                    stage,
+                    UrlSpan {
+                        start,
+                        end: start + prefix.len(),
+                    },
+                ),
+                "ordinary prose framing does not make the authority non-canonical: {stage:?}"
+            );
+        }
         // A slice that does not start with the URL is not the URL.
         assert!(!scan.exempts_url("x https://docs.example.com/"));
         assert!(!scan.exempts_url("https://docs.exa\u{200b}mple.com/"));

@@ -2853,6 +2853,36 @@ def test_url_allow_hosts_refuses_noncanonical_trailing_dots_at_token_end() -> No
         assert redactor.contains(text) is True, text
 
 
+def test_url_allow_hosts_does_not_exempt_a_prefix_of_a_non_ascii_authority() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.url("link", allow_hosts=["docs.example.com"])]
+    )
+    text = "https://docs.example.com\u200b.evil.test/secret"
+
+    # The ASCII-only scanner stops at the invisible scalar, but that scalar is
+    # inside the original authority rather than prose after an exempt URL.
+    assert redactor.scrub(text) == "***\u200b.evil.test/secret"
+    assert redactor.contains(text) is True
+
+
+def test_url_allow_hosts_does_not_exempt_a_prefix_of_a_noncanonical_authority() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.url("link", allow_hosts=["docs.example.com"])]
+    )
+    text = "https://docs.example.com!evil.test/secret"
+
+    assert redactor.scrub(text) == "***!evil.test/secret"
+    assert redactor.contains(text) is True
+
+    for honest in (
+        "https://docs.example.com, then",
+        "(https://docs.example.com)",
+        "https://docs.example.com!",
+    ):
+        assert redactor.scrub(honest) == honest
+        assert redactor.contains(honest) is False
+
+
 def test_url_allow_hosts_is_judged_on_the_original_lane_in_a_folded_scan() -> None:
     redactor = tors.CompiledRedactor(
         [{"kind": "url", "name": "link", "allow_hosts": ["docs.example.com"]}]

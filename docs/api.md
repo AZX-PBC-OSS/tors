@@ -4678,7 +4678,7 @@ deliberate. For `segment` and `kv` rules, an **exempt** match declares a
 *region* safe, so its whole span is skipped and nothing nested inside it is
 re-examined: `allow_prefixes=["/v1/"]` on a path rule exempts `/v1/file.py`
 entirely rather than redacting the `/file.py` inside it. For `builtin`, `prefix`,
-`context`, and `literals` rules, an allowlist match skips only that candidate,
+`context`, `literals`, and `url` rules, an allowlist match skips only that candidate,
 so nested candidates of the same rule remain independently judged and enumerable.
 On `log:api_key_headers` and `log:auth_headers_strict`, `allow_exact` matches
 the whole candidate atomically, while `allow_prefixes` splits bare comma-OWS
@@ -4973,7 +4973,7 @@ previous stage's *output*, and within a stage:
 3. apply `allow_exact`/`allow_prefixes` (to a `kv` value, otherwise to the
    whole match, with `allow_prefixes` splitting bare comma-OWS list elements
    on `log:api_key_headers` and `log:auth_headers_strict` when a prefix
-   matches from the candidate's start);
+   matches from the candidate's start) and a `url` rule's `allow_hosts`;
 4. apply the rule's validator;
 5. resolve overlaps — highest `priority`, then longest original span,
    then earliest start, then lowest rule index;
@@ -5391,7 +5391,7 @@ validator runs against the capture in the lane the candidate was found in
 match), so a join the fold makes cannot defeat a checksum. Both run during
 enumeration, with the same consumption rules as a direct scan: an exempt
 `segment` or `kv` region is skipped whole, an allowlist hit on a `builtin`,
-`prefix`, `context`, or `literals` rule skips only that candidate so nested
+`prefix`, `context`, `literals`, or `url` rule skips only that candidate so nested
 candidates of the same rule
 remain enumerable, and a validator-rejected match does not hide a valid
 overlapping match. The exemption is **per lane**: an exempt folded `segment`
@@ -5438,7 +5438,7 @@ predicate**: `True` as soon as one candidate survives the allowlist and
 validator filters, `False` otherwise. It answers without splicing, and it
 is `contains`'s answer extended by the fold, never narrowed by it. It is
 cheaper than `scrub_folded`: no splice, no offset tables unless a rule
-declares an allowlist, and a raw match answers before the folded lane runs,
+declares an allowlist or URL host exemptions, and a raw match answers before the folded lane runs,
 though a clean input that the fold does mutate pays both scans. Parity with
 `scrub_folded` is exact, not a text difference: a rule whose replacement
 reproduces its match still answers `True`, and a candidate whose validator
