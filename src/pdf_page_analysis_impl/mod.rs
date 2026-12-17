@@ -15,13 +15,22 @@
 //! frame each run reads in. Everything below measures columns in that frame,
 //! which is why a page declared `/Rotate 90` and a page of sideways runs are
 //! the same problem here.
+//!
+//! [`tables`] owns the one rule that is about a block rather than the whole
+//! page: a page can stack prose and several tables whose column schemas have
+//! nothing to do with each other, and a table cell can wrap onto several lines
+//! while the values beside it stay on one. The column rules below read a block
+//! exactly as they read a page, so a block of prose verifies the same way it
+//! always did.
 
 mod frames;
+mod tables;
 
 use std::collections::BTreeMap;
 
 pub(crate) use frames::rotate_box_forward;
 use frames::{DisplayBox, DisplayFrame, SpanProjection, project_span};
+use tables::{BandFlow, detect_band_flow};
 
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
@@ -235,9 +244,9 @@ pub(crate) fn ungated_fragmentation_falsely_scanned(
 /// run at a non-cardinal content angle, a mirrored or vertically written
 /// non-furniture run, non-finite or degenerate geometry, a page below the
 /// evidence floor, more than one substantial orientation frame, overlapping
-/// orientation frames, or a candidate gutter whose two-column evidence does not
-/// hold and which is not a confirmed single-column rail or marker column (see
-/// `analyze_page_spans`'s
+/// orientation frames, a candidate gutter whose two-column evidence does not
+/// hold and which is not a confirmed single-column rail or marker column, or a
+/// multi-column block that no table rule verifies (see `analyze_page_spans`'s
 /// rule set).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -259,9 +268,9 @@ pub struct ColumnLayout {
     /// How far the two columns' vertical extents overlap, clamped to
     /// `[0.0, 1.0]`: `Some` exactly when `column_count == 2`.
     pub vertical_overlap_ratio: Option<f32>,
-    /// The share of the page's alphabetic scalars sitting on crossing (banner)
-    /// rows or in minor orientation frames, `[0.0, 1.0]`: `Some` exactly when
-    /// `column_count == 2`.
+    /// The share of the page's alphabetic scalars outside the two body flows,
+    /// including crossing rows, table bands, and minor orientation frames,
+    /// `[0.0, 1.0]`: `Some` exactly when `column_count == 2`.
     pub crossing_ratio: Option<f32>,
 }
 
@@ -318,6 +327,9 @@ enum LineFlow {
     /// A full-width band between body flows. The heading rule applies, but the
     /// line has no column margins, indents, or list rules of its own.
     Crossing,
+    /// A line of a reconstructed table record: soft wraps inside the record,
+    /// and no prose heading, margin, indent, or list rules at all.
+    Table,
     /// Rows of a minor orientation frame: no paragraph rules apply.
     Minor,
     /// Page furniture, off-page ink, or an unattached separator after the
@@ -373,7 +385,7 @@ impl VisualLine {
     fn column(&self) -> Option<u8> {
         match self.flow {
             LineFlow::Body(column) => Some(column),
-            LineFlow::Crossing | LineFlow::Minor | LineFlow::Tail => None,
+            LineFlow::Crossing | LineFlow::Table | LineFlow::Minor | LineFlow::Tail => None,
         }
     }
 }
@@ -446,11 +458,18 @@ pub(crate) struct PdfPageFrame {
 /// non-furniture run at a non-cardinal content angle, a mirrored or vertically
 /// written non-furniture run, non-finite or degenerate geometry, fewer than
 /// [`MIN_ELIGIBLE_SPANS`] body spans, fewer than [`MIN_VISUAL_ROWS`] visual
-/// rows, a page narrower than [`MIN_CONTENT_WIDTH_PT`], more than one corridor
-/// (a grid or 3+ columns), more than one substantial orientation frame,
-/// orientation frames overlapping in both axes, a sideways two-column flow, or
-/// one corridor whose two-column evidence fails and which
-/// is not a confirmed single-column rail or marker column.
+/// rows, a page narrower than [`MIN_CONTENT_WIDTH_PT`], more than one
+/// substantial orientation frame, orientation frames overlapping in both axes,
+/// a sideways two-column flow, one corridor whose two-column evidence fails and
+/// which is not a confirmed single-column rail or marker column, an ambiguous
+/// wrapped table alignment, or a multi-column block that no table rule verifies.
+///
+/// A page that stacks several blocks of differing column schemas is read band by
+/// band: each band is verified by these same rules, a table's wrapped cells are
+/// rebuilt into whole records, and prose the band rules cannot judge is left to
+/// the whole-page rules, which answer for it exactly as they did before bands
+/// existed. A page carrying a table-shaped block that no rule verifies, or a
+/// table beside text whose place among the bands is unknown, declines.
 pub(crate) fn analyze_page_spans(
     frame: &PdfPageFrame,
     spans: &[SpanInput<'_>],
@@ -467,12 +486,12 @@ pub(crate) fn analyze_page_spans(
 /// back to the engine's own text assembly, which is exactly `Raw` mode's answer.
 ///
 /// The text follows the detection's lines: soft wraps are `\n`, block breaks
-/// (column and orientation-frame boundaries, and vertical gaps wider than the
-/// column's own pitch) are `\n\n`, and there is no leading or trailing blank
-/// line. Every span carrying word characters is emitted exactly once, so a
-/// caller loses no word to the reordering. Classified artifacts and wholly
-/// off-page ink keep the words they carry and read last, in engine order; a
-/// whitespace-only run joins the line it sits on as the producer's separator,
+/// (column, table-record, and orientation-frame boundaries, and vertical gaps
+/// wider than the column's own pitch) are `\n\n`, and there is no leading or
+/// trailing blank line. Every span carrying word characters is emitted exactly
+/// once, so a caller loses no word to the reordering. Classified artifacts and
+/// wholly off-page ink keep the words they carry and read last, in engine order;
+/// a whitespace-only run joins the line it sits on as the producer's separator,
 /// and one that sits on no line tails the page the same way.
 ///
 /// The separator between two runs on one line is the producer's own where it
@@ -623,7 +642,7 @@ fn detect_page_geometry(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option
         .map(|span| span.alpha_chars)
         .sum();
     let minor_rows: usize = orientation.iter().map(|frame| frame.rows.len()).sum();
-    let flow = detect_primary_flow(&primary, body_font_size, minor_alpha)?;
+    let flow = detect_primary_flow(&primary, spans, body_font_size, minor_alpha)?;
     let mut columns = render_space_columns(
         flow.columns,
         primary.display_rotation,
@@ -802,11 +821,23 @@ struct PrimaryFlow {
 }
 
 /// Run the column rules over the frame the page's text lives in.
+///
+/// The frame's rows are decomposed into vertical bands first, so a top
+/// two-column block cannot swallow a table stacked below it. A page with no
+/// table and no table-shaped block that failed to verify falls through to the
+/// whole-page rules below, which then answer exactly as they did before band
+/// decomposition existed.
 fn detect_primary_flow(
     frame: &OrientationFrame,
+    spans: &[SpanInput<'_>],
     body_font_size: f32,
     minor_alpha: usize,
 ) -> Option<PrimaryFlow> {
+    match detect_band_flow(frame, spans, body_font_size, minor_alpha) {
+        BandFlow::Bands(flow) => return Some(flow),
+        BandFlow::Decline => return None,
+        BandFlow::WholePage => {}
+    }
     // The reading frame's own visible box: for upright text it is the page's
     // visible box verbatim, and for a turned frame it is that box seen through
     // the turn, which is what every threshold below is measured against.
@@ -4483,37 +4514,9 @@ mod tests {
         );
     }
 
-    /// The raw box a producer emits for a run that must read at `local` when
-    /// its content is drawn at `content_rotation` on a page declared
-    /// `page_rotation`. It is the inverse of the documented projection, so a
-    /// fixture can state the reading layout it wants and let the page geometry
-    /// place the run.
-    fn emitted_box(
-        local: (f32, f32, f32, f32),
-        visible: (f32, f32),
-        page_rotation: i32,
-        content_rotation: i32,
-    ) -> (f32, f32, f32, f32) {
-        let quarter = |extent: (f32, f32), rotation: i32| match rotation {
-            90 | 270 => (extent.1, extent.0),
-            _ => extent,
-        };
-        let display_extent = quarter(visible, page_rotation);
-        let display_rotation = (content_rotation - page_rotation).rem_euclid(360);
-        let local_extent = quarter(display_extent, display_rotation);
-        // The turn back out of each rotated frame, each in the extents that
-        // frame has. `rotate_box_forward` is its own inverse this way.
-        let display =
-            super::rotate_box_forward(local, local_extent, (360 - display_rotation) % 360);
-        let hull = super::rotate_box_forward(display, display_extent, (360 - page_rotation) % 360);
-        let (x, y, width, height) = hull;
-        match content_rotation {
-            90 => (x + width, y, height, width),
-            180 => (x + width, y + height, width, height),
-            270 => (x, y + height, height, width),
-            _ => hull,
-        }
-    }
+    /// The inverse projection the rotated fixtures place their runs with: a
+    /// fixture states where a run must read, not where it is drawn.
+    use super::frames::emitted_box;
 
     #[test]
     fn every_cardinal_page_and_content_pair_reads_a_one_flow_page() {

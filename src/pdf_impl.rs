@@ -18081,6 +18081,119 @@ mod tests {
         );
     }
 
+    /// A three-column table whose first description wraps onto a second line.
+    fn wrapped_table_content(sideways: bool) -> String {
+        let rows: [&[(&str, i32)]; 6] = [
+            &[
+                ("HVAC Rooftop Unit Replacement and", 50),
+                ("12,500", 340),
+                ("$450,000", 420),
+            ],
+            &[("Controls Upgrade Phase 2", 50)],
+            &[
+                ("Window resealing and glazing works", 50),
+                ("3,200", 340),
+                ("$180,000", 420),
+            ],
+            &[
+                ("Lobby millwork refinishing works", 50),
+                ("1,800", 340),
+                ("$96,000", 420),
+            ],
+            &[
+                ("Roof drainage improvement works", 50),
+                ("900", 340),
+                ("$9,000", 420),
+            ],
+            &[
+                ("Gutter and downpipe renewal works", 50),
+                ("2,400", 340),
+                ("$12,000", 420),
+            ],
+        ];
+        let mut content = String::new();
+        for (row, cells) in rows.iter().enumerate() {
+            let baseline = 500 - 12 * row as i32;
+            for (text, x) in cells.iter() {
+                if sideways {
+                    content.push_str(&format!(
+                        "BT /F1 10 Tf 0 1 -1 0 {} {x} Tm ({text}) Tj ET\n",
+                        612 - baseline
+                    ));
+                } else {
+                    content.push_str(&format!("BT /F1 10 Tf {x} {baseline} Td ({text}) Tj ET\n"));
+                }
+            }
+        }
+        content
+    }
+
+    #[test]
+    fn visual_layout_rebuilds_a_wrapped_table_record() {
+        // The description's two lines are one record, and the quantities and
+        // prices close it rather than separating it.
+        let bytes = layout_pdf(&wrapped_table_content(false), "");
+
+        let analyzed = page_layout_with_analysis(bytes.clone(), None, None, "pdf")
+            .expect("the fixture analyzes")
+            .remove(0);
+        let columns = analyzed.columns.expect("the fixture is a table page");
+        assert_eq!(columns.column_count, 1);
+        assert_eq!(columns.gutter, None);
+        assert_eq!(
+            columns.left_line_count, 6,
+            "five records, one of them two lines"
+        );
+
+        let expected = "HVAC Rooftop Unit Replacement and\n\
+                        Controls Upgrade Phase 2 12,500 $450,000\n\n\
+                        Window resealing and glazing works 3,200 $180,000\n\n\
+                        Lobby millwork refinishing works 1,800 $96,000\n\n\
+                        Roof drainage improvement works 900 $9,000\n\n\
+                        Gutter and downpipe renewal works 2,400 $12,000";
+        assert_eq!(page_text_in(bytes.clone(), PdfTextLayout::Visual), expected);
+        assert_eq!(
+            page_text_in(bytes, PdfTextLayout::Paragraphs),
+            expected,
+            "table records take no prose heading, indent, or list rules"
+        );
+    }
+
+    #[test]
+    fn sideways_wrapped_tables_read_through_every_page_turn() {
+        let upright = layout_pdf(&wrapped_table_content(false), "");
+        let expected = page_text_in(upright, PdfTextLayout::Visual);
+        for extras in ["", "/Rotate 90", "/Rotate 180", "/Rotate 270"] {
+            let bytes = layout_pdf(&wrapped_table_content(true), extras);
+            let analyzed = page_layout_with_analysis(bytes.clone(), None, None, "pdf")
+                .unwrap_or_else(|error| panic!("{extras}: layout failed: {error}"))
+                .remove(0);
+            let columns = analyzed
+                .columns
+                .unwrap_or_else(|| panic!("{extras}: the sideways table analyzes"));
+            assert_eq!(columns.column_count, 1, "{extras}");
+            assert_eq!(columns.gutter, None, "{extras}");
+            assert_eq!(columns.left_line_count, 6, "{extras}");
+            let mut order = analyzed.visual_order.expect("an order for the table");
+            order.sort_unstable();
+            assert_eq!(
+                order,
+                (0..analyzed.layout.spans.len()).collect::<Vec<_>>(),
+                "{extras}: every span appears exactly once"
+            );
+            assert_eq!(
+                page_text_in(bytes.clone(), PdfTextLayout::Visual),
+                expected,
+                "{extras}"
+            );
+            assert_eq!(
+                page_text_in(bytes, PdfTextLayout::Paragraphs),
+                expected,
+                "{extras}"
+            );
+        }
+    }
+
     #[test]
     fn visual_layout_separates_runs_across_a_font_change() {
         // Helvetica's 10 pt `Hel` is 15 pt wide. The Times run starts 1.2 pt

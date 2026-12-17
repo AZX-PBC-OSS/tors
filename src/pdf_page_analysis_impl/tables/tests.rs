@@ -1,0 +1,1309 @@
+//! Behavioural tests for banded reading order and table record reconstruction,
+//! plus the bounded column-union contract.
+
+use super::super::MAX_CROSSING_RATIO;
+use super::super::frames::emitted_box;
+use super::super::{
+    PdfPageFrame, SpanInput, analyze_page_spans, render_paragraph_page_text,
+    render_visual_page_text,
+};
+use super::{MAX_TABLE_COLUMNS, merge_columns};
+
+/// A Letter page frame: 612 x 792 pt, upright.
+const LETTER: PdfPageFrame = PdfPageFrame {
+    visible: (0.0, 0.0, 612.0, 792.0),
+    rotation: 0,
+};
+
+const BODY_FONT_PT: f32 = 10.0;
+
+/// The table's three columns: a description, a quantity, and a price, each
+/// separated by a gutter well over the 8 pt table floor.
+const DESCRIPTION_X: f32 = 50.0;
+const DESCRIPTION_WIDTH: f32 = 250.0;
+const QUANTITY_X: f32 = 340.0;
+const PRICE_X: f32 = 420.0;
+
+/// Six descriptions: long enough that the description column is a column of
+/// prose, and distinct enough that a misordered record is visible.
+const DESC_A: &str = "HVAC Rooftop Unit Replacement and";
+const DESC_B: &str = "Controls Upgrade (Phase 2)";
+const DESC_C: &str = "Window resealing and glazing works";
+const DESC_D: &str = "Lobby millwork refinishing works";
+const DESC_E: &str = "Roof drainage improvement works";
+const DESC_F: &str = "Gutter and downpipe renewal works";
+
+/// One upright run at `x`, baseline `y`, `width` wide.
+fn run(text: &'static str, x: f32, y: f32, width: f32) -> SpanInput<'static> {
+    SpanInput {
+        text,
+        font_name: "Helvetica",
+        bbox: (x, y, width, BODY_FONT_PT),
+        font_size: BODY_FONT_PT,
+        is_bold: false,
+        is_italic: false,
+        rotation_degrees: 0.0,
+        is_mirrored: false,
+        is_furniture: false,
+        wmode: 0,
+    }
+}
+
+/// One table row: each cell is a run at its own column.
+fn table_row(y: f32, cells: &[(&'static str, f32, f32)]) -> Vec<SpanInput<'static>> {
+    cells
+        .iter()
+        .map(|&(text, x, width)| run(text, x, y, width))
+        .collect()
+}
+
+/// A description-only row: a wrapped cell's continuation, or a subheader.
+fn description(text: &'static str, y: f32) -> Vec<SpanInput<'static>> {
+    table_row(y, &[(text, DESCRIPTION_X, DESCRIPTION_WIDTH)])
+}
+
+/// One complete record on its own row.
+fn record(
+    text: &'static str,
+    quantity: &'static str,
+    price: &'static str,
+    y: f32,
+) -> Vec<SpanInput<'static>> {
+    table_row(
+        y,
+        &[
+            (text, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            (quantity, QUANTITY_X, 45.0),
+            (price, PRICE_X, 70.0),
+        ],
+    )
+}
+
+/// Assert `order` visits every span index exactly once.
+fn assert_full_permutation(order: &[usize], span_count: usize) {
+    assert_eq!(order.len(), span_count, "every span appears exactly once");
+    let mut seen = vec![false; span_count];
+    for &index in order {
+        assert!(index < span_count, "index {index} out of range");
+        assert!(!seen[index], "index {index} appears twice");
+        seen[index] = true;
+    }
+}
+
+/// `rows` rows of two-column prose at 12 pt pitch from `top`.
+fn two_column_prose(rows: usize, top: f32) -> Vec<SpanInput<'static>> {
+    let mut spans = Vec::new();
+    for row in 0..rows {
+        let y = top - 12.0 * row as f32;
+        spans.push(run("quarterly engineering report", 50.0, y, 200.0));
+        spans.push(run("quarterly engineering report", 320.0, y, 200.0));
+    }
+    spans
+}
+
+/// A three-column table whose first record wraps onto a second line, with the
+/// values on the record's first line (a top-aligned wrapped description).
+fn wrapped_table_top_aligned() -> Vec<SpanInput<'static>> {
+    let mut spans = record(DESC_A, "12,500", "$450,000", 700.0);
+    spans.extend(description(DESC_B, 688.0));
+    spans.extend(record(DESC_C, "3,200", "$180,000", 676.0));
+    spans.extend(record(DESC_D, "1,800", "$96,000", 664.0));
+    spans.extend(record(DESC_E, "900", "$9,000", 652.0));
+    spans.extend(record(DESC_F, "2,400", "$12,000", 640.0));
+    spans
+}
+
+/// The same table drawn at 90 degrees on an upright page. A sideways reading
+/// frame is 792 pt wide and 612 pt tall, so the records sit 200 pt lower than
+/// they do upright and stay inside that height.
+fn sideways_table() -> Vec<SpanInput<'static>> {
+    wrapped_table_top_aligned()
+        .iter()
+        .map(|span| {
+            let (x, y, width, height) = span.bbox;
+            SpanInput {
+                bbox: emitted_box((x, y - 200.0, width, height), (612.0, 792.0), 0, 90),
+                rotation_degrees: 90.0,
+                ..*span
+            }
+        })
+        .collect()
+}
+
+/// `count` complete records at 12 pt pitch from `top`, one per description.
+fn stacked_records(top: f32, count: usize) -> Vec<SpanInput<'static>> {
+    [
+        (DESC_A, "12,500", "$450,000"),
+        (DESC_B, "3,200", "$180,000"),
+        (DESC_C, "1,800", "$96,000"),
+        (DESC_D, "900", "$9,000"),
+        (DESC_E, "2,400", "$12,000"),
+    ]
+    .into_iter()
+    .take(count)
+    .enumerate()
+    .flat_map(|(row, (text, quantity, price))| {
+        record(text, quantity, price, top - 12.0 * row as f32)
+    })
+    .collect()
+}
+
+#[test]
+fn a_top_aligned_wrapped_description_reads_as_one_record_with_its_values() {
+    let spans = wrapped_table_top_aligned();
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("a wrapped table page");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_eq!(analysis.columns.gutter, None);
+    assert_eq!(
+        analysis.columns.left_line_count, 6,
+        "five records, one of them two lines tall"
+    );
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        analysis.visual_order,
+        vec![0, 3, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        "the wrapped cell's second line stays inside the record, before its values"
+    );
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "HVAC Rooftop Unit Replacement and\n\
+             Controls Upgrade (Phase 2) 12,500 $450,000\n\n\
+             Window resealing and glazing works 3,200 $180,000\n\n\
+             Lobby millwork refinishing works 1,800 $96,000\n\n\
+             Roof drainage improvement works 900 $9,000\n\n\
+             Gutter and downpipe renewal works 2,400 $12,000"
+        ),
+        "the description wraps, and its values close the record"
+    );
+}
+
+#[test]
+fn a_bottom_aligned_wrapped_description_reads_the_same_way() {
+    let mut spans = description(DESC_A, 700.0);
+    spans.extend(record(DESC_B, "12,500", "$450,000", 688.0));
+    spans.extend(record(DESC_C, "3,200", "$180,000", 676.0));
+    spans.extend(record(DESC_D, "1,800", "$96,000", 664.0));
+    spans.extend(record(DESC_E, "900", "$9,000", 652.0));
+    spans.extend(record(DESC_F, "2,400", "$12,000", 640.0));
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("a wrapped table page");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "HVAC Rooftop Unit Replacement and\n\
+             Controls Upgrade (Phase 2) 12,500 $450,000\n\n\
+             Window resealing and glazing works 3,200 $180,000\n\n\
+             Lobby millwork refinishing works 1,800 $96,000\n\n\
+             Roof drainage improvement works 900 $9,000\n\n\
+             Gutter and downpipe renewal works 2,400 $12,000"
+        ),
+        "a bottom-aligned record renders like a top-aligned one"
+    );
+}
+
+#[test]
+fn a_middle_aligned_wrapped_description_reads_the_same_way() {
+    // Two three-line records with a gap wider than their own leading between
+    // them: the gap is what tells the records apart when the values sit on the
+    // middle line.
+    let mut spans = description(DESC_A, 700.0);
+    spans.extend(record(DESC_B, "18,400", "$230,000", 688.0));
+    spans.extend(description(DESC_C, 676.0));
+    spans.extend(description(DESC_D, 648.0));
+    spans.extend(record(DESC_E, "3,200", "$41,000", 636.0));
+    spans.extend(description(DESC_F, 624.0));
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("a wrapped table page");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "HVAC Rooftop Unit Replacement and\n\
+             Controls Upgrade (Phase 2)\n\
+             Window resealing and glazing works 18,400 $230,000\n\n\
+             Lobby millwork refinishing works\n\
+             Roof drainage improvement works\n\
+             Gutter and downpipe renewal works 3,200 $41,000"
+        ),
+        "the record's own lines stay soft wraps whatever line its values sit on"
+    );
+}
+
+#[test]
+fn several_wrapped_columns_read_column_by_column() {
+    // The description wraps onto two lines and so does the note column beside
+    // it, with the quantity column carrying one value per record.
+    let mut spans = Vec::new();
+    spans.extend(table_row(
+        700.0,
+        &[
+            (DESC_A, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("Phase one", 330.0, 70.0),
+            ("12,500", 440.0, 45.0),
+        ],
+    ));
+    spans.extend(table_row(
+        688.0,
+        &[
+            (DESC_B, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("of the works", 330.0, 70.0),
+        ],
+    ));
+    spans.extend(table_row(
+        676.0,
+        &[
+            (DESC_C, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("Phase two", 330.0, 70.0),
+            ("3,200", 440.0, 35.0),
+        ],
+    ));
+    spans.extend(table_row(
+        664.0,
+        &[
+            (DESC_D, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("Phase three", 330.0, 70.0),
+            ("1,800", 440.0, 35.0),
+        ],
+    ));
+    spans.extend(table_row(
+        652.0,
+        &[
+            (DESC_E, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("Phase four", 330.0, 70.0),
+            ("900", 440.0, 35.0),
+        ],
+    ));
+    spans.extend(table_row(
+        640.0,
+        &[
+            (DESC_F, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("Phase five", 330.0, 70.0),
+            ("2,400", 440.0, 40.0),
+        ],
+    ));
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("a wrapped table page");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "HVAC Rooftop Unit Replacement and\n\
+             Controls Upgrade (Phase 2)\n\
+             Phase one\n\
+             of the works 12,500\n\n\
+             Window resealing and glazing works Phase two 3,200\n\n\
+             Lobby millwork refinishing works Phase three 1,800\n\n\
+             Roof drainage improvement works Phase four 900\n\n\
+             Gutter and downpipe renewal works Phase five 2,400"
+        ),
+        "each wrapped column keeps its own lines, and the trailing value joins the last"
+    );
+}
+
+#[test]
+fn a_blank_middle_cell_is_its_own_record_not_a_continuation() {
+    // Rows that leave the quantity empty still carry a price of their own, so
+    // each is a record rather than another line of the record above it.
+    let mut spans = record(DESC_A, "12,500", "$450,000", 700.0);
+    spans.extend(table_row(
+        688.0,
+        &[
+            (DESC_C, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("$180,000", PRICE_X, 70.0),
+        ],
+    ));
+    spans.extend(record(DESC_D, "1,800", "$96,000", 676.0));
+    spans.extend(record(DESC_E, "900", "$9,000", 664.0));
+    spans.extend(record(DESC_F, "2,400", "$12,000", 652.0));
+    spans.extend(record(DESC_B, "700", "$5,000", 640.0));
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("a table page");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        analysis.visual_order,
+        (0..spans.len()).collect::<Vec<usize>>(),
+        "every row is its own record, read left to right"
+    );
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "HVAC Rooftop Unit Replacement and 12,500 $450,000\n\n\
+             Window resealing and glazing works $180,000\n\n\
+             Lobby millwork refinishing works 1,800 $96,000\n\n\
+             Roof drainage improvement works 900 $9,000\n\n\
+             Gutter and downpipe renewal works 2,400 $12,000\n\n\
+             Controls Upgrade (Phase 2) 700 $5,000"
+        ),
+        "a row with a value of its own opens a record"
+    );
+}
+
+#[test]
+fn a_bold_section_subheader_opens_its_own_record() {
+    let mut spans = record(DESC_A, "1,200", "$10,000", 700.0);
+    spans.push(SpanInput {
+        is_bold: true,
+        ..run("Fascia repairs", DESCRIPTION_X, 688.0, 120.0)
+    });
+    spans.extend(record(DESC_C, "800", "$6,000", 676.0));
+    spans.extend(record(DESC_D, "2,400", "$12,000", 664.0));
+    spans.extend(record(DESC_E, "900", "$9,000", 652.0));
+    spans.extend(record(DESC_F, "2,000", "$11,000", 640.0));
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("a table page");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "HVAC Rooftop Unit Replacement and 1,200 $10,000\n\n\
+             Fascia repairs\n\n\
+             Window resealing and glazing works 800 $6,000\n\n\
+             Lobby millwork refinishing works 2,400 $12,000\n\n\
+             Roof drainage improvement works 900 $9,000\n\n\
+             Gutter and downpipe renewal works 2,000 $11,000"
+        ),
+        "the subheader keeps its own record instead of joining the description above it"
+    );
+}
+
+#[test]
+fn every_continuation_style_dimension_can_open_a_subheader_record() {
+    for (label, font_name, font_size, is_italic) in [
+        ("font name", "Times", BODY_FONT_PT, false),
+        ("font size bucket", "Helvetica", BODY_FONT_PT + 0.5, false),
+        ("italic", "Helvetica", BODY_FONT_PT, true),
+    ] {
+        let mut spans = record(DESC_A, "1,200", "$10,000", 700.0);
+        spans.push(SpanInput {
+            font_name,
+            font_size,
+            is_italic,
+            ..run("Fascia repairs", DESCRIPTION_X, 688.0, 120.0)
+        });
+        spans.extend(record(DESC_C, "800", "$6,000", 676.0));
+        spans.extend(record(DESC_D, "2,400", "$12,000", 664.0));
+        spans.extend(record(DESC_E, "900", "$9,000", 652.0));
+        spans.extend(record(DESC_F, "2,000", "$11,000", 640.0));
+
+        let analysis = analyze_page_spans(&LETTER, &spans)
+            .unwrap_or_else(|| panic!("{label}: the table reads"));
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        assert_eq!(
+            render_visual_page_text(&LETTER, &spans).as_deref(),
+            Some(
+                "HVAC Rooftop Unit Replacement and 1,200 $10,000\n\n\
+                 Fascia repairs\n\n\
+                 Window resealing and glazing works 800 $6,000\n\n\
+                 Lobby millwork refinishing works 2,400 $12,000\n\n\
+                 Roof drainage improvement works 900 $9,000\n\n\
+                 Gutter and downpipe renewal works 2,000 $11,000"
+            ),
+            "{label}: the subheader stays outside the preceding record"
+        );
+    }
+}
+
+#[test]
+fn one_interior_value_row_without_region_evidence_declines() {
+    // A single value-bearing row in an otherwise uniform run does not prove
+    // that every description above and below it belongs to one record. There
+    // are no region gaps or boundary alignments to rule out blank-value
+    // records and sub-items, so the ownership guess must fail closed.
+    let mut spans = description(DESC_A, 700.0);
+    spans.extend(record(DESC_B, "12,500", "$450,000", 688.0));
+    spans.extend(description(DESC_C, 676.0));
+    spans.extend(description(DESC_D, 664.0));
+    spans.extend(description(DESC_E, 652.0));
+    spans.extend(description(DESC_F, 640.0));
+
+    assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn a_uniform_pitch_table_with_no_alignment_evidence_declines() {
+    // Continuations on both ends of a uniformly leaded region: nothing says
+    // which record owns them, so the page declines rather than guessing.
+    let mut spans = description(DESC_A, 700.0);
+    spans.extend(record(DESC_B, "12,500", "$450,000", 688.0));
+    spans.extend(description(DESC_C, 676.0));
+    spans.extend(record(DESC_D, "3,200", "$180,000", 664.0));
+    spans.extend(description(DESC_E, 652.0));
+    spans.extend(description(DESC_F, 640.0));
+
+    assert_eq!(
+        analyze_page_spans(&LETTER, &spans),
+        None,
+        "the continuation rows have no alignment evidence"
+    );
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn a_row_wider_than_the_column_cap_declines_the_whole_page() {
+    // Seventeen coarse columns: a grid, not a table, so the page declines
+    // rather than publishing a schema it cannot hold.
+    let grid = |columns: usize| {
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            for column in 0..columns {
+                let text = if column == 0 { "area" } else { "1" };
+                spans.push(run(text, 20.0 + 34.0 * column as f32, y, 20.0));
+            }
+        }
+        spans
+    };
+    let over_cap = grid(17);
+    assert_eq!(analyze_page_spans(&LETTER, &over_cap), None);
+    assert_eq!(render_visual_page_text(&LETTER, &over_cap), None);
+
+    // Sixteen columns is still inside the cap: the same grid is a schedule of
+    // short cells rather than a refusal.
+    let inside_cap = grid(16);
+    let analysis = analyze_page_spans(&LETTER, &inside_cap).expect("a sixteen-column schedule");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_full_permutation(&analysis.visual_order, inside_cap.len());
+}
+
+#[test]
+fn stacked_tables_of_different_column_counts_read_top_to_bottom() {
+    let mut spans = Vec::new();
+    // Three full-width prose rows above the first table.
+    for row in 0..3 {
+        spans.push(run(
+            "quarterly engineering report covering the whole program",
+            50.0,
+            740.0 - 12.0 * row as f32,
+            468.0,
+        ));
+    }
+    spans.extend(record(DESC_A, "12,500", "$450,000", 690.0));
+    spans.extend(record(DESC_C, "3,200", "$180,000", 678.0));
+    spans.extend(record(DESC_D, "1,800", "$96,000", 666.0));
+    // A heading of its own between the two tables.
+    spans.push(SpanInput {
+        font_size: 14.0,
+        ..run("Schedule two", 50.0, 620.0, 120.0)
+    });
+    // Four columns this time: a different schema, a different band.
+    for (row, (text, quantity, price, month)) in [
+        (DESC_A, "12,500", "$450,000", "March"),
+        (DESC_C, "3,200", "$180,000", "April"),
+        (DESC_D, "1,800", "$96,000", "May"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        spans.extend(table_row(
+            570.0 - 12.0 * row as f32,
+            &[
+                (text, DESCRIPTION_X, 200.0),
+                (quantity, 300.0, 45.0),
+                (price, 380.0, 70.0),
+                (month, 480.0, 40.0),
+            ],
+        ));
+    }
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("a stacked table page");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_eq!(analysis.columns.gutter, None);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "quarterly engineering report covering the whole program\n\
+             quarterly engineering report covering the whole program\n\
+             quarterly engineering report covering the whole program\n\n\
+             HVAC Rooftop Unit Replacement and 12,500 $450,000\n\n\
+             Window resealing and glazing works 3,200 $180,000\n\n\
+             Lobby millwork refinishing works 1,800 $96,000\n\n\
+             Schedule two\n\n\
+             HVAC Rooftop Unit Replacement and 12,500 $450,000 March\n\n\
+             Window resealing and glazing works 3,200 $180,000 April\n\n\
+             Lobby millwork refinishing works 1,800 $96,000 May"
+        ),
+        "the second table keeps its own columns and its own place below the first"
+    );
+    assert_eq!(
+        analysis.columns.left_line_count, 10,
+        "three prose rows, three records, the heading, and three more records"
+    );
+}
+
+#[test]
+fn a_wrapped_description_after_a_serial_column_keeps_the_serial_on_the_first_line() {
+    // A numbered table: the serial column precedes the description, so the
+    // wrapped record opens with the serial and closes with its values.
+    let mut spans = Vec::new();
+    for (row, (serial, text, quantity, price)) in [
+        ("1", DESC_A, "12,500", "$450,000"),
+        ("", DESC_B, "", ""),
+        ("2", DESC_C, "3,200", "$180,000"),
+        ("3", DESC_D, "1,800", "$96,000"),
+        ("4", DESC_E, "900", "$9,000"),
+        ("5", DESC_F, "2,400", "$12,000"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = 700.0 - 12.0 * row as f32;
+        let mut cells: Vec<(&'static str, f32, f32)> = Vec::new();
+        if !serial.is_empty() {
+            cells.push((serial, 50.0, 12.0));
+        }
+        cells.push((text, 100.0, DESCRIPTION_WIDTH));
+        if !quantity.is_empty() {
+            cells.push((quantity, 390.0, 40.0));
+        }
+        if !price.is_empty() {
+            cells.push((price, 460.0, 70.0));
+        }
+        spans.extend(table_row(y, &cells));
+    }
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("a numbered table page");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "1 HVAC Rooftop Unit Replacement and\n\
+             Controls Upgrade (Phase 2) 12,500 $450,000\n\n\
+             2 Window resealing and glazing works 3,200 $180,000\n\n\
+             3 Lobby millwork refinishing works 1,800 $96,000\n\n\
+             4 Roof drainage improvement works 900 $9,000\n\n\
+             5 Gutter and downpipe renewal works 2,400 $12,000"
+        ),
+        "the serial opens the record and the values close it"
+    );
+}
+
+#[test]
+fn a_blank_serial_cell_in_the_first_row_keeps_the_table_readable() {
+    // The first row leaves the serial blank. Later rows open that leftmost
+    // column without moving the description or either value corridor.
+    let mut spans = Vec::new();
+    for (row, (serial, text, quantity, price)) in [
+        ("", DESC_A, "12,500", "$450,000"),
+        ("2", DESC_C, "3,200", "$180,000"),
+        ("3", DESC_D, "1,800", "$96,000"),
+        ("4", DESC_E, "900", "$9,000"),
+        ("5", DESC_F, "2,400", "$12,000"),
+        ("6", DESC_B, "700", "$5,000"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = 700.0 - 12.0 * row as f32;
+        let mut cells: Vec<(&'static str, f32, f32)> = Vec::new();
+        if !serial.is_empty() {
+            cells.push((serial, 50.0, 12.0));
+        }
+        cells.push((text, 100.0, DESCRIPTION_WIDTH));
+        cells.push((quantity, 390.0, 40.0));
+        cells.push((price, 460.0, 70.0));
+        spans.extend(table_row(y, &cells));
+    }
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("the numbered table reads");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "HVAC Rooftop Unit Replacement and 12,500 $450,000\n\n\
+             2 Window resealing and glazing works 3,200 $180,000\n\n\
+             3 Lobby millwork refinishing works 1,800 $96,000\n\n\
+             4 Roof drainage improvement works 900 $9,000\n\n\
+             5 Gutter and downpipe renewal works 2,400 $12,000\n\n\
+             6 Controls Upgrade (Phase 2) 700 $5,000"
+        ),
+        "the blank serial stays blank and every later serial keeps its own row"
+    );
+}
+
+#[test]
+fn a_two_row_banner_inside_a_two_column_article_keeps_the_article() {
+    // A short two-column block above a two-row section banner: the block is a
+    // fragment of the article, not a block of its own, so the page is read by
+    // the whole-page rules its columns were always read by.
+    let mut spans = two_column_prose(2, 700.0);
+    for (baseline, text) in [
+        (674.0, "a section banner wrapped onto the"),
+        (662.0, "second of its two rows"),
+    ] {
+        spans.push(run(text, 50.0, baseline, 420.0));
+    }
+    spans.extend(two_column_prose(4, 640.0));
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("a two-column article");
+    assert_eq!(analysis.columns.column_count, 2);
+    assert_eq!(analysis.columns.gutter, Some((250.0, 320.0)));
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    let text = render_visual_page_text(&LETTER, &spans).expect("the article reads");
+    assert_eq!(
+        text,
+        {
+            let column = "quarterly engineering report";
+            format!(
+                "{column}\n{column}\n\n{column}\n{column}\n\n\
+                 a section banner wrapped onto the\nsecond of its two rows\n\n\
+                 {}\n\n{}",
+                [column; 4].join("\n"),
+                [column; 4].join("\n")
+            )
+        },
+        "the short block, the banner, then the columns below it"
+    );
+}
+
+#[test]
+fn a_table_below_two_column_prose_keeps_the_two_column_verdict() {
+    let mut spans = two_column_prose(8, 700.0);
+    spans.extend(stacked_records(590.0, 4));
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("two columns and a table");
+    assert_eq!(analysis.columns.column_count, 2);
+    assert_eq!(analysis.columns.gutter, Some((250.0, 320.0)));
+    assert_eq!(analysis.columns.left_line_count, 8);
+    assert_eq!(analysis.columns.right_line_count, 8);
+    assert!(
+        analysis
+            .columns
+            .crossing_ratio
+            .is_some_and(|ratio| ratio > 0.0 && ratio <= MAX_CROSSING_RATIO),
+        "the table is crossing text inside the cap: {:?}",
+        analysis.columns.crossing_ratio
+    );
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    let text = render_visual_page_text(&LETTER, &spans).expect("the page reads");
+    assert!(
+        text.ends_with(
+            "\n\nHVAC Rooftop Unit Replacement and 12,500 $450,000\n\n\
+             Controls Upgrade (Phase 2) 3,200 $180,000\n\n\
+             Window resealing and glazing works 1,800 $96,000\n\n\
+             Lobby millwork refinishing works 900 $9,000"
+        ),
+        "the table reads after both columns: {text:?}"
+    );
+}
+
+#[test]
+fn a_table_below_two_column_prose_declines_on_a_sideways_page() {
+    // A quarter turn has no render-X gutter to publish, so a page whose prose is
+    // two columns cannot report its layout at all, table or no table.
+    let mut spans = two_column_prose(8, 700.0);
+    spans.extend(stacked_records(590.0, 4));
+    for rotation in [90, 270] {
+        let sideways = PdfPageFrame {
+            visible: LETTER.visible,
+            rotation,
+        };
+        assert_eq!(
+            analyze_page_spans(&sideways, &spans),
+            None,
+            "{rotation} degrees"
+        );
+        assert_eq!(render_visual_page_text(&sideways, &spans), None);
+    }
+}
+
+#[test]
+fn a_table_that_dominates_a_two_column_page_declines() {
+    // Six rows of two-column prose against five table records: over a quarter of
+    // the page's text sits outside the columns, so the page is not a two-column
+    // page and the layout declines.
+    let mut spans = two_column_prose(6, 700.0);
+    spans.extend(stacked_records(590.0, 5));
+    assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn a_mixed_crossing_row_still_declines_beside_a_table() {
+    // The banner has body-sized runs on both sides of the article's gutter.
+    // A verified table below the article must not launder that ambiguous row
+    // into a plain title band.
+    let mut spans = vec![
+        run("quarterly engineering report", 10.0, 760.0, 100.0),
+        run("quarterly engineering report", 120.0, 760.0, 370.0),
+        run("quarterly engineering report", 500.0, 760.0, 100.0),
+    ];
+    spans.extend(two_column_prose(12, 700.0));
+    for row in 0..4 {
+        spans.extend(record(
+            "quarterly engineering report",
+            "1,200",
+            "$10,000",
+            500.0 - 12.0 * row as f32,
+        ));
+    }
+
+    assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn a_table_at_the_exact_crossing_cap_keeps_the_two_column_verdict() {
+    // Six prose rows carry 312 alphabetic scalars and four table descriptions
+    // carry 104, so the table is exactly one quarter of the page's text.
+    let mut spans = two_column_prose(6, 700.0);
+    for row in 0..4 {
+        spans.extend(record(
+            "quarterly engineering report",
+            "1,200",
+            "$10,000",
+            590.0 - 12.0 * row as f32,
+        ));
+    }
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("the cap is inclusive");
+    assert_eq!(analysis.columns.column_count, 2);
+    assert_eq!(analysis.columns.crossing_ratio, Some(MAX_CROSSING_RATIO));
+    assert_full_permutation(&analysis.visual_order, spans.len());
+}
+
+#[test]
+fn an_off_centre_wrapped_table_still_rebuilds_its_records() {
+    // The legacy corridor sweep only examines the middle of the page. A table
+    // outside that band still has its own coarse columns and must not bypass
+    // record verification just because no page-wide prose gutter exists.
+    let upright = wrapped_table_top_aligned();
+    let expected = render_visual_page_text(&LETTER, &upright).expect("the upright table reads");
+    let spans: Vec<SpanInput<'static>> = upright
+        .into_iter()
+        .map(|span| {
+            let (x, y, width, height) = span.bbox;
+            SpanInput {
+                bbox: (x + 1450.0, y, width, height),
+                ..span
+            }
+        })
+        .collect();
+    let wide = PdfPageFrame {
+        visible: (0.0, 0.0, 2000.0, 792.0),
+        rotation: 0,
+    };
+
+    let analysis = analyze_page_spans(&wide, &spans).expect("the off-centre table reads");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_eq!(analysis.columns.left_line_count, 6);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&wide, &spans).as_deref(),
+        Some(expected.as_str()),
+        "a table outside the prose corridor band keeps its wrapped records"
+    );
+}
+
+#[test]
+fn a_sideways_table_page_reads_in_its_own_frame() {
+    let upright = wrapped_table_top_aligned();
+    let sideways = sideways_table();
+
+    let analysis = analyze_page_spans(&LETTER, &sideways).expect("a sideways table page");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_eq!(analysis.columns.gutter, None);
+    assert_full_permutation(&analysis.visual_order, sideways.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &sideways),
+        render_visual_page_text(&LETTER, &upright),
+        "a quarter turn does not change the records a reader takes in"
+    );
+}
+
+#[test]
+fn an_upright_title_beside_a_sideways_table_reads_first() {
+    // The same table turned a quarter on an upright page, with an upright title
+    // in the top margin clear of it on both axes: the title is a frame of its
+    // own and reads before the table, which is still reconstructed record by
+    // record in its own frame.
+    let upright = wrapped_table_top_aligned();
+    let mut spans = sideways_table();
+    spans.push(run("Quarterly schedule", 300.0, 700.0, 160.0));
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("a sideways table and a title");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_eq!(analysis.columns.gutter, None);
+    assert_eq!(
+        analysis.visual_order.first(),
+        Some(&upright.len()),
+        "the title above the table reads first"
+    );
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    let text = render_visual_page_text(&LETTER, &spans).expect("the page reads");
+    assert!(
+        text.starts_with("Quarterly schedule\n\nHVAC Rooftop Unit Replacement and\n"),
+        "the title opens the page and the table keeps its records: {text:?}"
+    );
+    assert!(
+        text.ends_with("Gutter and downpipe renewal works 2,400 $12,000"),
+        "the last record closes the page: {text:?}"
+    );
+}
+
+#[test]
+fn a_half_turned_table_page_reports_no_gutter_and_reads_the_same_text() {
+    let upright = wrapped_table_top_aligned();
+    let upside_down = PdfPageFrame {
+        visible: LETTER.visible,
+        rotation: 180,
+    };
+    let analysis = analyze_page_spans(&upside_down, &upright).expect("a half-turned table page");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_eq!(analysis.columns.gutter, None);
+    assert_full_permutation(&analysis.visual_order, upright.len());
+    assert_eq!(
+        render_visual_page_text(&upside_down, &upright),
+        render_visual_page_text(&LETTER, &upright)
+    );
+}
+
+#[test]
+fn a_table_page_renders_the_same_records_in_paragraph_mode() {
+    let spans = wrapped_table_top_aligned();
+    let visual = render_visual_page_text(&LETTER, &spans).expect("the page reads");
+    assert_eq!(
+        render_paragraph_page_text(&LETTER, &spans).as_deref(),
+        Some(visual.as_str()),
+        "table records take no prose heading, indent, or list heuristics"
+    );
+}
+
+#[test]
+fn a_full_width_title_above_a_table_stays_outside_the_first_record() {
+    let mut spans = vec![run("Quarterly capital works schedule", 50.0, 712.0, 400.0)];
+    spans.extend(wrapped_table_top_aligned());
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("the titled table reads");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "Quarterly capital works schedule\n\n\
+             HVAC Rooftop Unit Replacement and\n\
+             Controls Upgrade (Phase 2) 12,500 $450,000\n\n\
+             Window resealing and glazing works 3,200 $180,000\n\n\
+             Lobby millwork refinishing works 1,800 $96,000\n\n\
+             Roof drainage improvement works 900 $9,000\n\n\
+             Gutter and downpipe renewal works 2,400 $12,000"
+        ),
+        "the title is a separate block, not alignment evidence inside the table"
+    );
+}
+
+#[test]
+fn a_multi_row_fused_title_above_prose_keeps_the_whole_page_reading() {
+    // Each title row is two long runs fused into one crossing segment. The
+    // whole-page guard ignores those rows when ordinary prose exists below;
+    // reading the title as an isolated body must not invent a fused-grid veto.
+    let mut spans = Vec::new();
+    for row in 0..4 {
+        let y = 740.0 - 12.0 * row as f32;
+        spans.push(run("quarterly engineering report", 50.0, y, 190.0));
+        spans.push(run("quarterly engineering report", 245.0, y, 190.0));
+    }
+    for row in 0..6 {
+        spans.push(run(
+            "quarterly engineering report",
+            50.0,
+            680.0 - 12.0 * row as f32,
+            300.0,
+        ));
+    }
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("the titled prose page reads");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_eq!(analysis.columns.left_line_count, 10);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    let title = "quarterly engineering report quarterly engineering report";
+    let body = "quarterly engineering report";
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(format!("{}\n\n{}", [title; 4].join("\n"), [body; 6].join("\n")).as_str()),
+        "the title and prose keep their v1 order and block boundary"
+    );
+}
+
+#[test]
+fn a_fused_multi_row_block_above_a_table_does_not_read_as_a_title() {
+    // The same fused rows cannot be delegated to v1 when a table follows:
+    // they may be two prose columns rather than a title, so the page declines.
+    let mut spans = Vec::new();
+    for row in 0..4 {
+        let y = 740.0 - 12.0 * row as f32;
+        spans.push(run("quarterly engineering report", 50.0, y, 190.0));
+        spans.push(run("quarterly engineering report", 245.0, y, 190.0));
+    }
+    spans.extend(stacked_records(650.0, 4));
+
+    assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn conflicting_top_and_bottom_alignment_evidence_declines() {
+    let mut spans = record(DESC_A, "12,500", "$450,000", 700.0);
+    spans.extend(description(DESC_B, 688.0));
+    spans.extend(record(DESC_C, "3,200", "$180,000", 676.0));
+    spans.extend(record(DESC_D, "1,800", "$96,000", 664.0));
+    spans.extend(description(DESC_E, 652.0));
+    spans.extend(record(DESC_F, "2,400", "$12,000", 640.0));
+
+    assert_eq!(
+        analyze_page_spans(&LETTER, &spans),
+        None,
+        "the first record reads top-aligned and the last reads bottom-aligned"
+    );
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn a_singleton_between_tables_with_unknown_styles_declines() {
+    let mixed_style_record = |text, quantity, price, y| {
+        let mut spans = record(text, quantity, price, y);
+        spans[0].is_bold = true;
+        spans
+    };
+    let mut spans = Vec::new();
+    for (row, (text, quantity, price)) in [
+        (DESC_A, "12,500", "$450,000"),
+        (DESC_C, "3,200", "$180,000"),
+        (DESC_D, "1,800", "$96,000"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        spans.extend(mixed_style_record(
+            text,
+            quantity,
+            price,
+            740.0 - 12.0 * row as f32,
+        ));
+    }
+    spans.extend(description("An ordinary intervening line", 660.0));
+    for (row, (text, quantity, price)) in [
+        (DESC_E, "900", "$9,000"),
+        (DESC_F, "2,400", "$12,000"),
+        (DESC_A, "700", "$5,000"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        spans.extend(mixed_style_record(
+            text,
+            quantity,
+            price,
+            600.0 - 12.0 * row as f32,
+        ));
+    }
+
+    assert_eq!(
+        analyze_page_spans(&LETTER, &spans),
+        None,
+        "mixed-style neighbours provide no distinct heading style to verify the singleton"
+    );
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn column_union_merge_stops_as_soon_as_it_exceeds_the_cap() {
+    let columns = |start: f32| {
+        (0..MAX_TABLE_COLUMNS)
+            .map(|index| {
+                let x0 = start + 20.0 * index as f32;
+                (x0, x0 + 5.0)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        merge_columns(&columns(0.0), &columns(400.0)).len(),
+        MAX_TABLE_COLUMNS + 1
+    );
+}
+
+#[test]
+fn a_wide_wrapped_cell_on_a_narrow_page_is_not_a_heading_band() {
+    let frame = PdfPageFrame {
+        visible: (0.0, 0.0, 300.0, 792.0),
+        rotation: 0,
+    };
+    let narrow_record = |text, quantity, price, y| {
+        table_row(
+            y,
+            &[
+                (text, 10.0, 190.0),
+                (quantity, 210.0, 20.0),
+                (price, 240.0, 50.0),
+            ],
+        )
+    };
+    let mut spans = narrow_record(DESC_A, "12,500", "$450,000", 700.0);
+    spans.extend(table_row(688.0, &[(DESC_B, 10.0, 190.0)]));
+    spans.extend(table_row(676.0, &[(DESC_C, 10.0, 190.0)]));
+    for (row, (text, quantity, price)) in [
+        (DESC_D, "1,800", "$96,000"),
+        (DESC_E, "900", "$9,000"),
+        (DESC_F, "2,400", "$12,000"),
+        (DESC_B, "700", "$5,000"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        spans.extend(narrow_record(
+            text,
+            quantity,
+            price,
+            664.0 - 12.0 * row as f32,
+        ));
+    }
+
+    let analysis = analyze_page_spans(&frame, &spans).expect("the narrow wrapped table reads");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&frame, &spans).as_deref(),
+        Some(
+            "HVAC Rooftop Unit Replacement and\n\
+             Controls Upgrade (Phase 2)\n\
+             Window resealing and glazing works 12,500 $450,000\n\n\
+             Lobby millwork refinishing works 1,800 $96,000\n\n\
+             Roof drainage improvement works 900 $9,000\n\n\
+             Gutter and downpipe renewal works 2,400 $12,000\n\n\
+             Controls Upgrade (Phase 2) 700 $5,000"
+        ),
+        "two wide continuation rows stay in their record instead of becoming a heading"
+    );
+}
+
+#[test]
+fn adjacent_tables_with_different_schemas_read_as_separate_records() {
+    let mut spans = Vec::new();
+    spans.extend(record(DESC_A, "12,500", "$450,000", 700.0));
+    spans.extend(record(DESC_C, "3,200", "$180,000", 688.0));
+    spans.extend(record(DESC_D, "1,800", "$96,000", 676.0));
+    for (row, (text, quantity, price, month)) in [
+        (DESC_A, "900", "$9,000", "March"),
+        (DESC_C, "2,400", "$12,000", "April"),
+        (DESC_D, "700", "$5,000", "May"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        spans.extend(table_row(
+            664.0 - 12.0 * row as f32,
+            &[
+                (text, DESCRIPTION_X, 200.0),
+                (quantity, 300.0, 45.0),
+                (price, 380.0, 70.0),
+                (month, 480.0, 40.0),
+            ],
+        ));
+    }
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("adjacent tables read");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "HVAC Rooftop Unit Replacement and 12,500 $450,000\n\n\
+             Window resealing and glazing works 3,200 $180,000\n\n\
+             Lobby millwork refinishing works 1,800 $96,000\n\n\
+             HVAC Rooftop Unit Replacement and 900 $9,000 March\n\n\
+             Window resealing and glazing works 2,400 $12,000 April\n\n\
+             Lobby millwork refinishing works 700 $5,000 May"
+        ),
+        "a schema change does not need a heading or an oversized gap to separate tables"
+    );
+}
+
+#[test]
+fn wrapped_tables_read_identically_in_every_cardinal_frame() {
+    let upright: Vec<SpanInput<'static>> = wrapped_table_top_aligned()
+        .into_iter()
+        .map(|span| {
+            let (x, y, width, height) = span.bbox;
+            SpanInput {
+                bbox: (x, y - 200.0, width, height),
+                ..span
+            }
+        })
+        .collect();
+    let expected = render_visual_page_text(&LETTER, &upright).expect("the upright table reads");
+
+    for page_rotation in [0, 90, 180, 270] {
+        for content_rotation in [0, 90, 180, 270] {
+            let frame = PdfPageFrame {
+                visible: LETTER.visible,
+                rotation: page_rotation,
+            };
+            let spans: Vec<SpanInput<'static>> = upright
+                .iter()
+                .map(|span| SpanInput {
+                    bbox: emitted_box(span.bbox, (612.0, 792.0), page_rotation, content_rotation),
+                    rotation_degrees: content_rotation as f32,
+                    ..*span
+                })
+                .collect();
+            let label = format!("page {page_rotation}, content {content_rotation}");
+            let analysis = analyze_page_spans(&frame, &spans)
+                .unwrap_or_else(|| panic!("{label}: the wrapped table reads"));
+            assert_eq!(analysis.columns.column_count, 1, "{label}");
+            assert_eq!(analysis.columns.gutter, None, "{label}");
+            assert_full_permutation(&analysis.visual_order, spans.len());
+            assert_eq!(
+                render_visual_page_text(&frame, &spans).as_deref(),
+                Some(expected.as_str()),
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unverified_two_row_table_does_not_fall_back_to_whole_page_rules() {
+    // The short table has positive description/value geometry but is below the
+    // three-row verification floor. The article above it must not launder that
+    // unverified band back through the whole-page column rules.
+    let mut spans = two_column_prose(6, 700.0);
+    for (row, (text, price)) in [(DESC_A, "$450,000"), (DESC_C, "$180,000")]
+        .into_iter()
+        .enumerate()
+    {
+        spans.extend(table_row(
+            628.0 - 12.0 * row as f32,
+            &[(text, DESCRIPTION_X, 250.0), (price, PRICE_X, 70.0)],
+        ));
+    }
+
+    assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn an_ambiguous_table_below_two_column_prose_declines_rather_than_reading_row_wise() {
+    // The table is shaped like a table and cannot be cut into records. The
+    // whole-page rules would read the page as two columns and put every price
+    // after every description, so the page declines instead.
+    let mut spans = two_column_prose(6, 700.0);
+    spans.extend(description(DESC_A, 616.0));
+    spans.extend(record(DESC_B, "12,500", "$450,000", 604.0));
+    spans.extend(description(DESC_C, 592.0));
+    spans.extend(record(DESC_D, "3,200", "$180,000", 580.0));
+    spans.extend(description(DESC_E, 568.0));
+
+    assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn a_continuation_between_flat_records_without_alignment_evidence_declines() {
+    let mut spans = record(DESC_A, "12,500", "$450,000", 700.0);
+    spans.extend(record(DESC_C, "3,200", "$180,000", 688.0));
+    spans.extend(description(DESC_D, 676.0));
+    spans.extend(record(DESC_E, "900", "$9,000", 664.0));
+    spans.extend(record(DESC_F, "2,400", "$12,000", 652.0));
+    spans.extend(record(DESC_B, "700", "$5,000", 640.0));
+
+    assert_eq!(
+        analyze_page_spans(&LETTER, &spans),
+        None,
+        "flat records on both boundaries give the middle continuation no owner"
+    );
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn a_value_free_region_does_not_guess_blank_record_ownership() {
+    // The gaps isolate these two description rows from the value-bearing
+    // records around them, but nothing says whether they are one wrapped
+    // blank-value record, two blank records, or sub-items of a neighbour.
+    let mut spans = record(DESC_A, "12,500", "$450,000", 700.0);
+    spans.extend(record(DESC_C, "3,200", "$180,000", 688.0));
+    spans.extend(description(DESC_D, 664.0));
+    spans.extend(description(DESC_E, 652.0));
+    spans.extend(record(DESC_F, "2,400", "$12,000", 628.0));
+    spans.extend(record(DESC_B, "700", "$5,000", 616.0));
+
+    assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn bottom_alignment_evidence_owns_the_continuation_before_the_final_values() {
+    // The first two rows both carry values, so there is no top-aligned boundary
+    // signal. The continuation before the last value row is positive
+    // bottom-aligned evidence and belongs to that last record.
+    let mut spans = record(DESC_A, "12,500", "$450,000", 700.0);
+    spans.extend(record(DESC_C, "3,200", "$180,000", 688.0));
+    spans.extend(description(DESC_D, 676.0));
+    spans.extend(record(DESC_E, "900", "$9,000", 664.0));
+    spans.extend(description(DESC_F, 652.0));
+    spans.extend(record(DESC_B, "2,400", "$12,000", 640.0));
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("the aligned table reads");
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "HVAC Rooftop Unit Replacement and 12,500 $450,000\n\n\
+             Window resealing and glazing works 3,200 $180,000\n\n\
+             Lobby millwork refinishing works\n\
+             Roof drainage improvement works 900 $9,000\n\n\
+             Gutter and downpipe renewal works\n\
+             Controls Upgrade (Phase 2) 2,400 $12,000"
+        ),
+        "the final continuation reads with the final record, not the record above it"
+    );
+}
+
+#[test]
+fn table_records_read_the_same_page_whatever_the_engine_span_order() {
+    let fixture = wrapped_table_top_aligned();
+    let forward = analyze_page_spans(&LETTER, &fixture).expect("the page reads");
+    let mut reversed = fixture.clone();
+    reversed.reverse();
+    let reversed_analysis = analyze_page_spans(&LETTER, &reversed).expect("the page reads");
+    assert_eq!(reversed_analysis.columns, forward.columns);
+    assert_eq!(
+        render_visual_page_text(&LETTER, &reversed),
+        render_visual_page_text(&LETTER, &fixture),
+        "the records are a function of the geometry, not of the engine's order"
+    );
+}
+
+#[test]
+fn a_one_line_paragraph_between_gaps_keeps_the_two_column_reading() {
+    // A two-column article with a paragraph on a line of its own. The line is a
+    // band of one row, so no column rule can read it alone; claiming it as a
+    // table record would read each block column by column instead of reading
+    // the page's columns to the end.
+    let mut spans = two_column_prose(6, 700.0);
+    spans.extend(two_column_prose(1, 600.0));
+    spans.extend(two_column_prose(4, 560.0));
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("a two-column article");
+    assert_eq!(analysis.columns.column_count, 2);
+    assert_eq!(analysis.columns.gutter, Some((250.0, 320.0)));
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    let text = render_visual_page_text(&LETTER, &spans).expect("the article reads");
+    let column = "quarterly engineering report";
+    let body = [column; 6].join("\n") + "\n\n" + column + "\n\n" + &[column; 4].join("\n");
+    assert_eq!(
+        text,
+        format!("{body}\n\n{body}"),
+        "the page reads its left column to the end, then its right column"
+    );
+}

@@ -241,6 +241,33 @@ fn clip_to_frame(box_: (f32, f32, f32, f32), extent: (f32, f32)) -> (f32, f32, f
     (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
+/// The raw box a producer emits for a run that must read at `local` when its
+/// content is drawn at `content_rotation` on a page declared `page_rotation`.
+/// It is the inverse of [`DisplayFrame::project`], so a fixture can state the
+/// reading layout it wants and let the page geometry place the run.
+#[cfg(test)]
+pub(super) fn emitted_box(
+    local: (f32, f32, f32, f32),
+    visible: (f32, f32),
+    page_rotation: i32,
+    content_rotation: i32,
+) -> (f32, f32, f32, f32) {
+    let display_extent = quarter_turn_extent(visible, page_rotation);
+    let display_rotation = (content_rotation - page_rotation).rem_euclid(360);
+    let local_extent = quarter_turn_extent(display_extent, display_rotation);
+    // The turn back out of each rotated frame, each in the extents that frame
+    // has. `rotate_box_forward` is its own inverse this way.
+    let display = rotate_box_forward(local, local_extent, (360 - display_rotation) % 360);
+    let hull = rotate_box_forward(display, display_extent, (360 - page_rotation) % 360);
+    let (x, y, width, height) = hull;
+    match content_rotation {
+        90 => (x + width, y, height, width),
+        180 => (x + width, y + height, width, height),
+        270 => (x, y + height, height, width),
+        _ => hull,
+    }
+}
+
 /// A box in display space, y-up: where a frame's ink physically sits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct DisplayBox {
