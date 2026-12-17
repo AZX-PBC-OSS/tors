@@ -2403,7 +2403,8 @@ class TestBareBearer:
             'Bearer key123:"val"',
             "Bearer abc123secret:expired",
             '{"msg":"Bearer abc123secret:"}',
-            # Reserved `key:` anchors keep their name for the downstream rules.
+            # Reserved `key:` anchors keep their names instead of being
+            # overwritten as token values.
             "Bearer Authorization: secret",
             "Bearer x-proxy-authorization: secret",
             "Bearer my-proxy-authorization: secret",
@@ -2452,16 +2453,20 @@ class TestBareBearer:
                 assert scrub_log_text(text, rules) == expected, (text, rules)
                 assert reference_scrub_log_text(text, rules) == expected, (text, rules)
 
-    def test_hyphenated_proxy_colon_anchor_does_not_fabricate_a_credential_frame(
+    def test_hyphenated_authorization_suffix_anchor_does_not_fabricate_a_credential_frame(
         self,
     ) -> None:
-        # The historical `authorization` suffix keeps this anchor, but no full
-        # preset lane owns a plain value behind the hyphenated proxy spelling.
-        # Preserving the anchor must not be documented as masking that value.
-        text = "Bearer x-proxy-authorization: secret"
-        for rules in (BARE_BEARER, BARE_BEARER_STRICT, LOG_RULES_ALL):
-            assert scrub_log_text(text, rules) is text, rules
-            assert reference_scrub_log_text(text, rules) == text, rules
+        # The historical `authorization` suffix keeps these anchors, but no
+        # full-preset lane owns a plain value behind these hyphenated names.
+        # Preserving an anchor must not be documented as masking its value.
+        for text in (
+            "Bearer x-proxy-authorization: secret",
+            "Bearer my-proxy-authorization: secret",
+            "Bearer foo-authorization: secret",
+        ):
+            for rules in (BARE_BEARER, BARE_BEARER_STRICT, LOG_RULES_ALL):
+                assert scrub_log_text(text, rules) is text, (text, rules)
+                assert reference_scrub_log_text(text, rules) == text, (text, rules)
 
     @pytest.mark.parametrize(
         "text",

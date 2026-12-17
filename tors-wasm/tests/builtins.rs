@@ -919,8 +919,9 @@ fn log_scrub_keeps_urls_anchors_and_challenges_whole_at_the_widened_boundary() {
         }
     }
 
-    // A reserved colon anchor keeps its name so the lane that owns it still
-    // masks the value; an underscore spelling is not the same anchor, so the
+    // A reserved colon anchor keeps its name instead of being masked as a
+    // token; where a downstream lane owns the value, the full preset still
+    // masks it. An underscore spelling is not the same anchor, so the
     // token-shaped name itself masks (the disclosed tradeoff).
     for (text, bare_expected, all_expected) in [
         (

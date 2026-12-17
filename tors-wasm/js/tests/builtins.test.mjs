@@ -422,9 +422,10 @@ test("scrubLogText keeps URLs, anchors, and challenges whole at the widened boun
     }
   }
 
-  // A reserved colon anchor keeps its name so the lane that owns it still masks
-  // the value; an underscore spelling is not the same anchor, so the
-  // token-shaped name itself masks (the disclosed tradeoff).
+  // A reserved colon anchor keeps its name instead of being masked as a token;
+  // where a downstream lane owns the value, the full preset still masks it. An
+  // underscore spelling is not the same anchor, so the token-shaped name itself
+  // masks (the disclosed tradeoff).
   for (const [text, bare, all] of [
     ["Bearer Authorization: secret", "Bearer Authorization: secret", "Bearer Authorization: ***"],
     ["Bearer Set-Cookie: sid=secret", "Bearer Set-Cookie: sid=secret", "Bearer Set-Cookie: ***"],

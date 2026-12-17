@@ -192,11 +192,13 @@
 //!   text, whitespace, or an escaped whitespace spelling follows it) and the
 //!   run is not itself a `key:` anchor: `Bearer host:8080`, `Bearer
 //!   https://example.com`, `Bearer user:pass`, and `Bearer key:"val"` keep
-//!   their colon as value content, while `Bearer Authorization: …`, `Bearer
-//!   Set-Cookie: …`, `Bearer x-api-key: …`, and `Bearer access_token: …` keep
-//!   their name for the downstream `cookie_headers`, `api_key_headers`,
-//!   `oauth_tokens`, and KV rules, so opting in cannot hide a value those
-//!   rules already scrub. A padded
+//!   their colon as value content. A reserved colon-anchored name keeps its
+//!   name instead of being overwritten by this lane. For `Bearer
+//!   Authorization: …`, `Bearer Set-Cookie: …`, `Bearer x-api-key: …`, and
+//!   `Bearer access_token: …`, that preserves the anchor for the downstream
+//!   `cookie_headers`, `api_key_headers`, `oauth_tokens`, and KV rules under
+//!   the full preset. The historical `authorization` suffix rule can also
+//!   reserve a hyphenated name whose plain value has no owning lane. A padded
 //!   run (`Bearer YWJjMTIz==:`) is never a key, so its colon needs no anchor
 //!   check. The run is a VALUE, never an assignment anchor: four local guards
 //!   keep the lane monotonic over `LOG_RULES_DEFAULT`, so enabling it never
@@ -9530,7 +9532,8 @@ mod tests {
             "Bearer key123:\"val\"",
             "Bearer abc123secret:expired",
             "{\"msg\":\"Bearer abc123secret:\"}",
-            // Reserved `key:` anchors keep their name for the downstream rules.
+            // Reserved `key:` anchors keep their names instead of being
+            // overwritten as token values.
             "Bearer Authorization: secret",
             "Bearer proxy_authorization: secret",
             "Bearer x-proxy-authorization: secret",
@@ -9924,9 +9927,9 @@ mod tests {
             );
             assert_eq!(scrub(text, RuleSet::ALL), want_all, "{text:?}");
         }
-        // Excluding `:` as a bare-Bearer right boundary keeps key/header names
-        // intact so downstream `cookie_headers` and `oauth_tokens` mask their
-        // secrets under `RuleSet::ALL`.
+        // A reserved `key:` anchor keeps key/header names intact so downstream
+        // `cookie_headers` and `oauth_tokens` mask their secrets under
+        // `RuleSet::ALL`.
         for (text, want) in [
             ("Bearer access_token: secret123", "Bearer access_token: ***"),
             ("Bearer Set-Cookie: sid=secret123", "Bearer Set-Cookie: ***"),

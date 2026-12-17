@@ -910,7 +910,7 @@ _CORPUS: list[str] = [
     "Bearer ab1234)abcdefghijklmnop",
     # Punctuation-delimited bare credentials: the token masks and the
     # delimiter stays, the phrase-closing colon is judged separately from the
-    # reserved `key:` anchors that keep their name for the downstream rules,
+    # reserved `key:` anchors that must not be overwritten as token values,
     # and a colon inside token material is value content.
     "Bearer abc123secret: token expired",
     "Bearer abc123secret!",

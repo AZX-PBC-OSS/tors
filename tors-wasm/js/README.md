@@ -84,11 +84,11 @@ of text, whitespace, a structural closer (`,`, `;`, `'`, `"`, `)`, `]`, `}`,
 `:` also ends the run when end of text, whitespace, or an escaped whitespace
 spelling follows it, so `Bearer abc123secret:` masks while `Bearer host:8080`,
 `Bearer https://example.com`, `Bearer user:pass`, and `Bearer key:"val"` keep
-their colon as value content. A reserved name keeps its colon for the lane that
-owns it, so opting in cannot hide a value that lane already masks: `Bearer
-Authorization: secret`, `Bearer Set-Cookie: sid=secret`, `Bearer x-api-key:
-secret`, and `Bearer access_token: secret` leave the name alone under the bare
-lanes, while the header, cookie, and OAuth rules can still find their anchors.
+their colon as value content. A reserved name keeps its colon instead of being
+overwritten by the bare lane. For `Bearer Authorization: secret`, `Bearer
+Set-Cookie: sid=secret`, `Bearer x-api-key: secret`, and `Bearer access_token:
+secret`, the header, cookie, and OAuth rules can still find the anchors they
+own under the full preset.
 A padded token (`Bearer YWJjMTIz==:`) is never a name, so its colon needs no
 reservation. The same widening keeps two earlier guards
 monotonic: a reserved `=` anchor still keeps its name under `LOG_RULES_ALL`

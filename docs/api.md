@@ -1470,13 +1470,16 @@ Twenty names, one closed set:
   it) and the run is not itself a reserved `key:` anchor, so
   `Bearer abc123secret: token expired` masks while `Bearer host:8080`,
   `Bearer user:pass`, and `Bearer https://example.com` keep their colon as
-  value content. A reserved colon-anchored name keeps its name for the
-  downstream `cookie_headers`, `api_key_headers`, `oauth_tokens`, and KV
-  rules, so opting in cannot hide a value those rules already scrub:
-  `Bearer access_token: secret`,
-  `Bearer Set-Cookie: sid=secret`, `Bearer x-api-key: secret`, and
-  `Bearer x-proxy-authorization: secret` stay whole under the lane alone,
-  while the underscore spellings `Bearer x-proxy_authorization: secret` and
+  value content. A reserved colon-anchored name keeps its name instead of
+  being overwritten by this lane. For `Bearer access_token: secret`,
+  `Bearer Set-Cookie: sid=secret`, and `Bearer x-api-key: secret`, that
+  preserves the anchor for the downstream cookie, API-key, OAuth, and KV
+  rules under the full preset. The historical `authorization` suffix rule
+  can also reserve a hyphenated name whose plain value has no owning lane:
+  `Bearer x-proxy-authorization: secret` and
+  `Bearer my-proxy-authorization: secret` stay whole under the bare lanes
+  and the full preset too. The underscore spellings
+  `Bearer x-proxy_authorization: secret` and
   `Bearer my_authorization: secret` are not reserved and mask as tokens. A
   padded run (`Bearer YWJjMTIz==:`) is never a key, so its colon needs no
   anchor check. The run is a

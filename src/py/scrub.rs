@@ -73,7 +73,7 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// escaped whitespace spelling, or a direct `:` that closes the phrase
 /// (end of text, whitespace, or escaped whitespace follows it) unless the run
 /// is itself a reserved `key:` anchor, while reserved assignment and header
-/// anchors keep their names for the rules that scrub their values, and with
+/// anchors keep their names instead of being overwritten by this lane, and with
 /// the opt-in `auth_headers_extended` and
 /// `auth_headers_strict` rules, which mask
 /// `Authorization`/`Proxy-Authorization` and the flattened

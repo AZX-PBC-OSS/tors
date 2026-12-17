@@ -723,6 +723,14 @@ class TestApiReferenceExamples:
             "Bearer my-proxy-authorization: secret",
         ):
             assert tors.scrub_log_text(text, ["bare_bearer"]) is text, text
+        # These hyphenated suffix spellings have no lane that owns their plain
+        # values, so the surviving anchors must hold in the full preset too.
+        for text in (
+            "Bearer x-proxy-authorization: secret",
+            "Bearer my-proxy-authorization: secret",
+            "Bearer foo-authorization: secret",
+        ):
+            assert tors.scrub_log_text(text, "all") is text, text
         assert (
             tors.scrub_log_text("Bearer x-proxy_authorization: secret", ["bare_bearer"])
             == "Bearer ***: secret"

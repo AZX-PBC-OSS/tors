@@ -194,8 +194,11 @@ assignment anchors keep their names instead of being replaced by a mask. The
 `=` guard uses the canonical OAuth and query parameter tables plus the auth
 and API-key header names; the `:` guard uses `authorization`, the canonical
 OAuth table, and the auth, cookie, and API-key header names. Preserving those
-anchors keeps their values visible to the downstream rules that own them, so
-opting in cannot re-expose a value the default chain already scrubs. A
+anchors keeps their values visible to any downstream rule that owns them;
+it does not create an owner. The historical `authorization` suffix rule can
+also reserve a hyphenated name whose plain value has no owning lane, such as
+`x-proxy-authorization` or `my-proxy-authorization`. Opting in cannot
+re-expose a value the default chain already scrubs. A
 punctuation delimiter or escaped whitespace spelling after a closing quote
 ends the value only inside a quote frame that matches the one the scheme
 opened, so an unframed challenge parameter (`Bearer realm="!admin"`) stays

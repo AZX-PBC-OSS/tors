@@ -14,7 +14,8 @@
 //! shapes ride the same invariant across `bare_bearer`,
 //! `bare_bearer_strict`, and `RuleSet::ALL`, alongside the monotonicity
 //! pins that keep reserved header anchors (`x-api-key=!...`,
-//! `x-proxy-authorization: ...`) owned by the lanes that scrub them. The opt-in lanes are asserted the same way on their own as well as in
+//! `x-proxy-authorization: ...`) from being overwritten by either bare lane.
+//! The opt-in lanes are asserted the same way on their own as well as in
 //! the chain: each rule must clear its own shapes without a sibling rule's
 //! help. The api-key lane also asserts its list boundary: every RFC 9110
 //! comma-OWS element masks, and the logfmt field behind the list stays.
@@ -589,12 +590,11 @@ fuzz_target!(|s: &str| {
     }
 
     // Monotonicity on the reserved header anchors: the widening may never
-    // overwrite a `key:`/`key=` anchor the downstream lanes scrub through
-    // (both bare lanes leave the shape verbatim), and under `RuleSet::ALL`
-    // the anchored credential never survives. The hyphenated proxy anchor
-    // is the header-name boundary's call, so its verdict — anchor kept —
-    // must be identical under the bare lanes and under `ALL`: no widening
-    // delimiter may claim it.
+    // overwrite a reserved `key:`/`key=` anchor (both bare lanes leave the
+    // shape verbatim), and under `RuleSet::ALL` an anchor with an owning
+    // downstream lane keeps no plaintext credential. The hyphenated proxy
+    // anchor follows the historical `authorization` suffix boundary and has
+    // no owning value lane, so only its anchor is asserted here.
     let reserved_eq_anchors = [
         format!("Bearer x-api-key=!{secret}"),
         format!("Bearer api_key= {secret}"),
