@@ -61,6 +61,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyString};
 
 use crate::chunk_budget_impl::{self, BudgetError};
+use crate::py::yield_gil;
 use crate::segmentation_impl;
 use crate::truncate_impl::char_count;
 
@@ -354,7 +355,7 @@ pub fn chunk_to_budget<'py>(
             if calls_since_sample >= CALLBACKS_PER_YIELD_SAMPLE {
                 calls_since_sample = 0;
                 if last_release.elapsed() >= cadence {
-                    py.detach(std::thread::yield_now);
+                    yield_gil(py);
                     last_release = Instant::now();
                 }
             }

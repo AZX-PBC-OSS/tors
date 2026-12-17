@@ -754,15 +754,15 @@ def test_grapheme_count_grows_linearly_with_the_input(corpus_kind: str) -> None:
 
 
 # The grapheme bounds' growth contract: the grapheme count's per-byte scan
-# plus the linear O(spans) tuple marshalling. Measured at 128 KiB -> 512 KiB
-# (~126k -> ~505k tuples, ~17 MB -> ~68 MB) rather than 256 KiB -> 1 MiB (~138
-# MB) so the large leg exercises chunked slice_to_list marshalling and GIL
-# yields without crossing the Linux L3-cache / pymalloc arena-eviction cliff,
-# and run through first_clean_ratio so transient co-tenant DRAM-bus spikes do
-# not masquerade as superlinear growth while a genuine quadratic regression
-# still fails every sample.
-_GRAPHEME_BOUNDS_SCAN_SMALL_KIB = 128
-_GRAPHEME_BOUNDS_SCAN_LARGE_KIB = 512
+# plus the linear O(spans) tuple marshalling. Measured at 64 KiB -> 256 KiB
+# (~65k -> ~262k tuples, ~6.8 MiB -> ~27.3 MiB of Python objects after the
+# pre-allocated list's PyLong reuse) so both legs stay under the 32 MiB L3
+# cache while still exercising the 16 -> 64 GIL_YIELD_CHUNK marshalling
+# batches, and run through first_clean_ratio so transient co-tenant DRAM-bus
+# spikes do not masquerade as superlinear growth while a genuine quadratic
+# regression still fails every sample.
+_GRAPHEME_BOUNDS_SCAN_SMALL_KIB = 64
+_GRAPHEME_BOUNDS_SCAN_LARGE_KIB = 256
 
 
 @pytest.mark.parametrize("corpus_kind", ["prose", "decomposed"])
@@ -772,10 +772,11 @@ def test_grapheme_bounds_grows_linearly_with_the_input(corpus_kind: str) -> None
     of the input, measured in the calling thread's CPU time (the count cell's
     gate and measurement method).
 
-    128 KiB -> 512 KiB (4x, the 6.25x allowance) exercises both the UAX #29
-    walk and multi-chunk ``slice_to_list`` marshalling (~126k -> ~505k tuples)
-    without crossing the >100 MB allocator-eviction cliff on shared Linux
-    runners, while a per-cluster rescan measures ~15x (the red side is the
+    64 KiB -> 256 KiB (4x, the 6.25x allowance) exercises both the UAX #29
+    walk and multi-chunk ``slice_to_list`` marshalling (~65k -> ~262k
+    tuples, ~6.8 MiB -> ~27.3 MiB of Python objects after the pre-allocated
+    list's PyLong reuse) with both legs under the shared runner's 32 MiB L3
+    cache, while a per-cluster rescan measures ~15x (the red side is the
     count cell's, the same gate on the same class). The marshalling is
     O(spans) tuple construction, linear like the walk it follows, so a
     regression that beats either side shows up here; the per-span cost itself
@@ -812,11 +813,10 @@ def test_grapheme_bounds_grows_linearly_with_the_input(corpus_kind: str) -> None
 # ---------------------------------------------------------------------------
 # The word family's growth contract: the same UAX #29 walk per call plus the
 # filtered selections' own per-segment test, so 4x the input may cost at most
-# 2.5x per doubling. Sized at 128 KiB -> 512 KiB, the grapheme bounds cell's
-# span: the 512 KiB leg is ~152k ``all`` spans and ~79k / ~72k for the two
-# filtered modes, so the ``word_bounds`` cell exercises the per-span marshalling
-# while staying far under the >100 MB allocator-eviction cliff on shared Linux
-# runners.
+# 2.5x per doubling. Sized at 128 KiB -> 512 KiB: the 512 KiB leg is ~152k
+# ``all`` spans and ~79k / ~72k for the two filtered modes, so the
+# ``word_bounds`` cell exercises the per-span marshalling while staying far
+# under the >100 MB allocator-eviction cliff on shared Linux runners.
 _WORD_SCAN_SMALL_KIB = 128
 _WORD_SCAN_LARGE_KIB = 512
 
@@ -1297,8 +1297,11 @@ def test_utf16_byte_len_fresh_object_first_call_is_measured_not_asserted() -> No
 #     hierarchy the function exists to provide
 #
 #     chunk_by_words, 12 MiB prose, 200 words/chunk: ~1923ms -> ~165ms
+#     (the merge fix), then -> ~63-67ms (the single-pass streaming
+#     rewrite)
 #     chunk_by_sentences, 12 MiB prose, 10 sentences/chunk:
-#     ~1328ms -> ~200ms
+#     ~1328ms -> ~200ms (the merge fix), then -> ~68-78ms (the
+#     single-pass streaming rewrite)
 #
 # Follow-up pass (lazy level builds, byte-level line/paragraph scans,
 # char_count ASCII fast path): default hierarchy @2000 12 MiB prose
@@ -1717,12 +1720,13 @@ def test_chunk_hierarchical_none_splice_duplicates_are_inert_at_documented_budge
 
 def test_chunk_by_words_is_its_own_word_walk() -> None:
     """chunk_by_words' per-call cost contract: the word walk it is for,
-    plus only marginal machinery (the grapheme index build, the merge, the
-    streaming token filter). Measured ~165ms against ~132ms of word_count
-    (ratio ~1.25) after the fix; the former spelling measured ~14.6x. Both
-    sides are measured over equal spans and judged over up to 3 windows
-    (``_beats_reference``), so a co-tenant burst on one side cannot read as
-    the merge machinery dominating the walk."""
+    plus only marginal machinery (the streaming window that windows the
+    tokens). Measured ~63-67ms against ~53-59ms of word_count (ratio
+    ~1.1-1.2) since the single-pass streaming rewrite; the pre-streaming
+    spelling measured ~14.6x. Both sides are measured over equal spans and
+    judged over up to 3 windows (``_beats_reference``), so a co-tenant
+    burst on one side cannot read as the windowing machinery dominating
+    the walk."""
     corpus = prose(12 * _MIB)
 
     def measure() -> tuple[float, float]:
@@ -1735,15 +1739,15 @@ def test_chunk_by_words_is_its_own_word_walk() -> None:
         measure,
         label="chunk_by_words 12MiB vs its own word walk",
         margin=2.5,
-        claim="the merge/filter machinery is dominating the segmentation it windows",
+        claim="the streaming window machinery is dominating the segmentation it windows",
     )
 
 
 def test_chunk_by_sentences_is_its_own_sentence_walk() -> None:
     """chunk_by_sentences' cost contract, same shape as chunk_by_words':
-    measured ~200ms against ~188ms of sentence_count (ratio ~1.07) after
-    the fix; the former spelling measured ~7.1x. Equal-span pair and judged
-    verdict, as above."""
+    measured ~68-78ms against ~68-73ms of sentence_count (ratio ~1.0-1.1)
+    since the single-pass streaming rewrite; the pre-streaming spelling
+    measured ~7.1x. Equal-span pair and judged verdict, as above."""
     corpus = prose(12 * _MIB)
 
     def measure() -> tuple[float, float]:
@@ -1756,7 +1760,7 @@ def test_chunk_by_sentences_is_its_own_sentence_walk() -> None:
         measure,
         label="chunk_by_sentences 12MiB vs its own sentence walk",
         margin=2.5,
-        claim="the merge machinery is dominating the segmentation it windows",
+        claim="the streaming window machinery is dominating the segmentation it windows",
     )
 
 

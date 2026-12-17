@@ -10,7 +10,9 @@
 //! `_borrow` (the shared list/dict argument walks and validators, private
 //! to the py layer), `_limit` (the shared input-limit argument contract and
 //! pre-borrow cap), `GIL_YIELD_CHUNK` (the chunk size for large list
-//! marshalling passes that yield the GIL), `slice_to_list` (the shared
+//! marshalling passes that yield the GIL), `yield_gil` (the one GIL handoff
+//! policy every one of those passes and its sibling callback loops uses),
+//! `slice_to_list` (the shared
 //! chunked list marshalling behind `FoldedText.origins`,
 //! `FoldedText.origin_ends`, `CompiledRegex.find_spans`,
 //! `grapheme_bounds`, and `word_bounds`), and the
@@ -41,8 +43,35 @@ pub(crate) const GIL_YIELD_CHUNK: usize = 4_096;
 /// forced handoff when `gil_drop_request` is set. Detaching faster than 5ms
 /// signals the condition variable early, resets the waiter's timer before it
 /// expires, and lets a worker thread on multi-core Linux re-acquire the GIL
-/// immediately after `sched_yield`, starving the waiting thread.
+/// immediately after a yield, starving the waiting thread.
 const GIL_YIELD_INTERVAL: Duration = Duration::from_millis(7);
+
+/// How long [`yield_gil`] keeps the GIL released: long enough for a waiting
+/// thread to be scheduled onto a core and take it, and far shorter than
+/// `GIL_YIELD_INTERVAL`.
+///
+/// Dropping the GIL and asking for it back straight away does not hand it to
+/// a waiter. `sched_yield` (``std::thread::yield_now``) is only a scheduling
+/// hint and does not guarantee the waiter runs: on macOS the releasing thread
+/// re-acquired the lock microseconds later. The waiter then had to wait out
+/// its own switch-interval timer, and won only inside the short window the
+/// next release opens for a forced handoff; each lost race costs a whole
+/// interval, which is how a 7ms cadence becomes 40-50ms of event-loop
+/// blockage. Sleeping deschedules the releasing thread, so the waiter takes
+/// the GIL as soon as the kernel runs it. Measured on macOS/arm64 (assembled
+/// extension, min-of-4 worst heartbeat gap during an 8.39M-span
+/// `grapheme_bounds` marshalling): `yield_now` 73-78ms, a 100us dwell
+/// 49-62ms, a 200us dwell 59-74ms, so the shorter dwell costs half as much
+/// (about 1.4% of a marshal-heavy pass at the 7ms cadence) and loses nothing
+/// measurable.
+const GIL_YIELD_DWELL: Duration = Duration::from_micros(100);
+
+/// Release the GIL long enough for a waiting thread to take it: the shared
+/// yield every chunked marshalling pass and callback loop uses at its cadence
+/// boundary, so the handoff policy cannot drift across them.
+pub(crate) fn yield_gil(py: Python<'_>) {
+    py.detach(|| std::thread::sleep(GIL_YIELD_DWELL));
+}
 
 /// Item types accepted by [`slice_to_list`].
 ///
@@ -143,7 +172,7 @@ impl SliceListItem for (usize, usize) {
 /// Marshal a slice of copyable Python-convertible items as a fresh Python
 /// list of exactly `items.len()` entries, releasing the GIL once per
 /// `GIL_YIELD_INTERVAL` (checked every `GIL_YIELD_CHUNK` items) on large
-/// lists.
+/// lists and holding it released for `GIL_YIELD_DWELL`.
 ///
 /// Shared by `FoldedText.origins`, `FoldedText.origin_ends`,
 /// `CompiledRegex.find_spans`, `grapheme_bounds`, and `word_bounds`, so the
@@ -199,7 +228,7 @@ where
             && index.is_multiple_of(GIL_YIELD_CHUNK)
             && last_yield.is_some_and(|last| last.elapsed() >= GIL_YIELD_INTERVAL)
         {
-            py.detach(std::thread::yield_now);
+            yield_gil(py);
             last_yield = Some(Instant::now());
         }
         let py_item = item.into_list_item(py, items.get(index + 1).copied(), &mut state)?;

@@ -601,7 +601,9 @@ def min_thread_cpu_ms(
 
     Not for a call that waits on I/O, a lock, or another thread: thread CPU
     excludes exactly that time, so the reading would miss cost the caller
-    means to pin."""
+    means to pin. Each sample's return value is dropped after the clock
+    stops, so the caller's teardown of a large result (the ``Py_DECREF``
+    cascade and the allocator work it triggers) is excluded too."""
     for _ in range(warmup):
         fn(*args)
     return _min_thread_cpu_seconds(lambda: fn(*args), samples) * 1000.0
@@ -609,12 +611,20 @@ def min_thread_cpu_ms(
 
 def _min_thread_cpu_seconds(fn: Callable[[], object], samples: int) -> float:
     """Min-of-``samples`` thread CPU time in seconds, no warmup: the shared
-    core of ``min_thread_cpu_ms``."""
+    core of ``min_thread_cpu_ms``.
+
+    The result is bound, the clock stopped, and only then the result
+    dropped: discarding a large return value is the CALLER's CPU (the
+    ``Py_DECREF`` cascade and the allocator work it triggers), not the
+    measured call's, so the teardown happens outside the timed window.
+    Binding instead of discarding also keeps at most one result alive at
+    a time, so peak RSS stays bounded to a single call's return."""
     best = float("inf")
     for _ in range(samples):
         started = time.thread_time()
-        fn()
+        result = fn()
         best = min(best, time.thread_time() - started)
+        del result
     return best
 
 

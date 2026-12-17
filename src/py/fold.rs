@@ -36,7 +36,7 @@ use crate::py::_borrow::{
     extract_optional_usize_with_kind, quoted_names,
 };
 use crate::py::_limit::with_refused_kind;
-use crate::py::{GIL_YIELD_CHUNK, slice_to_list};
+use crate::py::{GIL_YIELD_CHUNK, slice_to_list, yield_gil};
 use crate::redactor_error::RedactorErrorKind;
 
 /// The `mode=` parameter's closed set for `strip_invisible`.
@@ -414,7 +414,7 @@ pub fn unfold_spans(
             ));
         }
         if !raw_bounds.is_empty() && raw_bounds.len().is_multiple_of(GIL_YIELD_CHUNK) {
-            py.detach(std::thread::yield_now);
+            yield_gil(py);
         }
         let item = item?;
         if let Ok(tuple) = item.cast::<PyTuple>() {
@@ -456,7 +456,7 @@ pub fn unfold_spans(
     let mut dict_cursor = 0usize;
     for (idx, (start, end)) in mapped.into_iter().enumerate() {
         if idx > 0 && idx.is_multiple_of(GIL_YIELD_CHUNK) {
-            py.detach(std::thread::yield_now);
+            yield_gil(py);
         }
         if dict_cursor < dicts.len() && dicts[dict_cursor].0 == idx {
             let dict = dicts[dict_cursor].1.bind(py);

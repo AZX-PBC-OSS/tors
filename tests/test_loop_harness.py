@@ -281,6 +281,35 @@ def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypa
     assert (alone_ms, quad_ms, descheduled_ms) == pytest.approx((2.0, 8.0, 2.0))
 
 
+def test_the_thread_cpu_measurement_stops_the_clock_before_tearing_the_result_down(
+    monkeypatch,
+) -> None:
+    """``min_thread_cpu_ms`` measures the CALL, not the caller's teardown:
+    the closing ``time.thread_time()`` read happens strictly before the
+    result's ``__del__``, so the ``Py_DECREF`` cascade and allocator work
+    of discarding a large return value never land in the measured window.
+    The doubled clock and a result that records its own destruction pin
+    the order deterministically (warmup=0, samples=1, no sleeps, no load):
+    a spelling that discards the result inside the timed window fires
+    ``__del__`` between the two clock reads and fails this order."""
+    events: list[str] = []
+
+    class RecordingClock(_FakeClock):
+        def thread_time(self) -> float:
+            events.append("clock")
+            return self.cpu
+
+    class Result:
+        def __del__(self) -> None:
+            events.append("del")
+
+    monkeypatch.setattr(loop_harness, "time", RecordingClock())
+
+    min_thread_cpu_ms(Result, samples=1, warmup=0)
+
+    assert events == ["clock", "clock", "del"], events
+
+
 @pytest.mark.timing
 def test_the_process_cpu_measurement_captures_worker_thread_cpu_and_ignores_sleep() -> None:
     """``min_process_cpu_ms`` sums CPU burned on a spawned worker thread

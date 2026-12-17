@@ -158,6 +158,19 @@ they did to these cells, measured on the dev box, ambient load 4.4-5.7 unless no
   nfkd 32 MiB 35.7-38.2ms of 240-263ms, 0.15-0.16). A separate ceiling-only cell pins
   the D-form fast path on the decomposed corpus (walls at the ping floor → ratio
   artifact, the b64 12 MiB precedent again).
+- The list marshalling's GIL handoff: ``slice_to_list`` (and the
+  ``unfold_spans`` and chunk_to_budget callback loops that yield the same way,
+  once per 4,096 spans and once per its own cadence) drops the GIL once per
+  ~7ms and keeps it released for a 100us dwell (``GIL_YIELD_DWELL`` in
+  src/py/mod.rs). Releasing and immediately re-acquiring does not hand the GIL
+  over: ``sched_yield`` is only a hint, so on macOS the releasing thread took it
+  back before the woken waiter ran, and the waiter's next chance came only after
+  its own switch-interval timer expired. Measured on macOS/arm64 with the
+  assembled extension: a thread that wants the GIL advanced 10-16 times across
+  one 8.39M-span ``grapheme_bounds`` call before the dwell and 46-52 after, the
+  worst heartbeat gap during that call was 73-78ms before and 49-62ms after, the
+  4.19M-span cell's gap/wall ratio 0.28-0.32 before and 0.18-0.20 after, and the
+  dwell costs 1-2% of a marshal-heavy wall.
 - The word list shape and its streaming twin: ``tors.word_bounds`` now marshals
   through the shared ``slice_to_list`` (one 2-tuple per span, untracked, in
   4,096-span chunks with a GIL release per 7ms), so the list API takes the same
@@ -170,7 +183,9 @@ they did to these cells, measured on the dev box, ambient load 4.4-5.7 unless no
   against 218ms list, with the count core at 48ms), so the iterator's remaining
   advantage is peak retention, not GIL availability: the list holds ~0.57GB of
   Python tuples at 12 MiB and its caller pays the teardown of them, while the
-  iterator keeps a 16-byte-per-span native buffer.
+  iterator keeps a 16-byte-per-span native buffer. Re-measured on macOS/arm64
+  with the handoff dwell: the ``"all"`` list's worst gaps 26-43ms of
+  164-294ms walls (0.15-0.18).
 
 Corpus sizes start at 12 MiB because the ratio only means something when the wall exceeds
 the 10ms ping floor by a wide margin (at 1 MiB the whole finalize is ~10ms: gap ~= ping
@@ -1737,10 +1752,12 @@ def test_the_gil_held_red_sides_fail_their_budgets_in_every_sample(
       cell's ceiling-only budgets exactly. Measured (3 samples per
       row): ``chunk_text`` 396.6-406.6ms of 396.6-406.5ms walls (~4.0x
       the ceiling); ``chunk_by_words`` 170.0-173.4ms of 170.0-173.3ms
-      (~1.7x); ``chunk_by_sentences`` 183.6-187.2ms of 183.6-187.1ms
+      (~1.7x; re-measured on the assembled post-streaming extension at
+      168-180ms, still ~1.7x over, so the 32 MiB fixture stands);
+      ``chunk_by_sentences`` 183.6-187.2ms of 183.6-187.1ms
       (~1.8x); ``chunk_hierarchical`` default 196.9-199.2ms of
       196.8-199.1ms (~2.0x); line-first ``["\n", None]`` at
-      ``max_chars=40`` 410.6-414.6ms of 410.6-414.4ms (~4.1x).       The
+      ``max_chars=40`` 410.6-414.6ms of 410.6-414.4ms (~4.1x). The
       light members (paragraphs/lines and their ``_iter`` drains,
       ~3.4-5.5ms walls) are deliberately not rows here: an inline hold
       of a sub-10ms wall passes the ceiling, so no budget the green
@@ -2404,9 +2421,13 @@ def test_grapheme_bounds_list_marshalling_keeps_the_event_loop_responsive(
     4.19M 2-tuples. That marshalling is what this cell pins:
     ``slice_to_list`` builds large lists in ``GIL_YIELD_CHUNK`` (4,096-span)
     batches, untracks the atomic ``(int, int)`` 2-tuples from cyclic GC, and
-    releases the GIL once per ~7ms interval (past CPython's default 5ms switch
-    interval so forced GIL switching hands off cleanly to waiting threads),
-    keeping the event loop responsive while the list is constructed.
+    releases the GIL once per ~7ms interval for a 100us dwell that is long
+    enough for a woken waiter to take it (``GIL_YIELD_DWELL`` in src/py/mod.rs;
+    the interval sits past CPython's default 5ms switch interval so the waiter's
+    request arrives as a forced handoff), keeping the event loop responsive
+    while the list is constructed. Measured on macOS/arm64 with the assembled
+    extension at ambient load 10-20: worst gaps 26-58ms of 138-187ms walls
+    (0.18-0.25).
 
     The returned list is HELD for the duration of the measurement, which keeps
     the cell's gap attributable to the call. CPython frees a dropped 4.19M-tuple
@@ -2417,7 +2438,7 @@ def test_grapheme_bounds_list_marshalling_keeps_the_event_loop_responsive(
     records that teardown tail as the list shape's cost and points at
     ``grapheme_bounds_iter``, which never builds the list at all.
 
-    Two samples rather than the default three: the held result is a ~0.65GB
+    Two samples rather than the default three: the held result is a ~0.5GB
     list (the word list cell's order). Dropping the between-chunk yield
     (or marshalling the whole list in one pass) turns the entire
     4.19M-tuple marshalling pass into a single GIL hold that exceeds both the
@@ -2523,7 +2544,9 @@ def test_word_bounds_list_marshalling_keeps_the_event_loop_responsive(
     handoff delay under co-tenant load, not the span count: a missed handoff
     longer than the 100ms ceiling (measured once at 24 MiB) is a wall pin the
     verdict excuses only while the ratio holds, which a lost detach never does
-    (it holds the whole wall at ratio ~1.0)."""
+    (it holds the whole wall at ratio ~1.0). Re-measured on macOS/arm64 with
+    the handoff dwell: the ``"all"`` list 26-43ms of 164-294ms walls
+    (0.15-0.18)."""
     corpus = prose(size_bytes)
     held: list[list[tuple[int, int]]] = []
 
