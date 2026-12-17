@@ -77,6 +77,22 @@ def _sequence[T](value: Sequence[T], param: str) -> list[T]:
     return out
 
 
+def _url_list(value: Sequence[str] | None, param: str) -> list[str] | None:
+    """Copy a ``url`` rule's list field, passing an explicit ``None`` through.
+
+    The engine refuses ``None`` for ``schemes`` and ``allow_hosts``: neither
+    field may read it as "omitted", because omission selects a documented
+    default (the ``http``/``https`` pair, no host exemptions) and a ``None``
+    that arrived from a failed lookup must be reported instead of quietly
+    becoming that policy. Handing the caller's value over unchanged keeps the
+    builder and the literal mapping identical, and the engine's ``ValueError``
+    names the field.
+    """
+    if value is None:
+        return None
+    return _sequence(value, param)
+
+
 class Seg:
     """Builders for one ``segment``/``context`` value segment."""
 
@@ -501,6 +517,55 @@ class Rule:
                 stage=stage,
                 replace=replace,
             ),
+        }
+
+    @staticmethod
+    def url(
+        name: str,
+        *,
+        schemes: Sequence[str] = ("http", "https"),
+        allow_hosts: Sequence[str] = (),
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """A whole RFC 3986 ASCII URL token whose scheme is in ``schemes``.
+
+        The match is the whole URL from the scheme's first byte through its
+        path, query, and fragment, so a URL is redacted or exempted as one
+        token. ``schemes`` holds ``1..=32`` RFC 3986 scheme spellings (at most
+        64 ASCII bytes each), matched ASCII-case-insensitively. Both list
+        fields must be omitted to take their defaults; an explicit ``None`` is
+        refused rather than read as one of them.
+
+        ``allow_hosts`` names up to 128 hosts whose URL tokens stay in the
+        clear: an exact hostname (case-insensitive, one trailing dot
+        normalized), an IPv4 or IPv6 address compared by address value, or a
+        leading ``*.domain`` wildcard matching one or more subdomain labels
+        and never the bare domain. A URL carrying userinfo is never exempt,
+        and a folded scan judges the host on the original text, so neither
+        credentials nor an invisible character can borrow an exemption.
+
+        There is no capture and no generic validator to apply to a whole URL,
+        so a ``validator``, a ``capture`` field, or
+        ``Replace.mask_capture()`` is refused at compile time. Use
+        ``allow_exact`` for one reviewed credentialed URL.
+        """
+        return {
+            "kind": "url",
+            "name": name,
+            "schemes": _url_list(schemes, "schemes"),
+            "allow_hosts": _url_list(allow_hosts, "allow_hosts"),
+            **_allowlist(
+                allow_prefixes=allow_prefixes,
+                allow_exact=allow_exact,
+                allow_case_insensitive=allow_case_insensitive,
+            ),
+            **_common(label=label, priority=priority, stage=stage, replace=replace),
         }
 
 

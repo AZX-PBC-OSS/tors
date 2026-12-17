@@ -1122,6 +1122,45 @@ except ValueError as overflow_error:
 else:
     raise AssertionError("a span report past max_input_chars must refuse")
 
+# Bounded multi-round convergence: `max_rounds` is a keyword int, and a
+# non-converging scan raises the same `ValueError` shape every other limit
+# does. The URL rule is a rule kind of its own, with host exemptions judged on
+# whole URL tokens.
+url_redactor: tors.CompiledRedactor = tors.CompiledRedactor(
+    [
+        tors.Rule.url(
+            "link",
+            schemes=("http", "https"),
+            allow_hosts=("docs.example.com", "*.internal.test"),
+            allow_prefixes=("https://public.test/",),
+            allow_exact=("https://reviewed.test/",),
+            allow_case_insensitive=True,
+            label="url",
+            priority=2,
+            stage=1,
+            replace=tors.Replace.literal("[link]"),
+        )
+    ],
+    max_rounds=2,
+)
+assert url_redactor.scrub("see https://docs.example.com/a now") == (
+    "see https://docs.example.com/a now"
+)
+assert url_redactor.scrub("see https://a.internal.test/x now") == (
+    "see https://a.internal.test/x now"
+)
+assert url_redactor.scrub("see https://secret.test/a now") == "see [link] now"
+assert url_redactor.scrub_folded("see https://secret.test/a now", mode="ascii_printable") == (
+    "see [link] now"
+)
+assert url_redactor.contains("see https://secret.test/a now") is True
+try:
+    tors.CompiledRedactor([tors.Rule.url("link")], max_rounds=0)
+except ValueError as refused_rounds:
+    assert getattr(refused_rounds, "kind", None) == "refused"
+else:
+    raise AssertionError("max_rounds=0 must be refused at compile time")
+
 
 async def _consume_fold_aio() -> str:
     return (await tors.aio.fold_with_offsets("sk-\u206312345678\n", mode=di_mode)).text
@@ -1569,6 +1608,8 @@ if TYPE_CHECKING:
     tors.Rule.literals("l", ["a"], case_insensitive="yes")  # pyright: ignore[reportArgumentType]
     tors.Seg.run("invalid")  # pyright: ignore[reportArgumentType]
     tors.Rule.builtin("b", "log:jwt_tokens", validator="luhn")  # pyright: ignore[reportCallIssue]
+    tors.Rule.url("u", validator="luhn")  # pyright: ignore[reportCallIssue]
+    tors.CompiledRedactor([], max_rounds="2")  # pyright: ignore[reportArgumentType]
     tors.Rule.kv("k", ["api"], allow_case_insensitive="yes")  # pyright: ignore[reportArgumentType]
     DirectRule.kv("k", ["api"], key_match="invalid")  # pyright: ignore[reportArgumentType]
     DirectRule.kv("k", ["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]

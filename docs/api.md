@@ -4433,6 +4433,7 @@ class CompiledRedactor:
         salt: str | None = None,
         max_spans: int | None = None,
         max_input_chars: int | None = None,
+        max_rounds: int = 1,
         on_limit_exceeded: LimitExceededAction = "throw",
         overflow_replacement: str | None = None,
     ) -> None: ...
@@ -4534,22 +4535,26 @@ every scan method releases the GIL for its whole native pass.
 `scrub` keeps the family's identity contract:
 `redactor.scrub(s) is s` when nothing fired, and also when the fired replacements happened to reproduce the input exactly; `contains(s)` still answers `True` in the latter case.
 
-**Single-pass execution (`log:*` rules and presets).** `CompiledRedactor`
-runs a single scan pass and splices all resolved spans once; it does not
-re-scan its own output. Each `log:*` builtin scans the original input
+**Rounds (`log:*` rules and presets).** With the default `max_rounds=1`,
+`CompiledRedactor` runs one scan pass and splices all resolved spans once; it
+does not re-scan its own output. Each `log:*` builtin scans that pass's input
 independently and `CompiledRedactor` unions overlapping spans in one pass, and
 a `log:`/`secret:`/`pii:` preset does the same for its whole family as ONE
-rule. `scrub_log_text` applies rules in canonical ordered passes over each
-pass's output instead, so multi-rule interactions can resolve differently
-across the two surfaces. For example, on `https://u:p@h\nDETAIL:secret`
-(an escaped newline) the `log:all` preset reports the userinfo mask and the
-DETAIL deletion as two adjacent spans, each receiving the rule's replacement,
-and splices both, answering
-`https://******`, while `scrub_log_text(..., rules="all")` masks the
-userinfo first and its next round deletes the whole remainder, answering
-`https://***`. When composing built-in `log:*` rules or the `log:` presets
-where one redaction can expose another match, use `scrub_log_text` directly:
-it iterates to a fixed point in one call.
+rule. A larger `max_rounds` repeats the four stages over the previous round's
+output until the text stops changing, so a redaction that exposes a later
+match converges inside one call; a scan still changing after the last round
+raises `ValueError` carrying `.kind == "round_limit_exceeded"`.
+`scrub_log_text` applies rules in canonical ordered passes over each pass's
+output instead, so multi-rule interactions can resolve differently across the
+two surfaces. For example, on `https://u:p@h\nDETAIL:secret` (an escaped
+newline) the `log:all` preset reports the userinfo mask and the DETAIL
+deletion as two adjacent spans, each receiving the rule's replacement, and
+splices both, answering `https://******`, while
+`scrub_log_text(..., rules="all")` masks the userinfo first and its next round
+deletes the whole remainder, answering `https://***`. When composing built-in
+`log:*` rules or the `log:` presets where one redaction can expose another
+match, raise `max_rounds`, or use `scrub_log_text` directly: it iterates its
+own ordered chain to a fixed point in one call.
 
 ### The rule mapping
 
@@ -4709,10 +4714,9 @@ inside it: with `allow_exact=["u:p"]` the `log:all` preset still redacts the
 password in `https://u:p@h`, and a `pii:*` preset whose earlier stage exempts a
 match still redacts the later stage's match inside it. Invented aliases such as
 `"log:none"`, `"secret:structured"`, or the bare `"default"` are refused by
-every surface. A log preset scans the stage input once in the single pass
-described above; it does not run `scrub_log_text`'s ordered chain or its
-fixed-point rounds. The PII presets retain the PII pipeline's own internal
-pass ordering.
+every surface. A log preset scans each round's stage input once; it does not
+run `scrub_log_text`'s ordered chain or its fixed-point rounds. The PII presets
+retain the PII pipeline's own internal pass ordering.
 
 ```python
 import tors

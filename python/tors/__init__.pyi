@@ -1203,9 +1203,19 @@ class CompiledRedactor:
     character indices; printability-sensitive fold modes treat the neutralized
     surrogate as non-printable, while ``nfkc_invisible`` and
     ``nfkc_default_ignorable`` retain ordinary ``U+FFFD`` behavior).
-    Scans run in a single pass without re-scanning replacements; when
-    composing built-in ``log:*`` rules and fixed-point convergence is needed,
-    use ``scrub_log_text`` directly. When staging rules across passes, place
+    ``max_rounds`` (default ``1``) bounds how many value-changing passes may
+    run over the four stages. One round is the single pass every earlier
+    release shipped; a larger value repeats the stages until the text stops
+    changing, which is what converges a chain of rules whose later stage feeds
+    an earlier one. A scan still changing after its last round raises
+    ``ValueError`` with ``.kind == "round_limit_exceeded"``. Later rounds
+    ignore an edit whose replacement reproduces the source bytes, so a rule
+    that re-matches its own output is reported and charged once. Later rounds
+    are bounded by a growth ceiling rather than ``max_input_chars``, so a
+    multi-round output may be longer than ``max_input_chars`` admits. Raise
+    ``max_rounds`` when one of your rules has to read another's output; the
+    built-in ``log:*`` chain in ``scrub_log_text`` already reapplies itself
+    until the text stops changing. When staging rules across passes, place
     credential rules (``log:bare_bearer``, ``log:bare_bearer_strict``,
     ``log:auth_headers``, ``log:auth_headers_extended``,
     ``log:auth_headers_strict``, ``log:api_key_headers``, and ``secret:*``
@@ -1227,15 +1237,17 @@ class CompiledRedactor:
     ``contains``/``contains_folded`` return ``True``. Because ``"***"`` is
     also the default rule replacement, configure a distinct
     ``overflow_replacement`` (such as ``"[too long]"``) if callers need to
-    distinguish overflow from a normal redaction. Span reports
-    (``find_spans``, ``find_spans_folded``, ``scrub_report``) and the
+    distinguish overflow from a normal redaction. The round limit is a limit
+    like any other, so the same policy answers a non-converging scan. Span
+    reports (``find_spans``, ``find_spans_folded``, ``scrub_report``) and the
     classifications (``matched_labels``, ``matched_labels_folded``) always
     raise, because an answer that could not be completed from the text must
     never look clean.
 
     Every ``ValueError`` raised by ``CompiledRedactor`` carries a ``.kind``
     attribute: ``"refused"``, ``"input_limit_exceeded"``,
-    ``"span_limit_exceeded"``, or ``"char_limit_exceeded"``.
+    ``"span_limit_exceeded"``, ``"char_limit_exceeded"``, or
+    ``"round_limit_exceeded"``.
     """
 
     def __init__(
@@ -1246,6 +1258,7 @@ class CompiledRedactor:
         salt: str | None = None,
         max_spans: int | None = None,
         max_input_chars: int | None = None,
+        max_rounds: int = 1,
         on_limit_exceeded: LimitExceededAction = "throw",
         overflow_replacement: str | None = None,
     ) -> None: ...
@@ -1612,6 +1625,31 @@ class Rule:
         ``api_key=secret`` pair inside that rule. Prefer ``allow_exact`` or
         separate rules when untrusted ``:``/``=``-adjacent text can follow an
         allowlisted prefix.
+        """
+        ...
+    @staticmethod
+    def url(
+        name: str,
+        *,
+        schemes: Sequence[str] = ("http", "https"),
+        allow_hosts: Sequence[str] = (),
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """A whole RFC 3986 ASCII URL token whose scheme is in ``schemes``
+        (default ``("http", "https")``).
+
+        ``allow_hosts`` names hosts whose whole URL tokens stay in the clear.
+        The exemption is security-sensitive: a URL carrying userinfo is never
+        exempt, and a folded scan judges the host on the original text. Omit a
+        list field to take its default; an explicit ``None`` is refused. A
+        whole URL defines no capture, so ``validator``, a ``capture`` field,
+        and ``Replace.mask_capture()`` are refused.
         """
         ...
 

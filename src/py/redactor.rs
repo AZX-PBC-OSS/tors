@@ -46,7 +46,7 @@ use pyo3::types::{PyAny, PyBool, PyDict, PyInt, PyList, PyMapping, PyString};
 use crate::fold_impl;
 use crate::py::_borrow::{
     UsizeFloor, borrow_str_surrogate_safe, bounded_str_list, detached_try_transform_surrogate_safe,
-    extract_optional_usize, quoted_names,
+    extract_optional_usize, extract_usize, quoted_names,
 };
 use crate::py::_limit::{
     extract_max_input_chars, over_input_cap, parse_key_limit_policy, parse_limit_policy,
@@ -55,7 +55,7 @@ use crate::py::_limit::{
 use crate::redactor_impl::{
     self, Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher as CoreKeyMatcher,
     CompiledRedactor as CoreRedactor, CompiledRedactorOptions, KeyCaseFold, KeyMatch,
-    KeyMatcherOptions, KeyMode, LimitedKeyMatcher, MAX_RULES, MAX_SEGMENTS, QuoteMode,
+    KeyMatcherOptions, KeyMode, LimitedKeyMatcher, MAX_ROUNDS, MAX_RULES, MAX_SEGMENTS, QuoteMode,
     RedactTarget, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
 };
 
@@ -195,18 +195,33 @@ fn take_int_or(fields: &mut Fields<'_>, key: &str, default: i64) -> PyResult<i64
 /// A `Sequence[str]` field: walked through the shared bounded walk (never
 /// trusting `__len__`), refused when the value is a bare `str`.
 fn take_str_list(fields: &mut Fields<'_>, key: &str) -> PyResult<Vec<String>> {
+    match take(fields, key) {
+        None => Ok(Vec::new()),
+        Some(value) if value.is_none() => Ok(Vec::new()),
+        Some(value) => str_sequence("CompiledRedactor", key, &value),
+    }
+}
+
+/// A `url` rule's `Sequence[str]` field: omission selects `default`, while an
+/// explicit `None` is refused.
+///
+/// Every other list field reads `None` as "an empty list", which is right for
+/// a rule that simply declares nothing there. A `url` rule cannot: `schemes`
+/// carries a documented default, so reading `None` as that default would turn
+/// a config value that failed to load into a silent policy choice, and
+/// `allow_hosts` decides which hosts stay in the clear, so a mistyped `None`
+/// must be reported rather than quietly exempting nothing. Omission is the one
+/// spelling for "use the default".
+fn take_url_list(fields: &mut Fields<'_>, key: &str, default: &[&str]) -> PyResult<Vec<String>> {
     let Some(value) = take(fields, key) else {
-        return Ok(Vec::new());
+        return Ok(default.iter().map(|entry| (*entry).to_owned()).collect());
     };
     if value.is_none() {
-        return Ok(Vec::new());
+        return Err(PyValueError::new_err(format!(
+            "{key} must be a sequence of str, not None: omit the field to select its default"
+        )));
     }
-    let mut out = Vec::new();
-    bounded_str_list("CompiledRedactor", key, &value, |item| {
-        out.push(item.extract::<String>()?);
-        Ok(())
-    })?;
-    Ok(out)
+    str_sequence("CompiledRedactor", key, &value)
 }
 
 fn finish(fields: Fields<'_>, what: &str) -> PyResult<()> {
@@ -618,9 +633,13 @@ fn parse_rule(obj: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<Rul
                 Some(value) => parse_boundary(&value)?,
             },
         },
+        "url" => RuleSpecKind::Url {
+            schemes: take_url_list(&mut fields, "schemes", &["http", "https"])?,
+            allow_hosts: take_url_list(&mut fields, "allow_hosts", &[])?,
+        },
         other => {
             return Err(PyValueError::new_err(format!(
-                "kind must be one of ('builtin', 'prefix', 'segment', 'context', 'kv', 'literals'), not {other:?}"
+                "kind must be one of ('builtin', 'prefix', 'segment', 'context', 'kv', 'literals', 'url'), not {other:?}"
             )));
         }
     };
@@ -655,6 +674,31 @@ fn parse_rules(rules: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<
 
 // --- the exports -----------------------------------------------------------
 
+/// `max_rounds`: how many value-changing rounds one scan may run.
+///
+/// The parameter is declared with `from_py_with` so the signature keeps the
+/// plain `max_rounds=1` default while an explicit `None` still reaches this
+/// function: `Option<usize>` would read `None` exactly like an omitted
+/// keyword and quietly restore the default. Int extraction is the shared
+/// `__index__` walk, which refuses `bool` rather than laundering it into `1`
+/// and refuses a non-int with `TypeError`; the one accepted range is named
+/// here, and every refusal carries `.kind == "refused"` like the rest of the
+/// constructor's options.
+fn extract_max_rounds(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+    let py = value.py();
+    let rounds = extract_usize(value, "max_rounds", UsizeFloor::NonNegative)
+        .map_err(|err| with_refused_kind(py, err))?;
+    if !(1..=MAX_ROUNDS).contains(&rounds) {
+        return Err(with_refused_kind(
+            py,
+            PyValueError::new_err(format!(
+                "max_rounds must be in 1..={MAX_ROUNDS}, not {rounds}"
+            )),
+        ));
+    }
+    Ok(rounds)
+}
+
 /// A redaction spec compiled once: immutable, shareable, and GIL-free on
 /// every scan.
 #[pyclass(name = "CompiledRedactor", frozen)]
@@ -665,20 +709,24 @@ pub struct CompiledRedactor {
 #[pymethods]
 impl CompiledRedactor {
     /// `tors.CompiledRedactor(rules, *, default_replace=None, salt=None,
-    /// max_spans=None, max_input_chars=None, on_limit_exceeded="throw",
-    /// overflow_replacement=None)`: compile the rule sequence once.
+    /// max_spans=None, max_input_chars=None, max_rounds=1,
+    /// on_limit_exceeded="throw", overflow_replacement=None)`: compile the
+    /// rule sequence once.
     /// `default_replace` is the replacement for rules that carry no `replace`
     /// field (`None` means the `"***"` literal). `salt=None` salts every
     /// `Token` replacement with `tors.CompiledRedactor`'s frozen default tag;
     /// `salt=""` selects unsalted digests. `max_input_chars` caps the Unicode
-    /// scalar values one scan accepts, and `on_limit_exceeded` selects what a
-    /// scan past a limit answers: `"throw"` refuses, `"redact"` answers
+    /// scalar values one scan accepts, and `max_rounds` bounds how many
+    /// value-changing passes may run over stages `0..=3`: `1` is the single
+    /// pass every earlier release shipped, and a larger value repeats the
+    /// stages until the text stops changing. `on_limit_exceeded` selects what
+    /// a scan past a limit answers: `"throw"` refuses, `"redact"` answers
     /// fail-closed with `overflow_replacement` (default `"***"`, never
     /// derived from `default_replace`). A replacement configured under
     /// `"throw"` is refused: the combination has no meaning, so it neither
     /// silently throws away the replacement nor silently switches policy.
     #[new]
-    #[pyo3(signature = (rules, *, default_replace = None, salt = None, max_spans = None, max_input_chars = None, on_limit_exceeded = "throw", overflow_replacement = None))]
+    #[pyo3(signature = (rules, *, default_replace = None, salt = None, max_spans = None, max_input_chars = None, max_rounds = 1, on_limit_exceeded = "throw", overflow_replacement = None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "pyo3 constructor requires flat Rust parameters matching the Python signature"
@@ -690,6 +738,7 @@ impl CompiledRedactor {
         salt: Option<&str>,
         max_spans: Option<Bound<'_, PyAny>>,
         max_input_chars: Option<Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_max_rounds)] max_rounds: usize,
         on_limit_exceeded: &str,
         overflow_replacement: Option<&str>,
     ) -> PyResult<Self> {
@@ -708,7 +757,7 @@ impl CompiledRedactor {
             max_spans,
             max_input_chars,
             limit_policy,
-            ..CompiledRedactorOptions::default()
+            max_rounds,
         };
         let core = py
             .detach(|| CoreRedactor::compile_with_options(specs, options))
