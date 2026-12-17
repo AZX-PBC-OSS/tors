@@ -12738,23 +12738,42 @@ untagged documents, `/Link` annotations rendered as `[text](uri)`.
 **`layout=`** orders each page's plain text and never touches `markdown`
 (byte-identical across modes). `"raw"` (the default) is pdf_oxide's own
 assembly, byte-identical to every call made without the option. `"visual"` reads the page's detected text flows one at a time: the columns,
-crossing bands, and vertical gaps the page's geometry shows become block breaks,
+crossing bands, table records, and vertical gaps the page's geometry shows become block breaks,
 so verified two-column gutters (down to the 9 pt corridor floor) and titles
 split across runs read cleanly without interleaving, and a right-aligned value
-stays on the line of the entry it belongs to. `"paragraphs"` is that reading
+stays on the line of the entry it belongs to. A page declared `/Rotate 90|180|270`
+and a run at a cardinal content angle read in their own upright frame: the gutter
+is always render-space x (a half-turned reading frame's gutter is mirrored into
+render x and its two column counts swap sides, text whose reading frame is a
+quarter turn (`90`/`270`) from the display reads as one flow with
+`column_count == 1` and `gutter = None`, and a `/Rotate 90|270` page whose
+content is turned to match reads upright in display space and supports two
+columns with a render-x gutter), stacked blocks are read band by band, a wrapped
+table cell is rebuilt into the record it belongs to with its soft wraps carried into
+the line, and a disjoint rotated frame (an upright folio, a sideways margin stamp)
+reads as its own block: one strictly above the body reads before it, a margin
+stamp or a folio below after it. `"paragraphs"` is that reading
 order plus canonical paragraph restoration, so wrapped prose keeps its soft
 line breaks while gaining blank-line-separated paragraph blocks: a heading
 block (a short line set
 larger than the body, in a bold transition, or in all capitals), a list item,
 an indented first line, and a short line that wrapped early although the next
-line's first word still fit each open a block. Both ordered modes read classified
+line's first word still fit each open a block, while lines of a rebuilt table
+record keep the record breaks visual mode chose and take none of the prose
+rules. Both ordered modes read classified
 page furniture last (declared headers, footers, watermarks, page numbers,
 layout and background chrome, and standalone margin page numbers) and keep a
 run the engine's running header/footer heuristic
 only guesses at (`Pagination(Other)`) in its geometric place. A page whose
 layout cannot be
-determined (rotated, vertical-writing, degenerate, below the evidence floor,
-sub-floor or ambiguous gutters, or blank/scanned) declines (`columns is None`)
+determined (a page rotation that is not a quarter turn, a non-cardinal, mirrored,
+or vertically written body run, overlapping orientation frames or more than one
+substantial orientation frame, a sideways two-column flow, a dense multi-column
+prose grid, a table wider than sixteen columns, a multi-column block that no
+table rule verifies, an ambiguous wrapped alignment,
+degenerate geometry, below the evidence floor, sub-floor or ambiguous gutters,
+or blank/scanned)
+declines (`columns is None`)
 and falls back to `"raw"` byte for byte rather than interleaving two columns
 or inventing paragraphs, and no `/Link` action or URI is ever read into the
 text. A non-`str` is
@@ -13108,10 +13127,16 @@ subset) — both are the same per-page text pass under the same option.
 
 `layout=` is `pdf_extract`'s option with the same contract: `"raw"` (the
 default) is pdf_oxide's own per-page assembly, `"visual"` reads the page's
-detected text flows one at a time (block breaks at column, crossing-band, and
-vertical-gap boundaries), and `"paragraphs"` adds canonical paragraph
-restoration on top of that order (heading blocks, list items and their
-continuations, indented first lines, and short lines that wrapped early). Both
+detected text flows one at a time (block breaks at column, crossing-band,
+table-record, and vertical-gap boundaries; a `/Rotate 90|180|270` page and a
+cardinal rotated run read in their own upright frame, stacked blocks read band
+by band with wrapped table cells rebuilt into whole records, and a disjoint
+rotated frame reads as its own block: one strictly above the body first, a
+margin stamp or a folio below after it), and `"paragraphs"` adds
+canonical paragraph restoration on top of that order (heading blocks, list
+items and their continuations, indented first lines, and short lines that
+wrapped early, while lines of a rebuilt table record keep the record breaks
+visual mode chose and take none of the prose rules). Both
 ordered modes read a page's classified furniture last (a typed `/Artifact`
 header, footer, watermark, page number, or layout/background chrome, or a
 standalone margin page number) and keep a run the engine's running
@@ -14208,22 +14233,38 @@ One page's structural column evidence: the text flows the page's geometry shows,
 reported on both `PageClassification.columns` and `PageLayout.columns` (the native
 frozen pyclass exposed directly; `==` is structural across all six fields). It is
 `None`, never an instance, wherever the detector cannot determine the structure:
-an indeterminate, rotated, vertical-writing, degenerate, or below-evidence-floor
-page, and every non-PDF `page_layout` row. Attributes:
+a page rotation that is not a quarter turn, a non-cardinal, mirrored, or
+vertically written body run, overlapping orientation frames or more than one
+substantial orientation frame, a sideways two-column flow, sub-floor or ambiguous
+gutters, a dense multi-column prose grid, a table wider than sixteen columns, a
+multi-column block that no table rule verifies, an ambiguous wrapped alignment, a
+degenerate or below-evidence-floor page, and every non-PDF `page_layout` row. A
+page declared `/Rotate 90|180|270` and a run at a cardinal content angle read in
+their own upright frame, so `gutter` is always render-space x: a half-turned
+reading frame's gutter is mirrored into render x and its two column counts swap
+sides, text whose reading frame is a quarter turn (`90`/`270`) from the display
+reads as one flow (`column_count == 1`, `gutter = None`), and a `/Rotate 90|270`
+page whose content is turned to match reads upright in display space and supports
+two columns with a render-x gutter.
+Attributes:
 
-- `column_count: int` — the number of text flows: `1` or `2` in this version.
-- `gutter: tuple[float, float] | None` — the gutter corridor `(x0, x1)` in
+- `column_count: int`: the number of text flows: `1` or `2` in this version.
+- `gutter: tuple[float, float] | None`: the gutter corridor `(x0, x1)` in
   render-space points; `None` exactly when `column_count == 1`.
-- `left_line_count: int` — the body rows of a single-column page, or the
-  left-column rows of a two-column page.
-- `right_line_count: int` — `0` on a single-column page, or the right-column rows
-  of a two-column page.
-- `vertical_overlap_ratio: float | None` — how far the two columns' vertical
+- `left_line_count: int`: the emitted visual lines of a single-column page
+  (including any full-width heading or banner lines, rebuilt table record lines,
+  and the lines of any minor orientation frame), or the render-left lines of a
+  two-column page.
+- `right_line_count: int`: `0` on a single-column page, or the render-right
+  lines of a two-column page. On a half-turned page the reading-left column is
+  the render-right one, so the two counts are swapped while the reading order
+  still emits the reading-left column first.
+- `vertical_overlap_ratio: float | None`: how far the two columns' vertical
   extents overlap, clamped to `[0.0, 1.0]`; `None` exactly when
   `column_count == 1`.
-- `crossing_ratio: float | None` — the share of the page's alphabetic scalars
-  sitting on crossing (banner) rows, `[0.0, 1.0]`; `None` exactly when
-  `column_count == 1`.
+- `crossing_ratio: float | None`: the share of the page's alphabetic scalars
+  outside the two body flows, including crossing rows, table bands, and minor
+  orientation frames, `[0.0, 1.0]`; `None` exactly when `column_count == 1`.
 
 The `repr` names the class and every field:
 `ColumnLayout(column_count=2, gutter=(203.4, 230.0), left_line_count=6, right_line_count=6, vertical_overlap_ratio=1.0, crossing_ratio=0.18)`

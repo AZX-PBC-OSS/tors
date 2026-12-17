@@ -16,12 +16,22 @@
 //! `pdf_page_markdown`'s join contract, `pdf_page_text`'s equality with
 //! `pdf_extract`'s per-page text, and `pdf_extract`'s single-pass
 //! interleaving against `to_markdown_all`.
+//!
+//! The two ordered layouts (`PdfTextLayout::Visual` and `Paragraphs`) are held
+//! to the analysis they render: a page whose column verdict is published keeps
+//! every span's ink exactly once, in the order `page_layout_with_analysis`
+//! reports, and the paragraph rules only add block breaks to that same text; a
+//! page the detector declines falls back to the engine's own assembly byte for
+//! byte.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use tors::documents_impl::{Backend, ConvertOptions, to_markdown_with};
-use tors::pdf_impl::{PAGE_SEPARATOR, extract, page_markdown, page_text};
+use tors::pdf_impl::{
+    PAGE_SEPARATOR, PdfTextLayout, PdfTextOptions, extract, page_layout_with_analysis,
+    page_markdown, page_text, page_text_with_options,
+};
 
 fuzz_target!(|data: &[u8]| {
     // Err is fine (see the header): there is no output to inspect. On Ok the
@@ -59,7 +69,7 @@ fuzz_target!(|data: &[u8]| {
         "pdf_extract markdown drifted from the whole-document conversion"
     );
     let text = page_text(data.to_vec(), None, None)
-        .expect("pdf_page_text must convert what the whole-document surface converted");
+        .expect("pdf_page_text must convert what the whole-document surface did");
     assert_eq!(
         text, extracted.pages,
         "pdf_page_text drifted from pdf_extract's per-page text"
@@ -69,4 +79,75 @@ fuzz_target!(|data: &[u8]| {
         pages.len(),
         "pdf_page_text page count drifted from page_markdown"
     );
+
+    let visual = ordered_text(data, PdfTextLayout::Visual);
+    let paragraphs = ordered_text(data, PdfTextLayout::Paragraphs);
+    assert_eq!(
+        visual.len(),
+        text.len(),
+        "the visual layout changed the page count"
+    );
+    assert_eq!(
+        paragraphs.len(),
+        text.len(),
+        "the paragraph layout changed the page count"
+    );
+
+    // The full layout probe also reads lines and image handles. Either can
+    // legitimately fail on a PDF whose text surfaces convert cleanly, so only
+    // the analysis-dependent invariants below are conditional on its success.
+    let Ok(analyzed) = page_layout_with_analysis(data.to_vec(), None, None, "pdf") else {
+        return;
+    };
+    assert_eq!(
+        analyzed.len(),
+        text.len(),
+        "the analysis changed the page count"
+    );
+    for (page, ((visual, paragraphs), (raw, entry))) in visual
+        .iter()
+        .zip(paragraphs.iter())
+        .zip(text.iter().zip(analyzed.iter()))
+        .enumerate()
+    {
+        if entry.columns.is_none() {
+            // A declined page reads raw, byte for byte, in both ordered modes.
+            assert_eq!(visual, raw, "page {page}: visual did not fall back to raw");
+            assert_eq!(
+                paragraphs, raw,
+                "page {page}: paragraphs did not fall back to raw"
+            );
+            continue;
+        }
+        let order = entry
+            .visual_order
+            .as_ref()
+            .expect("a published column verdict carries its reading order");
+        let inked: String = order
+            .iter()
+            .map(|&index| compact(&entry.layout.spans[index].text))
+            .collect();
+        assert_eq!(
+            compact(visual),
+            inked,
+            "page {page}: the visual text lost, repeated, or reordered a span's ink"
+        );
+        assert_eq!(
+            compact(paragraphs),
+            inked,
+            "page {page}: the paragraph text lost, repeated, or reordered a span's ink"
+        );
+    }
 });
+
+/// One page's text in the given ordered layout.
+fn ordered_text(data: &[u8], layout: PdfTextLayout) -> Vec<String> {
+    page_text_with_options(data.to_vec(), None, None, PdfTextOptions::new(layout))
+        .expect("an ordered layout must read what the raw layout read")
+}
+
+/// A text with every whitespace character removed: what the join rules may add or
+/// drop, and what they may never change.
+fn compact(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}

@@ -8,11 +8,11 @@ bound with a generous margin — a linear path doubles ~2.0-2.3x per
 doubling on a quiet box, so the 3.0x-per-doubling gate (the parity
 suite's "doubling less than triples" band) sits ~1.3x
 above the measured band while any quadratic (4x per doubling) blows
-straight through it. Ratios are wall-clock only, never absolute times,
-and both sides are measured over the SAME wall (``_assert_linear_pair``:
-the short size repeats to the long one's span), so a shared-runner
-slowdown inflates both sides together. Measuring the sizes separately
-is duration-asymmetric — the longer side absorbs proportionally more
+straight through it. Ratios use wall-clock or process CPU time,
+never absolute times. Wall-clock pairs are measured over the SAME wall
+(``_assert_linear_pair``: the short size repeats to the long one's span),
+so a shared-runner slowdown inflates both sides together. Measuring wall-clock sizes
+separately is duration-asymmetric — the longer side absorbs proportionally more
 pre-emption — and read up to 11x on a 4x-oversubscribed runner against
 bands of ~2.1x (the same defect test_chunk_text_overlap_scaling.py's
 cells were recalibrated out of).
@@ -27,19 +27,22 @@ per-comma lookahead to line end or a preserved-prefix walk restarted from
 the value start would be quadratic in the element count), deep
 and wide repair_json schemas,
 match-dense replace_many inputs, deeply-nested and backtick-heavy
-documents HTML, and the retrieval trio at their documented cost
-ceilings.
+documents HTML, the PDF page-analysis shapes (dense two-column pages,
+alternating wrapped table bands, wide schedules, quarter-turned columns, and
+the over-cap grid's bounded decline), and the retrieval trio at their
+documented cost ceilings.
 
 Every measurement cell below carries the ``timing`` marker: each one is a
-wall-clock ratio band, a load-sensitive measurement cell by the marker's own
-definition regardless of how small its two walls are -- magnitude is not
-a reason to expose per-PR legs to scheduler noise.
+wall-clock or CPU ratio band, a load-sensitive measurement cell by
+the marker's own definition regardless of how small its two walls are --
+magnitude is not a reason to expose per-PR legs to scheduler noise.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Sequence
 
 import pytest
 
@@ -47,6 +50,7 @@ import tors
 from loop_harness import (
     assert_bounded,
     first_clean_ratio,
+    min_process_cpu_ms,
     min_thread_cpu_ms,
     min_wall_ms,
     min_wall_pair_ms,
@@ -106,6 +110,32 @@ def _assert_linear_per_doubling(small_ms: float, large_ms: float, factor: int, g
     )
 
 
+def _assert_process_cpu_growth(
+    small: Callable[[], object],
+    large: Callable[[], object],
+    *,
+    factor: int,
+    gate: float = LINEAR_GATE_PER_DOUBLING,
+    label: str,
+) -> None:
+    """The process-CPU growth assert for CPU-bound calls, including calls that
+    run work on scoped worker threads (such as Rust's ``with_depth_headroom``).
+
+    ``min_process_cpu_ms`` sums CPU time across every thread in this OS process
+    while ignoring wall-clock sleep and descheduling, so each side captures the
+    real work on worker threads and stays isolated from other OS processes.
+    ``first_clean_ratio`` still guards the case where a side's own draws
+    disagree past the judgeable spread."""
+
+    def measure() -> list[float]:
+        return [min_process_cpu_ms(small), min_process_cpu_ms(large)]
+
+    def check(pair: Sequence[float]) -> None:
+        _assert_linear_per_doubling(pair[0], pair[1], factor, gate)
+
+    first_clean_ratio(measure, check, samples=3, label=label)
+
+
 _MIB = 1024 * 1024
 
 
@@ -157,6 +187,42 @@ def test_linear_sweep_judges_each_pair_within_its_own_measurement(monkeypatch) -
 
     with pytest.raises(AssertionError, match=r"0\.10ms -> 1\.00ms.*10\.00x"):
         _assert_linear_sweep(lambda size: size, lambda _text: None)
+
+
+def test_process_cpu_growth_captures_worker_thread_work_and_convicts_quadratic(
+    monkeypatch,
+) -> None:
+    """The process-CPU assert convicts a quadratic growth ratio and captures
+    CPU burned on a spawned worker thread rather than only the calling thread."""
+    readings = iter([1.0, 16.0] * 3)
+    monkeypatch.setattr(f"{__name__}.min_process_cpu_ms", lambda *_a, **_k: next(readings))
+
+    with pytest.raises(AssertionError, match=r"cost grew 1\.00ms -> 16\.00ms"):
+        _assert_process_cpu_growth(
+            lambda: None, lambda: None, factor=4, label="the process-CPU growth pin"
+        )
+
+    monkeypatch.undo()
+
+    def worker_quadratic(count: int) -> None:
+        def work() -> None:
+            total = 0
+            for i in range(count):
+                for j in range(count):
+                    total += (i * 17 + j) & 255
+            assert total >= 0
+
+        thread = threading.Thread(target=work)
+        thread.start()
+        thread.join()
+
+    with pytest.raises(AssertionError, match="grew superlinear"):
+        _assert_process_cpu_growth(
+            lambda: worker_quadratic(200),
+            lambda: worker_quadratic(800),
+            factor=4,
+            label="the worker-thread quadratic conviction",
+        )
 
 
 # --- decode_auto: bounded detection plus a whole-input legacy decode ---------------
@@ -2515,3 +2581,298 @@ class TestDocumentsPdfAnalysisScaling:
             factor=4,
             label="the PDF column-analysis scaling pin",
         )
+
+    @pytest.mark.timing
+    def test_alternating_wrapped_tables_stay_near_linear(self) -> None:
+        """End-to-end `page_layout` scaling smoke pin over 40 -> 160 table bands
+        (960 -> 3,840 spans, 4x) alternating between a three-column wrapped
+        description table and a four-column table. The timing covers PDF open,
+        span extraction, and page analysis together rather than isolating the
+        detector alone, and is sized to fit the fixed page it draws on."""
+        import tors.documents as documents
+
+        small_pdf = _alternating_wrapped_table_bands(40)
+        large_pdf = _alternating_wrapped_table_bands(160)
+        (sample,) = documents.page_layout(data=small_pdf)
+        assert sample.columns is not None
+        assert (
+            sample.columns.column_count,
+            sample.columns.gutter,
+            sample.columns.left_line_count,
+        ) == (1, None, 40 * 8)
+        visual_text = documents.pdf_page_text(data=small_pdf, layout="visual")[0]
+        assert visual_text.startswith(
+            "HVAC rooftop unit replacement works phase 0\n"
+            "Controls upgrade package 0 1200,000 $1000,000\n\n"
+        )
+        assert (
+            "Window resealing and glazing works 1 3200 $180,000 March\n\n"
+            "Window resealing and glazing works 1 3201 $181,000 March"
+        ) in visual_text
+        (large_sample,) = documents.page_layout(data=large_pdf)
+        assert large_sample.columns is not None
+        assert (
+            large_sample.columns.column_count,
+            large_sample.columns.gutter,
+            large_sample.columns.left_line_count,
+        ) == (1, None, 160 * 8)
+        assert large_sample.visual_order is not None
+        assert sorted(large_sample.visual_order) == list(range(len(large_sample.spans)))
+        assert len(large_sample.spans) == 4 * len(sample.spans)
+
+        _assert_process_cpu_growth(
+            lambda: documents.page_layout(data=small_pdf),
+            lambda: documents.page_layout(data=large_pdf),
+            factor=4,
+            label="the wrapped-table band scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_wide_schedule_stays_near_linear(self) -> None:
+        """End-to-end `page_layout` scaling smoke pin over 150 -> 600 rows of a
+        twelve-column schedule (1,800 -> 7,200 spans, 4x). The timing includes
+        PDF open and span extraction alongside table analysis, not a
+        detector-isolated complexity proof, and stays at or below 7,200 spans
+        where upstream raw `pdf_oxide` extraction remains linear."""
+        import tors.documents as documents
+
+        small_pdf = _wide_schedule(150)
+        large_pdf = _wide_schedule(600)
+        (sample,) = documents.page_layout(data=small_pdf)
+        assert sample.columns is not None
+        assert (
+            sample.columns.column_count,
+            sample.columns.gutter,
+            sample.columns.left_line_count,
+        ) == (1, None, 150)
+        visual_blocks = documents.pdf_page_text(data=small_pdf, layout="visual")[0].split("\n\n")
+        assert len(visual_blocks) == 150
+        assert visual_blocks[0] == "area " + " ".join(["1"] * 11)
+        (large_sample,) = documents.page_layout(data=large_pdf)
+        assert large_sample.columns is not None
+        assert (
+            large_sample.columns.column_count,
+            large_sample.columns.gutter,
+            large_sample.columns.left_line_count,
+        ) == (1, None, 600)
+        assert len(large_sample.spans) == 4 * len(sample.spans)
+
+        _assert_process_cpu_growth(
+            lambda: documents.page_layout(data=small_pdf),
+            lambda: documents.page_layout(data=large_pdf),
+            factor=4,
+            label="the wide-schedule scanning pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_quarter_turned_two_column_page_stays_near_linear(self) -> None:
+        """End-to-end `page_layout` scaling smoke pin over 150 -> 600 rows of
+        two-column prose drawn sideways on a `/Rotate 90` page (300 -> 1,200
+        spans, 4x). The timing includes PDF open, span extraction, frame
+        projection, and column analysis together, not a detector-isolated
+        complexity proof."""
+        import tors.documents as documents
+
+        small_pdf = _rotated_two_column_page(150)
+        large_pdf = _rotated_two_column_page(600)
+        (sample,) = documents.page_layout(data=small_pdf)
+        assert sample.columns is not None and sample.columns.column_count == 2
+        (large_sample,) = documents.page_layout(data=large_pdf)
+        assert large_sample.columns is not None and large_sample.columns.column_count == 2
+        assert len(large_sample.spans) == 4 * len(sample.spans)
+
+        _assert_process_cpu_growth(
+            lambda: documents.page_layout(data=small_pdf),
+            lambda: documents.page_layout(data=large_pdf),
+            factor=4,
+            label="the rotated two-column scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_many_stacked_bands_stay_near_linear(self) -> None:
+        """End-to-end `page_layout` scaling smoke pin over 120 -> 480 stacked
+        bands alternating between four columns and two (1,440 -> 5,760 spans,
+        4x). The timing covers PDF open, span extraction, band decomposition,
+        and verification together rather than isolating the detector alone."""
+        import tors.documents as documents
+
+        small_pdf = _stacked_table_bands(120)
+        large_pdf = _stacked_table_bands(480)
+        (sample,) = documents.page_layout(data=small_pdf)
+        assert sample.columns is not None
+        assert (
+            sample.columns.column_count,
+            sample.columns.gutter,
+            sample.columns.left_line_count,
+        ) == (1, None, 120 * 4)
+        visual_blocks = documents.pdf_page_text(data=small_pdf, layout="visual")[0].split("\n\n")
+        assert visual_blocks[0] == "Area name 0 12,500 $450,000 March"
+        assert visual_blocks[1] == "Area name 0 12,500 $450,000 March"
+        assert visual_blocks[4] == "\n".join(["Area name 1 12"] * 4)
+        assert len(visual_blocks) == 60 * 4 + 60
+        (large_sample,) = documents.page_layout(data=large_pdf)
+        assert large_sample.columns is not None
+        assert (
+            large_sample.columns.column_count,
+            large_sample.columns.gutter,
+            large_sample.columns.left_line_count,
+        ) == (1, None, 480 * 4)
+        assert len(large_sample.spans) == 4 * len(sample.spans)
+
+        _assert_process_cpu_growth(
+            lambda: documents.page_layout(data=small_pdf),
+            lambda: documents.page_layout(data=large_pdf),
+            factor=4,
+            label="the stacked-band scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_an_over_wide_grid_declines_without_superlinear_work(self) -> None:
+        """End-to-end `page_layout` scaling smoke pin over 100 -> 400 rows of an
+        eighteen-column grid (1,800 -> 7,200 spans, 4x) that declines past the
+        sixteen-column table cap. The timing includes PDF open and span
+        extraction alongside the early decline, not a detector-isolated
+        complexity proof, and stays at or below 7,200 spans where upstream raw
+        `pdf_oxide` extraction remains linear."""
+        import tors.documents as documents
+
+        small_pdf = _over_cap_grid(100)
+        large_pdf = _over_cap_grid(400)
+        (sample,) = documents.page_layout(data=small_pdf)
+        assert sample.columns is None and sample.visual_order is None
+        (large_sample,) = documents.page_layout(data=large_pdf)
+        assert large_sample.columns is None and large_sample.visual_order is None
+        assert len(large_sample.spans) == 4 * len(sample.spans)
+
+        _assert_process_cpu_growth(
+            lambda: documents.page_layout(data=small_pdf),
+            lambda: documents.page_layout(data=large_pdf),
+            factor=4,
+            label="the over-cap grid decline pin",
+        )
+
+
+# The scaling fixtures below lay their content out on a page of FIXED extent and
+# grow it downwards (or, for the rotated page, rightwards). Growing the page with
+# the content moves the engine's page-relative heuristics too, so a pair built
+# that way differs in more than its content and the shape under test would drift
+# in and out of the detector's evidence by accident. The fixed extent is also the
+# ceiling on how large a pair can be: a cell sizes its 4x pair to fit the page it
+# draws on while keeping the smaller side above a few tenths of a millisecond.
+_ANALYSIS_PAGE_HEIGHT = 40_000
+_ANALYSIS_LANDSCAPE_WIDTH = 20_000
+
+
+def _alternating_wrapped_table_bands(bands: int) -> bytes:
+    """`bands` table bands stacked down one tall page, alternating between a
+    three-column table whose description wraps onto a second line and a
+    four-column table with its own widths. Each band opens a schema of its own,
+    so the decomposition never merges two of them."""
+    from documents import generate_pdf_layout
+
+    ops: list[str] = []
+    baseline = _ANALYSIS_PAGE_HEIGHT - 40
+    for band in range(bands):
+        for row in range(8):
+            if band % 2 == 0:
+                columns: tuple[int, ...] = (50, 340, 420)
+                cells = (
+                    f"HVAC rooftop unit replacement works phase {band}"
+                    if row % 2 == 0
+                    else f"Controls upgrade package {band}",
+                    f"{1200 + row},000" if row % 2 == 0 else "",
+                    f"${1000 + row * 100},000" if row % 2 == 0 else "",
+                )
+            else:
+                columns = (50, 300, 380, 480)
+                cells = (
+                    f"Window resealing and glazing works {band}",
+                    f"{3200 + row}",
+                    f"${180 + row},000",
+                    "March",
+                )
+            baseline -= 12
+            for column, text in zip(columns, cells, strict=True):
+                if text:
+                    ops.append(f"BT /F1 10 Tf {column} {baseline} Td ({text}) Tj ET")
+        baseline -= 36
+    return generate_pdf_layout(
+        "\n".join(ops).encode("ascii"), mediabox=f"[0 0 612 {_ANALYSIS_PAGE_HEIGHT}]"
+    )
+
+
+def _wide_schedule(rows: int) -> bytes:
+    """`rows` rows of a twelve-column schedule of single short cells."""
+    from documents import generate_pdf_layout
+
+    ops = [
+        f"BT /F1 10 Tf {16 + 40 * column} {_ANALYSIS_PAGE_HEIGHT - 20 - 12 * row} "
+        f"Td ({'area' if column == 0 else '1'}) Tj ET"
+        for row in range(rows)
+        for column in range(12)
+    ]
+    return generate_pdf_layout(
+        "\n".join(ops).encode("ascii"), mediabox=f"[0 0 612 {_ANALYSIS_PAGE_HEIGHT}]"
+    )
+
+
+def _rotated_two_column_page(rows: int) -> bytes:
+    """`rows` rows of two-column prose drawn a quarter turn down a `/Rotate 90`
+    landscape page, so the columns read upright on the display."""
+    import documents
+
+    ops = [
+        documents.pdf_sideways_run(
+            f"{side} column body line number {row}",
+            x=x,
+            baseline=_ANALYSIS_LANDSCAPE_WIDTH - 20 - 12 * row,
+            page_width=_ANALYSIS_LANDSCAPE_WIDTH,
+        )
+        for row in range(rows)
+        for side, x in (("left", 50), ("right", 400))
+    ]
+    return documents.generate_pdf_layout(
+        "\n".join(ops).encode("ascii"),
+        mediabox=f"[0 0 {_ANALYSIS_LANDSCAPE_WIDTH} 700]",
+        rotate=90,
+    )
+
+
+def _stacked_table_bands(bands: int) -> bytes:
+    """`bands` short table bands stacked down one tall page, alternating between
+    a four-column and a two-column schema."""
+    from documents import generate_pdf_layout
+
+    ops: list[str] = []
+    baseline = _ANALYSIS_PAGE_HEIGHT - 40
+    for band in range(bands):
+        if band % 2 == 0:
+            columns: tuple[int, ...] = (50, 340, 420, 480)
+            cells = (f"Area name {band}", "12,500", "$450,000", "March")
+        else:
+            columns = (50, 330)
+            cells = (f"Area name {band}", "12")
+        for _ in range(4):
+            baseline -= 12
+            for column, text in zip(columns, cells, strict=True):
+                ops.append(f"BT /F1 10 Tf {column} {baseline} Td ({text}) Tj ET")
+        baseline -= 30
+    return generate_pdf_layout(
+        "\n".join(ops).encode("ascii"), mediabox=f"[0 0 612 {_ANALYSIS_PAGE_HEIGHT}]"
+    )
+
+
+def _over_cap_grid(rows: int) -> bytes:
+    """`rows` rows of an eighteen-column grid: one column past the sixteen-column
+    table cap, so the page declines the moment a row is measured."""
+    from documents import generate_pdf_layout
+
+    ops = [
+        f"BT /F1 10 Tf {16 + 31 * column} {_ANALYSIS_PAGE_HEIGHT - 20 - 12 * row} "
+        f"Td ({'area' if column == 0 else '1'}) Tj ET"
+        for row in range(rows)
+        for column in range(18)
+    ]
+    return generate_pdf_layout(
+        "\n".join(ops).encode("ascii"), mediabox=f"[0 0 612 {_ANALYSIS_PAGE_HEIGHT}]"
+    )

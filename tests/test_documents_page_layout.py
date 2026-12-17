@@ -4,9 +4,11 @@ box in the page's declared render space).
 
 The two probes share one lane and one refusal spine, so they are held
 together: the length law over the fixture corpus, the PDF and raw-layer
-goldens, the rotation/crop forward and inverse maps, the backend capability
-table (auto == oxide; anydoc refused where geometry is obtainable), the
-join/union laws, the handle-based image lane, and ``pages=``'s law. Fixtures
+goldens, the rotation/crop forward and inverse maps, the reading frame each
+cardinal page turn and sideways run selects, the table and stacked-band
+reading order, the backend capability table (auto == oxide; anydoc refused
+where geometry is obtainable), the join/union laws, the handle-based image
+lane, and ``pages=``'s law. Fixtures
 and corpus come from tests/documents.py, the matrix constants from
 tests/documents_gates.py, and the committed legacy OLE fixtures from
 tests/legacy_corpus/. The suite imports the payload surface from
@@ -41,6 +43,7 @@ from documents import (
     generate_pdf_crop,
     generate_pdf_crop_partial,
     generate_pdf_layout,
+    generate_pdf_layout_ambiguous_wrapped_table,
     generate_pdf_layout_artifact,
     generate_pdf_layout_artifact_bmc,
     generate_pdf_layout_baseline,
@@ -60,18 +63,33 @@ from documents import (
     generate_pdf_layout_grid,
     generate_pdf_layout_image,
     generate_pdf_layout_kerned,
+    generate_pdf_layout_margin_stamp_beside_prose,
     generate_pdf_layout_mediabox_dangling_element,
+    generate_pdf_layout_mirrored_run,
     generate_pdf_layout_missing_mediabox,
     generate_pdf_layout_non_stream_contents,
     generate_pdf_layout_null_second_page,
     generate_pdf_layout_pages,
     generate_pdf_layout_paragraph_flow,
     generate_pdf_layout_partial_contents_array,
+    generate_pdf_layout_prose_and_table,
     generate_pdf_layout_rotated,
+    generate_pdf_layout_rotated_label_in_body,
     generate_pdf_layout_rotated_run,
+    generate_pdf_layout_sideways_columns,
+    generate_pdf_layout_sideways_prose,
     generate_pdf_layout_skewed_run,
+    generate_pdf_layout_stacked_tables,
+    generate_pdf_layout_table_dominant_page,
+    generate_pdf_layout_title_beside_sideways_table,
     generate_pdf_layout_two_images,
+    generate_pdf_layout_wide_schedule,
     generate_pdf_layout_wmode1,
+    generate_pdf_layout_wrapped_table,
+    generate_pdf_layout_wrapped_table_blank_cell,
+    generate_pdf_layout_wrapped_table_bottom_aligned,
+    generate_pdf_layout_wrapped_table_middle_aligned,
+    generate_pdf_layout_wrapped_table_subheader,
     generate_pdf_media_origin,
     generate_pdf_rotate,
     generate_pdf_zero_pages,
@@ -875,15 +893,26 @@ class TestPageLayout:
         """`visual_order` is a full permutation of `0..spans.len()` and `spans`
         itself keeps the untouched engine order on every verified page: the char
         boxes' `span_index` still indexes it and joins back to each span's text,
-        so the reading order is a second view, never a second span list."""
+        so the reading order is a second view, never a second span list. Held
+        over prose, tables, stacked bands, and every reading frame a cardinal
+        page turn or a sideways run selects."""
         for data in (
             generate_pdf_layout_columns(),
             generate_pdf_layout_bullets(),
             generate_pdf_layout_kerned(),
+            generate_pdf_layout_wrapped_table(),
+            generate_pdf_layout_wrapped_table(sideways=True, rotate=90),
+            generate_pdf_layout_title_beside_sideways_table(),
+            generate_pdf_layout_stacked_tables(),
+            generate_pdf_layout_prose_and_table(),
+            generate_pdf_layout_margin_stamp_beside_prose(),
+            generate_pdf_layout_columns(right_rows=5, rotate=180),
+            generate_pdf_layout_sideways_columns(rotate=90),
         ):
             (page,) = page_layout(data=data)
             order = page.visual_order
             assert order is not None
+            assert page.columns is not None, "the verdict and the order live together"
             assert sorted(order) == list(range(len(page.spans)))
             chars = page_text_chars(data=data)[0]
             for span_index, span in enumerate(page.spans):
@@ -907,20 +936,43 @@ class TestPageLayout:
     @pytest.mark.parametrize(
         "pdf",
         [
-            pytest.param(generate_pdf_layout_rotated(90), id="rotated-page"),
+            pytest.param(generate_pdf_layout_rotated(90), id="single-run-rotated-page"),
             pytest.param(generate_pdf_layout_grid(), id="dense-grid"),
             pytest.param(generate_pdf_layout_skewed_run(), id="skewed-run"),
             pytest.param(generate_pdf_layout_wmode1(), id="vertical-writing"),
             pytest.param(generate_pdf_layout_baseline(), id="below-the-row-floor"),
+            pytest.param(generate_pdf_layout_mirrored_run(), id="mirrored-runs"),
+            pytest.param(
+                generate_pdf_layout_rotated_label_in_body(), id="rotated-label-in-the-body"
+            ),
+            pytest.param(
+                generate_pdf_layout_ambiguous_wrapped_table(), id="ambiguous-wrapped-table"
+            ),
+            pytest.param(generate_pdf_layout_table_dominant_page(), id="table-dominant-page"),
+            pytest.param(
+                generate_pdf_layout_wide_schedule(columns=17), id="above-the-table-column-cap"
+            ),
+            pytest.param(generate_pdf_layout_sideways_columns(), id="sideways-two-columns"),
+            pytest.param(
+                generate_pdf_layout_sideways_columns(rotate=180),
+                id="half-turned-sideways-two-columns",
+            ),
+            pytest.param(generate_pdf_layout_columns(rotate=90), id="quarter-turned-two-columns"),
         ],
     )
     def test_pages_outside_the_detectors_evidence_report_no_text_layout(
         self, pdf: bytes
     ) -> None:
         """Both column fields answer `None` on the pages the detector cannot
-        reason about: a rotated page, three columns (two gutter candidates), one
-        45-degree run on an upright page, vertical writing, and a page below the
-        row floor. Absence is stated, never fabricated as a single column."""
+        reason about: a page below the row and span floors, three columns (two
+        gutter candidates), one 45-degree run among upright rows, vertical
+        writing, a mirrored reflection, a rotated label overlapping the body on
+        both axes, a wrapped table whose continuations have no alignment
+        evidence, a table carrying over a quarter of a two-column page's text,
+        a grid wider than the sixteen-column table cap, and two-column prose
+        whose gutter runs along the reading frame's other axis, whether the page
+        turn or the content turn puts it there. Absence is stated, never
+        fabricated as a single column."""
         (page,) = page_layout(data=pdf)
         assert page.columns is None
         assert page.visual_order is None
@@ -1686,3 +1738,525 @@ class TestPageLayout:
                     _ = (image.bbox, image.width_px, image.paint_order)
 
         asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+
+
+# --- rotated reading frames and table pages --------------------------------------
+
+
+class TestRotatedPageReadingFrames:
+    """The reading frame a page's runs sit in, as the public probe reports it.
+
+    `gutter` always means the page's declared render space, so a page whose
+    reading turn is a half turn publishes the mirrored corridor and the swapped
+    render-left/render-right row counts while still reading its reading-left
+    column first, a viewer-upright quarter turn reads the two columns it looks
+    like it has, and two columns whose corridor runs along the frame's other
+    axis decline because a render-X gutter cannot name them."""
+
+    def test_a_half_turned_two_column_page_mirrors_the_gutter_and_swaps_the_counts(self) -> None:
+        """A `/Rotate 180` page whose content is drawn upright reads the same
+        two columns, but the corridor is published in render space and the row
+        counts describe the render sides: the reading-left column is the
+        render-right one there, so the counts arrive swapped while the reading
+        order is unchanged."""
+        upright_pdf = generate_pdf_layout_columns(right_rows=5)
+        half_pdf = generate_pdf_layout_columns(right_rows=5, rotate=180)
+        (upright,) = page_layout(data=upright_pdf)
+        (half,) = page_layout(data=half_pdf)
+        assert upright.columns is not None and half.columns is not None
+
+        assert upright.columns.column_count == 2
+        assert half.columns.column_count == 2
+        (gutter_x0, gutter_x1) = upright.columns.gutter
+        (half_x0, half_x1) = half.columns.gutter
+        width = upright.geometry.width_pt
+        assert_box_near(
+            (half_x0, half_x1, 0.0, 0.0),
+            (width - gutter_x1, width - gutter_x0, 0.0, 0.0),
+        )
+        assert (upright.columns.left_line_count, upright.columns.right_line_count) == (6, 5)
+        assert (half.columns.left_line_count, half.columns.right_line_count) == (5, 6), (
+            "render-left is the reading-right column on a half-turned page"
+        )
+
+        ordered = [half.spans[index].text for index in half.visual_order]
+        assert ordered[:3] == [
+            "annual review of the quarterly",
+            "engineering program across both columns and the appendix",
+            "left column body line number one",
+        ]
+        assert ordered[8] == "right column text line number one"
+        assert ordered[-1] == "right column text line number five"
+
+    def test_a_viewer_upright_quarter_turn_reads_its_two_columns(self) -> None:
+        """A `/Rotate 90` page whose content is drawn a quarter turn down the
+        user space is the landscape page a reader sees upright: two columns with a
+        render-X gutter, read left column then right."""
+        (page,) = page_layout(data=generate_pdf_layout_sideways_columns(rotate=90))
+        assert (page.geometry.width_pt, page.geometry.height_pt) == (792.0, 612.0)
+        assert page.geometry.rotation == 90
+        columns = page.columns
+        assert columns is not None
+        assert columns.column_count == 2
+        gutter_x0, gutter_x1 = columns.gutter
+        assert 0.0 <= gutter_x0 < gutter_x1 <= page.geometry.width_pt
+        assert (columns.left_line_count, columns.right_line_count) == (8, 5)
+
+        ordered = [page.spans[index].text for index in page.visual_order]
+        assert ordered[0] == "left column line 0 of the report"
+        assert ordered[7] == "left column line 7 of the report"
+        assert ordered[8] == "right column note 0 of the report"
+        assert ordered[-1] == "right column note 4 of the report"
+
+    def test_a_half_turned_reading_frame_mirrors_its_quarter_turned_twin(self) -> None:
+        """The same sideways two columns on a `/Rotate 270` page read in a frame
+        a half turn from the display: the corridor is mirrored in render space
+        and the render row counts are swapped, exactly as an upright page
+        declared `/Rotate 180` reports them."""
+        upright_twin = page_layout(data=generate_pdf_layout_sideways_columns(rotate=90))[0]
+        (page,) = page_layout(data=generate_pdf_layout_sideways_columns(rotate=270))
+        assert page.geometry.rotation == 270
+        columns = page.columns
+        assert columns is not None
+        assert columns.column_count == 2
+        assert (columns.left_line_count, columns.right_line_count) == (5, 8)
+
+        assert upright_twin.columns is not None
+        (twin_x0, twin_x1) = upright_twin.columns.gutter
+        (half_x0, half_x1) = columns.gutter
+        width = page.geometry.width_pt
+        assert_box_near(
+            (half_x0, half_x1, 0.0, 0.0),
+            (width - twin_x1, width - twin_x0, 0.0, 0.0),
+        )
+
+        ordered = [page.spans[index].text for index in page.visual_order]
+        assert ordered[0] == "left column line 0 of the report", "reading-left still reads first"
+        assert ordered[-1] == "right column note 4 of the report"
+
+    @pytest.mark.parametrize(
+        "rotate", [None, 90, 180, 270], ids=["upright", "quarter", "half", "three-quarter"]
+    )
+    def test_a_sideways_table_reads_as_one_flow_in_every_cardinal_frame(
+        self, rotate: int | None
+    ) -> None:
+        """A table drawn a quarter turn down the page is the same table on every
+        page declaration: one flow, no render-X gutter (a quarter turn has none to
+        publish), six record rows, and an exact permutation of its spans."""
+        (page,) = page_layout(data=generate_pdf_layout_wrapped_table(sideways=True, rotate=rotate))
+        columns = page.columns
+        assert columns is not None
+        assert (columns.column_count, columns.gutter) == (1, None)
+        assert columns.left_line_count == 6
+        assert sorted(page.visual_order) == list(range(len(page.spans)))
+        ordered = [page.spans[index].text for index in page.visual_order]
+        assert ordered[:3] == [
+            "HVAC Rooftop Unit Replacement and",
+            "Controls Upgrade Phase 2",
+            "12,500",
+        ]
+
+    @pytest.mark.parametrize(
+        "rotate", [None, 90, 180, 270], ids=["upright", "quarter", "half", "three-quarter"]
+    )
+    def test_sideways_prose_reads_as_one_flow_on_every_page_declaration(
+        self, rotate: int | None
+    ) -> None:
+        """A quarter-turned single flow is still one flow: no render-X gutter is
+        needed, so the page reads its rows in order however the page is turned,
+        including the two frames where the prose sits sideways to the reader."""
+        (page,) = page_layout(data=generate_pdf_layout_sideways_prose(rotate=rotate))
+        columns = page.columns
+        assert columns is not None
+        assert (columns.column_count, columns.gutter) == (1, None)
+        assert columns.left_line_count == 8
+        assert [page.spans[index].text for index in page.visual_order] == [
+            f"body line {row} of the quarterly report" for row in range(8)
+        ]
+
+    def test_an_upright_title_beside_a_sideways_table_reads_first(self) -> None:
+        """Two rows and two axes: an upright title clear of a sideways table is a
+        reading frame of its own, so it contributes its own row to the single flow
+        and reads before the table's records."""
+        (page,) = page_layout(data=generate_pdf_layout_title_beside_sideways_table())
+        columns = page.columns
+        assert columns is not None
+        assert (columns.column_count, columns.gutter) == (1, None)
+        assert columns.left_line_count == 7, "the title's row plus the table's six"
+        ordered = [page.spans[index].text for index in page.visual_order]
+        assert ordered[:3] == [
+            "Quarterly schedule",
+            "HVAC Rooftop Unit Replacement and",
+            "Controls Upgrade Phase 2",
+        ]
+        assert ordered[-1] == "$12,000"
+
+    def test_a_sideways_margin_stamp_reads_after_the_columns(self) -> None:
+        """A thin sideways `arXiv:` stamp clear of upright two-column prose in X
+        is a reading frame of its own: the columns keep their verdict and gutter,
+        and the stamp reads last inside the crossing cap."""
+        stamp_pdf = generate_pdf_layout_margin_stamp_beside_prose()
+        (page,) = page_layout(data=stamp_pdf)
+        columns = page.columns
+        assert columns is not None
+        assert columns.column_count == 2
+        assert (columns.left_line_count, columns.right_line_count) == (8, 8)
+        assert columns.crossing_ratio is not None
+        assert 0.0 < columns.crossing_ratio <= 0.25
+        ordered = [page.spans[index].text for index in page.visual_order]
+        assert ordered[-1] == "arXiv:2401.12345"
+        assert ordered[0] == "quarterly engineering report"
+
+    def test_literal_180_and_270_text_matrices_read_in_order_with_disjoint_minor_frames(
+        self,
+    ) -> None:
+        """Real PDF runs drawn with literal `-1 0 0 -1` (180) and `0 -1 1 0`
+        (270) text matrices verify the physical hull coordinates and reading
+        order directly without an inverse-projection helper. Minor upright
+        frames placed tightly above and beside each hull stay disjoint only
+        when the hull hangs on the true side of the baseline."""
+        # 180-degree content on an upright Letter page (612 x 792):
+        # baseline runs left from x = 540, height (10 pt) hangs down from y,
+        # so rows at y = 200..284 occupy display y in [190, 284] and x <= 540.
+        # In the 180-degree upright reading frame, smaller raw y reads first
+        # and larger raw x reads left of smaller raw x. Placing an upright
+        # folio at y = 286 (2 pt above y = 284) and a 90-degree tag at x = 558
+        # (display x in [548, 558], 8 pt right of x = 540) stays disjoint only
+        # when the 180-degree hull hangs down and left from the baseline.
+        ops_180 = [
+            "BT /F1 10 Tf 420 286 Td (Top upright folio) Tj ET",
+            "BT /F1 10 Tf 0 1 -1 0 558 200 Tm (Sideways tag) Tj ET",
+            # Emit rows in reverse order so visual_order must genuinely sort them.
+            *(
+                f"BT /F1 10 Tf -1 0 0 -1 540 {200 + 12 * row} Tm "
+                f"(upside down line {row} body text) Tj ET"
+                for row in reversed(range(1, 8))
+            ),
+            # Row 0 split across two runs: x=540 reads before x=454 in 180 frame.
+            "BT /F1 10 Tf -1 0 0 -1 454 200 Tm (second half) Tj ET",
+            "BT /F1 10 Tf -1 0 0 -1 540 200 Tm (upside down line 0) Tj ET",
+        ]
+        (page_180,) = page_layout(data=generate_pdf_layout("\n".join(ops_180).encode("ascii")))
+        assert page_180.columns is not None
+        assert (page_180.columns.column_count, page_180.columns.gutter) == (1, None)
+        assert page_180.columns.left_line_count == 10
+        assert page_180.visual_order is not None
+        assert sorted(page_180.visual_order) == list(range(len(page_180.spans)))
+        ordered_180 = [page_180.spans[i].text for i in page_180.visual_order]
+        assert ordered_180 == [
+            "Top upright folio",
+            "upside down line 0",
+            "second half",
+            *(f"upside down line {row} body text" for row in range(1, 8)),
+            "Sideways tag",
+        ]
+
+        # 270-degree content on an upright Letter page (612 x 792):
+        # `0 -1 1 0 e f Tm` runs downward from y = f and hangs height (10 pt)
+        # rightward from x = e, so rows at e = 300, 288, ..., 216 with f = 700
+        # occupy display x in [216, 310] and y <= 700. In the 270-degree
+        # reading frame, larger raw e reads first and larger raw f reads left.
+        ops_270 = [
+            "BT /F1 10 Tf 220 704 Td (Top upright header) Tj ET",
+            "BT /F1 10 Tf -1 0 0 -1 420 620 Tm (Inverted side tag) Tj ET",
+            *(
+                f"BT /F1 10 Tf 0 -1 1 0 {300 - 12 * row} 700 Tm "
+                f"(downward line {row} body text) Tj ET"
+                for row in reversed(range(1, 8))
+            ),
+            # Row 0 split across two runs: f=700 reads before f=624 in 270 frame.
+            "BT /F1 10 Tf 0 -1 1 0 300 624 Tm (second part) Tj ET",
+            "BT /F1 10 Tf 0 -1 1 0 300 700 Tm (downward line 0) Tj ET",
+        ]
+        (page_270,) = page_layout(data=generate_pdf_layout("\n".join(ops_270).encode("ascii")))
+        assert page_270.columns is not None
+        assert (page_270.columns.column_count, page_270.columns.gutter) == (1, None)
+        assert page_270.columns.left_line_count == 10
+        assert page_270.visual_order is not None
+        assert sorted(page_270.visual_order) == list(range(len(page_270.spans)))
+        ordered_270 = [page_270.spans[i].text for i in page_270.visual_order]
+        assert ordered_270 == [
+            "Top upright header",
+            "downward line 0",
+            "second part",
+            *(f"downward line {row} body text" for row in range(1, 8)),
+            "Inverted side tag",
+        ]
+
+    def test_a_cropped_and_rotated_two_column_page_shifts_the_gutter_in_render_space(
+        self,
+    ) -> None:
+        """A non-square `/Rotate 90 /CropBox [100 50 500 750]` two-column page
+        has rotated display extents `(700, 400)`. Placing all eight rows at raw
+        `x = 408..492` (above the unrotated cropped width `400` yet inside
+        `[100, 500]`) and right-column runs at raw `y = 420` (display x
+        `370..530`, past `400`) makes the test deletion-sensitive to `- cx0`,
+        `- cy0`, and rotated visible extents simultaneously."""
+        ops = []
+        for row in range(8):
+            raw_x = 408 + 12 * row
+            ops.append(
+                f"BT /F1 10 Tf 0 1 -1 0 {raw_x} 120 Tm (left cropped line {row} of report) Tj ET"
+            )
+            ops.append(
+                f"BT /F1 10 Tf 0 1 -1 0 {raw_x} 420 Tm (right cropped line {row} of report) Tj ET"
+            )
+        stream = "\n".join(ops).encode("ascii")
+
+        (uncropped,) = page_layout(data=generate_pdf_layout(stream, rotate=90))
+        (cropped,) = page_layout(
+            data=generate_pdf_layout(stream, rotate=90, cropbox="[100 50 500 750]")
+        )
+        assert (cropped.geometry.width_pt, cropped.geometry.height_pt) == (700.0, 400.0)
+        assert cropped.geometry.rotation == 90
+        assert uncropped.columns is not None and cropped.columns is not None
+        assert uncropped.columns.column_count == 2
+        assert cropped.columns.column_count == 2
+        assert (cropped.columns.left_line_count, cropped.columns.right_line_count) == (8, 8)
+        assert uncropped.columns.gutter is not None and cropped.columns.gutter is not None
+
+        u_x0, u_x1 = uncropped.columns.gutter
+        c_x0, c_x1 = cropped.columns.gutter
+        assert_box_near((c_x0, c_x1, 0.0, 0.0), (u_x0 - 50.0, u_x1 - 50.0, 0.0, 0.0))
+
+        assert cropped.visual_order is not None
+        assert [cropped.spans[i].text for i in cropped.visual_order] == [
+            *(f"left cropped line {row} of report" for row in range(8)),
+            *(f"right cropped line {row} of report" for row in range(8)),
+        ]
+
+
+class TestTablePageReadingOrder:
+    """A page of table bands through the layout probe: one flow whose rows are
+    the records, a wrapped description's lines inside their record, and a page
+    that mixes two-column prose with a table, which keeps the two-column verdict
+    only while the table stays inside the crossing cap."""
+
+    def test_a_wrapped_description_reads_inside_its_record(self) -> None:
+        (page,) = page_layout(data=generate_pdf_layout_wrapped_table())
+        columns = page.columns
+        assert columns is not None
+        assert (columns.column_count, columns.gutter) == (1, None)
+        assert columns.left_line_count == 6, "five records, one of them two rows tall"
+        assert [page.spans[index].text for index in page.visual_order] == [
+            "HVAC Rooftop Unit Replacement and",
+            "Controls Upgrade Phase 2",
+            "12,500",
+            "$450,000",
+            "Window resealing and glazing works",
+            "3,200",
+            "$180,000",
+            "Lobby millwork refinishing works",
+            "1,800",
+            "$96,000",
+            "Roof drainage improvement works",
+            "900",
+            "$9,000",
+            "Gutter and downpipe renewal works",
+            "2,400",
+            "$12,000",
+        ]
+
+    def test_a_bottom_aligned_wrapped_record_reads_like_the_top_aligned_one(self) -> None:
+        """Where the continuation is drawn does not change what a reader takes
+        in: the values still close the record."""
+        top = page_layout(data=generate_pdf_layout_wrapped_table())[0]
+        bottom = page_layout(data=generate_pdf_layout_wrapped_table_bottom_aligned())[0]
+        assert [top.spans[index].text for index in top.visual_order] == [
+            bottom.spans[index].text for index in bottom.visual_order
+        ]
+        assert bottom.columns is not None
+        assert bottom.columns.left_line_count == 6
+
+    def test_a_middle_aligned_wrapped_record_keeps_its_lines_together(self) -> None:
+        """The values sit on the record's middle row, and the region gap between
+        the two records is what says which lines belong to which record."""
+        (page,) = page_layout(data=generate_pdf_layout_wrapped_table_middle_aligned())
+        columns = page.columns
+        assert columns is not None
+        assert columns.left_line_count == 6
+        assert [page.spans[index].text for index in page.visual_order] == [
+            "HVAC Rooftop Unit Replacement and",
+            "Controls Upgrade Phase 2",
+            "Window resealing and glazing works",
+            "18,400",
+            "$230,000",
+            "Lobby millwork refinishing works",
+            "Roof drainage improvement works",
+            "Gutter and downpipe renewal works",
+            "3,200",
+            "$41,000",
+        ]
+
+    def test_a_blank_middle_cell_is_its_own_record(self) -> None:
+        """A row whose quantity is blank still carries a price, so it opens a
+        record instead of continuing the description above it."""
+        (page,) = page_layout(data=generate_pdf_layout_wrapped_table_blank_cell())
+        columns = page.columns
+        assert columns is not None
+        assert columns.left_line_count == 6
+        ordered = [page.spans[index].text for index in page.visual_order]
+        assert ordered[:4] == [
+            "HVAC Rooftop Unit Replacement and",
+            "12,500",
+            "$450,000",
+            "Window resealing and glazing works",
+        ]
+        assert ordered[4] == "$180,000", "the blank quantity stays blank and the price its own"
+        assert ordered[-3:] == ["Controls Upgrade Phase 2", "700", "$5,000"]
+
+    def test_a_bold_subheader_reads_between_the_records(self) -> None:
+        """A bold row with no values of its own is a subheader, not the wrapped
+        continuation of the description above it."""
+        (page,) = page_layout(data=generate_pdf_layout_wrapped_table_subheader())
+        columns = page.columns
+        assert columns is not None
+        assert columns.left_line_count == 6, "the subheader's own row plus five records"
+        assert [page.spans[index].text for index in page.visual_order][:4] == [
+            "HVAC Rooftop Unit Replacement and",
+            "1,200",
+            "$10,000",
+            "Fascia repairs",
+        ]
+
+    def test_a_stacked_table_page_reads_its_bands_top_to_bottom(self) -> None:
+        """A section of prose, a three-column table, a heading of its own, and a
+        four-column table: one flow whose rows run down the page in that order, so
+        the second table keeps its own schema and its own place."""
+        (page,) = page_layout(data=generate_pdf_layout_stacked_tables())
+        columns = page.columns
+        assert columns is not None
+        assert (columns.column_count, columns.gutter) == (1, None)
+        assert columns.left_line_count == 10, (
+            "three prose rows, three records, the heading, and three more records"
+        )
+        section = "Quarterly engineering report covering the whole program, its appendix"
+        ordered = [page.spans[index].text for index in page.visual_order]
+        assert ordered[:3] == [section] * 3
+        assert ordered[3:12] == [
+            "HVAC Rooftop Unit Replacement and",
+            "12,500",
+            "$450,000",
+            "Window resealing and glazing works",
+            "3,200",
+            "$180,000",
+            "Lobby millwork refinishing works",
+            "1,800",
+            "$96,000",
+        ]
+        assert ordered[12] == "Schedule two"
+        assert ordered[13:17] == [
+            "HVAC Rooftop Unit Replacement and",
+            "12,500",
+            "$450,000",
+            "March",
+        ]
+        assert ordered[-1] == "May", "the second table's own fourth column closes the page"
+
+    def test_a_table_below_two_column_prose_keeps_the_two_column_verdict(self) -> None:
+        """The table's descriptions reach back into the prose gutter, so the table
+        is its own band and its records stay whole, while the page still reports
+        the two columns it reads first."""
+        (page,) = page_layout(data=generate_pdf_layout_prose_and_table())
+        columns = page.columns
+        assert columns is not None
+        assert columns.column_count == 2
+        gutter_x0, gutter_x1 = columns.gutter
+        assert 0.0 <= gutter_x0 < gutter_x1 <= page.geometry.width_pt
+        assert (columns.left_line_count, columns.right_line_count) == (8, 8)
+        assert columns.crossing_ratio is not None
+        assert 0.0 < columns.crossing_ratio <= 0.25, (
+            "the table sits inside the crossing cap a mixed page is read within"
+        )
+        ordered = [page.spans[index].text for index in page.visual_order]
+        assert ordered[-12:] == [
+            "HVAC Rooftop Unit Replacement and",
+            "12,500",
+            "$450,000",
+            "Window resealing and glazing works",
+            "3,200",
+            "$180,000",
+            "Lobby millwork refinishing works",
+            "1,800",
+            "$96,000",
+            "Roof drainage improvement works",
+            "900",
+            "$9,000",
+        ]
+
+    @pytest.mark.parametrize("column_count", [12, 16], ids=["twelve", "sixteen"])
+    def test_a_wide_schedule_reads_up_to_the_column_cap(self, column_count: int) -> None:
+        """A schedule of short value columns reads as one flow with one record per
+        row, up to the sixteen-column cap the table rules hold."""
+        (page,) = page_layout(data=generate_pdf_layout_wide_schedule(columns=column_count))
+        columns = page.columns
+        assert columns is not None
+        assert (columns.column_count, columns.gutter) == (1, None)
+        assert columns.left_line_count == 6
+        assert sorted(page.visual_order) == list(range(len(page.spans)))
+        assert len(page.spans) == 6 * column_count
+
+    def test_blank_rightmost_cells_preserve_records_and_refuse_ambiguous_mixed_rows(
+        self,
+    ) -> None:
+        """A blank rightmost numeric cell still anchors via its numeric sibling,
+        a blank rightmost scalar cell still anchors in an all-scalar table, and
+        a uniform-pitch non-numeric cell beside a blank numeric column fails
+        closed instead of corrupting record order."""
+        from documents import pdf_table_ops
+
+        base_numeric = [
+            ("HVAC Rooftop Unit Replacement and", "12,500", "$450,000"),
+            ("Window resealing and glazing works", "3,200", "$180,000"),
+            ("Lobby millwork refinishing works", "1,800", "$96,000"),
+            ("Roof drainage improvement works", "900", "$9,000"),
+            ("Gutter and downpipe renewal works", "2,400", "$12,000"),
+            ("Controls Upgrade Phase 2", "700", "$5,000"),
+        ]
+        for blank_row in (0, 3, 5):
+            rows = [
+                (desc, qty, "" if idx == blank_row else price)
+                for idx, (desc, qty, price) in enumerate(base_numeric)
+            ]
+            pdf = generate_pdf_layout("\n".join(pdf_table_ops(rows)).encode("ascii"))
+            (page,) = page_layout(data=pdf)
+            assert page.columns is not None
+            assert (page.columns.column_count, page.columns.gutter) == (1, None)
+            assert page.columns.left_line_count == 6
+            assert page.visual_order is not None
+            expected = [cell for row in rows for cell in row if cell]
+            assert [page.spans[i].text for i in page.visual_order] == expected
+
+        all_scalar_rows = [
+            ("HVAC Rooftop Unit Replacement and", "Alice", "Open"),
+            ("Window resealing and glazing works", "Bob", ""),
+            ("Lobby millwork refinishing works", "Carol", "Closed"),
+            ("Roof drainage improvement works", "Dave", "Open"),
+            ("Gutter and downpipe renewal works", "Erin", "Closed"),
+            ("Controls Upgrade Phase 2", "Frank", ""),
+        ]
+        scalar_pdf = generate_pdf_layout(
+            "\n".join(pdf_table_ops(all_scalar_rows)).encode("ascii")
+        )
+        (scalar_page,) = page_layout(data=scalar_pdf)
+        assert scalar_page.columns is not None
+        assert scalar_page.columns.left_line_count == 6
+        assert scalar_page.visual_order is not None
+        assert [scalar_page.spans[i].text for i in scalar_page.visual_order] == [
+            cell for row in all_scalar_rows for cell in row if cell
+        ]
+
+        ambiguous_rows = [
+            ("HVAC Rooftop Unit Replacement and", "Open", "$450,000"),
+            ("Window resealing and glazing works", "Pending", ""),
+            ("Lobby millwork refinishing works", "Closed", "$96,000"),
+            ("Roof drainage improvement works", "Open", "$9,000"),
+            ("Gutter and downpipe renewal works", "Closed", "$12,000"),
+            ("Controls Upgrade Phase 2", "Open", "$5,000"),
+        ]
+        ambiguous_pdf = generate_pdf_layout(
+            "\n".join(pdf_table_ops(ambiguous_rows)).encode("ascii")
+        )
+        (ambiguous_page,) = page_layout(data=ambiguous_pdf)
+        assert ambiguous_page.columns is None
+        assert ambiguous_page.visual_order is None

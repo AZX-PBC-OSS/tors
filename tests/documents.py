@@ -3134,24 +3134,30 @@ def generate_pdf_layout_baseline() -> bytes:
     return generate_pdf_layout(content)
 
 
-def generate_pdf_layout_columns(*, right_x: int = 230) -> bytes:
+def generate_pdf_layout_columns(
+    *, right_x: int = 230, right_rows: int = 6, rotate: int | None = None
+) -> bytes:
     """A two-column page under a full-width banner: six rows at 12 pt pitch
     per column with a 26 pt gutter by default (left runs end at x≈203.4,
     the right column starts at x=230), plus the banner's two runs ~6 pt apart.
-    `right_x` moves the right column to exercise a different gutter width.
-    The verified `column_count == 2` shape the column evidence and the
-    `layout="visual"` reading order are pinned on."""
+    `right_x` moves the right column to exercise a different gutter width,
+    `right_rows` shortens it, and `rotate` declares the page's own `/Rotate`
+    while the content stays put: a half turn publishes the mirrored render-X
+    gutter and the swapped reading counts, and a quarter turn leaves the prose
+    sideways."""
     rows = [
         "BT /F1 10 Tf 50 720 Td (annual review of the quarterly) Tj ET",
         "BT /F1 10 Tf 187 720 Td (engineering program across both columns and the appendix) Tj ET",
     ]
-    for row, suffix in enumerate(("one", "two", "three", "four", "five", "six")):
+    suffixes = ("one", "two", "three", "four", "five", "six")
+    for row, suffix in enumerate(suffixes):
         y = 700 - 12 * row
         rows.append(f"BT /F1 10 Tf 50 {y} Td (left column body line number {suffix}) Tj ET")
-        rows.append(
-            f"BT /F1 10 Tf {right_x} {y} Td (right column text line number {suffix}) Tj ET"
-        )
-    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+        if row < right_rows:
+            rows.append(
+                f"BT /F1 10 Tf {right_x} {y} Td (right column text line number {suffix}) Tj ET"
+            )
+    return generate_pdf_layout("\n".join(rows).encode("ascii"), rotate=rotate)
 
 
 def generate_pdf_layout_article() -> bytes:
@@ -3322,6 +3328,413 @@ def generate_pdf_layout_grid() -> bytes:
         for x in (50, 230, 410)
     ]
     return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+# --- tables, stacked bands, and mixed-orientation frames ------------------------
+#
+# The fixtures above are prose. These are the block shapes the analysis reads
+# band by band and record by record, plus the pages whose runs sit in more than
+# one reading frame. A table's geometry is what the detector judges, so every
+# builder states the columns it draws and the pitch it draws them at.
+
+# The wrapped table's columns: a description at the left margin, then a
+# quantity and a price, each separated by a gutter well over the 8 pt table
+# floor.
+PDF_TABLE_DESCRIPTION_X = 50
+PDF_TABLE_QUANTITY_X = 340
+PDF_TABLE_PRICE_X = 420
+
+# The table fixtures' first baseline, and the pitch between their rows.
+PDF_TABLE_FIRST_BASELINE = 500
+PDF_TABLE_PITCH = 12
+
+# The wrapped table's records: the description's own lines, the quantity, and
+# the price. The first record's description wraps, which is the shape the
+# record rules exist for.
+PDF_WRAPPED_TABLE_RECORDS: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (("HVAC Rooftop Unit Replacement and", "Controls Upgrade Phase 2"), "12,500", "$450,000"),
+    (("Window resealing and glazing works",), "3,200", "$180,000"),
+    (("Lobby millwork refinishing works",), "1,800", "$96,000"),
+    (("Roof drainage improvement works",), "900", "$9,000"),
+    (("Gutter and downpipe renewal works",), "2,400", "$12,000"),
+)
+
+
+def pdf_wrapped_table_page_text() -> str:
+    """The wrapped table's records in reading order: a wrapped description's
+    lines are soft wraps inside its record, the values close the record's last
+    line, and a blank line separates records."""
+    blocks = []
+    for description, quantity, price in PDF_WRAPPED_TABLE_RECORDS:
+        lines = list(description)
+        lines[-1] = f"{lines[-1]} {quantity} {price}"
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def pdf_table_ops(
+    rows: list[tuple[str, ...]],
+    *,
+    x: tuple[float, ...] = (PDF_TABLE_DESCRIPTION_X, PDF_TABLE_QUANTITY_X, PDF_TABLE_PRICE_X),
+    first_baseline: int = PDF_TABLE_FIRST_BASELINE,
+    sideways: bool = False,
+) -> list[str]:
+    """The content-stream operators for `rows` of a table: each cell at its
+    column in `x`, rows at the table pitch. An empty cell (`""`) is not drawn,
+    which is how a table leaves a middle cell blank."""
+    ops: list[str] = []
+    for row, cells in enumerate(rows):
+        baseline = first_baseline - PDF_TABLE_PITCH * row
+        for column, text in zip(x, cells, strict=True):
+            if not text:
+                continue
+            if sideways:
+                ops.append(pdf_sideways_run(text, x=column, baseline=baseline))
+            else:
+                ops.append(f"BT /F1 10 Tf {column} {baseline} Td ({text}) Tj ET")
+    return ops
+
+
+def pdf_sideways_run(
+    text: str,
+    *,
+    x: float,
+    baseline: float,
+    page_width: float = 612.0,
+) -> str:
+    """One content-stream operator drawing `text` so that it reads upright at
+    `(x, baseline)` once a reader turns the page a quarter turn clockwise.
+
+    The text matrix puts the run's writing axis up the page, so the same bytes
+    read sideways on an upright page and upright on a `/Rotate 90` page. `x`
+    and `baseline` are positions in that upright reading frame, and the operator
+    places the run at the raw coordinates the frame's inverse projects to,
+    `(page_width - baseline, x)`, the way a producer of rotated text does."""
+    raw_x = page_width - baseline
+    return f"BT /F1 10 Tf 0 1 -1 0 {raw_x} {x} Tm ({text}) Tj ET"
+
+
+def _wrapped_table_rows() -> list[tuple[str, ...]]:
+    """The wrapped table's cells row by row: a wrapped description's second line
+    is a row of its own with no values beside it."""
+    rows: list[tuple[str, ...]] = []
+    for description, quantity, price in PDF_WRAPPED_TABLE_RECORDS:
+        rows.append((description[0], quantity, price))
+        rows.extend((line, "", "") for line in description[1:])
+    return rows
+
+
+def generate_pdf_layout_wrapped_table(
+    *, rotate: int | None = None, sideways: bool = False
+) -> bytes:
+    """A three-column table whose first description wraps onto a second line:
+    five records over six rows, with the values on the record's own first line
+    (a top-aligned wrapped description), so the wrapped cell reads as one
+    record instead of its values separating it from the line below.
+
+    `sideways` draws every cell a quarter turn (see :func:`pdf_sideways_run`),
+    which is a sideways table on an upright page and the same table reading
+    upright on a `/Rotate 90` page, so one fixture covers the table in every
+    cardinal frame."""
+    return generate_pdf_layout(
+        "\n".join(pdf_table_ops(_wrapped_table_rows(), sideways=sideways)).encode("ascii"),
+        rotate=rotate,
+    )
+
+
+def generate_pdf_layout_wrapped_table_bottom_aligned() -> bytes:
+    """The wrapped table's first description wraps *above* its values: the
+    continuation opens the record and the values close it, which is the same
+    record the top-aligned fixture reads."""
+    rows: list[tuple[str, ...]] = [
+        (PDF_WRAPPED_TABLE_RECORDS[0][0][0], "", ""),
+        (PDF_WRAPPED_TABLE_RECORDS[0][0][1], "12,500", "$450,000"),
+    ]
+    for description, quantity, price in PDF_WRAPPED_TABLE_RECORDS[1:]:
+        rows.append((description[0], quantity, price))
+    return generate_pdf_layout("\n".join(pdf_table_ops(rows)).encode("ascii"))
+
+
+def generate_pdf_layout_wrapped_table_middle_aligned() -> bytes:
+    """Two three-line records whose values sit on their middle line, with a gap
+    wider than the table's own leading between the records: the gap is what
+    tells the records apart when no boundary supplies alignment evidence."""
+    ops = pdf_table_ops(
+        [
+            ("HVAC Rooftop Unit Replacement and", "", ""),
+            ("Controls Upgrade Phase 2", "18,400", "$230,000"),
+            ("Window resealing and glazing works", "", ""),
+        ]
+    )
+    ops.extend(
+        pdf_table_ops(
+            [
+                ("Lobby millwork refinishing works", "", ""),
+                ("Roof drainage improvement works", "3,200", "$41,000"),
+                ("Gutter and downpipe renewal works", "", ""),
+            ],
+            first_baseline=PDF_TABLE_FIRST_BASELINE - 3 * PDF_TABLE_PITCH - 16,
+        )
+    )
+    return generate_pdf_layout("\n".join(ops).encode("ascii"))
+
+
+def generate_pdf_layout_wrapped_table_blank_cell() -> bytes:
+    """One record leaves the quantity blank and keeps its price: the row
+    carries a value of its own, so it is a record and never the continuation of
+    the description above it."""
+    rows = [
+        ("HVAC Rooftop Unit Replacement and", "12,500", "$450,000"),
+        ("Window resealing and glazing works", "", "$180,000"),
+        ("Lobby millwork refinishing works", "1,800", "$96,000"),
+        ("Roof drainage improvement works", "900", "$9,000"),
+        ("Gutter and downpipe renewal works", "2,400", "$12,000"),
+        ("Controls Upgrade Phase 2", "700", "$5,000"),
+    ]
+    return generate_pdf_layout("\n".join(pdf_table_ops(rows)).encode("ascii"))
+
+
+def generate_pdf_layout_wrapped_table_subheader() -> bytes:
+    """A bold section subheader between two records: it carries no values, so
+    only its own face keeps it out of the record above it."""
+    rows = [
+        ("HVAC Rooftop Unit Replacement and", "1,200", "$10,000"),
+        # Drawn below in the bold face, so the plain table row carries nothing.
+        ("", "", ""),
+        ("Window resealing and glazing works", "800", "$6,000"),
+        ("Lobby millwork refinishing works", "2,400", "$12,000"),
+        ("Roof drainage improvement works", "900", "$9,000"),
+        ("Gutter and downpipe renewal works", "2,000", "$11,000"),
+    ]
+    subheader_baseline = PDF_TABLE_FIRST_BASELINE - PDF_TABLE_PITCH
+    ops = pdf_table_ops(rows)
+    ops.append(
+        f"BT /F2 10 Tf {PDF_TABLE_DESCRIPTION_X} {subheader_baseline} "
+        "Td (Fascia repairs) Tj ET"
+    )
+    return generate_pdf_layout("\n".join(ops).encode("ascii"), fonts=["Helvetica-Bold"])
+
+
+def generate_pdf_layout_ambiguous_wrapped_table() -> bytes:
+    """A uniformly leaded table with a wrapped description on either side of a
+    value row: nothing says which record owns the continuations, so the page
+    declines rather than guessing or reading row by row."""
+    rows = [
+        ("HVAC Rooftop Unit Replacement and", "", ""),
+        ("Controls Upgrade Phase 2", "12,500", "$450,000"),
+        ("Window resealing and glazing works", "", ""),
+        ("Lobby millwork refinishing works", "3,200", "$180,000"),
+        ("Roof drainage improvement works", "", ""),
+        ("Gutter and downpipe renewal works", "", ""),
+    ]
+    return generate_pdf_layout("\n".join(pdf_table_ops(rows)).encode("ascii"))
+
+
+# The stacked page's blocks: a section of prose, a three-column table, a
+# heading of its own, and a four-column table with its own column widths.
+PDF_STACKED_SECTION = "Quarterly engineering report covering the whole program, its appendix"
+PDF_STACKED_TABLE: tuple[tuple[str, str, str], ...] = (
+    ("HVAC Rooftop Unit Replacement and", "12,500", "$450,000"),
+    ("Window resealing and glazing works", "3,200", "$180,000"),
+    ("Lobby millwork refinishing works", "1,800", "$96,000"),
+)
+PDF_STACKED_WIDE_TABLE: tuple[tuple[str, str, str, str], ...] = (
+    ("HVAC Rooftop Unit Replacement and", "12,500", "$450,000", "March"),
+    ("Window resealing and glazing works", "3,200", "$180,000", "April"),
+    ("Lobby millwork refinishing works", "1,800", "$96,000", "May"),
+)
+
+# The mixed page's blocks: two columns of the same prose line, then a table whose
+# descriptions reach into the prose gutter.
+PDF_PROSE_AND_TABLE_LINE = "quarterly engineering report"
+PDF_PROSE_AND_TABLE_RECORDS: tuple[tuple[str, str, str], ...] = (
+    ("HVAC Rooftop Unit Replacement and", "12,500", "$450,000"),
+    ("Window resealing and glazing works", "3,200", "$180,000"),
+    ("Lobby millwork refinishing works", "1,800", "$96,000"),
+    ("Roof drainage improvement works", "900", "$9,000"),
+)
+
+# The same mixed shape with one record more, which puts the table over a quarter
+# of the page's text.
+PDF_TABLE_DOMINANT_RECORDS: tuple[tuple[str, str, str], ...] = (
+    *PDF_PROSE_AND_TABLE_RECORDS,
+    ("Gutter and downpipe renewal works", "2,400", "$12,000"),
+)
+
+
+def _prose_and_table_page(prose_rows: int, records: tuple[tuple[str, ...], ...]) -> bytes:
+    """Two columns of prose above a three-column table whose descriptions reach
+    into the prose gutter."""
+    ops = [
+        f"BT /F1 10 Tf {x} {700 - 12 * row} Td ({PDF_PROSE_AND_TABLE_LINE}) Tj ET"
+        for row in range(prose_rows)
+        for x in (50, 250)
+    ]
+    ops.extend(
+        pdf_table_ops(
+            list(records),
+            x=(PDF_TABLE_DESCRIPTION_X, 300, PDF_TABLE_PRICE_X),
+            first_baseline=590,
+        )
+    )
+    return generate_pdf_layout("\n".join(ops).encode("ascii"))
+
+
+def pdf_records_text(records: tuple[tuple[str, ...], ...]) -> str:
+    """Table records in reading order: one line per record, its cells left to
+    right, a blank line between records."""
+    return "\n\n".join(" ".join(record) for record in records)
+
+
+def pdf_stacked_tables_page_text() -> str:
+    """The stacked page's text in reading order: the section's rows, a blank
+    line, the first table's records, the heading, and the second table's
+    records."""
+    return "\n\n".join(
+        (
+            "\n".join([PDF_STACKED_SECTION] * 3),
+            pdf_records_text(PDF_STACKED_TABLE),
+            "Schedule two",
+            pdf_records_text(PDF_STACKED_WIDE_TABLE),
+        )
+    )
+
+
+def pdf_prose_and_table_page_text() -> str:
+    """The mixed page's text in reading order: the left column, the right
+    column, then the table's records."""
+    column = "\n".join([PDF_PROSE_AND_TABLE_LINE] * 8)
+    return f"{column}\n\n{column}\n\n{pdf_records_text(PDF_PROSE_AND_TABLE_RECORDS)}"
+
+
+def generate_pdf_layout_stacked_tables() -> bytes:
+    """A section of prose, a three-column table, a heading of its own, and a
+    four-column table with different column widths: the second table keeps its
+    own schema and its own place below the first instead of being displaced by
+    the block above it."""
+    ops = [
+        f"BT /F1 10 Tf {PDF_TABLE_DESCRIPTION_X} {740 - 12 * row} Td ({PDF_STACKED_SECTION}) Tj ET"
+        for row in range(3)
+    ]
+    ops.extend(pdf_table_ops(list(PDF_STACKED_TABLE), first_baseline=660))
+    ops.append(f"BT /F1 14 Tf {PDF_TABLE_DESCRIPTION_X} 590 Td (Schedule two) Tj ET")
+    ops.extend(
+        pdf_table_ops(
+            list(PDF_STACKED_WIDE_TABLE),
+            x=(PDF_TABLE_DESCRIPTION_X, 300, 380, 480),
+            first_baseline=548,
+        )
+    )
+    return generate_pdf_layout("\n".join(ops).encode("ascii"))
+
+
+def generate_pdf_layout_prose_and_table() -> bytes:
+    """Two columns of prose with a three-column table below them: the table's
+    descriptions reach back into the prose gutter, so the table is its own band
+    and its records are rebuilt while the page keeps its two-column verdict. A
+    fifth of the page's text sits outside the columns, well inside the quarter
+    that a mixed page is accepted within."""
+    return _prose_and_table_page(8, PDF_PROSE_AND_TABLE_RECORDS)
+
+
+def generate_pdf_layout_table_dominant_page() -> bytes:
+    """The same mixed shape with a table that carries more than a quarter of the
+    page's text: the page is no longer a two-column page, and the table band's
+    place in a two-flow reading order cannot be named, so it declines."""
+    return _prose_and_table_page(6, PDF_TABLE_DOMINANT_RECORDS)
+
+
+def generate_pdf_layout_wide_schedule(*, columns: int = 12, rows: int = 6) -> bytes:
+    """A schedule of `columns` short value columns 34 pt apart over `rows` rows.
+    Up to the sixteen column cap it reads as a table of single-line records; one
+    column more is a grid the detector declines."""
+    ops = []
+    for row in range(rows):
+        baseline = PDF_TABLE_FIRST_BASELINE - PDF_TABLE_PITCH * row
+        for column in range(columns):
+            text = "area" if column == 0 else "1"
+            ops.append(f"BT /F1 10 Tf {20 + 34 * column} {baseline} Td ({text}) Tj ET")
+    return generate_pdf_layout("\n".join(ops).encode("ascii"))
+
+
+def generate_pdf_layout_title_beside_sideways_table() -> bytes:
+    """A sideways table with an upright title in the top margin, clear of the
+    table on both axes: the title is a reading frame of its own and reads before
+    the table, whose records are still rebuilt in their own frame."""
+    ops = pdf_table_ops(_wrapped_table_rows(), sideways=True)
+    ops.append("BT /F1 10 Tf 300 700 Td (Quarterly schedule) Tj ET")
+    return generate_pdf_layout("\n".join(ops).encode("ascii"))
+
+
+def generate_pdf_layout_sideways_columns(*, rotate: int | None = None) -> bytes:
+    """Two columns of prose drawn a quarter turn down the page: sideways on an
+    upright page, upright on a `/Rotate 90` page (a viewer-upright landscape
+    page), and half-turned on a `/Rotate 270` page. Only a frame whose reading
+    turn is a half turn or none at all can publish a render-X gutter, so the
+    two page rotations that put the prose sideways decline. The second column is
+    shorter, so the swapped render-left/render-right counts a half-turned
+    reading frame reports are visible.
+
+    Each row carries its own text because the engine can collapse repeated
+    rotated runs on neighbouring baselines before the analysis sees them."""
+    ops = [
+        pdf_sideways_run(f"left column line {row} of the report", x=50, baseline=600 - 12 * row)
+        for row in range(8)
+    ]
+    ops.extend(
+        pdf_sideways_run(f"right column note {row} of the report", x=250, baseline=600 - 12 * row)
+        for row in range(5)
+    )
+    return generate_pdf_layout("\n".join(ops).encode("ascii"), rotate=rotate)
+
+
+def generate_pdf_layout_sideways_prose(*, rotate: int | None = None) -> bytes:
+    """One flow of prose drawn a quarter turn down the page: a single column to a
+    reader whichever way the page declares itself, since one flow needs no
+    render-X gutter."""
+    ops = [
+        pdf_sideways_run(
+            f"body line {row} of the quarterly report", x=50, baseline=600 - 12 * row
+        )
+        for row in range(8)
+    ]
+    return generate_pdf_layout("\n".join(ops).encode("ascii"), rotate=rotate)
+
+
+def generate_pdf_layout_margin_stamp_beside_prose() -> bytes:
+    """Two columns of prose with a sideways `arXiv:` stamp in the right margin,
+    clear of the prose in X: the stamp is a reading frame of its own and reads
+    after the columns without disturbing their verdict."""
+    ops = [
+        f"BT /F1 10 Tf {x} {700 - 12 * row} Td (quarterly engineering report) Tj ET"
+        for row in range(8)
+        for x in (50, 250)
+    ]
+    ops.append(pdf_sideways_run("arXiv:2401.12345", x=500, baseline=200))
+    return generate_pdf_layout("\n".join(ops).encode("ascii"))
+
+
+def generate_pdf_layout_rotated_label_in_body() -> bytes:
+    """A sideways label drawn inside the body's own box: it overlaps the body on
+    both axes, so which of the two reads first is a guess the detector refuses
+    to make."""
+    ops = [
+        f"BT /F1 10 Tf 72 {660 - 12 * row} Td (body line {row} of the quarterly report) Tj ET"
+        for row in range(12)
+    ]
+    ops.append(pdf_sideways_run("Quarterly table header", x=500, baseline=450))
+    return generate_pdf_layout("\n".join(ops).encode("ascii"))
+
+
+def generate_pdf_layout_mirrored_run() -> bytes:
+    """Eight mirrored runs (a `1 0 0 -1` text matrix): a reflection has no
+    upright reading frame, so the page fails closed instead of reading it as a
+    half turn."""
+    ops = [
+        f"BT /F1 10 Tf 1 0 0 -1 72 {700 - 12 * row} Tm (quarterly engineering report) Tj ET"
+        for row in range(8)
+    ]
+    return generate_pdf_layout("\n".join(ops).encode("ascii"))
 
 
 def generate_pdf_layout_skewed_run() -> bytes:

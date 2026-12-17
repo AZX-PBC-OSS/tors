@@ -53,6 +53,11 @@ instead of restating the pattern:
   thread's CPU time, for a single-threaded CPU-bound call: a saturated
   runner stretches the wall several times over without touching the work,
   so a growth pin measured this way is judgeable with no retry verdict.
+- ``min_process_cpu_ms``: the same min-of-N measurement over the process's
+  CPU time (``time.process_time()``), summing CPU across the calling thread
+  and any scoped worker threads it spawns (such as Rust's
+  ``with_depth_headroom`` stack-headroom thread) while staying independent
+  of other OS processes and wall-clock sleep.
 - ``assert_bounded``: the load-robust replacement for the single-shot
   absolute-wall assert (``start = ...; op(); assert elapsed < X``): run
   ``call`` up to ``samples`` times and pass on the first sample whose wall
@@ -610,6 +615,34 @@ def _min_thread_cpu_seconds(fn: Callable[[], object], samples: int) -> float:
         started = time.thread_time()
         fn()
         best = min(best, time.thread_time() - started)
+    return best
+
+
+def min_process_cpu_ms(
+    fn: Callable[..., object], *args: object, samples: int = 3, warmup: int = 1
+) -> float:
+    """Min-of-``samples`` PROCESS CPU time in milliseconds after ``warmup``
+    calls: ``min_thread_cpu_ms``' worker-inclusive twin, for CPU-bound calls
+    that execute part or all of their work on a scoped worker thread (such as
+    Rust's ``with_depth_headroom``).
+
+    ``time.process_time()`` sums user and system CPU across every thread in
+    this OS process while excluding wall-clock sleep and descheduling, so it
+    captures work offloaded to worker threads while remaining isolated from
+    other OS processes (including parallel pytest-xdist workers)."""
+    for _ in range(warmup):
+        fn(*args)
+    return _min_process_cpu_seconds(lambda: fn(*args), samples) * 1000.0
+
+
+def _min_process_cpu_seconds(fn: Callable[[], object], samples: int) -> float:
+    """Min-of-``samples`` process CPU time in seconds, no warmup: the shared
+    core of ``min_process_cpu_ms``."""
+    best = float("inf")
+    for _ in range(samples):
+        started = time.process_time()
+        fn()
+        best = min(best, time.process_time() - started)
     return best
 
 

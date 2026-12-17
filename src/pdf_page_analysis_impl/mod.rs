@@ -5,12 +5,34 @@
 //!
 //! [`crate::pdf_impl`] owns every `pdf_oxide` type; this module sees only plain
 //! word strings, the raw ratios the engine's signal pass already computed, and
-//! render-space span geometry, so each rule is unit-testable without a PDF
+//! unrotated span geometry, so each rule is unit-testable without a PDF
 //! document and stays reusable from any extraction engine. The public types
 //! defined here are re-exported through [`crate::pdf_impl`], which is their one
 //! public path.
+//!
+//! [`frames`] owns the one piece of geometry that is not a column rule: turning
+//! the engine's raw run boxes into the displayed page and into the upright
+//! frame each run reads in. Everything below measures columns in that frame,
+//! which is why a page declared `/Rotate 90` and a page of sideways runs are
+//! the same problem here.
+//!
+//! [`tables`] owns the one rule that is about a block rather than the whole
+//! page: a page can stack prose and several tables whose column schemas have
+//! nothing to do with each other, and a table cell can wrap onto several lines
+//! while the values beside it stay on one. The column rules below read a block
+//! exactly as they read a page, so a block of prose verifies the same way it
+//! always did.
+
+mod frames;
+mod tables;
 
 use std::collections::BTreeMap;
+
+#[cfg(test)]
+pub(crate) use frames::emitted_box;
+pub(crate) use frames::rotate_box_forward;
+use frames::{DisplayBox, DisplayFrame, SpanProjection, project_span};
+use tables::{BandFlow, detect_band_flow};
 
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
@@ -214,13 +236,24 @@ pub(crate) fn ungated_fragmentation_falsely_scanned(
 /// One page's structural column evidence, in the page's declared render space:
 /// how many text flows the page presents, and the geometry that says so.
 ///
+/// `gutter` is always a render-space x-corridor, never an axis of some rotated
+/// reading frame: text whose reading frame is a quarter turn (`90`/`270`) from
+/// the display reads as one flow (`column_count == 1`, `gutter = None`), and
+/// sideways two-column prose declines rather than publishing a corridor along
+/// the wrong axis, while a `/Rotate 90|270` page whose content is turned to
+/// match reads upright in display space and supports two columns with a
+/// render-space x gutter.
+///
 /// `None` rather than a guessed `column_count == 1` whenever the page cannot be
-/// reasoned about: a rotated page, a rotated non-artifact run, an inked
-/// vertically written run, non-finite or degenerate geometry, a page below the
-/// evidence floor, or a candidate gutter whose two-column evidence does not
-/// hold and which is not a confirmed single-column rail or marker column (see
-/// `analyze_page_spans`'s
-/// rule set).
+/// reasoned about: a page rotation that is not a quarter turn, a non-furniture
+/// run at a non-cardinal content angle, a mirrored or vertically written
+/// non-furniture run, non-finite or degenerate geometry, a page below the
+/// evidence floor, more than one substantial orientation frame, overlapping
+/// orientation frames, a candidate gutter whose two-column evidence does not
+/// hold and which is not a confirmed single-column rail or marker column, a
+/// dense multi-column prose grid, a table wider than sixteen columns, an
+/// ambiguous wrapped alignment, or a multi-column block that no table rule
+/// verifies (see `analyze_page_spans`'s rule set).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColumnLayout {
@@ -229,17 +262,22 @@ pub struct ColumnLayout {
     /// The gutter corridor `(x0, x1)` in render-space points: `Some` exactly
     /// when `column_count == 2`.
     pub gutter: Option<(f32, f32)>,
-    /// The body rows of a single-column page (including any full-width
-    /// heading or banner rows), or the left-column rows of a two-column page.
+    /// The emitted visual lines of a single-column page (including any
+    /// full-width heading or banner lines, rebuilt table record lines, and the
+    /// lines of any minor orientation frame), or the render-left lines of a
+    /// two-column page.
     pub left_line_count: usize,
-    /// `0` on a single-column page, or the right-column rows of a two-column
-    /// page.
+    /// `0` on a single-column page, or the render-right rows of a two-column
+    /// page. On a half-turned page the reading-left column is the render-right
+    /// one, so the two counts are swapped while the reading order still emits
+    /// the reading-left column first.
     pub right_line_count: usize,
     /// How far the two columns' vertical extents overlap, clamped to
     /// `[0.0, 1.0]`: `Some` exactly when `column_count == 2`.
     pub vertical_overlap_ratio: Option<f32>,
-    /// The share of the page's alphabetic scalars sitting on crossing (banner)
-    /// rows, `[0.0, 1.0]`: `Some` exactly when `column_count == 2`.
+    /// The share of the page's alphabetic scalars outside the two body flows,
+    /// including crossing rows, table bands, and minor orientation frames,
+    /// `[0.0, 1.0]`: `Some` exactly when `column_count == 2`.
     pub crossing_ratio: Option<f32>,
 }
 
@@ -268,9 +306,13 @@ struct PageDetection {
     /// The page's modal body font size, the reference every paragraph rule
     /// that speaks of a multiple of the body size is measured against.
     body_font_size: f32,
-    /// The page's visual lines, top to bottom, with block boundaries marked;
+    /// The page's visual lines in emission order, with block boundaries marked;
     /// the spans no line carries tail them in engine order.
     lines: Vec<VisualLine>,
+    /// Every span's box in its own upright reading frame, by original span
+    /// index: the frame every renderer reads separators and extents in, which
+    /// is the page's own render space only when the text there is upright.
+    local_boxes: Vec<(f32, f32, f32, f32)>,
 }
 
 impl PageDetection {
@@ -289,9 +331,14 @@ enum LineFlow {
     /// A single-column body (`0`), or a two-column page's left (`1`) or right
     /// (`2`) body flow.
     Body(u8),
-    /// A full-width band between body flows: heading rules apply, but the band
-    /// has no column margins of its own.
+    /// A full-width band between body flows. The heading rule applies, but the
+    /// line has no column margins, indents, or list rules of its own.
     Crossing,
+    /// A line of a reconstructed table record: soft wraps inside the record,
+    /// and no prose heading, margin, indent, or list rules at all.
+    Table,
+    /// Rows of a minor orientation frame: no paragraph rules apply.
+    Minor,
     /// Page furniture, off-page ink, or an unattached separator after the
     /// reading order: no paragraph rules apply.
     Tail,
@@ -307,7 +354,7 @@ struct VisualLine {
     opens_block: bool,
     /// The flow whose geometry and paragraph rules govern this line.
     flow: LineFlow,
-    /// The line's inked extent in render space, clipped to the visible box.
+    /// The line's inked extent in its own reading frame, clipped to that frame.
     /// `left > right` when the line carries no ink.
     left: f32,
     right: f32,
@@ -340,29 +387,34 @@ impl VisualLine {
         self.font_size > 0.0
     }
 
-    /// The body column, or `None` for a crossing band or trailing furniture.
+    /// The body column, or `None` for a line outside the body columns (a
+    /// crossing band, a minor orientation frame) or trailing furniture.
     fn column(&self) -> Option<u8> {
         match self.flow {
             LineFlow::Body(column) => Some(column),
-            LineFlow::Crossing | LineFlow::Tail => None,
+            LineFlow::Crossing | LineFlow::Table | LineFlow::Minor | LineFlow::Tail => None,
         }
     }
 }
 
-/// One text span as the engine's render-space normalization hands it to the
+/// One text span as the engine's visible-box normalization hands it to the
 /// column detector and the visual text renderer.
 ///
-/// No engine type crosses this seam: the caller normalizes its spans into the
-/// page's render space first (one rule for every box on the page), and the
-/// detector never learns which extraction engine produced them.
+/// No engine type crosses this seam: the caller translates its spans into
+/// visible-box space without rotating them, and the detector never learns which
+/// extraction engine produced them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SpanInput<'a> {
     /// The run's text, verbatim.
     pub text: &'a str,
     /// The run's font name/family.
     pub font_name: &'a str,
-    /// The run's render-space box `(x, y, w, h)`: y-up, `h` the run's font
-    /// size, the bottom edge on the glyph baseline.
+    /// The run's box as the engine reports it, translated into visible-box
+    /// space but **not** rotated: `(x, y, L, H)` y-up, `L` the advance along
+    /// the run's writing axis, `H` the run's font size, and the box's bottom
+    /// edge on the glyph baseline. Where the ink physically sits follows from
+    /// this box and [`Self::rotation_degrees`]; the page's own rotation then
+    /// says how it reads.
     pub bbox: (f32, f32, f32, f32),
     /// The run's font size in points.
     pub font_size: f32,
@@ -372,6 +424,9 @@ pub(crate) struct SpanInput<'a> {
     pub is_italic: bool,
     /// The run's own content rotation in degrees (`0.0` for upright text).
     pub rotation_degrees: f32,
+    /// Whether the run is mirrored: its glyph-up axis is the writing axis
+    /// reflected rather than rotated, so it has no upright reading frame.
+    pub is_mirrored: bool,
     /// Page furniture rather than body flow. The caller has already kept the
     /// engine's ambiguous pagination guesses in the body, so this normalized
     /// flag is not the engine's raw artifact stamp.
@@ -380,37 +435,48 @@ pub(crate) struct SpanInput<'a> {
     pub wmode: u8,
 }
 
-/// The page frame the render-space spans were normalized into.
+/// The page frame the visible-relative, unrotated spans were normalized into.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PdfPageFrame {
-    /// The page's visible box in render space as `(x0, y0, x1, y1)`, points.
-    pub visible: (f32, f32, f32, f32),
+    /// The page's unrotated visible extent `(width, height)` in points, with
+    /// the visible origin already translated to `(0.0, 0.0)` on every span.
+    pub visible: (f32, f32),
     /// The page's engine-normalized `/Rotate`, in degrees.
     pub rotation: i32,
 }
 
-/// Detect the page's column layout and visual reading order from its
-/// render-space spans.
+/// Detect the page's column layout and visual reading order from its spans.
 ///
-/// Deterministic and `O(S log S)` in the span count: the spans are sorted once
-/// by baseline, the rows left-to-right once each, and the corridor sweep is one
-/// sort over the row segments. Ties break on geometry and then on the spans'
-/// engine order, so the answer is a pure function of the input.
+/// Deterministic and `O(S log S)` in the span count: the spans are projected
+/// once, sorted once by baseline within each orientation frame, each row
+/// left-to-right once, and the corridor sweep is one sort over the row
+/// segments. Ties break on geometry and then on the spans' engine order, so
+/// the answer is a pure function of the input.
 ///
 /// The content area every threshold is measured against is the page's visible
-/// box — the page frame is the stable source of truth for where a gutter can
-/// sit, where a banner is wide, and where the evidence floor applies. The
-/// span extent only bounds the corridor search, so an empty margin can never
-/// masquerade as a gutter.
+/// box in the reading frame the text is drawn in: the page frame is the stable
+/// source of truth for where a gutter can sit, where a banner is wide, and
+/// where the evidence floor applies, and a quarter-turned page measures the
+/// same box it would upright. The span extent only bounds the corridor search,
+/// so an empty margin can never masquerade as a gutter.
 ///
 /// Returns `None` — never a guessed single column — for a page the detector
-/// cannot reason about: a rotated page, a rotated non-artifact run, an inked
-/// vertically written run, non-finite or degenerate geometry, fewer than
+/// cannot reason about: a page rotation that is not a quarter turn, a
+/// non-furniture run at a non-cardinal content angle, a mirrored or vertically
+/// written non-furniture run, non-finite or degenerate geometry, fewer than
 /// [`MIN_ELIGIBLE_SPANS`] body spans, fewer than [`MIN_VISUAL_ROWS`] visual
-/// rows, a page narrower than [`MIN_CONTENT_WIDTH_PT`], more than one corridor
-/// (a grid or 3+ columns), or
-/// one corridor whose two-column evidence fails and which is not a confirmed
-/// single-column rail or marker column.
+/// rows, a page narrower than [`MIN_CONTENT_WIDTH_PT`], more than one
+/// substantial orientation frame, orientation frames overlapping in both axes,
+/// a sideways two-column flow, one corridor whose two-column evidence fails and
+/// which is not a confirmed single-column rail or marker column, an ambiguous
+/// wrapped table alignment, or a multi-column block that no table rule verifies.
+///
+/// A page that stacks several blocks of differing column schemas is read band by
+/// band: each band is verified by these same rules, a table's wrapped cells are
+/// rebuilt into whole records, and prose the band rules cannot judge is left to
+/// the whole-page rules, which answer for it exactly as they did before bands
+/// existed. A page carrying a table-shaped block that no rule verifies, or a
+/// table beside text whose place among the bands is unknown, declines.
 pub(crate) fn analyze_page_spans(
     frame: &PdfPageFrame,
     spans: &[SpanInput<'_>],
@@ -427,12 +493,12 @@ pub(crate) fn analyze_page_spans(
 /// back to the engine's own text assembly, which is exactly `Raw` mode's answer.
 ///
 /// The text follows the detection's lines: soft wraps are `\n`, block breaks
-/// (column and crossing-band boundaries, and vertical gaps wider than the
-/// column's own pitch) are `\n\n`, and there is no leading or trailing blank
-/// line. Every span carrying word characters is emitted exactly once, so a
-/// caller loses no word to the reordering. Classified artifacts and wholly
-/// off-page ink keep the words they carry and read last, in engine order; a
-/// whitespace-only run joins the line it sits on as the producer's separator,
+/// (column, table-record, and orientation-frame boundaries, and vertical gaps
+/// wider than the column's own pitch) are `\n\n`, and there is no leading or
+/// trailing blank line. Every span carrying word characters is emitted exactly
+/// once, so a caller loses no word to the reordering. Classified artifacts and
+/// wholly off-page ink keep the words they carry and read last, in engine order;
+/// a whitespace-only run joins the line it sits on as the producer's separator,
 /// and one that sits on no line tails the page the same way.
 ///
 /// The separator between two runs on one line is the producer's own where it
@@ -444,7 +510,8 @@ pub(crate) fn render_visual_page_text(
     spans: &[SpanInput<'_>],
 ) -> Option<String> {
     let detection = detect_page(frame, spans)?;
-    Some(render_lines(&detection.lines, spans, |index| {
+    let texts = line_texts(&detection.lines, spans, &detection.local_boxes);
+    Some(render_lines(&texts, |index| {
         detection.lines[index].opens_block
     }))
 }
@@ -466,63 +533,56 @@ pub(crate) fn render_paragraph_page_text(
     spans: &[SpanInput<'_>],
 ) -> Option<String> {
     let mut detection = detect_page(frame, spans)?;
-    measure_lines(&mut detection.lines, spans, frame.visible);
-    let block_starts = paragraph_block_starts(&detection.lines, spans, detection.body_font_size);
-    Some(render_lines(&detection.lines, spans, |index| {
-        block_starts[index]
-    }))
+    measure_lines(&mut detection.lines, spans, &detection.local_boxes);
+    let texts = line_texts(&detection.lines, spans, &detection.local_boxes);
+    let block_starts = paragraph_block_starts(&detection.lines, &texts, detection.body_font_size);
+    Some(render_lines(&texts, |index| block_starts[index]))
 }
 
-/// The detection [`analyze_page_spans`] and [`render_visual_page_text`] share:
-/// one column verdict and one set of visual lines, the same `None` cases as
+/// The detection [`analyze_page_spans`] and every renderer share: one column
+/// verdict and one set of visual lines, the same `None` cases as
 /// [`analyze_page_spans`] documents.
 fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDetection> {
-    // Applicability: a frame or a run the detector cannot reason about has no
-    // layout at all.
-    if frame.rotation != 0 {
-        return None;
-    }
-    let visible = visible_extent(frame.visible)?;
-    let content_width = visible.2 - visible.0;
-    if content_width < MIN_CONTENT_WIDTH_PT {
-        return None;
+    let detection = detect_page_geometry(frame, spans)?;
+    debug_assert_full_permutation(&detection.lines, spans.len());
+    Some(detection)
+}
+
+/// The detection itself: project every span into its own upright reading frame,
+/// read the page's columns in the frame that carries its text, and emit the
+/// minor frames around it.
+fn detect_page_geometry(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDetection> {
+    let display = DisplayFrame::new(frame.visible, frame.rotation)?;
+    let mut projections = Vec::with_capacity(spans.len());
+    for span in spans {
+        projections.push(project_span(&display, span)?);
     }
 
-    let mut placed = Vec::new();
-    // A separator run is placed for the renderer alone; `body_spans` counts only
-    // the inked runs the column rules and the evidence floor read.
-    let mut body_spans = 0usize;
+    // Eligible runs grouped by the quarter turn that makes them read upright, in
+    // engine order. A `BTreeMap` keeps the at-most-four frames in ascending
+    // angle order, so every later decision is a pure function of the input.
+    let mut members: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
     for (index, span) in spans.iter().enumerate() {
-        let (x, y, w, h) = span.bbox;
-        if !span.text.is_empty() {
-            let finite = [x, y, w, h, span.font_size, span.rotation_degrees]
-                .into_iter()
-                .all(f32::is_finite);
-            if !finite || w <= 0.0 || h <= 0.0 || span.font_size <= 0.0 {
-                return None;
-            }
+        let projection = &projections[index];
+        if span.text.is_empty() {
+            continue;
         }
         // Ink wholly off the page says nothing about this page's columns.
-        let on_page =
-            !(x >= visible.2 || x + w <= visible.0 || y >= visible.3 || y + h <= visible.1);
+        if !projection.is_on_page() {
+            continue;
+        }
         if !has_ink(span.text) {
             // A whitespace-only run is the separator the producer drew between
             // the words beside it: it carries no column evidence and forms no
             // row of its own, but it joins the row it sits on so visual order
-            // keeps its space. Page furniture and off-page ink separate
-            // nothing.
-            if !span.text.is_empty() && on_page && !span.is_furniture {
-                placed.push(placed_span(index, span, visible));
+            // keeps its space. Page furniture separates nothing.
+            if span.is_furniture {
+                continue;
             }
-            continue;
-        }
-        if !span.is_furniture && span.rotation_degrees.abs() > UPRIGHT_TOLERANCE_DEGREES {
-            return None;
-        }
-        if span.wmode == VERTICAL_WMODE {
-            return None;
-        }
-        if !on_page {
+            members
+                .entry(projection.display_rotation)
+                .or_default()
+                .push(index);
             continue;
         }
         // Classified artifacts are page furniture: they neither form body rows
@@ -530,83 +590,357 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
         if span.is_furniture {
             continue;
         }
-        body_spans += 1;
-        placed.push(placed_span(index, span, visible));
+        members
+            .entry(projection.display_rotation)
+            .or_default()
+            .push(index);
     }
-    if body_spans < MIN_ELIGIBLE_SPANS {
+
+    // The spans a line carries: every inked body span, plus the separator runs
+    // that found the row they belong to. A span no line carries tails the page.
+    let mut in_a_line = vec![false; spans.len()];
+    let mut orientation: Vec<OrientationFrame> = Vec::new();
+    for (display_rotation, indices) in members {
+        let Some(mut frame) =
+            build_orientation_frame(display_rotation, &indices, &display, spans, &projections)
+        else {
+            // A frame holding no ink carries no reading order of its own: its
+            // separator runs tail the page instead.
+            continue;
+        };
+        for &index in &indices {
+            if has_ink(spans[index].text) {
+                in_a_line[index] = true;
+            }
+        }
+        attach_separators(
+            &mut frame.rows,
+            &frame.placed,
+            frame.row_tolerance,
+            &mut in_a_line,
+        );
+        orientation.push(frame);
+    }
+
+    // Exactly one frame carries the page's text. Two substantial frames would
+    // mean two pages' worth of body copy on one page, and no frame at all means
+    // there is nothing to read a column verdict from.
+    let substantial: Vec<usize> = orientation
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| frame.is_substantial())
+        .map(|(index, _)| index)
+        .collect();
+    let [primary] = substantial[..] else {
+        return None;
+    };
+    let primary = orientation.remove(primary);
+
+    // The page's body size is alphabetic evidence: a page of digits alone has
+    // no body to speak of.
+    let body_font_size = primary.modal_font_size?;
+    if primary.local.0 < MIN_CONTENT_WIDTH_PT {
         return None;
     }
 
-    let modal_font_size = modal_font_size(&placed)?;
-    let row_tolerance =
-        (ROW_TOLERANCE_FACTOR * modal_font_size).clamp(ROW_TOLERANCE_MIN_PT, ROW_TOLERANCE_MAX_PT);
-    let row_groups = visual_rows(&placed, row_tolerance);
-    if row_groups.len() < MIN_VISUAL_ROWS {
-        return None;
+    let minor_alpha: usize = orientation
+        .iter()
+        .flat_map(|frame| frame.placed.iter())
+        .map(|span| span.alpha_chars)
+        .sum();
+    let minor_rows: usize = orientation.iter().map(|frame| frame.rows.len()).sum();
+    let flow = detect_primary_flow(&primary, spans, body_font_size, minor_alpha)?;
+    let mut columns = render_space_columns(
+        flow.columns,
+        primary.display_rotation,
+        display.display_extent().0,
+    )?;
+
+    // Every minor frame has to be clear of the primary and of every other minor
+    // frame on at least one axis. A rotated table header or a chart label sits
+    // inside the body's frame, so which of the two the page reads first would be
+    // a guess the detector refuses to make.
+    let frames: Vec<&OrientationFrame> = std::iter::once(&primary)
+        .chain(orientation.iter())
+        .collect();
+    for (position, frame) in frames.iter().enumerate() {
+        for other in &frames[position + 1..] {
+            if !frame.display_extent.is_disjoint(other.display_extent) {
+                return None;
+            }
+        }
     }
-    let banner_width = BANNER_WIDTH_SHARE * content_width;
-    let mut rows: Vec<Row> = row_groups
+
+    // Deterministic emission: the frames strictly above the body read first,
+    // then the body, then a sideways margin rail or a folio below it. Within a
+    // group the topmost frame reads first, then the leftmost, then the smaller
+    // angle, then the earliest span.
+    let (mut above, mut rest): (Vec<&OrientationFrame>, Vec<&OrientationFrame>) = orientation
+        .iter()
+        .partition(|frame| frame.display_extent.is_above(primary.display_extent));
+    above.sort_unstable_by(|a, b| emission_order(a, b));
+    rest.sort_unstable_by(|a, b| emission_order(a, b));
+
+    let mut lines = Vec::with_capacity(flow.lines.len() + minor_rows + spans.len());
+    for frame in above {
+        append_frame_flow(&mut lines, frame);
+    }
+    lines.extend(flow.lines);
+    for frame in rest {
+        append_frame_flow(&mut lines, frame);
+    }
+    if columns.column_count == 1 {
+        columns.left_line_count = lines.len();
+    }
+    append_leftovers(&mut lines, leftover_indices(&in_a_line));
+
+    Some(PageDetection {
+        columns,
+        body_font_size,
+        lines,
+        local_boxes: projections
+            .iter()
+            .map(|projection| projection.local)
+            .collect(),
+    })
+}
+
+/// One orientation frame's runs: every span whose content rotation resolves to
+/// the same upright reading frame, with the visual rows they form there.
+struct OrientationFrame {
+    /// The quarter turn that took display space into this frame.
+    display_rotation: i32,
+    /// The frame's upright extent `(width, height)`: the content area its own
+    /// thresholds are measured against.
+    local: (f32, f32),
+    /// Where the frame's ink physically sits on the displayed page.
+    display_extent: DisplayBox,
+    /// The frame's modal alphabetic font size, the size a column verdict is
+    /// measured against. `None` for a frame of digits and punctuation alone.
+    modal_font_size: Option<f32>,
+    /// The size the frame's rows are grouped and spaced against: the modal size,
+    /// or the median inked size when no run carries a letter (a page number, a
+    /// Bates stamp).
+    row_font_size: f32,
+    /// The baseline tolerance a row spans.
+    row_tolerance: f32,
+    /// The frame's runs in engine order, as the detector sees them.
+    placed: Vec<PlacedSpan>,
+    /// The frame's visual rows, top to bottom.
+    rows: Vec<Row>,
+    /// The lowest span index the frame's ink occupies, the last tie-break in
+    /// emission order.
+    first_span: usize,
+    /// How many inked runs the frame holds.
+    ink_spans: usize,
+}
+
+impl OrientationFrame {
+    /// Whether the frame clears the evidence floors that make a column verdict
+    /// about this page rather than about its furniture.
+    fn is_substantial(&self) -> bool {
+        self.ink_spans >= MIN_ELIGIBLE_SPANS && self.rows.len() >= MIN_VISUAL_ROWS
+    }
+}
+
+/// Measure one orientation frame's runs in its own upright frame, or `None`
+/// when it holds no ink.
+fn build_orientation_frame(
+    display_rotation: i32,
+    members: &[usize],
+    display: &DisplayFrame,
+    spans: &[SpanInput<'_>],
+    projections: &[SpanProjection],
+) -> Option<OrientationFrame> {
+    let ink: Vec<usize> = members
+        .iter()
+        .copied()
+        .filter(|&index| has_ink(spans[index].text))
+        .collect();
+    // The frame's runs are in engine order, so its first inked span is also its
+    // lowest index: the last tie-break in emission order. A frame with no ink at
+    // all carries no reading order of its own.
+    let (&first_span, rest) = ink.split_first()?;
+    let local = display.local_extent(display_rotation);
+    let banner_width = BANNER_WIDTH_SHARE * local.0;
+    let placed: Vec<PlacedSpan> = members
+        .iter()
+        .map(|&index| placed_span(index, &spans[index], &projections[index]))
+        .collect();
+    let modal_font_size = modal_font_size(&placed);
+    let row_font_size = modal_font_size.unwrap_or_else(|| median_font_size(&placed));
+    let row_tolerance =
+        (ROW_TOLERANCE_FACTOR * row_font_size).clamp(ROW_TOLERANCE_MIN_PT, ROW_TOLERANCE_MAX_PT);
+    let rows: Vec<Row> = visual_rows(&placed, row_tolerance)
         .iter()
         .map(|group| Row {
             baseline: placed[group[0]].baseline,
             segments: row_segments(group, &placed, banner_width),
         })
         .collect();
+    let display_extent = rest
+        .iter()
+        .fold(projections[first_span].display, |extent, &index| {
+            extent.union(projections[index].display)
+        });
+    Some(OrientationFrame {
+        display_rotation,
+        local,
+        display_extent,
+        modal_font_size,
+        row_font_size,
+        row_tolerance,
+        placed,
+        rows,
+        first_span,
+        ink_spans: ink.len(),
+    })
+}
 
-    // The spans the flow carries: every body span, plus the separator runs that
-    // found the row they belong to. A span no line carries tails the page.
-    let mut in_a_line = vec![false; spans.len()];
-    for span in placed.iter().filter(|span| !span.is_separator()) {
-        in_a_line[span.index] = true;
+/// The order two disjoint frames read in: the topmost first, then the leftmost,
+/// then the smaller quarter turn, then the earliest span.
+fn emission_order(a: &OrientationFrame, b: &OrientationFrame) -> std::cmp::Ordering {
+    b.display_extent
+        .y1
+        .total_cmp(&a.display_extent.y1)
+        .then_with(|| a.display_extent.x0.total_cmp(&b.display_extent.x0))
+        .then_with(|| a.display_rotation.cmp(&b.display_rotation))
+        .then_with(|| a.first_span.cmp(&b.first_span))
+}
+
+/// Append one minor orientation frame's rows as its own single-column flow. Its
+/// lines carry [`LineFlow::Minor`]: they widen no column and take no prose
+/// heading, margin, indent, or list rules.
+fn append_frame_flow(lines: &mut Vec<VisualLine>, frame: &OrientationFrame) {
+    let flow: Vec<(f32, Vec<usize>)> = frame
+        .rows
+        .iter()
+        .map(|row| (row.baseline, row_members(row, &frame.placed)))
+        .collect();
+    append_flow(lines, flow, frame.row_font_size, LineFlow::Minor);
+}
+
+/// The verdict and reading order of the page's primary orientation frame: the
+/// one frame that carries the page's text, measured in its own upright frame.
+struct PrimaryFlow {
+    columns: ColumnLayout,
+    lines: Vec<VisualLine>,
+}
+
+/// Run the column rules over the frame the page's text lives in.
+///
+/// The frame's rows are decomposed into vertical bands first, so a top
+/// two-column block cannot swallow a table stacked below it. A page with no
+/// table and no table-shaped block that failed to verify falls through to the
+/// whole-page rules below, which then answer exactly as they did before band
+/// decomposition existed.
+fn detect_primary_flow(
+    frame: &OrientationFrame,
+    spans: &[SpanInput<'_>],
+    body_font_size: f32,
+    minor_alpha: usize,
+) -> Option<PrimaryFlow> {
+    match detect_band_flow(frame, spans, body_font_size, minor_alpha) {
+        BandFlow::Bands(flow) => return Some(flow),
+        BandFlow::Decline => return None,
+        BandFlow::WholePage => {}
     }
-    attach_separators(&mut rows, &placed, row_tolerance, &mut in_a_line);
-    let leftovers = leftover_indices(&in_a_line);
+    // The reading frame's own visible box: for upright text it is the page's
+    // visible box verbatim, and for a turned frame it is that box seen through
+    // the turn, which is what every threshold below is measured against.
+    let visible = (0.0, 0.0, frame.local.0, frame.local.1);
+    let content_width = frame.local.0;
+    let banner_width = BANNER_WIDTH_SHARE * content_width;
+    let rows = &frame.rows;
+    let placed = &frame.placed;
     // Sweep merged narrow segments first; if none reveals a corridor, also
     // check unmerged raw spans so a two-column gutter below the intra-row merge
     // cap declines to raw instead of publishing a false single column.
-    let scan = match narrow_extent(&rows) {
-        Some(sweep) => corridor_candidates(&rows, sweep, visible, content_width),
+    let scan = match narrow_extent(rows) {
+        Some(sweep) => corridor_candidates(rows, sweep, visible, content_width),
         None => CorridorScan::None,
     };
-    let detection = match scan {
+    match scan {
         CorridorScan::None => {
-            if has_fused_column_corridor(&rows, &placed, visible, content_width, banner_width) {
+            if has_fused_column_corridor(rows, placed, visible, content_width, banner_width) {
                 return None;
             }
-            single_column(&rows, &placed, modal_font_size, rows.len(), leftovers)
+            Some(single_column(rows, placed, body_font_size))
         }
         CorridorScan::One(gutter) => candidate_analysis(
-            &rows,
-            &placed,
+            rows,
+            placed,
             gutter,
-            row_tolerance,
-            modal_font_size,
-            leftovers,
-        )?,
-        CorridorScan::NarrowOnly(gutter) => narrow_gutter_analysis(
-            &rows,
-            &placed,
-            gutter,
-            row_tolerance,
-            modal_font_size,
-            leftovers,
-        )?,
-        CorridorScan::Ambiguous => return None,
-    };
-    Some(detection)
+            frame.row_tolerance,
+            body_font_size,
+            minor_alpha,
+        ),
+        CorridorScan::NarrowOnly(gutter) => {
+            narrow_gutter_analysis(rows, placed, gutter, frame.row_tolerance, body_font_size)
+        }
+        CorridorScan::Ambiguous => None,
+    }
 }
 
-/// One span as the detector sees it: its page-clipped x-interval, its vertical
-/// extent, and the text counters the column rules read.
+/// Map a frame's local column verdict onto the page's declared render space.
+///
+/// A half turn mirrors the gutter and swaps the render-left/render-right row
+/// counts, because the reading-left column is the render-right one there; the
+/// reading order still emits the reading-left column first. A quarter turn has
+/// no render-X gutter to publish at all, so a sideways two-column flow declines
+/// rather than reporting a corridor along the wrong axis.
+fn render_space_columns(
+    columns: ColumnLayout,
+    display_rotation: i32,
+    display_width: f32,
+) -> Option<ColumnLayout> {
+    match display_rotation {
+        0 => Some(columns),
+        180 if columns.column_count == 2 => Some(ColumnLayout {
+            gutter: columns
+                .gutter
+                .map(|(x0, x1)| (display_width - x1, display_width - x0)),
+            left_line_count: columns.right_line_count,
+            right_line_count: columns.left_line_count,
+            ..columns
+        }),
+        180 => Some(columns),
+        _ => (columns.column_count == 1).then_some(columns),
+    }
+}
+
+/// Assert the permutation every caller indexes by: `analyze_page_spans`
+/// publishes it as `visual_order`, and the renderers walk it span by span.
+fn debug_assert_full_permutation(lines: &[VisualLine], span_count: usize) {
+    #[cfg(debug_assertions)]
+    {
+        let mut seen = vec![false; span_count];
+        for &index in lines.iter().flat_map(|line| line.members.iter()) {
+            debug_assert!(index < span_count, "span index {index} out of range");
+            debug_assert!(!seen[index], "span index {index} appears twice");
+            seen[index] = true;
+        }
+        debug_assert!(
+            seen.iter().all(|&seen| seen),
+            "the visual order must visit every span exactly once"
+        );
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (lines, span_count);
+}
+
+/// One span as the detector sees it: its x-interval in its own upright reading
+/// frame, its vertical extent there, and the text counters the column rules
+/// read.
 #[derive(Clone, Copy, Debug)]
 struct PlacedSpan {
     /// The span's index in the page's span list (its identity in the
     /// permutation).
     index: usize,
-    /// The span's render-space x-interval, clipped to the visible box.
+    /// The span's x-interval in its reading frame, clipped to that frame.
     x0: f32,
     x1: f32,
-    /// The span's baseline and top edge (render space, y-up).
+    /// The span's baseline and top edge in its reading frame, y-up.
     baseline: f32,
     top: f32,
     /// The span's font size in points.
@@ -674,11 +1008,23 @@ struct Segment {
     is_banner: bool,
 }
 
-/// One side of a candidate gutter: the rows that side owns and the evidence the
+/// One side of a candidate gutter: the rows that side owns and the summary the
 /// two-column rules read from them.
-#[derive(Default)]
+///
+/// The summary is computed once, when the side is built. Every rule reads
+/// several of its fields, two of them medians, and several rules read the same
+/// side, so deriving them lazily would sort the same rows again and again for
+/// an answer that cannot change.
 struct SideEvidence {
     rows: Vec<SideRow>,
+    /// The side's alphabetic scalars.
+    alpha_chars: usize,
+    /// The lower median alphabetic scalars per row (`0` for an empty side).
+    median_alpha: usize,
+    /// The lower median row width (`0.0` for an empty side).
+    median_width: f32,
+    /// The side's vertical ink extent `(bottom, top)`; inverted when empty.
+    vertical_extent: (f32, f32),
 }
 
 /// One row's statistics on one side of the gutter.
@@ -695,36 +1041,46 @@ struct SideRow {
 }
 
 impl SideEvidence {
-    /// The side's alphabetic scalars.
-    fn alpha_chars(&self) -> usize {
-        self.rows.iter().map(|row| row.alpha_chars).sum()
+    /// Summarize one side's rows.
+    fn new(rows: Vec<SideRow>) -> Self {
+        let alpha_chars = rows.iter().map(|row| row.alpha_chars).sum();
+        let median_alpha = median_usize(rows.iter().map(|row| row.alpha_chars).collect());
+        let median_width = median_f32(rows.iter().map(|row| row.width).collect());
+        let vertical_extent = rows
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(bottom, top), row| {
+                (bottom.min(row.bottom), top.max(row.top))
+            });
+        Self {
+            rows,
+            alpha_chars,
+            median_alpha,
+            median_width,
+            vertical_extent,
+        }
     }
 
-    /// The lower median alphabetic scalars per row (`0` for an empty side).
-    fn median_alpha(&self) -> usize {
-        median_usize(self.rows.iter().map(|row| row.alpha_chars).collect())
+    /// The side's alphabetic scalars.
+    fn alpha_chars(&self) -> usize {
+        self.alpha_chars
     }
 
     /// The lower median row width (`0.0` for an empty side).
     fn median_width(&self) -> f32 {
-        median_f32(self.rows.iter().map(|row| row.width).collect())
+        self.median_width
     }
 
     /// The side's vertical ink extent `(bottom, top)`; inverted when empty.
     fn vertical_extent(&self) -> (f32, f32) {
-        self.rows
-            .iter()
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(bottom, top), row| {
-                (bottom.min(row.bottom), top.max(row.top))
-            })
+        self.vertical_extent
     }
 
     /// Whether the side alone clears the two-column evidence floor.
     fn clears_side_floor(&self) -> bool {
         self.rows.len() >= MIN_SIDE_ROWS
-            && self.alpha_chars() >= MIN_SIDE_ALPHA_CHARS
-            && self.median_alpha() >= MIN_SIDE_MEDIAN_ALPHA_CHARS
-            && self.median_width() >= MIN_SIDE_MEDIAN_WIDTH_PT
+            && self.alpha_chars >= MIN_SIDE_ALPHA_CHARS
+            && self.median_alpha >= MIN_SIDE_MEDIAN_ALPHA_CHARS
+            && self.median_width >= MIN_SIDE_MEDIAN_WIDTH_PT
     }
 }
 
@@ -753,38 +1109,21 @@ impl Side {
     }
 }
 
-/// The page's visible box, or `None` when it is not a finite positive frame.
-fn visible_extent(visible: (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
-    let (x0, y0, x1, y1) = visible;
-    let finite_positive = |extent: f32| extent.is_finite() && extent > 0.0;
-    (finite_positive(x1 - x0) && finite_positive(y1 - y0)).then_some(visible)
-}
-
 /// Whether a span's text carries any ink at all.
 fn has_ink(text: &str) -> bool {
     text.chars().any(|ch| !ch.is_whitespace())
 }
 
-/// One span's x-interval clipped to the visible box, shared by detection and
-/// paragraph measurement.
-fn clipped_x_extent(span: &SpanInput<'_>, visible: (f32, f32, f32, f32)) -> (f32, f32) {
-    (
-        span.bbox.0.max(visible.0),
-        (span.bbox.0 + span.bbox.2).min(visible.2),
-    )
-}
-
-/// Place one span in the detector's terms, clipping its x-interval to the
-/// visible box.
-fn placed_span(index: usize, span: &SpanInput<'_>, visible: (f32, f32, f32, f32)) -> PlacedSpan {
-    let (x0, x1) = clipped_x_extent(span, visible);
-    let (_, y, _, h) = span.bbox;
+/// Place one span in the detector's terms, from the box its own upright reading
+/// frame gives it.
+fn placed_span(index: usize, span: &SpanInput<'_>, projection: &SpanProjection) -> PlacedSpan {
+    let (x, y, width, height) = projection.local;
     PlacedSpan {
         index,
-        x0,
-        x1,
+        x0: x,
+        x1: x + width,
         baseline: y,
-        top: y + h,
+        top: y + height,
         font_size: span.font_size,
         alpha_chars: span.text.chars().filter(|ch| ch.is_alphabetic()).count(),
         chars: span.text.chars().filter(|ch| !ch.is_whitespace()).count(),
@@ -812,6 +1151,18 @@ fn modal_font_size(placed: &[PlacedSpan]) -> Option<f32> {
         }
     }
     best.map(|(_, bucket)| (bucket as f32 + 0.5) * FONT_BUCKET_PT)
+}
+
+/// The lower median inked font size (`0.0` when there is none), the size a frame
+/// of digits alone is grouped and spaced at.
+fn median_font_size(placed: &[PlacedSpan]) -> f32 {
+    median_f32(
+        placed
+            .iter()
+            .filter(|span| !span.is_separator())
+            .map(|span| span.font_size)
+            .collect(),
+    )
 }
 
 /// Group the page's body spans into visual rows, top to bottom, each row
@@ -1016,14 +1367,16 @@ enum CorridorScan {
 /// Uncovered x-gaps across `covered` intervals inside `[sweep.0, sweep.1]`
 /// whose centres lie in the central corridor band.
 ///
-/// One sort plus one linear sweep: `O(S log S)`.
+/// One sort plus one linear sweep: `O(S log S)`. The sort breaks ties on the
+/// right edge too, so the interval order and therefore the gap list is the same
+/// on every run of the same input.
 fn central_band_corridors(
     mut covered: Vec<(f32, f32)>,
     sweep: (f32, f32),
     visible: (f32, f32, f32, f32),
     content_width: f32,
 ) -> Vec<(f32, f32)> {
-    covered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    covered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
     let mut corridors = Vec::new();
     let mut cursor = sweep.0;
@@ -1151,7 +1504,7 @@ fn has_fused_column_corridor(
     // Evaluate at most two corridors (widest and alpha-midpoint) so even a
     // multi-corridor grid stays O(S log S).
     let balanced = if corridors.len() > 1 && total_alpha > 0 {
-        alpha_by_x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        alpha_by_x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let half = total_alpha / 2;
         let mut seen = 0usize;
         let mut midpoint_x = (sweep.0 + sweep.1) * 0.5;
@@ -1210,7 +1563,7 @@ fn raw_side_evidence(
     centre: f32,
     side: Side,
 ) -> SideEvidence {
-    let mut evidence = SideEvidence::default();
+    let mut evidence: Vec<SideRow> = Vec::new();
     for row in rows {
         if skip_crossing && row.is_crossing() {
             continue;
@@ -1250,7 +1603,7 @@ fn raw_side_evidence(
         if !any {
             continue;
         }
-        evidence.rows.push(SideRow {
+        evidence.push(SideRow {
             baseline: row.baseline,
             alpha_chars,
             chars,
@@ -1261,60 +1614,120 @@ fn raw_side_evidence(
             marker_only,
         });
     }
-    evidence
+    SideEvidence::new(evidence)
 }
 
-/// The one-candidate case: accept the two-column verdict when its evidence
-/// holds, and otherwise accept only a confirmed single-column rail or marker
-/// column beside the prose. Every other shape is `None` — a failed candidate is
-/// not blindly a single column.
-fn candidate_analysis(
+/// The column verdict for a single central-band candidate corridor, without
+/// materializing visual lines.
+enum CandidateVerdict {
+    /// Two balanced body flows across `gutter`.
+    TwoColumn {
+        gutter: (f32, f32),
+        left_line_count: usize,
+        right_line_count: usize,
+        vertical_overlap_ratio: f32,
+        crossing_ratio: f32,
+    },
+    /// A confirmed single-column rail or marker column beside prose.
+    SingleColumn,
+}
+
+/// Evaluate a single central-band candidate corridor without allocating visual
+/// lines, so band verification can defer line construction until the page
+/// commits to banded emission.
+///
+/// `total_alpha` is summed over `rows` (never all of `placed`) plus
+/// `minor_alpha`, so whole-page calls sum the whole frame and band calls sum
+/// only that band in `O(band_rows)` time.
+fn candidate_verdict(
     rows: &[Row],
     placed: &[PlacedSpan],
     gutter: (f32, f32),
     row_tolerance: f32,
-    body_font_size: f32,
-    leftovers: Vec<usize>,
-) -> Option<PageDetection> {
+    minor_alpha: usize,
+) -> Option<CandidateVerdict> {
     let centre = (gutter.0 + gutter.1) * 0.5;
     let left = side_evidence(rows, placed, centre, Side::Left);
     let right = side_evidence(rows, placed, centre, Side::Right);
-    let total_alpha: usize = placed.iter().map(|span| span.alpha_chars).sum();
+    let total_alpha: usize = rows.iter().map(Row::alpha_chars).sum::<usize>() + minor_alpha;
     let crossing_alpha: usize = rows
         .iter()
         .filter(|row| row.is_crossing())
         .map(Row::alpha_chars)
-        .sum();
+        .sum::<usize>()
+        + minor_alpha;
     let crossing_ratio = share(crossing_alpha, total_alpha);
 
     let two_column = two_column_holds(&left, &right)
         && crossing_ratio <= MAX_CROSSING_RATIO
         && !crossing_rows_mix_body(rows, centre);
     if two_column {
-        return Some(two_column_analysis(
-            rows,
-            placed,
-            &left,
-            &right,
+        return Some(CandidateVerdict::TwoColumn {
             gutter,
+            left_line_count: left.rows.len(),
+            right_line_count: right.rows.len(),
+            vertical_overlap_ratio: vertical_overlap(&left, &right),
             crossing_ratio,
-            body_font_size,
-            leftovers,
-        ));
+        });
     }
-    guard_single_column(
-        rows,
-        placed,
-        &left,
-        &right,
-        row_tolerance,
-        body_font_size,
-        leftovers,
-    )
+    single_column_guard(&left, &right, row_tolerance).then_some(CandidateVerdict::SingleColumn)
+}
+
+/// The one-candidate case: accept the two-column verdict when its evidence
+/// holds, and otherwise accept only a confirmed single-column rail or marker
+/// column beside the prose. Every other shape is `None`, never a blind single
+/// column.
+///
+/// `minor_alpha` is the alphabetic text in the page's other orientation frames.
+/// It counts towards the page's crossing share on both sides of the ratio: those
+/// frames sit outside the columns, so a page whose body is mostly a sideways
+/// stamp is not a two-column page.
+fn candidate_analysis(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    gutter: (f32, f32),
+    row_tolerance: f32,
+    body_font_size: f32,
+    minor_alpha: usize,
+) -> Option<PrimaryFlow> {
+    match candidate_verdict(rows, placed, gutter, row_tolerance, minor_alpha)? {
+        CandidateVerdict::TwoColumn {
+            gutter,
+            left_line_count,
+            right_line_count,
+            vertical_overlap_ratio,
+            crossing_ratio,
+        } => Some(PrimaryFlow {
+            columns: ColumnLayout {
+                column_count: 2,
+                gutter: Some(gutter),
+                left_line_count,
+                right_line_count,
+                vertical_overlap_ratio: Some(vertical_overlap_ratio),
+                crossing_ratio: Some(crossing_ratio),
+            },
+            lines: two_column_lines(rows, placed, gutter, body_font_size),
+        }),
+        CandidateVerdict::SingleColumn => Some(single_column(rows, placed, body_font_size)),
+    }
+}
+
+/// Evaluate a sub-floor central-band corridor without allocating visual lines:
+/// confirm only a rail or marker column.
+fn narrow_gutter_verdict(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    gutter: (f32, f32),
+    row_tolerance: f32,
+) -> bool {
+    let centre = (gutter.0 + gutter.1) * 0.5;
+    let left = side_evidence(rows, placed, centre, Side::Left);
+    let right = side_evidence(rows, placed, centre, Side::Right);
+    single_column_guard(&left, &right, row_tolerance)
 }
 
 /// A sub-floor central-band corridor: never promote to two columns and never
-/// assume a single column — confirm only a rail or marker column, and decline
+/// assume a single column; confirm only a rail or marker column, and decline
 /// everything else to raw reading order.
 fn narrow_gutter_analysis(
     rows: &[Row],
@@ -1322,43 +1735,9 @@ fn narrow_gutter_analysis(
     gutter: (f32, f32),
     row_tolerance: f32,
     body_font_size: f32,
-    leftovers: Vec<usize>,
-) -> Option<PageDetection> {
-    let centre = (gutter.0 + gutter.1) * 0.5;
-    let left = side_evidence(rows, placed, centre, Side::Left);
-    let right = side_evidence(rows, placed, centre, Side::Right);
-    guard_single_column(
-        rows,
-        placed,
-        &left,
-        &right,
-        row_tolerance,
-        body_font_size,
-        leftovers,
-    )
-}
-
-/// Shared single-column guard completion: include crossing/banner rows in the
-/// single-column `left_line_count` so banner-bearing pages report the same body
-/// row count on both the empty-corridor and guard paths.
-fn guard_single_column(
-    rows: &[Row],
-    placed: &[PlacedSpan],
-    left: &SideEvidence,
-    right: &SideEvidence,
-    row_tolerance: f32,
-    body_font_size: f32,
-    leftovers: Vec<usize>,
-) -> Option<PageDetection> {
-    let prose_rows = single_column_guard(left, right, row_tolerance)?;
-    let crossing_rows = rows.iter().filter(|row| row.is_crossing()).count();
-    Some(single_column(
-        rows,
-        placed,
-        body_font_size,
-        prose_rows + crossing_rows,
-        leftovers,
-    ))
+) -> Option<PrimaryFlow> {
+    narrow_gutter_verdict(rows, placed, gutter, row_tolerance)
+        .then(|| single_column(rows, placed, body_font_size))
 }
 
 /// Whether the two sides carry the evidence a two-column page presents: enough
@@ -1376,7 +1755,7 @@ fn two_column_holds(left: &SideEvidence, right: &SideEvidence) -> bool {
 /// Collect one side's rows and their statistics, skipping crossing rows (a
 /// banner belongs to no column).
 fn side_evidence(rows: &[Row], placed: &[PlacedSpan], centre: f32, side: Side) -> SideEvidence {
-    let mut evidence = SideEvidence::default();
+    let mut evidence: Vec<SideRow> = Vec::new();
     for row in rows {
         if row.is_crossing() {
             continue;
@@ -1412,7 +1791,7 @@ fn side_evidence(rows: &[Row], placed: &[PlacedSpan], centre: f32, side: Side) -
         if !any {
             continue;
         }
-        evidence.rows.push(SideRow {
+        evidence.push(SideRow {
             baseline: row.baseline,
             alpha_chars,
             chars,
@@ -1423,7 +1802,7 @@ fn side_evidence(rows: &[Row], placed: &[PlacedSpan], centre: f32, side: Side) -
             marker_only,
         });
     }
-    evidence
+    SideEvidence::new(evidence)
 }
 
 /// How far the two sides overlap vertically, as a share of the shorter side's
@@ -1438,36 +1817,79 @@ fn vertical_overlap(left: &SideEvidence, right: &SideEvidence) -> f32 {
     ((left_top.min(right_top) - left_bottom.max(right_bottom)) / shorter).clamp(0.0, 1.0)
 }
 
-/// Whether a crossing row also carries independently body-sized narrow runs on
-/// both sides: such a row mixes a band with column body, so the gutter it
-/// crosses cannot be trusted.
-fn crossing_rows_mix_body(rows: &[Row], centre: f32) -> bool {
-    rows.iter().filter(|row| row.is_crossing()).any(|row| {
-        let mut left = 0usize;
-        let mut right = 0usize;
-        for segment in &row.segments {
-            if segment.is_banner {
-                continue;
-            }
-            if segment.x1 <= centre {
-                left += segment.alpha_chars;
-            } else {
-                right += segment.alpha_chars;
+/// The gutter centres at which a crossing row also carries independently
+/// body-sized narrow runs on both sides. Such a row mixes a band with column
+/// body, so a gutter it crosses cannot be trusted.
+///
+/// The starts and furthest ends form an interval-stabbing index. Building it
+/// once lets stacked bands each test their own gutter without rescanning every
+/// row per band.
+struct CrossingBodyIndex {
+    starts: Vec<f32>,
+    furthest_ends: Vec<f32>,
+}
+
+impl CrossingBodyIndex {
+    fn new(rows: &[Row]) -> Self {
+        let mut intervals: Vec<(f32, f32)> = Vec::new();
+        for row in rows.iter().filter(|row| row.is_crossing()) {
+            let mut segments: Vec<(f32, usize)> = row
+                .segments
+                .iter()
+                .filter(|segment| !segment.is_banner)
+                .map(|segment| (segment.x1, segment.alpha_chars))
+                .collect();
+            segments.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+            let mut left = 0usize;
+            let start = segments.iter().find_map(|&(end, alpha)| {
+                left += alpha;
+                (left >= MIN_SIDE_MEDIAN_ALPHA_CHARS).then_some(end)
+            });
+            let mut right = 0usize;
+            let end = segments.iter().rev().find_map(|&(end, alpha)| {
+                right += alpha;
+                (right >= MIN_SIDE_MEDIAN_ALPHA_CHARS).then_some(end)
+            });
+            if let (Some(start), Some(end)) = (start, end)
+                && start < end
+            {
+                // At `start` the left side reaches the floor; before `end`
+                // the right side still reaches it. Between them both hold.
+                intervals.push((start, end));
             }
         }
-        left >= MIN_SIDE_MEDIAN_ALPHA_CHARS && right >= MIN_SIDE_MEDIAN_ALPHA_CHARS
-    })
+        intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut starts = Vec::with_capacity(intervals.len());
+        let mut furthest_ends = Vec::with_capacity(intervals.len());
+        let mut furthest = f32::NEG_INFINITY;
+        for (start, end) in intervals {
+            starts.push(start);
+            furthest = furthest.max(end);
+            furthest_ends.push(furthest);
+        }
+        Self {
+            starts,
+            furthest_ends,
+        }
+    }
+
+    /// Whether any crossing row mixes body on both sides of `centre`.
+    fn mixes(&self, centre: f32) -> bool {
+        let candidates = self.starts.partition_point(|&start| start <= centre);
+        candidates > 0 && self.furthest_ends[candidates - 1] > centre
+    }
+}
+
+/// Whether a crossing row also carries independently body-sized narrow runs on
+/// both sides of the gutter centre.
+fn crossing_rows_mix_body(rows: &[Row], centre: f32) -> bool {
+    CrossingBodyIndex::new(rows).mixes(centre)
 }
 
 /// Accept a failed candidate gutter as a single-column page only when the
 /// sparse side is a confirmed rail or marker column beside dominating prose.
-///
-/// Returns the prose row count — the single-column body rows — or `None`.
-fn single_column_guard(
-    left: &SideEvidence,
-    right: &SideEvidence,
-    row_tolerance: f32,
-) -> Option<usize> {
+fn single_column_guard(left: &SideEvidence, right: &SideEvidence, row_tolerance: f32) -> bool {
     let (left_alpha, right_alpha) = (left.alpha_chars(), right.alpha_chars());
     let (prose, prose_alpha, sparse) = if left_alpha >= right_alpha {
         (left, left_alpha, right)
@@ -1475,14 +1897,12 @@ fn single_column_guard(
         (right, right_alpha, left)
     };
     if prose.rows.len() < MIN_PROSE_ROWS || sparse.rows.is_empty() {
-        return None;
+        return false;
     }
     if share(prose_alpha, left_alpha + right_alpha) < MIN_PROSE_ALPHA_SHARE {
-        return None;
+        return false;
     }
-    let rail = sparse_rail_on_prose_baselines(sparse, prose, row_tolerance);
-    let markers = standalone_marker_column(sparse);
-    (rail || markers).then_some(prose.rows.len())
+    sparse_rail_on_prose_baselines(sparse, prose, row_tolerance) || standalone_marker_column(sparse)
 }
 
 /// A right-aligned rail: the sparse side's rows are short, few-worded, and
@@ -1573,55 +1993,51 @@ fn is_ordered_marker(token: &str) -> bool {
         || (core.len() == 1 && core.chars().all(|ch| ch.is_ascii_lowercase()))
 }
 
-/// The verified single-column analysis: rows top to bottom, spans left to
-/// right within each row, so a right-aligned date keeps its place beside its
+/// Build visual lines for a single-column flow: rows top to bottom, spans left
+/// to right within each row, so a right-aligned date keeps its place beside its
 /// entry.
-fn single_column(
+fn single_column_lines(
     rows: &[Row],
     placed: &[PlacedSpan],
     body_font_size: f32,
-    body_rows: usize,
-    leftovers: Vec<usize>,
-) -> PageDetection {
+) -> Vec<VisualLine> {
     let flow: Vec<(f32, Vec<usize>)> = rows
         .iter()
         .map(|row| (row.baseline, row_members(row, placed)))
         .collect();
-    let mut lines = Vec::with_capacity(flow.len() + leftovers.len());
-    append_flow(&mut lines, flow, body_font_size, Some(0));
-    append_leftovers(&mut lines, leftovers);
-    PageDetection {
+    let mut lines = Vec::with_capacity(flow.len());
+    append_flow(&mut lines, flow, body_font_size, LineFlow::Body(0));
+    lines
+}
+
+/// The verified single-column analysis: rows top to bottom, spans left to
+/// right within each row, so a right-aligned date keeps its place beside its
+/// entry.
+fn single_column(rows: &[Row], placed: &[PlacedSpan], body_font_size: f32) -> PrimaryFlow {
+    let lines = single_column_lines(rows, placed, body_font_size);
+    PrimaryFlow {
         columns: ColumnLayout {
             column_count: 1,
             gutter: None,
-            left_line_count: body_rows,
+            left_line_count: lines.len(),
             right_line_count: 0,
             vertical_overlap_ratio: None,
             crossing_ratio: None,
         },
-        body_font_size,
         lines,
     }
 }
 
-/// The verified two-column analysis: each column is read top to bottom, and a
-/// crossing band flushes both columns before it appears in place.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the verdict, its evidence, and the ordering inputs are all distinct facts; bundling them into a struct would only rename the same fields"
-)]
-fn two_column_analysis(
+/// Build visual lines for a two-column flow: each column is read top to bottom,
+/// and a crossing band flushes both columns before it appears in place.
+fn two_column_lines(
     rows: &[Row],
     placed: &[PlacedSpan],
-    left: &SideEvidence,
-    right: &SideEvidence,
     gutter: (f32, f32),
-    crossing_ratio: f32,
     body_font_size: f32,
-    leftovers: Vec<usize>,
-) -> PageDetection {
+) -> Vec<VisualLine> {
     let centre = (gutter.0 + gutter.1) * 0.5;
-    let mut lines = Vec::with_capacity(rows.len() + leftovers.len());
+    let mut lines = Vec::with_capacity(rows.len());
     let mut left_flow: Vec<(f32, Vec<usize>)> = Vec::new();
     let mut right_flow: Vec<(f32, Vec<usize>)> = Vec::new();
     let mut crossing_flow: Vec<(f32, Vec<usize>)> = Vec::new();
@@ -1631,13 +2047,13 @@ fn two_column_analysis(
                 &mut lines,
                 std::mem::take(&mut left_flow),
                 body_font_size,
-                Some(1),
+                LineFlow::Body(1),
             );
             append_flow(
                 &mut lines,
                 std::mem::take(&mut right_flow),
                 body_font_size,
-                Some(2),
+                LineFlow::Body(2),
             );
             crossing_flow.push((row.baseline, row_members(row, placed)));
             continue;
@@ -1648,7 +2064,7 @@ fn two_column_analysis(
             &mut lines,
             std::mem::take(&mut crossing_flow),
             body_font_size,
-            None,
+            LineFlow::Crossing,
         );
         let mut left_members = Vec::new();
         let mut right_members = Vec::new();
@@ -1667,22 +2083,15 @@ fn two_column_analysis(
             right_flow.push((row.baseline, right_members));
         }
     }
-    append_flow(&mut lines, crossing_flow, body_font_size, None);
-    append_flow(&mut lines, left_flow, body_font_size, Some(1));
-    append_flow(&mut lines, right_flow, body_font_size, Some(2));
-    append_leftovers(&mut lines, leftovers);
-    PageDetection {
-        columns: ColumnLayout {
-            column_count: 2,
-            gutter: Some(gutter),
-            left_line_count: left.rows.len(),
-            right_line_count: right.rows.len(),
-            vertical_overlap_ratio: Some(vertical_overlap(left, right)),
-            crossing_ratio: Some(crossing_ratio),
-        },
+    append_flow(
+        &mut lines,
+        crossing_flow,
         body_font_size,
-        lines,
-    }
+        LineFlow::Crossing,
+    );
+    append_flow(&mut lines, left_flow, body_font_size, LineFlow::Body(1));
+    append_flow(&mut lines, right_flow, body_font_size, LineFlow::Body(2));
+    lines
 }
 
 /// One row's span indices in X order.
@@ -1701,7 +2110,7 @@ fn append_flow(
     lines: &mut Vec<VisualLine>,
     flow: Vec<(f32, Vec<usize>)>,
     body_font_size: f32,
-    column: Option<u8>,
+    line_flow: LineFlow,
 ) {
     let column_pitch = median_pitch(&flow, body_font_size);
     let mut previous: Option<f32> = None;
@@ -1709,8 +2118,7 @@ fn append_flow(
         let opens_block = previous.is_none_or(|previous| {
             vertical_gap_breaks(previous, baseline, body_font_size, column_pitch)
         });
-        let flow = column.map_or(LineFlow::Crossing, LineFlow::Body);
-        lines.push(VisualLine::unmeasured(members, opens_block, flow));
+        lines.push(VisualLine::unmeasured(members, opens_block, line_flow));
         previous = Some(baseline);
     }
 }
@@ -1766,23 +2174,31 @@ fn vertical_gap_breaks(
 /// wraps `\n`, block breaks `\n\n`. A whitespace-only line leaves no line at
 /// all, and no separator is written before the first rendered line, so the text
 /// never starts or ends with a blank line.
-fn render_lines(
-    lines: &[VisualLine],
-    spans: &[SpanInput<'_>],
-    block_start: impl Fn(usize) -> bool,
-) -> String {
+fn render_lines(texts: &[String], block_start: impl Fn(usize) -> bool) -> String {
     let mut text = String::new();
-    for (index, line) in lines.iter().enumerate() {
-        let rendered = join_line(&line.members, spans);
+    for (index, rendered) in texts.iter().enumerate() {
         if rendered.is_empty() {
             continue;
         }
         if !text.is_empty() {
             text.push_str(if block_start(index) { "\n\n" } else { "\n" });
         }
-        text.push_str(&rendered);
+        text.push_str(rendered);
     }
     text
+}
+
+/// Every line's text, joined once: the visual renderer writes them, and the
+/// paragraph renderer both measures them and writes them.
+fn line_texts(
+    lines: &[VisualLine],
+    spans: &[SpanInput<'_>],
+    boxes: &[(f32, f32, f32, f32)],
+) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| join_line(&line.members, spans, boxes))
+        .collect()
 }
 
 /// One line's text: its spans joined left to right with the canonical separator
@@ -1796,7 +2212,11 @@ fn render_lines(
 /// beside it: it sets the space the next run needs whatever the geometry says,
 /// so a producer that emitted a space of its own can never have its two words
 /// fused by a tight kern.
-fn join_line(members: &[usize], spans: &[SpanInput<'_>]) -> String {
+///
+/// The geometry every member is read in is its own upright reading frame, so a
+/// sideways run kerns against the run beside it in the same frame, and a run
+/// from another frame is never on the same line to begin with.
+fn join_line(members: &[usize], spans: &[SpanInput<'_>], boxes: &[(f32, f32, f32, f32)]) -> String {
     let mut text = String::new();
     let mut previous: Option<SpanEdge> = None;
     let mut pending_separator = false;
@@ -1806,12 +2226,13 @@ fn join_line(members: &[usize], spans: &[SpanInput<'_>]) -> String {
             pending_separator = true;
             continue;
         }
+        let local = boxes[member];
         let leading_whitespace = span.text.starts_with(char::is_whitespace);
         let separator = previous.is_some_and(|previous| {
             pending_separator
                 || previous.trailing_whitespace
                 || leading_whitespace
-                || !kerned_together(&previous, span)
+                || !kerned_together(&previous, span, local.0)
         });
         pending_separator = false;
         if separator {
@@ -1819,7 +2240,7 @@ fn join_line(members: &[usize], spans: &[SpanInput<'_>]) -> String {
         }
         push_canonical_text(&mut text, span.text);
         previous = Some(SpanEdge {
-            right: span.bbox.0 + span.bbox.2,
+            right: local.0 + local.2,
             font_name: span.font_name,
             font_size: span.font_size,
             is_bold: span.is_bold,
@@ -1833,7 +2254,7 @@ fn join_line(members: &[usize], spans: &[SpanInput<'_>]) -> String {
 /// The trailing facts about a span that decide the next span's separator.
 #[derive(Clone, Copy)]
 struct SpanEdge<'a> {
-    /// The span's right edge in render space.
+    /// The span's right edge in its reading frame.
     right: f32,
     font_name: &'a str,
     font_size: f32,
@@ -1855,8 +2276,8 @@ struct SpanEdge<'a> {
 /// would fuse two words into one. Across a style change the upper bound drops to
 /// [`STYLE_CHANGE_MAX_GAP_PT`]: style boundaries are exactly where producers
 /// split one word into several runs, so only near-touching ink is trusted.
-fn kerned_together(previous: &SpanEdge<'_>, span: &SpanInput<'_>) -> bool {
-    let gap = span.bbox.0 - previous.right;
+fn kerned_together(previous: &SpanEdge<'_>, span: &SpanInput<'_>, left: f32) -> bool {
+    let gap = left - previous.right;
     let font_size = previous.font_size.max(span.font_size);
     let style_changed = previous.font_name != span.font_name
         || previous.is_bold != span.is_bold
@@ -1897,9 +2318,13 @@ fn push_canonical_text(text: &mut String, span_text: &str) {
 /// not pay for facts they never read.
 ///
 /// One pass per line: the members are X-ordered, so the extent is a fold and
-/// the widest gap is one comparison per adjacent pair. The extents use the same
-/// visible-box clipping as the detector's placed spans.
-fn measure_lines(lines: &mut [VisualLine], spans: &[SpanInput<'_>], visible: (f32, f32, f32, f32)) {
+/// the widest gap is one comparison per adjacent pair. The extents are the same
+/// clipped reading-frame boxes the detector placed its spans in.
+fn measure_lines(
+    lines: &mut [VisualLine],
+    spans: &[SpanInput<'_>],
+    boxes: &[(f32, f32, f32, f32)],
+) {
     for line in lines {
         let mut left = f32::INFINITY;
         let mut right = f32::NEG_INFINITY;
@@ -1913,13 +2338,14 @@ fn measure_lines(lines: &mut [VisualLine], spans: &[SpanInput<'_>], visible: (f3
             if !has_ink(span.text) {
                 continue;
             }
-            let (x0, x1) = clipped_x_extent(span, visible);
+            let (run_left, _, run_width, _) = boxes[member];
+            let run_right = run_left + run_width;
             if let Some(previous_right) = previous_right {
-                rail_gap = rail_gap.max(x0 - previous_right);
+                rail_gap = rail_gap.max(run_left - previous_right);
             }
-            previous_right = Some(x1);
-            left = left.min(x0);
-            right = right.max(x1);
+            previous_right = Some(run_right);
+            left = left.min(run_left);
+            right = right.max(run_right);
             font_size = font_size.max(span.font_size);
             bold &= span.is_bold;
             inked += 1;
@@ -1957,7 +2383,7 @@ impl ColumnBody {
     }
 }
 
-/// The render-space facts one line contributes to the paragraph rules.
+/// The reading-frame facts one line contributes to the paragraph rules.
 #[derive(Clone)]
 struct LineFacts {
     column: u8,
@@ -1994,11 +2420,13 @@ struct HeadingStyle {
 /// block starts plus the paragraph breaks the page geometry supports.
 ///
 /// `body_font_size` is the page's modal body size. Crossing bands take the
-/// heading rule but no column-margin rules; trailing page furniture keeps its
-/// visual block starts and takes no paragraph rule.
+/// heading rule but no column-margin rules; minor frames and trailing page
+/// furniture keep their visual block starts and take no paragraph rule. `texts`
+/// holds each line's joined text, the same strings the caller writes, so a
+/// line's words are assembled once per render.
 fn paragraph_block_starts(
     lines: &[VisualLine],
-    spans: &[SpanInput<'_>],
+    texts: &[String],
     body_font_size: f32,
 ) -> Vec<bool> {
     let bodies: Vec<ColumnBody> = (0..BODY_COLUMN_COUNT)
@@ -2015,8 +2443,8 @@ fn paragraph_block_starts(
                 // A crossing band has no column margins, but its rows still
                 // have heading styles. Keep one wrapped heading together and
                 // separate it from a following row of another style.
-                let text = join_line(&line.members, spans);
-                let heading = line_heading_style(&text, line, page_body_bold, body_font_size);
+                let heading =
+                    line_heading_style(&texts[index], line, page_body_bold, body_font_size);
                 if !block_starts[index]
                     && let Some(previous) = previous_crossing
                 {
@@ -2032,7 +2460,7 @@ fn paragraph_block_starts(
         };
         previous_crossing = None;
         let body = &bodies[column as usize];
-        let facts = line_facts(line, spans, body, body_font_size);
+        let facts = line_facts(line, &texts[index], body, body_font_size);
         // A standalone marker drawn in its own column to the left of the body
         // is page geometry, not an inline list item, so it opens no list. An
         // inline marker whose text hangs into the column still is one.
@@ -2138,14 +2566,8 @@ fn line_heading_style(
 }
 
 /// One line's paragraph facts, measured against its column's margins.
-fn line_facts(
-    line: &VisualLine,
-    spans: &[SpanInput<'_>],
-    body: &ColumnBody,
-    body_font_size: f32,
-) -> LineFacts {
-    let text = join_line(&line.members, spans);
-    let heading_style = line_heading_style(&text, line, body.bold, body_font_size);
+fn line_facts(line: &VisualLine, text: &str, body: &ColumnBody, body_font_size: f32) -> LineFacts {
+    let heading_style = line_heading_style(text, line, body.bold, body_font_size);
     let indent = paragraph_indent(body_font_size);
     LineFacts {
         column: line.column().unwrap_or_default(),
@@ -2154,8 +2576,8 @@ fn line_facts(
         rail_gap: line.rail_gap,
         heading: heading_style.is_some(),
         heading_style,
-        marker: line_starts_marker(&text),
-        marker_only: is_standalone_marker(&text),
+        marker: line_starts_marker(text),
+        marker_only: is_standalone_marker(text),
         indented: line.left - body.left >= indent,
         at_margin: (line.left - body.left).abs() <= BODY_MARGIN_TOLERANCE_PT,
         terminal_punctuation: text.chars().last().is_some_and(is_terminal_punctuation),
@@ -2396,9 +2818,6 @@ fn median_f32(mut values: Vec<f32>) -> f32 {
 /// The font-size bucket width: fine enough to separate real body sizes, coarse
 /// enough that a `0.1 pt` producer wobble cannot split one body size in two.
 const FONT_BUCKET_PT: f32 = 0.5;
-
-/// A run rotated further than this is not upright text, whatever its page.
-const UPRIGHT_TOLERANCE_DEGREES: f32 = 0.5;
 
 /// The engine's vertical-writing mode value (tategaki).
 const VERTICAL_WMODE: u8 = 1;
@@ -3505,7 +3924,7 @@ mod tests {
 
     /// A Letter page frame: 612 × 792 pt, upright.
     const LETTER: PdfPageFrame = PdfPageFrame {
-        visible: (0.0, 0.0, 612.0, 792.0),
+        visible: (612.0, 792.0),
         rotation: 0,
     };
 
@@ -3519,9 +3938,19 @@ mod tests {
             is_bold: false,
             is_italic: false,
             rotation_degrees: 0.0,
+            is_mirrored: false,
             is_furniture: false,
             wmode: 0,
         }
+    }
+
+    /// One line's text on an upright page: these fixtures are upright and every
+    /// run is drawn upright, so each run's reading frame is the page's own
+    /// render space and its local box is the box it was built with. Shadows
+    /// [`super::join_line`], whose third argument is that frame.
+    fn join_line(members: &[usize], spans: &[SpanInput<'_>]) -> String {
+        let boxes: Vec<(f32, f32, f32, f32)> = spans.iter().map(|span| span.bbox).collect();
+        super::join_line(members, spans, &boxes)
     }
 
     /// A run at `x`, baseline `y`, `width` wide, set at `font_size` points.
@@ -4037,8 +4466,8 @@ mod tests {
                 analyze_page_spans(&LETTER, &spans).expect("a marker column is one column");
             assert_eq!(analysis.columns.column_count, 1, "marker {marker:?}");
             assert_eq!(
-                analysis.columns.left_line_count, 9,
-                "marker {marker:?}: the prose rows are the body"
+                analysis.columns.left_line_count, 12,
+                "marker {marker:?}: nine prose rows and three offset marker rows"
             );
             assert_full_permutation(&analysis.visual_order, spans.len());
             assert_eq!(
@@ -4090,20 +4519,611 @@ mod tests {
     }
 
     #[test]
-    fn a_rotated_page_yields_no_layout() {
+    fn a_quarter_turned_page_reads_one_flow_in_its_own_frame() {
+        // Horizontal text on a /Rotate 90 page reads sideways on the display, so
+        // the page's own reading frame is the raw one: the same runs analyze to
+        // the same single column, and render the same text, as on an upright
+        // page.
         let rotated = PdfPageFrame {
             visible: LETTER.visible,
             rotation: 90,
         };
+        let spans = single_column_body(8);
+        let analysis = analyze_page_spans(&rotated, &spans).expect("a sideways page still reads");
+        assert_eq!(analysis.columns.column_count, 1);
+        assert_eq!(analysis.columns.gutter, None);
+        assert_eq!(analysis.columns.left_line_count, 8);
+        assert_eq!(analysis.visual_order, (0..8).collect::<Vec<usize>>());
         assert_eq!(
-            analyze_page_spans(&rotated, &two_column_body(6)),
-            None,
-            "a page rotation the detector cannot reason about"
+            render_visual_page_text(&rotated, &spans),
+            render_visual_page_text(&LETTER, &spans),
+            "the page turn does not change the text a reader takes in"
         );
     }
 
     #[test]
-    fn a_rotated_run_yields_no_layout_but_a_rotated_artifact_does_not() {
+    fn sideways_two_column_prose_declines_because_a_quarter_turn_has_no_gutter() {
+        for rotation in [90, 270] {
+            let rotated = PdfPageFrame {
+                visible: LETTER.visible,
+                rotation,
+            };
+            assert_eq!(
+                analyze_page_spans(&rotated, &two_column_body(6)),
+                None,
+                "a {rotation} degree page cannot publish a render-X gutter"
+            );
+            assert_eq!(render_visual_page_text(&rotated, &two_column_body(6)), None);
+        }
+    }
+
+    #[test]
+    fn a_half_turned_page_reports_the_mirrored_gutter_and_swapped_counts() {
+        // Six rows in the reading-left column, five in the reading-right one.
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            spans.push(run(BODY_LINE, 50.0, y, 200.0));
+            if row < 5 {
+                spans.push(run(BODY_LINE, 320.0, y, 200.0));
+            }
+        }
+        let upright = analyze_page_spans(&LETTER, &spans).expect("a two-column page");
+        assert_eq!(upright.columns.gutter, Some((250.0, 320.0)));
+        assert_eq!(upright.columns.left_line_count, 6);
+        assert_eq!(upright.columns.right_line_count, 5);
+
+        let upside_down = PdfPageFrame {
+            visible: LETTER.visible,
+            rotation: 180,
+        };
+        let turned = analyze_page_spans(&upside_down, &spans).expect("a half turn reads too");
+        assert_eq!(
+            turned.columns.gutter,
+            Some((612.0 - 320.0, 612.0 - 250.0)),
+            "the corridor is published in render-X, where the reading-left column is on the right"
+        );
+        assert_eq!(turned.columns.left_line_count, 5, "render-left rows");
+        assert_eq!(turned.columns.right_line_count, 6, "render-right rows");
+        assert_eq!(
+            turned.visual_order, upright.visual_order,
+            "a half turn does not reorder the reading frame's own columns"
+        );
+        assert_eq!(
+            render_visual_page_text(&upside_down, &spans),
+            render_visual_page_text(&LETTER, &spans),
+        );
+    }
+
+    /// The inverse projection the rotated fixtures place their runs with: a
+    /// fixture states where a run must read, not where it is drawn.
+    use super::frames::emitted_box;
+
+    #[test]
+    fn every_cardinal_page_and_content_pair_reads_a_one_flow_page() {
+        // The same eight rows of prose, read in the local upright frame of each
+        // of the sixteen cardinal page/content pairs. The fixture states where
+        // the rows read and the projection places them on the page, so the
+        // assertion is that the detector recovers exactly that layout.
+        let local_rows: Vec<(f32, f32, f32, f32)> = (0..8)
+            .map(|row| (50.0, 500.0 - 12.0 * row as f32, 200.0, BODY_FONT_PT))
+            .collect();
+        let upright: Vec<SpanInput<'static>> = local_rows
+            .iter()
+            .map(|&(_, y, _, _)| run(BODY_LINE, 50.0, y, 200.0))
+            .collect();
+        let expected_text = render_visual_page_text(&LETTER, &upright).expect("a single column");
+        assert_eq!(expected_text.lines().count(), 8);
+
+        for page_rotation in [0, 90, 180, 270] {
+            for content_rotation in [0, 90, 180, 270] {
+                let frame = PdfPageFrame {
+                    visible: LETTER.visible,
+                    rotation: page_rotation,
+                };
+                let spans: Vec<SpanInput<'static>> = local_rows
+                    .iter()
+                    .map(|&(x, y, width, height)| SpanInput {
+                        bbox: emitted_box(
+                            (x, y, width, height),
+                            (612.0, 792.0),
+                            page_rotation,
+                            content_rotation,
+                        ),
+                        rotation_degrees: content_rotation as f32,
+                        ..run(BODY_LINE, x, y, width)
+                    })
+                    .collect();
+                let label = format!("page {page_rotation}, content {content_rotation}");
+                let analysis = analyze_page_spans(&frame, &spans)
+                    .unwrap_or_else(|| panic!("{label}: the rows must read as one flow"));
+                assert_eq!(analysis.columns.column_count, 1, "{label}");
+                assert_eq!(analysis.columns.gutter, None, "{label}");
+                assert_eq!(analysis.columns.left_line_count, 8, "{label}");
+                assert_eq!(
+                    analysis.visual_order,
+                    (0..8).collect::<Vec<usize>>(),
+                    "{label}"
+                );
+                assert_full_permutation(&analysis.visual_order, spans.len());
+                assert_eq!(
+                    render_visual_page_text(&frame, &spans).as_deref(),
+                    Some(expected_text.as_str()),
+                    "{label}: the reading frame's own text"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cropped_page_frames_its_columns_in_visible_space() {
+        // A smaller, non-square visible extent (360 x 300) clips off-crop runs
+        // to the tail and mirrors or swaps rotated gutters against its own
+        // dimensions rather than Letter's.
+        let crop_extent = (360.0, 300.0);
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let y = 240.0 - 12.0 * row as f32;
+            spans.push(run(BODY_LINE, 20.0, y, 130.0));
+            if row < 5 {
+                spans.push(run(BODY_LINE, 180.0, y, 150.0));
+            }
+        }
+        // Two off-crop runs: one left of the crop origin (negative visible x)
+        // and one right of the 360 pt crop edge (still inside Letter's 612 pt).
+        let off_left = spans.len();
+        spans.push(run("margin note left", -90.0, 240.0, 60.0));
+        let off_right = spans.len();
+        spans.push(run(BODY_LINE, 400.0, 240.0, 140.0));
+
+        let upright = analyze_page_spans(
+            &PdfPageFrame {
+                visible: crop_extent,
+                rotation: 0,
+            },
+            &spans,
+        )
+        .expect("cropped upright two-column page");
+        assert_eq!(upright.columns.column_count, 2);
+        assert_eq!(upright.columns.gutter, Some((150.0, 180.0)));
+        assert_eq!(upright.columns.left_line_count, 6);
+        assert_eq!(upright.columns.right_line_count, 5);
+        assert_full_permutation(&upright.visual_order, spans.len());
+        assert_eq!(
+            &upright.visual_order[11..],
+            &[off_left, off_right],
+            "off-crop spans stay out of the body columns and tail the order"
+        );
+
+        let turned_180 = analyze_page_spans(
+            &PdfPageFrame {
+                visible: crop_extent,
+                rotation: 180,
+            },
+            &spans,
+        )
+        .expect("cropped half-turned two-column page");
+        assert_eq!(turned_180.columns.column_count, 2);
+        assert_eq!(
+            turned_180.columns.gutter,
+            Some((360.0 - 180.0, 360.0 - 150.0)),
+            "180-degree gutter mirrors across the 360 pt crop width"
+        );
+        assert_eq!(turned_180.columns.left_line_count, 5);
+        assert_eq!(turned_180.columns.right_line_count, 6);
+        assert_eq!(turned_180.visual_order, upright.visual_order);
+
+        // Quarter-turned viewer-upright columns in the swapped 300 x 360
+        // display frame, plus a run at display x = 320 (outside 300, inside
+        // 360) that must clip off-page on both 90 and 270 turns.
+        for rotation in [90, 270] {
+            let mut rotated_spans = Vec::new();
+            for row in 0..6 {
+                let y = 300.0 - 12.0 * row as f32;
+                rotated_spans.push(turned_run(
+                    BODY_LINE,
+                    emitted_box(
+                        (15.0, y, 110.0, BODY_FONT_PT),
+                        crop_extent,
+                        rotation,
+                        rotation,
+                    ),
+                    rotation as f32,
+                ));
+                if row < 5 {
+                    rotated_spans.push(turned_run(
+                        BODY_LINE,
+                        emitted_box(
+                            (155.0, y, 130.0, BODY_FONT_PT),
+                            crop_extent,
+                            rotation,
+                            rotation,
+                        ),
+                        rotation as f32,
+                    ));
+                }
+            }
+            let off_display_right = rotated_spans.len();
+            rotated_spans.push(turned_run(
+                BODY_LINE,
+                emitted_box(
+                    (320.0, 300.0, 60.0, BODY_FONT_PT),
+                    crop_extent,
+                    rotation,
+                    rotation,
+                ),
+                rotation as f32,
+            ));
+
+            let analysis = analyze_page_spans(
+                &PdfPageFrame {
+                    visible: crop_extent,
+                    rotation,
+                },
+                &rotated_spans,
+            )
+            .unwrap_or_else(|| panic!("{rotation} degrees: cropped viewer-upright columns"));
+            assert_eq!(analysis.columns.column_count, 2, "{rotation} degrees");
+            assert_eq!(
+                analysis.columns.gutter,
+                Some((125.0, 155.0)),
+                "{rotation} degrees: gutter sits in swapped 300 x 360 display space"
+            );
+            assert_eq!(analysis.columns.left_line_count, 6, "{rotation} degrees");
+            assert_eq!(analysis.columns.right_line_count, 5, "{rotation} degrees");
+            assert_full_permutation(&analysis.visual_order, rotated_spans.len());
+            assert_eq!(
+                analysis.visual_order.last(),
+                Some(&off_display_right),
+                "{rotation} degrees: run past the 300 pt swapped display width clips off-page"
+            );
+        }
+    }
+
+    /// One run drawn at `content_rotation` whose raw box is `bbox`.
+    fn turned_run(
+        text: &'static str,
+        bbox: (f32, f32, f32, f32),
+        content_rotation: f32,
+    ) -> SpanInput<'static> {
+        SpanInput {
+            bbox,
+            rotation_degrees: content_rotation,
+            ..run(text, bbox.0, bbox.1, bbox.2)
+        }
+    }
+
+    /// A sideways page of eight prose rows: drawn at 90 degrees, reading as one
+    /// column of 12 pt pitch in its own upright frame.
+    fn sideways_body() -> Vec<SpanInput<'static>> {
+        (0..8)
+            .map(|row| {
+                let local_y = 500.0 - 12.0 * row as f32;
+                turned_run(
+                    BODY_LINE,
+                    emitted_box((50.0, local_y, 200.0, BODY_FONT_PT), (612.0, 792.0), 0, 90),
+                    90.0,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sideways_folio_above_the_body_reads_first() {
+        let mut spans = single_column_body(8);
+        // A 90 degree page number in the top margin: as wide as the body above
+        // it is tall, and clear of it vertically.
+        spans.push(turned_run(
+            "Page 1",
+            (300.0, 720.0, 40.0, BODY_FONT_PT),
+            90.0,
+        ));
+
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a folio frame is not the body");
+        assert_eq!(analysis.columns.column_count, 1);
+        assert_eq!(
+            analysis.columns.left_line_count, 9,
+            "the minor frame's own row reads with the body's eight"
+        );
+        assert_eq!(analysis.visual_order[0], 8, "the frame above reads first");
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        let text = render_visual_page_text(&LETTER, &spans).expect("the page reads");
+        assert!(
+            text.starts_with("Page 1\n\nquarterly"),
+            "the folio opens its own block: {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_sideways_margin_stamp_beside_two_column_prose_reads_last() {
+        let mut spans = two_column_body(6);
+        // A vertical arXiv-style stamp in the right margin: sideways ink whose
+        // physical box sits clear of both columns in x.
+        spans.push(turned_run("arXiv:2401", (600.0, 400.0, 60.0, 8.0), 90.0));
+
+        let analysis =
+            analyze_page_spans(&LETTER, &spans).expect("a margin stamp is not a third flow");
+        assert_eq!(analysis.columns.column_count, 2);
+        assert_eq!(analysis.columns.gutter, Some((250.0, 320.0)));
+        assert_eq!(analysis.columns.left_line_count, 6);
+        assert_eq!(analysis.columns.right_line_count, 6);
+        assert!(
+            analysis
+                .columns
+                .crossing_ratio
+                .is_some_and(|ratio| ratio > 0.0 && ratio < MAX_CROSSING_RATIO),
+            "the stamp counts as crossing text without swamping the columns"
+        );
+        assert_eq!(
+            analysis.visual_order.last(),
+            Some(&12),
+            "a margin rail reads after the body it sits beside"
+        );
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        let text = render_visual_page_text(&LETTER, &spans).expect("the page reads");
+        assert!(
+            text.ends_with("\n\narXiv:2401"),
+            "the stamp closes the page: {text:?}"
+        );
+    }
+
+    #[test]
+    fn an_upright_title_above_a_sideways_body_reads_first() {
+        let mut spans = sideways_body();
+        spans.push(run("Quarterly Review", 72.0, 600.0, 300.0));
+
+        let analysis =
+            analyze_page_spans(&LETTER, &spans).expect("an upright title frame is disjoint");
+        assert_eq!(analysis.columns.column_count, 1);
+        assert_eq!(analysis.columns.gutter, None);
+        assert_eq!(
+            analysis.columns.left_line_count, 9,
+            "the title's row reads with the sideways body's eight"
+        );
+        assert_eq!(
+            analysis.visual_order[0], 8,
+            "the title reads before the body"
+        );
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        let text = render_visual_page_text(&LETTER, &spans).expect("the page reads");
+        assert!(
+            text.starts_with("Quarterly Review\n\n"),
+            "the title opens the page: {text:?}"
+        );
+    }
+
+    #[test]
+    fn minor_frames_do_not_take_prose_heading_breaks() {
+        let mut spans = single_column_body(8);
+        for (text, local, font_size) in [
+            ("annual review", (740.0, 312.0, 40.0, 14.0), 14.0),
+            ("quarterly report", (728.0, 300.0, 40.0, 16.0), 16.0),
+        ] {
+            let bbox = emitted_box(local, (612.0, 792.0), 0, 90);
+            spans.push(SpanInput {
+                font_size,
+                ..turned_run(text, bbox, 90.0)
+            });
+        }
+
+        let visual = render_visual_page_text(&LETTER, &spans).expect("the minor frame reads");
+        assert!(
+            visual.starts_with("annual review\nquarterly report\n\n"),
+            "the minor rows share one visual block: {visual:?}"
+        );
+        assert_eq!(
+            render_paragraph_page_text(&LETTER, &spans).as_deref(),
+            Some(visual.as_str()),
+            "minor frames take no prose heading heuristics"
+        );
+    }
+
+    #[test]
+    fn a_rotated_label_inside_the_body_frame_yields_no_layout() {
+        // Straddling the body on both axes: a rotated table header or a chart
+        // label, whose place in the reading order would be a guess.
+        let mut spans = single_column_body(8);
+        spans.push(turned_run(
+            BODY_LINE,
+            (300.0, 640.0, 100.0, BODY_FONT_PT),
+            90.0,
+        ));
+        assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+        assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+    }
+
+    #[test]
+    fn disjoint_minor_frames_read_above_below_and_beside_the_body() {
+        let mut spans = single_column_body(8);
+        spans.push(turned_run(
+            "Page 1",
+            (300.0, 720.0, 40.0, BODY_FONT_PT),
+            90.0,
+        ));
+        spans.push(turned_run(
+            "Page 2",
+            (200.0, 580.0, 40.0, BODY_FONT_PT),
+            180.0,
+        ));
+        spans.push(turned_run("arXiv:2401", (580.0, 500.0, 60.0, 8.0), 270.0));
+
+        let analysis = analyze_page_spans(&LETTER, &spans)
+            .expect("several pairwise-disjoint minor frames still read");
+        assert_eq!(analysis.columns.column_count, 1);
+        assert_eq!(analysis.columns.left_line_count, 11);
+        assert_eq!(
+            analysis.visual_order,
+            vec![8, 0, 1, 2, 3, 4, 5, 6, 7, 9, 10],
+            "the frame above, then the body, then the lower folio and margin stamp"
+        );
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        let body = [BODY_LINE; 8].join("\n");
+        assert_eq!(
+            render_visual_page_text(&LETTER, &spans).as_deref(),
+            Some(format!("Page 1\n\n{body}\n\nPage 2\n\narXiv:2401").as_str())
+        );
+    }
+
+    #[test]
+    fn overlapping_minor_frames_yield_no_layout() {
+        let mut spans = single_column_body(8);
+        // Both frames clear the body vertically, but their display boxes share
+        // area at x = 295..300, y = 730..740.
+        spans.push(turned_run(
+            "Page 1",
+            (300.0, 720.0, 40.0, BODY_FONT_PT),
+            90.0,
+        ));
+        spans.push(turned_run(
+            "Page 2",
+            (325.0, 740.0, 30.0, BODY_FONT_PT),
+            180.0,
+        ));
+
+        assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+        assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+    }
+
+    #[test]
+    fn two_substantial_orientation_frames_yield_no_layout() {
+        // An upright body and a sideways one, clear of each other: two pages'
+        // worth of text, so there is no single reading order to publish.
+        let mut spans = single_column_body(8);
+        spans.extend(sideways_body());
+        assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+    }
+
+    #[test]
+    fn a_mirrored_run_yields_no_layout_while_a_mirrored_artifact_does_not() {
+        let mut spans = two_column_body(6);
+        let mirror = SpanInput {
+            is_mirrored: true,
+            ..run(BODY_LINE, 50.0, 600.0, 200.0)
+        };
+        spans.push(mirror);
+        assert_eq!(
+            analyze_page_spans(&LETTER, &spans),
+            None,
+            "a reflected run has no upright reading frame"
+        );
+
+        // Page furniture is read as it is drawn, reflected or not.
+        let artifact = SpanInput {
+            is_mirrored: true,
+            is_furniture: true,
+            ..run(BODY_LINE, 50.0, 600.0, 200.0)
+        };
+        let mut spans = two_column_body(6);
+        spans.push(artifact);
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("furniture is not body flow");
+        assert_eq!(analysis.visual_order.last(), Some(&12));
+    }
+
+    #[test]
+    fn mixed_frames_read_the_same_page_whatever_the_engine_span_order() {
+        // The permutation is a function of the geometry, with the engine's order
+        // only breaking exact ties, so a producer that emits the same page in
+        // another order must read the same way.
+        let folio_page = || {
+            let mut spans = single_column_body(8);
+            spans.push(turned_run(
+                "Page 1",
+                (300.0, 720.0, 40.0, BODY_FONT_PT),
+                90.0,
+            ));
+            spans
+        };
+        let stamp_page = || {
+            let mut spans = two_column_body(6);
+            spans.push(turned_run("arXiv:2401", (600.0, 400.0, 60.0, 8.0), 90.0));
+            spans
+        };
+        for fixture in [folio_page(), stamp_page()] {
+            let forward = analyze_page_spans(&LETTER, &fixture).expect("the page reads");
+            let mut reversed_spans = fixture.clone();
+            reversed_spans.reverse();
+            let reversed = analyze_page_spans(&LETTER, &reversed_spans).expect("the page reads");
+            assert_eq!(
+                reversed.columns, forward.columns,
+                "the verdict is order-free"
+            );
+            assert_eq!(
+                render_visual_page_text(&LETTER, &reversed_spans),
+                render_visual_page_text(&LETTER, &fixture),
+                "the text is order-free"
+            );
+        }
+    }
+
+    #[test]
+    fn sideways_runs_join_word_boundaries_in_their_own_reading_frame() {
+        // Two runs drawn at 90 degrees abut along the page's y axis, so the
+        // display boxes say nothing about whether they are one word. The kern
+        // rule has to read the reading frame, where the runs are 0.5 pt or 3 pt
+        // apart along the writing axis.
+        let rows = |gap: f32| {
+            let mut spans = Vec::new();
+            for row in 0..8 {
+                let local_y = 500.0 - 12.0 * row as f32;
+                for (text, x) in [("Hel", 50.0), ("lo", 90.0 + gap)] {
+                    let local =
+                        emitted_box((x, local_y, 40.0, BODY_FONT_PT), (612.0, 792.0), 0, 90);
+                    spans.push(turned_run(text, local, 90.0));
+                }
+            }
+            spans
+        };
+        for (gap, expected) in [(0.5, "Hello"), (3.0, "Hel lo")] {
+            let text = render_visual_page_text(&LETTER, &rows(gap)).expect("the page reads");
+            assert_eq!(text.lines().count(), 8, "gap {gap}");
+            assert!(
+                text.lines().all(|line| line == expected),
+                "gap {gap}: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sideways_paragraphs_break_on_their_own_measured_margins() {
+        // One indented row among seven full-measure ones: the indent opens a
+        // paragraph only if the measure reads the reading frame, where the
+        // indented run starts 50 pt past the body margin. Its display box is the
+        // same 10 pt wide at the same offset as every other row's, so a measure
+        // taken there cannot see the indent at all.
+        let rows = |sideways: bool| {
+            let mut spans: Vec<SpanInput<'static>> = Vec::new();
+            for row in 0..8 {
+                let x = if row == 3 { 100.0 } else { 50.0 };
+                let y = 500.0 - 12.0 * row as f32;
+                spans.push(if sideways {
+                    turned_run(
+                        BODY_LINE,
+                        emitted_box((x, y, 200.0, BODY_FONT_PT), (612.0, 792.0), 0, 90),
+                        90.0,
+                    )
+                } else {
+                    run(BODY_LINE, x, y, 200.0)
+                });
+            }
+            spans
+        };
+        let upright = render_paragraph_page_text(&LETTER, &rows(false)).expect("the page reads");
+        let sideways = render_paragraph_page_text(&LETTER, &rows(true)).expect("the page reads");
+        let break_after =
+            |text: &str| -> usize { text.lines().take_while(|line| !line.is_empty()).count() };
+        assert_eq!(
+            break_after(&upright),
+            3,
+            "the indented fourth row opens a paragraph: {upright:?}"
+        );
+        assert_eq!(
+            sideways, upright,
+            "a sideways page breaks its paragraphs where the same page upright does"
+        );
+    }
+
+    #[test]
+    fn a_non_cardinal_run_yields_no_layout_while_a_rotated_artifact_does_not() {
         let mut spans = two_column_body(6);
         let mut rotated = run(BODY_LINE, 50.0, 600.0, 200.0);
         rotated.rotation_degrees = 45.0;
@@ -4148,7 +5168,7 @@ mod tests {
 
     #[test]
     fn non_finite_or_degenerate_geometry_yields_no_layout_without_panicking() {
-        let cases: [(&str, SpanInput<'static>); 5] = [
+        let cases: [(&str, SpanInput<'static>); 11] = [
             (
                 "non-finite origin",
                 SpanInput {
@@ -4164,6 +5184,20 @@ mod tests {
                 },
             ),
             (
+                "non-finite font size",
+                SpanInput {
+                    font_size: f32::NAN,
+                    ..run(BODY_LINE, 50.0, 700.0, 200.0)
+                },
+            ),
+            (
+                "non-finite rotation",
+                SpanInput {
+                    rotation_degrees: f32::INFINITY,
+                    ..run(BODY_LINE, 50.0, 700.0, 200.0)
+                },
+            ),
+            (
                 "zero width",
                 SpanInput {
                     bbox: (50.0, 700.0, 0.0, BODY_FONT_PT),
@@ -4171,9 +5205,37 @@ mod tests {
                 },
             ),
             (
+                "negative width",
+                SpanInput {
+                    bbox: (250.0, 700.0, -200.0, BODY_FONT_PT),
+                    ..run(BODY_LINE, 50.0, 700.0, 200.0)
+                },
+            ),
+            (
+                "zero height",
+                SpanInput {
+                    bbox: (50.0, 700.0, 200.0, 0.0),
+                    ..run(BODY_LINE, 50.0, 700.0, 200.0)
+                },
+            ),
+            (
+                "negative height",
+                SpanInput {
+                    bbox: (50.0, 700.0, 200.0, -BODY_FONT_PT),
+                    ..run(BODY_LINE, 50.0, 700.0, 200.0)
+                },
+            ),
+            (
                 "zero font size",
                 SpanInput {
                     font_size: 0.0,
+                    ..run(BODY_LINE, 50.0, 700.0, 200.0)
+                },
+            ),
+            (
+                "negative font size",
+                SpanInput {
+                    font_size: -10.0,
                     ..run(BODY_LINE, 50.0, 700.0, 200.0)
                 },
             ),
@@ -4218,7 +5280,7 @@ mod tests {
     #[test]
     fn a_page_too_narrow_for_two_columns_yields_no_layout() {
         let narrow = PdfPageFrame {
-            visible: (0.0, 0.0, 90.0, 792.0),
+            visible: (90.0, 792.0),
             rotation: 0,
         };
         assert_eq!(analyze_page_spans(&narrow, &two_column_body(6)), None);
@@ -4577,7 +5639,8 @@ mod tests {
     fn a_page_without_a_layout_renders_no_visual_text() {
         // The rendered text is only as good as the layout it reads in: a page
         // the detector declines has no visual rendering, and the caller falls
-        // back to the engine's own text.
+        // back to the engine's own text. Here that is sideways two-column prose,
+        // whose gutter has no render-X position, and a page below the row floor.
         let rotated = PdfPageFrame {
             visible: LETTER.visible,
             rotation: 90,

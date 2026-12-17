@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 import time
 from collections.abc import Callable
 
@@ -43,6 +44,7 @@ from loop_harness import (
     first_clean,
     first_clean_ratio,
     gap_and_wall,
+    min_process_cpu_ms,
     min_thread_cpu_ms,
     min_wall_pair_ms,
 )
@@ -277,6 +279,43 @@ def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypa
     descheduled_ms = min_thread_cpu_ms(descheduled, samples=1, warmup=0)
 
     assert (alone_ms, quad_ms, descheduled_ms) == pytest.approx((2.0, 8.0, 2.0))
+
+
+@pytest.mark.timing
+def test_the_process_cpu_measurement_captures_worker_thread_cpu_and_ignores_sleep() -> None:
+    """``min_process_cpu_ms`` sums CPU burned on a spawned worker thread
+    (unlike ``min_thread_cpu_ms``, which only sees the joining caller's
+    near-zero CPU) while excluding pure wall-clock sleep."""
+
+    def burn_on_worker(iterations: int) -> None:
+        def work() -> None:
+            total = 0
+            for index in range(iterations):
+                total += (index * 31) ^ (index >> 3)
+            assert total >= 0
+
+        worker = threading.Thread(target=work)
+        worker.start()
+        worker.join()
+
+    def sleep_only() -> None:
+        time.sleep(0.03)
+
+    iterations = 400_000
+    worker_process_ms = min_process_cpu_ms(burn_on_worker, iterations, samples=2, warmup=1)
+    worker_thread_ms = min_thread_cpu_ms(burn_on_worker, iterations, samples=2, warmup=1)
+    sleep_process_ms = min_process_cpu_ms(sleep_only, samples=1, warmup=0)
+
+    assert worker_process_ms > 5.0, (
+        f"expected measurable worker-thread CPU, got {worker_process_ms:.2f}ms"
+    )
+    assert worker_process_ms > 3.0 * worker_thread_ms, (
+        f"process CPU ({worker_process_ms:.2f}ms) must capture worker-thread CPU "
+        f"that thread CPU ({worker_thread_ms:.2f}ms) misses"
+    )
+    assert sleep_process_ms < 5.0, (
+        f"30ms wall-clock sleep should burn negligible process CPU, got {sleep_process_ms:.2f}ms"
+    )
 
 
 def test_pair_wall_repeats_the_short_side_to_the_long_side_span(monkeypatch) -> None:
