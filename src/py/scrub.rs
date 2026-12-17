@@ -56,7 +56,7 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 }
 
 /// `tors.scrub_log_text`: the exception-text scrub grammar as the
-/// linear scans + splice under one `py.detach` — drop PostgreSQL DETAIL
+/// linear scans + splice under one `py.detach`: drop PostgreSQL DETAIL
 /// lines (real-newline, ExceptionGroup gutters included, and
 /// repr()-flattened, fail-closed), mask `scheme://user:password@host`
 /// userinfo passwords (or, under the opt-in `uri_userinfo_full`, the whole
@@ -68,7 +68,13 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// opt-in `bare_bearer` and `bare_bearer_strict` rules via independent scans
 /// and overlap union, which
 /// mask token-shaped bare `Bearer <token>` spans the conservative
-/// bare-scheme guard spares, and with the opt-in `auth_headers_extended` and
+/// bare-scheme guard spares: the value run ends at whitespace, a structural
+/// closer, a prose punctuation delimiter (`!`, `?`, `#`, `&`, `|`), a literal
+/// escaped whitespace spelling, or a direct `:` that closes the phrase
+/// (end of text, whitespace, or escaped whitespace follows it) unless the run
+/// is itself a reserved `key:` anchor, while reserved assignment and header
+/// anchors keep their names instead of being overwritten by this lane, and with
+/// the opt-in `auth_headers_extended` and
 /// `auth_headers_strict` rules, which mask
 /// `Authorization`/`Proxy-Authorization` and the flattened
 /// dump's `proxy_authorization` under the closed `AUTH_HEADER_SCHEMES` table
@@ -95,12 +101,12 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// string and libpq/env `=`-delimited keyword/value conninfo,
 /// case-insensitively, `[ \t]*` allowed around the `=`, quoted and unquoted
 /// values), and mask secret-token material (the `secret_impl` high-precision
-/// grammars) — byte-identical to the bounded fixed point of the reference
+/// grammars), byte-identical to the bounded fixed point of the reference
 /// grammar (pinned by `tests/test_scrub_log_text_parity.py`). The conninfo
 /// pass answers to four names: `uri_query_creds` selects the `[?&]` anchor
 /// over the six shared credential names, `uri_query_creds_extended` the SAME
 /// anchor over the extended ops-standard key set (`sig`, `api_key`,
-/// `sas_token`, ...; the shared six included — a superset lane),
+/// `sas_token`, ...; the shared six included, a superset lane),
 /// `uri_query_creds_bare` that extended set with byte 0 admitted as an
 /// anchor, and `libpq_conninfo_creds` the libpq keyword lookbehind over the
 /// shared six; any combination runs the pass ONCE.
@@ -121,7 +127,7 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// fully redacted and stable and callers never reapply the scrub.
 ///
 /// Identity-return contract: `tors.scrub_log_text(s, rules) is s` exactly
-/// when `s` is surrogate-free and no rule fires in any round — including the
+/// when `s` is surrogate-free and no rule fires in any round, including the
 /// `***` fixed points,
 /// where a rule fires and splices to an equal value: those return a fresh,
 /// equal string. A value that is exactly one `scrub_secrets` correlation

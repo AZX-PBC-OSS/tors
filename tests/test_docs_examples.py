@@ -672,6 +672,139 @@ class TestApiReferenceExamples:
         ):
             assert tors.scrub_log_text(text, ["bare_bearer"]) is text, text
 
+    def test_scrub_log_text_bare_bearer_punctuation_delimiter_examples(self) -> None:
+        # docs/api.md's `bare_bearer` bullet on the widened right boundary: a
+        # credential ends at prose punctuation (`!`, `?`, `#`, `&`, `|`), a
+        # literal escaped whitespace spelling, or a direct `:` that closes the
+        # phrase, while reserved `key:` anchors keep their name for the
+        # downstream rules and each disclosed residual keeps its text.
+        for text, expected in (
+            ("upstream said Bearer abc123secret: token expired",
+             "upstream said Bearer ***: token expired"),
+            ("retry with Bearer abc123secret!", "retry with Bearer ***!"),
+            ("Bearer abc123secret#", "Bearer ***#"),
+            ("Bearer abc123secret?", "Bearer ***?"),
+            ("Bearer abc123secret|", "Bearer ***|"),
+            ("Bearer abc123secret!!", "Bearer ***!!"),
+            (r"Bearer abc123secret\ntail", r"Bearer ***\ntail"),
+            ("Bearer YWJjMTIz==:", "Bearer ***:"),
+            ("Bearer YWJjMTIz==!", "Bearer ***!"),
+            ('"Bearer abc123secret"!', '"Bearer ***"!'),
+            ('"Bearer abc123secret"&k=v', '"Bearer ***"&k=v'),
+            ("'Bearer abc123secret'#frag", "'Bearer ***'#frag"),
+            # A direct colon ends the run when it closes the phrase.
+            ("Bearer abc123secret: ", "Bearer ***: "),
+            ("Bearer abc123secret:\n", "Bearer ***:\n"),
+        ):
+            assert tors.scrub_log_text(text, ["bare_bearer"]) == expected, text
+        # Value content that only looks like a boundary: a colon followed by
+        # token material, and the rejected characters that never end a run.
+        for text in (
+            "Bearer host:8080",
+            "Bearer user:pass",
+            "Bearer https://example.com",
+            'Bearer key:"val"',
+            "Bearer abc123secret:expired",
+            'Bearer realm=`cmd`',
+            "Bearer abc123secret@",
+            "Bearer abc123secret%",
+        ):
+            assert tors.scrub_log_text(text, ["bare_bearer"]) is text, text
+        # Reserved colon-anchored names keep their name, so opting in cannot
+        # hide a value the downstream cookie, API-key, OAuth, and KV rules
+        # already scrub (the hyphenated proxy spellings keep their anchor but
+        # no full-preset lane masks the plain value behind them); the
+        # underscore spellings are not reserved and mask as tokens.
+        for text in (
+            "Bearer access_token: secret",
+            "Bearer Set-Cookie: sid=secret",
+            "Bearer x-api-key: secret",
+            "Bearer x-proxy-authorization: secret",
+            "Bearer my-proxy-authorization: secret",
+        ):
+            assert tors.scrub_log_text(text, ["bare_bearer"]) is text, text
+        # These hyphenated suffix spellings have no lane that owns their plain
+        # values, so the surviving anchors must hold in the full preset too.
+        for text in (
+            "Bearer x-proxy-authorization: secret",
+            "Bearer my-proxy-authorization: secret",
+            "Bearer foo-authorization: secret",
+        ):
+            assert tors.scrub_log_text(text, "all") is text, text
+        assert (
+            tors.scrub_log_text("Bearer x-proxy_authorization: secret", ["bare_bearer"])
+            == "Bearer ***: secret"
+        )
+        assert (
+            tors.scrub_log_text("Bearer my_authorization: secret", ["bare_bearer"])
+            == "Bearer ***: secret"
+        )
+        assert (
+            tors.scrub_log_text("Bearer access_token: secret", "all")
+            == "Bearer access_token: ***"
+        )
+        # The assignment anchors gained the auth and API-key header names:
+        # the anchor survives so the header lanes under LOG_RULES_ALL still
+        # mask the value behind it.
+        assert (
+            tors.scrub_log_text("Bearer x-api-key=!secret", "all")
+            == "Bearer x-api-key=***"
+        )
+        assert (
+            tors.scrub_log_text("Bearer api_key= secret", "all")
+            == "Bearer api_key= ***"
+        )
+        # A punctuation delimiter or escaped whitespace after a closing quote
+        # ends the value only inside a frame that matches the scheme's opening
+        # quote, so an unframed challenge parameter stays whole.
+        assert (
+            tors.scrub_log_text(r'\"Bearer dG9rZW4=\"!', ["bare_bearer"])
+            == r'\"Bearer ***\"!'
+        )
+        for text in (
+            'Bearer realm="!admin"',
+            'Bearer realm="#1"',
+            'Bearer realm="&all"',
+            r'Bearer realm="\nval"',
+        ):
+            assert tors.scrub_log_text(text, ["bare_bearer"]) is text, text
+
+    def test_scrub_log_text_bare_bearer_residual_examples(self) -> None:
+        # docs/api.md's and SECURITY.md's disclosed residuals: the lexical
+        # boundaries the lane cannot cross, pinned so a silent widening is a
+        # visible failure.
+        # Under LOG_RULES_DEFAULT an unencoded space ends the query value at
+        # the space, leaving the token exposed; the opt-in lane or
+        # percent-encoding closes it.
+        query = "url=https://api.test/cb?auth=Bearer abc123secret&"
+        default_out = tors.scrub_log_text(query)
+        assert default_out == "url=https://api.test/cb?auth=*** abc123secret&"
+        assert "abc123secret" in default_out
+        assert (
+            tors.scrub_log_text(query, "all")
+            == "url=https://api.test/cb?auth=*** ***&"
+        )
+        assert "abc123secret" not in tors.scrub_log_text(query, "all")
+        assert (
+            tors.scrub_log_text("url=https://api.test/cb?auth=Bearer%20abc123secret&")
+            == "url=https://api.test/cb?auth=***&"
+        )
+        # A colon immediately before a closing quote does not close the
+        # phrase, and an unreserved token-shaped key before a phrase-closing
+        # colon masks the key, not the value.
+        assert (
+            tors.scrub_log_text('{"msg":"Bearer abc123secret:"}', ["bare_bearer"])
+            == '{"msg":"Bearer abc123secret:"}'
+        )
+        assert (
+            tors.scrub_log_text("Bearer custom_key: value", ["bare_bearer"])
+            == "Bearer ***: value"
+        )
+        # A backtick never ends a run and never opens a quote frame.
+        assert tors.scrub_log_text("Bearer abc123secret`", ["bare_bearer"]) == (
+            "Bearer abc123secret`"
+        )
+
     def test_scrub_log_text_assignment_anchors_and_presets_examples(self) -> None:
         # docs/api.md's assignment-anchor, escaped-frame, and string-preset
         # examples, pinned byte-exact.

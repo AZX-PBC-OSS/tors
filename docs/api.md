@@ -1461,25 +1461,51 @@ Twenty names, one closed set:
   separator only; and a value run of RFC 6750 §2.1 `b64token` bytes
   (`[A-Za-z0-9._~+/-]+` plus trailing `=*` padding) ending at end of text,
   whitespace under Python's `str.isspace` rule, a structural closer
-  (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`), or a singly escaped `\"`/`\'`
-  — deliberately NOT at `:`, because
-  `:` terminates header and key-value frames such as
-  `Bearer access_token: secret` and `Bearer Set-Cookie: sid=secret`, so
-  admitting `:` would overwrite the key or header name and suppress
-  downstream `cookie_headers`, `oauth_tokens`, and KV scrubbing. The run is a
-  VALUE, never an assignment anchor: four guards keep the lane monotonic
+  (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`), a punctuation delimiter that
+  terminates a credential in prose (`!`, `?`, `#`, `&`, `|`), a literal
+  escaped whitespace spelling (`\n`, `\r`, `\t`, the way a flattened repr or
+  JSON dump carries a line break or a tab, never a general `\`), or a singly
+  escaped `\"`/`\'`. A direct `:` ends the run as well when it closes the
+  phrase (end of text, whitespace, or an escaped whitespace spelling follows
+  it) and the run is not itself a reserved `key:` anchor, so
+  `Bearer abc123secret: token expired` masks while `Bearer host:8080`,
+  `Bearer user:pass`, and `Bearer https://example.com` keep their colon as
+  value content. A reserved colon-anchored name keeps its name instead of
+  being overwritten by this lane. For `Bearer access_token: secret`,
+  `Bearer Set-Cookie: sid=secret`, and `Bearer x-api-key: secret`, that
+  preserves the anchor for the downstream cookie, API-key, OAuth, and KV
+  rules under the full preset. The historical `authorization` suffix rule
+  can also reserve a hyphenated name whose plain value has no owning lane:
+  `Bearer x-proxy-authorization: secret` and
+  `Bearer my-proxy-authorization: secret` stay whole under the bare lanes
+  and the full preset too. The underscore spellings
+  `Bearer x-proxy_authorization: secret` and
+  `Bearer my_authorization: secret` are not reserved and mask as tokens. A
+  padded run (`Bearer YWJjMTIz==:`) is never a key, so its colon needs no
+  anchor check. The run is a
+  VALUE, never an assignment anchor: guards keep the lane monotonic
   over `LOG_RULES_DEFAULT`, so opting in never re-exposes what the default
-  chain scrubs. A spaced or quoted `=`/`:` after the run marks a key/header
-  frame the token must not overwrite (`Bearer key = val`,
-  `{"Bearer access_token": "secret"}`, `\"Bearer access_token\": \"secret\"`).
-  A reserved `=`-anchored credential key followed by a value keeps its anchor,
+  chain scrubs. A spaced or quoted `=`/`:` separated from the run by
+  whitespace or a quote marks a key/header frame the token must not
+  overwrite (`Bearer key = val`,
+  `{"Bearer access_token": "secret"}`, `\"Bearer access_token\": \"secret\"`);
+  a direct one stays the boundary rule's call. A reserved `=`-anchored
+  credential key followed by a value keeps its anchor,
   both standalone (`Bearer password= mysecret`, `Bearer access_token= ***`)
   and as a non-word-preceded suffix (`Bearer db.access_token= ...`,
   `Bearer svc/password= ...`), reusing the scanner's canonical OAuth and
-  conninfo key tables. A closing quote ends the
+  conninfo key tables under the word-byte boundary plus the auth and API-key
+  header name tables under the shared header-name boundary, so
+  `Bearer x-api-key=!secret` and
+  `Bearer api_key= secret` keep their anchor for `api_key_headers` and
+  `auth_headers` under `LOG_RULES_ALL`. A closing quote ends the
   value only at a clean boundary (end of text, whitespace, a non-quote
-  structural closer); a matching opening frame also accepts its enclosing
-  outer quote. Thus `\"Bearer dG9rZW4=\"` masks while a quoted auth challenge such as
+  structural closer); inside a quote frame that matches the one the scheme
+  opened, a punctuation delimiter and an escaped whitespace spelling end it
+  too, and a matching opening frame also accepts its enclosing
+  outer quote. Thus `\"Bearer dG9rZW4=\"` masks, a framed
+  `"Bearer abc123secret"!` and `'Bearer abc123secret'#frag` mask, while a
+  quoted auth challenge such as
   `WWW-Authenticate: Bearer realm="admin", error="invalid_token"` keeps its
   parameters; an unframed quoted value whose leading space is content
   (`Bearer realm=" admin"`) is treated as a KV pair, and a spaced quote after
@@ -1504,6 +1530,28 @@ Twenty names, one closed set:
   > not. The lane buys coverage of the guarded short and digit-free token
   > shapes downstream telemetry sees, at the price of some prose specificity on
   > single words and on hyphenated words after a capitalized `Bearer`.
+  >
+  > The disclosed residuals, each a lexical boundary the scanner cannot
+  > cross and stated here rather than guessed at:
+  >
+  > - Under `LOG_RULES_DEFAULT` (which has no bare-token lane) a query value
+  >   with an unencoded space ends at the space, so
+  >   `url=https://api.test/cb?auth=Bearer abc123secret&` masks only `Bearer`
+  >   and leaves `abc123secret&` exposed; `LOG_RULES_ALL` (or an explicit
+  >   `bare_bearer` / `bare_bearer_strict` selection) masks the token via the
+  >   `&` delimiter. Percent-encoding the space (`Bearer%20abc123secret`)
+  >   masks whole under the default too.
+  > - A colon followed by token material is value content, so
+  >   `Bearer abc123secret:expired` stays.
+  > - A colon immediately before a closing quote does not close the phrase
+  >   (the quote is not end of text, whitespace, or escaped whitespace), so
+  >   `{"msg":"Bearer abc123secret:"}` stays.
+  > - A phrase-closing colon after an unreserved token-shaped key masks the
+  >   key, not the value: `Bearer custom_key: value` becomes
+  >   `Bearer ***: value`. Only the reserved `authorization`, OAuth key,
+  >   and auth, cookie, and API-key header names keep their name.
+  > - A backtick never ends a run and never opens a quote frame, so an
+  >   unframed credential glued to one (`` Bearer realm=`cmd` ``) stays.
 - `auth_headers_extended`: the opt-in wider auth-header lane.
   It matches `Authorization`, `Proxy-Authorization`, and the flattened dump's
   `proxy_authorization` spelling only (never `WWW-Authenticate`,
@@ -1978,6 +2026,14 @@ tors.scrub_log_text(
 # "connect postgres://***@db.internal:5432/prod"  (the opt-in widest mode)
 tors.scrub_log_text("retry with Bearer status-secret", ["bare_bearer"])
 # "retry with Bearer ***"  (the opt-in bare-token lane)
+tors.scrub_log_text("upstream said Bearer abc123secret: token expired", ["bare_bearer"])
+# "upstream said Bearer ***: token expired"  (a phrase-closing colon ends the
+# token; a reserved `key:` anchor such as `access_token:` keeps its name)
+tors.scrub_log_text("retry with Bearer abc123secret!", ["bare_bearer"])
+# "retry with Bearer ***!"  (prose punctuation terminates the credential)
+tors.scrub_log_text("Bearer abc123secret:expired", ["bare_bearer"])
+# "Bearer abc123secret:expired"  (a colon followed by token material is value
+# content: a disclosed residual)
 tors.scrub_log_text("Bearer 1234567890", ["bare_bearer_strict"])
 # "Bearer ***"  (the opt-in strict bare-token lane)
 tors.scrub_log_text("Authorization: opaque_tok", ["auth_headers_strict"])

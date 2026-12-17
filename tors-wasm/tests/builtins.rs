@@ -9,6 +9,13 @@ use tors_wasm::error::{CoreError, ErrorCode};
 
 use common::{assert_err, js_slice, json};
 
+/// The two opt-in bare-Bearer lanes. Every boundary case runs both, because
+/// they share one scanner and differ only in the token's shape guard.
+const BARE_LANES: [Option<&str>; 2] = [
+    Some(r#"["bare_bearer"]"#),
+    Some(r#"["bare_bearer_strict"]"#),
+];
+
 fn span(report: &Value, index: usize) -> (usize, usize) {
     let span = &report["spans"][index];
     (
@@ -698,6 +705,330 @@ fn log_scrub_preserves_assignment_anchors_and_escaped_frames() {
         core::scrub_log_text(sample, Some("all")).expect("the all preset"),
         "Bearer *** and postgres://***@h"
     );
+}
+
+/// The four shapes callers reported leaking, on every lane the WASM module
+/// ships: both bare lanes and the whole-log preset (which runs both lanes plus
+/// the query rules that also see the credential).
+#[test]
+fn log_scrub_masks_the_reported_bare_bearer_shapes() {
+    let reported = [
+        (
+            "upstream said Bearer abc123secret: token expired",
+            "upstream said Bearer ***: token expired",
+            "upstream said Bearer ***: token expired",
+        ),
+        (
+            "retry with Bearer abc123secret!",
+            "retry with Bearer ***!",
+            "retry with Bearer ***!",
+        ),
+        ("Bearer abc123secret#", "Bearer ***#", "Bearer ***#"),
+        // The whole-log preset's query lane masks the scheme as well, so the
+        // reported callback URL keeps no plaintext credential at all.
+        (
+            "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+            "callback url=https://api.test/cb?auth=Bearer ***&",
+            "callback url=https://api.test/cb?auth=*** ***&",
+        ),
+    ];
+    for (text, bare_expected, all_expected) in reported {
+        for rules in BARE_LANES {
+            let scrubbed =
+                core::scrub_log_text(text, rules).expect("the binding accepts the rule name");
+            assert_eq!(scrubbed, bare_expected, "{text:?} under {rules:?}");
+            assert!(
+                !scrubbed.contains("abc123secret"),
+                "{text:?} under {rules:?}"
+            );
+        }
+        let scrubbed = core::scrub_log_text(text, Some("all")).expect("the all preset");
+        assert_eq!(scrubbed, all_expected, "{text:?} under all");
+        assert!(!scrubbed.contains("abc123secret"), "{text:?} under all");
+    }
+
+    // The default preset is unchanged: it runs neither bare lane, so the
+    // unencoded-space query residual keeps the value it always did, and the
+    // percent- and plus-encoded spellings still mask whole.
+    assert_eq!(
+        core::scrub_log_text(
+            "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+            None
+        )
+        .expect("the default set"),
+        "callback url=https://api.test/cb?auth=*** abc123secret&"
+    );
+    for encoded in ["?auth=Bearer%20abc123secret&", "?auth=Bearer+abc123secret&"] {
+        assert_eq!(
+            core::scrub_log_text(encoded, None).expect("the default set"),
+            "?auth=***&",
+            "{encoded:?}"
+        );
+    }
+
+    // A correlation token is preserved by the isolated bare lanes, which is
+    // what lets `scrubSecrets` output compose. The whole-log preset's
+    // `auth_headers` lane already owned the same run, so it masks there.
+    for text in ["Bearer AKIA~d46f248e6407!", "Bearer AKIA~d46f248e6407&"] {
+        for rules in BARE_LANES {
+            assert_eq!(
+                core::scrub_log_text(text, rules).expect("the binding accepts the rule name"),
+                text,
+                "{text:?} under {rules:?}"
+            );
+        }
+        assert_eq!(
+            core::scrub_log_text(text, Some("all")).expect("the all preset"),
+            "Bearer ***",
+            "{text:?} under all"
+        );
+    }
+}
+
+#[test]
+fn log_scrub_masks_bare_bearer_runs_that_end_at_punctuation_or_escaped_whitespace() {
+    // Every run ends where a caller's log line put its own delimiter: a direct
+    // `:` that closes the phrase, the punctuation set, a literal escaped
+    // whitespace spelling, or a quote frame whose closing quote is followed by
+    // one of them. A padded token carries `=` before the delimiter, so it is
+    // never a `key:` anchor.
+    for (text, expected) in [
+        ("Bearer abc123secret:", "Bearer ***:"),
+        (
+            "Bearer abc123secret: token expired",
+            "Bearer ***: token expired",
+        ),
+        ("Bearer abc123secret: ", "Bearer ***: "),
+        ("Bearer abc123secret:\n", "Bearer ***:\n"),
+        ("Bearer abc123secret:\\t", "Bearer ***:\\t"),
+        ("Bearer abc123secret!", "Bearer ***!"),
+        ("Bearer abc123secret?", "Bearer ***?"),
+        ("Bearer abc123secret#", "Bearer ***#"),
+        ("Bearer abc123secret&", "Bearer ***&"),
+        ("Bearer abc123secret|", "Bearer ***|"),
+        ("Bearer abc123secret!!", "Bearer ***!!"),
+        (r"Bearer abc123secret\n", r"Bearer ***\n"),
+        (r"Bearer abc123secret\r", r"Bearer ***\r"),
+        (r"Bearer abc123secret\t", r"Bearer ***\t"),
+        (r"Bearer abc123secret\nmore", r"Bearer ***\nmore"),
+        ("Bearer YWJjMTIz==:", "Bearer ***:"),
+        ("Bearer YWJjMTIz==!", "Bearer ***!"),
+        (r#""Bearer abc123secret"!"#, r#""Bearer ***"!"#),
+        (r#""Bearer abc123secret"&k=v"#, r#""Bearer ***"&k=v"#),
+        (r#"'Bearer abc123secret'#frag"#, r#"'Bearer ***'#frag"#),
+        (r#"\"Bearer abc123secret\"\n"#, r#"\"Bearer ***\"\n"#),
+        (
+            r#"{"msg": "retry with Bearer abc123secret!"}"#,
+            r#"{"msg": "retry with Bearer ***!"}"#,
+        ),
+    ] {
+        for rules in BARE_LANES {
+            let once =
+                core::scrub_log_text(text, rules).expect("the binding accepts the rule name");
+            assert_eq!(once, expected, "{text:?} under {rules:?}");
+            assert_eq!(
+                core::scrub_log_text(&once, rules).expect("the binding accepts the rule name"),
+                once,
+                "{text:?} under {rules:?} is stable on a second call"
+            );
+        }
+    }
+
+    // A masked credential ending at each newly admitted delimiter is already
+    // the fixed point: `*` is neither a token byte nor a right boundary, so the
+    // delimiter alone never re-arms the scan.
+    for text in [
+        "Bearer ***:",
+        "Bearer ***!",
+        "Bearer ***?",
+        "Bearer ***#",
+        "Bearer ***&",
+        "Bearer ***|",
+        r"Bearer ***\n",
+    ] {
+        for rules in BARE_LANES.into_iter().chain([Some("all")]) {
+            assert_eq!(
+                core::scrub_log_text(text, rules).expect("the binding accepts the rule"),
+                text,
+                "{text:?} under {rules:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn log_scrub_keeps_urls_anchors_and_challenges_whole_at_the_widened_boundary() {
+    // A colon that does not close the phrase is value content, so URLs, ports,
+    // userinfo, and a key-colon-quote frame keep their text on every lane.
+    // Credential-shaped, digit-free values reach the new boundary without the
+    // older bare auth-header arm answering for them.
+    for text in [
+        "Bearer host-name:port",
+        "Bearer https.long://example.com",
+        "Bearer user-name:pass",
+        r#"Bearer key_name:"val""#,
+    ] {
+        for rules in BARE_LANES.into_iter().chain([Some("default"), Some("all")]) {
+            assert_eq!(
+                core::scrub_log_text(text, rules).expect("the binding accepts the rule"),
+                text,
+                "{text:?} under {rules:?}"
+            );
+        }
+    }
+
+    // A colon with no whitespace after it, and a colon immediately before a
+    // closing quote, are the disclosed residuals: the run keeps its text under
+    // the bare lanes.
+    for text in [
+        "Bearer abc123secret:expired",
+        r#"{"msg":"Bearer abc123secret:"}"#,
+    ] {
+        for rules in BARE_LANES {
+            assert_eq!(
+                core::scrub_log_text(text, rules).expect("the binding accepts the rule"),
+                text,
+                "{text:?} under {rules:?}"
+            );
+        }
+    }
+
+    // The bytes the boundary keeps rejecting, even when a credential-shaped run
+    // precedes them.
+    for text in [
+        "Bearer abc123secret@example.com",
+        "Bearer abc123secret%20",
+        "Bearer abc123secret***",
+        "Bearer abc123secret(x)",
+        "Bearer abc123secret[x]",
+        "Bearer abc123secret{x}",
+        "Bearer abc123secret<x",
+        "Bearer abc123secret$x",
+        "Bearer abc123secret^x",
+        "Bearer abc123secret`x`",
+        r"Bearer abc123secret\x",
+        "Bearer abc123secret\u{e9}",
+        "Bearer abc123secret\u{1f510}",
+    ] {
+        for rules in BARE_LANES {
+            assert_eq!(
+                core::scrub_log_text(text, rules).expect("the binding accepts the rule"),
+                text,
+                "{text:?} under {rules:?}"
+            );
+        }
+    }
+
+    // A reserved colon anchor keeps its name instead of being masked as a
+    // token; where a downstream lane owns the value, the full preset still
+    // masks it. An underscore spelling is not the same anchor, so the
+    // token-shaped name itself masks (the disclosed tradeoff).
+    for (text, bare_expected, all_expected) in [
+        (
+            "Bearer Authorization: secret",
+            "Bearer Authorization: secret",
+            "Bearer Authorization: ***",
+        ),
+        (
+            "Bearer Set-Cookie: sid=secret",
+            "Bearer Set-Cookie: sid=secret",
+            "Bearer Set-Cookie: ***",
+        ),
+        (
+            "Bearer x-api-key: secret",
+            "Bearer x-api-key: secret",
+            "Bearer x-api-key: ***",
+        ),
+        (
+            "Bearer access_token: secret",
+            "Bearer access_token: secret",
+            "Bearer access_token: ***",
+        ),
+        (
+            "Bearer x-proxy-authorization: secret",
+            "Bearer x-proxy-authorization: secret",
+            "Bearer x-proxy-authorization: secret",
+        ),
+        (
+            "Bearer my-proxy-authorization: secret",
+            "Bearer my-proxy-authorization: secret",
+            "Bearer my-proxy-authorization: secret",
+        ),
+        (
+            "Bearer x-proxy_authorization: secret",
+            "Bearer ***: secret",
+            "Bearer ***: secret",
+        ),
+        (
+            "Bearer my_authorization: secret",
+            "Bearer ***: secret",
+            "Bearer ***: secret",
+        ),
+    ] {
+        for rules in BARE_LANES {
+            assert_eq!(
+                core::scrub_log_text(text, rules).expect("the binding accepts the rule"),
+                bare_expected,
+                "{text:?} under {rules:?}"
+            );
+        }
+        assert_eq!(
+            core::scrub_log_text(text, Some("all")).expect("the all preset"),
+            all_expected,
+            "{text:?} under all"
+        );
+    }
+
+    // The expanded reservation keeps the earlier whole-log masking monotonic:
+    // an `=` anchor the API-key or auth lane owns still masks its value.
+    for (text, expected) in [
+        ("Bearer x-api-key=!secret", "Bearer x-api-key=***"),
+        ("Bearer x-api-key=secret", "Bearer x-api-key=***"),
+        ("Bearer api_key= secret", "Bearer api_key= ***"),
+        ("Bearer authorization= secret", "Bearer authorization= ***"),
+    ] {
+        for rules in BARE_LANES {
+            assert_eq!(
+                core::scrub_log_text(text, rules).expect("the binding accepts the rule"),
+                text,
+                "{text:?} under {rules:?}"
+            );
+        }
+        assert_eq!(
+            core::scrub_log_text(text, Some("all")).expect("the all preset"),
+            expected,
+            "{text:?} under all"
+        );
+    }
+    assert_eq!(
+        core::scrub_log_text("Bearer password=!secret", None).expect("the default set"),
+        "Bearer password=***",
+        "the default chain's own value grammar still masks the anchor it owns"
+    );
+
+    // A post-quote punctuation delimiter only ends a value inside the quote
+    // frame the scheme opened, so an unframed challenge parameter keeps its
+    // text under every lane.
+    for text in [
+        r#"Bearer realm="!admin""#,
+        r##"Bearer realm="#1""##,
+        r#"Bearer realm="&all""#,
+        r#"Bearer realm="\nval""#,
+        "Bearer realm=`cmd`",
+        // Escaped and mismatched frames extend the plain challenge cases:
+        // these values would mask if an unframed or mismatched closing quote
+        // admitted the new delimiter.
+        r#"Bearer abc123secret\"!"#,
+        r#"\"Bearer abc123secret\'\n"#,
+    ] {
+        for rules in BARE_LANES.into_iter().chain([Some("default"), Some("all")]) {
+            assert_eq!(
+                core::scrub_log_text(text, rules).expect("the binding accepts the rule"),
+                text,
+                "{text:?} under {rules:?}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -75,7 +75,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use tors::redactor_impl::{
     Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor,
@@ -1274,8 +1274,116 @@ fn check_idempotence() {
     assert_idempotent(&placeholder, "a sk-abc12345 b");
 }
 
-/// Assert `redactor` masked `text` into `out` with a report that names it,
-/// nothing left to match on a second round, and a fixed point afterwards.
+/// The punctuation-delimited bare-Bearer widening, pinned through the
+/// compiled engine: both bare lanes mask the credential behind every newly
+/// admitted delimiter (a phrase-closing `:`, `!`, `?`, `#`, `&`, `|`, and
+/// the literal `\n`/`\r`/`\t` spellings), framed or padded, and `log:all`
+/// layers the query pass on top of the bare lane in the query shape. Each
+/// fixed cell asserts the exact masked output, the reported spans
+/// (codepoint-aligned, including behind a non-ASCII prefix), that a masked
+/// output which does not legitimately re-match never re-fires, and the
+/// text-wise fixed-point contract.
+fn check_bare_bearer_punctuation() {
+    // One expected output per shape: the two bare lanes agree on all of
+    // them, while `log:all`'s query pass re-masks the surviving `Bearer`
+    // keyword in the query shape.
+    let bare_shapes = [
+        (
+            "upstream said Bearer abc123secret: token expired",
+            "upstream said Bearer ***: token expired",
+        ),
+        ("retry with Bearer abc123secret!", "retry with Bearer ***!"),
+        ("Bearer abc123secret#", "Bearer ***#"),
+        ("Bearer abc123secret?", "Bearer ***?"),
+        ("Bearer abc123secret|", "Bearer ***|"),
+        ("Bearer abc123secret&next=1", "Bearer ***&next=1"),
+        ("Bearer abc123secret:", "Bearer ***:"),
+        ("Bearer abc123secret:\t", "Bearer ***:\t"),
+        ("Bearer abc123secret:\\n", "Bearer ***:\\n"),
+        ("Bearer abc123secret\\r", "Bearer ***\\r"),
+        ("Bearer abc123secret\\t", "Bearer ***\\t"),
+        ("Bearer YWJjMTIz==:", "Bearer ***:"),
+        ("Bearer YWJjMTIz==!", "Bearer ***!"),
+        (r#"\"Bearer abc123secret\"!"#, r#"\"Bearer ***\"!"#),
+        ("'Bearer abc123secret'#frag", "'Bearer ***'#frag"),
+        (
+            r#"{"msg": "retry with Bearer abc123secret!"}"#,
+            r#"{"msg": "retry with Bearer ***!"}"#,
+        ),
+        // A multi-byte prefix pins the span unit: the reported coordinates
+        // are codepoints. Rebuilding the expected mask from those coordinates
+        // catches a byte-unit or off-by-one report even when it stays in bounds.
+        (
+            "héllo retry with Bearer abc123secret!",
+            "héllo retry with Bearer ***!",
+        ),
+    ];
+    for builtin in ["log:bare_bearer", "log:bare_bearer_strict"] {
+        let spec = rule(
+            "log",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse(builtin).expect("a known builtin"),
+            },
+        );
+        let redactor = CompiledRedactor::compile(vec![spec], None, None).expect("compiles");
+        for (text, out) in bare_shapes {
+            assert_masked_reported(&redactor, builtin, text, out);
+        }
+    }
+    let all_shapes = [
+        (
+            "upstream said Bearer abc123secret: token expired",
+            "upstream said Bearer ***: token expired",
+        ),
+        ("retry with Bearer abc123secret!", "retry with Bearer ***!"),
+        ("Bearer abc123secret#", "Bearer ***#"),
+    ];
+    let spec = rule(
+        "log",
+        RuleSpecKind::Builtin {
+            builtin: BuiltinRule::parse("log:all").expect("a known builtin"),
+        },
+    );
+    let redactor = CompiledRedactor::compile(vec![spec], None, None).expect("compiles");
+    for (text, out) in &all_shapes {
+        assert_masked_reported(&redactor, "log:all", text, out);
+    }
+    // The masked query shape rides the idempotence lane's accepted re-match:
+    // `log:all`'s query lane re-matches the already-masked `***` value (the
+    // same accepted re-match the widest userinfo mode makes) and splices back
+    // to the same text, which `scrub` normalizes to the borrow, so the
+    // masked output legitimately reports a span again and the contract here
+    // is the exact output, the codepoint-aligned report, and that text-wise
+    // fixed point, not the empty-rescan leg.
+    let (query_text, query_out) = (
+        "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+        "callback url=https://api.test/cb?auth=*** ***&",
+    );
+    let report = redactor.scrub_report(query_text).expect("no budget set");
+    assert_eq!(
+        report.text, query_out,
+        "the report's text is not the scrub's: builtin=log:all text={query_text:?}"
+    );
+    let spans = redactor
+        .find_spans(query_text, true)
+        .expect("no budget set");
+    assert_eq!(
+        report.spans, spans,
+        "the report's spans are not find_spans': text={query_text:?}"
+    );
+    check_spans(query_text, &report.spans, true);
+    assert!(
+        matches!(
+            redactor.scrub(query_out).expect("no budget set"),
+            Cow::Borrowed(fixed) if fixed == query_out
+        ),
+        "the masked query shape was not a text fixed point: out={query_out:?}"
+    );
+}
+
+/// Assert `redactor` masked `text` into `out` with a report whose spans
+/// rebuild that output, nothing left to match on a second round, and a fixed
+/// point afterwards.
 fn assert_masked_reported(redactor: &CompiledRedactor, builtin: &str, text: &str, out: &str) {
     let report = redactor.scrub_report(text).expect("no budget set");
     assert_eq!(
@@ -1291,7 +1399,19 @@ fn assert_masked_reported(redactor: &CompiledRedactor, builtin: &str, text: &str
         report.spans, spans,
         "the report's spans are not find_spans': builtin={builtin} text={text:?}"
     );
-    check_spans(text, &report.spans, true);
+    let span_bytes = check_spans(text, &report.spans, true);
+    let mut rebuilt = String::with_capacity(out.len());
+    let mut cursor = 0usize;
+    for (start, end) in span_bytes {
+        rebuilt.push_str(&text[cursor..start]);
+        rebuilt.push_str("***");
+        cursor = end;
+    }
+    rebuilt.push_str(&text[cursor..]);
+    assert_eq!(
+        rebuilt, out,
+        "the reported spans do not rebuild the masked output: builtin={builtin} text={text:?}"
+    );
     assert!(
         redactor
             .find_spans(out, true)
@@ -1869,7 +1989,24 @@ struct Case {
     max_rounds: u8,
 }
 
-fuzz_target!(|case: Case| {
+fuzz_target!(|data: &[u8]| {
+    // The fixed cells run unconditionally, before the case decode. A bounded
+    // smoke run from an empty corpus feeds libFuzzer's short length ramp, and
+    // a generated `Case` needs a much larger input to decode, so a rejected
+    // decode must never silently skip the invariants the target exists to
+    // assert.
+    check_max_spans();
+    check_round_span_budget();
+    check_folded_round_lane_independence();
+    check_idempotence();
+    check_bare_bearer_punctuation();
+    check_api_key_list_boundaries();
+    check_auth_header_list_boundaries();
+    check_combined_presets();
+
+    let Ok(case) = Case::arbitrary_take_rest(Unstructured::new(data)) else {
+        return;
+    };
     // The plain text, plus one marker-shaped variant built from the spec's own
     // seeds so the fire-dense lane is reached at a meaningful rate. The first
     // kv rule's longer suffix-sharing key gets a direct pair and a pair whose
@@ -1915,13 +2052,6 @@ fuzz_target!(|case: Case| {
         );
     }
 
-    check_max_spans();
-    check_round_span_budget();
-    check_folded_round_lane_independence();
-    check_idempotence();
-    check_api_key_list_boundaries();
-    check_auth_header_list_boundaries();
-    check_combined_presets();
     check_key_matcher(&case.keys);
     check_input_limits(case.text.as_str(), || vec![build(&case.first, 0)]);
 });

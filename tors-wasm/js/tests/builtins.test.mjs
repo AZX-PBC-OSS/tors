@@ -271,6 +271,220 @@ test("scrubLogText converges in one call for named rule selections", () => {
   }
 });
 
+test("scrubLogText masks bare Bearer credentials that end at a log delimiter", () => {
+  // The four reported shapes. Both bare lanes mask the value and leave the
+  // surrounding prose alone; the whole-log preset also runs the query lane,
+  // which masks the scheme in the callback URL, so no plaintext credential
+  // survives on any lane.
+  const reported = [
+    [
+      "upstream said Bearer abc123secret: token expired",
+      "upstream said Bearer ***: token expired",
+      "upstream said Bearer ***: token expired",
+    ],
+    ["retry with Bearer abc123secret!", "retry with Bearer ***!", "retry with Bearer ***!"],
+    ["Bearer abc123secret#", "Bearer ***#", "Bearer ***#"],
+    [
+      "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+      "callback url=https://api.test/cb?auth=Bearer ***&",
+      "callback url=https://api.test/cb?auth=*** ***&",
+    ],
+  ];
+  for (const [text, bare, all] of reported) {
+    for (const lane of ["bare_bearer", "bare_bearer_strict"]) {
+      const scrubbed = scrubLogText(text, [lane]);
+      assert.equal(scrubbed, bare, `${lane}: ${text}`);
+      assert.equal(scrubbed.includes("abc123secret"), false, `${lane}: ${text}`);
+    }
+    const scrubbed = scrubLogText(text, "all");
+    assert.equal(scrubbed, all, text);
+    assert.equal(scrubbed.includes("abc123secret"), false, text);
+  }
+
+  // The default preset runs neither bare lane, so the unencoded-space query
+  // residual keeps the value it always did, while the percent- and
+  // plus-encoded spellings mask whole.
+  assert.equal(
+    scrubLogText("callback url=https://api.test/cb?auth=Bearer abc123secret&"),
+    "callback url=https://api.test/cb?auth=*** abc123secret&",
+  );
+  for (const encoded of ["?auth=Bearer%20abc123secret&", "?auth=Bearer+abc123secret&"]) {
+    assert.equal(scrubLogText(encoded), "?auth=***&", encoded);
+  }
+
+  // A correlation token composes through the isolated bare lanes, which is what
+  // lets `scrubSecrets` output pass through, and is masked by the whole-log
+  // preset's own auth-header lane.
+  for (const text of ["Bearer AKIA~d46f248e6407!", "Bearer AKIA~d46f248e6407&"]) {
+    for (const lane of ["bare_bearer", "bare_bearer_strict"]) {
+      assert.equal(scrubLogText(text, [lane]), text, `${lane}: ${text}`);
+    }
+    assert.equal(scrubLogText(text, "all"), "Bearer ***", text);
+  }
+});
+
+test("scrubLogText masks runs that end at punctuation or escaped whitespace", () => {
+  // Every run ends where a log line put its own delimiter: a direct `:` that
+  // closes the phrase, the punctuation set, a literal escaped whitespace
+  // spelling, or a quote frame whose closing quote is followed by one of them.
+  // A padded token carries `=` before the delimiter, so it is never a key
+  // anchor. The masked form is its own fixed point.
+  for (const [text, expected] of [
+    ["Bearer abc123secret:", "Bearer ***:"],
+    ["Bearer abc123secret: token expired", "Bearer ***: token expired"],
+    ["Bearer abc123secret: ", "Bearer ***: "],
+    ["Bearer abc123secret:\\n", "Bearer ***:\\n"],
+    ["Bearer abc123secret:\\t", "Bearer ***:\\t"],
+    ["Bearer abc123secret!", "Bearer ***!"],
+    ["Bearer abc123secret?", "Bearer ***?"],
+    ["Bearer abc123secret#", "Bearer ***#"],
+    ["Bearer abc123secret&", "Bearer ***&"],
+    ["Bearer abc123secret|", "Bearer ***|"],
+    ["Bearer abc123secret!!", "Bearer ***!!"],
+    ["Bearer abc123secret\\n", "Bearer ***\\n"],
+    ["Bearer abc123secret\\r", "Bearer ***\\r"],
+    ["Bearer abc123secret\\t", "Bearer ***\\t"],
+    ["Bearer abc123secret\\nmore", "Bearer ***\\nmore"],
+    ["Bearer YWJjMTIz==:", "Bearer ***:"],
+    ["Bearer YWJjMTIz==!", "Bearer ***!"],
+    ['"Bearer abc123secret"!', '"Bearer ***"!'],
+    ['"Bearer abc123secret"&k=v', '"Bearer ***"&k=v'],
+    ["'Bearer abc123secret'#frag", "'Bearer ***'#frag"],
+    ['\\"Bearer abc123secret\\"\\n', '\\"Bearer ***\\"\\n'],
+    ['{"msg": "retry with Bearer abc123secret!"}', '{"msg": "retry with Bearer ***!"}'],
+  ]) {
+    for (const lane of ["bare_bearer", "bare_bearer_strict"]) {
+      const once = scrubLogText(text, [lane]);
+      assert.equal(once, expected, `${lane}: ${text}`);
+      assert.equal(scrubLogText(once, [lane]), once, `${lane}: ${text} is stable`);
+    }
+  }
+
+  // A masked credential ending at each newly admitted delimiter is already the
+  // fixed point: `*` is neither a token byte nor a right boundary.
+  for (const text of [
+    "Bearer ***:",
+    "Bearer ***!",
+    "Bearer ***?",
+    "Bearer ***#",
+    "Bearer ***&",
+    "Bearer ***|",
+    "Bearer ***\\n",
+  ]) {
+    for (const selection of [["bare_bearer"], ["bare_bearer_strict"], "all"]) {
+      assert.equal(scrubLogText(text, selection), text, `${selection}: ${text}`);
+    }
+  }
+});
+
+test("scrubLogText keeps URLs, anchors, and challenges whole at the widened boundary", () => {
+  // A colon that does not close the phrase is value content, so URLs, ports,
+  // userinfo, and a key-colon-quote frame keep their text on every lane.
+  // Credential-shaped, digit-free values reach the new boundary without the
+  // older bare auth-header arm answering for them.
+  for (const text of [
+    "Bearer host-name:port",
+    "Bearer https.long://example.com",
+    "Bearer user-name:pass",
+    'Bearer key_name:"val"',
+  ]) {
+    for (const rules of [["bare_bearer"], ["bare_bearer_strict"], "default", "all"]) {
+      assert.equal(scrubLogText(text, rules), text, `${rules}: ${text}`);
+    }
+  }
+
+  // A colon with no whitespace after it, and a colon immediately before a
+  // closing quote, are the disclosed residuals: the bare lanes keep the text.
+  for (const text of ["Bearer abc123secret:expired", '{"msg":"Bearer abc123secret:"}']) {
+    for (const lane of ["bare_bearer", "bare_bearer_strict"]) {
+      assert.equal(scrubLogText(text, [lane]), text, `${lane}: ${text}`);
+    }
+  }
+
+  // The bytes the boundary keeps rejecting, even behind a credential-shaped run.
+  for (const text of [
+    "Bearer abc123secret@example.com",
+    "Bearer abc123secret%20",
+    "Bearer abc123secret***",
+    "Bearer abc123secret(x)",
+    "Bearer abc123secret[x]",
+    "Bearer abc123secret{x}",
+    "Bearer abc123secret<x",
+    "Bearer abc123secret$x",
+    "Bearer abc123secret^x",
+    "Bearer abc123secret`x`",
+    "Bearer abc123secret\\x",
+    "Bearer abc123secreté",
+    "Bearer abc123secret🔐",
+  ]) {
+    for (const lane of ["bare_bearer", "bare_bearer_strict"]) {
+      assert.equal(scrubLogText(text, [lane]), text, `${lane}: ${text}`);
+    }
+  }
+
+  // A reserved colon anchor keeps its name instead of being masked as a token;
+  // where a downstream lane owns the value, the full preset still masks it. An
+  // underscore spelling is not the same anchor, so the token-shaped name itself
+  // masks (the disclosed tradeoff).
+  for (const [text, bare, all] of [
+    ["Bearer Authorization: secret", "Bearer Authorization: secret", "Bearer Authorization: ***"],
+    ["Bearer Set-Cookie: sid=secret", "Bearer Set-Cookie: sid=secret", "Bearer Set-Cookie: ***"],
+    ["Bearer x-api-key: secret", "Bearer x-api-key: secret", "Bearer x-api-key: ***"],
+    ["Bearer access_token: secret", "Bearer access_token: secret", "Bearer access_token: ***"],
+    [
+      "Bearer x-proxy-authorization: secret",
+      "Bearer x-proxy-authorization: secret",
+      "Bearer x-proxy-authorization: secret",
+    ],
+    [
+      "Bearer my-proxy-authorization: secret",
+      "Bearer my-proxy-authorization: secret",
+      "Bearer my-proxy-authorization: secret",
+    ],
+    ["Bearer x-proxy_authorization: secret", "Bearer ***: secret", "Bearer ***: secret"],
+    ["Bearer my_authorization: secret", "Bearer ***: secret", "Bearer ***: secret"],
+  ]) {
+    for (const lane of ["bare_bearer", "bare_bearer_strict"]) {
+      assert.equal(scrubLogText(text, [lane]), bare, `${lane}: ${text}`);
+    }
+    assert.equal(scrubLogText(text, "all"), all, text);
+  }
+
+  // The expanded reservation keeps the whole-log masking monotonic: an `=`
+  // anchor the API-key or auth lane owns still masks its value.
+  for (const [text, all] of [
+    ["Bearer x-api-key=!secret", "Bearer x-api-key=***"],
+    ["Bearer x-api-key=secret", "Bearer x-api-key=***"],
+    ["Bearer api_key= secret", "Bearer api_key= ***"],
+    ["Bearer authorization= secret", "Bearer authorization= ***"],
+  ]) {
+    for (const lane of ["bare_bearer", "bare_bearer_strict"]) {
+      assert.equal(scrubLogText(text, [lane]), text, `${lane}: ${text}`);
+    }
+    assert.equal(scrubLogText(text, "all"), all, text);
+  }
+  assert.equal(scrubLogText("Bearer password=!secret"), "Bearer password=***");
+
+  // A post-quote punctuation delimiter ends a value only inside the quote
+  // frame the scheme opened, so an unframed challenge parameter keeps its text.
+  for (const text of [
+    'Bearer realm="!admin"',
+    'Bearer realm="#1"',
+    'Bearer realm="&all"',
+    'Bearer realm="\\nval"',
+    "Bearer realm=`cmd`",
+    // Escaped and mismatched frames extend the plain challenge cases: these
+    // values would mask if an unframed or mismatched closing quote admitted
+    // the new delimiter.
+    'Bearer abc123secret\\"!',
+    '\\"Bearer abc123secret\\\'\\n',
+  ]) {
+    for (const rules of [["bare_bearer"], ["bare_bearer_strict"], "default", "all"]) {
+      assert.equal(scrubLogText(text, rules), text, `${rules}: ${text}`);
+    }
+  }
+});
+
 test("scrubLogText takes exactly the named rules", () => {
   const both = `password=hunter2 ${AWS_KEY}`;
   assert.equal(

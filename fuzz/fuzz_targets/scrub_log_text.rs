@@ -10,7 +10,12 @@
 //! invariants, over raw fuzzer strings. The DETAIL shape has both
 //! spellings of the segmenter: the real-newline line template and the
 //! repr-flattened escaped-run template (`\nDETAIL:...`), the two passes
-//! the one rule name routes to. The opt-in lanes are asserted the same way on their own as well as in
+//! the one rule name routes to. The punctuation-delimited bare-Bearer
+//! shapes ride the same invariant across `bare_bearer`,
+//! `bare_bearer_strict`, and `RuleSet::ALL`, alongside the monotonicity
+//! pins that keep reserved header anchors (`x-api-key=!...`,
+//! `x-proxy-authorization: ...`) from being overwritten by either bare lane.
+//! The opt-in lanes are asserted the same way on their own as well as in
 //! the chain: each rule must clear its own shapes without a sibling rule's
 //! help. The api-key lane also asserts its list boundary: every RFC 9110
 //! comma-OWS element masks, and the logfmt field behind the list stays.
@@ -27,13 +32,22 @@ use tors::redactor_impl::LimitPolicy;
 use tors::scrub_impl::{LOG_RULES_ALL_NAMES, RuleSet, scrub_log_text, scrub_log_text_with_limit};
 use tors::secret_impl::{SecretRules, scrub_secrets_report_with_limit, scrub_secrets_with_limit};
 
-/// Assert `secret` never survives `rules` in any of the planted `shapes`.
+/// Assert `secret` never survives `rules` in any of the planted `shapes`, and
+/// that each scrubbed shape is a one-call fixed point under the same rules
+/// (the public contract the raw-input lane asserts holds for planted shapes
+/// too, so a delimiter interaction that arms a second round fails here).
 fn assert_secret_absent(secret: &str, rules: RuleSet, shapes: &[String]) {
     for shape in shapes {
         let out = scrub_log_text(shape, rules);
         assert!(
             !out.contains(secret),
             "credential value survived the scrub: rules={rules:?} secret={secret:?} shape={shape:?} out={out:?}"
+        );
+        let refire = scrub_log_text(&out, rules);
+        assert_eq!(
+            refire.as_ref(),
+            out.as_ref(),
+            "the scrubbed shape is not a one-call fixed point: rules={rules:?} shape={shape:?} out={out:?} refire={refire:?}"
         );
     }
 }
@@ -505,6 +519,108 @@ fuzz_target!(|s: &str| {
             format!("curl -H 'Bearer {secret}'"),
         ],
     );
+
+    // The punctuation-delimiter widening: a credential run terminated by the
+    // new delimiters (`!`, `?`, `#`, `&`, `|`, a phrase-closing `:` before end
+    // of text, whitespace, or a literal escaped whitespace spelling, and the
+    // literal `\n`/`\r`/`\t` spellings) masks whole in both bare lanes, framed
+    // or unframed, padded or not, and never survives `RuleSet::ALL` either
+    // (the query pass re-masks the surviving `Bearer` keyword in the query
+    // shape).
+    let punctuation_shapes = [
+        format!("Bearer {secret}!"),
+        format!("retry with Bearer {secret}?"),
+        format!("Bearer {secret}#"),
+        format!("Bearer {secret}|"),
+        format!("Bearer {secret}&next=1"),
+        format!("upstream said Bearer {secret}: token expired"),
+        format!("Bearer {secret}:"),
+        format!("Bearer {secret}:\t"),
+        format!("Bearer {secret}:\n"),
+        format!("Bearer {secret}\\n"),
+        format!("Bearer {secret}\\r"),
+        format!("Bearer {secret}\\t"),
+        format!("Bearer {secret}!!"),
+        format!("\"Bearer {secret}\"!"),
+        format!("\"Bearer {secret}\"&k=v"),
+        format!("'Bearer {secret}'#frag"),
+        format!("\\\"Bearer {secret}\\\"\\n"),
+        format!("{{\"msg\": \"retry with Bearer {secret}!\"}}"),
+        format!("?auth=Bearer {secret}&"),
+    ];
+    assert_secret_absent(&secret, RuleSet::BARE_BEARER, &punctuation_shapes);
+    assert_secret_absent(&secret, RuleSet::BARE_BEARER_STRICT, &punctuation_shapes);
+    assert_secret_absent(&secret, RuleSet::ALL, &punctuation_shapes);
+    // The fixed padded shapes plant their own value so the absence assertion
+    // cannot pass merely because the fuzz-derived secret is not present.
+    let padded_secret = "YWJjMTIz";
+    let padded_shapes = [
+        format!("Bearer {padded_secret}==:"),
+        format!("Bearer {padded_secret}==!"),
+    ];
+    assert_secret_absent(padded_secret, RuleSet::BARE_BEARER, &padded_shapes);
+    assert_secret_absent(padded_secret, RuleSet::BARE_BEARER_STRICT, &padded_shapes);
+    assert_secret_absent(padded_secret, RuleSet::ALL, &padded_shapes);
+
+    // The boundaries the widening deliberately leaves alone: token material
+    // behind a colon, a colon before a closing quote, a rejected byte, and
+    // an unframed challenge parameter (Guard 3 gates the new delimiters on
+    // a matching opening frame). Both bare lanes must leave these shapes
+    // verbatim: a planted secret survives them by design, so the
+    // assertion is preservation, not absence.
+    let punctuation_rejections = [
+        format!("Bearer host{secret}:8080"),
+        format!("Bearer user{secret}:pass"),
+        format!("Bearer abc{secret}:expired"),
+        format!("{{\"msg\":\"Bearer {secret}:\"}}"),
+        format!("Bearer abc{secret}@example.com"),
+        format!("Bearer realm=\"!admin{secret}\""),
+        format!("Bearer realm=\"#1{secret}\""),
+        format!("Bearer realm=\"&all{secret}\""),
+        format!("Bearer realm=\"\\nval{secret}\""),
+    ];
+    for shape in &punctuation_rejections {
+        for rule_set in [RuleSet::BARE_BEARER, RuleSet::BARE_BEARER_STRICT] {
+            assert_eq!(
+                scrub_log_text(shape, rule_set).as_ref(),
+                shape.as_str(),
+                "a deliberate widening boundary was masked: rules={rule_set:?} shape={shape:?}"
+            );
+        }
+    }
+
+    // Monotonicity on the reserved header anchors: the widening may never
+    // overwrite a reserved `key:`/`key=` anchor (both bare lanes leave the
+    // shape verbatim), and under `RuleSet::ALL` an anchor with an owning
+    // downstream lane keeps no plaintext credential. The hyphenated proxy
+    // anchor follows the historical `authorization` suffix boundary and has
+    // no owning value lane, so only its anchor is asserted here.
+    let reserved_eq_anchors = [
+        format!("Bearer x-api-key=!{secret}"),
+        format!("Bearer api_key= {secret}"),
+        format!("Bearer password=!{secret}"),
+    ];
+    for anchor in &reserved_eq_anchors {
+        for rule_set in [RuleSet::BARE_BEARER, RuleSet::BARE_BEARER_STRICT] {
+            assert_eq!(
+                scrub_log_text(anchor, rule_set).as_ref(),
+                anchor.as_str(),
+                "a reserved header anchor was overwritten: rules={rule_set:?} anchor={anchor:?}"
+            );
+        }
+    }
+    assert_secret_absent(&secret, RuleSet::ALL, &reserved_eq_anchors);
+    let proxy_anchor = format!("Bearer x-proxy-authorization: {secret}");
+    for rule_set in [
+        RuleSet::BARE_BEARER,
+        RuleSet::BARE_BEARER_STRICT,
+        RuleSet::ALL,
+    ] {
+        assert!(
+            scrub_log_text(&proxy_anchor, rule_set).contains("x-proxy-authorization: "),
+            "the hyphenated proxy anchor was overwritten: rules={rule_set:?} anchor={proxy_anchor:?}"
+        );
+    }
     // The api-key header lane: every one of the six spellings, behind `:` or
     // `=`, in a bare, quoted, and escaped frame.
     assert_secret_absent(

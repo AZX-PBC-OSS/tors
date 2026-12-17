@@ -750,6 +750,65 @@ class TestScrubLogTextExtendedRulesScaling:
             )
 
 
+# --- scrub_log_text: bare_bearer punctuation-delimiter floods -----------------------
+#
+# Each candidate is one forward walk with a monotonic cursor. The accepted
+# floods mask every row; the rejected ones (a colon inside token material, a
+# reserved `key:` anchor) cost only their own bytes. A right-boundary test that
+# looked ahead to the end of the line per candidate, or a reserved-anchor check
+# that walked the rest of the line, would grow quadratically and trip the 4x
+# pair.
+
+_BARE_BEARER_DELIMITER_SMALL = 8_000
+_BARE_BEARER_DELIMITER_LARGE = 4 * _BARE_BEARER_DELIMITER_SMALL
+
+
+class TestBareBearerDelimiterScaling:
+    @pytest.mark.timing
+    def test_accepted_punctuation_delimiters_stay_linear(self) -> None:
+        """One physical line of punctuation-terminated rows, 8k -> 32k
+        tokens (4x): each row masks whole, so the pair measures the
+        boundary-and-guard walk rather than an early exit."""
+        _assert_exact_then_linear(
+            lambda count: "Bearer abc123secret: " * count,
+            lambda count: "Bearer ***: " * count,
+            ["bare_bearer"],
+            small=_BARE_BEARER_DELIMITER_SMALL,
+            large=_BARE_BEARER_DELIMITER_LARGE,
+            label="the colon-terminated bare-Bearer flood pin",
+        )
+        _assert_exact_then_linear(
+            lambda count: "Bearer abc123secret! " * count,
+            lambda count: "Bearer ***! " * count,
+            ["bare_bearer_strict"],
+            small=_BARE_BEARER_DELIMITER_SMALL,
+            large=_BARE_BEARER_DELIMITER_LARGE,
+            label="the bang-terminated bare-Bearer strict flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_rejected_colon_candidates_stay_linear(self) -> None:
+        """The same row count with candidates the narrowed colon rule rejects:
+        a colon inside token material and a reserved `key:` anchor. Neither may
+        rescan the line per candidate, and both stay byte-for-byte identity."""
+        _assert_exact_then_linear(
+            lambda count: "Bearer a:b " * count,
+            lambda count: "Bearer a:b " * count,
+            ["bare_bearer"],
+            small=_BARE_BEARER_DELIMITER_SMALL,
+            large=_BARE_BEARER_DELIMITER_LARGE,
+            label="the token-colon rejection flood pin",
+        )
+        _assert_exact_then_linear(
+            lambda count: "Bearer x-api-key: " * count,
+            lambda count: "Bearer x-api-key: " * count,
+            ["bare_bearer_strict"],
+            small=_BARE_BEARER_DELIMITER_SMALL,
+            large=_BARE_BEARER_DELIMITER_LARGE,
+            label="the reserved colon-anchor flood pin",
+        )
+
+
 # --- scrub_log_text: api_key_headers comma-OWS list floods --------------------------
 #
 # The list classifier walks one header value's comma-separated elements, so the

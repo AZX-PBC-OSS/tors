@@ -2067,6 +2067,100 @@ def test_builtin_bare_bearer_masks_token_shaped_values_with_redactor_spans() -> 
     assert narrow.scrub(mixed) == "Authorization: Bearer *** Bearer ab1234"
 
 
+@pytest.mark.parametrize(
+    ("text", "expected", "start", "end"),
+    [
+        # The reported shapes: a token followed by punctuation, a phrase-ending
+        # colon, or the query separator is one span that ends before it.
+        (
+            "upstream said Bearer abc123secret: token expired",
+            "upstream said Bearer ***: token expired",
+            21,
+            33,
+        ),
+        ("retry with Bearer abc123secret!", "retry with Bearer ***!", 18, 30),
+        ("Bearer abc123secret#", "Bearer ***#", 7, 19),
+        (
+            "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+            "callback url=https://api.test/cb?auth=Bearer ***&",
+            45,
+            57,
+        ),
+    ],
+)
+def test_builtin_bare_bearer_masks_punctuation_terminated_credentials(
+    text: str, expected: str, start: int, end: int
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("bearer", "log:bare_bearer")])
+    assert redactor.scrub(text) == expected
+    assert redactor.scrub(text) == tors.scrub_log_text(text, ["bare_bearer"])
+    assert redactor.find_spans(text) == [
+        {"start": start, "end": end, "rule": "bearer", "label": "bearer"}
+    ]
+    # A single compiled pass is already the fixed point.
+    assert redactor.scrub(expected) == expected
+    # The default-replacement `log:all` builtin leaves no secret behind either.
+    all_default = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    assert "abc123secret" not in all_default.scrub(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "spans"),
+    [
+        # The reported shapes under the published preset: every mask carries the
+        # caller's replacement, and no part of the secret survives.
+        (
+            "upstream said Bearer abc123secret: token expired",
+            "upstream said Bearer [REDACTED]: token expired",
+            [(21, 33)],
+        ),
+        (
+            "retry with Bearer abc123secret!",
+            "retry with Bearer [REDACTED]!",
+            [(18, 30)],
+        ),
+        ("Bearer abc123secret#", "Bearer [REDACTED]#", [(7, 19)]),
+        # The query shape masks whole: the bare lane takes the token and the
+        # query lane the `?auth=` value.
+        (
+            "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+            "callback url=https://api.test/cb?auth=[REDACTED] [REDACTED]&",
+            [(38, 44), (45, 57)],
+        ),
+        # Span coordinates are character indices, so a non-ASCII prefix shifts
+        # them by characters rather than bytes.
+        (
+            "héllo Bearer abc123secret! tail",
+            "héllo Bearer [REDACTED]! tail",
+            [(13, 25)],
+        ),
+        (
+            "日本語 Bearer abc123secret: token",
+            "日本語 Bearer [REDACTED]: token",
+            [(11, 23)],
+        ),
+        (
+            "🔐 Bearer abc123secret! tail",
+            "🔐 Bearer [REDACTED]! tail",
+            [(9, 21)],
+        ),
+    ],
+)
+def test_builtin_all_preset_masks_punctuation_terminated_credentials(
+    text: str, expected: str, spans: list[tuple[int, int]]
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("all", "log:all", replace=tors.Replace.literal("[REDACTED]"))]
+    )
+    got = redactor.scrub(text)
+    assert got == expected
+    assert [
+        (reported["start"], reported["end"])
+        for reported in redactor.find_spans(text)
+    ] == spans
+    assert "abc123secret" not in got
+
+
 def test_builtin_uri_query_creds_bare_masks_index_zero_parameters() -> None:
     redactor = tors.CompiledRedactor(
         [tors.Rule.builtin("bare_query", "log:uri_query_creds_bare")]

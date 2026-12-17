@@ -440,8 +440,15 @@ def scrub_secrets_report(
 # (independent scans, overlap union) when both are selected. The auth-header pass
 # combines `auth_headers` with the opt-in
 # bare_bearer rule (a token-shaped bare Bearer <token> value: RFC 6750
-# b64token run, clean right boundary excluding `:`, assignment-anchor and
-# escaped-quote frame guards, and a strong or hyphenated shape guard) and
+# b64token run ending at end of text, Python whitespace, a structural closer
+# (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`), a punctuation delimiter that
+# terminates a credential in prose (`!`, `?`, `#`, `&`, `|`), a literal
+# escaped whitespace spelling (`\n`, `\r`, `\t`), a singly escaped quote, or
+# a direct `:` that closes the phrase (end of text, whitespace, or escaped
+# whitespace follows it) unless the run is itself a reserved `key:` anchor;
+# assignment-anchor guards keep reserved header and key names; escaped-quote
+# frame guards keep unframed challenge parameters; and a strong or hyphenated
+# shape guard) and
 # the opt-in auth_headers_extended rule (Authorization,
 # Proxy-Authorization, and the flattened dump's proxy_authorization under the
 # closed AUTH_HEADER_SCHEMES table and the structural

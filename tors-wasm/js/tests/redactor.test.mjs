@@ -3174,6 +3174,65 @@ test("a log:bare_bearer builtin masks token-shaped values with UTF-16 spans", ()
   );
 });
 
+test("a compiled bare Bearer lane masks delimiter-terminated credentials with UTF-16 spans", () => {
+  // The four reported shapes reach every compiled bare lane. The isolated lanes
+  // leave the surrounding prose alone; the whole-log preset also runs the query
+  // lane, which masks the scheme in the callback URL, so no plaintext credential
+  // survives either way.
+  const reported = [
+    [
+      "upstream said Bearer abc123secret: token expired",
+      "upstream said Bearer ***: token expired",
+      "upstream said Bearer ***: token expired",
+    ],
+    ["retry with Bearer abc123secret!", "retry with Bearer ***!", "retry with Bearer ***!"],
+    ["Bearer abc123secret#", "Bearer ***#", "Bearer ***#"],
+    [
+      "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+      "callback url=https://api.test/cb?auth=Bearer ***&",
+      "callback url=https://api.test/cb?auth=*** ***&",
+    ],
+  ];
+  for (const spec of ["log:bare_bearer", "log:bare_bearer_strict", "log:all"]) {
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin("bearer", spec)]),
+      (redactor) => {
+        for (const [text, bare, all] of reported) {
+          const expected = spec === "log:all" ? all : bare;
+          assert.equal(redactor.scrub(text), expected, `${spec}: ${text}`);
+          assert.equal(redactor.scrub(text).includes("abc123secret"), false, `${spec}: ${text}`);
+          // The masked form is the fixed point: `*` is neither a token byte nor
+          // a right boundary, so the delimiter alone never re-arms the scan.
+          assert.equal(redactor.scrub(expected), expected, `${spec}: ${expected}`);
+        }
+
+        // A punctuation delimiter after the credential must not shift the span.
+        // A non-ASCII prefix (two UTF-16 units for an astral scalar, one for an
+        // accented letter) makes the byte and code-unit offsets differ, so the
+        // exact reported bounds and the slice back out of the input both prove
+        // the unit.
+        for (const [text, expected, start, end] of [
+          ["\u{1f510} retry with Bearer abc123secret!", "\u{1f510} retry with Bearer ***!", 21, 33],
+          ["\u{e9} Bearer abc123secret: tail", "\u{e9} Bearer ***: tail", 9, 21],
+          ["\u{65e5}\u{672c}\u{8a9e} Bearer abc123secret#", "\u{65e5}\u{672c}\u{8a9e} Bearer ***#", 11, 23],
+          ["\u{1f510}\u{e9} Bearer abc123secret&", "\u{1f510}\u{e9} Bearer ***&", 11, 23],
+        ]) {
+          const report = redactor.scrubReport(text);
+          assert.equal(report.text, expected, `${spec}: ${text}`);
+          assert.equal(report.spans.length, 1, `${spec}: ${text}`);
+          const [span] = report.spans;
+          assert.equal(span.start, start, `${spec}: ${text}`);
+          assert.equal(span.end, end, `${spec}: ${text}`);
+          assert.equal(span.rule, "bearer", `${spec}: ${text}`);
+          assert.equal(text.slice(start, end), "abc123secret", `${spec}: ${text}`);
+          assert.deepEqual(redactor.findSpans(text), report.spans, `${spec}: ${text}`);
+          assert.equal(redactor.contains(expected), false, `${spec}: ${expected}`);
+        }
+      },
+    );
+  }
+});
+
 test("a log:uri_query_creds_bare builtin masks bare query pairs with UTF-16 spans", () => {
   withHandle(
     CompiledRedactor.fromRules([Rule.builtin("query_bare", "log:uri_query_creds_bare")]),

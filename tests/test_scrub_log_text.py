@@ -88,16 +88,23 @@ What this gate pins, oracle-derived literal by literal:
   The grammar: the protocol rules' ``[A-Za-z0-9_]`` left anchor, an
   ASCII case-insensitive ``Bearer`` scheme only, a horizontal-whitespace
   separator, and an RFC 6750 §2.1 ``b64token`` value run ending at end of
-  text, whitespace, a structural closer, or a singly escaped ``\"``/``\'``
-  — deliberately never at ``:``
-  (which terminates header and key-value frames such as
-  ``Bearer access_token: secret`` and ``Bearer Set-Cookie: sid=secret`` whose
-  key name must survive for downstream rules). The run is a value, never an
+  text, whitespace, a structural closer, a punctuation delimiter
+  (``! ? # & |``), a literal escaped whitespace spelling (``\n``, ``\r``,
+  ``\t``), a singly escaped ``\"``/``\'``, or a direct ``:`` that closes the
+  phrase (end of text, whitespace, or an escaped whitespace spelling follows
+  it) outside a reserved ``key:`` anchor. A colon inside token material
+  (``Bearer host:8080``, ``Bearer https://example.com``) and the header/key
+  names whose secret downstream rules scrub (``Bearer access_token: secret``,
+  ``Bearer Set-Cookie: sid=secret``, ``Bearer x-api-key: secret``) keep their
+  colon, so no header or key frame is overwritten. The run is a value, never an
   assignment anchor: a spaced or quoted ``=``/``:`` after it, a reserved
-  credential key followed by an ``=``-anchored value, a quoted value whose
+  credential name followed by an ``=``-anchored value, a quoted value whose
   leading space is content, and a spaced quote after the ``=`` all keep the
   key, so enabling the lane never re-exposes what ``LOG_RULES_DEFAULT``
-  scrubs. The run must
+  scrubs. A closing quote ends the value only at a clean boundary, and a
+  punctuation delimiter or escaped whitespace spelling ends it inside a
+  matching quote frame; an unframed challenge parameter
+  (``Bearer realm="#1"``) stays whole. The run must
   carry an ASCII letter and clear the strong shape (``len >= 6``, any scheme
   case: a digit, one of ``_ . + / = ~``, or internal mixed case) or the
   hyphenated shape (``len >= 8``, uppercase-``B`` scheme, a ``-`` flanked by
@@ -1919,8 +1926,8 @@ class TestBareBearer:
             "Basic ab1234",
             # Horizontal whitespace only: a newline is not a separator.
             "Bearer\nab1234",
-            # A non-clean `:` right boundary: `:` terminates header and
-            # key-value frames whose key name must survive for downstream rules.
+            # A reserved `key:` anchor whose name must survive for
+            # downstream rules.
             "Bearer Authorization: Bearer short",
             # No valid token run at all (the `***` fixed point included).
             "Bearer ***",
@@ -2103,14 +2110,20 @@ class TestBareBearer:
             ("Bearer access_token: secret123", "Bearer access_token: ***"),
             ("Bearer Set-Cookie: sid=secret123", "Bearer Set-Cookie: ***"),
             ("Bearer accessToken: secret123", "Bearer accessToken: ***"),
+            ("Bearer Authorization: secret123", "Bearer Authorization: ***"),
+            (
+                "Bearer proxy_authorization: secret123",
+                "Bearer proxy_authorization: ***",
+            ),
+            ("Bearer x-api-key: secret123", "Bearer x-api-key: ***"),
         ],
     )
     def test_colon_frames_preserve_keys_for_downstream_rules(
         self, text: str, expected_all: str
     ) -> None:
-        # `:` terminates header and key-value frames; keeping `:` out of
-        # `bare_bearer`'s right boundary preserves the key/header name so
-        # downstream `cookie_headers` and `oauth_tokens` mask the secret.
+        # A reserved `key:` anchor stays outside the conditional colon
+        # boundary, preserving the key/header name so downstream
+        # `cookie_headers` and `oauth_tokens` mask the secret.
         assert scrub_log_text(text, BARE_BEARER) is text, text
         assert reference_scrub_log_text(text, BARE_BEARER) == text, text
         got_all = scrub_log_text(text, LOG_RULES_ALL)
@@ -2278,6 +2291,246 @@ class TestBareBearer:
             assert scrub_log_text(text, BARE_BEARER) is text, text
         # A glued suffix is ordinary token material, so it still masks.
         assert scrub_log_text(f"Bearer {AWS_TOKEN}secret", BARE_BEARER) == "Bearer ***"
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # The reported shapes: a credential followed by punctuation, or by
+            # a phrase-closing colon, used to survive in the clear.
+            (
+                "upstream said Bearer abc123secret: token expired",
+                "upstream said Bearer ***: token expired",
+            ),
+            ("retry with Bearer abc123secret!", "retry with Bearer ***!"),
+            ("Bearer abc123secret#", "Bearer ***#"),
+            (
+                "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+                "callback url=https://api.test/cb?auth=Bearer ***&",
+            ),
+            # Every other admitted delimiter.
+            ("Bearer abc123secret?", "Bearer ***?"),
+            ("Bearer abc123secret|", "Bearer ***|"),
+            ("Bearer abc123secret&next=1", "Bearer ***&next=1"),
+            # A direct `:` ends the phrase before end of text, real whitespace,
+            # and each literal escaped whitespace spelling.
+            ("Bearer abc123secret:", "Bearer ***:"),
+            ("Bearer abc123secret: ", "Bearer ***: "),
+            ("Bearer abc123secret:\t", "Bearer ***:\t"),
+            ("Bearer abc123secret:\n", "Bearer ***:\n"),
+            ("Bearer abc123secret:\\n", "Bearer ***:\\n"),
+            ("Bearer abc123secret\\n", "Bearer ***\\n"),
+            ("Bearer abc123secret\\r", "Bearer ***\\r"),
+            ("Bearer abc123secret\\t", "Bearer ***\\t"),
+            # A padded run is never a key anchor, so its colon needs no check.
+            ("Bearer YWJjMTIz==:", "Bearer ***:"),
+            ("Bearer YWJjMTIz==: expired", "Bearer ***: expired"),
+            ("Bearer YWJjMTIz==!", "Bearer ***!"),
+            # Repeated punctuation, framed quotes, and an embedded sentence.
+            ("Bearer abc123secret!!", "Bearer ***!!"),
+            ('"Bearer abc123secret"!', '"Bearer ***"!'),
+            ('"Bearer abc123secret"&k=v', '"Bearer ***"&k=v'),
+            ("'Bearer abc123secret'#frag", "'Bearer ***'#frag"),
+            (r'\"Bearer abc123secret\"\n', r'\"Bearer ***\"\n'),
+            (
+                '{"msg": "retry with Bearer abc123secret!"}',
+                '{"msg": "retry with Bearer ***!"}',
+            ),
+        ],
+    )
+    def test_punctuation_and_escaped_whitespace_delimiters_mask_the_token(
+        self, text: str, expected: str
+    ) -> None:
+        for rules in (BARE_BEARER, BARE_BEARER_STRICT):
+            assert scrub_log_text(text, rules) == expected, (text, rules)
+            assert reference_scrub_log_text(text, rules) == expected, (text, rules)
+            assert scrub_log_text(expected, rules) == expected, (text, rules)
+        # `LOG_RULES_ALL` layers the query and header lanes on top, so its exact
+        # value is pinned below; here it only has to leave no secret behind.
+        got_all = scrub_log_text(text, LOG_RULES_ALL)
+        assert "abc123secret" not in got_all, (text, got_all)
+        assert "YWJjMTIz" not in got_all, (text, got_all)
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == got_all, text
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "upstream said Bearer abc123secret: token expired",
+                "upstream said Bearer ***: token expired",
+            ),
+            ("retry with Bearer abc123secret!", "retry with Bearer ***!"),
+            ("Bearer abc123secret#", "Bearer ***#"),
+            (
+                "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+                "callback url=https://api.test/cb?auth=*** ***&",
+            ),
+        ],
+    )
+    def test_reported_shapes_mask_exactly_under_the_full_preset(
+        self, text: str, expected: str
+    ) -> None:
+        # Under `log:all` the query pass also masks the `?auth=` value once the
+        # bare lane stops hiding it behind a surviving `Bearer` keyword.
+        got = scrub_log_text(text, LOG_RULES_ALL)
+        assert got == expected
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == got
+        assert "abc123secret" not in got
+
+    def test_the_widened_boundary_is_opt_in(self) -> None:
+        # `LOG_RULES_DEFAULT` keeps its own pinned verdict. Its query grammar
+        # stops a value at unencoded whitespace (RFC 3986 §3.4), so the
+        # query-string shape still exposes the value until `bare_bearer` or the
+        # `log:all` preset is selected; that boundary is documented, not this
+        # lane's to move.
+        for text, default_out in (
+            ("retry with Bearer abc123secret!", "retry with Bearer abc123secret!"),
+            ("Bearer abc123secret#", "Bearer abc123secret#"),
+            (
+                "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+                "callback url=https://api.test/cb?auth=*** abc123secret&",
+            ),
+        ):
+            assert scrub_log_text(text) == default_out, text
+            assert reference_scrub_log_text(text) == default_out, text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # A colon inside token material is value content.
+            "Bearer host123:8080",
+            "Bearer https123://example.com",
+            "Bearer user123:pass",
+            'Bearer key123:"val"',
+            "Bearer abc123secret:expired",
+            '{"msg":"Bearer abc123secret:"}',
+            # Reserved `key:` anchors keep their names instead of being
+            # overwritten as token values.
+            "Bearer Authorization: secret",
+            "Bearer x-proxy-authorization: secret",
+            "Bearer my-proxy-authorization: secret",
+            "Bearer Set-Cookie: sid=secret",
+            "Bearer x-api-key: secret",
+            "Bearer access_token: secret",
+            # Bytes the lane still rejects: an email, percent-encoding, a
+            # pre-masked value, function/indexing/template syntax, a backtick,
+            # and a general backslash.
+            "Bearer abc123secret@example.com",
+            "Bearer abc123secret%20bar",
+            "Bearer ab1234***",
+            "Bearer abc123secret(x)",
+            "Bearer abc123secret[0]",
+            "Bearer abc123secret{obj}",
+            "Bearer abc123secret<tag>",
+            "Bearer abc123secret$var",
+            "Bearer abc123secret^caret",
+            "Bearer realm=`cmd`",
+            "Bearer abc123secret\\q",
+            # An unframed challenge parameter keeps its delimiters.
+            'Bearer realm="!admin"',
+            'Bearer realm="#1"',
+            'Bearer realm="&all"',
+            r'Bearer realm="\nval"',
+            # New post-quote delimiters still require a matching opening frame.
+            r'Bearer abc123secret\"!',
+            r'\"Bearer abc123secret\'\n',
+        ],
+    )
+    def test_punctuation_does_not_widen_into_urls_keys_or_challenges(
+        self, text: str
+    ) -> None:
+        for rules in (BARE_BEARER, BARE_BEARER_STRICT):
+            assert scrub_log_text(text, rules) is text, (text, rules)
+            assert reference_scrub_log_text(text, rules) == text, (text, rules)
+
+    def test_an_underscore_blocks_the_colon_anchor_boundary(self) -> None:
+        # `x-proxy-authorization` keeps its name under the word-byte rule, but
+        # the underscore spelling is not that name, so the run is a credential.
+        for text, expected in (
+            ("Bearer x-proxy_authorization: secret", "Bearer ***: secret"),
+            ("Bearer my_authorization: secret", "Bearer ***: secret"),
+        ):
+            for rules in (BARE_BEARER, BARE_BEARER_STRICT):
+                assert scrub_log_text(text, rules) == expected, (text, rules)
+                assert reference_scrub_log_text(text, rules) == expected, (text, rules)
+
+    def test_hyphenated_authorization_suffix_anchor_does_not_fabricate_a_credential_frame(
+        self,
+    ) -> None:
+        # The historical `authorization` suffix keeps these anchors, but no
+        # full-preset lane owns a plain value behind these hyphenated names.
+        # Preserving an anchor must not be documented as masking its value.
+        for text in (
+            "Bearer x-proxy-authorization: secret",
+            "Bearer my-proxy-authorization: secret",
+            "Bearer foo-authorization: secret",
+        ):
+            for rules in (BARE_BEARER, BARE_BEARER_STRICT, LOG_RULES_ALL):
+                assert scrub_log_text(text, rules) is text, (text, rules)
+                assert reference_scrub_log_text(text, rules) == text, (text, rules)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Bearer abc123/pwd: value",
+            "Bearer abc123/pw: value",
+            "Bearer abc123-key: value",
+        ],
+        ids=["shared-query-name", "extended-query-name-pw", "extended-query-name-key"],
+    )
+    def test_query_parameter_suffixes_do_not_become_colon_anchors(
+        self, text: str
+    ) -> None:
+        # Only the colon-anchored name tables reserve a `key:` frame. Treating
+        # query names as colon anchors would suppress real credentials whose
+        # token happens to end in one of these short suffixes.
+        for rules in (BARE_BEARER, BARE_BEARER_STRICT):
+            assert scrub_log_text(text, rules) == "Bearer ***: value", (text, rules)
+            assert reference_scrub_log_text(text, rules) == "Bearer ***: value", (
+                text,
+                rules,
+            )
+
+    @pytest.mark.parametrize(
+        ("text", "expected_all"),
+        [
+            # Admitting `!`/`?`/`#`/`|` must not regress the header names whose
+            # `=`-anchored values `api_key_headers` and `auth_headers` scrub.
+            ("Bearer x-api-key=!secret", "Bearer x-api-key=***"),
+            ("Bearer api_key= secret", "Bearer api_key= ***"),
+            ("Bearer authorization= secret", "Bearer authorization= ***"),
+            ("Bearer password=!secret", "Bearer password=***"),
+            ("Bearer x_goog_api_key=!secret", "Bearer x_goog_api_key=***"),
+        ],
+    )
+    def test_header_eq_anchors_stay_monotonic_under_the_new_delimiters(
+        self, text: str, expected_all: str
+    ) -> None:
+        got_all = scrub_log_text(text, LOG_RULES_ALL)
+        assert got_all == expected_all, text
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
+        assert "secret" not in got_all, text
+        for rules in (BARE_BEARER, BARE_BEARER_STRICT):
+            assert scrub_log_text(text, rules) is text, (text, rules)
+
+    @pytest.mark.parametrize(
+        "token",
+        ["AKIA~d46f248e6407!", "AKIA~d46f248e6407&", "AKIA~d46f248e6407:"],
+    )
+    def test_a_punctuated_correlation_token_is_preserved(self, token: str) -> None:
+        text = f"Bearer {token}"
+        for rules in (BARE_BEARER, BARE_BEARER_STRICT):
+            assert scrub_log_text(text, rules) is text, (text, rules)
+            assert reference_scrub_log_text(text, rules) == text, (text, rules)
+        # `LOG_RULES_ALL`'s wider `auth_headers` arm masks the whole value.
+        assert scrub_log_text(text, LOG_RULES_ALL) == "Bearer ***", text
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == "Bearer ***", text
+
+    @pytest.mark.parametrize("delimiter", [":", "!", "?", "#", "&", "|", r"\n"])
+    def test_a_punctuated_mask_is_a_one_round_fixed_point(self, delimiter: str) -> None:
+        text = f"Bearer ***{delimiter}"
+        for rules in (BARE_BEARER, BARE_BEARER_STRICT, LOG_RULES_ALL):
+            assert scrub_log_text(text, rules) is text, (text, rules)
+            assert reference_scrub_log_text(text, rules) == text, (text, rules)
 
 
 class TestAuthHeadersExtended:
