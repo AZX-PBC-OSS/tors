@@ -7632,7 +7632,7 @@ for a context window), `chunk_cdc` is the storage/sync chunker (content-defined 
 boundaries, sized for dedup). Both compose naturally with `merkle_root`/`merkle_diff`
 for integrity-checked chunks on top of either strategy.
 
-The return marshalling is `O(chunks)` 2-tuples of ints: the `word_bounds` list-shape
+The return marshalling is `O(chunks)` 2-tuples of ints: the plain-`Vec` list
 class, at chunk-count scale rather than segment-count scale.
 
 ```python

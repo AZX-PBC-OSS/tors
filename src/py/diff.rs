@@ -72,7 +72,7 @@ fn opcodes_into_pytuples(py: Python<'_>, opcodes: Vec<diff_impl::Opcode>) -> PyR
 /// zero-copy alias for ASCII/cached inputs, or the one-time O(input) UTF-8
 /// materialization on the first non-ASCII call) plus the return
 /// marshalling: one 5-tuple with up to four fresh `PyLong`s per opcode,
-/// O(ops), the `word_bounds` list-shape class. The four tag strings are
+/// O(ops), the plain-`Vec` list-return class. The four tag strings are
 /// interned once per call and shared by reference into every tuple, so
 /// `op[0] is "equal"` holds exactly as it does for difflib's own tuples,
 /// and constructing a fresh `PyString` per op would multiply the marshalling

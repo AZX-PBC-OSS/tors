@@ -57,7 +57,7 @@ and (c) golden overlap cases with exact expected lists.
 
 The GIL-release claim (automaton build + scan + offset conversion under one
 ``py.detach``; the O(matches) 3-tuple return marshalling measured on the
-dense 12 MiB cell, the ``word_bounds`` list-shape precedent) is pinned in
+dense 12 MiB cell, the plain-``Vec`` list-return marshalling class) is pinned in
 ``tests/test_gil_release.py``; the criterion ladder for the Rust core alone
 is ``benches/search.rs``.
 

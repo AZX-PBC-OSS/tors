@@ -76,7 +76,7 @@ min-of-3 after one warm-up unless noted):
 
 The GIL-release claims (whole diff under ``py.detach``; the O(ops)
 tuple-marshalling residue measured on the 12 MiB shuffled pair, the
-``word_bounds`` list-shape precedent) are pinned in ``tests/test_gil_release.py``;
+plain-``Vec`` list-return marshalling class) are pinned in ``tests/test_gil_release.py``;
 the criterion ladder for the Rust core alone is ``benches/diff.rs``.
 """
 

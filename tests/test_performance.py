@@ -691,32 +691,31 @@ def test_strip_unstorable_grows_linearly_with_the_input() -> None:
     )
 
 
-# The grapheme scan's growth contract: one flat CPU cost per MiB, so 4x the
-# input (3 MiB -> 12 MiB, reusing the replaced absolute band's 12 MiB
-# corpus) may cost at most 2.5x per doubling -- 6.25x over this span. See the
-# cell for the bands.
+# The single-pass scan growth contract, shared by the grapheme and word cells
+# below: one flat CPU cost per MiB, so 4x the input may cost at most 2.5x per
+# doubling -- 6.25x over that span. See the cells for the bands.
 _GRAPHEME_SCAN_SMALL_MIB = 3
 _GRAPHEME_SCAN_LARGE_MIB = 12
-_GRAPHEME_SCAN_GATE_PER_DOUBLING = 2.5
+_LINEAR_GROWTH_GATE_PER_DOUBLING = 2.5
 
 
-def _assert_grapheme_scan_growth(
+def _assert_linear_growth(
     small_ms: float,
     large_ms: float,
     *,
     size_factor: float,
     label: str,
 ) -> None:
-    """The grapheme scan's growth gate: its cost may rise at most
-    ``_GRAPHEME_SCAN_GATE_PER_DOUBLING`` per doubling of the input. Both walls
+    """The single-pass growth gate: the call's cost may rise at most
+    ``_LINEAR_GROWTH_GATE_PER_DOUBLING`` per doubling of the input. Both sides
     are thread CPU time (``loop_harness.min_thread_cpu_ms``), so a saturated
-    runner cannot inflate either side; ``size_factor`` is the large corpus's
-    size over the small one's."""
-    allowed = _GRAPHEME_SCAN_GATE_PER_DOUBLING ** math.log2(size_factor)
+    runner cannot inflate either; ``size_factor`` is the large corpus's size
+    over the small one's."""
+    allowed = _LINEAR_GROWTH_GATE_PER_DOUBLING ** math.log2(size_factor)
     assert large_ms < allowed * small_ms, (
         f"{label}: the scan grew {small_ms:.2f} -> {large_ms:.2f} ms of CPU over a "
         f"{size_factor:g}x input ({large_ms / small_ms:.2f}x, allowed {allowed:.1f}x "
-        f"at {_GRAPHEME_SCAN_GATE_PER_DOUBLING}x per doubling): the scan is "
+        f"at {_LINEAR_GROWTH_GATE_PER_DOUBLING}x per doubling): the scan is "
         "superlinear in the input"
     )
 
@@ -746,7 +745,7 @@ def test_grapheme_count_grows_linearly_with_the_input(corpus_kind: str) -> None:
     make = {"prose": prose, "decomposed": decomposed}[corpus_kind]
     small = make(_GRAPHEME_SCAN_SMALL_MIB * _MIB)
     large = make(_GRAPHEME_SCAN_LARGE_MIB * _MIB)
-    _assert_grapheme_scan_growth(
+    _assert_linear_growth(
         min_thread_cpu_ms(tors.grapheme_count, small, samples=2),
         min_thread_cpu_ms(tors.grapheme_count, large, samples=2),
         size_factor=_GRAPHEME_SCAN_LARGE_MIB // _GRAPHEME_SCAN_SMALL_MIB,
@@ -794,7 +793,7 @@ def test_grapheme_bounds_grows_linearly_with_the_input(corpus_kind: str) -> None
         )
 
     def check(cpus: Sequence[float]) -> None:
-        _assert_grapheme_scan_growth(
+        _assert_linear_growth(
             cpus[0],
             cpus[1],
             size_factor=size_factor,
@@ -810,21 +809,152 @@ def test_grapheme_bounds_grows_linearly_with_the_input(corpus_kind: str) -> None
     )
 
 
-def test_the_grapheme_growth_gate_convicts_a_rescan_per_cluster() -> None:
-    """The red side of the cells above, on a real workload of the quadratic
-    class the gate must reject: a scan that rescans the remaining text at
-    every cluster boundary. Measured 14.5-15.7x CPU over a 4x input (64 KiB
-    -> 256 KiB, the span where the rescanned volume dominates the
-    per-iteration overhead) against the 6.25x allowance, so the gate convicts
-    it with 2.3x margin on any box -- both sides are CPU work, so hardware
-    speed cancels."""
+# ---------------------------------------------------------------------------
+# The word family's growth contract: the same UAX #29 walk per call plus the
+# filtered selections' own per-segment test, so 4x the input may cost at most
+# 2.5x per doubling. Sized at 128 KiB -> 512 KiB, the grapheme bounds cell's
+# span: the 512 KiB leg is ~152k ``all`` spans and ~79k / ~72k for the two
+# filtered modes, so the ``word_bounds`` cell exercises the per-span marshalling
+# while staying far under the >100 MB allocator-eviction cliff on shared Linux
+# runners.
+_WORD_SCAN_SMALL_KIB = 128
+_WORD_SCAN_LARGE_KIB = 512
+
+
+def _word_growth_measure(
+    op: Callable[..., object], filter_name: str, small: str, large: str
+) -> tuple[float, float]:
+    """One draw of ``op``'s thread CPU time on the small and large corpus, the
+    growth cell's two sides."""
+    return (
+        min_thread_cpu_ms(lambda: op(small, filter=filter_name), samples=3),
+        min_thread_cpu_ms(lambda: op(large, filter=filter_name), samples=3),
+    )
+
+
+@pytest.mark.parametrize("filter_name", ["all", "non_whitespace", "alphanumeric"])
+@pytest.mark.parametrize("corpus_kind", ["prose", "decomposed"])
+def test_word_bounds_grows_linearly_with_the_input(
+    filter_name: str, corpus_kind: str
+) -> None:
+    """``tors.word_bounds`` is one UAX #29 walk plus the selection's per-segment
+    test and the O(spans) tuple marshalling, all linear in the text, so its
+    cost may rise at most 2.5x per doubling of the input, measured in the
+    calling thread's CPU time (the grapheme cells' gate and method).
+
+    Every filter takes the cell, over both corpus kinds, because the three
+    selections and the two text paths are separate implementations: ``all``
+    walks ``split_word_bound_indices`` into a preallocated ``Vec``, the two
+    filtered modes start unallocated and push only the spans they keep, and
+    the ASCII fast path (``prose``) yields byte offsets directly while the
+    general path (``decomposed``) runs a codepoint cursor beside it. A
+    per-segment rescan or an allocation that grows with the segment's position
+    therefore has to fail in whichever combination it lands in.
+
+    Measured on a 16-core box at ambient load ~30 (thread CPU time is
+    load-independent, so the loaded box is a fair reader), 128 KiB -> 512 KiB:
+    4.79x / 4.51x / 4.65x of CPU for the three filters on ``prose`` and
+    4.61x / 4.28x / 4.33x on ``decomposed``, against the 6.25x allowance and
+    the ~15x a per-cluster rescan measures (the gate's red side). The cell
+    runs through ``first_clean_ratio`` because the large leg's per-span
+    marshalling leaves the L2 working set; a co-tenant DRAM-bus spike can
+    inflate one window's large side, while a genuine superlinear shape inflates
+    every window."""
+    make = {"prose": prose, "decomposed": decomposed}[corpus_kind]
+    small = make(_WORD_SCAN_SMALL_KIB * 1024)
+    large = make(_WORD_SCAN_LARGE_KIB * 1024)
+    size_factor = _WORD_SCAN_LARGE_KIB // _WORD_SCAN_SMALL_KIB
+    label = f"word_bounds {filter_name} {corpus_kind}"
+
+    def measure() -> tuple[float, float]:
+        return _word_growth_measure(tors.word_bounds, filter_name, small, large)
+
+    def check(cpus: Sequence[float]) -> None:
+        _assert_linear_growth(
+            cpus[0],
+            cpus[1],
+            size_factor=size_factor,
+            label=label,
+        )
+
+    first_clean_ratio(measure, check, samples=3, label=label, unit="ms CPU")
+
+
+@pytest.mark.parametrize("filter_name", ["all", "non_whitespace", "alphanumeric"])
+@pytest.mark.parametrize("corpus_kind", ["prose", "decomposed"])
+def test_word_count_grows_linearly_with_the_input(
+    filter_name: str, corpus_kind: str
+) -> None:
+    """``tors.word_count`` runs the same walk and the same selection as
+    ``word_bounds`` but keeps no spans (O(1) memory: a single int return), so
+    its cost is the scan alone and may rise at most 2.5x per doubling of the
+    input, in calling-thread CPU time.
+
+    This is where a filter that re-walks work per counted segment shows up in
+    isolation: the bounds cell above would fold an added per-span allocation
+    into the same growth, while the count cell has nothing but the walk, so a
+    superlinear selection fails here even when the marshalling stays flat.
+
+    Measured on a 16-core box at ambient load ~30, 128 KiB -> 512 KiB:
+    4.15x / 4.27x / 4.04x of CPU for the three filters on ``prose`` and
+    4.01x / 3.82x / 4.02x on ``decomposed``, against the 6.25x allowance. No
+    ``first_clean_ratio`` retry: the count allocates nothing, so its CPU
+    draws are stable (the grapheme_count cell's argument) and three draws per
+    side suffice."""
+    make = {"prose": prose, "decomposed": decomposed}[corpus_kind]
+    small = make(_WORD_SCAN_SMALL_KIB * 1024)
+    large = make(_WORD_SCAN_LARGE_KIB * 1024)
+    small_ms, large_ms = _word_growth_measure(tors.word_count, filter_name, small, large)
+    _assert_linear_growth(
+        small_ms,
+        large_ms,
+        size_factor=_WORD_SCAN_LARGE_KIB // _WORD_SCAN_SMALL_KIB,
+        label=f"word_count {filter_name} {corpus_kind}",
+    )
+
+
+@pytest.mark.parametrize("operation_name", ["word_bounds", "word_count"])
+def test_word_bounds_and_word_count_stay_linear_behind_a_trailing_whitespace_gap(
+    operation_name: str,
+) -> None:
+    """The alphanumeric cursor must not re-walk a long trailing gap once per
+    retained word. Thousands of words before a much longer whitespace tail
+    exercise that shape, which the ordinary prose corpora's paragraph-break
+    tail cannot distinguish from a per-word rescan."""
+    small = "a " * (128 * 1024) + " " * (512 * 1024)
+    large = "a " * (512 * 1024) + " " * (2 * 1024 * 1024)
+    operation = getattr(tors, operation_name)
+    label = f"{operation_name} alphanumeric with a trailing whitespace gap"
+
+    def measure() -> tuple[float, float]:
+        return _word_growth_measure(operation, "alphanumeric", small, large)
+
+    def check(cpus: Sequence[float]) -> None:
+        _assert_linear_growth(
+            cpus[0],
+            cpus[1],
+            size_factor=len(large) / len(small),
+            label=label,
+        )
+
+    first_clean_ratio(measure, check, samples=3, label=label, unit="ms CPU")
+
+
+def test_the_linear_growth_gate_convicts_a_rescan_per_cluster() -> None:
+    """The red side of every cell sharing this gate (the grapheme and word
+    cells), on a real workload of the quadratic class the gate must reject: a
+    scan that rescans the remaining text at every cluster boundary. Measured
+    14.5-15.7x CPU over a 4x input (64 KiB -> 256 KiB, the span where the
+    rescanned volume dominates the per-iteration overhead) against the 6.25x
+    allowance, so the gate convicts it with 2.3x margin on any box -- both
+    sides are CPU work, so hardware speed cancels."""
 
     def rescan_per_cluster(text: str) -> int:
         return sum(len(text[i:]) for i in range(0, len(text), 8))
 
     small, large = "a" * (64 * 1024), "a" * (256 * 1024)
     with pytest.raises(AssertionError, match="superlinear in the input"):
-        _assert_grapheme_scan_growth(
+        _assert_linear_growth(
             min_thread_cpu_ms(rescan_per_cluster, small, samples=1, warmup=0),
             min_thread_cpu_ms(rescan_per_cluster, large, samples=1, warmup=0),
             size_factor=len(large) // len(small),

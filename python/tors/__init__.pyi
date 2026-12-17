@@ -843,9 +843,9 @@ def json_is_valid(data: bytes | str) -> bool: ...
 # to no hint.
 def detect_encoding(raw: bytes, *, tld: str | None = None) -> str: ...
 
-# GIL note (the word_bounds list-shape precedent): the diff itself runs with
-# the GIL released, but building the returned list constructs one 5-tuple per
-# opcode under the GIL: O(number of opcodes), measured ~0.1-0.15 µs/op (a
+# GIL note (the plain-Vec list-return marshalling class): the diff itself runs
+# with the GIL released, but building the returned list constructs one 5-tuple
+# per opcode under the GIL: O(number of opcodes), measured ~0.1-0.15 µs/op (a
 # ~10-15 ms hold above the ping floor for the 103,421-opcode 12 MiB
 # shuffled-pair cell in tests/test_gil_release.py; see docs/performance.md
 # for the measured band).
@@ -892,10 +892,10 @@ def diff_opcodes_lines(
 # replacements never re-scanned; dict order cannot matter.
 def replace_many(text: str, replacements: dict[str, str]) -> str: ...
 
-# GIL note (the word_bounds list-shape precedent, again): the automaton build,
-# the scan, and the byte→char offset conversion all run with the GIL released,
-# but building the returned list constructs one 3-tuple of ints per match under
-# the GIL: O(number of matches). See docs/performance.md and
+# GIL note (the plain-Vec list-return marshalling class, again): the automaton
+# build, the scan, and the byte→char offset conversion all run with the GIL
+# released, but building the returned list constructs one 3-tuple of ints per
+# match under the GIL: O(number of matches). See docs/performance.md and
 # tests/test_gil_release.py for the measured sparse/dense bands.
 def find_patterns(patterns: list[str], text: str) -> list[tuple[int, int, int]]: ...
 
@@ -2339,7 +2339,7 @@ def chunk_cdc(
 # strictly inside its predecessor (the same text twice): the transition
 # falls back to the zero-overlap cut, so chunk ends always strictly
 # advance. The return marshalling is O(chunks) 2-tuples of ints (the
-# word_bounds list-shape class).
+# plain-Vec list-return marshalling class).
 def chunk_text(
     text: str,
     max_chars: int,

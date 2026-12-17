@@ -145,7 +145,7 @@
 //! not grow; the denominator shrank).
 //!
 //! The v0.6 surface (`diff_opcodes`) adds its own marshalling class, the
-//! `word_bounds` list-shape family applied to a function whose output is a
+//! plain-`Vec` list-return family applied to a function whose output is a
 //! list by necessity: the return is one 5-tuple per opcode, constructed under
 //! the GIL, O(ops), with up to four fresh `PyLong`s each and the four tag
 //! strings (`"equal"`/`"replace"`/`"delete"`/`"insert"`) built once per call
