@@ -10,9 +10,11 @@
 //! `_borrow` (the shared list/dict argument walks and validators, private
 //! to the py layer), `_limit` (the shared input-limit argument contract and
 //! pre-borrow cap), `GIL_YIELD_CHUNK` (the chunk size for large list
-//! marshalling passes that yield the GIL), `yield_gil` (the one GIL handoff
-//! every one of those passes and its sibling callback loops performs),
-//! `ChunkedYield` (the one release cadence they call it at), `slice_to_list`
+//! marshalling passes that yield the GIL), `yield_gil` (the shared GIL handoff
+//! used by those passes and by the callback loop in `chunk_budget.rs`),
+//! `ChunkedYield` (the shared ~7ms / 4,096-item release cadence behind
+//! `slice_to_list` and `unfold_spans`; `chunk_budget.rs` intentionally keeps
+//! its own switch-interval cadence for Python callbacks), `slice_to_list`
 //! (the shared chunked list marshalling behind `FoldedText.origins`,
 //! `FoldedText.origin_ends`, `CompiledRegex.find_spans`,
 //! `grapheme_bounds`, and `word_bounds`), and the
@@ -91,13 +93,15 @@ pub(crate) fn yield_gil(py: Python<'_>) {
 /// measured, keeps the clock read to one per chunk, and costs a fast loop
 /// nothing it does not need.
 pub(crate) struct ChunkedYield {
-    /// The last release, or the loop's start; `None` while the loop cannot
-    /// reach a boundary, so a short call reads no clock at all.
+    /// The last release, or the loop's start; `None` when built via
+    /// [`Self::over`] for a loop that cannot reach a boundary, so a short
+    /// known-length call reads no clock at all.
     last: Option<Instant>,
 }
 
 impl ChunkedYield {
-    /// The cadence for a walk whose length is not known up front, armed now.
+    /// The cadence for a walk whose length is not known up front. Reads the
+    /// clock once at construction so elapsed time is tracked from loop start.
     pub(crate) fn new() -> Self {
         Self {
             last: Some(Instant::now()),
@@ -134,10 +138,10 @@ impl ChunkedYield {
 
 /// Item types accepted by [`slice_to_list`].
 ///
-/// Sealed to the two concrete item shapes the five callers marshal:
+/// Sealed to the two concrete item shapes its callers marshal:
 /// `usize` (`FoldedText.origins`, `FoldedText.origin_ends`) and
-/// `(usize, usize)` (`CompiledRegex.find_spans`, `grapheme_bounds`,
-/// `word_bounds`).
+/// `(usize, usize)` (`CompiledRegex.find_spans`, tuple-only `unfold_spans`,
+/// `grapheme_bounds`, `word_bounds`).
 pub(crate) trait SliceListItem: Copy {
     /// Per-call scratch carried from one item to the next, so a Python object
     /// the next item needs can be handed over instead of built twice.
@@ -233,13 +237,13 @@ impl SliceListItem for (usize, usize) {
 /// `GIL_YIELD_INTERVAL` (checked every `GIL_YIELD_CHUNK` items) on large
 /// lists and holding it released for `GIL_YIELD_DWELL`.
 ///
-/// Shared by `FoldedText.origins`, `FoldedText.origin_ends`,
-/// `CompiledRegex.find_spans`, `grapheme_bounds`, and `word_bounds`, so the
-/// chunking policy cannot drift across them. The list is allocated once at its
-/// final size instead of grown by repeated `append`, which is the difference
-/// between one item-buffer allocation and a run of list resize reallocations on
-/// the million-entry results these callers produce. The empty slice returns
-/// before the sized allocation and fill loop. `sentence_bounds` keeps its
+/// Shared by `FoldedText.origins`, `FoldedText.origin_ends`, tuple-only
+/// `unfold_spans`, `CompiledRegex.find_spans`, `grapheme_bounds`, and
+/// `word_bounds`, so the chunking policy cannot drift across them. The list is
+/// allocated once at its final size instead of grown by repeated `append`,
+/// which is the difference between one item-buffer allocation and a run of list
+/// resize reallocations on the million-entry results these callers produce. The
+/// empty slice returns before the sized allocation and fill loop. `sentence_bounds` keeps its
 /// plain `Vec` marshalling: sentences are far sparser than the families above,
 /// so its O(sentences) residue is proportionally smaller.
 ///
@@ -452,5 +456,70 @@ mod tests {
         assert!(ChunkedYield::over(0).last.is_none());
         assert!(ChunkedYield::over(GIL_YIELD_CHUNK).last.is_none());
         assert!(ChunkedYield::over(GIL_YIELD_CHUNK + 1).last.is_some());
+    }
+
+    #[test]
+    fn chunked_yield_at_resets_the_interval_after_releasing() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut cadence = ChunkedYield::new();
+            cadence.last = Some(Instant::now() - Duration::from_secs(1));
+            let before = Instant::now();
+            cadence.at(py, GIL_YIELD_CHUNK);
+            let reset = cadence.last.expect("release keeps the clock armed");
+            assert!(
+                reset >= before,
+                "at() must refresh last after yielding so subsequent boundaries wait a full interval"
+            );
+
+            // An immediate call at the next boundary must not yield again while
+            // still inside the refreshed interval. Guard with monotonic elapsed
+            // time after the call so an OS preemption past 7ms cannot flake it.
+            cadence.at(py, GIL_YIELD_CHUNK * 2);
+            if reset.elapsed() < GIL_YIELD_INTERVAL {
+                assert_eq!(cadence.last, Some(reset));
+            }
+
+            // Deterministic non-due check independent of wall elapsed time.
+            let future = Instant::now() + GIL_YIELD_INTERVAL;
+            cadence.last = Some(future);
+            cadence.at(py, GIL_YIELD_CHUNK * 3);
+            assert_eq!(cadence.last, Some(future));
+        });
+    }
+
+    #[test]
+    fn chunked_yield_dwell_stays_bounded_and_fast_walk_does_not_amplify_yields() {
+        // Pin the dwell-to-interval policy ratio deterministically: dwell stays
+        // non-zero (so a woken waiter can take the GIL), interval stays past
+        // CPython's 5ms default switch interval, and uncontended dwell overhead
+        // stays at or below 5% of the interval.
+        assert!(GIL_YIELD_DWELL > Duration::ZERO);
+        assert!(GIL_YIELD_INTERVAL > Duration::from_millis(5));
+        assert!(
+            GIL_YIELD_DWELL * 20 <= GIL_YIELD_INTERVAL,
+            "dwell ({GIL_YIELD_DWELL:?}) exceeds 5% of interval ({GIL_YIELD_INTERVAL:?})"
+        );
+
+        // A fast synthetic walk across 64 chunk boundaries completes in
+        // microseconds and must not trigger count-gated releases.
+        Python::initialize();
+        Python::attach(|py| {
+            let mut cadence = ChunkedYield::new();
+            let started = cadence.last.expect("new() arms the clock");
+            let mut resets = 0usize;
+            let mut prev = started;
+            for index in 0..(GIL_YIELD_CHUNK * 64) {
+                cadence.at(py, index);
+                let current = cadence.last.expect("clock remains armed");
+                if current != prev {
+                    resets += 1;
+                    prev = current;
+                }
+            }
+            if started.elapsed() < GIL_YIELD_INTERVAL {
+                assert_eq!(resets, 0, "fast walk yielded before interval elapsed");
+            }
+        });
     }
 }

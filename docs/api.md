@@ -10,11 +10,12 @@ heartbeat instead of feeding it (the inverted static pin in
 utf16's twin must). `unfold_spans` follows the detached-core model with
 GIL-yielding chunked marshalling: it validates and extracts caller spans under
 a 2,000,000-span ceiling (`ValueError` past the cap), runs the span mapping
-detached under `py.detach`, and yields the GIL across chunks on large input
-and output batches (and `FoldedText.origins` builds its fresh Python list in
-GIL-yielding chunks on multi-million-entry maps). The heartbeat cells
-in `tests/test_gil_release.py` cover the fold-family functions' native
-passes behaviorally.
+detached under `py.detach`, and releases the GIL once per ~7ms (sampled at
+4,096-item boundaries) on large input and output batches (and
+`FoldedText.origins` / `FoldedText.origin_ends` build their fresh Python lists
+with the same ~7ms / 4,096-item release cadence on large maps). The heartbeat
+cells in `tests/test_gil_release.py` cover the fold-family functions' native
+passes and `unfold_spans` behaviorally.
 Signatures below are the typed surface of
 `python/tors/__init__.pyi` (with public type aliases and `TypedDict`s
 defined in `python/tors/_types.py` and re-exported by both `tors` and

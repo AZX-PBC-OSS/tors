@@ -260,14 +260,47 @@ pub(crate) fn is_non_whitespace_segment(segment: &str) -> bool {
 /// is `White_Space`, so the `\t..=\r` range keeps VT and FF with the CR/LF
 /// pair. The exhaustive ASCII pin in the tests below holds the two spellings
 /// together.
-///
-/// `pub(crate)` because the pure-ASCII word fast path in
-/// [`crate::chunk_by_segment_impl::chunk_by_words`] filters segments on the
-/// same byte predicate: one definition, so the two spellings of "whitespace"
-/// cannot drift apart.
 #[inline]
-pub(crate) fn is_ascii_unicode_whitespace(b: u8) -> bool {
+fn is_ascii_unicode_whitespace(b: u8) -> bool {
     matches!(b, b'\t'..=b'\r' | b' ')
+}
+
+/// Streaming `(start, end)` spans of every non-whitespace UAX #29 word segment
+/// in pure-ASCII `text`.
+///
+/// Caller must ensure `text.is_ascii()`: byte offsets equal codepoint offsets
+/// 1:1 and every ASCII word boundary is already a grapheme-cluster boundary
+/// (WB3 matches GB3 on `\r\n`). Shared by [`non_whitespace_word_bounds`] and
+/// [`crate::chunk_by_segment_impl::chunk_by_words`] so the ASCII segment
+/// enumeration and whitespace filter have one definition and stay allocation-free.
+#[inline]
+pub(crate) fn ascii_non_whitespace_word_bounds(
+    text: &str,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    debug_assert!(text.is_ascii());
+    text.split_word_bound_indices()
+        .filter_map(|(byte_start, segment)| {
+            let bytes = segment.as_bytes();
+            bytes
+                .iter()
+                .any(|&b| !is_ascii_unicode_whitespace(b))
+                .then_some((byte_start, byte_start + bytes.len()))
+        })
+}
+
+/// Streaming `(start, end)` spans of every UAX #29 sentence segment in
+/// pure-ASCII `text`.
+///
+/// Caller must ensure `text.is_ascii()`: byte offsets equal codepoint offsets
+/// 1:1 and every ASCII sentence boundary is already a grapheme-cluster boundary
+/// (SB3 matches GB3 on `\r\n`). Shared by [`sentence_bounds`] and
+/// [`crate::chunk_by_segment_impl::chunk_by_sentences`] so the ASCII sentence
+/// enumeration has one definition and stays allocation-free.
+#[inline]
+pub(crate) fn ascii_sentence_bounds(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    debug_assert!(text.is_ascii());
+    text.split_sentence_bound_indices()
+        .map(|(byte_start, segment)| (byte_start, byte_start + segment.len()))
 }
 
 /// One UAX #29 segment's codepoint length and whether it carries at least
@@ -382,12 +415,7 @@ fn all_word_bounds(text: &str) -> Vec<(usize, usize)> {
 fn non_whitespace_word_bounds(text: &str) -> Vec<(usize, usize)> {
     let mut bounds = Vec::new();
     if text.is_ascii() {
-        for (byte_start, segment) in text.split_word_bound_indices() {
-            let bytes = segment.as_bytes();
-            if bytes.iter().any(|&b| !is_ascii_unicode_whitespace(b)) {
-                bounds.push((byte_start, byte_start + bytes.len()));
-            }
-        }
+        bounds.extend(ascii_non_whitespace_word_bounds(text));
         return bounds;
     }
     let mut cp_start = 0usize;
@@ -547,9 +575,7 @@ pub fn sentence_bounds(text: &str) -> Vec<(usize, usize)> {
         // One byte is one codepoint (and, as for words, every ASCII
         // sentence boundary is also a cluster boundary), so the byte span
         // is already the codepoint span and no conversion pass runs at all.
-        for (byte_start, segment) in text.split_sentence_bound_indices() {
-            bounds.push((byte_start, byte_start + segment.len()));
-        }
+        bounds.extend(ascii_sentence_bounds(text));
         return bounds;
     }
     let mut cp_start = 0usize;

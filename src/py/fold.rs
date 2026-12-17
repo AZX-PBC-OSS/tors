@@ -10,14 +10,15 @@
 //! Offset residue: `fold_with_offsets` marshals one `str` (or reuses the
 //! original) and stores the requested O(output) index vectors on the result.
 //! Each `.origins` / `.origin_ends` read builds a fresh Python list directly
-//! from the stored slice without cloning the Rust vector, yielding the GIL
-//! across chunks on multi-million-entry maps so concurrent threads stay
-//! responsive while the frozen object's internal map cannot be mutated.
+//! from the stored slice without cloning the Rust vector, releasing the GIL
+//! through the shared `ChunkedYield` cadence (once per ~7ms, sampled at
+//! 4,096-item boundaries) on large maps so concurrent threads stay responsive
+//! while the frozen object's internal map cannot be mutated.
 //! `unfold_spans` extracts caller spans under a data-scale cap, refuses a
 //! changed fold that was made without offsets (there is no map to answer with),
-//! maps every span in a detached Rust pass, and yields through the shared
-//! `ChunkedYield` cadence (once per ~7ms, not once per chunk) while it walks
-//! the argument spans and marshals the output list.
+//! maps every span in a detached Rust pass, and yields through the same
+//! `ChunkedYield` cadence while it walks the argument spans and marshals the
+//! output list.
 //!
 //! The fold's own argument and output refusals are `ValueError`s carrying the
 //! engine's shared `.kind` classification: `char_limit_exceeded` for a
@@ -451,6 +452,10 @@ pub fn unfold_spans(
     let mapped = py
         .detach(|| map_all_spans(&raw_bounds, chars, origins, origin_ends))
         .map_err(PyValueError::new_err)?;
+
+    if dicts.is_empty() {
+        return slice_to_list(py, &mapped);
+    }
 
     let out = PyList::empty(py);
     let mut cadence = ChunkedYield::over(mapped.len());

@@ -3549,6 +3549,40 @@ def test_fold_with_offsets_in_a_thread_keeps_the_event_loop_at_heartbeat_granula
     )
 
 
+def test_unfold_spans_large_batch_keeps_the_event_loop_responsive() -> None:
+    """``tors.unfold_spans`` validates and extracts spans under the GIL, maps
+    them under ``py.detach``, and constructs the output list under the GIL
+    (delegating tuple-only batches to ``slice_to_list`` so output tuples stay
+    untracked by the cyclic GC), releasing through the shared ``ChunkedYield``
+    cadence (once per ~7ms, sampled at 4,096-item boundaries, held for 100us)
+    during both the input walk and the output list build.
+
+    Uses a non-identity fold (``a\\u200b`` repeated 2,000,000 times ->
+    2,000,000 folded chars with a populated origin map) and 2,000,000 tuple
+    spans (the documented batch cap) so both walks cross ~488 chunk boundaries,
+    the wall clears the 10ms heartbeat ping floor cleanly (~125-145ms), and an
+    unyielded pass holds the GIL for the entire wall (failing both the 0.30
+    ratio budget and the 100ms ceiling). Measured on macOS/arm64 with the
+    assembled extension: worst gaps 14.5-25.8ms of 124-143ms walls
+    (0.12-0.18). The returned list is held across the measurement so
+    caller-side teardown is not charged to the next sample (the
+    ``grapheme_bounds`` / ``word_bounds`` list-marshalling pattern)."""
+    span_count = 2_000_000
+    folded = tors.fold_with_offsets("a\u200b" * span_count)
+    spans = [(index, index + 1) for index in range(span_count)]
+    held: list[list[object]] = []
+
+    def call() -> int:
+        mapped = tors.unfold_spans(folded, spans)
+        held.append(mapped)
+        return len(mapped)
+
+    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(call), samples=2))
+    assert len(held[0]) == span_count
+    assert held[0][0] == (0, 1)
+    assert held[0][-1] == (2 * (span_count - 1), 2 * (span_count - 1) + 1)
+
+
 _REDACTOR_UNIT = (
     "INFO deploy account=sk-12345678 accepted\n"
     "INFO poll health ok latency=12ms\n"

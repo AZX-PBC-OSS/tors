@@ -577,7 +577,8 @@ def min_wall_ms(
 ) -> float:
     """Min-of-``samples`` wall in milliseconds after ``warmup`` calls: the
     fastest of several draws approximates the uncontended cost, the suite's
-    standard load-fair measurement primitive."""
+    standard load-fair measurement primitive. Return values are discarded
+    inside the timed window, so caller-side teardown is included."""
     for _ in range(warmup):
         fn(*args)
     return _min_wall_seconds(lambda: fn(*args), samples) * 1000.0
@@ -639,7 +640,9 @@ def min_process_cpu_ms(
     ``time.process_time()`` sums user and system CPU across every thread in
     this OS process while excluding wall-clock sleep and descheduling, so it
     captures work offloaded to worker threads while remaining isolated from
-    other OS processes (including parallel pytest-xdist workers)."""
+    other OS processes (including parallel pytest-xdist workers). Unlike
+    ``min_thread_cpu_ms``, return values are discarded inside the timed
+    window, so caller-side teardown is included in the reading."""
     for _ in range(warmup):
         fn(*args)
     return _min_process_cpu_seconds(lambda: fn(*args), samples) * 1000.0
@@ -647,7 +650,8 @@ def min_process_cpu_ms(
 
 def _min_process_cpu_seconds(fn: Callable[[], object], samples: int) -> float:
     """Min-of-``samples`` process CPU time in seconds, no warmup: the shared
-    core of ``min_process_cpu_ms``."""
+    core of ``min_process_cpu_ms`` (return values are discarded inside the
+    timed window)."""
     best = float("inf")
     for _ in range(samples):
         started = time.process_time()
@@ -658,7 +662,8 @@ def _min_process_cpu_seconds(fn: Callable[[], object], samples: int) -> float:
 
 def _min_wall_seconds(fn: Callable[[], object], samples: int) -> float:
     """Min-of-``samples`` wall in seconds, no warmup: the shared core of
-    ``min_wall_ms`` and ``min_wall_pair_ms``."""
+    ``min_wall_ms`` and ``min_wall_pair_ms`` (return values are discarded
+    inside the timed window)."""
     best = float("inf")
     for _ in range(samples):
         started = time.monotonic()
@@ -694,7 +699,8 @@ def min_wall_pair_ms(
     like-for-like comparison that under-reports growth). Calibration feeds
     only the repeat counts, never the reported sample walls. Each returned
     wall is divided by its repeats, so callers compare per-call costs exactly
-    as in a separately measured pair."""
+    as in a separately measured pair. Return values are discarded inside the
+    timed window, so caller-side teardown is included."""
     small()
     large()
     small_s = _min_wall_seconds(small, 2)

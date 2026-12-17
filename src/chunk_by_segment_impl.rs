@@ -297,14 +297,8 @@ impl SegmentWindowChunker {
 pub fn chunk_by_words(text: &str, words_per_chunk: usize, overlap: usize) -> Vec<(usize, usize)> {
     let mut chunker = SegmentWindowChunker::new(words_per_chunk, overlap);
     if text.is_ascii() {
-        for (byte_start, segment) in text.split_word_bound_indices() {
-            let bytes = segment.as_bytes();
-            if bytes
-                .iter()
-                .any(|&b| !segmentation_impl::is_ascii_unicode_whitespace(b))
-            {
-                chunker.push_segment((byte_start, byte_start + bytes.len()));
-            }
+        for span in segmentation_impl::ascii_non_whitespace_word_bounds(text) {
+            chunker.push_segment(span);
         }
         return chunker.finish();
     }
@@ -350,8 +344,8 @@ pub fn chunk_by_sentences(
     if text.is_ascii() {
         // SB3 keeps `\r\n` together, the only grapheme join ASCII has, so
         // the byte spans are already cluster-aligned codepoint spans.
-        for (byte_start, segment) in text.split_sentence_bound_indices() {
-            chunker.push_segment((byte_start, byte_start + segment.len()));
+        for span in segmentation_impl::ascii_sentence_bounds(text) {
+            chunker.push_segment(span);
         }
         return chunker.finish();
     }

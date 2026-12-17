@@ -754,15 +754,15 @@ def test_grapheme_count_grows_linearly_with_the_input(corpus_kind: str) -> None:
 
 
 # The grapheme bounds' growth contract: the grapheme count's per-byte scan
-# plus the linear O(spans) tuple marshalling. Measured at 64 KiB -> 256 KiB
-# (~65k -> ~262k tuples, ~6.8 MiB -> ~27.3 MiB of Python objects after the
-# pre-allocated list's PyLong reuse) so both legs stay under the 32 MiB L3
-# cache while still exercising the 16 -> 64 GIL_YIELD_CHUNK marshalling
-# batches, and run through first_clean_ratio so transient co-tenant DRAM-bus
-# spikes do not masquerade as superlinear growth while a genuine quadratic
-# regression still fails every sample.
-_GRAPHEME_BOUNDS_SCAN_SMALL_KIB = 64
-_GRAPHEME_BOUNDS_SCAN_LARGE_KIB = 256
+# plus the linear O(spans) tuple marshalling. Measured at 128 KiB -> 512 KiB
+# (~131k -> ~524k tuples on prose, exercising 32 -> 128 GIL_YIELD_CHUNK
+# marshalling batches) with pre-allocated list construction, contiguous
+# PyLong endpoint reuse, and caller-side teardown excluded by
+# min_thread_cpu_ms. Run through first_clean_ratio so transient co-tenant
+# DRAM-bus spikes do not masquerade as superlinear growth while a genuine
+# quadratic or allocation regression still fails every sample.
+_GRAPHEME_BOUNDS_SCAN_SMALL_KIB = 128
+_GRAPHEME_BOUNDS_SCAN_LARGE_KIB = 512
 
 
 @pytest.mark.parametrize("corpus_kind", ["prose", "decomposed"])
@@ -772,12 +772,10 @@ def test_grapheme_bounds_grows_linearly_with_the_input(corpus_kind: str) -> None
     of the input, measured in the calling thread's CPU time (the count cell's
     gate and measurement method).
 
-    64 KiB -> 256 KiB (4x, the 6.25x allowance) exercises both the UAX #29
-    walk and multi-chunk ``slice_to_list`` marshalling (~65k -> ~262k
-    tuples, ~6.8 MiB -> ~27.3 MiB of Python objects after the pre-allocated
-    list's PyLong reuse) with both legs under the shared runner's 32 MiB L3
-    cache, while a per-cluster rescan measures ~15x (the red side is the
-    count cell's, the same gate on the same class). The marshalling is
+    128 KiB -> 512 KiB (4x, the 6.25x allowance) exercises both the UAX #29
+    walk and multi-chunk ``slice_to_list`` marshalling (~131k -> ~524k
+    tuples on prose), while a per-cluster rescan measures ~15x (the red side
+    is the count cell's, the same gate on the same class). The marshalling is
     O(spans) tuple construction, linear like the walk it follows, so a
     regression that beats either side shows up here; the per-span cost itself
     is the bench lane's (``benches/text.rs``)."""
