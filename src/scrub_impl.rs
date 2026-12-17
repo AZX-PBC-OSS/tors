@@ -4689,15 +4689,18 @@ fn list_exempt_element_spans(
                     frame,
                     &mut quote_cache,
                 );
-                i = if closed {
-                    closer + auth_frame_closer_len(frame)
-                } else if let Some(raw_quote) = desynced_at {
+                let closer_end = closer + auth_frame_closer_len(frame);
+                i = if closed && closer_end <= end {
+                    closer_end
+                } else if let Some(raw_quote) = desynced_at.filter(|&raw_quote| raw_quote < end) {
                     // Stepping past the escaped marker would open a plain
                     // frame at its quote, and that frame closes at this raw
                     // quote. Resume there directly instead of scanning the
                     // same malformed region once per escaped quote.
                     raw_quote + 1
                 } else {
+                    // A closer outside this span belongs to the following
+                    // record. It cannot hide a separator inside the list.
                     i + open_len
                 };
                 continue;

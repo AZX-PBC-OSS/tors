@@ -374,6 +374,212 @@ fn a_compiled_log_api_key_lane_masks_a_comma_ows_list() {
 }
 
 #[test]
+fn strict_auth_prefix_allowlist_does_not_exempt_later_list_elements() {
+    // A prefix exemption on the leading element of a bare comma-OWS list must
+    // not spare the elements after it, on the named lane and through the
+    // whole-log preset alike.
+    for spec in ["log:auth_headers_strict", "log:all"] {
+        for (prefixes, text, expected, masked) in [
+            (
+                json!(["CustomScheme public-"]),
+                "Authorization: CustomScheme public-a, secret-b",
+                "Authorization: CustomScheme public-a, ***",
+                "secret-b",
+            ),
+            (
+                json!(["CustomScheme public-"]),
+                "Authorization: CustomScheme public-a, token=secret",
+                "Authorization: CustomScheme public-a, ***",
+                "token=secret",
+            ),
+            (
+                json!(["public-"]),
+                "Authorization: public-a, secret-b",
+                "Authorization: public-a, ***",
+                "secret-b",
+            ),
+            // An astral scalar before the header occupies two UTF-16 units, so
+            // slicing with the reported offsets recovers the masked element.
+            (
+                json!(["CustomScheme public-"]),
+                "\u{1f510} Authorization: CustomScheme public-a, secret-b",
+                "\u{1f510} Authorization: CustomScheme public-a, ***",
+                "secret-b",
+            ),
+        ] {
+            let redactor = compiled(json!({"rules": [{
+                "kind": "builtin", "name": "auth", "builtin": spec,
+                "allow_prefixes": prefixes,
+            }]}));
+            assert_eq!(
+                redactor.scrub(text).expect("a scan"),
+                expected,
+                "{spec} {text:?}"
+            );
+            assert!(redactor.contains(text).expect("a scan"), "{spec} {text:?}");
+            let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+            assert_eq!(report["text"], expected, "{spec} {text:?}");
+            assert_eq!(report["counts"], json!({"auth": 1}), "{spec} {text:?}");
+            let reported = spans(&report);
+            assert_eq!(reported.len(), 1, "{spec} {text:?}");
+            assert_eq!(reported[0].2, "auth", "{spec} {text:?}");
+            assert_eq!(
+                js_slice(text, reported[0].0, reported[0].1),
+                masked,
+                "{spec} {text:?}"
+            );
+            assert_eq!(
+                spans(&parse_json(
+                    &redactor.find_spans_json(text, true).expect("a scan")
+                )),
+                reported,
+                "{spec} {text:?} reports one span list"
+            );
+            // The exemption and the masked elements are a fixed point.
+            assert_eq!(
+                redactor.scrub(expected).expect("a scan"),
+                expected,
+                "{spec}"
+            );
+            assert!(!redactor.contains(expected).expect("a scan"), "{spec}");
+            assert!(
+                spans(&parse_json(
+                    &redactor.find_spans_json(expected, true).expect("a scan")
+                ))
+                .is_empty(),
+                "{spec} {expected:?} is a fixed point"
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_auth_prefix_allowlist_judges_each_list_element() {
+    for spec in ["log:auth_headers_strict", "log:all"] {
+        let redactor = compiled(json!({"rules": [{
+            "kind": "builtin", "name": "auth", "builtin": spec,
+            "allow_prefixes": ["CustomScheme public-"],
+            "allow_exact": ["also-ok"],
+        }]}));
+        let text =
+            "Authorization: CustomScheme public-a, also-ok, secret-1, secret-2 request_id=abc";
+        let expected = "Authorization: CustomScheme public-a, also-ok, ***, *** request_id=abc";
+        assert_eq!(redactor.scrub(text).expect("a scan"), expected, "{spec}");
+        let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+        assert_eq!(report["counts"], json!({"auth": 2}), "{spec}");
+        let masked: Vec<String> = spans(&report)
+            .iter()
+            .map(|(start, end, _)| js_slice(text, *start, *end))
+            .collect();
+        assert_eq!(masked, ["secret-1", "secret-2"], "{spec}");
+        assert_eq!(
+            redactor.scrub(expected).expect("a scan"),
+            expected,
+            "{spec}"
+        );
+
+        // A compact comma and a quoted parameter's own commas are element
+        // boundaries the splitter respects.
+        let splitter = compiled(json!({"rules": [{
+            "kind": "builtin", "name": "auth", "builtin": spec,
+            "allow_prefixes": ["CustomScheme public-"],
+        }]}));
+        for (text, expected) in [
+            (
+                "Authorization: CustomScheme public-a,token=secret",
+                "Authorization: CustomScheme public-a,***",
+            ),
+            (
+                r#"Authorization: CustomScheme public-a,token="secret,with,commas",other=secret"#,
+                r#"Authorization: CustomScheme public-a,***,***"#,
+            ),
+            (
+                r"Authorization: CustomScheme public-a\,private, secret",
+                r"Authorization: CustomScheme public-a\,private, ***",
+            ),
+        ] {
+            assert_eq!(
+                splitter.scrub(text).expect("a scan"),
+                expected,
+                "{spec} {text:?}"
+            );
+            assert_eq!(
+                splitter.scrub(expected).expect("a scan"),
+                expected,
+                "{spec} {text:?} is a fixed point"
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_auth_allowlists_keep_atomic_credentials_whole() {
+    for spec in ["log:auth_headers_strict", "log:all"] {
+        let exempting = |prefixes: Value| {
+            compiled(json!({"rules": [{
+                "kind": "builtin", "name": "auth", "builtin": spec,
+                "allow_prefixes": prefixes,
+            }]}))
+        };
+
+        // A quoted value is one credential: it masks whole when the exemption
+        // does not match it, and an exemption that does match covers it whole
+        // instead of splitting at its quoted comma.
+        let quoted = r#"Authorization: CustomScheme "public-a, secret-b""#;
+        assert_eq!(
+            exempting(json!(["CustomScheme public-"]))
+                .scrub(quoted)
+                .expect("a scan"),
+            "Authorization: ***",
+            "{spec}"
+        );
+        for text in [
+            quoted,
+            r#"Authorization: CustomScheme "public-a", secret-b"#,
+        ] {
+            let redactor = exempting(json!([r#"CustomScheme "public-"#]));
+            assert_eq!(
+                redactor.scrub(text).expect("a scan"),
+                text,
+                "{spec} {text:?}"
+            );
+            assert!(!redactor.contains(text).expect("a scan"), "{spec} {text:?}");
+        }
+
+        // A `#auth-param` list is one structured credential, so an exemption
+        // that matches it covers the whole value and never takes it apart.
+        let params = "Authorization: CustomScheme public-a=1, secret-b=2";
+        assert_eq!(
+            exempting(json!(["CustomScheme public-"]))
+                .scrub(params)
+                .expect("a scan"),
+            params,
+            "{spec}"
+        );
+
+        // A whole-value exemption is atomic in both spellings, even when a
+        // prefix entry also matches.
+        let text = "Authorization: CustomScheme public-a, secret-b";
+        for prefixes in [json!([]), json!(["CustomScheme public-"])] {
+            let redactor = compiled(json!({"rules": [{
+                "kind": "builtin", "name": "auth", "builtin": spec,
+                "allow_exact": ["CustomScheme public-a, secret-b"],
+                "allow_prefixes": prefixes,
+            }]}));
+            assert_eq!(redactor.scrub(text).expect("a scan"), text, "{spec}");
+            assert!(!redactor.contains(text).expect("a scan"), "{spec}");
+            assert!(
+                spans(&parse_json(
+                    &redactor.find_spans_json(text, true).expect("a scan")
+                ))
+                .is_empty(),
+                "{spec} reports no span for a whole-value exemption"
+            );
+        }
+    }
+}
+
+#[test]
 fn kv_explicit_empty_name_lists_do_not_become_defaults() {
     let text = "/token=abc";
     let rule = |anchors: Value| {

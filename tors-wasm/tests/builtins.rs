@@ -780,7 +780,7 @@ fn log_scrub_masks_an_api_key_header_comma_ows_list() {
 }
 
 #[test]
-fn log_scrub_api_key_comma_ows_masking_stays_opt_in_and_leaves_the_strict_lane_alone() {
+fn log_scrub_api_key_comma_ows_masking_stays_opt_in_and_the_strict_lane_keeps_its_own_rule() {
     let list = "x-api-key: k1, k2 request_id=abc";
     for unselected in [None, Some("default")] {
         assert_eq!(
@@ -797,17 +797,16 @@ fn log_scrub_api_key_comma_ows_masking_stays_opt_in_and_leaves_the_strict_lane_a
         );
     }
 
-    // `auth_headers_strict` keeps its own comma rule byte for byte.
+    // `auth_headers_strict` keeps its own comma rule: a known scheme leaves
+    // the elements after its one credential, an unknown scheme owns its whole
+    // list, and a value holding no credential stays as it is.
     for (text, expected) in [
         (
             "Authorization: Bearer k1, k2",
             "Authorization: Bearer ***, k2",
         ),
-        (
-            "Authorization: CustomScheme k1, k2",
-            "Authorization: ***, k2",
-        ),
-        ("Authorization: ,,", "Authorization: ***,"),
+        ("Authorization: CustomScheme k1, k2", "Authorization: ***"),
+        ("Authorization: ,,", "Authorization: ,,"),
     ] {
         assert_eq!(
             core::scrub_log_text(text, Some(r#"["auth_headers_strict"]"#))
@@ -1219,6 +1218,392 @@ fn known_scheme_malformed_values_still_fail_closed() {
                 "{text} in {lane} is stable on a second call"
             );
         }
+    }
+}
+
+/// Asserts that `auth_headers_strict` masks `text` to `expected` and that the
+/// masked form is its own fixed point on a second call.
+#[track_caller]
+fn assert_strict_masks(text: &str, expected: &str) {
+    let rules = Some(r#"["auth_headers_strict"]"#);
+    let once = core::scrub_log_text(text, rules).expect("the binding accepts the rule name");
+    assert_eq!(once, expected, "{text:?}");
+    assert_eq!(
+        core::scrub_log_text(&once, rules).expect("the binding accepts the rule name"),
+        once,
+        "{text:?} is a fixed point"
+    );
+}
+
+#[test]
+fn bare_unknown_scheme_credentials_fail_closed() {
+    // A value no scheme vouches for is credential material, so it masks whole.
+    // An enclosing quote frame, a trailing logfmt field, a closer, a query
+    // boundary, and a record tail keep their own text.
+    for (text, expected) in [
+        ("Authorization: opaque_tok", "Authorization: ***"),
+        ("Authorization=opaque_tok", "Authorization=***"),
+        (
+            "Authorization=opaque_tok&next=1",
+            "Authorization=***&next=1",
+        ),
+        (
+            r#"{"authorization": "short_tok"}"#,
+            r#"{"authorization": "***"}"#,
+        ),
+        (
+            r#""authorization": "short_tok""#,
+            r#""authorization": "***""#,
+        ),
+        (
+            "Authorization: CustomScheme secret-value",
+            "Authorization: ***",
+        ),
+        ("Authorization: my_secret_token ***", "Authorization: ***"),
+        (
+            "Proxy-Authorization: opaque_tok",
+            "Proxy-Authorization: ***",
+        ),
+        ("proxy_authorization=opaque_tok", "proxy_authorization=***"),
+        // The disclosed tradeoff: an unrecognized scheme word is credential
+        // material, so prose behind the header name masks too.
+        ("authorization: granted", "authorization: ***"),
+        (
+            "curl -H 'Authorization: opaque_tok' https://x",
+            "curl -H 'Authorization: ***' https://x",
+        ),
+        // An unknown scheme's first `name=value` slot is credential material,
+        // so a bare `opaque_tok status=200` masks whole.
+        ("Authorization: opaque_tok status=200", "Authorization: ***"),
+        ("Authorization: opaque_tok status=500", "Authorization: ***"),
+        (
+            r#"{"msg": "failed Authorization: opaque_tok", "level": "INFO"}"#,
+            r#"{"msg": "failed Authorization: ***", "level": "INFO"}"#,
+        ),
+        // Every bare-value terminator leaves the following record alone.
+        (
+            "Authorization: opaque_tok, next=1",
+            "Authorization: ***, next=1",
+        ),
+        ("Authorization: opaque_tok)", "Authorization: ***)"),
+        (
+            "Authorization: opaque_tok\r\nNext: ok",
+            "Authorization: ***\r\nNext: ok",
+        ),
+        (
+            r"Authorization: opaque_tok\nNext: ok",
+            r"Authorization: ***\nNext: ok",
+        ),
+        (
+            "Authorization: opaque_tok&next=1",
+            "Authorization: ***&next=1",
+        ),
+        (
+            "Authorization: opaque_tok] next",
+            "Authorization: ***] next",
+        ),
+        (
+            "Authorization: opaque_tok status = 200",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: opaque_tok; next=1",
+            "Authorization: ***; next=1",
+        ),
+    ] {
+        assert_strict_masks(text, expected);
+    }
+}
+
+#[test]
+fn unknown_scheme_credential_lists_mask_whole() {
+    // An unknown scheme introduces one credential, so a comma-chained list
+    // belongs to it and masks whole while a later logfmt field survives. A
+    // value holding only separators has no credential to mask.
+    for (text, expected) in [
+        ("Authorization: CustomScheme k1, k2", "Authorization: ***"),
+        (
+            "Authorization: CustomScheme k1, token=secret",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme k1, status=200",
+            "Authorization: ***",
+        ),
+        (
+            r#"Authorization: CustomScheme k1, msg="ok""#,
+            "Authorization: ***",
+        ),
+        (
+            r#"Authorization: CustomScheme k1,msg="ok""#,
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme token=secret",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme token=secret abc==",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme k1, token=secret abc==",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization=CustomScheme k1, token=secret abc==&next=1",
+            "Authorization=***&next=1",
+        ),
+        (
+            r#"Authorization: CustomScheme token="secret" abc=="#,
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme token=secret status=200",
+            "Authorization: *** status=200",
+        ),
+        (
+            "Authorization: CustomScheme k1, status=200 request_id=abc",
+            "Authorization: *** request_id=abc",
+        ),
+        (
+            "Authorization: CustomScheme k1, k2 request_id=abc",
+            "Authorization: *** request_id=abc",
+        ),
+        ("Authorization: opaque_tok, k2", "Authorization: ***"),
+        (
+            "Authorization: ***, , k2 request_id=abc",
+            "Authorization: ***, , *** request_id=abc",
+        ),
+        // Unusual but valid `tchar` scheme words are schemes too.
+        ("Authorization: Custom! abcdef", "Authorization: ***"),
+        ("Authorization: 123 abcdef", "Authorization: ***"),
+        ("Authorization: + abcdef", "Authorization: ***"),
+        ("Authorization: ~ abcdef", "Authorization: ***"),
+        ("Authorization: ,,", "Authorization: ,,"),
+    ] {
+        assert_strict_masks(text, expected);
+    }
+}
+
+#[test]
+fn padded_token68_siblings_mask_on_both_header_lanes() {
+    // An empty or `=`-padding-shaped `name=` token is base64 credential
+    // material rather than a field, so it never terminates the value on any
+    // lane. The strict lane resolves its whole credential, and the api-key
+    // lane masks its whole comma-OWS list, across Authorization and x-api-key
+    // spellings.
+    for (lane, text, expected) in [
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: CustomScheme dXNlcjpwYXNz==",
+            "Authorization: ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: CustomScheme dXNlcjpwYXNz=",
+            "Authorization: ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: CustomScheme abc==",
+            "Authorization: ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: CustomScheme abc== (invalid)",
+            "Authorization: ***)",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: ) abc==",
+            "Authorization: ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: ) abc== status=200",
+            "Authorization: *** status=200",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: &abc==",
+            "Authorization: ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"Authorization: Bearer "unclosed abc=="#,
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"Authorization: Bearer "unclosed abc== status=200"#,
+            "Authorization: Bearer *** status=200",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Bearer abcdef123456)abc==",
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: *** abc==",
+            "Authorization: *** ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"Authorization: *** abc== msg="ok""#,
+            r#"Authorization: *** *** msg="ok""#,
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            "x-api-key: prefix abc==",
+            "x-api-key: ***",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            "x-api-key: prefix dXNlcjpwYXNz=",
+            "x-api-key: ***",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            "x-api-key: prefix abc== status=200",
+            "x-api-key: *** status=200",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            "x-api-key: prefix abc== status = 200",
+            "x-api-key: *** status = 200",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            "x-api-key: *** abc==",
+            "x-api-key: *** ***",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"x-api-key: *** abc== msg="ok""#,
+            r#"x-api-key: *** *** msg="ok""#,
+        ),
+    ] {
+        let once = core::scrub_log_text(text, Some(lane)).expect("the binding accepts the lane");
+        assert_eq!(once, expected, "{text:?} in {lane}");
+        assert_eq!(
+            core::scrub_log_text(&once, Some(lane)).expect("the binding accepts the lane"),
+            once,
+            "{text:?} in {lane} is a fixed point"
+        );
+    }
+}
+
+#[test]
+fn unknown_scheme_guards_keep_frames_anchors_and_prefixes() {
+    // The scheme scan excludes the quote and `&` bytes that frame an enclosing
+    // repro/JSON string or a flattened query field, never consumes an inline
+    // header or PEM anchor, and leaves a recognized anchor for its own lane.
+    // A preserved prefix is the already-redacted form rather than a scheme.
+    for (text, expected) in [
+        (
+            "Error('failed Authorization: opaque_tok' status=200)",
+            "Error('failed Authorization: ***' status=200)",
+        ),
+        ("Authorization: & status=200", "Authorization: & status=200"),
+        (
+            "Authorization=foo&bar token=secret",
+            "Authorization=***&bar token=secret",
+        ),
+        (
+            "Authorization: opaque_tok|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+            "Authorization: ***|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+        ),
+        (
+            "Authorization: opaque_tok Authorization=Bearer secret",
+            "Authorization: *** Authorization=Bearer ***",
+        ),
+        (
+            "Authorization: opaque_tok x-api-key=k1 k2",
+            "Authorization: *** x-api-key=k1 k2",
+        ),
+        (
+            "Authorization: CustomScheme access_token=secret",
+            "Authorization: *** access_token=secret",
+        ),
+        (
+            "Authorization: opaque_tok Cookie: sid=1",
+            "Authorization: *** Cookie: sid=1",
+        ),
+        (
+            "Authorization: *** status=200",
+            "Authorization: *** status=200",
+        ),
+        (
+            "Authorization: github~abc1234def56 status=200",
+            "Authorization: github~abc1234def56 status=200",
+        ),
+        // An empty recognized anchor keeps its boundary, while an empty
+        // non-anchor token is still credential material.
+        (
+            "Authorization: *** x-api-key=",
+            "Authorization: *** x-api-key=",
+        ),
+        (
+            "Authorization: opaque_tok x-api-key=",
+            "Authorization: *** x-api-key=",
+        ),
+        ("Authorization: *** abc=", "Authorization: *** ***"),
+        // A desynchronized quote owns its glued tail, while an outer JSON or
+        // repro quote still frames the record.
+        (
+            r#"Authorization: CustomScheme "secret""#,
+            "Authorization: ***",
+        ),
+        ("Authorization: CustomScheme )secret", "Authorization: ***"),
+        (
+            r#"Authorization: CustomScheme "a"secret"#,
+            "Authorization: ***",
+        ),
+        (
+            r#"Authorization: CustomScheme ""secret"#,
+            "Authorization: ***",
+        ),
+        (
+            r#"Authorization: CustomScheme ") "secret"#,
+            "Authorization: ***",
+        ),
+        (
+            r#"Authorization: CustomScheme """secret"#,
+            "Authorization: ***",
+        ),
+        (
+            r#"Authorization: CustomScheme "token=secret"#,
+            "Authorization: ***",
+        ),
+        (
+            r#"Authorization: CustomScheme "abc=="#,
+            "Authorization: ***",
+        ),
+        (
+            r#"Authorization: CustomScheme "a""secret"#,
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme token=a)secret",
+            "Authorization: ***",
+        ),
+        ("Authorization: CustomScheme abc&", "Authorization: ***&"),
+        (
+            r#"Authorization: CustomScheme token="a"&secret"#,
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme \"a\"|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+            "Authorization: ***|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+        ),
+        (
+            r#"{"msg": "failed Authorization: CustomScheme 'a'secret", "level": "INFO"}"#,
+            r#"{"msg": "failed Authorization: ***", "level": "INFO"}"#,
+        ),
+    ] {
+        assert_strict_masks(text, expected);
     }
 }
 

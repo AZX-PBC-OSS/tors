@@ -1371,6 +1371,21 @@ def test_frame_led_credentials_stay_atomic_under_a_matching_prefix_allowlist(
             "CustomScheme public-",
             r"Authorization: CustomScheme public-a\,private, ***",
         ),
+        (
+            'Authorization: CustomScheme public-"a, secret-b"',
+            "CustomScheme public-",
+            'Authorization: CustomScheme public-"a, ***"',
+        ),
+        (
+            'Authorization: CustomScheme public-"a, secret-b status=200 "',
+            "CustomScheme public-",
+            'Authorization: CustomScheme public-"a, *** status=200 "',
+        ),
+        (
+            r'Authorization: CustomScheme public-\"a, secret-b status=200 "',
+            "CustomScheme public-",
+            r'Authorization: CustomScheme public-\"a, *** status=200 "',
+        ),
     ],
     ids=[
         "compact-param",
@@ -1381,6 +1396,9 @@ def test_frame_led_credentials_stay_atomic_under_a_matching_prefix_allowlist(
         "scheme-less-quote-led-atomic",
         "scheme-less-closer-led-atomic",
         "escaped-comma",
+        "quote-closes-at-the-list-span",
+        "quote-closes-after-the-list-span",
+        "escaped-quote-desynchronizes-after-the-list-span",
     ],
 )
 def test_strict_auth_allowlist_preserves_list_boundaries(
