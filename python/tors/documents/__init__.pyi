@@ -109,9 +109,18 @@ class ColumnLayout:
     geometry shows, reported on both ``PageClassification.columns`` and
     ``PageLayout.columns`` (the native frozen pyclass exposed directly; ``==``
     is structural across all six fields). ``None``, never an instance, wherever
-    the detector cannot determine the structure: an indeterminate, rotated,
-    vertical-writing, degenerate, or below-evidence-floor page, and every
-    non-PDF ``page_layout`` row."""
+    the detector cannot determine the structure: a page rotation that is not a
+    quarter turn, a non-cardinal, mirrored, or vertically written body run,
+    overlapping orientation frames or more than one substantial orientation
+    frame, a sideways two-column flow, sub-floor or ambiguous gutters, a dense
+    multi-column prose grid, a table wider than sixteen columns, an ambiguous
+    wrapped alignment, non-finite or degenerate geometry, a page below the
+    evidence floor, and every non-PDF ``page_layout`` row. A page declared
+    ``/Rotate 90|180|270`` and a run at a cardinal content angle read in their
+    own upright frame, so ``gutter`` is always render-space x: a half-turned
+    page's gutter is mirrored into render x and its two column counts swap
+    sides, and a sideways page reads as one flow (``column_count == 1``, no
+    gutter)."""
     @property
     def column_count(self) -> int:
         """The number of text flows: ``1`` or ``2`` in this version."""
@@ -121,20 +130,24 @@ class ColumnLayout:
         exactly when ``column_count == 1``."""
     @property
     def left_line_count(self) -> int:
-        """The body rows of a single-column page, or the left-column rows of
-        a two-column page."""
+        """The body rows of a single-column page (including any full-width
+        heading or banner rows, and the rows of any minor orientation frame),
+        or the render-left rows of a two-column page."""
     @property
     def right_line_count(self) -> int:
-        """``0`` on a single-column page, or the right-column rows of a
-        two-column page."""
+        """``0`` on a single-column page, or the render-right rows of a
+        two-column page. On a half-turned page the reading-left column is
+        the render-right one, so the two counts are swapped while the
+        reading order still emits the reading-left column first."""
     @property
     def vertical_overlap_ratio(self) -> float | None:
         """How far the two columns' vertical extents overlap, clamped to
         ``[0.0, 1.0]``; ``None`` exactly when ``column_count == 1``."""
     @property
     def crossing_ratio(self) -> float | None:
-        """The share of the page's alphabetic scalars sitting on crossing
-        (banner) rows, ``[0.0, 1.0]``; ``None`` exactly when
+        """The share of the page's alphabetic scalars outside the two body
+        flows, including crossing rows, table bands, and minor orientation
+        frames, ``[0.0, 1.0]``; ``None`` exactly when
         ``column_count == 1``."""
 
 class PageClassification:
@@ -1248,10 +1261,15 @@ def pdf_extract(
     retains the finite 512 MiB read backstop. ``layout=`` orders each page's plain text
     and never touches ``markdown``: ``"raw"`` (the default) is pdf_oxide's
     own assembly, ``"visual"`` reads the page's detected text flows one at a
-    time (column, crossing-band, and paragraph-gap boundaries become block
-    breaks), and ``"paragraphs"`` adds canonical paragraph restoration on top
-    of that order. Both ordered modes fall back to ``"raw"`` byte for byte
-    where the page's layout cannot be determined. ``max_pages=`` is a
+    time (column, crossing-band, table-record, and paragraph-gap boundaries
+    become block breaks; a ``/Rotate 90|180|270`` page and a cardinal rotated
+    run read in their own upright frame, stacked blocks read band by band with
+    wrapped table cells rebuilt into whole records, and a disjoint rotated
+    frame reads as its own block: one strictly above the body first, a margin
+    stamp or a folio below after it), and ``"paragraphs"`` adds
+    canonical paragraph restoration on top of that order. Both ordered modes
+    fall back to ``"raw"`` byte for byte where the page's layout cannot be
+    determined. ``max_pages=`` is a
     pre-extraction ceiling on the
     document's page count: an over-limit call raises a plain ``ValueError``
     carrying ``.kind == "page_limit_exceeded"`` before any page content is

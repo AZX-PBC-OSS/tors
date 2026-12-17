@@ -4759,6 +4759,38 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_minor_frames_read_above_below_and_beside_the_body() {
+        let mut spans = single_column_body(8);
+        spans.push(turned_run(
+            "Page 1",
+            (300.0, 720.0, 40.0, BODY_FONT_PT),
+            90.0,
+        ));
+        spans.push(turned_run(
+            "Page 2",
+            (200.0, 580.0, 40.0, BODY_FONT_PT),
+            180.0,
+        ));
+        spans.push(turned_run("arXiv:2401", (580.0, 500.0, 60.0, 8.0), 270.0));
+
+        let analysis = analyze_page_spans(&LETTER, &spans)
+            .expect("several pairwise-disjoint minor frames still read");
+        assert_eq!(analysis.columns.column_count, 1);
+        assert_eq!(analysis.columns.left_line_count, 11);
+        assert_eq!(
+            analysis.visual_order,
+            vec![8, 0, 1, 2, 3, 4, 5, 6, 7, 9, 10],
+            "the frame above, then the body, then the lower folio and margin stamp"
+        );
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        let body = [BODY_LINE; 8].join("\n");
+        assert_eq!(
+            render_visual_page_text(&LETTER, &spans).as_deref(),
+            Some(format!("Page 1\n\n{body}\n\nPage 2\n\narXiv:2401").as_str())
+        );
+    }
+
+    #[test]
     fn overlapping_minor_frames_yield_no_layout() {
         let mut spans = single_column_body(8);
         // Both frames clear the body vertically, but their display boxes share

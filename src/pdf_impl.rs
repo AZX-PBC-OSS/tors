@@ -232,19 +232,35 @@ pub enum PdfTextLayout {
     #[default]
     Raw,
     /// Guarded visual reading order: the page's detected text flows read one at
-    /// a time, with column, crossing-band, and paragraph-gap boundaries as block
-    /// breaks, so verified two-column gutters (down to the 9 pt corridor floor)
-    /// and multi-span titles read cleanly without interleaving. A page whose
-    /// layout the detector cannot determine — including sub-floor or ambiguous
-    /// gutters — declines and falls back to [`Raw`](Self::Raw) byte-for-byte
-    /// rather than interleaving two columns, and no `/Link` action or URI is
-    /// ever read or rendered into the text.
+    /// a time, with column, crossing-band, table-record, and paragraph-gap
+    /// boundaries as block breaks, so verified two-column gutters (down to the
+    /// 9 pt corridor floor) and multi-span titles read cleanly without
+    /// interleaving. A page declared `/Rotate 90|180|270` and a run at a
+    /// cardinal content angle read in their own upright frame: the gutter is
+    /// always render-space x (a half-turned page's gutter is mirrored into
+    /// render x and its two column counts swap sides), a sideways page reads as
+    /// one flow, and a page of stacked blocks is read band by band with a
+    /// wrapped table cell rebuilt into the record it belongs to, its soft wraps
+    /// carried into the line. A disjoint rotated
+    /// frame (an upright folio, a sideways margin stamp) reads as its own
+    /// block: one strictly above the body reads before it, a margin stamp or
+    /// a folio below after it. A page whose layout the detector cannot determine (a
+    /// page rotation that is not a quarter turn, a non-cardinal, mirrored, or
+    /// vertically written body run, overlapping orientation frames or more than
+    /// one substantial orientation frame, a sideways two-column flow, sub-floor
+    /// or ambiguous gutters, a dense multi-column prose grid, a table wider than
+    /// sixteen columns, non-finite or degenerate geometry, a page below the
+    /// evidence floor, or an ambiguous wrapped alignment) declines and falls
+    /// back to [`Raw`](Self::Raw) byte-for-byte rather than guessing, and no
+    /// `/Link` action or URI is ever read or rendered into the text.
     Visual,
     /// Canonical plain-text paragraph restoration: [`Visual`](Self::Visual)'s
     /// reading order plus the paragraph breaks the page's own line geometry
-    /// supports — heading blocks, list items and their continuations, indented
-    /// first lines, and short lines that wrapped early — so wrapped prose keeps
-    /// its soft line breaks while gaining blank-line-separated blocks. Falls back to
+    /// supports (heading blocks, list items and their continuations, indented
+    /// first lines, and short lines that wrapped early), so wrapped prose keeps
+    /// its soft line breaks while gaining blank-line-separated blocks. Lines of
+    /// a rebuilt table record keep the record breaks visual mode chose and take
+    /// none of the prose rules. Falls back to
     /// [`Raw`](Self::Raw) byte-for-byte wherever [`Visual`](Self::Visual) does,
     /// and never reads a `/Link` action or URI into the text.
     Paragraphs,

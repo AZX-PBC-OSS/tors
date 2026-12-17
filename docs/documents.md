@@ -252,12 +252,23 @@ The rules in brief:
   An image-only page is an empty string, not an error; routing is the
   caller's decision. `layout=` orders each page's plain text and never
   touches the markdown: `"raw"` (the default) is pdf_oxide's own assembly,
-  `"visual"` reads the page's detected text flows one at a time — column,
-  crossing-band, and vertical-gap boundaries become block breaks, so a tight
-  gutter or a title split across runs cannot interleave two columns — and
+  `"visual"` reads the page's detected text flows one at a time. Column,
+  crossing-band, table-record, and vertical-gap boundaries become block
+  breaks, so a tight gutter or a title split across runs cannot interleave
+  two columns; a page declared `/Rotate 90|180|270` and a run at a cardinal
+  content angle read in their own upright frame (the gutter is always
+  render-space x, a half-turned page's gutter is mirrored into render x and
+  its two column counts swap sides, and a sideways page reads as one flow);
+  stacked blocks are read band by band, a
+  wrapped table cell is rebuilt into the record it belongs to with its soft
+  wraps carried into the line; and a disjoint rotated frame (an upright
+  folio, a sideways margin stamp) reads as its own block: one strictly above
+  the body reads before it, a margin stamp or a folio below after it.
   `"paragraphs"` adds canonical paragraph restoration on top of that order
   (heading blocks, list items and their continuations, indented first lines,
-  and short lines that wrapped early). Both ordered modes read a page's
+  and short lines that wrapped early, while lines of a rebuilt table record
+  keep the record breaks visual mode chose and take none of the prose rules).
+  Both ordered modes read a page's
   classified furniture last (a typed `/Artifact` header, footer, watermark,
   page number, or layout/background chrome, or a standalone margin page number)
   and keep a run the engine's running header/footer heuristic only guesses at
@@ -868,6 +879,44 @@ lines that repeat a digit-collapsed shape near the top or bottom of consecutive
 pages. Both `columns` and `visual_order` are `None`
 on every non-PDF row: text layout is PDF-only, and its absence there is
 stated, never fabricated as a single column.
+
+What the detector reads, and what it declines, on the PDF rows it serves:
+
+- **Rotated pages and runs.** A page declared `/Rotate 90|180|270` and a run
+  at a cardinal content angle (`0`, `90`, `180`, `270` degrees, snapped within
+  half a degree) are read in the run's own upright frame, not declined. The
+  `gutter` is always render-space x: on a half-turned (`180`) page the
+  two-column gutter is mirrored into render x and `left_line_count` /
+  `right_line_count` swap sides so they keep their render-left / render-right
+  meaning, while the reading order still emits the reading-left column first.
+  A sideways (`90`/`270`) page reads as one flow (`column_count = 1`,
+  `gutter = None`), tables included; a sideways two-column prose flow declines
+  rather than publishing a corridor along the wrong axis.
+- **Disjoint rotated frames.** A minor orientation frame beside the page's
+  body (a folio strictly above or below it, a sideways margin stamp strictly
+  left or right of it) reads as its own block in display order: a frame
+  strictly above the body reads before it, a margin stamp or a folio below
+  after it. A frame that overlaps the body or another frame in both x and y (a
+  rotated table header, an embedded chart label), or a page with more than
+  one substantial orientation frame, declines.
+- **Stacked tables and wrapped cells.** A page of stacked blocks (prose,
+  then a table, then a heading, then a wider table) is read band by band,
+  top to bottom, each band verified on its own terms; a secondary table is
+  no longer displaced by a two-column block above it. A table cell that
+  wraps onto several lines is rebuilt into the record it belongs to and
+  rendered with its soft wraps in the line, in both `layout="visual"` and
+  `layout="paragraphs"` (where a table record's lines keep the record breaks
+  visual mode chose and take none of the prose rules).
+- **Fail-closed declines.** `None` also answers: a page rotation that is not
+  a quarter turn; a non-furniture run at a non-cardinal angle, mirrored, or
+  vertically written; non-finite or degenerate geometry; a page below the
+  evidence floor; a dense multi-column prose grid; a row of more than
+  sixteen coarse columns; and a wrapped table whose alignment evidence is
+  ambiguous. Every decline falls back to `"raw"` byte for byte in the
+  ordered text modes, and `columns`/`visual_order` answer `None` together.
+  The public schemas are unchanged: six `ColumnLayout` fields, eight
+  `PageLayout` fields, and the `TextSpan.bbox` flattened-box warning above
+  still applies exactly as written.
 
 The office-row caveat, resolved at the entry level: an office unit's
 entry is its declared geometry with EMPTY `spans`/`lines`/`images` — the

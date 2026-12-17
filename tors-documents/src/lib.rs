@@ -335,10 +335,19 @@ pub fn pdf_classify(
 
 /// One page's structural column evidence: the text flows the page's geometry
 /// shows, as reported on both `PageClassification.columns` and
-/// `PageLayout.columns`. Those attributes are `None` — never an instance —
-/// on any page whose column structure the detector cannot determine
-/// (indeterminate, rotated, vertical-writing, degenerate, or below the
-/// evidence floor) and on every non-PDF row.
+/// `PageLayout.columns`. Those attributes are `None`, never an instance, on
+/// any page whose column structure the detector cannot determine
+/// (a page rotation that is not a quarter turn, a non-cardinal, mirrored, or
+/// vertically written body run, overlapping orientation frames or more than
+/// one substantial orientation frame, a sideways two-column flow, sub-floor or
+/// ambiguous gutters, a dense multi-column prose grid, a table wider than
+/// sixteen columns, an ambiguous wrapped alignment, non-finite or degenerate
+/// geometry, or a page below the evidence floor) and on every non-PDF row. A
+/// page declared `/Rotate 90|180|270` and a run at a cardinal content angle
+/// read in their own upright frame, so `gutter` is always render-space x: a
+/// half-turned page's gutter is mirrored into render x and its two column
+/// counts swap sides, and a sideways page reads as one flow (`column_count`
+/// 1, no gutter) instead of publishing a corridor along the wrong axis.
 ///
 /// Frozen read-only pyclass; `==` is structural across all six fields.
 #[pyclass(frozen, module = "_tors_documents")]
@@ -361,15 +370,18 @@ impl ColumnLayout {
         self.inner.gutter
     }
 
-    /// The body rows of a single-column page, or the left-column rows of a
-    /// two-column page.
+    /// The body rows of a single-column page (including any full-width
+    /// heading or banner rows, and the rows of any minor orientation frame),
+    /// or the render-left rows of a two-column page.
     #[getter]
     fn left_line_count(&self) -> usize {
         self.inner.left_line_count
     }
 
-    /// `0` on a single-column page, or the right-column rows of a two-column
-    /// page.
+    /// `0` on a single-column page, or the render-right rows of a two-column
+    /// page. On a half-turned page the reading-left column is the render-right
+    /// one, so the two counts are swapped while the reading order still emits
+    /// the reading-left column first.
     #[getter]
     fn right_line_count(&self) -> usize {
         self.inner.right_line_count
@@ -382,8 +394,9 @@ impl ColumnLayout {
         self.inner.vertical_overlap_ratio
     }
 
-    /// The share of the page's alphabetic scalars sitting on crossing (banner)
-    /// rows, `[0.0, 1.0]`: `None` exactly when `column_count == 1`.
+    /// The share of the page's alphabetic scalars outside the two body flows,
+    /// including crossing rows, table bands, and minor orientation frames,
+    /// `[0.0, 1.0]`: `None` exactly when `column_count == 1`.
     #[getter]
     fn crossing_ratio(&self) -> Option<f32> {
         self.inner.crossing_ratio
@@ -730,15 +743,30 @@ impl PdfClassification {
 /// `layout` chooses how each page's plain text is ordered, and never
 /// touches `markdown` (byte-identical across modes). `"raw"` (the default)
 /// is pdf_oxide's own assembly, byte-identical to every pre-existing call.
-/// `"visual"` reads the page's detected text flows one at a time — column,
-/// crossing-band, and paragraph-gap boundaries become block breaks — so
-/// verified two-column gutters (down to the 9 pt corridor floor) and titles
-/// split across runs read cleanly without interleaving. `"paragraphs"` is
+/// `"visual"` reads the page's detected text flows one at a time: column,
+/// crossing-band, table-record, and paragraph-gap boundaries become block
+/// breaks, so verified two-column gutters (down to the 9 pt corridor floor)
+/// and titles split across runs read cleanly without interleaving. A page
+/// declared `/Rotate 90|180|270` and a run at a cardinal content angle read
+/// in their own upright frame (a half-turned page's gutter is mirrored into
+/// render x and its two column counts swap sides; a sideways page reads as one
+/// flow), stacked blocks are read band by band, a wrapped table cell is rebuilt into
+/// the record it belongs to with its soft wraps carried into the line, and a
+/// disjoint rotated frame (an upright folio, a sideways margin stamp) reads
+/// as its own block: one strictly above the body reads before it, a margin
+/// stamp or a folio below after it. `"paragraphs"` is
 /// that reading order plus canonical paragraph restoration: heading blocks,
 /// list items and their continuations, indented first lines, and short lines
-/// that wrapped early become blank-line-separated blocks. Both ordered modes
+/// that wrapped early become blank-line-separated blocks, while lines of a
+/// rebuilt table record keep the record breaks visual mode chose and take no
+/// prose rules. Both ordered modes
 /// decline to `"raw"` byte for byte on a page whose layout cannot be
-/// determined (including sub-floor or ambiguous gutters), and no `/Link`
+/// determined (a non-quarter-turn page rotation, a non-cardinal, mirrored, or
+/// vertically written body run, overlapping orientation frames or more than
+/// one substantial orientation frame, a sideways two-column flow, sub-floor or
+/// ambiguous gutters, a dense multi-column prose grid, a table wider than
+/// sixteen columns, an ambiguous wrapped alignment, non-finite or degenerate
+/// geometry, or a page below the evidence floor), and no `/Link`
 /// action or URI is ever read into the text. A
 /// non-`str` value is a `TypeError` and a string outside the vocabulary a
 /// `ValueError`, both naming `layout`, raised under the GIL before any file
