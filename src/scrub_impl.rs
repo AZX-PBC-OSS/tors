@@ -184,30 +184,43 @@
 //!   scheme only (never `Token`/`Basic`); a horizontal-whitespace separator
 //!   only; and a value run of RFC 6750 §2.1 `b64token` bytes
 //!   (`[A-Za-z0-9._~+/-]+` plus its trailing `=*` padding) ending at end of
-//!   text, Python whitespace, or a structural closer
-//!   (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`, or a singly escaped `\"`/`\'`)
-//!   — deliberately NOT at `:`, because `:` terminates header and key-value
-//!   frames such as `Bearer access_token: secret` and
-//!   `Bearer Set-Cookie: sid=secret`, so admitting `:` would overwrite the key
-//!   or header name and suppress downstream `cookie_headers`, `oauth_tokens`,
-//!   and KV scrubbing. The run is a VALUE, never an assignment anchor: four
-//!   local guards keep the lane monotonic over `LOG_RULES_DEFAULT`, so
-//!   enabling it never re-exposes what the default chain scrubs. A spaced or
-//!   quoted `=`/`:` after the run marks a key/header frame the token must not
-//!   overwrite (`Bearer key = value`, `{"Bearer access_token": "secret"}`,
-//!   `\"Bearer access_token\": \"secret\"`). A reserved `=`-anchored
-//!   credential key followed by a value keeps its anchor, both standalone
-//!   (`Bearer password= mysecret`, `Bearer access_token= ***`) and as a
-//!   non-word-preceded suffix (`Bearer db.access_token= ...`,
-//!   `Bearer svc/password= ...`), reusing this module's
-//!   `OAUTH_KEY_NAMES`/`PARAM_NAMES` tables. A closing quote ends the
-//!   value only at a clean boundary; a matching opening frame also accepts
-//!   its enclosing outer quote (`\"Bearer dG9rZW4=\"` masks;
-//!   `WWW-Authenticate: Bearer realm="admin"`
-//!   keeps its parameters), an unframed quoted value whose leading space is
-//!   content is a KV pair (`Bearer realm=" admin"`), and a spaced quote after
-//!   the `=` is a spaced assignment (`Bearer realm= "admin"`). The disclosed
-//!   lexical boundary: an unframed `Bearer dG9rZW4=" next` reads as
+//!   text, Python whitespace, a structural closer (`,`, `;`, `'`, `"`, `)`,
+//!   `]`, `}`, `>`), one of the punctuation delimiters that terminate a
+//!   credential in prose (`!`, `?`, `#`, `&`, `|`), a literal escaped
+//!   whitespace spelling (`\n`, `\r`, `\t`), or a singly escaped `\"`/`\'`.
+//!   A direct `:` ends the run as well when it closes the phrase (end of
+//!   text, whitespace, or an escaped whitespace spelling follows it) and the
+//!   run is not itself a `key:` anchor: `Bearer host:8080`, `Bearer
+//!   https://example.com`, `Bearer user:pass`, and `Bearer key:"val"` keep
+//!   their colon as value content, while `Bearer Authorization: …`, `Bearer
+//!   Set-Cookie: …`, `Bearer x-api-key: …`, and `Bearer access_token: …` keep
+//!   their name so the downstream `cookie_headers`, `api_key_headers`,
+//!   `oauth_tokens`, and KV rules still mask the value behind it. A padded
+//!   run (`Bearer YWJjMTIz==:`) is never a key, so its colon needs no anchor
+//!   check. The run is a VALUE, never an assignment anchor: four local guards
+//!   keep the lane monotonic over `LOG_RULES_DEFAULT`, so enabling it never
+//!   re-exposes what the default chain scrubs. A spaced or quoted `=`/`:`
+//!   after the run marks a key/header frame the token must not overwrite
+//!   (`Bearer key = value`, `{"Bearer access_token": "secret"}`,
+//!   `\"Bearer access_token\": \"secret\"`); only a delimiter separated from
+//!   the run by whitespace or a quote counts, so a direct one stays the
+//!   boundary rule's call. A reserved `=`- or `:`-anchored credential name
+//!   followed by a value keeps its anchor, both standalone (`Bearer
+//!   password= mysecret`, `Bearer x-api-key=!secret`, `Bearer access_token=
+//!   ***`) and as a boundary-clean suffix (`Bearer db.access_token= ...`,
+//!   `Bearer svc/password= ...`), reusing this module's `OAUTH_KEY_NAMES`,
+//!   `PARAM_NAMES`, `AUTH_HEADER_NAMES`, `COOKIE_HEADER_NAMES`, and
+//!   `API_KEY_HEADER_NAMES` tables. A closing quote ends the value only at a
+//!   clean boundary; inside
+//!   a frame that matches the quote the scheme opened, a punctuation
+//!   delimiter and an escaped whitespace spelling end it too, and the
+//!   enclosing outer quote (`\"Bearer dG9rZW4=\"` masks;
+//!   `WWW-Authenticate: Bearer realm="admin"` keeps its parameters). An
+//!   unframed quoted value whose leading space is content is a KV pair
+//!   (`Bearer realm=" admin"`), while an unframed challenge parameter stays
+//!   whole (`Bearer realm="#1"`, `Bearer realm="!admin"`), and a spaced quote
+//!   after the `=` is a spaced assignment (`Bearer realm= "admin"`). The
+//!   disclosed lexical boundary: an unframed `Bearer dG9rZW4=" next` reads as
 //!   `key="value"` and stays, while `"Bearer dG9rZW4=" next`,
 //!   `curl -H 'Bearer dG9rZW4=' https://x`, and
 //!   `{"msg": "failed Bearer dG9rZW4="}` mask cleanly. The run
@@ -2798,25 +2811,54 @@ fn is_b64token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
 }
 
+/// Whether the byte at `pos` opens a literal escaped whitespace spelling:
+/// `\n`, `\r`, or `\t`, the way a flattened repr or JSON dump carries a line
+/// break or a tab. Only those three letters count, never a general `\`, so a
+/// Windows path or a regex escape does not become a delimiter.
+fn is_escaped_whitespace_at(bytes: &[u8], pos: usize) -> bool {
+    bytes.get(pos) == Some(&b'\\') && matches!(bytes.get(pos + 1), Some(b'n' | b'r' | b't'))
+}
+
 /// The clean right boundary a `bare_bearer` token run must end at: end of
-/// text, Python whitespace, or a structural closer. A plain quote is already
-/// in the closer set; a singly escaped `\"`/`\'` is not, so the scanner
-/// consults [`quote_frame_at`] first and the closing-quote guards judge
-/// that case. Deliberately NOT `:` — it
-/// terminates header and key-value frames such as `Bearer access_token: secret`
-/// and `Bearer Set-Cookie: sid=secret`, so admitting `:` would overwrite the
-/// key/header name and suppress downstream `cookie_headers` / `oauth_tokens` /
-/// KV scrubbing.
+/// text, Python whitespace, a structural closer, one of the punctuation
+/// delimiters that terminate a credential in prose (`!`, `?`, `#`, `&`, `|`),
+/// or a literal escaped whitespace spelling. A plain quote is already in the
+/// closer set; a singly escaped `\"`/`\'` is not, so the scanner consults
+/// [`quote_frame_at`] first and the closing-quote guards judge that case. A
+/// direct `:` is judged separately by [`is_bare_bearer_colon_terminator`],
+/// because it also opens key and header frames that must keep their name.
+///
 /// `end` is a char boundary by construction: the caller's byte walk only ever
 /// steps over ASCII `b64token` bytes, so it stops on an ASCII byte, on the
 /// lead byte of a multi-byte char, or at end of text.
 fn is_bare_bearer_right_boundary(text: &str, end: usize) -> bool {
+    if is_escaped_whitespace_at(text.as_bytes(), end) {
+        return true;
+    }
     match text[end..].chars().next() {
         None => true,
         Some(c) => {
-            is_python_space(c) || matches!(c, ',' | ';' | '\'' | '"' | ')' | ']' | '}' | '>')
+            is_python_space(c)
+                || matches!(
+                    c,
+                    ',' | ';' | '\'' | '"' | ')' | ']' | '}' | '>' | '!' | '?' | '#' | '&' | '|'
+                )
         }
     }
+}
+
+/// Whether a direct `:` at `end` closes the phrase: end of text, Python
+/// whitespace, or a literal escaped whitespace spelling follows it. A colon
+/// surrounded by token material (`Bearer host:8080`, `Bearer
+/// https://example.com`, `Bearer user:pass`, `Bearer key:"val"`) belongs to
+/// the value and stays rejected.
+fn is_bare_bearer_colon_terminator(text: &str, end: usize) -> bool {
+    let after = end + 1;
+    let terminates = match text[after..].chars().next() {
+        None => true,
+        Some(c) => is_python_space(c),
+    };
+    terminates || is_escaped_whitespace_at(text.as_bytes(), after)
 }
 
 /// The shortest token the `bare_bearer` STRONG shape accepts: below it the
@@ -2859,27 +2901,58 @@ fn is_bare_bearer_token(token: &[u8], upper_b_scheme: bool) -> bool {
     strong || hyphenated
 }
 
+/// Whether `key` equals or ends with one of `names` (ASCII case-insensitively)
+/// at a `boundary`-clean left edge. One suffix test serves both bare-Bearer
+/// anchor guards: their tables differ, but a name that is the tail of a longer
+/// one is only an anchor when the boundary rule of the lane that owns the name
+/// admits it.
+fn ends_with_reserved_name(key: &[u8], names: &[&str], boundary: HeaderBoundary) -> bool {
+    names.iter().any(|name| {
+        let n = name.len();
+        key.len() >= n
+            && key[key.len() - n..].eq_ignore_ascii_case(name.as_bytes())
+            && boundary.admits(key, key.len() - n)
+    })
+}
+
 /// Whether `key` equals or ends with one of the module's canonical
-/// `=`-anchored credential key names (ASCII case-insensitively) at a
-/// non-ASCII-word left boundary, matching `mask_oauth_tokens_edits` and
-/// `mask_conninfo_creds_edits`. Overwriting such an anchor with `***` would
-/// stop those passes from scrubbing the value behind it.
+/// `=`-anchored credential key names (ASCII case-insensitively) at the left
+/// boundary the lane that scrubs the value keeps: the OAuth and query
+/// parameter names under the word-byte rule, and the auth and API-key header
+/// names under the shared header-name rule (so `Bearer x-api-key=!secret` and
+/// `Bearer api_key= secret` keep their anchor for `api_key_headers`).
+/// Overwriting such an anchor with `***` would stop those passes from
+/// scrubbing the value behind it.
 fn is_bare_bearer_reserved_eq_key(key: &[u8]) -> bool {
-    OAUTH_KEY_NAMES
-        .iter()
-        .chain(PARAM_NAMES.iter())
-        .any(|name| {
-            let n = name.len();
-            key.len() >= n
-                && key[key.len() - n..].eq_ignore_ascii_case(name.as_bytes())
-                && (key.len() == n || !is_ascii_word_byte(key[key.len() - n - 1]))
-        })
+    ends_with_reserved_name(key, &OAUTH_KEY_NAMES, HeaderBoundary::WordByte)
+        || ends_with_reserved_name(key, &PARAM_NAMES, HeaderBoundary::WordByte)
+        || ends_with_reserved_name(key, &AUTH_HEADER_NAMES, HeaderBoundary::HeaderName)
+        || ends_with_reserved_name(key, &API_KEY_HEADER_NAMES, HeaderBoundary::HeaderName)
+}
+
+/// Whether `key` is the name of a `key:` frame the bare-Bearer token must not
+/// overwrite. Only the four colon-anchored tables are here, each behind the
+/// left boundary the lane that scans it keeps: `authorization` and the OAuth
+/// key names under the word-byte rule (so `x-proxy-authorization:` is spared
+/// while `x-proxy_authorization:` is not), and the auth, cookie, and API-key
+/// header names under the shared header-name rule. The query-parameter table
+/// is deliberately absent: its two- and three-letter names would spare a real
+/// base64 token ending in `/pw` or `-key`.
+fn is_bare_bearer_reserved_colon_key(key: &[u8]) -> bool {
+    ends_with_reserved_name(key, &["authorization"], HeaderBoundary::WordByte)
+        || ends_with_reserved_name(key, &OAUTH_KEY_NAMES, HeaderBoundary::WordByte)
+        || ends_with_reserved_name(key, &AUTH_HEADER_NAMES, HeaderBoundary::HeaderName)
+        || ends_with_reserved_name(key, &COOKIE_HEADER_NAMES, HeaderBoundary::HeaderName)
+        || ends_with_reserved_name(key, &API_KEY_HEADER_NAMES, HeaderBoundary::HeaderName)
 }
 
 /// Whether the text just past a closing quote ends the value cleanly: end of
-/// text, Python whitespace, or a non-quote structural closer. When the frame
-/// matches the quote the scheme opened, the enclosing outer quote
-/// (`'"Bearer token"'`, `"\"Bearer token\""`) is a clean end too.
+/// text, Python whitespace, or a non-quote structural closer. Inside a frame
+/// that matches the quote the scheme opened, a punctuation delimiter, a
+/// literal escaped whitespace spelling, and the enclosing outer quote
+/// (`'"Bearer token"'`, `"\"Bearer token\""`) are clean ends too. The frame
+/// gate is what keeps an unframed challenge parameter (`WWW-Authenticate:
+/// Bearer realm="#1"`) intact.
 fn is_bare_bearer_post_quote_boundary(
     text: &str,
     after_quote: usize,
@@ -2894,6 +2967,11 @@ fn is_bare_bearer_post_quote_boundary(
     }
     if !frame_matches {
         return false;
+    }
+    if matches!(c, '!' | '?' | '#' | '&' | '|')
+        || is_escaped_whitespace_at(text.as_bytes(), after_quote)
+    {
+        return true;
     }
     match close_quote {
         QuoteFrame::Escaped(_) => matches!(c, '"' | '\''),
@@ -2984,19 +3062,25 @@ fn bare_bearer_shaped_value(
     }
     let pad_len = end - pad_start;
     // The right boundary: a quote starting here is a candidate frame, checked
-    // by the guards below; anything else must be a clean end (EOF, Python
-    // whitespace, a structural closer). `:` stays out for the reason the
-    // boundary helper documents.
+    // by the guards below; a direct `:` is a phrase terminator only when it
+    // really closes the phrase and the run is not itself a `key:` anchor;
+    // anything else must be a clean end (EOF, Python whitespace, a structural
+    // closer, a punctuation delimiter, or a literal escaped whitespace
+    // spelling).
     let quote_at_end = quote_frame_at(bytes, end);
-    if quote_at_end.is_none() && !is_bare_bearer_right_boundary(text, end) {
+    let colon_ends_phrase = bytes.get(end) == Some(&b':')
+        && is_bare_bearer_colon_terminator(text, end)
+        && (pad_len > 0 || !is_bare_bearer_reserved_colon_key(&bytes[start..pad_start]));
+    if quote_at_end.is_none() && !colon_ends_phrase && !is_bare_bearer_right_boundary(text, end) {
         return None;
     }
     // Guard 1: a spaced or quoted `=`/`:` after the run is a key/header frame
     // (`Bearer key = value`, `{"Bearer access_token": "secret"}`), so the run
-    // is an assignment anchor and must keep it.
+    // is an assignment anchor and must keep it. A direct delimiter at `end` is
+    // the boundary rule's call, never this guard's.
     let after_hspace = skip_hspace(bytes, end);
     let after_opt_quote = skip_hspace(bytes, skip_quote_frame(bytes, after_hspace));
-    if matches!(bytes.get(after_opt_quote), Some(b'=' | b':')) {
+    if after_opt_quote > end && matches!(bytes.get(after_opt_quote), Some(b'=' | b':')) {
         return None;
     }
     // Guard 2: a reserved `=`-anchored credential key stays an anchor, so the
@@ -9304,8 +9388,8 @@ mod tests {
             "Basic ab1234",
             // Horizontal whitespace only: a newline is not a separator.
             "Bearer\nab1234",
-            // A non-clean `:` right boundary (header/KV frames whose key name
-            // must survive for downstream rules).
+            // A reserved `key:` anchor whose name must survive for the
+            // downstream rules.
             "Bearer Authorization: Bearer short",
             "Bearer access_token: secret123",
             "Bearer Set-Cookie: sid=secret123",
@@ -9331,6 +9415,189 @@ mod tests {
                 LogRule::BareBearer.spans(text).is_empty(),
                 "expected no spans for {text:?}"
             );
+        }
+    }
+
+    #[test]
+    fn bare_bearer_masks_punctuation_and_escaped_whitespace_delimited_tokens() {
+        // Every delimiter this lane admits after the run: the value masks
+        // whole, the delimiter stays, and neither shape keeps any of the
+        // secret. The first three rows are the reported shapes and the fourth
+        // is the query-string one, whose `?auth=` value the query pass then
+        // masks once the surviving `Bearer` keyword stops hiding it.
+        for (text, want) in [
+            (
+                "upstream said Bearer abc123secret: token expired",
+                "upstream said Bearer ***: token expired",
+            ),
+            ("retry with Bearer abc123secret!", "retry with Bearer ***!"),
+            ("Bearer abc123secret#", "Bearer ***#"),
+            (
+                "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+                "callback url=https://api.test/cb?auth=Bearer ***&",
+            ),
+            ("Bearer abc123secret?", "Bearer ***?"),
+            ("Bearer abc123secret|", "Bearer ***|"),
+            ("Bearer abc123secret!", "Bearer ***!"),
+            ("Bearer abc123secret&next=1", "Bearer ***&next=1"),
+            // A direct `:` ends the phrase before end of text, whitespace, or
+            // a literal escaped whitespace spelling.
+            ("Bearer abc123secret:", "Bearer ***:"),
+            ("Bearer abc123secret: ", "Bearer ***: "),
+            ("Bearer abc123secret:\t", "Bearer ***:\t"),
+            ("Bearer abc123secret:\n", "Bearer ***:\n"),
+            ("Bearer abc123secret:\\n", "Bearer ***:\\n"),
+            ("Bearer abc123secret\\n", "Bearer ***\\n"),
+            ("Bearer abc123secret\\r", "Bearer ***\\r"),
+            ("Bearer abc123secret\\t", "Bearer ***\\t"),
+            // A padded run is never a key anchor, so its colon needs no
+            // reserved-name check.
+            ("Bearer YWJjMTIz==:", "Bearer ***:"),
+            ("Bearer YWJjMTIz==: expired", "Bearer ***: expired"),
+            ("Bearer YWJjMTIz==!", "Bearer ***!"),
+            ("Bearer abc123secret!!", "Bearer ***!!"),
+            // Framed quotes carry the same delimiters: a plain closer needs no
+            // guard, an escaped one is admitted inside its matching frame.
+            ("\"Bearer abc123secret\"!", "\"Bearer ***\"!"),
+            ("\"Bearer abc123secret\"&k=v", "\"Bearer ***\"&k=v"),
+            ("'Bearer abc123secret'#frag", "'Bearer ***'#frag"),
+            ("\\\"Bearer abc123secret\\\"\\n", "\\\"Bearer ***\\\"\\n"),
+            (
+                "{\"msg\": \"retry with Bearer abc123secret!\"}",
+                "{\"msg\": \"retry with Bearer ***!\"}",
+            ),
+        ] {
+            for shape in [RuleSet::BARE_BEARER, RuleSet::BARE_BEARER_STRICT] {
+                let out = scrub(text, shape);
+                assert_eq!(out, want, "{text:?} under {shape:?}");
+                assert!(
+                    !out.contains("abc123secret") && !out.contains("YWJjMTIz"),
+                    "{text:?} leaked under {shape:?}: {out:?}"
+                );
+                assert_eq!(
+                    scrub(&out, shape),
+                    out,
+                    "{text:?} is a one-round fixed point"
+                );
+                assert_eq!(
+                    scrub_log_text_once(text, shape),
+                    want,
+                    "{text:?} is a one-round value"
+                );
+            }
+            let all_out = scrub(text, RuleSet::ALL);
+            assert!(
+                !all_out.contains("abc123secret") && !all_out.contains("YWJjMTIz"),
+                "{text:?} leaked under RuleSet::ALL: {all_out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_bearer_reported_shapes_mask_exactly_under_all_rules() {
+        for (text, want) in [
+            (
+                "upstream said Bearer abc123secret: token expired",
+                "upstream said Bearer ***: token expired",
+            ),
+            ("retry with Bearer abc123secret!", "retry with Bearer ***!"),
+            ("Bearer abc123secret#", "Bearer ***#"),
+            (
+                "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+                "callback url=https://api.test/cb?auth=*** ***&",
+            ),
+        ] {
+            let out = scrub(text, RuleSet::ALL);
+            assert_eq!(out, want, "{text:?}");
+            assert!(!out.contains("abc123secret"), "{text:?} leaked: {out:?}");
+        }
+    }
+
+    #[test]
+    fn bare_bearer_punctuation_keeps_urls_key_frames_and_challenges_whole() {
+        // The widened boundary must not turn token material, a reserved
+        // `key:` anchor, or an unframed challenge parameter into a credential.
+        for text in [
+            // A colon inside token material is value content.
+            "Bearer host123:8080",
+            "Bearer https123://example.com",
+            "Bearer user123:pass",
+            "Bearer key123:\"val\"",
+            "Bearer abc123secret:expired",
+            "{\"msg\":\"Bearer abc123secret:\"}",
+            // Reserved `key:` anchors keep their name for the downstream rules.
+            "Bearer Authorization: secret",
+            "Bearer proxy_authorization: secret",
+            "Bearer x-proxy-authorization: secret",
+            "Bearer my-proxy-authorization: secret",
+            "Bearer Set-Cookie: sid=secret",
+            "Bearer x-api-key: secret",
+            "Bearer access_token: secret",
+            // Bytes this lane still rejects: an email, percent-encoding, a
+            // pre-masked value, function/indexing/template syntax, a
+            // backtick, and a general backslash.
+            "Bearer abc123secret@example.com",
+            "Bearer abc123secret%20bar",
+            "Bearer ab1234***",
+            "Bearer abc123secret(x)",
+            "Bearer abc123secret[0]",
+            "Bearer abc123secret{obj}",
+            "Bearer abc123secret<tag>",
+            "Bearer abc123secret$var",
+            "Bearer abc123secret^caret",
+            "Bearer realm=`cmd`",
+            "Bearer abc123secret\\q",
+            // An unframed challenge parameter keeps its quote and delimiters.
+            "Bearer realm=\"!admin\"",
+            "Bearer realm=\"#1\"",
+            "Bearer realm=\"&all\"",
+            "Bearer realm=\"\\nval\"",
+            // New post-quote delimiters still require a matching opening frame.
+            "Bearer abc123secret\\\"!",
+            "\\\"Bearer abc123secret\\'\\n",
+        ] {
+            for shape in [RuleSet::BARE_BEARER, RuleSet::BARE_BEARER_STRICT] {
+                assert_eq!(scrub(text, shape), text, "{text:?} under {shape:?}");
+                assert!(
+                    LogRule::BareBearer.spans(text).is_empty(),
+                    "expected no spans for {text:?}"
+                );
+            }
+        }
+        // An underscore blocks the word-byte rule, so these names are not
+        // anchors: the run is a credential and the colon closes its phrase.
+        for (text, want) in [
+            ("Bearer x-proxy_authorization: secret", "Bearer ***: secret"),
+            ("Bearer my_authorization: secret", "Bearer ***: secret"),
+        ] {
+            assert_eq!(scrub(text, RuleSet::BARE_BEARER), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn bare_bearer_punctuation_stays_monotonic_and_preserves_correlation_tokens() {
+        // Admitting `!`/`?`/`#`/`|` must not regress the header names whose
+        // `=`-anchored values `api_key_headers` and `auth_headers` scrub.
+        for (text, want) in [
+            ("Bearer x-api-key=!secret", "Bearer x-api-key=***"),
+            ("Bearer api_key= secret", "Bearer api_key= ***"),
+            ("Bearer authorization= secret", "Bearer authorization= ***"),
+            ("Bearer password=!secret", "Bearer password=***"),
+            ("Bearer x_goog_api_key=!secret", "Bearer x_goog_api_key=***"),
+        ] {
+            let out = scrub(text, RuleSet::ALL);
+            assert_eq!(out, want, "{text:?}");
+            assert!(!out.contains("secret"), "{text:?} leaked: {out:?}");
+        }
+        // A composed correlation token is already the redacted form, so the
+        // bare lanes leave it while the wider `auth_headers` arm in
+        // `LOG_RULES_ALL` masks the whole value.
+        for token in ["AKIA~d46f248e6407!", "AKIA~d46f248e6407&"] {
+            let text = format!("Bearer {token}");
+            for shape in [RuleSet::BARE_BEARER, RuleSet::BARE_BEARER_STRICT] {
+                assert_eq!(scrub(&text, shape), text, "{text:?} under {shape:?}");
+            }
+            assert_eq!(scrub(&text, RuleSet::ALL), "Bearer ***", "{text:?}");
         }
     }
 

@@ -47,11 +47,14 @@ pairing discipline ``secret_tokens`` below carries). The opt-in
 ``auth_headers_strict`` lanes combine with
 ``auth_headers`` in that same pass: each selected grammar scans the input
 independently (``bare_bearer`` matching a token-shaped ``Bearer <token>`` run:
-RFC 6750 §2.1 ``b64token``, a clean right boundary excluding ``:``, the four
-assignment-anchor/quote-frame guards that keep a key or header frame intact,
-and the strong ``len >= 6`` or uppercase-``B`` hyphenated ``len >= 8`` shape
-guard; ``bare_bearer_strict`` the same run with a ``len >= 6`` plus one
-alphanumeric predicate; ``auth_headers_extended`` matching ``Authorization`` and
+RFC 6750 §2.1 ``b64token``, a right boundary of end of text, Python
+whitespace, a structural closer, a punctuation delimiter (``! ? # & |``), a
+literal escaped whitespace spelling, or a direct ``:`` that closes the phrase
+outside a reserved ``key:`` anchor, the four assignment-anchor/quote-frame
+guards that keep a key or header frame intact, and the strong ``len >= 6`` or
+uppercase-``B`` hyphenated ``len >= 8`` shape guard; ``bare_bearer_strict`` the
+same run with a ``len >= 6`` plus one alphanumeric predicate;
+``auth_headers_extended`` matching ``Authorization`` and
 ``Proxy-Authorization`` under the closed ``AUTH_HEADER_SCHEMES`` table and
 structural
 ``#auth-param`` / opaque-token value grammar across all four frames;
@@ -872,7 +875,7 @@ _CORPUS: list[str] = [
     "Token ghp_0123456789abcdef",
     "Basic dXNlcjpwYXNzMTIzNDU2",
     # The opt-in bare-Bearer rule: the strong and hyphenated shapes, the
-    # prose it deliberately spares, the non-clean `:` boundary, the
+    # prose it deliberately spares, the conditional `:` boundary, the
     # non-consuming rejection, and the combined pass with `auth_headers`.
     "Bearer status-secret",
     "BEARER api-token",
@@ -905,8 +908,36 @@ _CORPUS: list[str] = [
     "Authorization: Bearer (Bearer ab1234)",
     "Authorization: Bearer Bearer Bearer ab1234",
     "Bearer ab1234)abcdefghijklmnop",
-    # Colon-terminated key/header frames: `:` stays out of `bare_bearer`'s
-    # right boundary so downstream `cookie_headers`/`oauth_tokens` still fire.
+    # Punctuation-delimited bare credentials: the token masks and the
+    # delimiter stays, the phrase-closing colon is judged separately from the
+    # reserved `key:` anchors that keep their name for the downstream rules,
+    # and a colon inside token material is value content.
+    "Bearer abc123secret: token expired",
+    "Bearer abc123secret!",
+    "Bearer abc123secret?",
+    "Bearer abc123secret#",
+    "Bearer abc123secret&next=1",
+    "Bearer abc123secret|",
+    "Bearer abc123secret:",
+    "Bearer abc123secret\\n",
+    "Bearer abc123secret\\t",
+    "Bearer abc123secret:expired",
+    "Bearer YWJjMTIz==:",
+    '"Bearer abc123secret"&k=v',
+    "Bearer https://example.com",
+    "Bearer host:8080",
+    "Bearer user:pass",
+    'Bearer key:"val"',
+    'WWW-Authenticate: Bearer realm="#1"',
+    'WWW-Authenticate: Bearer realm="!admin"',
+    'Bearer realm="\\nval"',
+    "Bearer x-api-key=!secret",
+    "Bearer api_key= secret",
+    "Bearer x-proxy_authorization: secret",
+    # Colon-terminated key/header frames: the bare lane keeps the name so the
+    # downstream `cookie_headers`/`oauth_tokens`/`api_key_headers` rules still
+    # fire, and the punctuation-delimited `=` anchors stay monotonic under
+    # `LOG_RULES_ALL`.
     "Bearer access_token: secret123",
     "Bearer Set-Cookie: sid=secret123",
     "Bearer accessToken: secret123",
@@ -1621,8 +1652,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 15_288
-_RULE_LANE_COUNT = 39  # 15,288 x 39 = 596,232 (lane, text) pairs
+_CORPUS_CASE_COUNT = 15_310
+_RULE_LANE_COUNT = 39  # 15,310 x 39 = 597,090 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1806,6 +1837,19 @@ _BARE_BEARER_PIECES = st.lists(
             "***",
             "=",
             ":",
+            ": ",
+            "!",
+            "?",
+            "#",
+            "&",
+            "|",
+            "\\n",
+            "\\r",
+            "\\t",
+            "x-api-key",
+            "x-proxy_authorization",
+            "http://",
+            "8080",
             ",",
             "'",
             '"',

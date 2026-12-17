@@ -1498,13 +1498,15 @@ _BARE_BEARER_TOKEN_BODY: frozenset[str] = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._~+/-"
 )
 
-#: The structural closers that end a `bare_bearer` token run cleanly besides
-#: whitespace and end of text. `:` is deliberately absent: `:` terminates
-#: header and key-value frames such as `Bearer access_token: secret` and
-#: `Bearer Set-Cookie: sid=secret`, so admitting `:` would overwrite the key
-#: or header name and suppress downstream `cookie_headers`, `oauth_tokens`,
-#: and KV scrubbing.
-_BARE_BEARER_RIGHT_BOUNDARY = frozenset(",;'\")]}>")
+#: The punctuation that ends a `bare_bearer` token run cleanly besides
+#: whitespace and end of text: the structural closers, plus the delimiters that
+#: terminate a credential in prose (`!`, `?`, `#`, `&`, `|`, and a direct `:`
+#: judged separately by `_is_bare_bearer_colon_terminator`). A literal escaped
+#: whitespace spelling (`\n`, `\r`, `\t`) is a clean end too. `@`, `%`, `*`,
+#: `(`, `[`, `{`, `<`, `$`, `^`, a backtick, and a general backslash stay
+#: rejected so emails, percent-encoding, pre-masked values, and unframed
+#: backticks are not credentials.
+_BARE_BEARER_RIGHT_BOUNDARY = frozenset(",;'\")]}>!?#&|")
 
 #: The bare-bearer shape floors. A strong token is >= 6 bytes (below it the
 #: rule would mask ordinary words); the hyphenated shape is >= 8 and needs
@@ -1543,10 +1545,13 @@ def _ascii_lower(s: str) -> str:
     return "".join(chr(ord(c) + 0x20) if "A" <= c <= "Z" else c for c in s)
 
 
-#: The reserved ``=``-anchored credential key names (ASCII-lowered): the OAuth
-#: parameter names plus the shared conninfo/password-family names the live
-#: scanner's ``OAUTH_KEY_NAMES``/``PARAM_NAMES`` tables carry. Lowering here is
-#: ASCII-only, matching the live scanner's ``eq_ignore_ascii_case``.
+#: The reserved ``=``-anchored credential key names (ASCII-lowered) whose
+#: left boundary is the word-byte rule: the OAuth parameter names plus the
+#: shared conninfo/password-family names the live scanner's
+#: ``OAUTH_KEY_NAMES``/``PARAM_NAMES`` tables carry. The header names under the
+#: shared header-name rule are added by ``_is_bare_bearer_reserved_eq_key``
+#: itself. Lowering here is ASCII-only, matching the live scanner's
+#: ``eq_ignore_ascii_case``.
 _BARE_BEARER_RESERVED_EQ_KEYS: tuple[str, ...] = tuple(
     _ascii_lower(name) for name in _OAUTH_KEY_NAMES + _CRED_PARAM_NAMES
 )
@@ -1621,14 +1626,75 @@ def _wrapper_quote_frame(
     return None
 
 
-def _is_bare_bearer_reserved_eq_key(key: str) -> bool:
-    lowered = _ascii_lower(key)
-    for name in _BARE_BEARER_RESERVED_EQ_KEYS:
-        if lowered.endswith(name):
-            prefix_len = len(lowered) - len(name)
-            if prefix_len == 0 or lowered[prefix_len - 1] not in _ASCII_WORD_CHARS:
+def _is_reserved_suffix(
+    lowered: str, names: tuple[str, ...], *, word_boundary: bool
+) -> bool:
+    """Whether ``lowered`` equals or ends with one of ``names`` at a left edge
+    the owning lane's boundary rule admits: ``word_boundary`` for the historical
+    word-byte rule, otherwise the shared header-name rule. One suffix test
+    serves both bare-Bearer anchor guards."""
+    for name in names:
+        name = _ascii_lower(name)
+        if not lowered.endswith(name):
+            continue
+        name_start = len(lowered) - len(name)
+        if word_boundary:
+            if name_start == 0 or lowered[name_start - 1] not in _ASCII_WORD_CHARS:
                 return True
+        elif _header_left_boundary_ok(lowered, name_start):
+            return True
     return False
+
+
+def _is_bare_bearer_reserved_eq_key(key: str) -> bool:
+    """Whether ``key`` is a reserved ``=``-anchored credential name: the OAuth
+    and query parameter names under the word-byte rule, and the auth and
+    API-key header names under the shared header-name rule, matching the lanes
+    that scrub the value behind such an anchor."""
+    lowered = _ascii_lower(key)
+    return _is_reserved_suffix(lowered, _BARE_BEARER_RESERVED_EQ_KEYS, word_boundary=True) or (
+        _is_reserved_suffix(
+            lowered, _AUTH_HEADER_NAMES + _API_KEY_HEADER_NAMES, word_boundary=False
+        )
+    )
+
+
+def _is_bare_bearer_reserved_colon_key(key: str) -> bool:
+    """Whether ``key`` names a ``key:`` frame the bare-Bearer token must not
+    overwrite. Only the four colon-anchored tables are here, each behind the
+    left boundary of the lane that scans it: ``authorization`` and the OAuth
+    key names under the word-byte rule (so ``x-proxy-authorization:`` is
+    spared while ``x-proxy_authorization:`` is not), and the auth, cookie, and
+    API-key header names under the shared header-name rule. The
+    query-parameter table is deliberately absent: its short names would spare
+    a real base64 token ending in ``/pw`` or ``-key``."""
+    lowered = _ascii_lower(key)
+    return _is_reserved_suffix(
+        lowered, ("authorization",) + _OAUTH_KEY_NAMES, word_boundary=True
+    ) or _is_reserved_suffix(
+        lowered,
+        _AUTH_HEADER_NAMES + _COOKIE_HEADER_NAMES + _API_KEY_HEADER_NAMES,
+        word_boundary=False,
+    )
+
+
+def _is_escaped_whitespace_at(text: str, pos: int) -> bool:
+    """Whether ``pos`` opens a literal escaped whitespace spelling (``\\n``,
+    ``\\r``, ``\\t``), the way a flattened repr or JSON dump carries a line
+    break or a tab. Only those three letters count, never a general
+    backslash."""
+    return pos + 1 < len(text) and text[pos] == "\\" and text[pos + 1] in "nrt"
+
+
+def _is_bare_bearer_colon_terminator(text: str, end: int) -> bool:
+    """Whether a direct ``:`` at ``end`` closes the phrase: end of text, Python
+    whitespace, or a literal escaped whitespace spelling follows it. A colon
+    inside token material (``host:8080``, ``https://``, ``user:pass``,
+    ``key:"val"``) belongs to the value and stays rejected."""
+    after = end + 1
+    if after >= len(text):
+        return True
+    return text[after].isspace() or _is_escaped_whitespace_at(text, after)
 
 
 def _is_bare_bearer_post_quote_boundary(
@@ -1638,9 +1704,12 @@ def _is_bare_bearer_post_quote_boundary(
     frame_matches: bool,
 ) -> bool:
     """Whether the text just past a closing quote ends the value cleanly: end
-    of text, Python whitespace, or a non-quote structural closer. When the
-    frame matches the quote the scheme opened, the enclosing outer quote
-    (``'"Bearer token"'``, ``"\\"Bearer token\\""``) is a clean end too."""
+    of text, Python whitespace, or a non-quote structural closer. Inside a
+    frame that matches the quote the scheme opened, a punctuation delimiter, a
+    literal escaped whitespace spelling, and the enclosing outer quote
+    (``'"Bearer token"'``, ``"\\"Bearer token\\""``) are clean ends too. The
+    frame gate is what keeps an unframed challenge parameter
+    (``WWW-Authenticate: Bearer realm="#1"``) intact."""
     if after_quote >= len(text):
         return True
     c = text[after_quote]
@@ -1648,6 +1717,8 @@ def _is_bare_bearer_post_quote_boundary(
         return True
     if not frame_matches:
         return False
+    if c in "!?#&|" or _is_escaped_whitespace_at(text, after_quote):
+        return True
     escaped, quote = close_quote
     if escaped:
         return c in "\"'"
@@ -1693,17 +1764,28 @@ def _bare_bearer_shaped_value(
         end += 1
     pad_len = end - pad_start
     # The right boundary: a quote starting here is a candidate frame, judged by
-    # the guards below; anything else must be a clean end.
+    # the guards below; a direct `:` is a phrase terminator only when it really
+    # closes the phrase and the run is not itself a `key:` anchor; anything
+    # else must be a clean end.
     quote_at_end = _quote_frame_at(text, end)
-    if quote_at_end is None and end < len(text) and not (
-        text[end] in _BARE_BEARER_RIGHT_BOUNDARY or text[end].isspace()
+    colon_ends_phrase = (
+        end < len(text)
+        and text[end] == ":"
+        and _is_bare_bearer_colon_terminator(text, end)
+        and (pad_len > 0 or not _is_bare_bearer_reserved_colon_key(text[start:pad_start]))
+    )
+    if quote_at_end is None and not colon_ends_phrase and end < len(text) and not (
+        text[end] in _BARE_BEARER_RIGHT_BOUNDARY
+        or text[end].isspace()
+        or _is_escaped_whitespace_at(text, end)
     ):
         return None
     # Guard 1: a spaced or quoted `=`/`:` after the run marks a key/header frame
-    # the token must not overwrite.
+    # the token must not overwrite. A direct delimiter at `end` is the boundary
+    # rule's call, never this guard's.
     after_hspace = _skip_hspace(text, end)
     after_opt_quote = _skip_hspace(text, _skip_quote_frame(text, after_hspace))
-    if after_opt_quote < len(text) and text[after_opt_quote] in "=:":
+    if after_opt_quote > end and after_opt_quote < len(text) and text[after_opt_quote] in "=:":
         return None
     # Guard 2: a reserved `=`-anchored credential key followed by a value keeps
     # its anchor, so `LOG_RULES_DEFAULT`'s scrubs stay scrubbed.
