@@ -8858,11 +8858,39 @@ is a microsecond pass, prefer the sync spelling there.
 ## `tors.content_hash`
 
 ```python
-def content_hash(obj: JSONValue) -> str: ...
+def content_hash(obj: JSONValue, *, spec: ContentHashSpec = "python") -> str: ...
 ```
 
 The object content hash: the lowercase-hex SHA-256 of the object's
-**canonical form**, where the canonical form is EXACTLY
+**canonical form**. The keyword-only `spec` argument picks the canonical
+form from a closed two-value set:
+
+- `spec="python"` (the default) hashes the stdlib-compatible canonical
+  form: `json.dumps(obj, sort_keys=True, separators=(",", ":"))` with
+  `json.dumps`'s defaults `ensure_ascii=True` and `allow_nan`, so the
+  oracle is the stdlib itself, total and always available.
+- `spec="jcs"` hashes the RFC 8785 (JSON Canonicalization Scheme) form:
+  raw UTF-8 strings with only the JSON-forced escapes, ECMA-262 number
+  spellings, UTF-16 code-unit key order, and integers only inside the
+  I-JSON safe range `-(2**53 - 1)..=2**53 - 1`. It is byte-identical with
+  `hashlib.sha256(canonical_json_jcs(obj).encode("utf-8")).hexdigest()`
+  and raises the same refusals `canonical_json_jcs` does (see its section
+  below): `ValueError` for NaN/infinity, unsafe integers, and duplicate
+  key names, `TypeError` for non-str dict keys and unsupported value
+  types, `UnicodeEncodeError` for lone surrogates. The subclass-hook,
+  protocol-nesting, and GIL-model paragraphs below describe the shared
+  walk and hold for both specs; the paragraphs about `json.dumps` parity
+  (dict-key coercion and sort order, the escape table, float repr, int
+  precision, delegated sorts) are `spec="python"` lanes.
+
+The set is closed: exactly two fixed byte formats, deliberately not
+configurable beyond them (a hash surface must mean one byte format per
+spec forever, or every previously-computed digest silently changes
+meaning; see [Design and scope](design.md)). `spec` is validated before
+`obj` is walked: an unknown name raises `ValueError` naming the closed
+set, a non-str or `None` spec or a positional `spec` raises `TypeError`.
+
+Under `spec="python"`, the canonical form is EXACTLY
 
 ```python
 import json
@@ -8870,7 +8898,7 @@ import json
 json.dumps(obj, sort_keys=True, separators=(",", ":"))
 ```
 
-with `json.dumps`'s defaults `ensure_ascii=True` and `allow_nan` — so the
+with `json.dumps`'s defaults `ensure_ascii=True` and `allow_nan`, so the
 oracle is the stdlib itself, total and always available:
 
 ```python
@@ -9024,9 +9052,11 @@ bounds; subclass keys of any other type keep the delegated lane and its
 bounds. The str and int/bool fast paths
 take no interpreter sort and cost nothing against these bounds.
 
-**GIL model.** The object walk and the leaf spellings run under the GIL
-(the standard arg-walk class scaled to an object, O(tree): one borrow
-plus copy per str, one i64 read per int, one `repr` call per float); the
+**GIL model.** The object walk runs under the GIL (the standard
+arg-walk class scaled to an object, O(tree): one borrow plus copy per
+str, one i64 read per int; `spec="python"` spells leaves here too, one
+`repr` call per float, while `spec="jcs"` reads a bare f64 and spells
+numbers during the detached emission); the
 canonical-form emission, the SHA-256, AND the owned tree's teardown run
 under one `py.detach` (the tree moves into the detached closure, so no
 deep-tree `Drop` tail holds the GIL after the digest), streaming into the
@@ -9054,9 +9084,110 @@ tors.content_hash(request)
 # 'b0df18f8e089f15fb56fa51c241151213e67b82e7b656de29b1bafedb3785464'
 ```
 
-**Async**: no `tors.aio.content_hash` twin: a fast one-shot call over an
-in-memory object, not a large-input pass worth a thread dispatch (see
-[Async use](async.md)).
+**Async**: `await tors.aio.content_hash(...)` for either spec (see
+[Async use](async.md)). The GIL-held walk is only part of the wall; the
+canonical-form emission and the SHA-256 run detached, and on a large
+object tree that detached tail is exactly the work an async caller wants
+off the event loop: the 12 MiB heartbeat measurements in
+`tests/test_gil_release.py` are why the pair is wrapped. A small dict
+hashes in microseconds, call the sync spelling directly there.
+
+## `tors.canonical_json_jcs`
+
+```python
+def canonical_json_jcs(obj: JSONValue) -> str: ...
+```
+
+The RFC 8785 (JSON Canonicalization Scheme) canonical JSON text of
+`obj`: the exact byte string a signing or content-addressing peer
+reproduces in every JCS implementation, in any language. Where
+`content_hash`'s default spec pins Python's own `json.dumps` wire format
+(above), this function pins the cross-language one: the same compact
+separators and sorted keys, but raw UTF-8 strings, ECMA-262 number
+spellings, and UTF-16 code-unit key order.
+
+**Strings: raw UTF-8, the JSON-forced escapes only.** Text is emitted as
+its UTF-8 bytes with no `ensure_ascii`, no Unicode normalization (neither
+NFC nor NFKC), and no escaping of `/`, `U+007F`, or any non-ASCII
+codepoint. The escapes are exactly `\"`, `\\`, `\b`, `\t`, `\n`, `\f`,
+`\r`, and the remaining C0 controls as lowercase `\u00xx`. Valid Unicode
+noncharacters (`U+FDD0`-`U+FDEF`, `U+nFFFE`, `U+nFFFF`) pass through
+verbatim: RFC 8785 normalizes nothing away, and a JCS peer in another
+language emits them the same way, so accepting them is what keeps the
+bytes interoperable, not an oversight. A `str` holding a lone surrogate
+(value or key) raises `UnicodeEncodeError`: UTF-8 cannot spell it, so no
+canonical form exists (the crate-wide str-borrow boundary).
+
+**Numbers: ECMA-262 spellings.** Finite doubles are spelled the way
+ECMAScript's `Number.prototype.toString` spells them (RFC 8785
+§3.2.2.3's rule): `-0.0` is `"0"`, `0.1` is `"0.1"`, `1e20` is
+`100000000000000000000`, `1e21` is `1e+21`, `1e-7` is `1e-7`. `NaN` and
+infinity raise `ValueError`: they are not valid JSON and JCS defines no
+literal for them. Python `int` values must sit inside the I-JSON safe
+range `[-(2**53 - 1), 2**53 - 1]`; `±2**53` and beyond (and any integer
+needing more than 64 bits) raises `ValueError`. Outside that range not
+every integer has an exact double representation, so rejecting the whole
+range prevents platform-dependent precision loss. `bool` is checked before
+`int`, so `True` is `true`, never `1`.
+
+**Objects: UTF-16 code-unit key order, `str` keys only, duplicates
+refused.** Keys sort by their UTF-16 code units (the ECMAScript and JCS
+order), which differs from codepoint order exactly at the astral plane:
+`U+1F600` sorts BEFORE `U+E000`, because its UTF-16 spelling `D83D DE00`
+is two code units that both sit below `E000`. Keys must be `str` (a
+non-str key raises `TypeError` naming the type; there is no coercion
+lane here, unlike the default `content_hash` spec), and a duplicate key
+name raises `ValueError`. `list` and `tuple` serialize identically as
+`[...]`.
+
+**Bounds, subclasses, cycles: the shared walk.** The object walk is the
+same iterative, GIL-held walk `content_hash` runs: dict subclasses are
+read through their overridable `.items()`, list/tuple subclasses through
+`__iter__`, active-ancestor cycle markers raise `ValueError`, and the
+depth, visited-node, and per-container bounds are the untrusted-input
+ceilings the `content_hash` section documents. Key sorting and duplicate
+detection run during the detached emission on per-object frame state, so
+a nested child object's key order never disturbs its parent's.
+
+**GIL model.** The walk runs under the GIL; canonical-form emission
+(including number spelling) and the owned tree's teardown run under one
+`py.detach`, the same shape `content_hash` documents: a multi-MiB tree's
+emission never holds the loop.
+
+```python
+import hashlib
+
+tors.canonical_json_jcs({"b": 2, "a": 1})
+# '{"a":1,"b":2}': keys sorted, compact separators, no whitespace
+
+tors.canonical_json_jcs({"z": 1, "é": 2, "😀": 3})
+# '{"z":1,"é":2,"😀":3}': keys sorted by UTF-16 code unit
+# (U+007A, U+00E9, U+D83D U+DE00)
+
+tors.canonical_json_jcs({"？": 1, "😀": 2})
+# '{"😀":2,"？":1}': U+1F600's first UTF-16 unit (D83D) sits below
+# U+FF1F's single unit (FF1F), so the astral character sorts FIRST
+# even though its codepoint (U+1F600) is the larger one; codepoint
+# order would flip the pair
+
+tors.canonical_json_jcs([-0.0, 0.1, 1e20, 1e21, 1e-7, 2**53 - 1])
+# '[0,0.1,100000000000000000000,1e+21,1e-7,9007199254740991]': ECMA-262
+# spellings, -0.0 collapsed to 0, 2**53 - 1 the integer ceiling
+
+obj = {"name": "café", "qty": 3, "price": 1.25, "tags": ["a", "b"]}
+tors.canonical_json_jcs(obj)
+# '{"name":"café","price":1.25,"qty":3,"tags":["a","b"]}'
+tors.content_hash(obj, spec="jcs") == hashlib.sha256(
+    tors.canonical_json_jcs(obj).encode("utf-8")
+).hexdigest()
+# True
+```
+
+**Async**: `await tors.aio.canonical_json_jcs(...)` runs under
+`asyncio.to_thread` (see [Async use](async.md)), the same wrap the
+`content_hash` section above describes: the walk is the GIL-held part,
+the detached emission is the tail worth hopping on a large tree, and a
+tiny dict is a direct sync call.
 
 ## `tors.merkle_root`
 

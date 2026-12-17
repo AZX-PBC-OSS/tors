@@ -57,6 +57,7 @@ rows remain non-optional within the host-only test/bench dependency table.
 | unicode-normalization | 0.1.25 | MIT OR Apache-2.0 | NFC/NFD/NFKC/NFKD tables (Unicode 17.0.0); HELD at 0.1.25 `--precise` in all four locks: 0.1.26 ships UCD 18.0.0's tables, which breaks tests/test_parity.py's residual budget until its `_TORS_UCD_MAJOR` moves with the bump (Cargo.toml's seal comment has the lift condition; dependabot ignores the crate on every cargo lane) |
 | unicode-segmentation | 1.14.0 | MIT OR Apache-2.0 | UAX #29 extended grapheme cluster, word, and sentence tables (Unicode 18.0.0): the `grapheme_count`/`grapheme_bounds`, `word_bounds`/`word_count` (all three `filter=` modes; `"alphanumeric"` is the crate's own `unicode_words`/`unicode_word_indices` selection), and `sentence_bounds`/`sentence_count` segmenters |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 | finalize's and content_hash's SHA-256, and (with the rest of the RustCrypto family below) the one-shot hashing surface's sha256/sha512 engines and hmac's inner hash |
+| ryu-js *(optional, `full`)* | 1.0.4 | Apache-2.0 OR BSL-1.0 | RFC 8785 (JCS) float serialization (`src/jcs_impl.rs`): ECMA-262 §7.1.12.1 `Number::toString` spellings, which the `ryu` crate's own algorithm does not implement, so the JCS surface adopts boa-dev's ECMAScript port of Ryu; pure Rust, `no_std`, zero required normal dependencies (only an optional `no-panic` cfg dep and dev-only test deps), a safe public `Buffer::format_finite` API (the crate's internals use `unsafe` for the multiply-shift table lookups and pointer writes, the same hot-path core upstream Ryu ships); the Apache-2.0 branch is elected, so `deny.toml`'s allowlist is unchanged (cargo-deny's SPDX expression evaluation verifies exactly that election, the same mechanism that handles memchr's `Unlicense OR MIT`); enabled only by `full`, so the lean `redaction,utf16` graph and tors-wasm stay free of it |
 | const-hex | 1.20.0 | MIT OR Apache-2.0 | digest hex encoding (`finalize`/`finalize_utf8`, `merkle_root`/`merkle_diff`); no longer in the random family — `random_hex` char-samples its output since the length-first refactor (see `random_impl.rs`) |
 | md-5 | 0.11.0 | MIT OR Apache-2.0 | `md5_hex`'s engine (checksum/ETag/legacy-interop only, never security); already resolved in the lock as the documents tree's (pdf_oxide/lopdf) dependency before the hashing surface made it direct, so the direct edge added no new package — the aho-corasick/encoding_rs precedent |
 | sha1 | 0.11.0 | MIT OR Apache-2.0 | `sha1_hex`'s engine (checksum/legacy-interop only, never security); default-features off (the digest computation needs none of the crate's std conveniences) |
@@ -143,8 +144,8 @@ rows remain non-optional within the host-only test/bench dependency table.
 
 ## Transitive closure
 
-At the current lock state (359 `Cargo.lock` entries including tors-core
-itself, i.e. 358 dependency packages incl. dev and the documents engine
+At the current lock state (360 `Cargo.lock` entries including tors-core
+itself, i.e. 359 dependency packages incl. dev and the documents engine
 tree, derived with `cargo metadata --all-features --locked` over the current
 lock):
 175 `MIT OR Apache-2.0`, 64 MIT (fastcdc, strsim, anydoc, and twox-hash
@@ -169,22 +170,27 @@ Apache-2.0 OR LGPL-2.1-or-later` (r-efi,
 both major versions, the tri-license noted above), 2 `0BSD`
 (enum-iterator/enum-iterator-derive, rphonetic's own dependencies: the
 license-gate addition above), 2 `(MIT OR Apache-2.0) AND Unicode-3.0`
-(unicode-ident, unicode-properties), and 2 `BSD-3-Clause/MIT`
-(brotli-decompressor, both versions), plus 1 each of
-the singles: `0BSD OR MIT OR Apache-2.0` (adler2, a miniz_oxide dependency in
+(unicode-ident, unicode-properties), 2 `BSD-3-Clause/MIT`
+(brotli-decompressor, both versions), 2 `Apache-2.0 OR BSL-1.0`
+(ryu, the csv crate's float formatter in anydoc's tree, and ryu-js, the
+JCS number formatter: the Apache-2.0 branch elected on both), and 1 each of
+the remaining singles:
+`0BSD OR MIT OR Apache-2.0` (adler2, a miniz_oxide dependency in
 the engine tree), `MIT-0` (borrow-or-share), `BSD-2-Clause` (arrayref),
 `CC0-1.0 OR MIT-0 OR Apache-2.0` (constant_time_eq, zip 9's
 constant-time comparison), `Apache-2.0 WITH
 LLVM-exception` (target-lexicon), `(Apache-2.0 OR MIT) AND BSD-3-Clause`
 (encoding_rs, a
 direct dependency), `CC0-1.0` (tiny-keccak, the documents-tree addition),
-`Apache-2.0 OR BSL-1.0` (ryu, the csv crate's float formatter in anydoc's
-tree: the Apache-2.0 branch elected), `BSD-3-Clause AND MIT` (brotli), and `MIT/BSD-3-Clause`
+`BSD-3-Clause AND MIT` (brotli), and `MIT/BSD-3-Clause`
 (rust-stemmers, a fourth spelling of the same dual-grant idea). Every one
 satisfies the allowlist.
 
 The count above is the current lock state, json_repair and the documents
-engine tree both in. The json_repair port's four direct dependencies grew the
+engine tree both in, plus the JCS surface's one new entry: `ryu-js` 1.0.4,
+a zero-dependency leaf that grew the runtime closure by exactly one
+package (the direct edge is `full`-gated, so the lean and WASM graphs are
+unchanged). The json_repair port's four direct dependencies grew the
 runtime package closure from 55 to 102 (jsonschema's draft-4-2020-12
 validation tree is the addition; serde_json and regex were already in the
 lock as transitives, and jiff brings one small crate, so the real addition is
@@ -215,7 +221,7 @@ and present in the payload's.
 `make deny` and CI's cargo-deny step run at the repo root and cover the full
 engine tree: `deny.toml`'s `[graph] all-features = true` resolves every cargo
 feature of the workspace into the checked graph, `documents` included. The
-root lock's 359 entries carry
+root lock's 360 entries carry
 pdf_oxide/anydoc/office_oxide/html-to-markdown-rs/html5ever/flate2/cfb/crc32fast and their transitive trees,
 resolution is metadata-only (nothing links), and the check passes over all of
 them.

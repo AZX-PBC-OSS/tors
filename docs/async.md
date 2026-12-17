@@ -35,7 +35,9 @@ thread-hop territory), the grounding pair `ground_sentences`/
 home input), the chunk-quality metrics `chunk_quality` (linear in the text;
 `chunk_overlap_cost` is deliberately absent, pure float arithmetic, the
 random-generators' exclusion class), the `normalize`/`finalize` pipeline
-pair, the `decode_auto`/`decode_utf8`/`finalize_utf8`/`decode_utf16`/
+pair, the object canonicalization and hashing pair
+`canonical_json_jcs`/`content_hash` (both `content_hash` specs), the
+`decode_auto`/`decode_utf8`/`finalize_utf8`/`decode_utf16`/
 `b64_encode_bytes`/`b64_decode` byte codecs, the fuzzy-matching, near-duplicate, and
 JSON-repair families (`levenshtein`/`jaro`/`jaro_winkler`,
 `similarity_ratio`/`get_close_matches`, `is_grounded`, `shingle_jaccard`/
@@ -71,7 +73,15 @@ GIL, keeping the loop responsive while the list is built; the
 caller-side teardown of a dropped list is in performance.md),
 and the O(n)
 document-scale counters and SimHash fingerprinters (`word_count`,
-`sentence_count`, `grapheme_count`, `simhash64`, `simhash128`). Thread dispatch costs on the order of
+`sentence_count`, `grapheme_count`, `simhash64`, `simhash128`). The
+canonicalization pair is wrapped for its detached tail: the GIL-held walk
+is one part of the wall, and the canonical-form emission plus SHA-256 run
+under one `py.detach`, so on a large object tree (the existing 12 MiB
+GIL measurements in `tests/test_gil_release.py`) the await keeps the loop
+responsive during that detached tail. The walk still holds the GIL and can
+produce heartbeat gaps, which those measurements report. A tiny dict
+canonicalizes in microseconds; call the sync spelling directly there.
+Thread dispatch costs on the order of
 tens of microseconds: noise next to a millisecond-or-slower native pass over a
 real corpus or document, real overhead next to a microsecond-scale call over a
 short string. The fuzzy-metric twins (`levenshtein`/`jaro`/
@@ -114,7 +124,9 @@ await), and pins the covered set against `tors.aio._WRAPPED`: the curated
 list is the contract, and the families it names are the input-scaling set
 it covers — the chunking, fuzzy-matching, near-duplicate, and JSON-repair
 families
-(minutes-scale calls most need the thread hop), the search/replace family
+(minutes-scale calls most need the thread hop), the object
+canonicalization and hashing pair (`canonical_json_jcs`,
+`content_hash`), the search/replace family
 (`find_patterns`, `count_matches`, `replace_many`,
 `replace_many_masked`), the code-block family (`extract_code_blocks`,
 `strip_code_fences`), the bounds reporters (`word_bounds`,
