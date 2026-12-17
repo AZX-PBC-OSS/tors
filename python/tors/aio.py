@@ -82,15 +82,15 @@ The excluded shapes: the streaming iterator constructors
 (``word_bounds_iter`` and siblings, including the chunking family's own
 ``chunk_text_iter``/``chunk_by_words_iter``/``chunk_by_sentences_iter``/
 ``chunk_by_paragraphs_iter``/``chunk_by_lines_iter``) are not wrapped,
-because an iterator is not an awaitable shape and draining one to a list
-inside a worker thread is exactly what the already-covered list-returning
-sibling (``chunk_text``, ``chunk_by_words``, ``chunk_by_sentences``,
-``chunk_by_paragraphs``, ``chunk_by_lines``) already does; a caller who
-wants the streaming shape under asyncio writes
-``await asyncio.to_thread(lambda: list(tors.word_bounds_iter(text)))``
-directly; that one line is the whole pattern, matching the manual
-``to_thread`` wrap this module exists to save callers from writing
-repeatedly for the functions it pre-wires.
+because an iterator is not an awaitable shape. When a ``list`` is wanted
+under asyncio, call the already-wrapped list-returning sibling
+(``await tors.aio.word_bounds(...)``, ``await tors.aio.grapheme_bounds(...)``,
+which use chunked GIL-yielding marshalling, or ``chunk_text`` and its
+siblings). For streaming consumption off the event loop without
+materializing a list, run a Python-level loop over the iterator inside one
+``asyncio.to_thread(...)`` call, and avoid C-level drains such as
+``list(...)`` or ``tuple(...)``, which stay in C without re-entering
+bytecode and hold the GIL for the entire drain.
 
 The same "the sync spelling is the surface" rule covers
 ``tors.JsonRepairer``, deliberately with no aio twin and no per-push

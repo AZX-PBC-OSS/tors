@@ -86,7 +86,7 @@ pub(crate) fn is_ascii_grapheme_boundary(bytes: &[u8], pos: usize) -> bool {
 }
 
 /// The codepoint length of one UAX #29 segment or cluster: a one-byte
-/// segment is exactly one codepoint, so the ASCII stretches inside mixed
+/// segment is exactly one codepoint, so single-byte ASCII segments inside mixed
 /// text skip the decode walk `chars().count()` would make. One pass over
 /// the segment, so accumulating it across a whole text stays O(text).
 #[inline]

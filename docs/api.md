@@ -2907,10 +2907,13 @@ list(tors.grapheme_bounds_iter("a\r\nb"))
 ```
 
 There is deliberately no `tors.aio.grapheme_bounds_iter`: an iterator is not an
-awaitable shape, and draining one to a list in a worker thread is what the
-already-wrapped list API does. When the streaming shape itself must run off the
-event loop, hop once with
-`await asyncio.to_thread(lambda: list(tors.grapheme_bounds_iter(text)))`.
+awaitable shape. When a `list` is wanted off the event loop, call
+`await tors.aio.grapheme_bounds(text)`, which uses chunked GIL-yielding
+marshalling. For streaming consumption off the event loop without materializing
+a list, run a Python-level loop over `tors.grapheme_bounds_iter(text)` inside
+one `asyncio.to_thread(...)` call, and avoid C-level drains such as `list(...)`
+or `tuple(...)`, which stay in C without re-entering bytecode and hold the GIL
+for the entire drain.
 
 ## `tors.word_bounds`
 
@@ -2920,11 +2923,12 @@ def word_bounds(text: str, *, filter: WordFilter = "all") -> list[tuple[int, int
 
 The UAX #29 word-boundary segments as `(start, end)` pairs in Python `str` index
 (codepoint) units: `text[start:end]` is the segment, and the offsets always index
-the `text` you passed in, never a trimmed copy. Every mode runs the identical
-UAX #29 WB1-WB999 segmentation (`unicode-segmentation`'s Unicode 18.0.0 tables)
-and differs only in which segments it keeps; the surviving spans keep their
-order, never overlap, and in the filtered modes leave gaps where a segment was
-dropped, so joining the slices reproduces only the kept content.
+the `text` you passed in, never a trimmed copy. Every `filter` mode (typed as
+`WordFilter`, re-exported as `tors.WordFilter`) runs the identical UAX #29
+WB1-WB999 segmentation (`unicode-segmentation`'s Unicode 18.0.0 tables) and
+differs only in which segments it keeps; the surviving spans keep their order,
+never overlap, and in the filtered modes leave gaps where a segment was dropped,
+so joining the slices reproduces only the kept content.
 
 - `filter="all"` (the default) keeps every segment: the contiguous partition
   covering `[0, len(text))` that joins back to the input, exactly what this
@@ -2943,7 +2947,9 @@ dropped, so joining the slices reproduces only the kept content.
   18.0.0 `Alphabetic` property or `General_Category=Number` (`Nd`, `Nl`, or
   `No`), retained whole with the punctuation the WB rules join into it
   (internal apostrophes, decimal points) and the combining marks they attach
-  (a hyphen is a WB boundary, so `well-known` is two words). It is not
+  (a hyphen is a WB boundary, so `well-known` is two words; conversely, WB4 can
+  attach an `Other_Alphabetic` combining mark to a preceding space, so a kept
+  span like `" \u05b0"` can start with whitespace). It is not
   Python's `str.isalnum()`: `Other_Alphabetic` marks (`U+0345`, `U+05B0`,
   `U+093A`) are words here that Python does not count as alphanumeric, and
   the `Nl`/`No` numerals (`Ⅳ`, `²`, `½`, `④`) are words in both spellings,
@@ -2954,7 +2960,8 @@ dropped, so joining the slices reproduces only the kept content.
   own `char::is_alphanumeric`, are the contract (see
   [Dependencies and licensing](dependencies.md)).
 
-The modes nest: every `"alphanumeric"` span is also a `"non_whitespace"` span,
+Any other `filter` string raises `ValueError` naming the accepted modes. The
+modes nest: every `"alphanumeric"` span is also a `"non_whitespace"` span,
 and every `"non_whitespace"` span is also an `"all"` span, at the same offsets.
 `word_count` and `word_bounds_iter` take the same `filter` and agree with this
 function for every mode.
@@ -3008,10 +3015,13 @@ list(tors.word_bounds_iter(text, filter="alphanumeric"))
 ```
 
 There is deliberately no `tors.aio.word_bounds_iter`: an iterator is not an
-awaitable shape, and draining one to a list in a worker thread is what the
-already-wrapped list API does. When the streaming shape itself must run off the
-event loop, hop once with
-`await asyncio.to_thread(lambda: list(tors.word_bounds_iter(text)))`.
+awaitable shape. When a `list` is wanted off the event loop, call
+`await tors.aio.word_bounds(text, filter=...)`, which uses chunked GIL-yielding
+marshalling. For streaming consumption off the event loop without materializing
+a list, run a Python-level loop over `tors.word_bounds_iter(text, filter=...)`
+inside one `asyncio.to_thread(...)` call, and avoid C-level drains such as
+`list(...)` or `tuple(...)`, which stay in C without re-entering bytecode and
+hold the GIL for the entire drain.
 
 ## `tors.word_count`
 
@@ -3035,6 +3045,9 @@ tors.word_count("Hello, world!")
 tors.word_count("Hello, world!", filter="alphanumeric")
 # 2
 ```
+
+**Async**: `await tors.aio.word_count(...)` runs this under `asyncio.to_thread`
+(see [Async use](async.md)).
 
 ## `tors.decode_utf8`
 

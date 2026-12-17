@@ -325,10 +325,11 @@ jobs:
     # "1.90") is otherwise verified nowhere: every other job runs stable, and
     # the wasm job's 1.93.0 clears it incidentally. A dependency bump that
     # quietly raised the resolved tree's rust-version floor would otherwise
-    # publish a rust-version lie that only a user on exactly 1.90 hits. cargo
-    # refuses to build any graph whose packages demand a newer rustc, so a
-    # check per graph is the whole gate: base, documents engine tree, the
-    # payload crate, and the wasm crate.
+    # publish a rust-version lie that only a user on exactly 1.90 hits. This
+    # job checks every shipped graph (base, full, documents engine tree,
+    # payload crate, and wasm crate) and runs the pure-Rust core's library
+    # unit tests on 1.90.0, verifying dev-dependency MSRV compatibility and
+    # Unicode-table pins against 1.90.0's stdlib tables.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -371,6 +372,13 @@ jobs:
         # wasm-bindgen shell and its pure-Rust cores without needing a wasm32
         # target, verifying tors-wasm/Cargo.toml's rust-version = "1.90".
         run: cargo check --locked --manifest-path tors-wasm/Cargo.toml
+
+      - name: Cargo test (full Rust library unit tests)
+        # Compiles the host dev-dependency tree and runs the pure-Rust core's
+        # unit tests on 1.90.0, keeping dev-dependencies MSRV-compatible and
+        # exercising UCD-18 pins (such as WordFilter::Alphanumeric's) against
+        # 1.90.0's UCD 16.0.0 stdlib tables.
+        run: cargo test --locked --lib --no-default-features --features full
 
   test:
     # Cheap signals first: a fmt or clippy
