@@ -897,6 +897,89 @@ class TestApiKeyHeaderListScaling:
         )
 
 
+class TestAuthHeadersStrictListScaling:
+    @pytest.mark.timing
+    def test_a_desynced_quote_flood_stays_linear(self) -> None:
+        """5k -> 20k desynchronized escaped-quote elements (4x).
+
+        A failed escaped frame must resume at its raw quote without reading the
+        malformed region again. The exact outputs pin the fallback's masking
+        while the equal-span ratio catches a rescan of the remaining list per
+        escaped quote.
+        """
+        prefix = "Authorization: CustomScheme public-"
+        unit = '\\"",'
+
+        def build(count: int) -> str:
+            return prefix + unit * count + "x, secret-b"
+
+        def expected(count: int) -> str:
+            return prefix + '\\""' + ",***" * count + ", ***"
+
+        small_count = 5_000
+        large_count = 4 * small_count
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "auth",
+                    "log:auth_headers_strict",
+                    allow_prefixes=["CustomScheme public-"],
+                )
+            ],
+            max_spans=large_count + 2,
+        )
+        small_text = build(small_count)
+        large_text = build(large_count)
+        assert redactor.scrub(small_text) == expected(small_count)
+        assert redactor.scrub(large_text) == expected(large_count)
+        _assert_linear_pair(
+            lambda: redactor.scrub(small_text),
+            lambda: redactor.scrub(large_text),
+            factor=4,
+            label="the strict-auth desynced-quote list flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_an_even_backslash_quote_flood_stays_linear(self) -> None:
+        """5k -> 20k unclosed escaped-quote elements with even backslash runs.
+
+        An unclosed frame must not rescan the remaining list when the splitter
+        steps past its opening marker. The exact outputs pin masking while the
+        equal-span ratio catches a repeated line-end scan per element.
+        """
+        prefix = "Authorization: CustomScheme public-"
+        unit = '\\\\",'
+
+        def build(count: int) -> str:
+            return prefix + unit * count + "x, secret-b"
+
+        def expected(count: int) -> str:
+            return prefix + '\\\\"' + ",***" * count + ", ***"
+
+        small_count = 5_000
+        large_count = 4 * small_count
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "auth",
+                    "log:auth_headers_strict",
+                    allow_prefixes=["CustomScheme public-"],
+                )
+            ],
+            max_spans=large_count + 2,
+        )
+        small_text = build(small_count)
+        large_text = build(large_count)
+        assert redactor.scrub(small_text) == expected(small_count)
+        assert redactor.scrub(large_text) == expected(large_count)
+        _assert_linear_pair(
+            lambda: redactor.scrub(small_text),
+            lambda: redactor.scrub(large_text),
+            factor=4,
+            label="the strict-auth even-backslash quote list flood pin",
+        )
+
+
 # --- repair_json: deep + wide schemas ----------------------------------------------
 
 

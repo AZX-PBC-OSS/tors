@@ -4575,10 +4575,11 @@ re-examined: `allow_prefixes=["/v1/"]` on a path rule exempts `/v1/file.py`
 entirely rather than redacting the `/file.py` inside it. For `builtin`, `prefix`,
 `context`, and `literals` rules, an allowlist match skips only that candidate,
 so nested candidates of the same rule remain independently judged and enumerable.
-On `log:api_key_headers`, `allow_exact` matches the whole candidate atomically,
-while `allow_prefixes` splits bare comma-OWS list elements so each non-exempt
-element is judged and counted separately in `find_spans`, `counts`, and
-`max_spans`. A match its
+On `log:api_key_headers` and `log:auth_headers_strict`, `allow_exact` matches
+the whole candidate atomically, while `allow_prefixes` splits bare comma-OWS
+list elements so each non-exempt element is judged and counted separately in
+`find_spans`, `counts`, and `max_spans`; a quoted value or an `#auth-param`
+list stays one candidate however the exemption matches it. A match its
 **validator**
 rejects is always a per-candidate verdict ("this is not the number"): it is
 dropped without spending its span, so an overlapping match starting inside it

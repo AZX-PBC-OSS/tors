@@ -1185,6 +1185,278 @@
       ],
       "report_counts": { "keys": 1 },
       "contains": true
+    },
+    {
+      "name": "auth-headers-strict-unknown-scheme-prefix-allowlist-splits-later-elements",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["CustomScheme public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, secret-b",
+      "scrub": "Authorization: CustomScheme public-a, ***",
+      "spans": [
+        { "start": 38, "end": 46, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "log-all-auth-headers-strict-unknown-scheme-prefix-allowlist-splits-later-elements",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_prefixes": ["CustomScheme public-"],
+          "allow_exact": ["also-ok"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, also-ok, secret-1, secret-2 request_id=abc",
+      "scrub": "Authorization: CustomScheme public-a, also-ok, ***, *** request_id=abc",
+      "spans": [
+        { "start": 47, "end": 55, "rule": "auth", "label": "auth" },
+        { "start": 57, "end": 65, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 2 },
+      "contains": true
+    },
+    {
+      "name": "auth-headers-strict-unknown-scheme-prefix-allowlist-masks-a-param-element",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["CustomScheme public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, token=secret",
+      "scrub": "Authorization: CustomScheme public-a, ***",
+      "spans": [
+        { "start": 38, "end": 50, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "log-all-auth-headers-strict-unknown-scheme-prefix-allowlist-masks-a-param-element",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_prefixes": ["CustomScheme public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, token=secret",
+      "scrub": "Authorization: CustomScheme public-a, ***",
+      "spans": [
+        { "start": 38, "end": 50, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "auth-headers-strict-scheme-less-prefix-allowlist-splits-later-elements",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["public-"]
+        }
+      ],
+      "text": "Authorization: public-a, secret-b",
+      "scrub": "Authorization: public-a, ***",
+      "spans": [
+        { "start": 25, "end": 33, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "log-all-auth-headers-strict-scheme-less-prefix-allowlist-splits-later-elements",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_prefixes": ["public-"]
+        }
+      ],
+      "text": "Authorization: public-a, secret-b",
+      "scrub": "Authorization: public-a, ***",
+      "spans": [
+        { "start": 25, "end": 33, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "auth-headers-strict-quoted-value-stays-atomic-under-a-prefix-allowlist",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["CustomScheme \"public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme \"public-a, secret-b\"",
+      "scrub": "Authorization: CustomScheme \"public-a, secret-b\"",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "log-all-auth-headers-strict-quoted-value-stays-atomic-under-a-prefix-allowlist",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_prefixes": ["CustomScheme \"public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme \"public-a, secret-b\"",
+      "scrub": "Authorization: CustomScheme \"public-a, secret-b\"",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "auth-headers-strict-quote-led-value-stays-atomic-under-a-prefix-allowlist",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["CustomScheme \"public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme \"public-a\", secret-b",
+      "scrub": "Authorization: CustomScheme \"public-a\", secret-b",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "api-key-headers-closer-led-value-stays-atomic-under-a-prefix-allowlist",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_prefixes": [")public-"]
+        }
+      ],
+      "text": "x-api-key: )public-a, secret-b",
+      "scrub": "x-api-key: )public-a, secret-b",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "auth-headers-strict-param-list-stays-atomic-under-a-prefix-allowlist",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["CustomScheme public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a=1, secret-b=2",
+      "scrub": "Authorization: CustomScheme public-a=1, secret-b=2",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "log-all-auth-headers-strict-param-list-stays-atomic-under-a-prefix-allowlist",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_prefixes": ["CustomScheme public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a=1, secret-b=2",
+      "scrub": "Authorization: CustomScheme public-a=1, secret-b=2",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "auth-headers-strict-exact-allowlist-exempts-the-whole-list-atomically",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_exact": ["CustomScheme public-a, secret-b"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, secret-b",
+      "scrub": "Authorization: CustomScheme public-a, secret-b",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "log-all-auth-headers-strict-exact-allowlist-wins-over-prefixes-on-the-whole-list",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_exact": ["CustomScheme public-a, secret-b"],
+          "allow_prefixes": ["CustomScheme public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, secret-b",
+      "scrub": "Authorization: CustomScheme public-a, secret-b",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "log-all-auth-headers-strict-exact-allowlist-still-masks-a-nested-secret-token",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_exact": ["CustomScheme public-a, AKIAIOSFODNN7EXAMPLE"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, AKIAIOSFODNN7EXAMPLE request_id=abc",
+      "scrub": "Authorization: CustomScheme public-a, *** request_id=abc",
+      "spans": [
+        { "start": 38, "end": 58, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
     }
   ],
   "refusals": [
