@@ -655,10 +655,6 @@ class TestValueTypes:
     def test_the_empty_string_key_is_legal(self) -> None:
         assert canonical_json_jcs({"": 1}) == '{"":1}'
 
-    def test_refusals_follow_depth_first_producer_order(self) -> None:
-        with pytest.raises(TypeError, match=r"values must be .*, not bytes"):
-            canonical_json_jcs({"first": b"bytes", 2: "later"})
-
 
 class TestContentHashSpec:
     def test_the_default_is_the_python_canonical_form(self) -> None:

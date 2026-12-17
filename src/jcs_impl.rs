@@ -12,6 +12,21 @@
 //! strings, ECMAScript number formatting, and UTF-16 code-unit key order. The
 //! two emitters are deliberately separate; nothing here changes `Canon`.
 //!
+//! # Why the emitter is hand-written
+//!
+//! Existing JCS serializer crates do not meet the contract here.
+//! `serde_json_canonicalizer` recurses on the call stack, emits `null` for
+//! nested `NaN` values, silently rounds integers outside the IEEE 754 safe
+//! range, and collapses duplicate keys through `BTreeSet`. `serde_jcs`
+//! inherits Serde's call-stack recursion and permits lossy integers, and
+//! `canon-json` likewise misses the non-recursive, fail-closed tree contract.
+//! For floating-point formatting, plain `ryu` and `zmij` do not implement
+//! ECMA-262 section 7.1.12.1 (`Number::toString`). The tree walk and JSON
+//! framing stay in this module so emission and teardown remain iterative and
+//! fail closed; everything with a compliant crate is delegated to it
+//! (`ryu-js` for ECMA-262 number formatting, `sha2` for SHA-256 streaming,
+//! and `const_hex` for lowercase hex encoding).
+//!
 //! # Strings (RFC 8785 section 3.2.2.2)
 //!
 //! Text is emitted as raw UTF-8 with no normalization (NFC, NFKC, and every

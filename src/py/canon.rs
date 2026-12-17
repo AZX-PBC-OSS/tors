@@ -1159,9 +1159,9 @@ fn parse_content_hash_spec(obj: &Bound<'_, PyAny>) -> PyResult<ContentHashSpec> 
 /// SHA-256; [`super::jcs`] owns that walk and its contracts, and
 /// `tests/test_jcs.py` pins them.
 ///
-/// `spec` is validated before `obj` is walked, so an unknown spec never
-/// pays for a tree walk and its refusal is the walk's error only when the
-/// spec itself is legal. `str` only, keyword-only: a non-`str`/`None` spec
+/// `spec` is validated before `obj` is walked, so an invalid spec raises
+/// immediately without walking `obj`; walk errors only surface once `spec`
+/// is valid. `str` only, keyword-only: a non-`str`/`None` spec
 /// and a positional spec raise `TypeError` (the keyword-only marker is the
 /// signature's own), an unknown name raises ValueError naming the set.
 ///

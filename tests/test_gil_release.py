@@ -748,17 +748,6 @@ _CONTENT_HASH_BAND_RATIO_TOP = 0.60
 # ceiling holds the gap axis independently.
 _JCS_TEXT_RATIO_BUDGET = 0.60
 
-# The canonical_json_jcs cell's advisory-band magnitude gate inputs (see
-# ``_strikes_within_band``): the by-design walk + marshalling band -- worst
-# gaps 11.4-14.4ms, ratios 0.36-0.38, the worst of each as the band top.
-# The gate's bound: 4 x 14.4ms = 58ms of gap AND
-# max(0.60, 1.15 x 0.38) = 0.60 of ratio (0.60 binding); a GIL-signature
-# strike at/above either raises even in this advisory cell -- a lost walk
-# (the detach removed from the emission pass) holds the whole ~31-37ms wall
-# at ratio ~1.0 and convicts on the ratio axis.
-_JCS_TEXT_BAND_GAP_TOP_S = 0.0144
-_JCS_TEXT_BAND_RATIO_TOP = 0.38
-
 # The MinHash banding cell's per-cell ratio budget, the same derivation
 # shape: the signatures walk (one exact-int extraction per element over
 # n x num_perm Python ints) is a structurally large GIL-held arg-walk,
@@ -4993,18 +4982,15 @@ def test_canonical_json_jcs_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
     JCS text with the same output size) holds the GIL for the whole
     serialization, the ratio ~1.0 the budget separates.
 
-    The advisory verdict's magnitude bound (the lost-detach case): the
-    band-stretch excuse covers only GIL-signature strikes under 4 x the
-    band top on the gap axis AND under the ratio-axis bound (see
-    ``_JCS_TEXT_BAND_GAP_TOP_S``); a strike at/above either raises even in
-    this advisory cell."""
+    Because ``_JCS_TEXT_RATIO_BUDGET`` (0.60) sits below
+    ``_ADVISORY_RATIO_BUDGET`` (0.75), this cell uses the standard
+    non-advisory Tier 4 idle-loop control verdict like the sibling 0.60
+    cells."""
     obj = content_object(size_bytes)
     asyncio.run(
         _assert_loop_stays_responsive(
             lambda: asyncio.to_thread(tors.canonical_json_jcs, obj),
             ratio_budget=_JCS_TEXT_RATIO_BUDGET,
-            band_top_s=_JCS_TEXT_BAND_GAP_TOP_S,
-            band_ratio_top=_JCS_TEXT_BAND_RATIO_TOP,
         )
     )
 

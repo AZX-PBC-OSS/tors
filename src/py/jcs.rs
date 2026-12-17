@@ -384,6 +384,7 @@ fn walk(py: Python<'_>, root: Bound<'_, PyAny>, surface: &str) -> PyResult<JcsVa
             )));
         }
         enter_marker(&mut markers, &obj, surface)?;
+        let remaining = MAX_WALK_NODES.saturating_sub(nodes);
         if let Ok(dict) = obj.cast::<PyDict>() {
             let pairs = dict_pairs(&obj, dict, protocol, surface)?;
             if protocol {
@@ -391,7 +392,7 @@ fn walk(py: Python<'_>, root: Bound<'_, PyAny>, surface: &str) -> PyResult<JcsVa
             }
             stack.push(Frame::Map {
                 container: obj,
-                built: Vec::with_capacity(pairs.len()),
+                built: Vec::with_capacity(pairs.len().min(remaining)),
                 open_key: None,
                 pending: pairs.into_iter(),
                 protocol,
@@ -403,7 +404,7 @@ fn walk(py: Python<'_>, root: Bound<'_, PyAny>, surface: &str) -> PyResult<JcsVa
             }
             stack.push(Frame::Seq {
                 container: obj,
-                built: Vec::with_capacity(children.len()),
+                built: Vec::with_capacity(children.len().min(remaining)),
                 pending: children.into_iter(),
                 protocol,
             });

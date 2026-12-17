@@ -9144,13 +9144,14 @@ name raises `ValueError`. `list` and `tuple` serialize identically as
 `[...]`.
 
 **Bounds, subclasses, cycles: the shared walk.** The object walk shares
-`content_hash`'s iterative, GIL-held resource envelope: dict subclasses are
-read through their overridable `.items()`, list/tuple subclasses through
-`__iter__`, active-ancestor cycle markers raise `ValueError`, and the
-depth, visited-node, and per-container bounds are the untrusted-input
-ceilings the `content_hash` section documents. Key sorting and duplicate
-detection run during the detached emission on per-object frame state, so
-a nested child object's key order never disturbs its parent's.
+`content_hash`'s iterative, GIL-held resource envelope: `dict` subclasses are
+read through their overridable `.items()` unconditionally (even when concrete
+storage is empty, unlike `spec="python"`'s `json.dumps` short-circuit),
+list/tuple subclasses through `__iter__`, active-ancestor cycle markers raise
+`ValueError`, and the depth, visited-node, and per-container bounds are the
+untrusted-input ceilings the `content_hash` section documents. Key sorting
+and duplicate detection run during the detached emission on per-object frame
+state, so a nested child object's key order never disturbs its parent's.
 
 **GIL model.** The walk runs under the GIL; canonical-form emission
 (including number spelling) and the owned tree's teardown run under one

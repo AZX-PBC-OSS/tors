@@ -134,6 +134,18 @@ rows remain non-optional within the host-only test/bench dependency table.
   adoption-boundary tests call the crate directly, so a uuid 1.x grammar
   change that moved the boundary fails as a boundary move, not a silent
   acceptance or rejection shift.
+- `ryu-js` and the JCS emitter: `ryu-js` (boa-dev's port of Ryu) implements
+  ECMA-262 section 7.1.12.1 (`Number::toString`) with zero normal
+  dependencies, `no_std`, and `Apache-2.0 OR BSL-1.0` (Apache-2.0 branch
+  elected), whereas plain `ryu` and `zmij` use non-ECMAScript float
+  formatting. Full JCS serializer crates were rejected for the emitter
+  itself: `serde_json_canonicalizer` recurses on the call stack, emits
+  `null` for nested `NaN`, silently rounds large integers, and collapses
+  duplicate keys via `BTreeSet`; `serde_jcs` inherits Serde recursion and
+  permits lossy integers; and `canon-json` does not match the iterative,
+  fail-closed value-tree contract. `src/jcs_impl.rs` owns the iterative
+  framing while delegating ECMA-262 number formatting to `ryu-js`, SHA-256
+  streaming to `sha2`, and hex encoding to `const_hex`.
 
 - `url` rule scanner (`src/url_scan_impl.rs`): built directly over `memchr::memmem`
   and `std::net` with zero added crates. The closest ecosystem autolinker
@@ -148,7 +160,7 @@ At the current lock state (360 `Cargo.lock` entries including tors-core
 itself, i.e. 359 dependency packages incl. dev and the documents engine
 tree, derived with `cargo metadata --all-features --locked` over the current
 lock):
-175 `MIT OR Apache-2.0`, 64 MIT (fastcdc, strsim, anydoc, and twox-hash
+175 `MIT OR Apache-2.0`, 65 MIT (fastcdc, strsim, anydoc, and twox-hash
 among them), 29
 `Apache-2.0 OR MIT` (chardetng, autocfg, uuid, and the hashing surface's
 ctutils/cmov arrivals), 18 `Unicode-3.0` (the unicode-rs table crates),

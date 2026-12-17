@@ -447,9 +447,9 @@ gen-html-table:
 # nested containers, and the whole escape table against the three-sink
 # agreement (`canonical_string`/`canonical_bytes`/`digest_hex`), the canonical
 # form's validity for a real JSON parser, and idempotency. Its tracked seeds
-# (fuzz/seeds/jcs/) are ordinary JSON documents — the RFC 8785 Appendix B
-# numbers, the UTF-16 key-order traps, the escape table, nested containers and
-# unnormalized text — so a short pass starts from the vectors rather than
+# (fuzz/seeds/jcs/) are ordinary JSON documents (the RFC 8785 Appendix B
+# numbers, the UTF-16 key-order traps, the escape table, nested containers, and
+# unnormalized text), so a short pass starts from the vectors rather than
 # only from random shapes.
 FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex jcs
 
