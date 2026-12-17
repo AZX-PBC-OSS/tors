@@ -50,7 +50,10 @@
 //! (one literal rule beside all seven namespace presets in one redactor), the
 //! **non-retriggering idempotence** lane, the **api-key list boundary** lane
 //! (every RFC 9110 comma-OWS element masks and the logfmt field behind the list
-//! stays, both alone and in `log:all`), the checked `max_spans` budget (the
+//! stays, both alone and in `log:all`), the **strict auth list boundary** lane
+//! (unknown-scheme credential shapes mask, the logfmt field behind a credential
+//! stays, a prefix-exempt list splits while `allow_exact`, `#auth-param` lists,
+//! and quoted values stay atomic), the checked `max_spans` budget (the
 //! exact count succeeds, one below it errors; never a silent truncation), the
 //! key-matcher agreement above, and the **input-cap** lane (the exact scalar
 //! count accepts, one fewer refuses under both policies,
@@ -980,6 +983,40 @@ fn check_idempotence() {
     assert_idempotent(&placeholder, "a sk-abc12345 b");
 }
 
+/// Assert `redactor` masked `text` into `out` with a report that names it,
+/// nothing left to match on a second round, and a fixed point afterwards.
+fn assert_masked_reported(redactor: &CompiledRedactor, builtin: &str, text: &str, out: &str) {
+    let report = redactor.scrub_report(text).expect("no budget set");
+    assert_eq!(
+        report.text, out,
+        "the report's text is not the scrub's: builtin={builtin} text={text:?}"
+    );
+    assert!(
+        !report.spans.is_empty(),
+        "a masked credential reported no spans: builtin={builtin} text={text:?}"
+    );
+    let spans = redactor.find_spans(text, true).expect("no budget set");
+    assert_eq!(
+        report.spans, spans,
+        "the report's spans are not find_spans': builtin={builtin} text={text:?}"
+    );
+    check_spans(text, &report.spans, true);
+    assert!(
+        redactor
+            .find_spans(out, true)
+            .expect("no budget set")
+            .is_empty(),
+        "the masked output re-fired on its own text: builtin={builtin} out={out:?}"
+    );
+    assert!(
+        matches!(
+            redactor.scrub(out).expect("no budget set"),
+            Cow::Borrowed(fixed) if fixed == out
+        ),
+        "the masked output was not a fixed point: builtin={builtin} out={out:?}"
+    );
+}
+
 /// The compiled api-key header lane masks bare list elements across RFC 9110
 /// comma-OWS separators until a terminator and keeps the whitespace-delimited
 /// logfmt field behind the list, both alone and in the published `log:all`
@@ -1018,22 +1055,7 @@ fn check_api_key_list_boundaries() {
                 out.contains("request_id=abc"),
                 "the compiled list scrub consumed the trailing logfmt field: builtin={builtin} text={text:?} out={out:?}"
             );
-            let report = redactor.scrub_report(&text).expect("no budget set");
-            assert_eq!(
-                report.text, out,
-                "the report's text is not the scrub's: builtin={builtin} text={text:?}"
-            );
-            assert!(
-                !report.spans.is_empty(),
-                "a masked list reported no spans: builtin={builtin} text={text:?}"
-            );
-            assert!(
-                redactor
-                    .find_spans(&out, true)
-                    .expect("no budget set")
-                    .is_empty(),
-                "the masked list re-fired on its own output: builtin={builtin} out={out:?}"
-            );
+            assert_masked_reported(&redactor, builtin, &text, &out);
         }
 
         // Planted allowlist checks: prefix allowlists split bare lists so a
@@ -1128,6 +1150,146 @@ fn check_api_key_list_boundaries() {
         } else {
             assert_eq!(nested_out, nested_secret_text);
         }
+    }
+}
+
+/// The compiled strict auth-header lane masks unknown-scheme credentials across
+/// the fail-closed shapes (padded `token68`, a single unquoted parameter, a
+/// comma-OWS list, a direct-comma `#auth-param` transition, quote- and
+/// closer-led values), keeps the logfmt field behind a credential, and reports
+/// spans that agree with its scrubbed text and are fixed after one round, both
+/// alone and in the published `log:all` preset. A prefix-exempt bare list
+/// splits so later elements still mask, while `allow_exact`, `#auth-param`
+/// lists, and quoted values stay atomic.
+fn check_auth_header_list_boundaries() {
+    let secret = "sk-live-9f8e7d6c5b4a";
+    for builtin in ["log:auth_headers_strict", "log:all"] {
+        let compile = |allow_prefixes: Vec<String>, allow_exact: Vec<String>| {
+            let mut spec = rule(
+                "auth",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse(builtin).expect("a known builtin"),
+                },
+            );
+            spec.allow_prefixes = allow_prefixes;
+            spec.allow_exact = allow_exact;
+            CompiledRedactor::compile(vec![spec], None, None).expect("compiles")
+        };
+        let redactor = compile(Vec::new(), Vec::new());
+
+        for text in [
+            format!("Authorization: CustomScheme {secret}=="),
+            format!("Authorization: CustomScheme dXNlcjpwYXNz{secret}=="),
+            format!("Authorization: CustomScheme token={secret}"),
+            format!("Authorization: CustomScheme k1, {secret}"),
+            format!("Authorization: CustomScheme k1, token={secret}"),
+            format!("Authorization: CustomScheme k1, k2=v2, {secret}"),
+            format!("Authorization: CustomScheme k1, k2=v2, {secret} request_id=abc"),
+            format!("Authorization: CustomScheme k2=v2, {secret} request_id=abc"),
+            format!("Authorization: CustomScheme k1, k2=v2, {secret}== request_id=abc"),
+            format!("Authorization: CustomScheme k2=v2, {secret}== request_id=abc"),
+            format!("Authorization: CustomScheme k2=v2, {secret}= request_id=abc"),
+            format!("Authorization: CustomScheme id=1, k2, \"{secret}\""),
+            format!("Authorization: CustomScheme id=1, [a, \"{secret}\"]"),
+            format!("Authorization: CustomScheme id=1, k2; {secret}"),
+            format!("Authorization: CustomScheme \"{secret}\""),
+            format!("Authorization: CustomScheme ){secret}"),
+            format!("Authorization: CustomScheme \"a\"{secret}"),
+            format!("Authorization: *** {secret}=="),
+        ] {
+            let out = redactor.scrub(&text).expect("no budget set").into_owned();
+            assert!(
+                !out.contains(secret),
+                "an unknown-scheme credential survived the compiled scrub: builtin={builtin} text={text:?} out={out:?}"
+            );
+            assert_masked_reported(&redactor, builtin, &text, &out);
+        }
+
+        // Every unknown-scheme shape stops at the whitespace-delimited logfmt
+        // field behind it, so the rest of the record is not masked with the
+        // credential.
+        for text in [
+            format!("Authorization: CustomScheme {secret}== request_id=abc"),
+            format!("Authorization: CustomScheme token={secret} request_id=abc"),
+            format!("Authorization: CustomScheme k1, {secret} request_id=abc"),
+            format!("Authorization: CustomScheme k1, k2, {secret} request_id=abc"),
+            format!("Authorization: CustomScheme k1, k2={secret} request_id=abc"),
+            format!("Authorization: CustomScheme k2=v2, k3={secret} request_id=abc"),
+            format!("Authorization: CustomScheme \"{secret}\" request_id=abc"),
+            format!("Authorization: CustomScheme ){secret} request_id=abc"),
+            format!("Authorization: CustomScheme \"a\"{secret} request_id=abc"),
+            format!("Authorization: ***, , {secret} request_id=abc"),
+        ] {
+            let out = redactor.scrub(&text).expect("no budget set").into_owned();
+            assert!(
+                !out.contains(secret),
+                "an unknown-scheme credential survived the compiled scrub: builtin={builtin} text={text:?} out={out:?}"
+            );
+            assert!(
+                out.contains("request_id=abc"),
+                "the compiled scrub consumed the trailing logfmt field: builtin={builtin} text={text:?} out={out:?}"
+            );
+            assert_masked_reported(&redactor, builtin, &text, &out);
+        }
+
+        // A prefix allowlist that matches the leading element splits the bare
+        // list so the non-exempt element behind it still masks.
+        let prefix = compile(vec!["CustomScheme public-".to_owned()], Vec::new());
+        let split_text = format!("Authorization: CustomScheme public-a, {secret} request_id=abc");
+        let split_out = prefix
+            .scrub(&split_text)
+            .expect("no budget set")
+            .into_owned();
+        assert!(
+            !split_out.contains(secret),
+            "a non-exempt list element survived a prefix allowlist: builtin={builtin} out={split_out:?}"
+        );
+        assert!(
+            split_out.contains("CustomScheme public-a") && split_out.contains("request_id=abc"),
+            "an exempt element or trailing field was lost: builtin={builtin} out={split_out:?}"
+        );
+        assert_masked_reported(&prefix, builtin, &split_text, &split_out);
+
+        // A whole-list exact exemption and a `#auth-param` list are one
+        // structured credential: the prefix allowlist never takes them apart.
+        let exact = compile(Vec::new(), vec![format!("CustomScheme public-a, {secret}")]);
+        let exact_text = format!("Authorization: CustomScheme public-a, {secret}");
+        let param_text = "Authorization: CustomScheme public-a=1, private-b=2";
+        for (text, atomic) in [(exact_text.as_str(), &exact), (param_text, &prefix)] {
+            assert!(
+                matches!(
+                    atomic.scrub(text).expect("no budget set"),
+                    Cow::Borrowed(kept) if kept == text
+                ),
+                "a structured credential did not stay atomic: builtin={builtin} text={text:?}"
+            );
+            assert!(
+                atomic
+                    .find_spans(text, true)
+                    .expect("no budget set")
+                    .is_empty(),
+                "an atomic credential reported a span: builtin={builtin} text={text:?}"
+            );
+        }
+
+        // A quoted value is not an element list either, even when the
+        // allowlisted prefix reaches through the opening quote.
+        let quoted = compile(vec!["CustomScheme \"public-".to_owned()], Vec::new());
+        let quoted_text = "Authorization: CustomScheme \"public-a, private-b\"";
+        assert!(
+            matches!(
+                quoted.scrub(quoted_text).expect("no budget set"),
+                Cow::Borrowed(kept) if kept == quoted_text
+            ),
+            "a quoted value did not stay atomic: builtin={builtin}"
+        );
+        assert!(
+            quoted
+                .find_spans(quoted_text, true)
+                .expect("no budget set")
+                .is_empty(),
+            "a quoted value reported a span: builtin={builtin}"
+        );
     }
 }
 
@@ -1456,6 +1618,7 @@ fuzz_target!(|case: Case| {
     check_max_spans();
     check_idempotence();
     check_api_key_list_boundaries();
+    check_auth_header_list_boundaries();
     check_combined_presets();
     check_key_matcher(&case.keys);
     check_input_limits(case.text.as_str(), || vec![build(&case.first, 0)]);

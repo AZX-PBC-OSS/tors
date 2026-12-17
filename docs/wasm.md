@@ -109,9 +109,17 @@ keeps its prefix and ends its bare credential at the RFC 9110
 single-credential boundary, so trailing diagnostic prose survives while nested
 known schemes, unclosed or quote-desynchronized values, closer-led values, and
 glued non-boundary tails (such as compact `,`/`;` suffixes without a record tail
-or anchor, or glued closers and quotes) fail closed; an unknown-scheme quoted or comma-chained `#auth-param` list masks
-whole, while a single unquoted `k=v` preserves trailing logfmt fields such as
-`status=500`); `api_key_headers`
+or anchor, or glued closers and quotes) fail closed; an unknown-scheme quoted,
+comma-chained, or bare comma-OWS list masks whole (a direct comma after a bare
+token masks the following field name too, and so does a bare first token
+followed by a non-anchor field: `Authorization: opaque_tok status=500` becomes
+`Authorization: ***`, breaking from the earlier
+`Authorization: *** status=500`), while a single unquoted `name=value` first
+element preserves trailing logfmt fields
+(`Authorization: CustomScheme token=secret status=200` becomes
+`Authorization: *** status=200`) and logfmt after a resolved list survives
+(`Authorization: CustomScheme k1, k2 request_id=abc` becomes
+`Authorization: *** request_id=abc`)); `api_key_headers`
 masks the six `*api-key`/`api_key` header values, and a bare value also masks
 bare list elements across RFC 9110 comma-OWS list separators (a comma followed
 by a space or tab) until a terminator; and
@@ -142,7 +150,18 @@ each stage once, so `Authorization: Bearer Token status=500` becomes
 `Authorization: Bearer *** status=500` there while `scrubLogText` with
 `auth_headers_strict` alone returns `Authorization: Bearer ***`. Callers that
 relied on the earlier whole-suffix masking after a known-scheme single token
-have a breaking change.
+have a breaking change. The unknown-scheme fail-closed boundary tightens
+alongside it: a `'` and an `&` never join an unknown scheme name, so
+repr-style outer quotes and query-`&` boundaries keep working
+(`Error('failed Authorization: opaque_tok' status=200)` masks only the token,
+and `Authorization: & status=200` stays unchanged), and a padded `token68`
+credential with one or more trailing `=` bytes (`abc=` or `abc==`, as in
+`Authorization: Bearer abc==`) masks like any other. On bare-led unknown-scheme
+or scheme-less lists, a quoted or closer-led element after `, ` ends masking
+just like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
+`Authorization: ***, "value"`), whereas a leading `#auth-param` list
+(`Authorization: CustomScheme id=1, "value"`) fails closed to
+`Authorization: ***`.
 
 ```ts
 scrubLogText("connect postgres://worker@db.internal:5432/prod", ["uri_userinfo_full"]);
@@ -181,9 +200,11 @@ scrubLogText("key=x", ["uri_query_creds_bare"]);
 > becomes `x-api-key: "***", k2`, `x-api-key: k1, "k2"` becomes
 > `x-api-key: ***, "k2"`, `x-api-key: k1, "k2", k3` becomes
 > `x-api-key: ***, "k2", k3`, and `x-api-key: k1, (k2), k3` becomes
-> `x-api-key: ***), k3`). `auth_headers_strict` keeps its own comma rule (its
-> single-credential boundary above applies independently), and
-> `LOG_RULES_DEFAULT` still leaves the lane untouched.
+> `x-api-key: ***), k3`). `auth_headers_strict` masks an unknown-scheme bare
+> comma-OWS list whole (`Authorization: CustomScheme k1, k2` becomes
+> `Authorization: ***`) while keeping its known-scheme single-credential comma
+> boundary and leaving a value made only of commas (`Authorization: ,,`)
+> unchanged, and `LOG_RULES_DEFAULT` still leaves the lane untouched.
 
 ```ts
 import { LOG_RULES_DEFAULT, scrubLogText } from "@azx-pbc/tors";
@@ -191,6 +212,22 @@ import { LOG_RULES_DEFAULT, scrubLogText } from "@azx-pbc/tors";
 scrubLogText("x-api-key: k1, k2", LOG_RULES_DEFAULT);            // unchanged
 scrubLogText("Authorization: Bearer k1, k2", ["auth_headers_strict"]);
 // "Authorization: Bearer ***, k2"
+scrubLogText("Authorization: opaque_tok status=500", ["auth_headers_strict"]);
+// "Authorization: ***"
+scrubLogText("Authorization: CustomScheme k1, status=200", ["auth_headers_strict"]);
+// "Authorization: ***"
+scrubLogText("Authorization: ,,", ["auth_headers_strict"]);
+// "Authorization: ,," (unchanged)
+scrubLogText("Authorization: opaque_tok, next=1", ["auth_headers_strict"]);
+// "Authorization: ***, next=1"
+scrubLogText("Authorization: Bearer abc==", ["auth_headers_strict"]);
+// "Authorization: Bearer ***"
+scrubLogText("Authorization: CustomScheme abc=", ["auth_headers_strict"]);
+// "Authorization: ***"
+scrubLogText("x-api-key: prefix abc=", ["api_key_headers"]);
+// "x-api-key: ***"
+scrubLogText("x-api-key: prefix abc==", ["api_key_headers"]);
+// "x-api-key: ***"
 ```
 
 The constants (`LOG_RULES_DEFAULT`, `LOG_RULES_ALL`, `AUTH_HEADER_SCHEMES`,
@@ -619,7 +656,26 @@ Every rule kind, the built-in one included, also takes an exemption list,
 spelled `allowPrefixes`, `allowExact`, and `allowCaseInsensitive` on the
 builders (`allow_prefixes`, `allow_exact`, `allow_case_insensitive` in the
 portable document). A match on that list is not redacted; for a `kv` rule the
-list reads the unquoted value, for every other kind the whole match.
+list reads the unquoted value, and for every other kind it reads the whole
+match (with per-element splitting for `allowPrefixes` on bare comma-OWS lists
+in `log:api_key_headers` and `log:auth_headers_strict`). On those two
+built-ins, `allowExact` matches the whole candidate atomically, while
+`allowPrefixes` splits bare comma-OWS list elements only when a prefix matches
+the whole candidate from its start (a prefix that matches only a later element
+fails closed and masks the whole candidate). Leading shape decides atomicity:
+bare-first comma-OWS lists split so each non-exempt element is judged
+separately (including mixed lists such as
+`CustomScheme public-a, token=secret`), whereas quoted values, frame-led bare
+values, and leading `#auth-param` lists stay one atomic candidate, exempting
+whole when matched (including via a quote-containing prefix such as
+`CustomScheme "public-`) and masking whole otherwise. With
+`allowPrefixes: ["CustomScheme public-"]`,
+`Authorization: CustomScheme public-a, secret-b` returns
+`Authorization: CustomScheme public-a, ***`,
+`Authorization: CustomScheme "public-a, secret-b"` masks whole to
+`Authorization: ***`, and
+`Authorization: CustomScheme public-a=1, secret-b=2` stays unchanged with 0
+spans and empty `counts`.
 `allowCaseInsensitive` compares the list under ASCII case folding, the RFC 9110
 auth-scheme rule, and its `null` is an `invalid_spec` refusal rather than a
 silent default:

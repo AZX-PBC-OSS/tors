@@ -1954,9 +1954,7 @@ _STRICT_EQ_ANCHORS: frozenset[str] = frozenset(
 )
 _MAX_STRICT_ANCHOR_LEN: int = max(len(name) for name in _STRICT_COLON_ANCHORS)
 
-#: The structural closers that end a bare strict header value, and the
-#: record boundaries a preserved (`***` or correlation token) value keeps.
-_STRICT_VALUE_STOPS: frozenset[str] = frozenset("&)]}>\"'")
+#: The record boundaries a preserved (`***` or correlation token) value keeps.
 _STRICT_VALUE_BOUNDARY: frozenset[str] = frozenset("&,;)]}>")
 _STRICT_RECORD_TAIL: frozenset[str] = frozenset("&")
 _STRICT_LEADING_QUOTE_EMPTY: frozenset[str] = frozenset(",;:&)]}>")
@@ -2175,11 +2173,15 @@ def _auth_param_quote_frame(text: str, i: int) -> tuple[tuple[str, str], int] | 
 
 
 def _auth_param_list_end_detailed(
-    text: str, start: int, stop_at_amp: bool = False
+    text: str,
+    start: int,
+    stop_at_amp: bool = False,
 ) -> tuple[int, bool]:
     """The end of the comma-separated `#auth-param` list at `start`, plus
     whether the list carried a comma, a quoted parameter value, or a
-    fail-closed malformed/colliding parameter value."""
+    fail-closed malformed/colliding parameter value. Any non-parameter or
+    malformed element after `,` fails closed to the bare line/record
+    boundary."""
     n = len(text)
     i = start
     last_value_end = start
@@ -2699,7 +2701,7 @@ def _strict_frame_run_glued_content_start(
         i < len(text)
         and not text[i].isspace()
         and not _is_strict_anchor_at(text, i)
-        and not _is_strict_eq_field_at(text, i)
+        and not _is_strict_nonempty_eq_field_at(text, i)
     ):
         return i
     return None
@@ -2780,7 +2782,7 @@ def _is_empty_outer_frame_at(text: str, pos: int, query_field: bool) -> bool:
             query_field
             or _is_leading_closer_empty_after(text, pos + 1)
             or _is_strict_anchor_at(text, pos + 1)
-            or _is_strict_eq_field_at(text, pos + 1)
+            or _is_strict_nonempty_eq_field_at(text, pos + 1)
         )
     if ch in ")]}>":
         return _is_leading_closer_empty_after(text, pos + 1) or _is_strict_anchor_at(
@@ -2789,21 +2791,47 @@ def _is_empty_outer_frame_at(text: str, pos: int, query_field: bool) -> bool:
     return False
 
 
-def _unknown_auth_scheme_param_start(text: str, value_start: int) -> int | None:
-    """If `value_start` opens with an RFC 9110 unknown scheme token
-    (`[A-Za-z][A-Za-z0-9._-]*`) followed by horizontal whitespace, return the
-    offset of the first parameter character after that whitespace."""
+#: The RFC 9110 `tchar` set. The unknown-scheme scan further excludes `'` and
+#: `&`, which frame an enclosing Python/repr string or a flattened query field.
+_AUTH_TCHAR: frozenset[str] = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    "!#$%&'*+-.^_`|~"
+)
+
+
+def _unknown_auth_scheme_credential_start(
+    text: str, value_start: int
+) -> tuple[int, int] | None:
+    """The scheme end and credential start of a bare value that opens with an
+    unknown RFC 9110 scheme, or `None` when it does not.
+
+    The scheme is one or more `tchar` characters except `'` and `&`, followed by
+    SP or HTAB. Excluding `'` keeps an enclosing Python/repr quote intact and
+    excluding `&` keeps a flattened query or empty-closer boundary. An
+    already-redacted `***` or correlation token and an inline `-----BEGIN `
+    header never enter this mode, and a non-word scheme character glued to a
+    recognized header or PEM anchor ends it so the anchor keeps its own lane."""
     n = len(text)
-    if value_start >= n or not _is_ascii_letter(text[value_start]):
+    if _strict_preserved_prefix_end(text, value_start) is not None:
         return None
-    scheme_end = value_start + 1
-    while scheme_end < n and (
-        _is_ascii_alnum(text[scheme_end]) or text[scheme_end] in "._-"
-    ):
+    if text.startswith("-----BEGIN ", value_start):
+        return None
+    scheme_end = value_start
+    while scheme_end < n:
+        ch = text[scheme_end]
+        if ch not in _AUTH_TCHAR or ch in "'&":
+            break
+        is_word = _is_ascii_alnum(ch) or ch == "_"
+        if (
+            not is_word
+            and ch != "-"
+            and _is_strict_anchor_at(text, scheme_end + 1)
+        ):
+            return None
         scheme_end += 1
-    if scheme_end >= n or text[scheme_end] not in " \t":
+    if scheme_end == value_start or scheme_end >= n or text[scheme_end] not in " \t":
         return None
-    return _skip_hspace(text, scheme_end)
+    return scheme_end, _skip_hspace(text, scheme_end)
 
 
 def _auth_extended_value(
@@ -2948,11 +2976,11 @@ def _auth_headers_strict_spans(text: str) -> list[tuple[int, int]]:
 def _strict_auth_value(
     text: str, value_start: int, frame: tuple[str, str]
 ) -> tuple[int, int] | None:
-    """The credential span of a strict auth-header value: known schemes
-    delegate to `_known_scheme_credential(..., strict_bare=True)`, bare
-    unknown-scheme `#auth-param` lists (comma-chained, quoted, or malformed)
-    mask whole from `value_start`, and everything else delegates to
-    `_strict_opaque_value`."""
+    """The credential span of a strict auth-header value: a known scheme
+    delegates to `_known_scheme_credential(..., strict_bare=True)`, a bare
+    unknown scheme resolves its credential against the `#auth-param` grammar so
+    a secret parameter or list element masks while a later field survives, and
+    everything else delegates to `_strict_opaque_value`."""
     for scheme in _AUTH_HEADER_SCHEMES_LOWER:
         scheme_end = value_start + len(scheme)
         if (
@@ -2963,24 +2991,57 @@ def _strict_auth_value(
             return _known_scheme_credential(text, scheme_end, frame, strict_bare=True)
     kind, quote = frame
     if kind == "bare":
-        param_start = _unknown_auth_scheme_param_start(text, value_start)
-        if param_start is not None:
+        unknown = _unknown_auth_scheme_credential_start(text, value_start)
+        if unknown is not None:
+            scheme_end, credential_start = unknown
             stop_at_amp = quote == "="
-            param_kind, param_pos = _classify_auth_param_start(text, param_start)
-            if param_kind == "malformed":
-                return _checked_auth_span(
-                    text,
-                    (
-                        value_start,
-                        _auth_bare_fail_closed_end(text, param_pos, stop_at_amp),
-                    ),
+            if credential_start >= len(text) or text[credential_start] in "\r\n":
+                return _checked_auth_span(text, (value_start, credential_start))
+            anchor = _is_strict_anchor_at(text, credential_start)
+            # A `=` glued to the name and followed by a spaced value is the
+            # shape a padded `token68` takes before log prose, so it fails
+            # closed rather than being read as a field or `#auth-param`.
+            padding = _is_glued_eq_padding_before_hspace(text, credential_start)
+            if not (padding and not anchor):
+                param_kind, param_pos = _classify_auth_param_start(
+                    text, credential_start
                 )
-            if param_kind == "valid":
-                end, saw_comma_or_quote = _auth_param_list_end_detailed(
-                    text, param_start, stop_at_amp
-                )
-                if saw_comma_or_quote:
-                    return _checked_auth_span(text, (value_start, end))
+                if param_kind == "malformed":
+                    return _checked_auth_span(
+                        text,
+                        (
+                            value_start,
+                            _auth_bare_fail_closed_end(text, param_pos, stop_at_amp),
+                        ),
+                    )
+                if param_kind == "valid":
+                    end, saw_comma_or_quote = _auth_param_list_end_detailed(
+                        text, credential_start, stop_at_amp
+                    )
+                    # A parameter list, or any non-anchor parameter, is the
+                    # unknown scheme's own credential. A lone anchored
+                    # parameter is the next lane's field, so the opaque walk
+                    # stops before it.
+                    if saw_comma_or_quote or not anchor:
+                        # Resume the strict walk so a non-field suffix masks in
+                        # this same round while a real field still survives.
+                        end = _strict_value_end_scan(
+                            text,
+                            end,
+                            _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST,
+                            stop_at_amp,
+                        )
+                        return _checked_auth_span(text, (value_start, end))
+                    return _strict_opaque_value(text, value_start, frame)
+            if anchor:
+                return _checked_auth_span(text, (value_start, scheme_end))
+            end = _strict_bare_content_end_with_mode(
+                text,
+                credential_start,
+                stop_at_amp,
+                _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST,
+            )
+            return _checked_auth_span(text, (value_start, end))
     return _strict_opaque_value(text, value_start, frame)
 
 
@@ -2990,13 +3051,15 @@ def _strict_opaque_value(
     """The strict value span of a header value no scheme vouches for.
 
     A quoted frame masks whole up to its closer and fails closed to the
-    line/record end when the closer never arrives. A bare value masks from its
-    first byte to the earliest strict terminator. Both arms skip an empty or
-    whitespace-only value, and both leave an already-masked `***` and a
-    `scrub_secrets` correlation token verbatim."""
+    line/record end when the closer never arrives. A bare value walks the
+    RFC 9110 comma-OWS list and masks from its first byte to the earliest
+    record boundary, recognized anchor, or comma-OWS-introduced nonempty
+    `name=value` field (left outside for the logfmt lane). Both arms skip an
+    empty or whitespace-only value, and both leave an already-masked `***` and
+    a `scrub_secrets` correlation token verbatim."""
     kind, quote = frame
     if kind == "bare":
-        return _strict_bare_value(text, value_start, quote == "=")
+        return _strict_comma_ows_list_value(text, value_start, quote == "=")
     end = _auth_value_frame_end(text, value_start, kind, quote)
     if not text[value_start:end].strip():
         return None
@@ -3006,34 +3069,15 @@ def _strict_opaque_value(
 #: How a bare value classifies a `,` it reaches, mirroring the Rust core's
 #: `StrictCommaMode`. `record_tail` is the strict lanes' original rule (a comma
 #: ends the value only when followed by a record tail or recognized anchor;
-#: otherwise it is value content); `api_key_ows_list` is the `api_key_headers`
-#: lane's rule (a comma followed by RFC 9110 OWS continues the credential into
-#: the next list element).
+#: otherwise it is value content); `comma_ows_list` is the scheme-less
+#: fail-closed value's rule (a comma followed by RFC 9110 OWS continues the
+#: credential into the next list element, except before a nonempty `name=value`
+#: field, a closer/quote terminator, or a recognized anchor);
+#: `unknown_scheme_ows_list` also treats a following `#auth-param` element as
+#: the unknown scheme's own credential.
 _STRICT_COMMA_RECORD_TAIL = "record_tail"
-_STRICT_COMMA_API_KEY_OWS_LIST = "api_key_ows_list"
-
-
-def _api_key_opaque_value(
-    text: str, value_start: int, frame: tuple[str, str]
-) -> tuple[int, int] | None:
-    """The credential span of one `api_key_headers` value: a bare value walks
-    the RFC 9110 comma-OWS list, every quoted frame delegates to
-    `_strict_opaque_value` unchanged."""
-    if frame[0] == "bare":
-        return _strict_bare_value_with_mode(
-            text, value_start, frame[1] == "=", _STRICT_COMMA_API_KEY_OWS_LIST
-        )
-    return _strict_opaque_value(text, value_start, frame)
-
-
-def _strict_bare_value(
-    text: str, value_start: int, query_field: bool
-) -> tuple[int, int] | None:
-    """The bare strict value span under the strict lanes' original comma
-    rule."""
-    return _strict_bare_value_with_mode(
-        text, value_start, query_field, _STRICT_COMMA_RECORD_TAIL
-    )
+_STRICT_COMMA_OWS_LIST = "comma_ows_list"
+_STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST = "unknown_scheme_ows_list"
 
 
 def _strict_preserved_prefix_end(text: str, start: int) -> int | None:
@@ -3048,43 +3092,45 @@ def _strict_preserved_prefix_end(text: str, start: int) -> int | None:
     return None
 
 
-def _is_api_key_empty_span(slice: str) -> bool:
+def _is_comma_ows_empty_span(slice: str) -> bool:
     """Whether `slice` holds no credential at all, only list separators and
     whitespace, so masking it would fabricate a `***`."""
     return all(ch == "," or ch.isspace() for ch in slice)
 
 
-def _checked_api_key_list_span(
+def _checked_comma_ows_list_span(
     text: str, span: tuple[int, int]
 ) -> tuple[int, int] | None:
-    """Drop an `api_key_headers` span that only covers list separators and
+    """Drop a comma-OWS list span that only covers list separators and
     whitespace before applying `_checked_auth_span`'s own fixed-point rule."""
-    if _is_api_key_empty_span(text[span[0] : span[1]]):
+    if _is_comma_ows_empty_span(text[span[0] : span[1]]):
         return None
     return _checked_auth_span(text, span)
 
 
-def _strict_bare_value_with_mode(
-    text: str, value_start: int, query_field: bool, comma_mode: str
+def _strict_comma_ows_list_value(
+    text: str, value_start: int, query_field: bool
 ) -> tuple[int, int] | None:
-    """The bare strict value span under `comma_mode`: a leading `***` or
-    `scrub_secrets` correlation token at a clean value boundary is the
-    already-redacted form and stays visible. A whitespace-only suffix or outer
-    frame closer stays unchanged; otherwise the clean boundary stays and the
-    remaining value masks to its terminator.
+    """The bare strict value span of a header value no scheme vouches for: a
+    leading `***` or `scrub_secrets` correlation token at a clean value boundary
+    is the already-redacted form and stays visible. A whitespace-only suffix or
+    outer frame closer stays unchanged; otherwise the clean boundary stays and
+    the remaining value masks to its terminator.
 
-    In `api_key_ows_list` mode a preserved prefix also traverses the rest of the
-    comma-OWS list, so trailing elements mask while the prefix and any later
-    redacted element survive as one-round fixed points. Every step moves
-    `start` forward, so the traversal stays linear."""
+    The value walks the RFC 9110 comma-OWS list of `comma_ows_list`, so a
+    preserved prefix traverses the rest of the list and trailing elements mask
+    while the prefix and any later redacted element survive as one-round fixed
+    points. Every step moves `start` forward, so the traversal stays linear."""
     preserved = _strict_preserved_prefix_end(text, value_start)
     start = value_start if preserved is None else preserved
-    if start > value_start and comma_mode == _STRICT_COMMA_API_KEY_OWS_LIST:
+    if start > value_start:
         while True:
             after_ws = _skip_hspace(text, start)
             if after_ws >= len(text) or text[after_ws] != ",":
                 break
-            next_elem = _api_key_comma_continuation(text, after_ws)
+            next_elem = _comma_ows_list_continuation(
+                text, after_ws, _STRICT_COMMA_OWS_LIST
+            )
             if next_elem is None:
                 return None
             if next_elem < len(text) and text[next_elem] == ",":
@@ -3096,8 +3142,10 @@ def _strict_bare_value_with_mode(
             if next_end is not None:
                 start = next_end
                 continue
-            end = _strict_value_end_with_mode(text, next_elem, comma_mode)
-            return _checked_api_key_list_span(text, (next_elem, end))
+            end = _strict_value_end_scan(
+                text, next_elem, _STRICT_COMMA_OWS_LIST, query_field
+            )
+            return _checked_comma_ows_list_span(text, (next_elem, end))
     if start > value_start:
         if (
             start < len(text)
@@ -3105,26 +3153,24 @@ def _strict_bare_value_with_mode(
             and not _is_strict_field_start(text, start)
         ):
             end = _strict_bare_content_end_with_mode(
-                text, _skip_hspace(text, start), query_field, comma_mode
+                text, _skip_hspace(text, start), query_field, _STRICT_COMMA_OWS_LIST
             )
         else:
-            end = _strict_value_end_with_mode(text, start, comma_mode)
+            end = _strict_value_end_scan(
+                text, start, _STRICT_COMMA_OWS_LIST, query_field
+            )
     else:
-        end = _strict_bare_content_end_with_mode(text, start, query_field, comma_mode)
-    if comma_mode == _STRICT_COMMA_API_KEY_OWS_LIST:
-        empty = _is_api_key_empty_span(text[start:end])
-    else:
-        empty = all(c.isspace() for c in text[start:end])
-    if empty:
+        end = _strict_bare_content_end_with_mode(
+            text, start, query_field, _STRICT_COMMA_OWS_LIST
+        )
+    if _is_comma_ows_empty_span(text[start:end]):
         return None
     if start > value_start and start < end:
         # Keep the clean boundary between a preserved prefix and the mask.
         # Consuming it would glue the two together, and the next chain round
         # would no longer recognize (and would destroy) a correlation token.
         start += 1
-    if comma_mode == _STRICT_COMMA_API_KEY_OWS_LIST:
-        return _checked_api_key_list_span(text, (start, end))
-    return _checked_auth_span(text, (start, end))
+    return _checked_comma_ows_list_span(text, (start, end))
 
 
 def _is_leading_quote_empty_after(text: str, pos: int, quote: str) -> bool:
@@ -3168,28 +3214,44 @@ def _strict_bare_content_end_with_mode(
         return start
     ch = text[start]
     if ch in "\"'":
-        if _is_leading_quote_empty_after(text, start + 1, ch):
+        # Unknown schemes recheck an empty-looking frame with the known-scheme
+        # predicate so a quote or closer run with a glued credential suffix is
+        # not mistaken for an empty outer frame. The leading predicate still
+        # rejects field-shaped unclosed content before that recheck.
+        empty = _is_leading_quote_empty_after(text, start + 1, ch) and (
+            comma_mode != _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST
+            or _is_strict_known_scheme_quote_empty(
+                text, start + 1, ("quoted", ch), query_field
+            )
+        )
+        if empty:
             return start
         closer, closed = _auth_quote_closer(text, start + 1, "quoted", ch)
-        if closed and _is_auth_param_quoted_tail_boundary(text, closer + 1):
-            return _strict_value_end_with_mode(text, closer + 1, comma_mode)
-        return _strict_value_end_with_mode(text, start + 1, comma_mode)
+        # A closed quote owns everything through its closer: whether the closer
+        # sits at a clean tail boundary or has credential content glued to it,
+        # the value resumes after the closer. That masks a desynchronized tail
+        # (`CustomScheme "a"secret`) instead of leaking it, while an enclosing
+        # JSON or repr quote still ends the scan, and a following field still
+        # survives. An unclosed quote resumes after the opening quote and fails
+        # closed to the record end.
+        scan_from = closer + 1 if closed else start + 1
+        return _strict_value_end_scan(text, scan_from, comma_mode, query_field)
     if ch == "&":
         if (
             query_field
             or _is_leading_closer_empty_after(text, start + 1)
             or _is_strict_anchor_at(text, start + 1)
-            or _is_strict_eq_field_at(text, start + 1)
+            or _is_strict_nonempty_eq_field_at(text, start + 1)
         ):
             return start
-        return _strict_value_end_with_mode(text, start + 1, comma_mode)
+        return _strict_value_end_scan(text, start + 1, comma_mode, query_field)
     if ch in ")]}>":
         if _is_leading_closer_empty_after(text, start + 1) or _is_strict_anchor_at(
             text, start + 1
         ):
             return start
-        return _strict_value_end_with_mode(text, start + 1, comma_mode)
-    return _strict_value_end_with_mode(text, start, comma_mode)
+        return _strict_value_end_scan(text, start + 1, comma_mode, query_field)
+    return _strict_value_end_scan(text, start, comma_mode, query_field)
 
 
 def _skip_python_non_eol_space(text: str, i: int) -> int:
@@ -3201,39 +3263,69 @@ def _skip_python_non_eol_space(text: str, i: int) -> int:
 
 def _strict_value_end(text: str, start: int) -> int:
     """The strict lanes' original comma rule."""
-    return _strict_value_end_scan(text, start, _STRICT_COMMA_RECORD_TAIL)
+    return _strict_value_end_scan(text, start, _STRICT_COMMA_RECORD_TAIL, False)
 
 
-def _strict_value_end_with_mode(text: str, start: int, comma_mode: str) -> int:
-    if comma_mode == _STRICT_COMMA_RECORD_TAIL:
-        return _strict_value_end(text, start)
-    return _strict_value_end_scan(text, start, comma_mode)
-
-
-def _strict_value_end_scan(text: str, start: int, comma_mode: str) -> int:
+def _strict_value_end_scan(
+    text: str, start: int, comma_mode: str, query_field: bool
+) -> int:
     """The exclusive end of a bare strict header value from `start`: the
     earliest of (1) a real or literal `\\r`/`\\n` separator or end of text,
     (2) `&`, (3) an unquoted structural closer, (4) a following `name =`
     field, (5) a recognized header/key anchor or PEM `-----BEGIN ` header after
     any non-word/non-`-` separator or whitespace, or (6) a trailing `,`/`;` at
-    a record boundary. A comma is the one character `comma_mode` changes: under
-    `record_tail` it ends the value at record punctuation, under
-    `api_key_ows_list` an RFC 9110 list separator continues into the next
-    element. Each comma is classified once and the cursor only moves forward,
-    so the scan is O(N)."""
+    a record boundary. `comma_mode` changes comma handling and, for
+    `unknown_scheme_ows_list`, structural terminators: `record_tail` ends the
+    value at record punctuation, while the list modes follow an RFC 9110 list
+    separator into the next element. The unknown-scheme mode hands a following
+    `#auth-param` element to the parameter-list parser and continues across a
+    quote, `&`, or closer with glued credential content, but still stops at a
+    clean outer boundary. Each comma is classified once and the cursor only
+    moves forward, so the scan is O(N)."""
     n = len(text)
     i = start
     while i < n:
         ch = text[i]
-        if ch in "\r\n" or ch in _STRICT_VALUE_STOPS:
+        if ch in "\r\n":
+            return i
+        if ch in "&)]}>":
+            if comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST:
+                content = _strict_frame_run_glued_content_start(text, i, query_field)
+                if content is not None:
+                    i = content
+                    continue
+            return i
+        if ch in "\"'":
+            if (
+                comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST
+                and not _is_strict_outer_quote_closer(text, i + 1, query_field)
+            ):
+                i += 1
+                continue
             return i
         if ch in ",;":
-            if ch == "," and comma_mode == _STRICT_COMMA_API_KEY_OWS_LIST:
-                nxt = _api_key_comma_continuation(text, i)
+            if ch == "," and comma_mode != _STRICT_COMMA_RECORD_TAIL:
+                nxt = _comma_ows_list_continuation(text, i, comma_mode)
                 if nxt is None:
                     # Record punctuation: end the span without rewinding the
                     # OWS before the comma, keeping the original geometry.
                     return i
+                if (
+                    comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST
+                    and not _is_glued_eq_padding_before_hspace(text, nxt)
+                ):
+                    # A comma-introduced `#auth-param` belongs to the unknown
+                    # scheme's credential, so the parameter-list parser owns the
+                    # rest of the list: masking its end keeps a later logfmt field
+                    # while a secret parameter never leaks.
+                    param_kind, param_pos = _classify_auth_param_start(text, nxt)
+                    if param_kind == "valid":
+                        # A non-field suffix after the parsed list is credential
+                        # material too, so resume at the parsed end.
+                        i = _auth_param_list_end_detailed(text, nxt, query_field)[0]
+                        continue
+                    if param_kind == "malformed":
+                        return _auth_bare_fail_closed_end(text, param_pos, query_field)
                 i = nxt
                 continue
             if _is_strict_record_tail(text, i + 1) or _is_strict_anchor_at(text, i + 1):
@@ -3266,17 +3358,20 @@ def _strict_value_end_scan(text: str, start: int, comma_mode: str) -> int:
     return n
 
 
-def _api_key_comma_continuation(text: str, comma_pos: int) -> int | None:
+def _comma_ows_list_continuation(text: str, comma_pos: int, comma_mode: str) -> int | None:
     """The first character of the list element after the comma at `comma_pos`
-    when that comma separates two `api_key_headers` values, or `None` when the
+    when that comma continues the value under `comma_mode`, or `None` when the
     comma is record punctuation.
 
     A compact comma (no OWS after it) keeps the strict walk's fail-closed rule:
     a record tail or an anchor on the next character ends the value. A comma
     followed by OWS is a list separator unless the next element is a terminator
-    or a construct this lane must leave to its owning rule: a closer or quote, a
+    or a construct the walk must leave to its owning rule: a closer or quote, a
     backslash-escaped terminator, a non-word separator glued to a header/PEM
-    anchor, a header/PEM anchor itself, or a `name=` field."""
+    anchor, or a header/PEM anchor itself. `comma_ows_list` additionally leaves
+    a nonempty `name=value` field to the logfmt lane, while
+    `unknown_scheme_ows_list` treats that same shape as the unknown scheme's
+    own `#auth-param`."""
     n = len(text)
     nxt = _skip_hspace(text, comma_pos + 1)
     if _is_strict_record_tail(text, nxt) or _is_strict_anchor_at(text, nxt):
@@ -3299,17 +3394,20 @@ def _api_key_comma_continuation(text: str, comma_pos: int) -> int | None:
     if ord(ch) < 0x80 and ch not in _HEADER_LEFT_BLOCKED and ch != ",":
         if _is_strict_anchor_at(text, nxt + 1):
             return None
-    if _is_api_key_list_eq_field_at(text, nxt):
+    if comma_mode == _STRICT_COMMA_OWS_LIST and _is_strict_nonempty_eq_field_at(
+        text, nxt
+    ):
         return None
     return nxt
 
 
-def _is_api_key_list_eq_field_at(text: str, pos: int) -> bool:
-    """Whether `pos` opens a nonempty logfmt `name=value` field after
-    comma-OWS, rather than an empty or `=`/`==`-padding-shaped credential
-    element. A glued field needs an attached value (`foo=`, `YWJjZGVm=`, and
-    `k2==` fail closed), while a spaced field (`status = 200`) skips the
-    horizontal whitespace after `=` and still needs a nonempty value."""
+def _is_strict_nonempty_eq_field_at(text: str, pos: int) -> bool:
+    """Whether `pos` opens a nonempty logfmt `name=value` field, rather than an
+    empty or `=`/`==`-padding-shaped token that only looks like one. A glued
+    field needs an attached value (`foo=`, `YWJjZGVm=`, and `k2==` are
+    credential material and not boundaries), while a spaced field
+    (`status = 200`) skips the horizontal whitespace after `=` and still needs a
+    nonempty value."""
     parsed = _strict_field_name_and_after(text, pos)
     if parsed is None:
         return False
@@ -3355,12 +3453,34 @@ def _strict_field_name_and_after(text: str, name_start: int) -> tuple[str, int] 
     return text[name_start:j], _skip_hspace(text, j)
 
 
-def _is_strict_eq_field_at(text: str, pos: int) -> bool:
+def _is_glued_eq_padding_before_hspace(text: str, pos: int) -> bool:
+    """Whether `pos` opens a `name=` token whose glued `=` is `token68`
+    padding followed by spaced log prose rather than a field separator.
+
+    The `=` must sit directly after the name, then SP or HTAB, then a
+    non-horizontal-whitespace character that is neither a `,` nor an opening
+    quote frame. This is the shape a padded credential takes when it runs into
+    the next log field (`YWJjZGVm== value`), which must fail closed instead of
+    being read as a `#auth-param` or a following field. A genuine glued field
+    (`status=200`), a spaced field (`status = 200`), and a padding run with
+    nothing after it are not padding."""
     parsed = _strict_field_name_and_after(text, pos)
     if parsed is None:
         return False
-    _, after = parsed
-    return after < len(text) and text[after] == "="
+    name, after = parsed
+    if after != pos + len(name) or text[after : after + 1] != "=":
+        return False
+    if text[after + 1 : after + 2] not in (" ", "\t"):
+        return False
+    value_start = _skip_hspace(text, after + 1)
+    if value_start >= len(text):
+        return False
+    first = text[value_start]
+    if first in ",\"'":
+        return False
+    if first == "\\":
+        return text[value_start + 1 : value_start + 2] not in ("\"", "'")
+    return not first.isspace()
 
 
 def _is_strict_anchor_at(text: str, pos: int) -> bool:
@@ -3400,7 +3520,11 @@ def _is_strict_field_start(text: str, i: int) -> bool:
     if after >= len(text):
         return False
     if text[after] == "=":
-        return True
+        # An empty recognized anchor (`x-api-key=`) still terminates the
+        # preceding value, while an empty padded token is credential content.
+        return _ascii_lower(name) in _STRICT_EQ_ANCHORS or _is_strict_nonempty_eq_field_at(
+            text, name_start
+        )
     if text[after] == ":":
         return _ascii_lower(name) in _STRICT_COLON_ANCHORS
     return False
@@ -3410,7 +3534,7 @@ def _api_key_headers_spans(text: str) -> list[tuple[int, int]]:
     """The `api_key_headers` pass's edits: the six `*api-key`/`api_key`
     header values, each bare value failing closed across its RFC 9110
     comma-OWS list."""
-    return _header_lane_spans(text, _API_KEY_HEADER_NAMES, _api_key_opaque_value)
+    return _header_lane_spans(text, _API_KEY_HEADER_NAMES, _strict_opaque_value)
 
 
 def _api_key_headers_mask(text: str) -> str:

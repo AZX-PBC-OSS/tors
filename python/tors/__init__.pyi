@@ -452,10 +452,17 @@ def scrub_secrets_report(
 # while nested known schemes, unclosed or quote-desynchronized strings,
 # closer-led values, and glued non-boundary tails (compact `,`/`;` without a
 # record tail or anchor, glued closers, quotes, or backslashes) fail closed,
-# unknown-scheme #auth-param lists mask whole,
-# and any value no scheme vouches for masks whole too, including an
-# unrecognized scheme word, so authorization: granted becomes
-# authorization: ***), and the opt-in
+# unknown-scheme #auth-param lists and bare comma-OWS lists mask whole
+# (CustomScheme k1, k2 -> ***), and any value no scheme vouches for masks
+# whole too, including an unrecognized scheme word (authorization: granted
+# -> authorization: ***) and a bare first token's following non-anchor field
+# (opaque_tok status=500 -> ***, where earlier releases returned
+# *** status=500; a recognized credential-key anchor still ends the mask,
+# opaque_tok access_token=secret -> *** access_token=secret), while a single
+# unquoted name=value first element preserves trailing logfmt fields
+# (CustomScheme token=secret status=200 -> *** status=200), a comma-only
+# value stays unchanged (,,), a padded token68 credential (abc= or abc==)
+# masks class-wide, and ' and & never join an unknown scheme name), and the opt-in
 # bare_bearer_strict rule (the same boundaries and guards as bare_bearer, with
 # a six-byte floor plus one alphanumeric instead of the two shape guards;
 # prose tradeoff: Bearer credentials missing -> Bearer *** missing,
@@ -1472,7 +1479,14 @@ class Rule:
     # ``"log:default"``, ``"log:all"``, ``"secret:default"``,
     # ``"secret:all"``, ``"pii:default"``, ``"pii:structured"``, and
     # ``"pii:all"``. A preset is ONE rule, counts once against the 256-rule
-    # budget, and names every match with ``name``/``label``. The engine refuses any
+    # budget, and names every match with ``name``/``label``. On
+    # ``log:api_key_headers`` and ``log:auth_headers_strict``, ``allow_exact``
+    # matches the whole candidate atomically while ``allow_prefixes`` splits
+    # bare comma-OWS list elements only when a prefix matches the whole
+    # candidate from its start (a later-element-only prefix fails closed and
+    # masks whole). Bare-first comma-OWS lists split so non-exempt elements are
+    # judged separately, while quoted values, frame-led bare values, and
+    # leading ``#auth-param`` lists stay atomic. The engine refuses any
     # other spelling with ``ValueError`` naming the accepted set.
     @staticmethod
     def builtin(

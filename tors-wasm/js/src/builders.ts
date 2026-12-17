@@ -200,7 +200,13 @@ interface RuleBase {
 interface RuleCommon extends RuleBase {
   /** A check the match's captured text must pass to be redacted. */
   readonly validator?: ValidatorName | null;
-  /** Values a match may start with without being redacted. */
+  /**
+   * Values a match may start with without being redacted. On
+   * `log:api_key_headers` and `log:auth_headers_strict`, a prefix matching the
+   * whole candidate splits bare comma-OWS list elements so non-exempt elements
+   * are still redacted, while quoted values, frame-led bare values, and
+   * leading `#auth-param` lists stay atomic.
+   */
   readonly allow_prefixes?: readonly string[];
   /** Whole values that are not redacted. */
   readonly allow_exact?: readonly string[];
@@ -216,7 +222,13 @@ interface RuleCommon extends RuleBase {
  * the RFC 9110 auth-scheme vocabulary's rule (`Bearer`, `bAsIc`, `Token`).
  */
 export interface RuleAllowlistOptions extends RuleBaseOptions {
-  /** Values a match may start with without being redacted. */
+  /**
+   * Values a match may start with without being redacted. On
+   * `log:api_key_headers` and `log:auth_headers_strict`, a prefix matching the
+   * whole candidate splits bare comma-OWS list elements so non-exempt elements
+   * are still redacted, while quoted values, frame-led bare values, and
+   * leading `#auth-param` lists stay atomic.
+   */
   readonly allowPrefixes?: readonly string[];
   /** Whole values that are not redacted. */
   readonly allowExact?: readonly string[];

@@ -254,16 +254,25 @@ def _preview_text(text: str) -> str:
 
 def _assert_one_round_parity(text: str, rules: list[str] | None) -> None:
     """Assert the live per-ROUND value when the selection is a single rule:
-    that rule's own scanner, one shot, against the oracle's one round. Only
-    single-rule selections have a public one-shot spelling (the multi-rule
-    chain's intermediate value is the private Rust helper's, pinned there),
-    so other selections are not this layer's to check.
+    that rule's own scanner, one shot, against the oracle's one round, and the
+    same agreement on the round after it. Only single-rule selections have a
+    public one-shot spelling (the multi-rule chain's intermediate value is the
+    private Rust helper's, pinned there), so other selections are not this
+    layer's to check. The second round is part of the check because a lane's
+    own output can still move once (a mask can leave an anchor the next round
+    resolves); without it, a per-round divergence could still reach the same
+    public fixed point by luck.
     """
     if rules is None or len(rules) != 1:
         return
+    lane = _one_round(rules[0])
     want = reference_scrub_log_text_once(text, rules)
-    assert _one_round(rules[0]).scrub(text) == want, (
-        f"rule={rules[0]} len={len(text)} text={_preview_text(text)!r}"
+    assert lane.scrub(text) == want, (
+        f"rule={rules[0]} round=1 len={len(text)} text={_preview_text(text)!r}"
+    )
+    assert lane.scrub(want) == reference_scrub_log_text_once(want, rules), (
+        f"rule={rules[0]} round=2 len={len(text)} text={_preview_text(text)!r} "
+        f"round1={_preview_text(want)!r}"
     )
 
 
@@ -1893,6 +1902,16 @@ _AUTH_EXTENDED_PIECES = st.lists(
             "Bearer ",
             "Basic ",
             "Concealed ",
+            "CustomScheme ",
+            "Custom! ",
+            "123 ",
+            "~ ",
+            "k1, ",
+            "k1, k2",
+            "token=secret",
+            "msg=\"ok\"",
+            "abcdef==",
+            "YWJjZGVm== value",
             "Digest ",
             "DPoP ",
             "GNAP ",
@@ -1956,9 +1975,9 @@ _AUTH_EXTENDED_PIECES = st.lists(
 def _auth_extended_texts(draw: st.DrawFn) -> str:
     """Structured generator for `auth_headers_extended` differential testing:
     combines assembled header/frame/scheme/value shapes (single-token,
-    param-list, malformed-param, opaque, and near-miss rejections) with a
-    random piece-soup arm so accepting grammar branches execute reliably on
-    every run alongside adversarial boundary noise."""
+    param-list, malformed-param, opaque, unknown scheme, and near-miss
+    rejections) with a random piece-soup arm so accepting grammar branches
+    execute reliably on every run alongside adversarial boundary noise."""
     mode = draw(
         st.sampled_from(
             [
@@ -1966,6 +1985,7 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
                 "param_list",
                 "malformed_param",
                 "opaque",
+                "unknown_scheme",
                 "chained",
                 "pieces",
             ]
@@ -2135,6 +2155,36 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
             )
         )
 
+    def draw_unknown_scheme() -> str:
+        scheme = draw(
+            st.sampled_from(
+                ["CustomScheme", "Signature", "opaque_tok", "Custom!", "123", "+", "~"]
+            )
+        )
+        body = draw(
+            st.sampled_from(
+                [
+                    "secret-value",
+                    "dXNlcjpwYXNz==",
+                    "abc==",
+                    "abcdef== value",
+                    "token=secret",
+                    "token=secret status=200",
+                    "k1, k2",
+                    "k1, token=secret",
+                    "k1, status=200 request_id=abc",
+                    'k1, msg="ok"',
+                    'k1,msg="ok"',
+                    '"secret"',
+                    '"a"secret',
+                    ")secret",
+                    "access_token=secret",
+                    "|-----BEGIN RSA PRIVATE KEY-----",
+                ]
+            )
+        )
+        return f"{scheme} {body}"
+
     if mode == "known_token":
         return wrap_header(draw_header(), draw_known_token())
     if mode == "param_list":
@@ -2143,6 +2193,8 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
         return wrap_header(draw_header(), draw_malformed_param())
     if mode == "opaque":
         return wrap_header(draw_header(), draw_opaque())
+    if mode == "unknown_scheme":
+        return wrap_header(draw_header(), draw_unknown_scheme())
 
     joiner = draw(st.sampled_from(["\n", r"\n", " ", ", "]))
     first = wrap_header(draw_header(), draw_known_token())
@@ -2508,6 +2560,46 @@ class TestHypothesisDifferential:
     @example(text=r'Authorization: Bearer "abc"\tsecretmaterial')
     @example(text=r"Authorization: Bearer abcdef123456\tCookie: sid=secret")
     @example(text=r'Authorization: Bearer "abc"\tCookie: sid=secret')
+    @example(text="Authorization: CustomScheme k1, k2")
+    @example(text="Authorization: CustomScheme k1, token=secret")
+    @example(text="Authorization: CustomScheme k1, status=200 request_id=abc")
+    @example(text='Authorization: CustomScheme k1,msg="ok"')
+    @example(text="Authorization: CustomScheme token=secret status=200")
+    @example(text="Authorization: CustomScheme dXNlcjpwYXNz==")
+    @example(text="Authorization: CustomScheme abc== (invalid)")
+    @example(text="Authorization: ) abc==")
+    @example(text="Authorization: &abc==")
+    @example(text='Authorization: Bearer "unclosed abc==')
+    @example(text="Authorization: Bearer abcdef123456)abc==")
+    @example(text="Authorization: *** abc==")
+    @example(text="x-api-key: prefix abc==")
+    @example(text="x-api-key: *** abc==")
+    @example(text="Authorization: opaque_tok, k2")
+    @example(text="Authorization: ,,")
+    @example(text="Error('failed Authorization: opaque_tok' status=200)")
+    @example(text="Authorization=foo&bar token=secret")
+    @example(text="Authorization: opaque_tok|-----BEGIN RSA PRIVATE KEY-----\nMIIB")
+    @example(text="Authorization: opaque_tok x-api-key=k1 k2")
+    @example(text="Authorization: CustomScheme access_token=secret")
+    @example(text='Authorization: CustomScheme "a"secret')
+    @example(text='Authorization: CustomScheme ""secret')
+    @example(text='Authorization: CustomScheme ") "secret')
+    @example(text='Authorization: CustomScheme """secret')
+    @example(text='Authorization: CustomScheme "token=secret')
+    @example(text='Authorization: CustomScheme "abc==')
+    @example(text='Authorization: CustomScheme "a""secret')
+    @example(text="Authorization: CustomScheme token=a)secret")
+    @example(text='Authorization: CustomScheme token="a"&secret')
+    @example(
+        text=(
+            '{"msg": "failed Authorization: CustomScheme \'a\'secret", '
+            '"level": "INFO"}'
+        )
+    )
+    @example(text="Authorization: Custom! abcdef")
+    @example(text="Authorization: 123 abcdef")
+    @example(text="Authorization: + abcdef")
+    @example(text="Authorization: ~ abcdef")
     @given(_auth_extended_texts())
     @settings(max_examples=250, deadline=None)
     def test_header_lane_piece_composite_alphabet(self, text: str) -> None:

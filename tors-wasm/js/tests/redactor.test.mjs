@@ -3144,6 +3144,146 @@ test("an api-key prefix allowlist does not exempt later list elements", () => {
   }
 });
 
+test("a strict auth prefix allowlist does not exempt later list elements", () => {
+  // A prefix exemption on the leading element of a bare comma-OWS list must not
+  // spare the elements after it, on the named lane and through log:all alike.
+  for (const spec of ["log:auth_headers_strict", "log:all"]) {
+    for (const [allowPrefixes, text, expected, masked] of [
+      [
+        ["CustomScheme public-"],
+        "Authorization: CustomScheme public-a, secret-b",
+        "Authorization: CustomScheme public-a, ***",
+        "secret-b",
+      ],
+      [
+        ["CustomScheme public-"],
+        "Authorization: CustomScheme public-a, token=secret",
+        "Authorization: CustomScheme public-a, ***",
+        "token=secret",
+      ],
+      [
+        ["public-"],
+        "Authorization: public-a, secret-b",
+        "Authorization: public-a, ***",
+        "secret-b",
+      ],
+    ]) {
+      withHandle(
+        CompiledRedactor.fromRules([Rule.builtin("auth", spec, { allowPrefixes })]),
+        (redactor) => {
+          assert.equal(redactor.scrub(text), expected, `${spec}: ${text}`);
+          assert.equal(redactor.contains(text), true, `${spec}: ${text}`);
+          const report = redactor.scrubReport(text);
+          assert.equal(report.text, expected, `${spec}: ${text}`);
+          assert.deepEqual(report.counts, { auth: 1 }, `${spec}: ${text}`);
+          assert.equal(report.spans.length, 1, `${spec}: ${text}`);
+          const [span] = report.spans;
+          assert.equal(span.rule, "auth", `${spec}: ${text}`);
+          assert.equal(text.slice(span.start, span.end), masked, `${spec}: ${text}`);
+          assert.deepEqual(redactor.findSpans(text), report.spans, `${spec}: ${text}`);
+          // The exemption and the masked elements are a fixed point.
+          assert.equal(redactor.scrub(expected), expected, `${spec}: ${expected}`);
+          assert.equal(redactor.contains(expected), false, `${spec}: ${expected}`);
+          assert.deepEqual(redactor.findSpans(expected), [], `${spec}: ${expected}`);
+        },
+      );
+    }
+
+    // Every surviving element is judged on its own and counted separately, so
+    // a prefix exemption and a value exemption share one list.
+    withHandle(
+      CompiledRedactor.fromRules([
+        Rule.builtin("auth", spec, {
+          allowPrefixes: ["CustomScheme public-"],
+          allowExact: ["also-ok"],
+        }),
+      ]),
+      (redactor) => {
+        const text = "Authorization: CustomScheme public-a, also-ok, secret-1, secret-2 request_id=abc";
+        const expected = "Authorization: CustomScheme public-a, also-ok, ***, *** request_id=abc";
+        assert.equal(redactor.scrub(text), expected, spec);
+        const report = redactor.scrubReport(text);
+        assert.deepEqual(report.counts, { auth: 2 }, spec);
+        assert.deepEqual(
+          report.spans.map((span) => text.slice(span.start, span.end)),
+          ["secret-1", "secret-2"],
+          spec,
+        );
+        assert.equal(redactor.scrub(expected), expected, spec);
+      },
+    );
+  }
+});
+
+test("a strict auth allowlist keeps quoted values, parameter lists, and exact matches whole", () => {
+  for (const spec of ["log:auth_headers_strict", "log:all"]) {
+    const prefix = (allowPrefixes) =>
+      CompiledRedactor.fromRules([Rule.builtin("auth", spec, { allowPrefixes })]);
+
+    // A quoted value is one credential: it masks whole when the exemption does
+    // not match it, and an exemption that does match covers it whole instead
+    // of splitting at its quoted comma.
+    const quoted = 'Authorization: CustomScheme "public-a, secret-b"';
+    withHandle(prefix(["CustomScheme public-"]), (redactor) => {
+      assert.equal(redactor.scrub(quoted), "Authorization: ***", spec);
+    });
+    for (const text of [quoted, 'Authorization: CustomScheme "public-a", secret-b']) {
+      withHandle(prefix(['CustomScheme "public-']), (redactor) => {
+        assert.equal(redactor.scrub(text), text, `${spec}: ${text}`);
+        assert.equal(redactor.contains(text), false, `${spec}: ${text}`);
+        assert.deepEqual(redactor.findSpans(text), [], `${spec}: ${text}`);
+      });
+    }
+
+    // A `#auth-param` list is one structured credential, so an exemption that
+    // matches it covers the whole value and never takes it apart.
+    const params = "Authorization: CustomScheme public-a=1, secret-b=2";
+    withHandle(prefix(["CustomScheme public-"]), (redactor) => {
+      assert.equal(redactor.scrub(params), params, spec);
+    });
+
+    // A whole-value exemption is atomic in both spellings, even when a prefix
+    // entry also matches.
+    const text = "Authorization: CustomScheme public-a, secret-b";
+    for (const allowPrefixes of [[], ["CustomScheme public-"]]) {
+      withHandle(
+        CompiledRedactor.fromRules([
+          Rule.builtin("auth", spec, {
+            allowExact: ["CustomScheme public-a, secret-b"],
+            allowPrefixes,
+          }),
+        ]),
+        (redactor) => {
+          assert.equal(redactor.scrub(text), text, spec);
+          assert.equal(redactor.contains(text), false, spec);
+          assert.deepEqual(redactor.findSpans(text), [], spec);
+        },
+      );
+    }
+  }
+});
+
+test("a strict auth allowlist reports UTF-16 spans after an astral prefix", () => {
+  // The emoji occupies two UTF-16 code units, so a span reported in code points
+  // or UTF-8 bytes would slice the wrong text here.
+  const text = "\u{1f510} Authorization: CustomScheme public-a, secret-b";
+  assert.equal([...text].length, text.length - 1, "the emoji is one scalar in two UTF-16 units");
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("auth", "log:auth_headers_strict", { allowPrefixes: ["CustomScheme public-"] }),
+    ]),
+    (redactor) => {
+      const report = redactor.scrubReport(text);
+      assert.equal(report.text, "\u{1f510} Authorization: CustomScheme public-a, ***");
+      assert.equal(report.spans.length, 1);
+      const [span] = report.spans;
+      assert.equal(text.slice(span.start, span.end), "secret-b");
+      assert.equal(span.start, text.indexOf("secret-b"));
+      assert.deepEqual(redactor.findSpans(text), report.spans);
+    },
+  );
+});
+
 // --- the handle lifetime --------------------------------------------------
 
 test("a compiled redactor releases its handle once, and every later call refuses", () => {

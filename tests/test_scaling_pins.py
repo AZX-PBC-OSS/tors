@@ -24,8 +24,11 @@ suite's ``test_scrub_userinfo_fail_chain_wall_stays_linear`` covers
 the userinfo fail-chain; this adds the DETAIL/traceback shape), the
 api_key_headers comma-OWS list floods (one growing header value, where a
 per-comma lookahead to line end or a preserved-prefix walk restarted from
-the value start would be quadratic in the element count), deep
-and wide repair_json schemas,
+the value start would be quadratic in the element count), the
+auth_headers_strict unknown-scheme floods (comma-OWS lists, padding-shaped
+elements, direct-comma ``#auth-param`` transitions, long ``tchar`` schemes,
+preserved-prefix empty commas, and the compiled ``allow_prefixes`` split of
+such a list), deep and wide repair_json schemas,
 match-dense replace_many inputs, deeply-nested and backtick-heavy
 documents HTML, the PDF page-analysis shapes (dense two-column pages,
 alternating wrapped table bands, wide schedules, quarter-turned columns, and
@@ -761,29 +764,47 @@ _API_KEY_LIST_SMALL_ELEMENTS = 80_000
 _API_KEY_LIST_LARGE_ELEMENTS = 4 * _API_KEY_LIST_SMALL_ELEMENTS
 
 
-def _assert_list_exact_then_linear(
+def _assert_exact_then_linear(
+    build: Callable[[int], str],
+    expected: Callable[[int], str],
+    rules: str | list[str],
+    *,
+    small: int,
+    large: int,
+    label: str,
+) -> None:
+    """Pin the exact scrub output at both sizes, then the growth ratio.
+
+    ``build`` and ``expected`` take the flood's growth parameter: an element
+    count for a list flood, a byte count for a single-token flood. The
+    exact-output pins run before the timing check, so a regression that stops
+    masking the flood fails on the expected text instead of passing the ratio
+    gate vacuously by doing no work."""
+    small_text = build(small)
+    large_text = build(large)
+    assert tors.scrub_log_text(small_text, rules) == expected(small)
+    assert tors.scrub_log_text(large_text, rules) == expected(large)
+    _assert_linear_pair(
+        lambda: tors.scrub_log_text(small_text, rules),
+        lambda: tors.scrub_log_text(large_text, rules),
+        factor=large // small,
+        label=label,
+    )
+
+
+def _assert_api_key_list_exact_then_linear(
     build: Callable[[int], str],
     expected: Callable[[int], str],
     *,
     label: str,
 ) -> None:
-    """Pin the exact scrub output at both sizes, then the 4x growth ratio.
-
-    The exact-output pins run before the timing check, so a regression that
-    stops masking the list fails on the expected text instead of passing the
-    ratio gate vacuously by doing no work."""
-    small_text = build(_API_KEY_LIST_SMALL_ELEMENTS)
-    large_text = build(_API_KEY_LIST_LARGE_ELEMENTS)
-    assert tors.scrub_log_text(small_text, _API_KEY_LIST_RULES) == expected(
-        _API_KEY_LIST_SMALL_ELEMENTS
-    )
-    assert tors.scrub_log_text(large_text, _API_KEY_LIST_RULES) == expected(
-        _API_KEY_LIST_LARGE_ELEMENTS
-    )
-    _assert_linear_pair(
-        lambda: tors.scrub_log_text(small_text, _API_KEY_LIST_RULES),
-        lambda: tors.scrub_log_text(large_text, _API_KEY_LIST_RULES),
-        factor=4,
+    """The api-key list floods' shared selection and element counts."""
+    _assert_exact_then_linear(
+        build,
+        expected,
+        _API_KEY_LIST_RULES,
+        small=_API_KEY_LIST_SMALL_ELEMENTS,
+        large=_API_KEY_LIST_LARGE_ELEMENTS,
         label=label,
     )
 
@@ -796,7 +817,7 @@ class TestApiKeyHeaderListScaling:
         gate). Each comma is classified once from where the cursor already
         sits; a classification that looked ahead to the end of the line per
         comma measures ~4x per doubling and trips the gate."""
-        _assert_list_exact_then_linear(
+        _assert_api_key_list_exact_then_linear(
             lambda count: "x-api-key: " + ", ".join(["k1"] * count),
             lambda _count: "x-api-key: ***",
             label="the comma-OWS list flood pin",
@@ -810,7 +831,7 @@ class TestApiKeyHeaderListScaling:
         element, both on the same forward walk. One classifier call per comma,
         so the pair stays inside the shared growth gate; a rescan of the
         remaining list per empty element trips it."""
-        _assert_list_exact_then_linear(
+        _assert_api_key_list_exact_then_linear(
             lambda count: "x-api-key: " + ", ,, ".join(["k1"] * count),
             lambda _count: "x-api-key: ***",
             label="the empty-element and compact-comma list flood pin",
@@ -824,7 +845,7 @@ class TestApiKeyHeaderListScaling:
         unredacted suffix, so the pair grows with the element count instead of
         rescanning from the value start. Restarting that traversal per empty
         element is quadratic in one line and trips the shared gate."""
-        _assert_list_exact_then_linear(
+        _assert_api_key_list_exact_then_linear(
             lambda count: "x-api-key: ***" + ", " * count + "k2",
             lambda count: "x-api-key: ***" + ", " * count + "***",
             label="the preserved-prefix and empty-element list flood pin",
@@ -838,7 +859,7 @@ class TestApiKeyHeaderListScaling:
         the padding `=`, so all of it stays credential material. The field test
         walks only its own element; one that walked to the end of the line per
         candidate trips the shared gate."""
-        _assert_list_exact_then_linear(
+        _assert_api_key_list_exact_then_linear(
             lambda count: "x-api-key: k1, "
             + ", ".join(
                 "YWJjZGVm==" if index % 2 else "foo=" for index in range(count)
@@ -894,6 +915,229 @@ class TestApiKeyHeaderListScaling:
             lambda: redactor.scrub(large_text),
             factor=4,
             label="the compiled api-key prefix-allowlist list flood pin",
+        )
+
+
+class TestAuthHeadersStrictListScaling:
+    @pytest.mark.timing
+    def test_a_desynced_quote_flood_stays_linear(self) -> None:
+        """5k -> 20k desynchronized escaped-quote elements (4x).
+
+        A failed escaped frame must resume at its raw quote without reading the
+        malformed region again. The exact outputs pin the fallback's masking
+        while the equal-span ratio catches a rescan of the remaining list per
+        escaped quote.
+        """
+        prefix = "Authorization: CustomScheme public-"
+        unit = '\\"",'
+
+        def build(count: int) -> str:
+            return prefix + unit * count + "x, secret-b"
+
+        def expected(count: int) -> str:
+            return prefix + '\\""' + ",***" * count + ", ***"
+
+        small_count = 5_000
+        large_count = 4 * small_count
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "auth",
+                    "log:auth_headers_strict",
+                    allow_prefixes=["CustomScheme public-"],
+                )
+            ],
+            max_spans=large_count + 2,
+        )
+        small_text = build(small_count)
+        large_text = build(large_count)
+        assert redactor.scrub(small_text) == expected(small_count)
+        assert redactor.scrub(large_text) == expected(large_count)
+        _assert_linear_pair(
+            lambda: redactor.scrub(small_text),
+            lambda: redactor.scrub(large_text),
+            factor=4,
+            label="the strict-auth desynced-quote list flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_an_even_backslash_quote_flood_stays_linear(self) -> None:
+        """5k -> 20k unclosed escaped-quote elements with even backslash runs.
+
+        An unclosed frame must not rescan the remaining list when the splitter
+        steps past its opening marker. The exact outputs pin masking while the
+        equal-span ratio catches a repeated line-end scan per element.
+        """
+        prefix = "Authorization: CustomScheme public-"
+        unit = '\\\\",'
+
+        def build(count: int) -> str:
+            return prefix + unit * count + "x, secret-b"
+
+        def expected(count: int) -> str:
+            return prefix + '\\\\"' + ",***" * count + ", ***"
+
+        small_count = 5_000
+        large_count = 4 * small_count
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "auth",
+                    "log:auth_headers_strict",
+                    allow_prefixes=["CustomScheme public-"],
+                )
+            ],
+            max_spans=large_count + 2,
+        )
+        small_text = build(small_count)
+        large_text = build(large_count)
+        assert redactor.scrub(small_text) == expected(small_count)
+        assert redactor.scrub(large_text) == expected(large_count)
+        _assert_linear_pair(
+            lambda: redactor.scrub(small_text),
+            lambda: redactor.scrub(large_text),
+            factor=4,
+            label="the strict-auth even-backslash quote list flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_compiled_prefix_allowlist_unknown_scheme_flood_stays_linear(self) -> None:
+        """A compiled `log:auth_headers_strict` prefix-allowlist split over an
+        unknown-scheme list, 20k -> 80k masked elements (4x). After the leading
+        exempt element the splitter and the per-element allowlist check run in
+        one forward pass, and the list still stops at the trailing logfmt
+        field; a quadratic rescan per comma trips the gate."""
+        prefix = "Authorization: CustomScheme public-a, "
+
+        def build(count: int) -> str:
+            return prefix + ", ".join(["secret-b"] * count) + " request_id=abc"
+
+        def expected(count: int) -> str:
+            return prefix + ", ".join(["***"] * count) + " request_id=abc"
+
+        small_count = 20_000
+        large_count = 4 * small_count
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "auth",
+                    "log:auth_headers_strict",
+                    allow_prefixes=["CustomScheme public-"],
+                )
+            ],
+            max_spans=large_count + 2,
+        )
+        small_text = build(small_count)
+        large_text = build(large_count)
+        assert redactor.scrub(small_text) == expected(small_count)
+        assert redactor.scrub(large_text) == expected(large_count)
+        _assert_linear_pair(
+            lambda: redactor.scrub(small_text),
+            lambda: redactor.scrub(large_text),
+            factor=4,
+            label="the compiled strict-auth prefix-allowlist list flood pin",
+        )
+
+
+# --- scrub_log_text: auth_headers_strict unknown-scheme floods ----------------------
+#
+# The same single-line discipline as the api-key list floods above: one header
+# whose length grows with the size, so a per-element lookahead to the end of the
+# record, or a preserved-prefix traversal restarted from the value start, costs
+# O(elements) per element and trips the 4x pair. Many short rows would hide that
+# class, because the work inside one row stays bounded however the cursor
+# regresses.
+
+_STRICT_AUTH_RULES = ["auth_headers_strict"]
+_STRICT_AUTH_SMALL_ELEMENTS = 40_000
+_STRICT_AUTH_LARGE_ELEMENTS = 4 * _STRICT_AUTH_SMALL_ELEMENTS
+
+
+class TestAuthHeadersStrictFloodScaling:
+    @pytest.mark.timing
+    def test_an_unknown_scheme_comma_ows_flood_stays_linear(self) -> None:
+        """`Authorization: CustomScheme k1, k2, ...` over 40k -> 160k elements
+        (4x). The unknown-scheme resolver crosses each comma once, so the pair
+        stays inside the shared gate; a per-comma lookahead to the record end,
+        or a resolver restarted at the value start, trips it."""
+        _assert_exact_then_linear(
+            lambda count: "Authorization: CustomScheme "
+            + ", ".join(f"k{index}" for index in range(count)),
+            lambda _count: "Authorization: ***",
+            _STRICT_AUTH_RULES,
+            small=_STRICT_AUTH_SMALL_ELEMENTS,
+            large=_STRICT_AUTH_LARGE_ELEMENTS,
+            label="the unknown-scheme comma-OWS flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_padding_shaped_element_flood_stays_linear(self) -> None:
+        """Alternating `foo=` and `YWJjZGVm==` elements after an unknown
+        scheme, 40k -> 160k (4x). Neither shape is a non-empty field, so both
+        stay credential material. The padding-vs-field classification reads
+        only its own element; one that walked to the record end per candidate
+        trips the gate."""
+        _assert_exact_then_linear(
+            lambda count: "Authorization: CustomScheme "
+            + ", ".join(
+                "foo=" if index % 2 == 0 else "YWJjZGVm=="
+                for index in range(count)
+            ),
+            lambda _count: "Authorization: ***",
+            _STRICT_AUTH_RULES,
+            small=_STRICT_AUTH_SMALL_ELEMENTS,
+            large=_STRICT_AUTH_LARGE_ELEMENTS,
+            label="the unknown-scheme padding-shaped element flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_direct_comma_auth_param_flood_stays_linear(self) -> None:
+        """`Authorization: CustomScheme k1, k2=v2, ...` over 40k -> 160k direct
+        comma `#auth-param` transitions (4x). The first comma hands the rest
+        of the list to the param scanner, which crosses each later comma once,
+        so the pair grows with the element count; a param scan restarted from
+        the value start per comma trips the gate."""
+        _assert_exact_then_linear(
+            lambda count: "Authorization: CustomScheme k1, "
+            + ", ".join(f"k{index}=v{index}" for index in range(count)),
+            lambda _count: "Authorization: ***",
+            _STRICT_AUTH_RULES,
+            small=_STRICT_AUTH_SMALL_ELEMENTS,
+            large=_STRICT_AUTH_LARGE_ELEMENTS,
+            label="the unknown-scheme direct-comma auth-param flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_long_tchar_scheme_stays_linear(self) -> None:
+        """One header whose RFC 9110 `tchar` scheme run grows 500k -> 2M bytes
+        (4x). Alternating `a!` bytes exercise both the ordinary scheme walk
+        and the inline anchor guard at every non-word byte. Each guard check
+        is bounded, so the pair grows with the run; a guard that rescanned the
+        anchor window from the scheme start per byte is quadratic and trips
+        the gate."""
+        _assert_exact_then_linear(
+            lambda size: "Authorization: " + "a!" * (size // 2) + " k1",
+            lambda _size: "Authorization: ***",
+            _STRICT_AUTH_RULES,
+            small=500_000,
+            large=2_000_000,
+            label="the long tchar scheme flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_preserved_prefix_empty_comma_flood_stays_linear(self) -> None:
+        """A redacted prefix followed by 40k -> 160k empty elements (4x). The
+        preserved-prefix walk advances one empty element at a time to the
+        unredacted suffix, so the pair grows with the element count;
+        restarting the walk from the value start per empty element is
+        quadratic and trips the gate."""
+        _assert_exact_then_linear(
+            lambda count: "Authorization: ***" + ", " * count + "k2",
+            lambda count: "Authorization: ***" + ", " * count + "***",
+            _STRICT_AUTH_RULES,
+            small=_STRICT_AUTH_SMALL_ELEMENTS,
+            large=_STRICT_AUTH_LARGE_ELEMENTS,
+            label="the strict-auth preserved-prefix empty-comma flood pin",
         )
 
 

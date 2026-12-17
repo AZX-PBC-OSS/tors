@@ -6184,6 +6184,92 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_exempt_strict_auth_list_still_masks_a_later_credential() {
+        // The compiled redactor's own allowlist path: an exempt leading element
+        // must not hide a later credential in a bare comma-OWS list, while a
+        // quoted value and an `#auth-param` list stay one candidate.
+        let redactor = |builtin: &str, exact: &[&str], prefixes: &[&str]| {
+            let mut spec = rule(
+                "auth",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse(builtin).expect("a known builtin"),
+                },
+            );
+            spec.allow_exact = exact.iter().map(|entry| (*entry).to_owned()).collect();
+            spec.allow_prefixes = prefixes.iter().map(|entry| (*entry).to_owned()).collect();
+            compile(vec![spec])
+        };
+        for builtin in ["log:auth_headers_strict", "log:all"] {
+            for (text, prefixes, want, want_span) in [
+                (
+                    "Authorization: CustomScheme public-a, secret-b",
+                    &["CustomScheme public-"][..],
+                    "Authorization: CustomScheme public-a, ***",
+                    (38, 46),
+                ),
+                (
+                    "Authorization: CustomScheme public-a, token=secret",
+                    &["CustomScheme public-"][..],
+                    "Authorization: CustomScheme public-a, ***",
+                    (38, 50),
+                ),
+                (
+                    "Authorization: public-a, secret-b",
+                    &["public-"][..],
+                    "Authorization: public-a, ***",
+                    (25, 33),
+                ),
+            ] {
+                let redactor = redactor(builtin, &[], prefixes);
+                assert_eq!(scrub(&redactor, text), want, "{builtin}: {text:?}");
+                let spans: Vec<(usize, usize)> = redactor
+                    .find_spans(text, true)
+                    .expect("runs")
+                    .into_iter()
+                    .map(|span| (span.start, span.end))
+                    .collect();
+                assert_eq!(spans, vec![want_span], "{builtin}: {text:?}");
+                // The exemption survives, so the masked value is a fixed point.
+                assert_eq!(scrub(&redactor, want), want, "{builtin}: {text:?}");
+                assert!(!redactor.contains(want).expect("runs"), "{builtin}");
+            }
+            // A comma inside a quoted value never splits, so the whole value
+            // masks even under a prefix entry.
+            assert_eq!(
+                scrub(
+                    &redactor(builtin, &[], &["CustomScheme public-"]),
+                    "Authorization: CustomScheme \"public-a, secret-b\""
+                ),
+                "Authorization: ***",
+                "{builtin}"
+            );
+            // A `#auth-param` list and a whole-credential exemption are atomic
+            // however the exemption is spelled.
+            for (text, exact, prefixes) in [
+                (
+                    "Authorization: CustomScheme public-a=1, secret-b=2",
+                    &[][..],
+                    &["CustomScheme public-"][..],
+                ),
+                (
+                    "Authorization: CustomScheme public-a, secret-b",
+                    &["CustomScheme public-a, secret-b"][..],
+                    &[][..],
+                ),
+                (
+                    "Authorization: CustomScheme public-a, secret-b",
+                    &["CustomScheme public-a, secret-b"][..],
+                    &["CustomScheme public-"][..],
+                ),
+            ] {
+                let redactor = redactor(builtin, exact, prefixes);
+                assert_eq!(scrub(&redactor, text), text, "{builtin}: {text:?}");
+                assert!(!redactor.contains(text).expect("runs"), "{builtin}");
+            }
+        }
+    }
+
+    #[test]
     fn the_secret_preset_redacts_the_guarded_gateway_bands_and_spares_slugs() {
         // The compiled-redactor surface rides the same `scan_secrets` table:
         // the new `w-`/`wa-` bands redact whole, while the guard's slug

@@ -59,6 +59,12 @@ scrubLogText("Authorization: Basic abc==", ["auth_headers_extended"]);
 // "Authorization: Basic ***"
 scrubLogText("Authorization: opaque_tok", ["auth_headers_strict"]);
 // "Authorization: ***"
+scrubLogText("Authorization: opaque_tok status=500", ["auth_headers_strict"]);
+// "Authorization: ***" (a bare unknown-scheme token masks a following field)
+scrubLogText("Authorization: CustomScheme k1, k2", ["auth_headers_strict"]);
+// "Authorization: ***" (a bare unknown-scheme comma list masks whole)
+scrubLogText("Authorization: CustomScheme abc=", ["auth_headers_strict"]);
+// "Authorization: ***" (single `=` padding stays credential material)
 scrubLogText("Bearer 1234567890", ["bare_bearer_strict"]);
 // "Bearer ***"
 scrubLogText("x-api-key: sk-live-1", ["api_key_headers"]);
@@ -80,15 +86,22 @@ scrubLogText("x-api-key: ***, k2", ["api_key_headers"]);
 // "x-api-key: ***, ***"
 scrubLogText("x-api-key: k1, Cookie: sid=1", ["api_key_headers"]);
 // "x-api-key: ***, Cookie: sid=1"
+scrubLogText("x-api-key: prefix abc=", ["api_key_headers"]);
+// "x-api-key: ***" (single `=` padding stays credential material)
+scrubLogText("x-api-key: prefix abc==", ["api_key_headers"]);
+// "x-api-key: ***" (a padded token68 is credential material, not a field)
 ```
 
 Trailing whitespace-delimited logfmt fields, recognized header and PEM anchors,
 query fields, and outer closers stay outside the mask, and a value made only of
 commas and whitespace keeps its own text instead of fabricating a `***`.
-`auth_headers_strict` keeps its own comma rule (`Authorization: Bearer k1, k2`
-becomes `Authorization: Bearer ***, k2`), and `LOG_RULES_DEFAULT` still leaves
-the lane untouched. Its disclosed
-residuals: after an explicit header separator, ordinary prose following `, `
+`auth_headers_strict` masks an unknown-scheme bare comma-OWS list whole
+(`Authorization: CustomScheme k1, k2` becomes `Authorization: ***`) while
+keeping its known-scheme single-credential comma boundary
+(`Authorization: Bearer k1, k2` still becomes `Authorization: Bearer ***, k2`)
+and leaving a value made only of commas (`Authorization: ,,`) unchanged, and
+`LOG_RULES_DEFAULT` still leaves the lane untouched. The API-key lane's
+disclosed residuals: after an explicit header separator, ordinary prose following `, `
 is credential material (`x-api-key: missing, retrying` becomes `x-api-key: ***`),
 and a nonempty generic `name=value` element after comma-OWS counts as a
 trailing field (`x-api-key: k1, k2=pad` becomes `x-api-key: ***, k2=pad`),
@@ -106,10 +119,24 @@ single-credential boundary (a single token, a closed quoted string, or an
 schemes, unclosed or quote-desynchronized values, closer-led values, glued
 non-boundary tails (such as compact `,`/`;` suffixes without a record tail or
 anchor, or glued closers and quotes), and unknown-scheme or scheme-less values
-fail closed (an unknown-scheme quoted or comma-chained `#auth-param` list masks
-whole, while a single unquoted `k=v` preserves trailing logfmt fields such as
-`status=500`). This is a breaking change from earlier releases that masked the
-whole suffix after a known-scheme single token.
+fail closed (an unknown-scheme quoted, comma-chained, or bare comma-OWS list
+masks whole, and a bare first token masks a following non-anchor field too:
+`Authorization: opaque_tok status=500` becomes `Authorization: ***`, breaking
+from the earlier `Authorization: *** status=500`, while a single unquoted
+`name=value` first element preserves trailing logfmt fields
+(`Authorization: CustomScheme token=secret status=200` becomes
+`Authorization: *** status=200`)). A `'` and an `&` never join an unknown
+scheme name, so repr-style outer quotes and query-`&` boundaries keep working
+(`Error('failed Authorization: opaque_tok' status=200)` masks only the token),
+and a padded `token68` credential with one or more trailing `=` bytes (`abc=`
+or `abc==`, as in `Authorization: Bearer abc==`) masks like any other. This is
+a breaking change from earlier releases that masked the
+whole suffix after a known-scheme single token. On bare-led unknown-scheme or
+scheme-less lists, a quoted or closer-led element after `, ` ends masking just
+like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
+`Authorization: ***, "value"`), whereas a leading `#auth-param` list
+(`Authorization: CustomScheme id=1, "value"`) fails closed to
+`Authorization: ***`.
 
 Disclosed `auth_headers_strict` residuals (material after a resolved single
 credential that the lane cannot distinguish from diagnostic prose):
@@ -385,9 +412,27 @@ Every rule kind, the built-in one included, takes an exemption list:
 `allowPrefixes`, `allowExact`, and `allowCaseInsensitive` (the portable
 `allow_prefixes`, `allow_exact`, `allow_case_insensitive`). An exempt match is
 not redacted, and `allowCaseInsensitive` compares the list under ASCII case
-folding. `Rule.kv` also takes the key matcher's three key-matching options:
-`splitCamelCase`, `separatorEquivalence`, and `caseFold`, because a `kv` rule
-asks the same engine which registered key ends at a delimiter.
+folding. On the `log:api_key_headers` and `log:auth_headers_strict` built-ins,
+`allowExact` matches the whole candidate atomically, while `allowPrefixes`
+splits bare comma-OWS list elements only when a prefix matches the whole
+candidate from its start (a prefix that matches only a later element fails
+closed and masks the whole candidate). Leading shape decides atomicity:
+bare-first comma-OWS lists split so each non-exempt element is judged
+separately (including mixed lists such as
+`CustomScheme public-a, token=secret`), whereas quoted values, frame-led bare
+values, and leading `#auth-param` lists stay one atomic candidate, exempting
+whole when matched (including via a quote-containing prefix such as
+`CustomScheme "public-`) and masking whole otherwise. With
+`allowPrefixes: ["CustomScheme public-"]`,
+`Authorization: CustomScheme public-a, secret-b` returns
+`Authorization: CustomScheme public-a, ***`,
+`Authorization: CustomScheme "public-a, secret-b"` masks whole to
+`Authorization: ***`, and
+`Authorization: CustomScheme public-a=1, secret-b=2` stays unchanged with 0
+spans and empty `counts`. `Rule.kv` also takes the key matcher's
+three key-matching options: `splitCamelCase`, `separatorEquivalence`, and
+`caseFold`, because a `kv` rule asks the same engine which registered key ends
+at a delimiter.
 
 ```ts
 import { Rule } from "@azx-pbc/tors/builders";

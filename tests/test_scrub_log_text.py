@@ -2839,14 +2839,16 @@ class TestAuthHeadersStrict:
                 "Authorization: Signature id=, mac=SECRETMARKER123",
                 "Authorization: ***",
             ),
-            # A bare value stops at the next field, closer, or record end.
+            # A bare value stops at the next field, closer, or record end. An
+            # unknown scheme's first `name=value` slot is credential material,
+            # so a bare `opaque_tok status=200` masks whole.
             (
                 "Authorization: opaque_tok status=200",
-                "Authorization: *** status=200",
+                "Authorization: ***",
             ),
             (
                 "Authorization: opaque_tok status=500",
-                "Authorization: *** status=500",
+                "Authorization: ***",
             ),
             (
                 '{"msg": "failed Authorization: opaque_tok", "level": "INFO"}',
@@ -2859,6 +2861,381 @@ class TestAuthHeadersStrict:
     def test_unknown_scheme_values_fail_closed(self, text: str, expected: str) -> None:
         assert scrub_log_text(text, AUTH_STRICT) == expected, text
         assert reference_scrub_log_text(text, AUTH_STRICT) == expected, text
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # An unknown scheme introduces one credential, so a comma-chained
+            # list belongs to it and masks whole while a later logfmt field
+            # survives.
+            ("Authorization: CustomScheme k1, k2", "Authorization: ***"),
+            (
+                "Authorization: CustomScheme k1, token=secret",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k1, status=200",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme k1, msg="ok"',
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme k1,msg="ok"',
+                "Authorization: ***",
+            ),
+            ("Authorization: CustomScheme token=secret", "Authorization: ***"),
+            (
+                "Authorization: CustomScheme token=secret abc==",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k1, token=secret abc==",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization=CustomScheme k1, token=secret abc==&next=1",
+                "Authorization=***&next=1",
+            ),
+            (
+                'Authorization: CustomScheme token="secret" abc==',
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme token=secret status=200",
+                "Authorization: *** status=200",
+            ),
+            (
+                "Authorization: CustomScheme k1, status=200 request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k1, k2 request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            ("Authorization: opaque_tok, k2", "Authorization: ***"),
+            (
+                "Authorization: ***, , k2 request_id=abc",
+                "Authorization: ***, , *** request_id=abc",
+            ),
+            # Unusual but valid `tchar` scheme words are schemes too.
+            ("Authorization: Custom! abcdef", "Authorization: ***"),
+            ("Authorization: 123 abcdef", "Authorization: ***"),
+            ("Authorization: + abcdef", "Authorization: ***"),
+            ("Authorization: ~ abcdef", "Authorization: ***"),
+            # A padded `token68` is credential material on either lane.
+            ("Authorization: CustomScheme dXNlcjpwYXNz==", "Authorization: ***"),
+            ("Authorization: CustomScheme dXNlcjpwYXNz=", "Authorization: ***"),
+            ("Authorization: CustomScheme abc== (invalid)", "Authorization: ***)"),
+            ("Authorization: ) abc==", "Authorization: ***"),
+            (
+                "Authorization: ) abc== status=200",
+                "Authorization: *** status=200",
+            ),
+            ("Authorization: &abc==", "Authorization: ***"),
+            (
+                'Authorization: Bearer "unclosed abc==',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "unclosed abc== status=200',
+                "Authorization: Bearer *** status=200",
+            ),
+            (
+                "Authorization: Bearer abcdef123456)abc==",
+                "Authorization: Bearer ***",
+            ),
+            ("Authorization: *** abc==", "Authorization: *** ***"),
+            (
+                'Authorization: *** abc== msg="ok"',
+                'Authorization: *** *** msg="ok"',
+            ),
+        ],
+    )
+    def test_unknown_scheme_lists_and_padded_tokens_mask_whole(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, AUTH_STRICT) == expected, text
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected, text
+        assert scrub_log_text(expected, AUTH_STRICT) == expected, expected
+        assert reference_scrub_log_text(expected, AUTH_STRICT) == expected, expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: CustomScheme k1, k2=v2 request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, k3=v3 request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k1, k2=v2, secret request_id=abc",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, secret request_id=abc",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k1, k2=v2, abc== request_id=abc",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, abc== request_id=abc",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, abc= request_id=abc",
+                "Authorization: ***",
+            ),
+        ],
+        ids=[
+            "valid-direct-comma-param",
+            "valid-parameter-list",
+            "direct-comma-transition-malformed",
+            "parameter-led-list-malformed",
+            "direct-comma-padding-malformed",
+            "parameter-led-padding-malformed",
+            "parameter-led-single-padding-malformed",
+        ],
+    )
+    def test_unknown_scheme_param_lists_preserve_trailing_logfmt(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+        assert scrub_log_text(expected, AUTH_STRICT) == expected
+        assert reference_scrub_log_text(expected, AUTH_STRICT) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected_strict", "expected_all"),
+        [
+            (
+                'Authorization: CustomScheme id=1, "ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: Signature keyId="abc", "ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme id="abc", ) ZK9SECRETZK9',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'authorization=CustomScheme id=1, "ZK9SECRETZK9"',
+                "authorization=***",
+                "authorization=***",
+            ),
+            (
+                r'Authorization: CustomScheme id=1, \"ZK9SECRETZK9\"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                r'Authorization: CustomScheme id=1, \\" ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1, &ZK9SECRETZK9",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1,) ZK9SECRETZK9",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme id=1," ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1,; ZK9SECRETZK9",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1, \u00a0ZK9SECRETZK9",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme id=1, , "ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme id=1, k2, "ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme id=1, [a, "ZK9SECRETZK9"]',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1, k2; ZK9SECRETZK9",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme token=x, k2, "ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme k1, id=1, k2, "ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                r"Authorization: CustomScheme id=1, \nZK9SECRETZK9",
+                r"Authorization: ***\nZK9SECRETZK9",
+                r"Authorization: ***\nZK9SECRETZK9",
+            ),
+            (
+                "authorization=CustomScheme id=1, &next=1",
+                "authorization=***&next=1",
+                "authorization=***&next=1",
+            ),
+            (
+                "Authorization: CustomScheme id=1, Cookie: sid=1",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1, |Cookie: sid=1",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1, -----BEGIN RSA PRIVATE KEY-----\nMIIB",
+                "Authorization: ***\nMIIB",
+                "Authorization: ***\nMIIB",
+            ),
+            (
+                r"Authorization: CustomScheme id=1, \nNext: val",
+                r"Authorization: ***\nNext: val",
+                r"Authorization: ***\nNext: val",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, secret request_id=abc",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, abc== request_id=abc",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+        ],
+    )
+    def test_unknown_scheme_param_lists_fail_closed_on_malformed_comma_tails(
+        self, text: str, expected_strict: str, expected_all: str
+    ) -> None:
+        for rules, expected in (
+            (AUTH_STRICT, expected_strict),
+            (LOG_RULES_ALL, expected_all),
+        ):
+            assert scrub_log_text(text, rules) == expected, (rules, text)
+            assert reference_scrub_log_text(text, rules) == expected, (rules, text)
+            assert scrub_log_text(expected, rules) == expected, (rules, expected)
+            assert reference_scrub_log_text(expected, rules) == expected, (rules, expected)
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # The unknown-scheme scan excludes the quote and `&` bytes that
+            # frame an enclosing Python/repr string or a flattened query field.
+            (
+                "Error('failed Authorization: opaque_tok' status=200)",
+                "Error('failed Authorization: ***' status=200)",
+            ),
+            ("Authorization: & status=200", "Authorization: & status=200"),
+            (
+                "Authorization=foo&bar token=secret",
+                "Authorization=***&bar token=secret",
+            ),
+            # An inline header or PEM anchor is never consumed by the scheme
+            # scan, and a recognized anchor is left for its own lane.
+            (
+                "Authorization: opaque_tok|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+                "Authorization: ***|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+            ),
+            (
+                "Authorization: opaque_tok Authorization=Bearer secret",
+                "Authorization: *** Authorization=Bearer ***",
+            ),
+            (
+                "Authorization: opaque_tok x-api-key=k1 k2",
+                "Authorization: *** x-api-key=k1 k2",
+            ),
+            (
+                "Authorization: CustomScheme access_token=secret",
+                "Authorization: *** access_token=secret",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, access_token=secret",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: opaque_tok Cookie: sid=1",
+                "Authorization: *** Cookie: sid=1",
+            ),
+            # Preserved prefixes are the already-redacted form, not schemes.
+            ("Authorization: *** status=200", "Authorization: *** status=200"),
+            (
+                "Authorization: github~abc1234def56 status=200",
+                "Authorization: github~abc1234def56 status=200",
+            ),
+            # An empty recognized anchor keeps its boundary, while an empty
+            # non-anchor token is still credential material.
+            ("Authorization: *** x-api-key=", "Authorization: *** x-api-key="),
+            ("Authorization: opaque_tok x-api-key=", "Authorization: *** x-api-key="),
+            ("Authorization: *** abc=", "Authorization: *** ***"),
+            # A desynchronized quote owns its glued tail, while an outer JSON or
+            # repr quote still frames the record.
+            ('Authorization: CustomScheme "secret"', "Authorization: ***"),
+            ("Authorization: CustomScheme )secret", "Authorization: ***"),
+            ('Authorization: CustomScheme "a"secret', "Authorization: ***"),
+            ('Authorization: CustomScheme ""secret', "Authorization: ***"),
+            ('Authorization: CustomScheme ") "secret', "Authorization: ***"),
+            ('Authorization: CustomScheme """secret', "Authorization: ***"),
+            ('Authorization: CustomScheme "token=secret', "Authorization: ***"),
+            ('Authorization: CustomScheme "abc==', "Authorization: ***"),
+            ('Authorization: CustomScheme "a""secret', "Authorization: ***"),
+            ("Authorization: CustomScheme token=a)secret", "Authorization: ***"),
+            ("Authorization: CustomScheme abc&", "Authorization: ***&"),
+            ('Authorization: CustomScheme token="a"&secret', "Authorization: ***"),
+            (
+                'Authorization: CustomScheme "a"|-----BEGIN RSA PRIVATE KEY-----\nMIIB',
+                "Authorization: ***|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+            ),
+            (
+                '{"msg": "failed Authorization: CustomScheme \'a\'secret", '
+                '"level": "INFO"}',
+                '{"msg": "failed Authorization: ***", "level": "INFO"}',
+            ),
+        ],
+    )
+    def test_unknown_scheme_guards_keep_frames_anchors_and_prefixes(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, AUTH_STRICT) == expected, text
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected, text
+        assert scrub_log_text(expected, AUTH_STRICT) == expected, expected
+        assert reference_scrub_log_text(expected, AUTH_STRICT) == expected, expected
 
     @pytest.mark.parametrize(
         "text",
@@ -2900,7 +3277,7 @@ class TestAuthHeadersStrict:
             ("Authorization: opaque_tok] next", "Authorization: ***] next"),
             (
                 "Authorization: opaque_tok status = 200",
-                "Authorization: *** status = 200",
+                "Authorization: ***",
             ),
             ("Authorization: opaque_tok; next=1", "Authorization: ***; next=1"),
         ],
@@ -3876,6 +4253,20 @@ class TestApiKeyHeaders:
                 r'{"x-api-key": "abc123"}',
                 r'{"x-api-key": "***"}',
             ),
+            # An empty or `=`-padding-shaped name never terminates the value: it
+            # is credential material.
+            ("x-api-key: prefix abc==", "x-api-key: ***"),
+            ("x-api-key: prefix dXNlcjpwYXNz=", "x-api-key: ***"),
+            (
+                "x-api-key: prefix abc== status=200",
+                "x-api-key: *** status=200",
+            ),
+            (
+                "x-api-key: prefix abc== status = 200",
+                "x-api-key: *** status = 200",
+            ),
+            ("x-api-key: *** abc==", "x-api-key: *** ***"),
+            ('x-api-key: *** abc== msg="ok"', 'x-api-key: *** *** msg="ok"'),
         ],
     )
     def test_every_spelling_and_frame_masks_its_value(
@@ -4049,11 +4440,14 @@ class TestApiKeyHeaders:
             reference_scrub_log_text(list_text, LOG_RULES_ALL)
             == "x-api-key: *** request_id=abc"
         )
-        # `auth_headers_strict` keeps its own comma rule byte for byte.
+        # `auth_headers_strict` keeps the known-scheme single-credential
+        # boundary byte for byte, masks an unknown scheme's whole credential
+        # list, and leaves a comma-only value alone because there is no
+        # credential to redact.
         for text, expected in (
             ("Authorization: Bearer k1, k2", "Authorization: Bearer ***, k2"),
-            ("Authorization: CustomScheme k1, k2", "Authorization: ***, k2"),
-            ("Authorization: ,,", "Authorization: ***,"),
+            ("Authorization: CustomScheme k1, k2", "Authorization: ***"),
+            ("Authorization: ,,", "Authorization: ,,"),
         ):
             assert scrub_log_text(text, AUTH_STRICT) == expected, text
             assert reference_scrub_log_text(text, AUTH_STRICT) == expected, text

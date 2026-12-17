@@ -1,5 +1,5 @@
 {
-  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, or a namespace preset builtin with its allowlist; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, `labels` (the `matched_labels` classification, sorted and deduplicated), and, under `fold_mode`, `scrub_folded`, `spans_folded`, `contains_folded`, and `labels_folded` (the `matched_labels_folded` classification). Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
+  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, or a namespace preset builtin with its allowlist; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label; non-empty `spans` offsets are ASCII, where codepoints and UTF-16 code units agree, and astral cases omit `spans`), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, `labels` (the `matched_labels` classification, sorted and deduplicated), and, under `fold_mode`, `scrub_folded`, `spans_folded`, `contains_folded`, and `labels_folded` (the `matched_labels_folded` classification). Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
   "cases": [
     {
       "name": "allow-prefixes-exempt-the-kv-value",
@@ -1182,6 +1182,316 @@
       "scrub": "x-api-key: public-abc, also-ok, *** request_id=abc",
       "spans": [
         { "start": 32, "end": 46, "rule": "keys", "label": "keys" }
+      ],
+      "report_counts": { "keys": 1 },
+      "contains": true
+    },
+    {
+      "name": "auth-headers-strict-unknown-scheme-prefix-allowlist-splits-later-elements",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["CustomScheme public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, secret-b",
+      "scrub": "Authorization: CustomScheme public-a, ***",
+      "spans": [
+        { "start": 38, "end": 46, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "log-all-auth-headers-strict-unknown-scheme-prefix-allowlist-splits-later-elements",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_prefixes": ["CustomScheme public-"],
+          "allow_exact": ["also-ok"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, also-ok, secret-1, secret-2 request_id=abc",
+      "scrub": "Authorization: CustomScheme public-a, also-ok, ***, *** request_id=abc",
+      "spans": [
+        { "start": 47, "end": 55, "rule": "auth", "label": "auth" },
+        { "start": 57, "end": 65, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 2 },
+      "contains": true
+    },
+    {
+      "name": "auth-headers-strict-unknown-scheme-prefix-allowlist-masks-a-param-element",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["CustomScheme public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, token=secret",
+      "scrub": "Authorization: CustomScheme public-a, ***",
+      "spans": [
+        { "start": 38, "end": 50, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "log-all-auth-headers-strict-unknown-scheme-prefix-allowlist-masks-a-param-element",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_prefixes": ["CustomScheme public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, token=secret",
+      "scrub": "Authorization: CustomScheme public-a, ***",
+      "spans": [
+        { "start": 38, "end": 50, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "auth-headers-strict-scheme-less-prefix-allowlist-splits-later-elements",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["public-"]
+        }
+      ],
+      "text": "Authorization: public-a, secret-b",
+      "scrub": "Authorization: public-a, ***",
+      "spans": [
+        { "start": 25, "end": 33, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "log-all-auth-headers-strict-scheme-less-prefix-allowlist-splits-later-elements",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_prefixes": ["public-"]
+        }
+      ],
+      "text": "Authorization: public-a, secret-b",
+      "scrub": "Authorization: public-a, ***",
+      "spans": [
+        { "start": 25, "end": 33, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "auth-headers-strict-quoted-value-stays-atomic-under-a-prefix-allowlist",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["CustomScheme \"public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme \"public-a, secret-b\"",
+      "scrub": "Authorization: CustomScheme \"public-a, secret-b\"",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "log-all-auth-headers-strict-quoted-value-stays-atomic-under-a-prefix-allowlist",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_prefixes": ["CustomScheme \"public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme \"public-a, secret-b\"",
+      "scrub": "Authorization: CustomScheme \"public-a, secret-b\"",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "auth-headers-strict-quote-led-value-stays-atomic-under-a-prefix-allowlist",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["CustomScheme \"public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme \"public-a\", secret-b",
+      "scrub": "Authorization: CustomScheme \"public-a\", secret-b",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "api-key-headers-closer-led-value-stays-atomic-under-a-prefix-allowlist",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_prefixes": [")public-"]
+        }
+      ],
+      "text": "x-api-key: )public-a, secret-b",
+      "scrub": "x-api-key: )public-a, secret-b",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "auth-headers-strict-param-list-stays-atomic-under-a-prefix-allowlist",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["CustomScheme public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a=1, secret-b=2",
+      "scrub": "Authorization: CustomScheme public-a=1, secret-b=2",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "log-all-auth-headers-strict-param-list-stays-atomic-under-a-prefix-allowlist",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_prefixes": ["CustomScheme public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a=1, secret-b=2",
+      "scrub": "Authorization: CustomScheme public-a=1, secret-b=2",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "auth-headers-strict-exact-allowlist-exempts-the-whole-list-atomically",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_exact": ["CustomScheme public-a, secret-b"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, secret-b",
+      "scrub": "Authorization: CustomScheme public-a, secret-b",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "log-all-auth-headers-strict-exact-allowlist-wins-over-prefixes-on-the-whole-list",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_exact": ["CustomScheme public-a, secret-b"],
+          "allow_prefixes": ["CustomScheme public-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, secret-b",
+      "scrub": "Authorization: CustomScheme public-a, secret-b",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "log-all-auth-headers-strict-exact-allowlist-still-masks-a-nested-secret-token",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:all",
+          "allow_exact": ["CustomScheme public-a, AKIAIOSFODNN7EXAMPLE"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, AKIAIOSFODNN7EXAMPLE request_id=abc",
+      "scrub": "Authorization: CustomScheme public-a, *** request_id=abc",
+      "spans": [
+        { "start": 38, "end": 58, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "auth-headers-strict-later-element-only-prefix-masks-whole",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["secret-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, secret-b",
+      "scrub": "Authorization: ***",
+      "spans": [
+        { "start": 15, "end": 46, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "api-key-headers-later-element-only-prefix-masks-whole",
+      "labels": ["keys"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_prefixes": ["private-"]
+        }
+      ],
+      "text": "x-api-key: public-a, private-secret",
+      "scrub": "x-api-key: ***",
+      "spans": [
+        { "start": 11, "end": 35, "rule": "keys", "label": "keys" }
       ],
       "report_counts": { "keys": 1 },
       "contains": true

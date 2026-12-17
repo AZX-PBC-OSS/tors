@@ -427,16 +427,18 @@ test("scrubLogText masks an api_key_headers comma-OWS list until a terminator", 
   assert.equal(scrubLogText(list, "all"), "x-api-key: *** request_id=abc");
   assert.equal(scrubLogText(list, LOG_RULES_ALL), "x-api-key: *** request_id=abc");
 
-  // `auth_headers_strict` keeps its own comma rule byte for byte.
+  // `auth_headers_strict` keeps its own comma rule: a known scheme leaves the
+  // elements after its one credential, an unknown scheme owns its whole list,
+  // and a value holding no credential stays as it is.
   assert.equal(
     scrubLogText("Authorization: Bearer k1, k2", ["auth_headers_strict"]),
     "Authorization: Bearer ***, k2",
   );
   assert.equal(
     scrubLogText("Authorization: CustomScheme k1, k2", ["auth_headers_strict"]),
-    "Authorization: ***, k2",
+    "Authorization: ***",
   );
-  assert.equal(scrubLogText("Authorization: ,,", ["auth_headers_strict"]), "Authorization: ***,");
+  assert.equal(scrubLogText("Authorization: ,,", ["auth_headers_strict"]), "Authorization: ,,");
 });
 
 test("every published auth scheme masks in both header lanes", () => {
@@ -561,6 +563,185 @@ test("known scheme credentials keep trailing log prose and stay fixed points", (
       assert.equal(once, expected, `${text} in ${lane.join()}`);
       assert.equal(scrubLogText(once, lane), once, `${text} in ${lane.join()} is a fixed point`);
     }
+  }
+});
+
+/**
+ * Asserts the selected rules mask `text` to `expected` and that the masked form
+ * is its own fixed point on a second call.
+ */
+function assertMasks(rules, text, expected) {
+  const once = scrubLogText(text, rules);
+  assert.equal(once, expected, `${text} in ${rules.join()}`);
+  assert.equal(scrubLogText(once, rules), once, `${text} in ${rules.join()} is a fixed point`);
+}
+
+test("scrubLogText fails closed on bare unknown-scheme credentials", () => {
+  // A value no scheme vouches for is credential material, so it masks whole.
+  // An enclosing quote frame, a trailing logfmt field, a closer, a query
+  // boundary, and a record tail keep their own text.
+  const rules = ["auth_headers_strict"];
+  for (const [text, expected] of [
+    ["Authorization: opaque_tok", "Authorization: ***"],
+    ["Authorization=opaque_tok", "Authorization=***"],
+    ["Authorization=opaque_tok&next=1", "Authorization=***&next=1"],
+    ['{"authorization": "short_tok"}', '{"authorization": "***"}'],
+    ['"authorization": "short_tok"', '"authorization": "***"'],
+    ["Authorization: CustomScheme secret-value", "Authorization: ***"],
+    ["Authorization: my_secret_token ***", "Authorization: ***"],
+    ["Proxy-Authorization: opaque_tok", "Proxy-Authorization: ***"],
+    ["proxy_authorization=opaque_tok", "proxy_authorization=***"],
+    // The disclosed tradeoff: an unrecognized scheme word is credential
+    // material, so prose behind the header name masks too.
+    ["authorization: granted", "authorization: ***"],
+    ["curl -H 'Authorization: opaque_tok' https://x", "curl -H 'Authorization: ***' https://x"],
+    // An unknown scheme's first `name=value` slot is credential material, so a
+    // bare `opaque_tok status=200` masks whole.
+    ["Authorization: opaque_tok status=200", "Authorization: ***"],
+    ["Authorization: opaque_tok status=500", "Authorization: ***"],
+    [
+      '{"msg": "failed Authorization: opaque_tok", "level": "INFO"}',
+      '{"msg": "failed Authorization: ***", "level": "INFO"}',
+    ],
+    // Every bare-value terminator leaves the following record alone.
+    ["Authorization: opaque_tok, next=1", "Authorization: ***, next=1"],
+    ["Authorization: opaque_tok)", "Authorization: ***)"],
+    ["Authorization: opaque_tok\r\nNext: ok", "Authorization: ***\r\nNext: ok"],
+    ["Authorization: opaque_tok\\nNext: ok", "Authorization: ***\\nNext: ok"],
+    ["Authorization: opaque_tok&next=1", "Authorization: ***&next=1"],
+    ["Authorization: opaque_tok] next", "Authorization: ***] next"],
+    ["Authorization: opaque_tok status = 200", "Authorization: ***"],
+    ["Authorization: opaque_tok; next=1", "Authorization: ***; next=1"],
+  ]) {
+    assertMasks(rules, text, expected);
+  }
+});
+
+test("unknown-scheme credential lists mask whole", () => {
+  // An unknown scheme introduces one credential, so a comma-chained list
+  // belongs to it and masks whole while a later logfmt field survives. A value
+  // holding only separators has no credential to mask.
+  const rules = ["auth_headers_strict"];
+  for (const [text, expected] of [
+    ["Authorization: CustomScheme k1, k2", "Authorization: ***"],
+    ["Authorization: CustomScheme k1, token=secret", "Authorization: ***"],
+    ["Authorization: CustomScheme k1, status=200", "Authorization: ***"],
+    ['Authorization: CustomScheme k1, msg="ok"', "Authorization: ***"],
+    ['Authorization: CustomScheme k1,msg="ok"', "Authorization: ***"],
+    ["Authorization: CustomScheme token=secret", "Authorization: ***"],
+    ["Authorization: CustomScheme token=secret abc==", "Authorization: ***"],
+    ["Authorization: CustomScheme k1, token=secret abc==", "Authorization: ***"],
+    ["Authorization=CustomScheme k1, token=secret abc==&next=1", "Authorization=***&next=1"],
+    ['Authorization: CustomScheme token="secret" abc==', "Authorization: ***"],
+    ["Authorization: CustomScheme token=secret status=200", "Authorization: *** status=200"],
+    ["Authorization: CustomScheme k1, status=200 request_id=abc", "Authorization: *** request_id=abc"],
+    ["Authorization: CustomScheme k1, k2 request_id=abc", "Authorization: *** request_id=abc"],
+    ["Authorization: opaque_tok, k2", "Authorization: ***"],
+    ["Authorization: ***, , k2 request_id=abc", "Authorization: ***, , *** request_id=abc"],
+    // Unusual but valid `tchar` scheme words are schemes too.
+    ["Authorization: Custom! abcdef", "Authorization: ***"],
+    ["Authorization: 123 abcdef", "Authorization: ***"],
+    ["Authorization: + abcdef", "Authorization: ***"],
+    ["Authorization: ~ abcdef", "Authorization: ***"],
+    ["Authorization: ,,", "Authorization: ,,"],
+  ]) {
+    assertMasks(rules, text, expected);
+  }
+});
+
+test("padded token68 siblings mask on both header lanes", () => {
+  // An empty or `=`-padding-shaped `name=` token is base64 credential material
+  // rather than a field, so it never terminates the value on any lane.
+  for (const [lane, text, expected] of [
+    ["auth_headers_strict", "Authorization: CustomScheme dXNlcjpwYXNz==", "Authorization: ***"],
+    ["auth_headers_strict", "Authorization: CustomScheme dXNlcjpwYXNz=", "Authorization: ***"],
+    ["auth_headers_strict", "Authorization: CustomScheme abc==", "Authorization: ***"],
+    ["auth_headers_strict", "Authorization: CustomScheme abc== (invalid)", "Authorization: ***)"],
+    ["auth_headers_strict", "Authorization: ) abc==", "Authorization: ***"],
+    ["auth_headers_strict", "Authorization: ) abc== status=200", "Authorization: *** status=200"],
+    ["auth_headers_strict", "Authorization: &abc==", "Authorization: ***"],
+    ["auth_headers_strict", 'Authorization: Bearer "unclosed abc==', "Authorization: Bearer ***"],
+    [
+      "auth_headers_strict",
+      'Authorization: Bearer "unclosed abc== status=200',
+      "Authorization: Bearer *** status=200",
+    ],
+    ["auth_headers_strict", "Authorization: Bearer abcdef123456)abc==", "Authorization: Bearer ***"],
+    ["auth_headers_strict", "Authorization: *** abc==", "Authorization: *** ***"],
+    [
+      "auth_headers_strict",
+      'Authorization: *** abc== msg="ok"',
+      'Authorization: *** *** msg="ok"',
+    ],
+    ["api_key_headers", "x-api-key: prefix abc==", "x-api-key: ***"],
+    ["api_key_headers", "x-api-key: prefix dXNlcjpwYXNz=", "x-api-key: ***"],
+    ["api_key_headers", "x-api-key: prefix abc== status=200", "x-api-key: *** status=200"],
+    ["api_key_headers", "x-api-key: prefix abc== status = 200", "x-api-key: *** status = 200"],
+    ["api_key_headers", "x-api-key: *** abc==", "x-api-key: *** ***"],
+    ["api_key_headers", 'x-api-key: *** abc== msg="ok"', 'x-api-key: *** *** msg="ok"'],
+  ]) {
+    assertMasks([lane], text, expected);
+  }
+});
+
+test("unknown-scheme guards keep frames, anchors, and preserved prefixes", () => {
+  // The scheme scan excludes the quote and `&` bytes that frame an enclosing
+  // repro/JSON string or a flattened query field, never consumes an inline
+  // header or PEM anchor, and leaves a recognized anchor for its own lane. A
+  // preserved prefix is the already-redacted form rather than a scheme.
+  const rules = ["auth_headers_strict"];
+  for (const [text, expected] of [
+    [
+      "Error('failed Authorization: opaque_tok' status=200)",
+      "Error('failed Authorization: ***' status=200)",
+    ],
+    ["Authorization: & status=200", "Authorization: & status=200"],
+    ["Authorization=foo&bar token=secret", "Authorization=***&bar token=secret"],
+    [
+      "Authorization: opaque_tok|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+      "Authorization: ***|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+    ],
+    [
+      "Authorization: opaque_tok Authorization=Bearer secret",
+      "Authorization: *** Authorization=Bearer ***",
+    ],
+    ["Authorization: opaque_tok x-api-key=k1 k2", "Authorization: *** x-api-key=k1 k2"],
+    ["Authorization: CustomScheme access_token=secret", "Authorization: *** access_token=secret"],
+    ["Authorization: opaque_tok Cookie: sid=1", "Authorization: *** Cookie: sid=1"],
+    ["Authorization: *** status=200", "Authorization: *** status=200"],
+    [
+      "Authorization: github~abc1234def56 status=200",
+      "Authorization: github~abc1234def56 status=200",
+    ],
+    // An empty recognized anchor keeps its boundary, while an empty
+    // non-anchor token is still credential material.
+    ["Authorization: *** x-api-key=", "Authorization: *** x-api-key="],
+    ["Authorization: opaque_tok x-api-key=", "Authorization: *** x-api-key="],
+    ["Authorization: *** abc=", "Authorization: *** ***"],
+    // A desynchronized quote owns its glued tail, while an outer JSON or repro
+    // quote still frames the record.
+    ['Authorization: CustomScheme "secret"', "Authorization: ***"],
+    ["Authorization: CustomScheme )secret", "Authorization: ***"],
+    ['Authorization: CustomScheme "a"secret', "Authorization: ***"],
+    ['Authorization: CustomScheme ""secret', "Authorization: ***"],
+    ['Authorization: CustomScheme ") "secret', "Authorization: ***"],
+    ['Authorization: CustomScheme """secret', "Authorization: ***"],
+    ['Authorization: CustomScheme "token=secret', "Authorization: ***"],
+    ['Authorization: CustomScheme "abc==', "Authorization: ***"],
+    ['Authorization: CustomScheme "a""secret', "Authorization: ***"],
+    ["Authorization: CustomScheme token=a)secret", "Authorization: ***"],
+    ["Authorization: CustomScheme abc&", "Authorization: ***&"],
+    ['Authorization: CustomScheme token="a"&secret', "Authorization: ***"],
+    [
+      'Authorization: CustomScheme "a"|-----BEGIN RSA PRIVATE KEY-----\nMIIB',
+      "Authorization: ***|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+    ],
+    [
+      '{"msg": "failed Authorization: CustomScheme \'a\'secret", "level": "INFO"}',
+      '{"msg": "failed Authorization: ***", "level": "INFO"}',
+    ],
+  ]) {
+    assertMasks(rules, text, expected);
   }
 });
 
