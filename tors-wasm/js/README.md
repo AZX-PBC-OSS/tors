@@ -67,11 +67,47 @@ scrubLogText("Authorization: CustomScheme abc=", ["auth_headers_strict"]);
 // "Authorization: ***" (single `=` padding stays credential material)
 scrubLogText("Bearer 1234567890", ["bare_bearer_strict"]);
 // "Bearer ***"
+scrubLogText("retry with Bearer abc123secret: token expired", ["bare_bearer"]);
+// "retry with Bearer ***: token expired"
+scrubLogText("callback url=https://api.test/cb?auth=Bearer abc123secret&", "all");
+// "callback url=https://api.test/cb?auth=*** ***&"
 scrubLogText("x-api-key: sk-live-1", ["api_key_headers"]);
 // "x-api-key: ***"
 scrubLogText("fetch postgres://worker@db:5432/p", ["uri_userinfo_passwordless"]);
 // "fetch postgres://***@db:5432/p"
 ```
+
+A bare `Bearer` credential ends where the log line puts its own delimiter: end
+of text, whitespace, a structural closer (`,`, `;`, `'`, `"`, `)`, `]`, `}`,
+`>`), the punctuation that terminates a value in prose (`!`, `?`, `#`, `&`,
+`|`), or a literal escaped whitespace spelling (`\n`, `\r`, `\t`). A direct
+`:` also ends the run when end of text, whitespace, or an escaped whitespace
+spelling follows it, so `Bearer abc123secret:` masks while `Bearer host:8080`,
+`Bearer https://example.com`, `Bearer user:pass`, and `Bearer key:"val"` keep
+their colon as value content. A reserved name keeps its colon so the lane that
+owns it still masks the value: `Bearer Authorization: secret`, `Bearer
+Set-Cookie: sid=secret`, `Bearer x-api-key: secret`, and `Bearer access_token:
+secret` leave the name alone under the bare lanes and mask through the header,
+cookie, and query rules. A padded token (`Bearer YWJjMTIz==:`) is never a name,
+so its colon needs no reservation. The same widening keeps two earlier guards
+monotonic: a reserved `=` anchor still keeps its name under `LOG_RULES_ALL`
+(`Bearer x-api-key=!secret` becomes `Bearer x-api-key=***`), and a punctuation
+delimiter after a closing quote only ends a value inside the quote frame the
+scheme opened, so an unframed challenge parameter keeps its text.
+
+Some shapes stay readable under the bare lanes, each one deliberate. Under
+`LOG_RULES_DEFAULT` alone an unencoded space ends the query value, so
+`?auth=Bearer abc123secret&` keeps its value; percent- and plus-encoded
+spellings mask whole (`?auth=Bearer%20abc123secret&` becomes `?auth=***&`); and
+selecting `bare_bearer` or `bare_bearer_strict` masks the value, while `"all"`
+also masks the scheme (`?auth=*** ***&`). A colon with no whitespace after it stays value content, so
+`Bearer abc123secret:expired` and `Bearer abc123secret:8080` keep their text,
+and the same applies to a colon immediately before a closing quote, as in
+`{"msg":"Bearer abc123secret:"}`. An unframed backtick is not a boundary, so
+`` Bearer realm=`cmd` `` keeps its text, because admitting a backtick without a
+paired quote frame would break ordinary challenge parameters. An unknown colon
+name is judged by its own shape: a token-shaped name masks (`Bearer custom_key:
+value` becomes `Bearer ***: value`) while a name that is not token-shaped stays.
 
 `api_key_headers` also masks bare list elements across RFC 9110 comma-OWS list
 separators (a comma followed by a space or tab) until a terminator, and a

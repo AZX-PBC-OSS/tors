@@ -484,6 +484,115 @@ fn a_compiled_log_api_key_lane_masks_a_comma_ows_list() {
 }
 
 #[test]
+fn a_compiled_bare_bearer_lane_masks_delimiter_terminated_tokens_with_utf16_spans() {
+    // The four reported shapes reach the compiled builtins whole. The isolated
+    // bare lanes leave the surrounding prose untouched; the whole-log preset
+    // also runs the query lane, which masks the scheme in the callback URL, so
+    // no plaintext credential survives either way.
+    let lane = |spec: &str| {
+        compiled(json!({"rules": [
+            {"kind": "builtin", "name": "bearer", "builtin": spec, "label": "bearer"}
+        ]}))
+    };
+    for spec in ["log:bare_bearer", "log:bare_bearer_strict"] {
+        let redactor = lane(spec);
+        for (text, expected) in [
+            (
+                "upstream said Bearer abc123secret: token expired",
+                "upstream said Bearer ***: token expired",
+            ),
+            ("retry with Bearer abc123secret!", "retry with Bearer ***!"),
+            ("Bearer abc123secret#", "Bearer ***#"),
+            (
+                "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+                "callback url=https://api.test/cb?auth=Bearer ***&",
+            ),
+        ] {
+            let scrubbed = redactor.scrub(text).expect("a scan");
+            assert_eq!(scrubbed, expected, "{spec} {text:?}");
+            assert!(!scrubbed.contains("abc123secret"), "{spec} {text:?}");
+        }
+    }
+    let family = lane("log:all");
+    for (text, expected) in [
+        (
+            "upstream said Bearer abc123secret: token expired",
+            "upstream said Bearer ***: token expired",
+        ),
+        ("retry with Bearer abc123secret!", "retry with Bearer ***!"),
+        ("Bearer abc123secret#", "Bearer ***#"),
+        (
+            "callback url=https://api.test/cb?auth=Bearer abc123secret&",
+            "callback url=https://api.test/cb?auth=*** ***&",
+        ),
+    ] {
+        let scrubbed = family.scrub(text).expect("a scan");
+        assert_eq!(scrubbed, expected, "log:all {text:?}");
+        assert!(!scrubbed.contains("abc123secret"), "log:all {text:?}");
+    }
+
+    // A punctuation delimiter after the credential must not shift the span: a
+    // non-ASCII prefix (two UTF-16 units for an astral scalar, one for an
+    // accented letter) makes the byte and code-unit offsets differ, so the
+    // exact reported bounds and the slice back out of the input both prove the
+    // unit. The masked form is its own fixed point on every lane.
+    for spec in ["log:bare_bearer", "log:bare_bearer_strict", "log:all"] {
+        let redactor = lane(spec);
+        for (text, expected, start, end) in [
+            (
+                "\u{1f510} retry with Bearer abc123secret!",
+                "\u{1f510} retry with Bearer ***!",
+                21,
+                33,
+            ),
+            (
+                "\u{e9} Bearer abc123secret: tail",
+                "\u{e9} Bearer ***: tail",
+                9,
+                21,
+            ),
+            (
+                "\u{65e5}\u{672c}\u{8a9e} Bearer abc123secret#",
+                "\u{65e5}\u{672c}\u{8a9e} Bearer ***#",
+                11,
+                23,
+            ),
+            (
+                "\u{1f510}\u{e9} Bearer abc123secret&",
+                "\u{1f510}\u{e9} Bearer ***&",
+                11,
+                23,
+            ),
+        ] {
+            let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+            assert_eq!(report["text"], expected, "{spec} {text:?}");
+            let reported = spans(&report);
+            assert_eq!(
+                reported,
+                vec![(start, end, "bearer".to_owned())],
+                "{spec} {text:?}"
+            );
+            assert_eq!(
+                js_slice(text, start, end),
+                "abc123secret",
+                "{spec} {text:?}"
+            );
+            assert_eq!(
+                spans(&parse_json(
+                    &redactor.find_spans_json(text, true).expect("a scan")
+                )),
+                reported,
+                "{spec} {text:?} reports one span list"
+            );
+            assert!(
+                !redactor.contains(expected).expect("a scan"),
+                "{spec} {expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn strict_auth_prefix_allowlist_does_not_exempt_later_list_elements() {
     // A prefix exemption on the leading element of a bare comma-OWS list must
     // not spare the elements after it, on the named lane and through the

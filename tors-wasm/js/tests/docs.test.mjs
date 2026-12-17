@@ -122,6 +122,68 @@ test("docs log-text opt-in lanes and their compiled builtins match runtime behav
   }
 });
 
+test("docs bare Bearer delimiter and residual examples match runtime behavior", () => {
+  // The documented right boundary: a direct `:` that closes the phrase plus the
+  // punctuation and escaped-whitespace delimiters end a bare credential, while
+  // a colon that does not close the phrase stays value content.
+  assert.equal(
+    scrubLogText("retry with Bearer abc123secret: token expired", ["bare_bearer"]),
+    "retry with Bearer ***: token expired",
+  );
+  assert.equal(scrubLogText("Bearer abc123secret:", ["bare_bearer"]), "Bearer ***:");
+  assert.equal(scrubLogText("Bearer abc123secret!", ["bare_bearer_strict"]), "Bearer ***!");
+  assert.equal(scrubLogText("Bearer abc123secret\\n", ["bare_bearer"]), "Bearer ***\\n");
+  assert.equal(scrubLogText("Bearer YWJjMTIz==:", ["bare_bearer"]), "Bearer ***:");
+  for (const text of [
+    "Bearer host:8080",
+    "Bearer https://example.com",
+    "Bearer user:pass",
+    'Bearer key:"val"',
+    "Bearer abc123secret:expired",
+    "Bearer abc123secret:8080",
+    '{"msg":"Bearer abc123secret:"}',
+    "Bearer realm=`cmd`",
+  ]) {
+    assert.equal(scrubLogText(text, ["bare_bearer"]), text, text);
+  }
+
+  // Each reserved name the docs list keeps its colon under the bare lanes and
+  // masks through the lane that owns it under the whole-log preset. An unknown
+  // token-shaped name is judged by its own shape, and an `=` anchor stays
+  // monotonic under all.
+  for (const [text, masked] of [
+    ["Bearer Authorization: secret", "Bearer Authorization: ***"],
+    ["Bearer Set-Cookie: sid=secret", "Bearer Set-Cookie: ***"],
+    ["Bearer x-api-key: secret", "Bearer x-api-key: ***"],
+    ["Bearer access_token: secret", "Bearer access_token: ***"],
+  ]) {
+    assert.equal(scrubLogText(text, ["bare_bearer"]), text, text);
+    assert.equal(scrubLogText(text, "all"), masked, text);
+  }
+  assert.equal(scrubLogText("Bearer custom_key: value", ["bare_bearer"]), "Bearer ***: value");
+  assert.equal(scrubLogText("Bearer x-api-key=!secret", "all"), "Bearer x-api-key=***");
+
+  // The documented query residual: the default preset cannot cross an
+  // unencoded space, the encoded spellings mask whole, and the bare lanes mask
+  // the value.
+  const callback = "callback url=https://api.test/cb?auth=Bearer abc123secret&";
+  assert.equal(
+    scrubLogText(callback),
+    "callback url=https://api.test/cb?auth=*** abc123secret&",
+  );
+  assert.equal(scrubLogText(callback, "all"), "callback url=https://api.test/cb?auth=*** ***&");
+  for (const lane of ["bare_bearer", "bare_bearer_strict"]) {
+    assert.equal(
+      scrubLogText(callback, [lane]),
+      "callback url=https://api.test/cb?auth=Bearer ***&",
+      lane,
+    );
+  }
+  for (const encoded of ["?auth=Bearer%20abc123secret&", "?auth=Bearer+abc123secret&"]) {
+    assert.equal(scrubLogText(encoded), "?auth=***&", encoded);
+  }
+});
+
 test("docs api-key comma-OWS list examples match runtime behavior", () => {
   assert.equal(scrubLogText("x-api-key: k1, k2", ["api_key_headers"]), "x-api-key: ***");
   assert.equal(
