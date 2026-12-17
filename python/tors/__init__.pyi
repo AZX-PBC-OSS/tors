@@ -446,8 +446,9 @@ def scrub_secrets_report(
 # escaped whitespace spelling (`\n`, `\r`, `\t`), a singly escaped quote, or
 # a direct `:` that closes the phrase (end of text, whitespace, or escaped
 # whitespace follows it) unless the run is itself a reserved `key:` anchor;
-# assignment-anchor and escaped-quote frame guards keep reserved header and
-# key names; and a strong or hyphenated shape guard) and
+# assignment-anchor guards keep reserved header and key names; escaped-quote
+# frame guards keep unframed challenge parameters; and a strong or hyphenated
+# shape guard) and
 # the opt-in auth_headers_extended rule (Authorization,
 # Proxy-Authorization, and the flattened dump's proxy_authorization under the
 # closed AUTH_HEADER_SCHEMES table and the structural

@@ -160,7 +160,17 @@ test("docs bare Bearer delimiter and residual examples match runtime behavior", 
     assert.equal(scrubLogText(text, ["bare_bearer"]), text, text);
     assert.equal(scrubLogText(text, "all"), masked, text);
   }
+  assert.equal(
+    scrubLogText("Bearer x-proxy-authorization: secret", ["bare_bearer"]),
+    "Bearer x-proxy-authorization: secret",
+  );
+  assert.equal(
+    scrubLogText("Bearer x-proxy-authorization: secret", "all"),
+    "Bearer x-proxy-authorization: secret",
+  );
   assert.equal(scrubLogText("Bearer custom_key: value", ["bare_bearer"]), "Bearer ***: value");
+  assert.equal(scrubLogText("Bearer sessionid: value", ["bare_bearer"]), "Bearer sessionid: value");
+  assert.equal(scrubLogText("Bearer sessionid: value", ["bare_bearer_strict"]), "Bearer ***: value");
   assert.equal(scrubLogText("Bearer x-api-key=!secret", "all"), "Bearer x-api-key=***");
 
   // The documented query residual: the default preset cannot cross an

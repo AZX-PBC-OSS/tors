@@ -1661,11 +1661,11 @@ def _is_bare_bearer_reserved_eq_key(key: str) -> bool:
 
 def _is_bare_bearer_reserved_colon_key(key: str) -> bool:
     """Whether ``key`` names a ``key:`` frame the bare-Bearer token must not
-    overwrite. Only the four colon-anchored tables are here, each behind the
-    left boundary of the lane that scans it: ``authorization`` and the OAuth
-    key names under the word-byte rule (so ``x-proxy-authorization:`` is
-    spared while ``x-proxy_authorization:`` is not), and the auth, cookie, and
-    API-key header names under the shared header-name rule. The
+    overwrite. Only the colon-anchored header and OAuth tables are here, each
+    behind the left boundary of the lane that scans it: ``authorization`` and
+    the OAuth key names under the word-byte rule (so ``x-proxy-authorization:``
+    is spared while ``x-proxy_authorization:`` is not), and the auth, cookie,
+    and API-key header names under the shared header-name rule. The
     query-parameter table is deliberately absent: its short names would spare
     a real base64 token ending in ``/pw`` or ``-key``."""
     lowered = _ascii_lower(key)

@@ -2139,6 +2139,11 @@ def test_builtin_bare_bearer_masks_punctuation_terminated_credentials(
             "日本語 Bearer [REDACTED]: token",
             [(11, 23)],
         ),
+        (
+            "🔐 Bearer abc123secret! tail",
+            "🔐 Bearer [REDACTED]! tail",
+            [(9, 21)],
+        ),
     ],
 )
 def test_builtin_all_preset_masks_punctuation_terminated_credentials(

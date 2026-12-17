@@ -520,13 +520,13 @@ fuzz_target!(|s: &str| {
         ],
     );
 
-    // The punctuation-delimiter widening: a credential run the new
-    // delimiters terminate — `!`, `?`, `#`, `&`, `|`, a phrase-closing `:`
-    // (before end of text, whitespace, or a literal escaped whitespace
-    // spelling), and the literal `\n`/`\r`/`\t` spellings — masks whole in
-    // both bare lanes, framed or unframed, padded or not, and never
-    // survives `RuleSet::ALL` either (the query pass re-masks the surviving
-    // `Bearer` keyword in the query shape).
+    // The punctuation-delimiter widening: a credential run terminated by the
+    // new delimiters (`!`, `?`, `#`, `&`, `|`, a phrase-closing `:` before end
+    // of text, whitespace, or a literal escaped whitespace spelling, and the
+    // literal `\n`/`\r`/`\t` spellings) masks whole in both bare lanes, framed
+    // or unframed, padded or not, and never survives `RuleSet::ALL` either
+    // (the query pass re-masks the surviving `Bearer` keyword in the query
+    // shape).
     let punctuation_shapes = [
         format!("Bearer {secret}!"),
         format!("retry with Bearer {secret}?"),
@@ -566,7 +566,7 @@ fuzz_target!(|s: &str| {
     // behind a colon, a colon before a closing quote, a rejected byte, and
     // an unframed challenge parameter (Guard 3 gates the new delimiters on
     // a matching opening frame). Both bare lanes must leave these shapes
-    // verbatim — a planted secret survives them by design, so the
+    // verbatim: a planted secret survives them by design, so the
     // assertion is preservation, not absence.
     let punctuation_rejections = [
         format!("Bearer host{secret}:8080"),

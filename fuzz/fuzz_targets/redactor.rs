@@ -1351,7 +1351,7 @@ fn check_bare_bearer_punctuation() {
     // The masked query shape rides the idempotence lane's accepted re-match:
     // `log:all`'s query lane re-matches the already-masked `***` value (the
     // same accepted re-match the widest userinfo mode makes) and splices back
-    // to the same text, which `scrub` normalizes to the borrow — so the
+    // to the same text, which `scrub` normalizes to the borrow, so the
     // masked output legitimately reports a span again and the contract here
     // is the exact output, the codepoint-aligned report, and that text-wise
     // fixed point, not the empty-rescan leg.

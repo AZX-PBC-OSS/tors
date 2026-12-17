@@ -139,7 +139,10 @@ their colon as value content. A reserved name keeps its colon instead of being
 overwritten by the bare lane. For `Bearer Authorization: secret`, `Bearer
 Set-Cookie: sid=secret`, `Bearer x-api-key: secret`, and `Bearer access_token:
 secret`, the header, cookie, and OAuth rules can still find the anchors they
-own under the full preset.
+own under the full preset. Reserving a name keeps its value visible to any
+owning rule without creating an owner, so a hyphenated `authorization` suffix
+such as `Bearer x-proxy-authorization: secret` stays unchanged under both
+`["bare_bearer"]` and `"all"`.
 A padded token (`Bearer YWJjMTIz==:`) is never a name, so its colon needs no
 reservation. The same widening keeps two earlier guards
 monotonic: a reserved `=` anchor still keeps its name under `LOG_RULES_ALL`
@@ -157,9 +160,13 @@ also masks the scheme (`?auth=*** ***&`). A colon with no whitespace after it st
 and the same applies to a colon immediately before a closing quote, as in
 `{"msg":"Bearer abc123secret:"}`. An unframed backtick is not a boundary, so
 `` Bearer realm=`cmd` `` keeps its text, because admitting a backtick without a
-paired quote frame would break ordinary challenge parameters. An unknown colon
-name is judged by its own shape: a token-shaped name masks (`Bearer custom_key:
-value` becomes `Bearer ***: value`) while a name that is not token-shaped stays.
+paired quote frame would break ordinary challenge parameters. Under
+`bare_bearer`, an unknown colon name masks when it passes the lane's shape
+guard (at least 6 bytes carrying a digit, `_ . + / = ~`, or internal mixed
+case, or at least 8 bytes hyphenated after uppercase `Bearer`), so `Bearer
+custom_key: value` becomes `Bearer ***: value` while `Bearer sessionid: value`
+stays unchanged (under `bare_bearer_strict`, any 6+ byte alphanumeric run
+masks, so both mask).
 
 Because a credential is one RFC 9110 token or one closed quoted string,
 material after it stays visible

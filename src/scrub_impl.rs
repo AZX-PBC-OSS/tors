@@ -2820,8 +2820,9 @@ fn is_b64token_byte(b: u8) -> bool {
 
 /// Whether the byte at `pos` opens a literal escaped whitespace spelling:
 /// `\n`, `\r`, or `\t`, the way a flattened repr or JSON dump carries a line
-/// break or a tab. Only those three letters count, never a general `\`, so a
-/// Windows path or a regex escape does not become a delimiter.
+/// break or a tab. Only `\n`, `\r`, and `\t` count (never a general `\`), so
+/// arbitrary backslash escapes and non-`n`/`r`/`t` path segments do not become
+/// delimiters.
 fn is_escaped_whitespace_at(bytes: &[u8], pos: usize) -> bool {
     bytes.get(pos) == Some(&b'\\') && matches!(bytes.get(pos + 1), Some(b'n' | b'r' | b't'))
 }
@@ -2929,7 +2930,9 @@ fn ends_with_reserved_name(key: &[u8], names: &[&str], boundary: HeaderBoundary)
 /// names under the shared header-name rule (so `Bearer x-api-key=!secret` and
 /// `Bearer api_key= secret` keep their anchor for `api_key_headers`).
 /// Overwriting such an anchor with `***` would stop those passes from
-/// scrubbing the value behind it.
+/// scrubbing the value behind it. `EXTENDED_PARAM_NAMES` is omitted because
+/// query-only `[?&]` and byte-0 anchors cannot occur after `Bearer ` and short
+/// names like `key` would spare padded tokens.
 fn is_bare_bearer_reserved_eq_key(key: &[u8]) -> bool {
     ends_with_reserved_name(key, &OAUTH_KEY_NAMES, HeaderBoundary::WordByte)
         || ends_with_reserved_name(key, &PARAM_NAMES, HeaderBoundary::WordByte)
@@ -2938,13 +2941,13 @@ fn is_bare_bearer_reserved_eq_key(key: &[u8]) -> bool {
 }
 
 /// Whether `key` is the name of a `key:` frame the bare-Bearer token must not
-/// overwrite. Only the four colon-anchored tables are here, each behind the
-/// left boundary the lane that scans it keeps: `authorization` and the OAuth
-/// key names under the word-byte rule (so `x-proxy-authorization:` is spared
-/// while `x-proxy_authorization:` is not), and the auth, cookie, and API-key
-/// header names under the shared header-name rule. The query-parameter table
-/// is deliberately absent: its two- and three-letter names would spare a real
-/// base64 token ending in `/pw` or `-key`.
+/// overwrite. Only the colon-anchored header and OAuth tables are here, each
+/// behind the left boundary the lane that scans it keeps: `authorization` and
+/// the OAuth key names under the word-byte rule (so `x-proxy-authorization:` is
+/// spared while `x-proxy_authorization:` is not), and the auth, cookie, and
+/// API-key header names under the shared header-name rule. The query-parameter
+/// table is deliberately absent: its two- and three-letter names would spare a
+/// real base64 token ending in `/pw` or `-key`.
 fn is_bare_bearer_reserved_colon_key(key: &[u8]) -> bool {
     ends_with_reserved_name(key, &["authorization"], HeaderBoundary::WordByte)
         || ends_with_reserved_name(key, &OAUTH_KEY_NAMES, HeaderBoundary::WordByte)
@@ -9596,6 +9599,28 @@ mod tests {
             let out = scrub(text, RuleSet::ALL);
             assert_eq!(out, want, "{text:?}");
             assert!(!out.contains("secret"), "{text:?} leaked: {out:?}");
+        }
+        // Sweep every reserved header and OAuth name so none of them can be
+        // overwritten by either bare lane and all of them scrub their value
+        // under `RuleSet::ALL`.
+        let mut reserved_cases = Vec::new();
+        for name in AUTH_HEADER_NAMES.iter().chain(API_KEY_HEADER_NAMES.iter()) {
+            reserved_cases.push(format!("Bearer {name}=!SECRETVALUE"));
+            reserved_cases.push(format!("Bearer {name}= SECRETVALUE"));
+            reserved_cases.push(format!("Bearer {name}: SECRETVALUE"));
+        }
+        for name in COOKIE_HEADER_NAMES {
+            reserved_cases.push(format!("Bearer {name}: sid=SECRETVALUE"));
+        }
+        for name in OAUTH_KEY_NAMES {
+            reserved_cases.push(format!("Bearer {name}: SECRETVALUE"));
+        }
+        for text in &reserved_cases {
+            for bare in [RuleSet::BARE_BEARER, RuleSet::BARE_BEARER_STRICT] {
+                assert_eq!(scrub(text, bare), *text, "{text:?} under {bare:?}");
+            }
+            let out = scrub(text, RuleSet::ALL);
+            assert!(!out.contains("SECRETVALUE"), "{text:?} leaked: {out:?}");
         }
         // A composed correlation token is already the redacted form, so the
         // bare lanes leave it while the wider `auth_headers` arm in
