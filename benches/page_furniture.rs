@@ -19,7 +19,7 @@
 //!
 //! Run locally with `cargo bench --no-default-features --features documents
 //! --bench page_furniture`. CI only compiles it (`cargo bench --no-run` with
-//! `--features full,documents`). Sample sizes are criterion's defaults.
+//! `--features documents --benches`). Sample sizes are criterion's defaults.
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;

@@ -534,14 +534,20 @@ jobs:
         run: cargo test --locked --lib --no-default-features --features redaction,utf16
 
       - name: Compile benches
-        # Compile-guard only: the bench docstring (benches/normalize.rs) and the design
-        # spec both promise that CI compiles the criterion benches; `--no-run` keeps that
-        # promise without spending runner time executing them. `--features full,documents`:
-        # the base bench targets declare `required-features = ["full"]` and the
-        # document-engine furniture bench declares `required-features = ["documents"]`, so
-        # both features are needed to compile the whole bench set and `--no-default-features`
-        # alone would compile nothing at all.
-        run: cargo bench --no-run --locked --no-default-features --features full,documents
+        # Compile-guard only: the bench docstrings and design spec promise that
+        # CI compiles the Criterion benches; `--no-run` keeps that promise
+        # without spending runner time executing them. Disabling thin-LTO and
+        # single-unit codegen (inherited from [profile.release]) avoids paying
+        # full release LTO across 29 binaries that are never run, and splitting
+        # the `full` and `documents` passes verifies each bench set against its
+        # own declared `required-features` without linking documents crates into
+        # every base bench.
+        env:
+          CARGO_PROFILE_BENCH_LTO: "off"
+          CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
+        run: |
+          cargo bench --no-run --locked --no-default-features --features full --benches
+          cargo bench --no-run --locked --no-default-features --features documents --benches
 
       - name: Pytest (sweep lane)
         # The exhaustive structural parity battery the matrix legs above

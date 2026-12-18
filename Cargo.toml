@@ -539,8 +539,9 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2-z
 # target declares `required-features = ["full"]` and the document-engine
 # furniture bench declares `required-features = ["documents"]`: `--all-targets`
 # check/clippy then skips them in the lean configurations instead of failing to
-# resolve the modules they measure, and a local run spells the feature set out
-# (`cargo bench --no-default-features --features full,documents --bench <name>`).
+# resolve the modules they measure, and a local run spells the matching feature
+# set out (`cargo bench --no-default-features --features full --bench <name>`
+# or `--features documents --bench <name>`).
 [[bench]]
 name = "normalize"
 required-features = ["full"]
