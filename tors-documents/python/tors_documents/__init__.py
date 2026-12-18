@@ -76,6 +76,8 @@ from tors_documents._tors_documents import (
     PageImagesData,
     PageLayout,
     PageTables,
+    PdfFormField,
+    PdfFormWidget,
     PdfOutlineItem,
     PdfPermissions,
     PdfSecurity,
@@ -125,6 +127,7 @@ from tors_documents._tors_documents import page_tables as _native_page_tables
 from tors_documents._tors_documents import page_text_chars as _native_page_text_chars
 from tors_documents._tors_documents import pdf_classify as _native_pdf_classify
 from tors_documents._tors_documents import pdf_extract as _native_pdf_extract
+from tors_documents._tors_documents import pdf_form_fields as _native_pdf_form_fields
 from tors_documents._tors_documents import pdf_link_uris as _native_pdf_link_uris
 from tors_documents._tors_documents import pdf_outlines as _native_pdf_outlines
 from tors_documents._tors_documents import (
@@ -191,6 +194,8 @@ __all__ = [
     "PageTables",
     "PdfClassification",
     "PdfDocument",
+    "PdfFormField",
+    "PdfFormWidget",
     "PdfOutlineItem",
     "PdfPermissions",
     "PdfSecurity",
@@ -228,6 +233,7 @@ __all__ = [
     "page_text_chars",
     "pdf_classify",
     "pdf_extract",
+    "pdf_form_fields",
     "pdf_link_uris",
     "pdf_outlines",
     "pdf_page_count",
@@ -707,6 +713,36 @@ def pdf_extract(
     it is refused even when the first page itself is damaged."""
     return _native_pdf_extract(
         _coerce_path(path), data, password, backend, max_bytes, layout, max_pages
+    )
+
+
+def pdf_form_fields(
+    path: str | os.PathLike[str] | None = None,
+    data: bytes | None = None,
+    password: str | None = None,
+    backend: Backend | str = Backend.AUTO,
+    max_bytes: int | None = None,
+    max_pages: int | None = None,
+) -> list[PdfFormField]:
+    """The document's AcroForm terminal fields and visual widgets (``path`` or
+    ``data=``): one GIL-free pass (the full contract is the native function's
+    docstring). Only terminal fields are emitted; ``/FT``/``/Ff``/``/V``
+    inherit down ``/Kids`` and ``/T`` composes by dot-join while ``/TU`` and
+    choice ``/Opt`` stay local. Each field carries its typed value,
+    ``options``, ``flags``, derived ``read_only``/``required``,
+    ``page_index``/``bbox``, and widget list; signature values are presence
+    only, never cryptographic verification, and stream ``/V`` text yields
+    ``None``. ``password=`` unlocks an encrypted PDF (without it a locked PDF
+    raises a plain ``ValueError`` with ``.kind == "encrypted"``; a wrong
+    password raises one without ``.kind``). ``backend=`` is
+    ``"auto"``/``"oxide"`` (the pdf_oxide lane; ``"anydoc"`` is a
+    capability refusal: it has no form-field surface). An explicit
+    ``max_bytes=`` binds before the read; ``None`` keeps the finite 512 MiB
+    backstop. ``max_pages=`` is a pre-inspection ceiling on the document's
+    page count, refused as ``.kind == "page_limit_exceeded"`` before any
+    form work runs."""
+    return _native_pdf_form_fields(
+        _coerce_path(path), data, password, backend, max_bytes, max_pages
     )
 
 
@@ -1472,7 +1508,7 @@ class PdfDocument:
     ``PdfDocument.open(...)`` runs the standalone PDF family's source,
     password, backend, and ``max_bytes`` validation plus the native scans,
     parse, fail-closed encryption door, page-tree walk, and page count once.
-    ``page_count`` and ``security()`` are cached ``O(1)`` reads; the fourteen
+    ``page_count`` and ``security()`` are cached ``O(1)`` reads; the fifteen
     engine-backed reads release the GIL and match their standalone
     ``pdf_*``/``page_*`` twins, except that ``to_markdown`` and ``to_text``
     return ``str`` directly rather than ``(Format, str)`` because the handle
@@ -1602,6 +1638,10 @@ class PdfDocument:
     def outlines(self, max_pages: int | None = None) -> list[PdfOutlineItem]:
         """The document's bookmarks in flat preorder (``pdf_outlines``'s answer)."""
         return self._inner.outlines(max_pages=max_pages)
+
+    def form_fields(self, max_pages: int | None = None) -> list[PdfFormField]:
+        """The document's AcroForm fields and widgets (``pdf_form_fields``'s answer)."""
+        return self._inner.form_fields(max_pages=max_pages)
 
     def page_labels(self) -> list[str | None]:
         """The display label a reader shows per page."""

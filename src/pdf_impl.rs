@@ -198,6 +198,8 @@ use pdf_oxide::{AnnotationSubtype, LinkAction};
 pub use crate::pdf_page_analysis_impl::{ClassifyOptions, ColumnLayout, InvisibleTextPolicy};
 // Public: the flat preorder bookmark item outlives the handle that produced it.
 pub use crate::pdf_outlines_impl::PdfOutlineItem;
+// Public: the owned AcroForm field and widget types outlive the handle.
+pub use crate::pdf_forms_impl::{FormFieldType, FormFieldValue, PdfFormField, PdfFormWidget};
 use crate::pdf_page_analysis_impl::{
     PageAnalysis, PdfPageFrame, SpanInput, TextQualityEvidence, UpstreamWordSignals,
     analyze_page_spans, drawn_raster_recovers_empty_page, has_invisible_text_sidecar_ratio,
@@ -2371,6 +2373,15 @@ impl PdfDocumentHandle {
         )
     }
 
+    /// The document's AcroForm terminal fields and widgets, with a
+    /// caller-level page ceiling (`form_fields_pass`).
+    pub fn form_fields(&self, max_pages: Option<usize>) -> Result<Vec<PdfFormField>, PagesError> {
+        with_depth_headroom(
+            || form_fields_pass(&self.doc, self.page_count, max_pages),
+            PagesError::Pdf,
+        )
+    }
+
     /// Every page's display label (`page_labels_pass`).
     pub fn page_labels(&self) -> Result<Vec<Option<String>>, PdfError> {
         with_depth_headroom(
@@ -4312,7 +4323,7 @@ fn engine_mapped(rotation: i32, content_rotation: f32) -> bool {
 /// [`PageClassification::columns`]), so a page's span boxes are normalized by
 /// exactly one rule wherever they are read.
 #[derive(Clone, Copy, Debug)]
-struct RenderFrame {
+pub(crate) struct RenderFrame {
     /// The page's media box, the engine-premapped spans' own frame.
     media: (f32, f32, f32, f32),
     /// The page's visible box (CropBox ∩ MediaBox), the render space's frame.
@@ -4327,7 +4338,7 @@ impl RenderFrame {
     /// Read the page's frame. `Ok(None)` for a page whose declared extent is
     /// degenerate (non-positive or non-finite): there is no frame to transform
     /// into, and no analysis to run.
-    fn read(doc: &PdfDocument, page: usize) -> Result<Option<Self>, PdfError> {
+    pub(crate) fn read(doc: &PdfDocument, page: usize) -> Result<Option<Self>, PdfError> {
         let media = doc
             .get_page_media_box(page)
             .map_err(|err| page_layout_error(page, "media box", err))?;
@@ -4348,8 +4359,8 @@ impl RenderFrame {
     }
 
     /// A box read in raw user space (an already-unmapped span, a line, a word,
-    /// or an image) as it appears in the page's render space.
-    fn bbox(&self, raw: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    /// an image, or a form widget) as it appears in the page's render space.
+    pub(crate) fn bbox(&self, raw: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
         map_box_forward(raw, self.visible, self.rotation)
     }
 
@@ -6657,6 +6668,66 @@ fn outlines_pass(
 ) -> Result<Vec<PdfOutlineItem>, PagesError> {
     enforce_extraction_count(page_count, max_pages)?;
     crate::pdf_outlines_impl::extract_outlines(doc, page_count).map_err(PagesError::Pdf)
+}
+
+/// Every AcroForm terminal field in document preorder with all its visual
+/// widgets: the bounded replacement for the engine's unsafe high-level form
+/// extractors.
+///
+/// Propagates `/FT`/`/Ff`/`/V` down `/Kids`, composes `/T` by dot-join, keeps
+/// `/TU` and choice `/Opt` local, classifies every `/FT` (including checkbox
+/// `/No -> True`, stream `/V -> None`, signature presence-only), transforms
+/// widget `/Rect` through the page render frame, and isolates unplaced
+/// widgets as `page_index = None`, `bbox = None`. Cyclic or shared field
+/// references, contradictory radio+pushbutton `/Btn` flags, out-of-range
+/// `/Ff` values, and graph/text budget breaches fail closed with
+/// `PdfError::InvalidPdf` and no partial output. Runs under
+/// [`with_depth_headroom`].
+pub fn form_fields(bytes: Vec<u8>, password: Option<&str>) -> Result<Vec<PdfFormField>, PdfError> {
+    with_depth_headroom(
+        move || {
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)?.into_counted()?;
+            form_fields_pass(&doc, page_count, None).map_err(pages_into_pdf)
+        },
+        pdf_error_identity,
+    )
+}
+
+/// [`form_fields`] with a caller-level page ceiling.
+///
+/// Like [`outlines_with_max_pages`], the ceiling is charged against the
+/// document's TOTAL page count and enforced after the page tree is counted
+/// and before any form work runs. Returns `PagesError`, so the caller ceiling
+/// reaches Python as a plain `ValueError` with `.kind == "page_limit_exceeded"`.
+/// `None` is [`form_fields`] exactly.
+pub fn form_fields_with_max_pages(
+    bytes: Vec<u8>,
+    password: Option<&str>,
+    max_pages: Option<usize>,
+) -> Result<Vec<PdfFormField>, PagesError> {
+    with_depth_headroom(
+        move || {
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)
+                .map_err(PagesError::Pdf)?
+                .into_counted()
+                .map_err(PagesError::Pdf)?;
+            form_fields_pass(&doc, page_count, max_pages)
+        },
+        PagesError::Pdf,
+    )
+}
+
+/// Shared open-document pass for [`form_fields`],
+/// [`form_fields_with_max_pages`], and [`PdfDocumentHandle::form_fields`]:
+/// enforces `max_pages` against the already checked `page_count`, then walks
+/// the AcroForm field tree.
+fn form_fields_pass(
+    doc: &PdfDocument,
+    page_count: usize,
+    max_pages: Option<usize>,
+) -> Result<Vec<PdfFormField>, PagesError> {
+    enforce_extraction_count(page_count, max_pages)?;
+    crate::pdf_forms_impl::extract_form_fields(doc, page_count).map_err(PagesError::Pdf)
 }
 
 /// The caller `max_pages=` ceiling's message, formatted once for every lane

@@ -40,7 +40,7 @@ controls (``concurrent.futures.ProcessPoolExecutor`` or a worker whose
 lifetime the caller owns) and abandon that.
 
 The module also carries the reusable PDF handle's awaitable form:
-``AsyncPdfDocument``, whose ``open`` and fourteen engine-backed reads hop to a
+``AsyncPdfDocument``, whose ``open`` and fifteen engine-backed reads hop to a
 thread while ``closed`` and ``page_count`` stay synchronous ``O(1)``
 properties and ``security()`` returns the snapshot captured at open, plus
 ``open_pdf(...)`` as its async context manager.
@@ -65,6 +65,7 @@ from tors_documents import (
     PageTables,
     PdfClassification,
     PdfDocument,
+    PdfFormField,
     PdfOutlineItem,
     PdfSecurity,
 )
@@ -81,6 +82,7 @@ _WRAPPED = (
     "document_structure",
     "pdf_classify",
     "pdf_extract",
+    "pdf_form_fields",
     "pdf_link_uris",
     "pdf_outlines",
     "pdf_page_count",
@@ -120,7 +122,7 @@ class AsyncPdfDocument:
     are synchronous ``O(1)`` properties (the count and the security snapshot
     are cached at open), ``security()`` is async for parity but never hops to
     a thread, and every engine-backed operation (``open``, ``aclose``, and the
-    fourteen reads) runs in ``asyncio.to_thread`` with the exact option
+    fifteen reads) runs in ``asyncio.to_thread`` with the exact option
     parity of the sync class (``to_markdown`` and ``to_text`` return ``str``
     directly rather than ``(Format, str)`` because the handle is already a
     PDF).
@@ -228,6 +230,10 @@ class AsyncPdfDocument:
     async def outlines(self, max_pages: int | None = None) -> list[PdfOutlineItem]:
         """The document's bookmarks in flat preorder."""
         return await asyncio.to_thread(self._sync.outlines, max_pages=max_pages)
+
+    async def form_fields(self, max_pages: int | None = None) -> list[PdfFormField]:
+        """The document's AcroForm fields and widgets."""
+        return await asyncio.to_thread(self._sync.form_fields, max_pages=max_pages)
 
     async def page_labels(self) -> list[str | None]:
         """The display label a reader shows per page."""

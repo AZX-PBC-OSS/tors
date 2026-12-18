@@ -1279,6 +1279,30 @@ def pdf_extract(
     carrying ``.kind == "page_limit_exceeded"`` before any page content is
     read, and it is refused even when the first page itself is damaged."""
 
+def pdf_form_fields(
+    path: str | os.PathLike[str] | None = None,
+    data: bytes | None = None,
+    password: str | None = None,
+    backend: Backend | str = ...,
+    max_bytes: int | None = None,
+    max_pages: int | None = None,
+) -> list[PdfFormField]:
+    """The document's AcroForm terminal fields and visual widgets: only
+    terminal fields are emitted; ``/FT``/``/Ff``/``/V`` inherit down
+    ``/Kids`` and ``/T`` composes by dot-join while ``/TU`` and choice
+    ``/Opt`` stay local. Each field carries its typed value, ``options``,
+    ``flags``, derived ``read_only``/``required``, ``page_index``/``bbox``,
+    and widget list; signature values are presence only, never cryptographic
+    verification, and stream ``/V`` text yields ``None``. Cyclic/shared field
+    references, contradictory radio+pushbutton flags, out-of-range ``/Ff``
+    values, and the published graph/text budgets fail closed with
+    ``ValueError``. ``backend=`` is ``"auto"``/``"oxide"`` (``"anydoc"`` is
+    a capability refusal); ``password=`` unlocks an encrypted PDF (without it
+    a locked PDF raises a plain ``ValueError`` with ``.kind == "encrypted"``;
+    a wrong password raises one without ``.kind``); an explicit ``max_bytes=``
+    binds before the read; ``max_pages=`` refuses with
+    ``.kind == "page_limit_exceeded"`` before any form work runs."""
+
 def pdf_outlines(
     path: str | os.PathLike[str] | None = None,
     data: bytes | None = None,
@@ -3154,6 +3178,76 @@ def detect_page_furniture(
     ``patterns``, matched ``lines``, ``page_lines(page_index)``, and
     ``strip(pages, band=...)`` for exact fail-closed removal."""
 
+class PdfFormWidget:
+    """One ``pdf_form_fields`` visual widget: its resolved page placement,
+    render-space ``bbox``, raw ``appearance_state``, and deterministic
+    ``on_state``. A native frozen pyclass exposed directly; ``==`` is
+    structural across all four fields and ``__repr__`` bounds the two state
+    strings."""
+    @property
+    def page_index(self) -> int | None:
+        """Resolved 0-based physical page index; ``None`` when unplaced."""
+    @property
+    def bbox(self) -> tuple[float, float, float, float] | None:
+        """Render-space ``(x, y, w, h)`` in points; ``None`` when unplaced or
+        when ``/Rect`` or the page frame is invalid."""
+    @property
+    def appearance_state(self) -> str | None:
+        """Raw ``/AS`` appearance state name."""
+    @property
+    def on_state(self) -> str | None:
+        """Deterministic non-``"Off"`` appearance key from ``/AP /N``."""
+
+class PdfFormField:
+    """One ``pdf_form_fields`` terminal field: its dot-qualified name, typed
+    value, local tooltip and options, effective flags, derived helpers, and
+    visual widgets. A native frozen pyclass exposed directly; ``==`` is
+    structural and ``__repr__`` never prints ``value`` or ``tooltip``."""
+    @property
+    def name(self) -> str | None:
+        """The dot-qualified ``/T`` chain; ``None`` when anonymous."""
+    @property
+    def field_type(
+        self,
+    ) -> Literal[
+        "text",
+        "checkbox",
+        "radio",
+        "push_button",
+        "combo_box",
+        "list_box",
+        "signature",
+        "unknown",
+    ]:
+        """The field type vocabulary name."""
+    @property
+    def value(self) -> str | bool | list[str] | None:
+        """The typed field value."""
+    @property
+    def tooltip(self) -> str | None:
+        """Local ``/TU`` tooltip; ``None`` when absent."""
+    @property
+    def options(self) -> list[tuple[str, str]]:
+        """Local choice ``/Opt`` entries as ``(export, display)`` pairs."""
+    @property
+    def flags(self) -> int:
+        """Effective unsigned 32-bit ``/Ff`` flags (``0`` when absent)."""
+    @property
+    def read_only(self) -> bool:
+        """Whether the read-only flag (bit 1) is set."""
+    @property
+    def required(self) -> bool:
+        """Whether the required flag (bit 2) is set."""
+    @property
+    def page_index(self) -> int | None:
+        """The first widget's page index, or ``None`` when headless."""
+    @property
+    def bbox(self) -> tuple[float, float, float, float] | None:
+        """The first widget's render-space box, or ``None`` when headless."""
+    @property
+    def widgets(self) -> list[PdfFormWidget]:
+        """Visual widgets in ``/Kids`` order."""
+
 class PdfOutlineItem:
     """One ``pdf_outlines`` bookmark in the document's flat preorder. A
     native frozen pyclass exposed directly; ``==`` is structural across all
@@ -3182,7 +3276,7 @@ class PdfDocument:
     ``PdfDocument.open(...)`` runs the source, password, backend, and
     ``max_bytes`` validation plus the core's parse, fail-closed encryption
     door, page-tree walk, and page count once. ``page_count`` and
-    ``security()`` are cached ``O(1)`` reads; the fourteen engine-backed
+    ``security()`` are cached ``O(1)`` reads; the fifteen engine-backed
     reads release the GIL and match their standalone ``pdf_*``/``page_*``
     twins, except that ``to_markdown`` and ``to_text`` return ``str`` directly
     rather than ``(Format, str)`` because the handle is already a PDF.
@@ -3258,6 +3352,9 @@ class PdfDocument:
 
     def outlines(self, max_pages: int | None = ...) -> list[PdfOutlineItem]:
         """The document's bookmarks in flat preorder (``pdf_outlines``'s answer)."""
+
+    def form_fields(self, max_pages: int | None = ...) -> list[PdfFormField]:
+        """The document's AcroForm fields and widgets (``pdf_form_fields``'s answer)."""
 
     def page_labels(self) -> list[str | None]:
         """The display label a reader shows per page."""

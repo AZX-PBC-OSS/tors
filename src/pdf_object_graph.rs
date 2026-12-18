@@ -35,7 +35,8 @@ pub(crate) const MAX_GRAPH_DEPTH: usize = 100;
 
 /// Combined per-call work budget covering page-tree nodes, outline items,
 /// field/container/widget nodes, name-tree nodes, named destinations,
-/// indirect resolutions, choice `/Opt` entries, and `/AP /N` entries examined.
+/// indirect resolutions, choice `/Opt` and `/V` array entries, `/AP /N`
+/// entries, and every `/Annots` entry examined.
 pub(crate) const MAX_GRAPH_NODES: usize = 200_000;
 
 /// Cumulative decoded UTF-8 byte budget across emitted text values.
@@ -71,6 +72,16 @@ impl TraversalBudget {
     /// Work units still available before the node cap.
     pub(crate) fn remaining_nodes(&self) -> usize {
         MAX_GRAPH_NODES.saturating_sub(self.nodes_used)
+    }
+
+    /// Refuse a batch of `count` upcoming work units when it cannot fit in
+    /// the remaining node budget. Used before queuing a declared array so the
+    /// pending stack cannot grow past the cap.
+    pub(crate) fn ensure_node_budget(&self, count: usize) -> Result<(), PdfError> {
+        if count > self.remaining_nodes() {
+            return Err(graph_node_budget_refusal());
+        }
+        Ok(())
     }
 
     /// Charge decoded UTF-8 bytes before retaining text. Fails closed at the
@@ -131,6 +142,17 @@ pub(crate) fn resolve_indirect(
     resolve_indirect_with_visited(doc, object, budget, &mut seen)
 }
 
+/// [`resolve_indirect`] taking ownership so an inline composite object can be
+/// resolved without cloning its subtree.
+pub(crate) fn resolve_indirect_owned(
+    doc: &PdfDocument,
+    object: Object,
+    budget: &mut TraversalBudget,
+) -> Result<Option<Object>, PdfError> {
+    let mut seen = HashSet::new();
+    resolve_indirect_with_visited_owned(doc, object, budget, &mut seen)
+}
+
 /// [`resolve_indirect`] with caller-owned reference identity tracking. Graph
 /// walkers use this to ensure aliases cannot hide a shared or cyclic target
 /// from their global visited set between separate resolutions.
@@ -140,7 +162,34 @@ pub(crate) fn resolve_indirect_with_visited(
     budget: &mut TraversalBudget,
     seen: &mut HashSet<ObjectRef>,
 ) -> Result<Option<Object>, PdfError> {
-    let mut current = object.clone();
+    resolve_indirect_with_visited_owned(doc, object.clone(), budget, seen)
+}
+
+/// [`resolve_indirect_with_visited`] taking ownership so an inline composite
+/// object moves through the walk without being deep-cloned.
+pub(crate) fn resolve_indirect_with_visited_owned(
+    doc: &PdfDocument,
+    object: Object,
+    budget: &mut TraversalBudget,
+    seen: &mut HashSet<ObjectRef>,
+) -> Result<Option<Object>, PdfError> {
+    Ok(
+        resolve_indirect_with_visited_owned_and_chain(doc, object, budget, seen)?
+            .map(|(object, _)| object),
+    )
+}
+
+/// [`resolve_indirect_with_visited_owned`] also returning every reference in
+/// the resolution chain, in source-to-terminal order. Graph walkers that
+/// match object identities elsewhere in the document need all aliases, not
+/// only the reference through which they first reached the object.
+pub(crate) fn resolve_indirect_with_visited_owned_and_chain(
+    doc: &PdfDocument,
+    object: Object,
+    budget: &mut TraversalBudget,
+    seen: &mut HashSet<ObjectRef>,
+) -> Result<Option<(Object, Vec<ObjectRef>)>, PdfError> {
+    let mut current = object;
     let mut depth = 0usize;
     let mut chain = Vec::new();
     loop {
@@ -173,7 +222,7 @@ pub(crate) fn resolve_indirect_with_visited(
                 depth += 1;
             }
             Object::Null => return Ok(None),
-            other => return Ok(Some(other)),
+            other => return Ok(Some((other, chain))),
         }
     }
 }
@@ -263,10 +312,12 @@ impl PageIndex {
                 return Err(graph_node_budget_refusal());
             }
             for kid in kids.iter().rev() {
+                // Every examined entry consumes work, including malformed
+                // non-reference entries that cannot join the page index.
+                budget.charge_node()?;
                 let Some(kid_ref) = kid.as_reference() else {
                     continue;
                 };
-                budget.charge_node()?;
                 stack.push((kid_ref, depth.saturating_add(1)));
             }
         }
@@ -286,6 +337,11 @@ impl PageIndex {
     /// `None` when the reference is not a page in this document.
     pub(crate) fn page_of(&self, reference: ObjectRef) -> Option<usize> {
         self.by_ref.get(&reference).copied()
+    }
+
+    /// Every page reference in exact document order.
+    pub(crate) fn pages(&self) -> &[ObjectRef] {
+        &self.pages
     }
 }
 
@@ -774,6 +830,30 @@ mod tests {
             .expect("a present /Kids that is null must not become a leaf page");
         assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
         assert!(err.to_string().contains("/Kids is not an array"), "{err}");
+    }
+
+    #[test]
+    fn page_index_charges_examined_non_reference_kids() {
+        let nulls = "null ".repeat(100_000);
+        let first = format!("<< /Type /Pages /Parent 2 0 R /Kids [{nulls}5 0 R] /Count 1 >>");
+        let second = format!("<< /Type /Pages /Parent 2 0 R /Kids [{nulls}6 0 R] /Count 1 >>");
+        let objects: Vec<&[u8]> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            first.as_bytes(),
+            second.as_bytes(),
+            b"<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Type /Page /Parent 4 0 R /MediaBox [0 0 612 792] >>",
+        ];
+        let doc = PdfDocument::from_bytes(test_objects_pdf(&objects)).unwrap();
+        let mut budget = TraversalBudget::new();
+
+        let err = PageIndex::build(&doc, 2, &mut budget)
+            .err()
+            .expect("examined null entries must consume the shared work budget");
+
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(err.to_string().contains("traversal budget"), "{err}");
     }
 
     #[test]

@@ -84,6 +84,7 @@ else:
         page_text_chars,
         pdf_classify,
         pdf_extract,
+        pdf_form_fields,
         pdf_link_uris,
         pdf_outlines,
         pdf_page_count,
@@ -143,6 +144,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_classify: "per-page classification",
             pdf_link_uris: "the /Annots link walk",
             pdf_outlines: "the /Outlines bookmark tree",
+            pdf_form_fields: "the AcroForm field tree",
         }
         for call, capability in capabilities.items():
             for source in ({"path": path}, {"data": data}):
@@ -174,6 +176,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_classify,
             pdf_link_uris,
             pdf_outlines,
+            pdf_form_fields,
             pdf_page_markdown,
             pdf_page_text,
             page_layout,
@@ -267,6 +270,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_page_count,
             pdf_link_uris,
             pdf_outlines,
+            pdf_form_fields,
             pdf_page_markdown,
             pdf_page_text,
             page_layout,
@@ -298,6 +302,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_classify,
             pdf_link_uris,
             pdf_outlines,
+            pdf_form_fields,
             pdf_page_markdown,
             pdf_page_text,
             page_layout,
@@ -325,6 +330,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_page_labels,
             pdf_link_uris,
             pdf_outlines,
+            pdf_form_fields,
             pdf_page_markdown,
             pdf_page_text,
             page_layout,
@@ -352,6 +358,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_page_labels,
             pdf_link_uris,
             pdf_outlines,
+            pdf_form_fields,
             pdf_page_markdown,
             pdf_page_text,
         ):
@@ -397,6 +404,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_page_labels,
             pdf_link_uris,
             pdf_outlines,
+            pdf_form_fields,
             pdf_page_markdown,
             pdf_page_text,
             page_layout,
@@ -473,6 +481,7 @@ class TestPdfFamilyBackendAndBudget:
             "pdf_classify": "per-page classification",
             "pdf_link_uris": "the /Annots link walk",
             "pdf_outlines": "the /Outlines bookmark tree",
+            "pdf_form_fields": "the AcroForm field tree",
         }
         for aio_module in (payload_aio, shim_aio):
             assert asyncio.run(aio_module.pdf_extract(path, backend="oxide")) == sync_extract(path)
@@ -603,6 +612,7 @@ class TestBytesInputAndLinkWalk:
             pdf_page_text,
             pdf_link_uris,
             pdf_outlines,
+            pdf_form_fields,
         ):
             with pytest.raises(ValueError, match="either path or data"):
                 pdf_call(path, data)
@@ -750,6 +760,7 @@ class TestEncryptedPdfs:
             pdf_page_text,
             pdf_link_uris,
             pdf_outlines,
+            pdf_form_fields,
         )
         for entry in direct_entries:
             with pytest.raises(ValueError) as raised:
@@ -778,6 +789,7 @@ class TestEncryptedPdfs:
             pdf_page_text,
             pdf_link_uris,
             pdf_outlines,
+            pdf_form_fields,
         )
         for entry in (to_markdown, *probes):
             with pytest.raises(ValueError) as raised:
@@ -1782,8 +1794,8 @@ class TestPdfInspectionPageCeilings:
     """The pre-inspection ``max_pages=`` ceiling on the inspection
     surfaces: ``pdf_classify`` and ``page_layout`` charge the NORMALIZED
     ``pages=`` selection, while ``page_geometry`` and ``pdf_link_uris`` have
-    no ``pages=`` at all and charge the document's total page count. All four
-    refuse over-limit documents with the extraction family's byte-pinned
+    no ``pages=`` at all and charge the document's total page count. These
+    surfaces refuse over-limit documents with the extraction family's byte-pinned
     plain ``ValueError`` carrying ``.kind == "page_limit_exceeded"``, and the
     argument itself is validated last, under
     the GIL. The damaged-first-page check below proves pre-read refusal
@@ -1794,7 +1806,14 @@ class TestPdfInspectionPageCeilings:
 
     @staticmethod
     def _inspection_surfaces() -> tuple[typing.Callable[..., object], ...]:
-        return (pdf_classify, page_layout, page_geometry, pdf_link_uris, pdf_outlines)
+        return (
+            pdf_classify,
+            page_layout,
+            page_geometry,
+            pdf_link_uris,
+            pdf_outlines,
+            pdf_form_fields,
+        )
 
     def test_the_ceiling_admits_at_and_above_the_count_and_refuses_below(self) -> None:
         """A budget at or above the count changes nothing (50,000 and 100,000
@@ -1806,6 +1825,7 @@ class TestPdfInspectionPageCeilings:
         geometry = page_geometry(data=blob)
         links = pdf_link_uris(data=blob)
         outlines = pdf_outlines(data=blob)
+        forms = pdf_form_fields(data=blob)
         assert len(classified.page_kinds) == 2, "the fixture must be two pages"
         for budget in (2, 3, 50_000, 100_000):
             assert pdf_classify(data=blob, max_pages=budget).page_kinds == (
@@ -1815,6 +1835,7 @@ class TestPdfInspectionPageCeilings:
             assert page_geometry(data=blob, max_pages=budget) == geometry
             assert pdf_link_uris(data=blob, max_pages=budget) == links
             assert pdf_outlines(data=blob, max_pages=budget) == outlines
+            assert pdf_form_fields(data=blob, max_pages=budget) == forms
 
         for call in self._inspection_surfaces():
             with pytest.raises(ValueError) as raised:
@@ -1926,6 +1947,7 @@ class TestPdfInspectionPageCeilings:
                 pdf_extract,
                 pdf_link_uris,
                 pdf_outlines,
+                pdf_form_fields,
                 pdf_page_markdown,
                 pdf_page_text,
                 page_geometry,
@@ -1943,6 +1965,7 @@ class TestPdfInspectionPageCeilings:
         assert page_geometry(data=empty, max_pages=1) == []
         assert pdf_link_uris(data=empty, max_pages=1) == []
         assert pdf_outlines(data=empty, max_pages=1) == []
+        assert pdf_form_fields(data=empty, max_pages=1) == []
 
     def test_the_path_lane_carries_the_same_classified_refusal(
         self, tmp_path: Path
@@ -2024,7 +2047,7 @@ class TestPdfInspectionPageCeilings:
         # The PDF-only family refuses a zero byte budget at the binding,
         # ahead of max_pages. The geometry surfaces defer that zero value to
         # the core, so an independently invalid max_pages reports first.
-        for call in (pdf_classify, pdf_link_uris, pdf_outlines):
+        for call in (pdf_classify, pdf_link_uris, pdf_outlines, pdf_form_fields):
             with pytest.raises(ValueError, match="max_bytes must be positive"):
                 call(data=blob, max_bytes=0, max_pages=0)
         for call in (page_layout, page_geometry):
@@ -2061,7 +2084,9 @@ class TestPdfInspectionPageCeilings:
             with pytest.raises(ValueError, match="encrypted and requires a password") as raised:
                 call(data=blob, max_pages=1)
             assert getattr(raised.value, "kind", None) == (
-                "encrypted" if call in (pdf_classify, pdf_link_uris, pdf_outlines) else None
+                "encrypted"
+                if call in (pdf_classify, pdf_link_uris, pdf_outlines, pdf_form_fields)
+                else None
             ), call
             with pytest.raises(ValueError, match="did not unlock") as raised:
                 call(data=blob, password="not-the-password", max_pages=1)
@@ -2108,6 +2133,7 @@ class TestPdfInspectionPageCeilings:
         expected_kinds = pdf_classify(data=blob).page_kinds
         expected_links = pdf_link_uris(data=blob)
         expected_outlines = pdf_outlines(data=blob)
+        expected_forms = pdf_form_fields(data=blob)
         for aio_module in (payload_aio, shim_aio):
             assert (
                 asyncio.run(aio_module.pdf_classify(data=blob, max_pages=2)).page_kinds
@@ -2121,6 +2147,10 @@ class TestPdfInspectionPageCeilings:
             assert (
                 asyncio.run(aio_module.pdf_outlines(data=blob, max_pages=2))
                 == expected_outlines
+            )
+            assert (
+                asyncio.run(aio_module.pdf_form_fields(data=blob, max_pages=2))
+                == expected_forms
             )
             assert asyncio.run(aio_module.pdf_extract(data=blob, max_pages=2))[0] == (
                 pdf_extract(data=blob)[0]
@@ -2136,6 +2166,7 @@ class TestPdfInspectionPageCeilings:
                 aio_module.pdf_extract,
                 aio_module.pdf_link_uris,
                 aio_module.pdf_outlines,
+                aio_module.pdf_form_fields,
                 aio_module.pdf_page_markdown,
                 aio_module.pdf_page_text,
                 aio_module.page_geometry,
@@ -2245,6 +2276,7 @@ def _handle_option_parity_cases() -> tuple[
         ("page_text_chars", {"pages": 1}, page_text_chars),
         ("link_uris", {"max_pages": 2}, pdf_link_uris),
         ("outlines", {"max_pages": 2}, pdf_outlines),
+        ("form_fields", {"max_pages": 2}, pdf_form_fields),
     )
 
 
@@ -2261,6 +2293,7 @@ def _handle_page_budget_refusal_cases() -> tuple[
         ("page_layout", {"max_pages": 1}, page_layout),
         ("link_uris", {"max_pages": 1}, pdf_link_uris),
         ("outlines", {"max_pages": 1}, pdf_outlines),
+        ("form_fields", {"max_pages": 1}, pdf_form_fields),
     )
 
 
@@ -2319,7 +2352,7 @@ class TestPdfDocumentHandle:
 
     def test_every_read_matches_its_standalone_twin(self) -> None:
         """One open, then every read: the cached count and security snapshot
-        plus all fourteen engine-backed answers equal the standalone calls on
+        plus all fifteen engine-backed answers equal the standalone calls on
         the same bytes, so the handle cannot drift from the one-shot
         surfaces."""
         raw = generate_pdf_two_page()
@@ -2331,6 +2364,7 @@ class TestPdfDocumentHandle:
             assert doc.link_uris() == pdf_link_uris(data=raw)
             assert doc.page_labels() == pdf_page_labels(data=raw)
             assert doc.outlines() == pdf_outlines(data=raw)
+            assert doc.form_fields() == pdf_form_fields(data=raw)
             assert doc.page_markdown() == pdf_page_markdown(data=raw)
             assert doc.page_text() == pdf_page_text(data=raw)
             assert doc.to_markdown() == to_markdown(data=raw)[1]
@@ -2358,6 +2392,7 @@ class TestPdfDocumentHandle:
                 (doc.extract, lambda: pdf_extract(**credentials)),
                 (doc.link_uris, lambda: pdf_link_uris(**credentials)),
                 (doc.outlines, lambda: pdf_outlines(**credentials)),
+                (doc.form_fields, lambda: pdf_form_fields(**credentials)),
                 (doc.page_labels, lambda: pdf_page_labels(**credentials)),
                 (doc.page_markdown, lambda: pdf_page_markdown(**credentials)),
                 (doc.page_text, lambda: pdf_page_text(**credentials)),
@@ -2552,6 +2587,7 @@ class TestPdfDocumentHandle:
             "extract",
             "link_uris",
             "outlines",
+            "form_fields",
             "page_labels",
             "page_markdown",
             "page_text",
@@ -2795,6 +2831,7 @@ class TestAsyncPdfDocument:
                 "pdf_page_text",
                 "pdf_link_uris",
                 "pdf_outlines",
+                "pdf_form_fields",
             ):
                 with pytest.raises(ValueError) as probe:
                     await getattr(aio_module, name)(data=locked)
@@ -2895,6 +2932,7 @@ class TestAsyncPdfDocument:
             )
             assert await doc.link_uris() == pdf_link_uris(data=raw)
             assert await doc.outlines() == pdf_outlines(data=raw)
+            assert await doc.form_fields() == pdf_form_fields(data=raw)
             assert await doc.page_labels() == pdf_page_labels(data=raw)
             assert await doc.page_markdown() == pdf_page_markdown(data=raw)
             assert await doc.page_text(pages=[1]) == pdf_page_text(data=raw, pages=[1])
@@ -2913,6 +2951,7 @@ class TestAsyncPdfDocument:
                 "extract",
                 "link_uris",
                 "outlines",
+                "form_fields",
                 "page_labels",
                 "page_markdown",
                 "page_text",

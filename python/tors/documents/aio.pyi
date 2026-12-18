@@ -39,6 +39,7 @@ from tors.documents import (
     PageLayout,
     PageTables,
     PdfClassification,
+    PdfFormField,
     PdfOutlineItem,
     PdfSecurity,
 )
@@ -161,6 +162,14 @@ async def pdf_outlines(
     max_bytes: int | None = ...,
     max_pages: int | None = ...,
 ) -> list[PdfOutlineItem]: ...
+async def pdf_form_fields(
+    path: str | os.PathLike[str] | None = ...,
+    data: bytes | None = ...,
+    password: str | None = ...,
+    backend: Backend | str = ...,
+    max_bytes: int | None = ...,
+    max_pages: int | None = ...,
+) -> list[PdfFormField]: ...
 async def pdf_classify(
     path: str | os.PathLike[str] | None = ...,
     data: bytes | None = ...,
@@ -233,7 +242,7 @@ class AsyncPdfDocument:
 
     ``closed`` and ``page_count`` are synchronous ``O(1)`` properties;
     ``security()`` is async for parity but never hops to a thread; ``open``,
-    ``aclose``, and the fourteen engine-backed reads run in
+    ``aclose``, and the fifteen engine-backed reads run in
     ``asyncio.to_thread`` (``to_markdown`` and ``to_text`` return ``str``
     directly rather than ``(Format, str)`` because the handle is already a
     PDF). ``aclose()`` is cancellation-safe (it awaits the thread hop rather
@@ -281,6 +290,7 @@ class AsyncPdfDocument:
     ) -> tuple[list[str], str]: ...
     async def link_uris(self, max_pages: int | None = ...) -> list[list[str]]: ...
     async def outlines(self, max_pages: int | None = ...) -> list[PdfOutlineItem]: ...
+    async def form_fields(self, max_pages: int | None = ...) -> list[PdfFormField]: ...
     async def page_labels(self) -> list[str | None]: ...
     async def page_markdown(
         self,

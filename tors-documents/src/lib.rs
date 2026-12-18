@@ -31,6 +31,9 @@
 //! - [`pdf_security`]: the typed encryption/permissions probe — the
 //!   four security fields reported (never a raise on a locked state),
 //!   the fail-closed door's carve-out
+//! - [`pdf_outlines`]: the document's bookmarks in flat preorder
+//! - [`pdf_form_fields`]: the AcroForm terminal fields and their visual
+//!   widgets
 //! - [`pdf_classify`]: the text-vs-image preflight (five-kind per-page
 //!   verdicts, OCR routing list, and lazy per-page inspection signals;
 //!   decodes embedded images to measure image coverage)
@@ -94,11 +97,12 @@ mod shared_views;
 
 use furniture::{FurnitureLine, FurniturePattern, PageFurniture};
 use shared_views::{
-    SharedDocxBlock, SharedDocxStructure, SharedDocxTable, SharedHtmlGrid, SharedHtmlNode,
-    SharedHtmlStructure, SharedImageEntry, SharedMsgStructure, SharedOdfBlock, SharedOdfTable,
-    SharedOdpSlide, SharedOdpStructure, SharedOdsStructure, SharedOdtStructure, SharedPageImages,
-    SharedPptxCell, SharedPptxParagraph, SharedPptxShape, SharedPptxSlide, SharedPptxStructure,
-    SharedPptxTable, SharedStructurePayload, SharedXlsxSheet, SharedXlsxStructure,
+    SharedDocxBlock, SharedDocxStructure, SharedDocxTable, SharedFormField, SharedFormFieldValue,
+    SharedHtmlGrid, SharedHtmlNode, SharedHtmlStructure, SharedImageEntry, SharedMsgStructure,
+    SharedOdfBlock, SharedOdfTable, SharedOdpSlide, SharedOdpStructure, SharedOdsStructure,
+    SharedOdtStructure, SharedPageImages, SharedPptxCell, SharedPptxParagraph, SharedPptxShape,
+    SharedPptxSlide, SharedPptxStructure, SharedPptxTable, SharedStructurePayload, SharedXlsxSheet,
+    SharedXlsxStructure,
 };
 
 pyo3::create_exception!(
@@ -1946,6 +1950,212 @@ fn outline_item_repr(item: &tors::pdf_impl::PdfOutlineItem) -> String {
         option_usize_repr(item.parent),
         option_usize_repr(item.page_index),
         option_text_preview_repr(item.uri.as_deref()),
+    )
+}
+
+fn form_field_type_name(field_type: &tors::pdf_impl::FormFieldType) -> &'static str {
+    use tors::pdf_impl::FormFieldType;
+    match field_type {
+        FormFieldType::Text => "text",
+        FormFieldType::Checkbox => "checkbox",
+        FormFieldType::Radio => "radio",
+        FormFieldType::PushButton => "push_button",
+        FormFieldType::ComboBox => "combo_box",
+        FormFieldType::ListBox => "list_box",
+        FormFieldType::Signature => "signature",
+        FormFieldType::Unknown => "unknown",
+        _ => "unknown",
+    }
+}
+
+/// One `pdf_form_fields` visual widget: its resolved page placement, its
+/// render-space `bbox`, and its raw/derived appearance state.
+///
+/// Frozen read-only pyclass; `==` is structural across all four fields and
+/// `__repr__` bounds the two state strings through `text_preview_repr`.
+#[pyclass(frozen, module = "_tors_documents")]
+pub struct PdfFormWidget {
+    inner: Arc<tors::pdf_impl::PdfFormWidget>,
+}
+
+#[pymethods]
+impl PdfFormWidget {
+    /// Resolved 0-based physical page index, or `None` when unplaced.
+    #[getter]
+    fn page_index(&self) -> Option<usize> {
+        self.inner.page_index
+    }
+
+    /// Render-space `(x, y, w, h)` in points, or `None` when unplaced or
+    /// when `/Rect` or the page frame is invalid.
+    #[getter]
+    fn bbox(&self) -> Option<(f32, f32, f32, f32)> {
+        self.inner.bbox
+    }
+
+    /// Raw `/AS` appearance state name.
+    #[getter]
+    fn appearance_state(&self) -> Option<&str> {
+        self.inner.appearance_state.as_deref()
+    }
+
+    /// Deterministic non-`Off` appearance key from `/AP /N`.
+    #[getter]
+    fn on_state(&self) -> Option<&str> {
+        self.inner.on_state.as_deref()
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        form_widget_repr(&self.inner)
+    }
+}
+
+fn form_widget_repr(widget: &tors::pdf_impl::PdfFormWidget) -> String {
+    let bbox = match widget.bbox {
+        Some((x, y, width, height)) => format!("({x:?}, {y:?}, {width:?}, {height:?})"),
+        None => "None".to_string(),
+    };
+    format!(
+        "PdfFormWidget(page_index={}, bbox={}, appearance_state={}, on_state={})",
+        option_usize_repr(widget.page_index),
+        bbox,
+        option_text_preview_repr(widget.appearance_state.as_deref()),
+        option_text_preview_repr(widget.on_state.as_deref()),
+    )
+}
+
+/// One `pdf_form_fields` terminal field: its name, type, value, tooltip,
+/// options, flags, and visual widgets.
+///
+/// Frozen read-only pyclass holding an Arc-backed [`SharedFormField`]; `==`
+/// is structural across all fields. `__repr__` never prints `value` or
+/// `tooltip` (form values can carry passwords or PII): only a bounded name
+/// preview, the field type, whether a value is set, and option/widget counts.
+#[pyclass(frozen, module = "_tors_documents")]
+pub struct PdfFormField {
+    inner: Arc<SharedFormField>,
+}
+
+#[pymethods]
+impl PdfFormField {
+    /// Dot-qualified `/T` chain, or `None` when anonymous.
+    #[getter]
+    fn name(&self) -> Option<&str> {
+        self.inner.name.as_deref()
+    }
+
+    /// The field type vocabulary name (`"text"`, `"checkbox"`, `"radio"`,
+    /// `"push_button"`, `"combo_box"`, `"list_box"`, `"signature"`, or
+    /// `"unknown"`).
+    #[getter]
+    fn field_type(&self) -> &'static str {
+        form_field_type_name(&self.inner.field_type)
+    }
+
+    /// The typed field value: `str | bool | list[str] | None`.
+    #[getter]
+    fn value(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.inner.value {
+            SharedFormFieldValue::None => Ok(py.None().into_any()),
+            SharedFormFieldValue::Text(text) => {
+                let text: &str = text.as_ref();
+                let Ok(obj) = text.into_pyobject(py);
+                Ok(obj.into_any().unbind())
+            }
+            SharedFormFieldValue::Bool(flag) => {
+                let Ok(obj) = flag.into_pyobject(py);
+                Ok(obj.to_owned().into_any().unbind())
+            }
+            SharedFormFieldValue::List(values) => {
+                let items = values.iter().map(|value| value.as_ref() as &str);
+                let list = PyList::new(py, items)?;
+                Ok(list.into_any().unbind())
+            }
+        }
+    }
+
+    /// Local `/TU` tooltip, or `None`.
+    #[getter]
+    fn tooltip(&self) -> Option<&str> {
+        self.inner.tooltip.as_deref()
+    }
+
+    /// Local choice `/Opt` entries as `(export_value, display_label)` pairs.
+    #[getter]
+    fn options(&self) -> Vec<(&str, &str)> {
+        self.inner
+            .options
+            .iter()
+            .map(|(export, display)| (export.as_ref(), display.as_ref()))
+            .collect()
+    }
+
+    /// Effective unsigned 32-bit `/Ff` flags (`0` when absent).
+    #[getter]
+    fn flags(&self) -> u32 {
+        self.inner.flags
+    }
+
+    /// Whether `/Ff` bit 1 (read-only) is set.
+    #[getter]
+    fn read_only(&self) -> bool {
+        self.inner.read_only()
+    }
+
+    /// Whether `/Ff` bit 2 (required) is set.
+    #[getter]
+    fn required(&self) -> bool {
+        self.inner.required()
+    }
+
+    /// The first widget's page index, or `None` when headless.
+    #[getter]
+    fn page_index(&self) -> Option<usize> {
+        self.inner.page_index()
+    }
+
+    /// The first widget's render-space box, or `None` when headless.
+    #[getter]
+    fn bbox(&self) -> Option<(f32, f32, f32, f32)> {
+        self.inner.bbox()
+    }
+
+    /// Visual widgets in `/Kids` order; each entry shares the field's widget
+    /// handles so retaining one releases the parent and its siblings.
+    #[getter]
+    fn widgets(&self) -> Vec<PdfFormWidget> {
+        self.inner
+            .widgets
+            .iter()
+            .map(|widget| PdfFormWidget {
+                inner: Arc::clone(widget),
+            })
+            .collect()
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        form_field_repr(&self.inner)
+    }
+}
+
+fn form_field_repr(field: &SharedFormField) -> String {
+    let py_bool = |value: bool| if value { "True" } else { "False" };
+    let value_set = !matches!(field.value, SharedFormFieldValue::None);
+    format!(
+        "PdfFormField(name={}, field_type={:?}, value_set={}, options={}, widgets={})",
+        option_text_preview_repr(field.name.as_deref()),
+        form_field_type_name(&field.field_type),
+        py_bool(value_set),
+        field.options.len(),
+        field.widgets.len(),
     )
 }
 
@@ -8308,6 +8518,88 @@ pub fn pdf_outlines(
         .collect())
 }
 
+/// `tors.documents.pdf_form_fields(path, data=None, password=None,
+/// backend="auto", max_bytes=None, max_pages=None) -> list[PdfFormField]`:
+/// the document's AcroForm terminal fields and their visual widgets.
+///
+/// Only terminal fields are emitted (non-terminal grouping containers and
+/// anonymous junk are skipped); `/FT`, `/Ff`, and `/V` inherit down `/Kids`
+/// with local overrides, `/T` composes by dot-join, and `/TU` and choice
+/// `/Opt` stay local. Text, checkbox (`/No` is `True`), radio, pushbutton,
+/// combo/list choice, signature (presence only, not cryptographic
+/// verification), and unknown fields follow their typed value rules; stream
+/// `/V` text values return `None`. Missing or unrecognized `/FT` reports
+/// `"unknown"` instead of failing the document.
+///
+/// Widget placement resolves `/P` through a lazy page index; only widgets
+/// without a resolvable `/P` trigger one `/Annots` fallback scan, charging
+/// every examined annotation. Unplaced widgets report `page_index = None`
+/// and `bbox = None` without failing the document; placed widgets transform
+/// `/Rect` through the page's CropBox-and-`/Rotate` render frame.
+///
+/// Cyclic or shared field references, contradictory radio+pushbutton `/Btn`
+/// flags, out-of-range `/Ff` integers, and the published per-call caps (at
+/// most 100 graph levels, 200,000 examined graph nodes, and 16 MiB of
+/// decoded text) fail closed with `ValueError` and no partial output.
+///
+/// `backend` is `"auto"`/`"oxide"` (the pdf_oxide lane, byte-identical;
+/// `"anydoc"` is refused under the GIL before any work runs because its PDF
+/// lane has no form-field surface). `password` unlocks an encrypted PDF
+/// (`None` leaves the fail-closed door: a locked PDF raises a plain
+/// `ValueError` carrying `.kind == "encrypted"`; a wrong password raises
+/// one without `.kind`). An explicit `max_bytes` binds before the read;
+/// `max_pages` is a pre-inspection ceiling on the document's page count,
+/// refused as `.kind == "page_limit_exceeded"` before any form work runs.
+/// Same GIL model as `pdf_outlines`: source marshalling under the GIL, one
+/// `py.detach` across read+open+walk+shared-view construction, and O(fields)
+/// pyclass construction after the reacquire.
+#[pyfunction(signature = (
+    path = None,
+    data = None,
+    password = None,
+    backend = None,
+    max_bytes = None,
+    max_pages = None,
+))]
+pub fn pdf_form_fields(
+    py: Python<'_>,
+    path: Option<&Bound<'_, PyAny>>,
+    data: Option<&Bound<'_, PyAny>>,
+    password: Option<&Bound<'_, PyAny>>,
+    backend: Option<&Bound<'_, PyAny>>,
+    max_bytes: Option<&Bound<'_, PyAny>>,
+    max_pages: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<PdfFormField>> {
+    let source = parse_source(path, data, "pdf_form_fields")?;
+    let password = parse_password(password)?;
+    let backend = parse_backend(backend)?;
+    if backend == Backend::Anydoc {
+        return Err(refuse_anydoc(
+            "the AcroForm field tree (it has no form-field surface)",
+        ));
+    }
+    let max_bytes = parse_max_bytes(max_bytes)?;
+    let max_pages = parse_max_pages(max_pages)?;
+    let fields = finish_pdf_lane(
+        py,
+        py.detach(move || {
+            let bytes = source.into_bytes(max_bytes)?;
+            tors::pdf_impl::form_fields_with_max_pages(bytes, password.as_deref(), max_pages)
+                .map(|fields| {
+                    fields
+                        .into_iter()
+                        .map(|field| Arc::new(SharedFormField::from(field)))
+                        .collect::<Vec<_>>()
+                })
+                .map_err(PdfLaneError::from)
+        }),
+    )?;
+    Ok(fields
+        .into_iter()
+        .map(|inner| PdfFormField { inner })
+        .collect())
+}
+
 /// `tors.documents.to_markdown(path, data=None, format=None,
 /// backend="auto", pages=None, password=None, max_bytes=None,
 /// exclude_tags=None)
@@ -10901,11 +11193,11 @@ fn document_error(py: Python<'_>, err: DocumentError) -> PyResult<PyErr> {
 /// `PdfDocument.open(path=..., ...)` runs the standalone family's source,
 /// password, backend, and `max_bytes` validation plus the core's scans, parse,
 /// fail-closed encryption door, page-tree walk, and checked page count once.
-/// The sixteen read operations then run over that one open document: cached
-/// `page_count` and `security`, and the fourteen engine-backed calls
-/// (`classify`, `extract`, `link_uris`, `outlines`, `page_labels`, `page_markdown`,
-/// `page_text`, `to_markdown`, `to_text`, `page_geometry`, `page_layout`,
-/// `page_tables`, `page_images`, `page_text_chars`). Each engine-backed call
+/// The seventeen read operations then run over that one open document: cached
+/// `page_count` and `security`, and the fifteen engine-backed calls
+/// (`classify`, `extract`, `link_uris`, `outlines`, `form_fields`, `page_labels`,
+/// `page_markdown`, `page_text`, `to_markdown`, `to_text`, `page_geometry`,
+/// `page_layout`, `page_tables`, `page_images`, `page_text_chars`). Each engine-backed call
 /// releases the GIL and runs on the core's parser stack, exactly as its
 /// standalone twin does, and both paths share the core's per-page passes so
 /// their answers cannot drift.
@@ -11209,6 +11501,31 @@ impl PdfDocument {
             .collect())
     }
 
+    /// The document's AcroForm terminal fields and widgets, with the same
+    /// pre-inspection `max_pages=` ceiling as `pdf_form_fields`. Same answer
+    /// as `pdf_form_fields`.
+    #[pyo3(signature = (max_pages = None))]
+    fn form_fields(
+        &self,
+        py: Python<'_>,
+        max_pages: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<PdfFormField>> {
+        let handle = self.handle()?;
+        let max_pages = parse_max_pages(max_pages)?;
+        let fields = detached_pages(py, handle, move |handle| {
+            handle.form_fields(max_pages).map(|fields| {
+                fields
+                    .into_iter()
+                    .map(|field| Arc::new(SharedFormField::from(field)))
+                    .collect::<Vec<_>>()
+            })
+        })?;
+        Ok(fields
+            .into_iter()
+            .map(|inner| PdfFormField { inner })
+            .collect())
+    }
+
     /// The display label a reader shows per page. Same answer as
     /// `pdf_page_labels`.
     fn page_labels(&self, py: Python<'_>) -> PyResult<Vec<Option<String>>> {
@@ -11409,6 +11726,8 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PdfSecurity>()?;
     m.add_class::<PdfPermissions>()?;
     m.add_class::<PdfOutlineItem>()?;
+    m.add_class::<PdfFormWidget>()?;
+    m.add_class::<PdfFormField>()?;
     m.add_class::<PdfDocument>()?;
     m.add_class::<DocumentStructure>()?;
     m.add_class::<DocxStructure>()?;
@@ -11464,6 +11783,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pdf_extract, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_link_uris, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_outlines, m)?)?;
+    m.add_function(wrap_pyfunction!(pdf_form_fields, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_page_count, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_page_labels, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_page_markdown, m)?)?;

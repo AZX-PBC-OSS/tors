@@ -643,6 +643,59 @@ outlines_budgeted: list[tors.documents.PdfOutlineItem] = tors.documents.pdf_outl
 )
 assert outlines_budgeted == outlines
 assert all(0 <= item.level for item in outlines)
+form_fields: list[tors.documents.PdfFormField] = tors.documents.pdf_form_fields(data=pdf_page)
+form_fields_budgeted: list[tors.documents.PdfFormField] = tors.documents.pdf_form_fields(
+    data=pdf_page, max_pages=1
+)
+assert form_fields_budgeted == form_fields
+for field in form_fields:
+    field_name: str | None = field.name
+    field_tooltip: str | None = field.tooltip
+    field_options: list[tuple[str, str]] = field.options
+    field_widgets: list[tors.documents.PdfFormWidget] = field.widgets
+    field_flags: int = field.flags
+    field_read_only: bool = field.read_only
+    field_required: bool = field.required
+    field_page_index: int | None = field.page_index
+    field_bbox: tuple[float, float, float, float] | None = field.bbox
+    field_value: str | bool | list[str] | None = field.value
+    assert field_read_only == (field_flags & 1 != 0)
+    assert field_required == (field_flags & 2 != 0)
+    assert field_options == [] or len(field_options) >= 1
+    assert field_name is None or isinstance(field_name, str)
+    assert field_tooltip is None or isinstance(field_tooltip, str)
+    assert field_page_index is None or field_page_index >= 0
+    assert field_bbox is None or len(field_bbox) == 4
+    assert isinstance(field_widgets, list)
+    assert isinstance(field_value, (str, bool, list)) or field_value is None
+    for widget in field_widgets:
+        widget_page: int | None = widget.page_index
+        widget_box: tuple[float, float, float, float] | None = widget.bbox
+        widget_state: str | None = widget.appearance_state
+        widget_on_state: str | None = widget.on_state
+        assert widget_page is None or widget_page >= 0
+        assert widget_box is None or len(widget_box) == 4
+        assert widget_state is None or isinstance(widget_state, str)
+        assert widget_on_state is None or isinstance(widget_on_state, str)
+    match field.field_type:
+        case "text":
+            pass
+        case "checkbox":
+            pass
+        case "radio":
+            pass
+        case "push_button":
+            pass
+        case "combo_box":
+            pass
+        case "list_box":
+            pass
+        case "signature":
+            pass
+        case "unknown":
+            pass
+        case _ as unreachable:
+            assert_never(unreachable)
 
 # The word-shape evidence: four optional ratios on every page.
 classified_fragmented: float | None = first_classified.fragmented_word_ratio
@@ -655,7 +708,7 @@ assert classified_run_together is None or 0.0 <= classified_run_together <= 1.0
 assert classified_mean_length is None or classified_mean_length >= 0.0
 
 # The reusable handle (sync and async): one open, the cached count and security
-# snapshot, and the fourteen engine-backed reads typed through the same stubs.
+# snapshot, and the fifteen engine-backed reads typed through the same stubs.
 with tors.documents.PdfDocument.open(data=pdf_page) as handle:
     handle_count: int = handle.page_count
     handle_closed: bool = handle.closed
@@ -666,6 +719,7 @@ with tors.documents.PdfDocument.open(data=pdf_page) as handle:
     handle_geometry: list[tors.documents.PageGeometry | None] = handle.page_geometry(max_pages=1)
     handle_links: list[list[str]] = handle.link_uris(max_pages=1)
     handle_outlines: list[tors.documents.PdfOutlineItem] = handle.outlines(max_pages=1)
+    handle_form_fields: list[tors.documents.PdfFormField] = handle.form_fields(max_pages=1)
     handle_images: list[tors.documents.PageImagesData] = handle.page_images(
         pages=0, decode="container"
     )
@@ -675,6 +729,7 @@ with tors.documents.PdfDocument.open(data=pdf_page) as handle:
     assert handle_geometry == geometry_budgeted
     assert handle_links == links_budgeted
     assert handle_outlines == outlines_budgeted
+    assert handle_form_fields == form_fields_budgeted
     assert len(handle_images) == 1
     assert handle_security.encrypted is False
     assert isinstance(handle_markdown, str)
@@ -689,12 +744,16 @@ async def _consume_handle_aio() -> None:
         handle_outlines: list[tors.documents.PdfOutlineItem] = await handle.outlines(
             max_pages=1
         )
+        handle_form_fields: list[tors.documents.PdfFormField] = await handle.form_fields(
+            max_pages=1
+        )
         images: list[tors.documents.PageImagesData] = await handle.page_images(
             pages=0, decode="container"
         )
         assert count == 1 and texts == page_texts and len(images) == 1
         assert handle_links == links_budgeted
         assert handle_outlines == outlines_budgeted
+        assert handle_form_fields == form_fields_budgeted
         assert security.encrypted is False
     assert handle.closed is True
 
@@ -1012,6 +1071,10 @@ async def _consume_aio() -> None:
         await tors.documents.aio.pdf_outlines(data=pdf_page, max_pages=1)
     )
     assert aio_outlines_budgeted == outlines_budgeted
+    aio_form_fields_budgeted: list[tors.documents.PdfFormField] = (
+        await tors.documents.aio.pdf_form_fields(data=pdf_page, max_pages=1)
+    )
+    assert aio_form_fields_budgeted == form_fields_budgeted
 
 asyncio.run(_consume_aio())
 
