@@ -173,8 +173,9 @@ use self::zip::{
 pub use self::budget::DEFAULT_STRUCTURE_FIELD_CHARS;
 pub use self::furniture::{
     FurnitureBand, FurnitureError, FurnitureEvidence, FurnitureFingerprint, FurnitureLine,
-    FurnitureOptions, FurnitureParity, FurniturePattern, FurnitureReport, FurnitureStripBand,
-    FurnitureStripResult, detect_page_furniture, strip,
+    FurnitureLineExpectation, FurnitureLineTerminator, FurnitureOptions, FurnitureParity,
+    FurniturePattern, FurnitureReport, FurnitureStripBand, FurnitureStripResult,
+    detect_page_furniture, strip, strip_with_expected,
 };
 pub use self::html::{html_extract, html_extract_cow, html_title};
 pub use self::macros::{has_macros, has_macros_reader};

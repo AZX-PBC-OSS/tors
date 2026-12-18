@@ -5,7 +5,7 @@
 use crate::documents_impl::{
     FurnitureBand, FurnitureError, FurnitureEvidence, FurnitureFingerprint, FurnitureOptions,
     FurnitureParity, FurniturePattern, FurnitureReport, FurnitureStripBand, detect_page_furniture,
-    strip,
+    strip, strip_with_expected,
 };
 
 const UNIQUE_WORDS: &[&str] = &[
@@ -1202,6 +1202,33 @@ fn strip_leaves_untouched_pages_unallocated() {
         headers.pages.iter().filter(|page| page.is_none()).count(),
         3
     );
+}
+
+#[test]
+fn strip_with_expected_accepts_reordered_matched_lines() {
+    let (owned, report) = strip_fixture();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let expected = strip(&report, &pages, FurnitureStripBand::Both).unwrap();
+
+    let mut reversed: Vec<_> = report
+        .lines
+        .iter()
+        .copied()
+        .zip(
+            (0..report.lines.len())
+                .map(|position| report.expected_line(position).expect("expectation exists")),
+        )
+        .collect();
+    reversed.reverse();
+
+    let actual = strip_with_expected(
+        report.page_count,
+        reversed,
+        &pages,
+        FurnitureStripBand::Both,
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
 }
 
 #[test]

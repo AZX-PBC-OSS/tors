@@ -3013,6 +3013,106 @@ def document_structure(
     ``number_format_omitted``. The whole read+resolve+structure pass runs
     GIL-free."""
 
+class FurniturePattern:
+    """One detected running header or footer pattern: the normalised template,
+    the first observed line, the matched pages after edge peeling, and the
+    evidence lane that qualified it. Read-only and structurally comparable."""
+    @property
+    def band(self) -> Literal["header", "footer"]:
+        """The physical edge the pattern belongs to."""
+    @property
+    def slot(self) -> int:
+        """The zero-based non-empty-line rank from the physical edge."""
+    @property
+    def fingerprint(self) -> Literal["exact", "numeric_template"]:
+        """The normalisation track that formed the pattern."""
+    @property
+    def template(self) -> str:
+        """The canonical normalised template."""
+    @property
+    def sample(self) -> str:
+        """The first observed trimmed original line, terminator excluded."""
+    @property
+    def pages(self) -> list[int]:
+        """The zero-based matched pages after peeling, ascending and unique."""
+    @property
+    def coverage(self) -> float:
+        """The fraction of non-empty pages the pattern covers after peeling."""
+    @property
+    def parity(self) -> Literal["all", "odd", "even"]:
+        """The page-parity scope that supported the pattern."""
+    @property
+    def evidence(self) -> Literal["quorum", "run"]:
+        """The evidence lane that qualified the pattern."""
+
+class FurnitureLine:
+    """One matched physical line in a page string. Offsets are half-open Python
+    codepoint positions into the page text, excluding the line terminator."""
+    @property
+    def page_index(self) -> int:
+        """The zero-based page index."""
+    @property
+    def line_index(self) -> int:
+        """The zero-based physical line index, including blank lines."""
+    @property
+    def band(self) -> Literal["header", "footer"]:
+        """The physical edge the line belongs to."""
+    @property
+    def start(self) -> int:
+        """The inclusive codepoint offset of the line content."""
+    @property
+    def end(self) -> int:
+        """The exclusive codepoint offset before the line terminator."""
+    @property
+    def pattern_index(self) -> int:
+        """The index of the owning pattern in ``PageFurniture.patterns``."""
+
+class PageFurniture:
+    """A frozen page-furniture detection report with matched patterns, lines,
+    per-page line lookup, and exact fail-closed stripping."""
+    @property
+    def page_count(self) -> int:
+        """The number of pages examined."""
+    @property
+    def non_empty_page_count(self) -> int:
+        """The number of pages with at least one non-empty line."""
+    @property
+    def patterns(self) -> list[FurniturePattern]:
+        """The qualified patterns in deterministic first-seen order."""
+    @property
+    def lines(self) -> list[FurnitureLine]:
+        """The matched lines in ascending page and line index order."""
+    def page_lines(self, page_index: int) -> list[FurnitureLine]:
+        """The matched lines on one page; `IndexError` when out of range."""
+    def strip(
+        self,
+        pages: Sequence[str],
+        *,
+        band: Literal["both", "header", "footer"] = ...,
+    ) -> list[str]:
+        """Remove the selected matched lines from the supplied pages, returning
+        the stripped copies with untouched pages preserved by identity."""
+
+def detect_page_furniture(
+    pages: Sequence[str],
+    *,
+    header_lines: int = ...,
+    footer_lines: int = ...,
+    min_pages: int = ...,
+    min_ratio: float = ...,
+) -> PageFurniture:
+    """Detect repeated running headers and footers across page texts and return
+    a frozen ``PageFurniture`` report.
+
+    ``pages`` is a sequence of page strings, each page split on CRLF, LF, or CR
+    without normalizing its text. ``header_lines`` and ``footer_lines`` bound
+    how many non-empty lines are considered from each edge (0 to 16; 0 disables
+    that band). ``min_pages`` requires at least 2 supporting non-empty pages and
+    ``min_ratio`` requires a finite coverage ratio in (0.0, 1.0]. Validation
+    happens before the GIL-free analysis pass. The report exposes detected
+    ``patterns``, matched ``lines``, ``page_lines(page_index)``, and
+    ``strip(pages, band=...)`` for exact fail-closed removal."""
+
 class PdfDocument:
     """A PDF opened once and read many times (a typed view over the native class).
 

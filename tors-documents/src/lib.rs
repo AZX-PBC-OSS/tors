@@ -81,8 +81,10 @@ use pyo3::types::{
 };
 use tors::documents_impl::{self, Backend, Converted, DocumentError};
 
+mod furniture;
 mod shared_views;
 
+use furniture::{FurnitureLine, FurniturePattern, PageFurniture};
 use shared_views::{
     SharedDocxBlock, SharedDocxStructure, SharedDocxTable, SharedHtmlGrid, SharedHtmlNode,
     SharedHtmlStructure, SharedImageEntry, SharedMsgStructure, SharedOdfBlock, SharedOdfTable,
@@ -11277,6 +11279,10 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MsgPerson>()?;
     m.add_class::<MsgAttachment>()?;
     m.add_class::<HtmlExtractResult>()?;
+    m.add_class::<FurniturePattern>()?;
+    m.add_class::<FurnitureLine>()?;
+    m.add_class::<PageFurniture>()?;
+    m.add_function(wrap_pyfunction!(furniture::detect_page_furniture, m)?)?;
     m.add_function(wrap_pyfunction!(page_geometry, m)?)?;
     m.add_function(wrap_pyfunction!(page_layout, m)?)?;
     m.add_function(wrap_pyfunction!(page_tables, m)?)?;

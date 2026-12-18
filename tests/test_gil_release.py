@@ -6025,3 +6025,49 @@ def test_truncate_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granulari
     regression cleanly."""
     corpus = prose(12 * _MIB)
     asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op, corpus)))
+
+
+def _furniture_pages(count: int) -> list[str]:
+    filler = "alpha " * 6
+    return [
+        f"ACME Annual Report 2025\nBody paragraph {index} {filler}\nPage {index + 1}\n"
+        for index in range(count)
+    ]
+
+
+@pytest.mark.timing
+def test_page_furniture_detection_in_a_thread_keeps_the_loop_responsive() -> None:
+    """`detect_page_furniture` borrows the page strings under the GIL and runs
+    the whole line-splitting, normalisation, clustering, and evidence pass
+    under `py.detach`; 16,384 pages keep the wall well above the heartbeat
+    floor so a lost detach reads as a whole-call block."""
+    pytest.importorskip("tors_documents")
+    from tors.documents import detect_page_furniture
+
+    pages = _furniture_pages(16_384)
+    assert detect_page_furniture(pages).patterns
+    asyncio.run(
+        _assert_loop_stays_responsive(lambda: asyncio.to_thread(detect_page_furniture, pages))
+    )
+
+
+@pytest.mark.timing
+def test_page_furniture_strip_in_a_thread_keeps_the_loop_responsive() -> None:
+    """`PageFurniture.strip` validates and splices under `py.detach`; a batch
+    of 64 strips over 8,192 pages holds the wall well above the heartbeat
+    floor while the GIL-held residue stays O(output list) marshalling only."""
+    pytest.importorskip("tors_documents")
+    from tors.documents import detect_page_furniture
+
+    pages = _furniture_pages(8_192)
+    report = detect_page_furniture(pages)
+    expected = report.strip(pages)
+
+    def strip_batch() -> list[str]:
+        result: list[str] = []
+        for _ in range(64):
+            result = report.strip(pages)
+        return result
+
+    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(strip_batch)))
+    assert strip_batch() == expected

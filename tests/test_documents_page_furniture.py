@@ -1,0 +1,694 @@
+"""Behavioural coverage for ``detect_page_furniture``, its frozen native
+report types, page lookup, and fail-closed exact stripping across the sync and
+async ``tors.documents`` surface.
+
+The file exercises the Python boundary end to end: strict argument validation,
+realistic running-header/footer corpora, false-positive rejection pins,
+codepoint offsets, strip parity against an independent Python reverse-slice
+oracle, identity preservation on untouched pages, a real generated PDF
+through ``pdf_page_text``, async parity, and an 8-thread shared-report stress
+run.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import threading
+from collections.abc import Iterator, Sequence
+
+import pytest
+
+try:
+    import tors_documents
+except ModuleNotFoundError as exc:  # pragma: no cover - source checkout without payload
+    if exc.name == "tors_documents":
+        pytest.skip(
+            "documents payload not built: install the extra with uv sync --extra documents "
+            "--reinstall-package tors-documents",
+            allow_module_level=True,
+        )
+    raise
+else:
+    import tors_documents.aio as payload_aio
+
+    import tors.documents as documents
+    import tors.documents.aio as documents_aio
+    from tors.documents import (
+        FurnitureLine,
+        FurniturePattern,
+        PageFurniture,
+        detect_page_furniture,
+        pdf_page_text,
+    )
+
+_UNIQUE_WORDS = (
+    "alpha",
+    "bravo",
+    "charlie",
+    "delta",
+    "echo",
+    "foxtrot",
+    "golf",
+    "hotel",
+    "india",
+    "juliet",
+    "kilo",
+    "lima",
+    "mike",
+    "november",
+    "oscar",
+    "papa",
+    "quebec",
+    "romeo",
+)
+
+
+def _unique_line(prefix: str, index: int) -> str:
+    return f"{prefix} {_UNIQUE_WORDS[index % len(_UNIQUE_WORDS)]}"
+
+
+def _strip_corpus() -> list[str]:
+    return [
+        "Running Header\nBody alpha\nPage 1\n",
+        "Running Header\nBody bravo only\n",
+        "Running Header\nBody charlie\nPage 3\n",
+        "Body delta\nBody delta detail\nPage 4\n",
+        "Body echo only",
+        "Body foxtrot\nBody foxtrot detail\nPage 6\n",
+    ]
+
+
+def _band_includes(band: str, line_band: str) -> bool:
+    return band == "both" or band == line_band
+
+
+def _reference_strip(pages: Sequence[str], report: PageFurniture, band: str) -> list[str]:
+    """Independent reverse-slice oracle over public codepoint offsets."""
+    output = list(pages)
+    for page_index, page in enumerate(pages):
+        selected = [
+            line
+            for line in report.lines
+            if line.page_index == page_index and _band_includes(band, line.band)
+        ]
+        if not selected:
+            continue
+        selected.sort(key=lambda line: (line.start, line.end))
+        chunks: list[str] = []
+        cursor = len(page)
+        for line in reversed(selected):
+            if page.startswith("\r\n", line.end):
+                removal_end = line.end + 2
+            elif page[line.end : line.end + 1] in ("\r", "\n"):
+                removal_end = line.end + 1
+            else:
+                removal_end = line.end
+            assert line.start <= removal_end <= cursor
+            chunks.append(page[removal_end:cursor])
+            cursor = line.start
+        chunks.append(page[:cursor])
+        chunks.reverse()
+        output[page_index] = "".join(chunks)
+    return output
+
+
+def test_surface_is_importable_from_both_wheels_and_async_twins() -> None:
+    for module in (documents, tors_documents):
+        assert isinstance(module.FurniturePattern, type)
+        assert isinstance(module.FurnitureLine, type)
+        assert isinstance(module.PageFurniture, type)
+        assert callable(module.detect_page_furniture)
+    assert documents.FurniturePattern is tors_documents.FurniturePattern
+    assert documents.FurnitureLine is tors_documents.FurnitureLine
+    assert documents.PageFurniture is tors_documents.PageFurniture
+    for aio_module in (documents_aio, payload_aio):
+        assert inspect.iscoroutinefunction(aio_module.detect_page_furniture)
+    assert detect_page_furniture(pages=_strip_corpus()) == documents.detect_page_furniture(
+        _strip_corpus()
+    )
+
+
+def test_running_header_and_folio_expose_all_fields_and_structural_equality() -> None:
+    pages = _strip_corpus()
+    report = detect_page_furniture(pages)
+
+    assert isinstance(report, PageFurniture)
+    assert report.page_count == 6
+    assert report.non_empty_page_count == 6
+    assert report == detect_page_furniture(pages)
+    assert report != detect_page_furniture(pages[:4])
+
+    patterns = report.patterns
+    assert [pattern.band for pattern in patterns] == ["header", "footer"]
+    header, footer = patterns
+    assert isinstance(header, FurniturePattern)
+    assert header.slot == 0
+    assert header.fingerprint == "exact"
+    assert header.template == "running header"
+    assert header.sample == "Running Header"
+    assert header.pages == [0, 1, 2]
+    assert header.coverage == pytest.approx(0.5)
+    assert header.parity == "all"
+    assert header.evidence == "quorum"
+    assert footer.fingerprint == "numeric_template"
+    assert footer.template == "page #"
+    assert footer.sample == "Page 1"
+    assert footer.pages == [0, 2, 3, 5]
+
+    lines = report.lines
+    assert all(isinstance(line, FurnitureLine) for line in lines)
+    assert [(line.page_index, line.line_index) for line in lines] == sorted(
+        (line.page_index, line.line_index) for line in lines
+    )
+    for line in lines:
+        page = pages[line.page_index]
+        assert 0 <= line.start < line.end <= len(page)
+        assert page[line.start : line.end] in ("Running Header", f"Page {line.page_index + 1}")
+        pattern = report.patterns[line.pattern_index]
+        assert line.band == pattern.band
+        assert line.page_index in pattern.pages
+
+    first_page_lines = report.page_lines(0)
+    assert [line.line_index for line in first_page_lines] == [0, 2]
+    assert report.page_lines(4) == []
+
+
+def test_report_types_are_frozen_and_repr_previews_are_bounded() -> None:
+    pages = [f"ACME Annual Report 2025\n{_unique_line('Body', index)}\nPage {index + 1}\n"
+             for index in range(6)]
+    report = detect_page_furniture(pages)
+    pattern = report.patterns[0]
+    line = report.lines[0]
+
+    rendered_report = repr(report)
+    assert rendered_report.count("FurnitureLine(") == 3
+    assert "more" in rendered_report
+    rendered_pattern = repr(pattern)
+    assert "[0, 1, 2, … 3 more]" in rendered_pattern
+    assert "FurniturePattern(" in rendered_pattern
+    assert repr(line).startswith("FurnitureLine(")
+
+    for obj, field in (
+        (report, "page_count"),
+        (pattern, "pages"),
+        (line, "start"),
+    ):
+        with pytest.raises(AttributeError):
+            setattr(obj, field, None)
+
+
+def test_multiline_header_and_footer_keep_slots_and_strip_exactly() -> None:
+    pages = [
+        "ACME Report\nConfidential\nBody alpha\nLegal Notice\nPage 1\n",
+        "ACME Report\nConfidential\nBody bravo\nLegal Notice\nPage 2\n",
+        "ACME Report\nConfidential\nBody charlie\nLegal Notice\nPage 3\n",
+    ]
+
+    report = detect_page_furniture(pages)
+
+    assert {
+        (pattern.band, pattern.slot, pattern.template) for pattern in report.patterns
+    } == {
+        ("header", 0, "acme report"),
+        ("header", 1, "confidential"),
+        ("footer", 0, "page #"),
+        ("footer", 1, "legal notice"),
+    }
+    assert [line.line_index for line in report.page_lines(0)] == [0, 1, 3, 4]
+    assert report.strip(pages) == ["Body alpha\n", "Body bravo\n", "Body charlie\n"]
+
+
+def test_bates_numbers_detect_through_numeric_template() -> None:
+    pages = [
+        f"IN THE MATTER OF ACME\n{_unique_line('Body paragraph', index)}\nACME-{index + 1:06}"
+        for index in range(4)
+    ]
+    report = detect_page_furniture(pages)
+    assert len(report.patterns) == 2
+    footer = next(pattern for pattern in report.patterns if pattern.band == "footer")
+    assert footer.fingerprint == "numeric_template"
+    assert footer.template == "acme-#"
+    assert footer.sample == "ACME-000001"
+    assert footer.pages == [0, 1, 2, 3]
+
+
+def test_concatenated_packets_restart_folio_runs() -> None:
+    values = list(range(1, 11)) + list(range(1, 9))
+    pages = [
+        f"{_unique_line('Packet body', index)}\nPage {value}"
+        for index, value in enumerate(values)
+    ]
+    report = detect_page_furniture(pages)
+    assert len(report.patterns) == 1
+    footer = report.patterns[0]
+    assert footer.template == "page #"
+    assert footer.pages == list(range(18))
+    assert len(report.lines) == 18
+
+
+def test_parity_quorum_detects_odd_and_even_running_lines() -> None:
+    pages = []
+    for index in range(10):
+        header = (
+            "Running Title" if index in (2, 4, 6, 8) else _unique_line("Opening line", index)
+        )
+        footer = "Verso Footer" if index % 2 == 1 else _unique_line("Foot line", index)
+        pages.append(f"{header}\n{footer}")
+    report = detect_page_furniture(pages, min_ratio=0.6)
+    assert report == detect_page_furniture(pages, min_ratio=0.6)
+    assert len(report.patterns) == 2
+    by_template = {pattern.template: pattern for pattern in report.patterns}
+    odd = by_template["running title"]
+    assert odd.pages == [2, 4, 6, 8]
+    assert odd.parity == "odd"
+    assert odd.evidence == "quorum"
+    even = by_template["verso footer"]
+    assert even.pages == [1, 3, 5, 7, 9]
+    assert even.parity == "even"
+    assert even.evidence == "quorum"
+
+
+def test_run_lane_detects_low_variability_contiguous_header() -> None:
+    pages = []
+    for index in range(9):
+        header = (
+            "Chapter Two Running Header"
+            if 2 <= index <= 7
+            else _unique_line("Front line", index)
+        )
+        pages.append(f"{header}\n{_unique_line('Body', index)}")
+    report = detect_page_furniture(pages, min_ratio=0.8)
+    assert len(report.patterns) == 1
+    header = report.patterns[0]
+    assert header.template == "chapter two running header"
+    assert header.pages == [2, 3, 4, 5, 6, 7]
+    assert header.evidence == "run"
+    assert header.parity == "all"
+
+
+def test_mixed_line_endings_and_non_bmp_codepoint_offsets() -> None:
+    pages = [
+        "Report 🚀 Title\nIntro alpha\nPage 1\n",
+        "Report 🚀 Title\r\nIntro bravo\r\nPage 2\r\n",
+        "Report 🚀 Title\rIntro charlie\rPage 3\r",
+    ]
+    report = detect_page_furniture(pages)
+    assert len(report.patterns) == 2
+    for page_index, page in enumerate(pages):
+        page_lines = report.page_lines(page_index)
+        assert [line.line_index for line in page_lines] == [0, 2]
+        header_line, footer_line = page_lines
+        assert header_line.start == 0
+        assert header_line.end == 14
+        assert page[header_line.start : header_line.end] == "Report 🚀 Title"
+        assert page[footer_line.start : footer_line.end] == f"Page {page_index + 1}"
+
+    for band in ("both", "header", "footer"):
+        assert report.strip(pages, band=band) == _reference_strip(pages, report, band)
+    assert report.strip(pages, band="both") == [
+        "Intro alpha\n",
+        "Intro bravo\r\n",
+        "Intro charlie\r",
+    ]
+
+
+def test_zero_width_only_page_counts_toward_coverage_denominator() -> None:
+    pages = [
+        "Running Header\nBody alpha\nPage 1",
+        "\ufeff",
+        "Running Header\nBody bravo\nPage 3",
+        "Running Header\nBody charlie\nPage 4",
+    ]
+
+    report = detect_page_furniture(pages)
+
+    assert report.non_empty_page_count == 4
+    header = next(pattern for pattern in report.patterns if pattern.band == "header")
+    assert header.pages == [0, 2, 3]
+    assert header.coverage == pytest.approx(0.75)
+
+
+def test_zero_width_only_line_blocks_inward_header_peeling() -> None:
+    pages = [
+        f"\ufeff\nRunning Header\nBody {body}\nPage {index + 1}"
+        for index, body in enumerate(("alpha", "bravo", "charlie"))
+    ]
+
+    report = detect_page_furniture(pages)
+
+    assert [pattern.band for pattern in report.patterns] == ["footer"]
+    assert [line.line_index for line in report.page_lines(0)] == [3]
+
+
+def test_false_positive_pins_emit_no_patterns() -> None:
+    short_one = ["Running Header\nBody\nPage 1"]
+    short_two = ["Running Header\nBody 0\nPage 1", "Running Header\nBody 1\nPage 2"]
+    mostly_empty = ["Running Header\nPage 1", "", "Running Header\nPage 2"]
+    for pages in (short_one, short_two, mostly_empty):
+        report = detect_page_furniture(pages)
+        assert report.patterns == []
+        assert report.lines == []
+
+    financial = [
+        f"{_unique_line('Invoice', index)}\n${value}.00"
+        for index, value in enumerate(range(101, 105))
+    ]
+    outlines = [
+        f"{value}.1 Outline entry\n{_unique_line('Body', index)}"
+        for index, value in enumerate(range(1, 5))
+    ]
+    headings = [
+        f"Chapter {value}\n{_unique_line('Body', index)}"
+        for index, value in enumerate(range(1, 5))
+    ]
+    for pages in (financial, outlines, headings):
+        report = detect_page_furniture(pages)
+        assert report.patterns == [], pages
+        assert report.lines == []
+
+    repeated_body = [
+        (
+            f"Running Header\n{_unique_line('Section', index)} discussion\n"
+            f"Confidential - internal use\n{_unique_line('Details', index)}\nPage {index + 1}"
+        )
+        for index in range(5)
+    ]
+    report = detect_page_furniture(repeated_body)
+    assert len(report.patterns) == 2
+    assert not any(
+        "confidential" in pattern.template for pattern in report.patterns
+    )
+    for page_index in range(5):
+        assert [line.line_index for line in report.page_lines(page_index)] == [0, 4]
+
+
+def test_strip_signature_advertises_both_as_default() -> None:
+    report = detect_page_furniture(_strip_corpus())
+
+    signature = inspect.signature(report.strip)
+    unbound_signature = inspect.signature(PageFurniture.strip)
+
+    assert signature.parameters["band"].default == "both"
+    assert signature.parameters["band"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert list(unbound_signature.parameters) == ["self", "pages", "band"]
+    assert unbound_signature.parameters["band"].default == "both"
+
+
+def test_strip_matches_reverse_slice_oracle_and_preserves_untouched_identity() -> None:
+    pages = _strip_corpus()
+    report = detect_page_furniture(pages)
+
+    for band in ("both", "header", "footer"):
+        stripped = report.strip(pages, band=band)
+        assert stripped == _reference_strip(pages, report, band)
+        for index, original in enumerate(pages):
+            if index in (4,) or (
+                band == "header" and index >= 3
+            ) or (band == "footer" and index in (1, 4)):
+                assert stripped[index] is original
+            else:
+                assert stripped[index] is not original
+
+    assert report.strip(pages) == report.strip(pages, band="both")
+    assert report.strip(tuple(pages)) == report.strip(pages)
+
+
+def test_strip_rejects_band_length_and_changed_page_content() -> None:
+    pages = _strip_corpus()
+    report = detect_page_furniture(pages)
+
+    for band in ("invalid", "", "BOTH", 1, None):
+        with pytest.raises(ValueError, match="band"):
+            report.strip(pages, band=band)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="page count mismatch"):
+        report.strip(pages[:-1])
+
+    changed_content = list(pages)
+    changed_content[0] = "Running HeadXXXX\nBody alpha\nPage 1\n"
+    with pytest.raises(ValueError, match="mismatch"):
+        report.strip(changed_content, band="header")
+
+    changed_terminator = list(pages)
+    changed_terminator[0] = "Running Header\rBody alpha\nPage 1\n"
+    with pytest.raises(ValueError, match="terminator"):
+        report.strip(changed_terminator, band="header")
+
+    changed_unselected_footer = list(pages)
+    changed_unselected_footer[0] = "Running Header\nBody alpha\nPage 999\n"
+    assert report.strip(changed_unselected_footer, band="header") == _reference_strip(
+        changed_unselected_footer, report, "header"
+    )
+
+    shortened = list(pages)
+    shortened[0] = "R"
+    with pytest.raises(ValueError):
+        report.strip(shortened, band="header")
+
+    for bad_pages in ("not pages", b"bytes", bytearray(b"x"), {1: "page"}, (x for x in pages)):
+        with pytest.raises(TypeError, match="pages"):
+            report.strip(bad_pages)
+    with pytest.raises(TypeError, match=r"pages\[1\]"):
+        report.strip(["Running Header\n", 1, "x", "y", "z", "q"])
+    surrogate = ["\ud800", *pages[1:]]
+    with pytest.raises(UnicodeEncodeError):
+        report.strip(surrogate)
+
+
+class _IndexInt:
+    def __init__(self, value: int) -> None:
+        self._value = value
+
+    def __index__(self) -> int:
+        return self._value
+
+
+class _BoolIndex:
+    def __index__(self) -> bool:
+        return True
+
+
+class _LyingSequence(Sequence[str]):
+    def __init__(self, pages: Sequence[str]) -> None:
+        self._pages = tuple(pages)
+        self.iterated = False
+
+    def __len__(self) -> int:
+        return 10**9
+
+    def __getitem__(self, index: int) -> str:
+        raise AssertionError("__getitem__ must not be used when __iter__ is defined")
+
+    def __iter__(self) -> Iterator[str]:
+        self.iterated = True
+        return iter(self._pages)
+
+
+class _TooManyPages(Sequence[str]):
+    def __len__(self) -> int:
+        return 10**9
+
+    def __getitem__(self, index: int) -> str:
+        raise AssertionError("__getitem__ must not be reached")
+
+    def __iter__(self) -> Iterator[str]:
+        for _ in range(200_001):
+            yield "Body only"
+
+
+def test_detect_validation_matrix_rejects_bad_pages_and_options() -> None:
+    pages = _strip_corpus()
+    for bad_pages in (
+        "not pages",
+        b"bytes",
+        bytearray(b"x"),
+        {0: "page"},
+        {0, 1},
+        (page for page in pages),
+        7,
+        None,
+    ):
+        with pytest.raises(TypeError, match="pages"):
+            detect_page_furniture(bad_pages)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"pages\[1\]"):
+        detect_page_furniture(["Running Header\n", 1])
+    with pytest.raises(UnicodeEncodeError):
+        detect_page_furniture(["ok", "\ud800", "ok"])
+
+    for option in ("header_lines", "footer_lines"):
+        for bad in (True, False, 1.5, "3", None, _BoolIndex()):
+            with pytest.raises(TypeError, match=option):
+                detect_page_furniture(pages, **{option: bad})
+        for bad in (-1, 17, 10**100):
+            with pytest.raises(ValueError, match=option):
+                detect_page_furniture(pages, **{option: bad})
+        disabled_band = detect_page_furniture(pages, **{option: _IndexInt(0)})
+        assert disabled_band.patterns
+        disabled_name = option.removesuffix("_lines")
+        assert all(pattern.band != disabled_name for pattern in disabled_band.patterns)
+
+    for bad in (True, False, 1.5, "2", None, _BoolIndex()):
+        with pytest.raises(TypeError, match="min_pages"):
+            detect_page_furniture(pages, min_pages=bad)
+    for bad in (-1, 0, 1):
+        with pytest.raises(ValueError, match="min_pages"):
+            detect_page_furniture(pages, min_pages=bad)
+    huge_min = detect_page_furniture(pages, min_pages=10**100)
+    assert huge_min.patterns == []
+    two_page_report = detect_page_furniture(
+        [pages[0], "Running Header\nBody bravo\nPage 2\n"], min_pages=2
+    )
+    assert two_page_report.page_count == 2
+    assert len(two_page_report.patterns) == 2
+    assert len(two_page_report.lines) == 4
+    assert detect_page_furniture(pages, min_pages=_IndexInt(2)) == detect_page_furniture(
+        pages, min_pages=2
+    )
+
+    for bad in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        0.0,
+        -0.25,
+        1.25,
+    ):
+        with pytest.raises(ValueError, match="min_ratio"):
+            detect_page_furniture(pages, min_ratio=bad)
+    for bad in (True, False, "0.5", None):
+        with pytest.raises(TypeError, match="min_ratio"):
+            detect_page_furniture(pages, min_ratio=bad)
+    assert detect_page_furniture(pages, min_ratio=1).patterns == []
+    assert detect_page_furniture(pages, min_ratio=1.0) == detect_page_furniture(
+        pages, min_ratio=1.0
+    )
+
+    disabled = detect_page_furniture(pages, header_lines=0, footer_lines=0)
+    assert disabled.patterns == []
+    assert disabled.lines == []
+    assert disabled.page_count == 6
+
+
+def test_generic_sequence_iteration_and_page_cap() -> None:
+    pages = _strip_corpus()
+    custom = _LyingSequence(pages)
+    report = detect_page_furniture(custom)
+    assert custom.iterated is True
+    assert report == detect_page_furniture(pages)
+    assert report.strip(_LyingSequence(pages)) == report.strip(pages)
+    assert report.page_lines(_IndexInt(0)) == report.page_lines(0)
+
+    with pytest.raises(ValueError, match="200,000"):
+        detect_page_furniture(_TooManyPages())
+    with pytest.raises(ValueError, match="200,000"):
+        detect_page_furniture(["x"] * 200_001)
+    with pytest.raises(ValueError, match="200,000"):
+        report.strip(_TooManyPages())
+
+
+def test_page_lines_validation_and_boundaries() -> None:
+    pages = _strip_corpus()
+    report = detect_page_furniture(pages)
+    for bad in (True, False, 1.0, "0", None, _BoolIndex()):
+        with pytest.raises(TypeError, match="page_index"):
+            report.page_lines(bad)  # type: ignore[arg-type]
+    for bad in (-1, 6, 10**100):
+        with pytest.raises(IndexError, match="page_index"):
+            report.page_lines(bad)
+    assert report.page_lines(5)
+    assert all(line.page_index == 5 for line in report.page_lines(5))
+
+
+def test_real_multipage_pdf_end_to_end() -> None:
+    from fpdf import FPDF
+
+    pdf = FPDF()
+    pdf.set_auto_page_break(False)
+    pdf.set_font("Helvetica", size=12)
+    words = ("alpha", "bravo", "charlie", "delta")
+    for index, word in enumerate(words, start=1):
+        pdf.add_page()
+        pdf.text(20, 20, "ACME Annual Report 2025")
+        pdf.text(20, 100, f"Body paragraph {word}")
+        pdf.text(20, 270, f"Page {index}")
+
+    pages = pdf_page_text(data=bytes(pdf.output()))
+    assert len(pages) == 4
+
+    report = detect_page_furniture(pages)
+    assert report.page_count == 4
+    assert {pattern.band for pattern in report.patterns} == {"header", "footer"}
+    header = next(pattern for pattern in report.patterns if pattern.band == "header")
+    assert header.template == "acme annual report 2025"
+    assert header.pages == [0, 1, 2, 3]
+
+    stripped = report.strip(pages, band="both")
+    for page, word in zip(stripped, words, strict=True):
+        assert "ACME Annual Report 2025" not in page
+        assert f"Body paragraph {word}" in page
+        assert "Page " not in page
+
+
+def test_sync_and_async_detection_and_threaded_strip_parity() -> None:
+    pages = _strip_corpus()
+    sync_report = detect_page_furniture(pages)
+
+    async def exercise() -> tuple[PageFurniture, PageFurniture, list[str], list[str]]:
+        async_report = await documents_aio.detect_page_furniture(pages)
+        payload_report = await payload_aio.detect_page_furniture(pages)
+        stripped_default = await asyncio.to_thread(async_report.strip, pages)
+        stripped_header = await asyncio.to_thread(async_report.strip, pages, band="header")
+        return async_report, payload_report, stripped_default, stripped_header
+
+    async_report, payload_report, stripped_default, stripped_header = asyncio.run(exercise())
+    assert async_report == sync_report == payload_report
+    assert stripped_default == sync_report.strip(pages)
+    assert stripped_header == sync_report.strip(pages, band="header")
+
+
+def test_eight_thread_concurrent_detection_and_stripping() -> None:
+    pages = _strip_corpus()
+    shared_report = detect_page_furniture(pages)
+    expected_both = shared_report.strip(pages)
+    expected_header = shared_report.strip(pages, band="header")
+    expected_page_lines = shared_report.page_lines(0)
+    distinct_reports = [detect_page_furniture(pages) for _ in range(8)]
+    barrier = threading.Barrier(8)
+    results: list[tuple[PageFurniture, list[str], list[str], list[FurnitureLine]]] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def worker(worker_index: int) -> None:
+        try:
+            barrier.wait()
+            for iteration in range(8):
+                report = (
+                    shared_report
+                    if (worker_index + iteration) % 2 == 0
+                    else distinct_reports[worker_index]
+                )
+                fresh = detect_page_furniture(pages)
+                stripped_both = report.strip(pages)
+                stripped_header = report.strip(pages, band="header")
+                page_lines = report.page_lines(0)
+                with lock:
+                    results.append((fresh, stripped_both, stripped_header, page_lines))
+        except BaseException as exc:  # noqa: BLE001 -- recorded and asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert len(results) == 64
+    assert all(
+        fresh == shared_report
+        and stripped_both == expected_both
+        and stripped_header == expected_header
+        and page_lines == expected_page_lines
+        for fresh, stripped_both, stripped_header, page_lines in results
+    )

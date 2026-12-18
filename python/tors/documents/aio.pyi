@@ -33,6 +33,7 @@ from tors.documents import (
     Format,
     HtmlExtractResult,
     PageCharsData,
+    PageFurniture,
     PageGeometry,
     PageImagesData,
     PageLayout,
@@ -41,6 +42,14 @@ from tors.documents import (
     PdfSecurity,
 )
 
+async def detect_page_furniture(
+    pages: Sequence[str],
+    *,
+    header_lines: int = ...,
+    footer_lines: int = ...,
+    min_pages: int = ...,
+    min_ratio: float = ...,
+) -> PageFurniture: ...
 async def to_markdown(
     path: str | os.PathLike[str] | None = ...,
     data: bytes | None = ...,

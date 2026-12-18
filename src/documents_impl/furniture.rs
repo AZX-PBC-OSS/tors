@@ -241,6 +241,18 @@ impl FurnitureReport {
             .map(|expected| expected.text.as_str())
     }
 
+    /// The exact detected line content and original terminator for the line at
+    /// `line_position` in [`FurnitureReport::lines`]. Returns `None` when the
+    /// position is out of range.
+    pub fn expected_line(&self, line_position: usize) -> Option<FurnitureLineExpectation<'_>> {
+        self.expected_lines
+            .get(line_position)
+            .map(|expected| FurnitureLineExpectation {
+                content: expected.text.as_str(),
+                terminator: expected.terminator,
+            })
+    }
+
     /// Verify the supplied pages against this report and remove every matched
     /// physical line in `band`, including its original line terminator.
     pub fn strip(
@@ -248,7 +260,22 @@ impl FurnitureReport {
         pages: &[&str],
         band: FurnitureStripBand,
     ) -> Result<FurnitureStripResult, FurnitureError> {
-        strip(self, pages, band)
+        strip_with_expected(
+            self.page_count,
+            self.lines
+                .iter()
+                .copied()
+                .zip(
+                    self.expected_lines
+                        .iter()
+                        .map(|expected| FurnitureLineExpectation {
+                            content: expected.text.as_str(),
+                            terminator: expected.terminator,
+                        }),
+                ),
+            pages,
+            band,
+        )
     }
 }
 
@@ -358,27 +385,41 @@ impl std::error::Error for FurnitureError {}
 
 /// The exact physical line terminator detected for a matched line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LineTerminator {
+pub enum FurnitureLineTerminator {
+    /// The line ended at the end of the page with no terminator.
     None,
+    /// A CRLF (`\r\n`) terminator followed the line content.
     CrLf,
+    /// A single LF (`\n`) terminator followed the line content.
     Lf,
+    /// A single CR (`\r`) terminator followed the line content.
     Cr,
 }
 
-impl LineTerminator {
+impl FurnitureLineTerminator {
     fn len(self) -> usize {
         match self {
-            LineTerminator::None => 0,
-            LineTerminator::CrLf => 2,
-            LineTerminator::Lf | LineTerminator::Cr => 1,
+            Self::None => 0,
+            Self::CrLf => 2,
+            Self::Lf | Self::Cr => 1,
         }
     }
+}
+
+/// The retained expectation for one matched physical line: its exact content
+/// (terminator excluded) and the original terminator detected with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FurnitureLineExpectation<'a> {
+    /// The exact physical line content, excluding its terminator.
+    pub content: &'a str,
+    /// The terminator detected with the line.
+    pub terminator: FurnitureLineTerminator,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ExpectedLine {
     text: String,
-    terminator: LineTerminator,
+    terminator: FurnitureLineTerminator,
 }
 
 /// One physical line of a page, with content offsets and its terminator.
@@ -390,7 +431,7 @@ struct PhysicalLine<'a> {
     scalar_start: usize,
     scalar_end: usize,
     content: &'a str,
-    terminator: LineTerminator,
+    terminator: FurnitureLineTerminator,
 }
 
 /// Split strictly on `\r\n`, `\n`, or `\r`, tracking both byte and Unicode
@@ -405,9 +446,9 @@ fn split_physical_lines(page: &str) -> Vec<PhysicalLine<'_>> {
 
     while i < bytes.len() {
         let terminator = match bytes[i] {
-            b'\r' if bytes.get(i + 1) == Some(&b'\n') => Some(LineTerminator::CrLf),
-            b'\r' => Some(LineTerminator::Cr),
-            b'\n' => Some(LineTerminator::Lf),
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => Some(FurnitureLineTerminator::CrLf),
+            b'\r' => Some(FurnitureLineTerminator::Cr),
+            b'\n' => Some(FurnitureLineTerminator::Lf),
             _ => None,
         };
         let Some(terminator) = terminator else {
@@ -441,7 +482,7 @@ fn split_physical_lines(page: &str) -> Vec<PhysicalLine<'_>> {
         scalar_start: scalar_position,
         scalar_end: scalar_position + scalar_len,
         content,
-        terminator: LineTerminator::None,
+        terminator: FurnitureLineTerminator::None,
     });
     lines
 }
@@ -450,12 +491,10 @@ fn is_ignorable_char(c: char) -> bool {
     matches!(c, '\u{00AD}' | '\u{200B}' | '\u{FEFF}')
 }
 
-/// A line with no visible content: whitespace plus the zero-width characters
-/// the normaliser drops. Such lines do not occupy a candidate edge rank.
+/// A whitespace-only line. Zero-width characters do not make a line blank:
+/// the normaliser drops them later, after physical edge ranks are assigned.
 fn is_blank_line(content: &str) -> bool {
-    content
-        .chars()
-        .all(|c| c.is_whitespace() || is_ignorable_char(c))
+    content.chars().all(char::is_whitespace)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1222,7 +1261,7 @@ struct SurvivingMatch {
     scalar_start: usize,
     scalar_end: usize,
     expected_text: String,
-    terminator: LineTerminator,
+    terminator: FurnitureLineTerminator,
 }
 
 fn set_page_match(
@@ -1582,15 +1621,15 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
     }
 }
 
-fn terminator_matches(page: &str, end: usize, expected: LineTerminator) -> bool {
+fn terminator_matches(page: &str, end: usize, expected: FurnitureLineTerminator) -> bool {
     let bytes = page.as_bytes();
     match expected {
-        LineTerminator::None => end == bytes.len(),
-        LineTerminator::CrLf => {
+        FurnitureLineTerminator::None => end == bytes.len(),
+        FurnitureLineTerminator::CrLf => {
             bytes.get(end) == Some(&b'\r') && bytes.get(end + 1) == Some(&b'\n')
         }
-        LineTerminator::Lf => bytes.get(end) == Some(&b'\n'),
-        LineTerminator::Cr => {
+        FurnitureLineTerminator::Lf => bytes.get(end) == Some(&b'\n'),
+        FurnitureLineTerminator::Cr => {
             bytes.get(end) == Some(&b'\r') && bytes.get(end + 1).copied() != Some(b'\n')
         }
     }
@@ -1604,22 +1643,53 @@ pub fn strip(
     pages: &[&str],
     band: FurnitureStripBand,
 ) -> Result<FurnitureStripResult, FurnitureError> {
-    if pages.len() != report.page_count {
+    report.strip(pages, band)
+}
+
+/// Validate `pages` against explicit matched lines and their retained
+/// expectations, then remove every selected line plus its original terminator.
+/// Each iterator item carries one line and its aligned expectation. Selected
+/// lines are ordered by page and byte offset before output, so callers may
+/// supply filtered or reordered matches. Validation covers the full selected
+/// set before any output is produced, so a mismatch fails closed.
+pub fn strip_with_expected<'a, I>(
+    page_count: usize,
+    lines: I,
+    pages: &[&str],
+    band: FurnitureStripBand,
+) -> Result<FurnitureStripResult, FurnitureError>
+where
+    I: IntoIterator<Item = (FurnitureLine, FurnitureLineExpectation<'a>)>,
+{
+    if pages.len() != page_count {
         return Err(FurnitureError::PageCountMismatch {
-            expected: report.page_count,
+            expected: page_count,
             actual: pages.len(),
         });
     }
 
-    let selected: Vec<(&FurnitureLine, &ExpectedLine)> = report
-        .lines
-        .iter()
-        .zip(report.expected_lines.iter())
+    let mut selected: Vec<(FurnitureLine, FurnitureLineExpectation<'a>)> = lines
+        .into_iter()
         .filter(|(line, _)| band.includes(line.band))
         .collect();
 
+    let in_output_order = selected.windows(2).all(|pair| {
+        (pair[0].0.page_index, pair[0].0.byte_start) <= (pair[1].0.page_index, pair[1].0.byte_start)
+    });
+    if !in_output_order {
+        selected.sort_by_key(|(line, _)| (line.page_index, line.byte_start));
+    }
+
     for &(line, expected) in &selected {
-        let page = pages[line.page_index];
+        let Some(page) = pages.get(line.page_index) else {
+            return Err(FurnitureError::SpanOutOfBounds {
+                page_index: line.page_index,
+                line_index: line.line_index,
+                byte_start: line.byte_start,
+                byte_end: line.byte_end,
+                page_bytes: 0,
+            });
+        };
         let Some(actual) = page.get(line.byte_start..line.byte_end) else {
             return Err(FurnitureError::SpanOutOfBounds {
                 page_index: line.page_index,
@@ -1629,7 +1699,7 @@ pub fn strip(
                 page_bytes: page.len(),
             });
         };
-        if actual != expected.text {
+        if actual != expected.content {
             return Err(FurnitureError::LineContentMismatch {
                 page_index: line.page_index,
                 line_index: line.line_index,
@@ -1643,7 +1713,7 @@ pub fn strip(
         }
     }
 
-    let mut result: Vec<Option<String>> = vec![None; report.page_count];
+    let mut result: Vec<Option<String>> = vec![None; page_count];
     let mut selected_index = 0usize;
     for (page_index, &page) in pages.iter().enumerate() {
         if selected_index >= selected.len() || selected[selected_index].0.page_index != page_index {
