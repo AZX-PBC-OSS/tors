@@ -88,6 +88,17 @@ class TestPublicSurface:
         assert isinstance(chunk["section_path"], tuple)
         assert all(isinstance(title, str) for title in chunk["section_path"])
 
+    def test_large_results_preserve_offsets_and_section_paths(self) -> None:
+        text = "# H\n" + "a" * 4_097
+        chunks = tors.chunk_markdown(text, 1)
+
+        expected_spans = [(0, 1), (1, 2), (2, 3)] + [
+            (index, index + 1) for index in range(4, len(text))
+        ]
+        assert [(chunk["start"], chunk["end"]) for chunk in chunks] == expected_spans
+        assert {chunk["section_path"] for chunk in chunks} == {("H",)}
+        assert gc.is_tracked(chunks)
+
 
 class TestArgumentContract:
     def test_empty_and_whitespace_only_text_return_no_chunks(self) -> None:
@@ -440,6 +451,13 @@ class TestProseSplitting:
         text = "0\u0e33"
         assert _slices(text, tors.chunk_markdown(text, 1)) == [text]
 
+    def test_crlf_grapheme_stays_whole_at_budget_one(self) -> None:
+        text = "a\r\nb"
+        chunks = tors.chunk_markdown(text, 1)
+
+        _assert_well_formed(text, chunks)
+        assert _slices(text, chunks) == ["a", "\r\n", "b"]
+
     def test_oversized_headings_still_advance(self) -> None:
         for text, max_chars in [
             ("# Heading", 1),
@@ -651,12 +669,22 @@ class TestPropertyContract:
         overlap = data.draw(st.integers(min_value=0, max_value=max_chars - 1))
         chunks = tors.chunk_markdown(text, max_chars, overlap=overlap)
         _assert_well_formed(text, chunks)
+        assert chunks
         assert len(chunks) <= len(text)
         if overlap == 0:
             covered = "".join(_slices(text, chunks))
             covered_non_whitespace = "".join(ch for ch in covered if not ch.isspace())
             expected = "".join(ch for ch in text if not ch.isspace())
             assert covered_non_whitespace == expected
+        # Spans may overlap, but only ASCII blank-line separators may be dropped.
+        leading = text[: chunks[0]["start"]]
+        assert not leading.strip(" \t\r\n")
+        for previous, current in zip(chunks, chunks[1:], strict=False):
+            if current["start"] > previous["end"]:
+                gap = text[previous["end"] : current["start"]]
+                assert not gap.strip(" \t\r\n")
+        trailing = text[chunks[-1]["end"] :]
+        assert not trailing.strip(" \t\r\n")
 
     @given(
         text=st.text(alphabet="abé😀 .\n#", max_size=40),

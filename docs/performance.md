@@ -454,10 +454,10 @@ construction itself does not get cheaper (`word_bounds` on 12 MiB of prose
 still produces 3.67M spans), and one GIL-held cost remains that no chunking
 can spread, belonging to the caller rather than the call: CPython frees a
 dropped multi-million-span list in a single GIL-held pass whichever thread
-drops it. When teardown pauses or peak memory matter, use the `_iter` twin,
-which never builds the list. The iterator computes the native bounds vector
-eagerly at construction in one GIL-released pass and keeps it at 16 bytes
-per span, avoiding the list API's Python tuple memory and list
+drops it. When teardown pauses or peak memory matter for the bounds reporters,
+use their `_iter` twin, which never builds the list. The iterator computes the
+native bounds vector eagerly at construction in one GIL-released pass and keeps
+it at 16 bytes per span, avoiding the list API's Python tuple memory and list
 construction. An arbitrary chunk boundary is not a fresh UAX #29 text
 start; resuming there would require lookback context.
 

@@ -8729,9 +8729,9 @@ The block grammar is a top-level CommonMark and GFM subset:
 
 Oversized prose splits at UAX #29 sentence boundaries first, then word
 boundaries, then whole grapheme clusters. Overlap is word-aligned, confined to
-one section, never repeats an atomic block, declines after an oversized
-predecessor or when it would stall or land inside its predecessor, and keeps
-strict forward progress at `overlap = max_chars - 1`.
+one section, never repeats an atomic block or heading line, declines after an
+oversized predecessor or when it would stall or land inside its predecessor,
+and keeps strict forward progress at `overlap = max_chars - 1`.
 
 Single-block budget exception: a fenced code block or GFM pipe table wider than
 `max_chars` is emitted alone as one oversized chunk, so structure is never cut,

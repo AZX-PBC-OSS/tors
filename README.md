@@ -146,7 +146,7 @@ actually return.
 
 ## What's inside
 
-146 functions, ten helper classes, and fourteen pinned constants (five
+147 functions, ten helper classes, and fourteen pinned constants (five
 charset alphabets, the key-family tuple, the auth-header scheme table, and
 seven redaction rule presets),
 grouped by what they do; the `documents` extra adds twenty document-extraction
