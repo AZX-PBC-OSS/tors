@@ -450,6 +450,52 @@ fn exclude_filter_end_tags_do_not_reopen_dropped_subtrees() {
 }
 
 #[test]
+fn exclude_filter_mismatched_heading_end_tags_close_the_open_heading() {
+    let page = "<html><body><article><h2>DROP_HEADING</h1>\
+                <p>Retained paragraph with enough readable prose for article selection.</p>\
+                <p>A second retained paragraph keeps the body candidate clear.</p></article></body></html>";
+
+    let md = extract_with(&["h2"], true, page).unwrap().markdown;
+
+    assert!(!md.contains("DROP_HEADING"));
+    assert!(md.contains("Retained paragraph"), "{md}");
+}
+
+#[test]
+fn exclude_filter_ruby_starts_apply_their_implied_end_rules() {
+    let rb = "<html><body><article><p>DROP_BEFORE<rb>RETAINED_RUBY\
+              <div>Retained paragraph with enough readable prose for article selection.</div>\
+              <div>A second retained paragraph keeps the body candidate clear.</div></article></body></html>";
+    let md = extract_with(&["p"], true, rb).unwrap().markdown;
+    assert!(!md.contains("DROP_BEFORE"));
+    assert!(md.contains("RETAINED_RUBY"), "{md}");
+    assert!(md.contains("Retained paragraph"), "{md}");
+
+    let rt = "<html><body><article><p>DROP_BEFORE<rtc><rt>DROP_AFTER</rt></rtc>\
+              <div>Retained paragraph with enough readable prose for article selection.</div>\
+              <div>A second retained paragraph keeps the body candidate clear.</div></article></body></html>";
+    let md = extract_with(&["rtc"], true, rt).unwrap().markdown;
+    assert!(md.contains("DROP_BEFORE"));
+    assert!(
+        !md.contains("DROP_AFTER"),
+        "an rt start must not implicitly close its rtc parent: {md}"
+    );
+    assert!(md.contains("Retained paragraph"), "{md}");
+}
+
+#[test]
+fn exclude_filter_form_starts_close_a_dropped_paragraph() {
+    let page = "<html><body><article><p>DROP_BEFORE<form></form>\
+                <div>Retained paragraph with enough readable prose for article selection.</div>\
+                <div>A second retained paragraph keeps the body candidate clear.</div></article></body></html>";
+
+    let md = extract_with(&["p"], true, page).unwrap().markdown;
+
+    assert!(!md.contains("DROP_BEFORE"), "{md}");
+    assert!(md.contains("Retained paragraph"), "{md}");
+}
+
+#[test]
 fn exclude_filter_paragraph_end_tags_respect_button_scope() {
     let page = "<html><body><article><p>DROP_BEFORE<button></p>DROP_AFTER</button></p>\
                 <div>Retained paragraph with enough readable prose for article selection.</div>\
@@ -693,6 +739,23 @@ fn option_starts_close_only_the_current_option_or_group() {
 }
 
 #[test]
+fn optgroup_end_tags_use_the_last_active_nodes() {
+    let mut html =
+        String::from("<a><div></a></div><select><optgroup><option><a><div></a></div></optgroup>");
+    html.push_str(&"<div>".repeat(MAX_MAIN_CONTENT_DEPTH - 1));
+    assert!(
+        preflight_html(&html).is_ok(),
+        "closing the option and optgroup must make room for the exact depth ceiling"
+    );
+
+    html.push_str("<div>");
+    assert!(
+        preflight_html(&html).is_err(),
+        "an optgroup end tag must not inspect a tombstone at the physical tail"
+    );
+}
+
+#[test]
 fn ruby_and_anchor_starts_preserve_special_furthest_blocks() {
     for html in [
         format!(
@@ -791,6 +854,90 @@ fn preflight_pins_heading_meta_title_and_prefix_ceilings() {
         "</blockquote>".repeat(MAX_MAIN_CONTENT_PREFIX_DEPTH + 1)
     );
     assert!(preflight_html(&over_prefix).is_err());
+}
+
+#[test]
+fn preflight_form_end_tags_inside_templates_close_descendant_headings() {
+    let trailing = "a".repeat(MAX_MAIN_CONTENT_HEADING_CHARS + 1);
+    let html = format!("<template><form><h1>short</form>{trailing}</template>");
+
+    assert!(
+        preflight_html(&html).is_ok(),
+        "a template form end tag must pop its descendant heading"
+    );
+}
+
+#[test]
+fn preflight_counts_nested_text_after_a_self_closing_heading_start() {
+    let chars = "a".repeat(MAX_MAIN_CONTENT_HEADING_CHARS);
+    let exact = format!("<h1/><span>{chars}</span></h1>");
+    assert!(preflight_html(&exact).is_ok());
+
+    let over = format!("<h1/><span>{chars}b</span></h1>");
+    assert!(
+        preflight_html(&over).is_err(),
+        "nested markup hid text belonging to the open heading"
+    );
+}
+
+#[test]
+fn preflight_self_closing_non_void_html_containers_still_nest() {
+    let exact = format!(
+        "{}text{}",
+        "<div/>".repeat(MAX_MAIN_CONTENT_DEPTH),
+        "</div>".repeat(MAX_MAIN_CONTENT_DEPTH)
+    );
+    assert!(preflight_html(&exact).is_ok());
+
+    let over = format!(
+        "{}text{}",
+        "<div/>".repeat(MAX_MAIN_CONTENT_DEPTH + 1),
+        "</div>".repeat(MAX_MAIN_CONTENT_DEPTH + 1)
+    );
+    assert!(
+        preflight_html(&over).is_err(),
+        "HTML5 ignores the self-closing slash on non-void HTML containers"
+    );
+
+    let over_prefix = "<blockquote/>".repeat(MAX_MAIN_CONTENT_PREFIX_DEPTH + 1);
+    assert!(
+        preflight_html(&over_prefix).is_err(),
+        "self-closing blockquotes still contribute to Markdown prefix depth"
+    );
+}
+
+#[test]
+fn preflight_counts_end_br_tags_as_breaks_for_prefix_amplification() {
+    let open = "<blockquote>".repeat(MAX_MAIN_CONTENT_PREFIX_DEPTH);
+    let close = "</blockquote>".repeat(MAX_MAIN_CONTENT_PREFIX_DEPTH);
+    let bytes_per_break = (MAX_MAIN_CONTENT_PREFIX_DEPTH * 2) as u64;
+    let newlines =
+        "\n".repeat((MAX_MAIN_CONTENT_PREFIX_AMPLIFICATION_BYTES / bytes_per_break - 1) as usize);
+    let exact = format!("{open}{newlines}</br>{close}");
+    assert!(preflight_html(&exact).is_ok());
+
+    let over = format!("{open}{newlines}</br></br>{close}");
+    assert!(
+        preflight_html(&over).is_err(),
+        "HTML5 tree construction turns an end br tag into a break element"
+    );
+}
+
+#[test]
+fn preflight_counts_end_paragraph_tags_that_create_elements() {
+    let open = "<blockquote>".repeat(MAX_MAIN_CONTENT_PREFIX_DEPTH);
+    let close = "</blockquote>".repeat(MAX_MAIN_CONTENT_PREFIX_DEPTH);
+    let bytes_per_paragraph = (MAX_MAIN_CONTENT_PREFIX_DEPTH * 2) as u64;
+    let newlines = "\n"
+        .repeat((MAX_MAIN_CONTENT_PREFIX_AMPLIFICATION_BYTES / bytes_per_paragraph - 1) as usize);
+    let exact = format!("{open}{newlines}</p>{close}");
+    assert!(preflight_html(&exact).is_ok());
+
+    let over = format!("{open}{newlines}</p></p>{close}");
+    assert!(
+        preflight_html(&over).is_err(),
+        "an end p tag with no open paragraph creates and closes a paragraph"
+    );
 }
 
 #[test]

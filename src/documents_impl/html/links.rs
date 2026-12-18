@@ -29,7 +29,7 @@ use super::super::{
 };
 use super::context::{
     ForeignNs, HtmlContextStack, HtmlTextNormalizer, ImplicitCloseStack, StartTagOutcome,
-    is_html_scope_barrier,
+    is_foreign_scope_tag, is_html_scope_barrier,
 };
 use super::stream::{feed_chunk, stream_decoded};
 use crate::html_encoding::{HtmlDecoding, html_decoding};
@@ -261,6 +261,7 @@ struct FrameSlot {
     id: usize,
     anchor: Option<usize>,
     barrier: bool,
+    active: bool,
 }
 
 struct LinkScanState {
@@ -504,6 +505,12 @@ impl LinkScanState {
         TokenSinkResult::Continue
     }
 
+    fn tombstone_frame(&mut self, index: usize) -> (usize, Option<usize>, bool) {
+        let frame = &mut self.frames[index];
+        frame.active = false;
+        (frame.id, frame.anchor.take(), frame.barrier)
+    }
+
     /// Keep the mirrored frame/anchor bookkeeping in step with one start tag
     /// on [`ImplicitCloseStack`], releasing anchors whose frames close or are
     /// removed by the HTML5 anchor rules.
@@ -515,14 +522,14 @@ impl LinkScanState {
     ) -> StartTagOutcome {
         let outcome = self.stack.start(name, self_closing, html);
         if let Some(removed_index) = outcome.removed_index {
-            let removed = self.frames.remove(removed_index);
-            if removed.barrier {
-                self.finalize_suspended_for_barrier(removed.id);
+            let (removed_id, removed_anchor, removed_barrier) = self.tombstone_frame(removed_index);
+            if removed_barrier {
+                self.finalize_suspended_for_barrier(removed_id);
             }
-            if let Some(anchor_index) = removed.anchor {
+            if let Some(anchor_index) = removed_anchor {
                 let barrier_id = self.frames[removed_index..]
                     .iter()
-                    .find(|frame| frame.barrier)
+                    .find(|frame| frame.active && frame.barrier)
                     .map(|frame| frame.id);
                 match barrier_id {
                     Some(barrier_id)
@@ -558,7 +565,12 @@ impl LinkScanState {
             self.frames.push(FrameSlot {
                 id,
                 anchor: None,
-                barrier: html && is_html_scope_barrier(name.as_ref()),
+                barrier: if html {
+                    is_html_scope_barrier(name.as_ref())
+                } else {
+                    is_foreign_scope_tag(name.as_ref())
+                },
+                active: true,
             });
         }
         outcome
@@ -568,11 +580,11 @@ impl LinkScanState {
     fn end_element(&mut self, name: &LocalName, html: bool) {
         let outcome = self.stack.end(name, html);
         if let Some(removed_index) = outcome.removed_index {
-            let removed = self.frames.remove(removed_index);
-            if removed.barrier {
-                self.finalize_suspended_for_barrier(removed.id);
+            let (removed_id, removed_anchor, removed_barrier) = self.tombstone_frame(removed_index);
+            if removed_barrier {
+                self.finalize_suspended_for_barrier(removed_id);
             }
-            if let Some(anchor_index) = removed.anchor {
+            if let Some(anchor_index) = removed_anchor {
                 let anchor = self.remove_open_anchor(anchor_index);
                 self.finalize_anchor(anchor);
             }

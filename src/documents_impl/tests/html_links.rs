@@ -160,6 +160,20 @@ fn nested_anchors_beyond_table_scope_resume_the_outer_anchor_text() {
 }
 
 #[test]
+fn nested_anchors_beyond_foreign_integration_scope_resume_until_it_closes() {
+    let result = extract(
+        "<a href=\"/outer\">one<svg><foreignObject><a href=\"/inner\">two</a>three</foreignObject></svg>four</a>",
+    );
+
+    let pairs: Vec<(&str, &str)> = result
+        .links
+        .iter()
+        .map(|link| (link.href.as_str(), link.text.as_str()))
+        .collect();
+    assert_eq!(pairs, vec![("/outer", "onetwothree"), ("/inner", "two")]);
+}
+
+#[test]
 fn out_of_scope_anchor_end_tags_wait_for_the_scope_barrier() {
     let result = extract("<a href=\"/outer\">one<table>two</a>three</table>four</a>");
     assert_eq!(result.links.len(), 1);
@@ -178,6 +192,80 @@ fn an_anchor_without_href_still_closes_an_open_anchor() {
     assert_eq!(closed.links.len(), 1);
     assert_eq!(closed.links[0].href, "/x");
     assert_eq!(closed.links[0].text, "a");
+}
+
+#[test]
+fn form_end_tags_do_not_close_a_descendant_anchor() {
+    let result = extract("<form><a href=\"/x\">one</form>two</a>");
+
+    assert_eq!(result.links.len(), 1);
+    assert_eq!(result.links[0].href, "/x");
+    assert_eq!(result.links[0].text, "onetwo");
+}
+
+#[test]
+fn form_start_tags_close_an_open_paragraph_and_its_descendant_anchor() {
+    let result = extract("<p><a href=\"/x\">one<form>two</form>three</a>");
+
+    assert_eq!(result.links.len(), 1);
+    assert_eq!(result.links[0].href, "/x");
+    assert_eq!(result.links[0].text, "one");
+}
+
+#[test]
+fn nested_button_starts_close_the_previous_buttons_descendant_anchor() {
+    let result = extract("<button><a href=\"/x\">one<button>two</a>");
+
+    assert_eq!(result.links.len(), 1);
+    assert_eq!(result.links[0].href, "/x");
+    assert_eq!(result.links[0].text, "one");
+}
+
+#[test]
+fn end_br_tags_close_an_open_paragraph_and_its_descendant_anchor() {
+    let result = extract("<p><a href=\"/x\">one</br>two</a>");
+
+    assert_eq!(result.links.len(), 1);
+    assert_eq!(result.links[0].href, "/x");
+    assert_eq!(result.links[0].text, "one");
+}
+
+#[test]
+fn nested_nobr_starts_close_the_previous_nobrs_descendant_anchor() {
+    let result = extract("<nobr><a href=\"/x\">one<nobr>two</a>");
+
+    assert_eq!(result.links.len(), 1);
+    assert_eq!(result.links[0].href, "/x");
+    assert_eq!(result.links[0].text, "one");
+}
+
+#[test]
+fn self_closing_non_void_html_starts_still_participate_in_scope() {
+    let result = extract("<button/><a href=\"/x\">one<button>two</a>");
+
+    assert_eq!(result.links.len(), 1);
+    assert_eq!(result.links[0].href, "/x");
+    assert_eq!(result.links[0].text, "one");
+}
+
+#[test]
+fn deep_nested_containers_preserve_the_following_link() {
+    let html = format!("{}<a href=\"/x\">x</a>", "<div>".repeat(50_000));
+    let result = extract(&html);
+
+    assert_eq!(result.links.len(), 1);
+    assert_eq!(result.links[0].href, "/x");
+    assert_eq!(result.links[0].text, "x");
+}
+
+#[test]
+fn deep_scoped_anchor_removals_stay_bounded() {
+    for unit in ["<a><div>", "<a><div><blockquote>"] {
+        let html = unit.repeat(50_000);
+        let result = extract(&html);
+
+        assert!(result.links.is_empty(), "unit: {unit}");
+    }
 }
 
 #[test]
@@ -284,6 +372,22 @@ fn html_end_tags_stop_at_special_html_elements_inside_foreign_integration_points
         .map(|link| (link.text.as_str(), link.href.as_str()))
         .collect();
     assert_eq!(pairs, vec![("x", "/x"), ("y", "/y")]);
+}
+
+#[test]
+fn foreign_html_named_elements_are_not_html_special_barriers() {
+    for depth in [0, 300] {
+        let html = format!(
+            "{}<svg><foreignObject><span><a href=\"/x\">one<svg><address></span><p>two</foreignObject></svg><a href=\"/y\">y</a>",
+            "<span>".repeat(depth)
+        );
+        let result = extract(&html);
+
+        assert_eq!(result.links.len(), 2);
+        assert_eq!(result.links[0].href, "/x");
+        assert_eq!(result.links[0].text, "one", "depth {depth}");
+        assert_eq!(result.links[1].href, "/y");
+    }
 }
 
 #[test]

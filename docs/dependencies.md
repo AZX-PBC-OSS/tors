@@ -112,8 +112,9 @@ rows remain non-optional within the host-only test/bench dependency table.
   rather than an in-tree scorer. It has no `unsafe`, pulls no CSS selector or
   MPL-licensed parser stack, and is pinned exactly at `=0.5.1` so a behaviour
   change lands deliberately. `url 2.5.9` (MIT OR Apache-2.0, optional under
-  `documents`, used only in `src/documents_impl/html/links.rs`) resolves
-  `html_links` targets with the WHATWG URL algorithm and was already locked at
+  `documents`, used by the scanner in `src/documents_impl/html/links.rs` and
+  its public option type in `src/documents_impl/types.rs`) resolves `html_links`
+  targets with the WHATWG URL algorithm and was already locked at
   2.5.9 through html-to-markdown-rs, so its direct edge adds no package. Neither
   crate needs a new `deny.toml` allowlist entry, and neither reaches the base
   wheel or the WASM graph because both are gated behind `documents`.

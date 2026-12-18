@@ -385,19 +385,14 @@ impl FilterState {
             let scope_before = self.drop_scope;
             let rawtext_ended = self.rawtext.take().is_some();
             let outcome = self.stack.end(&tag.name, html);
-            if let DropScope::Element { depth } = scope_before {
-                if outcome
-                    .matched_index
-                    .is_some_and(|index| index + 1 == depth)
-                    || (outcome.removed_index.is_none()
-                        && outcome.matched_index.is_some_and(|index| index + 1 < depth))
-                {
-                    self.drop_scope = DropScope::None;
-                } else if let Some(index) = outcome.removed_index
-                    && index + 1 < depth
-                {
-                    self.drop_scope = DropScope::Element { depth: depth - 1 };
-                }
+            let matched_index = outcome.matched_index;
+            let removed_index = outcome.removed_index;
+            if let DropScope::Element { depth } = scope_before
+                && (matched_index.is_some_and(|index| index + 1 == depth)
+                    || (removed_index.is_none()
+                        && matched_index.is_some_and(|index| index + 1 < depth)))
+            {
+                self.drop_scope = DropScope::None;
             }
             if rawtext_ended && matches!(scope_before, DropScope::RawText) {
                 self.drop_scope = DropScope::None;
@@ -406,7 +401,7 @@ impl FilterState {
                 DropScope::None => true,
                 DropScope::RawText => false,
                 DropScope::Element { depth } => {
-                    outcome.matched_index.is_some_and(|index| index + 1 < depth)
+                    matched_index.is_some_and(|index| index + 1 < depth)
                 }
             };
             if keep_token {
@@ -466,17 +461,17 @@ impl FilterState {
         }
 
         let outcome = self.stack.start(&name, tag.self_closing, html);
+        let open_depth_before_push = outcome.depth_before_push;
         if self.stack.depth() > MAX_MAIN_CONTENT_DEPTH {
             self.fail("element depth ceiling exceeded");
             return TokenSinkResult::Continue;
         }
         if let DropScope::Element { depth } = self.drop_scope {
-            if outcome.removed_index == Some(depth - 1) {
+            let removed_index = outcome.removed_index;
+            if removed_index == Some(depth - 1) {
                 self.drop_scope = DropScope::None;
             } else {
-                let depth = depth
-                    - usize::from(outcome.removed_index.is_some_and(|index| index + 1 < depth));
-                if outcome.depth_before_push < depth {
+                if open_depth_before_push < depth {
                     self.drop_scope = DropScope::None;
                 } else {
                     self.drop_scope = DropScope::Element { depth };
@@ -494,7 +489,7 @@ impl FilterState {
                     (Some(_), false) => {}
                     (None, true) => {
                         self.drop_scope = DropScope::Element {
-                            depth: self.stack.depth(),
+                            depth: self.stack.physical_depth(),
                         };
                     }
                     (None, false) => {}
@@ -549,9 +544,7 @@ fn rawtext_token_result(name: &str) -> TokenSinkResult<()> {
         "script" => TokenSinkResult::RawData(RawKind::ScriptData),
         "style" => TokenSinkResult::RawData(RawKind::Rawtext),
         "title" | "textarea" => TokenSinkResult::RawData(RawKind::Rcdata),
-        "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => {
-            TokenSinkResult::RawData(RawKind::Rawtext)
-        }
+        "xmp" | "iframe" | "noembed" | "noframes" => TokenSinkResult::RawData(RawKind::Rawtext),
         "plaintext" => TokenSinkResult::Plaintext,
         _ => TokenSinkResult::Continue,
     }
@@ -685,14 +678,6 @@ impl PreflightState {
         }
     }
 
-    fn remap_headings_after_removal(&mut self, index: usize) {
-        for heading in &mut self.active_headings {
-            if heading.depth > index + 1 {
-                heading.depth -= 1;
-            }
-        }
-    }
-
     fn note_scalars(&mut self, count: u64) {
         if self.error.is_some() {
             return;
@@ -719,6 +704,17 @@ impl PreflightState {
             return;
         }
         self.prefix_amplification_bytes = next;
+    }
+
+    fn note_prefix_element(&mut self) {
+        let prefix_depth = self.stack.prefix_depth() as u64;
+        if prefix_depth > 0 {
+            if let Some(amount) = prefix_depth.checked_mul(2) {
+                self.note_prefix_amplification(amount);
+            } else {
+                self.fail("prefix amplification overflowed");
+            }
+        }
     }
 
     fn note_character_text(&mut self, text: &str) {
@@ -776,9 +772,14 @@ impl PreflightState {
                 self.context.process_html_end_tag(&tag.name);
             }
             let outcome = self.stack.end(&tag.name, html);
-            if let Some(index) = outcome.removed_index {
-                self.remap_headings_after_removal(index);
-            } else {
+            if html
+                && (&*tag.name == "br" || (&*tag.name == "p" && outcome.matched_index.is_none()))
+            {
+                // HTML5 turns `</br>` into a start tag and creates a paragraph
+                // for `</p>` when no paragraph is open in button scope.
+                self.note_prefix_element();
+            }
+            if outcome.removed_index.is_none() {
                 self.drop_headings_deeper_than(outcome.depth);
             }
             return TokenSinkResult::Continue;
@@ -809,11 +810,13 @@ impl PreflightState {
             }
         }
 
-        let outcome = self.stack.start(&tag.name, tag.self_closing, html);
-        if let Some(index) = outcome.removed_index {
-            self.remap_headings_after_removal(index);
-        }
-        self.drop_headings_deeper_than(outcome.depth_before_push);
+        // HTML5 ignores the self-closing slash on every non-void HTML
+        // element. Only foreign self-closing elements close immediately;
+        // HTML void elements are handled by the stack's void-element table.
+        let self_closing = tag.self_closing && !html;
+        let outcome = self.stack.start(&tag.name, self_closing, html);
+        let open_depth_before_push = outcome.depth_before_push;
+        self.drop_headings_deeper_than(open_depth_before_push);
         if self.stack.depth() > MAX_MAIN_CONTENT_DEPTH {
             self.fail("element depth ceiling exceeded");
             return TokenSinkResult::Continue;
@@ -832,7 +835,7 @@ impl PreflightState {
                         return TokenSinkResult::Continue;
                     }
                     self.active_headings.push(ActiveHeading {
-                        depth: self.stack.depth() + usize::from(!outcome.pushed),
+                        depth: self.stack.physical_depth() + usize::from(!outcome.pushed),
                         start_scalars: self.total_scalars,
                     });
                 }
@@ -845,21 +848,14 @@ impl PreflightState {
                 }
                 "title" => {
                     self.active_headings.push(ActiveHeading {
-                        depth: self.stack.depth() + usize::from(!outcome.pushed),
+                        depth: self.stack.physical_depth() + usize::from(!outcome.pushed),
                         start_scalars: self.total_scalars,
                     });
                 }
                 _ => {}
             }
             if matches!(name, "br" | "p" | "li" | "div") {
-                let prefix_depth = self.stack.prefix_depth() as u64;
-                if prefix_depth > 0 {
-                    if let Some(amount) = prefix_depth.checked_mul(2) {
-                        self.note_prefix_amplification(amount);
-                    } else {
-                        self.fail("prefix amplification overflowed");
-                    }
-                }
+                self.note_prefix_element();
             }
             if rawtext_for_start_tag(name).is_some() {
                 return rawtext_token_result(name);
