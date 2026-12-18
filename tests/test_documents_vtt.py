@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import html
 import inspect
 import re
 from pathlib import Path
@@ -489,6 +490,44 @@ def test_srt_tokenizer_strips_allowlist_br_and_ass_overrides_but_keeps_literals(
     assert structure.cues[0].speakers == []
 
 
+def test_srt_tokenizer_strips_self_closing_allowlisted_tags() -> None:
+    data = (
+        b"1\n00:00:01,000 --> 00:00:02,000\n"
+        b"<b/>A<i/>B<u/>C<s/>D<font/>E<custom/>F<b/ >G\n"
+    )
+
+    _, structure = _payload(data)
+
+    assert structure.cues[0].text == "ABCDE<custom/>FG"
+    assert _both("to_text", data=data) == (Format.SRT, "ABCDE<custom/>FG")
+
+
+def test_vtt_voice_names_match_shared_unescape_past_the_name_window() -> None:
+    suffix = "a" * 30
+    data = _vtt_with_cue(f"<v &amp{suffix};>one <v &amp;>two")
+
+    _, structure = _payload(data)
+
+    assert structure.cues[0].speakers == [html.unescape(f"&amp{suffix};"), "&"]
+    assert structure.cues[0].text == "one two"
+
+
+def test_srt_tokenizer_honours_quoted_attribute_delimiters() -> None:
+    data = (
+        b"1\n00:00:01,000 --> 00:00:02,000\n"
+        b"<font title=\"a > b\">Fish</font> <b title='x > y'>Bold</b> "
+        b"<custom title=\"x > y\">literal</custom>\n"
+    )
+
+    _, structure = _payload(data)
+
+    assert structure.cues[0].text == 'Fish Bold <custom title="x > y">literal</custom>'
+    assert _both("to_text", data=data) == (
+        Format.SRT,
+        'Fish Bold <custom title="x > y">literal</custom>',
+    )
+
+
 @pytest.mark.parametrize(
     ("label", "encoded", "expected_format", "expected_text"),
     [
@@ -722,6 +761,14 @@ def test_explicit_format_is_authoritative_and_empty_srt_fails_closed(tmp_path: P
     for empty in (b"", b"not a subtitle file\n"):
         _assert_raise("document_structure", "no valid subtitle cues", data=empty, format="srt")
         _assert_raise("to_markdown", "no valid subtitle cues", data=empty, format="srt")
+    dot_milliseconds = b"1\n00:00:01.000 --> 00:00:02.000\nDot milliseconds\n"
+    _assert_raise(
+        "document_structure",
+        "no valid subtitle cues",
+        data=dot_milliseconds,
+        format="srt",
+    )
+    _assert_raise("to_text", "no valid subtitle cues", data=dot_milliseconds, format="srt")
     _assert_raise("document_structure", "WebVTT signature", data=b"WEBVTT\n", format="srt")
     _assert_raise("to_text", "WebVTT signature", data=b"WEBVTT\n", format="srt")
 

@@ -1573,7 +1573,10 @@ fn is_srt_allowlisted_tag(candidate: &str) -> bool {
             if tail.iter().all(|&b| is_ascii_ws_byte(b)) {
                 return true;
             }
-        } else if tail.is_empty() || is_ascii_ws_byte(tail[0]) {
+        } else if tail.is_empty()
+            || is_ascii_ws_byte(tail[0])
+            || (tail[0] == b'/' && tail[1..].iter().all(|&b| is_ascii_ws_byte(b)))
+        {
             return true;
         }
     }
@@ -1596,7 +1599,7 @@ fn srt_tokenize_line(line: &str, out: &mut TextAccumulator) -> Result<(), ()> {
                     continue;
                 }
                 let rest = &line[pos..];
-                let Some(gt) = memchr(b'>', rest.as_bytes()) else {
+                let Some(tag) = crate::html_impl::scan_tag(rest.as_bytes(), 0) else {
                     no_closing_gt = true;
                     if !out.push_str("<") {
                         return Err(());
@@ -1604,7 +1607,7 @@ fn srt_tokenize_line(line: &str, out: &mut TextAccumulator) -> Result<(), ()> {
                     pos += 1;
                     continue;
                 };
-                let candidate = &rest[..=gt];
+                let candidate = &rest[..tag.end];
                 if is_srt_br_tag(candidate) {
                     if !out.push_str("\n") {
                         return Err(());
@@ -1612,7 +1615,7 @@ fn srt_tokenize_line(line: &str, out: &mut TextAccumulator) -> Result<(), ()> {
                 } else if !is_srt_allowlisted_tag(candidate) && !out.push_str(candidate) {
                     return Err(());
                 }
-                pos += gt + 1;
+                pos += tag.end;
             }
             b'{' => {
                 if no_closing_brace {

@@ -581,6 +581,40 @@ fn vtt_timestamps_support_long_hours_and_recover_from_u64_overflow() {
 }
 
 #[test]
+fn vtt_minute_second_timestamps_parse_and_validate_ranges() {
+    let input = "WEBVTT\n\n\
+00:01.500 --> 01:02.250\nshort\n\n\
+00:60.000 --> 01:00.000\nbad seconds\n\n\
+60:00.000 --> 60:01.000\nbad minutes\n";
+    let structure = vtt_structure(input.as_bytes());
+    assert_eq!(structure.cues.len(), 1);
+    assert_eq!(structure.cues[0].text, "short");
+    assert_eq!(structure.cues[0].start_ms, 1_500);
+    assert_eq!(structure.cues[0].end_ms, 62_250);
+    assert_eq!(structure.unreadable_parts.len(), 2);
+}
+
+#[test]
+fn srt_explicit_format_requires_canonical_comma_timestamps() {
+    let valid = "1\n100:00:01,500 --> 00100:00:02,000\nlong\n";
+    let structure = srt_structure_with_text(valid, StructureBudget::new());
+    assert_eq!(structure.cues.len(), 1);
+    assert_eq!(structure.cues[0].start_ms, 100 * 3_600_000 + 1_500);
+    assert_eq!(structure.cues[0].end_ms, 100 * 3_600_000 + 2_000);
+
+    for invalid in [
+        "1\n00:00:01.000 --> 00:00:02.000\ndot milliseconds\n",
+        "1\n00:01,000 --> 00:02,000\nshort form\n",
+        "1\n00:60:01,000 --> 00:00:02,000\nbad seconds\n",
+    ] {
+        assert!(matches!(
+            structure_from_text(invalid, Kind::Srt, Some(StructureBudget::new())),
+            Err(DocumentError::Convert(_))
+        ));
+    }
+}
+
+#[test]
 fn vtt_header_notes_styles_regions_and_cue_ids_extract_cleanly() {
     let input = "WEBVTT Kind: captions\nLanguage: en-US\n\
 \n\
@@ -897,6 +931,27 @@ Top pos \n\
 }
 
 #[test]
+fn srt_tokenizer_strips_self_closing_allowlisted_tags() {
+    let input = "1\n00:00:01,000 --> 00:00:02,000\n\
+<b/>A<i/>B<u/>C<s/>D<font/>E<custom/>F<b/ >G\n";
+    let structure = srt_structure_with_text(input, StructureBudget::new());
+    assert_eq!(structure.cues.len(), 1);
+    assert_eq!(structure.cues[0].text, "ABCDE<custom/>FG");
+}
+
+#[test]
+fn srt_tokenizer_honours_quoted_attribute_delimiters() {
+    let input = "1\n00:00:01,000 --> 00:00:02,000\n\
+<font title=\"a > b\">Fish</font> <b title='x > y'>Bold</b> <custom title=\"x > y\">literal</custom>\n";
+    let structure = srt_structure_with_text(input, StructureBudget::new());
+    assert_eq!(structure.cues.len(), 1);
+    assert_eq!(
+        structure.cues[0].text,
+        "Fish Bold <custom title=\"x > y\">literal</custom>"
+    );
+}
+
+#[test]
 fn srt_adversarial_unterminated_markers_complete_in_linear_time() {
     let mut text = String::from("1\n00:00:01,000 --> 00:00:02,000\n");
     text.push_str(&"<".repeat(50_000));
@@ -1036,6 +1091,21 @@ fn vtt_voice_names_stream_entity_decoding_and_whitespace_collapse() {
 }
 
 #[test]
+fn vtt_voice_names_match_shared_unescape_past_the_name_window() {
+    let suffix = "a".repeat(30);
+    let input =
+        format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v &amp{suffix};>one <v &amp;>two\n");
+    let structure = vtt_structure(input.as_bytes());
+    let raw = format!("&amp{suffix};");
+    let expected = crate::html_impl::unescape(&raw);
+    assert_eq!(
+        structure.cues[0].speakers,
+        vec![expected.into_owned(), "&".to_string()]
+    );
+    assert_eq!(structure.cues[0].text, "one two");
+}
+
+#[test]
 fn vtt_entry_cap_omits_note_before_text_budget_is_consulted() {
     let structure = vtt_structure_with_text(
         "WEBVTT\n\nNOTE note body\n",
@@ -1044,6 +1114,26 @@ fn vtt_entry_cap_omits_note_before_text_budget_is_consulted() {
     assert!(structure.notes.is_empty());
     assert!(structure.entries_truncated);
     assert!(!structure.text_truncated);
+}
+
+#[test]
+fn vtt_header_and_note_text_caps_omit_whole_entries() {
+    let text = "WEBVTT H\n\nNOTE body\n\n00:00:01.000 --> 00:00:02.000\ncue\n";
+    let note_overflow =
+        vtt_structure_with_text(text, StructureBudget::with_ceilings(usize::MAX, 1));
+    assert_eq!(note_overflow.header.as_deref(), Some("H"));
+    assert!(note_overflow.notes.is_empty());
+    assert!(note_overflow.cues.is_empty());
+    assert!(note_overflow.entries_truncated);
+    assert!(note_overflow.text_truncated);
+
+    let header_overflow =
+        vtt_structure_with_text(text, StructureBudget::with_ceilings(usize::MAX, 0));
+    assert!(header_overflow.header.is_none());
+    assert!(header_overflow.notes.is_empty());
+    assert!(header_overflow.cues.is_empty());
+    assert!(header_overflow.entries_truncated);
+    assert!(header_overflow.text_truncated);
 }
 
 #[test]

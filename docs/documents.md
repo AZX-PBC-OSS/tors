@@ -928,8 +928,10 @@ marker and the CSV heuristic (SRT timing lines carry commas):
   prefix reject SRT (tab, LF, and CR are allowed). The witness scans raw bytes
   directly when there is no BOM, so CP1252 and other legacy bytes need not be
   valid UTF-8. Sniffing checks grammar only, never timestamp ordering or `u64`
-  overflow, so numberless SRT and dot-millisecond SRT files need `.srt` or
-  explicit `format="srt"`.
+  overflow. Numberless SRT is not auto-sniffed, but parses through `.srt` or
+  explicit `format="srt"`. Dot-millisecond SRT is also not auto-sniffed;
+  v1 accepts only comma-millisecond timestamps, so those files are rejected
+  even when named or explicitly formatted.
 - **BOM interoperability.** UTF-8, UTF-16LE/BE, and UTF-32LE/BE BOMs are
   recognized for both dialects. Four-byte BOMs are checked before two-byte BOMs
   so UTF-32LE (`FF FE 00 00`) never collides with UTF-16LE (`FF FE`), and

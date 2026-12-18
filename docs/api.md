@@ -13300,8 +13300,9 @@ The transcript probes are the exact W3C WebVTT signature and the anchored SRT
 cue witness: a one-cue SRT is accepted at true EOF, a 64 KiB prefix cut inside
 Cue 1 is rejected, a Block-2 continuation must begin like a compatible SRT cue
 witness or be a clean prefix truncation, and UTF-8/16/32 BOMs are recognized
-(four-byte BOMs before two-byte ones). Numberless SRT and dot-millisecond SRT
-are not auto-sniffed; pass `format="srt"` or an `.srt` name.
+(four-byte BOMs before two-byte ones). Numberless SRT is not auto-sniffed;
+pass `format="srt"` or an `.srt` name. Dot-millisecond SRT is not auto-sniffed
+either, and v1 rejects it even then: only comma-millisecond timestamps are accepted.
 `sniff(data=...)` and `sniff(path=...)` inspect the same 64 KiB prefix and
 agree byte for byte; the full rules are in
 [WebVTT and SRT transcripts](documents.md#webvtt-and-srt-transcripts).

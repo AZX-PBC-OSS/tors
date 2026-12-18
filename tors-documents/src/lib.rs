@@ -10119,10 +10119,11 @@ struct ReadRouting<'a> {
 
 /// Return the bounded sniff prefix and resolved outer ZIP container kind for an
 /// open handle, reusing `prefix` when a prior probe already read it. When
-/// `prefix` is `None`, reads up to [`SNIFF_PREFIX`] bytes and — on
-/// [`Spine::Geometry`] only — pays one bounded tail-window read
-/// (`LATE_ZIP_WINDOW_BYTES`) via [`documents_impl::sniff_late_zip_container`]
-/// for late-directory ZIPs before the whole-document read it already owes.
+/// `prefix` is `None`, reads up to [`SNIFF_PREFIX`] bytes and, on
+/// [`Spine::Geometry`] and zero-budget [`Spine::Conversion`], pays one bounded
+/// tail-window read (`LATE_ZIP_WINDOW_BYTES`) via
+/// [`documents_impl::sniff_late_zip_container`] for late-directory ZIPs before
+/// the whole-document read or zero-budget refusal.
 fn read_prefix_and_container(
     file: &mut std::fs::File,
     prefix: Option<ProbedPrefix>,
