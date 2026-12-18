@@ -1,8 +1,8 @@
 //! The documents surface's unit tests, split by domain: the routing and
 //! conversion spine, HTML (title scan, markdown, decoding), content sniffing,
-//! the message lane, the page surfaces, read metering, the office container
-//! audit, the end-of-directory resolver, the structure surfaces, the ODF
-//! streaming reader, and the
+//! the message lane, the page surfaces, read metering, page furniture
+//! detection and stripping, the office container audit, the end-of-directory
+//! resolver, the structure surfaces, the ODF streaming reader, and the
 //! borrowing entry points.
 //!
 //! Every module drives the real entry points. The deterministic in-memory
@@ -16,6 +16,7 @@ mod conversion;
 mod docx;
 mod eocd;
 mod errors;
+mod furniture;
 mod geometry;
 mod html;
 mod macros;

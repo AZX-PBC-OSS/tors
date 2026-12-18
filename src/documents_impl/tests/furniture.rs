@@ -1,0 +1,1343 @@
+//! Cross-page running furniture detection and fail-closed stripping: realistic
+//! corpora, evidence lanes, edge peeling, normalisation and precision guards,
+//! exact byte and Unicode scalar offsets, and differential strip parity.
+
+use crate::documents_impl::{
+    FurnitureBand, FurnitureError, FurnitureEvidence, FurnitureFingerprint, FurnitureOptions,
+    FurnitureParity, FurniturePattern, FurnitureReport, FurnitureStripBand, detect_page_furniture,
+    strip,
+};
+
+const UNIQUE_WORDS: &[&str] = &[
+    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet",
+    "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango",
+    "uniform", "victor", "whiskey", "xray",
+];
+
+fn unique_line(prefix: &str, index: usize) -> String {
+    format!("{prefix} {}", UNIQUE_WORDS[index])
+}
+
+fn default_options() -> FurnitureOptions {
+    FurnitureOptions::default()
+}
+
+fn pattern_for<'a>(
+    report: &'a FurnitureReport,
+    band: FurnitureBand,
+    slot: usize,
+    template: &str,
+) -> &'a FurniturePattern {
+    report
+        .patterns
+        .iter()
+        .find(|pattern| {
+            pattern.band == band && pattern.slot == slot && pattern.template == template
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "missing pattern band={band:?} slot={slot} template={template:?}; got {:#?}",
+                report.patterns
+            )
+        })
+}
+
+fn assert_close(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() < 1e-12,
+        "expected {expected}, got {actual}"
+    );
+}
+
+fn lines_on_page(
+    report: &FurnitureReport,
+    page_index: usize,
+) -> Vec<&crate::documents_impl::FurnitureLine> {
+    report
+        .lines
+        .iter()
+        .filter(|line| line.page_index == page_index)
+        .collect()
+}
+
+#[test]
+fn annual_report_detects_running_header_and_folio() {
+    let owned: Vec<String> = (0..6)
+        .map(|index| {
+            format!(
+                "ACME Annual Report 2025\n{}\n{}\nPage {}",
+                unique_line("Intro paragraph", index),
+                unique_line("Closing paragraph", index),
+                index + 1
+            )
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.page_count, 6);
+    assert_eq!(report.non_empty_page_count, 6);
+    assert_eq!(report.patterns.len(), 2);
+
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "acme annual report 2025");
+    assert_eq!(header.fingerprint, FurnitureFingerprint::Exact);
+    assert_eq!(header.sample, "ACME Annual Report 2025");
+    assert_eq!(header.pages, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(header.parity, FurnitureParity::All);
+    assert_eq!(header.evidence, FurnitureEvidence::Quorum);
+    assert_close(header.coverage, 1.0);
+
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "page #");
+    assert_eq!(footer.fingerprint, FurnitureFingerprint::NumericTemplate);
+    assert_eq!(footer.sample, "Page 1");
+    assert_eq!(footer.pages, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(footer.parity, FurnitureParity::All);
+    assert_eq!(footer.evidence, FurnitureEvidence::Quorum);
+
+    assert_eq!(report.lines.len(), 12);
+    for page_index in 0..6 {
+        let page_lines = lines_on_page(&report, page_index);
+        assert_eq!(page_lines.len(), 2);
+        assert_eq!(page_lines[0].line_index, 0);
+        assert_eq!(page_lines[0].band, FurnitureBand::Header);
+        assert_eq!(page_lines[0].pattern_index, 0);
+        assert_eq!(page_lines[1].line_index, 3);
+        assert_eq!(page_lines[1].band, FurnitureBand::Footer);
+        assert_eq!(page_lines[1].pattern_index, 1);
+    }
+}
+
+#[test]
+fn bates_numbers_progress_through_numeric_template() {
+    let owned: Vec<String> = (0..4)
+        .map(|index| {
+            format!(
+                "IN THE MATTER OF ACME\n{}\nACME-{:06}",
+                unique_line("Body paragraph", index),
+                index + 1
+            )
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.patterns.len(), 2);
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "in the matter of acme");
+    assert_eq!(header.fingerprint, FurnitureFingerprint::Exact);
+    assert_eq!(header.pages, vec![0, 1, 2, 3]);
+
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "acme-#");
+    assert_eq!(footer.fingerprint, FurnitureFingerprint::NumericTemplate);
+    assert_eq!(footer.sample, "ACME-000001");
+    assert_eq!(footer.pages, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn fullwidth_folios_progress_through_numeric_template() {
+    let folios = ["１", "２", "３", "４"];
+    let owned: Vec<String> = folios
+        .iter()
+        .enumerate()
+        .map(|(index, folio)| format!("{}\nPage {folio}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.patterns.len(), 1);
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "page #");
+    assert_eq!(footer.fingerprint, FurnitureFingerprint::NumericTemplate);
+    assert_eq!(footer.pages, vec![0, 1, 2, 3]);
+    for (line_position, line) in report.lines.iter().enumerate() {
+        let expected = format!("Page {}", folios[line.page_index]);
+        assert_eq!(
+            report.expected_line_text(line_position),
+            Some(expected.as_str())
+        );
+    }
+}
+
+#[test]
+fn concatenated_packets_restart_folio_runs() {
+    let values = (1..=10).chain(1..=8);
+    let owned: Vec<String> = values
+        .enumerate()
+        .map(|(index, value)| format!("{}\nPage {value}", unique_line("Packet body", index)))
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.patterns.len(), 1);
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "page #");
+    assert_eq!(footer.pages, (0..18).collect::<Vec<_>>());
+    assert_eq!(report.lines.len(), 18);
+}
+
+#[test]
+fn parity_quorum_detects_odd_and_even_running_lines() {
+    let owned: Vec<String> = (0..10)
+        .map(|index| {
+            let header = match index {
+                2 | 4 | 6 | 8 => "Running Title".to_string(),
+                _ => unique_line("Opening line", index),
+            };
+            let footer = if index % 2 == 1 {
+                "Verso Footer".to_string()
+            } else {
+                unique_line("Foot line", index)
+            };
+            format!("{header}\n{footer}")
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, FurnitureOptions::default().with_min_ratio(0.6));
+
+    assert_eq!(report.patterns.len(), 2);
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "running title");
+    assert_eq!(header.pages, vec![2, 4, 6, 8]);
+    assert_eq!(header.parity, FurnitureParity::Odd);
+    assert_eq!(header.evidence, FurnitureEvidence::Quorum);
+    assert_close(header.coverage, 0.4);
+
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "verso footer");
+    assert_eq!(footer.pages, vec![1, 3, 5, 7, 9]);
+    assert_eq!(footer.parity, FurnitureParity::Even);
+    assert_eq!(footer.evidence, FurnitureEvidence::Quorum);
+    assert_close(footer.coverage, 0.5);
+}
+
+#[test]
+fn parity_quorum_requires_eighty_five_percent_of_cluster_support() {
+    let shared_pages = [0usize, 1, 2, 4, 6, 8];
+    let owned: Vec<String> = (0..12)
+        .map(|index| {
+            let header = if shared_pages.contains(&index) {
+                "Shared Header".to_string()
+            } else {
+                unique_line("Opening", index)
+            };
+            format!("{header}\n{}", unique_line("Body", index))
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, FurnitureOptions::default().with_min_ratio(0.8));
+
+    assert!(
+        report.patterns.is_empty(),
+        "five of six supporting pages is below the 85% parity threshold: {:#?}",
+        report.patterns
+    );
+    assert!(report.lines.is_empty());
+}
+
+#[test]
+fn run_lane_accepts_low_variability_contiguous_header() {
+    let owned: Vec<String> = (0..9)
+        .map(|index| {
+            let header = if (2..=7).contains(&index) {
+                "Chapter Two Running Header".to_string()
+            } else {
+                unique_line("Front line", index)
+            };
+            format!("{header}\n{}", unique_line("Body", index))
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, FurnitureOptions::default().with_min_ratio(0.8));
+
+    assert_eq!(report.patterns.len(), 1);
+    let header = pattern_for(
+        &report,
+        FurnitureBand::Header,
+        0,
+        "chapter two running header",
+    );
+    assert_eq!(header.pages, vec![2, 3, 4, 5, 6, 7]);
+    assert_eq!(header.parity, FurnitureParity::All);
+    assert_eq!(header.evidence, FurnitureEvidence::Run);
+    assert_close(header.coverage, 6.0 / 9.0);
+}
+
+#[test]
+fn run_lane_rejects_high_variability_header() {
+    let owned: Vec<String> = (0..8)
+        .map(|index| {
+            let header = if (2..=5).contains(&index) {
+                "Chapter Header".to_string()
+            } else {
+                unique_line("Front line", index)
+            };
+            format!("{header}\n{}", unique_line("Body", index))
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, FurnitureOptions::default().with_min_ratio(0.8));
+
+    assert!(report.patterns.is_empty());
+    assert!(report.lines.is_empty());
+}
+
+#[test]
+fn run_lane_ignores_blank_pages_between_support() {
+    let blank_pages = [4usize, 6, 8, 10];
+    let owned: Vec<String> = (0..12)
+        .map(|index| {
+            if blank_pages.contains(&index) {
+                String::new()
+            } else {
+                let header = match index {
+                    2 | 3 | 5 | 7 | 9 | 11 => "Chapter Header".to_string(),
+                    _ => unique_line("Front line", index),
+                };
+                format!("{header}\n{}", unique_line("Body", index))
+            }
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, FurnitureOptions::default().with_min_ratio(0.8));
+
+    assert_eq!(report.non_empty_page_count, 8);
+    assert_eq!(report.patterns.len(), 1);
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "chapter header");
+    assert_eq!(header.pages, vec![2, 3, 5, 7, 9, 11]);
+    assert_eq!(header.parity, FurnitureParity::All);
+    assert_eq!(header.evidence, FurnitureEvidence::Run);
+    assert_close(header.coverage, 0.75);
+}
+
+#[test]
+fn run_lane_accepts_same_parity_contiguous_run() {
+    let owned: Vec<String> = (0..12)
+        .map(|index| {
+            let header = match index {
+                2 | 4 | 6 => "Recto Header".to_string(),
+                1 | 3 | 5 | 7 | 9 | 11 => "Verso Header".to_string(),
+                _ => unique_line("Front line", index),
+            };
+            format!("{header}\n{}", unique_line("Body", index))
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, FurnitureOptions::default().with_min_ratio(0.6));
+
+    let recto = pattern_for(&report, FurnitureBand::Header, 0, "recto header");
+    assert_eq!(recto.pages, vec![2, 4, 6]);
+    assert_eq!(recto.parity, FurnitureParity::Odd);
+    assert_eq!(recto.evidence, FurnitureEvidence::Run);
+    assert_close(recto.coverage, 0.25);
+
+    let verso = pattern_for(&report, FurnitureBand::Header, 0, "verso header");
+    assert_eq!(verso.pages, vec![1, 3, 5, 7, 9, 11]);
+    assert_eq!(verso.parity, FurnitureParity::Even);
+    assert_eq!(verso.evidence, FurnitureEvidence::Quorum);
+}
+
+#[test]
+fn mixed_line_endings_preserve_offsets_and_terminators() {
+    let owned = [
+        "Annual Report\nIntro alpha\nPage 1\n".to_string(),
+        "Annual Report\r\nIntro bravo\r\nPage 2\r\n".to_string(),
+        "Annual Report\rIntro charlie\rPage 3\r".to_string(),
+    ];
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.patterns.len(), 2);
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "annual report");
+    assert_eq!(header.pages, vec![0, 1, 2]);
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "page #");
+    assert_eq!(footer.pages, vec![0, 1, 2]);
+
+    for page_index in 0..3 {
+        let page_lines = lines_on_page(&report, page_index);
+        assert_eq!(page_lines.len(), 2);
+        let header_line = page_lines[0];
+        assert_eq!(header_line.line_index, 0);
+        assert_eq!(header_line.start, 0);
+        assert_eq!(header_line.end, 13);
+        assert_eq!(header_line.byte_start, 0);
+        assert_eq!(header_line.byte_end, 13);
+
+        let expected_footer_start = [26, 28, 28][page_index];
+        let footer_line = page_lines[1];
+        assert_eq!(footer_line.line_index, 2);
+        assert_eq!(footer_line.start, expected_footer_start);
+        assert_eq!(footer_line.end, expected_footer_start + 6);
+        assert_eq!(footer_line.byte_start, expected_footer_start);
+        assert_eq!(footer_line.byte_end, expected_footer_start + 6);
+    }
+
+    let both = strip(&report, &pages, FurnitureStripBand::Both).expect("strip succeeds");
+    assert_eq!(
+        both.pages,
+        vec![
+            Some("Intro alpha\n".to_string()),
+            Some("Intro bravo\r\n".to_string()),
+            Some("Intro charlie\r".to_string()),
+        ]
+    );
+
+    let headers = strip(&report, &pages, FurnitureStripBand::Header).expect("strip succeeds");
+    assert_eq!(
+        headers.pages,
+        vec![
+            Some("Intro alpha\nPage 1\n".to_string()),
+            Some("Intro bravo\r\nPage 2\r\n".to_string()),
+            Some("Intro charlie\rPage 3\r".to_string()),
+        ]
+    );
+
+    let footers = strip(&report, &pages, FurnitureStripBand::Footer).expect("strip succeeds");
+    assert_eq!(
+        footers.pages,
+        vec![
+            Some("Annual Report\nIntro alpha\n".to_string()),
+            Some("Annual Report\r\nIntro bravo\r\n".to_string()),
+            Some("Annual Report\rIntro charlie\r".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn non_bmp_content_offsets_match_unicode_scalars_and_bytes() {
+    let owned: Vec<String> = (0..3)
+        .map(|index| format!("Report 🚀 Title\nBody\nPage {}", index + 1))
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "report 🚀 title");
+    assert_eq!(header.pages, vec![0, 1, 2]);
+
+    for (page_index, &page) in pages.iter().enumerate() {
+        let page_lines = lines_on_page(&report, page_index);
+        let header_line = *page_lines[0];
+        assert_eq!(header_line.start, 0);
+        assert_eq!(header_line.end, 14);
+        assert_eq!(header_line.byte_end, 17);
+        let byte_slice = &page[header_line.byte_start..header_line.byte_end];
+        assert_eq!(byte_slice, "Report 🚀 Title");
+        let scalar_slice: String = page
+            .chars()
+            .skip(header_line.start)
+            .take(header_line.end - header_line.start)
+            .collect();
+        assert_eq!(scalar_slice, byte_slice);
+        let line_position = report
+            .lines
+            .iter()
+            .position(|line| *line == header_line)
+            .unwrap();
+        assert_eq!(
+            report.expected_line_text(line_position),
+            Some("Report 🚀 Title")
+        );
+
+        let footer_line = *page_lines.last().unwrap();
+        assert_eq!(footer_line.line_index, 2);
+        assert_eq!(footer_line.start, 20);
+        assert_eq!(footer_line.end, 26);
+        assert_eq!(
+            &page[footer_line.byte_start..footer_line.byte_end],
+            format!("Page {}", page_index + 1)
+        );
+    }
+}
+
+#[test]
+fn short_pages_split_head_and_tail_without_sharing_lines() {
+    let owned: Vec<String> = (0..4)
+        .map(|index| format!("Running Header\nPage {}", index + 1))
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.patterns.len(), 2);
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "running header");
+    assert_eq!(header.pages, vec![0, 1, 2, 3]);
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "page #");
+    assert_eq!(footer.pages, vec![0, 1, 2, 3]);
+    assert_eq!(report.lines.len(), 8);
+}
+
+#[test]
+fn one_line_pages_prefer_higher_coverage_then_header() {
+    // Equal initial coverage: both patterns cover four pages, and the shared
+    // one-line page belongs to the header by the header tie-break.
+    let owned: Vec<String> = (0..8)
+        .map(|index| match index {
+            0..=2 => format!(
+                "Shared Title\n{}\n{}",
+                unique_line("Body", index),
+                unique_line("Foot", index)
+            ),
+            3..=5 => format!(
+                "{}\n{} b\nShared Title",
+                unique_line("Body", index),
+                unique_line("Body", index)
+            ),
+            6 => "Shared Title".to_string(),
+            _ => format!(
+                "{}\n{} b\nShared Title",
+                unique_line("Body", 7),
+                unique_line("Body", 7)
+            ),
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, FurnitureOptions::default().with_min_ratio(0.4));
+
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "shared title");
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "shared title");
+    assert_eq!(header.pages, vec![0, 1, 2, 6]);
+    assert_eq!(footer.pages, vec![3, 4, 5, 7]);
+    let page_six = lines_on_page(&report, 6);
+    assert_eq!(page_six.len(), 1);
+    assert_eq!(page_six[0].band, FurnitureBand::Header);
+
+    // Higher coverage wins over the header tie-break: the footer pattern has
+    // five supporting pages against the header's four.
+    let owned: Vec<String> = (0..9)
+        .map(|index| match index {
+            0..=2 => format!(
+                "Shared Title\n{}\n{}",
+                unique_line("Body", index),
+                unique_line("Foot", index)
+            ),
+            3..=5 => format!(
+                "{}\n{} b\nShared Title",
+                unique_line("Body", index),
+                unique_line("Body", index)
+            ),
+            6 => "Shared Title".to_string(),
+            7 | 8 => format!(
+                "{}\n{} b\nShared Title",
+                unique_line("Body", index),
+                unique_line("Body", index)
+            ),
+            _ => unreachable!(),
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, FurnitureOptions::default().with_min_ratio(0.4));
+
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "shared title");
+    assert_eq!(footer.pages, vec![3, 4, 5, 6, 7, 8]);
+    let page_six = lines_on_page(&report, 6);
+    assert_eq!(page_six.len(), 1);
+    assert_eq!(page_six[0].band, FurnitureBand::Footer);
+}
+
+#[test]
+fn one_line_pages_never_seed_both_bands() {
+    let owned = [
+        "Only Line".to_string(),
+        "Only Line".to_string(),
+        "Only Line".to_string(),
+        "Only Line".to_string(),
+    ];
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.patterns.len(), 1);
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "only line");
+    assert_eq!(header.pages, vec![0, 1, 2, 3]);
+    assert!(
+        !report
+            .patterns
+            .iter()
+            .any(|pattern| pattern.band == FurnitureBand::Footer)
+    );
+}
+
+#[test]
+fn whitespace_only_lines_skip_edge_ranks_without_losing_physical_index() {
+    let owned: Vec<String> = (0..5)
+        .map(|index| {
+            format!(
+                "\n   \nRunning Header\n{}\nPage {}\n\n",
+                unique_line("Body paragraph", index),
+                index + 1
+            )
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.patterns.len(), 2);
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "running header");
+    assert_eq!(header.pages, vec![0, 1, 2, 3, 4]);
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "page #");
+    assert_eq!(footer.pages, vec![0, 1, 2, 3, 4]);
+
+    for page_index in 0..5 {
+        let page_lines = lines_on_page(&report, page_index);
+        assert_eq!(page_lines.len(), 2);
+        assert_eq!(page_lines[0].line_index, 2);
+        assert_eq!(page_lines[0].start, 5);
+        assert_eq!(page_lines[0].byte_start, 5);
+        assert_eq!(page_lines[1].line_index, 4);
+    }
+}
+
+#[test]
+fn empty_pages_stay_in_page_count_but_out_of_coverage_denominator() {
+    let owned = [
+        "Annual Header\nBody alpha\nPage 1".to_string(),
+        String::new(),
+        "Annual Header\nBody bravo\nPage 2".to_string(),
+        "   \n\t".to_string(),
+        "Annual Header\nBody charlie\nPage 4".to_string(),
+    ];
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.page_count, 5);
+    assert_eq!(report.non_empty_page_count, 3);
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "annual header");
+    assert_eq!(header.pages, vec![0, 2, 4]);
+    assert_close(header.coverage, 1.0);
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "page #");
+    assert_eq!(footer.pages, vec![0, 2, 4]);
+    assert_close(footer.coverage, 1.0);
+}
+
+#[test]
+fn short_documents_emit_no_patterns() {
+    let one_page = vec!["Running Header\nBody\nPage 1"];
+    let report = detect_page_furniture(&one_page, default_options());
+    assert_eq!(report.page_count, 1);
+    assert_eq!(report.non_empty_page_count, 1);
+    assert!(report.patterns.is_empty());
+    assert!(report.lines.is_empty());
+
+    let two_pages = vec![
+        "Running Header\nBody 0\nPage 1",
+        "Running Header\nBody 1\nPage 2",
+    ];
+    let report = detect_page_furniture(&two_pages, default_options());
+    assert_eq!(report.page_count, 2);
+    assert_eq!(report.non_empty_page_count, 2);
+    assert!(report.patterns.is_empty());
+    assert!(report.lines.is_empty());
+
+    let mostly_empty = vec!["Running Header\nPage 1", "", "Running Header\nPage 2"];
+    let report = detect_page_furniture(&mostly_empty, default_options());
+    assert_eq!(report.page_count, 3);
+    assert_eq!(report.non_empty_page_count, 2);
+    assert!(report.patterns.is_empty());
+    assert!(report.lines.is_empty());
+}
+
+#[test]
+fn rejects_financial_amounts_percentages_and_grouped_numbers() {
+    let cases: Vec<(&str, Vec<String>)> = vec![
+        (
+            "$",
+            (1..=4)
+                .map(|value| format!("{}\n${value}", unique_line("Invoice", value as usize - 1)))
+                .collect(),
+        ),
+        (
+            "€",
+            (1..=4)
+                .map(|value| format!("{}\n€{value}", unique_line("Invoice", value as usize - 1)))
+                .collect(),
+        ),
+        (
+            "£",
+            (1..=4)
+                .map(|value| format!("{}\n£{value}", unique_line("Invoice", value as usize - 1)))
+                .collect(),
+        ),
+        (
+            "¥",
+            (1..=4)
+                .map(|value| format!("{}\n¥{value}", unique_line("Invoice", value as usize - 1)))
+                .collect(),
+        ),
+        (
+            "%",
+            (1..=4)
+                .map(|value| format!("{}\n{value}%", unique_line("Invoice", value as usize - 1)))
+                .collect(),
+        ),
+        (
+            "decimal",
+            (1..=4)
+                .map(|value| format!("{}\n{value}.0", unique_line("Invoice", value as usize - 1)))
+                .collect(),
+        ),
+        (
+            "comma",
+            (1..=4)
+                .map(|value| {
+                    format!(
+                        "{}\n{value},000",
+                        unique_line("Invoice", value as usize - 1)
+                    )
+                })
+                .collect(),
+        ),
+        (
+            "money total",
+            (101..=104)
+                .map(|value| {
+                    format!(
+                        "{}\n${value}.00",
+                        unique_line("Invoice", value as usize - 101)
+                    )
+                })
+                .collect(),
+        ),
+    ];
+
+    for (name, owned) in cases {
+        let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let report = detect_page_furniture(&pages, default_options());
+        assert!(
+            report.patterns.is_empty(),
+            "case {name} falsely detected {:#?}",
+            report.patterns
+        );
+        assert!(report.lines.is_empty(), "case {name} matched lines");
+    }
+}
+
+#[test]
+fn rejects_numbered_outlines_and_single_number_headings() {
+    let outline_cases: Vec<Vec<String>> = vec![
+        (1..=4)
+            .map(|value| {
+                format!(
+                    "1.{value} Outline entry\n{}",
+                    unique_line("Body", value as usize - 1)
+                )
+            })
+            .collect(),
+        (1..=4)
+            .map(|value| {
+                format!(
+                    "{value}) Outline entry\n{}",
+                    unique_line("Body", value as usize - 1)
+                )
+            })
+            .collect(),
+        (1..=4)
+            .map(|value| {
+                format!(
+                    "{value}. Outline entry\n{}",
+                    unique_line("Body", value as usize - 1)
+                )
+            })
+            .collect(),
+    ];
+    for owned in outline_cases {
+        let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let report = detect_page_furniture(&pages, default_options());
+        assert!(
+            report.patterns.is_empty(),
+            "outline falsely detected {:#?}",
+            report.patterns
+        );
+    }
+
+    let headings = [
+        "Chapter", "Section", "Part", "Question", "Item", "Figure", "Table", "Note", "Appendix",
+        "Exhibit",
+    ];
+    for heading in headings {
+        let owned: Vec<String> = (1..=4)
+            .map(|value| {
+                format!(
+                    "{heading} {value}\n{}",
+                    unique_line("Body", value as usize - 1)
+                )
+            })
+            .collect();
+        let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let report = detect_page_furniture(&pages, default_options());
+        assert!(
+            report.patterns.is_empty(),
+            "heading {heading} falsely detected {:#?}",
+            report.patterns
+        );
+    }
+
+    for prefix in ["Chapter", "Chapter-", "Figure"] {
+        let owned: Vec<String> = (1..=4)
+            .map(|value| {
+                format!(
+                    "{prefix}{value}\n{}",
+                    unique_line("Body", value as usize - 1)
+                )
+            })
+            .collect();
+        let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let report = detect_page_furniture(&pages, default_options());
+        assert!(
+            report.patterns.is_empty(),
+            "attached heading prefix {prefix} falsely detected {:#?}",
+            report.patterns
+        );
+    }
+}
+
+#[test]
+fn accepts_multi_number_chapter_and_folio_header() {
+    let owned: Vec<String> = (14..=17)
+        .map(|folio| {
+            format!(
+                "Chapter 3 - {folio}\n{}",
+                unique_line("Body", folio as usize - 14)
+            )
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.patterns.len(), 1);
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "chapter # - #");
+    assert_eq!(header.fingerprint, FurnitureFingerprint::NumericTemplate);
+    assert_eq!(header.sample, "Chapter 3 - 14");
+    assert_eq!(header.pages, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn numeric_progression_rejects_bad_deltas_varying_slots_and_short_runs() {
+    let bad_deltas: Vec<String> = [1, 3, 5, 7]
+        .iter()
+        .enumerate()
+        .map(|(index, value)| format!("{}\nPage {value}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = bad_deltas.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    assert!(report.patterns.is_empty());
+
+    let varying_slots: Vec<String> = (1..=4)
+        .map(|value| {
+            format!(
+                "Chapter {value} - {value}\n{}",
+                unique_line("Body", value as usize - 1)
+            )
+        })
+        .collect();
+    let pages: Vec<&str> = varying_slots.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    assert!(report.patterns.is_empty());
+
+    let short_runs: Vec<String> = [1, 2, 1, 2]
+        .iter()
+        .enumerate()
+        .map(|(index, value)| format!("{}\nPage {value}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = short_runs.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, FurnitureOptions::default().with_min_pages(4));
+    assert!(report.patterns.is_empty());
+}
+
+#[test]
+fn bands_can_be_disabled_independently() {
+    let owned: Vec<String> = (1..=4)
+        .map(|value| {
+            let index = value as usize - 1;
+            format!(
+                "Running Header\n{}\n{}\n{}\nPage {value}",
+                unique_line("Alpha", index),
+                unique_line("Bravo", index),
+                unique_line("Charlie", index)
+            )
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let header_only =
+        detect_page_furniture(&pages, FurnitureOptions::default().with_footer_lines(0));
+    assert_eq!(header_only.patterns.len(), 1);
+    assert_eq!(header_only.patterns[0].band, FurnitureBand::Header);
+
+    let footer_only =
+        detect_page_furniture(&pages, FurnitureOptions::default().with_header_lines(0));
+    assert_eq!(footer_only.patterns.len(), 1);
+    assert_eq!(footer_only.patterns[0].band, FurnitureBand::Footer);
+
+    let neither = detect_page_furniture(
+        &pages,
+        FurnitureOptions::default()
+            .with_header_lines(0)
+            .with_footer_lines(0),
+    );
+    assert!(neither.patterns.is_empty());
+    assert!(neither.lines.is_empty());
+}
+
+#[test]
+fn rejects_punctuation_only_and_overlong_candidates() {
+    let punctuation: Vec<String> = (0..4)
+        .map(|index| format!("-----\n{}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = punctuation.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    assert!(report.patterns.is_empty());
+
+    let long_line = "A".repeat(257);
+    let overlong: Vec<String> = (0..4)
+        .map(|index| format!("{long_line}\n{}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = overlong.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    assert!(report.patterns.is_empty());
+
+    let boundary_line = "A".repeat(256);
+    let boundary: Vec<String> = (0..4)
+        .map(|index| format!("{boundary_line}\n{}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = boundary.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    assert_eq!(report.patterns.len(), 1);
+    assert_eq!(report.patterns[0].template.len(), 256);
+}
+
+#[test]
+fn repeated_mid_page_body_lines_are_peeled() {
+    let owned: Vec<String> = (0..5)
+        .map(|index| {
+            format!(
+                "Running Header\n{} discussion\nConfidential - internal use\n{}\nPage {}",
+                unique_line("Section", index),
+                unique_line("Details", index),
+                index + 1
+            )
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.patterns.len(), 2);
+    assert!(
+        !report
+            .patterns
+            .iter()
+            .any(|pattern| pattern.template.contains("confidential"))
+    );
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "running header");
+    assert_eq!(header.pages, vec![0, 1, 2, 3, 4]);
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "page #");
+    assert_eq!(footer.pages, vec![0, 1, 2, 3, 4]);
+
+    for page_index in 0..5 {
+        let page_lines = lines_on_page(&report, page_index);
+        assert_eq!(page_lines.len(), 2);
+        assert_eq!(page_lines[0].line_index, 0);
+        assert_eq!(page_lines[1].line_index, 4);
+    }
+}
+
+#[test]
+fn normalizer_strips_zero_width_and_folds_dashes_quotes() {
+    let zero_width = [
+        "Annual\u{00AD} Report",
+        "\u{FEFF}Annual Report",
+        "Annual\u{200B} Report",
+    ];
+    let owned: Vec<String> = zero_width
+        .iter()
+        .enumerate()
+        .map(|(index, header)| format!("{header}\n{}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "annual report");
+    assert_eq!(header.sample, "Annual\u{00AD} Report");
+    assert_eq!(header.pages, vec![0, 1, 2]);
+
+    let folded = [
+        "CEO’s   Quarterly\tReport\nBody alpha\nQ1 — Overview".to_string(),
+        "CEO's Quarterly Report\nBody bravo\nQ1 – Overview".to_string(),
+        "CEO’s Quarterly Report\nBody charlie\nQ1 - Overview".to_string(),
+    ];
+    let pages: Vec<&str> = folded.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "ceo's quarterly report");
+    assert_eq!(header.sample, "CEO’s   Quarterly\tReport");
+    assert_eq!(header.pages, vec![0, 1, 2]);
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "q1 - overview");
+    assert_eq!(footer.sample, "Q1 — Overview");
+    assert_eq!(footer.pages, vec![0, 1, 2]);
+}
+
+#[test]
+fn roman_folios_require_pagination_context_and_uniform_case() {
+    let four_values = ["i", "ii", "iii", "iv"];
+    let folio_cases: Vec<(&[&str], &str)> = vec![
+        (&["i", "ii", "iii", "iv"], "#"),
+        (&["- i -", "- ii -", "- iii -", "- iv -"], "- # -"),
+        (&["I", "II", "III", "IV"], "#"),
+        (&["Page i", "Page ii", "Page iii", "Page iv"], "page #"),
+        (&["p. i", "p. ii", "p. iii", "p. iv"], "p. #"),
+        (&["i of x", "ii of x", "iii of x", "iv of x"], "# of #"),
+    ];
+    for (scan_lines, expected_template) in folio_cases {
+        let owned: Vec<String> = (0..4)
+            .map(|index| format!("{}\n{}", unique_line("Body", index), scan_lines[index]))
+            .collect();
+        let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let report = detect_page_furniture(&pages, default_options());
+        let footer = pattern_for(&report, FurnitureBand::Footer, 0, expected_template);
+        assert_eq!(footer.fingerprint, FurnitureFingerprint::NumericTemplate);
+        assert_eq!(footer.pages, vec![0, 1, 2, 3]);
+        assert_eq!(footer.sample, scan_lines[0]);
+    }
+
+    let non_pagination: Vec<String> = four_values
+        .iter()
+        .enumerate()
+        .map(|(index, roman)| format!("{}\nVolume {roman}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = non_pagination.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    assert!(
+        report.patterns.is_empty(),
+        "Roman numerals outside pagination context falsely detected {:#?}",
+        report.patterns
+    );
+
+    let mixed_case: Vec<String> = ["I", "iI", "iIi", "iV"]
+        .iter()
+        .enumerate()
+        .map(|(index, roman)| format!("{}\n{roman}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = mixed_case.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    assert!(
+        report.patterns.is_empty(),
+        "mixed-case Roman numerals falsely detected {:#?}",
+        report.patterns
+    );
+}
+
+#[test]
+fn overflowing_numeric_runs_do_not_panic_or_detect() {
+    let owned: Vec<String> = (0..4)
+        .map(|index| {
+            format!(
+                "{}\nPage 99999999999999999999999999{index}",
+                unique_line("Body", index)
+            )
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    assert!(report.patterns.is_empty());
+    assert!(report.lines.is_empty());
+
+    let constant = "Page 18446744073709551616";
+    let owned: Vec<String> = (0..4)
+        .map(|index| format!("{}\n{constant}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    assert_eq!(report.patterns.len(), 1);
+    assert_eq!(report.patterns[0].fingerprint, FurnitureFingerprint::Exact);
+    assert_eq!(report.patterns[0].template, "page 18446744073709551616");
+}
+
+#[test]
+fn folios_at_u64_boundary_retain_valid_progression() {
+    let owned: Vec<String> = ((u64::MAX - 3)..=u64::MAX)
+        .enumerate()
+        .map(|(index, value)| format!("{}\nPage {value}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.patterns.len(), 1);
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "page #");
+    assert_eq!(footer.fingerprint, FurnitureFingerprint::NumericTemplate);
+    assert_eq!(footer.pages, vec![0, 1, 2, 3]);
+}
+
+fn band_includes(band: FurnitureStripBand, line_band: FurnitureBand) -> bool {
+    match band {
+        FurnitureStripBand::Both => true,
+        FurnitureStripBand::Header => line_band == FurnitureBand::Header,
+        FurnitureStripBand::Footer => line_band == FurnitureBand::Footer,
+    }
+}
+
+fn reference_strip(
+    pages: &[&str],
+    report: &FurnitureReport,
+    band: FurnitureStripBand,
+) -> Vec<Option<String>> {
+    let mut output: Vec<Option<String>> = vec![None; report.page_count];
+    for (page_index, &page) in pages.iter().enumerate() {
+        let mut selected: Vec<&crate::documents_impl::FurnitureLine> = report
+            .lines
+            .iter()
+            .filter(|line| line.page_index == page_index && band_includes(band, line.band))
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        selected.sort_by_key(|line| line.byte_start);
+        let bytes = page.as_bytes();
+        let mut chunks: Vec<&str> = Vec::new();
+        let mut cursor = page.len();
+        for line in selected.iter().rev() {
+            let removal_end = if line.byte_end < page.len() {
+                if bytes.get(line.byte_end) == Some(&b'\r')
+                    && bytes.get(line.byte_end + 1) == Some(&b'\n')
+                {
+                    line.byte_end + 2
+                } else if matches!(bytes.get(line.byte_end), Some(b'\r' | b'\n')) {
+                    line.byte_end + 1
+                } else {
+                    line.byte_end
+                }
+            } else {
+                line.byte_end
+            };
+            chunks.push(&page[removal_end..cursor]);
+            cursor = line.byte_start;
+        }
+        chunks.push(&page[..cursor]);
+        chunks.reverse();
+        output[page_index] = Some(chunks.concat());
+    }
+    output
+}
+
+fn strip_fixture() -> (Vec<String>, FurnitureReport) {
+    let owned = vec![
+        "Running Header\nBody alpha\nPage 1\n".to_string(),
+        "Running Header\nBody bravo only\n".to_string(),
+        "Running Header\nBody charlie\nPage 3\n".to_string(),
+        "Body delta\nBody delta detail\nPage 4\n".to_string(),
+        "Body echo only".to_string(),
+        "Body foxtrot\nBody foxtrot detail\nPage 6\n".to_string(),
+    ];
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    (owned, report)
+}
+
+#[test]
+fn strip_matches_reverse_slice_oracle_for_all_bands() {
+    let (owned, report) = strip_fixture();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    assert_eq!(report.patterns.len(), 2);
+    let header = pattern_for(&report, FurnitureBand::Header, 0, "running header");
+    assert_eq!(header.pages, vec![0, 1, 2]);
+    let footer = pattern_for(&report, FurnitureBand::Footer, 0, "page #");
+    assert_eq!(footer.pages, vec![0, 2, 3, 5]);
+
+    for band in [
+        FurnitureStripBand::Both,
+        FurnitureStripBand::Header,
+        FurnitureStripBand::Footer,
+    ] {
+        let expected = reference_strip(&pages, &report, band);
+        let actual = strip(&report, &pages, band).expect("strip succeeds");
+        assert_eq!(actual.pages, expected, "band {band:?} diverged from oracle");
+    }
+
+    let header_only = strip(&report, &pages, FurnitureStripBand::Header).unwrap();
+    assert!(header_only.pages[3].is_none());
+    assert!(header_only.pages[4].is_none());
+    assert!(header_only.pages[5].is_none());
+    assert_eq!(
+        header_only.pages[0],
+        Some("Body alpha\nPage 1\n".to_string())
+    );
+    assert_eq!(header_only.pages[1], Some("Body bravo only\n".to_string()));
+    assert_eq!(
+        header_only.pages[2],
+        Some("Body charlie\nPage 3\n".to_string())
+    );
+
+    let footer_only = strip(&report, &pages, FurnitureStripBand::Footer).unwrap();
+    assert!(footer_only.pages[1].is_none());
+    assert!(footer_only.pages[4].is_none());
+    assert_eq!(
+        footer_only.pages[0],
+        Some("Running Header\nBody alpha\n".to_string())
+    );
+    assert_eq!(
+        footer_only.pages[3],
+        Some("Body delta\nBody delta detail\n".to_string())
+    );
+}
+
+#[test]
+fn strip_leaves_untouched_pages_unallocated() {
+    let (owned, report) = strip_fixture();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let both = strip(&report, &pages, FurnitureStripBand::Both).unwrap();
+    assert!(both.pages[4].is_none());
+    assert!(both.pages[1].is_some());
+    assert!(both.pages[3].is_some());
+
+    let headers = strip(&report, &pages, FurnitureStripBand::Header).unwrap();
+    assert_eq!(
+        headers.pages.iter().filter(|page| page.is_none()).count(),
+        3
+    );
+}
+
+#[test]
+fn strip_fails_closed_on_mismatched_input() {
+    let (owned, report) = strip_fixture();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let short_pages = &pages[..2];
+    assert_eq!(
+        strip(&report, short_pages, FurnitureStripBand::Both),
+        Err(FurnitureError::PageCountMismatch {
+            expected: 6,
+            actual: 2,
+        })
+    );
+
+    let mut changed = owned.clone();
+    changed[0] = "Running HeadXX\nBody alpha\nPage 1\n".to_string();
+    let changed_pages: Vec<&str> = changed.iter().map(String::as_str).collect();
+    assert_eq!(
+        strip(&report, &changed_pages, FurnitureStripBand::Header),
+        Err(FurnitureError::LineContentMismatch {
+            page_index: 0,
+            line_index: 0,
+        })
+    );
+
+    let mut shortened = owned.clone();
+    shortened[0] = "R".to_string();
+    let shortened_pages: Vec<&str> = shortened.iter().map(String::as_str).collect();
+    assert_eq!(
+        strip(&report, &shortened_pages, FurnitureStripBand::Header),
+        Err(FurnitureError::SpanOutOfBounds {
+            page_index: 0,
+            line_index: 0,
+            byte_start: 0,
+            byte_end: 14,
+            page_bytes: 1,
+        })
+    );
+
+    let mut terminator_changed = owned.clone();
+    terminator_changed[0] = "Running Header\rBody alpha\nPage 1\n".to_string();
+    let terminator_pages: Vec<&str> = terminator_changed.iter().map(String::as_str).collect();
+    assert_eq!(
+        strip(&report, &terminator_pages, FurnitureStripBand::Header),
+        Err(FurnitureError::LineTerminatorMismatch {
+            page_index: 0,
+            line_index: 0,
+        })
+    );
+}
+
+#[test]
+fn strip_preserves_blank_lines_and_content_whitespace() {
+    let owned: Vec<String> = (0..3)
+        .map(|index| {
+            format!(
+                "\n  \n\tRunning Header  \n{}\n\nPage {}\n",
+                unique_line("Body", index),
+                index + 1
+            )
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.patterns.len(), 2);
+    let stripped = strip(&report, &pages, FurnitureStripBand::Both).unwrap();
+    assert_eq!(
+        stripped.pages,
+        vec![
+            Some("\n  \nBody alpha\n\n".to_string()),
+            Some("\n  \nBody bravo\n\n".to_string()),
+            Some("\n  \nBody charlie\n\n".to_string()),
+        ]
+    );
+    assert_eq!(
+        stripped.pages,
+        reference_strip(&pages, &report, FurnitureStripBand::Both)
+    );
+}
+
+#[test]
+fn report_is_deterministic_and_internally_consistent() {
+    let owned: Vec<String> = (0..6)
+        .map(|index| {
+            format!(
+                "Running Header\n{}\n\nPage {}\n",
+                unique_line("Body paragraph", index),
+                index + 1
+            )
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let first = detect_page_furniture(&pages, default_options());
+    let second = detect_page_furniture(&pages, default_options());
+    assert_eq!(first, second);
+
+    let mut previous_position = None;
+    for (line_position, line) in first.lines.iter().enumerate() {
+        let position = (line.page_index, line.line_index);
+        if let Some(previous) = previous_position {
+            assert!(position > previous, "lines out of order: {position:?}");
+        }
+        previous_position = Some(position);
+
+        let pattern = &first.patterns[line.pattern_index];
+        assert_eq!(pattern.band, line.band);
+        let page = pages[line.page_index];
+        let byte_slice = &page[line.byte_start..line.byte_end];
+        let scalar_slice: String = page
+            .chars()
+            .skip(line.start)
+            .take(line.end - line.start)
+            .collect();
+        assert_eq!(scalar_slice, byte_slice);
+        assert_eq!(first.expected_line_text(line_position), Some(byte_slice));
+    }
+
+    for pattern in &first.patterns {
+        let mut pages_for_pattern: Vec<usize> = first
+            .lines
+            .iter()
+            .filter(|line| {
+                line.pattern_index == first.patterns.iter().position(|p| p == pattern).unwrap()
+            })
+            .map(|line| line.page_index)
+            .collect();
+        pages_for_pattern.dedup();
+        assert_eq!(pattern.pages, pages_for_pattern);
+        assert!(pattern.pages.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_close(
+            pattern.coverage,
+            pattern.pages.len() as f64 / first.non_empty_page_count as f64,
+        );
+    }
+}
