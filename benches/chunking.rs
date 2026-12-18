@@ -4,7 +4,8 @@
 //! offsets, feeds `merkle_root`/`merkle_diff`'s dedup/incremental-sync
 //! use), plus the document-scale regression lane for
 //! `chunk_hierarchical` and the unit-count chunkers (`chunk_by_words`/
-//! `chunk_by_sentences`/`chunk_by_paragraphs`/`chunk_by_lines`), verifying
+//! `chunk_by_sentences`/`chunk_by_paragraphs`/`chunk_by_lines`), plus the
+//! section-aware `chunk_markdown` group over structured Markdown, verifying
 //! that per-call cost is dominated by the segmentation walks themselves
 //! rather than per-codepoint scratch allocations (`Vec<char>` / `HashSet`).
 //! The `chunk_by_segment` group also covers the line/paragraph-scan density
@@ -36,13 +37,14 @@
 // benches/search.rs and benches/diff.rs.
 mod common;
 
-use common::prose;
+use common::{PROSE_SENTENCE, prose};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
 use tors::chunk_budget_impl;
 use tors::chunk_by_segment_impl;
 use tors::chunk_hierarchical_impl;
 use tors::chunk_impl;
+use tors::chunk_markdown_impl;
 use tors::truncate_impl::Boundary;
 
 fn bench_chunk_text(c: &mut Criterion) {
@@ -318,6 +320,81 @@ fn bench_chunk_hierarchical(c: &mut Criterion) {
     group.finish();
 }
 
+/// A realistic structured Markdown corpus: each section carries an ATX
+/// heading, prose, a fenced code block, and a GFM pipe table, so the
+/// section-aware chunker exercises heading transitions, atomic blocks, and
+/// prose packing in one pass at document scale.
+fn markdown_sections(target_bytes: usize) -> String {
+    // Enough prose to split a section at the 2000-codepoint budget, so the
+    // overlap cell measures same-section snapping rather than only transitions.
+    let section = format!(
+        r#"## Deployment checklist
+
+Verify the service configuration before rolling out the new release. The
+health check endpoint should respond within the expected latency budget.
+{}
+
+### Command example
+
+```sh
+tors --version
+```
+
+| Check | Owner | Status |
+| --- | --- | --- |
+| Health probe | Platform | Ready |
+| Rollback plan | Release | Ready |
+
+"#,
+        PROSE_SENTENCE.repeat(12)
+    );
+    section.repeat((target_bytes / section.len()).max(1))
+}
+
+/// The section-aware Markdown lane: `chunk_markdown` over the structured
+/// Markdown corpus above at the document-scale sizes the other chunking
+/// groups use, with and without overlap, so heading transitions, atomic
+/// blocks, and overlap snapping stay tracked on the path it owns.
+fn bench_chunk_markdown(c: &mut Criterion) {
+    let mut group = c.benchmark_group("chunk_markdown");
+    for target_bytes in [1024 * 1024, 12 * 1024 * 1024] {
+        let text = markdown_sections(target_bytes);
+        let with_overlap = chunk_markdown_impl::chunk_markdown(&text, 2000, 200)
+            .expect("valid chunk_markdown budget");
+        assert!(
+            with_overlap
+                .windows(2)
+                .any(|pair| pair[1].start < pair[0].end),
+            "the structured corpus must emit overlapping spans in the overlap cell"
+        );
+        group.throughput(Throughput::Bytes(text.len() as u64));
+        if target_bytes == 12 * 1024 * 1024 {
+            group.sample_size(10);
+        }
+        group.bench_with_input(
+            BenchmarkId::new("structured_2000", format!("{}B", text.len())),
+            &text,
+            |bench, text| {
+                bench.iter(|| {
+                    chunk_markdown_impl::chunk_markdown(black_box(text), 2000, 0)
+                        .expect("valid chunk_markdown budget")
+                })
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("structured_2000_overlap_200", format!("{}B", text.len())),
+            &text,
+            |bench, text| {
+                bench.iter(|| {
+                    chunk_markdown_impl::chunk_markdown(black_box(text), 2000, 200)
+                        .expect("valid chunk_markdown budget")
+                })
+            },
+        );
+    }
+    group.finish();
+}
+
 /// The token-budget chunking group: `chunk_to_budget` (the callback
 /// spelling's packing core, driven here by a Rust-side counter closure
 /// (the same span-per-measurement shape the pyo3 binding drives with a
@@ -369,6 +446,7 @@ criterion_group!(
     bench_chunk_text,
     bench_chunk_cdc,
     bench_chunk_hierarchical,
+    bench_chunk_markdown,
     bench_chunk_budget
 );
 criterion_main!(benches);

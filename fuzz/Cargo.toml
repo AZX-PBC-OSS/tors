@@ -153,6 +153,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "chunk_markdown"
+path = "fuzz_targets/chunk_markdown.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "normalize"
 path = "fuzz_targets/normalize.rs"
 test = false
