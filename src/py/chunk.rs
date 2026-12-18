@@ -11,10 +11,10 @@ use crate::chunk_markdown_impl::{self, PythonChunkMarkdown};
 use crate::chunk_quality_impl;
 use crate::parse_boundary;
 use crate::py::_borrow::{
-    MAX_QUALITY_SPANS, bounded_str_list, bounded_str_list_capped, convert_str_arg, extract_index,
-    validate_count_overlap,
+    MAX_QUALITY_SPANS, bounded_str_list, bounded_str_list_capped, convert_str_arg,
+    extract_chunk_budget, validate_count_overlap, validate_overlap_below_count,
 };
-use crate::py::{ChunkedYield, eager_iter_class, new_untracked_list, track_filled_list};
+use crate::py::{build_list_chunked, eager_iter_class};
 
 /// `tors.chunk_cdc(data: bytes, *, min_size=4096, avg_size=16384,
 /// max_size=65534) -> list[tuple[int, int]]`: FastCDC 2020 content-defined
@@ -556,38 +556,17 @@ pub fn chunk_hierarchical(
     }))
 }
 
-/// Extract one chunking budget argument through the shared `__index__` protocol
-/// (`bool` rejected, int-likes accepted), then enforce its floor. Values past
-/// `usize::MAX` map to `ValueError`, matching the crate's size-argument
-/// convention.
-fn extract_budget(obj: &Bound<'_, PyAny>, name: &str, minimum: usize) -> PyResult<usize> {
-    let index = extract_index(obj, name)?;
-    if index.lt(minimum)? {
-        // Format the offending value only when it fits an i64: calling
-        // str() on an arbitrarily huge negative int would hit CPython's
-        // integer-string digit limit and replace this diagnostic.
-        let message = match index.extract::<i64>() {
-            Ok(value) => format!("{name} must be >= {minimum}, got {value}"),
-            Err(_) => format!("{name} must be >= {minimum}"),
-        };
-        return Err(PyValueError::new_err(message));
-    }
-    index
-        .extract::<usize>()
-        .map_err(|_| PyValueError::new_err(format!("{name} is out of range")))
-}
-
 fn extract_max_chars(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
-    extract_budget(obj, "max_chars", 1)
+    extract_chunk_budget(obj, "max_chars", 1)
 }
 
 fn extract_overlap(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
-    extract_budget(obj, "overlap", 0)
+    extract_chunk_budget(obj, "overlap", 0)
 }
 
 /// Marshal the core's chunks as offset-only dicts: interned keys, one cached
 /// Python string per unique heading title, one cached tuple per section path,
-/// and chunked GIL-yielding fills through the crate's shared cadence.
+/// and chunked GIL-yielding fills through [`build_list_chunked`].
 fn marshal_chunks(py: Python<'_>, output: PythonChunkMarkdown) -> PyResult<Py<PyList>> {
     let PythonChunkMarkdown {
         chunks,
@@ -597,16 +576,14 @@ fn marshal_chunks(py: Python<'_>, output: PythonChunkMarkdown) -> PyResult<Py<Py
     if chunks.is_empty() {
         return Ok(PyList::empty(py).unbind());
     }
-    let list = new_untracked_list(py, chunks.len())?;
     let start_key = intern!(py, "start");
     let end_key = intern!(py, "end");
     let section_path_key = intern!(py, "section_path");
-    let mut cadence = ChunkedYield::over(chunks.len());
     let mut title_strings: Vec<Option<Py<PyString>>> = titles.iter().map(|_| None).collect();
     let mut section_tuples: Vec<Option<Py<PyTuple>>> =
         section_title_ids.iter().map(|_| None).collect();
-    for (index, chunk) in chunks.iter().enumerate() {
-        cadence.at(py, index);
+    build_list_chunked(py, chunks.len(), |py, index| {
+        let chunk = &chunks[index];
         let section_id = chunk.section_id;
         let section_tuple =
             if let Some(cached) = section_tuples.get(section_id).and_then(Option::as_ref) {
@@ -643,10 +620,8 @@ fn marshal_chunks(py: Python<'_>, output: PythonChunkMarkdown) -> PyResult<Py<Py
         dict.set_item(start_key, chunk.start)?;
         dict.set_item(end_key, chunk.end)?;
         dict.set_item(section_path_key, &section_tuple)?;
-        list.set_item(index, dict)?;
-    }
-    track_filled_list(&list);
-    Ok(list.unbind())
+        Ok(dict.into_any())
+    })
 }
 
 /// `tors.chunk_markdown(text, max_chars, *, overlap=0) -> list[MarkdownChunk]`:
@@ -683,11 +658,7 @@ pub fn chunk_markdown(
     #[pyo3(from_py_with = extract_max_chars)] max_chars: usize,
     #[pyo3(from_py_with = extract_overlap)] overlap: usize,
 ) -> PyResult<Py<PyList>> {
-    if overlap >= max_chars {
-        return Err(PyValueError::new_err(format!(
-            "overlap must be < max_chars, got overlap={overlap}, max_chars={max_chars}"
-        )));
-    }
+    validate_overlap_below_count("max_chars", max_chars, overlap)?;
     let output = py
         .detach(|| chunk_markdown_impl::chunk_markdown_for_python(text, max_chars, overlap))
         .map_err(|err| PyValueError::new_err(err.to_string()))?;

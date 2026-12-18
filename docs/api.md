@@ -9153,9 +9153,10 @@ form from a closed two-value set:
   and raises the same refusals `canonical_json_jcs` does (see its section
   below): `ValueError` for NaN/infinity, unsafe integers, and duplicate
   key names, `TypeError` for non-str dict keys and unsupported value
-  types, `UnicodeEncodeError` for lone surrogates. The subclass-hook,
-  protocol-nesting, and GIL-model paragraphs below describe the shared
-  walk and hold for both specs; the paragraphs about `json.dumps` parity
+  types, `UnicodeEncodeError` for lone surrogates. The subclass-hook and
+  protocol-nesting paragraphs below describe the shared walk and hold for
+  both specs; the GIL model for `spec="jcs"` is documented under
+  `canonical_json_jcs` below. The paragraphs about `json.dumps` parity
   (dict-key coercion and sort order, the escape table, float repr, int
   precision, delegated sorts) are `spec="python"` lanes.
 

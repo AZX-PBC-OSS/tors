@@ -13,11 +13,14 @@
 //! marshalling passes that yield the GIL), `yield_gil` (the shared GIL handoff
 //! used by those passes and by the callback loop in `chunk_budget.rs`),
 //! `ChunkedYield` (the shared ~7ms / 4,096-item release cadence behind
-//! `slice_to_list` and `unfold_spans`; `chunk_budget.rs` intentionally keeps
-//! its own switch-interval cadence for Python callbacks), `slice_to_list`
-//! (the shared chunked list marshalling behind `FoldedText.origins`,
-//! `FoldedText.origin_ends`, `CompiledRegex.find_spans`,
-//! `grapheme_bounds`, and `word_bounds`), `object_walk` (the resource
+//! `build_list_chunked` and `unfold_spans`; `chunk_budget.rs` intentionally
+//! keeps its own switch-interval cadence for Python callbacks),
+//! `build_list_chunked` (the shared untracked-allocate, chunked-fill, re-track
+//! list builder behind `slice_to_list` and `chunk_markdown`), `slice_to_list`
+//! (the typed slice wrapper over `build_list_chunked` behind
+//! `FoldedText.origins`, `FoldedText.origin_ends`, tuple-only `unfold_spans`,
+//! `CompiledRegex.find_spans`, `grapheme_bounds`, `word_bounds`, and
+//! `fuzzy_align_tokens`'s operation list), `object_walk` (the resource
 //! bounds, cycle markers, and subclass-pull helpers the two canonicalizing
 //! object walks share: `canon`'s and `jcs`'s), and the
 //! `eager_iter_class!` macro (the shared
@@ -248,7 +251,7 @@ impl SliceListItem for (usize, usize) {
 /// [`track_filled_list`]. On any error or unwind the list is dropped while
 /// still untracked, and its dealloc untracks again (idempotent) and releases
 /// every slot, which is NULL-safe.
-pub(crate) fn new_untracked_list<'py>(py: Python<'py>, len: usize) -> PyResult<Bound<'py, PyList>> {
+fn new_untracked_list<'py>(py: Python<'py>, len: usize) -> PyResult<Bound<'py, PyList>> {
     let len = pyo3::ffi::Py_ssize_t::try_from(len)
         .map_err(|_| PyOverflowError::new_err("more items than a Python list can hold"))?;
     #[expect(
@@ -274,7 +277,7 @@ pub(crate) fn new_untracked_list<'py>(py: Python<'py>, len: usize) -> PyResult<B
 
 /// Re-expose a list created by [`new_untracked_list`] to the cyclic GC once
 /// every slot holds a valid object.
-pub(crate) fn track_filled_list(list: &Bound<'_, PyList>) {
+fn track_filled_list(list: &Bound<'_, PyList>) {
     // SAFETY: every slot 0..len now holds a valid object the list owns, so the
     // list is safe to expose to the cyclic GC again. Tracking it once is the
     // inverse of the untrack in `new_untracked_list`; nothing else tracked it
@@ -288,10 +291,43 @@ pub(crate) fn track_filled_list(list: &Bound<'_, PyList>) {
     }
 }
 
+/// Allocate and fill a Python list of `len` items built by `make_item`,
+/// releasing the GIL once per `GIL_YIELD_INTERVAL` (checked every
+/// `GIL_YIELD_CHUNK` items) on large lists and holding it released for
+/// `GIL_YIELD_DWELL`.
+///
+/// Owns the full cyclic-GC safety protocol in one place: the list is allocated
+/// once at its final size through `new_untracked_list` so neither a GC triggered
+/// by item construction nor another thread running `gc.get_objects()` across a
+/// yield can observe NULL slots, and `track_filled_list` runs only after every
+/// slot `0..len` holds a real object. If `make_item` or `set_item` returns an
+/// error, the list drops while still untracked (whose dealloc handles NULL
+/// slots safely).
+pub(crate) fn build_list_chunked<'py, F>(
+    py: Python<'py>,
+    len: usize,
+    mut make_item: F,
+) -> PyResult<Py<PyList>>
+where
+    F: FnMut(Python<'py>, usize) -> PyResult<Bound<'py, PyAny>>,
+{
+    if len == 0 {
+        return Ok(PyList::empty(py).unbind());
+    }
+    let list = new_untracked_list(py, len)?;
+    // No clock read and no detach at all for lists of one chunk or less.
+    let mut cadence = ChunkedYield::over(len);
+    for index in 0..len {
+        cadence.at(py, index);
+        let item = make_item(py, index)?;
+        list.set_item(index, item)?;
+    }
+    track_filled_list(&list);
+    Ok(list.unbind())
+}
+
 /// Marshal a slice of copyable Python-convertible items as a fresh Python
-/// list of exactly `items.len()` entries, releasing the GIL once per
-/// `GIL_YIELD_INTERVAL` (checked every `GIL_YIELD_CHUNK` items) on large
-/// lists and holding it released for `GIL_YIELD_DWELL`.
+/// list of exactly `items.len()` entries through [`build_list_chunked`].
 ///
 /// Shared by `FoldedText.origins`, `FoldedText.origin_ends`, tuple-only
 /// `unfold_spans`, `CompiledRegex.find_spans`, `grapheme_bounds`,
@@ -303,9 +339,6 @@ pub(crate) fn track_filled_list(list: &Bound<'_, PyList>) {
 /// empty slice returns before the sized allocation and fill loop. `sentence_bounds` keeps its
 /// plain `Vec` marshalling: sentences are far sparser than the families above,
 /// so its O(sentences) residue is proportionally smaller.
-///
-/// GC contract: the list comes from [`new_untracked_list`] and is re-tracked by
-/// [`track_filled_list`] only after every slot holds a real object.
 pub(crate) fn slice_to_list<'py, T>(py: Python<'py>, items: &[T]) -> PyResult<Py<PyList>>
 where
     T: SliceListItem,
@@ -313,17 +346,10 @@ where
     if items.is_empty() {
         return Ok(PyList::empty(py).unbind());
     }
-    let list = new_untracked_list(py, items.len())?;
-    // No clock read and no detach at all for lists of one chunk or less.
-    let mut cadence = ChunkedYield::over(items.len());
     let mut state = T::init_state();
-    for (index, &item) in items.iter().enumerate() {
-        cadence.at(py, index);
-        let py_item = item.into_list_item(py, items.get(index + 1).copied(), &mut state)?;
-        list.set_item(index, py_item)?;
-    }
-    track_filled_list(&list);
-    Ok(list.unbind())
+    build_list_chunked(py, items.len(), |py, index| {
+        items[index].into_list_item(py, items.get(index + 1).copied(), &mut state)
+    })
 }
 
 pub mod bm25;

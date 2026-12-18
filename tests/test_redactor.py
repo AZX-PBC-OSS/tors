@@ -6542,6 +6542,125 @@ _REDACTOR_PARITY_OPTIONS = (
     "default_replace",
 )
 
+_REDACTOR_PARITY_TOP_LEVEL_KEYS = frozenset({"comment", "cases", "refusals"})
+
+_REDACTOR_PARITY_CASE_KEYS = frozenset(
+    {
+        "name",
+        "rules",
+        "text",
+        *_REDACTOR_PARITY_OPTIONS,
+        "fold_mode",
+        "scrub",
+        "contains",
+        "spans",
+        "labels",
+        "report_counts",
+        "scrub_folded",
+        "contains_folded",
+        "spans_folded",
+        "labels_folded",
+        "runtime_error",
+        "report_error",
+    }
+)
+
+_REDACTOR_PARITY_REFUSAL_KEYS = frozenset(
+    {"name", "rules", "refusal_code", *_REDACTOR_PARITY_OPTIONS}
+)
+
+_REDACTOR_PARITY_FOLDED_DEPENDENT_KEYS = frozenset(
+    {"contains_folded", "spans_folded", "labels_folded"}
+)
+
+
+def _validate_redactor_parity_matrix(matrix: dict[str, Any]) -> None:
+    top_keys = set(matrix.keys())
+    unknown_top = sorted(top_keys - _REDACTOR_PARITY_TOP_LEVEL_KEYS)
+    assert not unknown_top, f"parity matrix has unknown top-level keys: {unknown_top}"
+    missing_top = sorted(_REDACTOR_PARITY_TOP_LEVEL_KEYS - top_keys)
+    assert not missing_top, f"parity matrix is missing top-level keys: {missing_top}"
+
+    for case in matrix["cases"]:
+        name = case.get("name", "<unnamed>")
+        unknown = sorted(set(case.keys()) - _REDACTOR_PARITY_CASE_KEYS)
+        assert not unknown, f"parity case {name!r} has unknown keys: {unknown}"
+        if "scrub_folded" not in case:
+            orphaned = sorted(set(case.keys()) & _REDACTOR_PARITY_FOLDED_DEPENDENT_KEYS)
+            assert not orphaned, (
+                f"parity case {name!r} has orphaned folded keys without scrub_folded: {orphaned}"
+            )
+        if "report_counts" in case:
+            assert "spans" in case, (
+                f"parity case {name!r} has orphaned key 'report_counts' without 'spans'"
+            )
+
+    for refusal in matrix["refusals"]:
+        name = refusal.get("name", "<unnamed>")
+        unknown = sorted(set(refusal.keys()) - _REDACTOR_PARITY_REFUSAL_KEYS)
+        assert not unknown, f"parity refusal {name!r} has unknown keys: {unknown}"
+
+
+def test_cross_surface_parity_matrix_schema_is_strict() -> None:
+    _validate_redactor_parity_matrix(REDACTOR_RULE_PARITY)
+
+    with pytest.raises(AssertionError, match="extra_top"):
+        _validate_redactor_parity_matrix(
+            {"comment": "", "cases": [], "refusals": [], "extra_top": True}
+        )
+    with pytest.raises(AssertionError, match=r"typo-case.*scurb"):
+        _validate_redactor_parity_matrix(
+            {
+                "comment": "",
+                "cases": [
+                    {"name": "typo-case", "rules": [], "text": "x", "scrub": "x", "scurb": "x"}
+                ],
+                "refusals": [],
+            }
+        )
+    with pytest.raises(AssertionError, match=r"typo-refusal.*refusal_cod"):
+        _validate_redactor_parity_matrix(
+            {
+                "comment": "",
+                "cases": [],
+                "refusals": [
+                    {"name": "typo-refusal", "rules": [], "refusal_cod": "invalid_spec"}
+                ],
+            }
+        )
+    with pytest.raises(AssertionError, match=r"orphan-folded.*spans_folded"):
+        _validate_redactor_parity_matrix(
+            {
+                "comment": "",
+                "cases": [
+                    {
+                        "name": "orphan-folded",
+                        "rules": [],
+                        "text": "x",
+                        "scrub": "x",
+                        "spans_folded": [],
+                    }
+                ],
+                "refusals": [],
+            }
+        )
+    with pytest.raises(AssertionError, match=r"orphan-counts.*report_counts"):
+        _validate_redactor_parity_matrix(
+            {
+                "comment": "",
+                "cases": [
+                    {
+                        "name": "orphan-counts",
+                        "rules": [],
+                        "text": "x",
+                        "scrub": "x",
+                        "report_counts": {},
+                    }
+                ],
+                "refusals": [],
+            }
+        )
+
 
 def _redactor_parity_options(case: dict) -> dict:
     return {key: case[key] for key in _REDACTOR_PARITY_OPTIONS if key in case}

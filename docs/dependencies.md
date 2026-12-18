@@ -139,13 +139,12 @@ rows remain non-optional within the host-only test/bench dependency table.
   dependencies, `no_std`, and `Apache-2.0 OR BSL-1.0` (Apache-2.0 branch
   elected), whereas plain `ryu` and `zmij` use non-ECMAScript float
   formatting. Full JCS serializer crates were rejected for the emitter
-  itself: `serde_json_canonicalizer` recurses on the call stack, emits
-  `null` for nested `NaN`, silently rounds large integers, and collapses
-  duplicate keys via `BTreeSet`; `serde_jcs` inherits Serde recursion and
-  permits lossy integers; and `canon-json` does not match the iterative,
-  fail-closed value-tree contract. `src/jcs_impl.rs` owns the iterative
-  framing while delegating ECMA-262 number formatting to `ryu-js`, SHA-256
-  streaming to `sha2`, and hex encoding to `const_hex`.
+  itself: `serde_json_canonicalizer` recurses on the call stack and silently
+  rounds integers outside the IEEE 754 safe range; `serde_jcs` inherits Serde
+  recursion and permits lossy integers; and `canon-json` does not match the
+  iterative, fail-closed value-tree contract. `src/jcs_impl.rs` owns the
+  iterative framing while delegating ECMA-262 number formatting to `ryu-js`,
+  SHA-256 streaming to `sha2`, and hex encoding to `const_hex`.
 
 - `url` rule scanner (`src/url_scan_impl.rs`): built directly over `memchr::memmem`
   and `std::net` with zero added crates. The closest ecosystem autolinker

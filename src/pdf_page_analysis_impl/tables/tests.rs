@@ -1841,3 +1841,312 @@ fn a_six_row_non_numeric_metadata_block_delegates_to_whole_page_two_column_rules
         "whole-page two-column fallback preserves both columns in reading order"
     );
 }
+
+/// Build a deterministic single-page Letter `%PDF-1.4` document using 10 pt
+/// Helvetica from positioned `(x, y, text)` entries.
+fn single_page_pdf(entries: &[(f32, f32, &str)]) -> Vec<u8> {
+    let mut stream = String::new();
+    for &(x, y, text) in entries {
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        stream.push_str(&format!("BT /F1 10 Tf {x} {y} Td ({escaped}) Tj ET\n"));
+    }
+    let content_obj = format!(
+        "<< /Length {} >>\nstream\n{}endstream",
+        stream.len(),
+        stream
+    );
+    let objects: [&[u8]; 5] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> \
+          /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        content_obj.as_bytes(),
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    for (number, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", number + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_at = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in &offsets[1..] {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[test]
+fn outer_margin_numeric_rail_on_full_measure_prose_is_not_a_table() {
+    use crate::pdf_impl::{
+        PdfTextLayout, PdfTextOptions, page_layout_with_analysis, page_text_with_options,
+    };
+
+    let prose =
+        "The quarterly engineering review covers every reported item today without exception";
+    let mut entries = Vec::new();
+    for row in 0..8 {
+        let y = 720.0 - 14.0 * row as f32;
+        entries.push((50.0, y, prose));
+        entries.push((570.0, y, "1,250"));
+    }
+    let pdf = single_page_pdf(&entries);
+
+    let analyzed = page_layout_with_analysis(pdf.clone(), None, None, "pdf")
+        .expect("page layout analyzes")
+        .remove(0);
+    let columns = analyzed
+        .columns
+        .expect("full-measure prose with an outer-margin rail has a verified layout");
+    assert_eq!(columns.column_count, 1);
+    assert_eq!(columns.left_line_count, 8);
+
+    let visual =
+        page_text_with_options(pdf, None, None, PdfTextOptions::new(PdfTextLayout::Visual))
+            .expect("visual text extracts")
+            .remove(0);
+    let expected_line = format!("{prose} 1,250");
+    assert_eq!(
+        visual,
+        [expected_line.as_str(); 8].join("\n"),
+        "full-measure prose beside a numeric rail stays one block with no record breaks"
+    );
+}
+
+#[test]
+fn left_margin_date_column_keeps_the_verified_single_column_layout() {
+    use crate::pdf_impl::{
+        PdfTextLayout, PdfTextOptions, page_layout_with_analysis, page_text_with_options,
+    };
+
+    let dates = [
+        "2024-01-01",
+        "2024-01-02",
+        "2024-01-03",
+        "2024-01-04",
+        "2024-01-05",
+        "2024-01-06",
+        "2024-01-07",
+        "2024-01-08",
+    ];
+    let prose = "The quarterly engineering review covers every reported item now";
+    let mut entries = Vec::new();
+    for (row, &date) in dates.iter().enumerate() {
+        let y = 720.0 - 14.0 * row as f32;
+        entries.push((50.0, y, date));
+        entries.push((130.0, y, prose));
+    }
+    let pdf = single_page_pdf(&entries);
+
+    let analyzed = page_layout_with_analysis(pdf.clone(), None, None, "pdf")
+        .expect("page layout analyzes")
+        .remove(0);
+    let columns = analyzed
+        .columns
+        .expect("left-margin date rail beside prose keeps a verified single-column layout");
+    assert_eq!(columns.column_count, 1);
+    assert_eq!(columns.left_line_count, 8);
+
+    let visual =
+        page_text_with_options(pdf, None, None, PdfTextOptions::new(PdfTextLayout::Visual))
+            .expect("visual text extracts")
+            .remove(0);
+    let expected = dates
+        .iter()
+        .map(|date| format!("{date} {prose}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(visual, expected);
+}
+
+#[test]
+fn wide_wrapped_continuation_stays_with_its_own_record() {
+    use crate::pdf_impl::{
+        PdfTextLayout, PdfTextOptions, page_layout_with_analysis, page_text_with_options,
+    };
+
+    let continuation = "A very long continuation line that runs far across the page";
+
+    // Three-column wrapped table: row 0 carries a short key whose wrapped
+    // continuation widens column 0 by more than half the corridor without
+    // colliding with column 1. The band must stay unified so record 0 keeps
+    // its own continuation instead of handing it to record 1.
+    let descriptions = [
+        "Key number 0 quarterly engineering item",
+        "Key number 1 quarterly engineering item",
+        "Key number 2 quarterly engineering item",
+        "Key number 3 quarterly engineering item",
+        "Key number 4 quarterly engineering item",
+        "Key number 5 quarterly engineering item",
+    ];
+    let mut three_col_entries: Vec<(f32, f32, &str)> = vec![
+        (50.0, 720.0, "Short key"),
+        (360.0, 720.0, "100"),
+        (500.0, 720.0, "$1,000"),
+        (50.0, 706.0, continuation),
+    ];
+    for (i, &desc) in descriptions.iter().enumerate() {
+        let y = 692.0 - 14.0 * i as f32;
+        three_col_entries.push((50.0, y, desc));
+        three_col_entries.push((360.0, y, "300"));
+        three_col_entries.push((500.0, y, "$3,000"));
+    }
+    let three_col_pdf = single_page_pdf(&three_col_entries);
+    let analyzed = page_layout_with_analysis(three_col_pdf.clone(), None, None, "pdf")
+        .expect("three-column PDF analyzes")
+        .remove(0);
+    let columns = analyzed
+        .columns
+        .expect("three-column wrapped table verifies cleanly");
+    assert_eq!(columns.column_count, 1);
+    assert_eq!(columns.left_line_count, 8);
+    let visual = page_text_with_options(
+        three_col_pdf,
+        None,
+        None,
+        PdfTextOptions::new(PdfTextLayout::Visual),
+    )
+    .expect("three-column visual text extracts")
+    .remove(0);
+    assert!(
+        visual.starts_with(&format!(
+            "Short key\n{continuation} 100 $1,000\n\n{} 300 $3,000",
+            descriptions[0]
+        )),
+        "wide continuation must stay attached to Short key's record: {visual:?}"
+    );
+
+    // Two-column wrapped table: Short key | $1,000 followed by the wide
+    // continuation and six Key number i | $3,000 rows must stay one unified
+    // band with no bogus blank line after Short key $1,000.
+    let short_keys = [
+        "Key number 0",
+        "Key number 1",
+        "Key number 2",
+        "Key number 3",
+        "Key number 4",
+        "Key number 5",
+    ];
+    let mut two_col_entries: Vec<(f32, f32, &str)> = vec![
+        (50.0, 720.0, "Short key"),
+        (500.0, 720.0, "$1,000"),
+        (50.0, 706.0, continuation),
+    ];
+    for (i, &key) in short_keys.iter().enumerate() {
+        let y = 692.0 - 14.0 * i as f32;
+        two_col_entries.push((50.0, y, key));
+        two_col_entries.push((500.0, y, "$3,000"));
+    }
+    let two_col_pdf = single_page_pdf(&two_col_entries);
+    let two_col_analyzed = page_layout_with_analysis(two_col_pdf.clone(), None, None, "pdf")
+        .expect("two-column PDF analyzes")
+        .remove(0);
+    let two_col_columns = two_col_analyzed
+        .columns
+        .expect("two-column wrapped table verifies cleanly");
+    assert_eq!(two_col_columns.column_count, 1);
+    assert_eq!(two_col_columns.left_line_count, 8);
+    let two_col_visual = page_text_with_options(
+        two_col_pdf,
+        None,
+        None,
+        PdfTextOptions::new(PdfTextLayout::Visual),
+    )
+    .expect("two-column visual text extracts")
+    .remove(0);
+    assert!(
+        !two_col_visual.contains("Short key $1,000\n\n"),
+        "wide continuation must not split row 0 into a separate block: {two_col_visual:?}"
+    );
+    assert!(
+        two_col_visual.starts_with(&format!(
+            "Short key $1,000\n{continuation}\nKey number 0 $3,000"
+        )),
+        "two-column wrapped table keeps row 0 and its continuation together: {two_col_visual:?}"
+    );
+}
+
+#[test]
+fn single_row_shaped_band_reads_inline_without_flagging_a_table() {
+    use crate::pdf_impl::{
+        PdfTextLayout, PdfTextOptions, page_layout_with_analysis, page_text_with_options,
+    };
+
+    // Case 1: A single-row shaped summary line above a multi-row wrapped table
+    // reads inline rather than declining as an unplaced fragment.
+    let table_entries: Vec<(f32, f32, &str)> = vec![
+        (50.0, 750.0, "Quarterly capital works summary"),
+        (450.0, 750.0, "$747,000"),
+        (50.0, 700.0, DESC_A),
+        (360.0, 700.0, "12,500"),
+        (450.0, 700.0, "$450,000"),
+        (50.0, 686.0, DESC_B),
+        (50.0, 672.0, DESC_C),
+        (360.0, 672.0, "3,200"),
+        (450.0, 672.0, "$180,000"),
+        (50.0, 658.0, DESC_D),
+        (360.0, 658.0, "1,800"),
+        (450.0, 658.0, "$96,000"),
+        (50.0, 644.0, DESC_E),
+        (360.0, 644.0, "900"),
+        (450.0, 644.0, "$9,000"),
+        (50.0, 630.0, DESC_F),
+        (360.0, 630.0, "2,400"),
+        (450.0, 630.0, "$12,000"),
+    ];
+    let table_pdf = single_page_pdf(&table_entries);
+    let table_analyzed = page_layout_with_analysis(table_pdf.clone(), None, None, "pdf")
+        .expect("table PDF analyzes")
+        .remove(0);
+    let table_columns = table_analyzed
+        .columns
+        .expect("a one-row shaped line above a table must not cause a spurious decline");
+    assert_eq!(table_columns.column_count, 1);
+    let table_visual = page_text_with_options(
+        table_pdf,
+        None,
+        None,
+        PdfTextOptions::new(PdfTextLayout::Visual),
+    )
+    .expect("table visual text extracts")
+    .remove(0);
+    assert!(
+        table_visual.starts_with(
+            "Quarterly capital works summary $747,000\n\n\
+             HVAC Rooftop Unit Replacement and\n\
+             Controls Upgrade (Phase 2) 12,500 $450,000"
+        ),
+        "inline summary row precedes the reconstructed wrapped table: {table_visual:?}"
+    );
+
+    // Case 2: A single-row shaped line above a two-column article containing a
+    // one-line paragraph fragment must not set the page-level table flag (which
+    // would trigger `table && fragment -> Decline`).
+    let mut article_spans = vec![
+        run("Quarterly summary for division alpha", 50.0, 756.0, 190.0),
+        run("$747,000", 450.0, 756.0, 60.0),
+    ];
+    article_spans.extend(two_column_prose(6, 700.0));
+    article_spans.extend(two_column_prose(1, 600.0));
+    article_spans.extend(two_column_prose(4, 560.0));
+
+    let article_analysis = analyze_page_spans(&LETTER, &article_spans)
+        .expect("a one-row shaped line must not flag a two-column prose page as a table");
+    assert_eq!(article_analysis.columns.column_count, 2);
+    assert_eq!(article_analysis.columns.gutter, Some((250.0, 320.0)));
+    assert_full_permutation(&article_analysis.visual_order, article_spans.len());
+}

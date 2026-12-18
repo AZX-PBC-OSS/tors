@@ -335,6 +335,7 @@ jobs:
     # payload crate, and wasm crate) and runs the pure-Rust core's library
     # unit tests on 1.90.0, verifying dev-dependency MSRV compatibility and
     # Unicode-table pins against 1.90.0's stdlib tables.
+    needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -463,15 +464,11 @@ jobs:
     # The version-independent heavy lanes, split out of the 3.12 matrix leg
     # into their own parallel job: the sweep + timing lanes, the Rust unit
     # tests (the shipped feature configurations and the render-test
-    # configuration: the Makefile's documented discipline: the base config
+    # configuration: the Makefile's documented discipline, since the base config
     # compiles the non-documents cfg gates the documents config never sees),
-    # and the compile-guard bench build. These steps
-    # total ~11.5 min of version-independent work, which otherwise made the
-    # 3.12 leg (~22m) the critical path at 2x its siblings (~11m), while the
-    # shared fast lane is version-invariant (~5m per leg). In their own job
-    # the matrix legs run the Python surface (~11m) while this job pays the
-    # heavy half in parallel, and a timing-lane failure surfaces in its own
-    # red cell instead of the 3.12 leg's.
+    # and the compile-guard bench build. Running them here keeps the 3.12
+    # matrix leg from doubling the critical path of its siblings and surfaces
+    # a timing-lane failure in its own red cell instead of the 3.12 leg's.
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 60

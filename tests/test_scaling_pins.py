@@ -829,17 +829,32 @@ class TestScrubLogTextExtendedRulesScaling:
         `bare_bearer_strict`: accepted-span header floods, unknown-scheme
         `#auth-param` query floods, and repeated nested `Bearer Bearer` spans
         must each visit every byte once without quadratic rescanning."""
-        auth_small = "Authorization: " * 8_000
-        auth_large = "Authorization: " * 32_000
+        auth_small = "Authorization: tok " * 8_000
+        auth_large = "Authorization: tok " * 32_000
         assert (
             tors.scrub_log_text(auth_small, ["auth_headers_strict"])
-            == ("Authorization: *** " * 4_000).rstrip()
+            == ("Authorization: *** " * 8_000).rstrip()
         )
         _assert_linear_pair(
             lambda: tors.scrub_log_text(auth_small, ["auth_headers_strict"]),
             lambda: tors.scrub_log_text(auth_large, ["auth_headers_strict"]),
             factor=4,
             label="the strict single-line Authorization flood pin",
+        )
+
+        # Back-to-back strict anchors without values must preserve every anchor
+        # in linear time instead of overwriting alternating headers.
+        anchor_small = "Authorization: " * 8_000
+        anchor_large = "Authorization: " * 32_000
+        assert (
+            tors.scrub_log_text(anchor_small, ["auth_headers_strict"])
+            == anchor_small
+        )
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(anchor_small, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(anchor_large, ["auth_headers_strict"]),
+            factor=4,
+            label="the strict single-line back-to-back Authorization anchor flood pin",
         )
 
         param_small = 'Authorization=Signature id="a&b",mac="sec"&' * 4_000

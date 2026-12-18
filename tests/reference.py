@@ -1755,6 +1755,8 @@ def _bare_bearer_shaped_value(
     if head is None:
         return None
     start = head.end()
+    if text.startswith("-----BEGIN ", start):
+        return None
     run = _BARE_BEARER_TOKEN_RE.match(text, start)
     if run is None:
         return None
@@ -1933,6 +1935,8 @@ def _auth_headers_value(text: str, pos: int) -> tuple[int, int] | None:
     ):
         return None
     start, end = m.span("value")
+    if text.startswith("-----BEGIN ", start):
+        return None
     if (
         m.group("named") is not None
         and m.group("delimiter") == "="
@@ -2404,7 +2408,7 @@ def _known_scheme_credential(
     to its closer. A header with no value is not a mask."""
     kind, quote = frame
     start = _skip_hspace(text, scheme_end)
-    if start >= len(text) or text[start] in "\r\n":
+    if start >= len(text) or text[start] in "\r\n" or text.startswith("-----BEGIN ", start):
         return None
     if kind == "bare":
         stop_at_amp = quote == "="
@@ -2468,7 +2472,13 @@ def _strict_known_scheme_bare_value(
             or _is_empty_outer_frame_at(text, next_content, query_field)
             or (
                 text[next_content] == "\\"
-                and text[next_content + 1 : next_content + 2] in ("", "n", "r")
+                and (
+                    text[next_content + 1 : next_content + 2] in ("", "n", "r")
+                    or (
+                        text[next_content + 1 : next_content + 2] == "t"
+                        and _is_strict_anchor_at(text, next_content + 2)
+                    )
+                )
             )
         ):
             # The inner scheme word is the credential: the ordinary
@@ -2509,6 +2519,8 @@ def _strict_known_scheme_bare_value(
         )
     if cur >= n:
         return None
+    if text.startswith("***", cur) and _is_strict_anchor_at(text, cur + 3):
+        return _checked_auth_span(text, (start, cur + 3))
     end = cur
     while (
         end < n
@@ -2686,7 +2698,11 @@ def _is_strict_known_scheme_quoted_tail_boundary(
         if nxt == "t":
             return _is_strict_anchor_at(text, i + 2)
         return False
-    return ch.isspace() or _is_strict_anchor_separator_at(text, i)
+    return (
+        ch.isspace()
+        or _is_strict_anchor_at(text, i)
+        or _is_strict_anchor_separator_at(text, i)
+    )
 
 
 def _following_quoted_key_value_start(text: str, key_start: int) -> int | None:
@@ -2890,13 +2906,13 @@ def _unknown_auth_scheme_credential_start(
     The scheme is one or more `tchar` characters except `'` and `&`, followed by
     SP or HTAB. Excluding `'` keeps an enclosing Python/repr quote intact and
     excluding `&` keeps a flattened query or empty-closer boundary. An
-    already-redacted `***` or correlation token and an inline `-----BEGIN `
-    header never enter this mode, and a non-word scheme character glued to a
+    already-redacted `***` or correlation token and a recognized header/key or
+    PEM anchor never enter this mode, and a non-word scheme character glued to a
     recognized header or PEM anchor ends it so the anchor keeps its own lane."""
     n = len(text)
     if _strict_preserved_prefix_end(text, value_start) is not None:
         return None
-    if text.startswith("-----BEGIN ", value_start):
+    if _is_strict_anchor_at(text, value_start):
         return None
     scheme_end = value_start
     while scheme_end < n:
@@ -3142,6 +3158,8 @@ def _strict_opaque_value(
     kind, quote = frame
     if kind == "bare":
         return _strict_comma_ows_list_value(text, value_start, quote == "=")
+    if text.startswith("-----BEGIN ", value_start):
+        return None
     end = _auth_value_frame_end(text, value_start, kind, quote)
     if not text[value_start:end].strip():
         return None
@@ -3166,7 +3184,10 @@ def _strict_preserved_prefix_end(text: str, start: int) -> int | None:
     """The end of an already-redacted value prefix at `start`: an exact `***`
     or a `scrub_secrets` correlation token that closes at a value boundary
     stays visible."""
-    if text.startswith("***", start) and _is_strict_value_boundary(text, start + 3):
+    if text.startswith("***", start) and (
+        _is_strict_value_boundary(text, start + 3)
+        or _is_strict_anchor_at(text, start + 3)
+    ):
         return start + 3
     token_end = _correlation_token_end(text, start)
     if token_end is not None and _is_strict_value_boundary(text, token_end):
@@ -3364,6 +3385,10 @@ def _strict_value_end_scan(
     quote, `&`, or closer with glued credential content, but still stops at a
     clean outer boundary. Each comma is classified once and the cursor only
     moves forward, so the scan is O(N)."""
+    if _is_strict_anchor_at(text, start):
+        return start
+    if text.startswith("***", start) and _is_strict_anchor_at(text, start + 3):
+        return start + 3
     n = len(text)
     i = start
     while i < n:
@@ -3383,6 +3408,8 @@ def _strict_value_end_scan(
                 and not _is_strict_outer_quote_closer(text, i + 1, query_field)
             ):
                 i += 1
+                if _is_strict_anchor_at(text, i):
+                    return i
                 continue
             return i
         if ch in ",;":
@@ -3425,6 +3452,8 @@ def _strict_value_end_scan(
                 return i
             if nxt and nxt not in "\r\n":
                 i += 2
+                if _is_strict_anchor_at(text, i):
+                    return i
                 continue
             return i
         elif ch.isspace():
@@ -3566,10 +3595,12 @@ def _is_glued_eq_padding_before_hspace(text: str, pos: int) -> bool:
 
 
 def _is_strict_anchor_at(text: str, pos: int) -> bool:
+    n = len(text)
+    if pos >= n:
+        return False
     if text.startswith("-----BEGIN ", pos):
         return True
-    n = len(text)
-    if pos >= n or not _is_ascii_alnum(text[pos]):
+    if not _is_ascii_alnum(text[pos]):
         return False
     cap = min(pos + _MAX_STRICT_ANCHOR_LEN + 1, n)
     j = pos + 1
