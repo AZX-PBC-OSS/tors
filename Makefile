@@ -280,10 +280,10 @@ test: dev
 	uv run --no-sync pytest -q
 
 # Run the criterion suite (CI only compiles it, with --no-run).
-# `full` is required: every bench target declares it, since the benches drive
-# modules the lean graphs leave out.
+# `full` covers the base benches and `documents` adds the document-engine
+# furniture bench, so both features are required to compile the whole bench set.
 bench:
-	cargo bench --locked --no-default-features --features full
+	cargo bench --locked --no-default-features --features full,documents
 
 # Fix formatting across all four manifests (`lint` checks all four).
 fmt:
@@ -464,7 +464,16 @@ gen-html-table:
 # Markdown text over budget shapes derived from each input, with curated
 # seeds under fuzz/seeds/chunk_markdown/ covering ATX stacks, fenced code
 # blocks, GFM pipe tables, and Unicode prose.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex jcs fuzzy_align_tokens chunk_markdown
+#
+# page_furniture joined with the cross-page running header and footer core
+# (`tors::documents_impl::detect_page_furniture` and `strip`): the target
+# checks totality, determinism, exact byte and Unicode scalar spans, pattern
+# and line consistency, and strip parity against a reverse-slice oracle on
+# arbitrary page text. Its tracked seeds (fuzz/seeds/page_furniture/) cover
+# exact headers, progressing numeric and Roman folios, multi-document folio
+# restarts, odd/even parity, overflow digit runs, non-BMP text, and financial
+# and outline false-positive traps.
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex jcs fuzzy_align_tokens chunk_markdown page_furniture
 
 # Every fuzz run reads the target's gitignored writable corpus dir first
 # (libFuzzer writes newly discovered units only there) and, when the target

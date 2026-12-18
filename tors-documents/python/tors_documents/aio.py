@@ -71,6 +71,7 @@ from tors_documents import (
 __all__: list[str] = []
 
 _WRAPPED = (
+    "detect_page_furniture",
     "page_geometry",
     "page_layout",
     "page_tables",

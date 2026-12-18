@@ -1,0 +1,39 @@
+Recto Running Header
+Recto body alpha describes the binding margin.
+Recto body bravo describes the paper stock.
+Recto body charlie describes the chapter opening.
+<<<PAGE>>>
+Verso Running Header
+Verso body delta describes the continuation paragraph.
+Verso body echo describes the footnote placement.
+Verso body foxtrot describes the index reference.
+<<<PAGE>>>
+Recto Section Opening
+Recto body golf describes the chapter survey.
+Recto body hotel describes the diagram caption.
+Recto body india describes the closing summary.
+<<<PAGE>>>
+Verso Section Opening
+Verso body juliet describes the footnote table.
+Verso body kilo describes the appendix reference.
+Verso body lima describes the glossary entry.
+<<<PAGE>>>
+Recto Running Header
+Recto body mike describes the section opening.
+Recto body november describes the heading hierarchy.
+Recto body oscar describes the pull quote.
+<<<PAGE>>>
+Verso Running Header
+Verso body papa describes the citation note.
+Verso body quebec describes the bibliographic entry.
+Verso body romeo describes the cross reference.
+<<<PAGE>>>
+Recto Running Header
+Recto body sierra describes the final chapter page.
+Recto body tango describes the summary paragraph.
+Recto body uniform describes the closing remark.
+<<<PAGE>>>
+Verso Running Header
+Verso body victor describes the endnote section.
+Verso body whiskey describes the colophon page.
+Verso body xray describes the back matter.

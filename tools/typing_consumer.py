@@ -327,6 +327,62 @@ assert (str(enum_backend), f"{enum_backend}", str_backend) == ("oxide", "oxide",
 assert (str(enum_format), f"{enum_format}", str_format) == ("docx", "docx", "docx")
 assert (str(enum_page_kind), f"{enum_page_kind}", str_page_kind) == ("text", "text", "text")
 
+# Page furniture detection and exact stripping (sync and async): the frozen
+# report, pattern, and line types plus the per-page lookup and strip bands.
+furniture_pages: list[str] = [
+    "ACME Report\nIntro alpha\nPage 1\n",
+    "ACME Report\nBody bravo\nPage 2\n",
+    "ACME Report\nClosing charlie\nPage 3\n",
+]
+furniture_report: tors.documents.PageFurniture = tors.documents.detect_page_furniture(
+    furniture_pages, header_lines=3, footer_lines=3, min_pages=3, min_ratio=0.5
+)
+furniture_patterns: list[tors.documents.FurniturePattern] = furniture_report.patterns
+furniture_lines: list[tors.documents.FurnitureLine] = furniture_report.lines
+furniture_header: tors.documents.FurniturePattern = furniture_patterns[0]
+furniture_band: Literal["header", "footer"] = furniture_header.band
+furniture_fingerprint: Literal["exact", "numeric_template"] = furniture_header.fingerprint
+furniture_slot: int = furniture_header.slot
+furniture_template: str = furniture_header.template
+furniture_sample: str = furniture_header.sample
+furniture_pages_matched: list[int] = furniture_header.pages
+furniture_coverage: float = furniture_header.coverage
+furniture_parity: Literal["all", "odd", "even"] = furniture_header.parity
+furniture_evidence: Literal["quorum", "run"] = furniture_header.evidence
+furniture_first_line: tors.documents.FurnitureLine = furniture_report.page_lines(0)[0]
+furniture_line_page: int = furniture_first_line.page_index
+furniture_line_index: int = furniture_first_line.line_index
+furniture_line_band: Literal["header", "footer"] = furniture_first_line.band
+furniture_line_start: int = furniture_first_line.start
+furniture_line_end: int = furniture_first_line.end
+furniture_line_pattern: int = furniture_first_line.pattern_index
+furniture_page_count: int = furniture_report.page_count
+furniture_non_empty: int = furniture_report.non_empty_page_count
+furniture_band_choice: Literal["both", "header", "footer"] = "both"
+stripped_furniture: list[str] = furniture_report.strip(furniture_pages, band=furniture_band_choice)
+assert (furniture_band, furniture_page_count, furniture_non_empty) == ("header", 3, 3)
+assert len(furniture_patterns) == 2 and len(furniture_lines) == 6
+assert stripped_furniture[0] == "Intro alpha\n"
+
+
+async def _consume_furniture_aio() -> tors.documents.PageFurniture:
+    return await tors.documents.aio.detect_page_furniture(
+        furniture_pages, header_lines=3, footer_lines=3, min_pages=3, min_ratio=0.5
+    )
+
+
+async_furniture: tors.documents.PageFurniture = asyncio.run(_consume_furniture_aio())
+assert async_furniture == furniture_report
+
+
+async def _consume_furniture_strip_aio() -> list[str]:
+    return await asyncio.to_thread(async_furniture.strip, furniture_pages, band="header")
+
+
+assert asyncio.run(_consume_furniture_strip_aio()) == furniture_report.strip(
+    furniture_pages, band="header"
+)
+
 # The HTML ingestion surface (sync and async): the same integrator spellings
 # the docs show, typed through the shim's stubs. The outputs asserted here
 # are this page's own, not the docs' literals — those are pinned by
@@ -1746,3 +1802,7 @@ if TYPE_CHECKING:
     _ = tors.documents.pdf_page_text(data=pdf_page, layout="invalid")  # pyright: ignore[reportArgumentType]
     _ = tors.documents.aio.pdf_extract(data=pdf_page, layout="invalid")  # pyright: ignore[reportArgumentType]
     _ = tors.documents.aio.pdf_page_text(data=pdf_page, layout="invalid")  # pyright: ignore[reportArgumentType]
+    furniture_report.strip(furniture_pages, band="invalid")  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.aio.detect_page_furniture(
+        furniture_pages, min_pages="3"  # pyright: ignore[reportArgumentType]
+    )

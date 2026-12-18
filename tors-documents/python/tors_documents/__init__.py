@@ -45,6 +45,8 @@ from tors_documents._tors_documents import (
     DocxLink,
     DocxStructure,
     DocxTable,
+    FurnitureLine,
+    FurniturePattern,
     HtmlAnnotation,
     HtmlExtractResult,
     HtmlGrid,
@@ -68,6 +70,7 @@ from tors_documents._tors_documents import (
     OdtStructure,
     PageCharsData,
     PageClassification,
+    PageFurniture,
     PageGeometry,
     PageImageEntry,
     PageImagesData,
@@ -107,6 +110,9 @@ from tors_documents._tors_documents import PdfDocument as _NativePdfDocument
 # import and needs a static fallback pin that drifts stale in source
 # checkouts).
 from tors_documents._tors_documents import __version__ as __version__
+from tors_documents._tors_documents import (
+    detect_page_furniture as _native_detect_page_furniture,
+)
 from tors_documents._tors_documents import document_structure as _native_document_structure
 from tors_documents._tors_documents import has_macros as _native_has_macros
 from tors_documents._tors_documents import html_extract as _native_html_extract
@@ -149,6 +155,8 @@ __all__ = [
     "DocxStructure",
     "DocxTable",
     "Format",
+    "FurnitureLine",
+    "FurniturePattern",
     "HtmlAnnotation",
     "HtmlExtractResult",
     "HtmlGrid",
@@ -172,6 +180,7 @@ __all__ = [
     "OdtStructure",
     "PageCharsData",
     "PageClassification",
+    "PageFurniture",
     "PageGeometry",
     "PageImageEntry",
     "PageImagesData",
@@ -204,6 +213,7 @@ __all__ = [
     "XlsxSheet",
     "XlsxStructure",
     "__version__",
+    "detect_page_furniture",
     "document_structure",
     "has_macros",
     "html_extract",
@@ -1313,6 +1323,30 @@ def document_structure(
         backend,
         max_bytes,
         max_cell_chars,
+    )
+
+
+def detect_page_furniture(
+    pages: Sequence[str],
+    *,
+    header_lines: int = 3,
+    footer_lines: int = 3,
+    min_pages: int = 3,
+    min_ratio: float = 0.5,
+) -> PageFurniture:
+    """Detect repeated running headers and footers across page texts and
+    return a frozen ``PageFurniture`` report.
+
+    ``pages`` is a sequence of page strings, each page split on CRLF, LF, or CR
+    without normalizing its text. ``header_lines`` and ``footer_lines`` bound
+    how many non-empty lines are considered from each edge (0 to 16; 0 disables
+    that band). ``min_pages`` requires at least 2 supporting non-empty pages and
+    ``min_ratio`` requires a finite coverage ratio in (0.0, 1.0]. Validation
+    happens before the GIL-free analysis pass. The report exposes detected
+    ``patterns``, matched ``lines``, ``page_lines(page_index)``, and
+    ``strip(pages, band=...)`` for exact fail-closed removal."""
+    return _native_detect_page_furniture(
+        pages, header_lines, footer_lines, min_pages, min_ratio
     )
 
 

@@ -126,8 +126,9 @@
 //! fail-closed OOXML/ODF/OLE2 macro inspection, `html` the
 //! markdown lane and the title scan, `pages` the geometry/layout/table/image
 //! surfaces, `structure` the structure table and entry points, `docx`, `xlsx`,
-//! `pptx`, and `odf` their structure builders, and `budget` the entry and text
-//! ceilings those builders share. The byte-level leaves (`bounded_io`,
+//! `pptx`, and `odf` their structure builders, `furniture` the cross-page
+//! running header/footer detector and exact stripper, and `budget` the entry
+//! and text ceilings those builders share. The byte-level leaves (`bounded_io`,
 //! `html_encoding`, `zip_audit`) sit outside this module and depend on no
 //! document type. MSG shares `bounded_io` and `html_encoding`; dependencies
 //! point from this tree and MSG into the leaves, never back.
@@ -137,6 +138,7 @@
 // `documents_impl::*` exactly as it was when this was one file.
 mod budget;
 mod docx;
+mod furniture;
 mod html;
 mod macros;
 mod odf;
@@ -169,6 +171,12 @@ use self::zip::{
 };
 
 pub use self::budget::DEFAULT_STRUCTURE_FIELD_CHARS;
+pub use self::furniture::{
+    FurnitureBand, FurnitureError, FurnitureEvidence, FurnitureFingerprint, FurnitureLine,
+    FurnitureLineExpectation, FurnitureLineTerminator, FurnitureOptions, FurnitureParity,
+    FurniturePattern, FurnitureReport, FurnitureStripBand, FurnitureStripResult,
+    detect_page_furniture, strip, strip_with_expected,
+};
 pub use self::html::{html_extract, html_extract_cow, html_title};
 pub use self::macros::{has_macros, has_macros_reader};
 pub use self::pages::{

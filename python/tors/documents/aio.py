@@ -26,6 +26,9 @@ from tors_documents.aio import (
     AsyncPdfDocument as AsyncPdfDocument,
 )
 from tors_documents.aio import (
+    detect_page_furniture as detect_page_furniture,
+)
+from tors_documents.aio import (
     document_structure as document_structure,
 )
 from tors_documents.aio import (
@@ -91,6 +94,7 @@ from tors_documents.aio import (
 
 __all__ = [
     "AsyncPdfDocument",
+    "detect_page_furniture",
     "document_structure",
     "has_macros",
     "html_extract",

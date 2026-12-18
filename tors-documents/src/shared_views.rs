@@ -710,6 +710,114 @@ impl From<msg_impl::MsgStructure> for SharedMsgStructure {
     }
 }
 
+/// One detected running furniture pattern: [`documents_impl::FurniturePattern`]
+/// with its owned strings shared and its matched-page list a shared slice.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedFurniturePattern {
+    pub(crate) band: documents_impl::FurnitureBand,
+    pub(crate) slot: usize,
+    pub(crate) fingerprint: documents_impl::FurnitureFingerprint,
+    pub(crate) template: Arc<str>,
+    pub(crate) sample: Arc<str>,
+    pub(crate) pages: Arc<[usize]>,
+    pub(crate) coverage: f64,
+    pub(crate) parity: documents_impl::FurnitureParity,
+    pub(crate) evidence: documents_impl::FurnitureEvidence,
+}
+
+impl From<documents_impl::FurniturePattern> for SharedFurniturePattern {
+    fn from(pattern: documents_impl::FurniturePattern) -> Self {
+        Self {
+            band: pattern.band,
+            slot: pattern.slot,
+            fingerprint: pattern.fingerprint,
+            template: Arc::from(pattern.template),
+            sample: Arc::from(pattern.sample),
+            pages: pattern.pages.into(),
+            coverage: pattern.coverage,
+            parity: pattern.parity,
+            evidence: pattern.evidence,
+        }
+    }
+}
+
+/// One matched physical line: [`documents_impl::FurnitureLine`] itself held as
+/// an independently shared leaf (the core line is `Copy` and needs no separate
+/// mirroring).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SharedFurnitureLine {
+    pub(crate) line: documents_impl::FurnitureLine,
+}
+
+/// The page-furniture payload: [`documents_impl::FurnitureReport`] with its
+/// patterns and lines shared element-wise and its retained expected line text
+/// stored as one `Arc<str>` leaf per line, so retaining one leaf never retains
+/// the report or its siblings.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedPageFurniture {
+    pub(crate) page_count: usize,
+    pub(crate) non_empty_page_count: usize,
+    pub(crate) patterns: Arc<[Arc<SharedFurniturePattern>]>,
+    pub(crate) lines: Arc<[Arc<SharedFurnitureLine>]>,
+    pub(crate) expected_lines: Arc<[Arc<str>]>,
+    pub(crate) terminators: Arc<[documents_impl::FurnitureLineTerminator]>,
+}
+
+impl From<documents_impl::FurnitureReport> for SharedPageFurniture {
+    fn from(report: documents_impl::FurnitureReport) -> Self {
+        let page_count = report.page_count();
+        let non_empty_page_count = report.non_empty_page_count();
+        let line_expectations = report.line_expectations();
+        let line_count = line_expectations.len();
+        let mut lines = Vec::with_capacity(line_count);
+        let mut expected_lines = Vec::with_capacity(line_count);
+        let mut terminators = Vec::with_capacity(line_count);
+        for (line, expected) in line_expectations {
+            lines.push(Arc::new(SharedFurnitureLine { line }));
+            expected_lines.push(Arc::<str>::from(expected.content));
+            terminators.push(expected.terminator);
+        }
+        let patterns = shared_leaves(
+            report
+                .into_patterns()
+                .into_iter()
+                .map(SharedFurniturePattern::from),
+        );
+        Self {
+            page_count,
+            non_empty_page_count,
+            patterns,
+            lines: lines.into(),
+            expected_lines: expected_lines.into(),
+            terminators: terminators.into(),
+        }
+    }
+}
+
+impl SharedPageFurniture {
+    pub(crate) fn strip(
+        &self,
+        pages: &[&str],
+        band: documents_impl::FurnitureStripBand,
+    ) -> Result<documents_impl::FurnitureStripResult, documents_impl::FurnitureError> {
+        debug_assert_eq!(self.lines.len(), self.expected_lines.len());
+        debug_assert_eq!(self.lines.len(), self.terminators.len());
+        documents_impl::strip_with_expected(
+            self.page_count,
+            self.lines.iter().map(|line| line.line).zip(
+                self.expected_lines.iter().zip(self.terminators.iter()).map(
+                    |(content, &terminator)| documents_impl::FurnitureLineExpectation {
+                        content: content.as_ref(),
+                        terminator,
+                    },
+                ),
+            ),
+            pages,
+            band,
+        )
+    }
+}
+
 /// The `document_structure` payload, one-of by construction like
 /// [`documents_impl::StructurePayload`], with every variant a handle clone.
 #[derive(Debug, PartialEq)]
@@ -772,7 +880,7 @@ mod tests {
         PageImagesData, PptxStructure, XlsxStructure,
     };
 
-    fn assert_dropped<T>(name: &str, weak: &Weak<T>) {
+    fn assert_dropped<T: ?Sized>(name: &str, weak: &Weak<T>) {
         assert!(weak.upgrade().is_none(), "{name} is still retained");
     }
 
@@ -1900,5 +2008,161 @@ mod tests {
                 ("text_truncated", |s| s.text_truncated = true),
             ],
         );
+    }
+
+    fn furniture_report() -> documents_impl::FurnitureReport {
+        let bodies = ["alpha", "bravo", "charlie", "delta"];
+        let owned: Vec<String> = bodies
+            .iter()
+            .enumerate()
+            .map(|(index, body)| format!("Running Header\nBody {body}\nPage {}\n", index + 1))
+            .collect();
+        let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+        documents_impl::detect_page_furniture(&pages, documents_impl::FurnitureOptions::default())
+    }
+
+    #[test]
+    fn furniture_pattern_leaf_releases_parent_and_siblings() {
+        let shared = Arc::new(SharedPageFurniture::from(furniture_report()));
+        assert_eq!(shared.patterns.len(), 2);
+        assert_eq!(shared.lines.len(), 8);
+        let parent = Arc::downgrade(&shared);
+        let kept_pattern = Arc::downgrade(&shared.patterns[0]);
+        let sibling_pattern = Arc::downgrade(&shared.patterns[1]);
+        let first_line = Arc::downgrade(&shared.lines[0]);
+        let last_line = Arc::downgrade(&shared.lines[7]);
+        let first_expected = Arc::downgrade(&shared.expected_lines[0]);
+        let last_expected = Arc::downgrade(&shared.expected_lines[7]);
+
+        let page = crate::furniture::PageFurniture {
+            inner: Arc::clone(&shared),
+        };
+        drop(shared);
+        let pattern = crate::furniture::FurniturePattern {
+            inner: Arc::clone(&page.inner.patterns[0]),
+        };
+        drop(page);
+
+        assert_dropped("the page furniture report", &parent);
+        assert_dropped("the sibling furniture pattern", &sibling_pattern);
+        assert_dropped("the first furniture line", &first_line);
+        assert_dropped("the last furniture line", &last_line);
+        assert_dropped("the first expected line text", &first_expected);
+        assert_dropped("the last expected line text", &last_expected);
+        assert!(kept_pattern.upgrade().is_some());
+        assert_eq!(pattern.inner.slot, 0);
+        assert_eq!(pattern.inner.template.as_ref(), "running header");
+    }
+
+    #[test]
+    fn furniture_line_leaf_releases_parent_and_siblings() {
+        let shared = Arc::new(SharedPageFurniture::from(furniture_report()));
+        let parent = Arc::downgrade(&shared);
+        let kept_line = Arc::downgrade(&shared.lines[0]);
+        let sibling_line = Arc::downgrade(&shared.lines[1]);
+        let first_pattern = Arc::downgrade(&shared.patterns[0]);
+        let last_pattern = Arc::downgrade(&shared.patterns[1]);
+        let sibling_expected = Arc::downgrade(&shared.expected_lines[1]);
+
+        let page = crate::furniture::PageFurniture {
+            inner: Arc::clone(&shared),
+        };
+        drop(shared);
+        let line = crate::furniture::FurnitureLine {
+            inner: Arc::clone(&page.inner.lines[0]),
+        };
+        drop(page);
+
+        assert_dropped("the page furniture report", &parent);
+        assert_dropped("the sibling furniture line", &sibling_line);
+        assert_dropped("the first furniture pattern", &first_pattern);
+        assert_dropped("the last furniture pattern", &last_pattern);
+        assert_dropped("the sibling expected line text", &sibling_expected);
+        assert!(kept_line.upgrade().is_some());
+        assert_eq!(line.inner.line.page_index, 0);
+        assert_eq!(line.inner.line.pattern_index, 0);
+    }
+
+    #[test]
+    fn expected_text_leaf_releases_its_siblings_and_parent() {
+        let shared = Arc::new(SharedPageFurniture::from(furniture_report()));
+        let parent = Arc::downgrade(&shared);
+        let sibling_expected = Arc::downgrade(&shared.expected_lines[1]);
+        let kept_expected = Arc::clone(&shared.expected_lines[0]);
+
+        drop(shared);
+
+        assert_dropped("the page furniture report", &parent);
+        assert_dropped("the sibling expected line text", &sibling_expected);
+        assert_eq!(kept_expected.as_ref(), "Running Header");
+    }
+
+    #[test]
+    fn furniture_views_project_every_field_for_equality() {
+        let report = furniture_report();
+        assert_field_mutations_break_equality::<_, SharedFurniturePattern>(
+            "FurniturePattern",
+            report.patterns()[0].clone(),
+            vec![
+                ("band", |p| p.band = documents_impl::FurnitureBand::Footer),
+                ("slot", |p| p.slot = 1),
+                ("fingerprint", |p| {
+                    p.fingerprint = documents_impl::FurnitureFingerprint::NumericTemplate
+                }),
+                ("template", |p| p.template = "other".to_string()),
+                ("sample", |p| p.sample = "Other".to_string()),
+                ("pages", |p| p.pages.clear()),
+                ("coverage", |p| p.coverage = 0.25),
+                ("parity", |p| {
+                    p.parity = documents_impl::FurnitureParity::Odd
+                }),
+                ("evidence", |p| {
+                    p.evidence = documents_impl::FurnitureEvidence::Run
+                }),
+            ],
+        );
+
+        assert_field_mutations_break_equality::<_, SharedFurnitureLine>(
+            "FurnitureLine",
+            SharedFurnitureLine {
+                line: report.lines()[0],
+            },
+            vec![
+                ("page_index", |l| l.line.page_index = 1),
+                ("line_index", |l| l.line.line_index = 1),
+                ("band", |l| {
+                    l.line.band = documents_impl::FurnitureBand::Footer
+                }),
+                ("start", |l| l.line.start = 1),
+                ("end", |l| l.line.end = 2),
+                ("byte_start", |l| l.line.byte_start = 1),
+                ("byte_end", |l| l.line.byte_end = 2),
+                ("pattern_index", |l| l.line.pattern_index = 1),
+            ],
+        );
+
+        let baseline = SharedPageFurniture::from(furniture_report());
+        let mut changed = SharedPageFurniture::from(furniture_report());
+        changed.page_count = baseline.page_count + 1;
+        assert_ne!(baseline, changed);
+        let mut changed = SharedPageFurniture::from(furniture_report());
+        changed.non_empty_page_count = baseline.non_empty_page_count - 1;
+        assert_ne!(baseline, changed);
+        let mut changed = SharedPageFurniture::from(furniture_report());
+        changed.patterns = Arc::from([]);
+        assert_ne!(baseline, changed);
+        let mut changed = SharedPageFurniture::from(furniture_report());
+        changed.lines = Arc::from([]);
+        assert_ne!(baseline, changed);
+        let mut changed = SharedPageFurniture::from(furniture_report());
+        let mut expected: Vec<Arc<str>> = changed.expected_lines.to_vec();
+        expected[0] = Arc::from("Other Header");
+        changed.expected_lines = expected.into();
+        assert_ne!(baseline, changed);
+        let mut changed = SharedPageFurniture::from(furniture_report());
+        let mut terminators = changed.terminators.to_vec();
+        terminators[0] = documents_impl::FurnitureLineTerminator::CrLf;
+        changed.terminators = terminators.into();
+        assert_ne!(baseline, changed);
     }
 }

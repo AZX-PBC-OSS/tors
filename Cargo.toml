@@ -535,11 +535,13 @@ uuid = { version = "1", features = ["v4"] }
 # `anydoc` and `office_oxide`, so this host-only dev edge adds zero new packages.
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
-# Every bench drives modules the lean graphs leave out, so each target
-# declares `required-features = ["full"]`: `--all-targets` check/clippy then
-# skips them in the lean configurations instead of failing to resolve the
-# modules they measure, and a local run spells the feature set out
-# (`cargo bench --no-default-features --features full --bench <name>`).
+# The base benches drive modules the lean graphs leave out, so each base
+# target declares `required-features = ["full"]` and the document-engine
+# furniture bench declares `required-features = ["documents"]`: `--all-targets`
+# check/clippy then skips them in the lean configurations instead of failing to
+# resolve the modules they measure, and a local run spells the matching feature
+# set out (`cargo bench --no-default-features --features full --bench <name>`
+# or `--features documents --bench <name>`).
 [[bench]]
 name = "normalize"
 required-features = ["full"]
@@ -673,6 +675,11 @@ harness = false
 [[bench]]
 name = "fuzzy_align"
 required-features = ["full"]
+harness = false
+
+[[bench]]
+name = "page_furniture"
+required-features = ["documents"]
 harness = false
 
 # Release-wheel profile: the shape maturin's --release builds (publish.yml's
