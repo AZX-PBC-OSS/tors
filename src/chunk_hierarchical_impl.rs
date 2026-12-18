@@ -1611,7 +1611,7 @@ mod tests {
     /// collect (the oracle's own idiom), a plain char walk with the same
     /// line-ending set
     /// (LF, CRLF, lone CR), an independently spelled ATX shape test
-    /// (1-3 leading spaces, 1-6 `#`, then space/tab/EOL), and an
+    /// (0-3 leading spaces, 1-6 `#`, then space/tab/EOL), and an
     /// independently spelled CommonMark §4.5 fence state machine (a
     /// line inside an open fence is code, never a heading; the fence
     /// matcher's own clauses — 3+ of the same fence char after at most
@@ -2451,7 +2451,7 @@ mod tests {
     #[test]
     fn atx_heading_shape_edges_cut_where_they_should() {
         // The positive edges of the same shape: 1-6 hashes (a single
-        // hash, the CommonMark minimum), the 1-3 space indent, the
+        // hash, the CommonMark minimum), the 0-3 space indent, the
         // trailing-hash closing run (still a heading line: the cut is
         // at the line either way), a tab after the run, an empty
         // heading (run + space + EOL), and headings at CRLF/CR line

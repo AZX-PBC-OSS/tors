@@ -20,8 +20,7 @@
 //! * An atomic block wider than the budget goes out alone as one oversized
 //!   chunk. Splitting a fence or a table row would hand the caller broken
 //!   Markdown, so the whole block wins over the budget. Callers that need a hard
-//!   ceiling can post-split with [`crate::chunk_impl::chunk_text`] or
-//!   [`crate::chunk_by_segment_impl::chunk_by_lines`].
+//!   ceiling can post-split with [`crate::chunk_impl::chunk_text`].
 //! * A single grapheme cluster wider than the budget (a long ZWJ emoji sequence,
 //!   say) is kept whole rather than split mid-cluster, the same rule
 //!   [`crate::chunk_impl::chunk_text`] applies.
@@ -31,16 +30,17 @@
 //!
 //! # Complexity
 //!
-//! One line walk for the blocks, two forward walks to convert the final offsets
-//! from codepoints to bytes (starts, then ends, both skipped on pure-ASCII text
-//! where the two units coincide), and per-block segmentation that is consulted
-//! lazily: `sentence_bounds` only when a prose block or heading actually has to
-//! be split and the block could carry a sentence break, `word_bounds` only when a
-//! cut is needed or an overlap snap looks in that block, the grapheme-cluster
-//! index only for hard cuts or non-ASCII boundary checks. Block segmentation
-//! is built at most once per block and the grapheme index at most once per
-//! call, so `overlap = max_chars - 1` stays linear: chunks are emitted as
-//! offsets, never as re-materialized strings.
+//! Top-level blocks stream out of the internal block scanner straight into the
+//! packer (no intermediate `Vec<Block>`), chunks accumulate into a single output vector (converted in place to UTF-8 byte offsets for
+//! Rust callers, or returned directly in codepoint units for Python), and
+//! per-block segmentation is built lazily for the active block: `sentence_bounds`
+//! only when a prose block or heading actually has to be split and the block
+//! could carry a sentence break, `word_bounds` only when a cut is needed or an
+//! overlap snap looks in that block, and the grapheme-cluster index only for
+//! hard cuts or non-ASCII boundary checks. Block segmentation is built at most
+//! once per block and the grapheme index at most once per call, so
+//! `overlap = max_chars - 1` stays linear: chunks are emitted as offsets, never
+//! as re-materialized strings.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -114,6 +114,10 @@ impl MarkdownChunk {
 
 /// The pyo3 boundary's cached-index view of one call's chunks.
 ///
+/// Unlike [`chunk_markdown`]'s UTF-8 byte offsets, `chunks` here keeps the
+/// packer's native Python codepoint offsets intact, avoiding a
+/// codepoint-to-byte-to-codepoint round-trip across the FFI boundary.
+///
 /// `titles` holds each distinct heading title once, addressed by the dense id
 /// the packer assigned it; `section_title_ids` is indexed by the same dense
 /// section id as [`MarkdownChunk::section_id`] and records the title ids of
@@ -137,28 +141,27 @@ fn validate_budget(max_chars: usize, overlap: usize) -> Result<(), ChunkMarkdown
     Ok(())
 }
 
-/// Scan and pack `text` into the chunker state. Both public spellings share
-/// this one path so their packing can never drift apart.
+/// Stream-scan and pack `text` into the chunker state. Both public spellings
+/// share this one path so their packing can never drift apart.
 fn pack_markdown(text: &str, max_chars: usize, overlap: usize) -> Packer<'_> {
-    let blocks = markdown_blocks_impl::scan_blocks(text);
     let mut packer = Packer::new(text, max_chars, overlap);
-    packer.run(&blocks);
+    packer.run();
     packer
 }
 
-/// Collect the emitted chunks and rewrite their codepoint offsets to UTF-8 byte
+/// Rewrite the emitted chunks' codepoint offsets in place to UTF-8 byte
 /// offsets. Starts and ends are each strictly ascending, so two forward walks
-/// convert every boundary in one pass apiece.
-fn finish_chunks(text: &str, packer: Packer<'_>) -> Vec<MarkdownChunk> {
-    let mut chunks: Vec<MarkdownChunk> = packer.emitted.into_iter().map(|out| out.chunk).collect();
+/// convert every boundary in one pass apiece without allocating a second `Vec`.
+fn finish_chunks(text: &str, mut chunks: Vec<MarkdownChunk>) -> Vec<MarkdownChunk> {
     codepoints_to_bytes(text, chunks.iter_mut().map(|chunk| &mut chunk.start));
     codepoints_to_bytes(text, chunks.iter_mut().map(|chunk| &mut chunk.end));
     chunks
 }
 
-/// The pyo3 boundary's entry point: same validation, packing, and byte-offset
-/// conversion as [`chunk_markdown`], plus the dense title and section-path
-/// tables the binding caches its Python strings and tuples against.
+/// The pyo3 boundary's entry point: same validation and packing as
+/// [`chunk_markdown`], returning the packer's codepoint offsets directly along
+/// with the dense title and section-path tables the binding caches its Python
+/// strings and tuples against.
 #[cfg(feature = "python")]
 pub(crate) fn chunk_markdown_for_python(
     text: &str,
@@ -173,30 +176,33 @@ pub(crate) fn chunk_markdown_for_python(
             section_title_ids: Vec::new(),
         });
     }
-    let mut packer = pack_markdown(text, max_chars, overlap);
-    let titles = std::mem::take(&mut packer.titles.arcs);
-    let section_title_ids = std::mem::take(&mut packer.section_title_ids);
-    let chunks = finish_chunks(text, packer);
+    let packer = pack_markdown(text, max_chars, overlap);
     Ok(PythonChunkMarkdown {
-        chunks,
-        titles,
-        section_title_ids,
+        chunks: packer.emitted,
+        titles: packer.titles.arcs,
+        section_title_ids: packer.section_title_ids,
     })
 }
 
-/// Chunk `text` into section-aware spans of at most `max_chars` codepoints,
-/// with `overlap` codepoints of word-aligned trailing context repeated between
-/// consecutive chunks of the same section.
+/// Chunk `text` into section-aware spans of at most `max_chars` Unicode
+/// codepoints, with `overlap` codepoints of word-aligned trailing context
+/// repeated between consecutive chunks of the same section.
+///
+/// Returned `start` and `end` offsets are UTF-8 byte indices into `text`.
+/// Only two cases can exceed `max_chars`: a single atomic block (fenced code
+/// block or GFM pipe table) wider than `max_chars`, or a single grapheme
+/// cluster wider than `max_chars`; both are emitted alone rather than split.
 ///
 /// Empty and whitespace-only text returns no chunks. Both budget arguments are
 /// validated before that early exit, so an unusable budget is an error no matter
 /// what the text holds.
 ///
-/// `overlap` is measured in codepoints and must be smaller than `max_chars`: at
-/// `max_chars - 1` each chunk still advances by at least one codepoint, which the
-/// tests pin over a whole document. Overlap is confined to one section, is never
-/// taken from an atomic block or a heading line, and is declined after a chunk
-/// that itself exceeded the budget.
+/// `overlap` is measured in Unicode codepoints and must be smaller than
+/// `max_chars`: at `max_chars - 1` each chunk still advances by at least one
+/// codepoint. Overlap is confined to one section, is never taken from an atomic
+/// block or a heading line, and is declined after a chunk that itself exceeded
+/// the budget or when a multi-codepoint grapheme cluster would push the chunk
+/// past `max_chars`.
 pub fn chunk_markdown(
     text: &str,
     max_chars: usize,
@@ -207,8 +213,8 @@ pub fn chunk_markdown(
         return Ok(Vec::new());
     }
     let packer = pack_markdown(text, max_chars, overlap);
-    // The packer works in codepoints; the public contract is byte offsets.
-    Ok(finish_chunks(text, packer))
+    // The packer works in codepoints; the public Rust contract is byte offsets.
+    Ok(finish_chunks(text, packer.emitted))
 }
 
 /// The section a chunk is being packed under.
@@ -292,12 +298,6 @@ impl<'a> ProseTail<'a> {
     }
 }
 
-/// A chunk that has been packed, with the overlap it may offer the next one.
-struct EmittedChunk<'a> {
-    chunk: MarkdownChunk,
-    tail: Option<ProseTail<'a>>,
-}
-
 /// Lazily built segmentation of the prose block the packer is currently working
 /// in, keyed by the block's codepoint start (block starts are unique within a
 /// document). Offsets are absolute codepoints.
@@ -338,11 +338,12 @@ impl<'a> ProseBounds<'a> {
     };
 
     fn new(content: &'a str, block_start: usize) -> Self {
+        let ascii = content.is_ascii();
         Self {
             content,
             block_start,
-            ascii: content.is_ascii(),
-            sentences_possible: sentences_possible(content),
+            ascii,
+            sentences_possible: sentences_possible(content, ascii),
             sentences: None,
             words: None,
             word_starts: None,
@@ -417,9 +418,9 @@ impl<'a> ProseBounds<'a> {
 /// none of `.`, `!`, `?`, `\r`, or `\n` cannot hold a sentence boundary, so the
 /// sentence walk is skipped and the word walk answers directly. Non-ASCII text
 /// always pays the sentence walk (its terminators are not byte-checkable).
-fn sentences_possible(content: &str) -> bool {
+fn sentences_possible(content: &str, ascii: bool) -> bool {
     let bytes = content.as_bytes();
-    !content.is_ascii()
+    !ascii
         || memchr::memchr3(b'.', b'!', b'?', bytes).is_some()
         || memchr::memchr2(b'\r', b'\n', bytes).is_some()
 }
@@ -512,7 +513,10 @@ struct Packer<'a> {
     overlap: usize,
     section: Section,
     pending: Option<PendingChunk<'a>>,
-    emitted: Vec<EmittedChunk<'a>>,
+    emitted: Vec<MarkdownChunk>,
+    /// The trailing prose run of the most recently emitted chunk, available for
+    /// overlap into the next chunk of the same section.
+    previous_tail: Option<ProseTail<'a>>,
     /// Interned heading titles, shared across sections with the same title.
     titles: TitleTable<'a>,
     /// Per dense section id, the title ids of its path outermost first. Built
@@ -532,6 +536,7 @@ impl<'a> Packer<'a> {
             section: Section::preamble(),
             pending: None,
             emitted: Vec::new(),
+            previous_tail: None,
             titles: TitleTable::new(),
             #[cfg(feature = "python")]
             section_title_ids: vec![Arc::from(Vec::<usize>::new())],
@@ -540,16 +545,16 @@ impl<'a> Packer<'a> {
         }
     }
 
-    fn run(&mut self, blocks: &[Block<'a>]) {
-        for block in blocks {
+    fn run(&mut self) {
+        for block in markdown_blocks_impl::BlockScanner::new(self.text) {
             if let BlockKind::Heading(heading) = block.kind {
                 self.flush();
                 self.enter_section(&heading);
-                self.pack_prose(block, true);
+                self.pack_prose(&block, true);
             } else if block.is_atomic() {
-                self.pack_atomic(block);
+                self.pack_atomic(&block);
             } else {
-                self.pack_prose(block, false);
+                self.pack_prose(&block, false);
             }
         }
         self.flush();
@@ -626,10 +631,23 @@ impl<'a> Packer<'a> {
                     limit > pos,
                     "an empty chunk's budget always leaves room for content"
                 );
-                Some(
-                    self.prose_cut(block, pos, limit)
-                        .unwrap_or_else(|| self.hard_cut(pos, limit)),
-                )
+                match self.prose_cut(block, pos, limit) {
+                    Some(cut) => Some(cut),
+                    None => {
+                        let cut = self.hard_cut(pos, limit);
+                        if cut > limit && start < pos {
+                            // A multi-codepoint grapheme cluster at `pos` did
+                            // not fit behind the overlap prefix: decline the
+                            // overlap so the cluster fits within `max_chars` (or
+                            // goes out alone if wider than `max_chars`).
+                            if let Some(pending) = self.pending.as_mut() {
+                                pending.start = pos;
+                            }
+                            continue;
+                        }
+                        Some(cut)
+                    }
+                }
             } else if heading_only && limit > pos {
                 // The heading rides with its opening content, even though the
                 // whole block does not fit: a lone heading chunk buys the caller
@@ -702,15 +720,13 @@ impl<'a> Packer<'a> {
     }
 
     fn emit_atomic(&mut self, start: usize, end: usize) {
-        self.emitted.push(EmittedChunk {
-            chunk: MarkdownChunk {
-                start,
-                end,
-                section_path: Arc::clone(&self.section.path),
-                section_id: self.section.id,
-            },
-            tail: None,
+        self.emitted.push(MarkdownChunk {
+            start,
+            end,
+            section_path: Arc::clone(&self.section.path),
+            section_id: self.section.id,
         });
+        self.previous_tail = None;
     }
 
     /// Open a chunk whose content starts at `content_start`, pulling an overlap
@@ -747,15 +763,13 @@ impl<'a> Packer<'a> {
         // A chunk that itself exceeded the budget (an oversized grapheme
         // cluster) has no context worth repeating.
         let oversized = pending.end.saturating_sub(pending.start) > self.max_chars;
-        self.emitted.push(EmittedChunk {
-            chunk: MarkdownChunk {
-                start: pending.start,
-                end: pending.end,
-                section_path: pending.path,
-                section_id: pending.section_id,
-            },
-            tail: if oversized { None } else { pending.tail },
+        self.emitted.push(MarkdownChunk {
+            start: pending.start,
+            end: pending.end,
+            section_path: pending.path,
+            section_id: pending.section_id,
         });
+        self.previous_tail = if oversized { None } else { pending.tail };
     }
 
     /// The start the next chunk should take: `content_start`, or a word-aligned
@@ -767,10 +781,10 @@ impl<'a> Packer<'a> {
         let Some(previous) = self.emitted.last() else {
             return content_start;
         };
-        let previous_start = previous.chunk.start;
-        let previous_end = previous.chunk.end;
-        let same_section = previous.chunk.section_id == self.section.id;
-        let tail = previous.tail;
+        let previous_start = previous.start;
+        let previous_end = previous.end;
+        let same_section = previous.section_id == self.section.id;
+        let tail = self.previous_tail;
         if !same_section {
             return content_start;
         }
@@ -1029,6 +1043,10 @@ mod tests {
         );
         assert!(chunks[0].section_path()[0].as_ref() == "Heading");
         assert!(chunks[1].section_path()[0].as_ref() == "Heading");
+        assert!(Arc::ptr_eq(
+            &chunks[0].section_path,
+            &chunks[1].section_path
+        ));
     }
 
     #[test]
@@ -1349,6 +1367,88 @@ mod tests {
                 slice.chars().count() <= max_chars,
                 "a multibyte chunk exceeded the codepoint budget: {slice:?}"
             );
+        }
+    }
+
+    #[test]
+    fn overlap_declines_when_multi_codepoint_grapheme_would_exceed_budget() {
+        // Combining mark: overlap leaves 1 codepoint before `e\u{0301}` (2
+        // codepoints). Overlap declines so `e\u{0301}` fits inside max_chars=6.
+        let combining = "a bbb e\u{0301}";
+        let chunks = chunk(combining, 6, 5);
+        assert_well_formed(combining, &chunks);
+        assert_eq!(slices(combining, &chunks), vec!["a bbb ", "e\u{0301}"]);
+        for c in &chunks {
+            assert!(combining[c.start..c.end].chars().count() <= 6);
+        }
+
+        // CRLF cluster: `\r\n` is a single 2-codepoint grapheme cluster.
+        let crlf = "a bbb \r\nc";
+        let chunks = chunk(crlf, 6, 5);
+        assert_well_formed(crlf, &chunks);
+        for c in &chunks {
+            assert!(
+                crlf[c.start..c.end].chars().count() <= 6,
+                "CRLF cluster overran budget: {:?}",
+                &crlf[c.start..c.end]
+            );
+        }
+
+        // Oversized ZWJ family emoji (7 codepoints) under max_chars=6,
+        // overlap=5: emitted alone without an overlap prefix.
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let zwj = format!("a bbb {family}");
+        let chunks = chunk(&zwj, 6, 5);
+        assert_well_formed(&zwj, &chunks);
+        assert_eq!(slices(&zwj, &chunks), vec!["a bbb ", family]);
+
+        // Fitting ZWJ family emoji (7 codepoints) under max_chars=8, overlap=7:
+        // overlap leaves 1 codepoint, so overlap declines and the emoji fits in 8.
+        let zwj_fit = format!("a bbbbb {family}");
+        let chunks = chunk(&zwj_fit, 8, 7);
+        assert_well_formed(&zwj_fit, &chunks);
+        assert_eq!(slices(&zwj_fit, &chunks), vec!["a bbbbb ", family]);
+        for c in &chunks {
+            assert!(zwj_fit[c.start..c.end].chars().count() <= 8);
+        }
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn python_codepoint_offsets_match_rust_byte_offsets() {
+        let cases = [
+            "# Title\n\nalpha beta gamma delta",
+            "# Séction 😀\n\nVoilà le contenu: é😀中.",
+            "# Combining\n\na bbb e\u{0301} 0\u{0e33} 漢字テスト",
+            "# Emoji 👨\u{200d}👩\u{200d}👧\u{200d}👦\n\n👨\u{200d}👩\u{200d}👧\u{200d}👦 alpha beta\n\n```\ncode 😀\n```",
+        ];
+        for text in cases {
+            let char_bytes: Vec<usize> = text
+                .char_indices()
+                .map(|(byte, _)| byte)
+                .chain(std::iter::once(text.len()))
+                .collect();
+            for (max_chars, overlap) in [(6, 0), (6, 5), (12, 3), (1000, 0)] {
+                let rust_chunks = chunk_markdown(text, max_chars, overlap).expect("valid budget");
+                let py_out =
+                    chunk_markdown_for_python(text, max_chars, overlap).expect("valid budget");
+                assert_eq!(rust_chunks.len(), py_out.chunks.len());
+                for (rc, pc) in rust_chunks.iter().zip(&py_out.chunks) {
+                    assert_eq!(
+                        &text[char_bytes[pc.start]..char_bytes[pc.end]],
+                        &text[rc.start..rc.end],
+                        "slice mismatch on {text:?} at max_chars={max_chars}, overlap={overlap}"
+                    );
+                    assert_eq!(rc.section_id, pc.section_id);
+                    let py_path: Vec<&str> = py_out.section_title_ids[pc.section_id]
+                        .iter()
+                        .map(|&id| py_out.titles[id].as_ref())
+                        .collect();
+                    let rust_path: Vec<&str> =
+                        rc.section_path().iter().map(|t| t.as_ref()).collect();
+                    assert_eq!(py_path, rust_path);
+                }
+            }
         }
     }
 

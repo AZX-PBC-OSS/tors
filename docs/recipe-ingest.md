@@ -167,6 +167,15 @@ hierarchy in at that position; the one-message-per-line shape
 `["\n", None]` is the subject of the
 [transcripts recipe](recipe-transcripts.md).
 
+For Markdown documents where you want heading-path breadcrumbs (`section_path`)
+and atomic fenced code blocks and GFM pipe tables kept intact, use
+[`tors.chunk_markdown`](api.md#torschunk_markdown):
+
+```python
+md_chunks = tors.chunk_markdown(doc, 80)
+[(c["section_path"], doc[c["start"]:c["end"]]) for c in md_chunks]
+```
+
 For plain prose with no structure to key off, `chunk_by_sentences` (or
 `chunk_by_words` for a token-count budget) is the simpler choice:
 

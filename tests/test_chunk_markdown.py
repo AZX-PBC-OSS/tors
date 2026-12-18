@@ -552,10 +552,51 @@ class TestOverlap:
     def test_overlap_never_duplicates_an_atomic_block(self) -> None:
         fence = "```\ncode line\n```"
         text = f"alpha beta gamma\n\n{fence}\n\ndelta epsilon zeta"
+        fence_start = text.index(fence)
+        fence_end = fence_start + len(fence)
         chunks = tors.chunk_markdown(text, 16, overlap=8)
         _assert_well_formed(text, chunks)
         occurrences = _slices(text, chunks).count(fence)
         assert occurrences == 1
+        for previous, current in zip(chunks, chunks[1:], strict=False):
+            if current["start"] < previous["end"]:
+                overlap_start = current["start"]
+                overlap_end = previous["end"]
+                assert overlap_end <= fence_start or overlap_start >= fence_end
+
+    def test_overlap_never_repeats_a_heading_line(self) -> None:
+        text = "# Heading\nalpha beta gamma delta epsilon"
+        heading_end = len("# Heading")
+        chunks = tors.chunk_markdown(text, 18, overlap=12)
+        _assert_well_formed(text, chunks)
+        assert len(chunks) > 1
+        for previous, current in zip(chunks, chunks[1:], strict=False):
+            if current["start"] < previous["end"]:
+                assert current["start"] >= heading_end
+
+    def test_overlap_declines_when_multi_codepoint_grapheme_would_exceed_budget(self) -> None:
+        combining = "a bbb e\u0301"
+        chunks = tors.chunk_markdown(combining, 6, overlap=5)
+        _assert_well_formed(combining, chunks)
+        assert _slices(combining, chunks) == ["a bbb ", "e\u0301"]
+        assert all(len(piece) <= 6 for piece in _slices(combining, chunks))
+
+        crlf = "a bbb \r\nc"
+        crlf_chunks = tors.chunk_markdown(crlf, 6, overlap=5)
+        _assert_well_formed(crlf, crlf_chunks)
+        assert all(len(piece) <= 6 for piece in _slices(crlf, crlf_chunks))
+
+        family = "👨\u200d👩\u200d👧\u200d👦"
+        oversized_zwj = f"a bbb {family}"
+        zwj_chunks = tors.chunk_markdown(oversized_zwj, 6, overlap=5)
+        _assert_well_formed(oversized_zwj, zwj_chunks)
+        assert _slices(oversized_zwj, zwj_chunks) == ["a bbb ", family]
+
+        fitting_zwj = f"a bbbbb {family}"
+        fitting_chunks = tors.chunk_markdown(fitting_zwj, 8, overlap=7)
+        _assert_well_formed(fitting_zwj, fitting_chunks)
+        assert _slices(fitting_zwj, fitting_chunks) == ["a bbbbb ", family]
+        assert all(len(piece) <= 8 for piece in _slices(fitting_zwj, fitting_chunks))
 
     def test_maximum_overlap_makes_strict_forward_progress(self) -> None:
         text = "aaaa bbb ccc ddd"
@@ -692,7 +733,7 @@ class TestPropertyContract:
         data=st.data(),
     )
     @settings(max_examples=100)
-    def test_generated_text_stays_inside_the_budget_except_atomic_or_grapheme_blocks(
+    def test_generated_prose_and_headings_stay_inside_the_budget(
         self, text: str, max_chars: int, data: st.DataObject
     ) -> None:
         overlap = data.draw(st.integers(min_value=0, max_value=max_chars - 1))

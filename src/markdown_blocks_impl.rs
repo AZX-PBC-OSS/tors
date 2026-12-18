@@ -22,13 +22,13 @@
 //! * Only fenced code blocks are atomic code, not indented ones: the same
 //!   scope [`crate::fence_impl`] chose, for the same reason (the model-output
 //!   shape this serves).
-//! * Container-nested constructs stay opaque prose in v1. A fence or table
-//!   inside a blockquote (`> ```) or under a list marker (`- | a |`) does not
-//!   start a top-level block: the marker is ordinary prose content, so the
-//!   chunker keeps the container's text together rather than inventing container
-//!   semantics it does not model. One consequence is inherent to a top-level
-//!   scan and worth knowing: a list item's continuation line indented by at most
-//!   three spaces is shaped exactly like a top-level fence, and is read as one.
+//! * The scanner applies a top-level 0 to 3-space grammar rather than full
+//!   container parsing. Blockquotes (`> `) and 4-space-indented lines stay
+//!   prose, and list markers (`- `, `* `, `1. `) cannot open fenced code
+//!   blocks. A 0 to 3-space continuation line shaped like a fence opens a
+//!   fenced code block, and any 0 to 3-space GFM pipe header+delimiter pair
+//!   (including lines starting with a list marker such as `- | a |` followed
+//!   by `- | - |`) is treated as an atomic table.
 //! * Setext headings (`===`/`---` underlines) are not recognized, the same
 //!   ATX-only choice [`crate::chunk_hierarchical_impl`] documents (no engine
 //!   this crate ships emits them).
@@ -200,8 +200,10 @@ fn atx_title(content: &str) -> &str {
 ///
 /// `content` is the block's verbatim slice of the input, and `start`/`end` are
 /// that same region counted in codepoints, so a caller can slice the block it is
-/// handed without re-deriving offsets. A block never includes a trailing line
-/// terminator; blank lines between blocks belong to no block.
+/// handed without re-deriving offsets. Closed blocks (headings, prose, tables,
+/// and closed fences) exclude their trailing line terminator, while an unclosed
+/// fence runs through EOF (including any trailing newline). Blank lines between
+/// blocks belong to no block.
 #[derive(Clone, Copy)]
 pub(crate) struct Block<'a> {
     pub kind: BlockKind<'a>,
@@ -243,56 +245,90 @@ struct ProseSpan {
     char_end: usize,
 }
 
-/// Every top-level block of `text`, in document order.
-pub(crate) fn scan_blocks(text: &str) -> Vec<Block<'_>> {
-    let mut blocks: Vec<Block<'_>> = Vec::new();
-    let mut prose: Option<ProseSpan> = None;
-    let mut lines = PhysicalLines::new(text).peekable();
-    while let Some(line) = lines.next() {
-        if is_blank_line(line.content) {
-            flush_prose(&mut blocks, &mut prose, text);
-            continue;
-        }
-        if let Some(open) = match_open_fence(line.content) {
-            flush_prose(&mut blocks, &mut prose, text);
-            blocks.push(fence_block(&mut lines, line, text, &open));
-            continue;
-        }
-        if let Some(heading) = atx_heading(line.content) {
-            flush_prose(&mut blocks, &mut prose, text);
-            blocks.push(Block {
-                kind: BlockKind::Heading(heading),
-                content: line.content,
-                start: line.char_start,
-                end: line.char_end,
-            });
-            continue;
-        }
-        if lines
-            .peek()
-            .is_some_and(|next| table_starts(line.content, next.content))
-        {
-            flush_prose(&mut blocks, &mut prose, text);
-            blocks.push(table_block(&mut lines, line, text));
-            continue;
-        }
-        match &mut prose {
-            Some(span) => {
-                span.byte_end = line.end;
-                span.char_end = line.char_end;
-            }
-            None => {
-                prose = Some(ProseSpan {
-                    byte_start: line.start,
-                    byte_end: line.end,
-                    char_start: line.char_start,
-                    char_end: line.char_end,
-                })
-            }
+/// Streaming top-level Markdown block scanner over `text`.
+///
+/// Yields blocks in document order without materializing a `Vec<Block>`.
+pub(crate) struct BlockScanner<'a> {
+    text: &'a str,
+    lines: Peekable<PhysicalLines<'a>>,
+    pending: Option<Block<'a>>,
+}
+
+impl<'a> BlockScanner<'a> {
+    pub(crate) fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            lines: PhysicalLines::new(text).peekable(),
+            pending: None,
         }
     }
-    flush_prose(&mut blocks, &mut prose, text);
-    blocks
+}
+
+impl<'a> Iterator for BlockScanner<'a> {
+    type Item = Block<'a>;
+
+    fn next(&mut self) -> Option<Block<'a>> {
+        if let Some(block) = self.pending.take() {
+            return Some(block);
+        }
+        let mut prose: Option<ProseSpan> = None;
+        while let Some(line) = self.lines.next() {
+            if is_blank_line(line.content) {
+                if let Some(span) = prose.take() {
+                    return Some(prose_block(self.text, span));
+                }
+                continue;
+            }
+            if let Some(open) = match_open_fence(line.content) {
+                let block = fence_block(&mut self.lines, line, self.text, &open);
+                if let Some(span) = prose.take() {
+                    self.pending = Some(block);
+                    return Some(prose_block(self.text, span));
+                }
+                return Some(block);
+            }
+            if let Some(heading) = atx_heading(line.content) {
+                let block = Block {
+                    kind: BlockKind::Heading(heading),
+                    content: line.content,
+                    start: line.char_start,
+                    end: line.char_end,
+                };
+                if let Some(span) = prose.take() {
+                    self.pending = Some(block);
+                    return Some(prose_block(self.text, span));
+                }
+                return Some(block);
+            }
+            if self
+                .lines
+                .peek()
+                .is_some_and(|next| table_starts(line.content, next.content))
+            {
+                let block = table_block(&mut self.lines, line, self.text);
+                if let Some(span) = prose.take() {
+                    self.pending = Some(block);
+                    return Some(prose_block(self.text, span));
+                }
+                return Some(block);
+            }
+            match &mut prose {
+                Some(span) => {
+                    span.byte_end = line.end;
+                    span.char_end = line.char_end;
+                }
+                None => {
+                    prose = Some(ProseSpan {
+                        byte_start: line.start,
+                        byte_end: line.end,
+                        char_start: line.char_start,
+                        char_end: line.char_end,
+                    })
+                }
+            }
+        }
+        prose.map(|span| prose_block(self.text, span))
+    }
 }
 
 /// A CommonMark blank line: empty, or spaces and tabs only.
@@ -300,14 +336,12 @@ fn is_blank_line(line: &str) -> bool {
     line.bytes().all(|b| b == b' ' || b == b'\t')
 }
 
-fn flush_prose<'a>(blocks: &mut Vec<Block<'a>>, prose: &mut Option<ProseSpan>, text: &'a str) {
-    if let Some(span) = prose.take() {
-        blocks.push(Block {
-            kind: BlockKind::Prose,
-            content: &text[span.byte_start..span.byte_end],
-            start: span.char_start,
-            end: span.char_end,
-        });
+fn prose_block<'a>(text: &'a str, span: ProseSpan) -> Block<'a> {
+    Block {
+        kind: BlockKind::Prose,
+        content: &text[span.byte_start..span.byte_end],
+        start: span.char_start,
+        end: span.char_end,
     }
 }
 
@@ -378,16 +412,15 @@ fn table_block<'a>(
 /// row, and every delimiter cell must be an alignment marker: optional `:`, one
 /// or more `-`, optional `:`.
 fn table_starts(header: &str, delimiter: &str) -> bool {
-    if !has_top_level_indent(header)
-        || !has_top_level_indent(delimiter)
-        || !has_unescaped_pipe(header)
-        || !has_unescaped_pipe(delimiter)
-    {
+    if !has_top_level_indent(header) || !has_top_level_indent(delimiter) {
         return false;
     }
-    let delimiter_cells = row_cells(delimiter);
-    delimiter_cells.len() == row_cells(header).len()
-        && delimiter_cells.iter().all(|cell| is_delimiter_cell(cell))
+    // Check the delimiter row first: most non-table pairs fail on the first
+    // delimiter cell (or lack an unescaped pipe) without scanning `header`.
+    let Some(delimiter_cells) = count_row_cells(delimiter, is_delimiter_cell) else {
+        return false;
+    };
+    count_row_cells(header, |_| true) == Some(delimiter_cells)
 }
 
 /// Does `row` stay within the zero-to-three-space indentation of a top-level
@@ -408,27 +441,44 @@ fn unescaped_pipes(row: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-fn has_unescaped_pipe(row: &str) -> bool {
-    unescaped_pipes(row).next().is_some()
-}
+/// Count the cells of `row` split on unescaped pipes without allocating,
+/// returning `None` if `row` has no unescaped pipe or if `accept` rejects any
+/// cell.
+///
+/// Optional leading and trailing outer pipes whose outside segments are empty
+/// or spaces/tabs only are dropped, while preserving at least one cell so bare
+/// `"|"` and `"||"` stay one-cell rows (matching GFM splitting).
+fn count_row_cells(row: &str, mut accept: impl FnMut(&str) -> bool) -> Option<usize> {
+    let mut pipes = unescaped_pipes(row);
+    let first_pipe = pipes.next()?;
+    let mut count = 0usize;
 
-/// `row` split into cells on its unescaped pipes, with the optional leading and
-/// trailing outer pipes' empty or whitespace-only cells dropped.
-fn row_cells(row: &str) -> Vec<&str> {
-    let mut cells = Vec::new();
-    let mut start = 0usize;
-    for pipe in unescaped_pipes(row) {
-        cells.push(&row[start..pipe]);
+    let first_cell = &row[..first_pipe];
+    if !is_blank_line(first_cell) {
+        if !accept(first_cell) {
+            return None;
+        }
+        count += 1;
+    }
+
+    let mut start = first_pipe + 1;
+    for pipe in pipes {
+        let cell = &row[start..pipe];
+        if !accept(cell) {
+            return None;
+        }
+        count += 1;
         start = pipe + 1;
     }
-    cells.push(&row[start..]);
-    if cells.len() > 1 && cells[0].trim_matches([' ', '\t']).is_empty() {
-        cells.remove(0);
+
+    let last_cell = &row[start..];
+    if count == 0 || !is_blank_line(last_cell) {
+        if !accept(last_cell) {
+            return None;
+        }
+        count += 1;
     }
-    if cells.len() > 1 && cells[cells.len() - 1].trim_matches([' ', '\t']).is_empty() {
-        cells.pop();
-    }
-    cells
+    Some(count)
 }
 
 /// A GFM delimiter cell: optional leading `:`, one or more `-`, optional
@@ -443,6 +493,10 @@ fn is_delimiter_cell(cell: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scan_blocks(text: &str) -> Vec<Block<'_>> {
+        BlockScanner::new(text).collect()
+    }
 
     fn heading(line: &str) -> Option<(u8, &str)> {
         atx_heading(line).map(|heading| (heading.level, heading.title))
@@ -653,6 +707,36 @@ mod tests {
             kinds(&scan_blocks(text)),
             vec![("prose", "- ```\n  code"), ("fence", "  ```")]
         );
+        // A top-level 0 to 3-space GFM pipe header+delimiter pair whose first
+        // cell starts with `-` (a valid alignment marker) is recognized as a
+        // two-column pipe table.
+        let listed_table = "- | a |\n- | - |\n- | 1 |";
+        assert_eq!(
+            kinds(&scan_blocks(listed_table)),
+            vec![("table", listed_table)]
+        );
+    }
+
+    #[test]
+    fn table_cell_counting_handles_bare_and_outer_pipes() {
+        assert_eq!(count_row_cells("no pipe", |_| true), None);
+        assert_eq!(count_row_cells("|", |_| true), Some(1));
+        assert_eq!(count_row_cells(" | ", |_| true), Some(1));
+        assert_eq!(count_row_cells("||", |_| true), Some(1));
+        assert_eq!(count_row_cells(" | | ", |_| true), Some(1));
+        assert_eq!(count_row_cells("|||", |_| true), Some(2));
+        assert_eq!(count_row_cells("|", is_delimiter_cell), None);
+        assert_eq!(count_row_cells("||", is_delimiter_cell), None);
+        assert_eq!(count_row_cells("| -", is_delimiter_cell), Some(1));
+        assert_eq!(count_row_cells("- |", is_delimiter_cell), Some(1));
+        assert_eq!(count_row_cells("| - |", is_delimiter_cell), Some(1));
+        assert_eq!(count_row_cells("- | -", is_delimiter_cell), Some(2));
+        assert_eq!(count_row_cells("| - | x |", is_delimiter_cell), None);
+        // Bare pipes cannot form a table even when header and delimiter match in cell count.
+        assert!(!table_starts("|", "|"));
+        assert!(!table_starts("||", "||"));
+        assert!(table_starts("| a", "| -"));
+        assert!(table_starts("a |", "- |"));
     }
 
     #[test]

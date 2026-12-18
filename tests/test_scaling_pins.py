@@ -313,6 +313,17 @@ def _high_overlap_document(words: int) -> str:
     return (unit * max(1, words // 4)).strip() + "\n"
 
 
+def _unicode_markdown_document(repeats: int) -> str:
+    blocks = [
+        f"# Séction 😀 {index}\n\n"
+        "Café e\u0301clair 0\u0e33 漢字テスト! "
+        "👨\u200d👩\u200d👧\u200d👦 alpha beta gamma delta. "
+        "Epsilon zeta eta theta.\n\n"
+        for index in range(repeats)
+    ]
+    return "".join(blocks)
+
+
 class TestChunkMarkdownScaling:
     @pytest.mark.timing
     def test_chunk_markdown_long_ancestor_titles_stay_linear(self) -> None:
@@ -423,6 +434,32 @@ class TestChunkMarkdownScaling:
             lambda: tors.chunk_markdown(large_text, max_chars, overlap=max_chars - 1),
             factor=4,
             label="the high-overlap pin",
+        )
+
+    @pytest.mark.timing
+    def test_chunk_markdown_unicode_with_overlap_stays_linear(self) -> None:
+        """Non-ASCII Markdown with combining marks, Thai, CJK, astral emoji,
+        and overlap: exercises the non-ASCII line walk, grapheme index,
+        sentence/word segmentation, and direct codepoint offsets."""
+        small_text = _unicode_markdown_document(1_500)
+        large_text = _unicode_markdown_document(6_000)
+        max_chars = 16
+        overlap = 6
+        chunks = tors.chunk_markdown(small_text, max_chars, overlap=overlap)
+        assert any(
+            later["start"] < earlier["end"]
+            for earlier, later in zip(chunks, chunks[1:], strict=False)
+        ), "the Unicode scaling corpus must exercise overlap snapping"
+        assert all(
+            0 <= chunk["start"] < chunk["end"] <= len(small_text)
+            and len(small_text[chunk["start"] : chunk["end"]]) == chunk["end"] - chunk["start"]
+            for chunk in chunks
+        ), "returned offsets must match Python codepoint slices"
+        _assert_linear_pair(
+            lambda: tors.chunk_markdown(small_text, max_chars, overlap=overlap),
+            lambda: tors.chunk_markdown(large_text, max_chars, overlap=overlap),
+            factor=4,
+            label="the Unicode overlap pin",
         )
 
 

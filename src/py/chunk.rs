@@ -7,7 +7,7 @@ use crate::EagerIter;
 use crate::chunk_by_segment_impl;
 use crate::chunk_hierarchical_impl;
 use crate::chunk_impl;
-use crate::chunk_markdown_impl::{self, MarkdownChunk, PythonChunkMarkdown};
+use crate::chunk_markdown_impl::{self, PythonChunkMarkdown};
 use crate::chunk_quality_impl;
 use crate::parse_boundary;
 use crate::py::_borrow::{
@@ -585,42 +585,6 @@ fn extract_overlap(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
     extract_budget(obj, "overlap", 0)
 }
 
-/// Rewrite strictly ascending UTF-8 byte offsets into Python codepoint offsets
-/// in one forward pass over `text`, with O(1) extra space. The core emits
-/// starts and ends as two strictly increasing streams, so merging their next
-/// offsets visits every byte once without backtracking.
-fn to_codepoint_offsets(text: &str, chunks: &mut [MarkdownChunk]) {
-    if text.is_ascii() || chunks.is_empty() {
-        return;
-    }
-    let mut byte = 0usize;
-    let mut chars = 0usize;
-    let mut start_idx = 0usize;
-    let mut end_idx = 0usize;
-    while start_idx < chunks.len() || end_idx < chunks.len() {
-        let next_start = chunks
-            .get(start_idx)
-            .map_or(usize::MAX, |chunk| chunk.start);
-        let next_end = chunks.get(end_idx).map_or(usize::MAX, |chunk| chunk.end);
-        let target = next_start.min(next_end);
-        while byte < target {
-            let Some(ch) = text[byte..].chars().next() else {
-                break;
-            };
-            byte += ch.len_utf8();
-            chars += 1;
-        }
-        if next_start == target {
-            chunks[start_idx].start = chars;
-            start_idx += 1;
-        }
-        if next_end == target {
-            chunks[end_idx].end = chars;
-            end_idx += 1;
-        }
-    }
-}
-
 /// Marshal the core's chunks as offset-only dicts: interned keys, one cached
 /// Python string per unique heading title, one cached tuple per section path,
 /// and chunked GIL-yielding fills through the crate's shared cadence.
@@ -686,7 +650,9 @@ fn marshal_chunks(py: Python<'_>, output: PythonChunkMarkdown) -> PyResult<Py<Py
 }
 
 /// `tors.chunk_markdown(text, max_chars, *, overlap=0) -> list[MarkdownChunk]`:
-/// section-aware Markdown chunking into offset-only `MarkdownChunk` dicts.
+/// section-aware Markdown chunking into offset-only `MarkdownChunk` dicts of
+/// at most `max_chars` Unicode codepoints (with `overlap` codepoints of
+/// word-aligned trailing context).
 ///
 /// Each dict carries `start` and `end` as Python str index (codepoint) offsets
 /// whose slice `text[start:end]` is the verbatim chunk, plus `section_path` as
@@ -697,17 +663,18 @@ fn marshal_chunks(py: Python<'_>, output: PythonChunkMarkdown) -> PyResult<Py<Py
 /// cluster is kept whole. Overlap is word-aligned, confined to one section,
 /// never taken from an atomic block or heading line, and declines whenever it
 /// would stall or pull a chunk past its budget. Empty or whitespace-only text
-/// returns `[]` after the budget arguments are validated.
+/// (using Unicode `White_Space`, where `U+001C-U+001F` count as content,
+/// matching `chunk_by_lines`) returns `[]` after the budget arguments are
+/// validated.
 ///
 /// `max_chars` and `overlap` follow the shared `__index__` protocol (`bool`
 /// rejected with `TypeError`); `max_chars < 1`, `overlap < 0`, and
 /// `overlap >= max_chars` raise `ValueError` before any chunking runs.
 ///
-/// GIL model: scanning, block segmentation, packing, and the byte-to-codepoint
-/// offset conversion run under one `py.detach`; the return marshalling yields
-/// the GIL at the shared [`ChunkedYield`] cadence and builds each offset-only
-/// dict with interned keys and cached per-title strings and per-section path
-/// tuples.
+/// GIL model: streaming block scanning, block segmentation, and packing run
+/// under one `py.detach` directly in codepoint units; the return marshalling
+/// yields the GIL every 4,096 items (~7 ms) and builds each offset-only dict
+/// with interned keys and cached per-title strings and per-section path tuples.
 #[pyfunction(signature = (text, max_chars, *, overlap = 0))]
 pub fn chunk_markdown(
     py: Python<'_>,
@@ -721,12 +688,7 @@ pub fn chunk_markdown(
         )));
     }
     let output = py
-        .detach(|| {
-            let mut output =
-                chunk_markdown_impl::chunk_markdown_for_python(text, max_chars, overlap)?;
-            to_codepoint_offsets(text, &mut output.chunks);
-            Ok::<_, chunk_markdown_impl::ChunkMarkdownError>(output)
-        })
+        .detach(|| chunk_markdown_impl::chunk_markdown_for_python(text, max_chars, overlap))
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
     marshal_chunks(py, output)
 }
@@ -945,38 +907,4 @@ pub fn chunk_quality(
     out.set_item("integrity", quality.integrity)?;
     out.set_item("cohesion", quality.cohesion)?;
     Ok(out.into_any().unbind())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn byte_offsets_convert_to_codepoint_offsets_preserving_slices() {
-        let text = "# Séction 😀\n\nVoilà le contenu: é😀中.";
-        let mut chunks =
-            chunk_markdown_impl::chunk_markdown(text, 12, 3).expect("the budget is valid");
-        let byte_slices: Vec<&str> = chunks
-            .iter()
-            .map(|chunk| &text[chunk.start..chunk.end])
-            .collect();
-        to_codepoint_offsets(text, &mut chunks);
-        let chars: Vec<(usize, char)> = text.char_indices().collect();
-        for (chunk, expected) in chunks.iter().zip(byte_slices) {
-            let start = chars.get(chunk.start).map_or(text.len(), |&(byte, _)| byte);
-            let end = chars.get(chunk.end).map_or(text.len(), |&(byte, _)| byte);
-            assert_eq!(&text[start..end], expected);
-            assert!(chunk.start < chunk.end);
-            assert!(chunk.end <= text.chars().count());
-        }
-        // The ASCII fast path leaves offsets untouched.
-        let mut ascii =
-            chunk_markdown_impl::chunk_markdown("alpha beta", 5, 0).expect("the budget is valid");
-        let before: Vec<(usize, usize)> =
-            ascii.iter().map(|chunk| (chunk.start, chunk.end)).collect();
-        to_codepoint_offsets("alpha beta", &mut ascii);
-        let after: Vec<(usize, usize)> =
-            ascii.iter().map(|chunk| (chunk.start, chunk.end)).collect();
-        assert_eq!(before, after);
-    }
 }

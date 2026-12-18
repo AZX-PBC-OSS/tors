@@ -2681,21 +2681,26 @@ def chunk_hierarchical(
     overlap_boundary: Literal["grapheme", "word"] = "grapheme",
 ) -> list[tuple[int, int]]: ...
 
-# Section-aware Markdown chunking into offset-only `MarkdownChunk` dicts:
-# `start`/`end` are Python str index (codepoint) offsets with
-# `text[start:end]` the verbatim chunk, and `section_path` is the enclosing ATX
-# heading titles outermost first (() for preamble content). Fenced code blocks
-# and GFM pipe tables stay atomic (an atomic block wider than max_chars is one
-# oversized chunk); container-marker lines keep nested fences and tables opaque
-# prose, while continuation lines matching the top-level grammar follow it.
-# Overlap is word-aligned and confined to one section, never repeating an
-# atomic block or heading line. max_chars < 1, overlap < 0, and
-# overlap >= max_chars raise ValueError before the empty-text return; empty or
-# whitespace-only text returns [].
+# Section-aware Markdown chunking into offset-only `MarkdownChunk` dicts of at
+# most `max_chars` Unicode codepoints (with `overlap` codepoints of
+# word-aligned trailing context). `start`/`end` are Python str index (codepoint)
+# offsets with `text[start:end]` the verbatim chunk, and `section_path` is the
+# enclosing ATX heading titles outermost first (() for preamble content).
+# Top-level 0 to 3-space fenced code blocks and GFM pipe tables stay atomic (an
+# atomic block wider than max_chars is emitted alone, and a single grapheme
+# cluster wider than max_chars is kept whole). Blockquotes (`> `) and 4-space
+# indents stay prose; list markers cannot open fences, while 0 to 3-space
+# continuation fences and 0 to 3-space GFM pipe header+delimiter pairs
+# (including `- | a |`) are treated as atomic blocks. Overlap is word-aligned
+# and confined to one section, never repeating an atomic block or heading line.
+# max_chars < 1, overlap < 0, and overlap >= max_chars raise ValueError before
+# the empty-text return; empty or whitespace-only text (Unicode `White_Space`,
+# where U+001C-U+001F count as content, matching `chunk_by_lines`) returns [].
 #
-# GIL note: the scan, packing, and offset conversion run under one py.detach;
-# the return marshalling is chunked GIL-yielding dict construction with interned
-# keys and cached per-title strings and per-section path tuples.
+# GIL note: streaming block scanning and packing run under one py.detach
+# directly in codepoint units; the return marshalling is chunked GIL-yielding
+# dict construction with interned keys and cached per-title strings and
+# per-section path tuples.
 def chunk_markdown(
     text: str,
     max_chars: int,

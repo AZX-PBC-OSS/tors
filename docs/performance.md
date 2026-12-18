@@ -319,11 +319,13 @@ bookkeeping or levels it never reaches. Measured on 12 MiB of prose
   790 ms and +1,560 MiB), and between the dedup and the lazy levels a
   single-chunk budget over 6 MiB still spent ~176 ms building levels that
   supplied zero cuts.
-- `chunk_markdown` scans top-level Markdown blocks in one pass, computes each
-  prose block's ASCII classification and segmentation once per block rather
-  than per cut, and stores only offsets plus interned section paths, so high
-  overlap (`overlap = max_chars - 1`) costs the same `O(N + C)` as zero overlap
-  instead of copying chunk text.
+- `chunk_markdown` streams top-level Markdown blocks directly into the packer
+  without materializing an intermediate block vector, emits chunks into a
+  single vector with interned section paths, keeps codepoint offsets directly
+  on the Python path (avoiding a codepoint-to-byte-to-codepoint round-trip),
+  and caches ASCII classification and UAX #29 segmentation lazily for the
+  active prose block, so high overlap (`overlap = max_chars - 1`) stays
+  `O(N + C)` instead of copying chunk text.
 - The unconditional `Vec<char>` + grapheme-boundary `HashSet` the chunkers
   used to build up front is gone, replaced by a lazily-built
   one-bit-per-codepoint bitmap (two SIMD scans on pure-ASCII text), and
