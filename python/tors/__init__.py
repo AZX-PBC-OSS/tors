@@ -62,6 +62,7 @@ from tors._tors import (
     first_invalid_charset,
     first_invalid_offender,
     fold_with_offsets,
+    fuzzy_align_tokens,
     get_close_matches,
     grapheme_bounds,
     grapheme_bounds_iter,
@@ -274,6 +275,12 @@ from tors._types import (
     StemmerLanguage as StemmerLanguage,
 )
 from tors._types import (
+    TokenAlignment as TokenAlignment,
+)
+from tors._types import (
+    TokenAlignmentOp as TokenAlignmentOp,
+)
+from tors._types import (
     WordFilter as WordFilter,
 )
 from tors.redactor import Replace, Rule, Seg
@@ -350,6 +357,7 @@ __all__ = [
     "first_invalid_charset",
     "first_invalid_offender",
     "fold_with_offsets",
+    "fuzzy_align_tokens",
     "get_close_matches",
     "grapheme_bounds",
     "grapheme_bounds_iter",

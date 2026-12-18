@@ -73,6 +73,7 @@ class TestCoverage:
         twin here, not a documented exclusion."""
         heavy = (
             "decode_auto",
+            "fuzzy_align_tokens",
             "get_close_matches",
             "is_grounded",
             "jaro",
@@ -257,6 +258,16 @@ class TestAwaitCorrectness:
             ("jaro_winkler", ("martha", "marhta"), {}),
             ("similarity_ratio", ("kitten", "sitting"), {}),
             ("get_close_matches", ("appel", ["ape", "apple", "peach"]), {}),
+            (
+                "fuzzy_align_tokens",
+                (["colour", "fox"], ["the", "quick", "color", "fox"]),
+                {"include_ops": True},
+            ),
+            (
+                "fuzzy_align_tokens",
+                (["2024"], ["2025"]),
+                {"token_threshold": 0.75, "min_score": 0.0},
+            ),
             (
                 "is_grounded",
                 ("the fox jumps", "the quick brown fox jumps over the lazy dog"),

@@ -851,11 +851,11 @@ pub mod py;
 use py::{
     bm25::*, canon::*, charset::*, chunk::*, chunk_budget::*, codec::*,
     compiled_patterns::CompiledPatterns, diff::*, encoding::*, fence::*, fold::*, forms::*,
-    fuzzy::*, grounded::*, grounding::*, hash::*, html::*, jcs::*, json_repair::*, json_valid::*,
-    lemma_dict::CompiledLemmaDict, lsh::*, merkle::*, minhash::*, near_dup::*, normalize::*,
-    phonetic::*, pii::*, pipeline::*, random::*, rank_fusion::*, redactor::*, regex::CompiledRegex,
-    scan::*, score_fusion::*, scrub::*, search::*, secret::*, segmentation::*, simhash::*,
-    tfidf::*, truncate::*, url::*, uuid::*,
+    fuzzy::*, fuzzy_align::*, grounded::*, grounding::*, hash::*, html::*, jcs::*, json_repair::*,
+    json_valid::*, lemma_dict::CompiledLemmaDict, lsh::*, merkle::*, minhash::*, near_dup::*,
+    normalize::*, phonetic::*, pii::*, pipeline::*, random::*, rank_fusion::*, redactor::*,
+    regex::CompiledRegex, scan::*, score_fusion::*, scrub::*, search::*, secret::*,
+    segmentation::*, simhash::*, tfidf::*, truncate::*, url::*, uuid::*,
 };
 
 /// The shared core of every `*_iter` streaming iterator (the
@@ -1110,6 +1110,7 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(levenshtein, m)?)?;
     m.add_function(wrap_pyfunction!(jaro, m)?)?;
     m.add_function(wrap_pyfunction!(jaro_winkler, m)?)?;
+    m.add_function(wrap_pyfunction!(fuzzy_align_tokens, m)?)?;
     m.add_function(wrap_pyfunction!(replace_many_masked, m)?)?;
     m.add_function(wrap_pyfunction!(bm25_rank, m)?)?;
     m.add_function(wrap_pyfunction!(rank_fuse, m)?)?;

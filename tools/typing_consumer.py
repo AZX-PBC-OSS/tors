@@ -1418,6 +1418,48 @@ async def _consume_close_matches_aio() -> list[str]:
 
 assert asyncio.run(_consume_close_matches_aio()) == ["apple", "ape"]
 
+# Fuzzy token alignment: the sync and async spellings return the same
+# TokenAlignment shape, and the TypedDict narrows without a cast, including
+# the operations list's Literal kinds and None indexes.
+fuzzy_query: list[str] = ["colour", "fox"]
+fuzzy_haystack: list[str] = ["the", "quick", "color", "fox"]
+alignment: tors.TokenAlignment | None = tors.fuzzy_align_tokens(
+    fuzzy_query, fuzzy_haystack, include_ops=True
+)
+assert alignment is not None
+assert (alignment["start"], alignment["end"]) == (2, 4)
+assert isinstance(alignment["score"], float)
+operations: list[tors.TokenAlignmentOp] | None = alignment["operations"]
+assert operations is not None
+for operation in operations:
+    op_kind: Literal["match", "substitute", "delete", "insert"] = operation["kind"]
+    op_query_index: int | None = operation["query_index"]
+    op_haystack_index: int | None = operation["haystack_index"]
+    op_cost: float = operation["cost"]
+    assert op_kind in ("match", "substitute", "delete", "insert")
+    assert op_query_index is None or op_query_index >= 0
+    assert op_haystack_index is None or op_haystack_index >= 0
+    assert 0.0 <= op_cost <= 1.0
+no_operations: tors.TokenAlignment | None = tors.fuzzy_align_tokens(
+    ("colour", "fox"),
+    ("the", "quick", "color", "fox"),
+    token_threshold=0.75,
+    min_score=0.0,
+    deadline_ms=None,
+)
+assert no_operations is not None
+assert no_operations["operations"] is None
+assert tors.fuzzy_align_tokens(["hello"], ["zebra"]) is None
+
+
+async def _consume_fuzzy_align_tokens_aio() -> tors.TokenAlignment | None:
+    return await tors.aio.fuzzy_align_tokens(
+        fuzzy_query, fuzzy_haystack, token_threshold=0.8, include_ops=True
+    )
+
+
+assert asyncio.run(_consume_fuzzy_align_tokens_aio()) == alignment
+
 # content_hash / JSONValue covariance: typed dicts (including mixed key unions),
 # nested lists, and tuples pass Pyright strict without `cast(...)`, and
 # RepairAction["from"]/["to"] remain concrete for narrowing AND pass straight

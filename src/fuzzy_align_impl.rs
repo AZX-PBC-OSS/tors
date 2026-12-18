@@ -1752,6 +1752,38 @@ mod tests {
     }
 
     #[test]
+    fn stage_two_traceback_prefers_diagonal_on_equal_cost_paths() {
+        // Both diagonal substitutions and a delete/insert pair cost two units
+        // over this explicit span. Stage 2 must choose the diagonal path.
+        let query = ["a", "b"];
+        let haystack = ["b", "a"];
+        let alignment = prepare(&query, &haystack, COST_SCALE);
+        let span = Span {
+            cost_ppm: 2 * GAP_COST,
+            start: 0,
+            end: 2,
+        };
+        let operations = alignment.operations(&span, &Budget::new(None)).unwrap();
+        assert_eq!(
+            operations,
+            vec![
+                TokenAlignmentOp {
+                    kind: AlignmentOpKind::Substitute,
+                    query_index: Some(0),
+                    haystack_index: Some(0),
+                    cost_ppm: GAP_COST,
+                },
+                TokenAlignmentOp {
+                    kind: AlignmentOpKind::Substitute,
+                    query_index: Some(1),
+                    haystack_index: Some(1),
+                    cost_ppm: GAP_COST,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn exact_fast_path_agrees_with_the_full_dp() {
         let vocabulary = ["a", "b", "ab", "ba", "x", "y"];
         let mut state = 0xA5A5_5A5A_C3C3_3C3C;
