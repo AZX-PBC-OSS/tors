@@ -23,6 +23,8 @@ use tors::documents_impl::{
 
 #[path = "temporal_iso.rs"]
 mod temporal_iso;
+#[path = "vtt_invariants.rs"]
+mod vtt_invariants;
 
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 const MAX_TITLE_CHARS: usize = 256;
@@ -42,6 +44,17 @@ const PPTX_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/pptx_structur
 const ODT_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/odt_structure");
 const ODS_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/ods_structure");
 const ODP_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/odp_structure");
+/// Committed WebVTT and SRT transcript seeds, framed the same 6 bytes:
+/// selector 16 (`NonPdfFormat::Vtt`) and 17 (`NonPdfFormat::Srt`), then the
+/// raw transcript payload. Validated once at startup by
+/// `verify_transcript_seed`.
+const VTT_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/vtt_structure");
+const SRT_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/srt_structure");
+/// Committed macro-bearing ZIP/OLE seeds framed the same 6 bytes; their
+/// payloads drive `has_macros` in every fuzz iteration and are validated once
+/// at startup by `verify_macro_seed`.
+const OLE_MACRO_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/ole_macro_workbook");
+const ZIP_MACRO_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/zip_macro_docx");
 
 #[derive(Arbitrary, Clone, Copy, Debug, PartialEq, Eq)]
 enum NonPdfFormat {
@@ -61,6 +74,8 @@ enum NonPdfFormat {
     Csv,
     Tsv,
     Msg,
+    Vtt,
+    Srt,
 }
 
 impl NonPdfFormat {
@@ -82,6 +97,8 @@ impl NonPdfFormat {
             Self::Csv => "csv",
             Self::Tsv => "tsv",
             Self::Msg => "msg",
+            Self::Vtt => "vtt",
+            Self::Srt => "srt",
         }
     }
 
@@ -100,6 +117,8 @@ impl NonPdfFormat {
             Self::Epub => Kind::Epub,
             Self::Csv | Self::Tsv => Kind::Csv,
             Self::Msg => Kind::Msg,
+            Self::Vtt => Kind::Vtt,
+            Self::Srt => Kind::Srt,
         }
     }
 }
@@ -140,6 +159,10 @@ fuzz_target!(init: {
     verify_odf_seed(ODT_SEED, NonPdfFormat::Odt);
     verify_odf_seed(ODS_SEED, NonPdfFormat::Ods);
     verify_odf_seed(ODP_SEED, NonPdfFormat::Odp);
+    verify_transcript_seed(VTT_SEED, NonPdfFormat::Vtt);
+    verify_transcript_seed(SRT_SEED, NonPdfFormat::Srt);
+    verify_macro_seed(OLE_MACRO_SEED, "ole_macro_workbook");
+    verify_macro_seed(ZIP_MACRO_SEED, "zip_macro_docx");
 }, |input: Input<'_>| {
     fuzz_one(input);
 });
@@ -302,6 +325,13 @@ fn fuzz_one(input: Input<'_>) {
                 StructurePayload::Odt(odt) => assert_odt_structure_contract(&odt),
                 StructurePayload::Ods(ods) => assert_ods_structure_contract(&ods),
                 StructurePayload::Odp(odp) => assert_odp_structure_contract(&odp),
+                StructurePayload::Vtt(vtt) => {
+                    assert_eq!(
+                        report.format, fmt_name,
+                        "transcript structure report format drifted from {fmt_name:?}"
+                    );
+                    vtt_invariants::assert_structure_contract(&vtt, fmt_name);
+                }
                 _ => {}
             }
         }
@@ -425,6 +455,96 @@ fn verify_odf_seed(seed: &[u8], format: NonPdfFormat) {
         }
         _ => panic!("committed ODF seed returned a non-ODF payload"),
     }
+}
+
+/// Verify once at fuzzer startup that a committed VTT/SRT transcript seed
+/// decodes through `Arbitrary` into its selected `NonPdfFormat`, borrows the
+/// payload after the 6-byte header, reaches `document_structure`, exercises
+/// its dialect markers, and satisfies the full transcript contract.
+fn verify_transcript_seed(seed: &[u8], format: NonPdfFormat) {
+    let seed_input = Input::arbitrary_take_rest(Unstructured::new(seed))
+        .expect("committed transcript seed must decode via Arbitrary");
+    assert_eq!(
+        seed_input.format, format,
+        "committed transcript seed selects the wrong NonPdfFormat"
+    );
+    assert_eq!(
+        seed_input.data,
+        &seed[6..],
+        "committed transcript seed must borrow the contiguous payload after the 6-byte header"
+    );
+    assert_eq!(
+        usize::from(seed_input.ceiling),
+        seed_input.data.len(),
+        "committed transcript seed ceiling must match payload length"
+    );
+    let report = document_structure(
+        seed_input.data.to_vec(),
+        None,
+        Some(format.as_str()),
+        Backend::Auto,
+        &StructureOptions::default(),
+    )
+    .expect("committed transcript seed must parse through document_structure");
+    assert_eq!(report.format, format.as_str());
+    let StructurePayload::Vtt(vtt) = report.payload else {
+        panic!("committed transcript seed returned a non-Vtt payload");
+    };
+    assert!(
+        !vtt.cues.is_empty(),
+        "committed transcript seed must exercise cue marshalling"
+    );
+    if matches!(format, NonPdfFormat::Vtt) {
+        assert!(
+            vtt.header.is_some(),
+            "committed VTT seed must exercise header marshalling"
+        );
+        assert!(
+            !vtt.notes.is_empty(),
+            "committed VTT seed must exercise NOTE marshalling"
+        );
+        assert!(
+            vtt.cues.iter().any(|cue| !cue.speakers.is_empty()),
+            "committed VTT seed must exercise voice speaker marshalling"
+        );
+        assert!(
+            !vtt.unreadable_parts.is_empty(),
+            "committed VTT seed must exercise diagnostic marshalling"
+        );
+    } else {
+        assert!(
+            vtt.header.is_none() && vtt.notes.is_empty(),
+            "committed SRT seed must not carry WebVTT header or notes"
+        );
+        assert!(
+            vtt.cues.iter().all(|cue| cue.speakers.is_empty()),
+            "committed SRT seed must not infer speakers"
+        );
+    }
+    vtt_invariants::assert_structure_contract(&vtt, format.as_str());
+}
+
+/// Verify once at fuzzer startup that a committed macro-bearing container
+/// seed decodes through `Arbitrary`, borrows its payload after the 6-byte
+/// header, and still exercises `has_macros`.
+fn verify_macro_seed(seed: &[u8], name: &str) {
+    let seed_input = Input::arbitrary_take_rest(Unstructured::new(seed))
+        .expect("committed macro seed must decode via Arbitrary");
+    assert_eq!(
+        seed_input.data,
+        &seed[6..],
+        "committed macro seed {name} must borrow the payload after the 6-byte header"
+    );
+    assert_eq!(
+        usize::from(seed_input.ceiling),
+        seed_input.data.len(),
+        "committed macro seed {name} ceiling must match payload length"
+    );
+    assert!(
+        has_macros(seed_input.data)
+            .unwrap_or_else(|err| panic!("committed macro seed {name} has_macros failed: {err}")),
+        "committed macro seed {name} must contain macros"
+    );
 }
 
 /// The ODF block kind vocabulary.

@@ -281,7 +281,8 @@ test: dev
 
 # Run the criterion suite (CI only compiles it, with --no-run).
 # `full` covers the base benches and `documents` adds the document-engine
-# furniture bench, so both features are required to compile the whole bench set.
+# benches (`page_furniture`, `documents_vtt`), so both features are required
+# to compile the whole bench set.
 bench:
 	cargo bench --locked --no-default-features --features full,documents
 
@@ -474,7 +475,16 @@ gen-html-table:
 # exact headers, progressing numeric and Roman folios, multi-document folio
 # restarts, odd/even parity, overflow digit runs, non-BMP text, and financial
 # and outline false-positive traps.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex jcs fuzzy_align_tokens chunk_markdown page_furniture
+#
+# documents_vtt joined with the native WebVTT/SRT transcript parser: arbitrary
+# bytes drive sniff/sniff_reader parity, explicit vtt/srt and sniffed auto
+# routes across to_markdown, to_text, and document_structure, with curated
+# seeds under fuzz/seeds/documents_vtt/ covering BOMs, CR/LF endings, one-cue
+# SRT, malformed timings, nested voices/ruby, entities, NOTE/STYLE/REGION,
+# CP1252, YouTube rolling markup, and over-depth nesting. Its documented
+# non-panic/invariant contract runs through the same shared VTT assertions as
+# documents_nonpdf's framed transcript seeds.
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg documents_vtt strip_html_tags compiled_regex jcs fuzzy_align_tokens chunk_markdown page_furniture
 
 # Every fuzz run reads the target's gitignored writable corpus dir first
 # (libFuzzer writes newly discovered units only there) and, when the target

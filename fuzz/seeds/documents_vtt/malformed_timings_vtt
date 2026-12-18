@@ -1,0 +1,10 @@
+WEBVTT
+
+00:00:99.000 --> 00:00:10.000
+Skipped out-of-range seconds
+
+not a timing line
+stray payload
+
+00:00:01.000 --> 00:00:02.000
+Recovered cue

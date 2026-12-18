@@ -542,10 +542,11 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2-z
 
 # The base benches drive modules the lean graphs leave out, so each base
 # target declares `required-features = ["full"]` and the document-engine
-# furniture bench declares `required-features = ["documents"]`: `--all-targets`
-# check/clippy then skips them in the lean configurations instead of failing to
-# resolve the modules they measure, and a local run spells the matching feature
-# set out (`cargo bench --no-default-features --features full --bench <name>`
+# benches (`page_furniture`, `documents_vtt`) declare
+# `required-features = ["documents"]`: `--all-targets` check/clippy then skips
+# them in the lean configurations instead of failing to resolve the modules
+# they measure, and a local run spells the matching feature set out
+# (`cargo bench --no-default-features --features full --bench <name>`
 # or `--features documents --bench <name>`).
 [[bench]]
 name = "normalize"
@@ -684,6 +685,13 @@ harness = false
 
 [[bench]]
 name = "page_furniture"
+required-features = ["documents"]
+harness = false
+
+# The transcript parser lives under `documents` without requiring `full`, so
+# its benchmark is gated on `documents` as well.
+[[bench]]
+name = "documents_vtt"
 required-features = ["documents"]
 harness = false
 

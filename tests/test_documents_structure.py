@@ -2154,9 +2154,9 @@ class TestDocumentStructure:
             / "fuzz/seeds/documents_nonpdf/pptx_structure"
         ).read_bytes()
         selector, ceiling = struct.unpack("<IH", seed[:6])
-        # arbitrary's derive maps the selector into the enum's 16 variants with
+        # arbitrary's derive maps the selector into the enum's 18 variants with
         # a multiply-shift: bucket 7 is `NonPdfFormat::Pptx`, the `PptxStructure` lane.
-        assert (selector * 16) >> 32 == 7
+        assert (selector * 18) >> 32 == 7
         assert ceiling == len(seed) - 6
         payload = document_structure(data=seed[6:]).payload
         assert isinstance(payload, PptxStructure)
@@ -2196,7 +2196,7 @@ class TestDocumentStructure:
                 / name
             ).read_bytes()
             selector, ceiling = struct.unpack("<IH", seed[:6])
-            assert (selector * 16) >> 32 == bucket, name
+            assert (selector * 18) >> 32 == bucket, name
             assert ceiling == len(seed) - 6, name
             payload = document_structure(data=seed[6:]).payload
             assert isinstance(payload, cls), name
