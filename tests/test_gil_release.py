@@ -6055,7 +6055,7 @@ def test_page_furniture_detection_in_a_thread_keeps_the_loop_responsive() -> Non
 def test_page_furniture_strip_in_a_thread_keeps_the_loop_responsive() -> None:
     """`PageFurniture.strip` validates and splices under `py.detach`; a batch
     of 64 strips over 8,192 pages holds the wall well above the heartbeat
-    floor while the GIL-held residue stays O(output list) marshalling only."""
+    floor while only output string and list marshalling resumes under the GIL."""
     pytest.importorskip("tors_documents")
     from tors.documents import detect_page_furniture
 

@@ -16,6 +16,7 @@ import asyncio
 import inspect
 import threading
 from collections.abc import Iterator, Sequence
+from fractions import Fraction
 
 import pytest
 
@@ -507,6 +508,17 @@ class _BoolIndex:
         return True
 
 
+class _FailingIndexLookup:
+    @property
+    def __index__(self) -> int:
+        raise RuntimeError("index lookup failed")
+
+
+class _FailingFloatConversion:
+    def __float__(self) -> float:
+        raise RuntimeError("float conversion failed")
+
+
 class _LyingSequence(Sequence[str]):
     def __init__(self, pages: Sequence[str]) -> None:
         self._pages = tuple(pages)
@@ -591,6 +603,8 @@ def test_detect_validation_matrix_rejects_bad_pages_and_options() -> None:
         0.0,
         -0.25,
         1.25,
+        10**100,
+        Fraction(10**1000, 1),
     ):
         with pytest.raises(ValueError, match="min_ratio"):
             detect_page_furniture(pages, min_ratio=bad)
@@ -608,6 +622,13 @@ def test_detect_validation_matrix_rejects_bad_pages_and_options() -> None:
     assert disabled.page_count == 6
 
 
+def test_protocol_conversion_exceptions_propagate() -> None:
+    with pytest.raises(RuntimeError, match="index lookup failed"):
+        detect_page_furniture(_strip_corpus(), min_pages=_FailingIndexLookup())
+    with pytest.raises(RuntimeError, match="float conversion failed"):
+        detect_page_furniture(_strip_corpus(), min_ratio=_FailingFloatConversion())
+
+
 def test_generic_sequence_iteration_and_page_cap() -> None:
     pages = _strip_corpus()
     custom = _LyingSequence(pages)
@@ -616,6 +637,17 @@ def test_generic_sequence_iteration_and_page_cap() -> None:
     assert report == detect_page_furniture(pages)
     assert report.strip(_LyingSequence(pages)) == report.strip(pages)
     assert report.page_lines(_IndexInt(0)) == report.page_lines(0)
+
+    at_cap = [""] * 200_000
+    capped = detect_page_furniture(at_cap)
+    assert (capped.page_count, capped.non_empty_page_count) == (200_000, 0)
+    assert capped.patterns == []
+    stripped_at_cap = capped.strip(at_cap)
+    assert len(stripped_at_cap) == 200_000
+    assert all(
+        stripped is original
+        for stripped, original in zip(stripped_at_cap, at_cap, strict=True)
+    )
 
     with pytest.raises(ValueError, match="200,000"):
         detect_page_furniture(_TooManyPages())

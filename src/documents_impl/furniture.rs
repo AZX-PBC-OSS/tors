@@ -117,7 +117,9 @@ pub struct FurnitureOptions {
     /// Minimum number of non-empty pages in the document and in a supporting
     /// evidence lane.
     pub min_pages: usize,
-    /// Minimum fraction of non-empty pages a pattern must cover.
+    /// Minimum document-wide quorum coverage. Parity quorums floor their
+    /// lane coverage at `max(min_ratio, 0.60)`; run evidence has its own
+    /// thresholds, and post-peel coverage is not revalidated against this.
     pub min_ratio: f64,
 }
 
@@ -154,7 +156,8 @@ impl FurnitureOptions {
         self
     }
 
-    /// Set the minimum non-empty page coverage ratio.
+    /// Set the document-wide quorum coverage ratio. Parity quorums use the
+    /// greater of this and 0.60 as their lane-coverage floor.
     #[must_use]
     pub fn with_min_ratio(mut self, min_ratio: f64) -> Self {
         self.min_ratio = min_ratio;

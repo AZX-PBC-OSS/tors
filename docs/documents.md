@@ -1761,8 +1761,9 @@ a two-page document). For the document-wide quorum, `min_ratio=0.5` is the
 minimum fraction of non-empty pages a candidate must cover. Parity and run
 evidence carry their own thresholds, but the parity quorum floors its lane
 coverage at `max(min_ratio, 0.60)`, so raising `min_ratio` past 0.60 also
-tightens parity detection; the report recomputes coverage after peeling. A non-int (a bool included) for a count knob, a bare `str`
-for `pages`, or a count or ratio out of range
+tightens parity detection; the report recomputes coverage after peeling. A
+non-int (a bool included) for a count knob, a bool or non-number for
+`min_ratio=`, a bare `str` for `pages`, or a count or ratio out of range
 is refused with `TypeError` or `ValueError` before any analysis runs; the
 [API reference](api.md#torsdocumentsdetect_page_furniture) carries the
 full contract.

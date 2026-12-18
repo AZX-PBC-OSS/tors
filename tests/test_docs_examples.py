@@ -3286,7 +3286,7 @@ class TestPageFurnitureExamples:
             "Quarterly Review\nBody charlie text.\n",
         ]
         # page_lines(0) narrows to the page's two matched physical lines: the
-        # header at line 0 and the footer at line 2, blank line 1 unmatched
+        # header at line 0 and the footer at line 2, with body line 1 unmatched
         assert [repr(line) for line in report.page_lines(0)] == [
             'FurnitureLine(page_index=0, line_index=0, band="header", start=0, '
             "end=16, pattern_index=0)",

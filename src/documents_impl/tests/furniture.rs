@@ -314,6 +314,61 @@ fn run_lane_ignores_blank_pages_between_support() {
 }
 
 #[test]
+fn global_quorum_accepts_exact_min_ratio_and_rejects_the_next_float() {
+    let owned: Vec<String> = (0..4)
+        .map(|index| {
+            let header = if index < 3 {
+                "Running Header".to_string()
+            } else {
+                unique_line("Opening", index)
+            };
+            format!("{header}\n{}", unique_line("Body", index))
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let at_boundary =
+        detect_page_furniture(&pages, FurnitureOptions::default().with_min_ratio(0.75));
+    assert_eq!(at_boundary.patterns.len(), 1);
+    assert_eq!(at_boundary.patterns[0].pages, vec![0, 1, 2]);
+    assert_eq!(at_boundary.patterns[0].evidence, FurnitureEvidence::Quorum);
+
+    let above_boundary = detect_page_furniture(
+        &pages,
+        FurnitureOptions::default().with_min_ratio(f64::from_bits(0.75f64.to_bits() + 1)),
+    );
+    assert!(above_boundary.patterns.is_empty());
+}
+
+#[test]
+fn run_lane_rejects_textual_variability_at_exactly_one_half() {
+    let headers = [
+        "Repeated Opening",
+        "Unique Opening Bravo",
+        "Chapter Header",
+        "Chapter Header",
+        "Chapter Header",
+        "Chapter Header",
+        "Repeated Opening",
+        "Unique Opening Charlie",
+    ];
+    let owned: Vec<String> = headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| format!("{header}\n{}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, FurnitureOptions::default().with_min_ratio(0.8));
+
+    assert!(
+        report.patterns.is_empty(),
+        "four distinct exact clusters over eight candidates gives TVS 0.50, which must not qualify: {:#?}",
+        report.patterns
+    );
+}
+
+#[test]
 fn run_lane_accepts_same_parity_contiguous_run() {
     let owned: Vec<String> = (0..12)
         .map(|index| {

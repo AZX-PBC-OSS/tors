@@ -11,10 +11,12 @@
 
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyAttributeError, PyIndexError, PyOverflowError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyAny, PyBool, PyByteArray, PyBytes, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple,
+    PyAny, PyBool, PyByteArray, PyBytes, PyInt, PyList, PySequence, PyString, PyTuple,
 };
 use tors::documents_impl::{self, FurnitureOptions, FurnitureStripBand};
 
@@ -35,20 +37,23 @@ fn pages_too_many() -> PyErr {
 
 /// A strict Python index argument: `__index__` must be present, must not be a
 /// bool, and must return an int (never a bool). Missing or non-int results are
-/// `TypeError`s naming the argument.
+/// `TypeError`s naming the argument; caller-raised protocol errors propagate.
 fn extract_index<'py>(value: &Bound<'py, PyAny>, parameter: &str) -> PyResult<Bound<'py, PyInt>> {
     if value.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(format!(
             "{parameter} must be an int, not bool"
         )));
     }
-    let index_method = value.getattr("__index__").map_err(|_| {
-        PyTypeError::new_err(format!(
-            "{parameter} must be an int, not {}",
-            type_name(value)
-        ))
+    let index = value.call_method0("__index__").map_err(|error| {
+        if error.is_instance_of::<PyAttributeError>(value.py()) {
+            PyTypeError::new_err(format!(
+                "{parameter} must be an int, not {}",
+                type_name(value)
+            ))
+        } else {
+            error
+        }
     })?;
-    let index = index_method.call0()?;
     if index.is_instance_of::<PyBool>() || index.cast::<PyInt>().is_err() {
         return Err(PyTypeError::new_err(format!(
             "{parameter} must be an int, not {}",
@@ -102,18 +107,19 @@ fn parse_min_ratio(value: &Bound<'_, PyAny>) -> PyResult<f64> {
     }
     let ratio = match value.extract::<f64>() {
         Ok(ratio) => ratio,
-        Err(_) if value.cast::<PyInt>().is_ok() || value.is_instance_of::<PyFloat>() => {
+        Err(error) if error.is_instance_of::<PyOverflowError>(value.py()) => {
             return Err(PyValueError::new_err(format!(
                 "min_ratio must be finite and in (0.0, 1.0], got {}",
                 py_repr(value)
             )));
         }
-        Err(_) => {
+        Err(error) if error.is_instance_of::<PyTypeError>(value.py()) => {
             return Err(PyTypeError::new_err(format!(
                 "min_ratio must be a finite float in (0.0, 1.0], not {}",
                 type_name(value)
             )));
         }
+        Err(error) => return Err(error),
     };
     if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
         return Err(PyValueError::new_err(format!(

@@ -14860,9 +14860,10 @@ peeling.
 **Errors**: a bare `str`, `bytes`, or `bytearray` for `pages` is a
 `TypeError` (`pages must be a sequence of str, not a bare str`), as is a
 non-str page entry, a non-int (bool included) for a count knob, or a
-non-number for `min_ratio=`; `ValueError` for a count or ratio out of
-range, more than 200,000 pages, and `UnicodeEncodeError` for a lone
-surrogate in any page. All of that validation completes under the GIL
+`min_ratio=` value that is a bool or not a number; `ValueError` for a
+count or ratio out of range, more than 200,000 pages, and
+`UnicodeEncodeError` for a lone surrogate in any page. All of that validation
+completes under the GIL
 before the analysis pass, which runs GIL-free over borrowed page slices.
 
 ```python
