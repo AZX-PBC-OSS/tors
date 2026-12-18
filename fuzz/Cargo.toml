@@ -529,3 +529,10 @@ path = "fuzz_targets/fuzzy_align_tokens.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "page_furniture"
+path = "fuzz_targets/page_furniture.rs"
+test = false
+doc = false
+bench = false

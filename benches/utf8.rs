@@ -18,7 +18,7 @@
 //! Run locally with `cargo bench --no-default-features --features full --bench
 //! utf8` — `--no-default-features` because `extension-module` deliberately does
 //! not link libpython, which a bench binary needs, and `--features full` because
-//! every bench target declares that required feature. CI only compiles it
+//! this bench target declares that required feature. CI only compiles it
 //! (`cargo bench --no-run`, equally with both flags).
 //! Sample sizes are criterion's defaults.
 //!

@@ -536,10 +536,12 @@ jobs:
       - name: Compile benches
         # Compile-guard only: the bench docstring (benches/normalize.rs) and the design
         # spec both promise that CI compiles the criterion benches; `--no-run` keeps that
-        # promise without spending runner time executing them. `--features full`: every
-        # bench target declares `required-features = ["full"]`, and `--no-default-features`
-        # alone would now compile nothing at all.
-        run: cargo bench --no-run --locked --no-default-features --features full
+        # promise without spending runner time executing them. `--features full,documents`:
+        # the base bench targets declare `required-features = ["full"]` and the
+        # document-engine furniture bench declares `required-features = ["documents"]`, so
+        # both features are needed to compile the whole bench set and `--no-default-features`
+        # alone would compile nothing at all.
+        run: cargo bench --no-run --locked --no-default-features --features full,documents
 
       - name: Pytest (sweep lane)
         # The exhaustive structural parity battery the matrix legs above
@@ -654,7 +656,7 @@ jobs:
     # <target>`, not something this job runs.
     runs-on: ubuntu-latest
     # Cold nightly toolchain rollovers rebuild all fuzz dependencies (~14m)
-    # plus 61 targets x 15s (~15m) plus cache save (~2m); 30m cut off Post
+    # plus 62 targets x 15s (~16m) plus cache save (~2m); 30m cut off Post
     # Cache cargo and prevented main from populating the new nightly cache.
     timeout-minutes: 45
     steps:
@@ -713,10 +715,13 @@ jobs:
         # jcs runs from fuzz/seeds/jcs/: ordinary JSON documents carrying the
         # RFC 8785 Appendix B numbers, the UTF-16 key-order traps, the escape
         # table, and nested containers (see the Makefile's FUZZ_TARGETS note).
+        # page_furniture runs from fuzz/seeds/page_furniture/: multi-page
+        # running headers, folios, parity, overflow digit runs, and false-positive
+        # traps framed for the target (see the Makefile's FUZZ_TARGETS note).
         working-directory: fuzz
         run: |
           set -e
-          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex jcs fuzzy_align_tokens chunk_markdown; do
+          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex jcs fuzzy_align_tokens chunk_markdown page_furniture; do
             echo "=== $t ==="
             mkdir -p "corpus/$t"
             seeds=()

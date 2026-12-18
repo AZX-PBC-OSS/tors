@@ -30,7 +30,7 @@
 //!
 //! Run locally with `cargo bench --no-default-features --features full --bench
 //! redactor` (`--no-default-features` because `extension-module` does not link
-//! libpython, which a bench binary needs; `--features full` because every bench
+//! libpython, which a bench binary needs; `--features full` because this bench
 //! target declares it). CI only compiles this target (`cargo bench --no-run`,
 //! equally with both flags).
 

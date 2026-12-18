@@ -1,0 +1,19 @@
+Ledger Volume 2026
+Entry alpha records the opening balance.
+Page 18446744073709551616
+<<<PAGE>>>
+Ledger Volume 2026
+Entry bravo records the adjusted balance.
+Page 18446744073709551617
+<<<PAGE>>>
+Ledger Volume 2026
+Entry charlie records the reserve transfer.
+Page 18446744073709551618
+<<<PAGE>>>
+Ledger Volume 2026
+Entry delta records the settlement amount.
+Page 18446744073709551619
+<<<PAGE>>>
+Ledger Volume 2026
+Entry echo records the closing balance.
+Page 99999999999999999999999999999999999999999999999999999999999999999999999999999999

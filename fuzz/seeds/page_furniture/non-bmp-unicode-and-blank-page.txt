@@ -1,0 +1,21 @@
+Résumé 序 報告 📊
+Body alpha with emoji 🚀 and accented café text.
+Page 1
+<<<PAGE>>>
+Résumé 序 報告 📊
+Long body line follows with many words repeated to exceed the candidate scalar guard: alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu.
+Page 2
+<<<PAGE>>>
+
+<<<PAGE>>>
+Résumé 序 報告 📊
+Body delta continues after the blank page with 日本語 text.
+Page 4
+<<<PAGE>>>
+Résumé 序 報告 📊
+Body echo closes the unicode sample with Ελληνικά text.
+Page 5
+<<<PAGE>>>
+Résumé 序 報告 📊
+Body foxtrot closes the unicode sample with арабский text.
+Page 6
