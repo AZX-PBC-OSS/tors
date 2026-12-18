@@ -40,7 +40,8 @@ pair, the object canonicalization and hashing pair
 `decode_auto`/`decode_utf8`/`finalize_utf8`/`decode_utf16`/
 `b64_encode_bytes`/`b64_decode` byte codecs, the fuzzy-matching, near-duplicate, and
 JSON-repair families (`levenshtein`/`jaro`/`jaro_winkler`,
-`similarity_ratio`/`get_close_matches`, `is_grounded`, `shingle_jaccard`/
+`similarity_ratio`/`get_close_matches`, `fuzzy_align_tokens`,
+`is_grounded`, `shingle_jaccard`/
 `shingle_dice`/`dedup_near_dup` — the O(n²)-worst-case pair sweep the
 near-dup docs pin — and the `repair_json`/`repair_json_loads`/
 `repair_json_diagnostics` trio: quadratic and linear native passes whose
@@ -87,7 +88,12 @@ real corpus or document, real overhead next to a microsecond-scale call over a
 short string. The fuzzy-metric twins (`levenshtein`/`jaro`/
 `jaro_winkler`, the ranking metrics, `similarity_ratio`/
 `get_close_matches`) are included for uniformity and completeness
-rather than for the hop; the five O(n) counter and SimHash twins
+rather than for the hop, while `fuzzy_align_tokens` evaluates `O(m * n)`
+token-DP cells (plus memoized per-pair character distance when
+`token_threshold < 1.0`) on its full DP path (its exact-match fast path is
+`O(n + m)`), so a short token pair is a microsecond
+call the hop outruns and a document-scale haystack with a multi-token query
+is the shape the twin exists for; the five O(n) counter and SimHash twins
 (`word_count`, `sentence_count`, `grapheme_count`, `simhash64`, `simhash128`)
 are likewise included for document-scale inputs — on short strings their sync
 spellings finish in sub-microsecond time where the thread hop dominates, while

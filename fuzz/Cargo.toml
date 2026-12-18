@@ -515,3 +515,10 @@ path = "fuzz_targets/jcs.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzzy_align_tokens"
+path = "fuzz_targets/fuzzy_align_tokens.rs"
+test = false
+doc = false
+bench = false

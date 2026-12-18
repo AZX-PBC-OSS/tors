@@ -1880,6 +1880,47 @@ def _assert_quadratic_per_doubling(
     )
 
 
+class TestFuzzyAlignScaling:
+    @pytest.mark.timing
+    def test_fuzzy_align_tokens_stays_linear_in_the_haystack(self) -> None:
+        """25k -> 100k haystack tokens (4x) at a fixed 64-token query:
+        the full semi-global Sellers DP is O(m * n), so fixed m makes the
+        call linear in haystack token count. Measured ~7.5ms -> ~30ms process
+        CPU, ratios ~4.0 against the 9.0x allowance (3.0x per doubling). The
+        only alignable span is at the end, with one hard-mismatch substitution
+        in its middle, so the DP crosses the whole haystack. The exact result
+        assertion prevents an immediate ``None`` return from passing as a
+        cheap measurement. A per-column rescan of the haystack prefix (the
+        quadratic-in-haystack shape) would measure ~4x per doubling here."""
+        query = [f"q{i:03d}" for i in range(64)]
+
+        def haystack(size: int) -> list[str]:
+            tokens = [f"h{i:06d}" for i in range(size)]
+            tokens[-64:] = query
+            tokens[-32] = "mismatch"
+            return tokens
+
+        small_haystack = haystack(25_000)
+        large_haystack = haystack(100_000)
+
+        def align(tokens: list[str]) -> None:
+            alignment = tors.fuzzy_align_tokens(query, tokens, token_threshold=1.0)
+            assert alignment is not None
+            assert (alignment["start"], alignment["end"], alignment["cost"]) == (
+                len(tokens) - len(query),
+                len(tokens),
+                1.0,
+            )
+            assert alignment["score"] == 63 / 64
+
+        _assert_process_cpu_growth(
+            lambda: align(small_haystack),
+            lambda: align(large_haystack),
+            factor=4,
+            label="the fuzzy_align_tokens haystack scaling pin",
+        )
+
+
 class TestDedupNearDupPairSweepScaling:
     @pytest.mark.timing
     def test_pair_sweep_stays_within_the_quadratic_class(self) -> None:

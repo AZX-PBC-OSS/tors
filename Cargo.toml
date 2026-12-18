@@ -670,6 +670,11 @@ name = "redactor"
 required-features = ["full"]
 harness = false
 
+[[bench]]
+name = "fuzzy_align"
+required-features = ["full"]
+harness = false
+
 # Release-wheel profile: the shape maturin's --release builds (publish.yml's
 # wheel matrix, the wasm build, crates.io's verification build) compile with.
 # lto "thin": cross-crate inlining on the hot paths while keeping the

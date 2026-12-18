@@ -799,7 +799,7 @@ pub(crate) enum UsizeFloor {
 }
 
 /// Build a `ValueError` and optionally stamp a machine-readable `.kind`.
-fn value_error_with_kind(py: Python<'_>, message: String, kind: Option<&str>) -> PyErr {
+pub(crate) fn value_error_with_kind(py: Python<'_>, message: String, kind: Option<&str>) -> PyErr {
     let err = PyValueError::new_err(message);
     if let Some(kind) = kind {
         let _ = err.value(py).setattr("kind", kind);

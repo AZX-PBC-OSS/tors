@@ -112,6 +112,12 @@ from ._types import (
     StemmerLanguage as StemmerLanguage,
 )
 from ._types import (
+    TokenAlignment as TokenAlignment,
+)
+from ._types import (
+    TokenAlignmentOp as TokenAlignmentOp,
+)
+from ._types import (
     WordFilter as WordFilter,
 )
 
@@ -2220,6 +2226,34 @@ def get_close_matches(
 def levenshtein(a: str, b: str, *, deadline_ms: float | None = None) -> int: ...
 def jaro(a: str, b: str, *, deadline_ms: float | None = None) -> float: ...
 def jaro_winkler(a: str, b: str, *, deadline_ms: float | None = None) -> float: ...
+
+# GIL note: two sequence borrows under the GIL, the whole alignment (a
+# leftmost exact-match scan plus a semi-global Sellers DP over an
+# O(len(query)) rolling column pair) under one detach, then the O(operations)
+# dict marshalling. Semi-global: the whole query must be aligned, but the
+# matching haystack span may start and end anywhere, so this answers
+# "where in this document does this phrase appear" without a known offset.
+# Token substitution is a thresholded normalized character Levenshtein
+# (token_threshold = 0.8 is the default: one edit in a five-character word is
+# accepted, "2024" vs "2025" and unrelated boundary tokens are not), and
+# costs are exact fixed point, so a score sitting exactly on min_score is
+# accepted. The optimum is selected by (cost, span length, start), so the
+# answer is deterministic: the shortest span at the lowest cost, leftmost
+# first. Empty input, or a span with no positive evidence, returns None;
+# include_ops asks for the operation list. A full-DP span that would exceed
+# the traceback cell cap raises ValueError with
+# .kind == "traceback_limit_exceeded" (retry with include_ops=False); an exact
+# occurrence emits its match operations directly without a matrix.
+# deadline_ms bounds the whole call (TimeoutError on expiry).
+def fuzzy_align_tokens(
+    query: Sequence[str],
+    haystack: Sequence[str],
+    *,
+    token_threshold: float = 0.8,
+    min_score: float = 0.0,
+    include_ops: bool = False,
+    deadline_ms: float | None = None,
+) -> TokenAlignment | None: ...
 
 # GIL note: replace_many's classes exactly (one GIL-held dict walk, the
 # scan+splice GIL-released, one string out), with the length guarantee: for

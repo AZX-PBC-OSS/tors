@@ -28,7 +28,7 @@ scales with the object's canonical form, tens of milliseconds on a
 multi-MiB object), the fuzzy-matching, grounding, near-duplicate,
 MinHash/LSH, and JSON-repair families
 (``levenshtein``/``jaro``/``jaro_winkler``,
-``similarity_ratio``/``get_close_matches``, ``is_grounded``,
+``similarity_ratio``/``get_close_matches``, ``fuzzy_align_tokens``, ``is_grounded``,
 ``highlight``, ``ground_sentences``/``grounding_coverage``/
 ``grounding_report``, ``shingle_jaccard``/``shingle_dice``/
 ``dedup_near_dup``, ``minhash_signature``/
@@ -145,7 +145,9 @@ __all__: list[str] = []
 # grounding (is_grounded, highlight, ground_sentences, grounding_coverage,
 # grounding_report), near-duplicate and MinHash/LSH families
 # (shingle_jaccard, shingle_dice, dedup_near_dup, minhash_signature,
-# weighted_minhash_signature, lsh_candidates), the JSON-repair family
+# weighted_minhash_signature, lsh_candidates), fuzzy_align_tokens (the
+# O(query * haystack) semi-global alignment pass, whose exact-match fast path
+# is linear), the JSON-repair family
 # (quadratic/linear native passes whose docs measure seconds-to-minutes on
 # large inputs), and the input-scaling text/byte pipeline codecs and
 # scrubbers (normalize/finalize, decode_auto/decode_utf8/finalize_utf8/
@@ -209,6 +211,7 @@ _WRAPPED = (
     "finalize_utf8",
     "find_patterns",
     "fold_with_offsets",
+    "fuzzy_align_tokens",
     "get_close_matches",
     "grapheme_bounds",
     "grapheme_count",

@@ -1,0 +1,4 @@
+NaN 0 none
+a
+--
+a

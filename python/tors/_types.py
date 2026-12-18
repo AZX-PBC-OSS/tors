@@ -436,3 +436,31 @@ class CandidatePairs(TypedDict):
 # `precision_at_k`, `ndcg_at_k`): see rank_fusion_impl.rs's
 # DUPLICATE_POLICY_NAMES.
 DuplicatePolicy = Literal["deduplicate", "preserve_positions"]
+
+
+# One operation of a `fuzzy_align_tokens` alignment, all four keys present
+# every time: `kind` names the operation, `query_index`/`haystack_index` the
+# positions it consumes (`None` on the side it does not consume, so a
+# `delete` has no haystack index and an `insert` no query index), and `cost`
+# the operation's cost in unit gaps (0.0 for a match, at most 1.0 for a
+# substitution or a gap). The operations are ordered by position and their
+# costs sum to the alignment's `cost`.
+class TokenAlignmentOp(TypedDict):
+    kind: Literal["match", "substitute", "delete", "insert"]
+    query_index: int | None
+    haystack_index: int | None
+    cost: float
+
+
+# `fuzzy_align_tokens`'s result, all five keys present every time:
+# `haystack[start:end]` is the aligned span, `score` the normalized match
+# quality in (0.0, 1.0] ((len(query) - cost) / len(query)), `cost` the total
+# alignment cost in unit gaps (0.0 for an exact occurrence), and
+# `operations` the ordered `TokenAlignmentOp` list when the caller asked for
+# it, `None` otherwise.
+class TokenAlignment(TypedDict):
+    start: int
+    end: int
+    score: float
+    cost: float
+    operations: list[TokenAlignmentOp] | None

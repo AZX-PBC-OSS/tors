@@ -2424,6 +2424,60 @@ class TestRecipeRetrievalExamples:
         }
 
 
+class TestFuzzyAlignExamples:
+    """docs/api.md's fuzzy_align_tokens section, pinned byte-exact against the
+    built extension and its asyncio twin."""
+
+    def test_fuzzy_align_tokens_examples(self) -> None:
+        query = ["colour", "fox"]
+        haystack = ["the", "quick", "color", "fox"]
+        assert tors.fuzzy_align_tokens(query, haystack) == {
+            "start": 2,
+            "end": 4,
+            "score": 0.9166665,
+            "cost": 0.166667,
+            "operations": None,
+        }
+        assert tors.fuzzy_align_tokens(query, haystack, include_ops=True) == {
+            "start": 2,
+            "end": 4,
+            "score": 0.9166665,
+            "cost": 0.166667,
+            "operations": [
+                {
+                    "kind": "substitute",
+                    "query_index": 0,
+                    "haystack_index": 2,
+                    "cost": 0.166667,
+                },
+                {"kind": "match", "query_index": 1, "haystack_index": 3, "cost": 0.0},
+            ],
+        }
+        assert tors.fuzzy_align_tokens(["2024"], ["2025"]) is None
+        assert tors.fuzzy_align_tokens(["2024"], ["2025"], token_threshold=0.75) == {
+            "start": 0,
+            "end": 1,
+            "score": 0.75,
+            "cost": 0.25,
+            "operations": None,
+        }
+
+    def test_fuzzy_align_tokens_async_example(self) -> None:
+        import asyncio
+
+        import tors.aio
+
+        query = ["colour", "fox"]
+        haystack = ["the", "quick", "color", "fox"]
+        assert asyncio.run(tors.aio.fuzzy_align_tokens(query, haystack)) == {
+            "start": 2,
+            "end": 4,
+            "score": 0.9166665,
+            "cost": 0.166667,
+            "operations": None,
+        }
+
+
 class TestGroundingBatchExamples:
     """docs/api.md's ground_sentences / grounding_coverage sections, pinned
     byte-exact the way every other docs example here is: the literals the

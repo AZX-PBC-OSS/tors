@@ -4582,6 +4582,53 @@ def test_get_close_matches_bulk_in_a_thread_keeps_the_event_loop_at_heartbeat_gr
     )
 
 
+def _fuzzy_align_gil_inputs() -> tuple[list[str], list[str]]:
+    """A deterministic full-DP alignment for the GIL heartbeat cell: a
+    64-token query against a 200,000-token haystack at token_threshold=1.0.
+    The only alignable span is at the end, with one hard-mismatch substitution
+    in its middle, so the DP crosses the whole haystack and returns a result
+    whose exact span and cost the cell can assert."""
+    query = [f"q{i:03d}" for i in range(64)]
+    haystack = [f"h{i:06d}" for i in range(200_000)]
+    haystack[-64:] = query
+    haystack[-32] = "mismatch"
+    return query, haystack
+
+
+@pytest.mark.timing
+def test_fuzzy_align_tokens_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
+    """The token-alignment claim: both token sequences are borrowed under the
+    GIL, the whole alignment (interned-id build, exact-match scan, Sellers DP,
+    and optional traceback) runs under one ``py.detach``, and the returned
+    span dict (plus operation list when asked) is marshalled after the GIL is
+    back. This cell pins a full-DP case at token_threshold=1.0: the O(m * n)
+    DP sweeps 200,000 haystack tokens against 64 query tokens with O(1) pair
+    rejection. The exact result assertion distinguishes that work from an
+    immediate ``None`` return, which the heartbeat alone cannot do.
+
+    Measured on the dev box (3 samples): worst gaps 12-24ms of 65-182ms
+    walls (ratio 0.10-0.23), inside both shared budgets; a detach regression
+    holds the whole wall at ratio ~1.0 and fails by far. The argument walk is
+    the expected GIL-held residue (the standard str-sequence borrow class,
+    ~7-10ms for 200k list items), well under the 0.30 ratio budget against
+    the DP wall."""
+    query, haystack = _fuzzy_align_gil_inputs()
+
+    def align() -> None:
+        alignment = tors.fuzzy_align_tokens(query, haystack, token_threshold=1.0)
+        assert alignment is not None
+        assert (alignment["start"], alignment["end"], alignment["cost"]) == (
+            len(haystack) - len(query),
+            len(haystack),
+            1.0,
+        )
+        assert alignment["score"] == 63 / 64
+
+    asyncio.run(
+        _assert_loop_stays_responsive(lambda: asyncio.to_thread(align))
+    )
+
+
 def _quote_unchunked_core(text: str) -> str:
     """``urllib.parse.quote``'s per-byte core statement: the
     ``''.join(map(quoter, bytes))`` that ``quote_from_bytes`` runs for

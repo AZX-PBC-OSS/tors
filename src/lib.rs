@@ -24,7 +24,9 @@
 //! (the random-generation family: random
 //! strings over any alphabet, hex/b62/b64url tokens and keys, UUIDv4/v7),
 //! `pii_impl` (contact-material scrub, the
-//! telemetry-safety port), `grounding_impl` (snippet-provenance
+//! telemetry-safety port), `fuzzy_impl` (character-level fuzzy metrics and the
+//! prepared distance helper), `fuzzy_align_impl` (semi-global fuzzy token
+//! alignment), `grounding_impl` (snippet-provenance
 //! grounding: ROUGE-L span alignment for search-result highlighting, the
 //! `ground_sentences` per-sentence batch, and the `grounding_coverage`
 //! utilization twin living beside the `grounded_impl` verdict it twins),
@@ -245,6 +247,22 @@
 //! `strsim` as the dev-side differential oracle) and single int/float
 //! returns. `replace_many_masked` is `replace_many`'s classes exactly (one
 //! GIL-held dict walk, the scan+splice under one detach, one string out).
+//!
+//! The fuzzy token-alignment core (`fuzzy_align_impl`, exposed as
+//! `tors.fuzzy_align_tokens` and `tors.aio.fuzzy_align_tokens`) is a sibling
+//! of those three metrics: it locates the haystack token span that best
+//! matches a query token sequence through a semi-global Sellers DP with an
+//! O(m) rolling column pair, an O(n + m) leftmost exact-match fast path, and an
+//! opt-in bounded global traceback for the operation list. It runs entirely in
+//! plain Rust over borrowed token slices with the same cooperative
+//! `deadline_ms` discipline, and its thresholded character distance reuses the
+//! prepared Myers helper factored out of `fuzzy_impl`. The Python binding
+//! borrows both token sequences under the GIL, runs the whole alignment
+//! (including the optional traceback) under one `py.detach`, and marshals the
+//! returned span dict plus the O(operations) `TokenAlignmentOp` dicts through
+//! the shared chunked `slice_to_list` helper; a traceback request past the
+//! cell cap fails closed with a `ValueError` carrying
+//! `.kind == "traceback_limit_exceeded"`.
 //!
 //! The JSON repair surface (`repair_json`/`repair_json_loads`/
 //! `repair_json_diagnostics`) runs the whole repair detached: the strict
@@ -609,6 +627,8 @@ pub mod finalize_impl;
 #[cfg(feature = "full")]
 pub mod forms_impl;
 #[cfg(feature = "full")]
+pub mod fuzzy_align_impl;
+#[cfg(feature = "full")]
 pub mod fuzzy_impl;
 #[cfg(feature = "full")]
 pub mod grounded_impl;
@@ -840,11 +860,11 @@ pub mod py;
 use py::{
     bm25::*, canon::*, charset::*, chunk::*, chunk_budget::*, codec::*,
     compiled_patterns::CompiledPatterns, diff::*, encoding::*, fence::*, fold::*, forms::*,
-    fuzzy::*, grounded::*, grounding::*, hash::*, html::*, jcs::*, json_repair::*, json_valid::*,
-    lemma_dict::CompiledLemmaDict, lsh::*, merkle::*, minhash::*, near_dup::*, normalize::*,
-    phonetic::*, pii::*, pipeline::*, random::*, rank_fusion::*, redactor::*, regex::CompiledRegex,
-    scan::*, score_fusion::*, scrub::*, search::*, secret::*, segmentation::*, simhash::*,
-    tfidf::*, truncate::*, url::*, uuid::*,
+    fuzzy::*, fuzzy_align::*, grounded::*, grounding::*, hash::*, html::*, jcs::*, json_repair::*,
+    json_valid::*, lemma_dict::CompiledLemmaDict, lsh::*, merkle::*, minhash::*, near_dup::*,
+    normalize::*, phonetic::*, pii::*, pipeline::*, random::*, rank_fusion::*, redactor::*,
+    regex::CompiledRegex, scan::*, score_fusion::*, scrub::*, search::*, secret::*,
+    segmentation::*, simhash::*, tfidf::*, truncate::*, url::*, uuid::*,
 };
 
 /// The shared core of every `*_iter` streaming iterator (the
@@ -1099,6 +1119,7 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(levenshtein, m)?)?;
     m.add_function(wrap_pyfunction!(jaro, m)?)?;
     m.add_function(wrap_pyfunction!(jaro_winkler, m)?)?;
+    m.add_function(wrap_pyfunction!(fuzzy_align_tokens, m)?)?;
     m.add_function(wrap_pyfunction!(replace_many_masked, m)?)?;
     m.add_function(wrap_pyfunction!(bm25_rank, m)?)?;
     m.add_function(wrap_pyfunction!(rank_fuse, m)?)?;

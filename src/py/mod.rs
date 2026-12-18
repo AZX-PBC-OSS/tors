@@ -141,10 +141,12 @@ impl ChunkedYield {
 
 /// Item types accepted by [`slice_to_list`].
 ///
-/// Sealed to the two concrete item shapes its callers marshal:
+/// The implementations live beside the surface that marshals them, so the
+/// shared fill loop stays ignorant of every item shape: see this module for
 /// `usize` (`FoldedText.origins`, `FoldedText.origin_ends`) and
 /// `(usize, usize)` (`CompiledRegex.find_spans`, tuple-only `unfold_spans`,
-/// `grapheme_bounds`, `word_bounds`).
+/// `grapheme_bounds`, `word_bounds`), and `py/fuzzy_align.rs` for
+/// `TokenAlignmentOp`.
 pub(crate) trait SliceListItem: Copy {
     /// Per-call scratch carried from one item to the next, so a Python object
     /// the next item needs can be handed over instead of built twice.
@@ -241,9 +243,10 @@ impl SliceListItem for (usize, usize) {
 /// lists and holding it released for `GIL_YIELD_DWELL`.
 ///
 /// Shared by `FoldedText.origins`, `FoldedText.origin_ends`, tuple-only
-/// `unfold_spans`, `CompiledRegex.find_spans`, `grapheme_bounds`, and
-/// `word_bounds`, so the chunking policy cannot drift across them. The list is
-/// allocated once at its final size instead of grown by repeated `append`,
+/// `unfold_spans`, `CompiledRegex.find_spans`, `grapheme_bounds`,
+/// `word_bounds`, and `fuzzy_align_tokens`'s operation list, so the chunking
+/// policy cannot drift across them. The list is allocated once at its final
+/// size instead of grown by repeated `append`,
 /// which is the difference between one item-buffer allocation and a run of list
 /// resize reallocations on the million-entry results these callers produce. The
 /// empty slice returns before the sized allocation and fill loop. `sentence_bounds` keeps its
@@ -320,6 +323,7 @@ pub mod fence;
 pub mod fold;
 pub mod forms;
 pub mod fuzzy;
+pub mod fuzzy_align;
 pub mod grounded;
 pub mod grounding;
 pub mod hash;

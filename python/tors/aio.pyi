@@ -35,6 +35,7 @@ from tors import (
     SecretRulePreset,
     SentenceGrounding,
     StemmerLanguage,
+    TokenAlignment,
     WordFilter,
 )
 
@@ -264,6 +265,15 @@ async def get_close_matches(
 async def levenshtein(a: str, b: str, *, deadline_ms: float | None = None) -> int: ...
 async def jaro(a: str, b: str, *, deadline_ms: float | None = None) -> float: ...
 async def jaro_winkler(a: str, b: str, *, deadline_ms: float | None = None) -> float: ...
+async def fuzzy_align_tokens(
+    query: Sequence[str],
+    haystack: Sequence[str],
+    *,
+    token_threshold: float = 0.8,
+    min_score: float = 0.0,
+    include_ops: bool = False,
+    deadline_ms: float | None = None,
+) -> TokenAlignment | None: ...
 async def replace_many_masked(text: str, replacements: dict[str, str], mask: str = "*") -> str: ...
 async def content_hash(
     obj: JSONValue,

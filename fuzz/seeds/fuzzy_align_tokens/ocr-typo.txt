@@ -1,0 +1,8 @@
+0.8 0 none
+quarter1y
+oil
+--
+the
+quarterly
+oil
+sample

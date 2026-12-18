@@ -143,7 +143,7 @@ def test_fuzz_loops_run_the_same_targets_and_supply_curated_seeds(
     )
     cargo.chmod(0o755)
     shutil.copy2(_REPO / "Makefile", tmp_path / "Makefile")
-    seeded_targets = ("documents_msg", "jcs")
+    seeded_targets = ("documents_msg", "jcs", "fuzzy_align_tokens")
     for target in seeded_targets:
         seeds = tmp_path / "fuzz/seeds" / target
         seeds.mkdir(parents=True)

@@ -204,6 +204,7 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
             "ChunkQuality",
             "ContentHashSpec",
             "GroundingReport",
+            "TokenAlignment",
             "WordFilter",
         ):
             if re.search(rf"\b{type_name}\b", chunk):

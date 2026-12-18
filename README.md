@@ -146,7 +146,7 @@ actually return.
 
 ## What's inside
 
-145 functions, ten helper classes, and fourteen pinned constants (five
+146 functions, ten helper classes, and fourteen pinned constants (five
 charset alphabets, the key-family tuple, the auth-header scheme table, and
 seven redaction rule presets),
 grouped by what they do; the `documents` extra adds twenty document-extraction
@@ -173,7 +173,7 @@ borrowing it.
 | Random generation (keys, tokens, ids) | `random_string`, `random_hex`, `random_b62`, `random_b64url`, `uuid4`(+`_bytes`), `uuid7`(+`_bytes`) |
 | Text segmentation (UAX #29) | `grapheme_count`, `grapheme_bounds`(+`_iter`), `word_bounds`(+`_iter`), `word_count`, `sentence_bounds`(+`_iter`), `sentence_count` |
 | Diffing (`difflib`-compatible) | `diff_opcodes`, `diff_opcodes_lines` |
-| Fuzzy & phonetic matching | `similarity_ratio`, `get_close_matches`, `levenshtein`, `jaro`, `jaro_winkler`, `soundex`, `metaphone`, `double_metaphone`, `nysiis`, `daitch_mokotoff`, `refined_soundex` |
+| Fuzzy & phonetic matching | `similarity_ratio`, `get_close_matches`, `levenshtein`, `jaro`, `jaro_winkler`, `fuzzy_align_tokens`, `soundex`, `metaphone`, `double_metaphone`, `nysiis`, `daitch_mokotoff`, `refined_soundex` |
 | Multi-pattern search & log redaction | `find_patterns`(+`_iter`), `count_matches`, `replace_many`, `replace_many_masked`, `scrub_log_text` (twenty named rules: the eleven high-precision defaults plus the opt-in `pem_key_truncated`, `uri_userinfo_full`, `bare_bearer`, `bare_bearer_strict`, `uri_query_creds_bare`, `auth_headers_extended`, `auth_headers_strict`, `api_key_headers`, and `uri_userinfo_passwordless` lanes), `LOG_RULES_DEFAULT`/`LOG_RULES_ALL`/`AUTH_HEADER_SCHEMES`, `CompiledPatterns` (including `CompiledPatterns.replace_all`) |
 | Compiled regex (linear time, ReDoS-proof) | `CompiledRegex`: one caller-supplied pattern compiled once, with `is_match`, `search`, `find_spans`, and literal `replace_all` over Python `str` indices |
 | Escape-parity byte scan | `contains_unescaped`, `find_unescaped` |
