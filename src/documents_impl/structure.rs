@@ -38,6 +38,7 @@ pub(super) enum StructureLane {
     Odt,
     Ods,
     Odp,
+    Vtt,
 }
 
 /// The structure surface's format-level refusal template: "document_structure
@@ -142,6 +143,7 @@ fn structure_odf_anydoc_refusal(format: &str) -> DocumentError {
 ///   opinion).
 /// - msg: the crate's own MS-OXMSG reader ([`msg_impl::structure`]).
 /// - odt, ods, odp: the crate's own streaming `content.xml` reader.
+/// - vtt, srt: the crate's own native transcript parser.
 ///
 /// Every other kind is a format-level refusal ([`structure_refusal`]),
 /// fired for EVERY backend (anydoc included, before the backend check —
@@ -186,6 +188,13 @@ pub(super) fn structure_engine(
         (Kind::Html, Backend::Auto) => Ok(StructureLane::Html),
         (Kind::Html, _) => Err(DocumentError::UnsupportedBackend {
             format: "html",
+            backend: backend_name(backend),
+        }),
+        // Transcripts are this crate's own parser: `auto` serves them;
+        // forcing a third-party engine is a capability refusal.
+        (Kind::Vtt | Kind::Srt, Backend::Auto) => Ok(StructureLane::Vtt),
+        (Kind::Vtt | Kind::Srt, _) => Err(DocumentError::UnsupportedBackend {
+            format: format_name,
             backend: backend_name(backend),
         }),
         // The .msg lane is this crate's own, exactly as conversion routes
@@ -278,15 +287,16 @@ pub fn probe_structure_capability_with_container(
 }
 
 /// The multi-format `document_structure` probe: one report whose resolved `format` discriminates and whose
-/// `payload` is exactly one of the eight per-format structures — the
+/// `payload` is exactly one of the nine per-format structures — the
 /// docx heading/list/table/link surface from the office_oxide RAW layer,
 /// the xlsx sheets/cells/types surface from the same, the pptx
 /// slides/shapes/paragraphs/tables/notes/comments surface from the same, the
 /// odt/ods/odp raw-element surfaces from this crate's streaming reader,
 /// the html heading/link/image/table surface from the conversion lane's own
-/// structure collector (one parse, no second opinion), and the msg
-/// MAPI metadata surface (sender, recipients, attachments, raw body parts)
-/// from the crate's own MS-OXMSG reader.
+/// structure collector (one parse, no second opinion), the msg MAPI metadata
+/// surface (sender, recipients, attachments, raw body parts) from the crate's
+/// own MS-OXMSG reader, and the unified WebVTT/SRT cue surface from this
+/// crate's own transcript parser.
 ///
 /// The spine mirrors [`crate::documents_impl::page_geometry`]'s exactly (resolve → capability
 /// table → option validation → engine doors), with the surface's own
@@ -305,8 +315,8 @@ pub fn probe_structure_capability_with_container(
 ///    capability refusal.
 /// 3. `max_bytes == 0` → `"max_bytes must be positive"`.
 /// 4. `max_cell_chars == 0` → `"max_cell_chars must be positive"`, and a
-///    `Some` cell cap on the docx, pptx, odt, odp, html, or msg rows → a refusal
-///    naming the xlsx/ods knob (never silently ignored).
+///    `Some` cell cap on the docx, pptx, odt, odp, html, msg, vtt, or srt rows →
+///    a refusal naming the xlsx/ods knob (never silently ignored).
 /// 5. the engine doors: the office and ODF legs' container audit and input
 ///    ceiling (the same 32 MiB default, the same message shape, as
 ///    [`crate::documents_impl::page_geometry`]'s office leg) and the html leg's
@@ -454,6 +464,13 @@ pub fn document_structure_cow(
                 ));
             }
             structure_odf(&bytes, kind, options.max_cell_chars)?
+        }
+        StructureLane::Vtt => {
+            let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
+            if bytes.len() > limit {
+                return Err(input_ceiling_refusal(Engine::Vtt, bytes.len(), limit));
+            }
+            StructurePayload::Vtt(super::vtt::parse_structure(&bytes, kind)?)
         }
     };
     Ok(StructureReport {

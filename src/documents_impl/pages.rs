@@ -31,7 +31,7 @@ use super::{
 /// - `anydoc` is refused exactly where geometry is obtainable on a lane
 ///   the caller excluded — the pdf row and the office row — with the
 ///   format-aware capability refusal ([`anydoc_capability_refusal`]).
-/// - The no-geometry row (html/csv/rtf/epub/odt/ods/odp/msg) runs NO engine
+/// - The no-geometry row (html/csv/rtf/epub/odt/ods/odp/msg/vtt/srt) runs NO engine
 ///   and refuses NO backend: the answer is the backend-independent
 ///   single `[None]` entry (unit = whole document, single-flow). This is
 ///   a deliberate divergence from conversion routing's `UnsupportedBackend`
@@ -77,7 +77,9 @@ pub(super) fn geometry_engine(
             | Kind::Odp
             | Kind::Epub
             | Kind::Csv
-            | Kind::Msg,
+            | Kind::Msg
+            | Kind::Vtt
+            | Kind::Srt,
             _,
         ) => Ok(None),
     }

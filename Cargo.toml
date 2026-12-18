@@ -465,8 +465,9 @@ full = [
 # surface uses, so promoting it to this feature adds no package to any
 # lockfile. `encoding_rs` and `chardetng` power the HTML byte-boundary
 # decoder (BOM sniffing, WHATWG `<meta>` charset lookup, and bounded fallback
-# detection): already locked direct optional dependencies of `full`, so
-# promoting them to `documents` adds zero new crates to any lockfile.
+# detection), while `simdutf8` is the UTF-8 validity gate behind the transcript
+# decoder: already locked direct optional dependencies of `full`, so promoting
+# them to `documents` adds zero new crates to any lockfile.
 documents = [
     "dep:pdf_oxide",
     "dep:anydoc",
@@ -485,6 +486,10 @@ documents = [
     "dep:crc32fast",
     "dep:encoding_rs",
     "dep:chardetng",
+    "dep:simdutf8",
+    # Speaker-name dedup identity over the full canonical decoded name (the
+    # stored field itself is capped): already locked via `full`/`redaction`.
+    "dep:sha2",
     "dep:jiff",
     "dep:unicode-properties",
     # The macro detector's metadata walk and the streaming ODF structure reader:

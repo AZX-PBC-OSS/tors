@@ -1,4 +1,5 @@
-//! The structure budget the DOCX/XLSX/PPTX/ODF builders charge against: one
+//! The structure budget the DOCX/XLSX/PPTX/ODF, HTML, MSG, and VTT/SRT
+//! builders charge against: one
 //! entry
 //! cap, one cumulative emitted-text cap, and one scalar cap on metadata fields,
 //! shared so none of those payloads can materialize more objects or more text
@@ -15,14 +16,16 @@
 use super::{MAX_STRUCTURE_ENTRIES, MAX_STRUCTURE_TEXT_BYTES};
 
 /// The per-field cap on bounded metadata strings (names, style ids, hrefs,
-/// anchors, tooltips, alt text, markers, unreadable-part names, damage
-/// notices), in Unicode scalar values: 32,768, one above Excel's documented
+/// anchors, tooltips, alt text, markers, transcript headers, cue ids, speaker
+/// names, unreadable-part names, damage notices), in Unicode scalar values:
+/// 32,768, one above Excel's documented
 /// in-cell limit, so a real field is never cut and a hostile one cannot size a
 /// Python `str` by the file.
 ///
-/// Prose is deliberately exempt: a document paragraph is bounded by the
-/// cumulative [`MAX_STRUCTURE_TEXT_BYTES`] budget instead, never chopped at a
-/// scalar count that would silently shorten legitimate text.
+/// Prose is deliberately exempt: a document paragraph or transcript cue
+/// text is bounded by the cumulative [`MAX_STRUCTURE_TEXT_BYTES`] budget
+/// instead, never chopped at a scalar count that would silently shorten
+/// legitimate text.
 pub const DEFAULT_STRUCTURE_FIELD_CHARS: usize = 32_768;
 
 /// How many unreadable-part diagnostics one payload reports. Past this the list
@@ -140,6 +143,12 @@ impl StructureBudget {
     /// itself dropped them past its own report cap).
     pub(super) fn note_entries_truncated(&mut self) {
         self.entries_truncated = true;
+    }
+
+    /// Record a capped metadata field even when its entry is about to be
+    /// omitted by the entry cap before ordinary admission can report it.
+    pub(super) fn note_field_truncated(&mut self) {
+        self.text_truncated = true;
     }
 
     /// Record an entry whose accumulated prose overflowed the remaining text

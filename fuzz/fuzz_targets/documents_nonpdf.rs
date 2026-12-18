@@ -115,7 +115,9 @@ const fn kind_supports_structure(kind: Kind) -> bool {
         | Kind::Msg
         | Kind::Odt
         | Kind::Ods
-        | Kind::Odp => true,
+        | Kind::Odp
+        | Kind::Vtt
+        | Kind::Srt => true,
         Kind::Pdf | Kind::Doc | Kind::Ppt | Kind::Rtf | Kind::Epub | Kind::Csv => false,
     }
 }

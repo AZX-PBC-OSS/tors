@@ -117,7 +117,7 @@ impl IntMaxStrDigits {
 /// The name-character exclusion set of the `_charref` regex's third
 /// alternative: a name is up to 32 chars of anything except these (note \r is
 /// not excluded: it is a name char, matching the regex).
-fn is_name_char(c: char) -> bool {
+pub(crate) fn is_name_char(c: char) -> bool {
     !matches!(c, '\t' | '\n' | '\u{c}' | ' ' | '<' | '&' | '#' | ';')
 }
 
@@ -133,6 +133,11 @@ fn lookup_entity(key: &str) -> Option<&'static str> {
 /// then surrogate/out-of-range to U+FFFD, then invalid-codepoint to "", else
 /// the codepoint itself. `num` may exceed U+10FFFF (the parse saturates
 /// there); such values always classify to U+FFFD.
+#[cfg(feature = "documents")]
+pub(crate) fn classify_numeric_reference(num: u64) -> String {
+    classify_numeric(num)
+}
+
 fn classify_numeric(num: u64) -> String {
     if let Ok(cp) = u32::try_from(num)
         && let Ok(index) = INVALID_CHARREFS.binary_search_by_key(&cp, |&(k, _)| k)

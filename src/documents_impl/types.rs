@@ -15,10 +15,10 @@ use crate::pdf_impl;
 /// The working-format vocabulary: anydoc's `Format` (which also names the
 /// OOXML container variants: `docm`/`xlsm`/`xlsb`/`ppsx` map onto these),
 /// plus HTML (XHTML included: it is HTML's XML serialization on the same
-/// engine, which no anydoc parser reads and the lane's own engine serves)
-/// and Outlook `.msg` (the crate's own MS-OXMSG engine). The names are the
-/// `format=`/`Format::from_extension` vocabulary and the spelling the
-/// resolved format is reported back as.
+/// engine, which no anydoc parser reads and the lane's own engine serves),
+/// Outlook `.msg` (the crate's own MS-OXMSG engine), and the native WebVTT/SRT
+/// transcript formats. The names are the `format=`/`Format::from_extension`
+/// vocabulary and the spelling the resolved format is reported back as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Pdf,
@@ -35,6 +35,8 @@ pub enum Kind {
     Epub,
     Csv,
     Msg,
+    Vtt,
+    Srt,
 }
 
 impl Kind {
@@ -54,6 +56,8 @@ impl Kind {
             Kind::Epub => "epub",
             Kind::Csv => "csv",
             Kind::Msg => "msg",
+            Kind::Vtt => "vtt",
+            Kind::Srt => "srt",
         }
     }
 
@@ -64,8 +68,9 @@ impl Kind {
     /// knows how to skip; TSV is the delimiter-separated family's other
     /// half: anydoc's csv parser is delimiter-separated, and the content
     /// heuristic already resolves TSV bytes, so the name is vocabulary
-    /// sugar mapping onto the csv kind), everything else through anydoc's
-    /// `from_extension` (which also maps the container variants:
+    /// sugar mapping onto the csv kind). Native MSG and WebVTT/SRT names are
+    /// resolved below; everything else goes through anydoc's `from_extension`
+    /// (which also maps the container variants:
     /// `docm` → Docx, `xlsm`/`xlsb` → Excel, `ppsx` → Pptx).
     pub fn from_name(named: &str) -> Option<Kind> {
         let spelled = named.trim_start_matches('.').trim();
@@ -83,6 +88,12 @@ impl Kind {
         if spelled.eq_ignore_ascii_case("msg") {
             return Some(Kind::Msg);
         }
+        if spelled.eq_ignore_ascii_case("vtt") || spelled.eq_ignore_ascii_case("webvtt") {
+            return Some(Kind::Vtt);
+        }
+        if spelled.eq_ignore_ascii_case("srt") {
+            return Some(Kind::Srt);
+        }
         Format::from_extension(spelled).map(Kind::from_anydoc)
     }
 
@@ -98,9 +109,15 @@ impl Kind {
             | Kind::Ods
             | Kind::Odp
             | Kind::Epub => true,
-            Kind::Pdf | Kind::Html | Kind::Doc | Kind::Ppt | Kind::Rtf | Kind::Csv | Kind::Msg => {
-                false
-            }
+            Kind::Pdf
+            | Kind::Html
+            | Kind::Doc
+            | Kind::Ppt
+            | Kind::Rtf
+            | Kind::Csv
+            | Kind::Msg
+            | Kind::Vtt
+            | Kind::Srt => false,
         }
     }
 
@@ -135,7 +152,7 @@ impl Kind {
             Kind::Odp => Some(Format::Odp),
             Kind::Epub => Some(Format::Epub),
             Kind::Csv => Some(Format::Csv),
-            Kind::Html | Kind::Msg => None,
+            Kind::Html | Kind::Msg | Kind::Vtt | Kind::Srt => None,
         }
     }
 }
@@ -178,7 +195,7 @@ pub enum DocumentError {
     UnknownFormat(String),
     /// The forced backend cannot read this format (`Backend::Oxide` on
     /// anything but PDF and the OOXML/legacy office family;
-    /// `Backend::Anydoc` on HTML and MSG).
+    /// `Backend::Anydoc` on HTML, MSG, and WebVTT/SRT).
     UnsupportedBackend {
         format: &'static str,
         backend: &'static str,
@@ -347,8 +364,10 @@ impl PageGeometry {
 /// lanes that amplify by delimiter or container. The `.msg` lane is
 /// metered too: its container/MAPI parse holds the document, the property
 /// table, and the selected body in memory, each already bounded by the
-/// engine's own stream caps, so the same 32 MiB input-side default applies
-/// (and the binding's `max_bytes=` binds it pre-read).
+/// engine's own stream caps, so the same 32 MiB input-side default applies.
+/// WebVTT/SRT transcript parsing is metered too: decoded text, buffered cues,
+/// and rendered output are resident together (and the binding's `max_bytes=`
+/// binds every metered lane pre-read).
 pub const DEFAULT_ANYDOC_INPUT_LIMIT: usize = 32 * 1024 * 1024;
 
 /// The total-decompression ceiling: 512 MiB, the most one container's
@@ -389,7 +408,8 @@ pub struct ConvertOptions<'a> {
     /// below), HTML (~23× input:
     /// a 48 MiB doctype HTML → 1118 MiB peak, measured 2026-09-14), and
     /// `.msg` (the container/MAPI parse holds the document and the
-    /// selected body; each stream is itself capped by the msg engine).
+    /// selected body; each stream is itself capped by the msg engine), and
+    /// WebVTT/SRT (decoded text, buffered cues, and rendered output).
     /// `None` is the default:
     /// the 32 MiB [`DEFAULT_ANYDOC_INPUT_LIMIT`]; `Some(n)` raises or
     /// lowers it for callers with a bigger (or tighter) memory budget:
@@ -436,9 +456,10 @@ pub struct ConvertOptions<'a> {
 /// shapes, paragraphs, tables and cells, links, images, notes, comments, and
 /// unreadable parts; HTML nodes and grid cells; ODF blocks, tables and their
 /// cells, links, images, note/comment bodies, sheets, slides, and unreadable
-/// parts; and XLSX metadata entries
-/// (worksheets, chartsheets, unreadable sheets, unreadable parts, defined names,
-/// merged cells, hyperlinks, comments) plus cells. XLSX marshals metadata in
+/// parts; XLSX metadata entries (worksheets, chartsheets, unreadable sheets,
+/// unreadable parts, defined names, merged cells, hyperlinks, comments) plus
+/// cells; and VTT/SRT cues, distinct per-cue speakers, NOTE bodies, a nonempty
+/// header, and diagnostics. XLSX marshals metadata in
 /// Phase 1 before cells in Phase 2, so normal-sized metadata survives cell-count
 /// truncation while hostile metadata counts stay bounded. Truncate-with-marker,
 /// never refuse — and never `page_tables`' `tables_refused` shape, which is an
@@ -462,14 +483,14 @@ pub const MAX_STRUCTURE_ENTRIES: usize = 200_000;
 pub const DEFAULT_XLSX_CELL_CHARS: usize = 32_768;
 
 /// The cumulative UTF-8 text ceiling one structure payload may emit (64 MiB,
-/// twice the default 32 MiB input ceiling): the DOCX/XLSX/PPTX and ODF
-/// builders charge
-/// the text they emit against it in document order, and exhaustion stops emission with
-/// `text_truncated` (and `entries_truncated` where the omitted object went with
-/// its text) rather than shortening a field. Prose (`DocxBlock.text`,
-/// `DocxCell.text`, `DocxLink.text`, `PptxParagraph.text`, `PptxCell.text`,
-/// `PptxLink.text`, `PptxComment.text`, `OdfBlock.text`, `OdfCell.text`,
-/// `OdfLink.text`) is bounded by this budget alone, so a
+/// twice the default 32 MiB input ceiling): the DOCX/XLSX/PPTX, ODF, HTML,
+/// MSG, and VTT/SRT builders charge the text they emit against it in document
+/// order, and exhaustion stops emission with `text_truncated` (and
+/// `entries_truncated` where the omitted object went with its text) rather
+/// than shortening a field. Prose (`DocxBlock.text`, `DocxCell.text`,
+/// `DocxLink.text`, `PptxParagraph.text`, `PptxCell.text`, `PptxLink.text`,
+/// `PptxComment.text`, `OdfBlock.text`, `OdfCell.text`, `OdfLink.text`,
+/// `VttCue.text`) is bounded by this budget alone, so a
 /// legitimate long paragraph is never chopped; bounded metadata fields (names,
 /// style ids, hrefs, anchors, tooltips, alt text, markers, unreadable-part
 /// names, damage notices) additionally pass through a 32,768-scalar-value
@@ -529,8 +550,8 @@ pub struct StructureOptions {
     /// `time` values, which ODS stores as declared strings) and formulas
     /// (`OdfCell::formula`), never cell prose (`OdfCell::text`) or other
     /// metadata fields. Serves the xlsx and ods rows: a `Some` value on the
-    /// docx, pptx, odt, odp, html, or msg rows is a `Convert` refusal, never a
-    /// silently-ignored knob. On XLSX, decoded ISO-8601 temporal values are
+    /// docx, pptx, odt, odp, html, msg, vtt, or srt rows is a `Convert`
+    /// refusal, never a silently-ignored knob. On XLSX, decoded ISO-8601 temporal values are
     /// bounded by construction and are never cut (they still charge
     /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]); number-format codes have their own
     /// 255-scalar-value cap
@@ -588,8 +609,9 @@ pub fn validate_structure_cell_cap(
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct StructureReport {
-    /// The resolved format's vocabulary name. Provenance only (constant
-    /// per served payload type), but the same spelling the refusals use.
+    /// The resolved format's vocabulary name: the wire format actually
+    /// parsed (`StructurePayload::Vtt` serves both `"vtt"` and `"srt"`),
+    /// spelled the same way the refusals and `sniff` do.
     pub format: &'static str,
     /// The payload: exactly one variant by construction.
     pub payload: StructurePayload,
@@ -628,6 +650,72 @@ pub enum StructurePayload {
     Ods(OdsStructure),
     /// The ODF presentation, from the same reader.
     Odp(OdpStructure),
+    /// The unified WebVTT/SRT transcript: timed cues, optional WebVTT
+    /// header and `NOTE` bodies, and bounded recovery diagnostics. The wire
+    /// format is carried by [`StructureReport::format`], not duplicated here.
+    Vtt(VttStructure),
+}
+
+/// The unified WebVTT/SRT transcript structure payload.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct VttStructure {
+    /// Timed cues in document order (never sorted; overlaps, nonmonotonic
+    /// starts, zero-duration, and inverted cues are preserved verbatim).
+    pub cues: Vec<VttCue>,
+    /// Raw WebVTT header text (signature-line trailing text plus pre-cue
+    /// header lines, LF-normalized). `None` when empty and always `None`
+    /// for SRT.
+    pub header: Option<String>,
+    /// WebVTT `NOTE` bodies in document order. Always empty for SRT.
+    pub notes: Vec<String>,
+    /// Bounded `"line N: <reason>"` diagnostics for skipped malformed cue
+    /// blocks, stray non-cue blocks, and cues skipped past the 64-entry
+    /// nesting depth limit. Capped at 100 entries.
+    pub unreadable_parts: Vec<String>,
+    /// True when the structure budget or diagnostic cap stopped emission.
+    pub entries_truncated: bool,
+    /// True when the cumulative text budget omitted an entry or a metadata
+    /// field was capped at 32,768 Unicode scalar values.
+    pub text_truncated: bool,
+}
+
+/// One timed WebVTT or SRT cue.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct VttCue {
+    /// Contiguous 0-based position in the emitted `cues` list.
+    pub index: usize,
+    /// Verbatim cue identifier (WebVTT identifier line or SRT counter string,
+    /// leading zeroes preserved); `None` when omitted.
+    pub cue_id: Option<String>,
+    /// Exact start time in integer milliseconds.
+    pub start_ms: u64,
+    /// Exact end time in integer milliseconds.
+    pub end_ms: u64,
+    /// Distinct nonempty WebVTT `<v>` voice names in first-appearance order.
+    /// Always empty for SRT.
+    pub speakers: Vec<String>,
+    /// Semantic plain cue text with dialect-appropriate markup stripped and
+    /// internal `\n` preserved.
+    pub text: String,
+}
+
+impl VttCue {
+    /// Derived convenience getter: `Some` iff the cue has exactly one
+    /// distinct speaker.
+    pub fn speaker(&self) -> Option<&str> {
+        match self.speakers.as_slice() {
+            [only] => Some(only.as_str()),
+            _ => None,
+        }
+    }
 }
 
 /// The DOCX structure payload: the body's blocks in document
