@@ -481,7 +481,24 @@ def scrub_secrets_report(
 # unquoted name=value first element preserves trailing logfmt fields
 # (CustomScheme token=secret status=200 -> *** status=200), a comma-only
 # value stays unchanged (,,), a padded token68 credential (abc= or abc==)
-# masks class-wide, and ' and & never join an unknown scheme name), and the opt-in
+# masks class-wide, and ' and & never join an unknown scheme name; value-start
+# and mid-value (including post-quote and post-escape) anchors are preserved
+# only when they satisfy their owning lane's grammar (a valid PEM private-key
+# header `-----BEGIN PRIVATE KEY-----` or
+# `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----` for
+# secret_tokens/pem_key_truncated, Cookie:/Set-Cookie: with RFC 6265
+# `<cookie-name>=` for cookie_headers, an OAuth parameter key with a non-empty
+# value for oauth_tokens, an API-key header for api_key_headers, and a nested
+# auth header for auth_headers_strict), while payloads that fail the owning
+# lane's grammar (e.g. `Authorization: Cookie: plainsecretvalue`,
+# `Authorization: -----BEGIN secret123`, `Authorization: access_token=, secret123`)
+# fail closed to `***`; because each lane scans independently (required for
+# CompiledRedactor), running auth_headers_strict, api_key_headers,
+# auth_headers, auth_headers_extended, bare_bearer, or bare_bearer_strict without the
+# corresponding companion lane leaves owner-valid nested anchors verbatim, so
+# compose the companion lanes (cookie_headers, api_key_headers, oauth_tokens,
+# secret_tokens/pem_key_truncated) or use LOG_RULES_ALL for end-to-end coverage),
+# and the opt-in
 # bare_bearer_strict rule (the same boundaries and guards as bare_bearer, with
 # a six-byte floor plus one alphanumeric instead of the two shape guards;
 # prose tradeoff: Bearer credentials missing -> Bearer *** missing,

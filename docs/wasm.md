@@ -202,7 +202,26 @@ or scheme-less lists, a quoted or closer-led element after `, ` ends masking
 just like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
 `Authorization: ***, "value"`), whereas a leading `#auth-param` list
 (`Authorization: CustomScheme id=1, "value"`) fails closed to
-`Authorization: ***`.
+`Authorization: ***`. Value-start and mid-value (including post-quote and
+post-escape) anchors are preserved only when they satisfy their owning lane's
+grammar: a valid PEM private-key header
+(`-----BEGIN PRIVATE KEY-----` or
+`-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`) delegates to
+`secret_tokens`/`pem_key_truncated`, `Cookie:`/`Set-Cookie:` with an RFC 6265
+`<cookie-name>=` delegates to `cookie_headers`, an OAuth parameter key with a
+non-empty value delegates to `oauth_tokens`, an API-key header delegates to
+`api_key_headers`, and a nested auth header delegates to `auth_headers_strict`.
+Payloads that fail the owning lane's grammar (for example
+`Authorization: Cookie: plainsecretvalue`,
+`Authorization: -----BEGIN secret123`, and
+`Authorization: access_token=, secret123`) fail closed to `***`. Because each
+lane scans independently (required for `CompiledRedactor`), running
+`auth_headers_strict`, `api_key_headers`, `auth_headers`,
+`auth_headers_extended`, `bare_bearer`, or `bare_bearer_strict` without the corresponding
+companion lane leaves owner-valid nested anchors verbatim; callers needing
+end-to-end coverage across nested anchors must compose the companion lanes
+(`cookie_headers`, `api_key_headers`, `oauth_tokens`,
+`secret_tokens`/`pem_key_truncated`) or use `LOG_RULES_ALL`.
 
 ```ts
 scrubLogText("connect postgres://worker@db.internal:5432/prod", ["uri_userinfo_full"]);
@@ -231,9 +250,11 @@ scrubLogText("key=x", ["uri_query_creds_bare"]);
 > header parser. Empty list elements and `=`/`==`-padding-shaped elements are
 > credential material and mask with the list, while a value made only of commas
 > and whitespace keeps its own text instead of fabricating a `***`. Trailing
-> whitespace-delimited logfmt fields, recognized header and PEM anchors, query
-> fields, and outer closers stay outside the mask, so
-> `x-api-key: k1, Cookie: sid=1` becomes `x-api-key: ***, Cookie: sid=1`.
+> whitespace-delimited logfmt fields, owner-valid header, OAuth, and PEM
+> private-key anchors, query fields, and outer closers stay outside the mask,
+> so `x-api-key: k1, Cookie: sid=1` becomes `x-api-key: ***, Cookie: sid=1`,
+> while owner-declined payloads such as `x-api-key: Cookie: plainsecretvalue`
+> and `x-api-key: "-----BEGIN secret123"` fail closed to `***`.
 > After an explicit header separator, ordinary prose following `, ` is also
 > credential material (`x-api-key: missing, retrying` becomes `x-api-key: ***`).
 > A nonempty generic `name=value` element after comma-OWS counts as a trailing

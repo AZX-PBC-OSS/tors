@@ -772,10 +772,10 @@ fn build_orientation_frame(
     let row_tolerance =
         (ROW_TOLERANCE_FACTOR * row_font_size).clamp(ROW_TOLERANCE_MIN_PT, ROW_TOLERANCE_MAX_PT);
     let rows: Vec<Row> = visual_rows(&placed, row_tolerance)
-        .iter()
-        .map(|group| Row {
-            baseline: placed[group[0]].baseline,
-            segments: row_segments(group, &placed, banner_width),
+        .into_iter()
+        .map(|(anchor, group)| Row {
+            baseline: anchor,
+            segments: row_segments(&group, &placed, banner_width),
         })
         .collect();
     let display_extent = rest
@@ -1166,14 +1166,14 @@ fn median_font_size(placed: &[PlacedSpan]) -> f32 {
 }
 
 /// Group the page's body spans into visual rows, top to bottom, each row
-/// X-ordered. A separator run forms no row: it joins one later, in
-/// [`attach_separators`].
+/// carrying its topmost anchor baseline and X-ordered member positions. A
+/// separator run forms no row: it joins one later, in [`attach_separators`].
 ///
 /// One baseline sort plus one X sort per row: `O(S log S)` total. A span joins
 /// the current row while its baseline is within `tolerance` of the row's
 /// anchor, so a chain of slightly drifting baselines cannot crawl a row across
 /// the page.
-fn visual_rows(placed: &[PlacedSpan], tolerance: f32) -> Vec<Vec<usize>> {
+fn visual_rows(placed: &[PlacedSpan], tolerance: f32) -> Vec<(f32, Vec<usize>)> {
     let mut order: Vec<usize> = (0..placed.len())
         .filter(|&position| !placed[position].is_separator())
         .collect();
@@ -1184,19 +1184,21 @@ fn visual_rows(placed: &[PlacedSpan], tolerance: f32) -> Vec<Vec<usize>> {
             .then_with(|| a.x0.total_cmp(&b.x0))
             .then_with(|| a.index.cmp(&b.index))
     });
-    let mut rows: Vec<Vec<usize>> = Vec::new();
-    let mut anchor: Option<f32> = None;
+    let mut rows: Vec<(f32, Vec<usize>)> = Vec::new();
     for position in order {
         let baseline = placed[position].baseline;
-        if anchor.is_none_or(|current| current - baseline > tolerance) {
-            anchor = Some(baseline);
-            rows.push(Vec::new());
+        if rows
+            .last()
+            .is_none_or(|&(anchor, _)| anchor - baseline > tolerance)
+        {
+            rows.push((baseline, Vec::new()));
         }
         rows.last_mut()
             .expect("the row was pushed just above")
+            .1
             .push(position);
     }
-    for row in &mut rows {
+    for (_, row) in &mut rows {
         row.sort_unstable_by(|&a, &b| {
             placed[a]
                 .x0
@@ -1647,8 +1649,8 @@ fn candidate_verdict(
     minor_alpha: usize,
 ) -> Option<CandidateVerdict> {
     let centre = (gutter.0 + gutter.1) * 0.5;
-    let left = side_evidence(rows, placed, centre, Side::Left);
-    let right = side_evidence(rows, placed, centre, Side::Right);
+    let left = side_evidence(rows, placed, centre, Side::Left, true);
+    let right = side_evidence(rows, placed, centre, Side::Right, true);
     let total_alpha: usize = rows.iter().map(Row::alpha_chars).sum::<usize>() + minor_alpha;
     let crossing_alpha: usize = rows
         .iter()
@@ -1721,8 +1723,24 @@ fn narrow_gutter_verdict(
     row_tolerance: f32,
 ) -> bool {
     let centre = (gutter.0 + gutter.1) * 0.5;
-    let left = side_evidence(rows, placed, centre, Side::Left);
-    let right = side_evidence(rows, placed, centre, Side::Right);
+    let left = side_evidence(rows, placed, centre, Side::Left, true);
+    let right = side_evidence(rows, placed, centre, Side::Right, true);
+    single_column_guard(&left, &right, row_tolerance)
+}
+
+/// Evaluate a two-column band's own corridor without skipping wide prose rows:
+/// every segment in the band lies wholly on one side of `gutter`, so a
+/// full-measure prose line wider than [`BANNER_WIDTH_SHARE`] is the prose side
+/// beside a margin rail rather than a banner crossing the corridor.
+fn band_rail_verdict(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    gutter: (f32, f32),
+    row_tolerance: f32,
+) -> bool {
+    let centre = (gutter.0 + gutter.1) * 0.5;
+    let left = side_evidence(rows, placed, centre, Side::Left, false);
+    let right = side_evidence(rows, placed, centre, Side::Right, false);
     single_column_guard(&left, &right, row_tolerance)
 }
 
@@ -1752,12 +1770,19 @@ fn two_column_holds(left: &SideEvidence, right: &SideEvidence) -> bool {
         && vertical_overlap(left, right) > MIN_VERTICAL_OVERLAP
 }
 
-/// Collect one side's rows and their statistics, skipping crossing rows (a
-/// banner belongs to no column).
-fn side_evidence(rows: &[Row], placed: &[PlacedSpan], centre: f32, side: Side) -> SideEvidence {
+/// Collect one side's rows and their statistics. When `skip_crossing` is true,
+/// crossing rows are skipped because a banner belongs to no column in a
+/// central-band two-column sweep.
+fn side_evidence(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    centre: f32,
+    side: Side,
+    skip_crossing: bool,
+) -> SideEvidence {
     let mut evidence: Vec<SideRow> = Vec::new();
     for row in rows {
-        if row.is_crossing() {
+        if skip_crossing && row.is_crossing() {
             continue;
         }
         let mut alpha_chars = 0;
@@ -5406,6 +5431,35 @@ mod tests {
             text,
             ["hel lo"; 8].join("\n"),
             "the producer's own space run is the separator, not a kern"
+        );
+    }
+
+    #[test]
+    fn separator_on_topmost_anchor_attaches_to_mixed_baseline_row() {
+        // Row 0 mixes two baselines within `row_tolerance` (3 pt at 10 pt type):
+        // the leftmost span sits 2 pt below the rightmost topmost span, and the
+        // whitespace separator sits on the true topmost anchor baseline.
+        let mut spans = vec![
+            run("hel", 50.0, 698.0, 100.0),
+            run(" ", 150.0, 700.0, 3.336),
+            run("lo", 150.25, 700.0, 100.0),
+        ];
+        for row in 1..8 {
+            spans.push(run(BODY_LINE, 50.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a verified single column");
+        assert_eq!(analysis.columns.column_count, 1);
+        assert_eq!(
+            analysis.visual_order,
+            (0..spans.len()).collect::<Vec<usize>>(),
+            "separator on the topmost anchor stays in-order on row 0 rather than trailing"
+        );
+
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified single column");
+        assert!(
+            text.starts_with("hel lo\n"),
+            "attached separator keeps the word boundary instead of kerning: {text:?}"
         );
     }
 

@@ -15,11 +15,10 @@
 //! # Why the emitter is hand-written
 //!
 //! Existing JCS serializer crates do not meet the contract here.
-//! `serde_json_canonicalizer` recurses on the call stack, emits `null` for
-//! nested `NaN` values, silently rounds integers outside the IEEE 754 safe
-//! range, and collapses duplicate keys through `BTreeSet`. `serde_jcs`
-//! inherits Serde's call-stack recursion and permits lossy integers, and
-//! `canon-json` likewise misses the non-recursive, fail-closed tree contract.
+//! `serde_json_canonicalizer` recurses on the call stack and silently rounds
+//! integers outside the IEEE 754 safe range. `serde_jcs` inherits Serde's
+//! call-stack recursion and permits lossy integers, and `canon-json` likewise
+//! misses the non-recursive, fail-closed tree contract.
 //! For floating-point formatting, plain `ryu` and `zmij` do not implement
 //! ECMA-262 section 7.1.12.1 (`Number::toString`). The tree walk and JSON
 //! framing stay in this module so emission and teardown remain iterative and

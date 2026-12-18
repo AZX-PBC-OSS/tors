@@ -1674,11 +1674,27 @@ Twenty names, one closed set:
   `Authorization: my_secret_token ***` becomes `Authorization: ***`.
   A bare value no scheme vouches for runs to the earliest strict terminator: a
   real or literal `\r`/`\n`, `&`, an unquoted structural closer
-  (`)` `]` `}` `>` `"` `'`), a recognized `name=` credential anchor
-  (`access_token=`, `x-api-key=`, `Authorization=`, and the other OAuth and
-  header keys), a known colon header
-  anchor (`Cookie:`, `Authorization:`, `x-api-key:`, etc.) or PEM
-  `-----BEGIN ` header, or a trailing `,`/`;` at a record boundary. A `'` and
+  (`)` `]` `}` `>` `"` `'`), an owner-valid anchor at value start or mid-value
+  (including after a quote, escape, or non-word/non-`-` separator), or a
+  trailing `,`/`;` at a record boundary. Value-start and mid-value anchors are
+  preserved only when they satisfy their owning lane's grammar: a valid PEM
+  private-key header (`-----BEGIN PRIVATE KEY-----` or
+  `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`) delegates
+  to `secret_tokens`/`pem_key_truncated`, `Cookie:`/`Set-Cookie:` with an RFC
+  6265 `<cookie-name>=` delegates to `cookie_headers`, an OAuth parameter key
+  with a non-empty value delegates to `oauth_tokens`, an API-key header
+  delegates to `api_key_headers`, and a nested auth header delegates to
+  `auth_headers_strict`. Payloads that fail the owning lane's grammar (for
+  example `Authorization: Cookie: plainsecretvalue`,
+  `Authorization: -----BEGIN secret123`, and
+  `Authorization: access_token=, secret123`) fail closed to `***`. Because each
+  lane scans independently (as required for `CompiledRedactor`), running
+  `auth_headers_strict`, `api_key_headers`, `auth_headers`,
+  `auth_headers_extended`, `bare_bearer`, or `bare_bearer_strict` without the corresponding
+  companion lane leaves owner-valid nested anchors verbatim; callers needing
+  end-to-end coverage across nested anchors must compose the companion lanes
+  (`cookie_headers`, `api_key_headers`, `oauth_tokens`,
+  `secret_tokens`/`pem_key_truncated`) or use `LOG_RULES_ALL`. A `'` and
   an `&` never join an unknown scheme name, so repr-style outer quotes and
   query-`&` boundaries keep working:
   `Error('failed Authorization: opaque_tok' status=200)` masks only the
@@ -1691,7 +1707,9 @@ Twenty names, one closed set:
   comma boundary (`Authorization: Bearer k1, k2` still becomes
   `Authorization: Bearer ***, k2`). A quoted
   header frame masks whole to its closer and fails closed to the line end when
-  unclosed, so `{"Authorization": "Bearer *** secret"}` becomes
+  unclosed (exempting only valid PEM private-key headers so multi-line key
+  bodies stay with `secret_tokens`/`pem_key_truncated`), so
+  `{"Authorization": "Bearer *** secret"}` becomes
   `{"Authorization": "Bearer ***"}`; an empty or whitespace-only value is
   not a mask, and a leading redacted prefix at a clean boundary survives while
   the remaining value masks (`Authorization: *** trailing` becomes
@@ -1781,10 +1799,16 @@ Twenty names, one closed set:
   fabricating a `***`. A preserved `***` or correlation token keeps
   traversing the list, so `x-api-key: ***, k2` becomes
   `x-api-key: ***, ***`, while `x-api-key: ***, , github~0123456789ab`
-  stays unchanged. Trailing whitespace-delimited logfmt fields, recognized
-  header and PEM anchors, query fields, and outer closers stay outside the
-  mask, so `x-api-key: k1, Cookie: sid=1` becomes
-  `x-api-key: ***, Cookie: sid=1`. `auth_headers_strict` keeps its own
+  stays unchanged. Trailing whitespace-delimited logfmt fields, owner-valid
+  header, OAuth, and PEM private-key anchors, query fields, and outer closers
+  stay outside the mask, so `x-api-key: k1, Cookie: sid=1` becomes
+  `x-api-key: ***, Cookie: sid=1`, while owner-declined payloads such as
+  `x-api-key: Cookie: plainsecretvalue` and `x-api-key: "-----BEGIN secret123"`
+  fail closed to `***`. Running `api_key_headers` without its companion lanes
+  (`cookie_headers`, `oauth_tokens`, `auth_headers_strict`,
+  `secret_tokens`/`pem_key_truncated`) leaves owner-valid nested anchors
+  verbatim; compose those lanes or use `LOG_RULES_ALL` for end-to-end coverage.
+  `auth_headers_strict` keeps its own
   comma rule, so `Authorization: Bearer k1, k2` still becomes
   `Authorization: Bearer ***, k2`, and `LOG_RULES_DEFAULT` still leaves
   the lane untouched.
@@ -9153,9 +9177,10 @@ form from a closed two-value set:
   and raises the same refusals `canonical_json_jcs` does (see its section
   below): `ValueError` for NaN/infinity, unsafe integers, and duplicate
   key names, `TypeError` for non-str dict keys and unsupported value
-  types, `UnicodeEncodeError` for lone surrogates. The subclass-hook,
-  protocol-nesting, and GIL-model paragraphs below describe the shared
-  walk and hold for both specs; the paragraphs about `json.dumps` parity
+  types, `UnicodeEncodeError` for lone surrogates. The subclass-hook and
+  protocol-nesting paragraphs below describe the shared walk and hold for
+  both specs; the GIL model for `spec="jcs"` is documented under
+  `canonical_json_jcs` below. The paragraphs about `json.dumps` parity
   (dict-key coercion and sort order, the escape table, float repr, int
   precision, delegated sorts) are `spec="python"` lanes.
 

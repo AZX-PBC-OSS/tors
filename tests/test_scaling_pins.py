@@ -829,17 +829,32 @@ class TestScrubLogTextExtendedRulesScaling:
         `bare_bearer_strict`: accepted-span header floods, unknown-scheme
         `#auth-param` query floods, and repeated nested `Bearer Bearer` spans
         must each visit every byte once without quadratic rescanning."""
-        auth_small = "Authorization: " * 8_000
-        auth_large = "Authorization: " * 32_000
+        auth_small = "Authorization: tok " * 8_000
+        auth_large = "Authorization: tok " * 32_000
         assert (
             tors.scrub_log_text(auth_small, ["auth_headers_strict"])
-            == ("Authorization: *** " * 4_000).rstrip()
+            == ("Authorization: *** " * 8_000).rstrip()
         )
         _assert_linear_pair(
             lambda: tors.scrub_log_text(auth_small, ["auth_headers_strict"]),
             lambda: tors.scrub_log_text(auth_large, ["auth_headers_strict"]),
             factor=4,
             label="the strict single-line Authorization flood pin",
+        )
+
+        # Back-to-back strict anchors without values must preserve every anchor
+        # in linear time instead of overwriting alternating headers.
+        anchor_small = "Authorization: " * 8_000
+        anchor_large = "Authorization: " * 32_000
+        assert (
+            tors.scrub_log_text(anchor_small, ["auth_headers_strict"])
+            == anchor_small
+        )
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(anchor_small, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(anchor_large, ["auth_headers_strict"]),
+            factor=4,
+            label="the strict single-line back-to-back Authorization anchor flood pin",
         )
 
         param_small = 'Authorization=Signature id="a&b",mac="sec"&' * 4_000
@@ -1162,6 +1177,24 @@ class TestApiKeyHeaderListScaling:
             label="the compiled api-key prefix-allowlist list flood pin",
         )
 
+    @pytest.mark.timing
+    def test_a_mixed_quote_escaped_key_flood_stays_linear(self) -> None:
+        """16k -> 64k mixed-quote escaped-key units (160k -> 640k chars, 4x).
+
+        An unescaped quote inside an escaped following-key value must fail
+        without scanning to EOL and memoize per-line quote lookahead across
+        repeated quotes; an EOL rescan per quote grows ~16x on 4x input and
+        trips the shared gate."""
+        unit = '","k":\\"x"'
+        _assert_exact_then_linear(
+            lambda count: "x-api-key: k," + unit * count,
+            lambda _count: 'x-api-key: ***"',
+            _API_KEY_LIST_RULES,
+            small=16_000,
+            large=64_000,
+            label="the api-key mixed-quote escaped-key flood pin",
+        )
+
 
 class TestAuthHeadersStrictListScaling:
     @pytest.mark.timing
@@ -1281,6 +1314,68 @@ class TestAuthHeadersStrictListScaling:
             lambda: redactor.scrub(large_text),
             factor=4,
             label="the compiled strict-auth prefix-allowlist list flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_mixed_quote_escaped_key_flood_stays_linear(self) -> None:
+        """16k -> 64k mixed-quote escaped-key units (160k -> 640k chars, 4x).
+
+        Mirrors the api-key flood under `auth_headers_strict`: an unescaped
+        quote inside an escaped following-key value must fail immediately
+        without scanning to EOL."""
+        unit = '","k":\\"x"'
+        _assert_exact_then_linear(
+            lambda count: "Authorization: CustomScheme k," + unit * count,
+            lambda _count: 'Authorization: ***"',
+            ["auth_headers_strict"],
+            small=16_000,
+            large=64_000,
+            label="the strict-auth mixed-quote escaped-key flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_an_owner_declined_cookie_anchor_flood_stays_linear(self) -> None:
+        """10k -> 40k owner-declined `Cookie: plainsecret ` units (4x).
+
+        Every rejected `Cookie:` anchor fails closed on its own non-pair token
+        without scanning ahead into later elements."""
+        _assert_exact_then_linear(
+            lambda count: "Authorization: " + "Cookie: plainsecret " * count + "tok",
+            lambda _count: "Authorization: ***",
+            ["auth_headers_strict"],
+            small=10_000,
+            large=40_000,
+            label="the strict-auth owner-declined cookie anchor flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_an_owner_declined_oauth_anchor_flood_stays_linear(self) -> None:
+        """10k -> 40k owner-declined `access_token=, ` units (4x).
+
+        Each empty OAuth anchor fails in O(1) and masks with the surrounding
+        unknown-scheme list."""
+        _assert_exact_then_linear(
+            lambda count: "Authorization: " + "access_token=, " * count + "tok",
+            lambda _count: "Authorization: ***",
+            ["auth_headers_strict"],
+            small=10_000,
+            large=40_000,
+            label="the strict-auth owner-declined oauth anchor flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_malformed_pem_anchor_flood_stays_linear(self) -> None:
+        """10k -> 40k malformed `-----BEGIN FAKE ` prefixes (4x).
+
+        Each malformed PEM prefix fails closed at its own bounded header check
+        without rescanning the rest of the line."""
+        _assert_exact_then_linear(
+            lambda count: "Authorization: " + "-----BEGIN FAKE " * count + "tok",
+            lambda _count: "Authorization: ***",
+            ["auth_headers_strict"],
+            small=10_000,
+            large=40_000,
+            label="the strict-auth malformed PEM anchor flood pin",
         )
 
 

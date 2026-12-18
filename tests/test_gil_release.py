@@ -563,7 +563,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
+import contextlib
 import difflib
+import gc
 import hashlib
 import itertools
 import json
@@ -573,7 +575,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 
 import pytest
 
@@ -4269,15 +4271,37 @@ def test_chunk_markdown_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     )
 
 
+@contextlib.contextmanager
+def _without_cyclic_gc() -> Iterator[None]:
+    """Pause CPython's automatic cyclic GC during high-dict-count GIL probes.
+
+    CPython 3.12 lacks Python 3.14's incremental GC: allocating hundreds of
+    thousands of GC-tracked dicts in one call crosses the Gen-2 threshold and
+    triggers a stop-the-world full-heap sweep inside ``PyDict_New`` while
+    holding the GIL (~850ms at 99% CPU on Linux CI), masking ``ChunkedYield``'s
+    detach behavior. Pausing cyclic GC isolates ``tors``'s marshalling loop; an
+    unyielding pass still holds the GIL for ~100% of wall and convicts cleanly.
+    """
+    gc.collect()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+        gc.collect()
+
+
 @pytest.mark.timing
 def test_chunk_markdown_max_chars_one_marshalling_keeps_the_event_loop_responsive() -> None:
     """At ``max_chars=1`` the 1 MiB structured Markdown document yields about
     747,000 offset-only dicts, so the return marshalling dominates. The shared
     ``ChunkedYield`` cadence releases the GIL every 4,096 items once 7ms has
-    elapsed; measured worst gaps are 43-54ms of 111-147ms walls (ratio
-    0.37-0.40), so the 0.60 budget keeps about 1.5x margin while an unyielding
-    marshalling pass reads ratio near 1.0. The result list is held across
-    samples so CPython's caller-side teardown is not charged to the call."""
+    elapsed; measured worst gaps are 22-54ms of 111-147ms walls (ratio
+    0.20-0.40), so the 0.60 budget keeps margin while an unyielding marshalling
+    pass reads ratio near 1.0. The result list is held across samples so
+    CPython's caller-side teardown is not charged to the call."""
     corpus = _markdown_chunk_corpus(1 * _MIB)
     held: list[list[tors.MarkdownChunk]] = []
 
@@ -4286,13 +4310,14 @@ def test_chunk_markdown_max_chars_one_marshalling_keeps_the_event_loop_responsiv
         held.append(chunks)
         return len(chunks)
 
-    asyncio.run(
-        _assert_loop_stays_responsive(
-            lambda: asyncio.to_thread(call),
-            ratio_budget=_CHUNK_MARKDOWN_RATIO_BUDGET,
-            samples=2,
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_CHUNK_MARKDOWN_RATIO_BUDGET,
+                samples=2,
+            )
         )
-    )
     assert len(held[0]) > 500_000
 
 
@@ -4310,13 +4335,14 @@ def test_aio_chunk_markdown_in_a_worker_thread_keeps_the_event_loop_responsive()
     async def call() -> None:
         held.append(await tors.aio.chunk_markdown(corpus, 60))
 
-    asyncio.run(
-        _assert_loop_stays_responsive(
-            call,
-            ratio_budget=_CHUNK_MARKDOWN_RATIO_BUDGET,
-            samples=2,
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                call,
+                ratio_budget=_CHUNK_MARKDOWN_RATIO_BUDGET,
+                samples=2,
+            )
         )
-    )
     assert len(held[0]) > 200_000
 
 

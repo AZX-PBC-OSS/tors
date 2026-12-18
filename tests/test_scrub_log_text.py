@@ -4421,6 +4421,449 @@ class TestAuthHeadersStrict:
             assert scrub_log_text(text, AUTH_STRICT) == expected, text
             assert reference_scrub_log_text(text, AUTH_STRICT) == expected, text
 
+    @pytest.mark.parametrize(
+        ("text", "lane", "expected_lane", "expected_all", "expected_default"),
+        [
+            (
+                "Authorization: Cookie: sid=secret123",
+                AUTH_STRICT,
+                "Authorization: Cookie: sid=secret123",
+                "Authorization: Cookie: ***",
+                "Authorization: Cookie: ***",
+            ),
+            (
+                "x-api-key: Cookie: sid=secret123",
+                API_KEY,
+                "x-api-key: Cookie: sid=secret123",
+                "x-api-key: Cookie: ***",
+                "x-api-key: Cookie: ***",
+            ),
+            (
+                "Authorization: Cookie : sid=secret123",
+                AUTH_STRICT,
+                "Authorization: Cookie : sid=secret123",
+                "Authorization: Cookie : ***",
+                "Authorization: Cookie : ***",
+            ),
+            (
+                "Authorization: x-api-key : secret123",
+                AUTH_STRICT,
+                "Authorization: x-api-key : secret123",
+                "Authorization: x-api-key : ***",
+                "Authorization: x-api-key : secret123",
+            ),
+            (
+                "Authorization: access_token = secret123",
+                AUTH_STRICT,
+                "Authorization: access_token = secret123",
+                "Authorization: access_token = ***",
+                "Authorization: access_token = ***",
+            ),
+            (
+                "Authorization: Authorization : Bearer secret123",
+                AUTH_STRICT,
+                "Authorization: Authorization : Bearer ***",
+                "Authorization: Authorization : Bearer ***",
+                "Authorization: Authorization : Bearer ***",
+            ),
+            (
+                "Authorization: -----BEGIN RSA PRIVATE KEY-----\n"
+                "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END RSA PRIVATE KEY-----",
+                AUTH_STRICT,
+                "Authorization: -----BEGIN RSA PRIVATE KEY-----\n"
+                "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END RSA PRIVATE KEY-----",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: Bearer -----BEGIN RSA PRIVATE KEY-----\n"
+                "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END RSA PRIVATE KEY-----",
+                AUTH_STRICT,
+                "Authorization: Bearer -----BEGIN RSA PRIVATE KEY-----\n"
+                "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END RSA PRIVATE KEY-----",
+                "Authorization: Bearer ***",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Bearer -----BEGIN RSA PRIVATE KEY-----\n"
+                "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END RSA PRIVATE KEY-----",
+                BARE_BEARER_STRICT,
+                "Bearer -----BEGIN RSA PRIVATE KEY-----\n"
+                "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END RSA PRIVATE KEY-----",
+                "Bearer ***",
+                "Bearer ***",
+            ),
+            (
+                "x-api-key: -----BEGIN RSA PRIVATE KEY-----\n"
+                "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END RSA PRIVATE KEY-----",
+                API_KEY,
+                "x-api-key: -----BEGIN RSA PRIVATE KEY-----\n"
+                "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END RSA PRIVATE KEY-----",
+                "x-api-key: ***",
+                "x-api-key: ***",
+            ),
+            (
+                'Authorization: "-----BEGIN RSA PRIVATE KEY-----\n'
+                'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END RSA PRIVATE KEY-----"',
+                AUTH_STRICT,
+                'Authorization: "-----BEGIN RSA PRIVATE KEY-----\n'
+                'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END RSA PRIVATE KEY-----"',
+                'Authorization: "***"',
+                'Authorization: "***"',
+            ),
+            (
+                'x-api-key: "-----BEGIN RSA PRIVATE KEY-----\n'
+                'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END RSA PRIVATE KEY-----"',
+                API_KEY,
+                'x-api-key: "-----BEGIN RSA PRIVATE KEY-----\n'
+                'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END RSA PRIVATE KEY-----"',
+                'x-api-key: "***"',
+                'x-api-key: "***"',
+            ),
+            (
+                'Authorization: Bearer tok"Cookie: sid=secret123',
+                AUTH_STRICT,
+                'Authorization: Bearer ***"Cookie: sid=secret123',
+                'Authorization: Bearer ***"Cookie: ***',
+                'Authorization: Bearer ***"Cookie: ***',
+            ),
+            (
+                'Authorization: CustomScheme "a"Cookie: sid=secret123',
+                AUTH_STRICT,
+                "Authorization: ***Cookie: sid=secret123",
+                "Authorization: ***Cookie: ***",
+                'Authorization: CustomScheme "a"Cookie: ***',
+            ),
+            (
+                'Authorization: CustomScheme tok"Cookie: sid=secret123',
+                AUTH_STRICT,
+                'Authorization: ***"Cookie: sid=secret123',
+                'Authorization: ***"Cookie: ***',
+                'Authorization: CustomScheme tok"Cookie: ***',
+            ),
+        ],
+        ids=[
+            "auth-cookie-at-start",
+            "api-key-cookie-at-start",
+            "auth-spaced-cookie",
+            "auth-spaced-api-key",
+            "auth-spaced-oauth",
+            "auth-spaced-nested-auth",
+            "auth-pem-at-start",
+            "auth-bearer-pem-at-start",
+            "bare-bearer-pem-at-start",
+            "api-key-pem-at-start",
+            "auth-quoted-pem-at-start",
+            "api-key-quoted-pem-at-start",
+            "bearer-post-quote-cookie",
+            "custom-scheme-closed-quote-cookie",
+            "custom-scheme-post-quote-cookie",
+        ],
+    )
+    def test_anchors_at_value_start_and_post_quote_are_preserved(
+        self,
+        text: str,
+        lane: list[str],
+        expected_lane: str,
+        expected_all: str,
+        expected_default: str,
+    ) -> None:
+        for rules, expected in (
+            (lane, expected_lane),
+            (LOG_RULES_ALL, expected_all),
+            (LOG_RULES_DEFAULT, expected_default),
+        ):
+            out = scrub_log_text(text, rules)
+            assert out == expected, (rules, text)
+            assert reference_scrub_log_text(text, rules) == expected, (rules, text)
+
+    @pytest.mark.parametrize(
+        ("text", "lane", "expected_lane", "expected_all", "expected_default"),
+        [
+            (
+                'Authorization: Cookie: "sid=secret123"',
+                AUTH_STRICT,
+                'Authorization: Cookie: "sid=secret123"',
+                'Authorization: Cookie: "***"',
+                'Authorization: Cookie: "***"',
+            ),
+            (
+                r'Authorization: Cookie: \"sid=secret123\"',
+                AUTH_STRICT,
+                r'Authorization: Cookie: \"sid=secret123\"',
+                r'Authorization: Cookie: \"***\"',
+                r'Authorization: Cookie: \"***\"',
+            ),
+            (
+                '{"msg": "req Authorization: Cookie: sid=secret123"}',
+                AUTH_STRICT,
+                '{"msg": "req Authorization: Cookie: sid=secret123"}',
+                '{"msg": "req Authorization: Cookie: ***"}',
+                '{"msg": "req Authorization: Cookie: ***"}',
+            ),
+            (
+                "Authorization: Bearer tok'Cookie: sid=secret123'",
+                AUTH_STRICT,
+                "Authorization: Bearer ***'Cookie: sid=secret123'",
+                "Authorization: Bearer ***'Cookie: ***'",
+                "Authorization: Bearer ***'Cookie: ***'",
+            ),
+            (
+                'Authorization: access_token="secret123"',
+                AUTH_STRICT,
+                'Authorization: access_token="secret123"',
+                'Authorization: access_token="***"',
+                'Authorization: access_token="***"',
+            ),
+            (
+                r'Authorization: access_token=\"secret123\"',
+                AUTH_STRICT,
+                r'Authorization: access_token=\"secret123\"',
+                r'Authorization: access_token=\"***\"',
+                r'Authorization: access_token=\"***\"',
+            ),
+            (
+                "Authorization: -----BEGIN PRIVATE KEY-----\n"
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n"
+                "-----END PRIVATE KEY-----",
+                AUTH_STRICT,
+                "Authorization: -----BEGIN PRIVATE KEY-----\n"
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n"
+                "-----END PRIVATE KEY-----",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: -----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+                "lQOYBF6xK7sBCADZ2r4\n"
+                "-----END PGP PRIVATE KEY BLOCK-----",
+                AUTH_STRICT,
+                "Authorization: -----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+                "lQOYBF6xK7sBCADZ2r4\n"
+                "-----END PGP PRIVATE KEY BLOCK-----",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+        ],
+        ids=[
+            "auth-quoted-cookie-at-start",
+            "auth-escaped-quoted-cookie-at-start",
+            "auth-json-embedded-cookie-at-start",
+            "bearer-post-single-quote-cookie",
+            "auth-quoted-oauth-at-start",
+            "auth-escaped-quoted-oauth-at-start",
+            "auth-pkcs8-pem-at-start",
+            "auth-pgp-pem-at-start",
+        ],
+    )
+    def test_owner_valid_cookie_and_pem_anchors_preserve_and_stay_fixed_point(
+        self,
+        text: str,
+        lane: list[str],
+        expected_lane: str,
+        expected_all: str,
+        expected_default: str,
+    ) -> None:
+        for rules, expected in (
+            (lane, expected_lane),
+            (LOG_RULES_ALL, expected_all),
+            (LOG_RULES_DEFAULT, expected_default),
+        ):
+            out = scrub_log_text(text, rules)
+            assert out == expected, (rules, text)
+            assert reference_scrub_log_text(text, rules) == expected, (rules, text)
+            assert scrub_log_text(out, rules) == out, (rules, out)
+            assert reference_scrub_log_text(out, rules) == out, (rules, out)
+
+    def test_wrapper_quoted_auth_masks_nested_cookie_and_stays_fixed_point(self) -> None:
+        text = "Error('Authorization: Cookie: sid=secret123')"
+        for rules, expected in (
+            (AUTH_STRICT, "Error('Authorization: ***')"),
+            (LOG_RULES_ALL, "Error('Authorization: ***')"),
+            (LOG_RULES_DEFAULT, "Error('Authorization: Cookie: ***"),
+        ):
+            out = scrub_log_text(text, rules)
+            assert out == expected, (rules, text)
+            assert reference_scrub_log_text(text, rules) == expected, (rules, text)
+            assert scrub_log_text(out, rules) == out, (rules, out)
+            assert reference_scrub_log_text(out, rules) == out, (rules, out)
+
+    @pytest.mark.parametrize(
+        ("text", "lane", "expected_lane", "expected_all", "expected_default"),
+        [
+            (
+                "Authorization: Cookie: plainsecretvalue",
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: Cookie: plainsecretvalue",
+            ),
+            (
+                "Authorization: Set-Cookie: plainsecretvalue",
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: Set-Cookie: plainsecretvalue",
+            ),
+            (
+                'Authorization: Cookie: "plainsecretvalue"',
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                'Authorization: Cookie: "plainsecretvalue"',
+            ),
+            (
+                "Authorization: Cookie: =secret123",
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: Cookie: =secret123",
+            ),
+            (
+                "Authorization: Cookie: *** secret123",
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: Cookie: *** secret123",
+            ),
+            (
+                "x-api-key: Cookie: plainsecretvalue",
+                API_KEY,
+                "x-api-key: ***",
+                "x-api-key: ***",
+                "x-api-key: Cookie: plainsecretvalue",
+            ),
+            (
+                "Authorization: tok Cookie: plainsecretvalue",
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: tok Cookie: plainsecretvalue",
+            ),
+            (
+                "Authorization: -----BEGIN secret123",
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: -----BEGIN secret123",
+            ),
+            (
+                "Authorization: -----BEGIN CERTIFICATE-----\nsecret",
+                AUTH_STRICT,
+                "Authorization: ***\nsecret",
+                "Authorization: ***\nsecret",
+                "Authorization: -----BEGIN CERTIFICATE-----\nsecret",
+            ),
+            (
+                'x-api-key: "-----BEGIN secret123"',
+                API_KEY,
+                'x-api-key: "***"',
+                'x-api-key: "***"',
+                'x-api-key: "-----BEGIN secret123"',
+            ),
+            (
+                'x-api-key: "-----BEGIN secret123',
+                API_KEY,
+                'x-api-key: "***',
+                'x-api-key: "***',
+                'x-api-key: "-----BEGIN secret123',
+            ),
+            (
+                "Authorization: Bearer -----BEGIN secret123",
+                AUTH_STRICT,
+                "Authorization: Bearer *** secret123",
+                "Authorization: Bearer *** secret123",
+                "Authorization: Bearer *** secret123",
+            ),
+            (
+                "Bearer -----BEGIN secret123",
+                BARE_BEARER_STRICT,
+                "Bearer *** secret123",
+                "Bearer *** secret123",
+                "Bearer -----BEGIN secret123",
+            ),
+            (
+                "Authorization: access_token=, secret123",
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: access_token=, secret123",
+            ),
+            (
+                'Authorization: access_token="" secret123',
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                'Authorization: access_token="" secret123',
+            ),
+            (
+                r'Authorization: access_token=\"\" secret123',
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                r'Authorization: access_token=\"\" secret123',
+            ),
+            (
+                "Authorization: opaque_tok access_token=",
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: opaque_tok access_token=",
+            ),
+            (
+                "x-api-key: opaque_tok access_token=",
+                API_KEY,
+                "x-api-key: ***",
+                "x-api-key: ***",
+                "x-api-key: opaque_tok access_token=",
+            ),
+            (
+                'Authorization: Bearer tok"Cookie: plainsecretvalue',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+                "Authorization: Bearer ***",
+                'Authorization: Bearer ***"Cookie: plainsecretvalue',
+            ),
+        ],
+        ids=[
+            "auth-cookie-without-eq",
+            "auth-set-cookie-without-eq",
+            "auth-quoted-cookie-without-eq",
+            "auth-cookie-empty-name",
+            "auth-cookie-mask-with-trailing-secret",
+            "api-key-cookie-without-eq",
+            "auth-mid-value-cookie-without-eq",
+            "auth-fake-pem-begin",
+            "auth-pem-certificate-not-private-key",
+            "api-key-quoted-fake-pem-begin",
+            "api-key-unclosed-quoted-fake-pem-begin",
+            "auth-bearer-fake-pem-begin",
+            "bare-bearer-fake-pem-begin",
+            "auth-oauth-comma-value",
+            "auth-oauth-empty-quoted-value",
+            "auth-oauth-empty-escaped-quoted-value",
+            "auth-empty-oauth-anchor-after-token",
+            "api-key-empty-oauth-anchor-after-token",
+            "bearer-post-quote-cookie-without-eq",
+        ],
+    )
+    def test_owner_declined_anchors_fail_closed(
+        self,
+        text: str,
+        lane: list[str],
+        expected_lane: str,
+        expected_all: str,
+        expected_default: str,
+    ) -> None:
+        for rules, expected in (
+            (lane, expected_lane),
+            (LOG_RULES_ALL, expected_all),
+            (LOG_RULES_DEFAULT, expected_default),
+        ):
+            out = scrub_log_text(text, rules)
+            assert out == expected, (rules, text)
+            assert reference_scrub_log_text(text, rules) == expected, (rules, text)
+
 
 class TestBareBearerStrict:
     @pytest.mark.parametrize(
@@ -4594,6 +5037,15 @@ class TestApiKeyHeaders:
             ('x-api-key: k1, "k2"', 'x-api-key: ***, "k2"'),
             ('x-api-key: k1, "k2", k3', 'x-api-key: ***, "k2", k3'),
             ("x-api-key: k1, (k2), k3", "x-api-key: ***), k3"),
+            # Mid-value quotes open and close within a bare element (resetting
+            # across list separators) while stopping at trailing fields and
+            # owner-valid anchors.
+            ('x-api-key: msg="ok"', "x-api-key: ***"),
+            ('x-api-key: k1 "a, b"', 'x-api-key: ***"'),
+            ('x-api-key: msg="ok" request_id=abc', "x-api-key: *** request_id=abc"),
+            ('x-api-key: k1 "a, b" request_id=abc', 'x-api-key: ***" request_id=abc'),
+            ('x-api-key: k1 "a"Cookie: sid=1', "x-api-key: ***Cookie: sid=1"),
+            ('x-api-key: k1 "a" Cookie: sid=1', "x-api-key: *** Cookie: sid=1"),
             (r'x-api-key: k1,\"k2\"', "x-api-key: ***"),
             (r'x-api-key: k1, \"k2\"', r'x-api-key: ***, \"k2\"'),
             (r'x-api-key: k1, \"', r'x-api-key: ***, \"'),

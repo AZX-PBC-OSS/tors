@@ -2034,6 +2034,117 @@
       "scrub_folded": "***",
       "contains_folded": true,
       "spans_folded": [{"start": 0, "end": 32, "rule": "link", "label": "link"}]
+    },
+    {
+      "name": "auth-headers-strict-preserves-cookie-anchor-at-value-start",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict"},
+        {"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}
+      ],
+      "text": "Authorization: Cookie: sid=secret123",
+      "scrub": "Authorization: Cookie: ***",
+      "spans": [
+        {"start": 23, "end": 36, "rule": "cookie", "label": "cookie"}
+      ],
+      "labels": ["cookie"],
+      "report_counts": {"cookie": 1},
+      "contains": true
+    },
+    {
+      "name": "api-key-headers-preserves-cookie-anchor-at-value-start",
+      "rules": [
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"},
+        {"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}
+      ],
+      "text": "x-api-key: Cookie: sid=secret123",
+      "scrub": "x-api-key: Cookie: ***",
+      "spans": [
+        {"start": 19, "end": 32, "rule": "cookie", "label": "cookie"}
+      ],
+      "labels": ["cookie"],
+      "report_counts": {"cookie": 1},
+      "contains": true
+    },
+    {
+      "name": "auth-headers-strict-preserves-spaced-anchors-at-value-start",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict"},
+        {"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"},
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"},
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens"}
+      ],
+      "text": "Authorization: Cookie : sid=secret123\nAuthorization: x-api-key : secret123\nAuthorization: access_token = secret123",
+      "scrub": "Authorization: Cookie : ***\nAuthorization: x-api-key : ***\nAuthorization: access_token = ***",
+      "spans": [
+        {"start": 24, "end": 37, "rule": "cookie", "label": "cookie"},
+        {"start": 65, "end": 74, "rule": "keys", "label": "keys"},
+        {"start": 105, "end": 114, "rule": "oauth", "label": "oauth"}
+      ],
+      "labels": ["cookie", "keys", "oauth"],
+      "report_counts": {"cookie": 1, "keys": 1, "oauth": 1},
+      "contains": true
+    },
+    {
+      "name": "strict-lanes-preserve-pem-at-value-start",
+      "rules": [
+        {"kind": "builtin", "name": "all", "builtin": "log:all"}
+      ],
+      "text": "Authorization: -----BEGIN RSA PRIVATE KEY-----\nMIIBIjAN\n-----END RSA PRIVATE KEY-----\nAuthorization: Bearer -----BEGIN RSA PRIVATE KEY-----\nMIIBIjAN\n-----END RSA PRIVATE KEY-----\nBearer -----BEGIN RSA PRIVATE KEY-----\nMIIBIjAN\n-----END RSA PRIVATE KEY-----\nx-api-key: -----BEGIN RSA PRIVATE KEY-----\nMIIBIjAN\n-----END RSA PRIVATE KEY-----",
+      "scrub": "Authorization: ***\nAuthorization: Bearer ***\nBearer ***\nx-api-key: ***",
+      "labels": ["all"],
+      "contains": true
+    },
+    {
+      "name": "auth-headers-strict-preserves-anchor-after-quote",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict"},
+        {"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}
+      ],
+      "text": "Authorization: Bearer tok\"Cookie: sid=secret123\nAuthorization: CustomScheme \"a\"Cookie: sid=secret123",
+      "scrub": "Authorization: Bearer ***\"Cookie: ***\nAuthorization: ***Cookie: ***",
+      "spans": [
+        {"start": 22, "end": 25, "rule": "auth", "label": "auth"},
+        {"start": 34, "end": 47, "rule": "cookie", "label": "cookie"},
+        {"start": 63, "end": 79, "rule": "auth", "label": "auth"},
+        {"start": 87, "end": 100, "rule": "cookie", "label": "cookie"}
+      ],
+      "labels": ["auth", "cookie"],
+      "report_counts": {"auth": 2, "cookie": 2},
+      "contains": true
+    },
+    {
+      "name": "auth-headers-strict-fails-closed-on-owner-declined-anchors",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict"},
+        {"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"},
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens"}
+      ],
+      "text": "Authorization: Cookie: plainsecretvalue\nAuthorization: -----BEGIN secret123\nAuthorization: access_token=, secret123",
+      "scrub": "Authorization: ***\nAuthorization: ***\nAuthorization: ***",
+      "spans": [
+        {"start": 15, "end": 39, "rule": "auth", "label": "auth"},
+        {"start": 55, "end": 75, "rule": "auth", "label": "auth"},
+        {"start": 91, "end": 115, "rule": "auth", "label": "auth"}
+      ],
+      "labels": ["auth"],
+      "report_counts": {"auth": 3},
+      "contains": true
+    },
+    {
+      "name": "api-key-headers-masks-mid-value-quoted-segment-before-boundary",
+      "rules": [
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"}
+      ],
+      "text": "x-api-key: msg=\"ok\"\nx-api-key: k1 \"a, b\" request_id=abc\nx-api-key: k1 \"a\"Cookie: sid=1",
+      "scrub": "x-api-key: ***\nx-api-key: ***\" request_id=abc\nx-api-key: ***Cookie: sid=1",
+      "spans": [
+        {"start": 11, "end": 19, "rule": "keys", "label": "keys"},
+        {"start": 31, "end": 39, "rule": "keys", "label": "keys"},
+        {"start": 67, "end": 73, "rule": "keys", "label": "keys"}
+      ],
+      "labels": ["keys"],
+      "report_counts": {"keys": 3},
+      "contains": true
     }
   ],
   "refusals": [

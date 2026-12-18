@@ -700,14 +700,36 @@ pub(crate) fn quoted_names(names: &[&str]) -> String {
         .join(", ")
 }
 
+/// Check the forward-progress ceiling `overlap < count` shared by every
+/// chunking binding: [`validate_count_overlap`] (for the `i64`-typed chunkers)
+/// and `chunk_markdown` (whose `max_chars` and `overlap` arrive as `usize` via
+/// [`extract_chunk_budget`]). `overlap >= count` would give every chunk after
+/// the first a non-positive stride, so it raises `ValueError` naming both the
+/// parameter and the offending values.
+pub(crate) fn validate_overlap_below_count<T: Ord + std::fmt::Display>(
+    count_name: &str,
+    count: T,
+    overlap: T,
+) -> PyResult<()> {
+    if overlap >= count {
+        return Err(PyValueError::new_err(format!(
+            "overlap must be < {count_name}, got overlap={overlap}, {count_name}={count}"
+        )));
+    }
+    Ok(())
+}
+
 /// The `count >= 1` / `overlap >= 0` / `overlap < count` validation
-/// triple shared by every chunking binding's window arguments:
+/// triple shared by the `i64`-typed chunking bindings' window arguments:
 /// `chunk_text`/`chunk_text_iter`/`chunk_hierarchical`'s `max_chars` and
 /// the four segment-count list/`_iter` pairs'
 /// `words_per_chunk`/`sentences_per_chunk`/`paragraphs_per_chunk`/
 /// `lines_per_chunk`, with the call site's own parameter name passed in
 /// as `count_name` so every message spells it (a caller knows which
-/// argument to fix). The three checks are the no-empty-chunk floor, the
+/// argument to fix). `chunk_markdown` enforces the two floors during
+/// `__index__` extraction via [`extract_chunk_budget`] and shares the
+/// `overlap < count` check through [`validate_overlap_below_count`].
+/// The three checks are the no-empty-chunk floor, the
 /// no-negative-overlap floor, and the forward-progress ceiling
 /// (`overlap >= count` would give every chunk after the first a stride
 /// of `count - overlap <= 0`, an infinite loop by construction), in the
@@ -728,12 +750,36 @@ pub(crate) fn validate_count_overlap(count_name: &str, count: i64, overlap: i64)
             "overlap must be >= 0, got {overlap}"
         )));
     }
-    if overlap >= count {
-        return Err(PyValueError::new_err(format!(
-            "overlap must be < {count_name}, got overlap={overlap}, {count_name}={count}"
-        )));
+    validate_overlap_below_count(count_name, count, overlap)
+}
+
+/// Extract one chunking budget argument through the shared `__index__`
+/// protocol (`bool` rejected, int-likes accepted), then enforce its floor.
+/// Values past `usize::MAX` map to `ValueError`, matching the crate's
+/// size-argument convention.
+///
+/// Used by `chunk_markdown` (paired with [`validate_overlap_below_count`]) so
+/// `max_chars` and `overlap` honor `__index__` while keeping the chunk family's
+/// `"{name} must be >= {minimum}, got {value}"` refusal format.
+pub(crate) fn extract_chunk_budget(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+    minimum: usize,
+) -> PyResult<usize> {
+    let index = extract_index(obj, name)?;
+    if index.lt(minimum)? {
+        // Format the offending value only when it fits an i64: calling
+        // str() on an arbitrarily huge negative int would hit CPython's
+        // integer-string digit limit and replace this diagnostic.
+        let message = match index.extract::<i64>() {
+            Ok(value) => format!("{name} must be >= {minimum}, got {value}"),
+            Err(_) => format!("{name} must be >= {minimum}"),
+        };
+        return Err(PyValueError::new_err(message));
     }
-    Ok(())
+    index
+        .extract::<usize>()
+        .map_err(|_| PyValueError::new_err(format!("{name} is out of range")))
 }
 
 /// The `TimeoutError` construction shared by every `deadline_ms`-bearing

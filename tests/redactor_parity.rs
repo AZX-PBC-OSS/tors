@@ -589,10 +589,192 @@ fn parity_report_scans(
     ]
 }
 
+const PARITY_TOP_LEVEL_KEYS: &[&str] = &["comment", "cases", "refusals"];
+
+const PARITY_OPTION_KEYS: &[&str] = &[
+    "max_rounds",
+    "max_spans",
+    "max_input_chars",
+    "on_limit_exceeded",
+    "overflow_replacement",
+    "default_replace",
+];
+
+const PARITY_CASE_KEYS: &[&str] = &[
+    "name",
+    "rules",
+    "text",
+    "fold_mode",
+    "scrub",
+    "contains",
+    "spans",
+    "labels",
+    "report_counts",
+    "scrub_folded",
+    "contains_folded",
+    "spans_folded",
+    "labels_folded",
+    "runtime_error",
+    "report_error",
+];
+
+const PARITY_REFUSAL_KEYS: &[&str] = &["name", "rules", "refusal_code"];
+
+const PARITY_FOLDED_DEPENDENT_KEYS: &[&str] = &["contains_folded", "spans_folded", "labels_folded"];
+
+fn validate_parity_matrix_schema(matrix: &Value) -> ParseResult<()> {
+    let top = matrix
+        .as_object()
+        .ok_or_else(|| "parity matrix must be a JSON object".to_owned())?;
+    let mut unknown_top: Vec<&str> = top
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !PARITY_TOP_LEVEL_KEYS.contains(key))
+        .collect();
+    unknown_top.sort_unstable();
+    if !unknown_top.is_empty() {
+        return Err(format!(
+            "parity matrix has unknown top-level keys: {unknown_top:?}"
+        ));
+    }
+    let mut missing_top: Vec<&str> = PARITY_TOP_LEVEL_KEYS
+        .iter()
+        .copied()
+        .filter(|key| !top.contains_key(*key))
+        .collect();
+    missing_top.sort_unstable();
+    if !missing_top.is_empty() {
+        return Err(format!(
+            "parity matrix is missing top-level keys: {missing_top:?}"
+        ));
+    }
+
+    let cases = top["cases"]
+        .as_array()
+        .ok_or_else(|| "parity matrix cases must be an array".to_owned())?;
+    for case in cases {
+        let obj = case
+            .as_object()
+            .ok_or_else(|| "parity case must be a JSON object".to_owned())?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("<unnamed>");
+        let mut unknown: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !PARITY_CASE_KEYS.contains(key) && !PARITY_OPTION_KEYS.contains(key))
+            .collect();
+        unknown.sort_unstable();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "parity case {name:?} has unknown keys: {unknown:?}"
+            ));
+        }
+        if !obj.contains_key("scrub_folded") {
+            let mut orphaned: Vec<&str> = PARITY_FOLDED_DEPENDENT_KEYS
+                .iter()
+                .copied()
+                .filter(|key| obj.contains_key(*key))
+                .collect();
+            orphaned.sort_unstable();
+            if !orphaned.is_empty() {
+                return Err(format!(
+                    "parity case {name:?} has orphaned folded keys without scrub_folded: {orphaned:?}"
+                ));
+            }
+        }
+        if obj.contains_key("report_counts") && !obj.contains_key("spans") {
+            return Err(format!(
+                "parity case {name:?} has orphaned key \"report_counts\" without \"spans\""
+            ));
+        }
+    }
+
+    let refusals = top["refusals"]
+        .as_array()
+        .ok_or_else(|| "parity matrix refusals must be an array".to_owned())?;
+    for refusal in refusals {
+        let obj = refusal
+            .as_object()
+            .ok_or_else(|| "parity refusal must be a JSON object".to_owned())?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("<unnamed>");
+        let mut unknown: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !PARITY_REFUSAL_KEYS.contains(key) && !PARITY_OPTION_KEYS.contains(key))
+            .collect();
+        unknown.sort_unstable();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "parity refusal {name:?} has unknown keys: {unknown:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parity_matrix_schema_validator_rejects_unknown_and_orphaned_keys() {
+    let err = validate_parity_matrix_schema(&serde_json::json!({
+        "comment": "",
+        "cases": [],
+        "refusals": [],
+        "extra_top": true,
+    }))
+    .unwrap_err();
+    assert!(err.contains("extra_top"), "{err}");
+
+    let err = validate_parity_matrix_schema(&serde_json::json!({
+        "comment": "",
+        "cases": [{"name": "typo-case", "rules": [], "text": "x", "scrub": "x", "scurb": "x"}],
+        "refusals": [],
+    }))
+    .unwrap_err();
+    assert!(err.contains("typo-case") && err.contains("scurb"), "{err}");
+
+    let err = validate_parity_matrix_schema(&serde_json::json!({
+        "comment": "",
+        "cases": [],
+        "refusals": [{"name": "typo-refusal", "rules": [], "refusal_cod": "invalid_spec"}],
+    }))
+    .unwrap_err();
+    assert!(
+        err.contains("typo-refusal") && err.contains("refusal_cod"),
+        "{err}"
+    );
+
+    let err = validate_parity_matrix_schema(&serde_json::json!({
+        "comment": "",
+        "cases": [{"name": "orphan-folded", "rules": [], "text": "x", "scrub": "x", "spans_folded": []}],
+        "refusals": [],
+    }))
+    .unwrap_err();
+    assert!(
+        err.contains("orphan-folded") && err.contains("spans_folded"),
+        "{err}"
+    );
+
+    let err = validate_parity_matrix_schema(&serde_json::json!({
+        "comment": "",
+        "cases": [{"name": "orphan-counts", "rules": [], "text": "x", "scrub": "x", "report_counts": {}}],
+        "refusals": [],
+    }))
+    .unwrap_err();
+    assert!(
+        err.contains("orphan-counts") && err.contains("report_counts"),
+        "{err}"
+    );
+}
+
 #[test]
 fn rules_match_the_cross_surface_parity_matrix() {
     let matrix: Value =
         serde_json::from_str(include_str!("redactor_rule_parity.json")).expect("the matrix parses");
+    validate_parity_matrix_schema(&matrix).unwrap_or_else(|err| panic!("{err}"));
     for case in matrix["cases"].as_array().expect("match cases") {
         let name = case["name"].as_str().expect("a case name");
         let redactor =

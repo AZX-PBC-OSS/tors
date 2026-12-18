@@ -23,9 +23,9 @@ use super::{
     BANNER_WIDTH_SHARE, CandidateVerdict, ColumnLayout, CorridorScan, CrossingBodyIndex,
     FONT_BUCKET_PT, LineFlow, MAX_CROSSING_RATIO, MAX_SOFT_PITCH_FACTOR, MIN_SIDE_ALPHA_CHARS,
     MIN_SIDE_MEDIAN_ALPHA_CHARS, MIN_SIDE_MEDIAN_WIDTH_PT, MIN_SIDE_ROWS, OrientationFrame,
-    PlacedSpan, PrimaryFlow, Row, Segment, SpanInput, VisualLine, candidate_verdict,
-    corridor_candidates, has_fused_column_corridor, has_ink, line_starts_marker, median_f32,
-    median_usize, narrow_extent, narrow_gutter_verdict, share, single_column_lines,
+    PlacedSpan, PrimaryFlow, Row, Segment, SpanInput, VisualLine, band_rail_verdict,
+    candidate_verdict, corridor_candidates, has_fused_column_corridor, has_ink, line_starts_marker,
+    median_f32, median_usize, narrow_extent, narrow_gutter_verdict, share, single_column_lines,
     two_column_lines, vertical_gap_breaks,
 };
 
@@ -176,7 +176,8 @@ struct Band {
 /// `None` when a row is wider than [`MAX_TABLE_COLUMNS`] coarse columns: such a
 /// page is a grid, and no band decomposition of it would be worth publishing.
 fn decompose_bands(rows: &[Row], content_width: f32, body_font_size: f32) -> Option<Vec<Band>> {
-    let gap_limit = band_gap_limit(rows, body_font_size);
+    let pitch = frame_pitch(rows, body_font_size);
+    let gap_limit = (BAND_GAP_PITCH_FACTOR * pitch).max(BAND_GAP_BODY_FACTOR * body_font_size);
     let mut bands: Vec<Band> = Vec::new();
     // The first crossing row since the last row that fitted a block, when it has
     // not yet resolved into one.
@@ -195,9 +196,11 @@ fn decompose_bands(rows: &[Row], content_width: f32, body_font_size: f32) -> Opt
         {
             return None;
         }
-        let gap = rows
-            .get(index.wrapping_sub(1))
-            .map_or(f32::INFINITY, |above| above.baseline - row.baseline);
+        let above = rows.get(index.wrapping_sub(1));
+        let gap = above.map_or(f32::INFINITY, |above| above.baseline - row.baseline);
+        let soft_leading = above.is_some_and(|above| {
+            !vertical_gap_breaks(above.baseline, row.baseline, body_font_size, Some(pitch))
+        });
         // A row continues its block unless the block is a finished run of
         // crossing rows, or the row shifts a corridor the block already
         // established. A corridor that holds across a block's rows is what
@@ -208,7 +211,7 @@ fn decompose_bands(rows: &[Row], content_width: f32, body_font_size: f32) -> Opt
         let continued = bands
             .last()
             .filter(|band| !band.title && gap <= gap_limit)
-            .and_then(|band| keeps_corridors(&band.columns, &columns));
+            .and_then(|band| keeps_corridors(&band.columns, &columns, soft_leading));
         if let Some(merged) = continued {
             let band = bands.last_mut().expect("a band holds the last row");
             band.end = index + 1;
@@ -252,16 +255,32 @@ fn push_title_band(bands: &mut Vec<Band>, run: &[Row], start: usize, end: usize)
     true
 }
 
-/// Merge a row's coarse columns into `band` when the row leaves the corridors
-/// the band already established in place and stays inside the table column cap.
+/// Merge a row's coarse columns into `band` when the row preserves the
+/// corridors the band already established and stays inside the table column
+/// cap.
 ///
-/// A column's ink varies line by line, so a row may narrow a corridor a little
-/// and still belong to the same block; a row that moves a corridor's edge by
-/// half its width in one step describes a different block, which is a table's
-/// cell reaching back into the gutter beside a column of prose.
-fn keeps_corridors(band: &[(f32, f32)], row_columns: &[(f32, f32)]) -> Option<Vec<(f32, f32)>> {
+/// Rejects column collisions (two existing band columns fusing into one), a
+/// single-column band absorbing a multi-column row into one merged column, and
+/// a single-column row falling strictly inside an established corridor. Split
+/// runs inside an established multi-column band stay in their cell column for
+/// [`build_cells`] to combine. A soft-wrapped single-column continuation
+/// (`soft_leading`) may widen its own column without shrinking adjacent
+/// corridors below [`MIN_TABLE_GUTTER_PT`] (enforced by [`merge_columns`]).
+/// Multi-column rows and rows after a vertical block gap must also retain at
+/// least [`CORRIDOR_RETAIN_SHARE`] of each established corridor's total
+/// whitespace across the merged corridors inside it, so a newly populated
+/// middle cell subdividing a wide corridor stays in the band while an
+/// interleaved column or a table row shifting into a gutter opens a new band.
+fn keeps_corridors(
+    band: &[(f32, f32)],
+    row_columns: &[(f32, f32)],
+    soft_leading: bool,
+) -> Option<Vec<(f32, f32)>> {
     let merged = merge_columns(band, row_columns);
     if merged.len() > MAX_TABLE_COLUMNS {
+        return None;
+    }
+    if band.len() == 1 && row_columns.len() > 1 && merged.len() == 1 {
         return None;
     }
     let mut mapped: Vec<usize> = Vec::with_capacity(band.len());
@@ -271,15 +290,36 @@ fn keeps_corridors(band: &[(f32, f32)], row_columns: &[(f32, f32)]) -> Option<Ve
             .position(|&(left, right)| left <= x0 && x1 <= right)?;
         mapped.push(index);
     }
+    let single_column_continuation =
+        soft_leading && row_columns.len() == 1 && merged.len() == band.len();
     for (position, pair) in mapped.windows(2).enumerate() {
-        let before = band[position + 1].0 - band[position].1;
-        let after = merged[pair[1]].0 - merged[pair[0]].1;
-        if after < before * CORRIDOR_RETAIN_SHARE {
+        if pair[0] == pair[1] {
             return None;
+        }
+        if row_columns.len() == 1 && pair[1] > pair[0] + 1 {
+            return None;
+        }
+        let before = band[position + 1].0 - band[position].1;
+        if !single_column_continuation {
+            let retained: f32 = merged[pair[0]..=pair[1]]
+                .windows(2)
+                .map(|corridor| {
+                    let gap = corridor[1].0 - corridor[0].1;
+                    debug_assert!(
+                        gap >= MIN_TABLE_GUTTER_PT,
+                        "merge_columns bridges every gap narrower than MIN_TABLE_GUTTER_PT"
+                    );
+                    gap
+                })
+                .sum();
+            if retained < before * CORRIDOR_RETAIN_SHARE {
+                return None;
+            }
         }
     }
     Some(merged)
 }
+
 /// The merged coarse columns of a run of rows: the schema of a block whose rows
 /// run across the content width. Stop at the first union over the column cap so
 /// the running merge stays bounded even when the whole run will be refused.
@@ -298,14 +338,6 @@ fn run_columns(rows: &[Row]) -> Vec<(f32, f32)> {
 /// content width: a title, a banner, a caption above a table.
 fn is_banner_row(columns: &[(f32, f32)], content_width: f32) -> bool {
     columns.len() == 1 && columns[0].1 - columns[0].0 > BANNER_WIDTH_SHARE * content_width
-}
-
-/// The baseline gap that separates two regions of the page, from the frame's
-/// own line pitch and its body size. Gaps between records of one table stay
-/// inside a band, which is what lets a wrapped record be attached across them.
-fn band_gap_limit(rows: &[Row], body_font_size: f32) -> f32 {
-    (BAND_GAP_PITCH_FACTOR * frame_pitch(rows, body_font_size))
-        .max(BAND_GAP_BODY_FACTOR * body_font_size)
 }
 
 /// The frame's own line pitch: the median baseline gap between consecutive rows,
@@ -525,6 +557,16 @@ fn verify_band(
                     return BandVerdict::ProseFragment;
                 }
                 return BandVerdict::Invalid;
+            }
+            if band.columns.len() == 2
+                && band_rail_verdict(
+                    rows,
+                    placed,
+                    (band.columns[0].1, band.columns[1].0),
+                    frame.row_tolerance,
+                )
+            {
+                return BandVerdict::Verified(VerifiedBand::prose(band, rows));
             }
             if band.columns.len() >= 2 {
                 // A table's own columns can all sit outside the page-wide
@@ -911,6 +953,9 @@ impl TableShape {
 enum TableVerdict {
     /// Verified table records.
     Table(VerifiedBand),
+    /// A single-row shaped band: reads inline left to right as prose without
+    /// setting the page's table flag or delegating as an unplaced fragment.
+    InlineProse(VerifiedBand),
     /// Shaped like a table, but no rule verifies it.
     Invalid,
     /// At least two columns clear the prose floor. Whether this can delegate
@@ -924,7 +969,9 @@ impl TableVerdict {
     /// This table verdict as the band's verdict.
     fn into_verdict(self) -> BandVerdict {
         match self {
-            TableVerdict::Table(band) => BandVerdict::Verified(band),
+            TableVerdict::Table(band) | TableVerdict::InlineProse(band) => {
+                BandVerdict::Verified(band)
+            }
             TableVerdict::Invalid => BandVerdict::Invalid,
             TableVerdict::DenseProse | TableVerdict::Prose => BandVerdict::ProseFragment,
         }
@@ -967,16 +1014,12 @@ fn verify_table(
         }
     };
     if rows.len() == 1 {
-        // One row of cells reads inline, left to right.
+        // One row of cells reads inline, left to right, without flagging the
+        // page as a table or leaving an unplaced fragment beside a real table.
         if !shaped {
             return TableVerdict::Prose;
         }
-        return TableVerdict::Table(VerifiedBand::table(
-            band,
-            rows,
-            cells,
-            vec![Record { start: 0, end: 1 }],
-        ));
+        return TableVerdict::InlineProse(VerifiedBand::prose(band, rows));
     }
     if rows.len() < MIN_TABLE_ROWS {
         return unverified();
@@ -996,28 +1039,29 @@ fn verify_table(
     TableVerdict::Table(VerifiedBand::table(band, rows, cells, records))
 }
 
-/// Whether a band's cells are shaped like a table: a numeric column, or a
-/// description column beside a scalar or numeric column, in a band of more
-/// than one column.
+/// Whether a band's cells are shaped like a table: a description column with at
+/// least one scalar or numeric value column to its right, or a numeric column
+/// when no prose description column is present, in a band of more than one
+/// column.
 ///
-/// Measured per column, so the answer does not depend on the band's row count,
-/// which is what separates a short table from a short block of prose or short
-/// scalar headers: a description beside a scalar or numeric column, or any
-/// numeric column, is a table at any length, while two columns of text or
-/// non-numeric labels alone are not.
+/// Aligned with [`description_table`] and [`schedule_table`] and measured per
+/// column so the answer does not depend on the band's row count: a description
+/// with a value column to its right or a prose-free numeric schedule is
+/// table-shaped at any length, while a left-margin date rail beside prose, two
+/// columns of text, or non-numeric labels alone are not.
 fn table_shaped(stats: &[ColumnStats]) -> bool {
     if stats.len() < 2 {
         return false;
     }
-    let description_with_value = stats
+    if let Some(description) = stats
         .iter()
         .position(|column| !column.is_scalar() && !column.is_numeric())
-        .is_some_and(|description| {
-            stats[description + 1..]
-                .iter()
-                .any(|column| column.is_scalar() || column.is_numeric())
-        });
-    stats.iter().any(ColumnStats::is_numeric) || description_with_value
+    {
+        return stats[description + 1..]
+            .iter()
+            .any(|column| column.is_scalar() || column.is_numeric());
+    }
+    stats.iter().any(ColumnStats::is_numeric)
 }
 
 /// How one row of a description/value table relates to record boundaries.
