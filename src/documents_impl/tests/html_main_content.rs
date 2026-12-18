@@ -450,6 +450,98 @@ fn exclude_filter_end_tags_do_not_reopen_dropped_subtrees() {
 }
 
 #[test]
+fn exclude_filter_paragraph_end_tags_respect_button_scope() {
+    let page = "<html><body><article><p>DROP_BEFORE<button></p>DROP_AFTER</button></p>\
+                <div>Retained paragraph with enough readable prose for article selection.</div>\
+                <div>A second retained paragraph keeps the body candidate clear.</div></article></body></html>";
+
+    let md = extract_with(&["p"], true, page).unwrap().markdown;
+
+    assert!(
+        !md.contains("DROP_BEFORE") && !md.contains("DROP_AFTER"),
+        "a paragraph end tag crossed button scope and reopened the excluded subtree: {md}"
+    );
+    assert!(md.contains("Retained paragraph"));
+}
+
+#[test]
+fn exclude_filter_block_starts_respect_button_scope_barriers() {
+    let page = "<html><body><article><p>DROP_BEFORE<object><div>DROP_AFTER</div></object></p>\
+                <div>Retained paragraph with enough readable prose for article selection.</div>\
+                <div>A second retained paragraph keeps the body candidate clear.</div></article></body></html>";
+
+    let md = extract_with(&["p"], true, page).unwrap().markdown;
+
+    assert!(
+        !md.contains("DROP_BEFORE") && !md.contains("DROP_AFTER"),
+        "a block start crossed an object barrier and reopened the excluded paragraph: {md}"
+    );
+    assert!(md.contains("Retained paragraph"));
+}
+
+#[test]
+fn exclude_filter_container_end_tags_respect_table_scope() {
+    let page = "<html><body><article><div>DROP_BEFORE<table></div>DROP_AFTER</table></div>\
+                <p>Retained paragraph with enough readable prose for article selection.</p>\
+                <p>A second retained paragraph keeps the body candidate clear.</p></article></body></html>";
+
+    let md = extract_with(&["div"], true, page).unwrap().markdown;
+
+    assert!(
+        !md.contains("DROP_BEFORE") && !md.contains("DROP_AFTER"),
+        "a container end tag crossed table scope and reopened the excluded subtree: {md}"
+    );
+    assert!(md.contains("Retained paragraph"));
+}
+
+#[test]
+fn exclude_filter_option_end_tags_respect_the_current_node() {
+    for tag in ["option", "optgroup"] {
+        let page = format!(
+            "<html><body><article><{tag}>DROP_BEFORE<span></{tag}>DROP_AFTER</span></{tag}>\
+             <div>Retained paragraph with enough readable prose for article selection.</div>\
+             <div>A second retained paragraph keeps the body candidate clear.</div></article></body></html>"
+        );
+
+        let md = extract_with(&[tag], true, &page).unwrap().markdown;
+
+        assert!(
+            !md.contains("DROP_BEFORE") && !md.contains("DROP_AFTER"),
+            "an option end tag crossed its current node and reopened the excluded {tag}: {md}"
+        );
+        assert!(md.contains("Retained paragraph"));
+    }
+}
+
+#[test]
+fn exclude_filter_select_end_tags_respect_table_scope() {
+    let page = "<html><body><article><select>DROP_BEFORE<table></select>DROP_AFTER</table></select>\
+                <p>Retained paragraph with enough readable prose for article selection.</p>\
+                <p>A second retained paragraph keeps the body candidate clear.</p></article></body></html>";
+
+    let md = extract_with(&["select"], true, page).unwrap().markdown;
+
+    assert!(
+        !md.contains("DROP_BEFORE") && !md.contains("DROP_AFTER"),
+        "a select end tag crossed table scope and reopened the excluded subtree: {md}"
+    );
+    assert!(md.contains("Retained paragraph"));
+}
+
+#[test]
+fn preflight_container_end_tags_preserve_scope_barriers() {
+    let prefix = format!(
+        "<blockquote><table></blockquote>{}",
+        "<blockquote>".repeat(MAX_MAIN_CONTENT_PREFIX_DEPTH)
+    );
+
+    assert!(
+        preflight_html(&prefix).is_err(),
+        "a container end tag crossed table scope and hid an active Markdown prefix"
+    );
+}
+
+#[test]
 fn exclude_filter_preserves_markup_text_in_rcdata_and_plaintext() {
     let rcdata = "<html><body><textarea><aside>DROP_RCDATA</aside></textarea></body></html>";
     let err = extract_with(&["aside"], true, rcdata).expect_err(

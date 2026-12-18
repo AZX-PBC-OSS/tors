@@ -12643,7 +12643,10 @@ fields and widgets), while
 surfaces. For web pages, the
 [`html_title`](#torsdocumentshtml_title) / [`html_extract`](#torsdocumentshtml_extract)
 pair answers the title plus the boilerplate-stripped markdown (`exclude_tags=`,
-[`HTML_BOILERPLATE_TAGS`](#torsdocumentshtml_boilerplate_tags)) from one read. Over page text
+[`HTML_BOILERPLATE_TAGS`](#torsdocumentshtml_boilerplate_tags)) from one read,
+`html_extract(..., main_content=True)` selects the primary article body, and
+[`html_links`](#torsdocumentshtml_links) extracts clickable links with
+optional base URL resolution. Over page text
 you already hold, [`detect_page_furniture`](#torsdocumentsdetect_page_furniture) finds the
 running headers and footers repeated across pages and strips them exactly.
 
@@ -12706,9 +12709,10 @@ measures as GIL-held per call (worst heartbeat gap 23.6ms on a 9-page
 document under a 10ms ping, growing with document size); this
 payload calls the crate's Rust API directly under `py.detach` instead. The
 band is pinned by the suite (`tests/test_documents_engines.py`,
-`tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
-`tests/test_documents_structure.py`, and `tests/test_pdf.py` hold the
-heartbeat-granularity gates; `tests/test_documents_engines.py`,
+`tests/test_documents_html_main_content.py`, `tests/test_documents_page_layout.py`,
+`tests/test_documents_page_extract.py`, `tests/test_documents_structure.py`,
+and `tests/test_pdf.py` hold the heartbeat-granularity gates;
+`tests/test_documents_engines.py`, `tests/test_documents_html.py`,
 `tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
 and `tests/test_pdf.py` also hold the 8-thread byte-identical concurrency
 gates).
@@ -12952,10 +12956,13 @@ doctrine: an argument that could only ever be ignored is an error, never a
 silently-ignored one). Tag-name validation runs before any read; the
 non-HTML refusal follows format resolution inside the detached pass (an
 explicit `format=` names it, otherwise the content markers do), before
-engine conversion.
+engine conversion. With `html_extract(..., main_content=True)` a non-empty
+`exclude_tags=` runs as a bounded source-HTML subtree filter before the
+main-content extractor selects the article.
 
 **HTML character encoding**: every HTML surface (`to_markdown`, `to_text`,
 [`html_title`](#torsdocumentshtml_title), [`html_extract`](#torsdocumentshtml_extract),
+[`html_links`](#torsdocumentshtml_links),
 and [`document_structure`](#torsdocumentsdocument_structure)) decodes raw HTML bytes
 once at the byte boundary using a 4-tier pipeline: (1) BOM sniffing (`UTF-8`,
 `UTF-16LE`, `UTF-16BE`, overriding conflicting `<meta>`), (2) a bounded 1,024-byte
@@ -13150,10 +13157,6 @@ whitespace collapsed; `max_chars=` then
 truncates at that many code points (a positive `int`, validated before
 anything is read). Scanning runs in strictly O(n) time regardless of nesting
 depth (no DOM tree is built, and no start tag scans an open-element stack).
-One known limitation: the streaming zero-DOM tokenizer sink
-(`TitleScanState`) tracks no "in select" insertion mode, so a `<title>`
-token inside a `<select>` becomes the document's title where a browser
-drops it.
 
 `max_bytes=` is the input budget, checked before the read (`path=`) or before
 any engine sees the bytes (`data=`) and before encoding detection. Like every input budget on this surface it bounds the
@@ -13185,14 +13188,14 @@ def html_extract(
     exclude_tags: Sequence[str] | None = None,
     max_bytes: int | None = None,
     max_title_chars: int | None = None,
+    main_content: bool = False,
 ) -> HtmlExtractResult: ...
 ```
 
 The document's own title and its boilerplate-stripped GFM markdown, from
-ONE read and ONE byte-boundary encoding decode (BOM → 1,024-byte `<meta>`
-prescan → UTF-8 → bounded `chardetng` fallback) of one HTML document — the
-fused ingestion entry: `html_title`'s scan and the conversion lane's
-forced-HTML render paid once, not twice.
+one file read, one byte-boundary encoding decode (BOM → 1,024-byte `<meta>`
+prescan → UTF-8 → bounded `chardetng` fallback), and one detached native
+call: `html_title`'s scan and the HTML lane's render are paid once, not twice.
 `exclude_tags=`, `max_bytes=` (and `path=`/`data=`) are
 `to_markdown`'s contract exactly; `max_title_chars=` is a positive
 codepoint budget on the title alone, never the body. The whole pass runs
@@ -13207,9 +13210,28 @@ Two ordering laws the composition relies on:
   opens with a `---` rule keeps it: the leading `---` is the body's own
   markdown, never a frontmatter strip target.
 
+`main_content` is a strict `bool` (default `False`; an explicit `None`,
+`int`, or `str` is a `TypeError`). `main_content=False` keeps the conversion
+lane's byte-identical markdown. With `main_content=True`, the raw title is
+still scanned first, a non-empty `exclude_tags=` runs as a bounded
+source-HTML subtree filter before extraction (so excluding `h1`/`h2`/`table`
+is applied to the source rather than after the extractor rewrites
+headings), and a bounded zero-DOM preflight runs before the DOM is built.
+The preflight enforces 200,000 elements, 256 HTML5 implicit-close depth, 256
+headings, 256 metas, 4,096 scalars per title or heading, 32 blockquote/list
+prefix depth, and 64 MiB of Markdown prefix amplification; inputs past any
+ceiling raise `ValueError`. The extractor (`legible`) then selects the
+primary article body with classes preserved for fenced code blocks and
+renders it through the HTML Markdown lane. Readability is heuristic, so a
+link-index page may still yield a body candidate rather than raising. There
+is no whole-page boilerplate fallback: `NoBody` and `NoContent` map to
+`ValueError("html main-content extraction found no readable content")`. If
+`exclude_tags=` removed the last visible body content and no retained media
+or script remains, `.markdown` is `""` and the raw title is still returned.
+
 As with every input budget, `max_bytes=` bounds the input size, not the
 conversion's peak RSS (the HTML lane holds input and output at once, ~23x
-input measured — budget the worker for the amplification, the ceiling for
+input measured, so budget the worker for the amplification, the ceiling for
 the upload). Under `None`, the conversion lane's 32 MiB default ceiling
 applies on both spellings: a `path=` read refuses pre-read; an over-ceiling
 `data=` call refuses before the scan, without copying the caller's bytes.
@@ -13225,6 +13247,20 @@ result.title
 # 'Page Title'
 result.markdown
 # '# Annual Engineering Report\n\n## Transformer Program\n\n...'
+
+page = (
+    b"<html><head><title>Ferry timetable</title></head><body>"
+    b"<nav><a href='/'>Home</a></nav>"
+    b"<article><h1>Harbor ferries</h1>"
+    b"<p>The first crossing leaves at six in the morning.</p>"
+    b"<p>The last boat returns at nine in the evening.</p>"
+    b"</article><footer>Copyright 2026</footer></body></html>"
+)
+selected = tors.documents.html_extract(data=page, main_content=True)
+selected.title
+# 'Ferry timetable'
+selected.markdown
+# '## Harbor ferries\n\nThe first crossing leaves at six in the morning.\n\nThe last boat returns at nine in the evening.\n'
 ```
 
 **Async**: `await tors.documents.aio.html_extract(...)` runs this under
@@ -13244,6 +13280,130 @@ bounded (a document-sized field is previewed, never serialized).
   collapsed); `None` when the document has none.
 - `markdown: str` — the GFM markdown with every `exclude_tags=` element (and
   its nested descendants) dropped, and no YAML frontmatter.
+
+## `tors.documents.html_links`
+
+```python
+def html_links(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    base_url: str | None = None,
+    max_bytes: int | None = None,
+    max_links: int | None = None,
+) -> HtmlLinksResult: ...
+```
+
+The clickable hyperlinks from a file or from bytes, in document order with
+duplicates preserved verbatim, returned as the frozen, structurally-equal
+`HtmlLinksResult`. Only HTML-namespace `<a>` and `<area>` elements carrying
+an `href` are emitted: `<link>` and `<base>` are never link entries, and an
+empty `href=""` is emitted. Anchor nesting follows HTML5 scope rules: a
+nested `<a>` closes an in-scope outer anchor, while an outer anchor separated
+by a scope barrier such as `<table>` keeps its descendant text and resumes
+until the barrier closes. The pass is one zero-DOM `html5ever` tokenizer
+walk over bounded 8 KiB decoded windows, with no DOM allocation, so the GIL
+stays free for the whole read, decode, scan, and resolution pass.
+
+For each `HtmlLink`, `tag` is `"a"` or `"area"`, `text` is the normalized
+visible anchor text (`<area>` uses its normalized `alt` attribute, or `""`
+when absent), `href`, `rel`, and `title` are the raw tokenizer-decoded
+attributes (entities decoded once, never trimmed or re-escaped; `rel` and
+`title` are `None` when absent and `""` when present and empty), and
+`resolved_href` is the WHATWG-resolved URL when resolution succeeds and the
+scheme is one of `http`, `https`, `mailto`, or `tel`. Active schemes such as
+`javascript:`, `data:`, `vbscript:`, `file:`, and `blob:`, malformed URLs,
+and relative URLs without a usable base leave `resolved_href` as `None`
+while keeping the raw `href` intact.
+
+`base_url=` is an optional absolute, base-capable `http` or `https` URL with
+a host, validated before any file read (`TypeError` on a wrong type,
+`ValueError` on a malformed, relative, or non-HTTP(S) value). In-document
+`<base href>` resolution is two-phase: the first HTML-namespace `<base>`
+carrying `href` consumes the document-base slot even when invalid or
+truncated, every later `<base>` is ignored, and retained links resolve after
+the scan so a late `<base>` applies uniformly to earlier links. If the
+document base is unusable, the effective base falls back to `base_url=`, or
+is `None` when there is no fallback.
+
+Output is bounded by the shared `StructureBudget`. `max_links` defaults to
+and is capped at 200,000 entries (`0` or a negative value is `ValueError`, a
+`bool` or non-int is `TypeError`, and values above the hard cap are
+accepted); observing one link past the cap sets `entries_truncated`. `href`,
+`rel`, `title`, and the effective base URL are capped at 32,768 scalar
+values, anchor text shares the cumulative 64 MiB text budget, and any
+capped field or truncated `<base href>` sets `text_truncated`. Truncated
+URLs fail closed: a truncated raw `href`, a truncated `<base href>`, or a
+resolved URL that exceeds the field cap or remaining text budget always
+leaves `resolved_href` as `None` rather than emitting a prefix.
+
+`max_bytes=` is the input budget, checked before the read (`path=`) or before
+the scan (`data=`) and before encoding detection. Under `None`, a `path=`
+read is bounded by the HTML lane's 32 MiB default ceiling while caller-held
+`data=` is scanned as supplied, matching [`html_title`](#torsdocumentshtml_title).
+
+```python
+import tors.documents
+
+page = (
+    b"<html><head><base href='https://handbook.example.com/docs/'></head><body>"
+    b"<a href='torque' rel='nofollow'>Torque tables</a>"
+    b"<a href='javascript:void(0)'>Menu</a>"
+    b"</body></html>"
+)
+result = tors.documents.html_links(data=page)
+result.base_url
+# 'https://handbook.example.com/docs/'
+result.links[0].text
+# 'Torque tables'
+result.links[0].href
+# 'torque'
+result.links[0].resolved_href
+# 'https://handbook.example.com/docs/torque'
+result.links[0].rel
+# 'nofollow'
+result.links[1].resolved_href is None
+# True
+```
+
+**Async**: `await tors.documents.aio.html_links(...)` runs this under
+`asyncio.to_thread`.
+
+## `tors.documents.HtmlLink`
+
+One clickable hyperlink from [`html_links`](#torsdocumentshtml_links), exposed
+as the native frozen pyclass. `==` is structural over all six fields, the
+object is frozen, and `repr` previews each text field at 120 code points.
+
+- `tag: str`: `"a"` or `"area"`.
+- `text: str`: the normalized visible anchor text (`<area>` uses the
+  normalized `alt` attribute, or `""` when absent).
+- `href: str`: the raw tokenizer-decoded `href` attribute, never trimmed,
+  re-escaped, or canonicalized.
+- `resolved_href: str | None`: the WHATWG-resolved URL when resolution
+  succeeds and the scheme is `http`, `https`, `mailto`, or `tel`; `None` for
+  disallowed schemes, unusable relative URLs, and any truncated or
+  over-budget URL.
+- `rel: str | None`: the raw decoded `rel` attribute, or `None` when absent.
+- `title: str | None`: the raw decoded `title` attribute, or `None` when
+  absent.
+
+## `tors.documents.HtmlLinksResult`
+
+The `html_links` answer, exposed as the native frozen pyclass. `==` is
+structural over all four fields, the object is frozen, and `repr` previews
+at most four links with 120-code-point string previews.
+
+- `links: list[HtmlLink]`: the admitted links in document order, duplicates
+  preserved verbatim. Each access materializes a fresh list of native
+  objects sharing the result's text without copying it.
+- `base_url: str | None`: the effective base URL, field-capped at 32,768
+  scalar values, or `None` when no usable base exists.
+- `entries_truncated: bool`: `True` when the entry ceiling or the cumulative
+  text budget omitted a link (or the links after it).
+- `text_truncated: bool`: `True` when a metadata field was capped, an
+  entry's text was omitted by the text budget, or a resolved URL was
+  truncated or over budget.
 
 ## `tors.documents.sniff`
 
@@ -16648,16 +16808,16 @@ never disagree.
 
 ## `tors.documents.aio`
 
-The awaitable spellings of the twenty-three input-scaling functions
+The awaitable spellings of the twenty-four input-scaling functions
 (`to_markdown`, `to_text`, `sniff`, `has_macros`, `html_extract`,
-`html_title`, `pdf_classify`, `pdf_extract`, `pdf_form_fields`,
+`html_title`, `html_links`, `pdf_classify`, `pdf_extract`, `pdf_form_fields`,
 `pdf_outlines`, `pdf_page_count`, `pdf_page_labels`, `pdf_page_markdown`,
 `pdf_page_text`, `pdf_security`, `pdf_link_uris`, `page_geometry`,
 `page_layout`, `page_tables`, `page_images`, `page_text_chars`,
 `document_structure`, `detect_page_furniture`), each an unconditional
 `asyncio.to_thread` dispatch, signatures identical to the sync spellings
 (`sniff` takes `data` positionally and `sniff(path=...)` for files;
-`detect_page_furniture` takes `pages` positionally; the other twenty-one take
+`detect_page_furniture` takes `pages` positionally; the other twenty-two take
 `path` positionally with `data=` for bytes; pinned by the suite).
 The native WebVTT/SRT transcript surface (`Format.VTT`, `Format.SRT`,
 `VttStructure`, `VttCue`) is served by the same wrapped `document_structure`,

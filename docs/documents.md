@@ -89,7 +89,9 @@ sniff(data=None, *, path=None) -> Format | None
 has_macros(path=None, *, data=None) -> bool
 html_title(path=None, *, data=None, max_bytes=None, max_chars=None) -> str | None
 html_extract(path=None, *, data=None, exclude_tags=None, max_bytes=None,
-             max_title_chars=None) -> HtmlExtractResult
+             max_title_chars=None, main_content=False) -> HtmlExtractResult
+html_links(path=None, *, data=None, base_url=None, max_bytes=None,
+           max_links=None) -> HtmlLinksResult
 pdf_extract(path=None, data=None, password=None, backend="auto",
             max_bytes=None, layout="raw", max_pages=None) -> tuple[list[str], str]
 pdf_page_count(path=None, data=None, password=None, backend="auto",
@@ -1951,8 +1953,9 @@ page carries chrome the article does not need, a `<title>` the conversion pair
 alone never surfaces, and raw bytes that are not always UTF-8.
 
 - **Auto-encoding at the byte boundary:** every HTML entry point
-  (`to_markdown`, `to_text`, `html_title`, `html_extract` — decoded once for
-  both outputs — and `document_structure`) decodes raw bytes through one
+  (`to_markdown`, `to_text`, `html_title`, `html_extract` (decoded once for
+  both outputs), `html_links`, and `document_structure`) decodes raw bytes
+  through one
   4-tier pipeline before parsing (a BOM or recognized `<meta>` outranks UTF-8
   validity, following the WHATWG Encoding Standard):
 
@@ -2035,13 +2038,11 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   whitespace collapsed; `max_chars=` truncates at that many code points
   (a positive `int`, validated before anything is read). Scanning runs in
   strictly O(n) time regardless of nesting depth (no DOM tree is built, and
-  no start tag scans an open-element stack). One known limitation: the
-  streaming zero-DOM tokenizer sink (`TitleScanState`) tracks no "in select"
-  insertion mode, so a `<title>` token inside a `<select>` becomes the
-  document's title where a browser drops it.
+  no start tag scans an open-element stack).
 - `html_extract(path=None, *, data=None, exclude_tags=None, max_bytes=None,
-  max_title_chars=None)` is the fused ingestion entry: the title and the
-  boilerplate-stripped GFM markdown from ONE read, returned as the frozen,
+  max_title_chars=None, main_content=False)` is the fused ingestion entry:
+  the title and the boilerplate-stripped GFM markdown from one file read,
+  one decode, and one detached native call, returned as the frozen,
   structurally-equal `HtmlExtractResult` (`.title`, `.markdown`; a bounded
   `repr`). Its markdown is the conversion pair's forced-HTML output with
   the same `exclude_tags=` and its title is `html_title`'s (the
@@ -2049,24 +2050,76 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   the composition safe: the title is scanned from the RAW HTML before
   `exclude_tags=` applies (excluding `head`/`title` cannot erase it), and
   `.markdown` emits no YAML frontmatter while a body that legitimately
-  opens with a `---` rule keeps it.
+  opens with a `---` rule keeps it. `main_content=False` is the default
+  and leaves the conversion output byte-identical. `main_content=True`
+  selects the primary article body with the Readability heuristic
+  (`legible`): the raw title is still scanned first, a non-empty
+  `exclude_tags=` runs as a bounded source-HTML subtree filter before
+  extraction (so excluding `h1`, `h2`, `table`, and similar tags removes
+  them before the extractor rewrites headings), and a bounded zero-DOM
+  preflight runs before the DOM is built. That preflight enforces
+  200,000 elements, 256 HTML5 implicit-close depth, 256 headings, 256
+  metas, 4,096 scalars per title or heading, 32 blockquote/list prefix
+  depth, and 64 MiB of Markdown prefix amplification; inputs past any
+  ceiling fail with `ValueError`. Readability is heuristic, so a
+  link-index page may still yield a body candidate instead of failing.
+  There is no whole-page boilerplate fallback: when the extractor returns
+  `NoBody` or `NoContent`, the call raises
+  `ValueError("html main-content extraction found no readable content")`.
+  If `exclude_tags=` removes the last visible body content and no
+  retained media or script remains, `.markdown` is `""` and the raw title
+  is still returned.
+- `html_links(path=None, *, data=None, base_url=None, max_bytes=None,
+  max_links=None)` extracts the clickable links from an HTML document in
+  document order, duplicates preserved verbatim, as the frozen,
+  structurally-equal `HtmlLinksResult` (`.links`, `.base_url`,
+  `.entries_truncated`, `.text_truncated`). Only HTML-namespace `<a>` and
+  `<area>` elements carrying an `href` are emitted (`<link>` and `<base>`
+  are never links, and an empty `href=""` is emitted). Anchor nesting
+  follows HTML5 scope rules: a nested `<a>` closes an in-scope outer anchor,
+  while an outer anchor separated by a scope barrier such as `<table>` keeps
+  its descendant text and resumes until the barrier closes. Each `HtmlLink`
+  carries `tag` (`"a"` or `"area"`), normalized visible `text` (`<area>`
+  uses its normalized `alt`), the raw tokenizer-decoded `href`, `rel`,
+  and `title` (`None` when absent), and `resolved_href`. Resolution is
+  WHATWG-resolved through `url` and allowed only for `http`, `https`,
+  `mailto`, and `tel` targets; active schemes such as `javascript:` or
+  `data:`, and relative links without a usable base, keep their raw `href`
+  with `resolved_href = None`. `base_url=` is validated before any file
+  read (an absolute `http` or `https` URL with a host; a malformed,
+  relative, or non-HTTP(S) value raises `ValueError`). The first
+  HTML-namespace `<base href>` consumes the document-base slot, even when
+  invalid or truncated, and retained links resolve after the scan so a
+  late `<base>` applies uniformly to earlier links. Output is bounded by
+  the shared `StructureBudget`: `max_links` defaults to and is capped at
+  200,000 entries (observing one more sets `entries_truncated`), metadata
+  fields are capped at 32,768 scalars, anchor text shares the cumulative
+  64 MiB text budget, and any capped field or truncated `<base href>` sets
+  `text_truncated`. A truncated raw `href`, truncated `<base href>`, or
+  over-budget resolved URL always leaves `resolved_href` as `None` (fail
+  closed rather than resolving a prefix). Raw bytes are decoded at the
+  byte boundary like the rest of the HTML lane, and under `max_bytes=None`
+  the `path=` lane uses the 32 MiB default read ceiling while `data=`
+  scans caller-held bytes as supplied, matching `html_title`. The pass is
+  one zero-DOM streaming tokenizer walk with no DOM allocation, and runs
+  GIL-free.
 - `max_bytes=` on every one of these bounds the INPUT SIZE, never the
   engine's peak RSS: an explicit value binds before a byte is read or
   copied. Under `None`, the conversion pair and `html_extract` apply the
   HTML lane's 32 MiB default ceiling on both input spellings (a `path=`
   read refuses pre-read; an over-ceiling `data=` call refuses before the
-  scan or conversion, without copying the caller's bytes). `html_title(path=...)` has the same
-  bounded read, while `html_title(data=...)` scans the caller-held bytes
-  without that default ceiling. What the ceiling never bounds is the
-  conversion's amplification — the HTML converter holds input and output
-  at once, ~23x input measured (a 48 MiB doctype HTML peaked at 1118 MiB)
-  — so budget the converting worker for the amplification and let
-  `max_bytes=` bound the upload.
+  scan or conversion, without copying the caller's bytes). `html_title` and
+  `html_links` have the same bounded `path=` read, while on `data=` both
+  scan the caller-held bytes without that default ceiling. What the ceiling
+  never bounds is the conversion's amplification: the HTML converter holds
+  input and output at once, ~23x input measured (a 48 MiB doctype HTML
+  peaked at 1118 MiB), so budget the converting worker for the
+  amplification and let `max_bytes=` bound the upload.
 
-All three run GIL-free, and the async twins ride `tors.documents.aio`
-(`html_extract`, `html_title`, plus `exclude_tags=` on
-`to_markdown`/`to_text`): same signatures, same answers, off the event
-loop's turn.
+All four HTML helpers run GIL-free, and the async twins ride
+`tors.documents.aio` (`html_title`, `html_extract`, `html_links`, plus
+`exclude_tags=` on `to_markdown`/`to_text`): same signatures, same answers,
+off the event loop's turn.
 
 ## Running headers and footers
 
@@ -2194,9 +2247,9 @@ hop it explicitly when the loop must stay free
 
 ## Async and the GIL
 
-`tors.documents.aio` gives the twenty-three input-scaling functions
+`tors.documents.aio` gives the twenty-four input-scaling functions
 (`to_markdown`, `to_text`, `sniff`, `has_macros`, `html_extract`,
-`html_title`, `pdf_extract`, `pdf_outlines`, `pdf_form_fields`,
+`html_title`, `html_links`, `pdf_extract`, `pdf_outlines`, `pdf_form_fields`,
 `pdf_page_count`, `pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`,
 `pdf_security`, `pdf_classify`, `pdf_link_uris`, `page_geometry`,
 `page_layout`, `page_tables`, `page_images`, `page_text_chars`,
@@ -2221,11 +2274,12 @@ gap 23.6 ms on a 9-page document, growing with document size), so this
 payload calls the crate's Rust API directly under `py.detach` instead.
 
 The bands are pinned by the heartbeat-granularity gates in
-`tests/test_documents_engines.py`, `tests/test_documents_page_layout.py`,
-`tests/test_documents_page_extract.py`, `tests/test_documents_structure.py`,
-and `tests/test_pdf.py` (`timing`-lane marked; CI's matrix legs deselect the
-lane, one 3.12 leg runs it), alongside the 8-thread byte-identical concurrency
-gates in `tests/test_documents_engines.py`,
+`tests/test_documents_engines.py`, `tests/test_documents_html_main_content.py`,
+`tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
+`tests/test_documents_structure.py`, and `tests/test_pdf.py` (`timing`-lane
+marked; CI's matrix legs deselect the lane, one 3.12 leg runs it), alongside
+the 8-thread byte-identical concurrency gates in
+`tests/test_documents_engines.py`, `tests/test_documents_html.py`,
 `tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
 and `tests/test_pdf.py`.
 

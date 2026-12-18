@@ -262,6 +262,33 @@ class TestMainContentArgumentContract:
         assert "reopened to traffic" in result.markdown
 
 
+@pytest.mark.timing
+def test_main_content_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
+    """The main-content filter, preflight, and article extraction run in the
+    detached native pass, so a to_thread wrap keeps a 10ms heartbeat alive
+    through a document-scale page."""
+    from test_gil_release import _assert_loop_stays_responsive
+
+    paragraph = (
+        "<p>The harbor ferry leaves the north pier every hour and returns with "
+        "the evening tide, carrying commuters and cargo across the bay.</p>"
+    )
+    page = (
+        "<html><head><title>Harbor Ferry Schedule</title></head><body><article>"
+        "<h1>Harbor Ferry Schedule</h1>"
+        + paragraph * 12_000
+        + "</article></body></html>"
+    ).encode()
+
+    def op() -> None:
+        for _ in range(3):
+            result = documents.html_extract(data=page, main_content=True)
+            assert result.title == "Harbor Ferry Schedule"
+            assert "harbor ferry leaves" in result.markdown
+
+    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+
+
 class TestMainContentSyncAsyncParity:
     @pytest.mark.parametrize(
         "aio_module",

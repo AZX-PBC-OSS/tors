@@ -1726,6 +1726,170 @@ class TestAssembledIngestionEndToEnd:
         assert from_tasks == [expected] * 8
 
 
+PIPELINE_PAGE = """<!DOCTYPE html>
+<html><head>
+<title>Harbor Ferry Schedule</title>
+<base href="https://ferry.example/schedule/">
+<link rel="stylesheet" href="/site.css">
+</head><body>
+<header><nav><a href="/">Home</a><a href="/routes" rel="nofollow">Routes</a></nav></header>
+<main><article>
+<h1>Harbor Ferry Schedule</h1>
+<p>The first crossing leaves at six in the morning from the north pier.</p>
+<p>Return ferries run every hour until the last boat at nine in the evening.</p>
+<p><a href="tickets" title="Buy tickets">Buy tickets</a></p>
+</article></main>
+<map name="pier"><area href="https://map.example/north" alt="North pier"></map>
+<footer><a href="/privacy">Privacy</a></footer>
+<script>var tracker = "<a href='/fake'>fake</a>";</script>
+</body></html>
+"""
+
+PIPELINE_TITLE = "Harbor Ferry Schedule"
+PIPELINE_FULL_MARKDOWN = (
+    "# Harbor Ferry Schedule\n\n"
+    "The first crossing leaves at six in the morning from the north pier.\n\n"
+    "Return ferries run every hour until the last boat at nine in the evening.\n\n"
+    '[Buy tickets](tickets "Buy tickets")\n\n'
+    "[Privacy](/privacy)\n"
+)
+PIPELINE_MAIN_MARKDOWN = (
+    "The first crossing leaves at six in the morning from the north pier.\n\n"
+    "Return ferries run every hour until the last boat at nine in the evening.\n\n"
+    '[Buy tickets](tickets "Buy tickets")\n'
+)
+PIPELINE_LINKS = [
+    ("a", "Home", "/", "https://ferry.example/", None, None),
+    ("a", "Routes", "/routes", "https://ferry.example/routes", "nofollow", None),
+    (
+        "a",
+        "Buy tickets",
+        "tickets",
+        "https://ferry.example/schedule/tickets",
+        None,
+        "Buy tickets",
+    ),
+    (
+        "area",
+        "North pier",
+        "https://map.example/north",
+        "https://map.example/north",
+        None,
+        None,
+    ),
+    ("a", "Privacy", "/privacy", "https://ferry.example/privacy", None, None),
+]
+
+
+class TestAssembledHtmlPipelineEndToEnd:
+    """The assembled HTML pipeline through the real public shim entry points:
+    ``html_title``, ``html_extract(main_content=False/True)``, and
+    ``html_links`` over sync/async and path/data, with concurrent threads
+    producing byte-identical answers."""
+
+    @pytest.fixture
+    def page_path(self, tmp_path: Path) -> Path:
+        path = tmp_path / "schedule.html"
+        path.write_text(PIPELINE_PAGE, encoding="utf-8")
+        return path
+
+    def test_title_and_extract_match_across_path_data_and_aio(self, page_path: Path) -> None:
+        data = PIPELINE_PAGE.encode()
+        expected_full = documents.html_extract(page_path, main_content=False)
+        expected_main = documents.html_extract(page_path, main_content=True)
+
+        assert documents.html_title(page_path) == PIPELINE_TITLE
+        assert documents.html_title(data=data) == PIPELINE_TITLE
+        assert expected_full.title == PIPELINE_TITLE
+        assert expected_full.markdown == PIPELINE_FULL_MARKDOWN
+        assert expected_main.title == PIPELINE_TITLE
+        assert expected_main.markdown == PIPELINE_MAIN_MARKDOWN
+        assert "[Privacy](/privacy)" in expected_full.markdown
+        assert "Privacy" not in expected_main.markdown
+
+        assert documents.html_extract(data=data, main_content=False) == expected_full
+        assert documents.html_extract(data=data, main_content=True) == expected_main
+        assert asyncio.run(shim_aio.html_title(page_path)) == PIPELINE_TITLE
+        assert asyncio.run(shim_aio.html_title(data=data)) == PIPELINE_TITLE
+        assert asyncio.run(shim_aio.html_extract(page_path, main_content=False)) == expected_full
+        assert asyncio.run(shim_aio.html_extract(data=data, main_content=False)) == expected_full
+        assert asyncio.run(shim_aio.html_extract(page_path, main_content=True)) == expected_main
+        assert asyncio.run(shim_aio.html_extract(data=data, main_content=True)) == expected_main
+
+    def test_html_links_match_across_path_data_and_aio(self, page_path: Path) -> None:
+        data = PIPELINE_PAGE.encode()
+        expected = documents.html_links(page_path)
+
+        assert expected.base_url == "https://ferry.example/schedule/"
+        assert [
+            (link.tag, link.text, link.href, link.resolved_href, link.rel, link.title)
+            for link in expected.links
+        ] == PIPELINE_LINKS
+        assert not expected.entries_truncated
+        assert not expected.text_truncated
+        assert documents.html_links(data=data) == expected
+        assert asyncio.run(shim_aio.html_links(page_path)) == expected
+        assert asyncio.run(shim_aio.html_links(data=data)) == expected
+
+    def test_concurrent_assembled_calls_are_byte_identical(self, page_path: Path) -> None:
+        data = PIPELINE_PAGE.encode()
+        expected = (
+            documents.html_title(page_path),
+            documents.html_extract(page_path, main_content=False),
+            documents.html_extract(page_path, main_content=True),
+            documents.html_links(page_path),
+        )
+
+        def sync_pipeline(use_data: bool) -> tuple[object, object, object, object]:
+            if use_data:
+                return (
+                    documents.html_title(data=data),
+                    documents.html_extract(data=data, main_content=False),
+                    documents.html_extract(data=data, main_content=True),
+                    documents.html_links(data=data),
+                )
+            return (
+                documents.html_title(page_path),
+                documents.html_extract(page_path, main_content=False),
+                documents.html_extract(page_path, main_content=True),
+                documents.html_links(page_path),
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            from_threads = list(
+                pool.map(sync_pipeline, [index % 2 == 1 for index in range(8)])
+            )
+
+        async def async_pipeline(use_data: bool) -> tuple[object, object, object, object]:
+            if use_data:
+                title, full, main, links = await asyncio.gather(
+                    shim_aio.html_title(data=data),
+                    shim_aio.html_extract(data=data, main_content=False),
+                    shim_aio.html_extract(data=data, main_content=True),
+                    shim_aio.html_links(data=data),
+                )
+            else:
+                title, full, main, links = await asyncio.gather(
+                    shim_aio.html_title(page_path),
+                    shim_aio.html_extract(page_path, main_content=False),
+                    shim_aio.html_extract(page_path, main_content=True),
+                    shim_aio.html_links(page_path),
+                )
+            return (title, full, main, links)
+
+        async def gather_eight() -> list[tuple[object, object, object, object]]:
+            return list(
+                await asyncio.gather(
+                    *(async_pipeline(index % 2 == 1) for index in range(8))
+                )
+            )
+
+        from_tasks = asyncio.run(gather_eight())
+
+        assert from_threads == [expected] * 8
+        assert from_tasks == [expected] * 8
+
+
 class TestHtmlAutoEncoding:
     """Byte-boundary HTML auto-encoding across ``to_markdown``, ``to_text``,
     ``html_title``, ``html_extract``, ``document_structure``, and ``sniff``."""

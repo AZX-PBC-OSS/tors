@@ -1167,8 +1167,9 @@ def html_links(
     preserved verbatim. The pass is one zero-DOM streaming tokenizer walk:
     comments, raw-text bodies, ``<template>`` fragments, and foreign
     non-integration ``<svg>``/``<math>`` content never yield links, HTML
-    integration points are ordinary HTML again, and a nested ``<a>`` closes
-    the outer one. ``<link>`` and ``<base>`` are never emitted; an empty
+    integration points are ordinary HTML again. A nested ``<a>`` closes an
+    in-scope outer anchor; beyond a scope barrier, the outer anchor stays open
+    until that barrier closes. ``<link>`` and ``<base>`` are never emitted; an empty
     ``href=""`` is emitted. ``base_url`` is validated before any read; the
     first in-document ``<base href>`` consumes the base slot and late bases
     still resolve earlier links. ``resolved_href`` is ``None`` for active

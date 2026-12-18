@@ -150,10 +150,11 @@ actually return.
 147 functions, ten helper classes, and fourteen pinned constants (five
 charset alphabets, the key-family tuple, the auth-header scheme table, and
 seven redaction rule presets),
-grouped by what they do; the `documents` extra adds twenty-three document-extraction
+grouped by what they do; the `documents` extra adds twenty-four document-extraction
 functions, the reusable `PdfDocument` handle, and its own helper types,
 including `PdfOutlineItem`, `PdfFormWidget`, and `PdfFormField` for PDF
-outline/bookmark and AcroForm field extraction. Full signatures, argument contracts, and
+outline/bookmark and AcroForm field extraction and `HtmlLink` and
+`HtmlLinksResult` for clickable HTML link extraction. Full signatures, argument contracts, and
 edge cases are in the [API reference](docs/api.md). The three scrubbers
 (`scrub_log_text`, `scrub_pii`, `scrub_secrets`) and the two `_report` twins
 take the same `max_input_chars` cap as `CompiledRedactor`, and the three scrubs
@@ -193,7 +194,7 @@ borrowing it.
 | Near-duplicate detection & dedup | `simhash_distance`, `shingle_jaccard`, `shingle_dice`, `dedup_near_dup` (greedy keep-first over small candidate sets), `lsh_candidates`/`lsh_probability`/`lsh_threshold` (stateless MinHash banding over `minhash_signature` output; no persistent LSH index) |
 | UUIDv7 field operations | `uuid7_timestamp_ms`, `uuid_version`, `uuid_parse` |
 | Text-processing pipelines | `apply_pipeline`, `CompiledLemmaDict` |
-| Document-format extraction (`tors.documents`) | `to_markdown`, `to_text`, `html_title`, `html_extract`, `sniff`, `has_macros`, `pdf_extract`, `pdf_page_count`, `pdf_classify`, `pdf_link_uris`, `pdf_outlines` (bookmarks), `pdf_form_fields` (AcroForm fields and widgets), `pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`, `pdf_security`, `page_geometry`, `page_layout`, `page_tables`, `page_images`, `page_text_chars`, `document_structure`, `detect_page_furniture` (cross-page running headers and footers), and the reusable `PdfDocument` handle |
+| Document-format extraction (`tors.documents`) | `to_markdown`, `to_text`, `html_title`, `html_extract`, `html_links`, `sniff`, `has_macros`, `pdf_extract`, `pdf_page_count`, `pdf_classify`, `pdf_link_uris`, `pdf_outlines` (bookmarks), `pdf_form_fields` (AcroForm fields and widgets), `pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`, `pdf_security`, `page_geometry`, `page_layout`, `page_tables`, `page_images`, `page_text_chars`, `document_structure`, `detect_page_furniture` (cross-page running headers and footers), and the reusable `PdfDocument` handle |
 
 ## Highlights
 

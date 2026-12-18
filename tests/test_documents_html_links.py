@@ -130,6 +130,14 @@ class TestExtraction:
             ("area", "mid", "/mid"),
         ]
 
+        scoped = html_links(
+            data=b"<a href='/outer'>one<table><a href='/inner'>two</a>three</table>four</a>"
+        )
+        assert [(link.href, link.text) for link in scoped.links] == [
+            ("/outer", "onetwothree"),
+            ("/inner", "two"),
+        ]
+
     def test_an_anchor_without_href_still_closes_an_open_anchor(self) -> None:
         outer = html_links(data=b"<a>outer<a href=\"/inner\">inner</a></a>")
         assert [(link.text, link.href) for link in outer.links] == [("inner", "/inner")]

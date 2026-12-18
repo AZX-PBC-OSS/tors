@@ -9579,9 +9579,12 @@ pub fn html_extract(
 /// read, one byte-boundary decode, one detached native call. No DOM is built,
 /// comments and raw-text bodies never yield links, `<template>` and foreign
 /// `<svg>`/`<math>` non-integration content are skipped while HTML integration
-/// points are ordinary HTML again, and a nested `<a>` implicitly closes the
-/// outer one. `<link>` and `<base>` are never emitted as links; an empty
-/// `href=""` is emitted. `text` is the normalized visible anchor text
+/// points are ordinary HTML again, and anchor nesting follows the HTML5 scope
+/// rules: a nested `<a>` closes an in-scope outer anchor, while a nested `<a>`
+/// beyond a scope barrier such as `<table>` leaves the outer anchor open until
+/// that barrier closes, so their shared descendants contribute to both texts.
+/// `<link>` and `<base>` are never emitted as links;
+/// an empty `href=""` is emitted. `text` is the normalized visible anchor text
 /// (`<area>` uses the normalized `alt` attribute); `href`, `rel`, and `title`
 /// are the raw tokenizer-decoded attributes (entities decoded once by the
 /// tokenizer, never trimmed or re-escaped).

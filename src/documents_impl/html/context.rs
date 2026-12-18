@@ -158,6 +158,9 @@ struct ImplicitCloseFrame {
     /// Whether this element contributes to the `blockquote`/`ul`/`ol`
     /// Markdown prefix nesting depth.
     prefix: bool,
+    /// Whether the element is in the HTML namespace (foreign elements do not
+    /// participate in HTML scope barriers).
+    html: bool,
 }
 
 /// The result of starting one element on [`ImplicitCloseStack`].
@@ -193,8 +196,16 @@ pub(super) struct EndTagOutcome {
 #[derive(Default)]
 pub(super) struct ImplicitCloseStack {
     frames: Vec<ImplicitCloseFrame>,
+    /// Open-frame positions by element name, built only at meaningful depth.
+    positions: Option<HashMap<LocalName, Vec<usize>>>,
+    /// Number of open HTML anchors, so ordinary link starts do not rescan
+    /// every containing element looking for a predecessor.
+    open_anchor_count: usize,
     prefix_depth: usize,
 }
+
+/// Below this depth a linear stack scan is cheaper than maintaining an index.
+const POSITION_INDEX_DEPTH: usize = 256;
 
 /// Start tags the HTML5 in-body rules treat as closing an open `p`.
 fn closes_paragraph(name: &str) -> bool {
@@ -243,6 +254,28 @@ fn closes_paragraph(name: &str) -> bool {
     )
 }
 
+/// HTML5's ordinary scope barriers.
+const HTML_SCOPE_BARRIERS: &[&str] = &[
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "select", "template",
+];
+
+/// Whether an HTML element name is one of HTML5's ordinary scope barriers.
+pub(super) fn is_html_scope_barrier(name: &str) -> bool {
+    HTML_SCOPE_BARRIERS.contains(&name)
+}
+
+/// HTML5's button-scope barriers, shared by paragraph and button end tags.
+const BUTTON_SCOPE_BARRIERS: &[&str] = &[
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "select", "template",
+    "button",
+];
+
+/// HTML5's list-item-scope barriers.
+const LIST_ITEM_SCOPE_BARRIERS: &[&str] = &[
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "select", "template",
+    "ol", "ul",
+];
+
 fn is_heading(name: &str) -> bool {
     matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
@@ -266,6 +299,17 @@ impl ImplicitCloseStack {
 
     fn pop_one(&mut self) -> Option<ImplicitCloseFrame> {
         let frame = self.frames.pop()?;
+        if let Some(positions) = self.positions.as_mut()
+            && let Some(frame_positions) = positions.get_mut(&frame.name)
+        {
+            frame_positions.pop();
+            if frame_positions.is_empty() {
+                positions.remove(&frame.name);
+            }
+        }
+        if frame.html && &*frame.name == "a" {
+            self.open_anchor_count -= 1;
+        }
         if frame.prefix {
             self.prefix_depth -= 1;
         }
@@ -280,14 +324,59 @@ impl ImplicitCloseStack {
 
     fn remove_index(&mut self, index: usize) {
         let frame = self.frames.remove(index);
+        if let Some(positions) = self.positions.as_mut() {
+            if let Some(frame_positions) = positions.get_mut(&frame.name) {
+                let position = frame_positions
+                    .iter()
+                    .rposition(|position| *position == index)
+                    .expect("an open frame has its position");
+                frame_positions.remove(position);
+                if frame_positions.is_empty() {
+                    positions.remove(&frame.name);
+                }
+            }
+            for frame_positions in positions.values_mut() {
+                for position in frame_positions {
+                    if *position > index {
+                        *position -= 1;
+                    }
+                }
+            }
+        }
+        if frame.html && &*frame.name == "a" {
+            self.open_anchor_count -= 1;
+        }
         if frame.prefix {
             self.prefix_depth -= 1;
         }
     }
 
+    fn matching_frame_index(&mut self, name: &LocalName) -> Option<usize> {
+        if self.frames.len() >= POSITION_INDEX_DEPTH {
+            let positions = self.positions.get_or_insert_with(|| {
+                let mut positions = HashMap::with_capacity(self.frames.len());
+                for (index, frame) in self.frames.iter().enumerate() {
+                    positions
+                        .entry(frame.name.clone())
+                        .or_insert_with(Vec::new)
+                        .push(index);
+                }
+                positions
+            });
+            return positions
+                .get(name)
+                .and_then(|indices| indices.last().copied());
+        }
+        self.frames.iter().rposition(|frame| &frame.name == name)
+    }
+
     /// Pop through the nearest matching element that occurs before any of
     /// `boundaries` scanning from the current innermost element outward.
-    fn close_nearest_before(&mut self, matches_open: impl Fn(&str) -> bool, boundaries: &[&str]) {
+    fn close_nearest_before(
+        &mut self,
+        matches_open: impl Fn(&str) -> bool,
+        boundaries: &[&str],
+    ) -> Option<usize> {
         let mut found = None;
         for (index, frame) in self.frames.iter().enumerate().rev() {
             let name = frame.name.as_ref();
@@ -302,6 +391,19 @@ impl ImplicitCloseStack {
         if let Some(index) = found {
             self.pop_through_index(index);
         }
+        found
+    }
+
+    fn close_end_scope(&mut self, name: &LocalName, boundaries: &[&str]) -> Option<usize> {
+        let found = self.matching_frame_index(name).filter(|index| {
+            !self.frames[*index + 1..]
+                .iter()
+                .any(|frame| boundaries.contains(&frame.name.as_ref()))
+        });
+        if let Some(index) = found {
+            self.pop_through_index(index);
+        }
+        found
     }
 
     fn pop_current_if(&mut self, matches_open: impl Fn(&str) -> bool) {
@@ -349,20 +451,40 @@ impl ImplicitCloseStack {
         }
     }
 
+    /// Whether the frame at `index` is in HTML5's default element scope.
+    fn frame_in_default_scope(&self, index: usize) -> bool {
+        !self.frames[index + 1..]
+            .iter()
+            .any(|frame| frame.html && is_html_scope_barrier(frame.name.as_ref()))
+    }
+
     /// Run the compact adoption-agency stack operation for a formatting end
     /// tag or a nested anchor start. Returns the matched frame and, when a
     /// special furthest block stays open, the middle frame removed.
-    fn close_adoption_agency(&mut self, name: &LocalName) -> (Option<usize>, Option<usize>) {
-        let mut special_above = false;
-        let mut matched = None;
-        for (index, frame) in self.frames.iter().enumerate().rev() {
-            if &frame.name == name {
-                matched = Some((index, special_above));
-                break;
-            }
-            if is_html_special_tag(&frame.name) {
-                special_above = true;
-            }
+    ///
+    /// Formatting end tags stop without mutating when their formatting
+    /// element is outside the default scope; nested anchor starts still remove
+    /// the outer anchor from the stack and active formatting list, matching
+    /// the HTML5 misnested-anchor rule.
+    fn close_adoption_agency(
+        &mut self,
+        name: &LocalName,
+        require_scope: bool,
+    ) -> (Option<usize>, Option<usize>) {
+        if name == "a" && self.open_anchor_count == 0 {
+            return (None, None);
+        }
+        let matched = self.matching_frame_index(name).map(|index| {
+            let special_above = self.frames[index + 1..]
+                .iter()
+                .any(|frame| is_html_special_tag(&frame.name));
+            (index, special_above)
+        });
+        if let Some((index, _)) = matched
+            && require_scope
+            && !self.frame_in_default_scope(index)
+        {
+            return (None, None);
         }
         let mut removed_index = None;
         if let Some((index, above_special)) = matched {
@@ -378,10 +500,7 @@ impl ImplicitCloseStack {
 
     fn close_implied_for_start(&mut self, name: &str) {
         if closes_paragraph(name) {
-            self.close_nearest_before(
-                |open| open == "p",
-                &["table", "td", "th", "button", "template"],
-            );
+            self.close_nearest_before(|open| open == "p", BUTTON_SCOPE_BARRIERS);
         }
         match name {
             "li" => self.close_before_special(|open| open == "li", &["address", "div", "p"]),
@@ -423,7 +542,7 @@ impl ImplicitCloseStack {
         html_namespace: bool,
     ) -> StartTagOutcome {
         let removed_index = if html_namespace && name == "a" {
-            self.close_adoption_agency(name).1
+            self.close_adoption_agency(name, false).1
         } else {
             if html_namespace {
                 self.close_implied_for_start(name.as_ref());
@@ -437,10 +556,20 @@ impl ImplicitCloseStack {
             if prefix {
                 self.prefix_depth += 1;
             }
+            if let Some(positions) = self.positions.as_mut() {
+                positions
+                    .entry(name.clone())
+                    .or_default()
+                    .push(self.frames.len());
+            }
             self.frames.push(ImplicitCloseFrame {
                 name: name.clone(),
                 prefix,
+                html: html_namespace,
             });
+            if html_namespace && name == "a" {
+                self.open_anchor_count += 1;
+            }
         }
         StartTagOutcome {
             depth_before_push,
@@ -453,8 +582,57 @@ impl ImplicitCloseStack {
     /// Adoption-agency end tags remove their formatting element below a
     /// special furthest block while leaving that block open.
     pub(super) fn end(&mut self, name: &LocalName, html_namespace: bool) -> EndTagOutcome {
+        if html_namespace && matches!(&**name, "p" | "button") {
+            let matched_index = self.close_end_scope(name, BUTTON_SCOPE_BARRIERS);
+            return EndTagOutcome {
+                depth: self.frames.len(),
+                matched_index,
+                removed_index: None,
+            };
+        }
+        if html_namespace && name == "li" {
+            let matched_index = self.close_end_scope(name, LIST_ITEM_SCOPE_BARRIERS);
+            return EndTagOutcome {
+                depth: self.frames.len(),
+                matched_index,
+                removed_index: None,
+            };
+        }
+        if html_namespace && matches!(&**name, "option" | "optgroup") {
+            if name == "optgroup"
+                && self.frames.len() >= 2
+                && self
+                    .frames
+                    .last()
+                    .is_some_and(|frame| &*frame.name == "option")
+                && &*self.frames[self.frames.len() - 2].name == "optgroup"
+            {
+                self.pop_one();
+            }
+            let matched_index = self
+                .frames
+                .last()
+                .is_some_and(|frame| &frame.name == name)
+                .then(|| self.frames.len() - 1);
+            if matched_index.is_some() {
+                self.pop_one();
+            }
+            return EndTagOutcome {
+                depth: self.frames.len(),
+                matched_index,
+                removed_index: None,
+            };
+        }
+        if html_namespace && is_html_scope_end_tag(name) {
+            let matched_index = self.close_end_scope(name, HTML_SCOPE_BARRIERS);
+            return EndTagOutcome {
+                depth: self.frames.len(),
+                matched_index,
+                removed_index: None,
+            };
+        }
         if html_namespace && is_adoption_agency_end_tag(name) {
-            let (matched_index, removed_index) = self.close_adoption_agency(name);
+            let (matched_index, removed_index) = self.close_adoption_agency(name, true);
             return EndTagOutcome {
                 depth: self.frames.len(),
                 matched_index,
@@ -463,16 +641,12 @@ impl ImplicitCloseStack {
         }
 
         let generic = html_namespace && is_generic_html_end_tag(name);
-        let mut matched_index = None;
-        for (index, frame) in self.frames.iter().enumerate().rev() {
-            if &frame.name == name {
-                matched_index = Some(index);
-                break;
-            }
-            if generic && is_html_special_tag(&frame.name) {
-                break;
-            }
-        }
+        let matched_index = self.matching_frame_index(name).filter(|index| {
+            !generic
+                || !self.frames[*index + 1..]
+                    .iter()
+                    .any(|frame| is_html_special_tag(&frame.name))
+        });
         if let Some(index) = matched_index {
             self.pop_through_index(index);
         }
@@ -573,6 +747,13 @@ fn is_html_special_tag(name: &str) -> bool {
             | "wbr"
             | "xmp"
     )
+}
+
+/// End tags whose in-body container rule closes only within ordinary scope.
+fn is_html_scope_end_tag(name: &str) -> bool {
+    !is_generic_html_end_tag(name)
+        && !is_adoption_agency_end_tag(name)
+        && !matches!(name, "p" | "button" | "li" | "br")
 }
 
 /// Whether an end tag uses the generic in-body algorithm rather than one of
@@ -1011,6 +1192,11 @@ impl HtmlTextNormalizer {
     /// The normalized UTF-8 bytes emitted so far.
     pub(super) fn byte_len(&self) -> usize {
         self.out.len()
+    }
+
+    /// The normalized text emitted so far.
+    pub(super) fn as_str(&self) -> &str {
+        &self.out
     }
 
     /// Whether appending stopped because the output would exceed the byte

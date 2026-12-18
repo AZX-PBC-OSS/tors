@@ -512,8 +512,9 @@ def html_links(
     docstring). The pass is one zero-DOM streaming tokenizer walk, so no DOM
     is built: comments, raw-text bodies, ``<template>`` fragments, and
     foreign non-integration ``<svg>``/``<math>`` content never yield links,
-    while HTML integration points are ordinary HTML again and a nested
-    ``<a>`` closes the outer one. ``<link>`` and ``<base>`` are never
+    while HTML integration points are ordinary HTML again. A nested ``<a>``
+    closes an in-scope outer anchor; beyond a scope barrier, the outer anchor
+    stays open until that barrier closes. ``<link>`` and ``<base>`` are never
     emitted; an empty ``href=""`` is emitted.
 
     Each :class:`HtmlLink` carries the normalized visible ``text`` (``<area>``

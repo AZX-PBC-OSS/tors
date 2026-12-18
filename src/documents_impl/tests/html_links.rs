@@ -130,6 +130,44 @@ fn nested_anchors_close_outer_and_area_inside_anchor_keeps_document_order() {
 }
 
 #[test]
+fn nested_anchors_beyond_table_scope_resume_the_outer_anchor_text() {
+    let result =
+        extract("<a href=\"/outer\">one<table><a href=\"/inner\">two</a>three</table>four</a>");
+
+    let pairs: Vec<(&str, &str)> = result
+        .links
+        .iter()
+        .map(|link| (link.href.as_str(), link.text.as_str()))
+        .collect();
+    assert_eq!(pairs, vec![("/outer", "onetwothree"), ("/inner", "two")]);
+
+    let with_text_after_barrier =
+        extract("<a href=\"/outer\">one<table><a>two</a>three</table>four</a>");
+    let outer = &with_text_after_barrier.links[0];
+    assert_eq!(outer.href, "/outer");
+    assert_eq!(outer.text, "onetwothree");
+
+    let deep = extract(&format!(
+        "{}<a href=\"/outer\">one<table><a href=\"/inner\">two</a>three</table>four</a>",
+        "<span>".repeat(300)
+    ));
+    let pairs: Vec<(&str, &str)> = deep
+        .links
+        .iter()
+        .map(|link| (link.href.as_str(), link.text.as_str()))
+        .collect();
+    assert_eq!(pairs, vec![("/outer", "onetwothree"), ("/inner", "two")]);
+}
+
+#[test]
+fn out_of_scope_anchor_end_tags_wait_for_the_scope_barrier() {
+    let result = extract("<a href=\"/outer\">one<table>two</a>three</table>four</a>");
+    assert_eq!(result.links.len(), 1);
+    assert_eq!(result.links[0].href, "/outer");
+    assert_eq!(result.links[0].text, "onetwothreefour");
+}
+
+#[test]
 fn an_anchor_without_href_still_closes_an_open_anchor() {
     let outer = extract("<a>outer<a href=\"/inner\">inner</a></a>");
     assert_eq!(outer.links.len(), 1);
@@ -275,6 +313,20 @@ fn foreign_end_tags_ignore_inert_starts_and_close_across_ordinary_elements() {
             .collect::<Vec<_>>(),
         vec!["/y"]
     );
+}
+
+#[test]
+fn deep_unmatched_end_tags_do_not_hide_following_links() {
+    let result = extract(&format!(
+        "{}{}{}<a href=\"/x\">x</a>",
+        "<span>".repeat(300),
+        "</not-open>".repeat(300),
+        "</div>".repeat(300)
+    ));
+
+    assert_eq!(result.links.len(), 1);
+    assert_eq!(result.links[0].href, "/x");
+    assert_eq!(result.links[0].text, "x");
 }
 
 #[test]
@@ -784,6 +836,19 @@ fn max_links_exact_boundaries_and_late_base_continuation() {
     assert!(zero_empty.links.is_empty());
     assert!(!zero_empty.entries_truncated);
 
+    // A suspended outer anchor holds the earlier entry slot across a scope
+    // barrier, so the cap keeps the outer link and truncates the inner one.
+    let nested_barrier = html_links(
+        b"<a href=\"/outer\">one<table><a href=\"/inner\">two</a>three</table></a>",
+        &HtmlLinksOptions::default().with_max_links(1),
+    )
+    .unwrap();
+    assert_eq!(nested_barrier.links.len(), 1);
+    assert_eq!(nested_barrier.links[0].href, "/outer");
+    assert_eq!(nested_barrier.links[0].text, "onetwothree");
+    assert!(nested_barrier.entries_truncated);
+    assert!(!nested_barrier.text_truncated);
+
     // Values above the hard cap are accepted without raising, and the hard cap
     // of 200,000 entries still bounds the result.
     let huge = HtmlLinksOptions::default().with_max_links(10_000_000);
@@ -898,6 +963,16 @@ fn the_shared_budget_pins_the_text_boundary_and_stops_at_first_omission() {
     assert!(anchor_text_overflow.entries_truncated);
     assert!(anchor_text_overflow.text_truncated);
 
+    let overflow_after_admitted = html_links_with_budget(
+        b"<a href=\"a\">ok</a><a href=\"b\">0123456789</a><a href=\"c\">z</a>",
+        &opts,
+        StructureBudget::with_ceilings(10, 6),
+    );
+    assert_eq!(overflow_after_admitted.links.len(), 1);
+    assert_eq!(overflow_after_admitted.links[0].href, "a");
+    assert!(overflow_after_admitted.entries_truncated);
+    assert!(overflow_after_admitted.text_truncated);
+
     let pending_area_budget_omission = html_links_with_budget(
         b"<a href=\"a\">one<area href=\"b\" alt=\"toolong\"></a>",
         &opts,
@@ -936,6 +1011,31 @@ fn the_shared_budget_pins_the_text_boundary_and_stops_at_first_omission() {
     assert_eq!(pending_area_text_overflow.links[0].text, "xy");
     assert!(pending_area_text_overflow.entries_truncated);
     assert!(pending_area_text_overflow.text_truncated);
+
+    let suspended_inner_budget_omission = html_links_with_budget(
+        b"<a href=\"a\">x<table><a href=\"b\">1234</a>y</table></a>",
+        &opts,
+        StructureBudget::with_ceilings(10, 7),
+    );
+    assert_eq!(suspended_inner_budget_omission.links.len(), 1);
+    assert_eq!(suspended_inner_budget_omission.links[0].href, "a");
+    assert_eq!(suspended_inner_budget_omission.links[0].text, "x1234y");
+    assert!(suspended_inner_budget_omission.entries_truncated);
+    assert!(suspended_inner_budget_omission.text_truncated);
+
+    let later_ready_budget_omission = html_links_with_budget(
+        b"<a href=\"a\">x<table><a href=\"b\">12</a><a href=\"c\">34</a>y</table></a>",
+        &opts,
+        StructureBudget::with_ceilings(10, 10),
+    );
+    let retained: Vec<(&str, &str)> = later_ready_budget_omission
+        .links
+        .iter()
+        .map(|link| (link.href.as_str(), link.text.as_str()))
+        .collect();
+    assert_eq!(retained, vec![("a", "x1234y"), ("b", "12")]);
+    assert!(later_ready_budget_omission.entries_truncated);
+    assert!(later_ready_budget_omission.text_truncated);
 }
 
 #[test]

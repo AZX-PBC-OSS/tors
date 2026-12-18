@@ -12,7 +12,9 @@
 //! uniformly to earlier links.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 
+use html5ever::LocalName;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{
     Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
@@ -25,7 +27,10 @@ use super::super::{
     DocumentError, HtmlLink, HtmlLinksOptions, HtmlLinksResult, MAX_STRUCTURE_ENTRIES,
     MAX_STRUCTURE_TEXT_BYTES,
 };
-use super::context::{ForeignNs, HtmlContextStack, HtmlTextNormalizer};
+use super::context::{
+    ForeignNs, HtmlContextStack, HtmlTextNormalizer, ImplicitCloseStack, StartTagOutcome,
+    is_html_scope_barrier,
+};
 use super::stream::{feed_chunk, stream_decoded};
 use crate::html_encoding::{HtmlDecoding, html_decoding};
 
@@ -147,50 +152,132 @@ struct LinkRecord {
     rel: Option<String>,
     title: Option<String>,
     href_truncated: bool,
-    field_truncated: bool,
 }
 
-fn record_text_bytes(record: &LinkRecord) -> usize {
-    record
-        .text
-        .len()
-        .saturating_add(record.href.len())
-        .saturating_add(record.rel.as_deref().map_or(0, str::len))
-        .saturating_add(record.title.as_deref().map_or(0, str::len))
-}
-
-/// An `<area>` observed inside an open `<a>`, queued to keep document order
-/// and the budget's stop-at-first-omission rule.
-enum PendingLink {
-    Record(LinkRecord),
-    /// The area's normalized text exceeded the remaining text budget; the
-    /// entry (and all later ones) will be omitted once the enclosing anchor
-    /// has been admitted.
-    Overflow,
-}
-
-enum AreaRecord {
-    Record(LinkRecord),
-    Overflow,
-}
-
-struct OpenAnchor {
+/// The metadata of an open `<a href>` element before its text is finalized.
+struct AnchorMeta {
     href: String,
     rel: Option<String>,
     title: Option<String>,
     href_truncated: bool,
     field_truncated: bool,
-    text: HtmlTextNormalizer,
-    /// Metadata for the anchor and complete costs of its queued areas. The
-    /// anchor's normalized text is read separately from the normalizer.
-    pending_text_bytes: usize,
-    pending: Vec<PendingLink>,
+}
+
+impl AnchorMeta {
+    fn field_text_bytes(&self) -> usize {
+        self.href
+            .len()
+            .saturating_add(self.rel.as_deref().map_or(0, str::len))
+            .saturating_add(self.title.as_deref().map_or(0, str::len))
+    }
+}
+
+/// One open `<a href>` element: its document-order output slot and the point
+/// in the shared normalized text log where its text begins.
+struct OpenLink {
+    slot: usize,
+    meta: AnchorMeta,
+    text_start: usize,
+}
+
+/// One open HTML `<a>` element. An anchor without an `href` still participates
+/// in HTML5 anchor nesting and scope rules, so it is tracked with `link: None`.
+struct OpenAnchor {
+    link: Option<OpenLink>,
+    /// For an anchor suspended behind a scope barrier (`<table>` and friends),
+    /// the id of the barrier frame whose close ends its DOM subtree. `None`
+    /// while the anchor is still open on the element stack.
+    barrier_id: Option<usize>,
+}
+
+/// Anchor text as a slice of the shared normalized text log, or an owned
+/// normalized `<area>` `alt` value.
+enum LinkText {
+    Span { start: usize, end: usize },
+    Owned(String),
+}
+
+/// One link before budget admission and URL resolution.
+struct LinkDraft {
+    tag: &'static str,
+    text: LinkText,
+    href: String,
+    rel: Option<String>,
+    title: Option<String>,
+    href_truncated: bool,
+    field_truncated: bool,
+}
+
+fn span_text(log: &str, start: usize, end: usize) -> &str {
+    log[start..end].trim_matches(' ')
+}
+
+impl LinkDraft {
+    fn text<'a>(&'a self, log: &'a str) -> &'a str {
+        match &self.text {
+            LinkText::Span { start, end } => span_text(log, *start, *end),
+            LinkText::Owned(text) => text.as_str(),
+        }
+    }
+
+    fn record_text_bytes(&self, log: &str) -> usize {
+        self.text(log)
+            .len()
+            .saturating_add(self.href.len())
+            .saturating_add(self.rel.as_deref().map_or(0, str::len))
+            .saturating_add(self.title.as_deref().map_or(0, str::len))
+    }
+
+    fn into_record(self, log: &str) -> LinkRecord {
+        let text = self.text(log).to_string();
+        LinkRecord {
+            tag: self.tag,
+            text,
+            href: self.href,
+            rel: self.rel,
+            title: self.title,
+            href_truncated: self.href_truncated,
+        }
+    }
+}
+
+/// One document-order output position. Admission happens strictly from the
+/// front so stop-at-first-omission and the shared text budget stay exact.
+enum LinkSlot {
+    Pending,
+    Ready(Box<LinkDraft>),
+    Overflow,
+}
+
+enum AreaRecord {
+    Record(LinkDraft),
+    Overflow,
+}
+
+/// One HTML element frame mirrored from [`ImplicitCloseStack`], carrying the
+/// anchor attached to an `<a>` frame, whether the frame is a scope barrier,
+/// and a stable id so suspensions survive frame insertions and removals.
+struct FrameSlot {
+    id: usize,
+    anchor: Option<usize>,
+    barrier: bool,
 }
 
 struct LinkScanState {
     context: HtmlContextStack,
+    stack: ImplicitCloseStack,
+    frames: Vec<FrameSlot>,
+    next_frame_id: usize,
+    open_anchors: Vec<OpenAnchor>,
+    open_link_anchors: usize,
+    first_open_link_anchor: Option<usize>,
+    shared_text: HtmlTextNormalizer,
+    slots: VecDeque<LinkSlot>,
+    staged_ready_bytes: usize,
+    next_admit: usize,
+    drain_halted: bool,
     rawtext: RawText,
-    open_anchor: Option<OpenAnchor>,
+    rawtext_tracked: bool,
     doc_base: DocBase,
     budget: StructureBudget,
     retained: Vec<LinkRecord>,
@@ -201,8 +288,19 @@ impl LinkScanState {
     fn new(budget: StructureBudget) -> Self {
         Self {
             context: HtmlContextStack::default(),
+            stack: ImplicitCloseStack::new(),
+            frames: Vec::new(),
+            next_frame_id: 0,
+            open_anchors: Vec::new(),
+            open_link_anchors: 0,
+            first_open_link_anchor: None,
+            shared_text: HtmlTextNormalizer::new(None),
+            slots: VecDeque::new(),
+            staged_ready_bytes: 0,
+            next_admit: 0,
+            drain_halted: false,
             rawtext: RawText::None,
-            open_anchor: None,
+            rawtext_tracked: false,
             doc_base: DocBase::Unseen,
             budget,
             retained: Vec::new(),
@@ -215,19 +313,25 @@ impl LinkScanState {
             match token {
                 Token::CharacterTokens(text) => {
                     if self.rawtext == RawText::Capture {
-                        self.push_anchor_text(&text);
+                        self.push_visible_text(&text);
                     }
                 }
                 Token::NullCharacterToken => {
                     if self.rawtext == RawText::Capture {
-                        self.push_anchor_text("\u{fffd}");
+                        self.push_visible_text("\u{fffd}");
                     }
                 }
                 Token::TagToken(Tag {
                     kind: TagKind::EndTag,
+                    name,
                     ..
                 }) => {
                     self.rawtext = RawText::None;
+                    let tracked = self.rawtext_tracked;
+                    self.rawtext_tracked = false;
+                    if tracked {
+                        self.end_element(&name, true);
+                    }
                 }
                 Token::TagToken(_)
                 | Token::CommentToken(_)
@@ -242,25 +346,42 @@ impl LinkScanState {
         match token {
             Token::CharacterTokens(text) => {
                 if !foreign {
-                    self.push_anchor_text(&text);
+                    self.push_visible_text(&text);
                 }
                 TokenSinkResult::Continue
             }
             Token::NullCharacterToken => {
                 if !foreign {
-                    self.push_anchor_text("\u{fffd}");
+                    self.push_visible_text("\u{fffd}");
                 }
                 TokenSinkResult::Continue
             }
             Token::TagToken(tag) => {
-                let html_tag = if foreign {
-                    self.context.process_foreign_tag(tag)
+                let in_template = self.context.in_template();
+                let is_template = &*tag.name == "template";
+                let track_stack = !in_template || is_template;
+                let html = if foreign {
+                    self.context.process_foreign_tag_ref(&tag)
                 } else {
-                    Some(tag)
+                    true
                 };
-                match html_tag {
-                    Some(tag) => self.process_html_tag(tag),
-                    None => TokenSinkResult::Continue,
+                if tag.kind == TagKind::EndTag {
+                    if html {
+                        self.context.process_html_end_tag(&tag.name);
+                        if track_stack {
+                            self.end_element(&tag.name, true);
+                        }
+                    } else if track_stack {
+                        self.end_element(&tag.name, false);
+                    }
+                    TokenSinkResult::Continue
+                } else if html {
+                    self.process_html_start_tag(tag, track_stack)
+                } else {
+                    if track_stack {
+                        self.begin_element(&tag.name, tag.self_closing, false);
+                    }
+                    TokenSinkResult::Continue
                 }
             }
             Token::CommentToken(_)
@@ -270,26 +391,15 @@ impl LinkScanState {
         }
     }
 
-    fn process_html_tag(&mut self, tag: Tag) -> TokenSinkResult<()> {
-        if tag.kind == TagKind::EndTag {
-            match &*tag.name {
-                "template" => self.context.process_html_end_tag(&tag.name),
-                "a" => {
-                    if !self.context.in_template() {
-                        self.close_open_anchor();
-                    }
-                    self.context.process_html_end_tag(&tag.name);
-                }
-                _ => self.context.process_html_end_tag(&tag.name),
-            }
-            return TokenSinkResult::Continue;
-        }
-
+    fn process_html_start_tag(&mut self, tag: Tag, track_stack: bool) -> TokenSinkResult<()> {
         let in_template = self.context.in_template();
         let name = tag.name.clone();
         match &*name {
             "template" => {
                 self.context.push_template();
+                if track_stack {
+                    self.begin_element(&name, false, true);
+                }
                 return TokenSinkResult::Continue;
             }
             "svg" | "math" => {
@@ -301,26 +411,49 @@ impl LinkScanState {
                     };
                     self.context.push_foreign_root(ns, name);
                 }
+                if track_stack {
+                    self.begin_element(&tag.name, tag.self_closing, true);
+                }
                 return TokenSinkResult::Continue;
             }
             "script" => {
+                if track_stack {
+                    self.begin_element(&name, false, true);
+                }
                 self.rawtext = RawText::Ignore;
+                self.rawtext_tracked = track_stack;
                 return TokenSinkResult::RawData(RawKind::ScriptData);
             }
             "style" => {
+                if track_stack {
+                    self.begin_element(&name, false, true);
+                }
                 self.rawtext = RawText::Ignore;
+                self.rawtext_tracked = track_stack;
                 return TokenSinkResult::RawData(RawKind::Rawtext);
             }
             "title" | "textarea" => {
+                if track_stack {
+                    self.begin_element(&name, false, true);
+                }
                 self.rawtext = RawText::Capture;
+                self.rawtext_tracked = track_stack;
                 return TokenSinkResult::RawData(RawKind::Rcdata);
             }
             "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => {
+                if track_stack {
+                    self.begin_element(&name, false, true);
+                }
                 self.rawtext = RawText::Capture;
+                self.rawtext_tracked = track_stack;
                 return TokenSinkResult::RawData(RawKind::Rawtext);
             }
             "plaintext" => {
+                if track_stack {
+                    self.begin_element(&name, false, true);
+                }
                 self.rawtext = RawText::Capture;
+                self.rawtext_tracked = track_stack;
                 return TokenSinkResult::Plaintext;
             }
             "base" => {
@@ -336,90 +469,318 @@ impl LinkScanState {
                         self.doc_base = DocBase::Captured(Some(capped.to_string()));
                     }
                 }
-                self.context.push_html_element_if_in_foreign(tag.name);
+                self.context.push_html_element_if_in_foreign(name);
+                if track_stack {
+                    self.begin_element(&tag.name, false, true);
+                }
                 return TokenSinkResult::Continue;
             }
             "a" => {
-                if !in_template {
-                    self.observe_anchor(&tag);
+                self.context.push_html_element_if_in_foreign(name.clone());
+                if track_stack {
+                    let outcome = self.begin_element(&name, false, true);
+                    if !in_template && outcome.pushed {
+                        self.open_anchor(&tag, outcome.depth_before_push);
+                    }
                 }
-                self.context.push_html_element_if_in_foreign(tag.name);
                 return TokenSinkResult::Continue;
             }
             "area" => {
                 if !in_template {
                     self.observe_area(&tag);
                 }
-                self.context.push_html_element_if_in_foreign(tag.name);
+                self.context.push_html_element_if_in_foreign(name.clone());
+                if track_stack {
+                    self.begin_element(&name, false, true);
+                }
                 return TokenSinkResult::Continue;
             }
             _ => {}
         }
-        self.context.push_html_element_if_in_foreign(tag.name);
+        self.context.push_html_element_if_in_foreign(name);
+        if track_stack {
+            self.begin_element(&tag.name, false, true);
+        }
         TokenSinkResult::Continue
     }
 
-    fn push_anchor_text(&mut self, text: &str) {
-        if self.context.in_template() {
+    /// Keep the mirrored frame/anchor bookkeeping in step with one start tag
+    /// on [`ImplicitCloseStack`], releasing anchors whose frames close or are
+    /// removed by the HTML5 anchor rules.
+    fn begin_element(
+        &mut self,
+        name: &LocalName,
+        self_closing: bool,
+        html: bool,
+    ) -> StartTagOutcome {
+        let outcome = self.stack.start(name, self_closing, html);
+        if let Some(removed_index) = outcome.removed_index {
+            let removed = self.frames.remove(removed_index);
+            if removed.barrier {
+                self.finalize_suspended_for_barrier(removed.id);
+            }
+            if let Some(anchor_index) = removed.anchor {
+                let barrier_id = self.frames[removed_index..]
+                    .iter()
+                    .find(|frame| frame.barrier)
+                    .map(|frame| frame.id);
+                match barrier_id {
+                    Some(barrier_id)
+                        if self
+                            .open_anchors
+                            .get(anchor_index)
+                            .is_some_and(|anchor| anchor.barrier_id.is_none()) =>
+                    {
+                        self.open_anchors[anchor_index].barrier_id = Some(barrier_id);
+                    }
+                    _ => {
+                        let anchor = self.remove_open_anchor(anchor_index);
+                        self.finalize_anchor(anchor);
+                    }
+                }
+            }
+        } else {
+            while self.frames.len() > outcome.depth_before_push {
+                let frame = self.frames.pop().expect("frame mirror tracks the stack");
+                if let Some(anchor_index) = frame.anchor {
+                    let anchor = self.remove_open_anchor(anchor_index);
+                    self.finalize_anchor(anchor);
+                }
+                if frame.barrier {
+                    self.finalize_suspended_for_barrier(frame.id);
+                }
+            }
+        }
+        debug_assert_eq!(self.frames.len(), outcome.depth_before_push);
+        if outcome.pushed {
+            let id = self.next_frame_id;
+            self.next_frame_id += 1;
+            self.frames.push(FrameSlot {
+                id,
+                anchor: None,
+                barrier: html && is_html_scope_barrier(name.as_ref()),
+            });
+        }
+        outcome
+    }
+
+    /// Keep the mirrored frame/anchor bookkeeping in step with one end tag.
+    fn end_element(&mut self, name: &LocalName, html: bool) {
+        let outcome = self.stack.end(name, html);
+        if let Some(removed_index) = outcome.removed_index {
+            let removed = self.frames.remove(removed_index);
+            if removed.barrier {
+                self.finalize_suspended_for_barrier(removed.id);
+            }
+            if let Some(anchor_index) = removed.anchor {
+                let anchor = self.remove_open_anchor(anchor_index);
+                self.finalize_anchor(anchor);
+            }
             return;
         }
-        let remaining_text = self.budget.remaining_text_bytes();
-        let overflow = match self.open_anchor.as_mut() {
-            Some(anchor) => {
-                anchor.text.push_str(text);
-                anchor.text.byte_overflowed()
-                    || anchor
-                        .text
-                        .byte_len()
-                        .saturating_add(anchor.pending_text_bytes)
-                        > remaining_text
+        while self.frames.len() > outcome.depth {
+            let frame = self.frames.pop().expect("frame mirror tracks the stack");
+            if let Some(anchor_index) = frame.anchor {
+                let anchor = self.remove_open_anchor(anchor_index);
+                self.finalize_anchor(anchor);
             }
-            None => false,
-        };
-        if overflow {
-            self.open_anchor = None;
-            self.budget.note_text_overflow();
-            self.capture_disabled = true;
+            if frame.barrier {
+                self.finalize_suspended_for_barrier(frame.id);
+            }
         }
     }
 
-    fn observe_anchor(&mut self, tag: &Tag) {
-        // HTML5 in-body rules implicitly close an open `<a>` before opening
-        // another, whether or not the new element carries an `href`.
-        self.close_open_anchor();
-        let Some(href) = attr(tag, "href") else {
-            return;
-        };
-        if self.capture_disabled {
+    fn remove_open_anchor(&mut self, index: usize) -> OpenAnchor {
+        let anchor = self.open_anchors.remove(index);
+        if anchor.link.is_some() {
+            self.open_link_anchors -= 1;
+        }
+        if let Some(first) = self.first_open_link_anchor {
+            if index == first {
+                self.first_open_link_anchor = if self.open_link_anchors == 0 {
+                    None
+                } else {
+                    self.open_anchors[index..]
+                        .iter()
+                        .position(|anchor| anchor.link.is_some())
+                        .map(|offset| index + offset)
+                };
+            } else if index < first {
+                self.first_open_link_anchor = Some(first - 1);
+            }
+        }
+        if index < self.open_anchors.len() {
+            for frame in &mut self.frames {
+                if let Some(anchor_index) = frame.anchor
+                    && anchor_index > index
+                {
+                    frame.anchor = Some(anchor_index - 1);
+                }
+            }
+        }
+        anchor
+    }
+
+    fn finalize_suspended_for_barrier(&mut self, barrier_id: usize) {
+        while self
+            .open_anchors
+            .last()
+            .is_some_and(|anchor| anchor.barrier_id == Some(barrier_id))
+        {
+            let index = self.open_anchors.len() - 1;
+            let anchor = self.remove_open_anchor(index);
+            self.finalize_anchor(anchor);
+        }
+    }
+
+    fn push_visible_text(&mut self, text: &str) {
+        if self.context.in_template() || self.open_link_anchors == 0 {
             return;
         }
-        if self.budget.remaining_entries() == 0 {
+        self.shared_text.push_str(text);
+        let open_cost = self.earliest_open_link_cost().unwrap_or(0);
+        let remaining = self.budget.remaining_text_bytes();
+        while open_cost.saturating_add(self.staged_ready_bytes) > remaining {
+            if open_cost > remaining || !self.overflow_last_ready_link() {
+                self.overflow_open_links();
+                break;
+            }
+        }
+    }
+
+    /// A later staged link no longer fits alongside the earliest open link.
+    /// Overflow from the back so every earlier ready link still gets its
+    /// admission attempt; the front-ordered drain stops at the first omission.
+    fn overflow_last_ready_link(&mut self) -> bool {
+        let Some(index) = self
+            .slots
+            .iter()
+            .rposition(|slot| matches!(slot, LinkSlot::Ready(_)))
+        else {
+            return false;
+        };
+        let cost = match self.slots.get(index) {
+            Some(LinkSlot::Ready(draft)) => draft.record_text_bytes(self.shared_text.as_str()),
+            _ => unreachable!("the ready slot was just located"),
+        };
+        self.staged_ready_bytes = self.staged_ready_bytes.saturating_sub(cost);
+        self.slots[index] = LinkSlot::Overflow;
+        self.capture_disabled = true;
+        true
+    }
+
+    fn earliest_open_link_cost(&self) -> Option<usize> {
+        let index = self.first_open_link_anchor?;
+        let link = self.open_anchors.get(index)?.link.as_ref()?;
+        let log = self.shared_text.as_str();
+        let text_bytes = span_text(log, link.text_start, log.len()).len();
+        Some(link.meta.field_text_bytes().saturating_add(text_bytes))
+    }
+
+    fn overflow_open_links(&mut self) {
+        if let Some(index) = self.first_open_link_anchor
+            && let Some(slot_id) = self
+                .open_anchors
+                .get(index)
+                .and_then(|anchor| anchor.link.as_ref())
+                .map(|link| link.slot)
+        {
+            let offset = slot_id.saturating_sub(self.next_admit);
+            if let Some(slot) = self.slots.get_mut(offset) {
+                *slot = LinkSlot::Overflow;
+            }
+        }
+        self.open_anchors.clear();
+        self.open_link_anchors = 0;
+        self.first_open_link_anchor = None;
+        for frame in &mut self.frames {
+            frame.anchor = None;
+        }
+        self.capture_disabled = true;
+        self.drain_links();
+    }
+
+    fn open_anchor(&mut self, tag: &Tag, frame_index: usize) {
+        let link = self.begin_anchor_link(tag);
+        let anchor_index = self.open_anchors.len();
+        if link.is_some() {
+            if self.open_link_anchors == 0 {
+                self.first_open_link_anchor = Some(anchor_index);
+            }
+            self.open_link_anchors += 1;
+        }
+        self.open_anchors.push(OpenAnchor {
+            link,
+            barrier_id: None,
+        });
+        self.frames[frame_index].anchor = Some(anchor_index);
+    }
+
+    fn begin_anchor_link(&mut self, tag: &Tag) -> Option<OpenLink> {
+        let href = attr(tag, "href")?;
+        if self.capture_disabled {
+            return None;
+        }
+        if self.slots.len() >= self.budget.remaining_entries() {
             self.budget.note_entries_truncated();
             self.capture_disabled = true;
-            return;
+            return None;
         }
         let (href, href_cut) = cap_field(href);
         let href = href.to_string();
         let (rel, rel_cut) = cap_optional_attr(tag, "rel");
         let (title, title_cut) = cap_optional_attr(tag, "title");
-        let pending_text_bytes = href
-            .len()
-            .saturating_add(rel.as_deref().map_or(0, str::len))
-            .saturating_add(title.as_deref().map_or(0, str::len));
-        let byte_limit = self
-            .budget
-            .remaining_text_bytes()
-            .saturating_sub(pending_text_bytes);
-        self.open_anchor = Some(OpenAnchor {
-            href,
-            rel,
-            title,
-            href_truncated: href_cut,
-            field_truncated: href_cut || rel_cut || title_cut,
-            text: HtmlTextNormalizer::with_byte_limit(None, byte_limit),
-            pending_text_bytes,
-            pending: Vec::new(),
-        });
+        let slot = self.next_admit + self.slots.len();
+        self.slots.push_back(LinkSlot::Pending);
+        Some(OpenLink {
+            slot,
+            meta: AnchorMeta {
+                href,
+                rel,
+                title,
+                href_truncated: href_cut,
+                field_truncated: href_cut || rel_cut || title_cut,
+            },
+            text_start: self.shared_text.byte_len(),
+        })
+    }
+
+    fn finalize_anchor(&mut self, anchor: OpenAnchor) {
+        let Some(link) = anchor.link else {
+            return;
+        };
+        if self.drain_halted {
+            return;
+        }
+        let draft = LinkDraft {
+            tag: "a",
+            text: LinkText::Span {
+                start: link.text_start,
+                end: self.shared_text.byte_len(),
+            },
+            href: link.meta.href,
+            rel: link.meta.rel,
+            title: link.meta.title,
+            href_truncated: link.meta.href_truncated,
+            field_truncated: link.meta.field_truncated,
+        };
+        self.staged_ready_bytes = self
+            .staged_ready_bytes
+            .saturating_add(draft.record_text_bytes(self.shared_text.as_str()));
+        let offset = link.slot.saturating_sub(self.next_admit);
+        if let Some(slot) = self.slots.get_mut(offset) {
+            debug_assert!(matches!(slot, LinkSlot::Pending));
+            *slot = LinkSlot::Ready(Box::new(draft));
+        }
+        self.drain_links();
+    }
+
+    fn close_all_open_anchors(&mut self) {
+        while !self.open_anchors.is_empty() {
+            let index = self.open_anchors.len() - 1;
+            let anchor = self.remove_open_anchor(index);
+            self.finalize_anchor(anchor);
+        }
     }
 
     fn observe_area(&mut self, tag: &Tag) {
@@ -429,102 +790,87 @@ impl LinkScanState {
         if self.capture_disabled {
             return;
         }
-        let pending_slots = match self.open_anchor.as_ref() {
-            Some(anchor) => 1 + anchor.pending.len(),
-            None => 0,
-        };
-        if pending_slots >= self.budget.remaining_entries() {
+        if self.slots.len() >= self.budget.remaining_entries() {
             self.budget.note_entries_truncated();
             self.capture_disabled = true;
             return;
         }
-        let staged_text = self.open_anchor.as_ref().map_or(0, |anchor| {
-            anchor
-                .pending_text_bytes
-                .saturating_add(anchor.text.byte_len())
-        });
-        let remaining_text = self
+        let remaining_text_bytes = self
             .budget
             .remaining_text_bytes()
-            .saturating_sub(staged_text);
-        match build_area_record(tag, href, remaining_text) {
-            AreaRecord::Record(record) => {
-                if let Some(anchor) = self.open_anchor.as_mut() {
-                    anchor.pending_text_bytes = anchor
-                        .pending_text_bytes
-                        .saturating_add(record_text_bytes(&record));
-                    anchor.pending.push(PendingLink::Record(record));
-                } else {
-                    self.admit_record(record);
-                }
+            .saturating_sub(self.staged_ready_bytes)
+            .saturating_sub(self.earliest_open_link_cost().unwrap_or(0));
+        match build_area_record(tag, href, remaining_text_bytes) {
+            AreaRecord::Record(draft) => {
+                self.staged_ready_bytes = self
+                    .staged_ready_bytes
+                    .saturating_add(draft.record_text_bytes(""));
+                self.slots.push_back(LinkSlot::Ready(Box::new(draft)));
+                self.drain_links();
             }
             AreaRecord::Overflow => {
-                if let Some(anchor) = self.open_anchor.as_mut() {
-                    anchor.pending.push(PendingLink::Overflow);
-                } else {
-                    self.budget.note_text_overflow();
+                self.slots.push_back(LinkSlot::Overflow);
+                self.capture_disabled = true;
+                self.drain_links();
+            }
+        }
+    }
+
+    fn drain_links(&mut self) {
+        if self.drain_halted {
+            return;
+        }
+        let Self {
+            shared_text,
+            slots,
+            staged_ready_bytes,
+            next_admit,
+            budget,
+            retained,
+            capture_disabled,
+            drain_halted,
+            ..
+        } = self;
+        let log = shared_text.as_str();
+        while let Some(front) = slots.front() {
+            match front {
+                LinkSlot::Pending => break,
+                LinkSlot::Overflow => {
+                    budget.note_text_overflow();
+                    *capture_disabled = true;
+                    *drain_halted = true;
+                    break;
                 }
-                self.capture_disabled = true;
-            }
-        }
-    }
-
-    fn admit_record(&mut self, record: LinkRecord) -> bool {
-        match self
-            .budget
-            .admit(record_text_bytes(&record), record.field_truncated)
-        {
-            Admission::Admitted => {
-                self.retained.push(record);
-                true
-            }
-            Admission::EntryCapReached | Admission::TextBudgetReached => {
-                self.capture_disabled = true;
-                false
-            }
-        }
-    }
-
-    fn close_open_anchor(&mut self) {
-        let Some(anchor) = self.open_anchor.take() else {
-            return;
-        };
-        if anchor.text.byte_overflowed() {
-            self.budget.note_text_overflow();
-            self.capture_disabled = true;
-            return;
-        }
-        let record = LinkRecord {
-            tag: "a",
-            text: anchor.text.finish().unwrap_or_default(),
-            href: anchor.href,
-            rel: anchor.rel,
-            title: anchor.title,
-            href_truncated: anchor.href_truncated,
-            field_truncated: anchor.field_truncated,
-        };
-        if !self.admit_record(record) {
-            return;
-        }
-        for pending in anchor.pending {
-            match pending {
-                PendingLink::Record(record) => {
-                    if !self.admit_record(record) {
-                        return;
+                LinkSlot::Ready(draft) => {
+                    let cost = draft.record_text_bytes(log);
+                    let field_truncated = draft.field_truncated;
+                    match budget.admit(cost, field_truncated) {
+                        Admission::Admitted => {
+                            let Some(LinkSlot::Ready(draft)) = slots.pop_front() else {
+                                unreachable!("front was a ready link");
+                            };
+                            *staged_ready_bytes = staged_ready_bytes.saturating_sub(cost);
+                            retained.push(draft.into_record(log));
+                            *next_admit += 1;
+                        }
+                        Admission::EntryCapReached | Admission::TextBudgetReached => {
+                            *capture_disabled = true;
+                            *drain_halted = true;
+                            break;
+                        }
                     }
                 }
-                PendingLink::Overflow => {
-                    self.budget.note_text_overflow();
-                    self.capture_disabled = true;
-                    return;
-                }
             }
+        }
+        if *drain_halted {
+            slots.clear();
+            *staged_ready_bytes = 0;
         }
     }
 
     fn stop_when_settled(&self) -> bool {
         self.capture_disabled
-            && self.open_anchor.is_none()
+            && self.open_anchors.is_empty()
             && !matches!(self.doc_base, DocBase::Unseen)
     }
 }
@@ -545,19 +891,19 @@ fn build_area_record(tag: &Tag, href: &str, remaining_text_bytes: usize) -> Area
         }
         None => String::new(),
     };
-    let record = LinkRecord {
+    let draft = LinkDraft {
         tag: "area",
-        text,
+        text: LinkText::Owned(text),
         href: href_capped,
         rel,
         title,
         href_truncated: href_cut,
         field_truncated: href_cut || rel_cut || title_cut,
     };
-    if record_text_bytes(&record) > remaining_text_bytes {
+    if draft.record_text_bytes("") > remaining_text_bytes {
         AreaRecord::Overflow
     } else {
-        AreaRecord::Record(record)
+        AreaRecord::Record(draft)
     }
 }
 
@@ -576,7 +922,8 @@ impl LinksTokenSink {
 
     fn finish(self, caller_base: Option<&Url>) -> HtmlLinksResult {
         let mut state = self.state.into_inner();
-        state.close_open_anchor();
+        state.close_all_open_anchors();
+        state.drain_links();
         let LinkScanState {
             doc_base,
             mut budget,
@@ -650,7 +997,7 @@ impl TokenSink for LinksTokenSink {
     }
 
     fn end(&self) {
-        self.state.borrow_mut().close_open_anchor();
+        self.state.borrow_mut().close_all_open_anchors();
     }
 }
 
