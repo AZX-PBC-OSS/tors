@@ -2602,6 +2602,7 @@ dependencies = [
  "tors-core",
  "twox-hash",
  "unicode-segmentation",
+ "url",
 ]
 
 [[package]]

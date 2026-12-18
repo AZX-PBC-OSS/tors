@@ -28,6 +28,14 @@
 - Streaming ``html_title`` decoding: a 24 MiB windows-1252 page whose title
   closes in its first hundred bytes answers without transcoding the body, so
   the child's peak-RSS growth stays far below the document's decoded size.
+- Streaming ``html_links`` decoding: a 24 MiB windows-1252 page whose body sits
+  in a raw-text script answers one late link without eagerly transcoding the
+  body on either the path or data lane, so incremental peak-RSS growth stays
+  below the decoded expansion.
+- Bounded ``html_extract(..., main_content=True)``: adversarial prefix
+  amplification and element-flood inputs are refused by the zero-DOM preflight
+  before any DOM allocation with small peak RSS, while a 4 MiB realistic
+  article completes inside a bounded peak-RSS ceiling.
 - The ``.msg`` geometry read policy: an OLE container under ``format=None``
   meters at the 32 MiB engine ceiling (never the PDF lane's 512 MiB
   backstop), while an explicit ``format="msg"`` answers the single-flow
@@ -1689,6 +1697,225 @@ class TestHtmlLinksNestedAreaStaysBounded:
             f"queueing areas inside an anchor retained {nested_growth} KiB versus "
             f"{standalone_growth} KiB when the same entries were admitted immediately: "
             "the deferred entries did not share the cumulative text budget"
+        )
+
+
+_HTML_LINKS_TRANSCODE_RSS_DELTA_CAPS_KIB: dict[str, int] = {
+    "data": 16 * 1024,
+    "path": 40 * 1024,
+}
+
+_HTML_LINKS_TRANSCODE_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+from tors_documents import html_links
+
+lane, path = sys.argv[1], sys.argv[2]
+if lane == "data":
+    # The caller's buffer is materialized before the window: the bound is what
+    # the call adds on top of bytes the caller already holds.
+    with open(path, "rb") as handle:
+        call = {"data": handle.read()}
+else:
+    call = {"path": path}
+before_kib, _ = _peak_kib()
+result = html_links(**call)
+after_kib, source = _peak_kib()
+assert [(link.tag, link.href, link.text) for link in result.links] == [
+    ("a", "/late", "late")
+], result.links
+print(
+    f"links_ok=1 before={before_kib} after={after_kib} "
+    f"delta={after_kib - before_kib} kB source={source}"
+)
+"""
+)
+
+
+def _write_legacy_script_page(path: Path) -> None:
+    with path.open("wb") as handle:
+        handle.write(
+            b'<html><head><meta charset="windows-1252"><title>Legacy</title></head>'
+            b"<body><script>"
+        )
+        chunk = b"\xe9" * (1024 * 1024)
+        for _ in range(24):
+            handle.write(chunk)
+        handle.write(b'</script><a href="/late">late</a></body></html>')
+
+
+def _parse_delta_kib_report(report: str, marker: str) -> tuple[int, str]:
+    """Parse ``<marker>=1 ... delta=<n> kB source=<src>`` from a child."""
+    found = re.search(
+        rf"{re.escape(marker)}=1 before=\d+ after=\d+ delta=(-?\d+) kB source=(\w+)",
+        report,
+    )
+    assert found, f"the child did not report its {marker} outcome and peak RSS:\n{report}"
+    return int(found.group(1)), found.group(2)
+
+
+class TestHtmlLinksTranscodeStaysBounded:
+    """``html_links`` decodes bounded 8 KiB windows while scanning, so a large
+    legacy-encoded body in an ignored raw-text script is never transcoded into
+    one 48 MiB UTF-8 buffer before the late link is reached."""
+
+    @pytest.mark.parametrize("lane", ["path", "data"], ids=["path", "data"])
+    def test_a_legacy_script_body_never_transcodes_eagerly(
+        self, tmp_path: Path, lane: str
+    ) -> None:
+        path = tmp_path / "large_legacy.html"
+        _write_legacy_script_page(path)
+        assert path.stat().st_size > 24 * 1024 * 1024, "the fixture lost its bulk"
+
+        done = _run_subprocess(_HTML_LINKS_TRANSCODE_CHILD, lane, str(path), timeout=60.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"html_links child died by signal:\n{report}"
+        assert done.returncode == 0, f"html_links child failed:\n{report}"
+
+        delta_kib, source = _parse_delta_kib_report(done.stdout, "links_ok")
+        peak_rss.skip_unmeasurable_peak(source)
+        cap_kib = _HTML_LINKS_TRANSCODE_RSS_DELTA_CAPS_KIB[lane]
+        assert delta_kib < cap_kib, (
+            f"html_links ({lane}=) grew VmHWM by {delta_kib} KiB on a 24 MiB "
+            f"windows-1252 page whose body sits in a script (cap {cap_kib} KiB): "
+            f"the body was transcoded eagerly:\n{report}"
+        )
+
+
+# --- bounded html_extract main-content resource use --------------------------
+
+# A 4 MiB realistic article measured ~80 MiB total peak RSS on this tree
+# (main_content=False baseline ~67 MiB): 256 MiB leaves allocator headroom and
+# still catches a DOM or Markdown blowup.
+_HTML_MAIN_CONTENT_REFUSAL_RSS_DELTA_CAP_KIB = 64 * 1024
+_HTML_MAIN_CONTENT_REALISTIC_RSS_DELTA_CAP_KIB = 256 * 1024
+
+_HTML_MAIN_CONTENT_REFUSAL_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+from tors_documents import html_extract
+
+path, expected = sys.argv[1], sys.argv[2]
+before_kib, _ = _peak_kib()
+try:
+    html_extract(path=path, main_content=True)
+except ValueError as err:
+    message = str(err)
+    assert expected in message, message
+    assert "preflight refused" in message, message
+    after_kib, source = _peak_kib()
+    print(
+        f"refused=1 before={before_kib} after={after_kib} "
+        f"delta={after_kib - before_kib} kB source={source}"
+    )
+else:
+    raise SystemExit(f"expected a preflight refusal containing {expected!r}")
+"""
+)
+
+_HTML_MAIN_CONTENT_REALISTIC_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+from tors_documents import html_extract
+
+path = sys.argv[1]
+before_kib, _ = _peak_kib()
+result = html_extract(path=path, main_content=True)
+after_kib, source = _peak_kib()
+assert result.title == "Harbor Report", result.title
+assert "Harbor report paragraph" in result.markdown
+assert "Sidebar text" not in result.markdown
+assert "Footer" not in result.markdown
+print(
+    f"harbor_ok=1 before={before_kib} after={after_kib} "
+    f"delta={after_kib - before_kib} kB source={source}"
+)
+"""
+)
+
+
+def _write_realistic_main_content_page(path: Path, target_bytes: int) -> None:
+    prefix = (
+        b'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+        b"<title>Harbor Report</title></head><body><header><nav>"
+        b'<a href="/">Home</a><a href="/news">News</a></nav></header>'
+        b"<aside><h2>Related</h2><p>Sidebar text</p></aside>"
+        b"<main><article><h1>Harbor Report</h1>"
+    )
+    unit = (
+        b"<p>Harbor report paragraph describing inspection readings and "
+        b'<a href="/detail">field notes</a> across the east span.</p>'
+        b"<ul><li>North tower nominal</li><li>South tower nominal</li></ul>"
+    )
+    suffix = b"</article></main><footer><p>Footer</p></footer></body></html>"
+    reps = max(1, (target_bytes - len(prefix) - len(suffix)) // len(unit))
+    with path.open("wb") as handle:
+        handle.write(prefix)
+        for _ in range(reps):
+            handle.write(unit)
+        handle.write(suffix)
+
+
+class TestHtmlMainContentStaysBounded:
+    """The zero-DOM preflight refuses adversarial amplification before
+    ``legible`` allocates a DOM, and a realistic multi-megabyte article stays
+    inside a bounded peak-RSS delta."""
+
+    @pytest.mark.parametrize(
+        ("kind", "expected"),
+        [
+            ("prefix-amplification", "prefix amplification ceiling exceeded"),
+            ("element-flood", "element ceiling exceeded"),
+        ],
+        ids=["prefix-amplification", "element-flood"],
+    )
+    def test_adversarial_preflight_refusal_stays_memory_bounded(
+        self, tmp_path: Path, kind: str, expected: str
+    ) -> None:
+        path = tmp_path / f"{kind}.html"
+        if kind == "prefix-amplification":
+            path.write_bytes(b"<blockquote>" * 32 + b"\n" * 1_048_577)
+        else:
+            path.write_bytes(b"<p>" * 200_001)
+
+        done = _run_subprocess(
+            _HTML_MAIN_CONTENT_REFUSAL_CHILD, str(path), expected, timeout=60.0
+        )
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, (
+            f"html_extract main_content child died by signal:\n{report}"
+        )
+        assert done.returncode == 0, f"html_extract main_content child failed:\n{report}"
+
+        delta_kib, source = _parse_delta_kib_report(done.stdout, "refused")
+        peak_rss.skip_unmeasurable_peak(source)
+        assert delta_kib < _HTML_MAIN_CONTENT_REFUSAL_RSS_DELTA_CAP_KIB, (
+            f"{kind} preflight refusal grew VmHWM by {delta_kib} KiB "
+            f"(cap {_HTML_MAIN_CONTENT_REFUSAL_RSS_DELTA_CAP_KIB} KiB): the "
+            "adversarial input reached the DOM or an eager Markdown build:\n"
+            f"{report}"
+        )
+
+    def test_a_realistic_article_stays_memory_bounded(self, tmp_path: Path) -> None:
+        path = tmp_path / "realistic_article.html"
+        _write_realistic_main_content_page(path, 4 * 1024 * 1024)
+
+        done = _run_subprocess(_HTML_MAIN_CONTENT_REALISTIC_CHILD, str(path), timeout=120.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, (
+            f"html_extract main_content child died by signal:\n{report}"
+        )
+        assert done.returncode == 0, f"html_extract main_content child failed:\n{report}"
+
+        delta_kib, source = _parse_delta_kib_report(done.stdout, "harbor_ok")
+        peak_rss.skip_unmeasurable_peak(source)
+        assert delta_kib < _HTML_MAIN_CONTENT_REALISTIC_RSS_DELTA_CAP_KIB, (
+            f"the 4 MiB realistic main-content extraction grew VmHWM by "
+            f"{delta_kib} KiB (cap {_HTML_MAIN_CONTENT_REALISTIC_RSS_DELTA_CAP_KIB} "
+            f"KiB):\n{report}"
         )
 
 

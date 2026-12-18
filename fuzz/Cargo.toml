@@ -65,6 +65,11 @@ base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # feature is a cfg flag only (no package, no new lock entry) and unification
 # just makes every serde_json parse in this fuzz-only build correctly rounded.
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+# The html_links target's independent URL oracle: the same crate (and version)
+# production resolves with, hand-synced to the root `url` pin like the oracle
+# deps above, so the fuzz check parses every emitted `resolved_href` with a real
+# WHATWG parser instead of trusting the code under test's own answer.
+url = "2.5.9"
 
 [dependencies.tors]
 # The crates.io package is `tors-core` (the plain `tors` name is an unrelated,
@@ -540,6 +545,20 @@ bench = false
 [[bin]]
 name = "page_furniture"
 path = "fuzz_targets/page_furniture.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html_links"
+path = "fuzz_targets/html_links.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html_main_content"
+path = "fuzz_targets/html_main_content.rs"
 test = false
 doc = false
 bench = false
