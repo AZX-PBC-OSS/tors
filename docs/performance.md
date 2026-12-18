@@ -319,6 +319,13 @@ bookkeeping or levels it never reaches. Measured on 12 MiB of prose
   790 ms and +1,560 MiB), and between the dedup and the lazy levels a
   single-chunk budget over 6 MiB still spent ~176 ms building levels that
   supplied zero cuts.
+- `chunk_markdown` streams top-level Markdown blocks directly into the packer
+  without materializing an intermediate block vector, emits chunks into a
+  single vector with interned section paths, keeps codepoint offsets directly
+  on the Python path (avoiding a codepoint-to-byte-to-codepoint round-trip),
+  and caches ASCII classification and UAX #29 segmentation lazily for the
+  active prose block, so high overlap (`overlap = max_chars - 1`) stays
+  `O(N + C)` instead of copying chunk text.
 - The unconditional `Vec<char>` + grapheme-boundary `HashSet` the chunkers
   used to build up front is gone, replaced by a lazily-built
   one-bit-per-codepoint bitmap (two SIMD scans on pure-ASCII text), and
@@ -436,23 +443,23 @@ most of them still do it in one uninterrupted pass: `sentence_bounds` (the
 sparser list returns' measured stand-in at 170,037 sentences over the same
 12 MiB prose, ~1/22nd the word segment count), `find_patterns` (worst gaps
 171.0-174.7 ms of 214-224 ms walls at 1.28M matches, ratio 0.76-0.80),
-`diff_opcodes`, and the chunking family's list APIs. The `_iter` twins
+`diff_opcodes`, and most of the chunking family's list APIs. The `_iter` twins
 (`word_bounds_iter`, `find_patterns_iter`, `chunk_text_iter`, and friends)
 exist for the retention that costs: the same sequence, streamed, each
 `__next__` holding the GIL for one tuple without retaining a Python tuple list.
 
-`word_bounds` and `grapheme_bounds` share the chunked marshalling instead:
-large lists are built in chunks that periodically release the GIL (roughly
-every 7 ms), keeping a concurrent event loop responsive while the list is
-constructed (pinned in `tests/test_gil_release.py`). The O(spans) tuple
+`word_bounds`, `grapheme_bounds`, and `chunk_markdown` share the chunked
+marshalling instead: large lists are built in chunks that periodically release
+the GIL (roughly every 7 ms), keeping a concurrent event loop responsive while
+the list is constructed (pinned in `tests/test_gil_release.py`). The O(spans) tuple
 construction itself does not get cheaper (`word_bounds` on 12 MiB of prose
 still produces 3.67M spans), and one GIL-held cost remains that no chunking
 can spread, belonging to the caller rather than the call: CPython frees a
 dropped multi-million-span list in a single GIL-held pass whichever thread
-drops it. When teardown pauses or peak memory matter, use the `_iter` twin,
-which never builds the list. The iterator computes the native bounds vector
-eagerly at construction in one GIL-released pass and keeps it at 16 bytes
-per span, avoiding the list API's Python tuple memory and list
+drops it. When teardown pauses or peak memory matter for the bounds reporters,
+use their `_iter` twin, which never builds the list. The iterator computes the
+native bounds vector eagerly at construction in one GIL-released pass and keeps
+it at 16 bytes per span, avoiding the list API's Python tuple memory and list
 construction. An arbitrary chunk boundary is not a fresh UAX #29 text
 start; resuming there would require lookback context.
 

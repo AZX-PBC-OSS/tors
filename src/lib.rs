@@ -613,6 +613,8 @@ pub mod chunk_hierarchical_impl;
 #[cfg(feature = "full")]
 pub mod chunk_impl;
 #[cfg(feature = "full")]
+pub mod chunk_markdown_impl;
+#[cfg(feature = "full")]
 pub mod chunk_quality_impl;
 #[cfg(feature = "full")]
 pub mod decode_impl;
@@ -657,6 +659,10 @@ pub mod json_schema_impl;
 pub mod json_valid_impl;
 #[cfg(feature = "full")]
 pub mod lsh_impl;
+// The shared top-level Markdown block grammar behind `chunk_markdown_impl` and
+// `chunk_hierarchical_impl`'s heading level: crate-private, no Python surface.
+#[cfg(feature = "full")]
+pub(crate) mod markdown_blocks_impl;
 #[cfg(feature = "full")]
 pub mod merkle_impl;
 #[cfg(feature = "full")]
@@ -1093,6 +1099,7 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(chunk_by_lines, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_by_lines_iter, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_hierarchical, m)?)?;
+    m.add_function(wrap_pyfunction!(chunk_markdown, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_to_budget, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_to_offsets, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_overlap_cost, m)?)?;

@@ -211,6 +211,16 @@ class ChunkQuality(TypedDict):
     cohesion: float
 
 
+# `chunk_markdown`'s shape, offset-only: `start` and `end` are Python str
+# index (codepoint) offsets with `text[start:end]` the verbatim chunk, and
+# `section_path` is the enclosing ATX heading titles outermost first (`()` for
+# preamble content). There is no `text` key.
+class MarkdownChunk(TypedDict):
+    start: int
+    end: int
+    section_path: tuple[str, ...]
+
+
 # One `grounding_report` sentence entry, all six keys present every time:
 # the UAX #29 sentence's exact bounds (`text[start:end]` is `text`),
 # `best_source` the index of the best-aligning source (`None` when there are

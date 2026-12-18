@@ -220,12 +220,12 @@ When reporting, include:
 - **Memory safety** in the Rust extension, especially anything reachable from
   untrusted Python-side input (`tors`'s functions take arbitrary `str`/`bytes`).
   Known upstream complexity limitation: sentence-segmentation entry points
-  (`sentence_bounds`, `sentence_bounds_iter`, `sentence_count`, and
+  (`sentence_bounds`, `sentence_bounds_iter`, `sentence_count`,
   `boundary="sentence"` on `truncate_to_bounds` / `truncate_to_bytes` /
-  `truncate_suffix_to_bounds`)
-  delegate to `unicode-segmentation`, inheriting its upstream UAX #29 SB8
-  quadratic scan on pathological long `Close`/`Sp` runs after `.` / `ATerm`;
-  bound untrusted input sizes before calling sentence segmentation.
+  `truncate_suffix_to_bounds`, and `chunk_markdown`'s oversized-prose splitting)
+  delegate to `unicode-segmentation` (pinned at 1.14.0), inheriting its upstream
+  UAX #29 SB8 quadratic scan on pathological long `Close`/`Sp` runs after `.` /
+  `ATerm`; bound untrusted input sizes before calling sentence segmentation.
 - **Native parsing of untrusted documents**: `tors.documents` hands four native
   third-party engines (`pdf_oxide`, `anydoc`, `office_oxide`,
   `html-to-markdown-rs`) document bytes a caller cannot trust, parses

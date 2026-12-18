@@ -34,6 +34,7 @@ from tors._tors import (
     chunk_by_words_iter,
     chunk_cdc,
     chunk_hierarchical,
+    chunk_markdown,
     chunk_overlap_cost,
     chunk_quality,
     chunk_text,
@@ -221,6 +222,9 @@ from tors._types import (
     LogRulePreset as LogRulePreset,
 )
 from tors._types import (
+    MarkdownChunk as MarkdownChunk,
+)
+from tors._types import (
     PiiRuleName as PiiRuleName,
 )
 from tors._types import (
@@ -329,6 +333,7 @@ __all__ = [
     "chunk_by_words_iter",
     "chunk_cdc",
     "chunk_hierarchical",
+    "chunk_markdown",
     "chunk_overlap_cost",
     "chunk_quality",
     "chunk_text",

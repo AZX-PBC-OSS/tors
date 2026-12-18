@@ -17,8 +17,9 @@ string. So the module's surface is the large-input functions, where
 the thread-hop cost is reliably negligible: the chunking family
 (``chunk_text``, ``chunk_by_words``, ``chunk_by_sentences``,
 ``chunk_by_paragraphs``, ``chunk_by_lines``, ``chunk_cdc``,
-``chunk_hierarchical``, ``chunk_to_budget``, ``chunk_to_offsets``,
-``chunk_quality``), the retrieval/scoring and fusion primitives
+``chunk_hierarchical``, ``chunk_markdown``, ``chunk_to_budget``,
+``chunk_to_offsets``, ``chunk_quality``), the retrieval/scoring and
+fusion primitives
 (``tf_idf``, ``bm25_rank``, ``rank_fuse``, ``score_fuse``,
 ``ndcg_at_k``, ``mrr``, ``recall_at_k``, ``precision_at_k``), the diff
 engine (``diff_opcodes``, ``diff_opcodes_lines``), the batch pipeline
@@ -136,7 +137,8 @@ __all__: list[str] = []
 # The curated large-input subset, named explicitly rather than inferred
 # from tors.__all__ by exclusion (see the module docstring for why the
 # rest of tors intentionally has no async twin): the chunking family
-# (including chunk_quality), the retrieval/scoring and fusion primitives
+# (including chunk_markdown and chunk_quality), the retrieval/scoring and
+# fusion primitives
 # (tf_idf, bm25_rank, rank_fuse, score_fuse, ndcg_at_k, mrr, recall_at_k,
 # precision_at_k), the diff engine, the batch pipeline, the object
 # canonicalization and content-addressing pair (canonical_json_jcs/
@@ -185,6 +187,7 @@ _WRAPPED = (
     "chunk_by_words",
     "chunk_cdc",
     "chunk_hierarchical",
+    "chunk_markdown",
     "chunk_quality",
     "chunk_text",
     # chunk_to_budget is the one wrapped function with a Python callable

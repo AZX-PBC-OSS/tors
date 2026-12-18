@@ -8463,7 +8463,7 @@ deliberately ATX-only for v1, verified against the markdown the
 markdown renderer writes `"#".repeat(level) + " "`, and
 html-to-markdown-rs's `HeadingStyle::default()` is `Atx` — so setext
 underlines (`===`/`---` runs under a paragraph line) are excluded, as are
-every line that is not shaped `1-3 spaces, 1-6 '#', space/tab/EOL`:
+every line that is not shaped `0-3 spaces, 1-6 '#', space/tab/EOL`:
 `#no-space`, a 7-hash run, an escaped `\#`, a blockquote's `> # x`, a
 list item's `- # x`, 4-space indented code, and any mid-line hash are
 ordinary content, and a heading-shaped line inside a fenced code block
@@ -8680,6 +8680,114 @@ tors.chunk_hierarchical(md, 10_000)
 #     paragraph/sentence/word levels (budget > heading > paragraph > ...).
 tors.chunk_hierarchical(md, 10_000, ["heading", None]) == tors.chunk_hierarchical(md, 10_000)
 # True: the "heading" sentinel + splice is the default hierarchy spelled out.
+```
+
+## `tors.chunk_markdown`
+
+```python
+def chunk_markdown(
+    text: str,
+    max_chars: int,
+    *,
+    overlap: int = 0,
+) -> list[MarkdownChunk]: ...
+```
+
+**Async**: `await tors.aio.chunk_markdown(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
+
+Section-aware top-level Markdown chunking into offset-only `MarkdownChunk`
+dicts. Each chunk stays at or below `max_chars` Unicode codepoints (with
+`overlap` also measured in codepoints), except for the two single-unit
+exceptions documented below. Each dict is
+`{"start": int, "end": int, "section_path": tuple[str, ...]}`: `start` and
+`end` are Python `str` index (codepoint) offsets whose slice
+`text[start:end]` is the verbatim chunk, and `section_path` is the enclosing
+ATX heading titles outermost first (`()` for preamble content before the first
+heading). There is no `text` key, so time and memory stay `O(N + C)` even under
+high overlap (`overlap = max_chars - 1`), where copying chunk text would be
+quadratic. Every chunk satisfies `0 <= start < end <= len(text)`, and starts
+and ends strictly advance. `MarkdownChunk` is a `TypedDict` re-exported from
+`tors` for typing; it is type-only and is not listed in `tors.__all__`.
+
+The block grammar is a top-level 0 to 3-space CommonMark and GFM subset:
+
+- ATX headings (0 to 3 leading spaces, 1 to 6 `#` followed by a space, tab,
+  or end of line) build the section path. Optional closing `#` runs are
+  stripped when CommonMark allows them, and raw inline Markdown is preserved
+  verbatim in the title. Empty headings (`##`, `## ###`) close open headings at
+  the same or deeper level without pushing `""` onto `section_path`. Setext
+  headings are not recognized.
+- Fenced code blocks (backtick or tilde fences) and GFM pipe tables are atomic
+  blocks. An unclosed fence runs through EOF as one code block; a table
+  requires a header row, a matching pipe-separated alignment delimiter row, and
+  contiguous body rows.
+- Blockquotes (`> `) and 4-space indents stay prose; list markers cannot open
+  fences, while 0 to 3-space continuation fences and 0 to 3-space GFM pipe
+  header+delimiter pairs (including `- | a |` followed by `- | - |`) are
+  treated as atomic blocks.
+- Prose is a run of contiguous non-blank lines that are not headings, fences,
+  or tables. Blank-line separators between blocks are trimmed from chunk
+  edges. When oversized prose follows a heading, the heading rides with its
+  opening sentence or word prefix if that prefix fits the remaining budget;
+  heading-only sections emit heading-only chunks, and duplicate sibling
+  headings stay distinct sections that never share overlap.
+
+Oversized prose splits at UAX #29 sentence boundaries first, then word
+boundaries, then whole grapheme clusters. Overlap is word-aligned, confined to
+one section, never repeats an atomic block or heading line, declines after an
+oversized predecessor or when it would stall, land inside its predecessor, or
+push a multi-codepoint grapheme cluster past `max_chars`, and keeps strict
+forward progress at `overlap = max_chars - 1`.
+
+Single-unit budget exceptions: a fenced code block or GFM pipe table wider than
+`max_chars` is emitted alone as one oversized chunk so structure is never cut,
+and a single grapheme cluster wider than `max_chars` is likewise kept whole.
+Callers that need a tighter character ceiling can post-split oversized atomic
+blocks with `chunk_text` (which still preserves a single grapheme cluster wider
+than its budget).
+
+`max_chars` and `overlap` follow the shared `__index__` protocol (`bool` raises
+`TypeError`, `int`-like `__index__` values are accepted, and out-of-range values
+raise `ValueError`), validated before the empty-text return: `max_chars < 1`
+raises `ValueError` starting with `"max_chars must be >= 1"`, `overlap < 0`
+raises `ValueError` starting with `"overlap must be >= 0"`, and
+`overlap >= max_chars` raises `ValueError` starting with
+`"overlap must be < max_chars"`. Empty or whitespace-only text (using Unicode
+`White_Space`, where `U+001C-U+001F` count as content, matching
+`chunk_by_lines`) returns `[]` after validation. A lone surrogate in `text`
+raises `UnicodeEncodeError` before budget validation, matching the strict UTF-8
+text surfaces.
+
+GIL model: streaming block scanning and packing run under one `py.detach`
+directly in codepoint units; the return marshalling builds offset-only dicts
+with interned keys, one cached Python string per distinct heading title, and
+one cached tuple per section path, and yields the GIL at most once per ~7 ms
+(sampled at 4,096-item boundaries) so high-chunk-count calls (`max_chars=1`
+over a large Markdown document) do not starve a co-resident event loop.
+
+Complexity is linear in the input document for the block scan and packing.
+Oversized prose splitting delegates to `sentence_bounds` and `word_bounds`, so
+it inherits the note `chunk_text` and `chunk_hierarchical` carry: linear on
+normal prose, with `unicode-segmentation` 1.14.0's upstream UAX #29 SB8
+quadratic scan on pathological long `Close`/`Sp` runs after `.` / `ATerm`;
+bound untrusted input sizes before calling.
+
+```python
+md = "# Guide\n\nIntro paragraph.\n\n## Setup\n\nInstall the package."
+chunks = tors.chunk_markdown(md, 40)
+# [{'start': 0, 'end': 25, 'section_path': ('Guide',)},
+#  {'start': 27, 'end': 57, 'section_path': ('Guide', 'Setup')}]
+
+[md[c["start"]:c["end"]] for c in chunks]
+# ['# Guide\n\nIntro paragraph.', '## Setup\n\nInstall the package.']
+
+tors.chunk_markdown("alpha beta gamma delta epsilon zeta", 18, overlap=6)
+# [{'start': 0, 'end': 17, 'section_path': ()},
+#  {'start': 11, 'end': 23, 'section_path': ()},
+#  {'start': 17, 'end': 35, 'section_path': ()}]
+
+await tors.aio.chunk_markdown(md, 40)
+# same chunks as tors.chunk_markdown(md, 40)
 ```
 
 ## `tors.chunk_to_budget` / `tors.chunk_to_offsets`

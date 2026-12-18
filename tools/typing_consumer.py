@@ -130,6 +130,25 @@ hierarchy: list[tuple[int, int]] = tors.chunk_hierarchical(
 )
 assert hierarchy == [(0, 46), (50, 125), (129, 189)]
 
+markdown_source = "# Title\n\nIntro paragraph.\n\n## Notes\n\n- item"
+markdown_chunks: list[tors.MarkdownChunk] = tors.chunk_markdown(markdown_source, 80)
+assert markdown_chunks
+first_markdown_chunk: tors.MarkdownChunk = markdown_chunks[0]
+markdown_start: int = first_markdown_chunk["start"]
+markdown_end: int = first_markdown_chunk["end"]
+markdown_path: tuple[str, ...] = first_markdown_chunk["section_path"]
+assert markdown_source[markdown_start:markdown_end] == "# Title\n\nIntro paragraph."
+assert markdown_path == ("Title",)
+
+
+async def _consume_chunk_markdown_aio() -> list[tors.MarkdownChunk]:
+    return await tors.aio.chunk_markdown(markdown_source, 80, overlap=4)
+
+
+assert asyncio.run(_consume_chunk_markdown_aio()) == tors.chunk_markdown(
+    markdown_source, 80, overlap=4
+)
+
 scrubbed: str = tors.scrub_log_text("postgres://u:pw@h/db")
 assert "***" in scrubbed
 

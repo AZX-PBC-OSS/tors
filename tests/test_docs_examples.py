@@ -15,6 +15,7 @@ commit.
 
 from __future__ import annotations
 
+import asyncio
 import binascii
 import time
 import uuid as stdlib_uuid
@@ -22,6 +23,7 @@ import uuid as stdlib_uuid
 import pytest
 
 import tors
+import tors.aio
 from documents import ENGINES_DIR, pdf_from_objects, pdf_page_objects
 
 
@@ -2635,6 +2637,37 @@ class TestChunkQualityExamples:
         # The degenerate pin: no chunks, nothing crossed, nothing to
         # average.
         assert tors.chunk_quality([], text) == {"integrity": 1.0, "cohesion": 0.0}
+
+
+class TestChunkMarkdownExamples:
+    """docs/api.md's chunk_markdown section, pinned literal by literal."""
+
+    def test_chunk_markdown_examples(self) -> None:
+        md = "# Guide\n\nIntro paragraph.\n\n## Setup\n\nInstall the package."
+        chunks = tors.chunk_markdown(md, 40)
+        assert chunks == [
+            {"start": 0, "end": 25, "section_path": ("Guide",)},
+            {"start": 27, "end": 57, "section_path": ("Guide", "Setup")},
+        ]
+        assert [md[chunk["start"] : chunk["end"]] for chunk in chunks] == [
+            "# Guide\n\nIntro paragraph.",
+            "## Setup\n\nInstall the package.",
+        ]
+        overlap_text = "alpha beta gamma delta epsilon zeta"
+        assert tors.chunk_markdown(overlap_text, 18, overlap=6) == [
+            {"start": 0, "end": 17, "section_path": ()},
+            {"start": 11, "end": 23, "section_path": ()},
+            {"start": 17, "end": 35, "section_path": ()},
+        ]
+
+    def test_async_chunk_markdown_example(self) -> None:
+        md = "# Guide\n\nIntro paragraph.\n\n## Setup\n\nInstall the package."
+        async_chunks = asyncio.run(tors.aio.chunk_markdown(md, 40))
+        assert async_chunks == [
+            {"start": 0, "end": 25, "section_path": ("Guide",)},
+            {"start": 27, "end": 57, "section_path": ("Guide", "Setup")},
+        ]
+        assert async_chunks == tors.chunk_markdown(md, 40)
 
 
 class TestDocumentsGeometryExamples:

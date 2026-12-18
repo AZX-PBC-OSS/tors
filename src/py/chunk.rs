@@ -1,18 +1,20 @@
 use pyo3::exceptions::PyValueError;
+use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyAny, PyDict, PyList, PyString, PyTuple};
 
 use crate::EagerIter;
 use crate::chunk_by_segment_impl;
 use crate::chunk_hierarchical_impl;
 use crate::chunk_impl;
+use crate::chunk_markdown_impl::{self, PythonChunkMarkdown};
 use crate::chunk_quality_impl;
 use crate::parse_boundary;
 use crate::py::_borrow::{
-    MAX_QUALITY_SPANS, bounded_str_list, bounded_str_list_capped, convert_str_arg,
+    MAX_QUALITY_SPANS, bounded_str_list, bounded_str_list_capped, convert_str_arg, extract_index,
     validate_count_overlap,
 };
-use crate::py::eager_iter_class;
+use crate::py::{ChunkedYield, eager_iter_class, new_untracked_list, track_filled_list};
 
 /// `tors.chunk_cdc(data: bytes, *, min_size=4096, avg_size=16384,
 /// max_size=65534) -> list[tuple[int, int]]`: FastCDC 2020 content-defined
@@ -552,6 +554,144 @@ pub fn chunk_hierarchical(
             boundary,
         )
     }))
+}
+
+/// Extract one chunking budget argument through the shared `__index__` protocol
+/// (`bool` rejected, int-likes accepted), then enforce its floor. Values past
+/// `usize::MAX` map to `ValueError`, matching the crate's size-argument
+/// convention.
+fn extract_budget(obj: &Bound<'_, PyAny>, name: &str, minimum: usize) -> PyResult<usize> {
+    let index = extract_index(obj, name)?;
+    if index.lt(minimum)? {
+        // Format the offending value only when it fits an i64: calling
+        // str() on an arbitrarily huge negative int would hit CPython's
+        // integer-string digit limit and replace this diagnostic.
+        let message = match index.extract::<i64>() {
+            Ok(value) => format!("{name} must be >= {minimum}, got {value}"),
+            Err(_) => format!("{name} must be >= {minimum}"),
+        };
+        return Err(PyValueError::new_err(message));
+    }
+    index
+        .extract::<usize>()
+        .map_err(|_| PyValueError::new_err(format!("{name} is out of range")))
+}
+
+fn extract_max_chars(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
+    extract_budget(obj, "max_chars", 1)
+}
+
+fn extract_overlap(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
+    extract_budget(obj, "overlap", 0)
+}
+
+/// Marshal the core's chunks as offset-only dicts: interned keys, one cached
+/// Python string per unique heading title, one cached tuple per section path,
+/// and chunked GIL-yielding fills through the crate's shared cadence.
+fn marshal_chunks(py: Python<'_>, output: PythonChunkMarkdown) -> PyResult<Py<PyList>> {
+    let PythonChunkMarkdown {
+        chunks,
+        titles,
+        section_title_ids,
+    } = output;
+    if chunks.is_empty() {
+        return Ok(PyList::empty(py).unbind());
+    }
+    let list = new_untracked_list(py, chunks.len())?;
+    let start_key = intern!(py, "start");
+    let end_key = intern!(py, "end");
+    let section_path_key = intern!(py, "section_path");
+    let mut cadence = ChunkedYield::over(chunks.len());
+    let mut title_strings: Vec<Option<Py<PyString>>> = titles.iter().map(|_| None).collect();
+    let mut section_tuples: Vec<Option<Py<PyTuple>>> =
+        section_title_ids.iter().map(|_| None).collect();
+    for (index, chunk) in chunks.iter().enumerate() {
+        cadence.at(py, index);
+        let section_id = chunk.section_id;
+        let section_tuple =
+            if let Some(cached) = section_tuples.get(section_id).and_then(Option::as_ref) {
+                cached.clone_ref(py)
+            } else {
+                let title_ids = section_title_ids
+                    .get(section_id)
+                    .expect("every chunk's section id has a title-id path");
+                let mut elements: Vec<Py<PyString>> = Vec::with_capacity(title_ids.len());
+                for &title_id in title_ids.iter() {
+                    let slot = title_strings
+                        .get_mut(title_id)
+                        .expect("every title id indexes the title table");
+                    if slot.is_none() {
+                        let title = titles
+                            .get(title_id)
+                            .expect("every title id has an interned title");
+                        *slot = Some(PyString::new(py, title.as_ref()).unbind());
+                    }
+                    elements.push(
+                        slot.as_ref()
+                            .expect("the title slot was populated above")
+                            .clone_ref(py),
+                    );
+                }
+                let tuple = PyTuple::new(py, elements)?.unbind();
+                *section_tuples
+                    .get_mut(section_id)
+                    .expect("every chunk's section id indexes the tuple table") =
+                    Some(tuple.clone_ref(py));
+                tuple
+            };
+        let dict = PyDict::new(py);
+        dict.set_item(start_key, chunk.start)?;
+        dict.set_item(end_key, chunk.end)?;
+        dict.set_item(section_path_key, &section_tuple)?;
+        list.set_item(index, dict)?;
+    }
+    track_filled_list(&list);
+    Ok(list.unbind())
+}
+
+/// `tors.chunk_markdown(text, max_chars, *, overlap=0) -> list[MarkdownChunk]`:
+/// section-aware Markdown chunking into offset-only `MarkdownChunk` dicts of
+/// at most `max_chars` Unicode codepoints (with `overlap` codepoints of
+/// word-aligned trailing context).
+///
+/// Each dict carries `start` and `end` as Python str index (codepoint) offsets
+/// whose slice `text[start:end]` is the verbatim chunk, plus `section_path` as
+/// the enclosing ATX heading titles outermost first (`()` for preamble
+/// content). Fenced code blocks and GFM pipe tables stay atomic; an atomic
+/// block wider than `max_chars` is emitted alone as one oversized chunk (the
+/// documented single-block budget exception), and a single oversized grapheme
+/// cluster is kept whole. Overlap is word-aligned, confined to one section,
+/// never taken from an atomic block or heading line, and declines whenever it
+/// would stall or pull a chunk past its budget. Empty or whitespace-only text
+/// (using Unicode `White_Space`, where `U+001C-U+001F` count as content,
+/// matching `chunk_by_lines`) returns `[]` after the budget arguments are
+/// validated.
+///
+/// `max_chars` and `overlap` follow the shared `__index__` protocol (`bool`
+/// rejected with `TypeError`); `max_chars < 1`, `overlap < 0`, and
+/// `overlap >= max_chars` raise `ValueError` before any chunking runs.
+///
+/// GIL model: streaming block scanning, block segmentation, and packing run
+/// under one `py.detach` directly in codepoint units; the return marshalling
+/// yields the GIL at most once per ~7 ms (sampled at 4,096-item boundaries)
+/// and builds each offset-only dict with interned keys and cached per-title
+/// strings and per-section path tuples.
+#[pyfunction(signature = (text, max_chars, *, overlap = 0))]
+pub fn chunk_markdown(
+    py: Python<'_>,
+    text: &str,
+    #[pyo3(from_py_with = extract_max_chars)] max_chars: usize,
+    #[pyo3(from_py_with = extract_overlap)] overlap: usize,
+) -> PyResult<Py<PyList>> {
+    if overlap >= max_chars {
+        return Err(PyValueError::new_err(format!(
+            "overlap must be < max_chars, got overlap={overlap}, max_chars={max_chars}"
+        )));
+    }
+    let output = py
+        .detach(|| chunk_markdown_impl::chunk_markdown_for_python(text, max_chars, overlap))
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    marshal_chunks(py, output)
 }
 
 /// `tors.chunk_by_lines(text, lines_per_chunk, *, overlap=0)`:

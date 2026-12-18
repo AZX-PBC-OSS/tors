@@ -276,6 +276,192 @@ class TestChunkHierarchicalSeparatorScaling:
         )
 
 
+# --- chunk_markdown: cached section paths and adversarial Markdown shapes ----------
+
+
+def _unclosed_fence_document(size_bytes: int) -> str:
+    line = "code line with words and symbols 1234567890\n"
+    return "```python\n" + line * max(1, size_bytes // len(line))
+
+
+def _pathological_pipe_document(repeats: int) -> str:
+    unit = "| alpha | beta \\| gamma | delta |\n| --- | :---: |\n"
+    return unit * repeats
+
+
+def _heading_churn_document(repeats: int) -> str:
+    unit = (
+        "# H1\nbody one\n## H2\nbody two\n### H3\nbody three\n"
+        "#### H4\nbody four\n##### H5\nbody five\n###### H6\nbody six\n"
+    )
+    return unit * repeats
+
+
+def _huge_gfm_table_document(rows: int) -> str:
+    header = "| name | value | notes |\n| :--- | ---: | :---: |\n"
+    row = "| alpha | 12345 | some cell text here |\n"
+    return header + row * rows
+
+
+def _giant_single_word_lines_document(size_bytes: int, lines: int = 8) -> str:
+    word = "a" * max(1, size_bytes // lines)
+    return "\n\n".join(word for _ in range(lines)) + "\n"
+
+
+def _high_overlap_document(words: int) -> str:
+    unit = "aaaa bbb ccc ddd "
+    return (unit * max(1, words // 4)).strip() + "\n"
+
+
+def _unicode_markdown_document(repeats: int) -> str:
+    blocks = [
+        f"# Séction 😀 {index}\n\n"
+        "Café e\u0301clair 0\u0e33 漢字テスト! "
+        "👨\u200d👩\u200d👧\u200d👦 alpha beta gamma delta. "
+        "Epsilon zeta eta theta.\n\n"
+        for index in range(repeats)
+    ]
+    return "".join(blocks)
+
+
+class TestChunkMarkdownScaling:
+    @pytest.mark.timing
+    def test_chunk_markdown_long_ancestor_titles_stay_linear(self) -> None:
+        """Building a section path must reuse ancestor title ids, not rehash
+        the ancestor's full text for every child section."""
+
+        def document(title_len: int, children: int) -> str:
+            return f"# {'a' * title_len}\n" + "".join(
+                f"## child {index}\nbody\n" for index in range(children)
+            )
+
+        small_text = document(8_000, 500)
+        large_text = document(32_000, 2_000)
+        _assert_linear_pair(
+            lambda: tors.chunk_markdown(small_text, 1_000),
+            lambda: tors.chunk_markdown(large_text, 1_000),
+            factor=4,
+            label="the long-ancestor section-path pin",
+        )
+
+    @pytest.mark.timing
+    def test_chunk_markdown_unclosed_fences_stay_linear(self) -> None:
+        """An unclosed fence runs through EOF as one atomic block: the fence
+        state machine scans its body once. Measured 4 -> 16 MiB: 1.1 -> 4.3ms
+        (ratio 4.0); a per-line rescan or backtracking shows up as a superlinear
+        ratio."""
+        small_text = _unclosed_fence_document(4 * _MIB)
+        large_text = _unclosed_fence_document(16 * _MIB)
+        _assert_linear_pair(
+            lambda: tors.chunk_markdown(small_text, 200),
+            lambda: tors.chunk_markdown(large_text, 200),
+            factor=4,
+            label="the unclosed-fence pin",
+        )
+
+    @pytest.mark.timing
+    def test_chunk_markdown_pathological_pipes_stay_linear(self) -> None:
+        """Escaped pipes in header rows that fail the delimiter column match:
+        the table recognizer rejects each candidate without backtracking.
+        Measured 10k -> 40k pairs: 5.0 -> 24.1ms (ratio 4.8)."""
+        small_text = _pathological_pipe_document(10_000)
+        large_text = _pathological_pipe_document(40_000)
+        _assert_linear_pair(
+            lambda: tors.chunk_markdown(small_text, 400),
+            lambda: tors.chunk_markdown(large_text, 400),
+            factor=4,
+            label="the pathological-pipe pin",
+        )
+
+    @pytest.mark.timing
+    def test_chunk_markdown_h1_to_h6_heading_churn_stays_linear(self) -> None:
+        """Repeated H1 through H6 transitions push and pop the heading stack on
+        every block. Measured 2,500 -> 10,000 groups: 3.9 -> 17.9ms (ratio
+        4.6)."""
+        small_text = _heading_churn_document(2_500)
+        large_text = _heading_churn_document(10_000)
+        _assert_linear_pair(
+            lambda: tors.chunk_markdown(small_text, 200),
+            lambda: tors.chunk_markdown(large_text, 200),
+            factor=4,
+            label="the heading-churn pin",
+        )
+
+    @pytest.mark.timing
+    def test_chunk_markdown_huge_gfm_tables_stay_linear(self) -> None:
+        """One GFM table with hundreds of thousands of body rows stays one
+        atomic block and scans linearly. Measured 100k -> 400k rows: 1.3 ->
+        5.3ms (ratio 4.1)."""
+        small_text = _huge_gfm_table_document(100_000)
+        large_text = _huge_gfm_table_document(400_000)
+        _assert_linear_pair(
+            lambda: tors.chunk_markdown(small_text, 500),
+            lambda: tors.chunk_markdown(large_text, 500),
+            factor=4,
+            label="the huge-table pin",
+        )
+
+    @pytest.mark.timing
+    def test_chunk_markdown_giant_single_word_lines_stay_linear(self) -> None:
+        """A document of giant single-word lines under a small budget forces
+        grapheme hard cuts inside prose blocks whose length grows with the
+        input. Measured 1 -> 4 MiB: 4.1 -> 17.7ms (ratio 4.3)."""
+        small_text = _giant_single_word_lines_document(1 * _MIB)
+        large_text = _giant_single_word_lines_document(4 * _MIB)
+        _assert_linear_pair(
+            lambda: tors.chunk_markdown(small_text, 64),
+            lambda: tors.chunk_markdown(large_text, 64),
+            factor=4,
+            label="the giant single-word line pin",
+        )
+
+    @pytest.mark.timing
+    def test_chunk_markdown_high_overlap_stays_linear(self) -> None:
+        """``overlap = max_chars - 1`` on one prose block: overlap snapping and
+        chunk packing must reuse the block's segmentation rather than rescanning
+        the block per chunk. Varied word lengths keep the maximum-overlap snap
+        active instead of letting every transition decline it."""
+        small_text = _high_overlap_document(20_000)
+        large_text = _high_overlap_document(80_000)
+        max_chars = 8
+        chunks = tors.chunk_markdown(small_text, max_chars, overlap=max_chars - 1)
+        assert any(
+            later["start"] < earlier["end"]
+            for earlier, later in zip(chunks, chunks[1:], strict=False)
+        ), "the scaling corpus must exercise overlap snapping"
+        _assert_linear_pair(
+            lambda: tors.chunk_markdown(small_text, max_chars, overlap=max_chars - 1),
+            lambda: tors.chunk_markdown(large_text, max_chars, overlap=max_chars - 1),
+            factor=4,
+            label="the high-overlap pin",
+        )
+
+    @pytest.mark.timing
+    def test_chunk_markdown_unicode_with_overlap_stays_linear(self) -> None:
+        """Non-ASCII Markdown with combining marks, Thai, CJK, astral emoji,
+        and overlap: exercises the non-ASCII line walk, grapheme index,
+        sentence/word segmentation, and direct codepoint offsets."""
+        small_text = _unicode_markdown_document(1_500)
+        large_text = _unicode_markdown_document(6_000)
+        max_chars = 16
+        overlap = 6
+        chunks = tors.chunk_markdown(small_text, max_chars, overlap=overlap)
+        assert any(
+            later["start"] < earlier["end"]
+            for earlier, later in zip(chunks, chunks[1:], strict=False)
+        ), "the Unicode scaling corpus must exercise overlap snapping"
+        assert all(
+            0 <= chunk["start"] < chunk["end"] <= len(small_text)
+            for chunk in chunks
+        ), "returned offsets must stay within Python codepoint bounds"
+        _assert_linear_pair(
+            lambda: tors.chunk_markdown(small_text, max_chars, overlap=overlap),
+            lambda: tors.chunk_markdown(large_text, max_chars, overlap=overlap),
+            factor=4,
+            label="the Unicode overlap pin",
+        )
+
+
 # --- scrub_pii: PEM flood + escape-dense text --------------------------------------
 #
 # PEM flood shape: every header a different algorithm word (the

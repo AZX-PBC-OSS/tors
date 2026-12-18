@@ -105,18 +105,18 @@ fn lines(text: &str) -> Vec<Line<'_>> {
     out
 }
 
-/// A recognized opening fence: `fence_char` (`` ` `` or `~`), `fence_len`
-/// (3+), `indent` (0-3 leading ASCII spaces, stripped from content lines),
-/// and `language` (borrowed from the opener line: fence matching runs per
-/// line on the hot path of every scan, so the info string is carried as a
+/// A recognized opening fence: `fence_byte` (a backtick or a tilde),
+/// `fence_len` (3+), `indent` (0-3 leading ASCII spaces, stripped from content
+/// lines), and `language` (borrowed from the opener line: fence matching runs
+/// per line on the hot path of every scan, so the info string is carried as a
 /// `&str` slice and only `CodeBlock`'s public `Option<String>` copies it).
 ///
-/// `pub(crate)`: `chunk_hierarchical_impl`'s heading-level scan
-/// reuses this exact CommonMark §4.5 state machine to keep heading-shaped
-/// lines inside fenced code blocks from cutting (`# comment` inside a
-/// fence is code, not a heading).
+/// `pub(crate)`: `chunk_hierarchical_impl`'s heading-level scan and
+/// `markdown_blocks_impl`'s block scanner reuse this exact CommonMark §4.5
+/// state machine to keep heading-shaped lines inside fenced code blocks from
+/// cutting (`# comment` inside a fence is code, not a heading).
 pub(crate) struct OpenFence<'a> {
-    fence_char: char,
+    fence_byte: u8,
     fence_len: usize,
     indent: usize,
     language: Option<&'a str>,
@@ -128,29 +128,31 @@ pub(crate) struct OpenFence<'a> {
 /// contain anything): a line that looks like a fence but violates this is
 /// ordinary content, not an opener.
 ///
-/// `pub(crate)`: `chunk_hierarchical_impl`'s heading-level scan
-/// reuses this exact CommonMark §4.5 predicate (see [`OpenFence`]).
+/// `pub(crate)`: `chunk_hierarchical_impl`'s heading-level scan and
+/// `markdown_blocks_impl`'s block scanner reuse this exact CommonMark §4.5
+/// predicate (see [`OpenFence`]).
 pub(crate) fn match_open_fence(line: &str) -> Option<OpenFence<'_>> {
-    let indent = line.chars().take_while(|&c| c == ' ').count().min(3);
-    if line.chars().take(indent).any(|c| c != ' ') {
-        return None;
-    }
+    let indent = fence_indent(line);
     let rest = &line[indent..];
-    let fence_char = rest.chars().next()?;
-    if fence_char != '`' && fence_char != '~' {
+    let fence_byte = *rest.as_bytes().first()?;
+    if fence_byte != b'`' && fence_byte != b'~' {
         return None;
     }
-    let fence_len = rest.chars().take_while(|&c| c == fence_char).count();
+    let fence_len = rest
+        .as_bytes()
+        .iter()
+        .take_while(|&&b| b == fence_byte)
+        .count();
     if fence_len < 3 {
         return None;
     }
     let info = rest[fence_len..].trim();
-    if fence_char == '`' && info.contains('`') {
+    if fence_byte == b'`' && memchr(b'`', info.as_bytes()).is_some() {
         return None;
     }
     let language = info.split_whitespace().next();
     Some(OpenFence {
-        fence_char,
+        fence_byte,
         fence_len,
         indent,
         language,
@@ -158,7 +160,7 @@ pub(crate) fn match_open_fence(line: &str) -> Option<OpenFence<'_>> {
 }
 
 /// Does `line` close the fence described by `open`? Up to 3 leading spaces,
-/// then a run of `open.fence_char` of length >= `open.fence_len`, then only
+/// then a run of `open.fence_byte` of length >= `open.fence_len`, then only
 /// trailing whitespace: nothing else on the line.
 ///
 /// CommonMark §4.5 permits only spaces/tabs after the fence run: not the
@@ -170,20 +172,30 @@ pub(crate) fn match_open_fence(line: &str) -> Option<OpenFence<'_>> {
 /// like `` "```\r" `` needs `\r` treated as trailing blank here or every
 /// CRLF document would fail to close its fences at all.
 ///
-/// `pub(crate)`: the heading-level scan's twin (see [`match_open_fence`]).
+/// `pub(crate)`: the heading-level scan's and the block scanner's twin (see
+/// [`match_open_fence`]).
 pub(crate) fn is_closing_fence(line: &str, open: &OpenFence) -> bool {
-    let indent = line.chars().take_while(|&c| c == ' ').count().min(3);
-    if line.chars().take(indent).any(|c| c != ' ') {
-        return false;
-    }
-    let rest = &line[indent..];
-    let run_len = rest.chars().take_while(|&c| c == open.fence_char).count();
+    let indent = fence_indent(line);
+    let rest = &line.as_bytes()[indent..];
+    let run_len = rest.iter().take_while(|&&b| b == open.fence_byte).count();
     if run_len < open.fence_len {
         return false;
     }
     rest[run_len..]
-        .chars()
-        .all(|c| c == ' ' || c == '\t' || c == '\r')
+        .iter()
+        .all(|&b| b == b' ' || b == b'\t' || b == b'\r')
+}
+
+/// How many leading ASCII spaces `line` has, capped at the three CommonMark
+/// §4.5 tolerates on a fence line. Byte-level: a space is one byte, and every
+/// byte the cap can accept is `b' '`, so the returned offset is always a char
+/// boundary.
+fn fence_indent(line: &str) -> usize {
+    line.as_bytes()
+        .iter()
+        .take(3)
+        .take_while(|&&b| b == b' ')
+        .count()
 }
 
 /// Strip up to `indent` leading ASCII spaces from `line`: "as far as it
@@ -638,6 +650,22 @@ mod tests {
     #[test]
     fn dedent_empty_input() {
         assert_eq!(&*dedent(""), "");
+    }
+
+    #[test]
+    fn fence_indent_is_ascii_spaces_only() {
+        // The fence-relevant indent counts ASCII spaces and nothing else: a tab
+        // is content, so a tab-indented fence run neither opens nor closes a
+        // block (CommonMark §4.5's indent is spaces, and this crate's lines
+        // never expand tabs).
+        let text = "```\ncode\n\t```\n```";
+        let got = extract_code_blocks(text, None);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].code, "code\n\t```\n");
+
+        // More than three leading spaces is likewise content on both sides.
+        let text = "    ```\ncode\n    ```";
+        assert!(extract_code_blocks(text, None).is_empty());
     }
 
     #[test]
