@@ -1,6 +1,6 @@
 //! The shared bounded streaming driver for the HTML lane: decoded bytes are
 //! turned into tokenizer feed windows once here, so every zero-DOM pass
-//! (`TitleScanner`, `UnclosedScriptStyleSink`, the link scanner, and later
+//! (`TitleScanner`, `UnclosedScriptStyleSink`, the link scanner, and the
 //! main-content scanners) shares the same 8 KiB transcode-and-feed policy.
 
 use encoding_rs::CoderResult;

@@ -9469,10 +9469,9 @@ fn text_preview_repr(text: &str) -> String {
 }
 
 /// `tors.documents.html_extract(path=None, *, data=None, exclude_tags=None,
-/// max_bytes=None, max_title_chars=None) -> HtmlExtractResult` (or
-/// `html_extract(data=...)`): one HTML file read, one byte-boundary encoding
-/// decode (BOM → 1,024-byte `<meta>` prescan → UTF-8 → bounded `chardetng`
-/// fallback), one native pass, and the document's own title plus its
+/// max_bytes=None, max_title_chars=None, main_content=False) ->
+/// HtmlExtractResult` (or `html_extract(data=...)`): one file read, one
+/// decode, one detached native call, and the document's own title plus its
 /// boilerplate-stripped GFM markdown.
 ///
 /// The fused pass for HTML ingestion: the caller that wants both answers
@@ -9492,6 +9491,21 @@ fn text_preview_repr(text: &str) -> String {
 /// exclusion drops the element and its nested descendants, never merely
 /// unwrapping it.
 ///
+/// `main_content` is a strict `bool` (default `False`; an explicit `None`,
+/// `int`, or `str` is a `TypeError`). With `True`, the raw title is still
+/// scanned first, `exclude_tags` runs as a bounded source-HTML subtree
+/// filter before extraction (so excluding `h1`/`h2`/`table` is applied to the
+/// source rather than after Legible's heading rewrite), a bounded zero-DOM
+/// preflight enforces the element, depth, heading, meta, title/heading
+/// scalar, and Markdown prefix-amplification ceilings, and Legible selects
+/// the primary article body with classes preserved for fenced code blocks.
+/// There is no whole-page boilerplate fallback: a document with no readable
+/// content raises `ValueError("html main-content extraction found no readable
+/// content")`. Readability is heuristic, so a link-index page may still yield
+/// a body candidate rather than raising. When exclusions remove the last
+/// visible body content and no retained image/script content remains,
+/// `.markdown` is `""` and the raw title is still returned.
+///
 /// `max_title_chars` bounds the title's codepoints (a positive int: `0` and
 /// negatives are refused, not silently empty); the markdown is unbounded by
 /// it. An explicit `max_bytes` binds before a byte is read (path) or before
@@ -9504,12 +9518,12 @@ fn text_preview_repr(text: &str) -> String {
 /// `bytes`, the shared source-spine convention.
 ///
 /// GIL model: the whole argument marshalling under the GIL (`parse_source`,
-/// `parse_max_bytes`, `parse_exclude_tags`, `parse_max_title_chars`), the
-/// whole read+scan+convert pass under one `py.detach`, then the result's
-/// marshalling. Errors are the conversion pair's own: `OSError` for an
-/// unreadable file, `ValueError` for a refusal.
+/// `parse_max_bytes`, `parse_exclude_tags`, `parse_max_title_chars`,
+/// `parse_main_content`), the whole read+scan+convert pass under one
+/// `py.detach`, then the result's marshalling. Errors are the conversion
+/// pair's own: `OSError` for an unreadable file, `ValueError` for a refusal.
 #[pyfunction(
-    signature = (path = None, *, data = None, exclude_tags = None, max_bytes = None, max_title_chars = None)
+    signature = (path = None, *, data = None, exclude_tags = None, max_bytes = None, max_title_chars = None, main_content = None)
 )]
 pub fn html_extract(
     py: Python<'_>,
@@ -9518,11 +9532,13 @@ pub fn html_extract(
     exclude_tags: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
     max_title_chars: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = preserve_explicit_none)] main_content: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<HtmlExtractResult> {
     let source = parse_source(path, data, "html_extract")?;
     let max_bytes = parse_max_bytes(max_bytes)?;
     let exclude_tags = parse_exclude_tags(exclude_tags, "html_extract")?;
     let max_title_chars = parse_max_title_chars(max_title_chars)?;
+    let main_content = parse_main_content(main_content)?;
     match py.detach(move || {
         // The HTML lane's read gate, exactly `html_title`'s: the regular-file
         // refusal and the explicit `max_bytes` before a byte is read or
@@ -9530,14 +9546,17 @@ pub fn html_extract(
         let (bytes, _, _) = source
             .into_input(max_bytes, Some("html"), Backend::Auto)
             .map_err(input_document_error)?;
-        documents_impl::html_extract_cow(
+        documents_impl::html_extract_with_options_cow(
             bytes,
             max_title_chars,
-            documents_impl::ConvertOptions {
-                max_bytes,
-                exclude_tags: exclude_tags.as_deref(),
-                ..Default::default()
-            },
+            documents_impl::HtmlExtractOptions::new(
+                documents_impl::ConvertOptions {
+                    max_bytes,
+                    exclude_tags: exclude_tags.as_deref(),
+                    ..Default::default()
+                },
+                main_content,
+            ),
         )
     }) {
         Ok(extracted) => Ok(HtmlExtractResult {
@@ -11130,6 +11149,23 @@ fn preserve_explicit_none<'a, 'py>(
     value: &'a Bound<'py, PyAny>,
 ) -> PyResult<Option<&'a Bound<'py, PyAny>>> {
     Ok(Some(value))
+}
+
+/// Parse and validate the `main_content=` flag under the GIL, before any work
+/// runs: `None` is the omitted argument's default, while an explicit Python
+/// `None` arrives as `Some` and is refused. Anything but a `bool` is a
+/// `TypeError` naming the argument.
+fn parse_main_content(value: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    match value.cast::<PyBool>() {
+        Ok(flag) => Ok(flag.is_true()),
+        Err(_) => Err(PyTypeError::new_err(format!(
+            "main_content must be a bool (true to extract the primary article body), not {}",
+            py_repr(value)
+        ))),
+    }
 }
 
 /// Parse and validate the `treat_invisible_text_as_scanned=` flag under the

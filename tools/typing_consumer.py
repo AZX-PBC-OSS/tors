@@ -411,6 +411,10 @@ extracted: tors.documents.HtmlExtractResult = tors.documents.html_extract(
 )
 assert extracted.title == plain
 assert extracted.markdown == markdown
+main_extracted: tors.documents.HtmlExtractResult = tors.documents.html_extract(
+    data=page, exclude_tags=boilerplate, main_content=True
+)
+assert main_extracted.title == plain
 
 # The zero-DOM link surface: the native frozen result and link classes, with
 # the typed link attributes and allowed-scheme resolution.
@@ -954,6 +958,12 @@ async def _consume_aio() -> None:
     )
     assert aio_extracted.title == await tors.documents.aio.html_title(data=page) == plain
     assert aio_extracted == extracted
+    aio_main_extracted: tors.documents.HtmlExtractResult = (
+        await tors.documents.aio.html_extract(
+            data=page, exclude_tags=boilerplate, main_content=True
+        )
+    )
+    assert aio_main_extracted.title == plain
 
     aio_links: tors.documents.HtmlLinksResult = await tors.documents.aio.html_links(
         data=page, base_url="https://example.com/docs/"
@@ -1973,3 +1983,7 @@ if TYPE_CHECKING:
     _ = tors.documents.html_links(data=page, base_url=123)  # pyright: ignore[reportArgumentType]
     _ = tors.documents.html_links(data=page, max_links="5")  # pyright: ignore[reportArgumentType]
     _ = tors.documents.aio.html_links(data=page, max_bytes="5")  # pyright: ignore[reportArgumentType]
+
+    # `html_extract`'s `main_content=` is a strict bool on both lanes.
+    _ = tors.documents.html_extract(data=page, main_content="yes")  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.aio.html_extract(data=page, main_content=1)  # pyright: ignore[reportArgumentType]

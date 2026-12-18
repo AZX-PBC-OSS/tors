@@ -464,13 +464,12 @@ def html_extract(
     exclude_tags: Sequence[str] | None = None,
     max_bytes: int | None = None,
     max_title_chars: int | None = None,
+    main_content: bool = False,
 ) -> HtmlExtractResult:
     """The document's own title and its boilerplate-stripped GFM markdown
-    from ONE read, ONE byte-boundary encoding decode (BOM → 1,024-byte
-    ``<meta>`` prescan → UTF-8 → bounded ``chardetng`` fallback), and one
-    native pass (the full contract is the native function's docstring), for
-    HTML ingestion: the caller that wants both answers pays for one file
-    read instead of two.
+    from one file read, one decode, one detached native call (the full
+    contract is the native function's docstring), for HTML ingestion: the
+    caller that wants both answers pays for one file read instead of two.
 
     The bytes are an HTML document by contract (the HTML lane's
     forced-format entry). ``exclude_tags=`` drops elements and all of their
@@ -483,13 +482,19 @@ def html_extract(
     before any read or copy, and with ``None`` the conversion lane's 32 MiB
     default ceiling applies on both lanes: a ``path=`` read is refused
     pre-read, while a ``data=`` call refuses before the scan or the
-    conversion, without copying the caller's bytes. Runs GIL-free."""
+    conversion, without copying the caller's bytes. ``main_content`` is a
+    strict bool: with ``True`` the primary article body is selected after
+    the bounded source-HTML ``exclude_tags`` filter and preflight, and a
+    document with no readable content raises ``ValueError`` instead of
+    falling back to the whole page. Readability is heuristic, so a link
+    index may still return a body candidate. Runs GIL-free."""
     return _native_html_extract(
         _coerce_path(path),
         data=data,
         exclude_tags=exclude_tags,
         max_bytes=max_bytes,
         max_title_chars=max_title_chars,
+        main_content=main_content,
     )
 
 

@@ -1135,11 +1135,11 @@ def html_extract(
     exclude_tags: Sequence[str] | None = None,
     max_bytes: int | None = None,
     max_title_chars: int | None = None,
+    main_content: bool = False,
 ) -> HtmlExtractResult:
     """The document's own title and its boilerplate-stripped GFM markdown
-    from ONE read and ONE byte-boundary encoding decode (BOM → 1,024-byte
-    ``<meta>`` prescan → UTF-8 → bounded ``chardetng`` fallback): ``.title``
-    is scanned from the raw HTML before ``exclude_tags=`` applies (excluding
+    from one file read, one decode, one detached native call: ``.title`` is
+    scanned from the raw HTML before ``exclude_tags=`` applies (excluding
     ``head``/``title`` cannot erase it), and ``.markdown`` carries no YAML
     frontmatter (a body that legitimately opens with a ``---`` rule keeps
     it). ``exclude_tags=`` takes validated tag names; ``max_title_chars`` is
@@ -1147,7 +1147,12 @@ def html_extract(
     the read or copy, and under ``None`` the conversion lane's 32 MiB
     default ceiling applies on both lanes (a ``path=`` read refuses
     pre-read; an over-ceiling ``data=`` call refuses before the scan,
-    without copying the caller's bytes). Runs GIL-free."""
+    without copying the caller's bytes). ``main_content=True`` selects the
+    primary article body after the bounded source-HTML ``exclude_tags``
+    filter and preflight, raising ``ValueError`` when no readable content
+    remains instead of falling back to the whole page; Readability is
+    heuristic, so a link index may still return a body candidate. Runs
+    GIL-free."""
 
 def html_links(
     path: str | os.PathLike[str] | None = None,

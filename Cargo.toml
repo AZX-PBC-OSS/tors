@@ -322,6 +322,17 @@ html5ever = { version = "0.40", optional = true }
 # html-to-markdown-rs, so this direct edge adds no package. Optional behind
 # `documents` for the same reason html5ever is.
 url = { version = "2.5.9", optional = true }
+# The main-content extractor (`src/documents_impl/html/main_content.rs`): a
+# Rust port of Mozilla's Readability.js that selects the primary article body
+# from untrusted HTML without in-tree heuristics. Apache-2.0, MSRV 1.90,
+# `default-features = false` (the optional `tracing` feature is unused),
+# exact pin `=0.5.1` so a behaviour or parser change lands deliberately. It
+# currently carries its own html5ever 0.39 / markup5ever 0.39 lane beside this
+# crate's 0.40 lane; the duplicate parser is temporary and documented in
+# `docs/dependencies.md`. Strictly private inside `main_content.rs` and
+# optional behind `documents`, so the base wheel and WASM graphs stay free of
+# it.
+legible = { version = "=0.5.1", default-features = false, optional = true }
 # Inflate for the PDF depth pre-scan's compressed-object layer
 # (`src/pdf_impl.rs` `scan_stream_object`): a /Type /ObjStm or /Type /XRef
 # payload is a FlateDecode stream whose CONTENTS pdf_oxide parses with the
@@ -482,6 +493,7 @@ documents = [
     "dep:html-to-markdown-rs",
     "dep:html5ever",
     "dep:url",
+    "dep:legible",
     "dep:flate2",
     "dep:memchr",
     # The .msg engine's own dependencies: the CFB container reader, the

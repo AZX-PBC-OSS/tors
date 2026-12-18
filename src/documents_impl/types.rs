@@ -168,6 +168,40 @@ pub struct Converted {
     pub output: String,
 }
 
+/// The caller-tuned knobs for the fused HTML extraction pass: the conversion
+/// options plus the `main_content` switch.
+///
+/// [`Default`] is the measured-safe posture: no password, no exclusions, the
+/// default input ceiling, and the unchanged `main_content = false` path. With
+/// `main_content = true`, main-content extraction scans the raw `<title>`
+/// first, filters `exclude_tags` before extraction, runs the bounded
+/// preflight, and selects the primary article body without a boilerplate
+/// fallback.
+#[derive(Default)]
+#[non_exhaustive]
+pub struct HtmlExtractOptions<'a> {
+    pub convert: ConvertOptions<'a>,
+    pub main_content: bool,
+}
+
+impl<'a> HtmlExtractOptions<'a> {
+    /// Build options from conversion options and the main-content switch.
+    #[must_use]
+    pub fn new(convert: ConvertOptions<'a>, main_content: bool) -> Self {
+        Self {
+            convert,
+            main_content,
+        }
+    }
+
+    /// Set the main-content switch.
+    #[must_use]
+    pub fn with_main_content(mut self, main_content: bool) -> Self {
+        self.main_content = main_content;
+        self
+    }
+}
+
 /// One fused HTML extraction: the document's own title (`None` when it has
 /// none) and its boilerplate-stripped GFM markdown, both taken from one
 /// read of one byte buffer (see [`crate::documents_impl::html_extract`]).

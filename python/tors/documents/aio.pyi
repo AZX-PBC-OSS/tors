@@ -80,6 +80,7 @@ async def html_extract(
     exclude_tags: Sequence[str] | None = ...,
     max_bytes: int | None = ...,
     max_title_chars: int | None = ...,
+    main_content: bool = ...,
 ) -> HtmlExtractResult: ...
 async def html_links(
     path: str | os.PathLike[str] | None = ...,

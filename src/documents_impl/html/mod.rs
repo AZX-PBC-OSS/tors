@@ -21,14 +21,23 @@ use crate::html_encoding::{HtmlDecoding, html_decoding, html_text, is_html_white
 
 use self::context::{ForeignNs, HtmlContextStack, normalize_html_text};
 pub use self::links::html_links;
+mod main_content;
 #[cfg(test)]
 pub(super) use self::links::html_links_with_budget;
+#[cfg(test)]
+pub(super) use self::main_content::{
+    MAX_MAIN_CONTENT_DEPTH, MAX_MAIN_CONTENT_ELEMENTS, MAX_MAIN_CONTENT_HEADING_CHARS,
+    MAX_MAIN_CONTENT_HEADINGS, MAX_MAIN_CONTENT_METAS, MAX_MAIN_CONTENT_PREFIX_AMPLIFICATION_BYTES,
+    MAX_MAIN_CONTENT_PREFIX_DEPTH, preflight_html,
+};
 #[cfg(test)]
 pub(super) use self::stream::FEED_CHUNK;
 use self::stream::{feed_chunk, stream_decoded};
 
 use super::DocumentError::Convert;
-use super::{Backend, ConvertOptions, DocumentError, Engine, HtmlExtracted, route};
+use super::{
+    Backend, ConvertOptions, DocumentError, Engine, HtmlExtractOptions, HtmlExtracted, route,
+};
 
 /// The HTML conversion: html-to-markdown-rs under the options the lane
 /// measured with. `extract_metadata: false` suppresses the YAML frontmatter
@@ -104,6 +113,38 @@ fn may_contain_script_or_style(html: &str) -> bool {
         at = start;
     }
     false
+}
+
+fn rawtext_for_start_tag(name: &str) -> Option<main_content::RawTextSpec> {
+    match name {
+        "script" => Some(main_content::RawTextSpec {
+            visible: false,
+            escape: false,
+        }),
+        "style" => Some(main_content::RawTextSpec {
+            visible: false,
+            escape: false,
+        }),
+        "title" => Some(main_content::RawTextSpec {
+            visible: false,
+            escape: true,
+        }),
+        "textarea" => Some(main_content::RawTextSpec {
+            visible: true,
+            escape: true,
+        }),
+        // `legible` parses with scripting disabled, so `noscript` contents
+        // are markup rather than raw text in both main-content passes.
+        "xmp" | "iframe" | "noembed" | "noframes" => Some(main_content::RawTextSpec {
+            visible: true,
+            escape: false,
+        }),
+        "plaintext" => Some(main_content::RawTextSpec {
+            visible: true,
+            escape: false,
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -260,7 +301,56 @@ pub fn html_extract(
     max_title_chars: Option<usize>,
     options: ConvertOptions<'_>,
 ) -> Result<HtmlExtracted, DocumentError> {
-    html_extract_cow(Cow::Owned(bytes), max_title_chars, options)
+    html_extract_with_options(
+        bytes,
+        max_title_chars,
+        HtmlExtractOptions::new(options, false),
+    )
+}
+
+/// [`html_extract`] with the HTML extraction knobs, including the
+/// `main_content` switch. With `main_content = false` the call is
+/// byte-identical to [`html_extract`]; with `main_content = true` the raw
+/// `<title>` is scanned first, `exclude_tags` runs as a bounded source-HTML
+/// subtree filter before extraction, a bounded zero-DOM preflight enforces
+/// the resource ceilings, and `legible` selects the primary article body
+/// before the existing HTML Markdown lane renders it.
+pub fn html_extract_with_options(
+    bytes: Vec<u8>,
+    max_title_chars: Option<usize>,
+    options: HtmlExtractOptions<'_>,
+) -> Result<HtmlExtracted, DocumentError> {
+    html_extract_with_options_cow(Cow::Owned(bytes), max_title_chars, options)
+}
+
+/// [`html_extract_with_options`], borrowing the caller's buffer instead of
+/// taking ownership of it: the binding layer's entry, so a `data=` call
+/// passes the caller's `PyBytes` through as [`Cow::Borrowed`]. The HTML lane
+/// reads those bytes in place wherever the decoded text can borrow them.
+#[doc(hidden)]
+pub fn html_extract_with_options_cow(
+    bytes: Cow<'_, [u8]>,
+    max_title_chars: Option<usize>,
+    options: HtmlExtractOptions<'_>,
+) -> Result<HtmlExtracted, DocumentError> {
+    let (_kind, engine, _resolved) = route(
+        &bytes,
+        None,
+        Some("html"),
+        Backend::Auto,
+        None,
+        &options.convert,
+    )?;
+    debug_assert_eq!(engine, Engine::Html2Md);
+    let html = html_text(&bytes);
+    let title = html_title_from_str(&html, max_title_chars);
+    let exclude_tags = options.convert.exclude_tags.unwrap_or_default();
+    let markdown = if options.main_content {
+        main_content::extract_markdown(&html, exclude_tags)?
+    } else {
+        html_markdown_from_str(&html, exclude_tags)?
+    };
+    Ok(HtmlExtracted { title, markdown })
 }
 
 /// [`html_extract`], borrowing the caller's buffer: the fused HTML pass's
@@ -272,13 +362,11 @@ pub fn html_extract_cow(
     max_title_chars: Option<usize>,
     options: ConvertOptions<'_>,
 ) -> Result<HtmlExtracted, DocumentError> {
-    let (_kind, engine, _resolved) =
-        route(&bytes, None, Some("html"), Backend::Auto, None, &options)?;
-    debug_assert_eq!(engine, Engine::Html2Md);
-    let html = html_text(&bytes);
-    let title = html_title_from_str(&html, max_title_chars);
-    let markdown = html_markdown_from_str(&html, options.exclude_tags.unwrap_or_default())?;
-    Ok(HtmlExtracted { title, markdown })
+    html_extract_with_options_cow(
+        bytes,
+        max_title_chars,
+        HtmlExtractOptions::new(options, false),
+    )
 }
 
 /// The first real HTML `<title>` element's text, or `None` when the

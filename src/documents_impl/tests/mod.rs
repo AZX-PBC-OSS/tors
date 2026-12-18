@@ -20,6 +20,7 @@ mod furniture;
 mod geometry;
 mod html;
 mod html_links;
+mod html_main_content;
 mod macros;
 mod metering;
 mod msg;

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Bounded Retry Queues in Rust</title>
+</head>
+<body>
+  <nav>
+    <a href="/docs">Docs</a>
+    <a href="/guides">Guides</a>
+    <a href="/changelog">Changelog</a>
+  </nav>
+  <article>
+    <h1>Bounded Retry Queues in Rust</h1>
+    <p>A retry queue needs two limits: how many attempts a job may make, and how much memory waiting jobs may hold. Without both, a transient failure can turn into an unbounded backlog.</p>
+    <p>The table below compares three queue policies for a fixed worker pool.</p>
+    <table>
+      <thead>
+        <tr><th>Policy</th><th>Peak memory</th><th>Fairness</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>FIFO</td><td>Bounded by capacity</td><td>High</td></tr>
+        <tr><td>LIFO</td><td>Bounded by capacity</td><td>Low</td></tr>
+        <tr><td>Priority</td><td>Bounded by capacity</td><td>Medium</td></tr>
+      </tbody>
+    </table>
+    <p>The smallest useful implementation keeps a fixed-size queue and a deadline per entry. New work is rejected when the queue is full, and the caller decides whether rejection is fatal.</p>
+    <pre><code class="language-rust">pub fn push(&mut self, job: Job) -&gt; Result&lt;(), Job&gt; {
+    if self.queue.len() == self.capacity {
+        return Err(job);
+    }
+    self.queue.push_back(job);
+    Ok(())
+}</code></pre>
+    <p>Keeping the rejection explicit makes the failure visible at the call site instead of hiding it behind a growing buffer. The same pattern works for timers, connection pools, and background indexing work.</p>
+  </article>
+  <footer>
+    <p>Engineering notes. <a href="/license">License</a></p>
+  </footer>
+</body>
+</html>
