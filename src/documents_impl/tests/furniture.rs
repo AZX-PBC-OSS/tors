@@ -1433,68 +1433,117 @@ fn report_is_deterministic_and_internally_consistent() {
 #[test]
 fn rejects_fullwidth_financial_percent_and_prefixed_outline_forms() {
     let wide = ['１', '２', '３', '４'];
-    let rejected_cases: Vec<(&str, Vec<String>)> = vec![
+    let mut rejected_cases: Vec<(String, Vec<String>)> = vec![
         (
-            "fullwidth dollar",
+            "fullwidth dollar".to_string(),
             (0..4)
                 .map(|i| format!("{}\n＄{}", unique_line("Invoice", i), wide[i]))
                 .collect(),
         ),
         (
-            "fullwidth pound",
+            "fullwidth cent".to_string(),
+            (0..4)
+                .map(|i| format!("{}\n￠{}", unique_line("Invoice", i), i + 101))
+                .collect(),
+        ),
+        (
+            "fullwidth pound".to_string(),
             (0..4)
                 .map(|i| format!("{}\n￡{}", unique_line("Invoice", i), wide[i]))
                 .collect(),
         ),
         (
-            "fullwidth yen",
+            "fullwidth yen".to_string(),
             (0..4)
                 .map(|i| format!("{}\n￥{}", unique_line("Invoice", i), wide[i]))
                 .collect(),
         ),
         (
-            "fullwidth percent",
+            "fullwidth won".to_string(),
+            (0..4)
+                .map(|i| format!("{}\n￦{}", unique_line("Invoice", i), i + 101))
+                .collect(),
+        ),
+        (
+            "cent sign".to_string(),
+            (0..4)
+                .map(|i| format!("{}\n¢{}", unique_line("Invoice", i), i + 101))
+                .collect(),
+        ),
+        (
+            "won sign".to_string(),
+            (0..4)
+                .map(|i| format!("{}\n₩{}", unique_line("Invoice", i), i + 101))
+                .collect(),
+        ),
+        (
+            "rupee sign".to_string(),
+            (0..4)
+                .map(|i| format!("{}\n₹{}", unique_line("Invoice", i), i + 101))
+                .collect(),
+        ),
+        (
+            "fullwidth percent".to_string(),
             (0..4)
                 .map(|i| format!("{}\n{}％", unique_line("Invoice", i), wide[i]))
                 .collect(),
         ),
         (
-            "fullwidth grouped amount",
+            "fullwidth grouped amount".to_string(),
             (0..4)
                 .map(|i| format!("{}\n{}，０００", unique_line("Invoice", i), wide[i]))
                 .collect(),
         ),
         (
-            "fullwidth decimal amount",
+            "fullwidth decimal amount".to_string(),
             (0..4)
                 .map(|i| format!("{}\n{}．００", unique_line("Invoice", i), wide[i]))
                 .collect(),
         ),
         (
-            "fullwidth dot outline",
+            "fullwidth dot outline".to_string(),
             (0..4)
                 .map(|i| format!("{}．Outline entry\n{}", wide[i], unique_line("Body", i)))
                 .collect(),
         ),
         (
-            "fullwidth paren outline",
+            "fullwidth paren outline".to_string(),
             (0..4)
                 .map(|i| format!("{}）Outline entry\n{}", wide[i], unique_line("Body", i)))
                 .collect(),
         ),
         (
-            "dash prefixed outline",
+            "nested bullets dot outline".to_string(),
             (0..4)
-                .map(|i| format!("- {}. Outline entry\n{}", i + 1, unique_line("Body", i)))
+                .map(|i| format!("• • {}. Outline entry\n{}", i + 1, unique_line("Body", i)))
                 .collect(),
         ),
         (
-            "bullet prefixed outline",
+            "nested dash and bullet paren outline".to_string(),
             (0..4)
-                .map(|i| format!("• {}. Outline entry\n{}", i + 1, unique_line("Body", i)))
+                .map(|i| format!("- • {}) Outline entry\n{}", i + 1, unique_line("Body", i)))
                 .collect(),
         ),
     ];
+
+    let bullets = [
+        "●", "○", "■", "□", "◆", "◇", "▪", "▫", "▸", "▹", "►", "▶", "➢", "➤", "➔", "→", "–", "-",
+        "－", "*", "•", "‣", "◦", "·", "・",
+    ];
+    for bullet in bullets {
+        rejected_cases.push((
+            format!("bullet {bullet} outline"),
+            (0..4)
+                .map(|i| {
+                    format!(
+                        "{bullet} {}. Outline entry\n{}",
+                        i + 1,
+                        unique_line("Body", i)
+                    )
+                })
+                .collect(),
+        ));
+    }
 
     for (name, owned) in rejected_cases {
         let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -1507,11 +1556,21 @@ fn rejects_fullwidth_financial_percent_and_prefixed_outline_forms() {
         assert!(report.lines().is_empty(), "case {name} matched lines");
     }
 
+    let romans = ["i", "ii", "iii", "iv"];
     let accepted_cases: Vec<(&str, Vec<String>, &str)> = vec![
         (
-            "framed dash folio",
+            "framed dash decimal folio",
             (1..=4)
                 .map(|value| format!("{}\n- {value} -", unique_line("Body", value - 1)))
+                .collect(),
+            "- # -",
+        ),
+        (
+            "framed dash roman folio",
+            romans
+                .iter()
+                .enumerate()
+                .map(|(index, roman)| format!("{}\n- {roman} -", unique_line("Body", index)))
                 .collect(),
             "- # -",
         ),
@@ -1542,6 +1601,34 @@ fn rejects_fullwidth_financial_percent_and_prefixed_outline_forms() {
         );
         assert_eq!(footer.pages, vec![0, 1, 2, 3], "case {name}");
     }
+}
+
+#[test]
+fn patterns_preserve_first_seen_order_over_promotion_order() {
+    // Cluster A is first seen on page 0 but promotes on page 3, whereas
+    // cluster B is first seen on page 1 and promotes first on page 2.
+    let headers = [
+        "Header Alpha",
+        "Header Beta",
+        "Header Beta",
+        "Header Alpha",
+        "Header Alpha",
+        "Header Beta",
+    ];
+    let owned: Vec<String> = headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| format!("{header}\n{}", unique_line("Body", index)))
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+
+    assert_eq!(report.patterns().len(), 2);
+    assert_eq!(report.patterns()[0].template, "header alpha");
+    assert_eq!(report.patterns()[0].pages, vec![0, 3, 4]);
+    assert_eq!(report.patterns()[1].template, "header beta");
+    assert_eq!(report.patterns()[1].pages, vec![1, 2, 5]);
 }
 
 #[test]

@@ -190,13 +190,28 @@ def test_report_types_are_frozen_and_repr_previews_are_bounded() -> None:
     assert "FurniturePattern(" in rendered_pattern
     assert repr(line).startswith("FurnitureLine(")
 
-    for obj, field in (
-        (report, "page_count"),
-        (pattern, "pages"),
-        (line, "start"),
+    for obj, fields in (
+        (report, ("page_count", "non_empty_page_count", "patterns", "lines")),
+        (
+            pattern,
+            (
+                "band",
+                "slot",
+                "fingerprint",
+                "template",
+                "sample",
+                "pages",
+                "coverage",
+                "parity",
+                "evidence",
+            ),
+        ),
+        (line, ("page_index", "line_index", "band", "start", "end", "pattern_index")),
     ):
-        with pytest.raises(AttributeError):
-            setattr(obj, field, None)
+        for field in fields:
+            getattr(obj, field)
+            with pytest.raises(AttributeError):
+                setattr(obj, field, None)
 
 
 def test_multiline_header_and_footer_keep_slots_and_strip_exactly() -> None:

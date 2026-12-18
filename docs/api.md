@@ -14865,11 +14865,14 @@ alphanumeric character (punctuation-only dividers are skipped) and be at
 most 256 Unicode scalars long. On the numeric track, canonical
 case-uniform Roman numerals collapse only in standalone folios (such as
 `iv` or `- iv -`) or explicit pagination cues (such as `page iv`, `p. iv`,
-or `iv of x`). Lines containing currency or percent signs (ASCII or
-fullwidth), decimal or comma-grouped numbers (including dotted section
-folios such as `Page 4.1`), numeric outline prefixes (including bullet- or
-dash-prefixed forms), or single-number heading labels (such as
-`Chapter 1`) are excluded from numeric-template clustering.
+or `iv of x`). Lines containing currency symbols (`$`, `¢`, `£`, `¤`, `¥`,
+the Unicode Currency Symbols block `U+20A0`..`U+20CF` such as `€`, `₩`,
+and `₹`, and fullwidth currency signs `＄`, `￠`, `￡`, `￥`, `￦`),
+percent signs (`%`, `％`), decimal or comma-grouped numbers (including
+dotted section folios such as `Page 4.1`), numeric outline prefixes
+(including forms preceded by up to four common list bullets or dashes,
+such as `• 1.`, `● 1.`, or `• • 1.`), or single-number heading labels
+(such as `Chapter 1`) are excluded from numeric-template clustering.
 
 **Errors**: a bare `str`, `bytes`, or `bytearray` for `pages` is a
 `TypeError` (`pages must be a sequence of str, not a bare str`), as is a

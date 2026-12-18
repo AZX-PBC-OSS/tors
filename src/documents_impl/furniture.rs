@@ -786,7 +786,15 @@ fn pagination_number_positions(tokens: &[NormalizedToken]) -> Option<Vec<usize>>
 fn is_currency_or_percent(c: char) -> bool {
     matches!(
         c,
-        '$' | '\u{FF04}' | '€' | '£' | '\u{FFE1}' | '¥' | '\u{FFE5}' | '%' | '\u{FF05}'
+        '$' | '\u{00A2}'..='\u{00A5}'
+            | '\u{20A0}'..='\u{20CF}'
+            | '\u{FF04}'
+            | '\u{FFE0}'
+            | '\u{FFE1}'
+            | '\u{FFE5}'
+            | '\u{FFE6}'
+            | '%'
+            | '\u{FF05}'
     )
 }
 
@@ -797,17 +805,34 @@ fn is_decimal_or_group_sep(c: char) -> bool {
 fn is_outline_bullet_or_dash(c: char) -> bool {
     matches!(
         c,
-        '-' | '\u{FF0D}'
+        '-' | '\u{2013}'
+            | '\u{FF0D}'
             | '*'
+            | '\u{00B7}'
             | '\u{2022}'
             | '\u{2023}'
-            | '\u{25E6}'
+            | '\u{2192}'
+            | '\u{25A0}'
+            | '\u{25A1}'
             | '\u{25AA}'
             | '\u{25AB}'
-            | '\u{00B7}'
+            | '\u{25B6}'
+            | '\u{25B8}'
+            | '\u{25B9}'
+            | '\u{25BA}'
+            | '\u{25C6}'
+            | '\u{25C7}'
+            | '\u{25CB}'
+            | '\u{25CF}'
+            | '\u{25E6}'
+            | '\u{2794}'
+            | '\u{27A2}'
+            | '\u{27A4}'
             | '\u{30FB}'
     )
 }
+
+const MAX_OUTLINE_PREFIX_MARKERS: usize = 4;
 
 fn has_decimal_or_grouped_amount(exact: &str) -> bool {
     let mut previous: Option<char> = None;
@@ -827,8 +852,12 @@ fn has_decimal_or_grouped_amount(exact: &str) -> bool {
 
 fn has_outline_prefix(exact: &str) -> bool {
     let mut chars = exact.chars().peekable();
-    if chars.peek().is_some_and(|&c| is_outline_bullet_or_dash(c)) {
+    let mut skipped_markers = 0usize;
+    while skipped_markers < MAX_OUTLINE_PREFIX_MARKERS
+        && chars.peek().is_some_and(|&c| is_outline_bullet_or_dash(c))
+    {
         chars.next();
+        skipped_markers += 1;
         while chars.peek().is_some_and(|&c| c.is_whitespace()) {
             chars.next();
         }
