@@ -89,13 +89,33 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `Authorization: CustomScheme k1, k2` both become `Authorization: ***`,
 /// while `Authorization: ,,` stays unchanged, trailing logfmt fields survive,
 /// `abc=` and `abc==` stay credential material, and a `'` or `&` never joins
-/// an unknown scheme name),
+/// an unknown scheme name; value-start and mid-value anchors, including
+/// post-quote and post-escape anchors, are preserved only when they satisfy
+/// their owning lane's grammar: a valid PEM private-key header
+/// `-----BEGIN PRIVATE KEY-----` or
+/// `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----` for
+/// `secret_tokens`/`pem_key_truncated`, `Cookie:`/`Set-Cookie:` with an RFC
+/// 6265 `<cookie-name>=` pair for `cookie_headers`, an OAuth parameter key
+/// with a non-empty value for `oauth_tokens`, an API-key header for
+/// `api_key_headers`, and a nested auth header for `auth_headers_strict`,
+/// while payloads that fail the owning lane's grammar such as
+/// `Authorization: Cookie: plainsecretvalue`,
+/// `Authorization: -----BEGIN secret123`, and
+/// `Authorization: access_token=, secret123` fail closed to `***`; because
+/// each lane scans independently as required for `CompiledRedactor`, running
+/// `auth_headers_strict`, `api_key_headers`, `auth_headers`,
+/// `auth_headers_extended`, `bare_bearer`, or `bare_bearer_strict` without the
+/// corresponding companion lane leaves owner-valid nested anchors verbatim, so
+/// compose the companion lanes `cookie_headers`, `api_key_headers`,
+/// `oauth_tokens`, and `secret_tokens`/`pem_key_truncated` or use
+/// `LOG_RULES_ALL` for end-to-end coverage),
 /// `Cookie`/`Set-Cookie`
 /// header values, the opt-in `api_key_headers` values in their own pass
 /// (bare list elements across RFC 9110 comma-OWS separators until a
-/// terminator, while trailing logfmt fields, header anchors, query fields,
+/// terminator, while trailing logfmt fields, owner-valid header, OAuth, and
+/// PEM private-key anchors, query fields,
 /// outer closers, and bare elements after a quoted or closer-bearing item
-/// stay readable),
+/// stay readable, and owner-declined payloads fail closed to `***`),
 /// OAuth token parameters, bare JWTs and presigned-URL
 /// signatures, mask credential parameters in both spellings (URI query
 /// string and libpq/env `=`-delimited keyword/value conninfo,

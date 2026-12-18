@@ -2160,8 +2160,9 @@ fn split_runs_inside_an_established_table_column_stay_in_one_band() {
     // Row 0 establishes the description column at x = 50 and the value column
     // at x = 360 with "$1,250,000.00". Middle row 2 splits its value into "$"
     // and "500.00" more than 8 pt apart inside that established value column.
-    // Emit spans in column-major order (all descriptions before all values) so
-    // a raw stream fallback would visibly decouple descriptions from values.
+    // Emit spans in column-major order (all descriptions before all values);
+    // the columns and left_line_count assertions prove the page stays verified
+    // as a single table band rather than declining to raw fallback.
     let rows: [(&str, f32); 6] = [
         (DESC_A, 720.0),
         (DESC_C, 706.0),
@@ -2278,7 +2279,7 @@ fn interleaved_columns_and_corridor_intrusions_split_table_bands_cleanly() {
     // Case 1: A 4-row 2-column description/price table ((50, 300), (420, 490),
     // corridor = 120 pt) followed immediately at 12 pt pitch by a 4-row
     // 2-column compact numeric schedule opening interleaved column (330, 400).
-    // Both adjacent sub-corridors (30 pt and 20 pt) shrink below half of
+    // Combined retained whitespace (30 pt + 20 pt = 50 pt) drops below half of
     // 120 pt, so the schedule opens a new band and both bands verify cleanly.
     let mut interleaved = Vec::new();
     for (row, (desc, price)) in [
@@ -2474,5 +2475,84 @@ fn two_row_left_margin_date_rail_keeps_the_single_column_layout() {
         visual,
         format!("2024-01-01 {prose}\n2024-01-02 {prose}\n\n{body}"),
         "both date-rail lines and the following prose block render in order"
+    );
+}
+
+#[test]
+fn newly_populated_middle_column_keeps_one_verified_table_band() {
+    use crate::pdf_impl::{
+        PdfTextLayout, PdfTextOptions, page_layout_with_analysis, page_text_with_options,
+    };
+
+    // A 6-row 3-column (Description, Qty, Price) table whose middle Qty column
+    // is blank on rows 0 and 1 and populated from row 2 onward. Rows 0-1 open
+    // a 202.71 pt corridor ((50, 197.29) to (400, 470)); row 2 subdivides it
+    // with Qty at (320, 347.8) into sub-corridors of 122.71 pt and 52.2 pt.
+    // Total retained whitespace (174.91 pt) exceeds half of 202.71 pt, so all
+    // six rows stay in one verified table band.
+    let mut spans = Vec::new();
+    let row_data: [(&str, Option<&str>, &str, f32); 6] = [
+        (DESC_A, None, "$450,000", 720.0),
+        (DESC_B, None, "$180,000", 706.0),
+        (DESC_C, Some("12,500"), "$96,000", 692.0),
+        (DESC_D, Some("3,200"), "$9,000", 678.0),
+        (DESC_E, Some("1,800"), "$12,000", 664.0),
+        (DESC_F, Some("900"), "$5,000", 650.0),
+    ];
+    for &(desc, qty, price, y) in &row_data {
+        let mut cells: Vec<(&str, f32, f32)> = vec![(desc, 50.0, 147.29)];
+        if let Some(q) = qty {
+            cells.push((q, 320.0, 27.8));
+        }
+        cells.push((price, 400.0, 70.0));
+        spans.extend(table_row(y, &cells));
+    }
+
+    let analysis = analyze_page_spans(&LETTER, &spans)
+        .expect("newly populated middle column keeps one verified table band");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_eq!(analysis.columns.left_line_count, 6);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    let want = format!(
+        "{DESC_A} $450,000\n\n\
+         {DESC_B} $180,000\n\n\
+         {DESC_C} 12,500 $96,000\n\n\
+         {DESC_D} 3,200 $9,000\n\n\
+         {DESC_E} 1,800 $12,000\n\n\
+         {DESC_F} 900 $5,000"
+    );
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(want.as_str()),
+        "all six rows stay paired in one table band without mid-table breaks"
+    );
+
+    // Verify the full PDF pipeline as well (page_layout_with_analysis and
+    // Visual text extraction).
+    let mut entries: Vec<(f32, f32, &str)> = Vec::new();
+    for &(desc, qty, price, y) in &row_data {
+        entries.push((50.0, y, desc));
+        if let Some(q) = qty {
+            entries.push((320.0, y, q));
+        }
+        entries.push((400.0, y, price));
+    }
+    let pdf = single_page_pdf(&entries);
+    let analyzed = page_layout_with_analysis(pdf.clone(), None, None, "pdf")
+        .expect("blank-middle-cell table PDF analyzes")
+        .remove(0);
+    let columns = analyzed
+        .columns
+        .expect("blank-middle-cell table PDF verifies as one table band");
+    assert_eq!(columns.column_count, 1);
+    assert_eq!(columns.left_line_count, 6);
+
+    let visual =
+        page_text_with_options(pdf, None, None, PdfTextOptions::new(PdfTextLayout::Visual))
+            .expect("blank-middle-cell table visual text extracts")
+            .remove(0);
+    assert_eq!(
+        visual, want,
+        "visual extraction preserves row-wise Description/Qty/Price pairing"
     );
 }

@@ -4609,11 +4609,18 @@ class TestAuthHeadersStrict:
                 "Authorization: Bearer ***'Cookie: ***'",
             ),
             (
-                "Error('Authorization: Cookie: sid=secret123')",
+                'Authorization: access_token="secret123"',
                 AUTH_STRICT,
-                "Error('Authorization: ***')",
-                "Error('Authorization: ***')",
-                "Error('Authorization: Cookie: ***",
+                'Authorization: access_token="secret123"',
+                'Authorization: access_token="***"',
+                'Authorization: access_token="***"',
+            ),
+            (
+                r'Authorization: access_token=\"secret123\"',
+                AUTH_STRICT,
+                r'Authorization: access_token=\"secret123\"',
+                r'Authorization: access_token=\"***\"',
+                r'Authorization: access_token=\"***\"',
             ),
             (
                 "Authorization: -----BEGIN PRIVATE KEY-----\n"
@@ -4643,7 +4650,8 @@ class TestAuthHeadersStrict:
             "auth-escaped-quoted-cookie-at-start",
             "auth-json-embedded-cookie-at-start",
             "bearer-post-single-quote-cookie",
-            "wrapper-quoted-auth-with-cookie",
+            "auth-quoted-oauth-at-start",
+            "auth-escaped-quoted-oauth-at-start",
             "auth-pkcs8-pem-at-start",
             "auth-pgp-pem-at-start",
         ],
@@ -4664,6 +4672,21 @@ class TestAuthHeadersStrict:
             out = scrub_log_text(text, rules)
             assert out == expected, (rules, text)
             assert reference_scrub_log_text(text, rules) == expected, (rules, text)
+            assert scrub_log_text(out, rules) == out, (rules, out)
+            assert reference_scrub_log_text(out, rules) == out, (rules, out)
+
+    def test_wrapper_quoted_auth_masks_nested_cookie_and_stays_fixed_point(self) -> None:
+        text = "Error('Authorization: Cookie: sid=secret123')"
+        for rules, expected in (
+            (AUTH_STRICT, "Error('Authorization: ***')"),
+            (LOG_RULES_ALL, "Error('Authorization: ***')"),
+            (LOG_RULES_DEFAULT, "Error('Authorization: Cookie: ***"),
+        ):
+            out = scrub_log_text(text, rules)
+            assert out == expected, (rules, text)
+            assert reference_scrub_log_text(text, rules) == expected, (rules, text)
+            assert scrub_log_text(out, rules) == out, (rules, out)
+            assert reference_scrub_log_text(out, rules) == out, (rules, out)
 
     @pytest.mark.parametrize(
         ("text", "lane", "expected_lane", "expected_all", "expected_default"),
@@ -4774,6 +4797,27 @@ class TestAuthHeadersStrict:
                 'Authorization: access_token="" secret123',
             ),
             (
+                r'Authorization: access_token=\"\" secret123',
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                r'Authorization: access_token=\"\" secret123',
+            ),
+            (
+                "Authorization: opaque_tok access_token=",
+                AUTH_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: opaque_tok access_token=",
+            ),
+            (
+                "x-api-key: opaque_tok access_token=",
+                API_KEY,
+                "x-api-key: ***",
+                "x-api-key: ***",
+                "x-api-key: opaque_tok access_token=",
+            ),
+            (
                 'Authorization: Bearer tok"Cookie: plainsecretvalue',
                 AUTH_STRICT,
                 "Authorization: Bearer ***",
@@ -4797,6 +4841,9 @@ class TestAuthHeadersStrict:
             "bare-bearer-fake-pem-begin",
             "auth-oauth-comma-value",
             "auth-oauth-empty-quoted-value",
+            "auth-oauth-empty-escaped-quoted-value",
+            "auth-empty-oauth-anchor-after-token",
+            "api-key-empty-oauth-anchor-after-token",
             "bearer-post-quote-cookie-without-eq",
         ],
     )
@@ -4990,6 +5037,14 @@ class TestApiKeyHeaders:
             ('x-api-key: k1, "k2"', 'x-api-key: ***, "k2"'),
             ('x-api-key: k1, "k2", k3', 'x-api-key: ***, "k2", k3'),
             ("x-api-key: k1, (k2), k3", "x-api-key: ***), k3"),
+            # Mid-value quotes open and close inside a bare element while
+            # still stopping at trailing fields and owner-valid anchors.
+            ('x-api-key: msg="ok"', "x-api-key: ***"),
+            ('x-api-key: k1 "a, b"', "x-api-key: ***"),
+            ('x-api-key: msg="ok" request_id=abc', "x-api-key: *** request_id=abc"),
+            ('x-api-key: k1 "a, b" request_id=abc', "x-api-key: *** request_id=abc"),
+            ('x-api-key: k1 "a"Cookie: sid=1', "x-api-key: ***Cookie: sid=1"),
+            ('x-api-key: k1 "a" Cookie: sid=1', "x-api-key: *** Cookie: sid=1"),
             (r'x-api-key: k1,\"k2\"', "x-api-key: ***"),
             (r'x-api-key: k1, \"k2\"', r'x-api-key: ***, \"k2\"'),
             (r'x-api-key: k1, \"', r'x-api-key: ***, \"'),

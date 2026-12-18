@@ -267,9 +267,10 @@ fn push_title_band(bands: &mut Vec<Band>, run: &[Row], start: usize, end: usize)
 /// (`soft_leading`) may widen its own column without shrinking adjacent
 /// corridors below [`MIN_TABLE_GUTTER_PT`] (enforced by [`merge_columns`]).
 /// Multi-column rows and rows after a vertical block gap must also retain at
-/// least [`CORRIDOR_RETAIN_SHARE`] of each established corridor across every
-/// adjacent merged corridor inside it, so an interleaved column or a table row
-/// shifting into a gutter opens a new band.
+/// least [`CORRIDOR_RETAIN_SHARE`] of each established corridor's total
+/// whitespace across the merged corridors inside it, so a newly populated
+/// middle cell subdividing a wide corridor stays in the band while an
+/// interleaved column or a table row shifting into a gutter opens a new band.
 fn keeps_corridors(
     band: &[(f32, f32)],
     row_columns: &[(f32, f32)],
@@ -300,15 +301,19 @@ fn keeps_corridors(
         }
         let before = band[position + 1].0 - band[position].1;
         if !single_column_continuation {
-            let min_retain = before * CORRIDOR_RETAIN_SHARE;
-            for corridor in merged[pair[0]..=pair[1]].windows(2) {
-                debug_assert!(
-                    corridor[1].0 - corridor[0].1 >= MIN_TABLE_GUTTER_PT,
-                    "merge_columns bridges every gap narrower than MIN_TABLE_GUTTER_PT"
-                );
-                if corridor[1].0 - corridor[0].1 < min_retain {
-                    return None;
-                }
+            let retained: f32 = merged[pair[0]..=pair[1]]
+                .windows(2)
+                .map(|corridor| {
+                    let gap = corridor[1].0 - corridor[0].1;
+                    debug_assert!(
+                        gap >= MIN_TABLE_GUTTER_PT,
+                        "merge_columns bridges every gap narrower than MIN_TABLE_GUTTER_PT"
+                    );
+                    gap
+                })
+                .sum();
+            if retained < before * CORRIDOR_RETAIN_SHARE {
+                return None;
             }
         }
     }

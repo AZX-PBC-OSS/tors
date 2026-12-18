@@ -2129,6 +2129,22 @@
       "labels": ["auth"],
       "report_counts": {"auth": 3},
       "contains": true
+    },
+    {
+      "name": "api-key-headers-masks-mid-value-quoted-segment-before-boundary",
+      "rules": [
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"}
+      ],
+      "text": "x-api-key: msg=\"ok\"\nx-api-key: k1 \"a, b\" request_id=abc\nx-api-key: k1 \"a\"Cookie: sid=1",
+      "scrub": "x-api-key: ***\nx-api-key: *** request_id=abc\nx-api-key: ***Cookie: sid=1",
+      "spans": [
+        {"start": 11, "end": 19, "rule": "keys", "label": "keys"},
+        {"start": 31, "end": 40, "rule": "keys", "label": "keys"},
+        {"start": 67, "end": 73, "rule": "keys", "label": "keys"}
+      ],
+      "labels": ["keys"],
+      "report_counts": {"keys": 3},
+      "contains": true
     }
   ],
   "refusals": [

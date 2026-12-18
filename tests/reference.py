@@ -2091,41 +2091,33 @@ def _auth_frame_closer_len(kind: str) -> int:
     return 2 if kind == "escaped_quoted" else 1
 
 
-def _auth_quote_closer(
+def _scan_auth_quote_closer(
     text: str, start: int, kind: str, quote: str
-) -> tuple[int, bool]:
-    """Where a quoted value frame starting just past its opening marker
-    closes: `(closer position, True)`, or `(line/record end, False)` when the
-    closer never arrives (the fail-closed answer every caller masks or
-    truncates at). Nothing here scans past a real newline.
+) -> tuple[str, int]:
+    """Scan forward from `start` for a quoted frame's closer on the current
+    line without performing an eager line-end scan on malformed escaped quotes.
 
-    The escaped frame's closer is a quote reached through exactly one
-    backslash; any other run decodes (one streaming unescape level) to content,
-    so an inner `\\\\\\\"` stays inside the value. A literal quote is malformed
-    and fails closed at the real line boundary."""
+    Returns `("closed", pos)`, `("unclosed", eol)`, or `("malformed", pos)`."""
     n = len(text)
     i = start
     if kind in ("quoted", "wrapper_quoted"):
         while i < n:
             if text[i] in "\r\n":
-                return (i, False)
+                return ("unclosed", i)
             if text[i] == "\\" and i + 1 < n and text[i + 1] not in "\r\n":
                 i += 2
                 continue
             if text[i] == quote:
-                return (i, True)
+                return ("closed", i)
             i += 1
-        return (n, False)
+        return ("unclosed", n)
     # escaped_quoted
     while i < n:
         if text[i] in "\r\n":
-            return (i, False)
+            return ("unclosed", i)
         if text[i] != "\\":
             if text[i] == quote:
-                end = i
-                while end < n and text[end] not in "\r\n":
-                    end += 1
-                return (end, False)
+                return ("malformed", i)
             i += 1
             continue
         run_start = i
@@ -2133,9 +2125,55 @@ def _auth_quote_closer(
             i += 1
         if i < n and text[i] == quote:
             if i - run_start == 1:
-                return (run_start, True)
+                return ("closed", run_start)
             i += 1
-    return (n, False)
+    return ("unclosed", n)
+
+
+def _find_auth_quote_closer(
+    text: str, start: int, kind: str, quote: str
+) -> int | None:
+    """Closer offset for a quoted frame when it closes cleanly on the current
+    line, or `None` when unclosed or malformed."""
+    outcome, pos = _scan_auth_quote_closer(text, start, kind, quote)
+    return pos if outcome == "closed" else None
+
+
+class _QuoteCloserMemo:
+    """Monotonic per-line watermark memo for `_find_auth_quote_closer` across
+    the four quote-frame shapes (`quoted`/`escaped_quoted` x `"`/`'`)."""
+
+    def __init__(self) -> None:
+        self._slots: dict[tuple[bool, str], tuple[int, int | None]] = {}
+
+    def find(self, text: str, start: int, kind: str, quote: str) -> int | None:
+        key = (kind == "escaped_quoted", quote)
+        cached = self._slots.get(key)
+        if cached is not None and start < cached[0]:
+            return cached[1]
+        outcome, pos = _scan_auth_quote_closer(text, start, kind, quote)
+        closer = pos if outcome == "closed" else None
+        self._slots[key] = (pos, closer)
+        return closer
+
+
+def _auth_quote_closer(
+    text: str, start: int, kind: str, quote: str
+) -> tuple[int, bool]:
+    """Where a quoted value frame starting just past its opening marker
+    closes: `(closer position, True)`, or `(line/record end, False)` when the
+    closer never arrives (the fail-closed answer every caller masks or
+    truncates at). Nothing here scans past a real newline."""
+    outcome, pos = _scan_auth_quote_closer(text, start, kind, quote)
+    if outcome == "closed":
+        return (pos, True)
+    if outcome == "unclosed":
+        return (pos, False)
+    n = len(text)
+    end = pos
+    while end < n and text[end] not in "\r\n":
+        end += 1
+    return (end, False)
 
 
 def _auth_value_frame_end(text: str, start: int, kind: str, quote: str) -> int:
@@ -2570,6 +2608,7 @@ def _strict_known_scheme_bare_fail_closed_end(
     clean outer closers, query `&` separators, record tails, fields, and
     recognized anchors."""
     n = len(text)
+    quote_memo = _QuoteCloserMemo()
     end = _strict_value_end(text, scan_from)
     while end < n:
         ch = text[end]
@@ -2579,7 +2618,7 @@ def _strict_known_scheme_bare_fail_closed_end(
             end = _strict_value_end(text, end + 1)
             continue
         if ch in "\"'":
-            if _is_strict_outer_quote_closer(text, end + 1, query_field):
+            if _is_strict_outer_quote_closer(text, end + 1, query_field, quote_memo):
                 break
             end = _strict_value_end(text, end + 1)
             continue
@@ -2632,12 +2671,12 @@ def _strict_known_scheme_quoted(
     kind, quote = frame
     if _is_strict_known_scheme_quote_empty(text, value, frame, query_field):
         return None
-    closer, closed = _auth_quote_closer(text, value, kind, quote)
-    closer_end = closer + _auth_frame_closer_len(kind)
-    if closed and _is_strict_known_scheme_quoted_tail_boundary(
-        text, closer_end, query_field
+    closer = _find_auth_quote_closer(text, value, kind, quote)
+    closed_end = closer + _auth_frame_closer_len(kind) if closer is not None else None
+    if closed_end is not None and _is_strict_known_scheme_quoted_tail_boundary(
+        text, closed_end, query_field
     ):
-        return _checked_auth_span(text, (start, closer_end))
+        return _checked_auth_span(text, (start, closed_end))
     # A malformed frame can contain the quote or closer that made it
     # malformed. Glued content after a structural run is credential content,
     # not a clean outer-frame boundary. Each scan starts after the previous
@@ -2645,8 +2684,8 @@ def _strict_known_scheme_quoted(
     # A closed but desynchronized value owns everything through that closer;
     # start with its malformed tail rather than stopping at an earlier frame
     # delimiter and leaving the closer's glued content visible.
-    scan_from = closer_end if closed else value
-    stop_at_query_amp = closed and query_field
+    scan_from = closed_end if closed_end is not None else value
+    stop_at_query_amp = closed_end is not None and query_field
     end = _strict_value_end(text, scan_from)
     while end < len(text):
         ch = text[end]
@@ -2723,7 +2762,10 @@ def _following_quoted_key_value_start(text: str, key_start: int) -> int | None:
 
 
 def _is_complete_following_quoted_key(
-    text: str, key_start: int, query_field: bool
+    text: str,
+    key_start: int,
+    query_field: bool,
+    memo: _QuoteCloserMemo | None = None,
 ) -> bool:
     """Whether `key_start` opens a quoted key whose value is either unquoted or
     a complete closed quote at a clean tail boundary (or before another compact
@@ -2736,13 +2778,14 @@ def _is_complete_following_quoted_key(
         return True
     (value_escaped, value_quote), value_len = value_frame
     value_kind = "escaped_quoted" if value_escaped else "quoted"
-    value_closer, value_closed = _auth_quote_closer(
-        text,
-        following_value + value_len,
-        value_kind,
-        value_quote,
-    )
-    if not value_closed:
+    value_start = following_value + value_len
+    if memo is not None:
+        value_closer = memo.find(text, value_start, value_kind, value_quote)
+    else:
+        value_closer = _find_auth_quote_closer(
+            text, value_start, value_kind, value_quote
+        )
+    if value_closer is None:
         return False
     closer_end = value_closer + _auth_frame_closer_len(value_kind)
     if _is_strict_known_scheme_quoted_tail_boundary(text, closer_end, query_field):
@@ -2759,7 +2802,10 @@ def _is_complete_following_quoted_key(
 
 
 def _is_strict_outer_quote_closer(
-    text: str, after_quote: int, query_field: bool
+    text: str,
+    after_quote: int,
+    query_field: bool,
+    memo: _QuoteCloserMemo | None = None,
 ) -> bool:
     """Whether a quote immediately before `after_quote` cleanly closes an outer
     frame (such as an embedded JSON or repr string) rather than gluing more
@@ -2771,7 +2817,7 @@ def _is_strict_outer_quote_closer(
         if next_frame is not None:
             _, next_len = next_frame
             return _is_complete_following_quoted_key(
-                text, after_quote + 1 + next_len, query_field
+                text, after_quote + 1 + next_len, query_field, memo
             )
     return False
 
@@ -2833,8 +2879,8 @@ def _is_strict_known_scheme_quote_empty(
         )
     if desynced:
         return False
-    closer, closed = _auth_quote_closer(text, value, kind, quote)
-    if closed:
+    closer = _find_auth_quote_closer(text, value, kind, quote)
+    if closer is not None:
         # The quote can open a following key in an outer flattened record only
         # when everything before it is record punctuation or whitespace.
         # Credential content before the same shape is a desynchronized value.
@@ -2979,8 +3025,8 @@ def _auth_bare_query_value_end(text: str, start: int, end: int) -> int:
             i += 1
             continue
         (kind, quote), open_len = frame
-        closer, closed = _auth_quote_closer(text, i + open_len, kind, quote)
-        if not closed:
+        closer = _find_auth_quote_closer(text, i + open_len, kind, quote)
+        if closer is None:
             return end
         i = min(closer + _auth_frame_closer_len(kind), end)
     return end
@@ -3329,7 +3375,7 @@ def _strict_bare_content_end_with_mode(
         )
         if empty:
             return start
-        closer, closed = _auth_quote_closer(text, start + 1, "quoted", ch)
+        closer = _find_auth_quote_closer(text, start + 1, "quoted", ch)
         # A closed quote owns everything through its closer: whether the closer
         # sits at a clean tail boundary or has credential content glued to it,
         # the value resumes after the closer. That masks a desynchronized tail
@@ -3337,7 +3383,7 @@ def _strict_bare_content_end_with_mode(
         # JSON or repr quote still ends the scan, and a following field still
         # survives. An unclosed quote resumes after the opening quote and fails
         # closed to the record end.
-        scan_from = closer + 1 if closed else start + 1
+        scan_from = closer + 1 if closer is not None else start + 1
         return _strict_value_end_scan(text, scan_from, comma_mode, query_field)
     if ch == "&":
         if (
@@ -3392,6 +3438,7 @@ def _strict_value_end_scan(
     n = len(text)
     i = start
     open_quote: str | None = None
+    quote_memo = _QuoteCloserMemo()
     while i < n:
         ch = text[i]
         if ch in "\r\n":
@@ -3411,7 +3458,9 @@ def _strict_value_end_scan(
                     if _is_strict_anchor_at(text, i):
                         return i
                     continue
-                if not _is_strict_outer_quote_closer(text, i + 1, query_field):
+                if not _is_strict_outer_quote_closer(
+                    text, i + 1, query_field, quote_memo
+                ):
                     if open_quote is None:
                         open_quote = ch
                     i += 1
@@ -3419,7 +3468,9 @@ def _strict_value_end_scan(
                         return i
                     continue
             elif comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST:
-                if not _is_strict_outer_quote_closer(text, i + 1, query_field):
+                if not _is_strict_outer_quote_closer(
+                    text, i + 1, query_field, quote_memo
+                ):
                     i += 1
                     if _is_strict_anchor_at(text, i):
                         return i

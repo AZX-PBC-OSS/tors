@@ -113,7 +113,8 @@ and `scrub_log_text`'s ordered multi-round fixed point. Anchor delegation across
 lanes follows the same contract: value-start and mid-value (including post-quote
 and post-escape) anchors are preserved only when they satisfy their owning
 lane's grammar (a valid PEM private-key header
-`-----BEGIN [words ]PRIVATE KEY[ BLOCK]-----` for
+`-----BEGIN PRIVATE KEY-----` or
+`-----BEGIN <words> PRIVATE KEY[ BLOCK]-----` for
 `secret_tokens`/`pem_key_truncated`, `Cookie:`/`Set-Cookie:` with an RFC 6265
 `<cookie-name>=` for `cookie_headers`, an OAuth parameter key with a non-empty
 value for `oauth_tokens`, an API-key header for `api_key_headers`, and a nested
@@ -123,7 +124,7 @@ grammar (for example `Authorization: Cookie: plainsecretvalue`,
 `Authorization: access_token=, secret123`) fail closed to `***`. Because each
 lane scans independently (required for `CompiledRedactor`), running
 `auth_headers_strict`, `api_key_headers`, `auth_headers`,
-`auth_headers_extended`, or `bare_bearer_strict` without the corresponding
+`auth_headers_extended`, `bare_bearer`, or `bare_bearer_strict` without the corresponding
 companion lane leaves owner-valid nested anchors verbatim; callers needing
 end-to-end coverage across nested anchors must compose the companion lanes
 (`cookie_headers`, `api_key_headers`, `oauth_tokens`,

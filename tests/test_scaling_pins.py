@@ -1177,6 +1177,24 @@ class TestApiKeyHeaderListScaling:
             label="the compiled api-key prefix-allowlist list flood pin",
         )
 
+    @pytest.mark.timing
+    def test_a_mixed_quote_escaped_key_flood_stays_linear(self) -> None:
+        """16k -> 64k mixed-quote escaped-key units (160k -> 640k chars, 4x).
+
+        An unescaped quote inside an escaped following-key value must fail
+        without scanning to EOL and memoize per-line quote lookahead across
+        repeated quotes; an EOL rescan per quote grows ~16x on 4x input and
+        trips the shared gate."""
+        unit = '","k":\\"x"'
+        _assert_exact_then_linear(
+            lambda count: "x-api-key: k," + unit * count,
+            lambda _count: "x-api-key: ***",
+            _API_KEY_LIST_RULES,
+            small=16_000,
+            large=64_000,
+            label="the api-key mixed-quote escaped-key flood pin",
+        )
+
 
 class TestAuthHeadersStrictListScaling:
     @pytest.mark.timing
@@ -1296,6 +1314,68 @@ class TestAuthHeadersStrictListScaling:
             lambda: redactor.scrub(large_text),
             factor=4,
             label="the compiled strict-auth prefix-allowlist list flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_mixed_quote_escaped_key_flood_stays_linear(self) -> None:
+        """16k -> 64k mixed-quote escaped-key units (160k -> 640k chars, 4x).
+
+        Mirrors the api-key flood under `auth_headers_strict`: an unescaped
+        quote inside an escaped following-key value must fail immediately
+        without scanning to EOL."""
+        unit = '","k":\\"x"'
+        _assert_exact_then_linear(
+            lambda count: "Authorization: CustomScheme k," + unit * count,
+            lambda _count: 'Authorization: ***"',
+            ["auth_headers_strict"],
+            small=16_000,
+            large=64_000,
+            label="the strict-auth mixed-quote escaped-key flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_an_owner_declined_cookie_anchor_flood_stays_linear(self) -> None:
+        """10k -> 40k owner-declined `Cookie: plainsecret ` units (4x).
+
+        Every rejected `Cookie:` anchor fails closed on its own non-pair token
+        without scanning ahead into later elements."""
+        _assert_exact_then_linear(
+            lambda count: "Authorization: " + "Cookie: plainsecret " * count + "tok",
+            lambda _count: "Authorization: ***",
+            ["auth_headers_strict"],
+            small=10_000,
+            large=40_000,
+            label="the strict-auth owner-declined cookie anchor flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_an_owner_declined_oauth_anchor_flood_stays_linear(self) -> None:
+        """10k -> 40k owner-declined `access_token=, ` units (4x).
+
+        Each empty OAuth anchor fails in O(1) and masks with the surrounding
+        unknown-scheme list."""
+        _assert_exact_then_linear(
+            lambda count: "Authorization: " + "access_token=, " * count + "tok",
+            lambda _count: "Authorization: ***",
+            ["auth_headers_strict"],
+            small=10_000,
+            large=40_000,
+            label="the strict-auth owner-declined oauth anchor flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_malformed_pem_anchor_flood_stays_linear(self) -> None:
+        """10k -> 40k malformed `-----BEGIN FAKE ` prefixes (4x).
+
+        Each malformed PEM prefix fails closed at its own bounded header check
+        without rescanning the rest of the line."""
+        _assert_exact_then_linear(
+            lambda count: "Authorization: " + "-----BEGIN FAKE " * count + "tok",
+            lambda _count: "Authorization: ***",
+            ["auth_headers_strict"],
+            small=10_000,
+            large=40_000,
+            label="the strict-auth malformed PEM anchor flood pin",
         )
 
 
