@@ -299,6 +299,12 @@ class TestHeadingsAndSections:
         assert _slices(text, chunks) == ["# Heading\nalpha beta", " gamma delta"]
         assert _paths(chunks) == [("Heading",), ("Heading",)]
 
+    def test_heading_flushes_when_no_opening_word_prefix_fits(self) -> None:
+        text = "# H\nabcdefgh"
+        chunks = tors.chunk_markdown(text, 5)
+        assert _slices(text, chunks) == ["# H", "abcde", "fgh"]
+        assert _paths(chunks) == [("H",), ("H",), ("H",)]
+
 
 # ---------------------------------------------------------------------------
 # Atomic fenced code blocks and GFM pipe tables
@@ -348,6 +354,13 @@ class TestAtomicBlocks:
         chunks = tors.chunk_markdown(text, 20)
         _assert_well_formed(text, chunks)
         assert TABLE in _slices(text, chunks)
+
+    def test_even_backslashes_do_not_escape_a_table_pipe(self) -> None:
+        table = "| a \\\\| b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |"
+        chunks = tors.chunk_markdown(table, 8)
+
+        _assert_well_formed(table, chunks)
+        assert _slices(table, chunks) == [table]
 
     def test_column_mismatch_table_falls_back_to_prose(self) -> None:
         mismatch = "| a | b |\n| --- |\n| 1 | 2 |"
@@ -646,7 +659,7 @@ class TestPropertyContract:
             assert covered_non_whitespace == expected
 
     @given(
-        text=st.text(alphabet="ab .\n#", max_size=40),
+        text=st.text(alphabet="abé😀 .\n#", max_size=40),
         max_chars=st.integers(min_value=1, max_value=10),
         data=st.data(),
     )

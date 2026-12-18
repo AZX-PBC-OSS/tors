@@ -578,6 +578,7 @@ from collections.abc import Awaitable, Callable
 import pytest
 
 import tors
+import tors.aio
 from reference import (
     SEARCH_DENSE_PATTERNS,
     SEARCH_SPARSE_PATTERNS,
@@ -4190,6 +4191,133 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
             band_top_s=_FAMILY_BAND_GAP_TOP_S[member],
         )
     )
+
+
+# The structured Markdown corpus for chunk_markdown's GIL cells: headings,
+# multi-sentence prose, a fenced code block, and a GFM table per section,
+# repeated to the target byte size. Pure ASCII and deterministic.
+_MARKDOWN_CHUNK_UNIT = (
+    "# Section One\n\n"
+    "Intro sentence one carries several words for packing. Sentence two adds more context here. "
+    "Sentence three keeps the paragraph long enough to need splitting. Sentence four closes it.\n\n"
+    "```python\n"
+    "def compute(value):\n"
+    "    total = value * 2\n"
+    "    return total + 1\n"
+    "```\n\n"
+    "| key | value |\n"
+    "| --- | --- |\n"
+    "| alpha | one |\n"
+    "| beta | two |\n\n"
+    "## Details\n\n"
+    "More prose with alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu. "
+    "A second sentence closes the paragraph with extra words and punctuation.\n\n"
+)
+
+_GIANT_MARKDOWN_SENTENCE = "The quick brown fox jumps over the lazy dog near the river bank. "
+
+# The two marshalling-heavy chunk_markdown cells: max_chars=1 marshals one
+# offset-only dict per non-whitespace codepoint (measured worst gaps 43-54ms of
+# 111-147ms walls, ratio 0.37-0.40), and the 12 MiB aio call at max_chars=60
+# measures 0.17-0.21. 0.60 sits above both bands while an unyielding marshalling
+# pass reads ratio near 1.0.
+_CHUNK_MARKDOWN_RATIO_BUDGET = 0.60
+
+
+def _markdown_chunk_corpus(target_bytes: int) -> str:
+    unit = _MARKDOWN_CHUNK_UNIT
+    return unit * max(1, target_bytes // len(unit.encode("utf-8")))
+
+
+def _giant_markdown_prose(target_bytes: int) -> str:
+    """One giant prose block under a heading: the packed block needs sentence
+    segmentation across the whole document while the chunk count stays small
+    (about 1,266 chunks at 12 MiB and max_chars=10,000)."""
+    body = _GIANT_MARKDOWN_SENTENCE * max(
+        1, target_bytes // len(_GIANT_MARKDOWN_SENTENCE.encode("utf-8"))
+    )
+    return "# Giant\n\n" + body
+
+
+@pytest.mark.timing
+def test_chunk_markdown_sparse_native_pass_releases_the_gil() -> None:
+    """The block scan, sentence and word packing, and offset conversion run
+    under ``py.detach``. The 12 MiB giant prose document at ``max_chars=10_000``
+    produces about 1,266 chunks, so the GIL-held marshalling residue is tiny
+    and the detached sentence walk is the wall. Automatic GIL switching is
+    disabled in the probe, so a missing detach leaves the heartbeat at its
+    baseline."""
+    text = _giant_markdown_prose(12 * _MIB)
+    assert len(tors.chunk_markdown(text, 10_000)) > 1
+    _assert_operations_release_gil(
+        (("tors.chunk_markdown", lambda: tors.chunk_markdown(text, 10_000)),),
+        repetitions=1,
+    )
+
+
+@pytest.mark.timing
+def test_chunk_markdown_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
+    """The same sparse-output native compute cell observed through a co-resident
+    asyncio heartbeat: the detached sentence walk leaves the loop ticking at
+    its 10ms ping floor (measured gaps 13-14ms of 76-145ms walls, ratio
+    0.09-0.17) instead of holding the loop for the whole wall."""
+    text = _giant_markdown_prose(12 * _MIB)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(tors.chunk_markdown, text, 10_000)
+        )
+    )
+
+
+@pytest.mark.timing
+def test_chunk_markdown_max_chars_one_marshalling_keeps_the_event_loop_responsive() -> None:
+    """At ``max_chars=1`` the 1 MiB structured Markdown document yields about
+    747,000 offset-only dicts, so the return marshalling dominates. The shared
+    ``ChunkedYield`` cadence releases the GIL every 4,096 items once 7ms has
+    elapsed; measured worst gaps are 43-54ms of 111-147ms walls (ratio
+    0.37-0.40), so the 0.60 budget keeps about 1.5x margin while an unyielding
+    marshalling pass reads ratio near 1.0. The result list is held across
+    samples so CPython's caller-side teardown is not charged to the call."""
+    corpus = _markdown_chunk_corpus(1 * _MIB)
+    held: list[list[tors.MarkdownChunk]] = []
+
+    def call() -> int:
+        chunks = tors.chunk_markdown(corpus, 1)
+        held.append(chunks)
+        return len(chunks)
+
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(call),
+            ratio_budget=_CHUNK_MARKDOWN_RATIO_BUDGET,
+            samples=2,
+        )
+    )
+    assert len(held[0]) > 500_000
+
+
+@pytest.mark.timing
+def test_aio_chunk_markdown_in_a_worker_thread_keeps_the_event_loop_responsive() -> None:
+    """``await tors.aio.chunk_markdown(...)`` runs the whole sync pass in
+    ``asyncio.to_thread``; the 12 MiB structured corpus at ``max_chars=60``
+    produces about 248,000 chunks, so both the detached packing and the
+    chunked, GIL-yielding marshalling stay off the event loop's own turn. The
+    result lists are held across samples so caller-side teardown is not
+    charged to the call."""
+    corpus = _markdown_chunk_corpus(12 * _MIB)
+    held: list[list[tors.MarkdownChunk]] = []
+
+    async def call() -> None:
+        held.append(await tors.aio.chunk_markdown(corpus, 60))
+
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            call,
+            ratio_budget=_CHUNK_MARKDOWN_RATIO_BUDGET,
+            samples=2,
+        )
+    )
+    assert len(held[0]) > 200_000
 
 
 def para_soup(target_bytes: int) -> str:

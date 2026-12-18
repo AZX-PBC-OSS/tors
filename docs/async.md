@@ -17,8 +17,9 @@ the whole call.
 
 It covers the large-input functions: the chunking family (`chunk_text`,
 `chunk_by_words`, `chunk_by_sentences`, `chunk_by_paragraphs`,
-`chunk_by_lines`, `chunk_cdc`, `chunk_hierarchical`, `chunk_to_budget`,
-`chunk_to_offsets`), `tf_idf`, `bm25_rank`, the rank-fusion family
+`chunk_by_lines`, `chunk_cdc`, `chunk_hierarchical`, `chunk_markdown`,
+`chunk_to_budget`, `chunk_to_offsets`), `tf_idf`, `bm25_rank`, the
+rank-fusion family
 (`rank_fuse`, `ndcg_at_k`, `mrr`, `recall_at_k`, `precision_at_k`; the
 fusion/membership walks over large rankings are interpreter-side hashing, so
 the worker thread buys their detached arithmetic plus the caller's
@@ -150,7 +151,8 @@ have no async twin: an iterator is not an awaitable shape. When a `list` is
 wanted off the event loop, call the already-wrapped list-returning sibling
 (`await tors.aio.word_bounds(...)` or `await tors.aio.grapheme_bounds(...)`,
 which use chunked GIL-yielding marshalling, or the chunking family's list
-twins). For streaming consumption off the event loop without materializing a
+twins; `chunk_markdown` also uses chunked GIL-yielding marshalling). For
+streaming consumption off the event loop without materializing a
 list, run a Python-level loop over the iterator inside one
 `asyncio.to_thread(...)` call, and avoid C-level drains such as `list(...)` or
 `tuple(...)`, which stay in C without re-entering bytecode and hold the GIL for

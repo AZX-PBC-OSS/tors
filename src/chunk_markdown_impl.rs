@@ -304,6 +304,9 @@ struct EmittedChunk<'a> {
 struct ProseBounds<'a> {
     content: &'a str,
     block_start: usize,
+    /// Whether the whole block is ASCII: computed once per block so chunk
+    /// cuts never rescan the block to choose the grapheme path.
+    ascii: bool,
     /// Whether this block's shape allows a sentence break at all.
     sentences_possible: bool,
     sentences: Option<Vec<(usize, usize)>>,
@@ -324,6 +327,7 @@ impl<'a> ProseBounds<'a> {
     const EMPTY: Self = Self {
         content: "",
         block_start: usize::MAX,
+        ascii: true,
         sentences_possible: false,
         sentences: None,
         words: None,
@@ -337,6 +341,7 @@ impl<'a> ProseBounds<'a> {
         Self {
             content,
             block_start,
+            ascii: content.is_ascii(),
             sentences_possible: sentences_possible(content),
             sentences: None,
             words: None,
@@ -777,15 +782,11 @@ impl<'a> Packer<'a> {
         let target = previous_end
             .saturating_sub(self.overlap)
             .max(tail.run_start);
-        self.bounds_for(tail.content, tail.block_start);
-        if !tail.content.is_ascii() {
+        let ascii = self.bounds_for(tail.content, tail.block_start).ascii;
+        if !ascii {
             self.ensure_graphemes();
         }
-        let graphemes = if tail.content.is_ascii() {
-            None
-        } else {
-            self.graphemes.as_ref()
-        };
+        let graphemes = if ascii { None } else { self.graphemes.as_ref() };
         let bounds = &mut self.bounds;
         let Some(candidate) = bounds.overlap_start(graphemes, target) else {
             return content_start;
@@ -815,15 +816,11 @@ impl<'a> Packer<'a> {
     /// The best sentence-first cut of `block` in `(pos, limit]`, or `None` when
     /// no sentence or word boundary fits.
     fn prose_cut(&mut self, block: &Block<'a>, pos: usize, limit: usize) -> Option<usize> {
-        self.bounds_for(block.content, block.start);
-        if !block.content.is_ascii() {
+        let ascii = self.bounds_for(block.content, block.start).ascii;
+        if !ascii {
             self.ensure_graphemes();
         }
-        let graphemes = if block.content.is_ascii() {
-            None
-        } else {
-            self.graphemes.as_ref()
-        };
+        let graphemes = if ascii { None } else { self.graphemes.as_ref() };
         let bounds = &mut self.bounds;
         if bounds.sentences_possible
             && let Some(cut) = bounds.sentence_cut(graphemes, pos, limit)
