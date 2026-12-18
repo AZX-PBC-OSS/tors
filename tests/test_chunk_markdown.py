@@ -565,14 +565,18 @@ class TestOverlap:
                 assert overlap_end <= fence_start or overlap_start >= fence_end
 
     def test_overlap_never_repeats_a_heading_line(self) -> None:
-        text = "# Heading\nalpha beta gamma delta epsilon"
-        heading_end = len("# Heading")
+        text = "# alpha beta gamma\ndelta epsilon zeta omega"
+        heading_end = len("# alpha beta gamma")
         chunks = tors.chunk_markdown(text, 18, overlap=12)
         _assert_well_formed(text, chunks)
-        assert len(chunks) > 1
-        for previous, current in zip(chunks, chunks[1:], strict=False):
-            if current["start"] < previous["end"]:
-                assert current["start"] >= heading_end
+        assert chunks[0]["end"] == heading_end
+        assert [(chunk["start"], chunk["end"]) for chunk in chunks] == [
+            (0, 18),
+            (19, 37),
+            (25, 43),
+        ]
+        for chunk in chunks[1:]:
+            assert chunk["start"] >= heading_end
 
     def test_overlap_declines_when_multi_codepoint_grapheme_would_exceed_budget(self) -> None:
         combining = "a bbb e\u0301"

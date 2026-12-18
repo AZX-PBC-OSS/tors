@@ -10,14 +10,15 @@
 //! packing path, including high-overlap progress and oversized blocks.
 //!
 //! Every result is checked against the public contract: non-vacuity, non-empty
-//! UTF-8 slices in bounds, strictly advancing starts and ends, exact ASCII
-//! blank-line gap coverage, disjointness at zero overlap, `section_path`
-//! fidelity and depth at most six, section-local overlap that never repeats a
-//! heading line or intersects an atomic block, atomic block non-splitting, and
-//! codepoint budget compliance (allowing only whole oversized atomic blocks or
-//! single oversized grapheme clusters). The document oracle is a frozen
-//! differential copy of the documented top-level grammar, so a production
-//! scanner or packer regression fails here even when offsets remain well formed.
+//! UTF-8 slices in bounds, grapheme-cluster boundaries, strictly advancing
+//! starts and ends, exact ASCII blank-line gap coverage, disjointness at zero
+//! overlap, `section_path` fidelity and depth at most six, section-local
+//! overlap bounded by `overlap` codepoints that never repeats a heading line
+//! or intersects an atomic block, atomic block non-splitting, and codepoint
+//! budget compliance (allowing only whole oversized atomic blocks or single
+//! oversized grapheme clusters). The document oracle is a frozen differential
+//! copy of the documented top-level grammar, so a production scanner or packer
+//! regression fails here even when offsets remain well formed.
 
 #![no_main]
 
@@ -108,6 +109,11 @@ fn assert_contract(
         );
     }
 
+    let mut grapheme_boundaries: Vec<usize> = UnicodeSegmentation::grapheme_indices(text, true)
+        .map(|(byte_offset, _)| byte_offset)
+        .collect();
+    grapheme_boundaries.push(text.len());
+
     let mut previous: Option<(usize, usize, usize)> = None;
     for chunk in chunks {
         let (start, end) = (chunk.start, chunk.end);
@@ -126,6 +132,12 @@ fn assert_contract(
             text.is_char_boundary(start) && text.is_char_boundary(end),
             "chunk ({start}, {end}) is not on UTF-8 char boundaries at \
              max_chars={max_chars} overlap={overlap} on {text:?}"
+        );
+        assert!(
+            grapheme_boundaries.binary_search(&start).is_ok()
+                && grapheme_boundaries.binary_search(&end).is_ok(),
+            "chunk ({start}, {end}) splits a grapheme cluster at max_chars={max_chars} \
+             overlap={overlap} on {text:?}"
         );
         assert!(
             chunk.section_path().len() <= 6,
@@ -180,6 +192,12 @@ fn assert_contract(
                 );
             }
             if start < previous_end {
+                let overlap_chars = text[start..previous_end].chars().count();
+                assert!(
+                    overlap_chars <= overlap,
+                    "overlap ({start}, {previous_end}) has {overlap_chars} codepoints > \
+                     overlap={overlap} at max_chars={max_chars} on {text:?}"
+                );
                 assert_eq!(
                     start_sec.id, previous_sec_id,
                     "overlap crossed sections {previous_sec_id} -> {} at ({start}, {previous_end}) \
@@ -379,9 +397,7 @@ fn atx_heading(line: &str) -> Option<(u8, &str)> {
         run_end += 1;
     }
     let level = run_end - indent;
-    if !(1..=6).contains(&level)
-        || !matches!(bytes.get(run_end), None | Some(b' ') | Some(b'\t'))
-    {
+    if !(1..=6).contains(&level) || !matches!(bytes.get(run_end), None | Some(b' ') | Some(b'\t')) {
         return None;
     }
     let content = line[run_end..].trim_matches([' ', '\t']);

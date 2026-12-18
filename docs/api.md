@@ -8714,8 +8714,9 @@ The block grammar is a top-level 0 to 3-space CommonMark and GFM subset:
 - ATX headings (0 to 3 leading spaces, 1 to 6 `#` followed by a space, tab,
   or end of line) build the section path. Optional closing `#` runs are
   stripped when CommonMark allows them, and raw inline Markdown is preserved
-  verbatim in the title. Empty headings (`##`, `## ###`) close deeper ancestors
-  without pushing `""` onto `section_path`. Setext headings are not recognized.
+  verbatim in the title. Empty headings (`##`, `## ###`) close open headings at
+  the same or deeper level without pushing `""` onto `section_path`. Setext
+  headings are not recognized.
 - Fenced code blocks (backtick or tilde fences) and GFM pipe tables are atomic
   blocks. An unclosed fence runs through EOF as one code block; a table
   requires a header row, a matching pipe-separated alignment delimiter row, and
@@ -8741,8 +8742,9 @@ forward progress at `overlap = max_chars - 1`.
 Single-unit budget exceptions: a fenced code block or GFM pipe table wider than
 `max_chars` is emitted alone as one oversized chunk so structure is never cut,
 and a single grapheme cluster wider than `max_chars` is likewise kept whole.
-Callers that need a hard character ceiling can post-split oversized chunks with
-`chunk_text`.
+Callers that need a tighter character ceiling can post-split oversized atomic
+blocks with `chunk_text` (which still preserves a single grapheme cluster wider
+than its budget).
 
 `max_chars` and `overlap` follow the shared `__index__` protocol (`bool` raises
 `TypeError`, `int`-like `__index__` values are accepted, and out-of-range values
@@ -8759,9 +8761,9 @@ text surfaces.
 GIL model: streaming block scanning and packing run under one `py.detach`
 directly in codepoint units; the return marshalling builds offset-only dicts
 with interned keys, one cached Python string per distinct heading title, and
-one cached tuple per section path, and yields the GIL every 4,096 items (~7 ms)
-so high-chunk-count calls (`max_chars=1` over a large Markdown document) do not
-starve a co-resident event loop.
+one cached tuple per section path, and yields the GIL at most once per ~7 ms
+(sampled at 4,096-item boundaries) so high-chunk-count calls (`max_chars=1`
+over a large Markdown document) do not starve a co-resident event loop.
 
 Complexity is linear in the input document for the block scan and packing.
 Oversized prose splitting delegates to `sentence_bounds` and `word_bounds`, so

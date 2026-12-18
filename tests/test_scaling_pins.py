@@ -452,9 +452,8 @@ class TestChunkMarkdownScaling:
         ), "the Unicode scaling corpus must exercise overlap snapping"
         assert all(
             0 <= chunk["start"] < chunk["end"] <= len(small_text)
-            and len(small_text[chunk["start"] : chunk["end"]]) == chunk["end"] - chunk["start"]
             for chunk in chunks
-        ), "returned offsets must match Python codepoint slices"
+        ), "returned offsets must stay within Python codepoint bounds"
         _assert_linear_pair(
             lambda: tors.chunk_markdown(small_text, max_chars, overlap=overlap),
             lambda: tors.chunk_markdown(large_text, max_chars, overlap=overlap),

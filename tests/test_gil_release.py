@@ -4241,8 +4241,8 @@ def _giant_markdown_prose(target_bytes: int) -> str:
 
 @pytest.mark.timing
 def test_chunk_markdown_sparse_native_pass_releases_the_gil() -> None:
-    """The block scan, sentence and word packing, and offset conversion run
-    under ``py.detach``. The 12 MiB giant prose document at ``max_chars=10_000``
+    """The block scan and sentence and word packing run under ``py.detach``.
+    The 12 MiB giant prose document at ``max_chars=10_000``
     produces about 1,266 chunks, so the GIL-held marshalling residue is tiny
     and the detached sentence walk is the wall. Automatic GIL switching is
     disabled in the probe, so a missing detach leaves the heartbeat at its

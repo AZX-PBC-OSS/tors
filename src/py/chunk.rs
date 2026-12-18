@@ -673,8 +673,9 @@ fn marshal_chunks(py: Python<'_>, output: PythonChunkMarkdown) -> PyResult<Py<Py
 ///
 /// GIL model: streaming block scanning, block segmentation, and packing run
 /// under one `py.detach` directly in codepoint units; the return marshalling
-/// yields the GIL every 4,096 items (~7 ms) and builds each offset-only dict
-/// with interned keys and cached per-title strings and per-section path tuples.
+/// yields the GIL at most once per ~7 ms (sampled at 4,096-item boundaries)
+/// and builds each offset-only dict with interned keys and cached per-title
+/// strings and per-section path tuples.
 #[pyfunction(signature = (text, max_chars, *, overlap = 0))]
 pub fn chunk_markdown(
     py: Python<'_>,

@@ -996,12 +996,24 @@ mod tests {
 
     #[test]
     fn empty_headings_are_omitted_from_the_section_path() {
-        // `##` and `## ###` have no title: they close deeper ancestors and add
-        // nothing, rather than contributing an empty breadcrumb segment.
+        // `##` and `## ###` have no title: they close open headings at the same
+        // or deeper level and add nothing, rather than contributing an empty
+        // breadcrumb segment.
         let text = "# A\n\n##\n\nx\n\n## ###\n\ny";
         let chunks = chunk(text, 1000, 0);
         assert_eq!(paths(&chunks), vec![vec!["A"], vec!["A"], vec!["A"]]);
         assert_eq!(slices(text, &chunks), vec!["# A", "##\n\nx", "## ###\n\ny"]);
+
+        let same_level = "# A\n## Old\n## \nbody";
+        let same_level_chunks = chunk(same_level, 1000, 0);
+        assert_eq!(
+            paths(&same_level_chunks),
+            vec![vec!["A"], vec!["A", "Old"], vec!["A"]]
+        );
+        assert_eq!(
+            slices(same_level, &same_level_chunks),
+            vec!["# A", "## Old", "## \nbody"]
+        );
     }
 
     #[test]
