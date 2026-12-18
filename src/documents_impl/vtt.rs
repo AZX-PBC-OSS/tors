@@ -78,7 +78,7 @@ fn vtt_signature_utf16(rest: &[u8], little: bool) -> bool {
         }
     }
     if complete_units == want.len() {
-        return true;
+        return rest.len() == want.len() * 2;
     }
     let chunk = &rest[want.len() * 2..want.len() * 2 + 2];
     let unit = if little {
@@ -109,7 +109,7 @@ fn vtt_signature_utf32(rest: &[u8], little: bool) -> bool {
         }
     }
     if complete_units == want.len() {
-        return true;
+        return rest.len() == want.len() * 4;
     }
     matches!(unit_at(want.len()), 0x20 | 0x09 | 0x0D | 0x0A)
 }
@@ -1113,7 +1113,7 @@ enum VttState {
     Data,
     AfterLt,
     Timestamp,
-    EndTagName { name: NameBuf, done: bool },
+    EndTagName { name: NameBuf },
     StartTagName { name: NameBuf },
     SkipStartTag { tag: Option<NodeKind> },
     VoiceClasses,
@@ -1278,7 +1278,16 @@ impl VttTokenizer {
     }
 
     fn process_end_tag(&mut self, tag: NodeKind) {
-        if self.depth > 0 && self.stack[self.depth - 1] == tag {
+        if self.depth == 0 {
+            return;
+        }
+        let current = self.stack[self.depth - 1];
+        if tag == NodeKind::Ruby && current == NodeKind::Rt {
+            // W3C §6.4: </ruby> in a Ruby Text Object closes both that
+            // object and its parent Ruby Object.
+            self.depth -= 2;
+            self.rt_depth -= 1;
+        } else if current == tag {
             self.depth -= 1;
             if tag == NodeKind::Rt {
                 self.rt_depth -= 1;
@@ -1333,7 +1342,6 @@ impl VttTokenizer {
                 if ch == '/' {
                     self.state = VttState::EndTagName {
                         name: NameBuf::new(),
-                        done: false,
                     };
                 } else if ch.is_ascii_digit() {
                     self.state = VttState::Timestamp;
@@ -1371,22 +1379,15 @@ impl VttTokenizer {
                     VttState::Timestamp
                 };
             }
-            VttState::EndTagName { mut name, done } => {
+            VttState::EndTagName { mut name } => {
                 if ch == '>' {
                     if let Some(tag) = tag_name(&name) {
                         self.process_end_tag(tag);
                     }
                     self.state = VttState::Data;
                 } else {
-                    let mut done = done;
-                    if !done {
-                        if is_w3c_ws_char(ch) {
-                            done = true;
-                        } else {
-                            name.push_char(ch);
-                        }
-                    }
-                    self.state = VttState::EndTagName { name, done };
+                    name.push_char(ch);
+                    self.state = VttState::EndTagName { name };
                 }
             }
             VttState::StartTagName { mut name } => {

@@ -1,10 +1,11 @@
 # Recipe: chunking threads and transcripts
 
-The realistic shape of splitting line-oriented conversational text (a chat
-thread one message per line, a WebVTT or SRT subtitle track) for embedding
-or context-window packing without cutting mid-message or mid-cue. `tors`
-cuts on lines and blank-line-separated blocks, does no format parsing (see
-the end), and shows the real return value at each step below.
+Two wheels, two layers. Base `tors` is format-agnostic text tooling: its
+chunkers and sentence boundaries see every input as plain text. Subtitle
+formats are parsed by `tors.documents`, whose `document_structure` returns a
+`VttStructure` of timed cues, distinct `<v>` voice speakers, and WebVTT `NOTE`
+blocks. Use each for its job: parse with `tors.documents`, then split oversized
+cue text with `tors`.
 
 ## 1. A chat thread, one message per line
 
@@ -53,15 +54,24 @@ tors.chunk_by_lines(thread, 2)
 # [(0, 131), (132, 145)]
 ```
 
-## 2. A WebVTT transcript
+## 2. Parse a WebVTT transcript
 
-Cue blocks are blank-line separated, and a run of 2+ newlines is exactly
-what the default hierarchy's paragraph level cuts on, so the default
-(`chunk_hierarchical(vtt, max)`, equivalently `[None]`) already makes
-cue-aligned cuts, falling back to sentences only inside an oversized cue:
+`tors.documents.document_structure` parses WebVTT natively into a
+`VttStructure`. Each `VttCue` carries exact integer-millisecond `start_ms` and
+`end_ms`, an optional verbatim `cue_id`, the cue's semantic `text` with markup
+stripped, and its distinct `<v>` voice names in first-appearance order.
+`cue.speaker` is the single voice name when exactly one is present and `None`
+when there are none or several. `NOTE` bodies stay in `notes`; pre-cue header
+text stays in `header`; the wire format is on `report.format`, never duplicated
+in the payload.
 
 ```python
+import tors.documents
+
 vtt = """WEBVTT
+
+NOTE
+Weekly sync summary
 
 00:00:01.000 --> 00:00:04.000
 <v Nathan>Welcome to the weekly sync.
@@ -72,28 +82,46 @@ vtt = """WEBVTT
 00:00:09.500 --> 00:00:12.000
 <v Nathan>Great. Let's aim for Thursday then."""
 
-chunks = tors.chunk_hierarchical(vtt, 120)
-# [(0, 75), (77, 124), (124, 232), (234, 309)]
-
-[vtt[s:e] for s, e in chunks]
-# ['WEBVTT\n\n00:00:01.000 --> 00:00:04.000\n<v Nathan>Welcome to the weekly sync.',
-#  '00:00:04.000 --> 00:00:09.500\n<v Priya>Thanks. ',
-#  'We briefed the U.S. team on the numbers yesterday, and they asked for a follow-up meeting. The budget holds.',
-#  "00:00:09.500 --> 00:00:12.000\n<v Nathan>Great. Let's aim for Thursday then."]
+report = tors.documents.document_structure(data=vtt.encode())
+report.format
+# 'vtt'
+structure = report.payload
+type(structure).__name__
+# 'VttStructure'
+structure.notes
+# ['Weekly sync summary']
+[(cue.index, cue.start_ms, cue.end_ms, cue.speaker, cue.text) for cue in structure.cues]
+# [(0, 1000, 4000, 'Nathan', 'Welcome to the weekly sync.'),
+#  (1, 4000, 9500, 'Priya', 'Thanks. We briefed the U.S. team on the numbers yesterday, and they asked for a follow-up meeting. The budget holds.'),
+#  (2, 9500, 12000, 'Nathan', "Great. Let's aim for Thursday then.")]
 ```
 
-Every cut except the one inside the oversized Priya cue lands on a cue gap;
-that cue falls to sentence boundaries, its timestamp line riding with the
-first piece. The `WEBVTT` header is ordinary text; strip it yourself first
-if you don't want it riding with the first chunk.
-
-## 3. An SRT file
-
-The same blank-line cue structure, so the same default hierarchy gives
-cue-aligned cuts. The comma timestamps (`00:00:01,000`) are ordinary text:
-nothing parses them; the alignment comes entirely from the cue gaps:
+`to_markdown` and `to_text` render the parsed cues directly. A cue with one
+speaker is labelled (`**Name:** text` in Markdown, `Name: text` in plain
+text); a cue with no speaker or several speakers renders `text` unlabelled.
+Headers, `NOTE` blocks, timestamps, and cue settings stay out of converted
+output:
 
 ```python
+fmt, markdown = tors.documents.to_markdown(data=vtt.encode())
+fmt is tors.documents.Format.VTT
+# True
+markdown
+# "**Nathan:** Welcome to the weekly sync.\n\n**Priya:** Thanks. We briefed the U.S. team on the numbers yesterday, and they asked for a follow-up meeting. The budget holds.\n\n**Nathan:** Great. Let's aim for Thursday then."
+```
+
+## 3. Parse an SRT transcript
+
+SubRip shares the same `VttStructure` payload and the same conversion pair.
+Comma-millisecond timestamps parse natively, numeric counters ride in `cue_id`
+with leading zeroes preserved, and SRT never carries a header or `NOTE` blocks
+(`header` is `None`, `notes` is `[]`, `speakers` is always empty). Allowlisted
+formatting tags (`b`, `i`, `u`, `s`, `font`) and `<br>` strip; unknown
+angle-bracket text and HTML entities stay literal.
+
+```python
+import tors.documents
+
 srt = """1
 00:00:01,000 --> 00:00:04,000
 Welcome to the weekly sync.
@@ -102,39 +130,55 @@ Welcome to the weekly sync.
 00:00:04,000 --> 00:00:09,500
 Thanks. We briefed the U.S. team on the numbers yesterday, and they asked for a follow-up meeting. The budget holds."""
 
-chunks = tors.chunk_hierarchical(srt, 120)
-# [(0, 59), (61, 101), (101, 209)]
-
-[srt[s:e] for s, e in chunks]
-# ['1\n00:00:01,000 --> 00:00:04,000\nWelcome to the weekly sync.',
-#  '2\n00:00:04,000 --> 00:00:09,500\nThanks. ',
-#  'We briefed the U.S. team on the numbers yesterday, and they asked for a follow-up meeting. The budget holds.']
+report = tors.documents.document_structure(data=srt.encode())
+report.format
+# 'srt'
+structure = report.payload
+structure.header, structure.notes
+# (None, [])
+[(cue.cue_id, cue.start_ms, cue.end_ms, cue.speaker, cue.text) for cue in structure.cues]
+# [('1', 1000, 4000, None, 'Welcome to the weekly sync.'),
+#  ('2', 4000, 9500, None, 'Thanks. We briefed the U.S. team on the numbers yesterday, and they asked for a follow-up meeting. The budget holds.')]
+fmt, text = tors.documents.to_text(data=srt.encode())
+fmt is tors.documents.Format.SRT
+# True
+text
+# 'Welcome to the weekly sync.\n\nThanks. We briefed the U.S. team on the numbers yesterday, and they asked for a follow-up meeting. The budget holds.'
 ```
 
-## 4. One oversized cue, split at sentence boundaries
+## 4. Compose with base `tors` for an oversized cue
 
-When the application has already parsed the file and holds a single cue's
-text, `tors.sentence_bounds` is the whole job: UAX #29 boundaries as
-offsets, trailing spaces attached to the preceding sentence per the standard:
+Base `tors` takes plain strings, so hand it `cue.text` from the parsed
+structure. The Priya cue above is 116 characters: split it at UAX #29 sentence
+boundaries or pack it to a character budget:
 
 ```python
-cue = "Thanks. We briefed the U.S. team on the numbers yesterday, and they asked for a follow-up meeting. The budget holds."
+import tors
 
+cue = structure.cues[1].text
 tors.sentence_bounds(cue)
 # [(0, 8), (8, 99), (99, 116)]
+[cue[start:end] for start, end in tors.sentence_bounds(cue)]
+# ['Thanks. ', 'We briefed the U.S. team on the numbers yesterday, and they asked for a follow-up meeting. ', 'The budget holds.']
+
+tors.chunk_hierarchical(cue, 60)
+# [(0, 8), (8, 68), (68, 116)]
+[cue[start:end] for start, end in tors.chunk_hierarchical(cue, 60)]
+# ['Thanks. ', 'We briefed the U.S. team on the numbers yesterday, and they ', 'asked for a follow-up meeting. The budget holds.']
 ```
 
-Slice the cue with the pairs, then re-attach whatever per-cue metadata
-(timestamp, speaker) only the application knows about.
+The offsets index the cue text only; re-attach the cue's timestamp, speaker,
+and id from the `VttCue` in your application.
 
-## What tors does not do
+## What lives where
 
-`tors` does not parse or validate cue formats. Timestamps, `-->` arrows,
-sequence numbers, and `<v Speaker>` voice spans are ordinary text: a
-malformed timestamp sails through as content. Voice spans and token counts
-are likewise out (grouping a speaker's turns is application-level work over
-parsed cues; every budget here is a codepoint budget). Format semantics
-belong to the application: parse with a real subtitle library and hand
-`tors` the payload for split points, the split a transcript-ingestion
-pipeline makes (`webvtt-py` for parsing, `tors.sentence_bounds` for the
-offsets).
+- Base `tors`: format-agnostic text utilities. `chunk_hierarchical`,
+  `chunk_by_lines`, `sentence_bounds`, and their siblings split any string by
+  characters, lines, sentences, or paragraphs. They do not parse subtitles,
+  timestamps, or `<v>` markup, and a malformed transcript is ordinary text to
+  them.
+- `tors.documents`: native WebVTT and SRT parsing. `document_structure` returns
+  `VttStructure` and `VttCue` (exact millisecond timestamps, cue ids, distinct
+  speakers, semantic text, `NOTE` blocks, and bounded recovery diagnostics),
+  and `to_markdown` / `to_text` render the parsed cues. No third-party
+  subtitle library is needed.

@@ -680,11 +680,22 @@ fn vtt_mismatched_end_tags_follow_current_node_rules() {
 00:00:03.000 --> 00:00:04.000\n<v Alice>hi</b>there</v>\n";
     let structure = vtt_structure(input.as_bytes());
     assert_eq!(structure.cues.len(), 2, "{structure:?}");
-    // </ruby> sees the current node is Ruby Text, so it is ignored and
-    // `still` stays inside the Ruby Text Object's excluded subtree.
-    assert_eq!(structure.cues[0].text, "base");
+    // W3C §6.4's special Ruby rule pops both the Ruby Text Object and its
+    // parent Ruby Object, so `still` is ordinary cue text again.
+    assert_eq!(structure.cues[0].text, "basestill");
     assert_eq!(structure.cues[1].text, "hithere");
     assert_eq!(structure.cues[1].speaker(), Some("Alice"));
+}
+
+#[test]
+fn vtt_end_tag_names_include_whitespace() {
+    let input = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n\
+<ruby>base<rt>hidden</rt ignored>still</rt>after</ruby>end\n";
+    let structure = vtt_structure(input.as_bytes());
+    assert_eq!(structure.cues.len(), 1, "{structure:?}");
+    // The first apparent end tag is named `rt ignored`, not `rt`, so it
+    // cannot close the Ruby Text Object. Only the exact `</rt>` ends it.
+    assert_eq!(structure.cues[0].text, "baseafterend");
 }
 
 #[test]

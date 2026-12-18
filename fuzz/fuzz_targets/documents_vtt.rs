@@ -14,7 +14,8 @@
 //! violations are bugs. The tracked seeds (`fuzz/seeds/documents_vtt/`) cover
 //! BOM variants, CR/LF line endings, a one-cue SRT, malformed timings, nested
 //! voices/ruby, entities, NOTE/STYLE/REGION blocks, CP1252 bytes, YouTube
-//! rolling markup, and over-depth nesting, and are re-verified at startup.
+//! rolling markup, over-depth nesting, and an empty SRT whose fail-closed
+//! outcome is also re-verified at startup.
 
 #![no_main]
 
@@ -36,7 +37,14 @@ const MAX_INPUT_BYTES: usize = 16 * 1024;
 /// The two transcript wire formats every input is driven through explicitly.
 const FORMATS: [&str; 2] = ["vtt", "srt"];
 
-fuzz_target!(init: verify_committed_seeds(), |data: &[u8]| {
+/// An empty SRT is not sniffable and must fail closed rather than producing an
+/// empty successful transcript.
+const EMPTY_SRT_SEED: &[u8] = include_bytes!("../seeds/documents_vtt/empty_srt");
+
+fuzz_target!(init: {
+    verify_committed_seeds();
+    verify_empty_srt_seed();
+}, |data: &[u8]| {
     if data.len() > MAX_INPUT_BYTES {
         return;
     }
@@ -155,8 +163,51 @@ fn check_transcript_surfaces(data: &[u8], format_arg: Option<&str>, expected_for
     }
 }
 
-/// Verify once at fuzzer startup that every committed curated seed still
-/// sniffs as its intended transcript dialect, parses into a nonempty
+/// Verify the committed empty SRT seed's distinct fail-closed outcome through
+/// both sniffers and the explicit SRT structure and conversion entries.
+fn verify_empty_srt_seed() {
+    assert_eq!(sniff(EMPTY_SRT_SEED), None);
+    let mut reader = Cursor::new(EMPTY_SRT_SEED);
+    assert_eq!(
+        sniff_reader(&mut reader, 0).expect("empty SRT sniff_reader must not fail"),
+        None
+    );
+    for result in [
+        document_structure(
+            EMPTY_SRT_SEED.to_vec(),
+            None,
+            Some("srt"),
+            Backend::Auto,
+            &StructureOptions::default(),
+        )
+        .map(|report| report.format),
+        to_markdown_with(
+            EMPTY_SRT_SEED.to_vec(),
+            None,
+            Some("srt"),
+            Backend::Auto,
+            None,
+            ConvertOptions::default(),
+        )
+        .map(|converted| converted.format),
+        to_text_with(
+            EMPTY_SRT_SEED.to_vec(),
+            None,
+            Some("srt"),
+            Backend::Auto,
+            None,
+            ConvertOptions::default(),
+        )
+        .map(|converted| converted.format),
+    ] {
+        let error = result.expect_err("empty SRT must fail closed");
+        assert_eq!(error.to_string(), "srt: no valid subtitle cues");
+    }
+    fuzz_one(EMPTY_SRT_SEED);
+}
+
+/// Verify once at fuzzer startup that every committed nonempty curated seed
+/// still sniffs as its intended transcript dialect, parses into a nonempty
 /// `VttStructure`, and satisfies the full surface contract.
 fn verify_committed_seeds() {
     let seeds: [(&str, &[u8], &str); 15] = [

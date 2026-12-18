@@ -3,10 +3,11 @@
 The `tors.documents` payload wheel: document-format extraction to
 GitHub-Flavored Markdown or plain text, GIL-free. PDF, the office and text
 formats (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv),
-Outlook `.msg`, and HTML, converted on the engine measured best for each family
-(pdf_oxide for PDF, anydoc for the office/text families, html-to-markdown-rs
-for HTML, the crate's own MS-OXMSG reader for `.msg`, office_oxide as the
-caller-selectable `backend="oxide"` lane). It also extracts PDF outlines
+Outlook `.msg`, WebVTT and SRT transcripts, and HTML, converted on the engine
+measured best for each family (pdf_oxide for PDF, anydoc for the office/text
+families, html-to-markdown-rs for HTML, the crate's own MS-OXMSG reader for
+`.msg`, the crate's own native transcript parser for WebVTT/SRT, office_oxide
+as the caller-selectable `backend="oxide"` lane). It also extracts PDF outlines
 (bookmarks) and AcroForm terminal fields and widgets with their page placement
 and render-space geometry. The whole read + sniff + convert
 pass runs under `py.detach` (the capability-probing surfaces split it into a
@@ -78,4 +79,6 @@ resolves this wheel; the matching versions install side by side.
   `PptxStructure`/`PptxSlide`/`PptxShape`/`PptxParagraph`/`PptxTable`/`PptxCell`/`PptxLink`/`PptxImage`/`PptxComment`,
   `OdtStructure`/`OdsStructure`/`OdpStructure`/`OdpSlide`/`OdfBlock`/`OdfTable`/`OdfCell`/`OdfLink`/`OdfImage`,
   `HtmlStructure`/`HtmlNode`/`HtmlGrid`/`HtmlGridCell`/`HtmlAnnotation`,
-  `MsgStructure`/`MsgPerson`/`MsgAttachment`), and `tors.documents.aio`
+  `MsgStructure`/`MsgPerson`/`MsgAttachment`, and the transcript pair
+  `VttStructure`/`VttCue` for `Format.VTT` and `Format.SRT`), and
+  `tors.documents.aio`

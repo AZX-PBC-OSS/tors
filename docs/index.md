@@ -5,8 +5,9 @@ the spirit of `orjson` for JSON or `polars` for dataframes: normalization,
 Unicode segmentation, diffing, fuzzy and phonetic matching, multi-pattern
 search and redaction, chunking, and lightweight retrieval (TF-IDF, BM25,
 SimHash, Merkle integrity). An optional extra adds cross-format document
-extraction (PDF, Office, Outlook `.msg`, RTF/ODF/EPUB, CSV, HTML to markdown
-or plain text, plus PDF outline/bookmark and AcroForm field extraction).
+extraction (PDF, Office, Outlook `.msg`, RTF/ODF/EPUB, CSV, WebVTT/SRT, and
+HTML to markdown or plain text, plus PDF outline/bookmark and AcroForm field
+extraction).
 
 ## Why
 
@@ -61,8 +62,8 @@ actually return.
 
 - [API reference](api.md): every function, full argument contracts, edge
   cases, and examples.
-- [Documents](documents.md): PDF/Office/Outlook/HTML extraction, the engine matrix,
-  and the second wheel.
+- [Documents](documents.md): PDF/Office/Outlook/transcript/HTML extraction, the
+  engine matrix, and the second wheel.
 - [Node and Bun (WASM)](wasm.md): `@azx-pbc/tors`, the WebAssembly build of
   the redaction, scrubbing, and folding cores.
 - [Async use](async.md): `tors.aio` and when to reach for it.

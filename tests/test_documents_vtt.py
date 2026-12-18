@@ -342,9 +342,21 @@ def test_vtt_mismatched_end_tags_follow_current_node_rules() -> None:
     )
     _, structure = _payload(data)
     assert len(structure.cues) == 2
-    assert structure.cues[0].text == "base"
+    assert structure.cues[0].text == "basestill"
     assert structure.cues[1].text == "hithere"
     assert structure.cues[1].speaker == "Alice"
+
+
+def test_vtt_end_tag_names_include_whitespace() -> None:
+    data = (
+        b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n"
+        b"<ruby>base<rt>hidden</rt ignored>still</rt>after</ruby>end\n"
+    )
+
+    _, structure = _payload(data)
+
+    assert len(structure.cues) == 1
+    assert structure.cues[0].text == "baseafterend"
 
 
 def test_vtt_speakers_deduplicate_and_mixed_voices_are_unlabelled() -> None:
@@ -590,6 +602,29 @@ def test_vtt_sniffing_accepts_exact_signature_and_rejects_lookalikes() -> None:
     ):
         assert _both("sniff", data=rejected) is None, rejected
     assert _both("sniff", data=b"WEBVTT\ncue\x00text\n") is Format.VTT
+
+
+@pytest.mark.parametrize(
+    ("label", "encoded", "unit_bytes"),
+    [
+        ("utf16le", _utf16_le("WEBVTT"), 2),
+        ("utf16be", _utf16_be("WEBVTT"), 2),
+        ("utf32le", _utf32_le("WEBVTT"), 4),
+        ("utf32be", _utf32_be("WEBVTT"), 4),
+    ],
+    ids=["utf16le", "utf16be", "utf32le", "utf32be"],
+)
+def test_bom_prefixed_vtt_signature_rejects_partial_trailing_code_unit(
+    label: str,
+    encoded: bytes,
+    unit_bytes: int,
+    tmp_path: Path,
+) -> None:
+    for trailing_bytes in range(1, unit_bytes):
+        malformed = encoded + b"\x00" * trailing_bytes
+        assert _sniff_data_and_path(tmp_path, malformed) is None, (
+            f"{label}: {trailing_bytes} trailing bytes must decode as an illegal seventh character"
+        )
 
 
 def test_srt_sniffing_requires_anchored_cue_and_rejects_binary_or_prose() -> None:
@@ -845,6 +880,32 @@ def test_geometry_and_macro_capabilities(tmp_path: Path) -> None:
         assert _both("has_macros", path=str(path)) is False
 
 
+def test_all_geometry_probes_return_the_transcript_no_geometry_row() -> None:
+    for data, expected_format in (
+        (_vtt_with_cue("Hello"), "vtt"),
+        (b"1\n00:00:01,000 --> 00:00:02,000\nHello\n", "srt"),
+    ):
+        for backend in ("auto", "oxide", "anydoc"):
+            (layout,) = _both("page_layout", data=data, backend=backend)
+            assert layout.format == expected_format
+            assert layout.geometry is None
+            assert (layout.spans, layout.lines, layout.images) == ([], [], [])
+            assert layout.columns is None and layout.visual_order is None
+
+            (tables,) = _both("page_tables", data=data, backend=backend)
+            assert tables.format == expected_format
+            assert tables.geometry is None
+            assert tables.tables == [] and tables.tables_refused is False
+
+            (images,) = _both("page_images", data=data, backend=backend)
+            assert images.format == expected_format
+            assert images.geometry is None and images.images == []
+
+            (chars,) = _both("page_text_chars", data=data, backend=backend)
+            assert chars.format == expected_format
+            assert chars.geometry is None and chars.chars == []
+
+
 def test_nesting_depth_limit_skips_only_the_deep_cue() -> None:
     deep = (
         "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n"
@@ -1035,6 +1096,29 @@ def test_retained_cue_survives_parent_release() -> None:
         retained_cue.speaker,
         retained_cue.text,
     ) == expected
+
+
+# --- committed fuzz-seed replay ---------------------------------------------
+
+
+def test_committed_vtt_fuzz_seeds_replay_through_document_structure() -> None:
+    directory = Path(__file__).resolve().parent.parent / "fuzz/seeds/documents_vtt"
+    seed_paths = sorted(path for path in directory.iterdir() if path.is_file())
+    assert seed_paths
+    fail_closed_seeds = 0
+    for seed_path in seed_paths:
+        data = seed_path.read_bytes()
+        sniffed = _both("sniff", data=data)
+        if sniffed in (Format.VTT, Format.SRT):
+            report = _both("document_structure", data=data)
+            assert report.format == sniffed, seed_path.name
+            assert isinstance(report.payload, VttStructure), seed_path.name
+            continue
+        assert "srt" in seed_path.name, seed_path.name
+        messages = _raise_both("document_structure", data=data, format="srt")
+        assert messages == ["srt: no valid subtitle cues"] * 2, seed_path.name
+        fail_closed_seeds += 1
+    assert fail_closed_seeds > 0
 
 
 # --- GIL release -------------------------------------------------------------
