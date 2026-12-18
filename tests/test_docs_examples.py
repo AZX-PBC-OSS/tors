@@ -3216,6 +3216,148 @@ class TestPageContentExamples:
         assert page.chars[0].bbox[:2] == (72.0, 700.0)
 
 
+class TestPageFurnitureExamples:
+    """docs/documents.md's running-headers-and-footers section and
+    docs/api.md's detect_page_furniture / PageFurniture literals, re-derived
+    against the built extension: the quick-start report and strip literals,
+    the real-PDF pdf_page_text pairing, the async detection plus
+    thread-hopped strip pattern, and the quoted refusal messages."""
+
+    _PAGES = [
+        "Quarterly Review\nBody alpha text.\nPage 1\n",
+        "Quarterly Review\nBody bravo text.\nPage 2\n",
+        "Quarterly Review\nBody charlie text.\nPage 3\n",
+    ]
+
+    @staticmethod
+    def _quarterly_review_pdf(bodies: list[str]) -> bytes:
+        """A real 3-page PDF whose extracted text is the docs' pairing
+        example: the same running header and paginated footer on every
+        page, one distinct body line per page."""
+        from documents import pdf_from_objects
+
+        count = len(bodies)
+        # object 1 the catalog, 2 the page tree, 3 the one shared font, then
+        # each page's dict and content stream in pairs from object 4
+        kids = " ".join(f"{4 + 2 * page} 0 R" for page in range(count))
+        objects: list[bytes] = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            f"<< /Type /Pages /Kids [{kids}] /Count {count} >>".encode("ascii"),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ]
+        for page, body in enumerate(bodies):
+            content = (
+                f"BT /F1 12 Tf 72 720 Td (Quarterly Review) Tj ET\n"
+                f"BT /F1 12 Tf 72 700 Td ({body}) Tj ET\n"
+                f"BT /F1 12 Tf 72 60 Td (Page {page + 1}) Tj ET"
+            ).encode("ascii")
+            objects += [
+                f"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >>"
+                f" /MediaBox [0 0 612 792] /Contents {5 + 2 * page} 0 R >>".encode(
+                    "ascii"
+                ),
+                f"<< /Length {len(content)} >>\nstream\n".encode("ascii")
+                + content
+                + b"\nendstream",
+            ]
+        return pdf_from_objects(objects)
+
+    def test_quick_start_examples(self) -> None:
+        """docs/documents.md's quick start (the same literals the api.md
+        section carries): the numeric-template footer pattern, both strips,
+        the per-page line lookup, and the input descriptors."""
+        import tors.documents
+
+        report = tors.documents.detect_page_furniture(self._PAGES)
+        assert (report.page_count, report.non_empty_page_count) == (3, 3)
+        assert repr(report.patterns[1]) == (
+            'FurniturePattern(band="footer", slot=0, fingerprint="numeric_template", '
+            'template="page #", sample="Page 1", pages=[0, 1, 2], coverage=1.0, '
+            'parity="all", evidence="quorum")'
+        )
+        assert report.strip(self._PAGES) == [
+            "Body alpha text.\n",
+            "Body bravo text.\n",
+            "Body charlie text.\n",
+        ]
+        assert report.strip(self._PAGES, band="footer") == [
+            "Quarterly Review\nBody alpha text.\n",
+            "Quarterly Review\nBody bravo text.\n",
+            "Quarterly Review\nBody charlie text.\n",
+        ]
+        # page_lines(0) narrows to the page's two matched physical lines: the
+        # header at line 0 and the footer at line 2, blank line 1 unmatched
+        assert [repr(line) for line in report.page_lines(0)] == [
+            'FurnitureLine(page_index=0, line_index=0, band="header", start=0, '
+            "end=16, pattern_index=0)",
+            'FurnitureLine(page_index=0, line_index=2, band="footer", start=34, '
+            "end=40, pattern_index=1)",
+        ]
+        assert self._PAGES[0][34:40] == "Page 1"
+
+    def test_pdf_page_text_pairing_example(self) -> None:
+        """docs/documents.md's pairing example against a real generated
+        PDF: one open of the file, per-page text, the furniture pass, and
+        the strip, every literal byte-exact."""
+        import tors.documents
+
+        raw = self._quarterly_review_pdf(
+            ["Body alpha text.", "Body bravo text.", "Body charlie text."]
+        )
+        pages = tors.documents.pdf_page_text(data=raw)
+        assert pages == [
+            "Quarterly Review\nBody alpha text.\n\n\nPage 1",
+            "Quarterly Review\nBody bravo text.\n\n\nPage 2",
+            "Quarterly Review\nBody charlie text.\n\n\nPage 3",
+        ]
+        report = tors.documents.detect_page_furniture(pages)
+        assert report.strip(pages) == [
+            "Body alpha text.\n\n\n",
+            "Body bravo text.\n\n\n",
+            "Body charlie text.\n\n\n",
+        ]
+
+    def test_async_detection_and_thread_hopped_strip_example(self) -> None:
+        """The async pattern both docs state: await the aio detection twin,
+        then hop the sync strip with asyncio.to_thread (strip itself has no
+        awaitable spelling)."""
+        import asyncio
+
+        import tors.documents.aio
+
+        async def run() -> None:
+            report = await tors.documents.aio.detect_page_furniture(self._PAGES)
+            stripped = await asyncio.to_thread(report.strip, self._PAGES)
+            assert stripped == [
+                "Body alpha text.\n",
+                "Body bravo text.\n",
+                "Body charlie text.\n",
+            ]
+
+        asyncio.run(run())
+
+    def test_refusal_messages_and_band_validation(self) -> None:
+        """The refusal messages docs/api.md quotes are pinned byte-exact,
+        alongside the strip band's closed vocabulary."""
+        import tors.documents
+
+        report = tors.documents.detect_page_furniture(self._PAGES)
+        with pytest.raises(IndexError) as range_exc:
+            report.page_lines(9)
+        assert str(range_exc.value) == "page_index must be in 0..3, got 9"
+        with pytest.raises(ValueError) as count_exc:
+            report.strip(self._PAGES[:2])
+        assert str(count_exc.value) == "page count mismatch: report has 3 pages, received 2"
+        with pytest.raises(ValueError) as band_exc:
+            report.strip(self._PAGES, band="middle")
+        assert str(band_exc.value) == (
+            "band must be one of ('both', 'header', 'footer'), not \"middle\""
+        )
+        with pytest.raises(TypeError) as type_exc:
+            tors.documents.detect_page_furniture("Quarterly Review\nPage 1\n")
+        assert str(type_exc.value) == "pages must be a sequence of str, not a bare str"
+
+
 class TestDocumentsMacrosExamples:
     """docs/api.md's has_macros worked example, re-derived against the built
     extension."""

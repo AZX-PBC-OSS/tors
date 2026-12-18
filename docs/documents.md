@@ -122,6 +122,8 @@ page_text_chars(path=None, data=None, format=None, password=None,
                 backend="auto", pages=None, max_bytes=None) -> list[PageCharsData]
 document_structure(path=None, data=None, format=None, backend="auto",
                    max_bytes=None, max_cell_chars=None) -> DocumentStructure
+detect_page_furniture(pages, *, header_lines=3, footer_lines=3,
+                      min_pages=3, min_ratio=0.5) -> PageFurniture
 PdfDocument.open(path=None, data=None, password=None, backend="auto",
                  max_bytes=None) -> PdfDocument
 ```
@@ -1667,14 +1669,136 @@ All three run GIL-free, and the async twins ride `tors.documents.aio`
 `to_markdown`/`to_text`): same signatures, same answers, off the event
 loop's turn.
 
+## Running headers and footers
+
+Long documents repeat themselves at their edges: the running header on every
+page, the "Page N" footer, the folio, the Bates stamp on a filing. Extracted
+per-page text carries all of it, and chunking, embedding, or retrieval then
+pays for every repetition. `detect_page_furniture` scans page texts (text
+only, no rendering) for lines that repeat at the same physical edge across
+pages and returns a frozen report to strip from.
+
+```python
+import tors.documents
+
+pages = [
+    "Quarterly Review\nBody alpha text.\nPage 1\n",
+    "Quarterly Review\nBody bravo text.\nPage 2\n",
+    "Quarterly Review\nBody charlie text.\nPage 3\n",
+]
+report = tors.documents.detect_page_furniture(pages)
+report.patterns[1]
+# FurniturePattern(band="footer", slot=0, fingerprint="numeric_template",
+#                  template="page #", sample="Page 1", pages=[0, 1, 2],
+#                  coverage=1.0, parity="all", evidence="quorum")
+report.strip(pages)
+# ['Body alpha text.\n', 'Body bravo text.\n', 'Body charlie text.\n']
+```
+
+The header repeats verbatim, so the exact track caught it. The footer never
+repeats verbatim, but `Page 1`, `Page 2`, and `Page 3` collapse onto one
+numeric template (`page #`), so the second track caught it without any
+per-number rule. `strip(pages)` removes every matched line and returns the
+cleaned copies; a page with nothing matched comes back as the same `str`
+object it went in as. `band="header"` or `band="footer"` strips one edge
+only.
+
+### From per-page text to clean text
+
+The detector works on whatever page strings you pass, and `pdf_page_text`
+is the usual producer: one open, one parse, then the furniture pass over
+the page strings it returns.
+
+```python
+import tors.documents
+
+pages = tors.documents.pdf_page_text("quarterly.pdf")
+pages[0]
+# 'Quarterly Review\nBody alpha text.\n\n\nPage 1'
+
+report = tors.documents.detect_page_furniture(pages)
+report.strip(pages)
+# ['Body alpha text.\n\n\n',
+#  'Body bravo text.\n\n\n',
+#  'Body charlie text.\n\n\n']
+```
+
+The blank lines between the body and the footer are real page geometry (the
+vertical gap leaves two empty physical lines); stripping removes the matched
+lines, never the layout around them.
+
+### The report, the lines, and the strip
+
+`PageFurniture` is frozen and structurally comparable: `page_count` and
+`non_empty_page_count` describe the input, `patterns` lists the qualified
+patterns in first-seen order, and `lines` lists every matched physical line
+in ascending page and line order. `page_lines(page_index)` narrows the
+lines to one page (`IndexError` out of range), and
+`strip(pages, *, band="both")` removes the selected matched lines from the
+pages you pass it, failing closed with `ValueError` when the sequence's
+length does not match the report's page count or a selected matched line or
+its terminator was modified. Unselected bands are not revalidated.
+
+Each `FurniturePattern` carries its `band` (`"header"` or `"footer"`), its
+`slot` (the zero-based non-empty-line rank from that edge), the
+`fingerprint` track that formed it (`"exact"` or `"numeric_template"`),
+the canonical `template`, the first observed `sample`, the matched `pages`
+(after edge peeling), the `coverage` fraction of non-empty pages, the
+`parity` scope (`"all"`, `"odd"`, or `"even"`; parity is 1-based, so odd
+means human pages 1, 3, 5 and even means 2, 4, 6), and the `evidence` lane
+(`"quorum"` or `"run"`) that qualified it. Each `FurnitureLine` carries
+`page_index`, `line_index` (physical, blank lines included), `band`, the
+half-open codepoint span `start`/`end` into that page string, and the
+`pattern_index` of the pattern it belongs to.
+
+### Parameters
+
+`header_lines=3` and `footer_lines=3` bound how many non-empty lines are
+considered from each edge (0 to 16; 0 disables that band). `min_pages=3`
+is the minimum non-empty page count the document and each supporting
+evidence lane must carry (2 is the floor; the default emits no patterns for
+a two-page document). For the document-wide quorum, `min_ratio=0.5` is the
+minimum fraction of non-empty pages a candidate must cover. Parity and run
+evidence carry their own thresholds, but the parity quorum floors its lane
+coverage at `max(min_ratio, 0.60)`, so raising `min_ratio` past 0.60 also
+tightens parity detection; the report recomputes coverage after peeling. A non-int (a bool included) for a count knob, a bare `str`
+for `pages`, or a count or ratio out of range
+is refused with `TypeError` or `ValueError` before any analysis runs; the
+[API reference](api.md#torsdocumentsdetect_page_furniture) carries the
+full contract.
+
+### Honest limits
+
+- **Text-only detection has residual ambiguity.** A table or form whose
+  identical line repeats at the exact same edge slot on every page looks
+  exactly like running furniture to a scan that sees only text: a repeated
+  table header row is indistinguishable from a running page header.
+  Inspect `report.lines` (and each pattern's matched `pages`) before
+  stripping a corpus you cannot regenerate.
+- **Ordered `pdf_page_text` layouts move marked furniture to the tail.**
+  `pdf_page_text(layout="visual")` and `layout="paragraphs"` read a page's
+  classified furniture (a typed `/Artifact` header, footer, watermark,
+  page number, or layout chrome) last, at the page tail, not at its visual
+  edge. A header tagged as an artifact therefore arrives in the footer
+  band and the edge ranks shift, so detect and strip on the same `layout=`
+  you extracted with, and prefer the default `layout="raw"` when the drawn
+  order already puts furniture at its edges.
+
+The analysis runs GIL-free over borrowed page text (validation first under
+the GIL), and `await tors.documents.aio.detect_page_furniture(pages)` is
+the awaitable spelling; the report's `strip` is a sync in-memory pass, so
+hop it explicitly when the loop must stay free
+(`await asyncio.to_thread(report.strip, pages)`).
+
 ## Async and the GIL
 
-`tors.documents.aio` gives the twenty input-scaling functions (`to_markdown`,
-`to_text`, `sniff`, `has_macros`, `html_extract`, `html_title`, `pdf_extract`,
-`pdf_page_count`, `pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`,
-`pdf_security`, `pdf_classify`, `pdf_link_uris`,
-`page_geometry`, `page_layout`, `page_tables`, `page_images`,
-`page_text_chars`, `document_structure`)
+`tors.documents.aio` gives the twenty-one input-scaling functions
+(`to_markdown`, `to_text`, `sniff`, `has_macros`, `html_extract`,
+`html_title`, `pdf_extract`, `pdf_page_count`, `pdf_page_labels`,
+`pdf_page_markdown`, `pdf_page_text`, `pdf_security`, `pdf_classify`,
+`pdf_link_uris`, `page_geometry`, `page_layout`, `page_tables`,
+`page_images`, `page_text_chars`, `document_structure`,
+`detect_page_furniture`)
 their `asyncio.to_thread` twins: same signatures, same discipline as
 [`tors.aio`](async.md) (an unconditional thread hop, never a size-based
 branch). `sniff` and `has_macros` are wrapped like the rest: on `path=` both

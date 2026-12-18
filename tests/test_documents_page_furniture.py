@@ -269,6 +269,22 @@ def test_parity_quorum_detects_odd_and_even_running_lines() -> None:
     assert even.evidence == "quorum"
 
 
+def test_parity_quorum_lane_coverage_floors_at_min_ratio() -> None:
+    pages = [
+        f"{'Running Title' if index in (2, 4, 6, 8) else _unique_line('Opening line', index)}"
+        f"\n{_unique_line('Body', index)}"
+        for index in range(10)
+    ]
+    # The odd lane covers 4 of its 5 pages (0.8): above the 0.60 lane floor
+    # the default min_ratio implies, below min_ratio=0.9.
+    relaxed = detect_page_furniture(pages)
+    odd = next(p for p in relaxed.patterns if p.template == "running title")
+    assert (odd.parity, odd.evidence) == ("odd", "quorum")
+    assert odd.pages == [2, 4, 6, 8]
+    strict = detect_page_furniture(pages, min_ratio=0.9)
+    assert [p for p in strict.patterns if p.template == "running title"] == []
+
+
 def test_run_lane_detects_low_variability_contiguous_header() -> None:
     pages = []
     for index in range(9):
@@ -285,6 +301,28 @@ def test_run_lane_detects_low_variability_contiguous_header() -> None:
     assert header.pages == [2, 3, 4, 5, 6, 7]
     assert header.evidence == "run"
     assert header.parity == "all"
+
+
+def test_coverage_is_recomputed_after_peeling_without_reapplying_min_ratio() -> None:
+    pages = []
+    for index in range(6):
+        header = "Chapter Header" if index < 5 else _unique_line("Opening", index)
+        pages.append(f"{header}\nConfidential\n{_unique_line('Body', index)}")
+
+    report = detect_page_furniture(
+        pages,
+        header_lines=2,
+        footer_lines=0,
+        min_pages=2,
+        min_ratio=0.9,
+    )
+
+    chapter, confidential = report.patterns
+    assert chapter.evidence == "run"
+    assert confidential.evidence == "quorum"
+    assert confidential.pages == [0, 1, 2, 3, 4]
+    assert confidential.coverage == pytest.approx(5 / 6)
+    assert confidential.coverage < 0.9
 
 
 def test_mixed_line_endings_and_non_bmp_codepoint_offsets() -> None:

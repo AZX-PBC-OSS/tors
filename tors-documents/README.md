@@ -59,6 +59,8 @@ resolves this wheel; the matching versions install side by side.
   (`pdf_extract`/`pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`/`pdf_page_text`/`pdf_security`/`pdf_classify`/`pdf_link_uris`),
   the geometry probes
   (`page_geometry`/`page_layout`/`page_tables`/`page_images`/`page_text_chars`),
+  the cross-page running-header/footer detector (`detect_page_furniture` with
+  the `PageFurniture`/`FurniturePattern`/`FurnitureLine` report types),
   the reusable `PdfDocument` handle (opened once, read many times; the
   awaitable `AsyncPdfDocument`/`open_pdf` live in `tors.documents.aio`),
   `document_structure`, and the `HTML_BOILERPLATE_TAGS` constant; the

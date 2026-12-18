@@ -168,9 +168,10 @@ cost more than the call at every realistic size; call them directly from a
 coroutine.
 
 The documents payload is the other module with an async surface of its own:
-`tors.documents.aio` wraps that surface's twenty functions (the conversion
+`tors.documents.aio` wraps that surface's twenty-one functions (the conversion
 pair, the PDF family, the page and structure probes, `html_title`/
-`html_extract`, and the two metadata entries `sniff` and `has_macros`), each
+`html_extract`, the cross-page running-furniture detector `detect_page_furniture`,
+and the two metadata entries `sniff` and `has_macros`), each
 an unconditional `asyncio.to_thread` over the typed wrapper in
 `tors_documents`. The conversion and probe entries scale with document size;
 for `sniff` and `has_macros`, the `path=` lane opens a file and seeks through
@@ -183,7 +184,11 @@ thread while `closed` and `page_count` stay synchronous `O(1)` properties and
 `security()` is the cached snapshot, plus `open_pdf(...)` as its async context
 manager. See
 [`tors.documents.aio`](api.md#torsdocumentsaio) for the cancellation
-semantics, which are this module's and stated there in full.
+semantics, which are this module's and stated there in full. The furniture
+detector's `strip` has no awaitable spelling (a sync in-memory pass over
+strings the report was built from), so a coroutine that strips pairs the
+two hops: `report = await tors.documents.aio.detect_page_furniture(pages)`,
+then `await asyncio.to_thread(report.strip, pages)`.
 
 The fold family's other two members stay sync for the mirror-image reason:
 `has_visible_ink` normally answers on the first visible scalar and allocates
