@@ -2094,7 +2094,7 @@ impl PdfFormField {
             .collect()
     }
 
-    /// Effective unsigned 32-bit `/Ff` flags (`0` when absent).
+    /// Effective unsigned 32-bit `/Ff` flags (`0` when absent or present-`null`).
     #[getter]
     fn flags(&self) -> u32 {
         self.inner.flags
@@ -8525,7 +8525,9 @@ pub fn pdf_outlines(
 ///
 /// Only terminal fields are emitted (non-terminal grouping containers and
 /// anonymous junk are skipped); `/FT`, `/Ff`, and `/V` inherit down `/Kids`
-/// with local overrides, `/T` composes by dot-join, and `/TU` and choice
+/// with local overrides (an absent `/Ff` inherits from its parent and defaults
+/// to `0` at root, while a present `null` `/Ff` overrides inherited flags to
+/// `0`), `/T` composes by dot-join, and `/TU` and choice
 /// `/Opt` stay local. Text, checkbox (`/No` is `True`), radio, pushbutton,
 /// combo/list choice, signature (presence only, not cryptographic
 /// verification), and unknown fields follow their typed value rules; stream
@@ -8539,9 +8541,10 @@ pub fn pdf_outlines(
 /// `/Rect` through the page's CropBox-and-`/Rotate` render frame.
 ///
 /// Cyclic or shared field references, contradictory radio+pushbutton `/Btn`
-/// flags, malformed or out-of-range `/Ff` values, and the published per-call
-/// caps (at most 100 graph levels, 200,000 examined graph nodes, and 16 MiB of
-/// decoded text) fail closed with `ValueError` and no partial output.
+/// flags, every other non-integer, negative, or `> u32::MAX` `/Ff` value, and
+/// the published per-call caps (at most 100 graph levels, 200,000 examined
+/// graph nodes, and 16 MiB of decoded text) fail closed with `ValueError` and
+/// no partial output.
 ///
 /// `backend` is `"auto"`/`"oxide"` (the pdf_oxide lane, byte-identical;
 /// `"anydoc"` is refused under the GIL before any work runs because its PDF

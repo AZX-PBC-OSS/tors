@@ -18,9 +18,9 @@ use pdf_oxide::object::{Object, ObjectRef};
 
 use crate::pdf_impl::{PdfError, RenderFrame};
 use crate::pdf_object_graph::{
-    GraphCache, PageIndex, ResolvedObject, TraversalBudget, decode_pdf_text_string,
-    resolve_indirect, resolve_indirect_owned, resolve_ref_with_visited_and_chain,
-    resolve_unique_ref_owned_and_chain,
+    GraphCache, MAX_GRAPH_NODES, PageIndex, ResolvedObject, TraversalBudget,
+    decode_pdf_text_string, resolve_indirect, resolve_indirect_owned,
+    resolve_ref_with_visited_and_chain, resolve_unique_ref_owned_and_chain,
 };
 
 /// The kind of an AcroForm terminal field.
@@ -90,7 +90,7 @@ pub struct PdfFormField {
     pub tooltip: Option<String>,
     /// Local choice `/Opt` entries as `(export_value, display_label)`.
     pub options: Vec<(String, String)>,
-    /// Effective unsigned 32-bit `/Ff` flags (`0` when absent).
+    /// Effective unsigned 32-bit `/Ff` flags (`0` when absent or present-`null`).
     pub flags: u32,
     /// Visual widgets in `/Kids` order (a merged field+widget carries itself).
     pub widgets: Vec<PdfFormWidget>,
@@ -184,10 +184,13 @@ fn has_widget_key(dict: &HashMap<String, Object>) -> bool {
 ///
 /// Returns an empty list without building a [`PageIndex`] or scanning page
 /// `/Annots` arrays when `/AcroForm` or `/AcroForm /Fields` is absent or
-/// `null`. Non-dictionary `/AcroForm`, non-array `/Fields`, cyclic or shared
+/// `null`. An absent `/Ff` inherits from its parent (defaulting to `0` at
+/// root), while a present `null` `/Ff` overrides inherited flags to `0`.
+/// Non-dictionary `/AcroForm`, non-array `/Fields`, cyclic or shared
 /// field/container references, contradictory radio+pushbutton `/Btn` flags,
-/// malformed or out-of-range `/Ff` values, and graph/text budget breaches fail
-/// closed with `PdfError::InvalidPdf` and no partial output.
+/// every other non-integer, negative, or `> u32::MAX` `/Ff` value, and
+/// graph/text budget breaches fail closed with `PdfError::InvalidPdf` and no
+/// partial output.
 pub(crate) fn extract_form_fields(
     doc: &PdfDocument,
     expected_page_count: usize,
@@ -252,6 +255,8 @@ pub(crate) fn extract_form_fields(
     }
     let mut stack: Vec<PendingField> = roots.into_iter().rev().collect();
     let mut fields: Vec<RawField> = Vec::new();
+    let mut appearance_smallest_on_state: HashMap<AppearanceStatesKey, Option<String>> =
+        HashMap::new();
 
     while let Some(pending) = stack.pop() {
         TraversalBudget::check_depth(pending.depth)?;
@@ -298,13 +303,14 @@ pub(crate) fn extract_form_fields(
                     }
                     Some(*value as u32)
                 }
-                // A present `/Ff` that is not an in-range integer (or `null`,
-                // which `resolve_indirect` already maps to `None`) is
-                // malformed: never let an invalid flags value masquerade as
-                // absent (0). Some junk values, including integers beyond
-                // `i64`, reach here as another object type through the
-                // engine's lenient recovery (for example as a `/Name`), so
-                // every non-integer type must fail.
+                // `resolve_indirect` already maps `null` to the `None` arm
+                // below, where a present-`null` `/Ff` overrides inherited
+                // flags to `0`. Every other non-integer object reaching here
+                // is malformed: never let an invalid flags value masquerade
+                // as `0`. Some junk values, including integers beyond `i64`,
+                // arrive as another object type through the engine's lenient
+                // recovery (for example `/Name`), so every non-integer type
+                // fails closed here.
                 _ => {
                     return Err(PdfError::InvalidPdf(
                         "malformed PDF: form field /Ff value is not an unsigned 32-bit integer"
@@ -465,6 +471,7 @@ pub(crate) fn extract_form_fields(
                     identities,
                     &mut budget,
                     &mut cache,
+                    &mut appearance_smallest_on_state,
                 )?);
             }
             for source in pure_widgets {
@@ -474,6 +481,7 @@ pub(crate) fn extract_form_fields(
                     source.identities,
                     &mut budget,
                     &mut cache,
+                    &mut appearance_smallest_on_state,
                 )?);
             }
             let value = compute_field_value(
@@ -705,12 +713,43 @@ fn decode_value_list(
     Ok(out)
 }
 
+/// Request-scoped memo key identifying a shared `/AP /N` states dictionary so
+/// its invariant smallest non-`"Off"` key is scanned and charged once.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AppearanceStatesKey {
+    /// Indirect `/AP /N` resolved to its terminal `ObjectRef`.
+    StatesRef(ObjectRef),
+    /// Direct `/N` dictionary stored inside an indirect `/AP` at its terminal `ObjectRef`.
+    InlineInApRef(ObjectRef),
+}
+
+fn resolve_indirect_with_terminal_ref<'a>(
+    doc: &PdfDocument,
+    object: &'a Object,
+    budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
+) -> Result<Option<(ResolvedObject<'a>, Option<ObjectRef>)>, PdfError> {
+    match object {
+        Object::Reference(reference) => {
+            let mut seen = HashSet::new();
+            Ok(
+                resolve_ref_with_visited_and_chain(doc, *reference, budget, cache, &mut seen)?.map(
+                    |(resolved, chain)| (ResolvedObject::Shared(resolved), chain.last().copied()),
+                ),
+            )
+        }
+        Object::Null => Ok(None),
+        other => Ok(Some((ResolvedObject::Borrowed(other), None))),
+    }
+}
+
 fn process_widget(
     doc: &PdfDocument,
     dict: &HashMap<String, Object>,
     identities: Vec<ObjectRef>,
     budget: &mut TraversalBudget,
     cache: &mut GraphCache,
+    appearance_smallest_on_state: &mut HashMap<AppearanceStatesKey, Option<String>>,
 ) -> Result<RawWidget, PdfError> {
     let appearance_state = match resolved_key(doc, dict, "AS", budget, cache)? {
         Some(resolved) => match &*resolved {
@@ -734,7 +773,14 @@ fn process_widget(
         },
         None => None,
     };
-    let on_state = derive_on_state(doc, dict, appearance_state.as_deref(), budget, cache)?;
+    let on_state = derive_on_state(
+        doc,
+        dict,
+        appearance_state.as_deref(),
+        budget,
+        cache,
+        appearance_smallest_on_state,
+    )?;
     Ok(RawWidget {
         identities,
         page_ref,
@@ -791,8 +837,14 @@ fn derive_on_state(
     active_as: Option<&str>,
     budget: &mut TraversalBudget,
     cache: &mut GraphCache,
+    appearance_smallest_on_state: &mut HashMap<AppearanceStatesKey, Option<String>>,
 ) -> Result<Option<String>, PdfError> {
-    let Some(ap_obj) = resolved_key(doc, dict, "AP", budget, cache)? else {
+    let Some(ap_entry) = dict.get("AP") else {
+        return Ok(None);
+    };
+    let Some((ap_obj, ap_terminal_ref)) =
+        resolve_indirect_with_terminal_ref(doc, ap_entry, budget, cache)?
+    else {
         return Ok(None);
     };
     let Object::Dictionary(ap_dict) = &*ap_obj else {
@@ -801,38 +853,57 @@ fn derive_on_state(
     let Some(n_entry) = ap_dict.get("N") else {
         return Ok(None);
     };
-    let Some(n_obj) = resolve_indirect(doc, n_entry, budget, cache)? else {
+    let Some((n_obj, n_terminal_ref)) =
+        resolve_indirect_with_terminal_ref(doc, n_entry, budget, cache)?
+    else {
         return Ok(None);
     };
     let Object::Dictionary(states) = &*n_obj else {
         return Ok(None);
     };
 
+    if let Some(active) = active_as
+        && !active.is_empty()
+        && active != "Off"
+        && states.contains_key(active)
+    {
+        return Ok(Some(retain_name(active, budget)?));
+    }
+
+    let memo_key = match (n_terminal_ref, ap_terminal_ref) {
+        (Some(n_ref), _) => Some(AppearanceStatesKey::StatesRef(n_ref)),
+        (None, Some(ap_ref)) => Some(AppearanceStatesKey::InlineInApRef(ap_ref)),
+        (None, None) => None,
+    };
+    if let Some(key) = memo_key
+        && let Some(cached) = appearance_smallest_on_state.get(&key)
+    {
+        return match cached {
+            Some(state) => Ok(Some(retain_name(state, budget)?)),
+            None => Ok(None),
+        };
+    }
+
     let mut smallest: Option<&str> = None;
-    let mut active_present = false;
     for key in states.keys() {
         budget.charge_node()?;
         if key.is_empty() || key == "Off" {
             continue;
         }
-        if let Some(active) = active_as
-            && !active.is_empty()
-            && active != "Off"
-            && active == key
-        {
-            active_present = true;
-        }
         if smallest.is_none_or(|current| key.as_str() < current) {
             smallest = Some(key.as_str());
         }
     }
-    if active_present && let Some(active) = active_as {
-        return Ok(Some(retain_name(active, budget)?));
+    let result = match smallest {
+        Some(key) => Some(retain_name(key, budget)?),
+        None => None,
+    };
+    if let Some(key) = memo_key
+        && appearance_smallest_on_state.len() < MAX_GRAPH_NODES
+    {
+        appearance_smallest_on_state.insert(key, result.clone());
     }
-    match smallest {
-        Some(key) => Ok(Some(retain_name(key, budget)?)),
-        None => Ok(None),
-    }
+    Ok(result)
 }
 
 fn compute_field_value(

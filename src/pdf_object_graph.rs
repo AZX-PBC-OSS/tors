@@ -23,6 +23,7 @@
 //! on `PdfDocumentHandle`, so one call's budget and traversal state die with
 //! it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
@@ -288,16 +289,18 @@ pub(crate) fn resolve_indirect<'a>(
 /// chain, in source-to-terminal order.
 pub(crate) type SharedObjectWithChain = (Arc<Object>, Vec<ObjectRef>);
 
-/// Resolve an indirect reference through `cache` with caller-owned reference
-/// identity tracking, returning the shared `Arc<Object>` and every reference
-/// in source-to-terminal order.
-pub(crate) fn resolve_ref_with_visited_and_chain(
-    doc: &PdfDocument,
+enum ChainStep<T> {
+    Reference(ObjectRef),
+    Null,
+    Terminal(T),
+}
+
+fn resolve_ref_chain_with<T>(
     reference: ObjectRef,
     budget: &mut TraversalBudget,
-    cache: &mut GraphCache,
     seen: &mut HashSet<ObjectRef>,
-) -> Result<Option<SharedObjectWithChain>, PdfError> {
+    mut load_step: impl FnMut(ObjectRef) -> Result<ChainStep<T>, PdfError>,
+) -> Result<Option<(T, Vec<ObjectRef>)>, PdfError> {
     let mut current = reference;
     let mut depth = 0usize;
     let mut chain = Vec::new();
@@ -316,13 +319,12 @@ pub(crate) fn resolve_ref_with_visited_and_chain(
         }
         chain.push(current);
         budget.charge_node()?;
-        let loaded = cache.load_object(doc, current)?;
-        match &*loaded {
-            Object::Reference(next) => {
-                current = *next;
+        match load_step(current)? {
+            ChainStep::Reference(next) => {
+                current = next;
                 depth += 1;
             }
-            Object::Null => {
+            ChainStep::Null => {
                 // Null is an absent link, not a graph node. A shared
                 // indirect null may terminate any number of siblings.
                 for ref_in_chain in chain {
@@ -330,9 +332,29 @@ pub(crate) fn resolve_ref_with_visited_and_chain(
                 }
                 return Ok(None);
             }
-            _ => return Ok(Some((loaded, chain))),
+            ChainStep::Terminal(value) => return Ok(Some((value, chain))),
         }
     }
+}
+
+/// Resolve an indirect reference through `cache` with caller-owned reference
+/// identity tracking, returning the shared `Arc<Object>` and every reference
+/// in source-to-terminal order.
+pub(crate) fn resolve_ref_with_visited_and_chain(
+    doc: &PdfDocument,
+    reference: ObjectRef,
+    budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
+    seen: &mut HashSet<ObjectRef>,
+) -> Result<Option<SharedObjectWithChain>, PdfError> {
+    resolve_ref_chain_with(reference, budget, seen, |current| {
+        let loaded = cache.load_object(doc, current)?;
+        Ok(match &*loaded {
+            Object::Reference(next) => ChainStep::Reference(*next),
+            Object::Null => ChainStep::Null,
+            _ => ChainStep::Terminal(loaded),
+        })
+    })
 }
 
 /// Resolve a one-shot owned object (such as `/AcroForm`, `/Fields`, or
@@ -368,62 +390,20 @@ pub(crate) fn resolve_unique_ref_owned_and_chain(
     cache: &mut GraphCache,
     seen: &mut HashSet<ObjectRef>,
 ) -> Result<Option<(Object, Vec<ObjectRef>)>, PdfError> {
-    let mut current = reference;
-    let mut depth = 0usize;
-    let mut chain = Vec::new();
-    loop {
-        if !seen.insert(current) {
-            return Err(PdfError::InvalidPdf(format!(
-                "malformed PDF: circular or duplicate indirect reference {} {} R",
-                current.id, current.r#gen
-            )));
-        }
-        if depth >= MAX_GRAPH_DEPTH {
-            return Err(PdfError::InvalidPdf(format!(
-                "malformed PDF object graph: indirect reference chain exceeds \
-                 {MAX_GRAPH_DEPTH} hops"
-            )));
-        }
-        chain.push(current);
-        budget.charge_node()?;
-        if let Some(cached) = cache.objects.get(&current) {
-            match cached {
-                CachedObject::Missing => {
-                    return Err(PdfError::ObjectNotFound(current.id, current.r#gen));
-                }
-                CachedObject::Present(shared) => match &**shared {
-                    Object::Reference(next) => {
-                        current = *next;
-                        depth += 1;
-                        continue;
-                    }
-                    Object::Null => {
-                        for ref_in_chain in chain {
-                            seen.remove(&ref_in_chain);
-                        }
-                        return Ok(None);
-                    }
-                    other => return Ok(Some((other.clone(), chain))),
-                },
+    resolve_ref_chain_with(reference, budget, seen, |current| {
+        let loaded = match cache.objects.get(&current) {
+            Some(CachedObject::Missing) => {
+                return Err(PdfError::ObjectNotFound(current.id, current.r#gen));
             }
-        }
-        let loaded = doc.load_object(current)?;
-        match loaded {
-            Object::Reference(next) => {
-                current = next;
-                depth += 1;
-            }
-            Object::Null => {
-                // Null is an absent link, not a graph node. A shared
-                // indirect null may terminate any number of siblings.
-                for ref_in_chain in chain {
-                    seen.remove(&ref_in_chain);
-                }
-                return Ok(None);
-            }
-            other => return Ok(Some((other, chain))),
-        }
-    }
+            Some(CachedObject::Present(shared)) => Cow::Borrowed(&**shared),
+            None => Cow::Owned(doc.load_object(current)?),
+        };
+        Ok(match &*loaded {
+            Object::Reference(next) => ChainStep::Reference(*next),
+            Object::Null => ChainStep::Null,
+            _ => ChainStep::Terminal(loaded.into_owned()),
+        })
+    })
 }
 
 /// A parsed page tree in exact document order.
@@ -1059,6 +1039,114 @@ mod tests {
         .err()
         .expect("exhausted budget must refuse even cached references");
         assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+    }
+
+    #[test]
+    fn resolve_unique_ref_owned_uses_warm_cache_for_aliases_null_and_missing() {
+        let pdf = test_objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"5 0 R",
+            b"<< /K (warm) >>",
+            b"7 0 R",
+            b"null",
+        ]);
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let mut budget = TraversalBudget::new();
+        let mut cache = GraphCache::new();
+
+        // Warm the cache for an alias chain, a null chain, and a missing ref.
+        let alias_ref = Object::Reference(ObjectRef::new(4, 0));
+        let warmed = resolve_indirect(&doc, &alias_ref, &mut budget, &mut cache)
+            .unwrap()
+            .expect("alias chain warms cache");
+        assert!(warmed.as_dict().is_some());
+        assert!(
+            resolve_indirect(
+                &doc,
+                &Object::Reference(ObjectRef::new(6, 0)),
+                &mut budget,
+                &mut cache,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let missing_ref = ObjectRef::new(99, 0);
+        cache.objects.insert(missing_ref, CachedObject::Missing);
+
+        let mut seen = HashSet::new();
+        let (owned, chain) = resolve_unique_ref_owned_and_chain(
+            &doc,
+            ObjectRef::new(4, 0),
+            &mut budget,
+            &mut cache,
+            &mut seen,
+        )
+        .unwrap()
+        .expect("warm cached alias resolves to owned terminal");
+        assert_eq!(
+            owned
+                .as_dict()
+                .and_then(|d| d.get("K"))
+                .and_then(Object::as_string),
+            Some(&b"warm"[..])
+        );
+        assert_eq!(chain, vec![ObjectRef::new(4, 0), ObjectRef::new(5, 0)]);
+
+        // Re-visiting a cached terminal or alias fails closed on duplicate ref.
+        let dup_err = resolve_unique_ref_owned_and_chain(
+            &doc,
+            ObjectRef::new(5, 0),
+            &mut budget,
+            &mut cache,
+            &mut seen,
+        )
+        .unwrap_err();
+        assert!(matches!(dup_err, PdfError::InvalidPdf(_)), "{dup_err}");
+        assert!(
+            dup_err.to_string().contains("circular or duplicate"),
+            "{dup_err}"
+        );
+
+        // Warm cached null chain returns None and rolls back `seen` so siblings
+        // may reuse it.
+        assert!(
+            resolve_unique_ref_owned_and_chain(
+                &doc,
+                ObjectRef::new(6, 0),
+                &mut budget,
+                &mut cache,
+                &mut seen,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            resolve_unique_ref_owned_and_chain(
+                &doc,
+                ObjectRef::new(6, 0),
+                &mut budget,
+                &mut cache,
+                &mut seen,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Warm cached missing ref surfaces ObjectNotFound.
+        let missing_err = resolve_unique_ref_owned_and_chain(
+            &doc,
+            missing_ref,
+            &mut budget,
+            &mut cache,
+            &mut seen,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(missing_err, PdfError::ObjectNotFound(99, 0)),
+            "{missing_err}"
+        );
     }
 
     #[test]

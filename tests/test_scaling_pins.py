@@ -3652,20 +3652,24 @@ class TestDocumentsPdfInspectionScaling:
 
     @pytest.mark.timing
     def test_pdf_form_shared_appearance_stays_near_linear(self) -> None:
-        """Widgets referencing one large shared `/AP` dictionary must not
-        deep-clone that dictionary per widget.
+        """Widgets referencing one large shared `/AP` and multi-state `/AP /N`
+        dictionary must neither deep-clone that dictionary nor rescan its state
+        keys per widget.
 
-        Both the widget count and the shared `/AP` payload grow 4x (2,000
-        widgets / 400 KB -> 8,000 widgets / 1.6 MB). Cloning `/AP` on every
-        widget resolution costs O(widgets x payload_size); request-scoped Arc
-        sharing stays O(widgets + payload_size).
+        Widget count, shared `/AP` payload, and `/AP /N` state-key count all
+        grow 4x (2,000 widgets / 400 KB / 25 non-Off states -> 8,000 widgets /
+        1.6 MB / 100 non-Off states). Cloning `/AP` or rescanning `/AP /N` keys
+        per widget costs O(widgets x target_size) and exhausts the node budget;
+        request-scoped Arc sharing and state-key memoization stay O(widgets +
+        states + payload_size).
         """
         import tors.documents as documents
         from documents import pdf_from_objects
 
-        def build(widget_count: int, junk_size: int) -> bytes:
+        def build(widget_count: int, junk_size: int, state_count: int) -> bytes:
             first_widget = 6
             ap_id = first_widget + widget_count
+            n_id = ap_id + 1
             kids = " ".join(f"{first_widget + i} 0 R" for i in range(widget_count))
             objects: list[bytes] = [
                 b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",
@@ -3675,21 +3679,33 @@ class TestDocumentsPdfInspectionScaling:
                 f"<< /T (f) /FT /Btn /Kids [{kids}] >>".encode("ascii"),
             ]
             objects.extend(
-                f"<< /Rect [0 0 10 10] /P 3 0 R /AP {ap_id} 0 R >>".encode("ascii")
-                for _ in range(widget_count)
+                (
+                    f"<< /Rect [0 0 10 10] /P 3 0 R /AS /State{state_count - 1:03d} "
+                    f"/AP {ap_id} 0 R >>"
+                    if idx == 0
+                    else f"<< /Rect [0 0 10 10] /P 3 0 R /AP {ap_id} 0 R >>"
+                ).encode("ascii")
+                for idx in range(widget_count)
             )
             junk = "x" * junk_size
-            objects.append(f"<< /N << /Off null /Yes null >> /Junk ({junk}) >>".encode("ascii"))
+            objects.append(f"<< /N {n_id} 0 R /Junk ({junk}) >>".encode("ascii"))
+            states = " ".join(f"/State{idx:03d} null" for idx in range(state_count))
+            objects.append(f"<< /Off null {states} >>".encode("ascii"))
             return pdf_from_objects(objects)
 
-        small_pdf = build(2_000, 400_000)
-        large_pdf = build(8_000, 1_600_000)
-        for raw, expected_widgets in ((small_pdf, 2_000), (large_pdf, 8_000)):
+        small_pdf = build(2_000, 400_000, 25)
+        large_pdf = build(8_000, 1_600_000, 100)
+        for raw, expected_widgets, active_state in (
+            (small_pdf, 2_000, "State024"),
+            (large_pdf, 8_000, "State099"),
+        ):
             (field,) = documents.pdf_form_fields(data=raw)
             assert len(field.widgets) == expected_widgets
+            assert field.widgets[0].page_index == 0
+            assert field.widgets[0].on_state == active_state
             assert all(
-                widget.page_index == 0 and widget.on_state == "Yes"
-                for widget in field.widgets
+                widget.page_index == 0 and widget.on_state == "State000"
+                for widget in field.widgets[1:]
             )
 
         _assert_process_cpu_growth(

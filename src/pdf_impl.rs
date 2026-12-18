@@ -6675,15 +6675,17 @@ fn outlines_pass(
 /// widgets: the bounded replacement for the engine's unsafe high-level form
 /// extractors.
 ///
-/// Propagates `/FT`/`/Ff`/`/V` down `/Kids`, composes `/T` by dot-join, keeps
+/// Propagates `/FT`/`/Ff`/`/V` down `/Kids` (an absent `/Ff` inherits from
+/// its parent and defaults to `0` at root, while a present `null` `/Ff`
+/// overrides inherited flags to `0`), composes `/T` by dot-join, keeps
 /// `/TU` and choice `/Opt` local, classifies every `/FT` (including checkbox
 /// `/No -> True`, stream `/V -> None`, signature presence-only), transforms
 /// widget `/Rect` through the page render frame, and isolates unplaced
 /// widgets as `page_index = None`, `bbox = None`. Cyclic or shared field
-/// references, contradictory radio+pushbutton `/Btn` flags, malformed or
-/// out-of-range `/Ff` values, and graph/text budget breaches fail closed with
-/// `PdfError::InvalidPdf` and no partial output. Runs under
-/// [`with_depth_headroom`].
+/// references, contradictory radio+pushbutton `/Btn` flags, every other
+/// non-integer, negative, or `> u32::MAX` `/Ff` value, and graph/text budget
+/// breaches fail closed with `PdfError::InvalidPdf` and no partial output.
+/// Runs under [`with_depth_headroom`].
 pub fn form_fields(bytes: Vec<u8>, password: Option<&str>) -> Result<Vec<PdfFormField>, PdfError> {
     with_depth_headroom(
         move || {

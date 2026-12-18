@@ -595,10 +595,11 @@ widgets on pages that are not linked from `/AcroForm /Fields` are not
 synthesized; `/AcroForm /XFA` XML is not parsed. `/FT`, `/Ff`, and `/V` inherit
 down `/Kids` with local overrides, `/T` composes by dot-join, and `/TU` and
 choice `/Opt` stay local to the field that carries them. A missing or
-unrecognized `/FT` maps to `"unknown"` rather than failing the document; a
-`null` `/Ff` is treated as absent (overriding inherited flags to `0`), while
-any other non-integer, negative, or `> u32::MAX` `/Ff` value and a `/FT /Btn`
-carrying both the Radio and Pushbutton bits fail closed with `ValueError`.
+unrecognized `/FT` maps to `"unknown"` rather than failing the document; an
+absent `/Ff` inherits from its parent (defaulting to `0` at root), a present
+`null` `/Ff` overrides inherited flags to `0`, and every other non-integer,
+negative, or `> u32::MAX` `/Ff` value and a `/FT /Btn` carrying both the Radio
+and Pushbutton bits fail closed with `ValueError`.
 
 | field type | value rule |
 |---|---|

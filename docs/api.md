@@ -14328,10 +14328,13 @@ The field type vocabulary and its value rules:
 - `"unknown"`: best-effort `str`, `bool`, or `list[str]` from `/V`, else
   `None`.
 
-`flags` is the effective unsigned 32-bit `/Ff` value (`0` when absent); the
-derived `read_only` and `required` properties read bits 1 and 2. A non-integer,
-negative, or `> u32::MAX` `/Ff` value, or a `/FT /Btn` carrying both the Radio
-(`1 << 15`) and Pushbutton (`1 << 16`) bits, fails closed with `ValueError`.
+`flags` is the effective unsigned 32-bit `/Ff` value (`0` when absent or
+present-`null`); the derived `read_only` and `required` properties read bits 1
+and 2. An absent `/Ff` inherits from its parent (defaulting to `0` at root), a
+present `null` `/Ff` overrides inherited flags to `0`, and every other
+non-integer, negative, or `> u32::MAX` `/Ff` value, or a `/FT /Btn` carrying
+both the Radio (`1 << 15`) and Pushbutton (`1 << 16`) bits, fails closed with
+`ValueError`.
 
 Widget placement and geometry: each widget resolves its `/P` page through a
 lazy page index, and only when at least one linked widget has no resolvable
@@ -15456,7 +15459,8 @@ it shows a bounded `name` preview, `field_type`, a `value_set` boolean, and the
 - `tooltip: str | None`: local `/TU` tooltip; `None` when absent.
 - `options: list[tuple[str, str]]`: local choice `/Opt` entries as
   `(export_value, display_label)` pairs.
-- `flags: int`: effective unsigned 32-bit `/Ff` flags (`0` when absent).
+- `flags: int`: effective unsigned 32-bit `/Ff` flags (`0` when absent or
+  present-`null`).
 - `read_only: bool`: derived from `flags & 1`.
 - `required: bool`: derived from `flags & 2`.
 - `page_index: int | None`: the first widget's page index, or `None` when

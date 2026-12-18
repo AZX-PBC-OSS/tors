@@ -428,8 +428,57 @@ class TestPdfFormFieldDiscovery:
                 [("pro", "pro"), ("Pro", "Pro")],
                 None,
             ),
+            (
+                b"<< /T (group) /FT /Tx /V (parent-value) /Kids [6 0 R] >>",
+                b"<< /V (child-only-value) /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>",
+                "group",
+                "text",
+                "child-only-value",
+                0,
+                [],
+                None,
+            ),
+            (
+                b"<< /T (group) /FT /Tx /V (inherited) /Kids [6 0 R] >>",
+                b"<< /TU (child-only-tip) /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>",
+                "group",
+                "text",
+                "inherited",
+                0,
+                [],
+                "child-only-tip",
+            ),
+            (
+                b"<< /T (group) /FT /Tx /V (inherited) /Kids [6 0 R] >>",
+                b"<< /Ff 1 /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>",
+                "group",
+                "text",
+                "inherited",
+                1,
+                [],
+                None,
+            ),
+            (
+                b"<< /T (choice) /FT /Ch /Ff 131072 /V (pro) /Kids [6 0 R] >>",
+                b"<< /Opt [(pro) (Pro)] /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>",
+                "choice",
+                "combo_box",
+                "pro",
+                131072,
+                [("pro", "pro"), ("Pro", "Pro")],
+                None,
+            ),
         ],
-        ids=["text-value", "read-only-flags", "checked-checkbox", "choice-options"],
+        ids=[
+            "text-value",
+            "read-only-flags",
+            "checked-checkbox",
+            "choice-options",
+            "local-v-only",
+            "local-tu-only",
+            "local-ff-only",
+            "local-opt-only",
+        ],
     )
     def test_anonymous_merged_terminal_field_child_overrides_container(
         self,
@@ -456,6 +505,37 @@ class TestPdfFormFieldDiscovery:
         assert len(field.widgets) == 1
         assert field.page_index == 0
         assert field.bbox == pytest.approx((0.0, 0.0, 10.0, 10.0))
+
+    def test_shared_indirect_empty_kids_array_emits_both_fields(self) -> None:
+        empty_kids_id = _tail_id(0, field_count=2)
+        shared_empty = _form_pdf(
+            [
+                f"<< /T (first) /FT /Tx /V (one) /Kids {empty_kids_id} 0 R >>".encode(),
+                f"<< /T (second) /FT /Tx /V (two) /Kids {empty_kids_id} 0 R >>".encode(),
+            ],
+            tail=[b"[]"],
+        )
+
+        fields = pdf_form_fields(data=shared_empty)
+
+        assert [(field.name, field.value) for field in fields] == [
+            ("first", "one"),
+            ("second", "two"),
+        ]
+
+        non_empty_kids_id = _tail_id(0, field_count=3)
+        child_id = _field_id(2)
+        shared_non_empty = _form_pdf(
+            [
+                f"<< /T (first) /FT /Tx /Kids {non_empty_kids_id} 0 R >>".encode(),
+                f"<< /T (second) /FT /Tx /Kids {non_empty_kids_id} 0 R >>".encode(),
+                b"<< /T (leaf) /FT /Tx >>",
+            ],
+            roots=[0, 1],
+            tail=[f"[{child_id} 0 R]".encode()],
+        )
+        with pytest.raises(ValueError, match="circular or duplicate"):
+            pdf_form_fields(data=shared_non_empty)
 
 
 class TestPdfFormFieldValues:
@@ -589,6 +669,58 @@ class TestPdfFormFieldValues:
             "Yes",
             "Beta",
         ]
+
+    @pytest.mark.parametrize("indirect_n", [True, False], ids=["indirect-n", "indirect-ap"])
+    def test_shared_multi_state_appearance_dict_scales_within_node_budget(
+        self, indirect_n: bool
+    ) -> None:
+        widget_count = 8_000
+        first_widget = _field_id(1)
+        ap_id = _tail_id(0, field_count=1 + widget_count)
+        n_id = ap_id + 1
+        kids = " ".join(f"{first_widget + i} 0 R" for i in range(widget_count))
+        states = " ".join(f"/State{idx:02d} null" for idx in range(21))
+        states_dict = f"<< /Off null {states} >>".encode("ascii")
+
+        widgets: list[bytes] = []
+        for idx in range(widget_count):
+            if idx == 0:
+                as_clause = "/AS /State15 "
+            elif idx == 1:
+                as_clause = "/AS /Off "
+            elif idx == 2:
+                as_clause = "/AS /Missing "
+            else:
+                as_clause = ""
+            if indirect_n:
+                ap_clause = f"/AP << /N {n_id} 0 R >>"
+            else:
+                ap_clause = f"/AP {ap_id} 0 R"
+            widgets.append(
+                f"<< /Rect [0 0 10 10] /P 3 0 R {as_clause}{ap_clause} >>".encode("ascii")
+            )
+
+        tail = (
+            [b"<< >>", states_dict]
+            if indirect_n
+            else [b"<< /N " + states_dict + b" >>"]
+        )
+        data = _form_pdf(
+            [f"<< /T (grid) /FT /Btn /Kids [{kids}] >>".encode("ascii"), *widgets],
+            roots=[0],
+            tail=tail,
+        )
+
+        (field,) = pdf_form_fields(data=data)
+
+        assert len(field.widgets) == widget_count
+        assert field.widgets[0].appearance_state == "State15"
+        assert field.widgets[0].on_state == "State15"
+        assert field.widgets[1].appearance_state == "Off"
+        assert field.widgets[1].on_state == "State00"
+        assert field.widgets[2].appearance_state == "Missing"
+        assert field.widgets[2].on_state == "State00"
+        assert all(widget.on_state == "State00" for widget in field.widgets[3:])
 
     @pytest.mark.parametrize(
         "field_body",

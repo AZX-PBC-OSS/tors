@@ -1289,18 +1289,21 @@ def pdf_form_fields(
 ) -> list[PdfFormField]:
     """The document's AcroForm terminal fields and visual widgets: only
     terminal fields are emitted; ``/FT``/``/Ff``/``/V`` inherit down
-    ``/Kids`` and ``/T`` composes by dot-join while ``/TU`` and choice
+    ``/Kids`` (an absent ``/Ff`` inherits from its parent and defaults to
+    ``0`` at root, while a present ``null`` ``/Ff`` overrides inherited
+    flags to ``0``) and ``/T`` composes by dot-join while ``/TU`` and choice
     ``/Opt`` stay local. Each field carries its typed value, ``options``,
     ``flags``, derived ``read_only``/``required``, ``page_index``/``bbox``,
     and widget list; signature values are presence only, never cryptographic
     verification, and stream ``/V`` text yields ``None``. Cyclic/shared field
-    references, contradictory radio+pushbutton flags, malformed or out-of-range
-    ``/Ff`` values, and the published graph/text budgets fail closed with
-    ``ValueError``. ``backend=`` is ``"auto"``/``"oxide"`` (``"anydoc"`` is
-    a capability refusal); ``password=`` unlocks an encrypted PDF (without it
-    a locked PDF raises a plain ``ValueError`` with ``.kind == "encrypted"``;
-    a wrong password raises one without ``.kind``); an explicit ``max_bytes=``
-    binds before the read; ``max_pages=`` refuses with
+    references, contradictory radio+pushbutton flags, every other
+    non-integer, negative, or ``> u32::MAX`` ``/Ff`` value, and the
+    published graph/text budgets fail closed with ``ValueError``.
+    ``backend=`` is ``"auto"``/``"oxide"`` (``"anydoc"`` is a capability
+    refusal); ``password=`` unlocks an encrypted PDF (without it a locked
+    PDF raises a plain ``ValueError`` with ``.kind == "encrypted"``; a wrong
+    password raises one without ``.kind``); an explicit ``max_bytes=`` binds
+    before the read; ``max_pages=`` refuses with
     ``.kind == "page_limit_exceeded"`` before any form work runs."""
 
 def pdf_outlines(
@@ -3231,7 +3234,7 @@ class PdfFormField:
         """Local choice ``/Opt`` entries as ``(export, display)`` pairs."""
     @property
     def flags(self) -> int:
-        """Effective unsigned 32-bit ``/Ff`` flags (``0`` when absent)."""
+        """Effective unsigned 32-bit ``/Ff`` flags (``0`` when absent or present-``null``)."""
     @property
     def read_only(self) -> bool:
         """Whether the read-only flag (bit 1) is set."""
