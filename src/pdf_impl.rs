@@ -196,6 +196,8 @@ use pdf_oxide::{AnnotationSubtype, LinkAction};
 // strings, and unrotated span geometry only), and this module is their one
 // public path.
 pub use crate::pdf_page_analysis_impl::{ClassifyOptions, ColumnLayout, InvisibleTextPolicy};
+// Public: the flat preorder bookmark item outlives the handle that produced it.
+pub use crate::pdf_outlines_impl::PdfOutlineItem;
 use crate::pdf_page_analysis_impl::{
     PageAnalysis, PdfPageFrame, SpanInput, TextQualityEvidence, UpstreamWordSignals,
     analyze_page_spans, drawn_raster_recovers_empty_page, has_invisible_text_sidecar_ratio,
@@ -2356,6 +2358,15 @@ impl PdfDocumentHandle {
     pub fn link_uris(&self, max_pages: Option<usize>) -> Result<Vec<Vec<String>>, PagesError> {
         with_depth_headroom(
             || link_uris_pass(&self.doc, self.page_count, max_pages),
+            PagesError::Pdf,
+        )
+    }
+
+    /// The document's bookmarks in flat preorder, with a caller-level page
+    /// ceiling (`outlines_pass`).
+    pub fn outlines(&self, max_pages: Option<usize>) -> Result<Vec<PdfOutlineItem>, PagesError> {
+        with_depth_headroom(
+            || outlines_pass(&self.doc, self.page_count, max_pages),
             PagesError::Pdf,
         )
     }
@@ -6590,6 +6601,64 @@ fn link_uris_pass(
     Ok(out)
 }
 
+/// Every bookmark in the document's `/Outlines` tree, flat preorder: the
+/// bounded replacement for the engine's unsafe high-level outline reader.
+///
+/// `/Title` decodes with the exact ISO 32000-1 text-string decoder (`""`
+/// when absent or non-string); `/Dest` takes precedence over `/A`; only
+/// local destinations (an explicit page reference or a named destination in
+/// `/Dests` or `/Names -> /Dests`) resolve to `page_index`; only
+/// `/A << /S /URI /URI (...) >>` populates `uri`; remote and other actions
+/// are isolated. Cyclic or shared outline nodes, name-tree cycles/DAGs,
+/// and graph/text budget breaches fail closed with `PdfError::InvalidPdf`
+/// and no partial output. Runs under [`with_depth_headroom`].
+pub fn outlines(bytes: Vec<u8>, password: Option<&str>) -> Result<Vec<PdfOutlineItem>, PdfError> {
+    with_depth_headroom(
+        move || {
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)?.into_counted()?;
+            outlines_pass(&doc, page_count, None).map_err(pages_into_pdf)
+        },
+        pdf_error_identity,
+    )
+}
+
+/// [`outlines`] with a caller-level page ceiling.
+///
+/// Like [`link_uris_with_max_pages`], the ceiling is charged against the
+/// document's TOTAL page count and enforced after the page tree is counted
+/// and before any outline work runs. Returns `PagesError`, so the caller
+/// ceiling reaches Python as a plain `ValueError` with the shared message
+/// and `.kind == "page_limit_exceeded"` rather than through pdf_oxide's
+/// `"Invalid PDF: "` framing. `None` is [`outlines`] exactly.
+pub fn outlines_with_max_pages(
+    bytes: Vec<u8>,
+    password: Option<&str>,
+    max_pages: Option<usize>,
+) -> Result<Vec<PdfOutlineItem>, PagesError> {
+    with_depth_headroom(
+        move || {
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)
+                .map_err(PagesError::Pdf)?
+                .into_counted()
+                .map_err(PagesError::Pdf)?;
+            outlines_pass(&doc, page_count, max_pages)
+        },
+        PagesError::Pdf,
+    )
+}
+
+/// Shared open-document pass for [`outlines`], [`outlines_with_max_pages`],
+/// and [`PdfDocumentHandle::outlines`]: enforces `max_pages` against the
+/// already checked `page_count`, then walks the outline tree.
+fn outlines_pass(
+    doc: &PdfDocument,
+    page_count: usize,
+    max_pages: Option<usize>,
+) -> Result<Vec<PdfOutlineItem>, PagesError> {
+    enforce_extraction_count(page_count, max_pages)?;
+    crate::pdf_outlines_impl::extract_outlines(doc, page_count).map_err(PagesError::Pdf)
+}
+
 /// The caller `max_pages=` ceiling's message, formatted once for every lane
 /// that reports it: [`PagesError::PageLimitExceeded`]'s `Display` here and
 /// [`crate::documents_impl::DocumentError::PageLimitExceeded`]'s in the
@@ -8726,6 +8795,40 @@ mod tests {
             link_uris(plain, None).unwrap(),
             vec![Vec::<String>::new(), Vec::<String>::new()]
         );
+    }
+
+    /// The public outline entry points share one walk: the flat preorder
+    /// contract, the handle parity, and the caller ceiling refusal.
+    #[test]
+    fn outlines_walk_and_charge_the_document_page_count() {
+        let bytes = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Type /Outlines /First 6 0 R >>",
+            b"<< /Title (Alpha) /Dest [4 0 R /Fit] >>",
+        ]);
+        let expected = outlines(bytes.clone(), None).unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].title, "Alpha");
+        assert_eq!(expected[0].page_index, Some(1));
+        assert_eq!(expected[0].level, 0);
+        assert_eq!(expected[0].parent, None);
+        assert_eq!(expected[0].uri, None);
+
+        let handle = PdfDocumentHandle::open(bytes.clone(), None).unwrap();
+        assert_eq!(handle.outlines(None).unwrap(), expected);
+        assert_eq!(
+            outlines_with_max_pages(bytes.clone(), None, Some(2)).unwrap(),
+            expected
+        );
+        assert_page_limit_refusal(
+            outlines_with_max_pages(bytes.clone(), None, Some(1)).unwrap_err(),
+            2,
+            1,
+        );
+        assert_page_limit_refusal(handle.outlines(Some(1)).unwrap_err(), 2, 1);
     }
 
     /// The link walk's caller ceiling: charged against the document's total

@@ -40,7 +40,7 @@ controls (``concurrent.futures.ProcessPoolExecutor`` or a worker whose
 lifetime the caller owns) and abandon that.
 
 The module also carries the reusable PDF handle's awaitable form:
-``AsyncPdfDocument``, whose ``open`` and thirteen engine-backed reads hop to a
+``AsyncPdfDocument``, whose ``open`` and fourteen engine-backed reads hop to a
 thread while ``closed`` and ``page_count`` stay synchronous ``O(1)``
 properties and ``security()`` returns the snapshot captured at open, plus
 ``open_pdf(...)`` as its async context manager.
@@ -65,6 +65,7 @@ from tors_documents import (
     PageTables,
     PdfClassification,
     PdfDocument,
+    PdfOutlineItem,
     PdfSecurity,
 )
 
@@ -81,6 +82,7 @@ _WRAPPED = (
     "pdf_classify",
     "pdf_extract",
     "pdf_link_uris",
+    "pdf_outlines",
     "pdf_page_count",
     "pdf_page_labels",
     "pdf_page_markdown",
@@ -118,7 +120,7 @@ class AsyncPdfDocument:
     are synchronous ``O(1)`` properties (the count and the security snapshot
     are cached at open), ``security()`` is async for parity but never hops to
     a thread, and every engine-backed operation (``open``, ``aclose``, and the
-    thirteen reads) runs in ``asyncio.to_thread`` with the exact option
+    fourteen reads) runs in ``asyncio.to_thread`` with the exact option
     parity of the sync class (``to_markdown`` and ``to_text`` return ``str``
     directly rather than ``(Format, str)`` because the handle is already a
     PDF).
@@ -222,6 +224,10 @@ class AsyncPdfDocument:
     async def link_uris(self, max_pages: int | None = None) -> list[list[str]]:
         """The ``/Link`` URI actions, one list per page."""
         return await asyncio.to_thread(self._sync.link_uris, max_pages=max_pages)
+
+    async def outlines(self, max_pages: int | None = None) -> list[PdfOutlineItem]:
+        """The document's bookmarks in flat preorder."""
+        return await asyncio.to_thread(self._sync.outlines, max_pages=max_pages)
 
     async def page_labels(self) -> list[str | None]:
         """The display label a reader shows per page."""

@@ -68,6 +68,9 @@ from tors_documents.aio import (
     pdf_link_uris as pdf_link_uris,
 )
 from tors_documents.aio import (
+    pdf_outlines as pdf_outlines,
+)
+from tors_documents.aio import (
     pdf_page_count as pdf_page_count,
 )
 from tors_documents.aio import (
@@ -108,6 +111,7 @@ __all__ = [
     "pdf_classify",
     "pdf_extract",
     "pdf_link_uris",
+    "pdf_outlines",
     "pdf_page_count",
     "pdf_page_labels",
     "pdf_page_markdown",

@@ -637,6 +637,12 @@ geometry_budgeted: list[tors.documents.PageGeometry | None] = (
 assert geometry_budgeted == tors.documents.page_geometry(data=pdf_page)
 links_budgeted: list[list[str]] = tors.documents.pdf_link_uris(data=pdf_page, max_pages=1)
 assert links_budgeted == tors.documents.pdf_link_uris(data=pdf_page)
+outlines: list[tors.documents.PdfOutlineItem] = tors.documents.pdf_outlines(data=pdf_page)
+outlines_budgeted: list[tors.documents.PdfOutlineItem] = tors.documents.pdf_outlines(
+    data=pdf_page, max_pages=1
+)
+assert outlines_budgeted == outlines
+assert all(0 <= item.level for item in outlines)
 
 # The word-shape evidence: four optional ratios on every page.
 classified_fragmented: float | None = first_classified.fragmented_word_ratio
@@ -649,7 +655,7 @@ assert classified_run_together is None or 0.0 <= classified_run_together <= 1.0
 assert classified_mean_length is None or classified_mean_length >= 0.0
 
 # The reusable handle (sync and async): one open, the cached count and security
-# snapshot, and the thirteen engine-backed reads typed through the same stubs.
+# snapshot, and the fourteen engine-backed reads typed through the same stubs.
 with tors.documents.PdfDocument.open(data=pdf_page) as handle:
     handle_count: int = handle.page_count
     handle_closed: bool = handle.closed
@@ -659,6 +665,7 @@ with tors.documents.PdfDocument.open(data=pdf_page) as handle:
     handle_layout: list[tors.documents.PageLayout] = handle.page_layout(pages=0, max_pages=1)
     handle_geometry: list[tors.documents.PageGeometry | None] = handle.page_geometry(max_pages=1)
     handle_links: list[list[str]] = handle.link_uris(max_pages=1)
+    handle_outlines: list[tors.documents.PdfOutlineItem] = handle.outlines(max_pages=1)
     handle_images: list[tors.documents.PageImagesData] = handle.page_images(
         pages=0, decode="container"
     )
@@ -667,6 +674,7 @@ with tors.documents.PdfDocument.open(data=pdf_page) as handle:
     assert handle_layout == lay_out
     assert handle_geometry == geometry_budgeted
     assert handle_links == links_budgeted
+    assert handle_outlines == outlines_budgeted
     assert len(handle_images) == 1
     assert handle_security.encrypted is False
     assert isinstance(handle_markdown, str)
@@ -678,11 +686,15 @@ async def _consume_handle_aio() -> None:
         security: tors.documents.PdfSecurity = await handle.security()
         texts: list[str] = await handle.page_text(pages=0)
         handle_links: list[list[str]] = await handle.link_uris(max_pages=1)
+        handle_outlines: list[tors.documents.PdfOutlineItem] = await handle.outlines(
+            max_pages=1
+        )
         images: list[tors.documents.PageImagesData] = await handle.page_images(
             pages=0, decode="container"
         )
         assert count == 1 and texts == page_texts and len(images) == 1
         assert handle_links == links_budgeted
+        assert handle_outlines == outlines_budgeted
         assert security.encrypted is False
     assert handle.closed is True
 
@@ -996,6 +1008,10 @@ async def _consume_aio() -> None:
         data=pdf_page, max_pages=1
     )
     assert aio_links_budgeted == links_budgeted
+    aio_outlines_budgeted: list[tors.documents.PdfOutlineItem] = (
+        await tors.documents.aio.pdf_outlines(data=pdf_page, max_pages=1)
+    )
+    assert aio_outlines_budgeted == outlines_budgeted
 
 asyncio.run(_consume_aio())
 

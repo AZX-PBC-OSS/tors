@@ -1279,6 +1279,28 @@ def pdf_extract(
     carrying ``.kind == "page_limit_exceeded"`` before any page content is
     read, and it is refused even when the first page itself is damaged."""
 
+def pdf_outlines(
+    path: str | os.PathLike[str] | None = None,
+    data: bytes | None = None,
+    password: str | None = None,
+    backend: Backend | str = ...,
+    max_bytes: int | None = None,
+    max_pages: int | None = None,
+) -> list[PdfOutlineItem]:
+    """The document's bookmarks in flat preorder: decoded titles, 0-based
+    nesting ``level`` and ``parent`` preorder index, resolved physical
+    ``page_index`` (``None`` when absent, dangling, or non-local), and ``uri``
+    for a local URI action only. ``/Dest`` wins over ``/A``; remote ``/GoToR``
+    and other actions are isolated; named destinations keep raw byte keys.
+    Cyclic/shared outline items, name-tree cycles and DAGs, and the published
+    graph/text budgets fail closed with ``ValueError``. ``backend=`` is
+    ``"auto"``/``"oxide"`` (``"anydoc"`` is a capability refusal);
+    ``password=`` unlocks an encrypted PDF (without it a locked PDF raises a
+    plain ``ValueError`` with ``.kind == "encrypted"``; a wrong password
+    raises one without ``.kind``); an explicit ``max_bytes=`` binds before
+    the read; ``max_pages=`` refuses with ``.kind == "page_limit_exceeded"``
+    before any outline work runs."""
+
 def pdf_page_count(
     path: str | os.PathLike[str] | None = None,
     data: bytes | None = None,
@@ -3132,13 +3154,35 @@ def detect_page_furniture(
     ``patterns``, matched ``lines``, ``page_lines(page_index)``, and
     ``strip(pages, band=...)`` for exact fail-closed removal."""
 
+class PdfOutlineItem:
+    """One ``pdf_outlines`` bookmark in the document's flat preorder. A
+    native frozen pyclass exposed directly; ``==`` is structural across all
+    five fields and ``__repr__`` previews ``title`` and ``uri``."""
+    @property
+    def title(self) -> str:
+        """Decoded ``/Title`` (``""`` when absent or not a PDF text string)."""
+    @property
+    def level(self) -> int:
+        """0-based nesting depth (``0`` for top-level bookmarks)."""
+    @property
+    def parent(self) -> int | None:
+        """0-based preorder parent index; ``None`` exactly when ``level == 0``,
+        otherwise strictly less than this item's own index."""
+    @property
+    def page_index(self) -> int | None:
+        """Resolved 0-based physical page index; ``None`` when absent,
+        dangling, or non-local."""
+    @property
+    def uri(self) -> str | None:
+        """``/A << /S /URI /URI (...) >>`` target only; ``None`` otherwise."""
+
 class PdfDocument:
     """A PDF opened once and read many times (a typed view over the native class).
 
     ``PdfDocument.open(...)`` runs the source, password, backend, and
     ``max_bytes`` validation plus the core's parse, fail-closed encryption
     door, page-tree walk, and page count once. ``page_count`` and
-    ``security()`` are cached ``O(1)`` reads; the thirteen engine-backed
+    ``security()`` are cached ``O(1)`` reads; the fourteen engine-backed
     reads release the GIL and match their standalone ``pdf_*``/``page_*``
     twins, except that ``to_markdown`` and ``to_text`` return ``str`` directly
     rather than ``(Format, str)`` because the handle is already a PDF.
@@ -3211,6 +3255,9 @@ class PdfDocument:
 
     def link_uris(self, max_pages: int | None = ...) -> list[list[str]]:
         """The ``/Link`` URI actions, one list per page."""
+
+    def outlines(self, max_pages: int | None = ...) -> list[PdfOutlineItem]:
+        """The document's bookmarks in flat preorder (``pdf_outlines``'s answer)."""
 
     def page_labels(self) -> list[str | None]:
         """The display label a reader shows per page."""

@@ -714,6 +714,13 @@ pub mod gfm_strip_impl;
 pub mod msg_impl;
 #[cfg(feature = "documents")]
 pub mod pdf_impl;
+// Crate-private PDF object-graph traversal and text-string decoding shared by
+// the PDF inspection surfaces (`pdf_outlines_impl`, and the form surface that
+// builds on it), plus the outline walker itself.
+#[cfg(feature = "documents")]
+pub(crate) mod pdf_object_graph;
+#[cfg(feature = "documents")]
+pub(crate) mod pdf_outlines_impl;
 // The engine-decoupled half of the PDF surfaces: word-shape text-quality
 // evidence, the invisible-text OCR policy, and structural/visual text layout,
 // over plain word strings, ratios, and normalized geometry, so no `pdf_oxide`

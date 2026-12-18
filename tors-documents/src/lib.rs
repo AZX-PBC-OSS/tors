@@ -1878,6 +1878,77 @@ pub fn page_geometry(
         .collect())
 }
 
+/// One `pdf_outlines` entry: a bookmark in the document's flat preorder.
+///
+/// Frozen read-only pyclass; `==` is structural across all five fields and
+/// `__repr__` bounds both `title` and `uri` through `text_preview_repr`.
+#[pyclass(frozen, module = "_tors_documents")]
+pub struct PdfOutlineItem {
+    inner: tors::pdf_impl::PdfOutlineItem,
+}
+
+#[pymethods]
+impl PdfOutlineItem {
+    /// Decoded `/Title` (`""` when absent or not a PDF text string).
+    #[getter]
+    fn title(&self) -> &str {
+        &self.inner.title
+    }
+
+    /// 0-based nesting depth (`0` for top-level bookmarks).
+    #[getter]
+    fn level(&self) -> usize {
+        self.inner.level
+    }
+
+    /// 0-based preorder parent index; `None` exactly when `level == 0`.
+    #[getter]
+    fn parent(&self) -> Option<usize> {
+        self.inner.parent
+    }
+
+    /// 0-based physical page index, or `None` for absent/dangling/non-local
+    /// destinations.
+    #[getter]
+    fn page_index(&self) -> Option<usize> {
+        self.inner.page_index
+    }
+
+    /// `/A << /S /URI /URI (...) >>` target only; `None` otherwise.
+    #[getter]
+    fn uri(&self) -> Option<&str> {
+        self.inner.uri.as_deref()
+    }
+
+    /// Structural equality (all five fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        outline_item_repr(&self.inner)
+    }
+}
+
+/// Option integer in Python's own spelling (`None`, not Rust's `Some`).
+fn option_usize_repr(value: Option<usize>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => "None".to_string(),
+    }
+}
+
+fn outline_item_repr(item: &tors::pdf_impl::PdfOutlineItem) -> String {
+    format!(
+        "PdfOutlineItem(title={}, level={}, parent={}, page_index={}, uri={})",
+        text_preview_repr(&item.title),
+        item.level,
+        option_usize_repr(item.parent),
+        option_usize_repr(item.page_index),
+        option_text_preview_repr(item.uri.as_deref()),
+    )
+}
+
 /// One `page_geometry` entry: a unit's declared render box, in points —
 /// the native pyclass the probe returns per page/section/slide/worksheet.
 ///
@@ -8164,6 +8235,79 @@ pub fn pdf_link_uris(
     )
 }
 
+/// `tors.documents.pdf_outlines(path, data=None, password=None,
+/// backend="auto", max_bytes=None, max_pages=None) -> list[PdfOutlineItem]`:
+/// the document's bookmarks in flat preorder, safely and deterministically.
+///
+/// Each item carries its decoded `/Title` (`""` when absent or non-string),
+/// 0-based `level` and `parent` preorder index (`parent` is `None` exactly
+/// when `level == 0`, otherwise strictly less than its own index), the
+/// resolved physical `page_index` (or `None` when absent, dangling, or
+/// non-local), and `uri` for a local `/A << /S /URI /URI (...) >>` action
+/// only. `/Dest` takes precedence over `/A`; remote `/GoToR` and other
+/// actions never map to a local page. Named destinations resolve through a
+/// lazy single-pass index over `/Dests` and `/Names -> /Dests` preserving
+/// raw byte keys.
+///
+/// Cyclic or shared outline items, name-tree cycles and DAGs, over-deep
+/// graphs, and the published per-call resource caps (at most 100 graph
+/// levels, 200,000 examined graph nodes, and 16 MiB of decoded text) fail
+/// closed with `ValueError` rather than looping, recursing, or emitting
+/// partial output. An absent or `null` `/Outlines` is `[]`; a non-dictionary
+/// `/Outlines` fails closed.
+///
+/// `backend` is `"auto"`/`"oxide"` (the pdf_oxide lane, byte-identical;
+/// `"anydoc"` is refused under the GIL before any work runs because its PDF
+/// lane has no bookmark surface). `password` unlocks an encrypted PDF (`None`
+/// leaves the fail-closed door: a locked PDF raises a plain `ValueError`
+/// carrying `.kind == "encrypted"`; a wrong password raises one without
+/// `.kind`). An explicit `max_bytes` binds before the read, `None` retains
+/// the finite 512 MiB read backstop. `max_pages` is a pre-inspection ceiling
+/// on the document's page count, refused as `.kind == "page_limit_exceeded"`
+/// before any outline work runs. Same GIL model as `pdf_link_uris`: source
+/// marshalling under the GIL, one `py.detach` across read+open+walk, and
+/// O(items) pyclass construction after the reacquire.
+#[pyfunction(signature = (
+    path = None,
+    data = None,
+    password = None,
+    backend = None,
+    max_bytes = None,
+    max_pages = None,
+))]
+pub fn pdf_outlines(
+    py: Python<'_>,
+    path: Option<&Bound<'_, PyAny>>,
+    data: Option<&Bound<'_, PyAny>>,
+    password: Option<&Bound<'_, PyAny>>,
+    backend: Option<&Bound<'_, PyAny>>,
+    max_bytes: Option<&Bound<'_, PyAny>>,
+    max_pages: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<PdfOutlineItem>> {
+    let source = parse_source(path, data, "pdf_outlines")?;
+    let password = parse_password(password)?;
+    let backend = parse_backend(backend)?;
+    if backend == Backend::Anydoc {
+        return Err(refuse_anydoc(
+            "the /Outlines bookmark tree (it has no bookmark surface)",
+        ));
+    }
+    let max_bytes = parse_max_bytes(max_bytes)?;
+    let max_pages = parse_max_pages(max_pages)?;
+    let items = finish_pdf_lane(
+        py,
+        py.detach(move || {
+            let bytes = source.into_bytes(max_bytes)?;
+            tors::pdf_impl::outlines_with_max_pages(bytes, password.as_deref(), max_pages)
+                .map_err(PdfLaneError::from)
+        }),
+    )?;
+    Ok(items
+        .into_iter()
+        .map(|inner| PdfOutlineItem { inner })
+        .collect())
+}
+
 /// `tors.documents.to_markdown(path, data=None, format=None,
 /// backend="auto", pages=None, password=None, max_bytes=None,
 /// exclude_tags=None)
@@ -10757,9 +10901,9 @@ fn document_error(py: Python<'_>, err: DocumentError) -> PyResult<PyErr> {
 /// `PdfDocument.open(path=..., ...)` runs the standalone family's source,
 /// password, backend, and `max_bytes` validation plus the core's scans, parse,
 /// fail-closed encryption door, page-tree walk, and checked page count once.
-/// The fifteen read operations then run over that one open document: cached
-/// `page_count` and `security`, and the thirteen engine-backed calls
-/// (`classify`, `extract`, `link_uris`, `page_labels`, `page_markdown`,
+/// The sixteen read operations then run over that one open document: cached
+/// `page_count` and `security`, and the fourteen engine-backed calls
+/// (`classify`, `extract`, `link_uris`, `outlines`, `page_labels`, `page_markdown`,
 /// `page_text`, `to_markdown`, `to_text`, `page_geometry`, `page_layout`,
 /// `page_tables`, `page_images`, `page_text_chars`). Each engine-backed call
 /// releases the GIL and runs on the core's parser stack, exactly as its
@@ -11047,6 +11191,24 @@ impl PdfDocument {
         detached_pages(py, handle, move |handle| handle.link_uris(max_pages))
     }
 
+    /// The document's bookmarks in flat preorder, with the same
+    /// pre-inspection `max_pages=` ceiling as `pdf_outlines`. Same answer as
+    /// `pdf_outlines`.
+    #[pyo3(signature = (max_pages = None))]
+    fn outlines(
+        &self,
+        py: Python<'_>,
+        max_pages: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<PdfOutlineItem>> {
+        let handle = self.handle()?;
+        let max_pages = parse_max_pages(max_pages)?;
+        let items = detached_pages(py, handle, move |handle| handle.outlines(max_pages))?;
+        Ok(items
+            .into_iter()
+            .map(|inner| PdfOutlineItem { inner })
+            .collect())
+    }
+
     /// The display label a reader shows per page. Same answer as
     /// `pdf_page_labels`.
     fn page_labels(&self, py: Python<'_>) -> PyResult<Vec<Option<String>>> {
@@ -11246,6 +11408,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TextChar>()?;
     m.add_class::<PdfSecurity>()?;
     m.add_class::<PdfPermissions>()?;
+    m.add_class::<PdfOutlineItem>()?;
     m.add_class::<PdfDocument>()?;
     m.add_class::<DocumentStructure>()?;
     m.add_class::<DocxStructure>()?;
@@ -11300,6 +11463,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pdf_classify, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_extract, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_link_uris, m)?)?;
+    m.add_function(wrap_pyfunction!(pdf_outlines, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_page_count, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_page_labels, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_page_markdown, m)?)?;
