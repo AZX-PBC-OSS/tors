@@ -6,7 +6,9 @@ formats (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv),
 Outlook `.msg`, and HTML, converted on the engine measured best for each family
 (pdf_oxide for PDF, anydoc for the office/text families, html-to-markdown-rs
 for HTML, the crate's own MS-OXMSG reader for `.msg`, office_oxide as the
-caller-selectable `backend="oxide"` lane). The whole read + sniff + convert
+caller-selectable `backend="oxide"` lane). It also extracts PDF outlines
+(bookmarks) and AcroForm terminal fields and widgets with their page placement
+and render-space geometry. The whole read + sniff + convert
 pass runs under `py.detach` (the capability-probing surfaces split it into a
 pre-read probe and the authoritative read), so the GIL stays free for the
 rest of your program while a large document converts.
@@ -56,7 +58,7 @@ resolves this wheel; the matching versions install side by side.
   the conversion pair (`to_markdown`/`to_text`), format sniffing (`sniff`),
   macro detection (`has_macros`), and the HTML lane (`html_title`/`html_extract`), the PDF-only
   probes
-  (`pdf_extract`/`pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`/`pdf_page_text`/`pdf_security`/`pdf_classify`/`pdf_link_uris`),
+  (`pdf_extract`/`pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`/`pdf_page_text`/`pdf_security`/`pdf_classify`/`pdf_link_uris`/`pdf_outlines`/`pdf_form_fields`),
   the geometry probes
   (`page_geometry`/`page_layout`/`page_tables`/`page_images`/`page_text_chars`),
   the cross-page running-header/footer detector (`detect_page_furniture` with
@@ -66,7 +68,8 @@ resolves this wheel; the matching versions install side by side.
   `document_structure`, and the `HTML_BOILERPLATE_TAGS` constant; the
   `Backend`/`Format`/`PageKind` enums, `PdfClassification`, `PdfSecurity`,
   `PdfPermissions`, `PageClassification`, `ColumnLayout`, `PageGeometry`, `PageLayout`,
-  `PageTables`, `PageImagesData`, `PageCharsData`, `DocumentStructure`,
+  `PageTables`, `PageImagesData`, `PageCharsData`, `PdfOutlineItem`, `PdfFormWidget`,
+  `PdfFormField`, `DocumentStructure`,
   `HtmlExtractResult`, `NeedsOcrError`, the box and cell types (`TextSpan`,
   `TextLine`, `ImageBox`, `TextChar`, `ImageBytes`, `PageImageEntry`, `Cell`,
   `Row`, `Table`, `Word`), the per-format payload types

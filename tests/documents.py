@@ -2906,6 +2906,60 @@ def generate_pdf_named_destinations(
     return pdf_from_objects(objects)
 
 
+def generate_pdf_outline_guide() -> bytes:
+    """A two-page PDF with a small nested outline guide: a top-level
+    ``Overview`` pointing at page 0, its child ``Install`` on page 1, a child
+    URI action, and a top-level ``Appendix`` on page 1. The worked-example
+    fixture for ``pdf_outlines`` documentation: deterministic bytes, no
+    external resources."""
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Outlines /First 6 0 R /Last 9 0 R >>",
+        b"<< /Title (Overview) /Parent 5 0 R /Dest [3 0 R /Fit] /First 7 0 R /Next 9 0 R >>",
+        b"<< /Title (Install) /Dest [4 0 R /Fit] /Parent 6 0 R /First 8 0 R >>",
+        b"<< /Title (Web manual) /A << /S /URI /URI (https://handbook.example.com/guide) >> "
+        b"/Parent 7 0 R >>",
+        b"<< /Title (Appendix) /Dest [4 0 R /Fit] /Parent 5 0 R /Prev 6 0 R >>",
+    ]
+    return pdf_from_objects(objects)
+
+
+def generate_pdf_form_survey() -> bytes:
+    """A two-page PDF with a small AcroForm survey under one ``applicant``
+    container: a read-only text name field with a tooltip, a merged checkbox
+    widget, a combo box with a single-label and an ``[export, display]``
+    option, a radio group with one widget on each page (page 1 is rotated 90
+    degrees), and a signature field carrying a value dictionary. The worked-example fixture for
+    ``pdf_form_fields`` documentation: deterministic bytes, no external
+    resources."""
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 90 >>",
+        b"<< /Fields [6 0 R] >>",
+        b"<< /T (applicant) /Kids [7 0 R 9 0 R 10 0 R 12 0 R 15 0 R] >>",
+        b"<< /T (name) /FT /Tx /Ff 1 /V (Ada Lovelace) /TU (Legal name) "
+        b"/Kids [8 0 R] >>",
+        b"<< /Rect [72 700 300 720] /P 3 0 R >>",
+        b"<< /T (agree) /FT /Btn /V /Yes /AS /Yes /Rect [72 660 92 680] /P 3 0 R "
+        b"/AP << /N << /Off null /Yes null >> >> >>",
+        b"<< /T (plan) /FT /Ch /Ff 131072 /V (pro) "
+        b"/Opt [(standard) [(pro) (Pro plan)]] /Kids [11 0 R] >>",
+        b"<< /Rect [72 620 240 640] /P 3 0 R >>",
+        b"<< /T (contact) /FT /Btn /Ff 32768 /V /email /Kids [13 0 R 14 0 R] >>",
+        b"<< /Rect [72 580 92 600] /P 3 0 R /AS /email "
+        b"/AP << /N << /email null /Off null /phone null >> >> >>",
+        b"<< /Rect [72 100 92 120] /P 4 0 R /AS /Off "
+        b"/AP << /N << /phone null /Off null >> >> >>",
+        b"<< /T (signature) /FT /Sig /V << /Type /Sig /Name (Ada Lovelace) >> >>",
+    ]
+    return pdf_from_objects(objects)
+
+
 def generate_pdf_form_tree(
     page_count: int, field_count: int, widgets_per_field: int = 2
 ) -> bytes:

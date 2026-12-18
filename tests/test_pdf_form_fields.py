@@ -429,6 +429,13 @@ class TestPdfFormFieldValues:
         assert result[16].field_type == "unknown"
         assert result[16].value is True
 
+    def test_checkbox_text_string_value_is_false(self) -> None:
+        data = _form_pdf([b"<< /T (cb_string) /FT /Btn /V (Yes) >>"])
+
+        (field,) = pdf_form_fields(data=data)
+
+        assert field.value is False
+
     def test_choice_options_and_single_or_multi_select_values(self) -> None:
         data = _form_pdf(
             [

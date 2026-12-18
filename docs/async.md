@@ -168,10 +168,11 @@ cost more than the call at every realistic size; call them directly from a
 coroutine.
 
 The documents payload is the other module with an async surface of its own:
-`tors.documents.aio` wraps that surface's twenty-one functions (the conversion
-pair, the PDF family, the page and structure probes, `html_title`/
-`html_extract`, the cross-page running-furniture detector `detect_page_furniture`,
-and the two metadata entries `sniff` and `has_macros`), each
+`tors.documents.aio` wraps that surface's twenty-three functions (the conversion
+pair, the PDF family including `pdf_outlines` and `pdf_form_fields`, the page
+and structure probes, `html_title`/`html_extract`, the cross-page
+running-furniture detector `detect_page_furniture`, and the two metadata
+entries `sniff` and `has_macros`), each
 an unconditional `asyncio.to_thread` over the typed wrapper in
 `tors_documents`. The conversion and probe entries scale with document size;
 for `sniff` and `has_macros`, the `path=` lane opens a file and seeks through
@@ -179,10 +180,13 @@ container metadata while the `data=` lane is a bounded in-memory pass wrapped
 for surface symmetry (on small in-memory payloads the thread hop can exceed
 the native pass, so call the sync spellings directly in tight in-memory
 loops). It also carries the reusable PDF handle's awaitable form:
-`AsyncPdfDocument`, whose `open` and thirteen engine-backed reads hop to a
-thread while `closed` and `page_count` stay synchronous `O(1)` properties and
+`AsyncPdfDocument`, whose `open` and fifteen engine-backed reads (including
+`outlines()` and `form_fields()`) hop to a thread while `closed` and
+`page_count` stay synchronous `O(1)` properties and
 `security()` is the cached snapshot, plus `open_pdf(...)` as its async context
-manager. See
+manager. The PDF family's awaitable `pdf_outlines` and `pdf_form_fields`,
+and the handle's `await doc.outlines()` / `await doc.form_fields()`, follow
+the same unconditional thread-hop rule. See
 [`tors.documents.aio`](api.md#torsdocumentsaio) for the cancellation
 semantics, which are this module's and stated there in full. The furniture
 detector's `strip` has no awaitable spelling (a sync in-memory pass over

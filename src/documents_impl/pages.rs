@@ -104,7 +104,7 @@ pub(super) const OFFICE_GEOMETRY_CAPABILITY: &str = "page geometry";
 /// - `Err(refusal)`: the probed format is on a row anydoc cannot serve
 ///   (the pdf row, the office row — the refusal names the container, so
 ///   an OLE workbook says `xls`). The binding raises it after the capability
-///   probe and before the authoritative read: the eight PDF-only siblings'
+///   probe and before the authoritative read: the PDF-only siblings'
 ///   exact ordering, which this surface could not keep while its refusal
 ///   needed a resolved format. Resolving the format first is why the
 ///   probe cannot fire on an unresolvable prefix: a refusal cannot name

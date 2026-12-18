@@ -1830,8 +1830,8 @@ pub fn page_geometry(
     let format = parse_format(format)?;
     let password = parse_password(password)?;
     let backend = parse_backend(backend)?;
-    // The capability refusal fires HERE — exactly where the eight
-    // PDF-only siblings fire theirs. They can name their format without
+    // The capability refusal fires HERE, exactly where the PDF-only
+    // siblings fire theirs. They can name their format without
     // resolving (PDF-only by construction); this surface's refusal is
     // format-aware, so the probe resolves it first. An explicit non-Excel
     // `format=` decides from the name alone under the GIL (zero
@@ -9652,7 +9652,7 @@ impl<'a> Source<'a> {
     /// runs: the path stat, the open-fd fstat, and the `data=` slice,
     /// all before a byte is read or copied, because a budget that
     /// skipped this family would be a budget the pdf lane never saw (the
-    /// `max_bytes=` the eight functions now take had nowhere to land
+    /// `max_bytes=` the PDF-only functions now take had nowhere to land
     /// before). `None` runs no lane-specific policy on the pdf lane, the
     /// unchanged doctrine: the 32 MiB default is the core's post-read
     /// check on the amplified lanes (anydoc/office_oxide/html/msg): lanes
@@ -10703,7 +10703,7 @@ fn parse_backend(backend: Option<&Bound<'_, PyAny>>) -> PyResult<Backend> {
 
 /// The PDF family's `backend="anydoc"` gate: `documents_impl`'s
 /// capability refusal (the doctrine text lives with the routing table,
-/// so the eight functions' messages cannot drift), raised here: under
+/// so the PDF-only family's messages cannot drift), raised here: under
 /// the GIL, at argument-contract time, ahead of the detach and the
 /// encrypted door check. The ordering is the point: a contract failure
 /// precedes work, so an encrypted PDF under `backend="anydoc"` surfaces

@@ -85,7 +85,7 @@ fn the_anydoc_capability_refusal_names_the_lack_and_the_alternative() {
     // (UnsupportedBackend's message shape (backend and value, the
     // lack, the fix) with the capability named per call and the
     // anydoc PDF surface pointed at): the binding layer raises this
-    // exact text, under the GIL, for all eight functions, so the
+    // exact text, under the GIL, for every PDF-only function, so the
     // string is the contract and lives with the routing table.
     let err = anydoc_capability_refusal(
         "the per-page text probe (the OCR-routing signal)",
