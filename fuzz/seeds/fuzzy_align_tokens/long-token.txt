@@ -1,0 +1,6 @@
+0.8 0 none
+the-alignment-core-handles-tokens-beyond-sixty-four-characters-with-babded-dp
+--
+filler-token-before
+the-alignment-core-handles-tokens-beyond-sixty-four-characters-with-banded-dp
+filler-token-after

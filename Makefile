@@ -451,7 +451,15 @@ gen-html-table:
 # numbers, the UTF-16 key-order traps, the escape table, nested containers, and
 # unnormalized text), so a short pass starts from the vectors rather than
 # only from random shapes.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex jcs
+#
+# fuzzy_align_tokens joined with the token-alignment core: span/score/op
+# invariants (span in bounds and at most twice the query, score in (0, 1],
+# op-cost sum parity with Stage 1, include_ops lane parity) over a one-
+# token-per-line text grammar. Curated seeds under fuzz/seeds/fuzzy_align_tokens/
+# are re-verified at startup and cover exact matches, OCR typos, boundary
+# mismatches, multi-byte tokens, empty sequences, > 64-char banded-DP
+# tokens, and a zero deadline.
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex jcs fuzzy_align_tokens
 
 # Every fuzz run reads the target's gitignored writable corpus dir first
 # (libFuzzer writes newly discovered units only there) and, when the target
