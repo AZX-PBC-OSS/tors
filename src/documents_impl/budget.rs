@@ -1,9 +1,8 @@
-//! The structure budget the DOCX/XLSX/PPTX/ODF, HTML, MSG, and VTT/SRT
-//! builders charge against: one
-//! entry
-//! cap, one cumulative emitted-text cap, and one scalar cap on metadata fields,
-//! shared so none of those payloads can materialize more objects or more text
-//! than the seam admits regardless of which format built it.
+//! The structure budget the DOCX/XLSX/PPTX, ODF, and VTT/SRT builders charge
+//! against: one entry cap, one cumulative emitted-text cap, and one scalar
+//! cap on metadata fields, shared so none of those payloads can materialize
+//! more objects or more text than the seam admits regardless of which format
+//! built it.
 //!
 //! The caps bound PAYLOAD CONSTRUCTION, never the engine's parse: office_oxide
 //! has already materialized its own objects by the time a builder runs, and the

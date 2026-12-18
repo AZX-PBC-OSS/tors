@@ -644,6 +644,100 @@ cue-id-1\n00:00:01.000 --> 00:00:02.000 align:start line:90%\n<v Speaker Name>He
 }
 
 #[test]
+fn vtt_timing_lines_terminate_blocks_without_blank_separators() {
+    // Signature followed immediately by a cue timing line (no blank line).
+    let direct = b"WEBVTT\n00:00:01.000 --> 00:00:02.000\n<v Alice>Hello\n";
+    let structure = vtt_structure(direct);
+    assert_eq!(structure.header, None);
+    assert!(structure.unreadable_parts.is_empty());
+    assert_eq!(structure.cues.len(), 1);
+    assert_eq!(structure.cues[0].start_ms, 1_000);
+    assert_eq!(structure.cues[0].end_ms, 2_000);
+    assert_eq!(structure.cues[0].speakers, vec!["Alice"]);
+    assert_eq!(structure.cues[0].text, "Hello");
+
+    let md = to_markdown_with(
+        direct.to_vec(),
+        None,
+        None,
+        Backend::Auto,
+        None,
+        ConvertOptions::default(),
+    )
+    .expect("vtt markdown");
+    assert_eq!(md.format, "vtt");
+    assert_eq!(md.output, "**Alice:** Hello");
+    let plain = to_text_with(
+        direct.to_vec(),
+        None,
+        None,
+        Backend::Auto,
+        None,
+        ConvertOptions::default(),
+    )
+    .expect("vtt text");
+    assert_eq!(plain.format, "vtt");
+    assert_eq!(plain.output, "Alice: Hello");
+
+    // Header metadata followed directly by a timing line without a blank line.
+    let with_meta = b"WEBVTT\nKind: captions\n00:00:01.000 --> 00:00:02.000\nHi\n";
+    let structure = vtt_structure(with_meta);
+    assert_eq!(structure.header.as_deref(), Some("Kind: captions"));
+    assert!(structure.unreadable_parts.is_empty());
+    assert_eq!(structure.cues.len(), 1);
+    assert_eq!(structure.cues[0].text, "Hi");
+    let md = to_markdown_with(
+        with_meta.to_vec(),
+        None,
+        None,
+        Backend::Auto,
+        None,
+        ConvertOptions::default(),
+    )
+    .expect("vtt markdown with header");
+    assert_eq!(md.output, "Hi");
+
+    // NOTE, STYLE, REGION, and consecutive cues terminated directly by `-->`.
+    let packed = b"WEBVTT Title\n\
+00:00:01.000 --> 00:00:02.000\nFirst\n\
+00:00:03.000 --> 00:00:04.000\nSecond\n\n\
+NOTE summary\n\
+00:00:05.000 --> 00:00:06.000\nAfter note\n\n\
+STYLE\n::cue { color: red }\n\
+00:00:07.000 --> 00:00:08.000\nAfter style\n\n\
+REGION\nid:top\n\
+00:00:09.000 --> 00:00:10.000\nAfter region\n";
+    let structure = vtt_structure(packed);
+    assert_eq!(structure.header.as_deref(), Some("Title"));
+    assert_eq!(structure.notes, vec!["summary"]);
+    assert!(structure.unreadable_parts.is_empty());
+    let texts: Vec<&str> = structure.cues.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "First",
+            "Second",
+            "After note",
+            "After style",
+            "After region"
+        ]
+    );
+    let plain = to_text_with(
+        packed.to_vec(),
+        None,
+        None,
+        Backend::Auto,
+        None,
+        ConvertOptions::default(),
+    )
+    .expect("packed vtt text");
+    assert_eq!(
+        plain.output,
+        "First\n\nSecond\n\nAfter note\n\nAfter style\n\nAfter region"
+    );
+}
+
+#[test]
 fn vtt_tags_entities_and_bare_angle_brackets_follow_w3c_rules() {
     let cases = [
         ("<rt>outside</rt>", "outside"),

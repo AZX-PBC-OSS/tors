@@ -2252,10 +2252,8 @@ class TestDocumentsTranscriptExamples:
         report = tors.documents.document_structure(data=srt)
         assert report.format == "srt"
         structure = report.payload
-        assert (isinstance(structure, tors.documents.VttStructure), structure.header) == (
-            True,
-            None,
-        )
+        assert isinstance(structure, tors.documents.VttStructure)
+        assert structure.header is None
         assert structure.notes == []
         assert [
             (cue.index, cue.cue_id, cue.start_ms, cue.end_ms, cue.speakers, cue.text)

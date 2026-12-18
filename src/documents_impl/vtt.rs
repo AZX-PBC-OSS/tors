@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use super::SNIFF_PREFIX_BYTES;
 use super::budget::{
-    DEFAULT_STRUCTURE_FIELD_CHARS, MAX_UNREADABLE_PARTS, StructureBudget, cap_field,
+    Admission, DEFAULT_STRUCTURE_FIELD_CHARS, MAX_UNREADABLE_PARTS, StructureBudget, cap_field,
 };
 use super::types::{DocumentError, Kind, VttCue, VttStructure};
 
@@ -722,6 +722,29 @@ fn next_nonblank<'a>(lines: &mut TextLines<'a>) -> Option<TextLine<'a>> {
 fn skip_until_blank(lines: &mut TextLines<'_>) {
     while let Some(line) = lines.next() {
         if is_blank_str(line.content) {
+            break;
+        }
+    }
+}
+
+fn is_vtt_block_terminator(line: &str) -> bool {
+    is_blank_str(line) || line.contains("-->")
+}
+
+/// Skip lines of a WebVTT block until a blank line (consumed) or a line
+/// containing `"-->"` (rewound so the block loop reprocesses it as a cue,
+/// per W3C WebVTT §6.1).
+fn skip_vtt_block(lines: &mut TextLines<'_>) {
+    loop {
+        let before = *lines;
+        let Some(line) = lines.next() else {
+            break;
+        };
+        if is_blank_str(line.content) {
+            break;
+        }
+        if line.content.contains("-->") {
+            *lines = before;
             break;
         }
     }
@@ -1506,18 +1529,27 @@ fn tokenize_vtt_payload(
     cue_id_bytes: usize,
 ) -> VttTokenize {
     let mut tokenizer = VttTokenizer::new(limits, cue_id_bytes);
-    while let Some(line) = lines.next() {
+    loop {
+        let before = *lines;
+        let Some(line) = lines.next() else {
+            break;
+        };
         if is_blank_str(line.content) {
+            break;
+        }
+        if line.content.contains("-->") {
+            *lines = before;
             break;
         }
         let newline_after = {
             let mut peek = *lines;
-            peek.next().is_some_and(|next| !is_blank_str(next.content))
+            peek.next()
+                .is_some_and(|next| !is_vtt_block_terminator(next.content))
         };
         match tokenizer.feed_line(line.content, newline_after) {
             Ok(()) => {}
             Err(TkError::Depth) => {
-                skip_until_blank(lines);
+                skip_vtt_block(lines);
                 return VttTokenize::DepthExceeded {
                     field_truncated: tokenizer.field_truncated,
                 };
@@ -1717,25 +1749,32 @@ impl Parser {
         }
     }
 
-    fn admit_header(&mut self, header: String, field_truncated: bool) {
+    /// Charge one emitted entry against the structure budget when present.
+    /// Refusal latches `self.halted`; any metadata-field cap on the entry is
+    /// recorded even if the entry cap omits the entry before admission.
+    fn admit_entry_bytes(&mut self, text_bytes: usize, field_truncated: bool) -> bool {
         let Some(budget) = self.budget.as_mut() else {
-            return;
+            return true;
         };
         if field_truncated {
             budget.note_field_truncated();
         }
-        if budget.remaining_entries() == 0 {
-            budget.note_entries_truncated();
-            self.halted = true;
+        match budget.admit(text_bytes, field_truncated) {
+            Admission::Admitted => true,
+            Admission::EntryCapReached | Admission::TextBudgetReached => {
+                self.halted = true;
+                false
+            }
+        }
+    }
+
+    fn admit_header(&mut self, header: String, field_truncated: bool) {
+        if self.budget.is_none() {
             return;
         }
-        if header.len() > budget.remaining_text_bytes() {
-            budget.note_text_overflow();
-            self.halted = true;
-            return;
+        if self.admit_entry_bytes(header.len(), field_truncated) {
+            self.header = Some(header);
         }
-        let _ = budget.admit(header.len(), field_truncated);
-        self.header = Some(header);
     }
 
     fn note_text_overflow(&mut self) {
@@ -1746,26 +1785,16 @@ impl Parser {
     }
 
     fn admit_note(&mut self, body: String, overflow: bool) {
-        let Some(budget) = self.budget.as_mut() else {
+        if self.budget.is_none() {
             return;
-        };
+        }
         if overflow {
-            budget.note_text_overflow();
-            self.halted = true;
+            self.note_text_overflow();
             return;
         }
-        if budget.remaining_entries() == 0 {
-            budget.note_entries_truncated();
-            self.halted = true;
-            return;
+        if self.admit_entry_bytes(body.len(), false) {
+            self.notes.push(body);
         }
-        if body.len() > budget.remaining_text_bytes() {
-            budget.note_text_overflow();
-            self.halted = true;
-            return;
-        }
-        let _ = budget.admit(body.len(), false);
-        self.notes.push(body);
     }
 
     fn admit_cue(&mut self, mut cue: VttCue, field_truncated: bool) {
@@ -1773,25 +1802,31 @@ impl Parser {
             if field_truncated {
                 budget.note_field_truncated();
             }
-            let entries = 1usize.saturating_add(cue.speakers.len());
+            let speaker_count = cue.speakers.len();
+            if speaker_count > 0
+                && budget.remaining_entries() < 1usize.saturating_add(speaker_count)
+            {
+                budget.note_entries_truncated();
+                self.halted = true;
+                return;
+            }
             let bytes = cue
                 .text
                 .len()
                 .saturating_add(cue.cue_id.as_ref().map_or(0, String::len))
                 .saturating_add(cue.speakers.iter().map(String::len).sum::<usize>());
-            if budget.remaining_entries() < entries {
-                budget.note_entries_truncated();
-                self.halted = true;
-                return;
+            match budget.admit(bytes, field_truncated) {
+                Admission::Admitted => {}
+                Admission::EntryCapReached | Admission::TextBudgetReached => {
+                    self.halted = true;
+                    return;
+                }
             }
-            if bytes > budget.remaining_text_bytes() {
-                budget.note_text_overflow();
-                self.halted = true;
-                return;
-            }
-            let _ = budget.admit(bytes, field_truncated);
-            for _ in &cue.speakers {
-                let _ = budget.admit_entry(field_truncated);
+            for _ in 0..speaker_count {
+                if !budget.admit_entry(false) {
+                    self.halted = true;
+                    return;
+                }
             }
         }
         cue.index = self.cues.len();
@@ -1799,30 +1834,20 @@ impl Parser {
     }
 
     fn record_diagnostic(&mut self, line_no: usize, reason: &str) {
-        let Some(budget) = self.budget.as_mut() else {
+        if self.budget.is_none() {
             return;
-        };
+        }
         if self.unreadable_parts.len() >= MAX_UNREADABLE_PARTS {
-            budget.note_entries_truncated();
+            if let Some(budget) = self.budget.as_mut() {
+                budget.note_entries_truncated();
+            }
             return;
         }
         let raw = format!("line {line_no}: {reason}");
         let (capped, cut) = cap_field(&raw);
-        if cut {
-            budget.note_field_truncated();
+        if self.admit_entry_bytes(capped.len(), cut) {
+            self.unreadable_parts.push(capped.to_string());
         }
-        if budget.remaining_entries() == 0 {
-            budget.note_entries_truncated();
-            self.halted = true;
-            return;
-        }
-        if capped.len() > budget.remaining_text_bytes() {
-            budget.note_text_overflow();
-            self.halted = true;
-            return;
-        }
-        let _ = budget.admit(capped.len(), cut);
-        self.unreadable_parts.push(capped.to_string());
     }
 
     fn cap_cue_id(&self, line: &str) -> (Option<String>, bool) {
@@ -1830,7 +1855,7 @@ impl Parser {
             let (capped, cut) = cap_field(line);
             (Some(capped.to_string()), cut)
         } else {
-            (Some(line.to_string()), false)
+            (None, false)
         }
     }
 
@@ -1947,10 +1972,16 @@ impl Parser {
             }
             header_piece = true;
         }
-        let mut saw_separator = false;
-        while let Some(line) = lines.next() {
+        loop {
+            let before = lines;
+            let Some(line) = lines.next() else {
+                break;
+            };
             if is_blank_str(line.content) {
-                saw_separator = true;
+                break;
+            }
+            if line.content.contains("-->") {
+                lines = before;
                 break;
             }
             if let Some(acc) = header_acc.as_mut() {
@@ -1967,7 +1998,7 @@ impl Parser {
                 self.admit_header(header, cut);
             }
         }
-        if self.halted || !saw_separator {
+        if self.halted {
             return Ok(());
         }
         while let Some(first_line) = next_nonblank(&mut lines) {
@@ -1981,7 +2012,7 @@ impl Parser {
             if after_keyword(first_line.content, "STYLE").is_some()
                 || after_keyword(first_line.content, "REGION").is_some()
             {
-                skip_until_blank(&mut lines);
+                skip_vtt_block(&mut lines);
                 continue;
             }
             let Some((cue_id_line, timing_line_no, start_ms, end_ms)) =
@@ -1996,22 +2027,19 @@ impl Parser {
                 Some(line) => self.cap_cue_id(line),
                 None => (None, false),
             };
-            let allowance = self
-                .budget
-                .as_ref()
-                .map(|budget| (budget.remaining_entries(), budget.remaining_text_bytes()));
-            if let Some((remaining_entries, _)) = allowance
-                && remaining_entries == 0
+            if let Some(budget) = self.budget.as_mut()
+                && !budget.has_entries()
             {
-                if let Some(budget) = self.budget.as_mut() {
-                    if field_truncated {
-                        budget.note_field_truncated();
-                    }
-                    budget.note_entries_truncated();
+                if field_truncated {
+                    budget.note_field_truncated();
                 }
                 self.halted = true;
                 break;
             }
+            let allowance = self
+                .budget
+                .as_ref()
+                .map(|budget| (budget.remaining_entries(), budget.remaining_text_bytes()));
             let cue_id_bytes = cue_id.as_ref().map_or(0, String::len);
             let limits = VttTokenLimits {
                 field_cap: self
@@ -2083,17 +2111,14 @@ impl Parser {
             .or_else(|| rest.strip_prefix('\t'))
             .unwrap_or(rest);
         if self.budget.is_none() {
-            skip_until_blank(lines);
+            skip_vtt_block(lines);
             return;
         }
         if self
             .budget
-            .as_ref()
-            .is_some_and(|budget| budget.remaining_entries() == 0)
+            .as_mut()
+            .is_some_and(|budget| !budget.has_entries())
         {
-            if let Some(budget) = self.budget.as_mut() {
-                budget.note_entries_truncated();
-            }
             self.halted = true;
             return;
         }
@@ -2107,8 +2132,16 @@ impl Parser {
             has_content = true;
             acc.push_str(rest);
         }
-        while let Some(line) = lines.next() {
+        loop {
+            let before = *lines;
+            let Some(line) = lines.next() else {
+                break;
+            };
             if is_blank_str(line.content) {
+                break;
+            }
+            if line.content.contains("-->") {
+                *lines = before;
                 break;
             }
             if has_content {
@@ -2142,23 +2175,19 @@ impl Parser {
                 None => (None, false),
             };
             self.saw_valid_cue = true;
-            let allowance = self
-                .budget
-                .as_ref()
-                .map(|budget| (budget.remaining_entries(), budget.remaining_text_bytes()));
-            if let Some((remaining_entries, _)) = allowance
-                && remaining_entries == 0
+            if let Some(budget) = self.budget.as_mut()
+                && !budget.has_entries()
             {
-                if let Some(budget) = self.budget.as_mut() {
-                    if field_truncated {
-                        budget.note_field_truncated();
-                    }
-                    budget.note_entries_truncated();
+                if field_truncated {
+                    budget.note_field_truncated();
                 }
                 self.halted = true;
                 break;
             }
-            let text_cap = allowance.map(|(_, bytes)| bytes);
+            let text_cap = self
+                .budget
+                .as_ref()
+                .map(StructureBudget::remaining_text_bytes);
             let outcome = tokenize_srt_payload(&mut lines, text_cap);
             match outcome {
                 SrtTokenize::Done(text) => {

@@ -532,8 +532,9 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
 /// extension, name, or directory entry is consulted.
 ///
 /// The pass reads only what it needs: the 64 KiB prefix ([`SNIFF_PREFIX_BYTES`])
-/// for the PDF/RTF signatures, the HTML document marker, and the CSV delimiter
-/// heuristic; for a ZIP package the bounded tail window and, past it, the
+/// for the PDF/RTF signatures, the WebVTT/SRT transcript probes, the HTML
+/// document marker, and the CSV delimiter heuristic; for a ZIP package the
+/// bounded tail window and, past it, the
 /// bounded central-directory region (capped at 17 MiB via
 /// `SEEK_DIRECTORY_REGION_CAP` and 100,000 entries; see
 /// [`crate::zip_audit::with_seekable_zip_parts`]) plus the same capped metadata

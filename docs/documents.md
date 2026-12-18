@@ -951,9 +951,10 @@ parser. `backend="oxide"` and `backend="anydoc"` are the conversion lane's
 single-flow no-geometry row without running an engine. `pages=`, `password=`,
 `exclude_tags=`, and `max_cell_chars=` are refused by name. The lane joins the
 32 MiB default metered input ceiling (explicit `max_bytes=` binds pre-read on
-`path=` and pre-parse on `data=`), and its over-ceiling refusal names decoded
-text, buffered cues, and rendered output rather than the office amplification
-figures.
+`path=` and pre-parse on `data=`); on the default `data=` ceiling path, its
+over-ceiling refusal names decoded text, buffered cues, and rendered output
+rather than the office amplification figures (default `path=` and explicit
+`max_bytes=` refusals use the standard budget refusal wording).
 
 **Structure payload (`VttStructure` / `VttCue`).**
 

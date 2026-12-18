@@ -12887,8 +12887,10 @@ pdf lane reads under the finite 512 MiB backstop (a memory-safety
 floor, not a lane policy). The lane is unknowable before the container sniff,
 which is why only the explicit budget can be checked fully pre-read. Over the
 ceiling, the call raises `ValueError` naming the ceiling and the `max_bytes=`
-override; the transcript refusal names those transcript-specific costs rather
-than the office amplification figures.
+override; on the default `data=` ceiling path, the transcript refusal names
+those transcript-specific costs rather than the office amplification figures
+(default `path=` and explicit `max_bytes=` refusals use the standard budget
+refusal wording).
 
 The anydoc amplification, restated at the measured worst case: a many-short-cells
 csv amplifies ~146x (a 24 MiB one peaked at 3.4 GiB

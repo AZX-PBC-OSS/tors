@@ -290,6 +290,55 @@ def test_vtt_header_notes_styles_regions_and_cue_ids() -> None:
     assert second.speaker is None
 
 
+def test_vtt_timing_lines_terminate_blocks_without_blank_separators() -> None:
+    direct = b"WEBVTT\n00:00:01.000 --> 00:00:02.000\n<v Alice>Hello\n"
+    report, structure = _payload(direct)
+    assert report.format == "vtt"
+    assert structure.header is None
+    assert structure.unreadable_parts == []
+    assert len(structure.cues) == 1
+    assert structure.cues[0].start_ms == 1000
+    assert structure.cues[0].end_ms == 2000
+    assert structure.cues[0].speakers == ["Alice"]
+    assert structure.cues[0].text == "Hello"
+    assert _both("to_markdown", data=direct) == (Format.VTT, "**Alice:** Hello")
+    assert _both("to_text", data=direct) == (Format.VTT, "Alice: Hello")
+
+    with_meta = b"WEBVTT\nKind: captions\n00:00:01.000 --> 00:00:02.000\nHi\n"
+    _, structure = _payload(with_meta)
+    assert structure.header == "Kind: captions"
+    assert structure.unreadable_parts == []
+    assert [cue.text for cue in structure.cues] == ["Hi"]
+    assert _both("to_markdown", data=with_meta) == (Format.VTT, "Hi")
+
+    packed = (
+        b"WEBVTT Title\n"
+        b"00:00:01.000 --> 00:00:02.000\nFirst\n"
+        b"00:00:03.000 --> 00:00:04.000\nSecond\n\n"
+        b"NOTE summary\n"
+        b"00:00:05.000 --> 00:00:06.000\nAfter note\n\n"
+        b"STYLE\n::cue { color: red }\n"
+        b"00:00:07.000 --> 00:00:08.000\nAfter style\n\n"
+        b"REGION\nid:top\n"
+        b"00:00:09.000 --> 00:00:10.000\nAfter region\n"
+    )
+    _, structure = _payload(packed)
+    assert structure.header == "Title"
+    assert structure.notes == ["summary"]
+    assert structure.unreadable_parts == []
+    assert [cue.text for cue in structure.cues] == [
+        "First",
+        "Second",
+        "After note",
+        "After style",
+        "After region",
+    ]
+    assert _both("to_text", data=packed) == (
+        Format.VTT,
+        "First\n\nSecond\n\nAfter note\n\nAfter style\n\nAfter region",
+    )
+
+
 @pytest.mark.parametrize(
     ("cue_text", "expected_text", "expected_speakers"),
     [

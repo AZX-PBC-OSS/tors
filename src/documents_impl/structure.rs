@@ -328,7 +328,7 @@ pub fn probe_structure_capability_with_container(
 /// accepts one, so the Rust seam cannot be handed one at all.
 ///
 /// Per-format payload laws live on the payload structs
-/// ([`crate::documents_impl::DocxStructure`]/[`crate::documents_impl::XlsxStructure`]/[`crate::documents_impl::PptxStructure`]/[`crate::documents_impl::OdtStructure`]/[`crate::documents_impl::OdsStructure`]/[`crate::documents_impl::OdpStructure`]/[`HtmlStructure`]/[`msg_impl::MsgStructure`])
+/// ([`crate::documents_impl::DocxStructure`]/[`crate::documents_impl::XlsxStructure`]/[`crate::documents_impl::PptxStructure`]/[`crate::documents_impl::OdtStructure`]/[`crate::documents_impl::OdsStructure`]/[`crate::documents_impl::OdpStructure`]/[`HtmlStructure`]/[`msg_impl::MsgStructure`]/[`crate::documents_impl::VttStructure`])
 /// and their entries; the surface-wide laws: entries carry container anchors,
 /// never boxes (no coordinates anywhere); loss is reported
 /// (`unreadable_parts`/`unreadable_sheets`), never skipped silently; and

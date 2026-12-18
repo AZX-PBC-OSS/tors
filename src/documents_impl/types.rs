@@ -483,8 +483,8 @@ pub const MAX_STRUCTURE_ENTRIES: usize = 200_000;
 pub const DEFAULT_XLSX_CELL_CHARS: usize = 32_768;
 
 /// The cumulative UTF-8 text ceiling one structure payload may emit (64 MiB,
-/// twice the default 32 MiB input ceiling): the DOCX/XLSX/PPTX, ODF, HTML,
-/// MSG, and VTT/SRT builders charge the text they emit against it in document
+/// twice the default 32 MiB input ceiling): the DOCX/XLSX/PPTX, ODF, and
+/// VTT/SRT builders charge the text they emit against it in document
 /// order, and exhaustion stops emission with `text_truncated` (and
 /// `entries_truncated` where the omitted object went with its text) rather
 /// than shortening a field. Prose (`DocxBlock.text`, `DocxCell.text`,
