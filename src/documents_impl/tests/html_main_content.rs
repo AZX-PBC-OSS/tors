@@ -967,3 +967,147 @@ fn preflight_survives_adoption_agency_and_foster_parenting_stress() {
     let malformed = "<table><tbody><tr><td>a<table><tr><td>b</table>c</table>";
     assert!(preflight_html(malformed).is_ok());
 }
+
+#[test]
+fn exclude_filter_preserves_escaped_text_without_reinterpreting_markup() {
+    let html = r#"<html><body>
+<nav><a href="/">Home</a></nav>
+<article>
+<h1>HTML Guide</h1>
+<p>Wrap text with <code>&lt;div&gt;</code> and close it with <code>&lt;/div&gt;</code>.</p>
+<p>Scripts look like &lt;script&gt;alert(1)&lt;/script&gt; and headings like &lt;h2&gt;Sub&lt;/h2&gt;.</p>
+<p>Double-escaped text stays literal: &amp;lt;section&amp;gt;.</p>
+</article>
+</body></html>"#;
+    let md = extract_with(&["nav"], true, html).unwrap().markdown;
+    assert!(md.contains("<div>"), "escaped <div> was lost:\n{md}");
+    assert!(md.contains("</div>"), "escaped </div> was lost:\n{md}");
+    assert!(
+        md.contains("<script>alert(1)</script>"),
+        "escaped <script> was reinterpreted as raw text:\n{md}"
+    );
+    assert!(
+        md.contains("<h2>Sub</h2>"),
+        "escaped <h2> was reinterpreted as a heading:\n{md}"
+    );
+    assert!(
+        md.contains("&lt;section&gt;"),
+        "double-escaped entity was decoded twice:\n{md}"
+    );
+
+    let many_escaped_divs = format!(
+        "<html><body><nav>chrome</nav><article>\
+         <p>Readable prose before literal tags so article selection stays steady.</p>\
+         <p>{}</p>\
+         <p>Second readable paragraph with enough words for article scoring.</p>\
+         </article></body></html>",
+        "&lt;div&gt;".repeat(300)
+    );
+    let extracted = extract_with(&["nav"], true, &many_escaped_divs).unwrap();
+    assert!(
+        extracted.markdown.contains("<div><div>"),
+        "escaped divs must not trip the preflight depth ceiling or disappear:\n{}",
+        extracted.markdown
+    );
+}
+
+#[test]
+fn sibling_and_breakout_foreign_elements_do_not_trip_depth_or_exclude_leak() {
+    for (label, repeated) in [
+        ("sibling svg", "<svg></svg>".repeat(300)),
+        ("self-closing svg", "<svg/>".repeat(300)),
+        ("sibling math", "<math></math>".repeat(300)),
+        ("svg breakout", "<svg><p></p>".repeat(300)),
+    ] {
+        let html = format!(
+            "<html><body><article><p>Body paragraph with readable prose.</p>{repeated}</article></body></html>"
+        );
+        let extracted = extract_main(&html);
+        assert!(
+            extracted.is_ok(),
+            "{label} must not leak depth frames: {extracted:?}"
+        );
+    }
+
+    let svg_excluded = "<html><body><article>\
+                        <svg><g><rect/></g><text>DROP_SVG</text></svg>\
+                        <p>Retained paragraph with enough readable prose for article selection.</p>\
+                        <p>Second retained paragraph keeps the article candidate clear.</p>\
+                        </article></body></html>";
+    let md = extract_with(&["svg"], true, svg_excluded).unwrap().markdown;
+    assert!(!md.contains("DROP_SVG"), "excluded svg leaked: {md}");
+    assert!(
+        md.contains("Retained paragraph"),
+        "excluded svg dropped trailing body content: {md}"
+    );
+
+    let svg_breakout = "<html><body><article>\
+                        <svg><p>Breakout paragraph with readable prose after svg.</p>\
+                        <p>Second breakout paragraph keeps the candidate strong.</p>\
+                        </article></body></html>";
+    let breakout_md = extract_with(&["svg"], true, svg_breakout).unwrap().markdown;
+    assert!(
+        breakout_md.contains("Breakout paragraph"),
+        "foreign breakout out of excluded svg must resume retained content: {breakout_md}"
+    );
+
+    let foreign_self_closing = "<html><body><article>\
+                                <svg><foreignObject><div/>DROP_OR_KEEP</foreignObject></svg>\
+                                <p>Trailing paragraph with enough readable prose after foreignObject.</p>\
+                                <p>Second trailing paragraph keeps the candidate strong.</p>\
+                                </article></body></html>";
+    let foreign_md = extract_with(&["div"], true, foreign_self_closing)
+        .unwrap()
+        .markdown;
+    assert!(
+        foreign_md.contains("Trailing paragraph"),
+        "self-closing excluded tag inside foreignObject must not corrupt foreign closing: {foreign_md}"
+    );
+}
+
+#[test]
+fn excluding_media_only_bodies_triggers_the_empty_body_carve_out() {
+    for (label, tags, html) in [
+        (
+            "figure wrapping img",
+            &["figure"][..],
+            "<html><head><title>Photo</title></head><body><figure><img src=\"a.png\" alt=\"a\"></figure></body></html>",
+        ),
+        (
+            "standalone img",
+            &["img"][..],
+            "<html><head><title>Photo</title></head><body><img src=\"a.png\" alt=\"a\"></body></html>",
+        ),
+        (
+            "standalone svg",
+            &["svg"][..],
+            "<html><head><title>Icon</title></head><body><svg><rect/></svg></body></html>",
+        ),
+    ] {
+        let extracted = extract_with(tags, true, html).unwrap();
+        assert_eq!(
+            extracted.markdown, "",
+            "{label} should trigger empty-body carve-out"
+        );
+        assert!(extracted.title.is_some(), "{label} should preserve title");
+    }
+
+    // Originally image-only (not removed) and script-only (even when excluded)
+    // still refuse with NoContent.
+    assert!(
+        extract_with(
+            &["nav"],
+            true,
+            "<html><body><img src=\"a.png\" alt=\"a\"></body></html>",
+        )
+        .is_err()
+    );
+    assert!(
+        extract_with(
+            &["script"],
+            true,
+            "<html><body><script>var x = 1;</script></body></html>",
+        )
+        .is_err()
+    );
+}

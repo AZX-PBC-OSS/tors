@@ -222,6 +222,73 @@ class TestMainContentExcludeFilter:
         assert "drop one" not in malformed.markdown
         assert "keep sibling" in malformed.markdown
 
+    def test_filter_preserves_escaped_html_text_without_reinterpreting_markup(self) -> None:
+        page = (
+            b"<html><body><nav><a href='/'>Home</a></nav><article>"
+            b"<h1>HTML Guide</h1>"
+            b"<p>Wrap text with <code>&lt;div&gt;</code> and close with "
+            b"<code>&lt;/div&gt;</code>.</p>"
+            b"<p>Raw examples: &lt;script&gt;alert(1)&lt;/script&gt; and "
+            b"&lt;h2&gt;Sub&lt;/h2&gt;.</p>"
+            b"<p>Double escaped: &amp;lt;span&amp;gt;.</p>"
+            b"</article></body></html>"
+        )
+        result = documents.html_extract(data=page, exclude_tags=["nav"], main_content=True)
+        assert "<div>" in result.markdown
+        assert "</div>" in result.markdown
+        assert "<script>alert(1)</script>" in result.markdown
+        assert "<h2>Sub</h2>" in result.markdown
+        assert "&lt;span&gt;" in result.markdown
+
+        many_divs = (
+            b"<html><body><nav>Home</nav><article>"
+            b"<p>Lead paragraph with readable prose so article selection succeeds.</p>"
+            b"<p>" + b"&lt;div&gt;" * 300 + b"</p>"
+            b"<p>Second paragraph with readable prose to keep the article candidate strong.</p>"
+            b"</article></body></html>"
+        )
+        many_result = documents.html_extract(
+            data=many_divs, exclude_tags=["nav"], main_content=True
+        )
+        assert "<div><div>" in many_result.markdown
+
+    @pytest.mark.parametrize(
+        ("tags", "html", "expected_title"),
+        [
+            (
+                ["figure"],
+                (
+                    b"<html><head><title>Figure Only</title></head><body>"
+                    b'<figure><img src="a.png" alt="a"></figure></body></html>'
+                ),
+                "Figure Only",
+            ),
+            (
+                ["img"],
+                (
+                    b"<html><head><title>Image Only</title></head><body>"
+                    b'<img src="a.png" alt="a"></body></html>'
+                ),
+                "Image Only",
+            ),
+            (
+                ["svg"],
+                (
+                    b"<html><head><title>Icon Only</title></head><body>"
+                    b"<svg><rect/></svg></body></html>"
+                ),
+                "Icon Only",
+            ),
+        ],
+        ids=["figure-img", "img", "svg"],
+    )
+    def test_excluding_media_only_body_returns_raw_title_and_empty_markdown(
+        self, tags: list[str], html: bytes, expected_title: str
+    ) -> None:
+        result = documents.html_extract(data=html, exclude_tags=tags, main_content=True)
+        assert result.title == expected_title
+        assert result.markdown == ""
+
 
 class TestMainContentArgumentContract:
     @pytest.mark.parametrize(

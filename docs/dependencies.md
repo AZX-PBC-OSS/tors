@@ -118,17 +118,28 @@ rows remain non-optional within the host-only test/bench dependency table.
   2.5.9 through html-to-markdown-rs, so its direct edge adds no package. Neither
   crate needs a new `deny.toml` allowlist entry, and neither reaches the base
   wheel or the WASM graph because both are gated behind `documents`.
-- **Temporary duplicate parser lane:** `legible 0.5.1` depends on
-  `html5ever 0.39`, `markup5ever 0.39`, `phf 0.13`, `string_cache 0.9`, and
-  `web_atoms 0.2.6` (plus their codegen companions) alongside this repository's
-  own `html5ever 0.40` / `markup5ever 0.40` / `phf 0.14` / `string_cache 0.11`
-  / `web_atoms 0.3.0` lane. That is 10 extra lock entries for the current
-  documents graph, and `deny.toml` sets `multiple-versions = "warn"` so the
-  ban gate reports the overlap rather than denying it. The duplication is
-  temporary: the lift condition is the next published `legible` release
-  adopting `html5ever 0.40` and lazy output rendering (so it no longer eagerly
-  builds `markdown_content`); re-pin to that release and drop the duplicate
-  lane.
+- **Temporary duplicate parser lane:** `legible 0.5.1` pulls a 9-crate
+  duplicate parser lane (`html5ever 0.39.0`, `markup5ever 0.39.0`,
+  `phf 0.13.1`, `phf_codegen 0.13.1`, `phf_generator 0.13.1`,
+  `phf_shared 0.13.1`, `string_cache 0.9.0`, `string_cache_codegen 0.6.1`, and
+  `web_atoms 0.2.6`) alongside this repository's own `html5ever 0.40.1` /
+  `markup5ever 0.40.0` / `phf 0.14.0` / `string_cache 0.11.0` /
+  `web_atoms 0.3.0` lane. Together with `legible 0.5.1` itself, that adds 10
+  lock entries (taking the `--all-features` resolved graph from 360 to 370
+  packages), and `deny.toml` sets `multiple-versions = "warn"` so the ban gate
+  reports the overlap rather than denying it. The duplication is temporary:
+  the lift condition is the next published `legible` release adopting
+  `html5ever 0.40` and lazy output rendering (so it no longer eagerly builds
+  `markdown_content`); re-pin to that release and drop the duplicate lane.
+- **Zero-DOM streaming passes over `html5ever::Tokenizer`:** `html_links`,
+  `MainContentPreflight`, and the pre-`legible` `exclude_tags` filter drive
+  `html5ever::Tokenizer` directly with a shared indexed `ImplicitCloseStack`
+  rather than `html5ever::TreeBuilder` or a streaming DOM rewriter crate
+  (`lol-html`). Building a DOM with `TreeBuilder` would defeat the pre-DOM
+  resource ceilings and double peak memory on large pages, while adding a
+  separate HTML rewriter crate would introduce another parser and dependency
+  tree that diverges from `html5ever`'s tokenization and HTML5 implicit-close
+  rules.
 - **Single-maintainer risk mitigation:** the dependency is boxed behind a
   narrow private adapter (`src/documents_impl/html/main_content.rs`) with no
   leaked types, the exact `=0.5.1` pin makes upgrades deliberate, and

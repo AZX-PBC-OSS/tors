@@ -12,13 +12,10 @@
 //! uniformly to earlier links.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use html5ever::LocalName;
-use html5ever::tokenizer::states::RawKind;
-use html5ever::tokenizer::{
-    Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
-};
+use html5ever::tokenizer::{Tag, TagKind, Token, TokenSink, TokenSinkResult};
 use url::Url;
 
 use super::super::budget::{Admission, StructureBudget, cap_field};
@@ -28,10 +25,11 @@ use super::super::{
     MAX_STRUCTURE_TEXT_BYTES,
 };
 use super::context::{
-    ForeignNs, HtmlContextStack, HtmlTextNormalizer, ImplicitCloseStack, StartTagOutcome,
-    is_foreign_scope_tag, is_html_scope_barrier,
+    ForeignTagAction, HtmlContextStack, HtmlTextNormalizer, ImplicitCloseStack, NoscriptMode,
+    RawTextMode, StartTagOutcome, classify_rawtext_tag, is_foreign_scope_tag,
+    is_html_scope_barrier,
 };
-use super::stream::{feed_chunk, stream_decoded};
+use super::stream::run_streamed;
 use crate::html_encoding::{HtmlDecoding, html_decoding};
 
 /// Extract clickable HTML links from `bytes` under `options`.
@@ -85,24 +83,10 @@ fn scan_html_links(
     caller_base: Option<&Url>,
     budget: StructureBudget,
 ) -> HtmlLinksResult {
-    let tokenizer = Tokenizer::new(
-        LinksTokenSink::new(budget),
-        // The document's one BOM was already stripped by `html_decoding`; each
-        // bounded feed is a fresh `BufferQueue`, so leaving tokenizer BOM
-        // discard on would drop a U+FEFF landing at a feed boundary.
-        TokenizerOpts {
-            discard_bom: false,
-            ..Default::default()
-        },
-    );
-    stream_decoded(decoding, |chunk| {
-        feed_chunk(&tokenizer, chunk);
-        !tokenizer.sink.done.get()
+    let sink = run_streamed(LinksTokenSink::new(budget), decoding, |sink| {
+        sink.done.get()
     });
-    if !tokenizer.sink.done.get() {
-        tokenizer.end();
-    }
-    tokenizer.sink.finish(caller_base)
+    sink.finish(caller_base)
 }
 
 /// The raw tokenizer-decoded value of the first attribute named `name` in
@@ -268,12 +252,14 @@ struct LinkScanState {
     context: HtmlContextStack,
     stack: ImplicitCloseStack,
     frames: Vec<FrameSlot>,
+    barrier_indices: BTreeSet<usize>,
     next_frame_id: usize,
     open_anchors: Vec<OpenAnchor>,
     open_link_anchors: usize,
     first_open_link_anchor: Option<usize>,
     shared_text: HtmlTextNormalizer,
     slots: VecDeque<LinkSlot>,
+    ready_slot_ids: BTreeSet<usize>,
     staged_ready_bytes: usize,
     next_admit: usize,
     drain_halted: bool,
@@ -291,12 +277,14 @@ impl LinkScanState {
             context: HtmlContextStack::default(),
             stack: ImplicitCloseStack::new(),
             frames: Vec::new(),
+            barrier_indices: BTreeSet::new(),
             next_frame_id: 0,
             open_anchors: Vec::new(),
             open_link_anchors: 0,
             first_open_link_anchor: None,
             shared_text: HtmlTextNormalizer::new(None),
             slots: VecDeque::new(),
+            ready_slot_ids: BTreeSet::new(),
             staged_ready_bytes: 0,
             next_admit: 0,
             drain_halted: false,
@@ -361,11 +349,19 @@ impl LinkScanState {
                 let in_template = self.context.in_template();
                 let is_template = &*tag.name == "template";
                 let track_stack = !in_template || is_template;
-                let html = if foreign {
-                    self.context.process_foreign_tag_ref(&tag)
+                let (html, popped_foreign) = if foreign {
+                    match self.context.process_foreign_tag_ref(&tag) {
+                        ForeignTagAction::Consumed => (false, 0),
+                        ForeignTagAction::Breakout { popped_foreign } => (true, popped_foreign),
+                        ForeignTagAction::ReprocessInHtml => (true, 0),
+                    }
                 } else {
-                    true
+                    (true, 0)
                 };
+                if !in_template && popped_foreign > 0 {
+                    let target_depth = self.stack.pop_foreign_breakout(popped_foreign);
+                    self.pop_frames_to(target_depth);
+                }
                 if tag.kind == TagKind::EndTag {
                     if html {
                         self.context.process_html_end_tag(&tag.name);
@@ -395,112 +391,43 @@ impl LinkScanState {
     fn process_html_start_tag(&mut self, tag: Tag, track_stack: bool) -> TokenSinkResult<()> {
         let in_template = self.context.in_template();
         let name = tag.name.clone();
-        match &*name {
-            "template" => {
-                self.context.push_template();
-                if track_stack {
-                    self.begin_element(&name, false, true);
-                }
-                return TokenSinkResult::Continue;
+        if let Some(mode) = classify_rawtext_tag(&name, NoscriptMode::RawText) {
+            if track_stack {
+                self.begin_element(&name, false, true);
             }
-            "svg" | "math" => {
-                if !tag.self_closing {
-                    let ns = if &*name == "svg" {
-                        ForeignNs::Svg
-                    } else {
-                        ForeignNs::MathMl
-                    };
-                    self.context.push_foreign_root(ns, name);
+            self.rawtext = match mode {
+                RawTextMode::Script | RawTextMode::Style => RawText::Ignore,
+                RawTextMode::Rcdata | RawTextMode::RawText | RawTextMode::Plaintext => {
+                    RawText::Capture
                 }
-                if track_stack {
-                    self.begin_element(&tag.name, tag.self_closing, true);
-                }
-                return TokenSinkResult::Continue;
-            }
-            "script" => {
-                if track_stack {
-                    self.begin_element(&name, false, true);
-                }
-                self.rawtext = RawText::Ignore;
-                self.rawtext_tracked = track_stack;
-                return TokenSinkResult::RawData(RawKind::ScriptData);
-            }
-            "style" => {
-                if track_stack {
-                    self.begin_element(&name, false, true);
-                }
-                self.rawtext = RawText::Ignore;
-                self.rawtext_tracked = track_stack;
-                return TokenSinkResult::RawData(RawKind::Rawtext);
-            }
-            "title" | "textarea" => {
-                if track_stack {
-                    self.begin_element(&name, false, true);
-                }
-                self.rawtext = RawText::Capture;
-                self.rawtext_tracked = track_stack;
-                return TokenSinkResult::RawData(RawKind::Rcdata);
-            }
-            "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => {
-                if track_stack {
-                    self.begin_element(&name, false, true);
-                }
-                self.rawtext = RawText::Capture;
-                self.rawtext_tracked = track_stack;
-                return TokenSinkResult::RawData(RawKind::Rawtext);
-            }
-            "plaintext" => {
-                if track_stack {
-                    self.begin_element(&name, false, true);
-                }
-                self.rawtext = RawText::Capture;
-                self.rawtext_tracked = track_stack;
-                return TokenSinkResult::Plaintext;
-            }
-            "base" => {
-                if !in_template
-                    && matches!(self.doc_base, DocBase::Unseen)
-                    && let Some(href) = attr(&tag, "href")
-                {
-                    let (capped, cut) = cap_field(href);
-                    if cut {
-                        self.budget.note_text_truncated();
-                        self.doc_base = DocBase::Captured(None);
-                    } else {
-                        self.doc_base = DocBase::Captured(Some(capped.to_string()));
-                    }
-                }
-                self.context.push_html_element_if_in_foreign(name);
-                if track_stack {
-                    self.begin_element(&tag.name, false, true);
-                }
-                return TokenSinkResult::Continue;
-            }
-            "a" => {
-                self.context.push_html_element_if_in_foreign(name.clone());
-                if track_stack {
-                    let outcome = self.begin_element(&name, false, true);
-                    if !in_template && outcome.pushed {
-                        self.open_anchor(&tag, outcome.depth_before_push);
-                    }
-                }
-                return TokenSinkResult::Continue;
-            }
-            "area" => {
-                if !in_template {
-                    self.observe_area(&tag);
-                }
-                self.context.push_html_element_if_in_foreign(name.clone());
-                if track_stack {
-                    self.begin_element(&name, false, true);
-                }
-                return TokenSinkResult::Continue;
-            }
-            _ => {}
+            };
+            self.rawtext_tracked = track_stack;
+            return mode.to_sink_result();
         }
-        self.context.push_html_element_if_in_foreign(name);
+        if &*name == "base"
+            && !in_template
+            && matches!(self.doc_base, DocBase::Unseen)
+            && let Some(href) = attr(&tag, "href")
+        {
+            let (capped, cut) = cap_field(href);
+            if cut {
+                self.budget.note_text_truncated();
+                self.doc_base = DocBase::Captured(None);
+            } else {
+                self.doc_base = DocBase::Captured(Some(capped.to_string()));
+            }
+        } else if &*name == "area" && !in_template {
+            self.observe_area(&tag);
+        }
+
+        let entered_foreign = self.context.push_html_start_tag(&name, tag.self_closing);
+        let stack_html = !entered_foreign;
+        let self_closing = tag.self_closing && !stack_html;
         if track_stack {
-            self.begin_element(&tag.name, false, true);
+            let outcome = self.begin_element(&name, self_closing, stack_html);
+            if &*name == "a" && !in_template && outcome.pushed {
+                self.open_anchor(&tag, outcome.depth_before_push);
+            }
         }
         TokenSinkResult::Continue
     }
@@ -508,7 +435,28 @@ impl LinkScanState {
     fn tombstone_frame(&mut self, index: usize) -> (usize, Option<usize>, bool) {
         let frame = &mut self.frames[index];
         frame.active = false;
-        (frame.id, frame.anchor.take(), frame.barrier)
+        let was_barrier = std::mem::replace(&mut frame.barrier, false);
+        if was_barrier {
+            self.barrier_indices.remove(&index);
+        }
+        (frame.id, frame.anchor.take(), was_barrier)
+    }
+
+    fn pop_frames_to(&mut self, target_depth: usize) {
+        while self.frames.len() > target_depth {
+            let index = self.frames.len() - 1;
+            let frame = self.frames.pop().expect("frame mirror tracks the stack");
+            if frame.barrier {
+                self.barrier_indices.remove(&index);
+            }
+            if let Some(anchor_index) = frame.anchor {
+                let anchor = self.remove_open_anchor(anchor_index);
+                self.finalize_anchor(anchor);
+            }
+            if frame.barrier {
+                self.finalize_suspended_for_barrier(frame.id);
+            }
+        }
     }
 
     /// Keep the mirrored frame/anchor bookkeeping in step with one start tag
@@ -527,10 +475,11 @@ impl LinkScanState {
                 self.finalize_suspended_for_barrier(removed_id);
             }
             if let Some(anchor_index) = removed_anchor {
-                let barrier_id = self.frames[removed_index..]
-                    .iter()
-                    .find(|frame| frame.active && frame.barrier)
-                    .map(|frame| frame.id);
+                let barrier_id = self
+                    .barrier_indices
+                    .range(removed_index..)
+                    .next()
+                    .map(|&index| self.frames[index].id);
                 match barrier_id {
                     Some(barrier_id)
                         if self
@@ -547,29 +496,25 @@ impl LinkScanState {
                 }
             }
         } else {
-            while self.frames.len() > outcome.depth_before_push {
-                let frame = self.frames.pop().expect("frame mirror tracks the stack");
-                if let Some(anchor_index) = frame.anchor {
-                    let anchor = self.remove_open_anchor(anchor_index);
-                    self.finalize_anchor(anchor);
-                }
-                if frame.barrier {
-                    self.finalize_suspended_for_barrier(frame.id);
-                }
-            }
+            self.pop_frames_to(outcome.depth_before_push);
         }
         debug_assert_eq!(self.frames.len(), outcome.depth_before_push);
         if outcome.pushed {
             let id = self.next_frame_id;
             self.next_frame_id += 1;
+            let barrier = if html {
+                is_html_scope_barrier(name.as_ref())
+            } else {
+                is_foreign_scope_tag(name.as_ref())
+            };
+            let index = self.frames.len();
+            if barrier {
+                self.barrier_indices.insert(index);
+            }
             self.frames.push(FrameSlot {
                 id,
                 anchor: None,
-                barrier: if html {
-                    is_html_scope_barrier(name.as_ref())
-                } else {
-                    is_foreign_scope_tag(name.as_ref())
-                },
+                barrier,
                 active: true,
             });
         }
@@ -590,16 +535,7 @@ impl LinkScanState {
             }
             return;
         }
-        while self.frames.len() > outcome.depth {
-            let frame = self.frames.pop().expect("frame mirror tracks the stack");
-            if let Some(anchor_index) = frame.anchor {
-                let anchor = self.remove_open_anchor(anchor_index);
-                self.finalize_anchor(anchor);
-            }
-            if frame.barrier {
-                self.finalize_suspended_for_barrier(frame.id);
-            }
-        }
+        self.pop_frames_to(outcome.depth);
     }
 
     fn remove_open_anchor(&mut self, index: usize) -> OpenAnchor {
@@ -664,16 +600,13 @@ impl LinkScanState {
     /// Overflow from the back so every earlier ready link still gets its
     /// admission attempt; the front-ordered drain stops at the first omission.
     fn overflow_last_ready_link(&mut self) -> bool {
-        let Some(index) = self
-            .slots
-            .iter()
-            .rposition(|slot| matches!(slot, LinkSlot::Ready(_)))
-        else {
+        let Some(slot_id) = self.ready_slot_ids.pop_last() else {
             return false;
         };
+        let index = slot_id - self.next_admit;
         let cost = match self.slots.get(index) {
             Some(LinkSlot::Ready(draft)) => draft.record_text_bytes(self.shared_text.as_str()),
-            _ => unreachable!("the ready slot was just located"),
+            _ => unreachable!("ready_slot_ids tracks ready slots"),
         };
         self.staged_ready_bytes = self.staged_ready_bytes.saturating_sub(cost);
         self.slots[index] = LinkSlot::Overflow;
@@ -696,11 +629,11 @@ impl LinkScanState {
                 .get(index)
                 .and_then(|anchor| anchor.link.as_ref())
                 .map(|link| link.slot)
+            && let Some(offset) = slot_id.checked_sub(self.next_admit)
+            && let Some(slot) = self.slots.get_mut(offset)
         {
-            let offset = slot_id.saturating_sub(self.next_admit);
-            if let Some(slot) = self.slots.get_mut(offset) {
-                *slot = LinkSlot::Overflow;
-            }
+            *slot = LinkSlot::Overflow;
+            self.ready_slot_ids.remove(&slot_id);
         }
         self.open_anchors.clear();
         self.open_link_anchors = 0;
@@ -779,10 +712,12 @@ impl LinkScanState {
         self.staged_ready_bytes = self
             .staged_ready_bytes
             .saturating_add(draft.record_text_bytes(self.shared_text.as_str()));
-        let offset = link.slot.saturating_sub(self.next_admit);
-        if let Some(slot) = self.slots.get_mut(offset) {
+        if let Some(offset) = link.slot.checked_sub(self.next_admit)
+            && let Some(slot) = self.slots.get_mut(offset)
+        {
             debug_assert!(matches!(slot, LinkSlot::Pending));
             *slot = LinkSlot::Ready(Box::new(draft));
+            self.ready_slot_ids.insert(link.slot);
         }
         self.drain_links();
     }
@@ -814,10 +749,12 @@ impl LinkScanState {
             .saturating_sub(self.earliest_open_link_cost().unwrap_or(0));
         match build_area_record(tag, href, remaining_text_bytes) {
             AreaRecord::Record(draft) => {
+                let slot_id = self.next_admit + self.slots.len();
                 self.staged_ready_bytes = self
                     .staged_ready_bytes
                     .saturating_add(draft.record_text_bytes(""));
                 self.slots.push_back(LinkSlot::Ready(Box::new(draft)));
+                self.ready_slot_ids.insert(slot_id);
                 self.drain_links();
             }
             AreaRecord::Overflow => {
@@ -835,6 +772,7 @@ impl LinkScanState {
         let Self {
             shared_text,
             slots,
+            ready_slot_ids,
             staged_ready_bytes,
             next_admit,
             budget,
@@ -861,6 +799,7 @@ impl LinkScanState {
                             let Some(LinkSlot::Ready(draft)) = slots.pop_front() else {
                                 unreachable!("front was a ready link");
                             };
+                            ready_slot_ids.remove(next_admit);
                             *staged_ready_bytes = staged_ready_bytes.saturating_sub(cost);
                             retained.push(draft.into_record(log));
                             *next_admit += 1;
@@ -876,6 +815,7 @@ impl LinkScanState {
         }
         if *drain_halted {
             slots.clear();
+            ready_slot_ids.clear();
             *staged_ready_bytes = 0;
         }
     }

@@ -11,15 +11,14 @@ mod stream;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 
-use html5ever::tokenizer::states::RawKind;
-use html5ever::tokenizer::{
-    Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
-};
+use html5ever::tokenizer::{Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
 use memchr::memchr;
 
 use crate::html_encoding::{HtmlDecoding, html_decoding, html_text, is_html_whitespace};
 
-use self::context::{ForeignNs, HtmlContextStack, normalize_html_text};
+use self::context::{
+    HtmlContextStack, NoscriptMode, RawTextMode, classify_rawtext_tag, normalize_html_text,
+};
 pub use self::links::html_links;
 mod main_content;
 #[cfg(test)]
@@ -32,7 +31,7 @@ pub(super) use self::main_content::{
 };
 #[cfg(test)]
 pub(super) use self::stream::FEED_CHUNK;
-use self::stream::{feed_chunk, stream_decoded};
+use self::stream::{feed_chunk, new_stream_tokenizer, run_streamed, stream_decoded};
 
 use super::DocumentError::Convert;
 use super::{
@@ -115,38 +114,6 @@ fn may_contain_script_or_style(html: &str) -> bool {
     false
 }
 
-fn rawtext_for_start_tag(name: &str) -> Option<main_content::RawTextSpec> {
-    match name {
-        "script" => Some(main_content::RawTextSpec {
-            visible: false,
-            escape: false,
-        }),
-        "style" => Some(main_content::RawTextSpec {
-            visible: false,
-            escape: false,
-        }),
-        "title" => Some(main_content::RawTextSpec {
-            visible: false,
-            escape: true,
-        }),
-        "textarea" => Some(main_content::RawTextSpec {
-            visible: true,
-            escape: true,
-        }),
-        // `legible` parses with scripting disabled, so `noscript` contents
-        // are markup rather than raw text in both main-content passes.
-        "xmp" | "iframe" | "noembed" | "noframes" => Some(main_content::RawTextSpec {
-            visible: true,
-            escape: false,
-        }),
-        "plaintext" => Some(main_content::RawTextSpec {
-            visible: true,
-            escape: false,
-        }),
-        _ => None,
-    }
-}
-
 #[derive(Default)]
 struct UnclosedScriptStyleState {
     context: HtmlContextStack,
@@ -197,46 +164,27 @@ impl TokenSink for UnclosedScriptStyleSink {
             state.context.process_html_end_tag(&tag.name);
             return TokenSinkResult::Continue;
         }
-        match &*tag.name {
-            "template" => {
-                state.context.push_template();
-                TokenSinkResult::Continue
-            }
-            "svg" | "math" => {
-                if !tag.self_closing {
-                    let ns = if &*tag.name == "svg" {
-                        ForeignNs::Svg
-                    } else {
-                        ForeignNs::MathMl
-                    };
-                    state.context.push_foreign_root(ns, tag.name);
+        if let Some(mode) = classify_rawtext_tag(&tag.name, NoscriptMode::RawText) {
+            match mode {
+                RawTextMode::Script => {
+                    state.in_rawtext = true;
+                    state.open_rawtext = Some("script");
                 }
-                TokenSinkResult::Continue
+                RawTextMode::Style => {
+                    state.in_rawtext = true;
+                    state.open_rawtext = Some("style");
+                }
+                RawTextMode::Rcdata | RawTextMode::RawText => {
+                    state.in_rawtext = true;
+                }
+                RawTextMode::Plaintext => {}
             }
-            "script" => {
-                state.in_rawtext = true;
-                state.open_rawtext = Some("script");
-                TokenSinkResult::RawData(RawKind::ScriptData)
-            }
-            "style" => {
-                state.in_rawtext = true;
-                state.open_rawtext = Some("style");
-                TokenSinkResult::RawData(RawKind::Rawtext)
-            }
-            "title" | "textarea" => {
-                state.in_rawtext = true;
-                TokenSinkResult::RawData(RawKind::Rcdata)
-            }
-            "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => {
-                state.in_rawtext = true;
-                TokenSinkResult::RawData(RawKind::Rawtext)
-            }
-            "plaintext" => TokenSinkResult::Plaintext,
-            _ => {
-                state.context.push_html_element_if_in_foreign(tag.name);
-                TokenSinkResult::Continue
-            }
+            return mode.to_sink_result();
         }
+        state
+            .context
+            .push_html_start_tag(&tag.name, tag.self_closing);
+        TokenSinkResult::Continue
     }
 }
 
@@ -251,19 +199,12 @@ pub(super) fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
     if !may_contain_script_or_style(html) {
         return Cow::Borrowed(html);
     }
-    let tokenizer = Tokenizer::new(
+    let sink = run_streamed(
         UnclosedScriptStyleSink::default(),
-        TokenizerOpts {
-            discard_bom: false,
-            ..Default::default()
-        },
+        HtmlDecoding::Borrowed(html),
+        |_| false,
     );
-    stream_decoded(HtmlDecoding::Borrowed(html), |chunk| {
-        feed_chunk(&tokenizer, chunk);
-        true
-    });
-    tokenizer.end();
-    match tokenizer.sink.state.into_inner().open_rawtext {
+    match sink.state.into_inner().open_rawtext {
         Some(tag) => {
             let mut closed = String::with_capacity(html.len() + tag.len() + 3);
             closed.push_str(html);
@@ -438,21 +379,7 @@ struct TitleScanner {
 impl TitleScanner {
     fn new() -> Self {
         Self {
-            tokenizer: Tokenizer::new(
-                TitleTokenSink::default(),
-                // `discard_bom` is a stream-once rule the tokenizer re-applies
-                // at the head of every `BufferQueue` it is handed, and each
-                // bounded feed is a fresh queue: left on, it would silently drop
-                // a U+FEFF that happens to land at a feed boundary — out of the
-                // captured title, and out of the token stream that decides
-                // `frameset-ok`. The lane already stripped the document's one
-                // BOM at the door, so this is the only BOM policy the parse
-                // needs.
-                TokenizerOpts {
-                    discard_bom: false,
-                    ..Default::default()
-                },
-            ),
+            tokenizer: new_stream_tokenizer(TitleTokenSink::default()),
         }
     }
 
@@ -621,7 +548,8 @@ impl TitleScanState {
             }
             "template" => {
                 self.frameset_ok = false;
-                self.context.push_template();
+                self.context
+                    .push_html_start_tag(&tag.name, tag.self_closing);
                 return TokenSinkResult::Continue;
             }
             "title" => {
@@ -630,22 +558,22 @@ impl TitleScanState {
                     capturing.set(true);
                 }
                 self.in_rawtext = true;
-                return TokenSinkResult::RawData(RawKind::Rcdata);
+                return RawTextMode::Rcdata.to_sink_result();
             }
             "script" => {
                 self.in_rawtext = true;
-                return TokenSinkResult::RawData(RawKind::ScriptData);
+                return RawTextMode::Script.to_sink_result();
             }
             "style" | "noscript" | "noframes" => {
                 self.in_rawtext = true;
-                return TokenSinkResult::RawData(RawKind::Rawtext);
+                return RawTextMode::RawText.to_sink_result();
             }
             "noembed" => {
                 if !in_template {
                     self.in_body = true;
                 }
                 self.in_rawtext = true;
-                return TokenSinkResult::RawData(RawKind::Rawtext);
+                return RawTextMode::RawText.to_sink_result();
             }
             "iframe" | "xmp" => {
                 if !in_template {
@@ -653,7 +581,7 @@ impl TitleScanState {
                     self.frameset_ok = false;
                 }
                 self.in_rawtext = true;
-                return TokenSinkResult::RawData(RawKind::Rawtext);
+                return RawTextMode::RawText.to_sink_result();
             }
             "textarea" => {
                 if !in_template {
@@ -661,24 +589,18 @@ impl TitleScanState {
                     self.frameset_ok = false;
                 }
                 self.in_rawtext = true;
-                return TokenSinkResult::RawData(RawKind::Rcdata);
+                return RawTextMode::Rcdata.to_sink_result();
             }
             "plaintext" => {
                 done.set(true);
-                return TokenSinkResult::Plaintext;
+                return RawTextMode::Plaintext.to_sink_result();
             }
             "svg" | "math" => {
                 if !in_template {
                     self.in_body = true;
                 }
-                if !tag.self_closing {
-                    let ns = if name == "svg" {
-                        ForeignNs::Svg
-                    } else {
-                        ForeignNs::MathMl
-                    };
-                    self.context.push_foreign_root(ns, tag.name);
-                }
+                self.context
+                    .push_html_start_tag(&tag.name, tag.self_closing);
                 return TokenSinkResult::Continue;
             }
             _ => {}
@@ -700,7 +622,8 @@ impl TitleScanState {
             }
         }
 
-        self.context.push_html_element_if_in_foreign(tag.name);
+        self.context
+            .push_html_start_tag(&tag.name, tag.self_closing);
 
         TokenSinkResult::Continue
     }

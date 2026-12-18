@@ -7,9 +7,46 @@ use encoding_rs::CoderResult;
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::interface::TokenizerResult;
 use html5ever::tendril::StrTendril;
-use html5ever::tokenizer::{TokenSink, Tokenizer};
+use html5ever::tokenizer::{TokenSink, Tokenizer, TokenizerOpts};
 
 use crate::html_encoding::HtmlDecoding;
+
+/// Construct a streaming tokenizer with BOM discard disabled.
+///
+/// `discard_bom` is a stream-once rule that html5ever re-applies at the head
+/// of every `BufferQueue` it is handed, and each bounded feed is a fresh
+/// queue. Leaving it on would silently drop a U+FEFF landing at a feed
+/// boundary. The lane already strips the document's single leading BOM at
+/// decode time, so disabling tokenizer BOM discard keeps chunk boundaries
+/// transparent.
+pub(super) fn new_stream_tokenizer<S: TokenSink>(sink: S) -> Tokenizer<S> {
+    Tokenizer::new(
+        sink,
+        TokenizerOpts {
+            discard_bom: false,
+            ..Default::default()
+        },
+    )
+}
+
+/// Drive `sink` over `decoding` in bounded [`FEED_CHUNK`] windows, stopping
+/// early once `is_done` returns `true` and calling `Tokenizer::end` only when
+/// the scan reaches EOF.
+pub(super) fn run_streamed<S: TokenSink>(
+    sink: S,
+    decoding: HtmlDecoding<'_>,
+    mut is_done: impl FnMut(&S) -> bool,
+) -> S {
+    let tokenizer = new_stream_tokenizer(sink);
+    stream_decoded(decoding, |chunk| {
+        feed_chunk(&tokenizer, chunk);
+        !is_done(&tokenizer.sink)
+    });
+    if !is_done(&tokenizer.sink) {
+        tokenizer.end();
+    }
+    tokenizer.sink
+}
 
 /// The lane's stream window: tokenizer feeds and transcoding decode windows
 /// use this size, so the parser's working set and the decode buffer each stay

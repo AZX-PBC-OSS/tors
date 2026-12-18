@@ -524,8 +524,11 @@ def html_links(
     ``mailto``, or ``tel`` (``None`` for active schemes, unusable relative
     URLs, and any truncated or over-budget URL). ``base_url`` is an optional
     absolute ``http`` or ``https`` URL with a host, validated before any read;
-    the first in-document ``<base href>`` consumes the document-base slot and
-    late bases still resolve earlier links uniformly.
+    the first in-document ``<base href>`` outside a ``<template>`` consumes the
+    document-base slot (falling back to ``base_url`` and setting
+    ``text_truncated`` if truncated, so without a fallback relative hrefs stay
+    unresolved while absolute allowed-scheme hrefs can still resolve) and late
+    bases still resolve earlier links uniformly.
 
     ``max_links`` bounds retained entries (``None`` keeps the 200,000 hard
     cap). ``max_bytes`` binds before the read or copy; with ``None`` a

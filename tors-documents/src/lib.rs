@@ -9592,14 +9592,16 @@ pub fn html_extract(
 /// `base_url` is an optional absolute, base-capable `http` or `https` URL with
 /// a host, validated under the GIL before any file is read (`TypeError` on a
 /// non-str, `ValueError` on a malformed, relative, or non-HTTP(S) value). The
-/// first HTML-namespace `<base>` carrying `href` consumes the document-base
-/// slot (even when invalid, disallowed, or truncated); it resolves against
-/// the caller fallback, falling back to the caller `base_url` and never trying
-/// a later `<base>`. Retained links resolve after the scan, so a late `<base>`
-/// applies to earlier links too; `resolved_href` is `Some` only for
-/// `http`/`https`/`mailto`/`tel` results, `None` for active schemes, malformed
-/// URLs, relative URLs without a usable base, and any truncated or over-budget
-/// URL.
+/// first HTML-namespace `<base>` carrying `href` outside a `<template>`
+/// consumes the document-base slot (even when invalid, disallowed, or
+/// truncated); it resolves against the caller fallback, setting
+/// `text_truncated` when cut and falling back to the caller `base_url` rather
+/// than trying a later `<base>` (without a fallback, relative hrefs remain
+/// unresolved while absolute allowed-scheme hrefs can still resolve). Retained
+/// links resolve after the scan, so a late `<base>` applies to earlier links
+/// too; `resolved_href` is `Some` only for `http`/`https`/`mailto`/`tel`
+/// results, `None` for active schemes, malformed URLs, relative URLs without a
+/// usable base, and any truncated or over-budget URL.
 ///
 /// `max_links` bounds the retained entries (`None` keeps the 200,000 hard cap;
 /// zero or negative values are `ValueError`, bool or non-int `TypeError`;
@@ -9610,7 +9612,7 @@ pub fn html_extract(
 /// scanned as supplied, matching `html_title`. Metadata fields are capped at
 /// 32,768 scalar values and anchor text is bounded by the cumulative 64 MiB
 /// text budget, with any cut reported by `text_truncated`; a truncated raw
-/// `href`, truncated `<base href>`, or over-budget resolved URL always leaves
+/// `href` or an over-cap/over-budget resolved URL always leaves
 /// `resolved_href` as `None`.
 ///
 /// `data=` is strict `bytes` (anything else a `TypeError` naming the type

@@ -2058,10 +2058,10 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   extraction (so excluding `h1`, `h2`, `table`, and similar tags removes
   them before the extractor rewrites headings), and a bounded zero-DOM
   preflight runs before the DOM is built. That preflight enforces
-  200,000 elements, 256 HTML5 implicit-close depth, 256 headings, 256
-  metas, 4,096 scalars per title or heading, 32 blockquote/list prefix
-  depth, and 64 MiB of Markdown prefix amplification; inputs past any
-  ceiling fail with `ValueError`. Readability is heuristic, so a
+  200,000 elements, 256 HTML5 implicit-close depth, 256 `<h1>`/`<h2>`
+  headings, 256 metas, 4,096 scalars per `<title>`, `<h1>`, or `<h2>`, 32
+  blockquote/list prefix depth, and 64 MiB of Markdown prefix
+  amplification; inputs past any ceiling fail with `ValueError`. Readability is heuristic, so a
   link-index page may still yield a body candidate instead of failing.
   There is no whole-page boilerplate fallback: when the extractor returns
   `NoBody` or `NoContent`, the call raises
@@ -2088,16 +2088,19 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   with `resolved_href = None`. `base_url=` is validated before any file
   read (an absolute `http` or `https` URL with a host; a malformed,
   relative, or non-HTTP(S) value raises `ValueError`). The first
-  HTML-namespace `<base href>` consumes the document-base slot, even when
-  invalid or truncated, and retained links resolve after the scan so a
-  late `<base>` applies uniformly to earlier links. Output is bounded by
-  the shared `StructureBudget`: `max_links` defaults to and is capped at
-  200,000 entries (observing one more sets `entries_truncated`), metadata
-  fields are capped at 32,768 scalars, anchor text shares the cumulative
-  64 MiB text budget, and any capped field or truncated `<base href>` sets
-  `text_truncated`. A truncated raw `href`, truncated `<base href>`, or
-  over-budget resolved URL always leaves `resolved_href` as `None` (fail
-  closed rather than resolving a prefix). Raw bytes are decoded at the
+  HTML-namespace `<base href>` outside a `<template>` consumes the
+  document-base slot even when invalid or truncated, and retained links
+  resolve after the scan so a late `<base>` applies uniformly to earlier
+  links. A truncated `<base href>` sets `text_truncated` and falls back to
+  the caller `base_url` (without a fallback, relative hrefs remain
+  unresolved while absolute allowed-scheme hrefs can still resolve). Output
+  is bounded by the shared `StructureBudget`: `max_links` defaults to and
+  is capped at 200,000 entries (observing one more sets
+  `entries_truncated`), metadata fields are capped at 32,768 scalars,
+  anchor text shares the cumulative 64 MiB text budget, and any capped
+  field or truncated `<base href>` sets `text_truncated`. A truncated raw
+  `href` or an over-cap/over-budget resolved URL always leaves
+  `resolved_href` as `None` (fail closed rather than resolving a prefix). Raw bytes are decoded at the
   byte boundary like the rest of the HTML lane, and under `max_bytes=None`
   the `path=` lane uses the 32 MiB default read ceiling while `data=`
   scans caller-held bytes as supplied, matching `html_title`. The pass is

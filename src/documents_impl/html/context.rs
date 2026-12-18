@@ -5,10 +5,78 @@
 use std::collections::{BTreeSet, HashMap};
 
 use html5ever::LocalName;
-use html5ever::tokenizer::{Tag, TagKind, Token};
+use html5ever::tokenizer::states::RawKind;
+use html5ever::tokenizer::{Tag, TagKind, Token, TokenSinkResult};
+
+/// How `<noscript>` is parsed in a given zero-DOM HTML pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoscriptMode {
+    /// Scripting-enabled HTML5 mode: `<noscript>` enters raw text.
+    RawText,
+    /// Scripting-disabled HTML5 mode: `<noscript>` parses as ordinary markup.
+    Markup,
+}
+
+/// HTML5 raw-text, RCDATA, and plaintext tokenizer modes triggered by HTML
+/// start tags.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RawTextMode {
+    Script,
+    Style,
+    Rcdata,
+    RawText,
+    Plaintext,
+}
+
+impl RawTextMode {
+    pub(super) fn to_sink_result<H>(self) -> TokenSinkResult<H> {
+        match self {
+            Self::Script => TokenSinkResult::RawData(RawKind::ScriptData),
+            Self::Style | Self::RawText => TokenSinkResult::RawData(RawKind::Rawtext),
+            Self::Rcdata => TokenSinkResult::RawData(RawKind::Rcdata),
+            Self::Plaintext => TokenSinkResult::Plaintext,
+        }
+    }
+
+    /// Whether character data emitted in this mode was entity-decoded on parse
+    /// and therefore must be entity-escaped when re-serialized back to HTML.
+    pub(super) fn needs_text_escape(self) -> bool {
+        matches!(self, Self::Rcdata)
+    }
+}
+
+/// Classify an HTML-namespace start tag name that switches the tokenizer out
+/// of the data state.
+pub(super) fn classify_rawtext_tag(name: &str, noscript: NoscriptMode) -> Option<RawTextMode> {
+    match name {
+        "script" => Some(RawTextMode::Script),
+        "style" => Some(RawTextMode::Style),
+        "title" | "textarea" => Some(RawTextMode::Rcdata),
+        "xmp" | "iframe" | "noembed" | "noframes" => Some(RawTextMode::RawText),
+        "noscript" => match noscript {
+            NoscriptMode::RawText => Some(RawTextMode::RawText),
+            NoscriptMode::Markup => None,
+        },
+        "plaintext" => Some(RawTextMode::Plaintext),
+        _ => None,
+    }
+}
+
+/// Outcome of processing a tag token while in foreign content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ForeignTagAction {
+    /// The tag was consumed in the foreign namespace.
+    Consumed,
+    /// HTML5 foreign-content breakout popped `popped_foreign` foreign frames
+    /// and the tag must now be processed in the HTML namespace.
+    Breakout { popped_foreign: usize },
+    /// The foreign end tag matched no open foreign element above the nearest
+    /// HTML element and must be reprocessed in the HTML namespace.
+    ReprocessInHtml,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ForeignNs {
+enum ForeignNs {
     Svg,
     MathMl,
 }
@@ -188,25 +256,33 @@ pub(super) struct EndTagOutcome {
     pub(super) removed_index: Option<usize>,
 }
 
-/// The compact HTML5 in-body element stack shared by the main-content
-/// preflight and the pre-`legible` `exclude_tags` filter.
+/// The compact HTML5 in-body element stack shared by the link scanner
+/// (`links.rs`), the main-content preflight, and the pre-`legible`
+/// `exclude_tags` filter.
 ///
-/// It tracks only what those two streaming passes need: the current element
+/// It tracks only what those streaming passes need: the current element
 /// nesting depth, the active `blockquote`/`ul`/`ol` Markdown prefix depth for
-/// the preflight amplification guard, and the HTML5 implicit-close rules for
-/// omitted end tags (`p` on block starts, list items, definition items, ruby
-/// annotations, table rows/cells/sections, options/optgroups, headings, and
-/// nested anchors). Void and self-closing elements never push a frame.
+/// the preflight amplification guard, scope barriers and anchor nesting, and
+/// the HTML5 implicit-close rules for omitted end tags (`p` on block starts,
+/// list items, definition items, ruby annotations, table rows/cells/sections,
+/// options/optgroups, headings, and nested anchors). Void and self-closing
+/// elements never push a frame.
 #[derive(Default)]
 pub(super) struct ImplicitCloseStack {
     frames: Vec<ImplicitCloseFrame>,
     /// Open-frame positions by element name, built only at meaningful depth.
     positions: Option<HashMap<LocalName, [BTreeSet<usize>; 2]>>,
-    /// Open positions of HTML5 special elements, for constant-time
-    /// furthest-block and generic-end-tag barrier checks.
+    /// Open positions of all active frames (excluding tombstones).
+    active_indices: BTreeSet<usize>,
+    /// Open positions of HTML5 special elements, for O(log D) furthest-block
+    /// and generic-end-tag barrier checks.
     special_indices: BTreeSet<usize>,
-    /// Number of frames that remain open, excluding tombstones.
-    active_frames: usize,
+    /// Open positions of special elements that terminate the `<li>`/`<dt>`/`<dd>`
+    /// start-tag scan (every active special frame except HTML `address`, `div`,
+    /// and `p`).
+    list_item_stop_indices: BTreeSet<usize>,
+    /// Number of open HTML `<template>` frames.
+    open_template_count: usize,
     /// Number of open HTML anchors, so ordinary link starts do not rescan
     /// every containing element looking for a predecessor.
     open_anchor_count: usize,
@@ -310,7 +386,7 @@ impl ImplicitCloseStack {
     }
 
     pub(super) fn depth(&self) -> usize {
-        self.active_frames
+        self.active_indices.len()
     }
 
     /// Physical frame count, including tombstones, for drop-scope and
@@ -323,14 +399,36 @@ impl ImplicitCloseStack {
         self.prefix_depth
     }
 
+    /// Pop `count` active foreign frames from the top of the stack after a
+    /// foreign-content breakout, skipping any tombstones in between. Stops
+    /// early if an active HTML frame is reached or the stack empties, and
+    /// returns the new physical frame count.
+    pub(super) fn pop_foreign_breakout(&mut self, mut count: usize) -> usize {
+        while count > 0 {
+            match self.frames.last() {
+                None => break,
+                Some(frame) if !frame.active => {
+                    self.pop_one();
+                }
+                Some(frame) if !frame.html => {
+                    self.pop_one();
+                    count -= 1;
+                }
+                Some(_) => break,
+            }
+        }
+        self.frames.len()
+    }
+
     fn pop_one(&mut self) -> Option<ImplicitCloseFrame> {
         let index = self.frames.len().checked_sub(1)?;
         let frame = self.frames.pop()?;
         if !frame.active {
             return Some(frame);
         }
-        self.active_frames -= 1;
+        self.active_indices.remove(&index);
         self.special_indices.remove(&index);
+        self.list_item_stop_indices.remove(&index);
         if let Some(positions) = self.positions.as_mut() {
             if let Some(frame_positions) = positions
                 .get_mut(&frame.name)
@@ -344,6 +442,9 @@ impl ImplicitCloseStack {
             {
                 positions.remove(&frame.name);
             }
+        }
+        if frame.html && &*frame.name == "template" {
+            self.open_template_count -= 1;
         }
         if frame.html && &*frame.name == "a" {
             self.open_anchor_count -= 1;
@@ -367,6 +468,7 @@ impl ImplicitCloseStack {
         }
         let (name, html, prefix, special) = {
             let frame = &self.frames[index];
+            debug_assert!(frame.active);
             (
                 frame.name.clone(),
                 frame.html,
@@ -388,11 +490,15 @@ impl ImplicitCloseStack {
                 positions.remove(&name);
             }
         }
+        self.active_indices.remove(&index);
         if special {
             self.special_indices.remove(&index);
+            self.list_item_stop_indices.remove(&index);
         }
         self.frames[index].active = false;
-        self.active_frames -= 1;
+        if html && &*name == "template" {
+            self.open_template_count -= 1;
+        }
         if html && &*name == "a" {
             self.open_anchor_count -= 1;
         }
@@ -479,8 +585,7 @@ impl ImplicitCloseStack {
     }
 
     fn pop_current_if(&mut self, matches_open: impl Fn(&str) -> bool) {
-        let current = self.frames.iter().rposition(|frame| frame.active);
-        if let Some(index) = current
+        if let Some(index) = self.active_indices.last().copied()
             && self.frames[index].html
             && matches_open(&self.frames[index].name)
         {
@@ -488,36 +593,21 @@ impl ImplicitCloseStack {
         }
     }
 
-    /// Close an item without crossing the HTML5 special elements that
-    /// terminate its start-tag scan. `scannable_special` names the exceptions
-    /// the algorithm permits it to scan through.
-    fn close_before_special(
-        &mut self,
-        matches_open: impl Fn(&str) -> bool,
-        scannable_special: &[&str],
-    ) {
-        let mut found = None;
-        for (index, frame) in self.frames.iter().enumerate().rev() {
-            let name = frame.name.as_ref();
-            if frame.active && frame.html && matches_open(name) {
-                found = Some(index);
-                break;
-            }
-            if is_special_frame(frame) && !scannable_special.contains(&name) {
-                break;
-            }
-        }
-        if let Some(index) = found {
-            self.pop_through_index(index);
+    /// Close a list or definition item without crossing any HTML5 special
+    /// element other than HTML `address`, `div`, or `p`.
+    fn close_before_special(&mut self, matches_open: &[&str]) {
+        if let Some(found) = self.matching_any_frame_index(matches_open, true)
+            && self
+                .list_item_stop_indices
+                .last()
+                .is_none_or(|&stop| found >= stop)
+        {
+            self.pop_through_index(found);
         }
     }
 
     fn pop_implied_end_tags(&mut self, except: &[&str]) {
-        loop {
-            let current = self.frames.iter().rposition(|frame| frame.active);
-            let Some(index) = current else {
-                break;
-            };
+        while let Some(index) = self.active_indices.last().copied() {
             let implied = {
                 let frame = &self.frames[index];
                 frame.html
@@ -592,13 +682,8 @@ impl ImplicitCloseStack {
             "button" => {
                 self.close_nearest_before(&["button"], BUTTON_SCOPE_BARRIERS);
             }
-            "li" => self.close_before_special(|open| open == "li", &["address", "div", "p"]),
-            "dt" | "dd" => {
-                self.close_before_special(
-                    |open| matches!(open, "dt" | "dd"),
-                    &["address", "div", "p"],
-                );
-            }
+            "li" => self.close_before_special(&["li"]),
+            "dt" | "dd" => self.close_before_special(&["dt", "dd"]),
             "rb" | "rtc" => self.pop_implied_end_tags(&[]),
             "rt" | "rp" => self.pop_implied_end_tags(&["rtc"]),
             "option" => self.pop_current_if(|open| open == "option"),
@@ -639,21 +724,26 @@ impl ImplicitCloseStack {
         let depth_before_push = self.frames.len();
         let pushed = !self_closing && !(html_namespace && is_html_void_tag(name));
         if pushed {
+            let index = self.frames.len();
             let prefix = html_namespace && matches!(name.as_ref(), "blockquote" | "ul" | "ol");
             if prefix {
                 self.prefix_depth += 1;
             }
             if let Some(positions) = self.positions.as_mut() {
                 positions.entry(name.clone()).or_default()[usize::from(html_namespace)]
-                    .insert(self.frames.len());
+                    .insert(index);
             }
             let special = if html_namespace {
                 is_html_special_tag(name)
             } else {
                 is_foreign_scope_tag(name)
             };
+            self.active_indices.insert(index);
             if special {
-                self.special_indices.insert(self.frames.len());
+                self.special_indices.insert(index);
+                if !(html_namespace && matches!(name.as_ref(), "address" | "div" | "p")) {
+                    self.list_item_stop_indices.insert(index);
+                }
             }
             self.frames.push(ImplicitCloseFrame {
                 name: name.clone(),
@@ -661,7 +751,9 @@ impl ImplicitCloseStack {
                 html: html_namespace,
                 active: true,
             });
-            self.active_frames += 1;
+            if html_namespace && name == "template" {
+                self.open_template_count += 1;
+            }
             if html_namespace && name == "a" {
                 self.open_anchor_count += 1;
             }
@@ -714,11 +806,7 @@ impl ImplicitCloseStack {
             };
         }
         if html_namespace && name == "form" {
-            if self
-                .frames
-                .iter()
-                .any(|frame| frame.active && frame.html && &*frame.name == "template")
-            {
+            if self.open_template_count > 0 {
                 // The template form end-tag rule pops through the form.
                 let matched_index = self.close_end_scope(name, HTML_SCOPE_BARRIERS);
                 return EndTagOutcome {
@@ -742,19 +830,25 @@ impl ImplicitCloseStack {
             };
         }
         if html_namespace && matches!(&**name, "option" | "optgroup") {
-            let mut current = self.frames.iter().rposition(|frame| frame.active);
+            let mut current = self.active_indices.last().copied();
             if name == "optgroup"
                 && let Some(index) = current
+                && self.frames[index].html
                 && &*self.frames[index].name == "option"
-                && self.frames[..index]
-                    .iter()
-                    .rposition(|frame| frame.active)
-                    .is_some_and(|previous| &*self.frames[previous].name == "optgroup")
+                && self
+                    .active_indices
+                    .range(..index)
+                    .next_back()
+                    .copied()
+                    .is_some_and(|previous| {
+                        self.frames[previous].html && &*self.frames[previous].name == "optgroup"
+                    })
             {
                 self.pop_through_index(index);
-                current = self.frames.iter().rposition(|frame| frame.active);
+                current = self.active_indices.last().copied();
             }
-            let matched_index = current.filter(|index| &*self.frames[*index].name == name);
+            let matched_index = current
+                .filter(|&index| self.frames[index].html && &*self.frames[index].name == name);
             if let Some(index) = matched_index {
                 self.pop_through_index(index);
             }
@@ -1100,11 +1194,11 @@ impl HtmlContextStack {
         }
     }
 
-    pub(super) fn push_template(&mut self) {
+    fn push_template(&mut self) {
         self.push_frame(HtmlContextFrame::HtmlTemplate);
     }
 
-    pub(super) fn push_foreign_root(&mut self, ns: ForeignNs, name: LocalName) {
+    fn push_foreign_root(&mut self, ns: ForeignNs, name: LocalName) {
         self.push_frame(HtmlContextFrame::Foreign {
             ns,
             name,
@@ -1112,7 +1206,7 @@ impl HtmlContextStack {
         });
     }
 
-    pub(super) fn push_html_element_if_in_foreign(&mut self, name: LocalName) {
+    fn push_html_element_if_in_foreign(&mut self, name: LocalName) {
         if !self.foreign_indices.is_empty()
             && !is_html_void_tag(&name)
             && !html_start_tag_pushes_no_element_in_body(&name)
@@ -1121,38 +1215,50 @@ impl HtmlContextStack {
         }
     }
 
+    /// Record an HTML-namespace start tag in the context stack.
+    ///
+    /// Returns `true` when the tag enters a foreign namespace (`<svg>` or
+    /// `<math>`), even when `self_closing` is set so callers can tag the
+    /// matching `ImplicitCloseStack` entry with the foreign namespace.
+    pub(super) fn push_html_start_tag(&mut self, name: &LocalName, self_closing: bool) -> bool {
+        match name.as_ref() {
+            "template" => {
+                self.push_template();
+                false
+            }
+            "svg" => {
+                if !self_closing {
+                    self.push_foreign_root(ForeignNs::Svg, name.clone());
+                }
+                true
+            }
+            "math" => {
+                if !self_closing {
+                    self.push_foreign_root(ForeignNs::MathMl, name.clone());
+                }
+                true
+            }
+            _ => {
+                self.push_html_element_if_in_foreign(name.clone());
+                false
+            }
+        }
+    }
+
     pub(super) fn is_foreign_token(&self, token: &Token) -> bool {
+        if let Token::TagToken(tag) = token {
+            return self.is_foreign_tag(tag);
+        }
         let Some(HtmlContextFrame::Foreign { integration, .. }) = self.stack.last() else {
             return false;
         };
         match integration {
-            IntegrationPoint::None => true,
-            IntegrationPoint::SvgHtml | IntegrationPoint::MathMlHtmlXml => !matches!(
-                token,
-                Token::CharacterTokens(_)
-                    | Token::NullCharacterToken
-                    | Token::TagToken(Tag {
-                        kind: TagKind::StartTag,
-                        ..
-                    })
-            ),
-            IntegrationPoint::MathMlText => match token {
-                Token::CharacterTokens(_) | Token::NullCharacterToken => false,
-                Token::TagToken(Tag {
-                    kind: TagKind::StartTag,
-                    name,
-                    ..
-                }) => matches!(&**name, "mglyph" | "malignmark"),
-                _ => true,
-            },
-            IntegrationPoint::MathMlOtherXml => !matches!(
-                token,
-                Token::TagToken(Tag {
-                    kind: TagKind::StartTag,
-                    name,
-                    ..
-                }) if &**name == "svg"
-            ),
+            IntegrationPoint::None | IntegrationPoint::MathMlOtherXml => true,
+            IntegrationPoint::SvgHtml
+            | IntegrationPoint::MathMlHtmlXml
+            | IntegrationPoint::MathMlText => {
+                !matches!(token, Token::CharacterTokens(_) | Token::NullCharacterToken)
+            }
         }
     }
 
@@ -1168,11 +1274,7 @@ impl HtmlContextStack {
                 !matches!(tag.kind, TagKind::StartTag)
             }
             IntegrationPoint::MathMlText => {
-                if matches!(tag.kind, TagKind::EndTag) {
-                    true
-                } else {
-                    matches!(&*tag.name, "mglyph" | "malignmark")
-                }
+                matches!(tag.kind, TagKind::EndTag) || matches!(&*tag.name, "mglyph" | "malignmark")
             }
             IntegrationPoint::MathMlOtherXml => {
                 !(matches!(tag.kind, TagKind::StartTag) && &*tag.name == "svg")
@@ -1180,7 +1282,8 @@ impl HtmlContextStack {
         }
     }
 
-    fn breakout_foreign(&mut self) {
+    fn breakout_foreign(&mut self) -> usize {
+        let mut popped = 0;
         while matches!(
             self.stack.last(),
             Some(HtmlContextFrame::Foreign {
@@ -1189,28 +1292,28 @@ impl HtmlContextStack {
             })
         ) {
             self.pop_frame();
+            popped += 1;
         }
+        popped
     }
 
     /// Process a tag when [`Self::is_foreign_token`] returned `true`.
     /// Returns `None` if consumed in foreign content, or `Some(tag)` when HTML5
     /// rules break out of foreign content or reprocess the tag in HTML.
     pub(super) fn process_foreign_tag(&mut self, tag: Tag) -> Option<Tag> {
-        if self.process_foreign_tag_ref(&tag) {
-            Some(tag)
-        } else {
-            None
-        }
+        let action = self.process_foreign_tag_ref(&tag);
+        (!matches!(action, ForeignTagAction::Consumed)).then_some(tag)
     }
 
-    /// [`Self::process_foreign_tag`] over a borrowed tag, returning whether the
-    /// tag must be reprocessed under the HTML rules. Callers that still need
-    /// the original token for serialization or depth tracking use this entry.
-    pub(super) fn process_foreign_tag_ref(&mut self, tag: &Tag) -> bool {
+    /// [`Self::process_foreign_tag`] over a borrowed tag, reporting whether the
+    /// tag was consumed in foreign content, broke out of foreign frames, or
+    /// must be reprocessed in HTML. Callers that still need the original token
+    /// for serialization or depth tracking use this entry.
+    pub(super) fn process_foreign_tag_ref(&mut self, tag: &Tag) -> ForeignTagAction {
         if tag.kind == TagKind::StartTag {
             if is_foreign_breakout_start_tag(tag) {
-                self.breakout_foreign();
-                return true;
+                let popped_foreign = self.breakout_foreign();
+                return ForeignTagAction::Breakout { popped_foreign };
             }
             if !tag.self_closing
                 && let Some(&HtmlContextFrame::Foreign { ns, .. }) = self.stack.last()
@@ -1222,12 +1325,12 @@ impl HtmlContextStack {
                     integration,
                 });
             }
-            return false;
+            return ForeignTagAction::Consumed;
         }
 
         if matches!(&*tag.name, "br" | "p") {
-            self.breakout_foreign();
-            return true;
+            let popped_foreign = self.breakout_foreign();
+            return ForeignTagAction::Breakout { popped_foreign };
         }
 
         let top_html = self.html_indices.last().copied();
@@ -1239,11 +1342,11 @@ impl HtmlContextStack {
             && top_html.is_none_or(|h| idx > h)
         {
             self.pop_to(idx);
-            return false;
+            return ForeignTagAction::Consumed;
         }
         // Unmatched foreign end tag: walk reached an HTML element (either an
         // explicit frame or the implicit document `body`), so reprocess in HTML.
-        true
+        ForeignTagAction::ReprocessInHtml
     }
 
     pub(super) fn process_html_end_tag(&mut self, name: &LocalName) {

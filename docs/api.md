@@ -13218,9 +13218,9 @@ source-HTML subtree filter before extraction (so excluding `h1`/`h2`/`table`
 is applied to the source rather than after the extractor rewrites
 headings), and a bounded zero-DOM preflight runs before the DOM is built.
 The preflight enforces 200,000 elements, 256 HTML5 implicit-close depth, 256
-headings, 256 metas, 4,096 scalars per title or heading, 32 blockquote/list
-prefix depth, and 64 MiB of Markdown prefix amplification; inputs past any
-ceiling raise `ValueError`. The extractor (`legible`) then selects the
+`<h1>`/`<h2>` headings, 256 metas, 4,096 scalars per `<title>`, `<h1>`, or
+`<h2>`, 32 blockquote/list prefix depth, and 64 MiB of Markdown prefix
+amplification; inputs past any ceiling raise `ValueError`. The extractor (`legible`) then selects the
 primary article body with classes preserved for fenced code blocks and
 renders it through the HTML Markdown lane. Readability is heuristic, so a
 link-index page may still yield a body candidate rather than raising. There
@@ -13262,6 +13262,8 @@ selected.title
 selected.markdown
 # '## Harbor ferries\n\nThe first crossing leaves at six in the morning.\n\nThe last boat returns at nine in the evening.\n'
 ```
+
+(`legible` normalizes `<h1>` headings inside the extracted article to `<h2>` before Markdown rendering.)
 
 **Async**: `await tors.documents.aio.html_extract(...)` runs this under
 `asyncio.to_thread`.
@@ -13320,11 +13322,13 @@ while keeping the raw `href` intact.
 a host, validated before any file read (`TypeError` on a wrong type,
 `ValueError` on a malformed, relative, or non-HTTP(S) value). In-document
 `<base href>` resolution is two-phase: the first HTML-namespace `<base>`
-carrying `href` consumes the document-base slot even when invalid or
-truncated, every later `<base>` is ignored, and retained links resolve after
-the scan so a late `<base>` applies uniformly to earlier links. If the
-document base is unusable, the effective base falls back to `base_url=`, or
-is `None` when there is no fallback.
+carrying `href` outside a `<template>` consumes the document-base slot even
+when invalid or truncated, every later `<base>` is ignored, and retained
+links resolve after the scan so a late `<base>` applies uniformly to earlier
+links. If the first `<base href>` is unusable or truncated, it sets
+`text_truncated` when cut and the effective base falls back to `base_url=`
+(without a fallback, relative hrefs remain unresolved while absolute
+allowed-scheme hrefs can still resolve).
 
 Output is bounded by the shared `StructureBudget`. `max_links` defaults to
 and is capped at 200,000 entries (`0` or a negative value is `ValueError`, a
@@ -13333,9 +13337,9 @@ accepted); observing one link past the cap sets `entries_truncated`. `href`,
 `rel`, `title`, and the effective base URL are capped at 32,768 scalar
 values, anchor text shares the cumulative 64 MiB text budget, and any
 capped field or truncated `<base href>` sets `text_truncated`. Truncated
-URLs fail closed: a truncated raw `href`, a truncated `<base href>`, or a
-resolved URL that exceeds the field cap or remaining text budget always
-leaves `resolved_href` as `None` rather than emitting a prefix.
+URLs fail closed: a truncated raw `href` or a resolved URL that exceeds the
+field cap or remaining text budget always leaves `resolved_href` as `None`
+rather than emitting a prefix.
 
 `max_bytes=` is the input budget, checked before the read (`path=`) or before
 the scan (`data=`) and before encoding detection. Under `None`, a `path=`

@@ -259,13 +259,121 @@ fn deep_nested_containers_preserve_the_following_link() {
 }
 
 #[test]
-fn deep_scoped_anchor_removals_stay_bounded() {
+fn deep_scoped_anchor_removals_leave_no_stray_links() {
     for unit in ["<a><div>", "<a><div><blockquote>"] {
         let html = unit.repeat(50_000);
         let result = extract(&html);
 
         assert!(result.links.is_empty(), "unit: {unit}");
     }
+}
+
+#[test]
+fn stray_foreign_end_tags_after_closed_svg_or_math_do_not_close_open_anchors() {
+    let baseline = extract_with_base(
+        "<a href=\"/x\">one</svg>two</a>",
+        Some("https://e.example/"),
+    );
+    assert_eq!(baseline.links[0].text, "onetwo");
+
+    let after_svg = extract_with_base(
+        "<svg></svg><a href=\"/x\">one</svg>two</a>",
+        Some("https://e.example/"),
+    );
+    assert_eq!(after_svg.links[0].text, "onetwo");
+
+    let after_math = extract_with_base(
+        "<math></math><a href=\"/x\">one</math>two</a>",
+        Some("https://e.example/"),
+    );
+    assert_eq!(after_math.links[0].text, "onetwo");
+
+    let after_breakout = extract_with_base(
+        "<svg><p></p><a href=\"/x\">one</svg>two</a>",
+        Some("https://e.example/"),
+    );
+    assert_eq!(after_breakout.links[0].text, "onetwo");
+}
+
+#[test]
+fn deep_stack_list_form_and_tombstone_end_tags_preserve_following_links() {
+    let list_html = format!(
+        "{}{}<a href=\"/li\">li</a>",
+        "<div>".repeat(10_000),
+        "<li></li>".repeat(10_000),
+    );
+    let list_res = extract(&list_html);
+    assert_eq!(list_res.links.len(), 1);
+    assert_eq!(list_res.links[0].href, "/li");
+    assert_eq!(list_res.links[0].text, "li");
+
+    let def_html = format!(
+        "{}{}<a href=\"/dl\">dl</a>",
+        "<div>".repeat(10_000),
+        "<dt></dt><dd></dd>".repeat(10_000),
+    );
+    let def_res = extract(&def_html);
+    assert_eq!(def_res.links.len(), 1);
+    assert_eq!(def_res.links[0].href, "/dl");
+    assert_eq!(def_res.links[0].text, "dl");
+
+    let form_html = format!(
+        "{}{}<a href=\"/form\">form</a>",
+        "<b>".repeat(10_000),
+        "</form>".repeat(10_000),
+    );
+    let form_res = extract(&form_html);
+    assert_eq!(form_res.links.len(), 1);
+    assert_eq!(form_res.links[0].href, "/form");
+    assert_eq!(form_res.links[0].text, "form");
+
+    let heading_tombstone_html = format!(
+        "{}{}<a href=\"/h1\">h1</a>",
+        "<a><div></a></div>".repeat(10_000),
+        "<h1>".repeat(10_000),
+    );
+    let heading_res = extract(&heading_tombstone_html);
+    assert_eq!(heading_res.links.len(), 1);
+    assert_eq!(heading_res.links[0].href, "/h1");
+    assert_eq!(heading_res.links[0].text, "h1");
+
+    let optgroup_tombstone_html = format!(
+        "{}<option>{}<a href=\"/opt\">opt</a>",
+        "<a><div></a></div>".repeat(10_000),
+        "</optgroup>".repeat(10_000),
+    );
+    let optgroup_res = extract(&optgroup_tombstone_html);
+    assert_eq!(optgroup_res.links.len(), 1);
+    assert_eq!(optgroup_res.links[0].href, "/opt");
+    assert_eq!(optgroup_res.links[0].text, "opt");
+}
+
+#[test]
+fn queued_ready_slot_overflow_reports_exact_truncation_at_scale() {
+    let barriers = 40usize;
+    let queued_slots = 40_000usize;
+    let mut page = String::with_capacity(2 * 1024 * 1024 + queued_slots * 14 + 2048);
+    page.push_str("<a href=A0>");
+    for index in 0..barriers {
+        page.push_str("<table><a href=B");
+        page.push_str(&index.to_string());
+        page.push('>');
+    }
+    page.push_str(&"t".repeat(2 * 1024 * 1024));
+    for _ in 0..queued_slots {
+        page.push_str("<a href></a>");
+    }
+    for _ in 1..barriers {
+        page.push_str("</table>");
+    }
+    page.push('x');
+
+    let result = extract(&page);
+    assert!(result.entries_truncated);
+    assert!(result.text_truncated);
+    assert_eq!(result.links[0].href, "A0");
+    assert_eq!(result.links[0].text.len(), 2 * 1024 * 1024 + 1);
+    assert!(result.links.len() < barriers + queued_slots);
 }
 
 #[test]

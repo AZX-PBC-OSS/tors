@@ -10,15 +10,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use html5ever::LocalName;
-use html5ever::tokenizer::states::RawKind;
-use html5ever::tokenizer::{
-    Doctype, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
-};
+use html5ever::tokenizer::{Doctype, Tag, TagKind, Token, TokenSink, TokenSinkResult};
 
 use super::super::{Convert, DocumentError};
-use super::context::{HtmlContextStack, ImplicitCloseStack};
-use super::stream::{feed_chunk, stream_decoded};
-use super::{html_markdown_from_str, rawtext_for_start_tag};
+use super::context::{
+    ForeignTagAction, HtmlContextStack, ImplicitCloseStack, NoscriptMode, RawTextMode,
+    classify_rawtext_tag,
+};
+use super::html_markdown_from_str;
+use super::stream::run_streamed;
 use crate::html_encoding::HtmlDecoding;
 
 pub(crate) const MAX_MAIN_CONTENT_ELEMENTS: usize = 200_000;
@@ -126,9 +126,37 @@ struct FilterState {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct RawTextSpec {
-    pub(super) visible: bool,
-    pub(super) escape: bool,
+struct RawTextSpec {
+    mode: RawTextMode,
+    visible: bool,
+}
+
+fn filter_rawtext_spec(name: &str) -> Option<RawTextSpec> {
+    // `legible` parses with scripting disabled, so `noscript` contents
+    // are markup rather than raw text in both main-content passes.
+    let mode = classify_rawtext_tag(name, NoscriptMode::Markup)?;
+    let visible = !matches!(name, "script" | "style" | "title");
+    Some(RawTextSpec { mode, visible })
+}
+
+fn is_content_media_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "img"
+            | "picture"
+            | "video"
+            | "audio"
+            | "canvas"
+            | "iframe"
+            | "embed"
+            | "object"
+            | "svg"
+            | "math"
+    )
+}
+
+fn is_media_or_script_tag(name: &str) -> bool {
+    is_content_media_tag(name) || matches!(name, "script" | "style")
 }
 
 struct FilteredHtml<'a> {
@@ -282,7 +310,7 @@ impl FilterState {
                 if visible {
                     self.kept_visible_text = true;
                 }
-                let escape = rawtext.is_some_and(|spec| spec.escape);
+                let escape = rawtext.is_none_or(|spec| spec.mode.needs_text_escape());
                 let bound = if escape {
                     text.len().saturating_mul(5)
                 } else {
@@ -308,24 +336,7 @@ impl FilterState {
     }
 
     fn mark_media_or_script(&mut self, name: &str) {
-        if self.in_body
-            && !self.context.in_template()
-            && matches!(
-                name,
-                "script"
-                    | "style"
-                    | "img"
-                    | "picture"
-                    | "video"
-                    | "audio"
-                    | "canvas"
-                    | "iframe"
-                    | "embed"
-                    | "object"
-                    | "svg"
-                    | "math"
-            )
-        {
+        if self.in_body && !self.context.in_template() && is_media_or_script_tag(name) {
             self.kept_media_or_script = true;
         }
     }
@@ -372,11 +383,23 @@ impl FilterState {
 
     fn process_tag(&mut self, tag: Tag) -> TokenSinkResult<()> {
         let foreign = self.context.is_foreign_tag(&tag);
-        let html = if foreign {
-            self.context.process_foreign_tag_ref(&tag)
+        let (html, popped_foreign) = if foreign {
+            match self.context.process_foreign_tag_ref(&tag) {
+                ForeignTagAction::Consumed => (false, 0),
+                ForeignTagAction::Breakout { popped_foreign } => (true, popped_foreign),
+                ForeignTagAction::ReprocessInHtml => (true, 0),
+            }
         } else {
-            true
+            (true, 0)
         };
+        if popped_foreign > 0 {
+            let depth = self.stack.pop_foreign_breakout(popped_foreign);
+            if let DropScope::Element { depth: drop_depth } = self.drop_scope
+                && depth < drop_depth
+            {
+                self.drop_scope = DropScope::None;
+            }
+        }
 
         if tag.kind == TagKind::EndTag {
             if html {
@@ -419,26 +442,13 @@ impl FilterState {
 
         let name = tag.name.clone();
         let name_str: &str = name.as_ref();
+        let excluded = html && self.exclusions.contains(name_str);
         let rawtext = if html {
-            rawtext_for_start_tag(name_str)
+            filter_rawtext_spec(name_str)
         } else {
             None
         };
-        if html {
-            if name_str == "template" {
-                self.context.push_template();
-            } else if matches!(name_str, "svg" | "math") {
-                if !tag.self_closing {
-                    let ns = if name_str == "svg" {
-                        super::context::ForeignNs::Svg
-                    } else {
-                        super::context::ForeignNs::MathMl
-                    };
-                    self.context.push_foreign_root(ns, name.clone());
-                }
-            } else {
-                self.context.push_html_element_if_in_foreign(name.clone());
-            }
+        let entered_foreign = if html {
             let head_allowed = matches!(
                 name_str,
                 "html"
@@ -458,31 +468,35 @@ impl FilterState {
             if !head_allowed {
                 self.in_body = true;
             }
-        }
+            if excluded && tag.self_closing {
+                matches!(name_str, "svg" | "math")
+            } else {
+                self.context.push_html_start_tag(&name, tag.self_closing)
+            }
+        } else {
+            false
+        };
 
-        let outcome = self.stack.start(&name, tag.self_closing, html);
+        let stack_html = html && !entered_foreign;
+        let outcome = self.stack.start(&name, tag.self_closing, stack_html);
         let open_depth_before_push = outcome.depth_before_push;
         if self.stack.depth() > MAX_MAIN_CONTENT_DEPTH {
             self.fail("element depth ceiling exceeded");
             return TokenSinkResult::Continue;
         }
-        if let DropScope::Element { depth } = self.drop_scope {
-            let removed_index = outcome.removed_index;
-            if removed_index == Some(depth - 1) {
-                self.drop_scope = DropScope::None;
-            } else {
-                if open_depth_before_push < depth {
-                    self.drop_scope = DropScope::None;
-                } else {
-                    self.drop_scope = DropScope::Element { depth };
-                }
-            }
+        if let DropScope::Element { depth } = self.drop_scope
+            && (outcome.removed_index == Some(depth - 1) || open_depth_before_push < depth)
+        {
+            self.drop_scope = DropScope::None;
         }
 
         let already_dropped = self.is_dropped();
-        let excluded = html && self.exclusions.contains(name_str);
         if already_dropped || excluded {
             self.removed_any = true;
+            if html && self.in_body && !self.context.in_template() && is_content_media_tag(name_str)
+            {
+                self.removed_content = true;
+            }
             if !already_dropped {
                 match (rawtext, outcome.pushed) {
                     (Some(_), true) => self.drop_scope = DropScope::RawText,
@@ -495,10 +509,10 @@ impl FilterState {
                     (None, false) => {}
                 }
             }
-            if rawtext.is_some() {
+            if let Some(spec) = rawtext {
                 if outcome.pushed {
-                    self.rawtext = rawtext;
-                    return rawtext_token_result(name_str);
+                    self.rawtext = Some(spec);
+                    return spec.mode.to_sink_result();
                 }
                 return TokenSinkResult::Continue;
             }
@@ -509,9 +523,9 @@ impl FilterState {
         if html {
             self.mark_media_or_script(name_str);
         }
-        if rawtext.is_some() {
-            self.rawtext = rawtext;
-            return rawtext_token_result(name_str);
+        if let Some(spec) = rawtext {
+            self.rawtext = Some(spec);
+            return spec.mode.to_sink_result();
         }
         TokenSinkResult::Continue
     }
@@ -522,6 +536,7 @@ fn escape_html_text_into(out: &mut String, text: &str) {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
             _ => out.push(ch),
         }
     }
@@ -536,17 +551,6 @@ fn escape_html_attr_into(out: &mut String, text: &str) {
             '>' => out.push_str("&gt;"),
             _ => out.push(ch),
         }
-    }
-}
-
-fn rawtext_token_result(name: &str) -> TokenSinkResult<()> {
-    match name {
-        "script" => TokenSinkResult::RawData(RawKind::ScriptData),
-        "style" => TokenSinkResult::RawData(RawKind::Rawtext),
-        "title" | "textarea" => TokenSinkResult::RawData(RawKind::Rcdata),
-        "xmp" | "iframe" | "noembed" | "noframes" => TokenSinkResult::RawData(RawKind::Rawtext),
-        "plaintext" => TokenSinkResult::Plaintext,
-        _ => TokenSinkResult::Continue,
     }
 }
 
@@ -585,24 +589,15 @@ fn filter_html<'a>(
         .map(|tag| tag.to_ascii_lowercase())
         .collect();
     let state = FilterState::new(exclusions, html.len());
-    let tokenizer = Tokenizer::new(
+    let sink = run_streamed(
         FilterSink {
             state: RefCell::new(state),
             done: Cell::new(false),
         },
-        TokenizerOpts {
-            discard_bom: false,
-            ..Default::default()
-        },
+        HtmlDecoding::Borrowed(html),
+        |sink| sink.done.get(),
     );
-    stream_decoded(HtmlDecoding::Borrowed(html), |chunk| {
-        feed_chunk(&tokenizer, chunk);
-        !tokenizer.sink.done.get()
-    });
-    if !tokenizer.sink.done.get() {
-        tokenizer.end();
-    }
-    let state = tokenizer.sink.state.into_inner();
+    let state = sink.state.into_inner();
     if let Some(error) = state.error {
         return Err(error);
     }
@@ -762,11 +757,19 @@ impl PreflightState {
     }
 
     fn process_tag(&mut self, tag: Tag, foreign: bool) -> TokenSinkResult<()> {
-        let html = if foreign {
-            self.context.process_foreign_tag_ref(&tag)
+        let (html, popped_foreign) = if foreign {
+            match self.context.process_foreign_tag_ref(&tag) {
+                ForeignTagAction::Consumed => (false, 0),
+                ForeignTagAction::Breakout { popped_foreign } => (true, popped_foreign),
+                ForeignTagAction::ReprocessInHtml => (true, 0),
+            }
         } else {
-            true
+            (true, 0)
         };
+        if popped_foreign > 0 {
+            let depth = self.stack.pop_foreign_breakout(popped_foreign);
+            self.drop_headings_deeper_than(depth);
+        }
         if tag.kind == TagKind::EndTag {
             if html {
                 self.context.process_html_end_tag(&tag.name);
@@ -792,29 +795,18 @@ impl PreflightState {
         }
 
         let name = tag.name.as_ref();
-        if html {
-            if name == "template" {
-                self.context.push_template();
-            } else if matches!(name, "svg" | "math") {
-                if !tag.self_closing {
-                    let ns = if name == "svg" {
-                        super::context::ForeignNs::Svg
-                    } else {
-                        super::context::ForeignNs::MathMl
-                    };
-                    self.context.push_foreign_root(ns, tag.name.clone());
-                }
-            } else {
-                self.context
-                    .push_html_element_if_in_foreign(tag.name.clone());
-            }
-        }
+        let entered_foreign = html
+            && self
+                .context
+                .push_html_start_tag(&tag.name, tag.self_closing);
 
         // HTML5 ignores the self-closing slash on every non-void HTML
-        // element. Only foreign self-closing elements close immediately;
-        // HTML void elements are handled by the stack's void-element table.
-        let self_closing = tag.self_closing && !html;
-        let outcome = self.stack.start(&tag.name, self_closing, html);
+        // element. Only foreign self-closing elements (including `<svg/>` and
+        // `<math/>`) close immediately; HTML void elements are handled by the
+        // stack's void-element table.
+        let stack_html = html && !entered_foreign;
+        let self_closing = tag.self_closing && !stack_html;
+        let outcome = self.stack.start(&tag.name, self_closing, stack_html);
         let open_depth_before_push = outcome.depth_before_push;
         self.drop_headings_deeper_than(open_depth_before_push);
         if self.stack.depth() > MAX_MAIN_CONTENT_DEPTH {
@@ -857,8 +849,8 @@ impl PreflightState {
             if matches!(name, "br" | "p" | "li" | "div") {
                 self.note_prefix_element();
             }
-            if rawtext_for_start_tag(name).is_some() {
-                return rawtext_token_result(name);
+            if let Some(mode) = classify_rawtext_tag(name, NoscriptMode::Markup) {
+                return mode.to_sink_result();
             }
         }
         TokenSinkResult::Continue
@@ -892,24 +884,15 @@ impl TokenSink for PreflightSink {
 }
 
 pub(crate) fn preflight_html(html: &str) -> Result<(), DocumentError> {
-    let tokenizer = Tokenizer::new(
+    let sink = run_streamed(
         PreflightSink {
             state: RefCell::new(PreflightState::new()),
             done: Cell::new(false),
         },
-        TokenizerOpts {
-            discard_bom: false,
-            ..Default::default()
-        },
+        HtmlDecoding::Borrowed(html),
+        |sink| sink.done.get(),
     );
-    stream_decoded(HtmlDecoding::Borrowed(html), |chunk| {
-        feed_chunk(&tokenizer, chunk);
-        !tokenizer.sink.done.get()
-    });
-    if !tokenizer.sink.done.get() {
-        tokenizer.end();
-    }
-    let state = tokenizer.sink.state.into_inner();
+    let state = sink.state.into_inner();
     if let Some(error) = state.error {
         return Err(error);
     }
