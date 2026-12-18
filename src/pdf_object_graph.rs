@@ -270,13 +270,19 @@ impl PageIndex {
 
         while let Some((node_ref, depth)) = stack.pop() {
             TraversalBudget::check_depth(depth)?;
-            if !visited.insert(node_ref) {
+            let Some((node, chain)) = resolve_indirect_with_visited_owned_and_chain(
+                doc,
+                Object::Reference(node_ref),
+                budget,
+                &mut visited,
+            )?
+            else {
                 return Err(PdfError::InvalidPdf(format!(
-                    "malformed PDF page tree: duplicate or cyclic node reference {} {} R",
+                    "malformed PDF page tree: node {} {} R is not a dictionary",
                     node_ref.id, node_ref.r#gen
                 )));
-            }
-            let node = doc.load_object(node_ref)?;
+            };
+            let terminal_ref = chain.last().copied().unwrap_or(node_ref);
             let node_dict = node.as_dict().ok_or_else(|| {
                 PdfError::InvalidPdf(format!(
                     "malformed PDF page tree: node {} {} R is not a dictionary",
@@ -292,14 +298,14 @@ impl PageIndex {
                     )));
                 }
                 let index = pages.len();
-                pages.push(node_ref);
-                by_ref.insert(node_ref, index);
+                pages.push(terminal_ref);
+                by_ref.insert(terminal_ref, index);
                 continue;
             };
             if is_page {
                 let index = pages.len();
-                pages.push(node_ref);
-                by_ref.insert(node_ref, index);
+                pages.push(terminal_ref);
+                by_ref.insert(terminal_ref, index);
                 continue;
             }
             let Some(Object::Array(kids)) = resolve_indirect(doc, kids_entry, budget)? else {

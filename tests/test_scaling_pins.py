@@ -3504,6 +3504,68 @@ class TestDocumentsPdfInspectionScaling:
         )
 
     @pytest.mark.timing
+    def test_pdf_form_widget_alias_resolution_stays_near_linear(self) -> None:
+        """Repeated aliases must not deep-clone their large terminal objects.
+
+        Both the alias count and the terminal dictionary size grow 4x. Resolving
+        each alias independently would clone O(A x N) objects, while a
+        request-scoped resolution cache stays O(A + N).
+        """
+        import tors.documents as documents
+        from documents import pdf_from_objects
+
+        def build(alias_count: int, dictionary_entries: int) -> bytes:
+            first_widget_id = 6
+            page_alias_id = first_widget_id + alias_count + 1
+            annotation_alias_id = page_alias_id + 1
+            annotation_target_id = annotation_alias_id + 1
+            widget_ids = list(range(first_widget_id, page_alias_id))
+            annotations = " ".join(f"{annotation_alias_id} 0 R" for _ in range(alias_count))
+            fields = " ".join(f"{widget_id} 0 R" for widget_id in widget_ids)
+            objects = [
+                b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                (
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                    f"/Annots [{annotations}] >>"
+                ).encode("ascii"),
+                "<< /Fields [5 0 R] >>".encode("ascii"),
+                f"<< /T (f) /FT /Tx /Kids [{fields}] >>".encode("ascii"),
+            ]
+            objects.extend(
+                f"<< /Rect [0 0 10 10] /P {page_alias_id} 0 R >>".encode("ascii")
+                for _ in range(alias_count)
+            )
+            objects.append(b"<< /Rect [0 0 10 10] >>")
+            objects.append(b"3 0 R")
+            objects.append(f"{annotation_target_id} 0 R".encode("ascii"))
+            objects.append(
+                (
+                    "<< /Subtype /Stamp "
+                    + " ".join(
+                        f"/K{index} ({'x' * 32})" for index in range(dictionary_entries)
+                    )
+                    + " >>"
+                ).encode("ascii")
+            )
+            return pdf_from_objects(objects)
+
+        small_pdf = build(2_000, 500)
+        large_pdf = build(8_000, 2_000)
+        for raw, expected_widgets in ((small_pdf, 2_001), (large_pdf, 8_001)):
+            (field,) = documents.pdf_form_fields(data=raw)
+            assert len(field.widgets) == expected_widgets
+            assert all(widget.page_index == 0 for widget in field.widgets[:-1])
+            assert field.widgets[-1].page_index is None
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_form_fields(data=small_pdf),
+            lambda: documents.pdf_form_fields(data=large_pdf),
+            factor=4,
+            label="the form widget alias-resolution scaling pin",
+        )
+
+    @pytest.mark.timing
     def test_pdf_form_fields_widgets_and_pages_stay_near_linear(self) -> None:
         """Form fields, widgets, and pages all grow 4x (60 pages / 300 fields
         / 600 widgets -> 240 pages / 1,200 fields / 2,400 widgets) through

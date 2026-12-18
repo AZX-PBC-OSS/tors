@@ -12,6 +12,7 @@ resource caps, refusal precedence, and sync/aio/handle parity.
 from __future__ import annotations
 
 import asyncio
+import io
 import subprocess
 import sys
 from pathlib import Path
@@ -103,9 +104,13 @@ def _simple_form_document() -> bytes:
     return _form_pdf(
         [
             b"<< /T (name) /FT /Tx /V (Ada) /Kids [6 0 R] >>",
-            b"<< /Rect [10 20 110 40] /P 3 0 R /AS /Yes >>",
+            b"<< /Subtype /Widget /Rect [10 20 110 40] /P 3 0 R /Parent 5 0 R /AS /Yes >>",
         ],
         roots=[0],
+        page_dicts=[
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Annots [6 0 R] >>"
+        ],
     )
 
 
@@ -336,6 +341,23 @@ class TestPdfFormFieldDiscovery:
         assert field.field_type == "list_box"
         assert field.options == []
 
+    @pytest.mark.parametrize("metadata_kind", ["tooltip", "options"])
+    def test_nonterminal_container_ignores_discarded_local_metadata(
+        self, metadata_kind: str
+    ) -> None:
+        cap = 16 * 1024 * 1024
+        if metadata_kind == "tooltip":
+            parent = b"<< /FT /Tx /TU (" + b"a" * cap + b") /Kids [6 0 R] >>"
+        else:
+            parent = b"<< /FT /Ch /Opt [(" + b"a" * cap + b")] /Kids [6 0 R] >>"
+        data = _form_pdf([parent, b"<< /T (child) >>"], roots=[0])
+
+        (field,) = pdf_form_fields(data=data)
+
+        assert field.name == "child"
+        assert field.tooltip is None
+        assert field.options == []
+
     def test_anonymous_junk_widget_kid_is_skipped(self) -> None:
         data = _form_pdf(
             [
@@ -490,13 +512,37 @@ class TestPdfFormFieldValues:
         [
             b"<< /T (conflict) /FT /Btn /Ff 98304 >>",
             b"<< /T (negative) /FT /Tx /Ff -1 >>",
+            b"<< /T (negative_real) /FT /Tx /Ff -1.5 >>",
             b"<< /T (too_large) /FT /Tx /Ff 4294967296 >>",
+            b"<< /T (too_large_real) /FT /Tx /Ff 4294967296.0 >>",
+            b"<< /T (beyond_i64) /FT /Tx /Ff 9223372036854775808 >>",
         ],
-        ids=["radio-pushbutton-conflict", "negative-ff", "ff-over-u32"],
+        ids=[
+            "radio-pushbutton-conflict",
+            "negative-ff",
+            "negative-real-ff",
+            "ff-over-u32",
+            "ff-real-over-u32",
+            "ff-beyond-i64",
+        ],
     )
     def test_contradictory_button_flags_and_out_of_range_ff_fail_closed(
         self, field_body: bytes
     ) -> None:
+        data = _form_pdf([field_body])
+        with pytest.raises(ValueError) as raised:
+            pdf_form_fields(data=data)
+        _assert_untagged(raised.value)
+
+    @pytest.mark.parametrize(
+        "field_body",
+        [
+            b"<< /T (name) /FT /Tx /Ff /ReadOnly >>",
+            b"<< /T (real) /FT /Tx /Ff 3.0 >>",
+        ],
+        ids=["ff-name", "ff-real"],
+    )
+    def test_non_integer_ff_value_fails_closed(self, field_body: bytes) -> None:
         data = _form_pdf([field_body])
         with pytest.raises(ValueError) as raised:
             pdf_form_fields(data=data)
@@ -557,6 +603,26 @@ class TestPdfFormFieldWidgets:
             ],
             roots=[0],
             page_dicts=[page],
+        )
+
+        (field,) = pdf_form_fields(data=data)
+
+        assert field.widgets[0].page_index == 0
+        assert field.widgets[0].bbox == (0.0, 0.0, 10.0, 10.0)
+
+    def test_annots_fallback_resolves_annotation_alias_to_widget(self) -> None:
+        page = (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Annots [7 0 R] >>"
+        )
+        data = _form_pdf(
+            [
+                b"<< /T (f) /FT /Tx /Kids [6 0 R] >>",
+                b"<< /Rect [0 0 10 10] >>",
+            ],
+            roots=[0],
+            page_dicts=[page],
+            tail=[b"6 0 R"],
         )
 
         (field,) = pdf_form_fields(data=data)
@@ -754,7 +820,7 @@ class TestPdfFormFieldHostility:
             pdf_form_fields(data=dag)
 
     def test_depth_cap_exact_and_cap_plus_one(self) -> None:
-        def chain(length: int) -> bytes:
+        def chain(length: int, *, widget_at_leaf: bool = False) -> bytes:
             fields: list[bytes] = []
             for index in range(length):
                 if index + 1 < length:
@@ -762,6 +828,12 @@ class TestPdfFormFieldHostility:
                         f"<< /T (n{index}) /FT /Tx "
                         f"/Kids [{_field_id(index + 1)} 0 R] >>".encode()
                     )
+                elif widget_at_leaf:
+                    fields.append(
+                        f"<< /T (leaf{index}) /FT /Tx "
+                        f"/Kids [{_field_id(length)} 0 R] >>".encode()
+                    )
+                    fields.append(b"<< /Rect [0 0 10 10] >>")
                 else:
                     fields.append(f"<< /T (leaf{index}) /FT /Tx >>".encode())
             return _form_pdf(fields, roots=[0])
@@ -771,6 +843,8 @@ class TestPdfFormFieldHostility:
         assert at_cap[0].field_type == "text"
         with pytest.raises(ValueError, match="nesting depth"):
             pdf_form_fields(data=chain(102))
+        with pytest.raises(ValueError, match="nesting depth"):
+            pdf_form_fields(data=chain(101, widget_at_leaf=True))
 
     def test_text_budget_exact_cap_and_cap_plus_one(self) -> None:
         cap = 16 * 1024 * 1024
@@ -1076,6 +1150,26 @@ class TestPdfFormFieldRefusalsAndParity:
         _assert_untagged(wrong.value)
 
         assert pdf_form_fields(data=locked, password="torque") == []
+
+    def test_encrypted_form_document_unlocks_with_right_password(self) -> None:
+        from pypdf import PdfWriter
+
+        plain = _simple_form_document()
+        expected = pdf_form_fields(data=plain)
+        writer = PdfWriter()
+        writer.append(io.BytesIO(plain))
+        writer.encrypt(user_password="torque", algorithm="RC4-128")
+        out = io.BytesIO()
+        writer.write(out)
+        locked = out.getvalue()
+
+        with pytest.raises(ValueError, match="encrypted and requires a password"):
+            pdf_form_fields(data=locked)
+        unlocked = pdf_form_fields(data=locked, password="torque")
+
+        assert unlocked == expected
+        assert unlocked[0].value == "Ada"
+        assert unlocked[0].widgets[0].bbox == (10.0, 20.0, 100.0, 20.0)
 
     def test_max_pages_refuses_before_damaged_form_walk_and_tags_kind(self) -> None:
         damaged = _form_pdf(

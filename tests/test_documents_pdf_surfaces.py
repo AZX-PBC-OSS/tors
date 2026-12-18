@@ -2501,6 +2501,22 @@ class TestPdfDocumentHandle:
                 for name, future in pending:
                     assert future.result() == expected[name]
 
+    def test_one_handle_serves_concurrent_structure_reads(self) -> None:
+        raw = _assembled_inspection_pdf()
+        with PdfDocument.open(data=raw) as doc:
+            calls = {"outlines": doc.outlines, "form_fields": doc.form_fields}
+            expected = {name: call() for name, call in calls.items()}
+            assert expected["outlines"] and expected["form_fields"]
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                pending = [
+                    (name, pool.submit(call))
+                    for name, call in calls.items()
+                    for _ in range(4)
+                ]
+                for name, future in pending:
+                    assert future.result() == expected[name]
+
     def test_the_handle_applies_the_standalone_option_contract(self) -> None:
         """``pages=`` normalizes into document order and ``max_pages=``
         refuses before the first page, exactly as the standalone lanes do."""

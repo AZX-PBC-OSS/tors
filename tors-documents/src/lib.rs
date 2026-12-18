@@ -8538,8 +8538,8 @@ pub fn pdf_outlines(
 /// `/Rect` through the page's CropBox-and-`/Rotate` render frame.
 ///
 /// Cyclic or shared field references, contradictory radio+pushbutton `/Btn`
-/// flags, out-of-range `/Ff` integers, and the published per-call caps (at
-/// most 100 graph levels, 200,000 examined graph nodes, and 16 MiB of
+/// flags, malformed or out-of-range `/Ff` values, and the published per-call
+/// caps (at most 100 graph levels, 200,000 examined graph nodes, and 16 MiB of
 /// decoded text) fail closed with `ValueError` and no partial output.
 ///
 /// `backend` is `"auto"`/`"oxide"` (the pdf_oxide lane, byte-identical;

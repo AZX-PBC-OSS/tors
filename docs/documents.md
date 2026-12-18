@@ -596,8 +596,8 @@ synthesized; `/AcroForm /XFA` XML is not parsed. `/FT`, `/Ff`, and `/V` inherit
 down `/Kids` with local overrides, `/T` composes by dot-join, and `/TU` and
 choice `/Opt` stay local to the field that carries them. A missing or
 unrecognized `/FT` maps to `"unknown"` rather than failing the document; a
-negative or `> u32::MAX` `/Ff` value and a `/FT /Btn` carrying both the Radio
-and Pushbutton bits fail closed with `ValueError`.
+non-integer, negative, or `> u32::MAX` `/Ff` value and a `/FT /Btn` carrying
+both the Radio and Pushbutton bits fail closed with `ValueError`.
 
 | field type | value rule |
 |---|---|

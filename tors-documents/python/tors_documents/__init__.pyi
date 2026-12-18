@@ -1282,8 +1282,8 @@ def pdf_form_fields(
     ``flags``, derived ``read_only``/``required``, ``page_index``/``bbox``,
     and widget list; signature values are presence only, never cryptographic
     verification, and stream ``/V`` text yields ``None``. Cyclic/shared field
-    references, contradictory radio+pushbutton flags, out-of-range ``/Ff``
-    values, and the published graph/text budgets fail closed with
+    references, contradictory radio+pushbutton flags, malformed or out-of-range
+    ``/Ff`` values, and the published graph/text budgets fail closed with
     ``ValueError``. ``backend=`` is ``"auto"``/``"oxide"`` (``"anydoc"`` is
     a capability refusal); ``password=`` unlocks an encrypted PDF (without it
     a locked PDF raises a plain ``ValueError`` with ``.kind == "encrypted"``;

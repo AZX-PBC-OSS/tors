@@ -171,6 +171,22 @@ class TestPdfOutlinesShape:
         )
         assert pdf_outlines(data=data)[0].title == "Indirect Title"
 
+    def test_page_tree_alias_to_page_resolves_explicit_destination(self) -> None:
+        data = pdf_from_objects(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>",
+                b"<< /Type /Pages /Kids [6 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+                b"<< /Type /Outlines /First 5 0 R >>",
+                b"<< /Title (Aliased page) /Dest [3 0 R /Fit] >>",
+                b"3 0 R",
+            ]
+        )
+
+        (item,) = pdf_outlines(data=data)
+
+        assert item.page_index == 0
+
     def test_dest_wins_over_action_even_when_dest_is_dangling(self) -> None:
         data = _outline_document(
             b"<< /Type /Outlines /First 6 0 R >>",

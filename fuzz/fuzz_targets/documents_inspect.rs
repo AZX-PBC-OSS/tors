@@ -1,7 +1,8 @@
 //! Document inspection surfaces (`html_title`, `html_extract`,
 //! `document_structure`, `page_geometry`, `page_layout`, `page_tables`,
 //! `page_images`, `page_text_chars`, `pdf_impl::classify`,
-//! `pdf_impl::page_labels`, `pdf_impl::link_uris_with_max_pages`,
+//! `pdf_impl::page_count`, `pdf_impl::page_labels`,
+//! `pdf_impl::link_uris_with_max_pages`,
 //! `pdf_impl::outlines_with_max_pages`,
 //! `pdf_impl::form_fields_with_max_pages`, `pdf_impl::security`) never panic
 //! on arbitrary bytes. Errors are expected on hostile or unrecognized

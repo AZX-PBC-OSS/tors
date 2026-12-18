@@ -156,14 +156,18 @@ struct RawField {
     widgets: Vec<RawWidget>,
 }
 
+/// Request-scoped terminal identities for indirect chains already resolved.
+/// The node budget bounds the total retained chain length.
+type ReferenceChainCache = HashMap<ObjectRef, Option<Vec<ObjectRef>>>;
+
 /// Extract the document's AcroForm terminal fields in document preorder.
 ///
 /// Returns an empty list without building a [`PageIndex`] or scanning page
 /// `/Annots` arrays when `/AcroForm` or `/AcroForm /Fields` is absent or
 /// `null`. Non-dictionary `/AcroForm`, non-array `/Fields`, cyclic or shared
 /// field/container references, contradictory radio+pushbutton `/Btn` flags,
-/// out-of-range `/Ff` integers, and graph/text budget breaches fail closed
-/// with `PdfError::InvalidPdf` and no partial output.
+/// malformed or out-of-range `/Ff` values, and graph/text budget breaches fail
+/// closed with `PdfError::InvalidPdf` and no partial output.
 pub(crate) fn extract_form_fields(
     doc: &PdfDocument,
     expected_page_count: usize,
@@ -224,6 +228,7 @@ pub(crate) fn extract_form_fields(
     }
     let mut stack: Vec<PendingField> = roots.into_iter().rev().collect();
     let mut fields: Vec<RawField> = Vec::new();
+    let mut reference_chains = ReferenceChainCache::new();
 
     while let Some(pending) = stack.pop() {
         TraversalBudget::check_depth(pending.depth)?;
@@ -264,7 +269,17 @@ pub(crate) fn extract_form_fields(
                 }
                 Some(value as u32)
             }
-            _ => None,
+            // A present `/Ff` that is not an in-range integer is malformed:
+            // never let an invalid flags value masquerade as absent (0).
+            // Some junk values, including integers beyond `i64`, reach here as
+            // another object type through the engine's lenient recovery (for
+            // example as a `/Name`), so every non-integer type must fail.
+            Some(Object::Null) | None => None,
+            Some(_) => {
+                return Err(PdfError::InvalidPdf(
+                    "malformed PDF: form field /Ff value is not an unsigned 32-bit integer".into(),
+                ));
+            }
         };
         let effective_ff = if dict.contains_key("Ff") {
             local_ff
@@ -281,17 +296,6 @@ pub(crate) fn extract_form_fields(
         };
 
         let field_type = classify_field_type(effective_ft.as_deref(), effective_ff)?;
-
-        let tooltip = match resolved_key(doc, &dict, "TU", &mut budget)? {
-            Some(Object::String(bytes)) => Some(decode_pdf_text_string(&bytes, &mut budget)?),
-            _ => None,
-        };
-
-        let options = if matches!(field_type, FormFieldType::ComboBox | FormFieldType::ListBox) {
-            local_choice_options(doc, &dict, &mut budget)?
-        } else {
-            Vec::new()
-        };
 
         let mut field_kids: Vec<PendingField> = Vec::new();
         let mut pure_widgets: Vec<WidgetSource> = Vec::new();
@@ -326,6 +330,7 @@ pub(crate) fn extract_form_fields(
                         let pure_widget =
                             !node.dict.contains_key("T") && !node.dict.contains_key("Kids");
                         if pure_widget {
+                            TraversalBudget::check_depth(depth.saturating_add(1))?;
                             pure_widgets.push(WidgetSource {
                                 identities: node.identities,
                                 dict: node.dict,
@@ -365,12 +370,29 @@ pub(crate) fn extract_form_fields(
             has_rect || !pure_widgets.is_empty() || (!has_field_kids && has_local_identity);
 
         if emit_self {
+            let tooltip = match resolved_key(doc, &dict, "TU", &mut budget)? {
+                Some(Object::String(bytes)) => Some(decode_pdf_text_string(&bytes, &mut budget)?),
+                _ => None,
+            };
+            let options = if matches!(field_type, FormFieldType::ComboBox | FormFieldType::ListBox)
+            {
+                local_choice_options(doc, &dict, &mut budget)?
+            } else {
+                Vec::new()
+            };
+
             let mut raw_widgets: Vec<RawWidget> = Vec::new();
             if has_rect {
                 // A merged field+widget also performs widget work after its
                 // field-node admission; pure widgets were charged above.
                 budget.charge_node()?;
-                raw_widgets.push(process_widget(doc, &dict, identities, &mut budget)?);
+                raw_widgets.push(process_widget(
+                    doc,
+                    &dict,
+                    identities,
+                    &mut budget,
+                    &mut reference_chains,
+                )?);
             }
             for source in pure_widgets {
                 raw_widgets.push(process_widget(
@@ -378,6 +400,7 @@ pub(crate) fn extract_form_fields(
                     &source.dict,
                     source.identities,
                     &mut budget,
+                    &mut reference_chains,
                 )?);
             }
             let value = compute_field_value(
@@ -403,7 +426,13 @@ pub(crate) fn extract_form_fields(
         }
     }
 
-    place_widgets(doc, fields, expected_page_count, &mut budget)
+    place_widgets(
+        doc,
+        fields,
+        expected_page_count,
+        &mut budget,
+        &mut reference_chains,
+    )
 }
 
 fn compose_name(
@@ -476,6 +505,36 @@ fn resolve_field_node(
         _ => Err(PdfError::InvalidPdf(
             "malformed PDF: form field entry is not a dictionary".into(),
         )),
+    }
+}
+
+/// Resolve one reference's complete identity chain once per request. Object
+/// loading returns an owned deep clone, so repeating this work for every alias
+/// to a large page or annotation would multiply traversal cost by the terminal
+/// object's size. Missing and null targets are cached as absent; malformed
+/// graphs still fail closed.
+fn resolve_reference_chain_cached<'a>(
+    doc: &PdfDocument,
+    cache: &'a mut ReferenceChainCache,
+    reference: ObjectRef,
+    budget: &mut TraversalBudget,
+) -> Result<Option<&'a [ObjectRef]>, PdfError> {
+    match cache.entry(reference) {
+        std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut().as_deref()),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let mut seen = HashSet::new();
+            let chain = match resolve_indirect_with_visited_owned_and_chain(
+                doc,
+                Object::Reference(reference),
+                budget,
+                &mut seen,
+            ) {
+                Ok(Some((_, chain))) => Some(chain),
+                Ok(None) | Err(PdfError::ObjectNotFound(_, _)) => None,
+                Err(error) => return Err(error),
+            };
+            Ok(entry.insert(chain).as_deref())
+        }
     }
 }
 
@@ -611,6 +670,7 @@ fn process_widget(
     dict: &HashMap<String, Object>,
     identities: Vec<ObjectRef>,
     budget: &mut TraversalBudget,
+    reference_chains: &mut ReferenceChainCache,
 ) -> Result<RawWidget, PdfError> {
     let appearance_state = match resolved_key(doc, dict, "AS", budget)? {
         Some(Object::Name(name)) => Some(retain_name(&name, budget)?),
@@ -619,10 +679,9 @@ fn process_widget(
     // Keep the terminal page reference, not the loaded page dictionary, so
     // an alias chain still produces the `(id, gen)` key `PageIndex` matches.
     let page_ref = match dict.get("P") {
-        Some(entry @ Object::Reference(_)) => {
-            let mut seen = HashSet::new();
-            resolve_indirect_with_visited_owned_and_chain(doc, entry.clone(), budget, &mut seen)?
-                .and_then(|(_, chain)| chain.last().copied())
+        Some(Object::Reference(reference)) => {
+            resolve_reference_chain_cached(doc, reference_chains, *reference, budget)?
+                .and_then(|chain| chain.last().copied())
         }
         _ => None,
     };
@@ -824,6 +883,7 @@ fn place_widgets(
     mut fields: Vec<RawField>,
     expected_page_count: usize,
     budget: &mut TraversalBudget,
+    reference_chains: &mut ReferenceChainCache,
 ) -> Result<Vec<PdfFormField>, PdfError> {
     let mut page_index: Option<PageIndex> = None;
 
@@ -868,9 +928,20 @@ fn place_widgets(
             };
             for annotation in annots {
                 budget.charge_node()?;
-                if let Some(reference) = annotation.as_reference()
-                    && let Some((field_index, widget_index)) = unresolved.remove(&reference)
-                {
+                let Some(reference) = annotation.as_reference() else {
+                    continue;
+                };
+                let mut matched = unresolved.remove(&reference);
+                if matched.is_none() {
+                    matched =
+                        resolve_reference_chain_cached(doc, reference_chains, reference, budget)?
+                            .and_then(|chain| {
+                                chain
+                                    .iter()
+                                    .find_map(|identity| unresolved.remove(identity))
+                            });
+                }
+                if let Some((field_index, widget_index)) = matched {
                     // One match locates the widget; retire every alias so the
                     // fallback stops as soon as all widgets are placed.
                     for identity in &fields[field_index].widgets[widget_index].identities {
@@ -1097,7 +1168,18 @@ mod tests {
         assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
         assert!(err.to_string().contains("radio"), "{err}");
 
-        for ff in [b"-1".as_slice(), b"4294967296".as_slice()] {
+        for ff in [
+            b"-1".as_slice(),
+            b"4294967296".as_slice(),
+            b"9223372036854775808".as_slice(),
+        ] {
+            let field = format!("<< /T (bad) /FT /Tx /Ff {} >>", String::from_utf8_lossy(ff));
+            let pdf = one_page_form(vec![field.into_bytes()], Vec::new(), default_page());
+            let err = extract(pdf).unwrap_err();
+            assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        }
+
+        for ff in [b"/ReadOnly".as_slice(), b"3.0".as_slice()] {
             let field = format!("<< /T (bad) /FT /Tx /Ff {} >>", String::from_utf8_lossy(ff));
             let pdf = one_page_form(vec![field.into_bytes()], Vec::new(), default_page());
             let err = extract(pdf).unwrap_err();

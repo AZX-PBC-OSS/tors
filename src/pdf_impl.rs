@@ -1,6 +1,7 @@
 //! PDF text/markdown extraction over `pdf_oxide`, the core behind the
-//! `pdf_extract`/`pdf_page_count`/`pdf_classify`/`pdf_link_uris`/`page_geometry`/
-//! `pages=` surfaces of the `tors-documents` payload crate.
+//! `pdf_extract`/`pdf_page_count`/`pdf_classify`/`pdf_link_uris`/
+//! `pdf_outlines`/`pdf_form_fields`/`page_geometry`/`pages=` surfaces of the
+//! `tors-documents` payload crate.
 //!
 //! What this layer is for: one place where the PDF library lives. The pyo3
 //! bindings resolve the input (a `path=` they read, or the caller's `data=`
@@ -2237,9 +2238,9 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-/// The identity adaptor: the seven entry points that take it (the six
-/// PDF-only calls that return `PdfError` directly plus the format-aware
-/// `page_geometry`) already answer `PdfError`; the `pages=`-taking probes
+/// The identity adaptor: the entry points that take it (the PDF-only calls
+/// that return `PdfError` directly plus the format-aware `page_geometry`)
+/// already answer `PdfError`; the `pages=`-taking probes
 /// (including `page_markdown`) answer `PagesError` instead.
 fn pdf_error_identity(err: PdfError) -> PdfError {
     err
@@ -6679,8 +6680,8 @@ fn outlines_pass(
 /// `/No -> True`, stream `/V -> None`, signature presence-only), transforms
 /// widget `/Rect` through the page render frame, and isolates unplaced
 /// widgets as `page_index = None`, `bbox = None`. Cyclic or shared field
-/// references, contradictory radio+pushbutton `/Btn` flags, out-of-range
-/// `/Ff` values, and graph/text budget breaches fail closed with
+/// references, contradictory radio+pushbutton `/Btn` flags, malformed or
+/// out-of-range `/Ff` values, and graph/text budget breaches fail closed with
 /// `PdfError::InvalidPdf` and no partial output. Runs under
 /// [`with_depth_headroom`].
 pub fn form_fields(bytes: Vec<u8>, password: Option<&str>) -> Result<Vec<PdfFormField>, PdfError> {

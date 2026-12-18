@@ -14329,9 +14329,9 @@ The field type vocabulary and its value rules:
   `None`.
 
 `flags` is the effective unsigned 32-bit `/Ff` value (`0` when absent); the
-derived `read_only` and `required` properties read bits 1 and 2. A negative or
-`> u32::MAX` `/Ff` value, or a `/FT /Btn` carrying both the Radio (`1 << 15`)
-and Pushbutton (`1 << 16`) bits, fails closed with `ValueError`.
+derived `read_only` and `required` properties read bits 1 and 2. A non-integer,
+negative, or `> u32::MAX` `/Ff` value, or a `/FT /Btn` carrying both the Radio
+(`1 << 15`) and Pushbutton (`1 << 16`) bits, fails closed with `ValueError`.
 
 Widget placement and geometry: each widget resolves its `/P` page through a
 lazy page index, and only when at least one linked widget has no resolvable
