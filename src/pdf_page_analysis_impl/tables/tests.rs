@@ -2150,3 +2150,329 @@ fn single_row_shaped_band_reads_inline_without_flagging_a_table() {
     assert_eq!(article_analysis.columns.gutter, Some((250.0, 320.0)));
     assert_full_permutation(&article_analysis.visual_order, article_spans.len());
 }
+
+#[test]
+fn split_runs_inside_an_established_table_column_stay_in_one_band() {
+    use crate::pdf_impl::{
+        PdfTextLayout, PdfTextOptions, page_layout_with_analysis, page_text_with_options,
+    };
+
+    // Row 0 establishes the description column at x = 50 and the value column
+    // at x = 360 with "$1,250,000.00". Middle row 2 splits its value into "$"
+    // and "500.00" more than 8 pt apart inside that established value column.
+    // Emit spans in column-major order (all descriptions before all values) so
+    // a raw stream fallback would visibly decouple descriptions from values.
+    let rows: [(&str, f32); 6] = [
+        (DESC_A, 720.0),
+        (DESC_C, 706.0),
+        (DESC_D, 692.0),
+        (DESC_E, 678.0),
+        (DESC_F, 664.0),
+        (DESC_B, 650.0),
+    ];
+    let mut entries: Vec<(f32, f32, &str)> = Vec::new();
+    for &(desc, y) in &rows {
+        entries.push((50.0, y, desc));
+    }
+    entries.push((360.0, 720.0, "$1,250,000.00"));
+    entries.push((360.0, 706.0, "$180,000.00"));
+    entries.push((360.0, 692.0, "$"));
+    entries.push((390.0, 692.0, "500.00"));
+    entries.push((360.0, 678.0, "$9,000.00"));
+    entries.push((360.0, 664.0, "$12,000.00"));
+    entries.push((360.0, 650.0, "$5,000.00"));
+
+    let pdf = single_page_pdf(&entries);
+    let analyzed = page_layout_with_analysis(pdf.clone(), None, None, "pdf")
+        .expect("split-value table PDF analyzes")
+        .remove(0);
+    let columns = analyzed
+        .columns
+        .expect("split runs inside an established value column keep one verified table band");
+    assert_eq!(columns.column_count, 1);
+    assert_eq!(columns.left_line_count, 6);
+
+    let visual =
+        page_text_with_options(pdf, None, None, PdfTextOptions::new(PdfTextLayout::Visual))
+            .expect("split-value table visual text extracts")
+            .remove(0);
+    assert_eq!(
+        visual,
+        format!(
+            "{DESC_A} $1,250,000.00\n\
+             {DESC_C} $180,000.00\n\
+             {DESC_D} $ 500.00\n\
+             {DESC_E} $9,000.00\n\
+             {DESC_F} $12,000.00\n\
+             {DESC_B} $5,000.00"
+        ),
+        "every description stays paired with its own value in row order"
+    );
+
+    // Conversely, a narrow single-column band must not absorb a multi-column
+    // table whose columns all fit inside its horizontal extent.
+    let mut narrow_intro_spans = vec![run(
+        "Introductory note spanning above the table columns",
+        50.0,
+        712.0,
+        360.0,
+    )];
+    narrow_intro_spans.extend(table_row(
+        700.0,
+        &[
+            (DESC_A, 50.0, 150.0),
+            ("12,500", 250.0, 45.0),
+            ("$450,000", 330.0, 70.0),
+        ],
+    ));
+    narrow_intro_spans.extend(table_row(688.0, &[(DESC_B, 50.0, 150.0)]));
+    narrow_intro_spans.extend(table_row(
+        676.0,
+        &[
+            (DESC_C, 50.0, 150.0),
+            ("3,200", 250.0, 45.0),
+            ("$180,000", 330.0, 70.0),
+        ],
+    ));
+    narrow_intro_spans.extend(table_row(
+        664.0,
+        &[
+            (DESC_D, 50.0, 150.0),
+            ("1,800", 250.0, 45.0),
+            ("$96,000", 330.0, 70.0),
+        ],
+    ));
+    narrow_intro_spans.extend(table_row(
+        652.0,
+        &[
+            (DESC_E, 50.0, 150.0),
+            ("900", 250.0, 45.0),
+            ("$9,000", 330.0, 70.0),
+        ],
+    ));
+
+    let narrow_analysis = analyze_page_spans(&LETTER, &narrow_intro_spans)
+        .expect("narrow single-column intro above wrapped table must split cleanly");
+    assert_eq!(narrow_analysis.columns.column_count, 1);
+    assert_eq!(narrow_analysis.columns.left_line_count, 6);
+    assert_full_permutation(&narrow_analysis.visual_order, narrow_intro_spans.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &narrow_intro_spans).as_deref(),
+        Some(
+            format!(
+                "Introductory note spanning above the table columns\n\n\
+                 {DESC_A}\n\
+                 {DESC_B} 12,500 $450,000\n\n\
+                 {DESC_C} 3,200 $180,000\n\n\
+                 {DESC_D} 1,800 $96,000\n\n\
+                 {DESC_E} 900 $9,000"
+            )
+            .as_str()
+        ),
+        "the wrapped table opens its own band instead of merging into the intro column"
+    );
+}
+
+#[test]
+fn interleaved_columns_and_corridor_intrusions_split_table_bands_cleanly() {
+    // Case 1: A 4-row 2-column description/price table ((50, 300), (420, 490),
+    // corridor = 120 pt) followed immediately at 12 pt pitch by a 4-row
+    // 2-column compact numeric schedule opening interleaved column (330, 400).
+    // Both adjacent sub-corridors (30 pt and 20 pt) shrink below half of
+    // 120 pt, so the schedule opens a new band and both bands verify cleanly.
+    let mut interleaved = Vec::new();
+    for (row, (desc, price)) in [
+        (DESC_A, "$450,000"),
+        (DESC_C, "$180,000"),
+        (DESC_D, "$96,000"),
+        (DESC_E, "$9,000"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        interleaved.extend(table_row(
+            700.0 - 12.0 * row as f32,
+            &[(desc, 50.0, 250.0), (price, 420.0, 70.0)],
+        ));
+    }
+    for (row, (code, amount)) in [
+        ("101", "$100"),
+        ("102", "$200"),
+        ("103", "$300"),
+        ("104", "$400"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        interleaved.extend(table_row(
+            652.0 - 12.0 * row as f32,
+            &[(code, 330.0, 70.0), (amount, 420.0, 70.0)],
+        ));
+    }
+
+    let analysis = analyze_page_spans(&LETTER, &interleaved)
+        .expect("interleaved compact schedule opens a separate verified band");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_eq!(analysis.columns.left_line_count, 8);
+    assert_full_permutation(&analysis.visual_order, interleaved.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &interleaved).as_deref(),
+        Some(
+            format!(
+                "{DESC_A} $450,000\n\
+                 {DESC_C} $180,000\n\
+                 {DESC_D} $96,000\n\
+                 {DESC_E} $9,000\n\n\
+                 101 $100\n\n\
+                 102 $200\n\n\
+                 103 $300\n\n\
+                 104 $400"
+            )
+            .as_str()
+        ),
+        "both bands render cleanly in reading order"
+    );
+
+    let wrapped_three_col = || {
+        let mut spans = Vec::new();
+        spans.extend(table_row(
+            700.0,
+            &[
+                (DESC_A, 50.0, 150.0),
+                ("12,500", 340.0, 45.0),
+                ("$450,000", 420.0, 70.0),
+            ],
+        ));
+        spans.extend(table_row(688.0, &[(DESC_B, 50.0, 150.0)]));
+        spans.extend(table_row(
+            676.0,
+            &[
+                (DESC_C, 50.0, 150.0),
+                ("3,200", 340.0, 45.0),
+                ("$180,000", 420.0, 70.0),
+            ],
+        ));
+        spans.extend(table_row(
+            664.0,
+            &[
+                (DESC_D, 50.0, 150.0),
+                ("1,800", 340.0, 45.0),
+                ("$96,000", 420.0, 70.0),
+            ],
+        ));
+        spans.extend(table_row(
+            652.0,
+            &[
+                (DESC_E, 50.0, 150.0),
+                ("900", 340.0, 45.0),
+                ("$9,000", 420.0, 70.0),
+            ],
+        ));
+        spans
+    };
+
+    // Case 2: A soft-leading single run reaching within < 8 pt of column 1
+    // (x1 = 335.0 against column 1 at 340.0, width 285.0 below banner width)
+    // collides with column 1 and must split cleanly instead of fusing the
+    // table's columns into one.
+    let mut colliding = wrapped_three_col();
+    colliding.push(run(
+        "Summary note extending across the corridor",
+        50.0,
+        640.0,
+        285.0,
+    ));
+    let colliding_analysis = analyze_page_spans(&LETTER, &colliding)
+        .expect("colliding soft-leading row splits cleanly from the table");
+    assert_eq!(colliding_analysis.columns.column_count, 1);
+    assert_eq!(colliding_analysis.columns.left_line_count, 6);
+    assert_full_permutation(&colliding_analysis.visual_order, colliding.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &colliding).as_deref(),
+        Some(
+            format!(
+                "{DESC_A}\n\
+                 {DESC_B} 12,500 $450,000\n\n\
+                 {DESC_C} 3,200 $180,000\n\n\
+                 {DESC_D} 1,800 $96,000\n\n\
+                 {DESC_E} 900 $9,000\n\n\
+                 Summary note extending across the corridor"
+            )
+            .as_str()
+        ),
+        "column collision splits into a trailing block instead of fusing columns"
+    );
+
+    // Case 3: A soft-leading single run placed strictly inside a wide
+    // established corridor ((240, 300) inside (200, 340)) opens a new band
+    // instead of joining the table.
+    let mut corridor_singleton = wrapped_three_col();
+    corridor_singleton.push(run("Centered footnote", 240.0, 640.0, 60.0));
+    let singleton_analysis = analyze_page_spans(&LETTER, &corridor_singleton)
+        .expect("single run inside established corridor splits cleanly");
+    assert_eq!(singleton_analysis.columns.column_count, 1);
+    assert_eq!(singleton_analysis.columns.left_line_count, 6);
+    assert_full_permutation(&singleton_analysis.visual_order, corridor_singleton.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &corridor_singleton).as_deref(),
+        Some(
+            format!(
+                "{DESC_A}\n\
+                 {DESC_B} 12,500 $450,000\n\n\
+                 {DESC_C} 3,200 $180,000\n\n\
+                 {DESC_D} 1,800 $96,000\n\n\
+                 {DESC_E} 900 $9,000\n\n\
+                 Centered footnote"
+            )
+            .as_str()
+        ),
+        "a single run inside a wide corridor splits cleanly from the table"
+    );
+}
+
+#[test]
+fn two_row_left_margin_date_rail_keeps_the_single_column_layout() {
+    use crate::pdf_impl::{
+        PdfTextLayout, PdfTextOptions, page_layout_with_analysis, page_text_with_options,
+    };
+
+    // A 2-row [numeric, prose] band stays below MIN_PROSE_ROWS (3), so
+    // band_rail_verdict returns false and verification enters verify_table ->
+    // table_shaped directly. With the gutter centre below 122.4 pt
+    // (CorridorScan::None), table_shaped's directional guard keeps the band
+    // from declining as a table. Five gap-separated single-column prose rows
+    // below lift the page over the whole-page MIN_VISUAL_ROWS (6) and
+    // MIN_ELIGIBLE_SPANS (8) floors while leaving the date rail its own 2-row
+    // band.
+    let prose = "The quarterly engineering review covers every reported item now";
+    let mut entries = vec![
+        (50.0, 720.0, "2024-01-01"),
+        (130.0, 720.0, prose),
+        (50.0, 706.0, "2024-01-02"),
+        (130.0, 706.0, prose),
+    ];
+    for row in 0..5 {
+        entries.push((50.0, 640.0 - 14.0 * row as f32, prose));
+    }
+    let pdf = single_page_pdf(&entries);
+
+    let analyzed = page_layout_with_analysis(pdf.clone(), None, None, "pdf")
+        .expect("two-row date rail PDF analyzes")
+        .remove(0);
+    let columns = analyzed
+        .columns
+        .expect("two-row left-margin date rail keeps a verified single-column layout");
+    assert_eq!(columns.column_count, 1);
+    assert_eq!(columns.left_line_count, 7);
+
+    let visual =
+        page_text_with_options(pdf, None, None, PdfTextOptions::new(PdfTextLayout::Visual))
+            .expect("two-row date rail visual text extracts")
+            .remove(0);
+    let body = [prose; 5].join("\n");
+    assert_eq!(
+        visual,
+        format!("2024-01-01 {prose}\n2024-01-02 {prose}\n\n{body}"),
+        "both date-rail lines and the following prose block render in order"
+    );
+}

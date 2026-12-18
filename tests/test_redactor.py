@@ -6702,6 +6702,12 @@ def test_matched_labels_folded_agrees_for_every_namespace_preset(mode: str) -> N
         )
 
 
+@pytest.fixture(scope="module")
+def _validated_redactor_parity_matrix() -> None:
+    _validate_redactor_parity_matrix(REDACTOR_RULE_PARITY)
+
+
+@pytest.mark.usefixtures("_validated_redactor_parity_matrix")
 @pytest.mark.parametrize("case", REDACTOR_RULE_PARITY["cases"], ids=lambda case: case["name"])
 def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
     redactor = tors.CompiledRedactor(case["rules"], **_redactor_parity_options(case))

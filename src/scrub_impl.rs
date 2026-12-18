@@ -329,22 +329,40 @@
 //!   `\r`/`\n` or end of text, `&`, an
 //!   unquoted structural closer (`)]}>"'`, unless opening a quoted or
 //!   closer-led credential), a following nonempty `[ \t]+name[ \t]*=value`
-//!   field, a known header or
-//!   key anchor (`Cookie:`, `Set-Cookie:`, `Authorization:`, `x-api-key:`,
-//!   etc.) or PEM `-----BEGIN ` header after any non-word/non-`-` separator or
-//!   whitespace, or a trailing `,`/`;` before Python whitespace, `&`, or end of
-//!   text. A quoted frame masks whole to its closer and fails closed to the
-//!   line end when unclosed; an empty or whitespace-only value is not a mask,
-//!   and an exact `***` or a correlation token is preserved. A leading redacted
-//!   prefix at a clean boundary also survives while the remaining value masks.
-//!   There is no exemption for an unknown `<word> ***`:
-//!   `Authorization: my_secret_token ***` becomes `Authorization: ***`.
-//!   A `=`-padding-shaped `name` never ends a value, so `Authorization: ) abc==`,
-//!   `Authorization: &abc==`, `Authorization: *** abc==`, and
-//!   `Authorization: Bearer abcdef123456)abc==` mask the padded token.
-//!   Strictly O(N). The disclosed tradeoff: an unrecognized scheme word is
-//!   credential material, so `authorization: granted` becomes
-//!   `authorization: ***`.
+//!   field, an owner-valid anchor at value start or mid-value (including
+//!   after a quote, escape, or non-word/non-`-` separator), or a trailing
+//!   `,`/`;` before Python whitespace, `&`, or end of text. Value-start and
+//!   mid-value anchors are preserved only when they satisfy their owning
+//!   lane's grammar: a valid PEM private-key header
+//!   (`-----BEGIN [words ]PRIVATE KEY[ BLOCK]-----`) for `secret_tokens` /
+//!   `pem_key_truncated`, `Cookie:` / `Set-Cookie:` with an RFC 6265
+//!   `<cookie-name>=` pair for `cookie_headers`, an OAuth parameter key with a
+//!   non-empty value for `oauth_tokens`, an API-key header for
+//!   `api_key_headers`, or a nested auth header for `auth_headers_strict`.
+//!   Payloads that fail the owning lane's grammar (such as
+//!   `Authorization: Cookie: plainsecretvalue`,
+//!   `Authorization: -----BEGIN secret123`, and
+//!   `Authorization: access_token=, secret123`) fail closed to `***`. Because
+//!   each lane scans independently (required for `CompiledRedactor`), running
+//!   `auth_headers_strict`, `api_key_headers`, `auth_headers`,
+//!   `auth_headers_extended`, or `bare_bearer_strict` without the
+//!   corresponding companion lane leaves owner-valid nested anchors verbatim;
+//!   callers needing end-to-end coverage across nested anchors must compose
+//!   the companion lanes (`cookie_headers`, `api_key_headers`, `oauth_tokens`,
+//!   `secret_tokens`/`pem_key_truncated`) or use `RuleSet::ALL`. A quoted
+//!   frame masks whole to its closer and fails closed to the line end when
+//!   unclosed (exempting only valid PEM private-key headers so multi-line key
+//!   bodies stay with `secret_tokens`/`pem_key_truncated`); an empty or
+//!   whitespace-only value is not a mask, and an exact `***` or a correlation
+//!   token is preserved. A leading redacted prefix at a clean boundary also
+//!   survives while the remaining value masks. There is no exemption for an
+//!   unknown `<word> ***`: `Authorization: my_secret_token ***` becomes
+//!   `Authorization: ***`. A `=`-padding-shaped `name` never ends a value, so
+//!   `Authorization: ) abc==`, `Authorization: &abc==`,
+//!   `Authorization: *** abc==`, and `Authorization: Bearer abcdef123456)abc==`
+//!   mask the padded token. Strictly O(N). The disclosed tradeoff: an
+//!   unrecognized scheme word is credential material, so
+//!   `authorization: granted` becomes `authorization: ***`.
 //! * `bare_bearer_strict` (opt-in): the same left boundary, ASCII-CI
 //!   `Bearer` scheme, horizontal-whitespace separator, RFC 6750 `b64token`
 //!   run plus `=*` padding, right boundary, four monotonic guards,
@@ -2704,7 +2722,7 @@ fn header_scheme_value(
         return None;
     }
     let val_start = skip_hspace(bytes, scheme_end);
-    if bytes[val_start..].starts_with(b"-----BEGIN ") {
+    if is_pem_private_key_header_at(bytes, val_start) {
         return None;
     }
     let (start, end) = value_end(text, val_start, is_auth_value_byte)?;
@@ -3063,7 +3081,7 @@ fn bare_bearer_shaped_value(
         return None;
     }
     let start = skip_hspace(bytes, scheme_end);
-    if bytes[start..].starts_with(b"-----BEGIN ") {
+    if is_pem_private_key_header_at(bytes, start) {
         return None;
     }
     let mut end = start;
@@ -3707,7 +3725,7 @@ fn known_scheme_credential(
     let start = skip_hspace(bytes, scheme_end);
     if start >= bytes.len()
         || matches!(bytes[start], b'\r' | b'\n')
-        || bytes[start..].starts_with(b"-----BEGIN ")
+        || is_pem_private_key_header_at(bytes, start)
     {
         return None;
     }
@@ -3768,8 +3786,7 @@ fn strict_known_scheme_bare_value(
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut cur = skip_python_non_eol_space(text, start);
-    if cur >= bytes.len() || matches!(bytes[cur], b'\r' | b'\n') || is_strict_anchor_at(bytes, cur)
-    {
+    if cur >= bytes.len() || matches!(bytes[cur], b'\r' | b'\n') || is_strict_anchor_at(text, cur) {
         return None;
     }
     // Unwrap nested known schemes. Every step advances `cur` past its own
@@ -3786,15 +3803,15 @@ fn strict_known_scheme_bare_value(
         let next = skip_python_non_eol_space(text, skip_hspace(bytes, scheme_end));
         if next >= bytes.len()
             || matches!(bytes[next], b'\r' | b'\n')
-            || is_strict_anchor_at(bytes, next)
-            || is_strict_anchor_separator_at(bytes, next)
+            || is_strict_anchor_at(text, next)
+            || is_strict_anchor_separator_at(text, next)
             || is_empty_outer_frame_at(text, next, query_field)
             || matches!(
                 bytes.get(next),
                 Some(b'\\')
                     if matches!(bytes.get(next + 1), None | Some(b'n' | b'r'))
                         || (bytes.get(next + 1) == Some(&b't')
-                            && is_strict_anchor_at(bytes, next + 2))
+                            && is_strict_anchor_at(text, next + 2))
             )
         {
             // The inner scheme word is the credential: the ordinary
@@ -3858,14 +3875,14 @@ fn strict_known_scheme_bare_value(
             ),
         );
     }
-    if bytes[cur..].starts_with(b"***") && is_strict_anchor_at(bytes, cur + 3) {
+    if bytes[cur..].starts_with(b"***") && is_strict_anchor_at(text, cur + 3) {
         return checked_auth_span(text, (start, cur + 3));
     }
     let mut end = cur;
     while let Some(c) = text[end..].chars().next() {
         if !is_auth_ext_token_byte(c)
             || (query_field && c == '&')
-            || is_strict_anchor_separator_at(bytes, end)
+            || is_strict_anchor_separator_at(text, end)
         {
             break;
         }
@@ -3894,10 +3911,11 @@ fn strict_known_scheme_bare_value(
 /// Whether `i` is an ASCII non-word, non-`-` separator (other than quotes and
 /// backslashes, which have their own framing rules) immediately before a
 /// recognized header/key or PEM anchor.
-fn is_strict_anchor_separator_at(bytes: &[u8], i: usize) -> bool {
+fn is_strict_anchor_separator_at(text: &str, i: usize) -> bool {
+    let bytes = text.as_bytes();
     bytes.get(i).is_some_and(|&b| {
         b < 0x80 && !is_ascii_word_byte(b) && !matches!(b, b'-' | b'"' | b'\'' | b'\\')
-    }) && is_strict_anchor_at(bytes, i + 1)
+    }) && is_strict_anchor_at(text, i + 1)
 }
 
 /// The fail-closed end of a malformed non-quoted bare known-scheme value from
@@ -3915,7 +3933,7 @@ fn strict_known_scheme_bare_fail_closed_end(
     let mut end = strict_value_end(text, scan_from);
     while let Some(&byte) = bytes.get(end) {
         if byte == b'&' {
-            if query_field || is_strict_anchor_at(bytes, end + 1) {
+            if query_field || is_strict_anchor_at(text, end + 1) {
                 break;
             }
             end = strict_value_end(text, end + 1);
@@ -3945,17 +3963,15 @@ fn is_strict_known_scheme_token_tail_boundary(text: &str, i: usize, query_field:
     let bytes = text.as_bytes();
     match bytes.get(i) {
         None => true,
-        Some(b'&') => query_field || is_strict_anchor_at(bytes, i + 1),
-        Some(b',' | b';') => {
-            is_strict_record_tail(text, i + 1) || is_strict_anchor_at(bytes, i + 1)
-        }
+        Some(b'&') => query_field || is_strict_anchor_at(text, i + 1),
+        Some(b',' | b';') => is_strict_record_tail(text, i + 1) || is_strict_anchor_at(text, i + 1),
         Some(b')' | b']' | b'}' | b'>') => {
             strict_frame_run_glued_content_start(text, i, query_field).is_none()
         }
         Some(b'"' | b'\'') => is_strict_outer_quote_closer(text, i + 1, query_field),
         Some(b'\\') => match bytes.get(i + 1) {
             None | Some(b'\r' | b'\n' | b'n' | b'r') => true,
-            Some(b't') => is_strict_anchor_at(bytes, i + 2),
+            Some(b't') => is_strict_anchor_at(text, i + 2),
             Some(b'"' | b'\'') => is_strict_outer_quote_closer(text, i + 2, query_field),
             Some(_) => false,
         },
@@ -3999,7 +4015,7 @@ fn strict_known_scheme_quoted(
     let mut end = strict_value_end(text, scan_from);
     while let Some(&byte) = bytes.get(end) {
         if byte == b'&' {
-            if stop_at_query_amp || is_strict_anchor_at(bytes, end + 1) {
+            if stop_at_query_amp || is_strict_anchor_at(text, end + 1) {
                 break;
             }
             end = strict_value_end(text, end + 1);
@@ -4033,23 +4049,21 @@ fn is_strict_known_scheme_quoted_tail_boundary(text: &str, i: usize, query_field
     let bytes = text.as_bytes();
     match bytes.get(i) {
         None => true,
-        Some(b',' | b';') => {
-            is_strict_record_tail(text, i + 1) || is_strict_anchor_at(bytes, i + 1)
-        }
-        Some(b'&') => query_field || is_strict_anchor_at(bytes, i + 1),
+        Some(b',' | b';') => is_strict_record_tail(text, i + 1) || is_strict_anchor_at(text, i + 1),
+        Some(b'&') => query_field || is_strict_anchor_at(text, i + 1),
         Some(b')' | b']' | b'}' | b'>') => {
             strict_frame_run_glued_content_start(text, i, query_field).is_none()
         }
         Some(b'"' | b'\'') => false,
         Some(b'\\') => match bytes.get(i + 1) {
             None | Some(b'\r' | b'\n' | b'n' | b'r') => true,
-            Some(b't') => is_strict_anchor_at(bytes, i + 2),
+            Some(b't') => is_strict_anchor_at(text, i + 2),
             Some(_) => false,
         },
         Some(_) => {
             text[i..].chars().next().is_some_and(is_python_space)
-                || is_strict_anchor_at(bytes, i)
-                || is_strict_anchor_separator_at(bytes, i)
+                || is_strict_anchor_at(text, i)
+                || is_strict_anchor_separator_at(text, i)
         }
     }
 }
@@ -4124,16 +4138,16 @@ fn strict_frame_run_glued_content_start(
     if bytes.get(i) == Some(&b'\\') {
         match bytes.get(i + 1) {
             None | Some(b'n' | b'r') => return None,
-            Some(b't') if is_strict_anchor_at(bytes, i + 2) => return None,
+            Some(b't') if is_strict_anchor_at(text, i + 2) => return None,
             _ => {}
         }
-    } else if is_strict_anchor_separator_at(bytes, i) {
+    } else if is_strict_anchor_separator_at(text, i) {
         return None;
     }
     match text[i..].chars().next() {
         Some(c)
             if !is_python_space(c)
-                && !is_strict_anchor_at(bytes, i)
+                && !is_strict_anchor_at(text, i)
                 && !is_strict_nonempty_eq_field_at(text, i) =>
         {
             Some(i)
@@ -4247,11 +4261,11 @@ fn is_empty_outer_frame_at(text: &str, pos: usize, query_field: bool) -> bool {
         Some(b'&') => {
             query_field
                 || is_leading_closer_empty_after(text, pos + 1)
-                || is_strict_anchor_at(bytes, pos + 1)
+                || is_strict_anchor_at(text, pos + 1)
                 || is_strict_nonempty_eq_field_at(text, pos + 1)
         }
         Some(b')' | b']' | b'}' | b'>') => {
-            is_leading_closer_empty_after(text, pos + 1) || is_strict_anchor_at(bytes, pos + 1)
+            is_leading_closer_empty_after(text, pos + 1) || is_strict_anchor_at(text, pos + 1)
         }
         _ => false,
     }
@@ -4296,7 +4310,7 @@ fn is_auth_tchar_byte(b: u8) -> bool {
 fn unknown_auth_scheme_credential_start(text: &str, value_start: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     if strict_preserved_prefix_end(text, value_start).is_some()
-        || is_strict_anchor_at(bytes, value_start)
+        || is_strict_anchor_at(text, value_start)
     {
         return None;
     }
@@ -4305,7 +4319,7 @@ fn unknown_auth_scheme_credential_start(text: &str, value_start: usize) -> Optio
         if !is_auth_tchar_byte(b) || b == b'\'' || b == b'&' {
             break;
         }
-        if !is_ascii_word_byte(b) && b != b'-' && is_strict_anchor_at(bytes, scheme_end + 1) {
+        if !is_ascii_word_byte(b) && b != b'-' && is_strict_anchor_at(text, scheme_end + 1) {
             return None;
         }
         scheme_end += 1;
@@ -4566,7 +4580,7 @@ fn strict_auth_value(
         if matches!(bytes.get(credential_start), None | Some(b'\r' | b'\n')) {
             return checked_auth_span(text, (value_start, credential_start));
         }
-        let anchor = is_strict_anchor_at(bytes, credential_start);
+        let anchor = is_strict_anchor_at(text, credential_start);
         // A `=` glued to the `name` and followed by a spaced value is the shape
         // a padded `token68` takes before log prose (`YWJjZGVm== value`), so it
         // fails closed rather than being read as a field or `#auth-param`.
@@ -4646,7 +4660,7 @@ fn strict_opaque_value(
         AuthValueFrame::Quoted(_)
         | AuthValueFrame::EscapedQuoted(_)
         | AuthValueFrame::WrapperQuoted(_) => {
-            if text.as_bytes()[value_start..].starts_with(b"-----BEGIN ") {
+            if is_pem_private_key_header_at(text.as_bytes(), value_start) {
                 return None;
             }
             let end = auth_quoted_value_end(text, value_start, frame);
@@ -4780,7 +4794,7 @@ const API_KEY_HEADER_NAMES: [&str; 6] = [
 fn strict_preserved_prefix_end(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes[start..].starts_with(b"***")
-        && (is_strict_value_boundary(text, start + 3) || is_strict_anchor_at(bytes, start + 3))
+        && (is_strict_value_boundary(text, start + 3) || is_strict_anchor_at(text, start + 3))
     {
         Some(start + 3)
     } else if let Some(token_end) = secret_impl::secret_correlation_token_end_at(text, start)
@@ -4973,7 +4987,7 @@ fn strict_bare_content_end_with_mode(
         Some(b'&') => {
             if query_field
                 || is_leading_closer_empty_after(text, start + 1)
-                || is_strict_anchor_at(bytes, start + 1)
+                || is_strict_anchor_at(text, start + 1)
                 || is_strict_nonempty_eq_field_at(text, start + 1)
             {
                 start
@@ -4983,7 +4997,7 @@ fn strict_bare_content_end_with_mode(
         }
         Some(b')' | b']' | b'}' | b'>') => {
             if is_leading_closer_empty_after(text, start + 1)
-                || is_strict_anchor_at(bytes, start + 1)
+                || is_strict_anchor_at(text, start + 1)
             {
                 start
             } else {
@@ -5098,14 +5112,15 @@ fn strict_value_end_scan(
     mut separators: Option<&mut Vec<(usize, usize)>>,
 ) -> usize {
     let bytes = text.as_bytes();
-    if is_strict_anchor_at(bytes, start) {
+    if is_strict_anchor_at(text, start) {
         return start;
     }
-    if bytes[start..].starts_with(b"***") && is_strict_anchor_at(bytes, start + 3) {
+    if bytes[start..].starts_with(b"***") && is_strict_anchor_at(text, start + 3) {
         return start + 3;
     }
     let limit = bytes.len();
     let mut i = start;
+    let mut open_quote: Option<u8> = None;
     while i < limit {
         match bytes[i] {
             b'\r' | b'\n' => break,
@@ -5123,24 +5138,44 @@ fn strict_value_end_scan(
                 }
                 break;
             }
-            b'"' | b'\'' => {
+            quote @ (b'"' | b'\'') => {
                 match comma_mode {
-                    StrictCommaMode::UnknownSchemeOwsList => {
-                        if !is_strict_outer_quote_closer(text, i + 1, query_field) {
+                    StrictCommaMode::CommaOwsList => {
+                        if open_quote == Some(quote) {
+                            open_quote = None;
                             i += 1;
-                            if is_strict_anchor_at(bytes, i) {
+                            if is_strict_anchor_at(text, i) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if !is_strict_outer_quote_closer(text, i + 1, query_field) {
+                            if open_quote.is_none() {
+                                open_quote = Some(quote);
+                            }
+                            i += 1;
+                            if is_strict_anchor_at(text, i) {
                                 break;
                             }
                             continue;
                         }
                     }
-                    StrictCommaMode::RecordTail | StrictCommaMode::CommaOwsList => {}
+                    StrictCommaMode::UnknownSchemeOwsList => {
+                        if !is_strict_outer_quote_closer(text, i + 1, query_field) {
+                            i += 1;
+                            if is_strict_anchor_at(text, i) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    StrictCommaMode::RecordTail => {}
                 }
                 break;
             }
             b',' => match comma_mode {
                 StrictCommaMode::RecordTail => {
-                    if is_strict_record_tail(text, i + 1) || is_strict_anchor_at(bytes, i + 1) {
+                    if is_strict_record_tail(text, i + 1) || is_strict_anchor_at(text, i + 1) {
                         break;
                     }
                 }
@@ -5195,7 +5230,7 @@ fn strict_value_end_scan(
                 }
             },
             b';' => {
-                if is_strict_record_tail(text, i + 1) || is_strict_anchor_at(bytes, i + 1) {
+                if is_strict_record_tail(text, i + 1) || is_strict_anchor_at(text, i + 1) {
                     break;
                 }
             }
@@ -5211,11 +5246,11 @@ fn strict_value_end_scan(
                 Some(b'n' | b'r') => break,
                 // A literal `\t` before a recognized header/PEM anchor also
                 // ends the value so the following header survives.
-                Some(b't') if is_strict_anchor_at(bytes, i + 2) => break,
+                Some(b't') if is_strict_anchor_at(text, i + 2) => break,
                 // An escaped byte is value content, never a closer.
                 Some(&next) if next != b'\r' && next != b'\n' => {
                     i += 1 + text[i + 1..].chars().next().map_or(1, char::len_utf8);
-                    if is_strict_anchor_at(bytes, i) {
+                    if is_strict_anchor_at(text, i) {
                         break;
                     }
                     continue;
@@ -5227,7 +5262,7 @@ fn strict_value_end_scan(
             // still stopping before a recognized header or PEM anchor.
             b'\x0b' | b'\x0c' | 0x1c..=0x1f => {
                 let next = skip_python_non_eol_space(text, i + 1);
-                if is_strict_anchor_at(bytes, next) {
+                if is_strict_anchor_at(text, next) {
                     break;
                 }
                 i = next;
@@ -5238,7 +5273,7 @@ fn strict_value_end_scan(
             // (`header_left_boundary_ok`), so stop before it whenever a
             // recognized header or PEM anchor immediately follows.
             b if b < 0x80 && !is_ascii_word_byte(b) && b != b'-' => {
-                if is_strict_anchor_at(bytes, i + 1) {
+                if is_strict_anchor_at(text, i + 1) {
                     break;
                 }
             }
@@ -5247,7 +5282,7 @@ fn strict_value_end_scan(
                     && is_python_space(c)
                 {
                     let next = skip_python_non_eol_space(text, i + c.len_utf8());
-                    if is_strict_anchor_at(bytes, next) {
+                    if is_strict_anchor_at(text, next) {
                         break;
                     }
                     i = next;
@@ -5282,7 +5317,7 @@ fn comma_ows_list_continuation(
 ) -> Option<usize> {
     let bytes = text.as_bytes();
     let next = skip_hspace(bytes, comma_pos + 1);
-    if is_strict_record_tail(text, next) || is_strict_anchor_at(bytes, next) {
+    if is_strict_record_tail(text, next) || is_strict_anchor_at(text, next) {
         return None;
     }
     if next == comma_pos + 1 {
@@ -5294,7 +5329,7 @@ fn comma_ows_list_continuation(
         Some(b';' | b')' | b']' | b'}' | b'>' | b'"' | b'\'') => None,
         Some(b'\\') => match bytes.get(next + 1) {
             None | Some(b'n' | b'r' | b'\r' | b'\n' | b'"' | b'\'') => None,
-            Some(b't') if is_strict_anchor_at(bytes, next + 2) => None,
+            Some(b't') if is_strict_anchor_at(text, next + 2) => None,
             _ => Some(next),
         },
         Some(&b)
@@ -5302,7 +5337,7 @@ fn comma_ows_list_continuation(
                 && !is_ascii_word_byte(b)
                 && b != b'-'
                 && b != b','
-                && is_strict_anchor_at(bytes, next + 1) =>
+                && is_strict_anchor_at(text, next + 1) =>
         {
             None
         }
@@ -5415,15 +5450,91 @@ fn is_glued_eq_padding_before_hspace(text: &str, pos: usize) -> bool {
     }
 }
 
-/// Whether `pos` opens a recognized header/key anchor owned by this module or
-/// a PEM `-----BEGIN ` block header, so a bare strict value stops before the
-/// preceding separator instead of overwriting the anchor and re-exposing its
-/// credential.
-fn is_strict_anchor_at(bytes: &[u8], pos: usize) -> bool {
+/// Whether `pos` opens a syntactically valid PEM private-key header
+/// (`-----BEGIN [words ]PRIVATE KEY[ BLOCK]-----`) owned by `secret_tokens` /
+/// `pem_key_truncated`. Non-private-key or malformed `-----BEGIN ` prefixes
+/// return `false` so outer auth/API-key lanes fail closed instead of
+/// delegating to a lane that will decline the payload.
+fn is_pem_private_key_header_at(bytes: &[u8], pos: usize) -> bool {
+    const PEM_BEGIN_HEAD: &[u8] = b"-----BEGIN ";
+    bytes
+        .get(pos..)
+        .is_some_and(|tail| tail.starts_with(PEM_BEGIN_HEAD))
+        && crate::pii_impl::pem_marker_end(bytes, pos + PEM_BEGIN_HEAD.len()).is_some()
+}
+
+/// Whether the `:` at `colon` introduces a `Cookie`/`Set-Cookie` value that
+/// `cookie_headers` accepts (or has already redacted to `***` at a real
+/// `cookie_value_end` terminator so round 2 stays a 1-round fixed point).
+fn is_cookie_header_anchor_at(text: &str, colon: usize) -> bool {
+    let bytes = text.as_bytes();
+    let after_colon = skip_hspace(bytes, colon + 1);
+    let (quote_frame, value_start) = match quote_frame_at(bytes, after_colon) {
+        Some((frame, len)) => (Some(frame), after_colon + len),
+        None => (None, after_colon),
+    };
+    let mut eq = value_start;
+    while eq < bytes.len() && is_cookie_name_byte(bytes[eq]) {
+        eq += 1;
+    }
+    if eq > value_start && bytes.get(eq) == Some(&b'=') {
+        return true;
+    }
+    if bytes[value_start..].starts_with(b"***") {
+        let end = value_start + 3;
+        return match quote_frame {
+            Some(QuoteFrame::Plain(q)) => bytes.get(end) == Some(&q),
+            Some(QuoteFrame::Escaped(q)) => {
+                bytes.get(end) == Some(&b'\\') && bytes.get(end + 1) == Some(&q)
+            }
+            None => {
+                matches!(bytes.get(end), None | Some(b'\r' | b'\n'))
+                    || (bytes.get(end) == Some(&b'\\')
+                        && matches!(bytes.get(end + 1), Some(b'n' | b'r' | b'"' | b'\'')))
+                    || (matches!(bytes.get(end), Some(b'"' | b'\''))
+                        && is_strict_value_boundary(text, end + 1))
+            }
+        };
+    }
+    false
+}
+
+/// Whether the `:` or `=` at `delim` introduces a non-empty value that
+/// `oauth_tokens` accepts, mirroring `mask_oauth_tokens_edits` /
+/// `oauth_value_span` in strictly O(1) time.
+fn is_oauth_anchor_at(text: &str, delim: usize) -> bool {
+    let bytes = text.as_bytes();
+    let value = skip_hspace(bytes, delim + 1);
+    let (frame, i) = match quote_frame_at(bytes, value) {
+        Some((QuoteFrame::Plain(_), len)) => (OAuthValueFrame::Quoted, value + len),
+        Some((QuoteFrame::Escaped(_), len)) => (OAuthValueFrame::EscapedQuoted, value + len),
+        None => (OAuthValueFrame::Unquoted, value),
+    };
+    match text[i..].chars().next() {
+        None => false,
+        Some('\\') => match text[i + 1..].chars().next() {
+            Some('"' | '\'') if matches!(frame, OAuthValueFrame::Unquoted) => false,
+            Some('"' | '\'') if matches!(frame, OAuthValueFrame::EscapedQuoted) => {
+                !escaped_quote_is_closing(text, i + 2)
+                    && !matches!(text[i + 2..].chars().next(), Some('}' | ']' | ')'))
+            }
+            Some(_) => true,
+            None => false,
+        },
+        Some(c) => is_oauth_value_byte(c),
+    }
+}
+
+/// Whether `pos` opens an owner-valid header/key anchor or PEM private-key
+/// block header, so a bare strict value stops before the preceding separator
+/// instead of overwriting the anchor and re-exposing its credential while
+/// still failing closed on payloads the owning lane would decline.
+fn is_strict_anchor_at(text: &str, pos: usize) -> bool {
+    let bytes = text.as_bytes();
     if pos >= bytes.len() {
         return false;
     }
-    if bytes[pos..].starts_with(b"-----BEGIN ") {
+    if is_pem_private_key_header_at(bytes, pos) {
         return true;
     }
     let mut j = pos;
@@ -5441,8 +5552,15 @@ fn is_strict_anchor_at(bytes: &[u8], pos: usize) -> bool {
     let name = &bytes[pos..j];
     let after = skip_hspace(bytes, j);
     match bytes.get(after) {
-        Some(b':') => is_strict_colon_anchor(name),
-        Some(b'=') => is_strict_eq_anchor(name),
+        Some(b':') => {
+            is_strict_header_anchor(name)
+                || (is_cookie_header_name(name) && is_cookie_header_anchor_at(text, after))
+                || (is_oauth_key_name(name) && is_oauth_anchor_at(text, after))
+        }
+        Some(b'=') => {
+            is_strict_header_anchor(name)
+                || (is_oauth_key_name(name) && is_oauth_anchor_at(text, after))
+        }
         _ => false,
     }
 }
@@ -5450,49 +5568,30 @@ fn is_strict_anchor_at(bytes: &[u8], pos: usize) -> bool {
 /// Whether the horizontal-whitespace run at `i` opens a following boundary
 /// that a bare strict value must stop before:
 ///
-/// * a nonempty `name = value` field (`[ \t]+` `[A-Za-z0-9][A-Za-z0-9_.-]*`
-///   `[ \t]*=`, with a real value attached so `abc==` and `foo=` stay
-///   credential material),
-/// * a colon-delimited header/key anchor owned by this module
-///   (`Authorization:`, `Proxy-Authorization:`, `Cookie:`, `Set-Cookie:`,
-///   `x-api-key:`, `access_token:`, etc.), so a strict value never overwrites
-///   a following header anchor and re-exposes its credential, or
-/// * a PEM `-----BEGIN ` block header, so a single-line strict mask never
-///   destroys the opening marker and leaves a multi-line private key body
-///   unmasked.
+/// * an owner-valid header/key anchor or PEM private-key block header
+///   (`is_strict_anchor_at`), or
+/// * a nonempty `name = value` field (`is_strict_nonempty_eq_field_at`).
 fn is_strict_field_start(text: &str, i: usize) -> bool {
-    let bytes = text.as_bytes();
-    let name_start = skip_hspace(bytes, i);
-    if bytes[name_start..].starts_with(b"-----BEGIN ") {
-        return true;
-    }
-    let Some((name, after)) = strict_field_name_and_after(bytes, name_start) else {
-        return false;
-    };
-    match bytes.get(after) {
-        // An empty recognized anchor (`x-api-key=`) still terminates the
-        // preceding value, while an empty padded token (`abc=`, `abc==`) is
-        // credential content.
-        Some(b'=') => is_strict_eq_anchor(name) || is_strict_nonempty_eq_field_at(text, name_start),
-        Some(b':') => is_strict_colon_anchor(name),
-        _ => false,
-    }
+    let name_start = skip_hspace(text.as_bytes(), i);
+    is_strict_anchor_at(text, name_start) || is_strict_nonempty_eq_field_at(text, name_start)
 }
 
-fn is_strict_colon_anchor(name: &[u8]) -> bool {
+fn is_strict_header_anchor(name: &[u8]) -> bool {
     AUTH_HEADER_NAMES
         .iter()
-        .chain(COOKIE_HEADER_NAMES.iter())
         .chain(API_KEY_HEADER_NAMES.iter())
-        .chain(OAUTH_KEY_NAMES.iter())
         .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
 }
 
-fn is_strict_eq_anchor(name: &[u8]) -> bool {
-    AUTH_HEADER_NAMES
+fn is_cookie_header_name(name: &[u8]) -> bool {
+    COOKIE_HEADER_NAMES
         .iter()
-        .chain(API_KEY_HEADER_NAMES.iter())
-        .chain(OAUTH_KEY_NAMES.iter())
+        .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
+}
+
+fn is_oauth_key_name(name: &[u8]) -> bool {
+    OAUTH_KEY_NAMES
+        .iter()
         .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
 }
 
@@ -12982,8 +13081,8 @@ mod tests {
 
     #[test]
     fn strict_lanes_preserve_anchors_at_value_start() {
-        assert!(!is_strict_anchor_at(b"abc", 3));
-        assert!(!is_strict_anchor_at(b"abc", 10));
+        assert!(!is_strict_anchor_at("abc", 3));
+        assert!(!is_strict_anchor_at("abc", 10));
 
         let pem = "-----BEGIN RSA PRIVATE KEY-----\n\
                    MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n\
@@ -13126,17 +13225,219 @@ mod tests {
             scrub(auth_bearer_pem.as_str(), RuleSet::BARE_BEARER_STRICT),
             auth_bearer_pem
         );
-        for pem_case in [
-            &auth_pem,
-            &auth_bearer_pem,
-            &bare_bearer_pem,
-            &api_key_pem,
-            &quoted_auth_pem,
-            &quoted_api_key_pem,
-        ] {
-            let scrubbed = scrub(pem_case.as_str(), RuleSet::ALL);
-            assert!(!scrubbed.contains("MIIBIjAN"), "{scrubbed:?}");
-            assert!(!scrubbed.contains("END RSA"), "{scrubbed:?}");
+        let pkcs8_pem = "-----BEGIN PRIVATE KEY-----\n\
+                         MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n\
+                         -----END PRIVATE KEY-----";
+        let pgp_pem = "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\
+                       lQOYBF6xK7sBCADZ2r4\n\
+                       -----END PGP PRIVATE KEY BLOCK-----";
+        let auth_pkcs8 = format!("Authorization: {pkcs8_pem}");
+        let auth_pgp = format!("Authorization: {pgp_pem}");
+
+        let extra_valid_cases: &[(&str, RuleSet, &str, &str, &str)] = &[
+            (
+                "Authorization: Cookie: \"sid=secret123\"",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: Cookie: \"sid=secret123\"",
+                "Authorization: Cookie: \"***\"",
+                "Authorization: Cookie: \"***\"",
+            ),
+            (
+                r#"Authorization: Cookie: \"sid=secret123\""#,
+                RuleSet::AUTH_HEADERS_STRICT,
+                r#"Authorization: Cookie: \"sid=secret123\""#,
+                r#"Authorization: Cookie: \"***\""#,
+                r#"Authorization: Cookie: \"***\""#,
+            ),
+            (
+                r#"{"msg": "req Authorization: Cookie: sid=secret123"}"#,
+                RuleSet::AUTH_HEADERS_STRICT,
+                r#"{"msg": "req Authorization: Cookie: sid=secret123"}"#,
+                r#"{"msg": "req Authorization: Cookie: ***"}"#,
+                r#"{"msg": "req Authorization: Cookie: ***"}"#,
+            ),
+            (
+                "Authorization: Bearer tok'Cookie: sid=secret123'",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: Bearer ***'Cookie: sid=secret123'",
+                "Authorization: Bearer ***'Cookie: ***'",
+                "Authorization: Bearer ***'Cookie: ***'",
+            ),
+            (
+                "Error('Authorization: Cookie: sid=secret123')",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Error('Authorization: ***')",
+                "Error('Authorization: ***')",
+                "Error('Authorization: Cookie: ***",
+            ),
+            (
+                auth_pkcs8.as_str(),
+                RuleSet::AUTH_HEADERS_STRICT,
+                auth_pkcs8.as_str(),
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                auth_pgp.as_str(),
+                RuleSet::AUTH_HEADERS_STRICT,
+                auth_pgp.as_str(),
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+        ];
+
+        for &(text, lane, want_lane, want_all, want_default) in extra_valid_cases {
+            assert_eq!(scrub(text, lane), want_lane, "lane={lane:?} text={text:?}");
+            assert_eq!(scrub(text, RuleSet::ALL), want_all, "all text={text:?}");
+            assert_eq!(
+                scrub(text, RuleSet::DEFAULT),
+                want_default,
+                "default text={text:?}"
+            );
+            for rules in [lane, RuleSet::ALL, RuleSet::DEFAULT] {
+                let once = scrub_log_text_once(text, rules);
+                assert_eq!(
+                    scrub_log_text_once(&once, rules),
+                    once,
+                    "1-round fixed point failed for {rules:?} on {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_lanes_fail_closed_on_owner_declined_anchors() {
+        let cases: &[(&str, RuleSet, &str, &str, &str)] = &[
+            (
+                "Authorization: Cookie: plainsecretvalue",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: Cookie: plainsecretvalue",
+            ),
+            (
+                "Authorization: Set-Cookie: plainsecretvalue",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: Set-Cookie: plainsecretvalue",
+            ),
+            (
+                "Authorization: Cookie: \"plainsecretvalue\"",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: Cookie: \"plainsecretvalue\"",
+            ),
+            (
+                "Authorization: Cookie: =secret123",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: Cookie: =secret123",
+            ),
+            (
+                "Authorization: Cookie: *** secret123",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: Cookie: *** secret123",
+            ),
+            (
+                "x-api-key: Cookie: plainsecretvalue",
+                RuleSet::API_KEY_HEADERS,
+                "x-api-key: ***",
+                "x-api-key: ***",
+                "x-api-key: Cookie: plainsecretvalue",
+            ),
+            (
+                "Authorization: tok Cookie: plainsecretvalue",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: tok Cookie: plainsecretvalue",
+            ),
+            (
+                "Authorization: -----BEGIN secret123",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: -----BEGIN secret123",
+            ),
+            (
+                "Authorization: -----BEGIN CERTIFICATE-----\nsecret",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***\nsecret",
+                "Authorization: ***\nsecret",
+                "Authorization: -----BEGIN CERTIFICATE-----\nsecret",
+            ),
+            (
+                "x-api-key: \"-----BEGIN secret123\"",
+                RuleSet::API_KEY_HEADERS,
+                "x-api-key: \"***\"",
+                "x-api-key: \"***\"",
+                "x-api-key: \"-----BEGIN secret123\"",
+            ),
+            (
+                "x-api-key: \"-----BEGIN secret123",
+                RuleSet::API_KEY_HEADERS,
+                "x-api-key: \"***",
+                "x-api-key: \"***",
+                "x-api-key: \"-----BEGIN secret123",
+            ),
+            (
+                "Authorization: Bearer -----BEGIN secret123",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: Bearer *** secret123",
+                "Authorization: Bearer *** secret123",
+                "Authorization: Bearer *** secret123",
+            ),
+            (
+                "Bearer -----BEGIN secret123",
+                RuleSet::BARE_BEARER_STRICT,
+                "Bearer *** secret123",
+                "Bearer *** secret123",
+                "Bearer -----BEGIN secret123",
+            ),
+            (
+                "Authorization: access_token=, secret123",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: access_token=, secret123",
+            ),
+            (
+                "Authorization: access_token=\"\" secret123",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+                "Authorization: ***",
+                "Authorization: access_token=\"\" secret123",
+            ),
+            (
+                "Authorization: Bearer tok\"Cookie: plainsecretvalue",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: Bearer ***",
+                "Authorization: Bearer ***",
+                "Authorization: Bearer ***\"Cookie: plainsecretvalue",
+            ),
+        ];
+
+        for &(text, lane, want_lane, want_all, want_default) in cases {
+            assert_eq!(scrub(text, lane), want_lane, "lane={lane:?} text={text:?}");
+            assert_eq!(scrub(text, RuleSet::ALL), want_all, "all text={text:?}");
+            assert_eq!(
+                scrub(text, RuleSet::DEFAULT),
+                want_default,
+                "default text={text:?}"
+            );
+            for rules in [lane, RuleSet::ALL, RuleSet::DEFAULT] {
+                let once = scrub_log_text_once(text, rules);
+                assert_eq!(
+                    scrub_log_text_once(&once, rules),
+                    once,
+                    "1-round fixed point failed for {rules:?} on {text:?}"
+                );
+            }
         }
     }
 }

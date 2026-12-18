@@ -43,8 +43,9 @@ boundaries is in scope. The `api_key_headers` lane's RFC 9110 comma-OWS
 handling belongs to the same disclosed grammar: a bare value masks bare list
 elements across comma-OWS separators (a comma followed by SP or HTAB) until a
 terminator, empty list elements and `=`/`==`-padding-shaped elements mask with
-it, and trailing whitespace-delimited logfmt fields, recognized header and PEM
-anchors, query fields, and outer closers stay outside the mask. Its residuals
+it, and trailing whitespace-delimited logfmt fields, owner-valid header, OAuth,
+and PEM private-key anchors, query fields, and outer closers stay outside the
+mask. Its residuals
 are disclosed in `docs/api.md` rather than guessed at: ordinary prose after an
 explicit header separator and a `, ` separator masks as credential material, a
 nonempty generic `name=value` element after comma-OWS is preserved as a
@@ -108,7 +109,25 @@ credential behind an already-masked one
 (`Authorization: Bearer *** Bearer 1234567890`), a nested unknown scheme
 (`Authorization: Bearer CustomScheme secret-value`), a non-ASCII homoglyph key,
 and the difference between default one-round staged `CompiledRedactor` passes
-and `scrub_log_text`'s ordered multi-round fixed point. Those are expected
+and `scrub_log_text`'s ordered multi-round fixed point. Anchor delegation across
+lanes follows the same contract: value-start and mid-value (including post-quote
+and post-escape) anchors are preserved only when they satisfy their owning
+lane's grammar (a valid PEM private-key header
+`-----BEGIN [words ]PRIVATE KEY[ BLOCK]-----` for
+`secret_tokens`/`pem_key_truncated`, `Cookie:`/`Set-Cookie:` with an RFC 6265
+`<cookie-name>=` for `cookie_headers`, an OAuth parameter key with a non-empty
+value for `oauth_tokens`, an API-key header for `api_key_headers`, and a nested
+auth header for `auth_headers_strict`). Payloads that fail the owning lane's
+grammar (for example `Authorization: Cookie: plainsecretvalue`,
+`Authorization: -----BEGIN secret123`, and
+`Authorization: access_token=, secret123`) fail closed to `***`. Because each
+lane scans independently (required for `CompiledRedactor`), running
+`auth_headers_strict`, `api_key_headers`, `auth_headers`,
+`auth_headers_extended`, or `bare_bearer_strict` without the corresponding
+companion lane leaves owner-valid nested anchors verbatim; callers needing
+end-to-end coverage across nested anchors must compose the companion lanes
+(`cookie_headers`, `api_key_headers`, `oauth_tokens`,
+`secret_tokens`/`pem_key_truncated`) or use `LOG_RULES_ALL`. Those are expected
 behaviour at the documented boundary, not vulnerabilities; under-redaction
 outside the disclosed boundaries is in scope.
 

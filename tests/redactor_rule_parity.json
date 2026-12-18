@@ -2111,6 +2111,24 @@
       "labels": ["auth", "cookie"],
       "report_counts": {"auth": 2, "cookie": 2},
       "contains": true
+    },
+    {
+      "name": "auth-headers-strict-fails-closed-on-owner-declined-anchors",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict"},
+        {"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"},
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens"}
+      ],
+      "text": "Authorization: Cookie: plainsecretvalue\nAuthorization: -----BEGIN secret123\nAuthorization: access_token=, secret123",
+      "scrub": "Authorization: ***\nAuthorization: ***\nAuthorization: ***",
+      "spans": [
+        {"start": 15, "end": 39, "rule": "auth", "label": "auth"},
+        {"start": 55, "end": 75, "rule": "auth", "label": "auth"},
+        {"start": 91, "end": 115, "rule": "auth", "label": "auth"}
+      ],
+      "labels": ["auth"],
+      "report_counts": {"auth": 3},
+      "contains": true
     }
   ],
   "refusals": [

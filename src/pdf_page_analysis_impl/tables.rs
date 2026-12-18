@@ -255,17 +255,21 @@ fn push_title_band(bands: &mut Vec<Band>, run: &[Row], start: usize, end: usize)
     true
 }
 
-/// Merge a row's coarse columns into `band` when the row leaves the corridors
-/// the band already established in place and stays inside the table column cap.
+/// Merge a row's coarse columns into `band` when the row preserves the
+/// corridors the band already established and stays inside the table column
+/// cap.
 ///
-/// Rejects column collisions (two existing band columns fusing into one) and
-/// column splits (two distinct row columns falling inside one existing band
-/// column). A soft-wrapped single-column continuation (`soft_leading`) widens
-/// its own column without changing the table schema as long as every adjacent
-/// corridor keeps at least [`MIN_TABLE_GUTTER_PT`] of separation. Multi-column
-/// rows and rows after a vertical block gap must also retain
-/// [`CORRIDOR_RETAIN_SHARE`] of each existing corridor so a table row shifting
-/// into a prose gutter still opens a new band.
+/// Rejects column collisions (two existing band columns fusing into one), a
+/// single-column band absorbing a multi-column row into one merged column, and
+/// a single-column row falling strictly inside an established corridor. Split
+/// runs inside an established multi-column band stay in their cell column for
+/// [`build_cells`] to combine. A soft-wrapped single-column continuation
+/// (`soft_leading`) may widen its own column without shrinking adjacent
+/// corridors below [`MIN_TABLE_GUTTER_PT`] (enforced by [`merge_columns`]).
+/// Multi-column rows and rows after a vertical block gap must also retain at
+/// least [`CORRIDOR_RETAIN_SHARE`] of each established corridor across every
+/// adjacent merged corridor inside it, so an interleaved column or a table row
+/// shifting into a gutter opens a new band.
 fn keeps_corridors(
     band: &[(f32, f32)],
     row_columns: &[(f32, f32)],
@@ -275,22 +279,15 @@ fn keeps_corridors(
     if merged.len() > MAX_TABLE_COLUMNS {
         return None;
     }
+    if band.len() == 1 && row_columns.len() > 1 && merged.len() == 1 {
+        return None;
+    }
     let mut mapped: Vec<usize> = Vec::with_capacity(band.len());
     for &(x0, x1) in band {
         let index = merged
             .iter()
             .position(|&(left, right)| left <= x0 && x1 <= right)?;
         mapped.push(index);
-    }
-    let mut previous_row_column: Option<usize> = None;
-    for &(x0, x1) in row_columns {
-        let index = merged
-            .iter()
-            .position(|&(left, right)| left <= x0 && x1 <= right)?;
-        if previous_row_column == Some(index) {
-            return None;
-        }
-        previous_row_column = Some(index);
     }
     let single_column_continuation =
         soft_leading && row_columns.len() == 1 && merged.len() == band.len();
@@ -302,16 +299,22 @@ fn keeps_corridors(
             return None;
         }
         let before = band[position + 1].0 - band[position].1;
-        let after = merged[pair[1]].0 - merged[pair[0]].1;
-        if after < MIN_TABLE_GUTTER_PT {
-            return None;
-        }
-        if !single_column_continuation && after < before * CORRIDOR_RETAIN_SHARE {
-            return None;
+        if !single_column_continuation {
+            let min_retain = before * CORRIDOR_RETAIN_SHARE;
+            for corridor in merged[pair[0]..=pair[1]].windows(2) {
+                debug_assert!(
+                    corridor[1].0 - corridor[0].1 >= MIN_TABLE_GUTTER_PT,
+                    "merge_columns bridges every gap narrower than MIN_TABLE_GUTTER_PT"
+                );
+                if corridor[1].0 - corridor[0].1 < min_retain {
+                    return None;
+                }
+            }
         }
     }
     Some(merged)
 }
+
 /// The merged coarse columns of a run of rows: the schema of a block whose rows
 /// run across the content width. Stop at the first union over the column cap so
 /// the running merge stays bounded even when the whole run will be refused.

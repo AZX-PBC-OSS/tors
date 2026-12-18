@@ -1755,7 +1755,7 @@ def _bare_bearer_shaped_value(
     if head is None:
         return None
     start = head.end()
-    if text.startswith("-----BEGIN ", start):
+    if _is_pem_private_key_header_at(text, start):
         return None
     run = _BARE_BEARER_TOKEN_RE.match(text, start)
     if run is None:
@@ -1935,7 +1935,7 @@ def _auth_headers_value(text: str, pos: int) -> tuple[int, int] | None:
     ):
         return None
     start, end = m.span("value")
-    if text.startswith("-----BEGIN ", start):
+    if _is_pem_private_key_header_at(text, start):
         return None
     if (
         m.group("named") is not None
@@ -2022,23 +2022,23 @@ _API_KEY_HEADER_NAMES: tuple[str, ...] = (
     "api_key",
 )
 
-#: Lowercased colon-delimited header/key anchors owned by this module that a
-#: bare strict value stops before so it never overwrites a following header
-#: anchor and re-exposes its credential.
-_STRICT_COLON_ANCHORS: frozenset[str] = frozenset(
-    _ascii_lower(name)
-    for name in (
-        _AUTH_HEADER_NAMES
-        + _COOKIE_HEADER_NAMES
-        + _API_KEY_HEADER_NAMES
-        + _OAUTH_KEY_NAMES
-    )
+#: Lowercased anchor name sets owned by this module, split by owner predicate:
+#: header names (`AUTH_HEADER_NAMES` + `API_KEY_HEADER_NAMES`) always fail
+#: closed on non-empty values, while cookie headers and OAuth keys require
+#: their owning lane's value-start acceptance predicate.
+_STRICT_HEADER_ANCHORS: frozenset[str] = frozenset(
+    _ascii_lower(name) for name in (_AUTH_HEADER_NAMES + _API_KEY_HEADER_NAMES)
 )
-_STRICT_EQ_ANCHORS: frozenset[str] = frozenset(
-    _ascii_lower(name)
-    for name in (_AUTH_HEADER_NAMES + _API_KEY_HEADER_NAMES + _OAUTH_KEY_NAMES)
+_STRICT_COOKIE_HEADER_NAMES: frozenset[str] = frozenset(
+    _ascii_lower(name) for name in _COOKIE_HEADER_NAMES
 )
-_MAX_STRICT_ANCHOR_LEN: int = max(len(name) for name in _STRICT_COLON_ANCHORS)
+_STRICT_OAUTH_KEY_NAMES: frozenset[str] = frozenset(
+    _ascii_lower(name) for name in _OAUTH_KEY_NAMES
+)
+_MAX_STRICT_ANCHOR_LEN: int = max(
+    len(name)
+    for name in (_STRICT_HEADER_ANCHORS | _STRICT_COOKIE_HEADER_NAMES | _STRICT_OAUTH_KEY_NAMES)
+)
 
 #: The record boundaries a preserved (`***` or correlation token) value keeps.
 _STRICT_VALUE_BOUNDARY: frozenset[str] = frozenset("&,;)]}>")
@@ -2408,7 +2408,7 @@ def _known_scheme_credential(
     to its closer. A header with no value is not a mask."""
     kind, quote = frame
     start = _skip_hspace(text, scheme_end)
-    if start >= len(text) or text[start] in "\r\n" or text.startswith("-----BEGIN ", start):
+    if start >= len(text) or text[start] in "\r\n" or _is_pem_private_key_header_at(text, start):
         return None
     if kind == "bare":
         stop_at_amp = quote == "="
@@ -3158,7 +3158,7 @@ def _strict_opaque_value(
     kind, quote = frame
     if kind == "bare":
         return _strict_comma_ows_list_value(text, value_start, quote == "=")
-    if text.startswith("-----BEGIN ", value_start):
+    if _is_pem_private_key_header_at(text, value_start):
         return None
     end = _auth_value_frame_end(text, value_start, kind, quote)
     if not text[value_start:end].strip():
@@ -3391,6 +3391,7 @@ def _strict_value_end_scan(
         return start + 3
     n = len(text)
     i = start
+    open_quote: str | None = None
     while i < n:
         ch = text[i]
         if ch in "\r\n":
@@ -3403,14 +3404,26 @@ def _strict_value_end_scan(
                     continue
             return i
         if ch in "\"'":
-            if (
-                comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST
-                and not _is_strict_outer_quote_closer(text, i + 1, query_field)
-            ):
-                i += 1
-                if _is_strict_anchor_at(text, i):
-                    return i
-                continue
+            if comma_mode == _STRICT_COMMA_OWS_LIST:
+                if open_quote == ch:
+                    open_quote = None
+                    i += 1
+                    if _is_strict_anchor_at(text, i):
+                        return i
+                    continue
+                if not _is_strict_outer_quote_closer(text, i + 1, query_field):
+                    if open_quote is None:
+                        open_quote = ch
+                    i += 1
+                    if _is_strict_anchor_at(text, i):
+                        return i
+                    continue
+            elif comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST:
+                if not _is_strict_outer_quote_closer(text, i + 1, query_field):
+                    i += 1
+                    if _is_strict_anchor_at(text, i):
+                        return i
+                    continue
             return i
         if ch in ",;":
             if ch == "," and comma_mode != _STRICT_COMMA_RECORD_TAIL:
@@ -3594,11 +3607,90 @@ def _is_glued_eq_padding_before_hspace(text: str, pos: int) -> bool:
     return not first.isspace()
 
 
+def _is_pem_private_key_header_at(text: str, pos: int) -> bool:
+    head = "-----BEGIN "
+    return (
+        text.startswith(head, pos)
+        and _secret_pem_label_at(text, pos + len(head)) is not None
+    )
+
+
+def _is_cookie_header_anchor_at(text: str, colon: int) -> bool:
+    n = len(text)
+    after_colon = _skip_hspace(text, colon + 1)
+    qf = _quote_frame_at(text, after_colon)
+    if qf is None:
+        quote_frame: _QuoteFrame | None = None
+        value_start = after_colon
+    else:
+        quote_frame, qlen = qf
+        value_start = after_colon + qlen
+    eq = value_start
+    while eq < n and text[eq] in _COOKIE_NAME_CHARS:
+        eq += 1
+    if eq > value_start and eq < n and text[eq] == "=":
+        return True
+    if text.startswith("***", value_start):
+        end = value_start + 3
+        if quote_frame is not None:
+            is_escaped, q = quote_frame
+            if is_escaped:
+                return end + 1 < n and text[end] == "\\" and text[end + 1] == q
+            return end < n and text[end] == q
+        if end >= n or text[end] in "\r\n":
+            return True
+        if text[end] == "\\" and end + 1 < n and text[end + 1] in ("n", "r", '"', "'"):
+            return True
+        if text[end] in "\"'" and _is_strict_value_boundary(text, end + 1):
+            return True
+    return False
+
+
+def _is_oauth_value_char(c: str) -> bool:
+    return not (c.isspace() or c in ",;&\"'\\")
+
+
+def _escaped_quote_is_closing(text: str, after: int) -> bool:
+    if after >= len(text):
+        return True
+    c = text[after]
+    return c.isspace() or c in ",;&\"'"
+
+
+def _is_oauth_anchor_at(text: str, delim: int) -> bool:
+    value = _skip_hspace(text, delim + 1)
+    qf = _quote_frame_at(text, value)
+    if qf is None:
+        frame = "unquoted"
+        i = value
+    else:
+        (is_escaped, _quote), qlen = qf
+        frame = "escaped" if is_escaped else "quoted"
+        i = value + qlen
+    if i >= len(text):
+        return False
+    c = text[i]
+    if c == "\\":
+        if i + 1 >= len(text):
+            return False
+        nxt = text[i + 1]
+        if nxt in "\"'":
+            if frame == "unquoted":
+                return False
+            if frame == "escaped":
+                return (
+                    not _escaped_quote_is_closing(text, i + 2)
+                    and text[i + 2 : i + 3] not in ("}", "]", ")")
+                )
+        return True
+    return _is_oauth_value_char(c)
+
+
 def _is_strict_anchor_at(text: str, pos: int) -> bool:
     n = len(text)
     if pos >= n:
         return False
-    if text.startswith("-----BEGIN ", pos):
+    if _is_pem_private_key_header_at(text, pos):
         return True
     if not _is_ascii_alnum(text[pos]):
         return False
@@ -3613,34 +3705,26 @@ def _is_strict_anchor_at(text: str, pos: int) -> bool:
     if after >= n:
         return False
     if text[after] == ":":
-        return name in _STRICT_COLON_ANCHORS
+        return (
+            name in _STRICT_HEADER_ANCHORS
+            or (name in _STRICT_COOKIE_HEADER_NAMES and _is_cookie_header_anchor_at(text, after))
+            or (name in _STRICT_OAUTH_KEY_NAMES and _is_oauth_anchor_at(text, after))
+        )
     if text[after] == "=":
-        return name in _STRICT_EQ_ANCHORS
+        return name in _STRICT_HEADER_ANCHORS or (
+            name in _STRICT_OAUTH_KEY_NAMES and _is_oauth_anchor_at(text, after)
+        )
     return False
 
 
 def _is_strict_field_start(text: str, i: int) -> bool:
-    """Whether the horizontal-whitespace run at `i` opens a following `name =`
-    field, a colon-delimited header/key anchor owned by this module, or a PEM
-    `-----BEGIN ` block header."""
+    """Whether the horizontal-whitespace run at `i` opens a following
+    owner-valid header/key anchor, PEM private-key header, or nonempty
+    `name = value` field."""
     name_start = _skip_hspace(text, i)
-    if text.startswith("-----BEGIN ", name_start):
-        return True
-    parsed = _strict_field_name_and_after(text, name_start)
-    if parsed is None:
-        return False
-    name, after = parsed
-    if after >= len(text):
-        return False
-    if text[after] == "=":
-        # An empty recognized anchor (`x-api-key=`) still terminates the
-        # preceding value, while an empty padded token is credential content.
-        return _ascii_lower(name) in _STRICT_EQ_ANCHORS or _is_strict_nonempty_eq_field_at(
-            text, name_start
-        )
-    if text[after] == ":":
-        return _ascii_lower(name) in _STRICT_COLON_ANCHORS
-    return False
+    return _is_strict_anchor_at(text, name_start) or _is_strict_nonempty_eq_field_at(
+        text, name_start
+    )
 
 
 def _api_key_headers_spans(text: str) -> list[tuple[int, int]]:
