@@ -396,8 +396,8 @@ When reporting, include:
    `/First`/`/Next` cycles and shared items, name-tree cycles and shared
    name-tree nodes, AcroForm `/Kids` cycles and shared field/widget nodes, and
    indirect-reference cycles all raise `ValueError` instead of looping or
-   expanding. `/Dest` wins over `/A`, only local `/GoTo` and `/URI` actions
-   resolve, remote `/GoToR` and other actions never map to a local page, and
+   expanding. `/Dest` wins over `/A`, only local `/GoTo` actions and `/URI`
+   actions resolve, remote `/GoToR` and other actions never map to a local page, and
    named-destination keys match as raw bytes rather than lossy decoded text.
    `/AcroForm /XFA` XML is never parsed and orphan page widgets not linked from
    `/AcroForm /Fields` are not synthesized; only AcroForm terminal fields and

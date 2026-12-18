@@ -2112,13 +2112,14 @@ impl PdfFormField {
         self.inner.required()
     }
 
-    /// The first widget's page index, or `None` when headless.
+    /// The first widget's page index, or `None` when headless or unplaced.
     #[getter]
     fn page_index(&self) -> Option<usize> {
         self.inner.page_index()
     }
 
-    /// The first widget's render-space box, or `None` when headless.
+    /// The first widget's render-space box, or `None` when headless, unplaced,
+    /// or without a valid box.
     #[getter]
     fn bbox(&self) -> Option<(f32, f32, f32, f32)> {
         self.inner.bbox()
@@ -8453,7 +8454,7 @@ pub fn pdf_link_uris(
 /// 0-based `level` and `parent` preorder index (`parent` is `None` exactly
 /// when `level == 0`, otherwise strictly less than its own index), the
 /// resolved physical `page_index` (or `None` when absent, dangling, or
-/// non-local), and `uri` for a local `/A << /S /URI /URI (...) >>` action
+/// non-local), and `uri` for an `/A << /S /URI /URI (...) >>` action
 /// only. `/Dest` takes precedence over `/A`; remote `/GoToR` and other
 /// actions never map to a local page. Named destinations resolve through a
 /// lazy single-pass index over `/Dests` and `/Names -> /Dests` preserving

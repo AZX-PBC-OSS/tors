@@ -3596,6 +3596,109 @@ class TestDocumentsPdfInspectionScaling:
             label="the form field and widget scaling pin",
         )
 
+    @pytest.mark.timing
+    def test_pdf_outline_shared_action_and_title_stay_near_linear(self) -> None:
+        """Bookmarks referencing a shared action dictionary and a shared large
+        title object must not deep-clone those targets per bookmark.
+
+        Both the bookmark count and the shared dictionary/array sizes grow 4x
+        (1,000 items / 500 entries -> 4,000 items / 2,000 entries). Cloning the
+        shared target on every indirect resolution costs O(items x target_size)
+        (~16x over a 4x step); request-scoped Arc sharing stays O(items + size).
+        """
+        import tors.documents as documents
+        from documents import pdf_from_objects
+
+        def build(item_count: int, entry_count: int) -> bytes:
+            first_id = 5
+            action_id = first_id + item_count
+            title_id = action_id + 1
+            objects: list[bytes] = [
+                b"<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+                b"<< /Type /Outlines /First 5 0 R >>",
+            ]
+            for index in range(item_count):
+                oid = first_id + index
+                nxt = f" /Next {oid + 1} 0 R" if index + 1 < item_count else ""
+                title_entry = f"{title_id} 0 R" if index % 2 == 0 else f"(B{index})"
+                objects.append(
+                    f"<< /Title {title_entry} /A {action_id} 0 R{nxt} >>".encode("ascii")
+                )
+            extra = " ".join(f"/K{k} ({'x' * 32})" for k in range(entry_count))
+            objects.append(
+                f"<< /S /URI /URI (https://example.com/) {extra} >>".encode("ascii")
+            )
+            title_array = " ".join("0" for _ in range(entry_count))
+            objects.append(f"[{title_array}]".encode("ascii"))
+            return pdf_from_objects(objects)
+
+        small_pdf = build(1_000, 500)
+        large_pdf = build(4_000, 2_000)
+        for raw, expected_count in ((small_pdf, 1_000), (large_pdf, 4_000)):
+            items = documents.pdf_outlines(data=raw)
+            assert len(items) == expected_count
+            assert items[0].title == ""
+            assert items[1].title == "B1"
+            assert all(item.uri == "https://example.com/" for item in items)
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_outlines(data=small_pdf),
+            lambda: documents.pdf_outlines(data=large_pdf),
+            factor=4,
+            label="the shared outline action and title scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_pdf_form_shared_appearance_stays_near_linear(self) -> None:
+        """Widgets referencing one large shared `/AP` dictionary must not
+        deep-clone that dictionary per widget.
+
+        Both the widget count and the shared `/AP` payload grow 4x (2,000
+        widgets / 400 KB -> 8,000 widgets / 1.6 MB). Cloning `/AP` on every
+        widget resolution costs O(widgets x payload_size); request-scoped Arc
+        sharing stays O(widgets + payload_size).
+        """
+        import tors.documents as documents
+        from documents import pdf_from_objects
+
+        def build(widget_count: int, junk_size: int) -> bytes:
+            first_widget = 6
+            ap_id = first_widget + widget_count
+            kids = " ".join(f"{first_widget + i} 0 R" for i in range(widget_count))
+            objects: list[bytes] = [
+                b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+                b"<< /Fields [5 0 R] >>",
+                f"<< /T (f) /FT /Btn /Kids [{kids}] >>".encode("ascii"),
+            ]
+            objects.extend(
+                f"<< /Rect [0 0 10 10] /P 3 0 R /AP {ap_id} 0 R >>".encode("ascii")
+                for _ in range(widget_count)
+            )
+            junk = "x" * junk_size
+            objects.append(f"<< /N << /Off null /Yes null >> /Junk ({junk}) >>".encode("ascii"))
+            return pdf_from_objects(objects)
+
+        small_pdf = build(2_000, 400_000)
+        large_pdf = build(8_000, 1_600_000)
+        for raw, expected_widgets in ((small_pdf, 2_000), (large_pdf, 8_000)):
+            (field,) = documents.pdf_form_fields(data=raw)
+            assert len(field.widgets) == expected_widgets
+            assert all(
+                widget.page_index == 0 and widget.on_state == "Yes"
+                for widget in field.widgets
+            )
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_form_fields(data=small_pdf),
+            lambda: documents.pdf_form_fields(data=large_pdf),
+            factor=4,
+            label="the shared form appearance scaling pin",
+        )
+
 
 # The scaling fixtures below lay their content out on a page of FIXED extent and
 # grow it downwards (or, for the rotated page, rightwards). Growing the page with

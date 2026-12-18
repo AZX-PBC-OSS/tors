@@ -789,7 +789,7 @@ def pdf_outlines(
     one GIL-free pass (the full contract is the native function's docstring).
     Each item carries decoded ``title`` (``""`` when absent), 0-based
     ``level`` and ``parent``, resolved physical ``page_index`` (``None`` when
-    absent, dangling, or non-local), and ``uri`` for a local URI action only.
+    absent, dangling, or non-local), and ``uri`` for a URI action only.
     ``password=`` unlocks an encrypted PDF (without it a locked PDF raises a
     plain ``ValueError`` with ``.kind == "encrypted"``; a wrong password
     raises one without ``.kind``). ``backend=`` is ``"auto"``/``"oxide"``

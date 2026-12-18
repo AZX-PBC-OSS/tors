@@ -18,8 +18,9 @@ use pdf_oxide::object::{Object, ObjectRef};
 
 use crate::pdf_impl::{PdfError, RenderFrame};
 use crate::pdf_object_graph::{
-    PageIndex, TraversalBudget, decode_pdf_text_string, resolve_indirect, resolve_indirect_owned,
-    resolve_indirect_with_visited_owned_and_chain,
+    GraphCache, PageIndex, ResolvedObject, TraversalBudget, decode_pdf_text_string,
+    resolve_indirect, resolve_indirect_owned, resolve_ref_with_visited_and_chain,
+    resolve_unique_ref_owned_and_chain,
 };
 
 /// The kind of an AcroForm terminal field.
@@ -106,12 +107,14 @@ impl PdfFormField {
         self.flags & 2 != 0
     }
 
-    /// The first widget's resolved page index, or `None` when headless.
+    /// The first widget's resolved page index, or `None` when headless or
+    /// unplaced.
     pub fn page_index(&self) -> Option<usize> {
         self.widgets.first().and_then(|widget| widget.page_index)
     }
 
-    /// The first widget's render-space box, or `None` when headless.
+    /// The first widget's render-space box, or `None` when headless, unplaced,
+    /// or without a valid box.
     pub fn bbox(&self) -> Option<(f32, f32, f32, f32)> {
         self.widgets.first().and_then(|widget| widget.bbox)
     }
@@ -156,9 +159,26 @@ struct RawField {
     widgets: Vec<RawWidget>,
 }
 
-/// Request-scoped terminal identities for indirect chains already resolved.
-/// The node budget bounds the total retained chain length.
-type ReferenceChainCache = HashMap<ObjectRef, Option<Vec<ObjectRef>>>;
+/// Field dictionaries that carry any terminal-field or hierarchy key cannot be
+/// collapsed into a bare visual widget of their parent: even without `/T`, a
+/// merged field+widget child may override `/FT`, `/V`, `/Ff`, `/Opt`, or `/TU`.
+fn has_terminal_field_key(dict: &HashMap<String, Object>) -> bool {
+    dict.contains_key("T")
+        || dict.contains_key("Kids")
+        || dict.contains_key("FT")
+        || dict.contains_key("V")
+        || dict.contains_key("Ff")
+        || dict.contains_key("Opt")
+        || dict.contains_key("TU")
+}
+
+fn has_widget_key(dict: &HashMap<String, Object>) -> bool {
+    dict.contains_key("Rect")
+        || dict.contains_key("P")
+        || dict.contains_key("AS")
+        || dict.contains_key("AP")
+        || dict.contains_key("Subtype")
+}
 
 /// Extract the document's AcroForm terminal fields in document preorder.
 ///
@@ -173,6 +193,7 @@ pub(crate) fn extract_form_fields(
     expected_page_count: usize,
 ) -> Result<Vec<PdfFormField>, PdfError> {
     let mut budget = TraversalBudget::new();
+    let mut cache = GraphCache::new();
     let catalog = doc.catalog()?;
     let mut catalog_dict = match catalog {
         Object::Dictionary(dict) | Object::Stream { dict, .. } => dict,
@@ -185,7 +206,8 @@ pub(crate) fn extract_form_fields(
     let Some(acroform_entry) = catalog_dict.remove("AcroForm") else {
         return Ok(Vec::new());
     };
-    let Some(acroform_obj) = resolve_indirect_owned(doc, acroform_entry, &mut budget)? else {
+    let Some(acroform_obj) = resolve_indirect_owned(doc, acroform_entry, &mut budget, &mut cache)?
+    else {
         return Ok(Vec::new());
     };
     let Object::Dictionary(mut acroform_dict) = acroform_obj else {
@@ -196,7 +218,8 @@ pub(crate) fn extract_form_fields(
     let Some(fields_entry) = acroform_dict.remove("Fields") else {
         return Ok(Vec::new());
     };
-    let Some(fields_obj) = resolve_indirect_owned(doc, fields_entry, &mut budget)? else {
+    let Some(fields_obj) = resolve_indirect_owned(doc, fields_entry, &mut budget, &mut cache)?
+    else {
         return Ok(Vec::new());
     };
     let Object::Array(root_fields) = fields_obj else {
@@ -206,6 +229,7 @@ pub(crate) fn extract_form_fields(
     };
 
     let mut visited: HashSet<ObjectRef> = HashSet::new();
+    let mut visited_kids: HashSet<ObjectRef> = HashSet::new();
     budget.ensure_node_budget(root_fields.len())?;
     let mut roots: Vec<PendingField> = Vec::with_capacity(root_fields.len());
     for entry in root_fields {
@@ -213,7 +237,7 @@ pub(crate) fn extract_form_fields(
             budget.charge_node()?;
             continue;
         }
-        if let Some(node) = resolve_field_node(doc, entry, &mut budget, &mut visited)? {
+        if let Some(node) = resolve_field_node(doc, entry, &mut budget, &mut cache, &mut visited)? {
             budget.charge_node()?;
             roots.push(PendingField {
                 dict: node.dict,
@@ -228,7 +252,6 @@ pub(crate) fn extract_form_fields(
     }
     let mut stack: Vec<PendingField> = roots.into_iter().rev().collect();
     let mut fields: Vec<RawField> = Vec::new();
-    let mut reference_chains = ReferenceChainCache::new();
 
     while let Some(pending) = stack.pop() {
         TraversalBudget::check_depth(pending.depth)?;
@@ -242,15 +265,20 @@ pub(crate) fn extract_form_fields(
             depth,
         } = pending;
 
-        let local_title = match resolved_key(doc, &dict, "T", &mut budget)? {
-            Some(Object::String(bytes)) => Some(decode_pdf_text_string(&bytes, &mut budget)?),
-            _ => None,
+        let local_title = match resolved_key(doc, &dict, "T", &mut budget, &mut cache)? {
+            Some(resolved) => match &*resolved {
+                Object::String(bytes) => Some(decode_pdf_text_string(bytes, &mut budget)?),
+                _ => None,
+            },
+            None => None,
         };
         let full_name = compose_name(parent_name, local_title, &mut budget)?;
 
-        let local_ft = match resolved_key(doc, &dict, "FT", &mut budget)? {
-            Some(Object::Name(name)) => Some(Arc::<str>::from(name)),
-            Some(_) => Some(Arc::from("")),
+        let local_ft = match resolved_key(doc, &dict, "FT", &mut budget, &mut cache)? {
+            Some(resolved) => match &*resolved {
+                Object::Name(name) => Some(Arc::<str>::from(name.as_str())),
+                _ => Some(Arc::from("")),
+            },
             None => None,
         };
         let effective_ft = if dict.contains_key("FT") {
@@ -259,27 +287,32 @@ pub(crate) fn extract_form_fields(
             inherited_ft
         };
 
-        let local_ff = match resolved_key(doc, &dict, "Ff", &mut budget)? {
-            Some(Object::Integer(value)) => {
-                if value < 0 || value > i64::from(u32::MAX) {
-                    return Err(PdfError::InvalidPdf(format!(
-                        "malformed PDF: form field /Ff value {value} is outside the \
-                         unsigned 32-bit range"
-                    )));
+        let local_ff = match resolved_key(doc, &dict, "Ff", &mut budget, &mut cache)? {
+            Some(resolved) => match &*resolved {
+                Object::Integer(value) => {
+                    if *value < 0 || *value > i64::from(u32::MAX) {
+                        return Err(PdfError::InvalidPdf(format!(
+                            "malformed PDF: form field /Ff value {value} is outside the \
+                             unsigned 32-bit range"
+                        )));
+                    }
+                    Some(*value as u32)
                 }
-                Some(value as u32)
-            }
-            // A present `/Ff` that is not an in-range integer is malformed:
-            // never let an invalid flags value masquerade as absent (0).
-            // Some junk values, including integers beyond `i64`, reach here as
-            // another object type through the engine's lenient recovery (for
-            // example as a `/Name`), so every non-integer type must fail.
-            Some(Object::Null) | None => None,
-            Some(_) => {
-                return Err(PdfError::InvalidPdf(
-                    "malformed PDF: form field /Ff value is not an unsigned 32-bit integer".into(),
-                ));
-            }
+                // A present `/Ff` that is not an in-range integer (or `null`,
+                // which `resolve_indirect` already maps to `None`) is
+                // malformed: never let an invalid flags value masquerade as
+                // absent (0). Some junk values, including integers beyond
+                // `i64`, reach here as another object type through the
+                // engine's lenient recovery (for example as a `/Name`), so
+                // every non-integer type must fail.
+                _ => {
+                    return Err(PdfError::InvalidPdf(
+                        "malformed PDF: form field /Ff value is not an unsigned 32-bit integer"
+                            .into(),
+                    ));
+                }
+            },
+            None => None,
         };
         let effective_ff = if dict.contains_key("Ff") {
             local_ff
@@ -288,10 +321,23 @@ pub(crate) fn extract_form_fields(
         }
         .unwrap_or(0);
 
-        let effective_v = match dict.remove("V") {
-            Some(entry) => Some(Arc::new(
-                resolve_indirect_owned(doc, entry, &mut budget)?.unwrap_or(Object::Null),
-            )),
+        let local_v = dict.remove("V");
+        let has_local_v = local_v.is_some();
+        let effective_v = match local_v {
+            Some(Object::Reference(reference)) => {
+                let mut seen = HashSet::new();
+                let resolved = resolve_ref_with_visited_and_chain(
+                    doc,
+                    reference,
+                    &mut budget,
+                    &mut cache,
+                    &mut seen,
+                )?
+                .map(|(object, _)| object);
+                Some(resolved.unwrap_or_else(|| Arc::new(Object::Null)))
+            }
+            Some(Object::Null) => Some(Arc::new(Object::Null)),
+            Some(other) => Some(Arc::new(other)),
             None => inherited_v,
         };
 
@@ -300,83 +346,110 @@ pub(crate) fn extract_form_fields(
         let mut field_kids: Vec<PendingField> = Vec::new();
         let mut pure_widgets: Vec<WidgetSource> = Vec::new();
         if let Some(kids_entry) = dict.remove("Kids") {
-            match resolve_indirect_owned(doc, kids_entry, &mut budget)? {
-                None => {}
-                Some(Object::Array(kids)) => {
-                    budget.ensure_node_budget(kids.len())?;
-                    for kid in kids {
-                        if kid.is_null() {
-                            budget.charge_node()?;
-                            continue;
-                        }
-                        let Some(node) = resolve_field_node(doc, kid, &mut budget, &mut visited)?
-                        else {
-                            continue;
-                        };
-                        let anonymous_junk = !node.dict.contains_key("T")
-                            && !node.dict.contains_key("FT")
-                            && !node.dict.contains_key("Rect")
-                            && !node.dict.contains_key("Kids")
-                            && !node.dict.contains_key("P")
-                            && !node.dict.contains_key("AS")
-                            && !node.dict.contains_key("AP")
-                            && !node.dict.contains_key("Subtype");
-                        // Charge every examined child dictionary, including
-                        // junk and pure-widget children.
-                        budget.charge_node()?;
-                        if anonymous_junk {
-                            continue;
-                        }
-                        let pure_widget =
-                            !node.dict.contains_key("T") && !node.dict.contains_key("Kids");
-                        if pure_widget {
-                            TraversalBudget::check_depth(depth.saturating_add(1))?;
-                            pure_widgets.push(WidgetSource {
-                                identities: node.identities,
-                                dict: node.dict,
-                            });
-                        } else {
-                            let child_parent_name = match &full_name {
-                                Some(name) => {
-                                    budget.charge_text_bytes(name.len())?;
-                                    Some(name.clone())
+            let resolved_kids = match kids_entry {
+                Object::Reference(reference) => {
+                    match resolve_unique_ref_owned_and_chain(
+                        doc,
+                        reference,
+                        &mut budget,
+                        &mut cache,
+                        &mut visited_kids,
+                    )? {
+                        Some((Object::Array(kids), chain)) => {
+                            if kids.is_empty() {
+                                for ref_in_chain in chain {
+                                    visited_kids.remove(&ref_in_chain);
                                 }
-                                None => None,
-                            };
-                            field_kids.push(PendingField {
-                                dict: node.dict,
-                                identities: node.identities,
-                                inherited_ft: effective_ft.as_ref().map(Arc::clone),
-                                inherited_ff: Some(effective_ff),
-                                inherited_v: effective_v.as_ref().map(Arc::clone),
-                                parent_name: child_parent_name,
-                                depth: depth.saturating_add(1),
-                            });
+                            }
+                            Some(kids)
                         }
+                        Some(_) => {
+                            return Err(PdfError::InvalidPdf(
+                                "malformed PDF: form field /Kids is not an array".into(),
+                            ));
+                        }
+                        None => None,
                     }
                 }
-                Some(_) => {
+                Object::Null => None,
+                Object::Array(kids) => Some(kids),
+                _ => {
                     return Err(PdfError::InvalidPdf(
                         "malformed PDF: form field /Kids is not an array".into(),
                     ));
                 }
+            };
+            if let Some(kids) = resolved_kids {
+                budget.ensure_node_budget(kids.len())?;
+                for kid in kids {
+                    if kid.is_null() {
+                        budget.charge_node()?;
+                        continue;
+                    }
+                    let Some(node) =
+                        resolve_field_node(doc, kid, &mut budget, &mut cache, &mut visited)?
+                    else {
+                        continue;
+                    };
+                    let has_field_key = has_terminal_field_key(&node.dict);
+                    let anonymous_junk = !has_field_key && !has_widget_key(&node.dict);
+                    // Charge every examined child dictionary, including
+                    // junk and pure-widget children.
+                    budget.charge_node()?;
+                    if anonymous_junk {
+                        continue;
+                    }
+                    let pure_widget = !has_field_key;
+                    if pure_widget {
+                        TraversalBudget::check_depth(depth.saturating_add(1))?;
+                        pure_widgets.push(WidgetSource {
+                            identities: node.identities,
+                            dict: node.dict,
+                        });
+                    } else {
+                        let child_parent_name = match &full_name {
+                            Some(name) => {
+                                budget.charge_text_bytes(name.len())?;
+                                Some(name.clone())
+                            }
+                            None => None,
+                        };
+                        field_kids.push(PendingField {
+                            dict: node.dict,
+                            identities: node.identities,
+                            inherited_ft: effective_ft.as_ref().map(Arc::clone),
+                            inherited_ff: Some(effective_ff),
+                            inherited_v: effective_v.as_ref().map(Arc::clone),
+                            parent_name: child_parent_name,
+                            depth: depth.saturating_add(1),
+                        });
+                    }
+                }
             }
         }
         let has_field_kids = !field_kids.is_empty();
-        let has_local_identity =
-            dict.contains_key("T") || dict.contains_key("FT") || dict.contains_key("Rect");
         let has_rect = dict.contains_key("Rect");
+        let has_local_identity = has_rect
+            || has_local_v
+            || dict.contains_key("T")
+            || dict.contains_key("FT")
+            || dict.contains_key("Ff")
+            || dict.contains_key("Opt")
+            || dict.contains_key("TU");
         let emit_self =
             has_rect || !pure_widgets.is_empty() || (!has_field_kids && has_local_identity);
 
         if emit_self {
-            let tooltip = match resolved_key(doc, &dict, "TU", &mut budget)? {
-                Some(Object::String(bytes)) => Some(decode_pdf_text_string(&bytes, &mut budget)?),
-                _ => None,
+            let tooltip = match resolved_key(doc, &dict, "TU", &mut budget, &mut cache)? {
+                Some(resolved) => match &*resolved {
+                    Object::String(bytes) => Some(decode_pdf_text_string(bytes, &mut budget)?),
+                    _ => None,
+                },
+                None => None,
             };
             let options = if matches!(field_type, FormFieldType::ComboBox | FormFieldType::ListBox)
             {
-                local_choice_options(doc, &dict, &mut budget)?
+                local_choice_options(doc, &dict, &mut budget, &mut cache)?
             } else {
                 Vec::new()
             };
@@ -391,7 +464,7 @@ pub(crate) fn extract_form_fields(
                     &dict,
                     identities,
                     &mut budget,
-                    &mut reference_chains,
+                    &mut cache,
                 )?);
             }
             for source in pure_widgets {
@@ -400,7 +473,7 @@ pub(crate) fn extract_form_fields(
                     &source.dict,
                     source.identities,
                     &mut budget,
-                    &mut reference_chains,
+                    &mut cache,
                 )?);
             }
             let value = compute_field_value(
@@ -409,6 +482,7 @@ pub(crate) fn extract_form_fields(
                 effective_v.as_deref(),
                 &raw_widgets,
                 &mut budget,
+                &mut cache,
             )?;
             fields.push(RawField {
                 name: full_name,
@@ -426,13 +500,7 @@ pub(crate) fn extract_form_fields(
         }
     }
 
-    place_widgets(
-        doc,
-        fields,
-        expected_page_count,
-        &mut budget,
-        &mut reference_chains,
-    )
+    place_widgets(doc, fields, expected_page_count, &mut budget, &mut cache)
 }
 
 fn compose_name(
@@ -455,16 +523,17 @@ fn compose_name(
     }
 }
 
-fn resolved_key(
+fn resolved_key<'a>(
     doc: &PdfDocument,
-    dict: &HashMap<String, Object>,
+    dict: &'a HashMap<String, Object>,
     key: &str,
     budget: &mut TraversalBudget,
-) -> Result<Option<Object>, PdfError> {
+    cache: &mut GraphCache,
+) -> Result<Option<ResolvedObject<'a>>, PdfError> {
     let Some(entry) = dict.get(key) else {
         return Ok(None);
     };
-    resolve_indirect(doc, entry, budget)
+    resolve_indirect(doc, entry, budget, cache)
 }
 
 struct ResolvedFieldNode {
@@ -476,16 +545,13 @@ fn resolve_field_node(
     doc: &PdfDocument,
     object: Object,
     budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
     visited: &mut HashSet<ObjectRef>,
 ) -> Result<Option<ResolvedFieldNode>, PdfError> {
     match object {
         Object::Reference(reference) => {
-            let Some((resolved, identities)) = resolve_indirect_with_visited_owned_and_chain(
-                doc,
-                Object::Reference(reference),
-                budget,
-                visited,
-            )?
+            let Some((resolved, identities)) =
+                resolve_unique_ref_owned_and_chain(doc, reference, budget, cache, visited)?
             else {
                 return Ok(None);
             };
@@ -505,36 +571,6 @@ fn resolve_field_node(
         _ => Err(PdfError::InvalidPdf(
             "malformed PDF: form field entry is not a dictionary".into(),
         )),
-    }
-}
-
-/// Resolve one reference's complete identity chain once per request. Object
-/// loading returns an owned deep clone, so repeating this work for every alias
-/// to a large page or annotation would multiply traversal cost by the terminal
-/// object's size. Missing and null targets are cached as absent; malformed
-/// graphs still fail closed.
-fn resolve_reference_chain_cached<'a>(
-    doc: &PdfDocument,
-    cache: &'a mut ReferenceChainCache,
-    reference: ObjectRef,
-    budget: &mut TraversalBudget,
-) -> Result<Option<&'a [ObjectRef]>, PdfError> {
-    match cache.entry(reference) {
-        std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut().as_deref()),
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            let mut seen = HashSet::new();
-            let chain = match resolve_indirect_with_visited_owned_and_chain(
-                doc,
-                Object::Reference(reference),
-                budget,
-                &mut seen,
-            ) {
-                Ok(Some((_, chain))) => Some(chain),
-                Ok(None) | Err(PdfError::ObjectNotFound(_, _)) => None,
-                Err(error) => return Err(error),
-            };
-            Ok(entry.insert(chain).as_deref())
-        }
     }
 }
 
@@ -573,29 +609,30 @@ fn local_choice_options(
     doc: &PdfDocument,
     dict: &HashMap<String, Object>,
     budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
 ) -> Result<Vec<(String, String)>, PdfError> {
-    let Some(opt_obj) = resolved_key(doc, dict, "Opt", budget)? else {
+    let Some(opt_obj) = resolved_key(doc, dict, "Opt", budget, cache)? else {
         return Ok(Vec::new());
     };
-    let Object::Array(items) = opt_obj else {
+    let Object::Array(items) = &*opt_obj else {
         return Ok(Vec::new());
     };
     let mut options = Vec::new();
-    for item in items.iter() {
+    for item in items {
         budget.charge_node()?;
-        let Some(resolved) = resolve_indirect(doc, item, budget)? else {
+        let Some(resolved) = resolve_indirect(doc, item, budget, cache)? else {
             continue;
         };
-        match resolved {
+        match &*resolved {
             Object::String(bytes) => {
-                let value = decode_pdf_text_string(&bytes, budget)?;
+                let value = decode_pdf_text_string(bytes, budget)?;
                 // Both emitted strings retain the decoded text, so charge the
                 // clone as well as the decoded value.
                 budget.charge_text_bytes(value.len())?;
                 options.push((value.clone(), value));
             }
             Object::Name(name) => {
-                let value = retain_name(&name, budget)?;
+                let value = retain_name(name, budget)?;
                 budget.charge_text_bytes(value.len())?;
                 options.push((value.clone(), value));
             }
@@ -605,19 +642,21 @@ fn local_choice_options(
                 }
                 let export = pair
                     .first()
-                    .map(|item| resolve_indirect(doc, item, budget))
+                    .map(|item| resolve_indirect(doc, item, budget, cache))
                     .transpose()?
                     .flatten();
                 let display = pair
                     .get(1)
-                    .map(|item| resolve_indirect(doc, item, budget))
+                    .map(|item| resolve_indirect(doc, item, budget, cache))
                     .transpose()?
                     .flatten();
                 let export = export
+                    .as_deref()
                     .map(|value| decode_string_or_name(value, budget))
                     .transpose()?
                     .flatten();
                 let display = display
+                    .as_deref()
                     .map(|value| decode_string_or_name(value, budget))
                     .transpose()?
                     .flatten();
@@ -633,12 +672,12 @@ fn local_choice_options(
 
 /// Decode a string/name value; returns `Ok(None)` for other object types.
 fn decode_string_or_name(
-    value: Object,
+    value: &Object,
     budget: &mut TraversalBudget,
 ) -> Result<Option<String>, PdfError> {
     match value {
-        Object::String(bytes) => Ok(Some(decode_pdf_text_string(&bytes, budget)?)),
-        Object::Name(name) => Ok(Some(retain_name(&name, budget)?)),
+        Object::String(bytes) => Ok(Some(decode_pdf_text_string(bytes, budget)?)),
+        Object::Name(name) => Ok(Some(retain_name(name, budget)?)),
         _ => Ok(None),
     }
 }
@@ -649,16 +688,17 @@ fn decode_value_list(
     doc: &PdfDocument,
     items: &[Object],
     budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
 ) -> Result<Vec<String>, PdfError> {
     let mut out = Vec::new();
     for item in items {
         budget.charge_node()?;
-        let Some(resolved) = resolve_indirect(doc, item, budget)? else {
+        let Some(resolved) = resolve_indirect(doc, item, budget, cache)? else {
             continue;
         };
-        match resolved {
-            Object::String(bytes) => out.push(decode_pdf_text_string(&bytes, budget)?),
-            Object::Name(name) => out.push(retain_name(&name, budget)?),
+        match &*resolved {
+            Object::String(bytes) => out.push(decode_pdf_text_string(bytes, budget)?),
+            Object::Name(name) => out.push(retain_name(name, budget)?),
             _ => {}
         }
     }
@@ -670,26 +710,31 @@ fn process_widget(
     dict: &HashMap<String, Object>,
     identities: Vec<ObjectRef>,
     budget: &mut TraversalBudget,
-    reference_chains: &mut ReferenceChainCache,
+    cache: &mut GraphCache,
 ) -> Result<RawWidget, PdfError> {
-    let appearance_state = match resolved_key(doc, dict, "AS", budget)? {
-        Some(Object::Name(name)) => Some(retain_name(&name, budget)?),
-        _ => None,
+    let appearance_state = match resolved_key(doc, dict, "AS", budget, cache)? {
+        Some(resolved) => match &*resolved {
+            Object::Name(name) => Some(retain_name(name, budget)?),
+            _ => None,
+        },
+        None => None,
     };
     // Keep the terminal page reference, not the loaded page dictionary, so
     // an alias chain still produces the `(id, gen)` key `PageIndex` matches.
     let page_ref = match dict.get("P") {
         Some(Object::Reference(reference)) => {
-            resolve_reference_chain_cached(doc, reference_chains, *reference, budget)?
-                .and_then(|chain| chain.last().copied())
+            cache.resolve_terminal_ref(doc, *reference, budget)?
         }
         _ => None,
     };
-    let rect = match resolved_key(doc, dict, "Rect", budget)? {
-        Some(Object::Array(items)) => parse_rect(doc, &items, budget)?,
-        _ => None,
+    let rect = match resolved_key(doc, dict, "Rect", budget, cache)? {
+        Some(resolved) => match &*resolved {
+            Object::Array(items) => parse_rect(doc, items, budget, cache)?,
+            _ => None,
+        },
+        None => None,
     };
-    let on_state = derive_on_state(doc, dict, appearance_state.as_deref(), budget)?;
+    let on_state = derive_on_state(doc, dict, appearance_state.as_deref(), budget, cache)?;
     Ok(RawWidget {
         identities,
         page_ref,
@@ -705,18 +750,19 @@ fn parse_rect(
     doc: &PdfDocument,
     items: &[Object],
     budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
 ) -> Result<Option<(f32, f32, f32, f32)>, PdfError> {
     if items.len() != 4 {
         return Ok(None);
     }
     let mut values = [0.0f32; 4];
     for (slot, item) in values.iter_mut().zip(items) {
-        let Some(resolved) = resolve_indirect(doc, item, budget)? else {
+        let Some(resolved) = resolve_indirect(doc, item, budget, cache)? else {
             return Ok(None);
         };
-        let number = match resolved {
-            Object::Integer(value) => value as f64,
-            Object::Real(value) => value,
+        let number = match &*resolved {
+            Object::Integer(value) => *value as f64,
+            Object::Real(value) => *value,
             _ => return Ok(None),
         };
         if !number.is_finite() {
@@ -744,20 +790,21 @@ fn derive_on_state(
     dict: &HashMap<String, Object>,
     active_as: Option<&str>,
     budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
 ) -> Result<Option<String>, PdfError> {
-    let Some(ap_obj) = resolved_key(doc, dict, "AP", budget)? else {
+    let Some(ap_obj) = resolved_key(doc, dict, "AP", budget, cache)? else {
         return Ok(None);
     };
-    let Object::Dictionary(ap_dict) = ap_obj else {
+    let Object::Dictionary(ap_dict) = &*ap_obj else {
         return Ok(None);
     };
     let Some(n_entry) = ap_dict.get("N") else {
         return Ok(None);
     };
-    let Some(n_obj) = resolve_indirect(doc, n_entry, budget)? else {
+    let Some(n_obj) = resolve_indirect(doc, n_entry, budget, cache)? else {
         return Ok(None);
     };
-    let Object::Dictionary(states) = n_obj else {
+    let Object::Dictionary(states) = &*n_obj else {
         return Ok(None);
     };
 
@@ -794,6 +841,7 @@ fn compute_field_value(
     value: Option<&Object>,
     widgets: &[RawWidget],
     budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
 ) -> Result<FormFieldValue, PdfError> {
     match field_type {
         FormFieldType::Text => match value {
@@ -850,9 +898,9 @@ fn compute_field_value(
                 Ok(FormFieldValue::Text(decode_pdf_text_string(bytes, budget)?))
             }
             Some(Object::Name(name)) => Ok(FormFieldValue::Text(retain_name(name, budget)?)),
-            Some(Object::Array(items)) => {
-                Ok(FormFieldValue::List(decode_value_list(doc, items, budget)?))
-            }
+            Some(Object::Array(items)) => Ok(FormFieldValue::List(decode_value_list(
+                doc, items, budget, cache,
+            )?)),
             Some(_) => Ok(FormFieldValue::None),
         },
         FormFieldType::Signature => Ok(FormFieldValue::Bool(matches!(
@@ -865,9 +913,9 @@ fn compute_field_value(
             }
             Some(Object::Name(name)) => Ok(FormFieldValue::Text(retain_name(name, budget)?)),
             Some(Object::Boolean(flag)) => Ok(FormFieldValue::Bool(*flag)),
-            Some(Object::Array(items)) => {
-                Ok(FormFieldValue::List(decode_value_list(doc, items, budget)?))
-            }
+            Some(Object::Array(items)) => Ok(FormFieldValue::List(decode_value_list(
+                doc, items, budget, cache,
+            )?)),
             _ => Ok(FormFieldValue::None),
         },
     }
@@ -883,7 +931,7 @@ fn place_widgets(
     mut fields: Vec<RawField>,
     expected_page_count: usize,
     budget: &mut TraversalBudget,
-    reference_chains: &mut ReferenceChainCache,
+    cache: &mut GraphCache,
 ) -> Result<Vec<PdfFormField>, PdfError> {
     let mut page_index: Option<PageIndex> = None;
 
@@ -892,7 +940,8 @@ fn place_widgets(
             let Some(page_ref) = widget.page_ref else {
                 continue;
             };
-            let index = page_index_or_build(&mut page_index, doc, expected_page_count, budget)?;
+            let index =
+                page_index_or_build(&mut page_index, doc, expected_page_count, budget, cache)?;
             widget.page_index = index.page_of(page_ref);
         }
     }
@@ -909,9 +958,9 @@ fn place_widgets(
     }
 
     if !unresolved.is_empty() {
-        let index = page_index_or_build(&mut page_index, doc, expected_page_count, budget)?;
+        let index = page_index_or_build(&mut page_index, doc, expected_page_count, budget, cache)?;
         'pages: for (page_index_value, page_ref) in index.pages().iter().enumerate() {
-            let Ok(page_obj) = doc.load_object(*page_ref) else {
+            let Ok(page_obj) = cache.load_object(doc, *page_ref) else {
                 continue;
             };
             let Some(page_dict) = page_obj.as_dict() else {
@@ -920,7 +969,7 @@ fn place_widgets(
             let Some(annots_entry) = page_dict.get("Annots") else {
                 continue;
             };
-            let Some(annots_obj) = resolve_indirect(doc, annots_entry, budget)? else {
+            let Some(annots_obj) = resolve_indirect(doc, annots_entry, budget, cache)? else {
                 continue;
             };
             let Some(annots) = annots_obj.as_array() else {
@@ -933,13 +982,13 @@ fn place_widgets(
                 };
                 let mut matched = unresolved.remove(&reference);
                 if matched.is_none() {
-                    matched =
-                        resolve_reference_chain_cached(doc, reference_chains, reference, budget)?
-                            .and_then(|chain| {
-                                chain
-                                    .iter()
-                                    .find_map(|identity| unresolved.remove(identity))
-                            });
+                    matched = cache
+                        .resolve_reference_chain(doc, reference, budget)?
+                        .and_then(|chain| {
+                            chain
+                                .iter()
+                                .find_map(|identity| unresolved.remove(identity))
+                        });
                 }
                 if let Some((field_index, widget_index)) = matched {
                     // One match locates the widget; retire every alias so the
@@ -1005,9 +1054,10 @@ fn page_index_or_build<'a>(
     doc: &PdfDocument,
     expected_page_count: usize,
     budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
 ) -> Result<&'a PageIndex, PdfError> {
     if slot.is_none() {
-        *slot = Some(PageIndex::build(doc, expected_page_count, budget)?);
+        *slot = Some(PageIndex::build(doc, expected_page_count, budget, cache)?);
     }
     Ok(slot.as_ref().expect("page index was built above"))
 }
@@ -1350,5 +1400,79 @@ mod tests {
         );
         assert_eq!(fields[0].widgets[1].on_state.as_deref(), Some("Yes"));
         assert_eq!(fields[0].widgets[2].on_state.as_deref(), Some("Beta"));
+    }
+
+    #[test]
+    fn anonymous_merged_terminal_field_child_applies_local_overrides() {
+        let cases = [
+            (
+                b"<< /T (group) /FT /Tx /Kids [6 0 R] >>".as_slice(),
+                b"<< /V (child-value) /TU (tip) /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>"
+                    .as_slice(),
+                Some("group"),
+                FormFieldType::Text,
+                FormFieldValue::Text("child-value".into()),
+                0u32,
+                Some("tip"),
+                vec![],
+            ),
+            (
+                b"<< /T (group) /FT /Tx /Kids [6 0 R] >>".as_slice(),
+                b"<< /FT /Tx /Ff 1 /V (locked) /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>"
+                    .as_slice(),
+                Some("group"),
+                FormFieldType::Text,
+                FormFieldValue::Text("locked".into()),
+                1u32,
+                None,
+                vec![],
+            ),
+            (
+                b"<< /T (cb) /FT /Btn /Kids [6 0 R] >>".as_slice(),
+                b"<< /FT /Btn /V /Yes /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>".as_slice(),
+                Some("cb"),
+                FormFieldType::Checkbox,
+                FormFieldValue::Bool(true),
+                0u32,
+                None,
+                vec![],
+            ),
+            (
+                b"<< /T (choice) /FT /Ch /Ff 131072 /Kids [6 0 R] >>".as_slice(),
+                b"<< /FT /Ch /Ff 131072 /V (pro) /Opt [(pro) (Pro)] \
+                   /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>"
+                    .as_slice(),
+                Some("choice"),
+                FormFieldType::ComboBox,
+                FormFieldValue::Text("pro".into()),
+                131072u32,
+                None,
+                vec![
+                    ("pro".to_string(), "pro".to_string()),
+                    ("Pro".to_string(), "Pro".to_string()),
+                ],
+            ),
+        ];
+
+        for (parent, child, name, field_type, value, flags, tooltip, options) in cases {
+            let pdf = one_page_form_with_roots(
+                vec![parent.to_vec(), child.to_vec()],
+                &[0],
+                Vec::new(),
+                default_page(),
+            );
+            let fields = extract(pdf).unwrap();
+            assert_eq!(fields.len(), 1);
+            let field = &fields[0];
+            assert_eq!(field.name.as_deref(), name);
+            assert_eq!(field.field_type, field_type);
+            assert_eq!(field.value, value);
+            assert_eq!(field.flags, flags);
+            assert_eq!(field.tooltip.as_deref(), tooltip);
+            assert_eq!(field.options, options);
+            assert_eq!(field.widgets.len(), 1);
+            assert_eq!(field.widgets[0].page_index, Some(0));
+            assert_eq!(field.widgets[0].bbox, Some((0.0, 0.0, 10.0, 10.0)));
+        }
     }
 }

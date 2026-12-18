@@ -562,7 +562,7 @@ twins through `AsyncPdfDocument.outlines()` and `AsyncPdfDocument.form_fields()`
 `pdf_outlines` returns the document's bookmarks in flat preorder: each
 `PdfOutlineItem` carries `title`, 0-based nesting `level`, the 0-based preorder
 `parent` index (`None` exactly when `level == 0`, otherwise strictly less than
-its own index), the resolved physical `page_index`, and `uri` for a local URI
+its own index), the resolved physical `page_index`, and `uri` for a URI
 action only.
 
 ```python
@@ -596,8 +596,9 @@ synthesized; `/AcroForm /XFA` XML is not parsed. `/FT`, `/Ff`, and `/V` inherit
 down `/Kids` with local overrides, `/T` composes by dot-join, and `/TU` and
 choice `/Opt` stay local to the field that carries them. A missing or
 unrecognized `/FT` maps to `"unknown"` rather than failing the document; a
-non-integer, negative, or `> u32::MAX` `/Ff` value and a `/FT /Btn` carrying
-both the Radio and Pushbutton bits fail closed with `ValueError`.
+`null` `/Ff` is treated as absent (overriding inherited flags to `0`), while
+any other non-integer, negative, or `> u32::MAX` `/Ff` value and a `/FT /Btn`
+carrying both the Radio and Pushbutton bits fail closed with `ValueError`.
 
 | field type | value rule |
 |---|---|

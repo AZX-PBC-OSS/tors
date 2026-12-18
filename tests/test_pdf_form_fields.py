@@ -374,6 +374,89 @@ class TestPdfFormFieldDiscovery:
         assert field.page_index is None
         assert field.bbox is None
 
+    @pytest.mark.parametrize(
+        (
+            "parent",
+            "child",
+            "expected_name",
+            "expected_type",
+            "expected_value",
+            "expected_flags",
+            "expected_options",
+            "expected_tooltip",
+        ),
+        [
+            (
+                b"<< /T (group) /FT /Tx /Kids [6 0 R] >>",
+                b"<< /FT /Tx /V (child-value) /TU (child-tip) "
+                b"/Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>",
+                "group",
+                "text",
+                "child-value",
+                0,
+                [],
+                "child-tip",
+            ),
+            (
+                b"<< /T (group) /FT /Tx /Kids [6 0 R] >>",
+                b"<< /FT /Tx /Ff 1 /V (child-value) /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>",
+                "group",
+                "text",
+                "child-value",
+                1,
+                [],
+                None,
+            ),
+            (
+                b"<< /T (cb) /FT /Btn /Kids [6 0 R] >>",
+                b"<< /FT /Btn /V /Yes /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>",
+                "cb",
+                "checkbox",
+                True,
+                0,
+                [],
+                None,
+            ),
+            (
+                b"<< /T (choice) /FT /Ch /Ff 131072 /Kids [6 0 R] >>",
+                b"<< /FT /Ch /Ff 131072 /V (pro) /Opt [(pro) (Pro)] "
+                b"/Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>",
+                "choice",
+                "combo_box",
+                "pro",
+                131072,
+                [("pro", "pro"), ("Pro", "Pro")],
+                None,
+            ),
+        ],
+        ids=["text-value", "read-only-flags", "checked-checkbox", "choice-options"],
+    )
+    def test_anonymous_merged_terminal_field_child_overrides_container(
+        self,
+        parent: bytes,
+        child: bytes,
+        expected_name: str,
+        expected_type: str,
+        expected_value: str | bool,
+        expected_flags: int,
+        expected_options: list[tuple[str, str]],
+        expected_tooltip: str | None,
+    ) -> None:
+        data = _form_pdf([parent, child], roots=[0])
+
+        (field,) = pdf_form_fields(data=data)
+
+        assert field.name == expected_name
+        assert field.field_type == expected_type
+        assert field.value == expected_value
+        assert field.flags == expected_flags
+        assert field.read_only is bool(expected_flags & 1)
+        assert field.options == expected_options
+        assert field.tooltip == expected_tooltip
+        assert len(field.widgets) == 1
+        assert field.page_index == 0
+        assert field.bbox == pytest.approx((0.0, 0.0, 10.0, 10.0))
+
 
 class TestPdfFormFieldValues:
     def test_text_checkbox_radio_pushbutton_signature_and_unknown(self) -> None:

@@ -15460,9 +15460,10 @@ it shows a bounded `name` preview, `field_type`, a `value_set` boolean, and the
 - `read_only: bool`: derived from `flags & 1`.
 - `required: bool`: derived from `flags & 2`.
 - `page_index: int | None`: the first widget's page index, or `None` when
-  headless.
+  headless or the first widget is unplaced.
 - `bbox: tuple[float, float, float, float] | None`: the first widget's
-  render-space box, or `None` when headless.
+  render-space box, or `None` when headless or the first widget is unplaced or
+  has no valid box.
 - `widgets: list[PdfFormWidget]`: visual widgets in `/Kids` order (each entry
   shares the field's widget handles, so retaining one widget releases the
   parent field and its siblings).

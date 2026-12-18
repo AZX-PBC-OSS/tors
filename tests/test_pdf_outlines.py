@@ -187,6 +187,45 @@ class TestPdfOutlinesShape:
 
         assert item.page_index == 0
 
+    def test_explicit_and_named_destinations_canonicalize_aliased_page_references(self) -> None:
+        explicit = pdf_from_objects(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>",
+                b"<< /Type /Pages /Kids [6 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+                b"<< /Type /Outlines /First 5 0 R >>",
+                b"<< /Title (Aliased page) /Dest [6 0 R /Fit] /Next 7 0 R >>",
+                b"3 0 R",
+                b"<< /Title (Terminal page) /Dest [3 0 R /Fit] /Next 8 0 R >>",
+                b"<< /Title (Dest-only alias) /Dest [9 0 R /Fit] >>",
+                b"6 0 R",
+            ]
+        )
+        assert [(item.title, item.page_index) for item in pdf_outlines(data=explicit)] == [
+            ("Aliased page", 0),
+            ("Terminal page", 0),
+            ("Dest-only alias", 0),
+        ]
+
+        named = pdf_from_objects(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R "
+                b"/Dests << /Legacy [8 0 R /Fit] >> /Names << /Dests 7 0 R >> >>",
+                b"<< /Type /Pages /Kids [6 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+                b"<< /Type /Outlines /First 5 0 R >>",
+                b"<< /Title (Aliased named) /Dest (target) /Next 9 0 R >>",
+                b"3 0 R",
+                b"<< /Names [(target) [6 0 R /Fit]] >>",
+                b"3 0 R",
+                b"<< /Title (Legacy named alias) /Dest /Legacy >>",
+            ]
+        )
+        assert [(item.title, item.page_index) for item in pdf_outlines(data=named)] == [
+            ("Aliased named", 0),
+            ("Legacy named alias", 0),
+        ]
+
     def test_dest_wins_over_action_even_when_dest_is_dangling(self) -> None:
         data = _outline_document(
             b"<< /Type /Outlines /First 6 0 R >>",
@@ -360,6 +399,14 @@ class TestPdfOutlinesHostility:
         )
         with pytest.raises(ValueError, match="circular"):
             pdf_outlines(data=data)
+
+        page_ref_cycle = _outline_document(
+            b"<< /Type /Outlines /First 6 0 R >>",
+            [b"<< /Title (A) /Dest [7 0 R /Fit] >>"],
+            tail=[b"7 0 R"],
+        )
+        with pytest.raises(ValueError, match="circular"):
+            pdf_outlines(data=page_ref_cycle)
 
     def test_indirect_aliases_do_not_hide_shared_outline_items(self) -> None:
         data = _outline_document(

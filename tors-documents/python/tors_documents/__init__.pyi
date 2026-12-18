@@ -1302,7 +1302,7 @@ def pdf_outlines(
     """The document's bookmarks in flat preorder: decoded titles, 0-based
     nesting ``level`` and ``parent`` preorder index, resolved physical
     ``page_index`` (``None`` when absent, dangling, or non-local), and ``uri``
-    for a local URI action only. ``/Dest`` wins over ``/A``; remote ``/GoToR``
+    for a URI action only. ``/Dest`` wins over ``/A``; remote ``/GoToR``
     and other actions are isolated; named destinations keep raw byte keys.
     Cyclic/shared outline items, name-tree cycles and DAGs, and the published
     graph/text budgets fail closed with ``ValueError``. ``backend=`` is
@@ -3228,10 +3228,11 @@ class PdfFormField:
         """Whether the required flag (bit 2) is set."""
     @property
     def page_index(self) -> int | None:
-        """The first widget's page index, or ``None`` when headless."""
+        """The first widget's page index, or ``None`` when headless or unplaced."""
     @property
     def bbox(self) -> tuple[float, float, float, float] | None:
-        """The first widget's render-space box, or ``None`` when headless."""
+        """The first widget's render-space box, or ``None`` when headless,
+        unplaced, or without a valid box."""
     @property
     def widgets(self) -> list[PdfFormWidget]:
         """Visual widgets in ``/Kids`` order."""

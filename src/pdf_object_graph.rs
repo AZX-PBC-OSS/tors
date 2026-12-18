@@ -9,8 +9,10 @@
 //! `ObjectRef`). This module owns the bounded traversal machinery they share:
 //!
 //! - [`TraversalBudget`]: one per-call work and text budget.
-//! - [`resolve_indirect`]: iterative, cycle- and depth-bounded reference
-//!   resolution.
+//! - [`GraphCache`]: a request-scoped, node-budget-bounded cache of loaded
+//!   objects (`Arc<Object>`) and resolved reference chains.
+//! - [`resolve_indirect`]: zero-clone direct / `Arc`-shared indirect reference
+//!   resolution bounded by depth and work budget.
 //! - [`PageIndex`]: a lazy single-pass page-tree walk in exact document order,
 //!   keyed by the full `ObjectRef { id, gen }`.
 //! - [`decode_pdf_text_string`]: the exact ISO 32000-1 Table D.2 /
@@ -22,6 +24,8 @@
 //! it.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
+use std::sync::Arc;
 
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::object::{Object, ObjectRef};
@@ -127,101 +131,296 @@ fn text_budget_refusal() -> PdfError {
     ))
 }
 
-/// Resolve an indirect reference chain iteratively.
-///
-/// Returns `Ok(None)` for `Object::Null` (directly or after a chain), the
-/// resolved non-reference object for any other value, and
-/// `Err(PdfError::InvalidPdf)` on a cycle, depth overflow, or work-budget
-/// exhaustion. Every hop is charged to the shared [`TraversalBudget`].
-pub(crate) fn resolve_indirect(
-    doc: &PdfDocument,
-    object: &Object,
-    budget: &mut TraversalBudget,
-) -> Result<Option<Object>, PdfError> {
-    let mut seen = HashSet::new();
-    resolve_indirect_with_visited(doc, object, budget, &mut seen)
+/// A resolved PDF object that borrows inline values without cloning and shares
+/// loaded indirect objects behind an `Arc`.
+pub(crate) enum ResolvedObject<'a> {
+    Borrowed(&'a Object),
+    Shared(Arc<Object>),
 }
 
-/// [`resolve_indirect`] taking ownership so an inline composite object can be
-/// resolved without cloning its subtree.
+impl Deref for ResolvedObject<'_> {
+    type Target = Object;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(object) => object,
+            Self::Shared(object) => object,
+        }
+    }
+}
+
+enum CachedObject {
+    Present(Arc<Object>),
+    Missing,
+}
+
+/// Request-scoped, bounded cache of loaded PDF objects and resolved reference
+/// chains.
+///
+/// `pdf_oxide::PdfDocument::load_object` clones cached objects by value on
+/// every call. Sharing each loaded `ObjectRef` behind an `Arc<Object>` ensures
+/// `doc.load_object` runs at most once per distinct reference within one
+/// inspection call, keeping repeated lookups of large shared dictionaries,
+/// arrays, or strings O(1) instead of multiplying work by target size.
+///
+/// Both maps are request-scoped (dropped when the call returns) and bounded by
+/// [`MAX_GRAPH_NODES`].
+pub(crate) struct GraphCache {
+    objects: HashMap<ObjectRef, CachedObject>,
+    chains: HashMap<ObjectRef, Option<Vec<ObjectRef>>>,
+}
+
+impl GraphCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            objects: HashMap::new(),
+            chains: HashMap::new(),
+        }
+    }
+
+    /// Load one indirect object at most once per request, returning an `Arc`
+    /// handle on cache hits without deep-cloning the underlying `Object`.
+    pub(crate) fn load_object(
+        &mut self,
+        doc: &PdfDocument,
+        reference: ObjectRef,
+    ) -> Result<Arc<Object>, PdfError> {
+        if let Some(cached) = self.objects.get(&reference) {
+            return match cached {
+                CachedObject::Present(object) => Ok(Arc::clone(object)),
+                CachedObject::Missing => {
+                    Err(PdfError::ObjectNotFound(reference.id, reference.r#gen))
+                }
+            };
+        }
+        match doc.load_object(reference) {
+            Ok(object) => {
+                let shared = Arc::new(object);
+                if self.objects.len() < MAX_GRAPH_NODES {
+                    self.objects
+                        .insert(reference, CachedObject::Present(Arc::clone(&shared)));
+                }
+                Ok(shared)
+            }
+            Err(PdfError::ObjectNotFound(id, generation)) => {
+                if self.objects.len() < MAX_GRAPH_NODES {
+                    self.objects.insert(reference, CachedObject::Missing);
+                }
+                Err(PdfError::ObjectNotFound(id, generation))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Resolve one reference's complete identity chain once per request.
+    ///
+    /// Missing and `null` targets are cached as absent; cycles, depth
+    /// overflows, and work-budget breaches fail closed.
+    pub(crate) fn resolve_reference_chain(
+        &mut self,
+        doc: &PdfDocument,
+        reference: ObjectRef,
+        budget: &mut TraversalBudget,
+    ) -> Result<Option<&[ObjectRef]>, PdfError> {
+        if !self.chains.contains_key(&reference) {
+            let mut seen = HashSet::new();
+            let chain =
+                match resolve_ref_with_visited_and_chain(doc, reference, budget, self, &mut seen) {
+                    Ok(Some((_, chain))) => Some(chain),
+                    Ok(None) | Err(PdfError::ObjectNotFound(_, _)) => None,
+                    Err(error) => return Err(error),
+                };
+            if self.chains.len() >= MAX_GRAPH_NODES {
+                return Err(graph_node_budget_refusal());
+            }
+            self.chains.insert(reference, chain);
+        }
+        Ok(self
+            .chains
+            .get(&reference)
+            .and_then(|entry| entry.as_deref()))
+    }
+
+    /// Resolve a reference to its terminal `(id, gen)` identity once per
+    /// request, returning `Ok(None)` for missing or `null` targets and failing
+    /// closed on cycles, depth overflows, or budget breaches.
+    pub(crate) fn resolve_terminal_ref(
+        &mut self,
+        doc: &PdfDocument,
+        reference: ObjectRef,
+        budget: &mut TraversalBudget,
+    ) -> Result<Option<ObjectRef>, PdfError> {
+        Ok(self
+            .resolve_reference_chain(doc, reference, budget)?
+            .and_then(|chain| chain.last().copied()))
+    }
+}
+
+/// Resolve an indirect reference chain iteratively without cloning direct
+/// values or repeatedly deep-cloning shared indirect targets.
+///
+/// Returns `Ok(None)` for `Object::Null` (directly or after a chain),
+/// `Ok(Some(ResolvedObject::Borrowed(object)))` for any direct non-reference
+/// object with zero cloning, `Ok(Some(ResolvedObject::Shared(arc)))` for an
+/// indirect object loaded through `cache`, and `Err(PdfError::InvalidPdf)` on
+/// a cycle, depth overflow, or work-budget exhaustion. Every reference hop is
+/// charged to the shared [`TraversalBudget`].
+pub(crate) fn resolve_indirect<'a>(
+    doc: &PdfDocument,
+    object: &'a Object,
+    budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
+) -> Result<Option<ResolvedObject<'a>>, PdfError> {
+    match object {
+        Object::Reference(reference) => {
+            let mut seen = HashSet::new();
+            Ok(
+                resolve_ref_with_visited_and_chain(doc, *reference, budget, cache, &mut seen)?
+                    .map(|(resolved, _)| ResolvedObject::Shared(resolved)),
+            )
+        }
+        Object::Null => Ok(None),
+        other => Ok(Some(ResolvedObject::Borrowed(other))),
+    }
+}
+
+/// A shared indirect object paired with every reference in its resolution
+/// chain, in source-to-terminal order.
+pub(crate) type SharedObjectWithChain = (Arc<Object>, Vec<ObjectRef>);
+
+/// Resolve an indirect reference through `cache` with caller-owned reference
+/// identity tracking, returning the shared `Arc<Object>` and every reference
+/// in source-to-terminal order.
+pub(crate) fn resolve_ref_with_visited_and_chain(
+    doc: &PdfDocument,
+    reference: ObjectRef,
+    budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
+    seen: &mut HashSet<ObjectRef>,
+) -> Result<Option<SharedObjectWithChain>, PdfError> {
+    let mut current = reference;
+    let mut depth = 0usize;
+    let mut chain = Vec::new();
+    loop {
+        if !seen.insert(current) {
+            return Err(PdfError::InvalidPdf(format!(
+                "malformed PDF: circular or duplicate indirect reference {} {} R",
+                current.id, current.r#gen
+            )));
+        }
+        if depth >= MAX_GRAPH_DEPTH {
+            return Err(PdfError::InvalidPdf(format!(
+                "malformed PDF object graph: indirect reference chain exceeds \
+                 {MAX_GRAPH_DEPTH} hops"
+            )));
+        }
+        chain.push(current);
+        budget.charge_node()?;
+        let loaded = cache.load_object(doc, current)?;
+        match &*loaded {
+            Object::Reference(next) => {
+                current = *next;
+                depth += 1;
+            }
+            Object::Null => {
+                // Null is an absent link, not a graph node. A shared
+                // indirect null may terminate any number of siblings.
+                for ref_in_chain in chain {
+                    seen.remove(&ref_in_chain);
+                }
+                return Ok(None);
+            }
+            _ => return Ok(Some((loaded, chain))),
+        }
+    }
+}
+
+/// Resolve a one-shot owned object (such as `/AcroForm`, `/Fields`, or
+/// `/Outlines`) without cloning inline subtrees or pinning unique container
+/// trees in `cache`.
 pub(crate) fn resolve_indirect_owned(
     doc: &PdfDocument,
     object: Object,
     budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
 ) -> Result<Option<Object>, PdfError> {
-    let mut seen = HashSet::new();
-    resolve_indirect_with_visited_owned(doc, object, budget, &mut seen)
+    match object {
+        Object::Reference(reference) => {
+            let mut seen = HashSet::new();
+            Ok(
+                resolve_unique_ref_owned_and_chain(doc, reference, budget, cache, &mut seen)?
+                    .map(|(resolved, _)| resolved),
+            )
+        }
+        Object::Null => Ok(None),
+        other => Ok(Some(other)),
+    }
 }
 
-/// [`resolve_indirect`] with caller-owned reference identity tracking. Graph
-/// walkers use this to ensure aliases cannot hide a shared or cyclic target
-/// from their global visited set between separate resolutions.
-pub(crate) fn resolve_indirect_with_visited(
+/// Resolve a unique `visited`-guarded tree node taking ownership of the loaded
+/// object so inline child forests can be moved without duplication or retained
+/// cache copies. `seen` enforces that each `ObjectRef` is visited at most once
+/// across the walk.
+pub(crate) fn resolve_unique_ref_owned_and_chain(
     doc: &PdfDocument,
-    object: &Object,
+    reference: ObjectRef,
     budget: &mut TraversalBudget,
-    seen: &mut HashSet<ObjectRef>,
-) -> Result<Option<Object>, PdfError> {
-    resolve_indirect_with_visited_owned(doc, object.clone(), budget, seen)
-}
-
-/// [`resolve_indirect_with_visited`] taking ownership so an inline composite
-/// object moves through the walk without being deep-cloned.
-pub(crate) fn resolve_indirect_with_visited_owned(
-    doc: &PdfDocument,
-    object: Object,
-    budget: &mut TraversalBudget,
-    seen: &mut HashSet<ObjectRef>,
-) -> Result<Option<Object>, PdfError> {
-    Ok(
-        resolve_indirect_with_visited_owned_and_chain(doc, object, budget, seen)?
-            .map(|(object, _)| object),
-    )
-}
-
-/// [`resolve_indirect_with_visited_owned`] also returning every reference in
-/// the resolution chain, in source-to-terminal order. Graph walkers that
-/// match object identities elsewhere in the document need all aliases, not
-/// only the reference through which they first reached the object.
-pub(crate) fn resolve_indirect_with_visited_owned_and_chain(
-    doc: &PdfDocument,
-    object: Object,
-    budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
     seen: &mut HashSet<ObjectRef>,
 ) -> Result<Option<(Object, Vec<ObjectRef>)>, PdfError> {
-    let mut current = object;
+    let mut current = reference;
     let mut depth = 0usize;
     let mut chain = Vec::new();
     loop {
-        match current {
-            Object::Reference(reference) => {
-                if !seen.insert(reference) {
-                    return Err(PdfError::InvalidPdf(format!(
-                        "malformed PDF: circular or duplicate indirect reference {} {} R",
-                        reference.id, reference.r#gen
-                    )));
+        if !seen.insert(current) {
+            return Err(PdfError::InvalidPdf(format!(
+                "malformed PDF: circular or duplicate indirect reference {} {} R",
+                current.id, current.r#gen
+            )));
+        }
+        if depth >= MAX_GRAPH_DEPTH {
+            return Err(PdfError::InvalidPdf(format!(
+                "malformed PDF object graph: indirect reference chain exceeds \
+                 {MAX_GRAPH_DEPTH} hops"
+            )));
+        }
+        chain.push(current);
+        budget.charge_node()?;
+        if let Some(cached) = cache.objects.get(&current) {
+            match cached {
+                CachedObject::Missing => {
+                    return Err(PdfError::ObjectNotFound(current.id, current.r#gen));
                 }
-                if depth >= MAX_GRAPH_DEPTH {
-                    return Err(PdfError::InvalidPdf(format!(
-                        "malformed PDF object graph: indirect reference chain exceeds \
-                         {MAX_GRAPH_DEPTH} hops"
-                    )));
-                }
-                chain.push(reference);
-                budget.charge_node()?;
-                let loaded = doc.load_object(reference)?;
-                if loaded.is_null() {
-                    // Null is an absent link, not a graph node. A shared
-                    // indirect null may terminate any number of siblings.
-                    for reference in chain {
-                        seen.remove(&reference);
+                CachedObject::Present(shared) => match &**shared {
+                    Object::Reference(next) => {
+                        current = *next;
+                        depth += 1;
+                        continue;
                     }
-                    return Ok(None);
-                }
-                current = loaded;
+                    Object::Null => {
+                        for ref_in_chain in chain {
+                            seen.remove(&ref_in_chain);
+                        }
+                        return Ok(None);
+                    }
+                    other => return Ok(Some((other.clone(), chain))),
+                },
+            }
+        }
+        let loaded = doc.load_object(current)?;
+        match loaded {
+            Object::Reference(next) => {
+                current = next;
                 depth += 1;
             }
-            Object::Null => return Ok(None),
+            Object::Null => {
+                // Null is an absent link, not a graph node. A shared
+                // indirect null may terminate any number of siblings.
+                for ref_in_chain in chain {
+                    seen.remove(&ref_in_chain);
+                }
+                return Ok(None);
+            }
             other => return Ok(Some((other, chain))),
         }
     }
@@ -240,13 +439,14 @@ pub(crate) struct PageIndex {
 
 impl PageIndex {
     /// Walk `/Catalog /Pages` in document order, charging every page-tree node
-    /// to `budget` and failing closed on cycles, duplicate node references,
-    /// over-deep trees, and a leaf count that disagrees with
-    /// `expected_page_count`.
+    /// to `budget`, sharing loaded page dictionaries through `cache`, and
+    /// failing closed on cycles, duplicate node references, over-deep trees,
+    /// and a leaf count that disagrees with `expected_page_count`.
     pub(crate) fn build(
         doc: &PdfDocument,
         expected_page_count: usize,
         budget: &mut TraversalBudget,
+        cache: &mut GraphCache,
     ) -> Result<Self, PdfError> {
         let catalog = doc.catalog()?;
         let catalog_dict = catalog.as_dict().ok_or_else(|| {
@@ -270,12 +470,8 @@ impl PageIndex {
 
         while let Some((node_ref, depth)) = stack.pop() {
             TraversalBudget::check_depth(depth)?;
-            let Some((node, chain)) = resolve_indirect_with_visited_owned_and_chain(
-                doc,
-                Object::Reference(node_ref),
-                budget,
-                &mut visited,
-            )?
+            let Some((node, chain)) =
+                resolve_ref_with_visited_and_chain(doc, node_ref, budget, cache, &mut visited)?
             else {
                 return Err(PdfError::InvalidPdf(format!(
                     "malformed PDF page tree: node {} {} R is not a dictionary",
@@ -308,7 +504,13 @@ impl PageIndex {
                 by_ref.insert(terminal_ref, index);
                 continue;
             }
-            let Some(Object::Array(kids)) = resolve_indirect(doc, kids_entry, budget)? else {
+            let Some(resolved_kids) = resolve_indirect(doc, kids_entry, budget, cache)? else {
+                return Err(PdfError::InvalidPdf(format!(
+                    "malformed PDF page tree: node {} {} R /Kids is not an array",
+                    node_ref.id, node_ref.r#gen
+                )));
+            };
+            let Object::Array(kids) = &*resolved_kids else {
                 return Err(PdfError::InvalidPdf(format!(
                     "malformed PDF page tree: node {} {} R /Kids is not an array",
                     node_ref.id, node_ref.r#gen
@@ -693,17 +895,100 @@ mod tests {
         ]);
         let doc = PdfDocument::from_bytes(pdf).unwrap();
         let mut budget = TraversalBudget::new();
+        let mut cache = GraphCache::new();
         assert!(
-            resolve_indirect(&doc, &Object::Null, &mut budget)
+            resolve_indirect(&doc, &Object::Null, &mut budget, &mut cache)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            resolve_indirect(&doc, &Object::Reference(ObjectRef::new(4, 0)), &mut budget)
-                .unwrap()
-                .is_none()
+            resolve_indirect(
+                &doc,
+                &Object::Reference(ObjectRef::new(4, 0)),
+                &mut budget,
+                &mut cache,
+            )
+            .unwrap()
+            .is_none()
         );
-        let err = resolve_indirect(&doc, &Object::Reference(ObjectRef::new(5, 0)), &mut budget)
+        let err = resolve_indirect(
+            &doc,
+            &Object::Reference(ObjectRef::new(5, 0)),
+            &mut budget,
+            &mut cache,
+        )
+        .err()
+        .expect("self-cycle must fail closed");
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(err.to_string().contains("circular"), "{err}");
+    }
+
+    #[test]
+    fn resolve_indirect_borrows_direct_objects_and_shares_cached_indirects() {
+        let pdf = test_objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /K (shared) >>",
+        ]);
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let mut budget = TraversalBudget::new();
+        let mut cache = GraphCache::new();
+
+        let direct = Object::String(b"inline".to_vec());
+        let resolved_direct = resolve_indirect(&doc, &direct, &mut budget, &mut cache)
+            .unwrap()
+            .expect("direct object resolves");
+        match resolved_direct {
+            ResolvedObject::Borrowed(borrowed) => assert!(std::ptr::eq(borrowed, &direct)),
+            ResolvedObject::Shared(_) => panic!("direct object must borrow without cloning"),
+        }
+        assert_eq!(budget.remaining_nodes(), MAX_GRAPH_NODES);
+
+        let reference = Object::Reference(ObjectRef::new(4, 0));
+        let first = resolve_indirect(&doc, &reference, &mut budget, &mut cache)
+            .unwrap()
+            .expect("first indirect load resolves");
+        let second = resolve_indirect(&doc, &reference, &mut budget, &mut cache)
+            .unwrap()
+            .expect("second indirect load hits cache");
+        match (first, second) {
+            (ResolvedObject::Shared(a), ResolvedObject::Shared(b)) => {
+                assert!(Arc::ptr_eq(&a, &b));
+            }
+            _ => panic!("indirect objects must share the cached Arc"),
+        }
+    }
+
+    #[test]
+    fn resolve_terminal_ref_canonicalizes_aliases_and_rejects_cycles() {
+        let pdf = test_objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"3 0 R",
+            b"4 0 R",
+            b"7 0 R",
+            b"6 0 R",
+        ]);
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let mut budget = TraversalBudget::new();
+        let mut cache = GraphCache::new();
+
+        assert_eq!(
+            cache
+                .resolve_terminal_ref(&doc, ObjectRef::new(5, 0), &mut budget)
+                .unwrap(),
+            Some(ObjectRef::new(3, 0))
+        );
+        assert_eq!(
+            cache
+                .resolve_terminal_ref(&doc, ObjectRef::new(99, 0), &mut budget)
+                .unwrap(),
+            None
+        );
+        let err = cache
+            .resolve_terminal_ref(&doc, ObjectRef::new(6, 0), &mut budget)
             .unwrap_err();
         assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
         assert!(err.to_string().contains("circular"), "{err}");
@@ -714,17 +999,25 @@ mod tests {
         let at_cap = chain_pdf(MAX_GRAPH_DEPTH);
         let doc = PdfDocument::from_bytes(at_cap).unwrap();
         let mut budget = TraversalBudget::new();
-        let resolved =
-            resolve_indirect(&doc, &Object::Reference(ObjectRef::new(4, 0)), &mut budget)
-                .unwrap()
-                .expect("the cap-length chain resolves");
+        let mut cache = GraphCache::new();
+        let start = Object::Reference(ObjectRef::new(4, 0));
+        let resolved = resolve_indirect(&doc, &start, &mut budget, &mut cache)
+            .unwrap()
+            .expect("the cap-length chain resolves");
         assert_eq!(resolved.as_string(), Some(&b"done"[..]));
 
         let over_cap = chain_pdf(MAX_GRAPH_DEPTH + 1);
         let doc = PdfDocument::from_bytes(over_cap).unwrap();
         let mut budget = TraversalBudget::new();
-        let err = resolve_indirect(&doc, &Object::Reference(ObjectRef::new(4, 0)), &mut budget)
-            .unwrap_err();
+        let mut cache = GraphCache::new();
+        let err = resolve_indirect(
+            &doc,
+            &Object::Reference(ObjectRef::new(4, 0)),
+            &mut budget,
+            &mut cache,
+        )
+        .err()
+        .expect("cap + 1 hops must fail closed");
         assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
         assert!(
             err.to_string().contains(&MAX_GRAPH_DEPTH.to_string()),
@@ -742,17 +1035,29 @@ mod tests {
         ]);
         let doc = PdfDocument::from_bytes(pdf).unwrap();
         let mut budget = TraversalBudget::new();
+        let mut cache = GraphCache::new();
         for _ in 0..MAX_GRAPH_NODES - 1 {
             budget.charge_node().unwrap();
         }
         assert!(
-            resolve_indirect(&doc, &Object::Reference(ObjectRef::new(4, 0)), &mut budget)
-                .unwrap()
-                .is_some()
+            resolve_indirect(
+                &doc,
+                &Object::Reference(ObjectRef::new(4, 0)),
+                &mut budget,
+                &mut cache,
+            )
+            .unwrap()
+            .is_some()
         );
         assert_eq!(budget.remaining_nodes(), 0);
-        let err = resolve_indirect(&doc, &Object::Reference(ObjectRef::new(4, 0)), &mut budget)
-            .unwrap_err();
+        let err = resolve_indirect(
+            &doc,
+            &Object::Reference(ObjectRef::new(4, 0)),
+            &mut budget,
+            &mut cache,
+        )
+        .err()
+        .expect("exhausted budget must refuse even cached references");
         assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
     }
 
@@ -770,7 +1075,8 @@ mod tests {
         ]);
         let doc = PdfDocument::from_bytes(pdf).unwrap();
         let mut budget = TraversalBudget::new();
-        let index = PageIndex::build(&doc, 4, &mut budget).unwrap();
+        let mut cache = GraphCache::new();
+        let index = PageIndex::build(&doc, 4, &mut budget, &mut cache).unwrap();
         assert_eq!(
             index.pages,
             vec![
@@ -797,7 +1103,8 @@ mod tests {
         ]);
         let doc = PdfDocument::from_bytes(pdf).unwrap();
         let mut budget = TraversalBudget::new();
-        let index = PageIndex::build(&doc, 2, &mut budget).unwrap();
+        let mut cache = GraphCache::new();
+        let index = PageIndex::build(&doc, 2, &mut budget, &mut cache).unwrap();
         assert_eq!(index.page_of(ObjectRef::new(3, 0)), Some(0));
         assert_eq!(index.page_of(ObjectRef::new(3, 1)), Some(1));
         assert_eq!(index.page_of(ObjectRef::new(3, 2)), None);
@@ -816,7 +1123,8 @@ mod tests {
         ]);
         let doc = PdfDocument::from_bytes(pdf).unwrap();
         let mut budget = TraversalBudget::new();
-        let err = PageIndex::build(&doc, 1, &mut budget)
+        let mut cache = GraphCache::new();
+        let err = PageIndex::build(&doc, 1, &mut budget, &mut cache)
             .err()
             .expect("a non-/Page dictionary must not become a leaf page");
         assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
@@ -831,7 +1139,8 @@ mod tests {
         ]);
         let doc = PdfDocument::from_bytes(pdf).unwrap();
         let mut budget = TraversalBudget::new();
-        let err = PageIndex::build(&doc, 1, &mut budget)
+        let mut cache = GraphCache::new();
+        let err = PageIndex::build(&doc, 1, &mut budget, &mut cache)
             .err()
             .expect("a present /Kids that is null must not become a leaf page");
         assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
@@ -853,8 +1162,9 @@ mod tests {
         ];
         let doc = PdfDocument::from_bytes(test_objects_pdf(&objects)).unwrap();
         let mut budget = TraversalBudget::new();
+        let mut cache = GraphCache::new();
 
-        let err = PageIndex::build(&doc, 2, &mut budget)
+        let err = PageIndex::build(&doc, 2, &mut budget, &mut cache)
             .err()
             .expect("examined null entries must consume the shared work budget");
 
@@ -871,7 +1181,8 @@ mod tests {
         ]);
         let doc = PdfDocument::from_bytes(pdf).unwrap();
         let mut budget = TraversalBudget::new();
-        let err = PageIndex::build(&doc, 2, &mut budget)
+        let mut cache = GraphCache::new();
+        let err = PageIndex::build(&doc, 2, &mut budget, &mut cache)
             .err()
             .expect("a leaf count mismatch must fail closed");
         assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
