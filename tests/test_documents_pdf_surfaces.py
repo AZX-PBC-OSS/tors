@@ -23,6 +23,7 @@ skips cleanly when the payload wheel is not installed.
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 import typing
 from concurrent.futures import ThreadPoolExecutor
@@ -84,7 +85,9 @@ else:
         page_text_chars,
         pdf_classify,
         pdf_extract,
+        pdf_form_fields,
         pdf_link_uris,
+        pdf_outlines,
         pdf_page_count,
         pdf_page_labels,
         pdf_page_markdown,
@@ -141,6 +144,8 @@ class TestPdfFamilyBackendAndBudget:
             pdf_security: "the /Encrypt security state",
             pdf_classify: "per-page classification",
             pdf_link_uris: "the /Annots link walk",
+            pdf_outlines: "the /Outlines bookmark tree",
+            pdf_form_fields: "the AcroForm field tree",
         }
         for call, capability in capabilities.items():
             for source in ({"path": path}, {"data": data}):
@@ -171,6 +176,8 @@ class TestPdfFamilyBackendAndBudget:
             pdf_page_count,
             pdf_classify,
             pdf_link_uris,
+            pdf_outlines,
+            pdf_form_fields,
             pdf_page_markdown,
             pdf_page_text,
             page_layout,
@@ -263,6 +270,8 @@ class TestPdfFamilyBackendAndBudget:
             pdf_extract,
             pdf_page_count,
             pdf_link_uris,
+            pdf_outlines,
+            pdf_form_fields,
             pdf_page_markdown,
             pdf_page_text,
             page_layout,
@@ -293,6 +302,8 @@ class TestPdfFamilyBackendAndBudget:
             pdf_page_count,
             pdf_classify,
             pdf_link_uris,
+            pdf_outlines,
+            pdf_form_fields,
             pdf_page_markdown,
             pdf_page_text,
             page_layout,
@@ -319,6 +330,8 @@ class TestPdfFamilyBackendAndBudget:
             pdf_classify,
             pdf_page_labels,
             pdf_link_uris,
+            pdf_outlines,
+            pdf_form_fields,
             pdf_page_markdown,
             pdf_page_text,
             page_layout,
@@ -345,6 +358,8 @@ class TestPdfFamilyBackendAndBudget:
             pdf_classify,
             pdf_page_labels,
             pdf_link_uris,
+            pdf_outlines,
+            pdf_form_fields,
             pdf_page_markdown,
             pdf_page_text,
         ):
@@ -389,6 +404,8 @@ class TestPdfFamilyBackendAndBudget:
             pdf_classify,
             pdf_page_labels,
             pdf_link_uris,
+            pdf_outlines,
+            pdf_form_fields,
             pdf_page_markdown,
             pdf_page_text,
             page_layout,
@@ -464,6 +481,8 @@ class TestPdfFamilyBackendAndBudget:
             "pdf_security": "the /Encrypt security state",
             "pdf_classify": "per-page classification",
             "pdf_link_uris": "the /Annots link walk",
+            "pdf_outlines": "the /Outlines bookmark tree",
+            "pdf_form_fields": "the AcroForm field tree",
         }
         for aio_module in (payload_aio, shim_aio):
             assert asyncio.run(aio_module.pdf_extract(path, backend="oxide")) == sync_extract(path)
@@ -593,6 +612,8 @@ class TestBytesInputAndLinkWalk:
             pdf_page_markdown,
             pdf_page_text,
             pdf_link_uris,
+            pdf_outlines,
+            pdf_form_fields,
         ):
             with pytest.raises(ValueError, match="either path or data"):
                 pdf_call(path, data)
@@ -739,6 +760,8 @@ class TestEncryptedPdfs:
             pdf_page_markdown,
             pdf_page_text,
             pdf_link_uris,
+            pdf_outlines,
+            pdf_form_fields,
         )
         for entry in direct_entries:
             with pytest.raises(ValueError) as raised:
@@ -766,6 +789,8 @@ class TestEncryptedPdfs:
             pdf_page_markdown,
             pdf_page_text,
             pdf_link_uris,
+            pdf_outlines,
+            pdf_form_fields,
         )
         for entry in (to_markdown, *probes):
             with pytest.raises(ValueError) as raised:
@@ -865,6 +890,7 @@ class TestEncryptedPdfs:
         assert pdf_page_count(data=locked, password="torque") == 1
         assert pdf_page_labels(data=locked, password="torque") == [None]
         assert pdf_link_uris(data=locked, password="torque") == [[]]
+        assert pdf_outlines(data=locked, password="torque") == []
         pages, extracted = pdf_extract(data=locked, password="torque")
         assert len(pages) == 1
         assert "Confidential torque figures" in pages[0]
@@ -1769,8 +1795,8 @@ class TestPdfInspectionPageCeilings:
     """The pre-inspection ``max_pages=`` ceiling on the inspection
     surfaces: ``pdf_classify`` and ``page_layout`` charge the NORMALIZED
     ``pages=`` selection, while ``page_geometry`` and ``pdf_link_uris`` have
-    no ``pages=`` at all and charge the document's total page count. All four
-    refuse over-limit documents with the extraction family's byte-pinned
+    no ``pages=`` at all and charge the document's total page count. These
+    surfaces refuse over-limit documents with the extraction family's byte-pinned
     plain ``ValueError`` carrying ``.kind == "page_limit_exceeded"``, and the
     argument itself is validated last, under
     the GIL. The damaged-first-page check below proves pre-read refusal
@@ -1781,7 +1807,14 @@ class TestPdfInspectionPageCeilings:
 
     @staticmethod
     def _inspection_surfaces() -> tuple[typing.Callable[..., object], ...]:
-        return (pdf_classify, page_layout, page_geometry, pdf_link_uris)
+        return (
+            pdf_classify,
+            page_layout,
+            page_geometry,
+            pdf_link_uris,
+            pdf_outlines,
+            pdf_form_fields,
+        )
 
     def test_the_ceiling_admits_at_and_above_the_count_and_refuses_below(self) -> None:
         """A budget at or above the count changes nothing (50,000 and 100,000
@@ -1792,6 +1825,8 @@ class TestPdfInspectionPageCeilings:
         laid_out = page_layout(data=blob)
         geometry = page_geometry(data=blob)
         links = pdf_link_uris(data=blob)
+        outlines = pdf_outlines(data=blob)
+        forms = pdf_form_fields(data=blob)
         assert len(classified.page_kinds) == 2, "the fixture must be two pages"
         for budget in (2, 3, 50_000, 100_000):
             assert pdf_classify(data=blob, max_pages=budget).page_kinds == (
@@ -1800,6 +1835,8 @@ class TestPdfInspectionPageCeilings:
             assert page_layout(data=blob, max_pages=budget) == laid_out
             assert page_geometry(data=blob, max_pages=budget) == geometry
             assert pdf_link_uris(data=blob, max_pages=budget) == links
+            assert pdf_outlines(data=blob, max_pages=budget) == outlines
+            assert pdf_form_fields(data=blob, max_pages=budget) == forms
 
         for call in self._inspection_surfaces():
             with pytest.raises(ValueError) as raised:
@@ -1910,6 +1947,8 @@ class TestPdfInspectionPageCeilings:
                 pdf_classify,
                 pdf_extract,
                 pdf_link_uris,
+                pdf_outlines,
+                pdf_form_fields,
                 pdf_page_markdown,
                 pdf_page_text,
                 page_geometry,
@@ -1926,6 +1965,8 @@ class TestPdfInspectionPageCeilings:
         assert page_layout(data=empty, max_pages=1) == []
         assert page_geometry(data=empty, max_pages=1) == []
         assert pdf_link_uris(data=empty, max_pages=1) == []
+        assert pdf_outlines(data=empty, max_pages=1) == []
+        assert pdf_form_fields(data=empty, max_pages=1) == []
 
     def test_the_path_lane_carries_the_same_classified_refusal(
         self, tmp_path: Path
@@ -2007,7 +2048,7 @@ class TestPdfInspectionPageCeilings:
         # The PDF-only family refuses a zero byte budget at the binding,
         # ahead of max_pages. The geometry surfaces defer that zero value to
         # the core, so an independently invalid max_pages reports first.
-        for call in (pdf_classify, pdf_link_uris):
+        for call in (pdf_classify, pdf_link_uris, pdf_outlines, pdf_form_fields):
             with pytest.raises(ValueError, match="max_bytes must be positive"):
                 call(data=blob, max_bytes=0, max_pages=0)
         for call in (page_layout, page_geometry):
@@ -2044,7 +2085,9 @@ class TestPdfInspectionPageCeilings:
             with pytest.raises(ValueError, match="encrypted and requires a password") as raised:
                 call(data=blob, max_pages=1)
             assert getattr(raised.value, "kind", None) == (
-                "encrypted" if call in (pdf_classify, pdf_link_uris) else None
+                "encrypted"
+                if call in (pdf_classify, pdf_link_uris, pdf_outlines, pdf_form_fields)
+                else None
             ), call
             with pytest.raises(ValueError, match="did not unlock") as raised:
                 call(data=blob, password="not-the-password", max_pages=1)
@@ -2079,8 +2122,8 @@ class TestPdfInspectionPageCeilings:
         assert pdf_link_uris(None, blob, None, "auto", None, 2) == expected_links
 
     def test_aio_carries_the_ceiling_through_the_thread_hop(self) -> None:
-        """Both aio modules forward ``max_pages=`` on every one of the seven
-        budgeted standalone entries: the budgeted answer equals the sync one,
+        """Both aio modules forward ``max_pages=`` on every one of the budgeted
+        standalone entries: the budgeted answer equals the sync one,
         and the over-limit refusal survives the thread hop as the same plain
         ``ValueError`` carrying ``.kind == "page_limit_exceeded"``."""
         from tors_documents import aio as payload_aio
@@ -2090,6 +2133,8 @@ class TestPdfInspectionPageCeilings:
         blob = generate_pdf_mixed()
         expected_kinds = pdf_classify(data=blob).page_kinds
         expected_links = pdf_link_uris(data=blob)
+        expected_outlines = pdf_outlines(data=blob)
+        expected_forms = pdf_form_fields(data=blob)
         for aio_module in (payload_aio, shim_aio):
             assert (
                 asyncio.run(aio_module.pdf_classify(data=blob, max_pages=2)).page_kinds
@@ -2099,6 +2144,14 @@ class TestPdfInspectionPageCeilings:
             assert len(asyncio.run(aio_module.page_geometry(data=blob, max_pages=2))) == 2
             assert (
                 asyncio.run(aio_module.pdf_link_uris(data=blob, max_pages=2)) == expected_links
+            )
+            assert (
+                asyncio.run(aio_module.pdf_outlines(data=blob, max_pages=2))
+                == expected_outlines
+            )
+            assert (
+                asyncio.run(aio_module.pdf_form_fields(data=blob, max_pages=2))
+                == expected_forms
             )
             assert asyncio.run(aio_module.pdf_extract(data=blob, max_pages=2))[0] == (
                 pdf_extract(data=blob)[0]
@@ -2113,6 +2166,8 @@ class TestPdfInspectionPageCeilings:
                 aio_module.pdf_classify,
                 aio_module.pdf_extract,
                 aio_module.pdf_link_uris,
+                aio_module.pdf_outlines,
+                aio_module.pdf_form_fields,
                 aio_module.pdf_page_markdown,
                 aio_module.pdf_page_text,
                 aio_module.page_geometry,
@@ -2221,6 +2276,8 @@ def _handle_option_parity_cases() -> tuple[
         ("page_tables", {"pages": 1}, page_tables),
         ("page_text_chars", {"pages": 1}, page_text_chars),
         ("link_uris", {"max_pages": 2}, pdf_link_uris),
+        ("outlines", {"max_pages": 2}, pdf_outlines),
+        ("form_fields", {"max_pages": 2}, pdf_form_fields),
     )
 
 
@@ -2236,6 +2293,8 @@ def _handle_page_budget_refusal_cases() -> tuple[
         ("page_geometry", {"max_pages": 1}, page_geometry),
         ("page_layout", {"max_pages": 1}, page_layout),
         ("link_uris", {"max_pages": 1}, pdf_link_uris),
+        ("outlines", {"max_pages": 1}, pdf_outlines),
+        ("form_fields", {"max_pages": 1}, pdf_form_fields),
     )
 
 
@@ -2294,7 +2353,7 @@ class TestPdfDocumentHandle:
 
     def test_every_read_matches_its_standalone_twin(self) -> None:
         """One open, then every read: the cached count and security snapshot
-        plus all thirteen engine-backed answers equal the standalone calls on
+        plus all fifteen engine-backed answers equal the standalone calls on
         the same bytes, so the handle cannot drift from the one-shot
         surfaces."""
         raw = generate_pdf_two_page()
@@ -2305,6 +2364,8 @@ class TestPdfDocumentHandle:
             assert doc.extract() == pdf_extract(data=raw)
             assert doc.link_uris() == pdf_link_uris(data=raw)
             assert doc.page_labels() == pdf_page_labels(data=raw)
+            assert doc.outlines() == pdf_outlines(data=raw)
+            assert doc.form_fields() == pdf_form_fields(data=raw)
             assert doc.page_markdown() == pdf_page_markdown(data=raw)
             assert doc.page_text() == pdf_page_text(data=raw)
             assert doc.to_markdown() == to_markdown(data=raw)[1]
@@ -2331,6 +2392,8 @@ class TestPdfDocumentHandle:
             calls = (
                 (doc.extract, lambda: pdf_extract(**credentials)),
                 (doc.link_uris, lambda: pdf_link_uris(**credentials)),
+                (doc.outlines, lambda: pdf_outlines(**credentials)),
+                (doc.form_fields, lambda: pdf_form_fields(**credentials)),
                 (doc.page_labels, lambda: pdf_page_labels(**credentials)),
                 (doc.page_markdown, lambda: pdf_page_markdown(**credentials)),
                 (doc.page_text, lambda: pdf_page_text(**credentials)),
@@ -2438,6 +2501,22 @@ class TestPdfDocumentHandle:
                 for name, future in pending:
                     assert future.result() == expected[name]
 
+    def test_one_handle_serves_concurrent_structure_reads(self) -> None:
+        raw = _assembled_inspection_pdf()
+        with PdfDocument.open(data=raw) as doc:
+            calls = {"outlines": doc.outlines, "form_fields": doc.form_fields}
+            expected = {name: call() for name, call in calls.items()}
+            assert expected["outlines"] and expected["form_fields"]
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                pending = [
+                    (name, pool.submit(call))
+                    for name, call in calls.items()
+                    for _ in range(4)
+                ]
+                for name, future in pending:
+                    assert future.result() == expected[name]
+
     def test_the_handle_applies_the_standalone_option_contract(self) -> None:
         """``pages=`` normalizes into document order and ``max_pages=``
         refuses before the first page, exactly as the standalone lanes do."""
@@ -2524,6 +2603,8 @@ class TestPdfDocumentHandle:
             "classify",
             "extract",
             "link_uris",
+            "outlines",
+            "form_fields",
             "page_labels",
             "page_markdown",
             "page_text",
@@ -2766,6 +2847,8 @@ class TestAsyncPdfDocument:
                 "pdf_page_markdown",
                 "pdf_page_text",
                 "pdf_link_uris",
+                "pdf_outlines",
+                "pdf_form_fields",
             ):
                 with pytest.raises(ValueError) as probe:
                     await getattr(aio_module, name)(data=locked)
@@ -2865,6 +2948,8 @@ class TestAsyncPdfDocument:
                 data=raw, layout="visual"
             )
             assert await doc.link_uris() == pdf_link_uris(data=raw)
+            assert await doc.outlines() == pdf_outlines(data=raw)
+            assert await doc.form_fields() == pdf_form_fields(data=raw)
             assert await doc.page_labels() == pdf_page_labels(data=raw)
             assert await doc.page_markdown() == pdf_page_markdown(data=raw)
             assert await doc.page_text(pages=[1]) == pdf_page_text(data=raw, pages=[1])
@@ -2882,6 +2967,8 @@ class TestAsyncPdfDocument:
                 "classify",
                 "extract",
                 "link_uris",
+                "outlines",
+                "form_fields",
                 "page_labels",
                 "page_markdown",
                 "page_text",
@@ -3107,5 +3194,323 @@ class TestAsyncPdfDocument:
                 ctx_allow_finish.set()
             assert ctx_task is not None
             assert await ctx_task == expected
+
+        asyncio.run(scenario())
+
+
+def _pdf_content_stream(text: str, x: int = 72, y: int = 740) -> bytes:
+    body = f"BT /F1 12 Tf {x} {y} Td ({text}) Tj ET".encode("ascii")
+    return f"<< /Length {len(body)} >>\nstream\n".encode("ascii") + body + b"\nendstream"
+
+
+def _assembled_inspection_pdf() -> bytes:
+    """A realistic three-page PDF carrying every inspection surface at once:
+    nested outlines (explicit, named, URI, and remote destinations), an
+    AcroForm spanning text, checkbox, radio, choice, signature, and
+    annots-placed fields, two link annotations, page text, and a rotated,
+    cropped middle page."""
+    return pdf_from_objects(
+        [
+            # 1 Catalog
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 20 0 R /AcroForm 21 0 R "
+            b"/Names << /Dests 22 0 R >> >>",
+            # 2 Page tree
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+            # 3 Page 0: plain, with text, link, and three widget annotations
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R "
+            b"/Annots [29 0 R 10 0 R 12 0 R 14 0 R 15 0 R] >>",
+            # 4 Page 1: rotated a quarter turn and cropped
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/CropBox [100 100 500 700] /Rotate 90 "
+            b"/Resources << /Font << /F1 6 0 R >> >> /Contents 8 0 R "
+            b"/Annots [30 0 R 16 0 R] >>",
+            # 5 Page 2: the annots-placed widget's page
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 6 0 R >> >> /Contents 9 0 R "
+            b"/Annots [19 0 R] >>",
+            # 6 Font
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            # 7-9 Page content streams
+            _pdf_content_stream("Welcome to the handbook"),
+            _pdf_content_stream("Second page details", 120, 640),
+            _pdf_content_stream("Third page notes"),
+            # 10 Merged text field and widget on page 0
+            b"<< /T (full_name) /FT /Tx /V (Ada Lovelace) /TU (Full name) /Ff 2 "
+            b"/Subtype /Widget /Rect [72 700 280 724] /P 3 0 R >>",
+            # 11-12 Checkbox field and widget
+            b"<< /T (subscribe) /FT /Btn /V /Yes /Kids [12 0 R] >>",
+            b"<< /Subtype /Widget /Rect [72 660 90 678] /AS /Yes "
+            b"/AP << /N << /Yes << >> /Off << >> >> >> /P 3 0 R >>",
+            # 13-15 Radio group with two widgets
+            b"<< /T (plan) /FT /Btn /Ff 32768 /Kids [14 0 R 15 0 R] >>",
+            b"<< /Subtype /Widget /Rect [92 660 110 678] /AS /Choice "
+            b"/AP << /N << /Choice << >> /Off << >> >> >> /P 3 0 R >>",
+            b"<< /Subtype /Widget /Rect [112 660 130 678] /AS /Off "
+            b"/AP << /N << /Choice2 << >> /Off << >> >> >> /P 3 0 R >>",
+            # 16 Combo field and widget on the rotated, cropped page 1
+            b"<< /T (country) /FT /Ch /Ff 131072 /V (US) "
+            b"/Opt [(US) [(CA) (Canada)] (GB)] /Subtype /Widget "
+            b"/Rect [150 200 350 260] /P 4 0 R >>",
+            # 17 Headless signature field
+            b"<< /T (approval) /FT /Sig /V << /Type /Sig /Name (reviewer) >> >>",
+            # 18-19 Text field whose widget has no /P and is found via /Annots
+            b"<< /T (notes) /FT /Tx /V (Checked on arrival) /Kids [19 0 R] >>",
+            b"<< /Subtype /Widget /Rect [60 60 260 120] >>",
+            # 20 Outline root
+            b"<< /Type /Outlines /First 23 0 R >>",
+            # 21 AcroForm field roots
+            b"<< /Fields [10 0 R 11 0 R 13 0 R 16 0 R 17 0 R 18 0 R] >>",
+            # 22 Named-destination tree
+            b"<< /Names [(chapter-three) [5 0 R /Fit]] >>",
+            # 23-28 Outline tree: explicit, nested named, URI, and remote
+            b"<< /Title (Start) /Dest [3 0 R /Fit] /Next 27 0 R /First 24 0 R >>",
+            b"<< /Title (Details) /Dest [4 0 R /Fit] /Next 25 0 R /First 26 0 R >>",
+            b"<< /Title (Named via GoTo) /A << /S /GoTo /D (chapter-three) >> >>",
+            b"<< /Title (Chapter three) /Dest (chapter-three) >>",
+            b"<< /Title (Remote link) /A << /S /URI "
+            b"/URI (https://example.com/guide) >> /Next 28 0 R >>",
+            b"<< /Title (Remote file) /A << /S /GoToR /D [4 0 R /Fit] "
+            b"/F (other.pdf) >> >>",
+            # 29-30 Link annotations on pages 0 and 1
+            b"<< /Type /Annot /Subtype /Link /Rect [72 620 300 640] "
+            b"/A << /S /URI /URI (https://example.com/guide) >> >>",
+            b"<< /Type /Annot /Subtype /Link /Rect [120 120 300 160] "
+            b"/A << /S /URI /URI (https://example.com/second) >> >>",
+        ]
+    )
+
+
+def _assert_assembled_views(
+    page_count: int,
+    geometry: list,
+    outlines: list,
+    fields: list,
+    links: list[list[str]],
+) -> None:
+    """Cross-surface alignment for the assembled document: outlines, form
+    fields, links, and geometry agree on one page numbering and render frame."""
+    assert page_count == 3
+    assert len(geometry) == page_count
+    assert [(entry.rotation, entry.width_pt, entry.height_pt) for entry in geometry] == [
+        (0, 612.0, 792.0),
+        (90, 600.0, 400.0),
+        (0, 612.0, 792.0),
+    ]
+    assert [entry.crop for entry in geometry] == [
+        None,
+        (100.0, 100.0, 500.0, 700.0),
+        None,
+    ]
+    assert links == [
+        ["https://example.com/guide"],
+        ["https://example.com/second"],
+        [],
+    ]
+    assert [
+        (item.title, item.level, item.parent, item.page_index, item.uri)
+        for item in outlines
+    ] == [
+        ("Start", 0, None, 0, None),
+        ("Details", 1, 0, 1, None),
+        ("Chapter three", 2, 1, 2, None),
+        ("Named via GoTo", 1, 0, 2, None),
+        ("Remote link", 0, None, None, "https://example.com/guide"),
+        ("Remote file", 0, None, None, None),
+    ]
+    for index, item in enumerate(outlines):
+        assert (item.parent is None) if item.level == 0 else (item.parent < index)
+        if item.page_index is not None:
+            assert 0 <= item.page_index < page_count
+    assert outlines[4].uri == links[0][0]
+
+    assert [field.name for field in fields] == [
+        "full_name",
+        "subscribe",
+        "plan",
+        "country",
+        "approval",
+        "notes",
+    ]
+    by_name = {field.name: field for field in fields}
+    full_name = by_name["full_name"]
+    assert (
+        full_name.field_type,
+        full_name.value,
+        full_name.tooltip,
+        full_name.flags,
+        full_name.read_only,
+        full_name.required,
+        full_name.page_index,
+    ) == ("text", "Ada Lovelace", "Full name", 2, False, True, 0)
+    assert full_name.bbox == pytest.approx((72.0, 700.0, 208.0, 24.0))
+
+    subscribe = by_name["subscribe"]
+    assert (subscribe.field_type, subscribe.value) == ("checkbox", True)
+    assert (
+        subscribe.widgets[0].page_index,
+        subscribe.widgets[0].appearance_state,
+        subscribe.widgets[0].on_state,
+    ) == (0, "Yes", "Yes")
+
+    plan = by_name["plan"]
+    assert (plan.field_type, plan.value) == ("radio", "Choice")
+    assert [(widget.appearance_state, widget.on_state) for widget in plan.widgets] == [
+        ("Choice", "Choice"),
+        ("Off", "Choice2"),
+    ]
+
+    country = by_name["country"]
+    assert (country.field_type, country.value) == ("combo_box", "US")
+    assert country.options == [
+        ("US", "US"),
+        ("CA", "Canada"),
+        ("GB", "GB"),
+    ]
+    assert country.page_index == 1
+    assert country.bbox == pytest.approx((100.0, 150.0, 60.0, 200.0))
+
+    approval = by_name["approval"]
+    assert (approval.field_type, approval.value, approval.widgets) == (
+        "signature",
+        True,
+        [],
+    )
+    assert approval.page_index is None
+    assert approval.bbox is None
+
+    notes = by_name["notes"]
+    assert (notes.field_type, notes.value) == ("text", "Checked on arrival")
+    assert notes.page_index == 2
+    assert notes.bbox == pytest.approx((60.0, 60.0, 200.0, 60.0))
+
+    for field in fields:
+        first = field.widgets[0] if field.widgets else None
+        assert field.page_index == (first.page_index if first is not None else None)
+        assert field.bbox == (first.bbox if first is not None else None)
+        for widget in field.widgets:
+            if widget.page_index is None:
+                assert widget.bbox is None
+                continue
+            assert 0 <= widget.page_index < page_count
+            assert widget.bbox is not None
+            x, y, width, height = widget.bbox
+            box = geometry[widget.page_index]
+            assert x >= 0.0 and y >= 0.0 and width >= 0.0 and height >= 0.0
+            assert x + width <= box.width_pt
+            assert y + height <= box.height_pt
+
+
+class TestAssembledPdfInspectionDocument:
+    """One realistic multi-feature PDF driven through both handle doors:
+    outlines, form fields, geometry, links, and text agree on one document,
+    closed handles refuse every read, and retained views stay valid after the
+    document is gone."""
+
+    def test_sync_handle_reads_align_and_retained_views_survive_close(self) -> None:
+        raw = _assembled_inspection_pdf()
+        expected_outlines = pdf_outlines(data=raw)
+        expected_fields = pdf_form_fields(data=raw)
+        expected_geometry = page_geometry(data=raw)
+        expected_links = pdf_link_uris(data=raw)
+        expected_page_text = pdf_page_text(data=raw)
+        assert pdf_page_count(data=raw) == 3
+        assert len(pdf_extract(data=raw)[0]) == 3
+
+        document = PdfDocument.open(data=raw)
+        page_count = document.page_count
+        outlines = document.outlines()
+        fields = document.form_fields()
+        geometry = document.page_geometry()
+        links = document.link_uris()
+        page_text = document.page_text()
+        _assert_assembled_views(page_count, geometry, outlines, fields, links)
+        assert outlines == expected_outlines
+        assert fields == expected_fields
+        assert geometry == expected_geometry
+        assert links == expected_links
+        assert page_text == expected_page_text
+        assert len(page_text) == page_count
+        assert "Welcome to the handbook" in page_text[0]
+        assert "Second page details" in page_text[1]
+        assert "Third page notes" in page_text[2]
+
+        document.close()
+        assert document.closed is True
+        for read in (
+            document.outlines,
+            document.form_fields,
+            document.page_geometry,
+            document.link_uris,
+            document.page_text,
+        ):
+            with pytest.raises(ValueError) as raised:
+                read()
+            assert type(raised.value) is ValueError
+            assert str(raised.value) == "PdfDocument is closed"
+            _assert_untagged(raised.value)
+
+        # The last bound method also owns the handle.
+        del document, read
+        gc.collect()
+        _assert_assembled_views(page_count, geometry, outlines, fields, links)
+        assert outlines == expected_outlines
+        assert fields == expected_fields
+        assert fields[0].value == "Ada Lovelace"
+        assert fields[0].widgets[0].bbox == pytest.approx((72.0, 700.0, 208.0, 24.0))
+        assert links == expected_links
+        assert page_text == expected_page_text
+
+    def test_async_open_pdf_reads_align_and_retained_views_survive_close(self) -> None:
+        from tors.documents import aio as shim_aio
+
+        raw = _assembled_inspection_pdf()
+        expected_outlines = pdf_outlines(data=raw)
+        expected_fields = pdf_form_fields(data=raw)
+        expected_geometry = page_geometry(data=raw)
+        expected_links = pdf_link_uris(data=raw)
+        expected_page_text = pdf_page_text(data=raw)
+
+        async def scenario() -> None:
+            async with shim_aio.open_pdf(data=raw) as document:
+                page_count = document.page_count
+                outlines = await document.outlines()
+                fields = await document.form_fields()
+                geometry = await document.page_geometry()
+                links = await document.link_uris()
+                page_text = await document.page_text()
+            assert document.closed is True
+            _assert_assembled_views(page_count, geometry, outlines, fields, links)
+            assert outlines == expected_outlines
+            assert fields == expected_fields
+            assert geometry == expected_geometry
+            assert links == expected_links
+            assert page_text == expected_page_text
+            assert len(page_text) == page_count
+            assert "Second page details" in page_text[1]
+
+            for read in (
+                document.outlines,
+                document.form_fields,
+                document.page_geometry,
+                document.link_uris,
+                document.page_text,
+            ):
+                with pytest.raises(ValueError) as raised:
+                    await read()
+                assert type(raised.value) is ValueError
+                assert str(raised.value) == "PdfDocument is closed"
+                _assert_untagged(raised.value)
+
+            # The last bound method also owns the handle.
+            del document, read
+            gc.collect()
+            _assert_assembled_views(page_count, geometry, outlines, fields, links)
+            assert outlines == expected_outlines
+            assert fields == expected_fields
+            assert fields[0].value == "Ada Lovelace"
+            assert fields[0].widgets[0].bbox == pytest.approx((72.0, 700.0, 208.0, 24.0))
+            assert links == expected_links
+            assert page_text == expected_page_text
 
         asyncio.run(scenario())

@@ -323,7 +323,7 @@ fn engine_for(kind: Kind, backend: Backend) -> Result<Engine, DocumentError> {
 /// the value, name the lack, point at the fix.
 ///
 /// `format` selects the doctrine text: `"pdf"` is the byte-pinned
-/// historical message (the eight PDF-only calls' text, unchanged); any
+/// historical message (the PDF-only family's text, unchanged); any
 /// other format name is the geometry surface's office-family refusal —
 /// same shape, the format named, the lack restated for the lane anydoc
 /// has no geometry surface on at all. Both strings are pinned in the

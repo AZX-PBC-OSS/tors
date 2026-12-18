@@ -65,7 +65,13 @@ from tors_documents.aio import (
     pdf_extract as pdf_extract,
 )
 from tors_documents.aio import (
+    pdf_form_fields as pdf_form_fields,
+)
+from tors_documents.aio import (
     pdf_link_uris as pdf_link_uris,
+)
+from tors_documents.aio import (
+    pdf_outlines as pdf_outlines,
 )
 from tors_documents.aio import (
     pdf_page_count as pdf_page_count,
@@ -107,7 +113,9 @@ __all__ = [
     "page_text_chars",
     "pdf_classify",
     "pdf_extract",
+    "pdf_form_fields",
     "pdf_link_uris",
+    "pdf_outlines",
     "pdf_page_count",
     "pdf_page_labels",
     "pdf_page_markdown",

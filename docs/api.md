@@ -12630,11 +12630,14 @@ to GitHub-Flavored Markdown or plain text, with native work GIL-released on ever
 the same discipline as every function above. Beyond conversion, the [`document_structure`](#torsdocumentsdocument_structure)
 probe serves the office/ODF/html/msg families' parse trees — the structure surface for
 docx/xlsx/pptx/odt/ods/odp/html/msg; PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
-and its per-page content surfaces are
+its per-page content surfaces are
 [`pdf_page_markdown`](#torsdocumentspdf_page_markdown),
 [`pdf_page_text`](#torsdocumentspdf_page_text),
 [`page_images`](#torsdocumentspage_images), and
-[`page_text_chars`](#torsdocumentspage_text_chars), while
+[`page_text_chars`](#torsdocumentspage_text_chars), and its navigation and
+form surfaces are [`pdf_outlines`](#torsdocumentspdf_outlines) (bookmarks)
+and [`pdf_form_fields`](#torsdocumentspdf_form_fields) (AcroForm terminal
+fields and widgets), while
 [`PdfDocument`](#torsdocumentspdfdocument) opens one PDF once for repeated reads across those
 surfaces. For web pages, the
 [`html_title`](#torsdocumentshtml_title) / [`html_extract`](#torsdocumentshtml_extract)
@@ -12831,9 +12834,10 @@ one carve-out is `pdf_security`, which reports the state instead of raising).
 On the direct PDF lane that same refusal also carries `.kind == "encrypted"`, so
 a caller reads `getattr(exc, "kind", None) == "encrypted"` instead of matching
 the message or re-parsing the bytes with `pdf_security`. The tag covers
-`PdfDocument.open`, `AsyncPdfDocument.open`, `open_pdf`, and the seven raising
-standalone probes (`pdf_classify`, `pdf_extract`, `pdf_page_count`,
-`pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`, `pdf_link_uris`) plus
+`PdfDocument.open`, `AsyncPdfDocument.open`, `open_pdf`, and the nine raising
+standalone probes (`pdf_classify`, `pdf_extract`, `pdf_outlines`,
+`pdf_form_fields`, `pdf_page_count`, `pdf_page_labels`, `pdf_page_markdown`,
+`pdf_page_text`, `pdf_link_uris`) plus
 their `aio.*` twins, so every entry on the direct PDF lane that can refuse a
 locked document reports it the same way. The multi-format entries
 (`to_markdown`, `to_text`, and the generic
@@ -13517,7 +13521,7 @@ argument never truncates: an over-limit
 call refuses instead of returning a partial document.
 
 **The PDF family's engine lanes and input budget**: `backend=` and `max_bytes=`
-on all eight PDF-only functions, the same vocabulary the conversion pair takes.
+on all ten PDF-only functions, the same vocabulary the conversion pair takes.
 `backend="auto"` (the default) and `backend="oxide"` both run pdf_oxide, the same
 mapping the routing table makes for PDF ("oxide" is the oxide-family engine for
 this format), byte-identical output either way. `backend="anydoc"` is refused
@@ -13525,7 +13529,7 @@ before any work runs with a named `ValueError`: a capability refusal, not the
 format-level one (PDF+anydoc converts on `to_markdown`/`to_text`), because
 anydoc's entire PDF surface is whole-document markdown (`to_markdown(bytes)` is
 the one function its PDF module exposes, ~anydoc-0.2.5/src/formats/pdf.rs), and
-its only per-page knowledge is the `NeedsOcr` refusal, while these eight calls
+its only per-page knowledge is the `NeedsOcr` refusal, while these ten calls
 are the probe-rich ones: `pdf_extract`'s per-page plain text is the OCR-routing
 signal (an image-only page comes back as an empty string, the caller's
 route-to-OCR witness), `pdf_page_count` walks the page tree (a count its
@@ -13533,7 +13537,9 @@ reader never returns on success), `pdf_page_labels` reads the numbering tree,
 `pdf_page_markdown` converts each selected page separately,
 `pdf_page_text` extracts each selected page's text separately, `pdf_security`
 inspects `/Encrypt` and `/P` permissions, `pdf_classify` classifies per page,
-and `pdf_link_uris` walks `/Annots` (anydoc has no annotation surface at all).
+`pdf_link_uris` walks `/Annots` (anydoc has no annotation surface at all),
+`pdf_outlines` walks the outline bookmark tree, and `pdf_form_fields` walks
+the AcroForm field tree (anydoc has no bookmark or form-field surface).
 Whole-document markdown from anydoc is one `to_markdown(path, backend="anydoc")`
 call away. `max_bytes=` is the input budget: an explicit value binds pre-read
 exactly as on the conversion pair, the `path=`'s size at open, the `data=`
@@ -14063,6 +14069,8 @@ class PdfDocument:
     def extract(self, layout: Literal["raw", "visual", "paragraphs"] = "raw",
                 max_pages: int | None = None) -> tuple[list[str], str]
     def link_uris(self, max_pages: int | None = None) -> list[list[str]]
+    def outlines(self, max_pages: int | None = None) -> list[PdfOutlineItem]
+    def form_fields(self, max_pages: int | None = None) -> list[PdfFormField]
     def page_labels(self) -> list[str | None]
     def page_markdown(self, pages=None, max_pages: int | None = None) -> list[str]
     def page_text(self, pages=None, layout: Literal["raw", "visual", "paragraphs"] = "raw",
@@ -14089,7 +14097,7 @@ message verbatim plus `.kind == "encrypted"`, so
 text or re-reading the bytes; a wrong password is the separate "did not
 unlock" refusal, with no `.kind`. The tag classifies the encryption gate and
 does not promise that a password unlocks the document (a malformed `/Encrypt`
-dictionary reaches the same refusal). The seven raising standalone `pdf_*`
+dictionary reaches the same refusal). The nine raising standalone `pdf_*`
 probes and the async twin below carry the same tag. A read refused by the
 caller's `max_pages=` ceiling raises its standalone twin's plain `ValueError`
 carrying `.kind == "page_limit_exceeded"`. `backend="anydoc"` is
@@ -14098,15 +14106,19 @@ PDF lane does not expose).
 
 The reads share the standalone calls' per-page implementations, so their
 answers cannot drift: `page_count` and `security()` are the cached `O(1)`
-reads captured at open, and the thirteen engine-backed methods
-(`classify`, `extract`, `link_uris`, `page_labels`, `page_markdown`,
-`page_text`, `to_markdown`, `to_text`, `page_geometry`, `page_layout`,
-`page_tables`, `page_images`, `page_text_chars`) take the same options and
-return the same values as their standalone twins ([`pdf_classify`](#torsdocumentspdf_classify),
-[`pdf_extract`](#torsdocumentspdf_extract), and the sections below), except
-that handle `to_markdown` and `to_text` return `str` directly rather than
-`(Format, str)` because the handle is already a PDF. Each one releases the GIL
-and runs on the native parser stack exactly as the standalone call does.
+reads captured at open, and the fifteen engine-backed methods
+(`classify`, `extract`, `link_uris`, `outlines`, `form_fields`, `page_labels`,
+`page_markdown`, `page_text`, `to_markdown`, `to_text`, `page_geometry`,
+`page_layout`, `page_tables`, `page_images`, `page_text_chars`) take the same
+options and return the same values as their standalone twins
+([`pdf_classify`](#torsdocumentspdf_classify),
+[`pdf_extract`](#torsdocumentspdf_extract),
+[`pdf_outlines`](#torsdocumentspdf_outlines),
+[`pdf_form_fields`](#torsdocumentspdf_form_fields), and the sections below),
+except that handle `to_markdown` and `to_text` return `str` directly rather
+than `(Format, str)` because the handle is already a PDF. Each one releases
+the GIL and runs on the native parser stack exactly as the standalone call
+does.
 
 Lifecycle: `closed` is safe to read after `close()`, `close()` is idempotent,
 and newly issued reads after close raise `ValueError("PdfDocument is closed")`.
@@ -14121,10 +14133,12 @@ or interpreter shutdown).
 
 ```python
 import tors.documents
-from documents import ENGINES_CORPUS  # tests/documents.py; run from the repo root
+from tests.documents import ENGINES_CORPUS  # run from the repository root
 
 with tors.documents.PdfDocument.open(data=ENGINES_CORPUS["pdf_two_page"]) as doc:
     doc.page_count           # 2, cached at open
+    doc.outlines()           # [], no outline tree in this document
+    doc.form_fields()        # [], no AcroForm in this document
     doc.page_markdown()      # the same two strings as pdf_page_markdown
     doc.to_text()            # the same text as to_text(...)[1]
 # closed here; doc.page_count now raises ValueError("PdfDocument is closed")
@@ -14199,6 +14213,185 @@ tors.documents.pdf_link_uris("tests/engines_corpus/engines_two_page.pdf", max_pa
 ```
 
 **Async**: `await tors.documents.aio.pdf_link_uris(...)` runs this under
+`asyncio.to_thread` so the event loop stays responsive across the call.
+
+## `tors.documents.pdf_outlines`
+
+```python
+def pdf_outlines(
+    path: str | os.PathLike[str] | None = None,
+    data: bytes | None = None,
+    password: str | None = None,
+    backend: Backend | str = Backend.AUTO,
+    max_bytes: int | None = None,
+    max_pages: int | None = None,
+) -> list[PdfOutlineItem]: ...
+```
+
+The document's bookmarks in flat preorder: one `PdfOutlineItem` per
+`/Outlines` entry, ordered exactly as a reader expands the tree. Each item
+carries its decoded `title` (`""` when `/Title` is absent or not a PDF text
+string), its 0-based nesting `level` (`0` at top level), its 0-based preorder
+`parent` index (`None` exactly when `level == 0`, otherwise strictly less than
+its own index), its resolved physical `page_index` (`None` when absent,
+dangling, or non-local), and `uri` for a `/A << /S /URI /URI (...) >>` action
+only.
+
+Destination rules: `/Dest` wins over `/A` whenever both appear, even when
+`/Dest` resolves to nothing; `/A /S /GoTo` resolves `/D` locally; `/A /S /URI`
+decodes `/URI` into `uri` and leaves `page_index` `None`; every other action
+(`/GoToR`, `/GoToE`, `/Launch`, `/Named`, `/JavaScript`, missing or unknown)
+leaves both `page_index` and `uri` `None`, so a remote file target is never
+attributed to a local page. Explicit local destinations `[page_ref, ...]`
+resolve through the document's page index; named destinations resolve through
+a single lazy index over catalog `/Dests` and `/Names -> /Dests` preserving
+raw byte keys, unwrapping `<< /D [...] >>` dictionaries and indirect
+references. Unresolved names and dangling page references answer `None`.
+
+A document with no `/Outlines` (or `/Outlines null`) returns `[]` without
+building a page index. A non-dictionary `/Outlines`, a cyclic or duplicated
+outline item reference, a cyclic or shared named-destination tree, and any
+graph or text budget breach raise `ValueError` and return no partial list.
+Per-call caps: at most 100 graph levels, 200,000 examined graph nodes, and
+16 MiB of cumulative decoded text; a walk at a cap succeeds and one past it
+refuses.
+
+`backend=`/`max_bytes=`/`password=`/`max_pages=` follow the PDF family's
+shared lane note in the [`pdf_extract`](#torsdocumentspdf_extract) section
+above: `"auto"` and `"oxide"` run pdf_oxide byte-identically, `"anydoc"` is the
+capability refusal raised under the GIL before any work runs, `password=`
+unlocks an encrypted PDF (a locked document fails closed with
+`.kind == "encrypted"`), an explicit `max_bytes=` binds pre-read, and
+`max_pages=` is a pre-inspection ceiling on the document's total page count,
+refused with `.kind == "page_limit_exceeded"` after the page tree is counted
+and before any outline work runs. The whole read, open, and walk runs
+GIL-free in one `py.detach`; entries are owned and stay valid after
+`PdfDocument.close()`.
+
+```python
+import tors.documents
+from tests.documents import generate_pdf_outline_guide  # run from the repository root
+
+items = tors.documents.pdf_outlines(data=generate_pdf_outline_guide())
+items
+# [PdfOutlineItem(title="Overview", level=0, parent=None, page_index=0, uri=None),
+#  PdfOutlineItem(title="Install", level=1, parent=0, page_index=1, uri=None),
+#  PdfOutlineItem(title="Web manual", level=2, parent=1, page_index=None, uri="https://handbook.example.com/guide"),
+#  PdfOutlineItem(title="Appendix", level=0, parent=None, page_index=1, uri=None)]
+[(item.level, item.parent, item.page_index) for item in items]
+# [(0, None, 0), (1, 0, 1), (2, 1, None), (0, None, 1)]
+```
+
+**Async**: `await tors.documents.aio.pdf_outlines(...)` runs this under
+`asyncio.to_thread` so the event loop stays responsive across the call.
+
+## `tors.documents.pdf_form_fields`
+
+```python
+def pdf_form_fields(
+    path: str | os.PathLike[str] | None = None,
+    data: bytes | None = None,
+    password: str | None = None,
+    backend: Backend | str = Backend.AUTO,
+    max_bytes: int | None = None,
+    max_pages: int | None = None,
+) -> list[PdfFormField]: ...
+```
+
+The document's AcroForm terminal fields and their visual widgets, in document
+preorder. Only terminal fields are emitted: non-terminal grouping containers
+(such as `topmostSubform[0]`) and anonymous junk dictionaries are skipped, and
+widgets on pages that are not linked from `/AcroForm /Fields` are not
+synthesized. `/FT`, `/Ff`, and `/V` inherit down `/Kids` with local overrides,
+`/T` composes by dot-join into the field name, and `/TU` and choice `/Opt`
+stay local to the field that carries them. A missing or unrecognized `/FT`
+maps to `"unknown"` instead of failing the document. `/AcroForm /XFA` XML is
+not parsed.
+
+The field type vocabulary and its value rules:
+
+- `"text"`: decoded `/V` string, or `None` when absent. A stream-valued `/V`
+  returns `None` (the stream decryptor boundary is not exposed).
+- `"checkbox"`: always `bool`. `/V /No` is `True`, `/Off` or an empty name is
+  `False`, an absent `/V` falls back to any widget whose `/AS` is non-empty and
+  not `"Off"`, and a `/V` that is neither a name nor a boolean is `False`.
+- `"radio"`: `str | None`. `/V /Off` or an empty name is `None`; an absent `/V`
+  falls back to the first widget whose `/AS` is non-empty and not `"Off"`.
+- `"push_button"`: always `None`.
+- `"combo_box"` / `"list_box"`: `str | list[str] | None` from `/V`; `/Opt`
+  entries surface as `(export_value, display_label)` pairs in source order
+  (`[export, display]` pairs keep both; a single string sets both equal).
+- `"signature"`: always `bool`: `True` when `/V` resolves to a non-empty
+  dictionary, `False` otherwise. This is presence only and never
+  cryptographic verification: it does not check signer identity, document
+  integrity, or certificate trust.
+- `"unknown"`: best-effort `str`, `bool`, or `list[str]` from `/V`, else
+  `None`.
+
+`flags` is the effective unsigned 32-bit `/Ff` value (`0` when absent or
+present-`null`); the derived `read_only` and `required` properties read bits 1
+and 2. An absent `/Ff` inherits from its parent (defaulting to `0` at root), a
+present `null` `/Ff` overrides inherited flags to `0`, and every other
+non-integer, negative, or `> u32::MAX` `/Ff` value, or a `/FT /Btn` carrying
+both the Radio (`1 << 15`) and Pushbutton (`1 << 16`) bits, fails closed with
+`ValueError`.
+
+Widget placement and geometry: each widget resolves its `/P` page through a
+lazy page index, and only when at least one linked widget has no resolvable
+`/P` does the call perform a single lazy scan of page `/Annots` arrays,
+stopping once every widget is placed. An unplaced widget reports
+`page_index = None` and `bbox = None` without failing the document; a placed
+widget's `/Rect [x1, y1, x2, y2]` is normalized to
+`(min(x1, x2), min(y1, y2), |x2 - x1|, |y2 - y1|)` and transformed through the
+page's render frame into render-space `(x, y, w, h)` points: bottom-left
+origin, y-up, CropBox intersected with MediaBox and `/Rotate` applied,
+unclipped. Zero-width and zero-height boxes are valid. `bbox` is `None` when
+`/Rect` is absent or non-finite, the widget is unplaced, or the page frame is
+invalid. `appearance_state` is the raw `/AS` name. `on_state` is the active
+`/AS` when it is non-empty, not `"Off"`, and present in `/AP /N`; otherwise
+the lexicographically smallest non-empty non-`"Off"` key in `/AP /N`; otherwise
+`None`.
+
+Cyclic or shared field references, malformed `/AcroForm` or `/Fields`
+values, and graph or text budget breaches fail closed with `ValueError` and no
+partial output. Per-call caps: at most 100 graph levels, 200,000 examined
+graph nodes, and 16 MiB of cumulative decoded text (each examined `/Annots`
+entry, `/Opt` entry, and `/AP /N` entry charges the node budget).
+
+`PdfFormField.__repr__` never prints `value` or `tooltip` (form values can
+carry passwords, account numbers, or other PII): it prints a bounded `name`
+preview, the field type, whether a value is set, and the options and widgets
+counts only.
+
+`backend=`/`max_bytes=`/`password=`/`max_pages=` follow the PDF family's
+shared lane note in the [`pdf_extract`](#torsdocumentspdf_extract) section
+above. The whole read, open, walk, and shared-view construction runs GIL-free
+in one `py.detach`; entries stay valid after `PdfDocument.close()`.
+
+```python
+import tors.documents
+from tests.documents import generate_pdf_form_survey  # run from the repository root
+
+fields = tors.documents.pdf_form_fields(data=generate_pdf_form_survey())
+[f.name for f in fields]
+# ['applicant.name', 'applicant.agree', 'applicant.plan', 'applicant.contact', 'applicant.signature']
+fields[0]
+# PdfFormField(name="applicant.name", field_type="text", value_set=True, options=0, widgets=1)
+fields[0].value, fields[0].tooltip, fields[0].read_only
+# ('Ada Lovelace', 'Legal name', True)
+fields[0].page_index, fields[0].bbox
+# (0, (72.0, 700.0, 228.0, 20.0))
+fields[2].options
+# [('standard', 'standard'), ('pro', 'Pro plan')]
+fields[3].value, [w.page_index for w in fields[3].widgets]
+# ('email', [0, 1])
+fields[3].widgets[1].bbox  # page 1 is rotated 90 degrees
+# (100.0, 520.0, 20.0, 20.0)
+fields[4].field_type, fields[4].value  # value dictionary present, not verified
+# ('signature', True)
+```
+
+**Async**: `await tors.documents.aio.pdf_form_fields(...)` runs this under
 `asyncio.to_thread` so the event loop stays responsive across the call.
 
 ## `tors.documents.pdf_classify`
@@ -15207,6 +15400,80 @@ exposed directly (the `PageGeometry` deviation note applies); `==` is structural
 engine's `*i as i32` view: a `/P` outside i32 (e.g. 4294967292) reports truncated
 (−4), so "lossless" holds only WITHIN i32 (the two's-complement form the spec itself
 writes). The `repr` names the class, every bit, and `raw_p`.
+
+## `tors.documents.PdfOutlineItem`
+
+One `pdf_outlines` bookmark in flat preorder. A native frozen read-only
+pyclass exposed directly; `==` is structural across all five fields and
+`__repr__` previews `title` and `uri` to 120 code points. Entries are owned
+and stay valid after `PdfDocument.close()`. Attributes:
+
+- `title: str`: decoded `/Title` (`""` when absent or not a PDF text string).
+- `level: int`: 0-based nesting depth (`0` for top-level bookmarks).
+- `parent: int | None`: 0-based preorder parent index; `None` exactly when
+  `level == 0`, otherwise strictly less than this item's own index.
+- `page_index: int | None`: resolved 0-based physical page index; `None` when
+  absent, dangling, or non-local.
+- `uri: str | None`: `/A << /S /URI /URI (...) >>` target only; `None`
+  otherwise.
+
+The `repr` names the class and every field:
+`PdfOutlineItem(title="Overview", level=0, parent=None, page_index=0, uri=None)`
+(the title and URI are bounded previews).
+
+## `tors.documents.PdfFormWidget`
+
+One `pdf_form_fields` visual widget: its resolved page placement, render-space
+box, raw appearance state, and deterministic appearance key. A native frozen
+read-only pyclass exposed directly; `==` is structural across all four fields
+and `__repr__` bounds the two state strings. Attributes:
+
+- `page_index: int | None`: resolved 0-based physical page index; `None`
+  when unplaced.
+- `bbox: tuple[float, float, float, float] | None`: render-space
+  `(x, y, w, h)` in points (bottom-left origin, y-up, CropBox intersected with
+  MediaBox and `/Rotate` applied, unclipped); `None` when unplaced, when
+  `/Rect` is absent or non-finite, or when the page frame is invalid.
+- `appearance_state: str | None`: raw `/AS` appearance state name.
+- `on_state: str | None`: deterministic non-`"Off"` appearance key from
+  `/AP /N`.
+
+The `repr` names the class and every field:
+`PdfFormWidget(page_index=0, bbox=(72.0, 660.0, 20.0, 20.0), appearance_state="Yes", on_state="Yes")`.
+
+## `tors.documents.PdfFormField`
+
+One `pdf_form_fields` terminal field: its name, type, value, tooltip, options,
+flags, derived helpers, and visual widgets. A native frozen read-only pyclass
+exposed directly; `==` is structural across all fields. `__repr__` never
+prints `value` or `tooltip` (form values can carry passwords or other PII);
+it shows a bounded `name` preview, `field_type`, a `value_set` boolean, and the
+`options` and `widgets` counts only. Attributes:
+
+- `name: str | None`: dot-qualified `/T` chain; `None` when anonymous.
+- `field_type: Literal["text", "checkbox", "radio", "push_button",
+  "combo_box", "list_box", "signature", "unknown"]`: the field type
+  vocabulary name.
+- `value: str | bool | list[str] | None`: the typed field value (see the
+  value rules under [`pdf_form_fields`](#torsdocumentspdf_form_fields)).
+- `tooltip: str | None`: local `/TU` tooltip; `None` when absent.
+- `options: list[tuple[str, str]]`: local choice `/Opt` entries as
+  `(export_value, display_label)` pairs.
+- `flags: int`: effective unsigned 32-bit `/Ff` flags (`0` when absent or
+  present-`null`).
+- `read_only: bool`: derived from `flags & 1`.
+- `required: bool`: derived from `flags & 2`.
+- `page_index: int | None`: the first widget's page index, or `None` when
+  headless or the first widget is unplaced.
+- `bbox: tuple[float, float, float, float] | None`: the first widget's
+  render-space box, or `None` when headless or the first widget is unplaced or
+  has no valid box.
+- `widgets: list[PdfFormWidget]`: visual widgets in `/Kids` order (each entry
+  shares the field's widget handles, so retaining one widget releases the
+  parent field and its siblings).
+
+The `repr` shape:
+`PdfFormField(name="applicant.name", field_type="text", value_set=True, options=0, widgets=1)`.
 
 ## `tors.documents.NeedsOcrError`
 
@@ -16259,17 +16526,17 @@ never disagree.
 
 ## `tors.documents.aio`
 
-The awaitable spellings of the twenty-one input-scaling functions
+The awaitable spellings of the twenty-three input-scaling functions
 (`to_markdown`, `to_text`, `sniff`, `has_macros`, `html_extract`,
-`html_title`, `pdf_classify`, `pdf_extract`, `pdf_page_count`,
-`pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`, `pdf_security`,
-`pdf_link_uris`, `page_geometry`, `page_layout`, `page_tables`,
-`page_images`, `page_text_chars`, `document_structure`,
-`detect_page_furniture`), each an unconditional `asyncio.to_thread` dispatch,
-signatures identical to the sync spellings (`sniff` takes `data` positionally
-and `sniff(path=...)` for files; `detect_page_furniture` takes `pages`
-positionally; the other nineteen take `path` positionally
-with `data=` for bytes; pinned by the suite).
+`html_title`, `pdf_classify`, `pdf_extract`, `pdf_form_fields`,
+`pdf_outlines`, `pdf_page_count`, `pdf_page_labels`, `pdf_page_markdown`,
+`pdf_page_text`, `pdf_security`, `pdf_link_uris`, `page_geometry`,
+`page_layout`, `page_tables`, `page_images`, `page_text_chars`,
+`document_structure`, `detect_page_furniture`), each an unconditional
+`asyncio.to_thread` dispatch, signatures identical to the sync spellings
+(`sniff` takes `data` positionally and `sniff(path=...)` for files;
+`detect_page_furniture` takes `pages` positionally; the other twenty-one take
+`path` positionally with `data=` for bytes; pinned by the suite).
 The same doctrine as `tors.aio`: every one of these calls is a native
 operation whose cost scales with the document (a small one is milliseconds, a large
 one hundreds), the exact class a thread hop pays for. `sniff` and `has_macros`
@@ -16286,7 +16553,12 @@ The module also carries the awaitable handle:
 `PdfDocument` with `await AsyncPdfDocument.open(...)`, synchronous `closed`
 and `page_count` properties, an `async security()` that is the cached snapshot
 (no thread hop), `await aclose()`, and `asyncio.to_thread` twins of the
-thirteen engine-backed reads. `open_pdf(path=..., ...)` is its async context
+fifteen engine-backed reads, including `outlines()` and `form_fields()`.
+Its engine-backed methods are `classify`, `extract`, `link_uris`, `outlines`,
+`form_fields`, `page_labels`, `page_markdown`, `page_text`, `to_markdown`,
+`to_text`, `page_geometry`, `page_layout`, `page_tables`, `page_images`, and
+`page_text_chars`, matching the sync handle's fifteen reads.
+`open_pdf(path=..., ...)` is its async context
 manager (`async with open_pdf(...) as doc:`), closing the document on every
 exit path, including when the body raises. `aclose()` is cancellation-safe: it
 always awaits the thread hop rather than closing synchronously on the event

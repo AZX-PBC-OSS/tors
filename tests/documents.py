@@ -2836,6 +2836,170 @@ def generate_pdf_pages(count: int) -> bytes:
     return pdf_from_objects(objects)
 
 
+def generate_pdf_bookmarks(page_count: int, bookmark_count: int) -> bytes:
+    """A `page_count`-page PDF with `bookmark_count` bookmarks in a flat
+    `/Next` chain whose explicit destinations cycle across the pages. The
+    scaling/load shape for bookmark extraction: both the page tree and the
+    outline list grow with the caller's size, so a per-bookmark page scan
+    reads superlinear while the indexed walk stays linear."""
+    page_ids = [3 + page for page in range(page_count)]
+    root_id = 3 + page_count
+    first_id = 4 + page_count
+    objects = [
+        f"<< /Type /Catalog /Pages 2 0 R /Outlines {root_id} 0 R >>".encode("ascii"),
+        (
+            f"<< /Type /Pages /Kids [{' '.join(f'{i} 0 R' for i in page_ids)}] "
+            f"/Count {page_count} >>"
+        ).encode("ascii"),
+        *(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>" for _ in range(page_count)),
+        f"<< /Type /Outlines /First {first_id} 0 R >>".encode("ascii"),
+    ]
+    for index in range(bookmark_count):
+        object_id = first_id + index
+        next_entry = f" /Next {object_id + 1} 0 R" if index + 1 < bookmark_count else ""
+        page_id = page_ids[index % page_count]
+        objects.append(
+            f"<< /Title (Bookmark {index}) /Dest [{page_id} 0 R /Fit]{next_entry} >>".encode(
+                "ascii"
+            )
+        )
+    return pdf_from_objects(objects)
+
+
+def generate_pdf_named_destinations(
+    page_count: int, destination_count: int, bookmark_count: int
+) -> bytes:
+    """A `page_count`-page PDF with `destination_count` named destinations in
+    a `/Names -> /Dests` tree and `bookmark_count` bookmarks pointing at them.
+    Both the name tree and the outline list grow with the caller's size, so a
+    per-bookmark tree walk reads superlinear while the single-pass index stays
+    linear."""
+    page_ids = [3 + page for page in range(page_count)]
+    root_id = 3 + page_count
+    names_id = root_id + 1
+    first_id = names_id + 1
+    pairs = " ".join(
+        f"(dest{index}) [{page_ids[index % page_count]} 0 R /Fit]"
+        for index in range(destination_count)
+    )
+    objects = [
+        (
+            f"<< /Type /Catalog /Pages 2 0 R /Outlines {root_id} 0 R "
+            f"/Names << /Dests {names_id} 0 R >> >>"
+        ).encode("ascii"),
+        (
+            f"<< /Type /Pages /Kids [{' '.join(f'{i} 0 R' for i in page_ids)}] "
+            f"/Count {page_count} >>"
+        ).encode("ascii"),
+        *(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>" for _ in range(page_count)),
+        f"<< /Type /Outlines /First {first_id} 0 R >>".encode("ascii"),
+        f"<< /Names [{pairs}] >>".encode("ascii"),
+    ]
+    for index in range(bookmark_count):
+        object_id = first_id + index
+        next_entry = f" /Next {object_id + 1} 0 R" if index + 1 < bookmark_count else ""
+        objects.append(
+            f"<< /Title (B{index}) /Dest (dest{index % destination_count}){next_entry} >>".encode(
+                "ascii"
+            )
+        )
+    return pdf_from_objects(objects)
+
+
+def generate_pdf_outline_guide() -> bytes:
+    """A two-page PDF with a small nested outline guide: a top-level
+    ``Overview`` pointing at page 0, its child ``Install`` on page 1, a child
+    URI action, and a top-level ``Appendix`` on page 1. The worked-example
+    fixture for ``pdf_outlines`` documentation: deterministic bytes, no
+    external resources."""
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Outlines /First 6 0 R /Last 9 0 R >>",
+        b"<< /Title (Overview) /Parent 5 0 R /Dest [3 0 R /Fit] /First 7 0 R /Next 9 0 R >>",
+        b"<< /Title (Install) /Dest [4 0 R /Fit] /Parent 6 0 R /First 8 0 R >>",
+        b"<< /Title (Web manual) /A << /S /URI /URI (https://handbook.example.com/guide) >> "
+        b"/Parent 7 0 R >>",
+        b"<< /Title (Appendix) /Dest [4 0 R /Fit] /Parent 5 0 R /Prev 6 0 R >>",
+    ]
+    return pdf_from_objects(objects)
+
+
+def generate_pdf_form_survey() -> bytes:
+    """A two-page PDF with a small AcroForm survey under one ``applicant``
+    container: a read-only text name field with a tooltip, a merged checkbox
+    widget, a combo box with a single-label and an ``[export, display]``
+    option, a radio group with one widget on each page (page 1 is rotated 90
+    degrees), and a signature field carrying a value dictionary. The worked-example fixture for
+    ``pdf_form_fields`` documentation: deterministic bytes, no external
+    resources."""
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 90 >>",
+        b"<< /Fields [6 0 R] >>",
+        b"<< /T (applicant) /Kids [7 0 R 9 0 R 10 0 R 12 0 R 15 0 R] >>",
+        b"<< /T (name) /FT /Tx /Ff 1 /V (Ada Lovelace) /TU (Legal name) "
+        b"/Kids [8 0 R] >>",
+        b"<< /Rect [72 700 300 720] /P 3 0 R >>",
+        b"<< /T (agree) /FT /Btn /V /Yes /AS /Yes /Rect [72 660 92 680] /P 3 0 R "
+        b"/AP << /N << /Off null /Yes null >> >> >>",
+        b"<< /T (plan) /FT /Ch /Ff 131072 /V (pro) "
+        b"/Opt [(standard) [(pro) (Pro plan)]] /Kids [11 0 R] >>",
+        b"<< /Rect [72 620 240 640] /P 3 0 R >>",
+        b"<< /T (contact) /FT /Btn /Ff 32768 /V /email /Kids [13 0 R 14 0 R] >>",
+        b"<< /Rect [72 580 92 600] /P 3 0 R /AS /email "
+        b"/AP << /N << /email null /Off null /phone null >> >> >>",
+        b"<< /Rect [72 100 92 120] /P 4 0 R /AS /Off "
+        b"/AP << /N << /phone null /Off null >> >> >>",
+        b"<< /T (signature) /FT /Sig /V << /Type /Sig /Name (Ada Lovelace) >> >>",
+    ]
+    return pdf_from_objects(objects)
+
+
+def generate_pdf_form_tree(
+    page_count: int, field_count: int, widgets_per_field: int = 2
+) -> bytes:
+    """A `page_count`-page PDF whose AcroForm lists `field_count` text fields,
+    each with `widgets_per_field` widgets placed across the pages through
+    `/P`. Both the page tree and the field/widget list grow with the caller's
+    size, so a per-widget page scan reads superlinear while the page-indexed
+    walk stays linear."""
+    page_ids = [3 + page for page in range(page_count)]
+    acroform_id = 3 + page_count
+    first_field_id = acroform_id + 1
+    first_widget_id = first_field_id + field_count
+    objects = [
+        f"<< /Type /Catalog /Pages 2 0 R /AcroForm {acroform_id} 0 R >>".encode("ascii"),
+        (
+            f"<< /Type /Pages /Kids [{' '.join(f'{i} 0 R' for i in page_ids)}] "
+            f"/Count {page_count} >>"
+        ).encode("ascii"),
+        *(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>" for _ in range(page_count)),
+        (
+            "<< /Fields ["
+            + " ".join(f"{first_field_id + index} 0 R" for index in range(field_count))
+            + "] >>"
+        ).encode("ascii"),
+    ]
+    for index in range(field_count):
+        widget_ids = [
+            first_widget_id + index * widgets_per_field + offset
+            for offset in range(widgets_per_field)
+        ]
+        kids = " ".join(f"{widget_id} 0 R" for widget_id in widget_ids)
+        objects.append(
+            f"<< /T (field{index}) /FT /Tx /V (value{index}) /Kids [{kids}] >>".encode("ascii")
+        )
+    for index in range(field_count * widgets_per_field):
+        page_id = page_ids[index % page_count]
+        objects.append(f"<< /Rect [10 20 110 40] /P {page_id} 0 R >>".encode("ascii"))
+    return pdf_from_objects(objects)
+
+
 def generate_pdf_crop_partial() -> bytes:
     """A CropBox that HANGS OFF the MediaBox's edge ([300 300 800 900] on
     [0 0 612 792]): the partial-overlap golden — the entry is the

@@ -62,7 +62,9 @@ from tors.documents import (
     page_text_chars,
     pdf_classify,
     pdf_extract,
+    pdf_form_fields,
     pdf_link_uris,
+    pdf_outlines,
     pdf_page_count,
     pdf_page_labels,
     pdf_page_markdown,
@@ -159,6 +161,8 @@ _ENTRY_POINTS = [
     pdf_extract,
     pdf_classify,
     pdf_link_uris,
+    pdf_outlines,
+    pdf_form_fields,
 ]
 
 

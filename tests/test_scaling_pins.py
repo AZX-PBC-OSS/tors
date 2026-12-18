@@ -3450,6 +3450,272 @@ class TestDocumentsPdfAnalysisScaling:
         )
 
 
+class TestDocumentsPdfInspectionScaling:
+    @pytest.mark.timing
+    def test_pdf_outlines_and_pages_stay_near_linear(self) -> None:
+        """Bookmarks and pages both grow 4x (400 pages / 1,600 bookmarks
+        -> 1,600 pages / 6,400 bookmarks) through `pdf_outlines`. The explicit
+        destinations resolve through one page index rather than a per-bookmark
+        page scan, so the growth stays near 4x while any O(B x P) regression
+        reads ~16x against the 3.0x-per-doubling gate."""
+        import tors.documents as documents
+        from documents import generate_pdf_bookmarks
+
+        small_pdf = generate_pdf_bookmarks(400, 1_600)
+        large_pdf = generate_pdf_bookmarks(1_600, 6_400)
+        small_items = documents.pdf_outlines(data=small_pdf)
+        large_items = documents.pdf_outlines(data=large_pdf)
+        assert len(small_items) == 1_600
+        assert len(large_items) == 6_400
+        assert all(item.page_index is not None for item in small_items)
+        assert all(item.page_index is not None for item in large_items)
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_outlines(data=small_pdf),
+            lambda: documents.pdf_outlines(data=large_pdf),
+            factor=4,
+            label="the bookmark and page scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_pdf_outline_named_destinations_stay_near_linear(self) -> None:
+        """Named destinations and the bookmarks that resolve them both grow
+        4x (3,000 destinations / 1,200 bookmarks -> 12,000 / 4,800) through
+        `pdf_outlines`. The name tree is indexed once per call, so the work is
+        O(P + B + N); rebuilding or scanning the tree per bookmark would read
+        ~16x against the 3.0x-per-doubling gate."""
+        import tors.documents as documents
+        from documents import generate_pdf_named_destinations
+
+        small_pdf = generate_pdf_named_destinations(10, 3_000, 1_200)
+        large_pdf = generate_pdf_named_destinations(10, 12_000, 4_800)
+        small_items = documents.pdf_outlines(data=small_pdf)
+        large_items = documents.pdf_outlines(data=large_pdf)
+        assert len(small_items) == 1_200
+        assert len(large_items) == 4_800
+        assert [item.page_index for item in small_items[:11]] == list(range(10)) + [0]
+        assert all(item.page_index is not None for item in large_items)
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_outlines(data=small_pdf),
+            lambda: documents.pdf_outlines(data=large_pdf),
+            factor=4,
+            label="the named-destination index scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_pdf_form_widget_alias_resolution_stays_near_linear(self) -> None:
+        """Repeated aliases must not deep-clone their large terminal objects.
+
+        Both the alias count and the terminal dictionary size grow 4x. Resolving
+        each alias independently would clone O(A x N) objects, while a
+        request-scoped resolution cache stays O(A + N).
+        """
+        import tors.documents as documents
+        from documents import pdf_from_objects
+
+        def build(alias_count: int, dictionary_entries: int) -> bytes:
+            first_widget_id = 6
+            page_alias_id = first_widget_id + alias_count + 1
+            annotation_alias_id = page_alias_id + 1
+            annotation_target_id = annotation_alias_id + 1
+            widget_ids = list(range(first_widget_id, page_alias_id))
+            annotations = " ".join(f"{annotation_alias_id} 0 R" for _ in range(alias_count))
+            fields = " ".join(f"{widget_id} 0 R" for widget_id in widget_ids)
+            objects = [
+                b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                (
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                    f"/Annots [{annotations}] >>"
+                ).encode("ascii"),
+                "<< /Fields [5 0 R] >>".encode("ascii"),
+                f"<< /T (f) /FT /Tx /Kids [{fields}] >>".encode("ascii"),
+            ]
+            objects.extend(
+                f"<< /Rect [0 0 10 10] /P {page_alias_id} 0 R >>".encode("ascii")
+                for _ in range(alias_count)
+            )
+            objects.append(b"<< /Rect [0 0 10 10] >>")
+            objects.append(b"3 0 R")
+            objects.append(f"{annotation_target_id} 0 R".encode("ascii"))
+            objects.append(
+                (
+                    "<< /Subtype /Stamp "
+                    + " ".join(
+                        f"/K{index} ({'x' * 32})" for index in range(dictionary_entries)
+                    )
+                    + " >>"
+                ).encode("ascii")
+            )
+            return pdf_from_objects(objects)
+
+        small_pdf = build(2_000, 500)
+        large_pdf = build(8_000, 2_000)
+        for raw, expected_widgets in ((small_pdf, 2_001), (large_pdf, 8_001)):
+            (field,) = documents.pdf_form_fields(data=raw)
+            assert len(field.widgets) == expected_widgets
+            assert all(widget.page_index == 0 for widget in field.widgets[:-1])
+            assert field.widgets[-1].page_index is None
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_form_fields(data=small_pdf),
+            lambda: documents.pdf_form_fields(data=large_pdf),
+            factor=4,
+            label="the form widget alias-resolution scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_pdf_form_fields_widgets_and_pages_stay_near_linear(self) -> None:
+        """Form fields, widgets, and pages all grow 4x (60 pages / 300 fields
+        / 600 widgets -> 240 pages / 1,200 fields / 2,400 widgets) through
+        `pdf_form_fields`. Widget `/P` placement resolves through one page
+        index, so the work is O(P + F + W) and the growth stays near 4x while
+        any per-widget page scan reads ~16x against the gate."""
+        import tors.documents as documents
+        from documents import generate_pdf_form_tree
+
+        small_pdf = generate_pdf_form_tree(60, 300, 2)
+        large_pdf = generate_pdf_form_tree(240, 1_200, 2)
+        small_fields = documents.pdf_form_fields(data=small_pdf)
+        large_fields = documents.pdf_form_fields(data=large_pdf)
+        assert len(small_fields) == 300
+        assert len(large_fields) == 1_200
+        assert sum(len(field.widgets) for field in small_fields) == 600
+        assert sum(len(field.widgets) for field in large_fields) == 2_400
+        assert all(
+            widget.page_index is not None and widget.bbox is not None
+            for field in large_fields
+            for widget in field.widgets
+        )
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_form_fields(data=small_pdf),
+            lambda: documents.pdf_form_fields(data=large_pdf),
+            factor=4,
+            label="the form field and widget scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_pdf_outline_shared_action_and_title_stay_near_linear(self) -> None:
+        """Bookmarks referencing a shared action dictionary and a shared large
+        title object must not deep-clone those targets per bookmark.
+
+        Both the bookmark count and the shared dictionary/array sizes grow 4x
+        (1,000 items / 500 entries -> 4,000 items / 2,000 entries). Cloning the
+        shared target on every indirect resolution costs O(items x target_size)
+        (~16x over a 4x step); request-scoped Arc sharing stays O(items + size).
+        """
+        import tors.documents as documents
+        from documents import pdf_from_objects
+
+        def build(item_count: int, entry_count: int) -> bytes:
+            first_id = 5
+            action_id = first_id + item_count
+            title_id = action_id + 1
+            objects: list[bytes] = [
+                b"<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+                b"<< /Type /Outlines /First 5 0 R >>",
+            ]
+            for index in range(item_count):
+                oid = first_id + index
+                nxt = f" /Next {oid + 1} 0 R" if index + 1 < item_count else ""
+                title_entry = f"{title_id} 0 R" if index % 2 == 0 else f"(B{index})"
+                objects.append(
+                    f"<< /Title {title_entry} /A {action_id} 0 R{nxt} >>".encode("ascii")
+                )
+            extra = " ".join(f"/K{k} ({'x' * 32})" for k in range(entry_count))
+            objects.append(
+                f"<< /S /URI /URI (https://example.com/) {extra} >>".encode("ascii")
+            )
+            title_array = " ".join("0" for _ in range(entry_count))
+            objects.append(f"[{title_array}]".encode("ascii"))
+            return pdf_from_objects(objects)
+
+        small_pdf = build(1_000, 500)
+        large_pdf = build(4_000, 2_000)
+        for raw, expected_count in ((small_pdf, 1_000), (large_pdf, 4_000)):
+            items = documents.pdf_outlines(data=raw)
+            assert len(items) == expected_count
+            assert items[0].title == ""
+            assert items[1].title == "B1"
+            assert all(item.uri == "https://example.com/" for item in items)
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_outlines(data=small_pdf),
+            lambda: documents.pdf_outlines(data=large_pdf),
+            factor=4,
+            label="the shared outline action and title scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_pdf_form_shared_appearance_stays_near_linear(self) -> None:
+        """Widgets referencing one large shared `/AP` and multi-state `/AP /N`
+        dictionary must neither deep-clone that dictionary nor rescan its state
+        keys per widget.
+
+        Widget count, shared `/AP` payload, and `/AP /N` state-key count all
+        grow 4x (2,000 widgets / 400 KB / 25 non-Off states -> 8,000 widgets /
+        1.6 MB / 100 non-Off states). Cloning `/AP` or rescanning `/AP /N` keys
+        per widget costs O(widgets x target_size) and exhausts the node budget;
+        request-scoped Arc sharing and state-key memoization stay O(widgets +
+        states + payload_size).
+        """
+        import tors.documents as documents
+        from documents import pdf_from_objects
+
+        def build(widget_count: int, junk_size: int, state_count: int) -> bytes:
+            first_widget = 6
+            ap_id = first_widget + widget_count
+            n_id = ap_id + 1
+            kids = " ".join(f"{first_widget + i} 0 R" for i in range(widget_count))
+            objects: list[bytes] = [
+                b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+                b"<< /Fields [5 0 R] >>",
+                f"<< /T (f) /FT /Btn /Kids [{kids}] >>".encode("ascii"),
+            ]
+            objects.extend(
+                (
+                    f"<< /Rect [0 0 10 10] /P 3 0 R /AS /State{state_count - 1:03d} "
+                    f"/AP {ap_id} 0 R >>"
+                    if idx == 0
+                    else f"<< /Rect [0 0 10 10] /P 3 0 R /AP {ap_id} 0 R >>"
+                ).encode("ascii")
+                for idx in range(widget_count)
+            )
+            junk = "x" * junk_size
+            objects.append(f"<< /N {n_id} 0 R /Junk ({junk}) >>".encode("ascii"))
+            states = " ".join(f"/State{idx:03d} null" for idx in range(state_count))
+            objects.append(f"<< /Off null {states} >>".encode("ascii"))
+            return pdf_from_objects(objects)
+
+        small_pdf = build(2_000, 400_000, 25)
+        large_pdf = build(8_000, 1_600_000, 100)
+        for raw, expected_widgets, active_state in (
+            (small_pdf, 2_000, "State024"),
+            (large_pdf, 8_000, "State099"),
+        ):
+            (field,) = documents.pdf_form_fields(data=raw)
+            assert len(field.widgets) == expected_widgets
+            assert field.widgets[0].page_index == 0
+            assert field.widgets[0].on_state == active_state
+            assert all(
+                widget.page_index == 0 and widget.on_state == "State000"
+                for widget in field.widgets[1:]
+            )
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_form_fields(data=small_pdf),
+            lambda: documents.pdf_form_fields(data=large_pdf),
+            factor=4,
+            label="the shared form appearance scaling pin",
+        )
+
+
 # The scaling fixtures below lay their content out on a page of FIXED extent and
 # grow it downwards (or, for the rotated page, rightwards). Growing the page with
 # the content moves the engine's page-relative heuristics too, so a pair built

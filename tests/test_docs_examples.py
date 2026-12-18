@@ -1,6 +1,6 @@
-"""The docs' worked examples, pinned: every output literal README.md,
-docs/api.md, and docs/recipe-transcripts.md show for the features their
-sections document is re-derived here against the built extension, the
+"""The docs' worked examples, pinned: the output literals this suite covers
+from README.md, docs/api.md, docs/documents.md, docs/index.md, and
+docs/recipe-transcripts.md are re-derived here against the built extension, the
 ``test_diff_opcodes_lines.py::TestReconstruction::test_readme_worked_example``
 discipline. The README says "the output above is what they actually
 return"; this file is what keeps that sentence true: a behavior change
@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import asyncio
 import binascii
+import subprocess
+import sys
 import time
 import uuid as stdlib_uuid
+from pathlib import Path
 
 import pytest
 
@@ -2944,6 +2947,64 @@ class TestDocumentsGeometryExamples:
             == "PDF extraction count 2 exceeds the max_pages ceiling of 1"
         )
 
+    def test_pdf_outlines_examples(self) -> None:
+        """docs/api.md's pdf_outlines examples: the nested guide fixture's
+        flat preorder reprs and its (level, parent, page_index) rows."""
+        import tors.documents
+        from documents import generate_pdf_outline_guide
+
+        items = tors.documents.pdf_outlines(data=generate_pdf_outline_guide())
+        assert [repr(item) for item in items] == [
+            'PdfOutlineItem(title="Overview", level=0, parent=None, page_index=0, uri=None)',
+            'PdfOutlineItem(title="Install", level=1, parent=0, page_index=1, uri=None)',
+            'PdfOutlineItem(title="Web manual", level=2, parent=1, page_index=None, '
+            'uri="https://handbook.example.com/guide")',
+            'PdfOutlineItem(title="Appendix", level=0, parent=None, page_index=1, uri=None)',
+        ]
+        assert [(item.level, item.parent, item.page_index) for item in items] == [
+            (0, None, 0),
+            (1, 0, 1),
+            (2, 1, None),
+            (0, None, 1),
+        ]
+
+    def test_pdf_form_fields_examples(self) -> None:
+        """docs/api.md's pdf_form_fields examples: the survey fixture's field
+        reprs, typed values, options, widgets, and rotated-page render box."""
+        import tors.documents
+        from documents import generate_pdf_form_survey
+
+        fields = tors.documents.pdf_form_fields(data=generate_pdf_form_survey())
+        assert [field.name for field in fields] == [
+            "applicant.name",
+            "applicant.agree",
+            "applicant.plan",
+            "applicant.contact",
+            "applicant.signature",
+        ]
+        assert repr(fields[0]) == (
+            'PdfFormField(name="applicant.name", field_type="text", value_set=True, '
+            "options=0, widgets=1)"
+        )
+        assert (fields[0].value, fields[0].tooltip, fields[0].read_only) == (
+            "Ada Lovelace",
+            "Legal name",
+            True,
+        )
+        assert (fields[0].page_index, fields[0].bbox) == (
+            0,
+            (72.0, 700.0, 228.0, 20.0),
+        )
+        assert fields[2].options == [("standard", "standard"), ("pro", "Pro plan")]
+        assert fields[3].value == "email"
+        assert [widget.page_index for widget in fields[3].widgets] == [0, 1]
+        assert fields[3].widgets[1].bbox == (100.0, 520.0, 20.0, 20.0)
+        assert (fields[4].field_type, fields[4].value) == ("signature", True)
+        assert repr(fields[1].widgets[0]) == (
+            'PdfFormWidget(page_index=0, bbox=(72.0, 660.0, 20.0, 20.0), '
+            'appearance_state="Yes", on_state="Yes")'
+        )
+
     def test_pdf_document_examples(self) -> None:
         """docs/api.md's PdfDocument section example, re-derived against the
         built extension."""
@@ -2953,11 +3014,76 @@ class TestDocumentsGeometryExamples:
         raw = ENGINES_CORPUS["pdf_two_page"]
         with tors.documents.PdfDocument.open(data=raw) as doc:
             assert doc.page_count == 2
+            assert doc.outlines() == []
+            assert doc.form_fields() == []
             assert doc.page_markdown() == tors.documents.pdf_page_markdown(data=raw)
             assert doc.to_text() == tors.documents.to_text(data=raw)[1]
         assert doc.closed is True
         with pytest.raises(ValueError, match="^PdfDocument is closed$"):
             _ = doc.page_count
+
+    def test_pdf_structure_examples_run_from_repository_root(self) -> None:
+        code = (
+            "from tests.documents import ENGINES_CORPUS\n"
+            "from tests.documents import generate_pdf_form_survey, generate_pdf_outline_guide\n"
+            "import tors.documents\n"
+            "assert len(tors.documents.pdf_outlines(data=generate_pdf_outline_guide())) == 4\n"
+            "assert len(tors.documents.pdf_form_fields(data=generate_pdf_form_survey())) == 5\n"
+            "with tors.documents.PdfDocument.open(data=ENGINES_CORPUS['pdf_two_page']) as doc:\n"
+            "    assert doc.outlines() == []\n"
+            "    assert doc.form_fields() == []\n"
+        )
+
+        completed = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+        assert completed.returncode == 0, completed.stderr
+
+    def test_documents_bookmark_guide_examples(self) -> None:
+        """docs/documents.md's PDF outlines guide example, re-derived against
+        the built extension."""
+        import tors.documents
+        from documents import generate_pdf_outline_guide
+
+        items = tors.documents.pdf_outlines(data=generate_pdf_outline_guide())
+        assert [
+            (item.level, item.parent, item.title, item.page_index) for item in items
+        ] == [
+            (0, None, "Overview", 0),
+            (1, 0, "Install", 1),
+            (2, 1, "Web manual", None),
+            (0, None, "Appendix", 1),
+        ]
+
+    def test_documents_form_guide_examples(self) -> None:
+        """docs/documents.md's AcroForm fields guide and widget-box examples,
+        re-derived against the built extension."""
+        import tors.documents
+        from documents import generate_pdf_form_survey
+
+        fields = tors.documents.pdf_form_fields(data=generate_pdf_form_survey())
+        assert [(field.name, field.field_type, field.value) for field in fields] == [
+            ("applicant.name", "text", "Ada Lovelace"),
+            ("applicant.agree", "checkbox", True),
+            ("applicant.plan", "combo_box", "pro"),
+            ("applicant.contact", "radio", "email"),
+            ("applicant.signature", "signature", True),
+        ]
+        assert repr(fields[0]) == (
+            'PdfFormField(name="applicant.name", field_type="text", value_set=True, '
+            "options=0, widgets=1)"
+        )
+        assert (fields[0].page_index, fields[0].bbox) == (
+            0,
+            (72.0, 700.0, 228.0, 20.0),
+        )
+        assert fields[3].widgets[1].bbox == (100.0, 520.0, 20.0, 20.0)
 
 
 class TestDocumentsHtmlExtractExamples:

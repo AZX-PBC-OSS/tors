@@ -818,6 +818,75 @@ impl SharedPageFurniture {
     }
 }
 
+/// One AcroForm field value with its owned strings shared.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SharedFormFieldValue {
+    None,
+    Text(Arc<str>),
+    Bool(bool),
+    List(Arc<[Arc<str>]>),
+}
+
+/// One AcroForm terminal field: [`pdf_impl::PdfFormField`] with its strings,
+/// option pairs, and widgets shared element-wise. Retaining one
+/// `PdfFormWidget` never retains its parent field or sibling widgets.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedFormField {
+    pub(crate) name: Option<Arc<str>>,
+    pub(crate) field_type: pdf_impl::FormFieldType,
+    pub(crate) value: SharedFormFieldValue,
+    pub(crate) tooltip: Option<Arc<str>>,
+    pub(crate) options: Arc<[(Arc<str>, Arc<str>)]>,
+    pub(crate) flags: u32,
+    pub(crate) widgets: Arc<[Arc<pdf_impl::PdfFormWidget>]>,
+}
+
+impl SharedFormField {
+    pub(crate) fn read_only(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    pub(crate) fn required(&self) -> bool {
+        self.flags & 2 != 0
+    }
+
+    pub(crate) fn page_index(&self) -> Option<usize> {
+        self.widgets.first().and_then(|widget| widget.page_index)
+    }
+
+    pub(crate) fn bbox(&self) -> Option<(f32, f32, f32, f32)> {
+        self.widgets.first().and_then(|widget| widget.bbox)
+    }
+}
+
+impl From<pdf_impl::PdfFormField> for SharedFormField {
+    fn from(field: pdf_impl::PdfFormField) -> Self {
+        let value = match field.value {
+            pdf_impl::FormFieldValue::None => SharedFormFieldValue::None,
+            pdf_impl::FormFieldValue::Text(text) => {
+                SharedFormFieldValue::Text(Arc::<str>::from(text))
+            }
+            pdf_impl::FormFieldValue::Bool(flag) => SharedFormFieldValue::Bool(flag),
+            pdf_impl::FormFieldValue::List(values) => {
+                SharedFormFieldValue::List(shared_strs(values))
+            }
+            _ => SharedFormFieldValue::None,
+        };
+        Self {
+            name: field.name.map(Arc::<str>::from),
+            field_type: field.field_type,
+            value,
+            tooltip: field.tooltip.map(Arc::<str>::from),
+            options: field
+                .options
+                .into_iter()
+                .map(|(export, display)| (Arc::<str>::from(export), Arc::<str>::from(display)))
+                .collect(),
+            flags: field.flags,
+            widgets: shared_leaves(field.widgets),
+        }
+    }
+}
 /// The `document_structure` payload, one-of by construction like
 /// [`documents_impl::StructurePayload`], with every variant a handle clone.
 #[derive(Debug, PartialEq)]
@@ -939,6 +1008,63 @@ mod tests {
             &*bytes.inner,
             pdf_impl::ImageBytes::Raw { pixels, .. } if pixels == &[7]
         ));
+    }
+
+    fn form_pdf() -> Vec<u8> {
+        let objects: [&[u8]; 7] = [
+            b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Fields [5 0 R] >>",
+            b"<< /T (f) /FT /Tx /V (secret) /Kids [6 0 R 7 0 R] >>",
+            b"<< /Rect [0 0 10 10] /P 3 0 R >>",
+            b"<< /Rect [0 0 20 20] /P 3 0 R >>",
+        ];
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = vec![0usize];
+        for (number, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", number + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_at = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in &offsets[1..] {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn form_widget_getter_releases_parent_field_and_sibling_widgets() {
+        let mut fields = pdf_impl::form_fields(form_pdf(), None).expect("fixture parses");
+        let shared = Arc::new(SharedFormField::from(fields.remove(0)));
+        let parent = Arc::downgrade(&shared);
+        let first_widget = Arc::downgrade(&shared.widgets[0]);
+        let sibling_widget = Arc::downgrade(&shared.widgets[1]);
+        let field = crate::PdfFormField { inner: shared };
+        assert_eq!(field.name(), Some("f"));
+        assert_eq!(field.field_type(), "text");
+        let widget = field.widgets().remove(0);
+
+        drop(field);
+
+        assert_dropped("the parent form field", &parent);
+        assert_dropped("the sibling form widget", &sibling_widget);
+        assert_eq!(widget.page_index(), Some(0));
+        assert_eq!(widget.bbox(), Some((0.0, 0.0, 10.0, 10.0)));
+        drop(widget);
+        assert_dropped("the retained form widget", &first_widget);
     }
 
     #[test]

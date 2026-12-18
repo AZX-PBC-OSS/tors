@@ -718,10 +718,10 @@ _KILLED_RCS = (-9, -6, 137, 134)
 
 
 class TestDeclaredPageCountCannotSizeProbeAllocations:
-    """``pdf_link_uris``, ``pdf_page_markdown``, ``pdf_page_text``,
-    ``page_geometry``, and ``page_layout`` size output vectors from
-    ``doc.page_count()``; an attacker-controlled ``/Count`` in the PDF page
-    tree must be rejected or fall back to tree scanning before any allocation."""
+    """PDF probes must never trust an attacker-controlled ``/Count`` for
+    allocation. The checked ``doc.page_count()`` prologue must reject it or
+    fall back to tree scanning before output sizing, page indexing, or an
+    early empty outline/form answer."""
 
     def test_declared_billion_pages_cannot_abort_or_bloat_probes(self) -> None:
         pdf = _pdf_with_declared_count(2_000_000_000)
@@ -731,7 +731,9 @@ class TestDeclaredPageCountCannotSizeProbeAllocations:
 from tors_documents import (
     page_geometry,
     page_layout,
+    pdf_form_fields,
     pdf_link_uris,
+    pdf_outlines,
     pdf_page_count,
     pdf_page_markdown,
     pdf_page_text,
@@ -740,6 +742,8 @@ data = {pdf!r}
 for label, fn in (
     ("PAGE_COUNT", pdf_page_count),
     ("LINK_URIS", pdf_link_uris),
+    ("OUTLINES", pdf_outlines),
+    ("FORM_FIELDS", pdf_form_fields),
     ("PAGE_MARKDOWN", pdf_page_markdown),
     ("PAGE_TEXT", pdf_page_text),
     ("PAGE_GEOMETRY", page_geometry),
@@ -762,6 +766,8 @@ print(f"hwm={{_kib}} kB source={{_src}}")
         for label in (
             "PAGE_COUNT",
             "LINK_URIS",
+            "OUTLINES",
+            "FORM_FIELDS",
             "PAGE_MARKDOWN",
             "PAGE_TEXT",
             "PAGE_GEOMETRY",
@@ -779,10 +785,18 @@ print(f"hwm={{_kib}} kB source={{_src}}")
         code = (
             peak_rss.CHILD_PEAK_KIB
             + f"""\
-from tors_documents import pdf_link_uris, pdf_page_markdown, pdf_page_text
+from tors_documents import (
+    pdf_form_fields,
+    pdf_link_uris,
+    pdf_outlines,
+    pdf_page_markdown,
+    pdf_page_text,
+)
 data = {pdf!r}
 for label, fn in (
     ("LINK_URIS", pdf_link_uris),
+    ("OUTLINES", pdf_outlines),
+    ("FORM_FIELDS", pdf_form_fields),
     ("PAGE_MARKDOWN", pdf_page_markdown),
     ("PAGE_TEXT", pdf_page_text),
 ):
@@ -798,7 +812,13 @@ print(f"hwm={{_kib}} kB source={{_src}}")
         done = _run_subprocess(code, timeout=60.0)
         assert done.returncode not in _KILLED_RCS, f"rc={done.returncode}:\n{done.stderr}"
         assert done.returncode == 0, f"probe child failed:\n{done.stdout}\n{done.stderr}"
-        for label in ("LINK_URIS", "PAGE_MARKDOWN", "PAGE_TEXT"):
+        for label in (
+            "LINK_URIS",
+            "OUTLINES",
+            "FORM_FIELDS",
+            "PAGE_MARKDOWN",
+            "PAGE_TEXT",
+        ):
             assert label in done.stdout, done.stdout
         assert _hwm_kb(done.stdout) < 300_000, (
             f"/Count just under MAX_PAGES inflated child peak RSS:\n{done.stdout}"

@@ -384,6 +384,35 @@ When reporting, include:
    page-level caps are exceeded. Nested Form-to-Form fan-out inside encrypted
    Form streams remains an upstream `pdf_oxide` residual until upstream adds an
    internal expansion budget.
+   `pdf_outlines` and `pdf_form_fields` (and the handle methods `outlines()`
+   and `form_fields()`) walk untrusted PDF object graphs under their own
+   request-scoped budgets: at most 100 graph levels (`MAX_GRAPH_DEPTH = 100`),
+   at most 200,000 examined graph nodes (`MAX_GRAPH_NODES = 200_000`), and at
+   most 16 MiB of cumulative decoded UTF-8 text (`MAX_TEXT_BYTES = 16 MiB`).
+   A call at a cap succeeds and one past it fails closed with a `ValueError`
+   and no partial output; the 512 MiB input backstop, the 50,000-page document
+   safety cap, and the 50-level page-tree cap remain in force in front of
+   these walks. The cycle and DAG threat model is fail-closed: outline
+   `/First`/`/Next` cycles and shared items, name-tree cycles and shared
+   name-tree nodes, AcroForm `/Kids` cycles and shared field/widget nodes, and
+   indirect-reference cycles all raise `ValueError` instead of looping or
+   expanding. `/Dest` wins over `/A`, only local `/GoTo` actions and `/URI`
+   actions resolve, remote `/GoToR` and other actions never map to a local page, and
+   named-destination keys match as raw bytes rather than lossy decoded text.
+   `/AcroForm /XFA` XML is never parsed and orphan page widgets not linked from
+   `/AcroForm /Fields` are not synthesized; only AcroForm terminal fields and
+   widgets are read. A stream-valued `/V` on a text or unknown field returns
+   `None` rather than decoding the stream. A `signature` field's `True` means
+   only that `/V` resolves to a non-empty dictionary: it is presence, not
+   cryptographic verification, and checks no signer identity, document
+   integrity, certificate chain, or trust; callers that need verification must
+   use a dedicated signature verifier. `PdfFormField.__repr__` never prints
+   `value` or `tooltip` (form values can carry passwords or other PII),
+   reporting only a bounded name preview, the field type, whether a value is
+   set, and the options and widgets counts; `.value` and `.tooltip` return the
+   form data by design, so treat them as sensitive. The worker-isolation
+   advice above applies to these surfaces unchanged: keep parsing untrusted
+   PDFs in a dedicated worker process or sandbox.
    The `documents_markdown`
    fuzz target is built, committed, and type-checked on every PR as the
    repro/differential harness (its PDF conversions are checked against
