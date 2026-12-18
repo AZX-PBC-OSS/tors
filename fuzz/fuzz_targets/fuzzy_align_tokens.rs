@@ -195,7 +195,11 @@ fn check_lane_pair(
                 assert_deadline_error(a, deadline);
                 assert_deadline_error(b, deadline);
             }
-            _ => assert_eq!(a, b, "config validation must not depend on include_ops"),
+            _ => assert_eq!(
+                a.to_string(),
+                b.to_string(),
+                "config validation must not depend on include_ops"
+            ),
         },
         (Err(err), Ok(_)) | (Ok(_), Err(err)) => {
             let deadline = deadline_ms.expect("the include_ops lanes disagree without a deadline");
@@ -401,7 +405,7 @@ fn check_operations(ops: &[TokenAlignmentOp], alignment: &TokenAlignment, query_
 /// upholds the invariants through the shared entry point, and that the
 /// exact-match seed still hits the fast path it was written for.
 fn verify_committed_seeds() {
-    let seeds: [(&str, &[u8]); 10] = [
+    let seeds: [(&str, &[u8]); 11] = [
         (
             "exact-match",
             include_bytes!("../seeds/fuzzy_align_tokens/exact-match.txt"),
@@ -441,6 +445,10 @@ fn verify_committed_seeds() {
         (
             "deadline-zero",
             include_bytes!("../seeds/fuzzy_align_tokens/deadline-zero.txt"),
+        ),
+        (
+            "nan-config",
+            include_bytes!("../seeds/fuzzy_align_tokens/nan-config.txt"),
         ),
     ];
     for (name, bytes) in seeds {

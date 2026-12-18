@@ -7786,6 +7786,121 @@ tors.jaro_winkler("MARTHA", "MARHTA")
 
 **Async**: `await tors.aio.levenshtein(...)`, `await tors.aio.jaro(...)`, and `await tors.aio.jaro_winkler(...)` run under `asyncio.to_thread` (see [Async use](async.md)). Each is a quadratic DP over the operand lengths: the hop costs more than the call on the word/name-scale pairs these metrics usually see, and is noise on the multi-KB and adversarial multi-MB operands the two-row DP and `deadline_ms` exist for.
 
+## `tors.fuzzy_align_tokens`
+
+```python
+def fuzzy_align_tokens(
+    query: Sequence[str],
+    haystack: Sequence[str],
+    *,
+    token_threshold: float = 0.8,
+    min_score: float = 0.0,
+    include_ops: bool = False,
+    deadline_ms: float | None = None,
+) -> TokenAlignment | None: ...
+```
+
+Semi-global fuzzy token alignment: finds the haystack token span that best matches
+the whole `query` token sequence, or returns `None` when the haystack holds no
+positive evidence for it. `query` and `haystack` are already-tokenized
+`Sequence[str]` values; tokenization and case folding stay the caller's job. The
+returned `TokenAlignment` is a `TypedDict` with all five keys present:
+
+```python
+class TokenAlignmentOp(TypedDict):
+    kind: Literal["match", "substitute", "delete", "insert"]
+    query_index: int | None
+    haystack_index: int | None
+    cost: float
+
+class TokenAlignment(TypedDict):
+    start: int
+    end: int
+    score: float
+    cost: float
+    operations: list[TokenAlignmentOp] | None
+```
+
+`haystack[start:end]` is the aligned span. `cost` is the total alignment cost in
+unit gaps (`0.0` for an exact occurrence), and `score` is
+`(len(query) - cost) / len(query)` in `(0.0, 1.0]`. `operations` is `None` unless
+`include_ops=True`, in which case it is the ordered operation list for the
+selected span and its operation costs sum to `cost`. A `match` aligns two
+identical tokens at zero cost; `substitute` aligns two different tokens at their
+normalized character-distance cost when `token_threshold` accepts the pair, or at
+unit cost `1.0` when it rejects them; `delete` consumes a query token with no
+haystack counterpart, so `haystack_index` is `None`; `insert` consumes a haystack
+token with no query counterpart, so `query_index` is `None`.
+
+`token_threshold` (in `[0.0, 1.0]`, default `0.8`) is the minimum normalized
+character similarity for two tokens to align as a fuzzy substitution. `1.0`
+accepts exact tokens only and skips character-distance work; `0.0` accepts every
+pair at its unthresholded normalized distance. At the default `0.8`, a
+one-character edit in a five-plus-character word (`"colour"` vs `"color"`,
+similarity `0.833`) substitutes, while `"2024"` vs `"2025"` (similarity `0.75`)
+and unrelated boundary tokens such as `"hello"` vs `"zebra"` stay hard
+mismatches instead of being swallowed into the span. Pass `token_threshold=0.75`
+for four-character one-edit OCR tolerance, keep `0.8` for normal prose tokens,
+use `1.0` when only exact tokens may match, and use `0.0` when continuous
+unthresholded substitution costs are wanted.
+
+`min_score` (in `[0.0, 1.0]`, default `0.0`) is the minimum overall score an
+alignment must reach. The comparison is evaluated in exact fixed-point
+arithmetic, so a score sitting exactly on the threshold is accepted. Empty
+`query` or empty `haystack` returns `None` after the scalar options are
+validated, so an invalid threshold or deadline is still reported for empty
+input. A best alignment with zero score, or one below `min_score`, also returns
+`None`.
+
+The search selects the best haystack span by cost ascending, then shortest span,
+then leftmost start. Exact contiguous occurrences normally take an `O(n + m)`
+leftmost fast path, while the general semi-global Sellers DP runs in `O(m * n)` time with
+`O(m)` rolling memory for a query of `m` tokens against `n` haystack tokens.
+`include_ops=True` adds a bounded global traceback over the selected span. When
+the full DP selects a span whose traceback would need more than 4,194,304 cells,
+the call raises `ValueError` with `.kind == "traceback_limit_exceeded"` before
+allocating, and the message advises retrying with `include_ops=False` or
+shortening the query. An exact occurrence emits its match operations directly
+without a traceback matrix and does not hit the cap.
+
+`deadline_ms` bounds the whole call cooperatively. `None` (the default) is
+unbounded, and an expired budget raises `TimeoutError` naming the elapsed cost
+and the deadline, with partial results discarded. The budget is checked during
+the exact-match scan, throughout the DP, inside the character-distance helper,
+and during the traceback.
+
+Both sequences accept any `Sequence[str]`. A bare `str`, a generator, a mapping,
+or a scalar raises `TypeError`; a non-`str` item raises `TypeError`; a custom
+sequence that yields more than 1,000,000 items raises `ValueError`; and a lone
+surrogate in either sequence raises `UnicodeEncodeError`. `token_threshold` and
+`min_score` must be finite numbers in `[0.0, 1.0]`, and `deadline_ms` must be a
+finite number greater than zero; any other value raises `ValueError`. All scalar
+checks run before any sequence walk or empty-input return.
+
+```python
+tors.fuzzy_align_tokens(["colour", "fox"], ["the", "quick", "color", "fox"])
+# {'start': 2, 'end': 4, 'score': 0.9166665, 'cost': 0.166667, 'operations': None}
+tors.fuzzy_align_tokens(["colour", "fox"], ["the", "quick", "color", "fox"], include_ops=True)
+# {'start': 2, 'end': 4, 'score': 0.9166665, 'cost': 0.166667, 'operations': [{'kind': 'substitute', 'query_index': 0, 'haystack_index': 2, 'cost': 0.166667}, {'kind': 'match', 'query_index': 1, 'haystack_index': 3, 'cost': 0.0}]}
+tors.fuzzy_align_tokens(["2024"], ["2025"]) is None
+# True
+tors.fuzzy_align_tokens(["2024"], ["2025"], token_threshold=0.75)
+# {'start': 0, 'end': 1, 'score': 0.75, 'cost': 0.25, 'operations': None}
+```
+
+**Async**: `await tors.aio.fuzzy_align_tokens(...)` runs this under
+`asyncio.to_thread` (see [Async use](async.md)).
+
+```python
+await tors.aio.fuzzy_align_tokens(["colour", "fox"], ["the", "quick", "color", "fox"])
+# {'start': 2, 'end': 4, 'score': 0.9166665, 'cost': 0.166667, 'operations': None}
+```
+
+The full semi-global DP costs `O(m * n)` for a query of `m` tokens and a haystack
+of `n` tokens, while the exact-match fast path is linear in the haystack. A short
+token list is a microsecond call the thread hop outruns; a document-scale
+haystack with a multi-token query is the shape the async twin exists for.
+
 ## `tors.quote` / `tors.quote_plus` / `tors.unquote` / `tors.unquote_plus`
 
 ```python

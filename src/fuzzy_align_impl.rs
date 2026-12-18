@@ -354,6 +354,9 @@ pub fn fuzzy_align_tokens(
                 })
                 .collect()
         });
+        // The prefix filter and direct operation construction can outlive the
+        // exact scan's last periodic check. Do not return success after expiry.
+        budget.expired()?;
         return Ok(Some(TokenAlignment {
             start,
             end: start + query.len(),
@@ -382,6 +385,9 @@ pub fn fuzzy_align_tokens(
     } else {
         None
     };
+    // Traceback and its final reverse can finish after the last periodic
+    // check. The deadline verdict covers the whole native call.
+    budget.expired()?;
     Ok(Some(TokenAlignment {
         start: span.start,
         end: span.end,

@@ -24,7 +24,9 @@
 //! (the random-generation family: random
 //! strings over any alphabet, hex/b62/b64url tokens and keys, UUIDv4/v7),
 //! `pii_impl` (contact-material scrub, the
-//! telemetry-safety port), `grounding_impl` (snippet-provenance
+//! telemetry-safety port), `fuzzy_impl` (character-level fuzzy metrics and the
+//! prepared distance helper), `fuzzy_align_impl` (semi-global fuzzy token
+//! alignment), `grounding_impl` (snippet-provenance
 //! grounding: ROUGE-L span alignment for search-result highlighting, the
 //! `ground_sentences` per-sentence batch, and the `grounding_coverage`
 //! utilization twin living beside the `grounded_impl` verdict it twins),
@@ -246,14 +248,21 @@
 //! returns. `replace_many_masked` is `replace_many`'s classes exactly (one
 //! GIL-held dict walk, the scan+splice under one detach, one string out).
 //!
-//! The fuzzy token-alignment core (`fuzzy_align_impl`) is a sibling of those
-//! three metrics: it locates the haystack token span that best matches a
-//! query token sequence through a semi-global Sellers DP with an O(m)
-//! rolling column pair, an O(n) leftmost exact-match fast path, and an opt-in
-//! bounded global traceback for the operation list. It runs entirely in plain
-//! Rust over borrowed token slices with the same cooperative `deadline_ms`
-//! discipline, and its thresholded character distance reuses the prepared
-//! Myers helper factored out of `fuzzy_impl`.
+//! The fuzzy token-alignment core (`fuzzy_align_impl`, exposed as
+//! `tors.fuzzy_align_tokens` and `tors.aio.fuzzy_align_tokens`) is a sibling
+//! of those three metrics: it locates the haystack token span that best
+//! matches a query token sequence through a semi-global Sellers DP with an
+//! O(m) rolling column pair, an O(n + m) leftmost exact-match fast path, and an
+//! opt-in bounded global traceback for the operation list. It runs entirely in
+//! plain Rust over borrowed token slices with the same cooperative
+//! `deadline_ms` discipline, and its thresholded character distance reuses the
+//! prepared Myers helper factored out of `fuzzy_impl`. The Python binding
+//! borrows both token sequences under the GIL, runs the whole alignment
+//! (including the optional traceback) under one `py.detach`, and marshals the
+//! returned span dict plus the O(operations) `TokenAlignmentOp` dicts through
+//! the shared chunked `slice_to_list` helper; a traceback request past the
+//! cell cap fails closed with a `ValueError` carrying
+//! `.kind == "traceback_limit_exceeded"`.
 //!
 //! The JSON repair surface (`repair_json`/`repair_json_loads`/
 //! `repair_json_diagnostics`) runs the whole repair detached: the strict

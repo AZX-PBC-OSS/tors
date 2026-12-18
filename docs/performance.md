@@ -39,6 +39,37 @@ sentinel scan, skipping the full pipeline: 2.4-7.7 ms where a full pass costs
 100+ ms (16-43x: normalize 123.0 ms → 2.89 ms, finalize 126.3 ms → 7.72 ms,
 min-of-5 build vs build).
 
+## Fuzzy token alignment
+
+`fuzzy_align_tokens` maintains structural bounds by construction; these are
+algorithmic properties rather than wall-clock measurements:
+
+- Exact contiguous occurrences normally take the `O(n + m)` leftmost-match fast
+  path over interned token ids, and that path emits its match operations directly
+  without building a traceback matrix.
+- Otherwise the semi-global Sellers DP runs in `O(m * n)` time for a query of
+  `m` tokens and a haystack of `n` tokens, with `O(m)` rolling two-column state
+  independent of haystack length. Token-pair substitution applies two `O(1)`
+  prefilters (length ratio and allowed edit distance) before the prepared
+  character-distance helper runs, and costs are exact fixed-point integers.
+- The opt-in Stage 2 traceback is bounded by `MAX_TRACE_CELLS = 4_194_304` cells
+  for the selected span. That span is at most `2m - 1` tokens, so the matrix
+  grows with query length only, never haystack length; a request above the cap
+  is refused before allocation with `ValueError` and
+  `.kind == "traceback_limit_exceeded"`, while `include_ops=False` keeps the
+  linear-memory path.
+- `deadline_ms` is cooperative across the call: checks run on outer column
+  boundaries, every 65,536 DP cell updates, during the exact-match scan, and
+  inside the prepared character-distance helper. Expiry discards partial work
+  and raises `TimeoutError`.
+
+`benches/fuzzy_align.rs` is the Criterion target for the core: the exact-match
+fast path, a fuzzy OCR-typo query over 500-token and 2,000-token haystacks, an
+`include_ops=True` twin at 2,000 tokens, an unmatched no-match sweep, and the
+strict `token_threshold = 1.0` comparison. The GIL-release heartbeat cell lives
+in `tests/test_gil_release.py`, and the fixed-query-length linear haystack
+scaling pin lives in `tests/test_scaling_pins.py`.
+
 ## Against the real alternatives
 
 Where no stdlib equivalent exists, the comparison is against what you would
