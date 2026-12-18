@@ -9495,8 +9495,9 @@ fn text_preview_repr(text: &str) -> String {
 /// `int`, or `str` is a `TypeError`). With `True`, the raw title is still
 /// scanned first, `exclude_tags` runs as a bounded source-HTML subtree
 /// filter before extraction (so excluding `h1`/`h2`/`table` is applied to the
-/// source rather than after Legible's heading rewrite), a bounded zero-DOM
-/// preflight enforces the element, depth, heading, meta, title/heading
+/// source rather than after Legible's heading rewrite, enforcing 200,000
+/// elements, 256 depth, and a 256 MiB serialized output ceiling), a bounded
+/// zero-DOM preflight enforces the element, depth, heading, meta, title/heading
 /// scalar, and Markdown prefix-amplification ceilings, and Legible selects
 /// the primary article body with classes preserved for fenced code blocks.
 /// There is no whole-page boilerplate fallback: a document with no readable
@@ -9606,7 +9607,10 @@ pub fn html_extract(
 /// `max_links` bounds the retained entries (`None` keeps the 200,000 hard cap;
 /// zero or negative values are `ValueError`, bool or non-int `TypeError`;
 /// values above the hard cap are accepted). Observing one link past the cap
-/// sets `entries_truncated`. `max_bytes` binds strictly before the read
+/// sets `entries_truncated`. Pathological nesting past 4,096 simultaneously
+/// open element frames fails closed with `ValueError` (flat and properly
+/// closed pages of any element count stream cleanly). `max_bytes` binds
+/// strictly before the read
 /// (`path=`) or before the scan (`data=`); under `None`, `path=` is bounded by
 /// the HTML lane's 32 MiB default read ceiling while caller-held `data=` is
 /// scanned as supplied, matching `html_title`. Metadata fields are capped at

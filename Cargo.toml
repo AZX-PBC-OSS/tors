@@ -717,7 +717,7 @@ harness = false
 
 [[bench]]
 name = "html"
-required-features = ["full", "documents"]
+required-features = ["documents"]
 harness = false
 
 # Release-wheel profile: the shape maturin's --release builds (publish.yml's

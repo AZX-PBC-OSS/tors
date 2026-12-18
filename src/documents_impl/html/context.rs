@@ -98,20 +98,34 @@ enum HtmlContextFrame {
         integration: IntegrationPoint,
     },
     HtmlInForeign(LocalName),
+    /// Middle removal of an HTML frame (adoption agency or non-template
+    /// `</form>`) leaves a tombstone so existing frame indices stay valid;
+    /// trailing tombstones are trimmed immediately on pop/remove so
+    /// `stack.last()` is always an active frame.
+    Tombstone,
 }
 
-/// Shared O(1)-indexed HTML5 foreign-content, integration-point, and
+/// Shared O(log D)-indexed HTML5 foreign-content, integration-point, and
 /// `<template>` context stack used by every zero-DOM HTML pass so their
 /// namespace/integration tracking cannot diverge.
 #[derive(Default)]
 pub(super) struct HtmlContextStack {
     stack: Vec<HtmlContextFrame>,
     template_indices: Vec<usize>,
-    html_indices: Vec<usize>,
-    special_html_indices: Vec<usize>,
+    html_indices: BTreeSet<usize>,
+    /// Active HTML5 special elements (HTML templates, special HTML elements
+    /// inside foreign subtrees, and foreign integration/scope points).
+    special_indices: BTreeSet<usize>,
+    /// Active HTML5 default-scope barriers (HTML templates, HTML default-scope
+    /// barriers inside foreign subtrees, and foreign integration/scope points).
+    default_scope_barrier_indices: BTreeSet<usize>,
+    /// Active HTML `<button>` frames inside foreign subtrees (button scope).
+    button_indices: BTreeSet<usize>,
+    /// Active HTML `<ol>`/`<ul>` frames inside foreign subtrees (list scope).
+    list_barrier_indices: BTreeSet<usize>,
     foreign_indices: Vec<usize>,
     foreign_positions: HashMap<LocalName, Vec<usize>>,
-    html_in_foreign_positions: HashMap<LocalName, Vec<usize>>,
+    html_in_foreign_positions: HashMap<LocalName, BTreeSet<usize>>,
 }
 
 fn is_mathml_html_annotation_xml(tag: &Tag) -> bool {
@@ -420,10 +434,17 @@ impl ImplicitCloseStack {
         self.frames.len()
     }
 
+    fn trim_trailing_tombstones(&mut self) {
+        while self.frames.last().is_some_and(|frame| !frame.active) {
+            self.frames.pop();
+        }
+    }
+
     fn pop_one(&mut self) -> Option<ImplicitCloseFrame> {
         let index = self.frames.len().checked_sub(1)?;
         let frame = self.frames.pop()?;
         if !frame.active {
+            self.trim_trailing_tombstones();
             return Some(frame);
         }
         self.active_indices.remove(&index);
@@ -452,6 +473,7 @@ impl ImplicitCloseStack {
         if frame.prefix {
             self.prefix_depth -= 1;
         }
+        self.trim_trailing_tombstones();
         Some(frame)
     }
 
@@ -461,10 +483,13 @@ impl ImplicitCloseStack {
         }
     }
 
-    fn remove_index(&mut self, index: usize) {
+    /// Remove `index` from the stack. Returns `true` when `index` was a middle
+    /// frame turned into a tombstone, or `false` when it sat at the top and
+    /// was popped cleanly.
+    fn remove_index(&mut self, index: usize) -> bool {
         if index + 1 == self.frames.len() {
             self.pop_one();
-            return;
+            return false;
         }
         let (name, html, prefix, special) = {
             let frame = &self.frames[index];
@@ -505,6 +530,7 @@ impl ImplicitCloseStack {
         if prefix {
             self.prefix_depth -= 1;
         }
+        true
     }
 
     fn positions(&mut self) -> &mut HashMap<LocalName, [BTreeSet<usize>; 2]> {
@@ -665,8 +691,9 @@ impl ImplicitCloseStack {
         let mut removed_index = None;
         if let Some((index, above_special)) = matched {
             if above_special {
-                self.remove_index(index);
-                removed_index = Some(index);
+                if self.remove_index(index) {
+                    removed_index = Some(index);
+                }
             } else {
                 self.pop_through_index(index);
             }
@@ -820,13 +847,11 @@ impl ImplicitCloseStack {
             let matched_index = self
                 .matching_frame_index(name, true)
                 .filter(|index| self.frame_in_default_scope(*index));
-            if let Some(index) = matched_index {
-                self.remove_index(index);
-            }
+            let removed_index = matched_index.filter(|&index| self.remove_index(index));
             return EndTagOutcome {
                 depth: self.frames.len(),
                 matched_index,
-                removed_index: matched_index,
+                removed_index,
             };
         }
         if html_namespace && matches!(&**name, "option" | "optgroup") {
@@ -1119,6 +1144,10 @@ fn html_start_tag_pushes_no_element_in_body(name: &str) -> bool {
 }
 
 impl HtmlContextStack {
+    pub(super) fn len(&self) -> usize {
+        self.stack.len()
+    }
+
     pub(super) fn in_foreign_namespace(&self) -> bool {
         matches!(self.stack.last(), Some(HtmlContextFrame::Foreign { .. }))
     }
@@ -1127,45 +1156,94 @@ impl HtmlContextStack {
         !self.template_indices.is_empty()
     }
 
+    fn trim_trailing_tombstones(&mut self) {
+        while matches!(self.stack.last(), Some(HtmlContextFrame::Tombstone)) {
+            self.stack.pop();
+        }
+    }
+
     fn push_frame(&mut self, frame: HtmlContextFrame) {
         let idx = self.stack.len();
         match &frame {
             HtmlContextFrame::HtmlTemplate => {
                 self.template_indices.push(idx);
-                self.html_indices.push(idx);
+                self.html_indices.insert(idx);
+                self.special_indices.insert(idx);
+                self.default_scope_barrier_indices.insert(idx);
             }
-            HtmlContextFrame::Foreign { name, .. } => {
+            HtmlContextFrame::Foreign {
+                name, integration, ..
+            } => {
                 self.foreign_indices.push(idx);
                 self.foreign_positions
                     .entry(name.clone())
                     .or_default()
                     .push(idx);
+                if *integration != IntegrationPoint::None {
+                    self.special_indices.insert(idx);
+                    self.default_scope_barrier_indices.insert(idx);
+                }
             }
             HtmlContextFrame::HtmlInForeign(name) => {
-                self.html_indices.push(idx);
+                self.html_indices.insert(idx);
                 if is_html_special_tag(name) {
-                    self.special_html_indices.push(idx);
+                    self.special_indices.insert(idx);
+                }
+                if is_html_scope_barrier(name) {
+                    self.default_scope_barrier_indices.insert(idx);
+                }
+                if &**name == "button" {
+                    self.button_indices.insert(idx);
+                }
+                if matches!(&**name, "ol" | "ul") {
+                    self.list_barrier_indices.insert(idx);
                 }
                 self.html_in_foreign_positions
                     .entry(name.clone())
                     .or_default()
-                    .push(idx);
+                    .insert(idx);
             }
+            HtmlContextFrame::Tombstone => {}
         }
         self.stack.push(frame);
     }
 
+    fn unindex_html_in_foreign(&mut self, idx: usize, name: &LocalName) {
+        self.html_indices.remove(&idx);
+        self.special_indices.remove(&idx);
+        self.default_scope_barrier_indices.remove(&idx);
+        self.button_indices.remove(&idx);
+        self.list_barrier_indices.remove(&idx);
+        if let Some(positions) = self.html_in_foreign_positions.get_mut(name) {
+            positions.remove(&idx);
+            if positions.is_empty() {
+                self.html_in_foreign_positions.remove(name);
+            }
+        }
+    }
+
     fn pop_frame(&mut self) {
+        let Some(idx) = self.stack.len().checked_sub(1) else {
+            return;
+        };
         let Some(frame) = self.stack.pop() else {
             return;
         };
         match frame {
             HtmlContextFrame::HtmlTemplate => {
                 self.template_indices.pop();
-                self.html_indices.pop();
+                self.html_indices.remove(&idx);
+                self.special_indices.remove(&idx);
+                self.default_scope_barrier_indices.remove(&idx);
             }
-            HtmlContextFrame::Foreign { name, .. } => {
+            HtmlContextFrame::Foreign {
+                name, integration, ..
+            } => {
                 self.foreign_indices.pop();
+                if integration != IntegrationPoint::None {
+                    self.special_indices.remove(&idx);
+                    self.default_scope_barrier_indices.remove(&idx);
+                }
                 if let Some(positions) = self.foreign_positions.get_mut(&name) {
                     positions.pop();
                     if positions.is_empty() {
@@ -1174,23 +1252,72 @@ impl HtmlContextStack {
                 }
             }
             HtmlContextFrame::HtmlInForeign(name) => {
-                self.html_indices.pop();
-                if is_html_special_tag(&name) {
-                    self.special_html_indices.pop();
-                }
-                if let Some(positions) = self.html_in_foreign_positions.get_mut(&name) {
-                    positions.pop();
-                    if positions.is_empty() {
-                        self.html_in_foreign_positions.remove(&name);
-                    }
-                }
+                self.unindex_html_in_foreign(idx, &name);
             }
+            HtmlContextFrame::Tombstone => {}
+        }
+        self.trim_trailing_tombstones();
+    }
+
+    fn tombstone_html_frame(&mut self, idx: usize) {
+        if idx + 1 == self.stack.len() {
+            self.pop_frame();
+            return;
+        }
+        let frame = std::mem::replace(&mut self.stack[idx], HtmlContextFrame::Tombstone);
+        if let HtmlContextFrame::HtmlInForeign(name) = frame {
+            self.unindex_html_in_foreign(idx, &name);
+        } else {
+            debug_assert!(false, "only HtmlInForeign frames may be tombstoned");
         }
     }
 
     fn pop_to(&mut self, len: usize) {
         while self.stack.len() > len {
             self.pop_frame();
+        }
+    }
+
+    fn last_html_in_foreign(&self, name: &LocalName) -> Option<usize> {
+        self.html_in_foreign_positions
+            .get(name)
+            .and_then(|positions| positions.last().copied())
+    }
+
+    fn has_default_scope_barrier_after(&self, idx: usize) -> bool {
+        self.default_scope_barrier_indices
+            .last()
+            .is_some_and(|&barrier| barrier > idx)
+    }
+
+    fn has_button_scope_barrier_after(&self, idx: usize) -> bool {
+        self.has_default_scope_barrier_after(idx)
+            || self
+                .button_indices
+                .last()
+                .is_some_and(|&barrier| barrier > idx)
+    }
+
+    fn has_list_scope_barrier_after(&self, idx: usize) -> bool {
+        self.has_default_scope_barrier_after(idx)
+            || self
+                .list_barrier_indices
+                .last()
+                .is_some_and(|&barrier| barrier > idx)
+    }
+
+    fn has_special_after(&self, idx: usize) -> bool {
+        self.special_indices
+            .last()
+            .is_some_and(|&special_idx| special_idx > idx)
+    }
+
+    fn close_p_in_button_scope(&mut self) {
+        let p = LocalName::from("p");
+        if let Some(idx) = self.last_html_in_foreign(&p)
+            && !self.has_button_scope_barrier_after(idx)
+        {
+            self.pop_to(idx);
         }
     }
 
@@ -1207,11 +1334,13 @@ impl HtmlContextStack {
     }
 
     fn push_html_element_if_in_foreign(&mut self, name: LocalName) {
-        if !self.foreign_indices.is_empty()
-            && !is_html_void_tag(&name)
-            && !html_start_tag_pushes_no_element_in_body(&name)
-        {
-            self.push_frame(HtmlContextFrame::HtmlInForeign(name));
+        if !self.foreign_indices.is_empty() {
+            if closes_paragraph(&name) {
+                self.close_p_in_button_scope();
+            }
+            if !is_html_void_tag(&name) && !html_start_tag_pushes_no_element_in_body(&name) {
+                self.push_frame(HtmlContextFrame::HtmlInForeign(name));
+            }
         }
     }
 
@@ -1356,31 +1485,107 @@ impl HtmlContextStack {
             }
             return;
         }
-        if !self.foreign_indices.is_empty() {
-            let barrier = self
-                .foreign_indices
-                .last()
-                .copied()
-                .into_iter()
-                .chain(self.template_indices.last().copied())
-                .max();
-            if let Some(idx) = self
-                .html_in_foreign_positions
-                .get(name)
-                .and_then(|v| v.last())
-                .copied()
-                && barrier.is_none_or(|b| idx > b)
+        if self.foreign_indices.is_empty() {
+            return;
+        }
+        if &**name == "br" {
+            self.close_p_in_button_scope();
+            return;
+        }
+        if matches!(&**name, "p" | "button") {
+            if let Some(idx) = self.last_html_in_foreign(name)
+                && !self.has_button_scope_barrier_after(idx)
             {
-                if is_generic_html_end_tag(name)
-                    && self
-                        .special_html_indices
-                        .last()
-                        .is_some_and(|&special_idx| special_idx > idx)
-                {
-                    return;
-                }
                 self.pop_to(idx);
             }
+            return;
+        }
+        if &**name == "li" {
+            if let Some(idx) = self.last_html_in_foreign(name)
+                && !self.has_list_scope_barrier_after(idx)
+            {
+                self.pop_to(idx);
+            }
+            return;
+        }
+        if is_heading(name) {
+            let found = HEADING_TAGS
+                .iter()
+                .filter_map(|tag| self.last_html_in_foreign(&LocalName::from(*tag)))
+                .max();
+            if let Some(idx) = found
+                && !self.has_default_scope_barrier_after(idx)
+            {
+                self.pop_to(idx);
+            }
+            return;
+        }
+        if &**name == "form" {
+            if let Some(idx) = self.last_html_in_foreign(name)
+                && !self.has_default_scope_barrier_after(idx)
+            {
+                if !self.template_indices.is_empty() {
+                    self.pop_to(idx);
+                } else {
+                    self.tombstone_html_frame(idx);
+                }
+            }
+            return;
+        }
+        if matches!(&**name, "option" | "optgroup") {
+            if &**name == "optgroup"
+                && let Some(top) = self.stack.len().checked_sub(1)
+                && matches!(
+                    &self.stack[top],
+                    HtmlContextFrame::HtmlInForeign(open) if &**open == "option"
+                )
+                && let Some(prev) = self.html_indices.range(..top).next_back().copied()
+                && self
+                    .foreign_indices
+                    .last()
+                    .is_none_or(|&foreign| prev > foreign)
+                && matches!(
+                    &self.stack[prev],
+                    HtmlContextFrame::HtmlInForeign(open) if &**open == "optgroup"
+                )
+            {
+                self.pop_frame();
+            }
+            if matches!(
+                self.stack.last(),
+                Some(HtmlContextFrame::HtmlInForeign(open)) if open == name
+            ) {
+                self.pop_frame();
+            }
+            return;
+        }
+        if is_html_scope_end_tag(name) {
+            if let Some(idx) = self.last_html_in_foreign(name)
+                && !self.has_default_scope_barrier_after(idx)
+            {
+                self.pop_to(idx);
+            }
+            return;
+        }
+        if is_adoption_agency_end_tag(name) {
+            if let Some(idx) = self.last_html_in_foreign(name)
+                && !self.has_default_scope_barrier_after(idx)
+            {
+                if self.has_special_after(idx) {
+                    self.tombstone_html_frame(idx);
+                } else {
+                    self.pop_to(idx);
+                }
+            }
+            return;
+        }
+        // Generic HTML end tag: pop through the nearest matching HTML frame
+        // unless an HTML5 special element (HTML special or foreign scope
+        // barrier) sits above it.
+        if let Some(idx) = self.last_html_in_foreign(name)
+            && !self.has_special_after(idx)
+        {
+            self.pop_to(idx);
         }
     }
 }

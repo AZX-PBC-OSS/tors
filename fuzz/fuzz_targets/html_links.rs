@@ -154,6 +154,14 @@ fn verify_truncation_invariants() {
             result.links[0].resolved_href.as_deref(),
             Some("https://caller.example/x")
         );
+
+        let over_depth = "<div>".repeat(4_097);
+        let err = html_links(over_depth.as_bytes(), &HtmlLinksOptions::default())
+            .expect_err("open element stack past the 4096-frame ceiling must refuse");
+        assert!(
+            err.to_string().contains("open element stack"),
+            "unexpected depth refusal message: {err}"
+        );
     });
 }
 
@@ -174,8 +182,26 @@ fuzz_target!(|data: &[u8]| {
         options = options.with_max_links(max_links);
     }
 
-    let first = html_links(data, &options).expect("html_links refuses only explicit max_bytes");
-    let repeated = html_links(data, &options).expect("html_links refuses only explicit max_bytes");
-    assert_eq!(first, repeated, "html_links must be deterministic");
-    assert_result_invariants(&first, effective_max_links);
+    let first = html_links(data, &options);
+    let repeated = html_links(data, &options);
+    match (first, repeated) {
+        (Ok(first), Ok(repeated)) => {
+            assert_eq!(first, repeated, "html_links must be deterministic");
+            assert_result_invariants(&first, effective_max_links);
+        }
+        (Err(first_err), Err(second_err)) => {
+            assert_eq!(
+                first_err.to_string(),
+                second_err.to_string(),
+                "html_links error must be deterministic"
+            );
+            assert!(
+                first_err.to_string().contains("open element stack"),
+                "unexpected html_links refusal without max_bytes: {first_err}"
+            );
+        }
+        (first, repeated) => {
+            panic!("html_links disagreed across identical runs: {first:?} vs {repeated:?}")
+        }
+    }
 });

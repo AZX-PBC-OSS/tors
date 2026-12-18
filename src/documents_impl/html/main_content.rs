@@ -30,8 +30,8 @@ pub(crate) const MAX_MAIN_CONTENT_PREFIX_DEPTH: usize = 32;
 pub(crate) const MAX_MAIN_CONTENT_PREFIX_AMPLIFICATION_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Ceiling on the serialized HTML the exclusion filter may emit. A 32 MiB
-/// input can expand at most about 5x through entity escaping; 256 MiB keeps
-/// that headroom while bounding a caller-raised input ceiling.
+/// input can expand at most 6x through attribute entity escaping (`&quot;`);
+/// 256 MiB keeps that headroom while bounding a caller-raised input ceiling.
 const MAX_FILTER_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
 
 fn filter_error(what: &str) -> DocumentError {
@@ -468,17 +468,18 @@ impl FilterState {
             if !head_allowed {
                 self.in_body = true;
             }
-            if excluded && tag.self_closing {
-                matches!(name_str, "svg" | "math")
-            } else {
-                self.context.push_html_start_tag(&name, tag.self_closing)
-            }
+            self.context.push_html_start_tag(&name, tag.self_closing)
         } else {
             false
         };
 
+        // HTML5 ignores the self-closing slash on every non-void HTML element.
+        // Only foreign self-closing elements (`<svg/>`, `<math/>`, `<rect/>`)
+        // close immediately; HTML void elements are handled by the stack's
+        // void-element table.
         let stack_html = html && !entered_foreign;
-        let outcome = self.stack.start(&name, tag.self_closing, stack_html);
+        let self_closing = tag.self_closing && !stack_html;
+        let outcome = self.stack.start(&name, self_closing, stack_html);
         let open_depth_before_push = outcome.depth_before_push;
         if self.stack.depth() > MAX_MAIN_CONTENT_DEPTH {
             self.fail("element depth ceiling exceeded");
@@ -849,6 +850,8 @@ impl PreflightState {
             if matches!(name, "br" | "p" | "li" | "div") {
                 self.note_prefix_element();
             }
+            // `legible` parses with scripting disabled, so `<noscript>` parses
+            // as markup here (matching `FilterState`, unlike `html_links`).
             if let Some(mode) = classify_rawtext_tag(name, NoscriptMode::Markup) {
                 return mode.to_sink_result();
             }

@@ -250,8 +250,11 @@ fn self_closing_non_void_html_starts_still_participate_in_scope() {
 
 #[test]
 fn deep_nested_containers_preserve_the_following_link() {
-    let html = format!("{}<a href=\"/x\">x</a>", "<div>".repeat(50_000));
-    let result = extract(&html);
+    let exact = format!(
+        "{}<a href=\"/x\">x</a>",
+        "<div>".repeat(MAX_HTML_LINKS_OPEN_FRAMES - 1)
+    );
+    let result = extract(&exact);
 
     assert_eq!(result.links.len(), 1);
     assert_eq!(result.links[0].href, "/x");
@@ -259,13 +262,138 @@ fn deep_nested_containers_preserve_the_following_link() {
 }
 
 #[test]
+fn open_element_stack_ceiling_fails_closed_at_exact_boundary() {
+    // Exactly MAX_HTML_LINKS_OPEN_FRAMES open containers succeeds; one more
+    // open frame refuses fail-closed instead of amplifying memory.
+    let exact_divs = "<div>".repeat(MAX_HTML_LINKS_OPEN_FRAMES);
+    assert!(html_links(exact_divs.as_bytes(), &HtmlLinksOptions::default()).is_ok());
+
+    let over_divs = format!("{exact_divs}<div>");
+    let err = html_links(over_divs.as_bytes(), &HtmlLinksOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("open element stack"), "{err}");
+
+    let over_with_link = format!("{exact_divs}<a href=\"/x\">x</a>");
+    let err = html_links(over_with_link.as_bytes(), &HtmlLinksOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("open element stack"), "{err}");
+
+    // Barrier chains (`<a href=x><table>`) are bounded by the same ceiling.
+    let exact_barriers = "<a href=x><table>".repeat(MAX_HTML_LINKS_OPEN_FRAMES / 2);
+    assert!(html_links(exact_barriers.as_bytes(), &HtmlLinksOptions::default()).is_ok());
+    let over_barriers = format!("{exact_barriers}<a href=x>");
+    assert!(html_links(over_barriers.as_bytes(), &HtmlLinksOptions::default()).is_err());
+
+    // Foreign elements nested inside `<template>` only grow `HtmlContextStack`
+    // and are bounded by the same ceiling.
+    let exact_template_foreign = format!(
+        "<template><svg>{}",
+        "<g>".repeat(MAX_HTML_LINKS_OPEN_FRAMES - 2)
+    );
+    assert!(
+        html_links(
+            exact_template_foreign.as_bytes(),
+            &HtmlLinksOptions::default()
+        )
+        .is_ok()
+    );
+    let over_template_foreign = format!("{exact_template_foreign}<g>");
+    assert!(
+        html_links(
+            over_template_foreign.as_bytes(),
+            &HtmlLinksOptions::default()
+        )
+        .is_err()
+    );
+
+    // Properly closed elements and reclaimed trailing tombstones never
+    // accumulate toward the ceiling.
+    let flat_closed = format!(
+        "{}<a href=\"/ok\">ok</a>",
+        "<a><div></a></div>".repeat(MAX_HTML_LINKS_OPEN_FRAMES * 3)
+    );
+    let flat = extract(&flat_closed);
+    assert_eq!(flat.links.len(), 1);
+    assert_eq!(flat.links[0].href, "/ok");
+}
+
+#[test]
 fn deep_scoped_anchor_removals_leave_no_stray_links() {
-    for unit in ["<a><div>", "<a><div><blockquote>"] {
-        let html = unit.repeat(50_000);
+    for (unit, reps) in [
+        ("<a><div>", MAX_HTML_LINKS_OPEN_FRAMES / 2),
+        ("<a><div><blockquote>", MAX_HTML_LINKS_OPEN_FRAMES / 3),
+    ] {
+        let html = unit.repeat(reps);
         let result = extract(&html);
 
         assert!(result.links.is_empty(), "unit: {unit}");
     }
+
+    // A top-of-stack `</form>` pops cleanly rather than leaving a mismatched
+    // tombstone on the mirrored frame stack before a subsequent anchor removal.
+    let form_pop = extract("<a><div><form></form><a href=\"/after\">after</a>");
+    assert_eq!(form_pop.links.len(), 1);
+    assert_eq!(form_pop.links[0].href, "/after");
+    assert_eq!(form_pop.links[0].text, "after");
+}
+
+#[test]
+fn foreign_end_tag_after_nested_foreign_subtree_keeps_following_links() {
+    let got = extract("<svg><foreignObject><div><svg><rect></div><a href=\"/x\">x</a>");
+    let pairs: Vec<(&str, &str)> = got
+        .links
+        .iter()
+        .map(|link| (link.text.as_str(), link.href.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![("x", "/x")],
+        "the `<a>` after `</div>` is an ordinary HTML link in HTML5/browsers"
+    );
+
+    // Generic HTML end tags also pop non-special nested foreign frames.
+    let generic = extract("<svg><foreignObject><span><svg><rect></span><a href=\"/g\">g</a>");
+    assert_eq!(
+        generic
+            .links
+            .iter()
+            .map(|l| (l.text.as_str(), l.href.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("g", "/g")]
+    );
+
+    // A nested foreign integration point (`foreignObject`) is a real HTML5
+    // default-scope barrier, so `</div>` does not cross it; the inner
+    // integration point still parses `<a href="/inner">` as HTML.
+    let inner_barrier = extract(
+        "<svg><foreignObject><div><svg><foreignObject></div><a href=\"/inner\">inner</a>\
+         </foreignObject></svg></div></foreignObject></svg><a href=\"/outer\">outer</a>",
+    );
+    assert_eq!(
+        inner_barrier
+            .links
+            .iter()
+            .map(|l| (l.text.as_str(), l.href.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("inner", "/inner"), ("outer", "/outer")]
+    );
+
+    // Adoption-agency middle removal inside an integration point does not
+    // leave a stale HTML frame blocking `</foreignObject>` after `</div>`.
+    let adoption = extract(
+        "<svg><foreignObject><b><div></b></div></foreignObject>\
+         <a href=\"/foreign\">foreign</a></svg><a href=\"/real\">real</a>",
+    );
+    assert_eq!(
+        adoption
+            .links
+            .iter()
+            .map(|l| (l.text.as_str(), l.href.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("real", "/real")]
+    );
 }
 
 #[test]
@@ -297,9 +425,10 @@ fn stray_foreign_end_tags_after_closed_svg_or_math_do_not_close_open_anchors() {
 
 #[test]
 fn deep_stack_list_form_and_tombstone_end_tags_preserve_following_links() {
+    let deep = 2_000;
     let list_html = format!(
         "{}{}<a href=\"/li\">li</a>",
-        "<div>".repeat(10_000),
+        "<div>".repeat(deep),
         "<li></li>".repeat(10_000),
     );
     let list_res = extract(&list_html);
@@ -309,7 +438,7 @@ fn deep_stack_list_form_and_tombstone_end_tags_preserve_following_links() {
 
     let def_html = format!(
         "{}{}<a href=\"/dl\">dl</a>",
-        "<div>".repeat(10_000),
+        "<div>".repeat(deep),
         "<dt></dt><dd></dd>".repeat(10_000),
     );
     let def_res = extract(&def_html);
@@ -319,7 +448,7 @@ fn deep_stack_list_form_and_tombstone_end_tags_preserve_following_links() {
 
     let form_html = format!(
         "{}{}<a href=\"/form\">form</a>",
-        "<b>".repeat(10_000),
+        "<b>".repeat(deep),
         "</form>".repeat(10_000),
     );
     let form_res = extract(&form_html);

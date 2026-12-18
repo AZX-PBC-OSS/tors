@@ -231,6 +231,9 @@ class TestMainContentExcludeFilter:
             b"<p>Raw examples: &lt;script&gt;alert(1)&lt;/script&gt; and "
             b"&lt;h2&gt;Sub&lt;/h2&gt;.</p>"
             b"<p>Double escaped: &amp;lt;span&amp;gt;.</p>"
+            b'<p title="a&quot;&gt;&lt;h2&gt;ATTR_INJECTED&lt;/h2&gt;&lt;p x=&quot;b">'
+            b'See <a href="https://example.com/item?x=1&amp;copy;" '
+            b'title="a&quot;b&lt;c">reference link</a> for details.</p>'
             b"</article></body></html>"
         )
         result = documents.html_extract(data=page, exclude_tags=["nav"], main_content=True)
@@ -239,6 +242,10 @@ class TestMainContentExcludeFilter:
         assert "<script>alert(1)</script>" in result.markdown
         assert "<h2>Sub</h2>" in result.markdown
         assert "&lt;span&gt;" in result.markdown
+        assert "ATTR_INJECTED" not in result.markdown
+        assert "https://example.com/item?x=1&amp;copy;" in result.markdown
+        assert "\u00a9" not in result.markdown
+        assert '"a\\"b<c"' in result.markdown
 
         many_divs = (
             b"<html><body><nav>Home</nav><article>"
@@ -251,6 +258,30 @@ class TestMainContentExcludeFilter:
             data=many_divs, exclude_tags=["nav"], main_content=True
         )
         assert "<div><div>" in many_result.markdown
+
+    def test_filter_ignores_self_closing_slash_on_non_void_html_elements(self) -> None:
+        page = (
+            b"<html><body><article><h1>Title</h1>"
+            b"<p>Readable paragraph one with enough words for article scoring.</p>"
+            b"<script/>alert('SCRIPT_BODY_LEAK')</script>"
+            b"<style/>.css_leak { color: red; }</style>"
+            b"<nav/><p>NAV_DROP_MARKER with enough words</p></nav>"
+            b'<img src="x.png" alt="DROP_IMG"/>'
+            b"<svg/>"
+            b"<p>Readable paragraph two with enough words for article scoring.</p>"
+            b"</article></body></html>"
+        )
+        result = documents.html_extract(
+            data=page,
+            exclude_tags=["script", "style", "nav", "img", "svg"],
+            main_content=True,
+        )
+        assert "SCRIPT_BODY_LEAK" not in result.markdown
+        assert ".css_leak" not in result.markdown
+        assert "NAV_DROP_MARKER" not in result.markdown
+        assert "DROP_IMG" not in result.markdown
+        assert "Readable paragraph one" in result.markdown
+        assert "Readable paragraph two" in result.markdown
 
     @pytest.mark.parametrize(
         ("tags", "html", "expected_title"),
@@ -367,12 +398,6 @@ class TestMainContentSyncAsyncParity:
     ) -> None:
         page = FIXTURES / "english_news.html"
         payload = page.read_bytes()
-        expected = documents.html_extract(
-            page,
-            exclude_tags=documents.HTML_BOILERPLATE_TAGS,
-            main_content=True,
-        )
-
         from_path = documents.html_extract(
             page,
             exclude_tags=documents.HTML_BOILERPLATE_TAGS,
@@ -398,8 +423,8 @@ class TestMainContentSyncAsyncParity:
             )
         )
 
-        assert isinstance(expected, tors_documents.HtmlExtractResult)
-        assert from_path == from_data == aio_path == aio_data == expected
+        assert isinstance(from_path, tors_documents.HtmlExtractResult)
+        assert from_path == from_data == aio_path == aio_data
 
         copied = tmp_path / "news.html"
         copied.write_bytes(payload)

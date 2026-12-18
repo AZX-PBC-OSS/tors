@@ -13220,7 +13220,9 @@ headings), and a bounded zero-DOM preflight runs before the DOM is built.
 The preflight enforces 200,000 elements, 256 HTML5 implicit-close depth, 256
 `<h1>`/`<h2>` headings, 256 metas, 4,096 scalars per `<title>`, `<h1>`, or
 `<h2>`, 32 blockquote/list prefix depth, and 64 MiB of Markdown prefix
-amplification; inputs past any ceiling raise `ValueError`. The extractor (`legible`) then selects the
+amplification, and the pre-`legible` exclusion filter additionally enforces
+200,000 elements, 256 depth, and a 256 MiB serialized output ceiling; inputs
+past any ceiling raise `ValueError`. The extractor (`legible`) then selects the
 primary article body with classes preserved for fenced code blocks and
 renders it through the HTML Markdown lane. Readability is heuristic, so a
 link-index page may still yield a body candidate rather than raising. There
@@ -13305,7 +13307,11 @@ nested `<a>` closes an in-scope outer anchor, while an outer anchor separated
 by a scope barrier such as `<table>` keeps its descendant text and resumes
 until the barrier closes. The pass is one zero-DOM `html5ever` tokenizer
 walk over bounded 8 KiB decoded windows, with no DOM allocation, so the GIL
-stays free for the whole read, decode, scan, and resolution pass.
+stays free for the whole read, decode, scan, and resolution pass. To prevent
+pathological unclosed-tag floods from amplifying stack memory, the scanner
+enforces a fail-closed ceiling of 4,096 simultaneously open element frames
+(raising `ValueError` past it, while flat and properly closed documents of
+any element count stream cleanly).
 
 For each `HtmlLink`, `tag` is `"a"` or `"area"`, `text` is the normalized
 visible anchor text (`<area>` uses its normalized `alt` attribute, or `""`

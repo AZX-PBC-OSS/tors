@@ -655,16 +655,31 @@ fn html_title_end_tags_respect_html_template_barriers_and_foreign_names() {
         ),
         None
     );
-    // A select's title token is an element under html5ever (no "in
-    // select" insertion mode, see the select test above), so the
-    // outer `</svg>` end tag does not expose a dropped token here —
-    // the select's own title is simply the first one.
+    // Under the live WHATWG in-body rules for `<select>` (see the select test
+    // above), `<title>` inside `<select>` is an ordinary HTML title element,
+    // so the outer `</svg>` does not close it and its title is the first one.
     assert_eq!(
         title_of(
             "<svg><foreignObject><select></svg><title>fake</title>\
                  </select></foreignObject></svg><title>Real</title>"
         ),
         Some("fake".to_string())
+    );
+    // An HTML end tag reprocessed out of a nested non-barrier foreign subtree
+    // pops the nested foreign frames above the matched HTML element so a
+    // following `<title>` inside `<foreignObject>` stays HTML.
+    assert_eq!(
+        title_of("<svg><foreignObject><div><svg><rect></div><title>Real</title>"),
+        Some("Real".to_string())
+    );
+    // A `</br>` end tag closes an open `<p>` inside an integration point so
+    // the enclosing `</foreignObject>` still matches as foreign.
+    assert_eq!(
+        title_of(
+            "<svg><foreignObject><p>x</br></foreignObject>\
+             <title>Foreign</title></svg><title>Real</title>"
+        ),
+        Some("Real".to_string())
     );
 }
 

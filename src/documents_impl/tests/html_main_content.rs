@@ -393,30 +393,24 @@ fn exclude_filter_respects_comments_raw_text_and_malformed_markup() {
     assert!(!excluded_script.contains("var s"));
     assert!(excluded_script.contains("keep after"));
 
-    let self_closing_script = "<html><body><article><script/>\
-                               <p>keep sibling with enough readable prose for selection</p>\
-                               <p>another retained paragraph</p></article></body></html>";
-    let md = extract_with(&["script"], true, self_closing_script)
+    // Void HTML elements and self-closing foreign elements drop only that
+    // element so their siblings and subsequent exclusions stay intact.
+    let void_and_foreign = "<html><body><article><img src=\"a.png\" alt=\"DROP_IMG\"/>\
+                            <svg/><h2>DROP_HEADING</h2>\
+                            <p>keep sibling with enough readable prose for selection</p>\
+                            <p>another retained paragraph</p></article></body></html>";
+    let md = extract_with(&["img", "svg", "h2"], true, void_and_foreign)
         .unwrap()
         .markdown;
-    assert!(
-        md.contains("keep sibling"),
-        "a self-closing exclusion dropped its siblings: {md}"
-    );
-    assert!(md.contains("another retained paragraph"));
-
-    let followed_by_exclusion = "<html><body><article><script/>\
-                                 <h2>DROP_HEADING</h2>\
-                                 <p>keep sibling with enough readable prose for selection</p>\
-                                 <p>another retained paragraph</p></article></body></html>";
-    let md = extract_with(&["script", "h2"], true, followed_by_exclusion)
-        .unwrap()
-        .markdown;
+    assert!(!md.contains("DROP_IMG"), "excluded void img leaked: {md}");
     assert!(
         !md.contains("DROP_HEADING"),
-        "self-closing raw text hid a following exclusion: {md}"
+        "void or foreign self-closing element hid a following exclusion: {md}"
     );
-    assert!(md.contains("keep sibling"));
+    assert!(
+        md.contains("keep sibling"),
+        "a void or foreign self-closing exclusion dropped its siblings: {md}"
+    );
     assert!(md.contains("another retained paragraph"));
 
     let comments = "<html><body><!-- <aside>comment</aside> --><p>kept paragraph</p><aside><p>dropped aside</p></aside></body></html>";
@@ -429,6 +423,74 @@ fn exclude_filter_respects_comments_raw_text_and_malformed_markup() {
     assert!(!md.contains("drop one"));
     assert!(!md.contains("drop two"));
     assert!(md.contains("keep sibling"));
+}
+
+#[test]
+fn exclude_filter_ignores_self_closing_on_html_elements() {
+    let script_page = "<html><body><article><h1>Title</h1>\
+        <p>Readable paragraph one with enough words for article scoring.</p>\
+        <script/>alert('SCRIPT_BODY_LEAK')</script>\
+        <style/>.leak { color: red; }</style>\
+        <p>Readable paragraph two with enough words for article scoring.</p>\
+        </article></body></html>";
+    let md = extract_with(&["script", "style"], true, script_page)
+        .unwrap()
+        .markdown;
+    assert!(
+        !md.contains("SCRIPT_BODY_LEAK"),
+        "excluded <script/> body leaked into the markdown:\n{md}"
+    );
+    assert!(
+        !md.contains(".leak"),
+        "excluded <style/> body leaked into the markdown:\n{md}"
+    );
+    assert!(md.contains("Readable paragraph one"));
+    assert!(md.contains("Readable paragraph two"));
+
+    let nav_page = "<html><body><article><h1>Title</h1>\
+        <p>Readable paragraph one with enough words for article scoring.</p>\
+        <nav/><p>NAV_DROP_MARKER with enough words</p></nav>\
+        <p>Readable paragraph two with enough words for article scoring.</p>\
+        </article></body></html>";
+    let md = extract_with(&["nav"], true, nav_page).unwrap().markdown;
+    assert!(
+        !md.contains("NAV_DROP_MARKER"),
+        "excluded <nav/> subtree leaked into the markdown:\n{md}"
+    );
+    assert!(md.contains("Readable paragraph one"));
+    assert!(md.contains("Readable paragraph two"));
+}
+
+#[test]
+fn foreign_end_tag_after_nested_foreign_subtree_keeps_filter_and_preflight_in_html() {
+    let filter_page = "<html><body><article><h1>Title</h1>\
+        <p>Lead paragraph with enough readable prose for article selection.</p>\
+        <svg><foreignObject><div><svg><rect></div>\
+        <aside><p>DROP_AFTER_NESTED_SVG</p></aside>\
+        </foreignObject></svg>\
+        <p>Trailing paragraph with enough readable prose for article selection.</p>\
+        </article></body></html>";
+    let md = extract_with(&["aside"], true, filter_page)
+        .unwrap()
+        .markdown;
+    assert!(
+        !md.contains("DROP_AFTER_NESTED_SVG"),
+        "excluded <aside> after nested foreign subtree leaked:\n{md}"
+    );
+    assert!(md.contains("Lead paragraph"));
+    assert!(md.contains("Trailing paragraph"));
+
+    // `<title>` is not a foreign breakout start tag: if `</div>` failed to pop
+    // the nested `<svg><rect>`, preflight would misclassify `<title>` as SVG
+    // and miss the heading/title scalar ceiling.
+    let over_title = format!(
+        "<svg><foreignObject><div><svg><rect></div><title>{}</title></foreignObject></svg>",
+        "a".repeat(MAX_MAIN_CONTENT_HEADING_CHARS + 1)
+    );
+    assert!(
+        preflight_html(&over_title).is_err(),
+        "an oversized HTML <title> after a nested foreign subtree must trip preflight"
+    );
 }
 
 #[test]
@@ -977,6 +1039,7 @@ fn exclude_filter_preserves_escaped_text_without_reinterpreting_markup() {
 <p>Wrap text with <code>&lt;div&gt;</code> and close it with <code>&lt;/div&gt;</code>.</p>
 <p>Scripts look like &lt;script&gt;alert(1)&lt;/script&gt; and headings like &lt;h2&gt;Sub&lt;/h2&gt;.</p>
 <p>Double-escaped text stays literal: &amp;lt;section&amp;gt;.</p>
+<p title="a&quot;&gt;&lt;h2&gt;ATTR_INJECTED&lt;/h2&gt;&lt;p x=&quot;b">See <a href="https://example.com/item?x=1&amp;copy;" title="a&quot;b&lt;c">reference link</a> for details.</p>
 </article>
 </body></html>"#;
     let md = extract_with(&["nav"], true, html).unwrap().markdown;
@@ -993,6 +1056,22 @@ fn exclude_filter_preserves_escaped_text_without_reinterpreting_markup() {
     assert!(
         md.contains("&lt;section&gt;"),
         "double-escaped entity was decoded twice:\n{md}"
+    );
+    assert!(
+        !md.contains("ATTR_INJECTED"),
+        "escaped quote/angle brackets in a retained attribute broke out into markup:\n{md}"
+    );
+    assert!(
+        md.contains("https://example.com/item?x=1&amp;copy;"),
+        "entity-bearing href was not preserved with a single decode:\n{md}"
+    );
+    assert!(
+        !md.contains('©'),
+        "entity-bearing href was decoded twice:\n{md}"
+    );
+    assert!(
+        md.contains("\"a\\\"b<c\""),
+        "retained title attribute lost its escaped characters:\n{md}"
     );
 
     let many_escaped_divs = format!(
@@ -1052,16 +1131,30 @@ fn sibling_and_breakout_foreign_elements_do_not_trip_depth_or_exclude_leak() {
     );
 
     let foreign_self_closing = "<html><body><article>\
-                                <svg><foreignObject><div/>DROP_OR_KEEP</foreignObject></svg>\
+                                <svg><foreignObject><div/>DROP_INSIDE_DIV</div>\
+                                <img src=\"x.png\" alt=\"DROP_IMG\"/>KEEP_AFTER_VOID\
+                                </foreignObject></svg>\
                                 <p>Trailing paragraph with enough readable prose after foreignObject.</p>\
                                 <p>Second trailing paragraph keeps the candidate strong.</p>\
                                 </article></body></html>";
-    let foreign_md = extract_with(&["div"], true, foreign_self_closing)
+    let foreign_md = extract_with(&["div", "img"], true, foreign_self_closing)
         .unwrap()
         .markdown;
     assert!(
+        !foreign_md.contains("DROP_INSIDE_DIV"),
+        "non-void <div/> inside foreignObject must drop its subtree: {foreign_md}"
+    );
+    assert!(
+        !foreign_md.contains("DROP_IMG"),
+        "excluded void <img/> inside foreignObject must drop: {foreign_md}"
+    );
+    assert!(
+        foreign_md.contains("KEEP_AFTER_VOID"),
+        "void <img/> inside foreignObject must not drop its sibling text: {foreign_md}"
+    );
+    assert!(
         foreign_md.contains("Trailing paragraph"),
-        "self-closing excluded tag inside foreignObject must not corrupt foreign closing: {foreign_md}"
+        "closed non-void and void exclusions inside foreignObject must preserve foreign closing: {foreign_md}"
     );
 }
 

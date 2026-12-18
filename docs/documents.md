@@ -2061,7 +2061,9 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   200,000 elements, 256 HTML5 implicit-close depth, 256 `<h1>`/`<h2>`
   headings, 256 metas, 4,096 scalars per `<title>`, `<h1>`, or `<h2>`, 32
   blockquote/list prefix depth, and 64 MiB of Markdown prefix
-  amplification; inputs past any ceiling fail with `ValueError`. Readability is heuristic, so a
+  amplification, and the pre-`legible` exclusion filter enforces 200,000
+  elements, 256 depth, and a 256 MiB serialized output ceiling; inputs past
+  any ceiling fail with `ValueError`. Readability is heuristic, so a
   link-index page may still yield a body candidate instead of failing.
   There is no whole-page boilerplate fallback: when the extractor returns
   `NoBody` or `NoContent`, the call raises
@@ -2104,8 +2106,10 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   byte boundary like the rest of the HTML lane, and under `max_bytes=None`
   the `path=` lane uses the 32 MiB default read ceiling while `data=`
   scans caller-held bytes as supplied, matching `html_title`. The pass is
-  one zero-DOM streaming tokenizer walk with no DOM allocation, and runs
-  GIL-free.
+  one zero-DOM streaming tokenizer walk with no DOM allocation, enforces a
+  fail-closed ceiling of 4,096 simultaneously open element frames
+  (`ValueError` past it, while flat and properly closed documents stream
+  cleanly), and runs GIL-free.
 - `max_bytes=` on every one of these bounds the INPUT SIZE, never the
   engine's peak RSS: an explicit value binds before a byte is read or
   copied. Under `None`, the conversion pair and `html_extract` apply the

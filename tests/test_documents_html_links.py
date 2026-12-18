@@ -166,9 +166,21 @@ class TestExtraction:
             b"<math><annotation-xml encoding=\"text/html\">"
             b"<a href=\"/in\">in</a></annotation-xml></math>",
             b"<svg><p><a href=\"/in\">in</a>",
+            b"<svg><foreignObject><div><svg><rect></div><a href=\"/in\">in</a>",
         ):
             result = html_links(data=page)
             assert [(link.text, link.href) for link in result.links] == [("in", "/in")], page
+
+    def test_open_element_stack_ceiling_refuses_deep_unclosed_floods(self) -> None:
+        exact = b"<div>" * 4_095 + b'<a href="/ok">ok</a>'
+        result = html_links(data=exact)
+        assert [(link.href, link.text) for link in result.links] == [("/ok", "ok")]
+
+        with pytest.raises(ValueError, match="open element stack"):
+            html_links(data=b"<div>" * 4_097)
+
+        with pytest.raises(ValueError, match="open element stack"):
+            html_links(data=b"<a href=x><table>" * 2_049)
 
     @pytest.mark.parametrize(
         "page",

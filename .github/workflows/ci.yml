@@ -539,16 +539,15 @@ jobs:
         # without spending runner time executing them. Disabling thin-LTO and
         # single-unit codegen (inherited from [profile.release]) avoids paying
         # full release LTO across 30 binaries that are never run, and splitting
-        # the `full`, `documents`, and `html` passes verifies each bench set
-        # against its own declared `required-features` without linking documents
-        # crates into every base bench.
+        # the `full` and `documents` passes verifies each bench set against its
+        # own declared `required-features` without linking documents crates into
+        # every base bench.
         env:
           CARGO_PROFILE_BENCH_LTO: "off"
           CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
         run: |
           cargo bench --no-run --locked --no-default-features --features full --benches
           cargo bench --no-run --locked --no-default-features --features documents --benches
-          cargo bench --no-run --locked --no-default-features --features full,documents --bench html
 
       - name: Pytest (sweep lane)
         # The exhaustive structural parity battery the matrix legs above

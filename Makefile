@@ -281,8 +281,8 @@ test: dev
 
 # Run the criterion suite (CI only compiles it, with --no-run).
 # `full` covers the base benches and `documents` adds the document-engine
-# benches (`page_furniture`, `documents_vtt`), so both features are required
-# to compile the whole bench set.
+# benches (`page_furniture`, `documents_vtt`, `html`), so both features are
+# required to compile the whole bench set.
 bench:
 	cargo bench --locked --no-default-features --features full,documents
 

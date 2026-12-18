@@ -132,20 +132,20 @@ rows remain non-optional within the host-only test/bench dependency table.
   `html5ever 0.40` and lazy output rendering (so it no longer eagerly builds
   `markdown_content`); re-pin to that release and drop the duplicate lane.
 - **Zero-DOM streaming passes over `html5ever::Tokenizer`:** `html_links`,
-  `MainContentPreflight`, and the pre-`legible` `exclude_tags` filter drive
-  `html5ever::Tokenizer` directly with a shared indexed `ImplicitCloseStack`
-  rather than `html5ever::TreeBuilder` or a streaming DOM rewriter crate
-  (`lol-html`). Building a DOM with `TreeBuilder` would defeat the pre-DOM
-  resource ceilings and double peak memory on large pages, while adding a
-  separate HTML rewriter crate would introduce another parser and dependency
-  tree that diverges from `html5ever`'s tokenization and HTML5 implicit-close
-  rules.
+  `PreflightState`/`PreflightSink`, and the pre-`legible` `exclude_tags` filter
+  drive `html5ever::Tokenizer` directly with a shared indexed
+  `ImplicitCloseStack` rather than `html5ever::TreeBuilder` or a streaming DOM
+  rewriter crate (`lol-html`). Building a DOM with `TreeBuilder` would defeat
+  the pre-DOM resource ceilings and double peak memory on large pages, while
+  adding a separate HTML rewriter crate would introduce another parser and
+  dependency tree that diverges from `html5ever`'s tokenization and HTML5
+  implicit-close rules.
 - **Single-maintainer risk mitigation:** the dependency is boxed behind a
   narrow private adapter (`src/documents_impl/html/main_content.rs`) with no
   leaked types, the exact `=0.5.1` pin makes upgrades deliberate, and
-  `MainContentPreflight` bounds elements, implicit-close depth, headings,
-  metas, title/heading scalars, and Markdown prefix amplification before
-  `legible` allocates its DOM. The public `main_content=True` seam is
+  `PreflightState`/`PreflightSink` bounds elements, implicit-close depth,
+  headings, metas, title/heading scalars, and Markdown prefix amplification
+  before `legible` allocates its DOM. The public `main_content=True` seam is
   deferrable if a reproducible extraction defect appears, without weakening
   the parser gates or falling back to a custom in-tree Readability scorer.
 - **Measured wheel-size impact:** on a clean release build
@@ -217,7 +217,7 @@ At the current lock state (370 `Cargo.lock` entries including tors-core
 itself, i.e. 369 dependency packages incl. dev and the documents engine
 tree, derived with `cargo metadata --all-features --locked` over the current
 lock):
-180 `MIT OR Apache-2.0`, 68 MIT (fastcdc, strsim, anydoc, and twox-hash
+180 `MIT OR Apache-2.0`, 69 MIT (fastcdc, strsim, anydoc, and twox-hash
 among them), 29
 `Apache-2.0 OR MIT` (chardetng, autocfg, uuid, and the hashing surface's
 ctutils/cmov arrivals), 18 `Unicode-3.0` (the unicode-rs table crates),
@@ -280,10 +280,13 @@ getrandom 0.3 was already in the base runtime graph via jsonschema's ahash),
 all of them `MIT OR Apache-2.0`/`Apache-2.0 OR MIT` and all already
 license-gated in their dev/engine positions.
 
-The `documents` engines and their companions (`legible`, `url`, and the
-other optional crates named above) are the same story one feature later:
-feature-gated (default OFF), so they are absent from the base wheel's build
-and present in the payload's.
+The `documents` engines and their documents-exclusive companions (`pdf_oxide`,
+`anydoc`, `office_oxide`, `html-to-markdown-rs`, `html5ever`, `legible`,
+`url`, `flate2`, `cfb`, and `crc32fast`) are the same story one feature
+later: gated only under `documents` (default OFF), so they are absent from
+the base wheel's build and present in the payload's (shared crates that
+`full` also enables, such as `memchr`, `chardetng`, `encoding_rs`, and
+`jiff`, already ride the base wheel).
 
 ## Gate coverage
 

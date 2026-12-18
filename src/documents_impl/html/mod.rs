@@ -22,7 +22,7 @@ use self::context::{
 pub use self::links::html_links;
 mod main_content;
 #[cfg(test)]
-pub(super) use self::links::html_links_with_budget;
+pub(super) use self::links::{MAX_HTML_LINKS_OPEN_FRAMES, html_links_with_budget};
 #[cfg(test)]
 pub(super) use self::main_content::{
     MAX_MAIN_CONTENT_DEPTH, MAX_MAIN_CONTENT_ELEMENTS, MAX_MAIN_CONTENT_HEADING_CHARS,
@@ -164,6 +164,7 @@ impl TokenSink for UnclosedScriptStyleSink {
             state.context.process_html_end_tag(&tag.name);
             return TokenSinkResult::Continue;
         }
+        // Scripting-enabled HTML5 model (matching `html_title` and `html_links`).
         if let Some(mode) = classify_rawtext_tag(&tag.name, NoscriptMode::RawText) {
             match mode {
                 RawTextMode::Script => {
@@ -530,6 +531,7 @@ impl TitleScanState {
                         self.in_body = true;
                         self.frameset_ok = false;
                     }
+                    self.context.process_html_end_tag(&tag.name);
                 }
                 "head" => {}
                 _ => self.context.process_html_end_tag(&tag.name),

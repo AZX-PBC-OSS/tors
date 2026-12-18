@@ -15,10 +15,11 @@
 //! size.
 //!
 //! Run locally with `cargo bench --no-default-features --features
-//! full,documents --bench html`; CI only compiles it (`cargo bench --no-run`,
-//! equally with both flags). Sample size is 10 on every cell so the 32 MiB
-//! adversarial cells stay practical; Criterion's CLI `--measurement-time` and
-//! `--sample-size` remain available for shorter local runs.
+//! documents --bench html`; CI only compiles it (`cargo bench --no-run`,
+//! under `--features documents --benches`). Sample size is 10 on every cell so
+//! the 32 MiB adversarial cells stay practical; Criterion's CLI
+//! `--measurement-time` and `--sample-size` remain available for shorter local
+//! runs.
 
 use std::borrow::Cow;
 use std::hint::black_box;

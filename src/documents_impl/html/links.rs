@@ -32,12 +32,28 @@ use super::context::{
 use super::stream::run_streamed;
 use crate::html_encoding::{HtmlDecoding, html_decoding};
 
+/// Maximum simultaneously open element frames (active elements plus middle
+/// tombstones, across both `ImplicitCloseStack` and `HtmlContextStack`) that
+/// `html_links` tracks before failing closed. Flat and properly closed pages
+/// of any size stay near constant depth, while pathological unclosed-tag
+/// floods (`<div>` or `<a href=x><table>` chains) refuse in small bounded
+/// memory instead of amplifying the stack into hundreds of MiB.
+pub(crate) const MAX_HTML_LINKS_OPEN_FRAMES: usize = 4_096;
+
+fn depth_ceiling_error() -> DocumentError {
+    DocumentError::Convert(format!(
+        "html_links refused: open element stack exceeded the ceiling (max {MAX_HTML_LINKS_OPEN_FRAMES} frames)"
+    ))
+}
+
 /// Extract clickable HTML links from `bytes` under `options`.
 ///
 /// The pass is streaming (`html/stream.rs`) and zero-DOM: the decoded bytes
 /// are fed to one `html5ever` tokenizer in bounded windows, and no tree is
 /// built. `options`' caller base URL was validated when the options were
-/// constructed; an explicit `max_bytes` binds before the scan runs.
+/// constructed; an explicit `max_bytes` binds before the scan runs, and
+/// pathological nesting exceeding [`MAX_HTML_LINKS_OPEN_FRAMES`] open frames
+/// fails closed.
 pub fn html_links(
     bytes: &[u8],
     options: &HtmlLinksOptions,
@@ -60,11 +76,7 @@ pub fn html_links(
         .unwrap_or(MAX_STRUCTURE_ENTRIES)
         .min(MAX_STRUCTURE_ENTRIES);
     let budget = StructureBudget::with_ceilings(max_links, MAX_STRUCTURE_TEXT_BYTES);
-    Ok(scan_html_links(
-        html_decoding(bytes),
-        options.base_url(),
-        budget,
-    ))
+    scan_html_links(html_decoding(bytes), options.base_url(), budget)
 }
 
 /// The same scan with an injected budget, so unit tests can pin exact
@@ -76,13 +88,14 @@ pub(crate) fn html_links_with_budget(
     budget: StructureBudget,
 ) -> HtmlLinksResult {
     scan_html_links(html_decoding(bytes), options.base_url(), budget)
+        .expect("budget fixture stays within the open-element ceiling")
 }
 
 fn scan_html_links(
     decoding: HtmlDecoding<'_>,
     caller_base: Option<&Url>,
     budget: StructureBudget,
-) -> HtmlLinksResult {
+) -> Result<HtmlLinksResult, DocumentError> {
     let sink = run_streamed(LinksTokenSink::new(budget), decoding, |sink| {
         sink.done.get()
     });
@@ -245,7 +258,6 @@ struct FrameSlot {
     id: usize,
     anchor: Option<usize>,
     barrier: bool,
-    active: bool,
 }
 
 struct LinkScanState {
@@ -269,6 +281,7 @@ struct LinkScanState {
     budget: StructureBudget,
     retained: Vec<LinkRecord>,
     capture_disabled: bool,
+    error: Option<DocumentError>,
 }
 
 impl LinkScanState {
@@ -294,10 +307,24 @@ impl LinkScanState {
             budget,
             retained: Vec::new(),
             capture_disabled: false,
+            error: None,
         }
     }
 
+    fn check_context_depth(&mut self) -> bool {
+        if self.context.len() > MAX_HTML_LINKS_OPEN_FRAMES {
+            if self.error.is_none() {
+                self.error = Some(depth_ceiling_error());
+            }
+            return false;
+        }
+        true
+    }
+
     fn process_token(&mut self, token: Token) -> TokenSinkResult<()> {
+        if self.error.is_some() {
+            return TokenSinkResult::Continue;
+        }
         if self.rawtext != RawText::None {
             match token {
                 Token::CharacterTokens(text) => {
@@ -375,6 +402,9 @@ impl LinkScanState {
                 } else if html {
                     self.process_html_start_tag(tag, track_stack)
                 } else {
+                    if !self.check_context_depth() {
+                        return TokenSinkResult::Continue;
+                    }
                     if track_stack {
                         self.begin_element(&tag.name, tag.self_closing, false);
                     }
@@ -391,9 +421,14 @@ impl LinkScanState {
     fn process_html_start_tag(&mut self, tag: Tag, track_stack: bool) -> TokenSinkResult<()> {
         let in_template = self.context.in_template();
         let name = tag.name.clone();
+        // Scripting-enabled HTML5 model (matching `html_title`); main-content
+        // passes use `NoscriptMode::Markup` to match `legible`.
         if let Some(mode) = classify_rawtext_tag(&name, NoscriptMode::RawText) {
             if track_stack {
                 self.begin_element(&name, false, true);
+                if self.error.is_some() {
+                    return TokenSinkResult::Continue;
+                }
             }
             self.rawtext = match mode {
                 RawTextMode::Script | RawTextMode::Style => RawText::Ignore,
@@ -421,10 +456,16 @@ impl LinkScanState {
         }
 
         let entered_foreign = self.context.push_html_start_tag(&name, tag.self_closing);
+        if !self.check_context_depth() {
+            return TokenSinkResult::Continue;
+        }
         let stack_html = !entered_foreign;
         let self_closing = tag.self_closing && !stack_html;
         if track_stack {
             let outcome = self.begin_element(&name, self_closing, stack_html);
+            if self.error.is_some() {
+                return TokenSinkResult::Continue;
+            }
             if &*name == "a" && !in_template && outcome.pushed {
                 self.open_anchor(&tag, outcome.depth_before_push);
             }
@@ -434,7 +475,6 @@ impl LinkScanState {
 
     fn tombstone_frame(&mut self, index: usize) -> (usize, Option<usize>, bool) {
         let frame = &mut self.frames[index];
-        frame.active = false;
         let was_barrier = std::mem::replace(&mut frame.barrier, false);
         if was_barrier {
             self.barrier_indices.remove(&index);
@@ -500,6 +540,12 @@ impl LinkScanState {
         }
         debug_assert_eq!(self.frames.len(), outcome.depth_before_push);
         if outcome.pushed {
+            if self.stack.physical_depth() > MAX_HTML_LINKS_OPEN_FRAMES {
+                if self.error.is_none() {
+                    self.error = Some(depth_ceiling_error());
+                }
+                return outcome;
+            }
             let id = self.next_frame_id;
             self.next_frame_id += 1;
             let barrier = if html {
@@ -515,7 +561,6 @@ impl LinkScanState {
                 id,
                 anchor: None,
                 barrier,
-                active: true,
             });
         }
         outcome
@@ -872,8 +917,11 @@ impl LinksTokenSink {
         }
     }
 
-    fn finish(self, caller_base: Option<&Url>) -> HtmlLinksResult {
+    fn finish(self, caller_base: Option<&Url>) -> Result<HtmlLinksResult, DocumentError> {
         let mut state = self.state.into_inner();
+        if let Some(error) = state.error {
+            return Err(error);
+        }
         state.close_all_open_anchors();
         state.drain_links();
         let LinkScanState {
@@ -920,12 +968,12 @@ impl LinksTokenSink {
             });
         }
 
-        HtmlLinksResult {
+        Ok(HtmlLinksResult {
             links,
             base_url,
             entries_truncated: budget.entries_truncated(),
             text_truncated: budget.text_truncated(),
-        }
+        })
     }
 }
 
@@ -942,14 +990,20 @@ impl TokenSink for LinksTokenSink {
         }
         let mut state = self.state.borrow_mut();
         let result = state.process_token(token);
-        if state.stop_when_settled() {
+        if state.error.is_some() || state.stop_when_settled() {
             self.done.set(true);
+            if state.error.is_some() {
+                return TokenSinkResult::Continue;
+            }
         }
         result
     }
 
     fn end(&self) {
-        self.state.borrow_mut().close_all_open_anchors();
+        let mut state = self.state.borrow_mut();
+        if state.error.is_none() {
+            state.close_all_open_anchors();
+        }
     }
 }
 
