@@ -93,7 +93,7 @@
 //! setext underlines (`===`/`---` runs under a paragraph line) are
 //! excluded: they are ambiguous with thematic breaks and the
 //! front-matter/list shapes a naive scan would misread, and no
-//! engine this crate ships emits them. A heading line is 1-3 leading
+//! engine this crate ships emits them. A heading line is 0-3 leading
 //! ASCII spaces, then 1-6 `#`, then a space, a tab, or end of line
 //! (CommonMark's ATX shape: `#heading` without the space, a 7-hash
 //! run, an escaped `\#`, a blockquote's `> # x`, a list item's
@@ -102,9 +102,8 @@
 //! machine is `fence_impl`'s own `match_open_fence`/`is_closing_fence`,
 //! the exact CommonMark §4.5 logic `extract_code_blocks` ships). Line
 //! endings are LF, CRLF, and lone CR (CommonMark's line-ending set);
-//! the scan is one linear byte walk, byte offset and codepoint offset
-//! tracked together (`char_count`'s continuation-byte predicate;
-//! pure-ASCII text answers byte offsets directly). The level is
+//! the scan is one linear `PhysicalLines` walk, with byte and codepoint
+//! offsets tracked together. The level is
 //! gated on a cheap necessary condition, memoized per call: no `#`
 //! byte anywhere in the text (`memchr`, one pass) means no ATX
 //! heading line can exist, so the heading slot is provably inert and
@@ -189,6 +188,7 @@ use memchr::memmem;
 
 use crate::chunk_by_segment_impl::paragraph_bounds;
 use crate::fence_impl::{OpenFence, is_closing_fence, match_open_fence};
+use crate::markdown_blocks_impl::{PhysicalLines, atx_heading};
 use crate::segmentation_impl;
 use crate::truncate_impl::{GraphemeIndex, char_count};
 
@@ -564,14 +564,9 @@ fn for_each_overlapping_match(
 /// codepoint finds no cut whose end equals it (the cut's end is the gap
 /// start, always strictly before the heading).
 ///
-/// One linear byte walk ([`memchr::memchr2`] hops between line
-/// terminators, the same memchr-family discipline every scanner in the
-/// crate follows): LF, CRLF, and lone CR are line endings (CommonMark's
-/// line-ending set), byte and codepoint cursors advance together
-/// (pure-ASCII text answers byte offsets directly — the `is_ascii` gate
-/// `char_count`'s own fast path applies; other text pays the
-/// continuation-byte predicate per byte, no decode), and each line's
-/// content is shape-checked and fence-tracked:
+/// One linear walk over [`PhysicalLines`], the crate's shared physical-line
+/// splitter (LF, CRLF, and lone CR, byte and codepoint spans side by side), with
+/// each line's content shape-checked and fence-tracked:
 ///
 /// * an open fenced code block (CommonMark §4.5, via
 ///   [`match_open_fence`]/[`is_closing_fence`]) swallows every line until
@@ -579,11 +574,11 @@ fn for_each_overlapping_match(
 ///   heading. A document whose fence never closes stays in fence mode to
 ///   the end (the unterminated-fence convention `extract_code_blocks`
 ///   applies);
-/// * otherwise the line is a heading exactly when it matches the ATX
-///   shape: 1-3 leading ASCII spaces, 1-6 `#`, then a space, a tab, or
-///   end of line (see the module docs for the ATX-only scope and every
-///   exclusion's CommonMark clause: blockquotes, list items, escapes,
-///   indented code, the 7-hash run, the missing space).
+/// * otherwise the line is a heading exactly when the shared ATX recognizer
+///   [`atx_heading`] accepts it: 0-3 leading ASCII spaces, 1-6 `#`, then a
+///   space, a tab, or end of line (see the module docs for the ATX-only scope
+///   and every exclusion's CommonMark clause: blockquotes, list items,
+///   escapes, indented code, the 7-hash run, the missing space).
 ///
 /// A heading at codepoint 0 produces no cut (nothing precedes the
 /// document's first line to bound: the first chunk starts there anyway).
@@ -595,76 +590,28 @@ fn for_each_overlapping_match(
 /// and the differential oracles mirror it eagerly), which is where a
 /// heading level's realization may build the grapheme index.
 fn level_from_heading_starts(text: &str) -> Level {
-    let bytes = text.as_bytes();
-    let ascii = text.is_ascii();
     let mut cuts = Vec::new();
     let mut open_fence: Option<OpenFence> = None;
-    let mut byte = 0usize;
-    let mut cp = 0usize;
     // The codepoint just past the last non-empty line's content: the gap
     // start a heading cut drops the terminator run from (an empty line
     // contributes nothing; a whitespace-only line is content, the same
     // newline-run-only gap rule `paragraph_bounds` applies).
     let mut last_content_end_cp = 0usize;
-    while byte < bytes.len() {
-        let line_start_byte = byte;
-        let line_start_cp = cp;
-        // The line's extent: up to the next terminator (LF, CR, or the CR
-        // of a CRLF pair), then past the terminator for the next line.
-        let line_end_byte = match memchr::memchr2(b'\r', b'\n', &bytes[byte..]) {
-            Some(rel) => byte + rel,
-            None => bytes.len(),
-        };
-        let next_start_byte = if bytes.get(line_end_byte) == Some(&b'\r')
-            && bytes.get(line_end_byte + 1) == Some(&b'\n')
-        {
-            line_end_byte + 2
-        } else {
-            // Past the terminator — or, for a final line with no
-            // terminator at all (`line_end_byte == bytes.len()`), clamped
-            // to the end: the walk exits on `byte < bytes.len()`.
-            (line_end_byte + 1).min(bytes.len())
-        };
-        // The shape checks run on the line's content, terminators
-        // stripped (a CRLF document's `\r` would otherwise ride into
-        // `is_closing_fence`'s trailing-whitespace check — harmless there
-        // — and into `match_open_fence`'s info string, which `trim`
-        // already absorbs; stripping here is the honest "line" both
-        // predicates are specified over).
-        let line = &text[line_start_byte..line_end_byte];
+    for line in PhysicalLines::new(text) {
         if let Some(open) = open_fence.as_ref() {
-            if is_closing_fence(line, open) {
+            if is_closing_fence(line.content, open) {
                 open_fence = None;
             }
-        } else if let Some(opened) = match_open_fence(line) {
+        } else if let Some(opened) = match_open_fence(line.content) {
             open_fence = Some(opened);
-        } else if line_start_cp > 0 && is_atx_heading_line(line) {
-            cuts.push((last_content_end_cp, line_start_cp));
+        } else if line.char_start > 0 && atx_heading(line.content).is_some() {
+            cuts.push((last_content_end_cp, line.char_start));
         }
         // The codepoint where this line's content ends (the line itself
         // is content when non-empty, whitespace included — only the
         // terminator run is the gap).
-        if !line.is_empty() {
-            last_content_end_cp = if ascii {
-                line_end_byte
-            } else {
-                line_start_cp
-                    + bytes[line_start_byte..line_end_byte]
-                        .iter()
-                        .filter(|&&b| b & 0xC0 != 0x80)
-                        .count()
-            };
-        }
-        // Advance both cursors together (the scan's one codepoint-count
-        // discipline: ASCII text pays nothing per byte, other text the
-        // branchless-shaped continuation-byte predicate, no decode).
-        byte = next_start_byte;
-        if ascii {
-            cp = byte;
-        } else {
-            for &b in &bytes[line_start_byte..byte] {
-                cp += usize::from(b & 0xC0 != 0x80);
-            }
+        if !line.content.is_empty() {
+            last_content_end_cp = line.char_end;
         }
     }
     Level {
@@ -672,35 +619,6 @@ fn level_from_heading_starts(text: &str) -> Level {
         skip_starts: Vec::new(),
         bounding: true,
     }
-}
-
-/// The ATX heading-line shape test: 1-3 leading ASCII spaces, 1-6 `#`,
-/// then a space, a tab, or end of line. Byte-level on purpose: every
-/// byte the shape cares about is ASCII, and a multi-byte UTF-8 head
-/// (whose bytes are all >= 0x80) can never match `b'#'` or `b' '`, so
-/// the slice indexes below are the line-shape question's own, not a
-/// decode (`level_from_heading_starts` carries the codepoint accounting).
-fn is_atx_heading_line(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < 3 && i < bytes.len() && bytes[i] == b' ' {
-        i += 1;
-    }
-    if i >= bytes.len() || bytes[i] != b'#' {
-        return false;
-    }
-    let mut hashes = 0;
-    while i < bytes.len() && bytes[i] == b'#' && hashes < 7 {
-        i += 1;
-        hashes += 1;
-    }
-    if hashes > 6 {
-        // A 7-hash run: past CommonMark's 1-6 depth, ordinary content.
-        return false;
-    }
-    // End of line, or the required space/tab after the run: `#heading`
-    // (no space) is a paragraph, not a heading.
-    i >= bytes.len() || bytes[i] == b' ' || bytes[i] == b'\t'
 }
 
 /// A not-yet-built level: which walk or scan realizes it, not the walk
