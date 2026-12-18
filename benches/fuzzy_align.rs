@@ -20,12 +20,16 @@
 //!   `token_threshold = 1.0` (exact tokens only, skipping pattern preparation
 //!   and character inspection) against the default 0.8 cell, isolating what
 //!   the prepared-character-distance work adds.
-//! - `fuzzy_typo_deadline`: the 2k typo workload with a generous
-//!   `deadline_ms = Some(60_000.0)` beside the unbounded cell so cooperative
-//!   deadline check overhead is visible directly.
-//! - `fuzzy_repeated_vocab`: an 8-token typo query over 2k tokens of
-//!   repetitive prose vocabulary so per-call pair-cost memoization is visible
-//!   under realistic repeated-word text.
+//! - `fuzzy_typo_deadline` (paired with `fuzzy_typo` at 6k tokens): a 6k-token
+//!   typo workload (72,000+ Stage 1 DP cells, crossing the 65,536-work-unit
+//!   cooperative check cadence) with `deadline_ms = Some(60_000.0)` beside its
+//!   unbounded twin so periodic deadline-check overhead is exercised directly.
+//! - `fuzzy_repeated_vocab`: an 8-token typo query over 2k tokens cycling a
+//!   small 7-word filler vocabulary, exposing the high-reuse side of the
+//!   per-call flat pair cache.
+//! - `fuzzy_varied_vocab`: an 8-token typo query over 2k tokens drawn from a
+//!   varied document-like vocabulary (~30–40% candidate pair reuse), exposing
+//!   the low-reuse prose side beside `fuzzy_repeated_vocab`.
 //!
 //! Run locally with
 //! `cargo bench --no-default-features --features full --bench fuzzy_align`.
@@ -41,6 +45,7 @@ mod common;
 
 use common::PROSE_SENTENCE;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use std::collections::HashSet;
 use std::hint::black_box;
 use tors::fuzzy_align_impl::{AlignConfig, fuzzy_align_tokens};
 
@@ -51,6 +56,11 @@ const QUERY_TOKENS: usize = 12;
 /// The haystack sizes the DP-bound cells ladder over (the grounding bench's
 /// chunk ladder, so the two surfaces' numbers are comparable).
 const HAYSTACK_SIZES: [usize; 2] = [500, 2_000];
+
+/// Haystack size for the deadline-overhead comparison: 6k tokens * 12 query
+/// tokens > 72,000 cells, exceeding the 65,536-work-unit cooperative check
+/// cadence so periodic clock reads are actually exercised.
+const DEADLINE_HAYSTACK_TOKENS: usize = 6_000;
 
 /// One filler sentence's words (numbered per sentence, so the haystack is
 /// not one giant repeated string, the same shape the grounding bench uses).
@@ -145,6 +155,59 @@ fn repeated_vocab_haystack(tokens: usize, phrase: &[&str]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Deterministic xorshift step for generating the varied-vocabulary prose fixture.
+fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// Builds a varied-vocabulary 2k-token document-like haystack (~20 function
+/// words plus ~1,000 distinct multi-syllable content words) and an 8-token
+/// rare-content phrase spliced near the middle, exercising the low-reuse
+/// (~30–40% candidate hit rate) side of per-call memoization.
+fn varied_vocab_fixture(tokens: usize) -> (Vec<String>, Vec<String>) {
+    let syllables = [
+        "in", "ter", "con", "pre", "al", "mo", "st", "er", "ing", "tion", "a", "e", "o", "u",
+        "str", "nd", "ck", "sh",
+    ];
+    let mut vocab_state = 0x5555_u64;
+    let mut content: Vec<String> = Vec::with_capacity(1_300);
+    let mut seen: HashSet<String> = HashSet::with_capacity(1_300);
+    while content.len() < 1_300 {
+        let count = 2 + (xorshift(&mut vocab_state) % 3) as usize;
+        let mut word = String::new();
+        for _ in 0..count {
+            word.push_str(syllables[(xorshift(&mut vocab_state) as usize) % syllables.len()]);
+        }
+        if seen.insert(word.clone()) {
+            content.push(word);
+        }
+    }
+    let function_words = [
+        "the", "of", "and", "to", "in", "a", "is", "that", "for", "it", "as", "was", "with", "be",
+        "by", "on", "not", "he", "this", "are",
+    ];
+    let phrase: Vec<String> = content[1_200..1_208].to_vec();
+    let splice_at = tokens / 2;
+    let mut doc_state = 0xfeed_face_u64;
+    let mut haystack: Vec<String> = Vec::with_capacity(tokens);
+    for idx in 0..tokens {
+        if idx >= splice_at && idx < splice_at + phrase.len() {
+            haystack.push(phrase[idx - splice_at].clone());
+        } else if (xorshift(&mut doc_state) % 100) < 55 {
+            haystack.push(
+                function_words[(xorshift(&mut doc_state) as usize) % function_words.len()]
+                    .to_owned(),
+            );
+        } else {
+            haystack.push(content[(xorshift(&mut doc_state) as usize) % 1_000].clone());
+        }
+    }
+    (haystack, phrase)
 }
 
 /// The haystack as borrowed `&str` tokens, the core call's input shape.
@@ -292,18 +355,35 @@ fn bench_fuzzy_align(c: &mut Criterion) {
         },
     );
 
-    // deadline_ms = Some(60_000.0) on the same 2k typo workload, isolating
-    // cooperative deadline check overhead next to the unbounded cell.
-    let deadline_found = fuzzy_align_tokens(&typo_refs, &hay_refs, &deadline_config)
+    // deadline_ms = Some(60_000.0) paired with its unbounded twin at 6k tokens
+    // (72,000+ Stage 1 cells, past the 65,536-work-unit check interval) so
+    // periodic cooperative deadline checks are exercised directly.
+    let deadline_haystack = haystack_with_phrase(DEADLINE_HAYSTACK_TOKENS, &phrase_refs);
+    let deadline_hay_refs = token_refs(&deadline_haystack);
+    assert!(
+        deadline_hay_refs.len() * typo_refs.len() > 65_536,
+        "the deadline cell must exceed the 65,536-work-unit periodic check interval"
+    );
+    let deadline_found = fuzzy_align_tokens(&typo_refs, &deadline_hay_refs, &deadline_config)
         .expect("a 60s deadline must not expire")
         .expect("the deadline cell must find the spliced phrase");
     assert!(
         deadline_found.cost_ppm > 0,
         "the deadline cell must run the fuzzy DP"
     );
+    group.throughput(Throughput::Bytes(haystack_bytes(&deadline_haystack)));
     group.bench_with_input(
-        BenchmarkId::new("fuzzy_typo_deadline", 2_000),
-        &(&hay_refs, &typo_refs),
+        BenchmarkId::new("fuzzy_typo", DEADLINE_HAYSTACK_TOKENS),
+        &(&deadline_hay_refs, &typo_refs),
+        |b, (hay, query)| {
+            b.iter(|| {
+                fuzzy_align_tokens(black_box(query), black_box(hay), black_box(&default_config))
+            })
+        },
+    );
+    group.bench_with_input(
+        BenchmarkId::new("fuzzy_typo_deadline", DEADLINE_HAYSTACK_TOKENS),
+        &(&deadline_hay_refs, &typo_refs),
         |b, (hay, query)| {
             b.iter(|| {
                 fuzzy_align_tokens(
@@ -316,7 +396,7 @@ fn bench_fuzzy_align(c: &mut Criterion) {
     );
 
     // Repeated-vocabulary fuzzy workload: an 8-token typo query over 2k tokens
-    // of repetitive prose so per-call pair-cost memoization hits heavily.
+    // cycling a small 7-word filler vocabulary (high reuse).
     let short_phrase = &phrase_refs[..8];
     let short_typos = typo_query(short_phrase);
     let short_typo_refs: Vec<&str> = short_typos.iter().map(String::as_str).collect();
@@ -350,6 +430,43 @@ fn bench_fuzzy_align(c: &mut Criterion) {
     group.bench_with_input(
         BenchmarkId::new("fuzzy_repeated_vocab", 2_000),
         &(&repeated_hay_refs, &short_typo_refs),
+        |b, (hay, query)| {
+            b.iter(|| {
+                fuzzy_align_tokens(black_box(query), black_box(hay), black_box(&default_config))
+            })
+        },
+    );
+
+    // Varied-vocabulary prose workload: an 8-token typo query over 2k tokens
+    // with ~1,000 content types + function words (low-to-moderate reuse).
+    let (varied_haystack, varied_phrase) = varied_vocab_fixture(2_000);
+    let varied_phrase_refs: Vec<&str> = varied_phrase.iter().map(String::as_str).collect();
+    let varied_typos = typo_query(&varied_phrase_refs);
+    let varied_typo_refs: Vec<&str> = varied_typos.iter().map(String::as_str).collect();
+    let varied_hay_refs = token_refs(&varied_haystack);
+    let varied_found = fuzzy_align_tokens(&varied_typo_refs, &varied_hay_refs, &default_config)
+        .expect("the bench config is valid")
+        .expect("the varied-vocab typo query must land on the spliced phrase");
+    let varied_expected_start = varied_haystack
+        .windows(varied_phrase.len())
+        .position(|window| window == varied_phrase.as_slice())
+        .expect("the varied-vocab haystack contains the spliced phrase");
+    assert_eq!(
+        (varied_found.start, varied_found.end),
+        (
+            varied_expected_start,
+            varied_expected_start + varied_phrase.len()
+        ),
+        "the varied-vocab cell must land on the spliced phrase"
+    );
+    assert!(
+        varied_found.cost_ppm > 0,
+        "the varied-vocab cell must exercise the fuzzy DP"
+    );
+    group.throughput(Throughput::Bytes(haystack_bytes(&varied_haystack)));
+    group.bench_with_input(
+        BenchmarkId::new("fuzzy_varied_vocab", 2_000),
+        &(&varied_hay_refs, &varied_typo_refs),
         |b, (hay, query)| {
             b.iter(|| {
                 fuzzy_align_tokens(black_box(query), black_box(hay), black_box(&default_config))

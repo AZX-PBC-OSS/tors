@@ -7886,11 +7886,17 @@ a hard mismatch of unit cost `1.0`.
   matrix.
 - Otherwise, Sellers' semi-global DP evaluates `O(m * n)` token-DP cells using
   `O(m)` rolling DP state for `m = len(query)` and `n = len(haystack)`.
-- Per-pair character distance runs `O(token chars)` Myers bit-vector DP for
-  tokens up to 64 characters and `O(token chars * max_dist)` banded DP for
-  longer tokens. Candidate pairs that clear the `O(1)` length and edit-budget
-  prefilters are memoized per call up to 65,536 distinct pairs, and character
-  distance is skipped completely when `token_threshold=1.0`.
+- Per-pair character distance runs `O(haystack token chars)` Myers bit-vector DP
+  directly over `&str` when the **query token** has at most 64 characters and
+  `O(token chars * max_dist)` banded DP for longer query tokens. Candidate pairs
+  that clear the `O(1)` length and edit-budget prefilters are memoized per call
+  in an optional flat table (up to 65,536 `u32` entries / 256 KiB) when token
+  repetition warrants it, and character distance is skipped completely when
+  `token_threshold=1.0`.
+- Transient per-call memory holds `O(m + n)` interned token IDs, the `O(m)`
+  rolling DP columns, and when `token_threshold < 1.0`, one prepared pattern per
+  unique query token, the optional up-to-256 KiB flat pair table, and a lazy
+  per-column `Vec<char>` only when a query token exceeds 64 characters.
 - `include_ops=True` adds a bounded global traceback over the selected span
   (whose length is at most `2 * m - 1`, independent of `n`). If the traceback
   would require more than `4,194,304` cells (4 MiB), the call refuses before
@@ -7901,9 +7907,11 @@ a hard mismatch of unit cost `1.0`.
 
 `deadline_ms` bounds the whole call cooperatively (`None` by default,
 unbounded). Checks run during preparation (interning and pattern setup), the
-exact-match scan, every 65,536 DP cell updates in both stages, and long-token
-banded character distance. Expiry discards partial results and raises
-`TimeoutError` naming the elapsed time and the deadline.
+exact-match scan, every 65,536 DP/character work units across Stage 1, Stage 2,
+and the traceback walk, every 1,024 characters inside Myers for long haystack
+tokens, banded character-distance rows, and the return gates. Expiry discards
+partial results and raises `TimeoutError` naming the elapsed time and the
+deadline.
 
 **Validation and errors**:
 

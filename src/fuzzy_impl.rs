@@ -255,6 +255,11 @@ impl PreparedPattern {
         self.chars.len()
     }
 
+    /// Whether this pattern uses the 1..=64-character single-block Myers pass.
+    pub(crate) fn uses_myers(&self) -> bool {
+        !self.peq.is_empty()
+    }
+
     /// The exact unit-cost edit distance from the prepared pattern to
     /// `text`, in characters.
     pub(crate) fn distance(
@@ -295,6 +300,7 @@ impl PreparedPattern {
         budget: &Budget,
     ) -> Result<Option<usize>, DeadlineExceeded> {
         if self.chars.is_empty() {
+            budget.expired()?;
             let distance = text.len();
             return Ok((distance <= max_dist).then_some(distance));
         }
@@ -309,6 +315,25 @@ impl PreparedPattern {
             return Ok(Some(levenshtein_dp(&self.chars, text, budget)?));
         }
         self.banded_distance(text, max_dist, budget)
+    }
+
+    /// Bounded single-block Myers distance directly over a UTF-8 `&str`,
+    /// avoiding a temporary `Vec<char>` allocation on the common short-pattern
+    /// path. Callers in tight DP loops account for character work against
+    /// `budget` externally; the in-loop 1024-character check still bounds
+    /// arbitrarily long individual texts.
+    pub(crate) fn myers_distance_within_str(
+        &self,
+        text: &str,
+        max_dist: usize,
+        budget: &Budget,
+    ) -> Result<Option<usize>, DeadlineExceeded> {
+        debug_assert!(
+            self.uses_myers(),
+            "single-block Myers requires a 1..=64-character pattern"
+        );
+        let distance = self.myers_distance_iter(text.chars(), budget)?;
+        Ok((distance <= max_dist).then_some(distance))
     }
 
     /// Myers' bit-vector algorithm (G. Myers, "A Fast Bit-Vector Algorithm
@@ -331,6 +356,13 @@ impl PreparedPattern {
     /// the cell one row up: the standard formulation, reproduced from the
     /// paper rather than approximated.
     fn myers_distance(&self, text: &[char], budget: &Budget) -> Result<usize, DeadlineExceeded> {
+        self.myers_distance_iter(text.iter().copied(), budget)
+    }
+
+    fn myers_distance_iter<I>(&self, text: I, budget: &Budget) -> Result<usize, DeadlineExceeded>
+    where
+        I: IntoIterator<Item = char>,
+    {
         let m = self.chars.len();
         debug_assert!(
             (1..=64).contains(&m),
@@ -341,7 +373,7 @@ impl PreparedPattern {
         let mut mv: u64 = 0u64;
         let mut score: i64 = m as i64;
 
-        for (idx, &c) in text.iter().enumerate() {
+        for (idx, c) in text.into_iter().enumerate() {
             let eq = self.peq.get(&c).copied().unwrap_or(0);
             let xv = eq | mv;
             let xh = ((eq & pv).wrapping_add(pv) ^ pv) | eq;
@@ -884,12 +916,26 @@ mod tests {
                 } else {
                     assert_eq!(bounded, None, "{a:?} vs {b:?} bound {max_dist}");
                 }
+                if prepared.uses_myers() {
+                    let via_str = prepared
+                        .myers_distance_within_str(&b, max_dist, &budget)
+                        .unwrap();
+                    assert_eq!(
+                        via_str, bounded,
+                        "str Myers diverged on {a:?} vs {b:?} bound {max_dist}"
+                    );
+                }
             }
             let wide = prepared
                 .distance_within(&text, usize::MAX, &budget)
                 .unwrap();
             assert_eq!(wide, Some(exact), "{a:?} vs {b:?}");
         }
+        let empty = PreparedPattern::new("");
+        let err = empty
+            .distance_within(&['a'], 1, &Budget::expire_after_checks(0, 1.0))
+            .expect_err("empty-pattern distance_within must consult the budget");
+        assert_eq!(err.deadline_ms, 1.0);
     }
 
     #[test]

@@ -53,15 +53,18 @@ algorithmic properties rather than wall-clock measurements:
   `token_threshold = 1.0`, pattern preparation and character inspection are
   skipped completely. Otherwise, two `O(1)` prefilters (length ratio and allowed
   edit distance) reject most pairs before running character-distance work; pairs
-  that reach character distance use `O(token chars)` Myers bit-vectors up to 64
-  characters and `O(token chars * max_dist)` banded DP for longer tokens, with
-  distinct candidate pairs memoized up to 65,536 entries per call. All costs are
+  that reach character distance use `O(haystack token chars)` Myers bit-vectors
+  directly over `&str` when the **query token** has at most 64 characters and
+  `O(token chars * max_dist)` banded DP for longer query tokens, with distinct
+  candidate pairs memoized in an optional flat per-call table (up to 65,536
+  `u32` entries / 256 KiB) when token repetition warrants it. All costs are
   exact fixed-point integers.
-- Transient per-call memory holds the interned token id vectors (`usize` per
-  token), the `O(m)` rolling DP columns, and when `token_threshold < 1.0`, one
-  deduplicated `PreparedPattern` per unique query token, a lazy per-column
-  `Vec<char>` (4 bytes per character) for columns that reach character distance,
-  and the bounded 65,536-entry pair cache.
+- Transient per-call memory holds the `O(m + n)` interned token id vectors
+  (`usize` per token), the `O(m)` rolling DP columns, and when
+  `token_threshold < 1.0`, one deduplicated `PreparedPattern` per unique query
+  token, the optional up-to-256 KiB flat pair table, and a lazy per-column
+  `Vec<char>` (4 bytes per character) only when a query token exceeds 64
+  characters and enters banded DP.
 - The opt-in Stage 2 traceback is bounded by `MAX_TRACE_CELLS = 4_194_304` cells
   (4 MiB) for the selected span. That span is at most `2m - 1` tokens, so the
   matrix grows with query length only, never haystack length; a request above
@@ -70,15 +73,19 @@ algorithmic properties rather than wall-clock measurements:
   linear-memory path.
 - `deadline_ms` is cooperative across the call: checks run during preparation
   (interning and query pattern construction), during the exact-match scan, every
-  65,536 DP cell updates in both stages, and inside long-token banded character
-  distance. Expiry discards partial work and raises `TimeoutError`.
+  65,536 DP/character work units across Stage 1, Stage 2, and the traceback
+  walk, every 1,024 characters inside Myers for long haystack tokens, inside
+  banded character-distance rows, and at the return gates. Expiry discards
+  partial work and raises `TimeoutError`.
 
 `benches/fuzzy_align.rs` is the Criterion target for the core: the exact-match
 fast path, a fuzzy OCR-typo query over 500-token and 2,000-token haystacks, an
 `include_ops=True` twin at 2,000 tokens, an unmatched no-match sweep, the strict
-`token_threshold = 1.0` comparison, a `deadline_ms = Some(60_000.0)` cell beside
-the unbounded typo cell, and an 8-token repeated-vocabulary prose cell exercising
-pair-cost memoization. The GIL-release heartbeat cell lives in
+`token_threshold = 1.0` comparison, a 6,000-token `deadline_ms = Some(60_000.0)`
+cell paired with its unbounded 6,000-token twin (crossing the 65,536-work-unit
+periodic check cadence), and two 8-token 2,000-token vocabulary-reuse cells
+(`fuzzy_repeated_vocab` cycling a 7-word filler set and `fuzzy_varied_vocab`
+over varied document-like prose). The GIL-release heartbeat cell lives in
 `tests/test_gil_release.py`, and the fixed-query-length linear haystack scaling
 pin lives in `tests/test_scaling_pins.py`.
 
