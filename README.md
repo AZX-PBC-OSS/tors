@@ -5,8 +5,8 @@ normalization, Unicode segmentation, diffing, fuzzy and phonetic matching,
 multi-pattern search and redaction, chunking, and lightweight retrieval
 (TF-IDF, BM25, SimHash, Merkle integrity). An optional extra adds
 cross-format document extraction (PDF, Office, Outlook `.msg`, RTF/ODF/EPUB,
-CSV, HTML to markdown or plain text, plus PDF outline/bookmark and AcroForm
-field extraction). In the spirit of `orjson` for JSON or
+CSV, WebVTT/SRT, and HTML to markdown or plain text, plus PDF outline/bookmark
+and AcroForm field extraction). In the spirit of `orjson` for JSON or
 `polars` for dataframes.
 
 Full documentation lives at

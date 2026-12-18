@@ -7,7 +7,7 @@
 //!
 //! # Engine routing, and why exactly this split
 //!
-//! Five engines, chosen per family by head-to-head measurement (over
+//! Six engines, chosen per family by head-to-head measurement (over
 //! hand-built deterministic fixtures: two-column and link-annotation PDFs,
 //! style-bearing docx with numbering/hyperlink/table, pptx with speaker
 //! notes, odt, csv, a polluted-head HTML page, plus the `tests/documents.py`
@@ -47,6 +47,11 @@
 //!   engine: guarded container open, codepage/UTF-16LE property decoding,
 //!   and the bounded LZFu/MELA RTF decompressor. Forced `backend="oxide"`/
 //!   `"anydoc"` is a capability refusal there, never a silent fallback.
+//! - **WebVTT/SRT transcripts → this crate's own [`vtt`] parser.** No
+//!   third-party subtitle crate fits the bounded, pure-safe-Rust,
+//!   zero-new-dependency contract; the native parser sniffs the wire-true
+//!   signatures, extracts unified cues under `StructureBudget`, and renders
+//!   conversion directly without the markdown strip pass.
 //!
 //! The backend is caller-selectable where engines overlap:
 //! `Backend::Auto` routes by the table above; `Backend::Oxide` and
@@ -58,11 +63,11 @@
 //! An explicit format name (extension spelling, no dot, case-insensitive:
 //! anydoc's `Format::from_extension` vocabulary plus `html`/`htm`/`xhtml`
 //! and `tsv`, HTML's and the delimiter-separated family's name-only
-//! spellings, plus `msg`, the engine this crate ships itself) beats
-//! everything. Without one, the format is sniffed from
+//! spellings, plus `msg` and the transcript names `vtt`/`webvtt`/`srt`, the
+//! engines this crate ships itself) beats everything. Without one, the format is sniffed from
 //! the bytes' content markers (PDF header, RTF open group, OLE stream
-//! names, ZIP mimetype, HTML document marker, and the bounded 64 KiB CSV
-//! delimiter heuristic) with the input name's
+//! names, ZIP mimetype, WebVTT/SRT signatures, HTML document marker, and the
+//! bounded 64 KiB CSV delimiter heuristic) with the input name's
 //! extension as the last resort for formats content cannot name (such as
 //! single-column CSV or HTML fragments): the
 //! `path=` the payload read, when there was one; the `data=` entry has no
@@ -78,7 +83,8 @@
 //!
 //! `to_text` converts to markdown first and then normalizes via
 //! [`gfm_strip_impl::strip`]: one text shape for every format and engine,
-//! instead of each engine's ad-hoc plain-text surface (pdf_oxide's native
+//! except transcripts, whose parsed cues render plain text directly so literal
+//! `*`, `_`, and `\` survive, instead of each engine's ad-hoc plain-text surface (pdf_oxide's native
 //! plain text, measured, merges two-column layouts line-by-line; the strip
 //! keeps the markdown converter's reading-order blocks). The entity policy
 //! is per-engine: anydoc HTML-escapes `&` in its markdown, so its output is
@@ -127,8 +133,9 @@
 //! markdown lane and the title scan, `pages` the geometry/layout/table/image
 //! surfaces, `structure` the structure table and entry points, `docx`, `xlsx`,
 //! `pptx`, and `odf` their structure builders, `furniture` the cross-page
-//! running header/footer detector and exact stripper, and `budget` the entry
-//! and text ceilings those builders share. The byte-level leaves (`bounded_io`,
+//! running header/footer detector and exact stripper, `vtt` the WebVTT/SRT
+//! parser, and `budget` the entry and text ceilings those builders share. The
+//! byte-level leaves (`bounded_io`,
 //! `html_encoding`, `zip_audit`) sit outside this module and depend on no
 //! document type. MSG shares `bounded_io` and `html_encoding`; dependencies
 //! point from this tree and MSG into the leaves, never back.
@@ -148,6 +155,7 @@ mod structure;
 #[cfg(test)]
 mod tests;
 mod types;
+mod vtt;
 mod xlsx;
 mod zip;
 
@@ -165,6 +173,7 @@ use crate::zip_audit::{ZIP_LOCAL_HEADER_SIG, is_ole_container};
 
 use self::html::{html_markdown, html_markdown_from_str};
 use self::types::DocumentError::{Convert, Io};
+use self::vtt::{looks_like_srt, looks_like_vtt};
 use self::xlsx::{compact_sparse_xlsx_columns, xlsx_has_sparse_empty_columns};
 use self::zip::{
     audit_anydoc_container, audit_oxide_container, sniff_zip_bounded, sniff_zip_parts,
@@ -201,8 +210,9 @@ pub use self::types::{
     OdfBlock, OdfCell, OdfImage, OdfLink, OdfScalar, OdfTable, OdpSlide, OdpStructure,
     OdsStructure, OdtStructure, PageGeometry, PptxCell, PptxComment, PptxImage, PptxLink,
     PptxParagraph, PptxShape, PptxSlide, PptxStructure, PptxTable, StructureOptions,
-    StructurePayload, StructureReport, XlsxCell, XlsxComment, XlsxDefinedName, XlsxHyperlink,
-    XlsxScalar, XlsxSheet, XlsxStructure, validate_structure_cell_cap,
+    StructurePayload, StructureReport, VttCue, VttStructure, XlsxCell, XlsxComment,
+    XlsxDefinedName, XlsxHyperlink, XlsxScalar, XlsxSheet, XlsxStructure,
+    validate_structure_cell_cap,
 };
 pub use self::zip::{sniff_late_zip_bytes, sniff_late_zip_container, zip_prefix_may_be_late};
 pub use crate::bounded_io::read_bounded_into;
@@ -239,6 +249,7 @@ fn engine_name(engine: Engine) -> &'static str {
         Engine::Anydoc => "anydoc",
         Engine::Html2Md => "html-to-markdown-rs",
         Engine::Msg => "msg",
+        Engine::Vtt => "vtt",
     }
 }
 
@@ -263,6 +274,7 @@ enum Engine {
     Anydoc,
     Html2Md,
     Msg,
+    Vtt,
 }
 
 fn engine_for(kind: Kind, backend: Backend) -> Result<Engine, DocumentError> {
@@ -283,6 +295,13 @@ fn engine_for(kind: Kind, backend: Backend) -> Result<Engine, DocumentError> {
         (Kind::Html, Backend::Oxide) | (Kind::Html, Backend::Anydoc) => {
             Err(DocumentError::UnsupportedBackend {
                 format: "html",
+                backend: backend_name(backend),
+            })
+        }
+        (Kind::Vtt | Kind::Srt, Backend::Auto) => Ok(Engine::Vtt),
+        (Kind::Vtt | Kind::Srt, Backend::Oxide | Backend::Anydoc) => {
+            Err(DocumentError::UnsupportedBackend {
+                format: kind.name(),
                 backend: backend_name(backend),
             })
         }
@@ -426,9 +445,10 @@ pub fn to_markdown_with_cow<'a>(
 }
 
 /// Convert document bytes to plain text: the markdown conversion, then
-/// [`gfm_strip_impl::strip`] with the engine's entity policy. See the
-/// module docs for why text is normalized from the markdown rather than
-/// taken from each engine's own plain-text surface. Same `name_hint`/
+/// [`gfm_strip_impl::strip`] with the engine's entity policy. Transcripts
+/// instead render parsed cues directly, preserving literal Markdown
+/// punctuation. See the module docs for why other formats normalize markdown
+/// rather than using each engine's own plain-text surface. Same `name_hint`/
 /// `format=`/`backend=`/`pages=` contract as [`to_markdown`].
 pub fn to_text(
     bytes: Vec<u8>,
@@ -490,8 +510,8 @@ pub fn to_text_with_cow<'a>(
 /// RTF open group, OLE stream names (including the `.msg` MAPI property
 /// table, after a pre-open OLE directory and FAT walk capped at 50,000
 /// entries), ZIP package metadata (via a bounded metadata-only preflight),
-/// the HTML document marker, and the CSV delimiter-agreement heuristic
-/// (bounded to the first 64 KiB UTF-8 prefix). `None` means the content
+/// the WebVTT/SRT transcript signatures, the HTML document marker, and the CSV
+/// delimiter-agreement heuristic (bounded to the first 64 KiB UTF-8 prefix). `None` means the content
 /// names no format (unstructured prose, single-column text needing an
 /// extension or `format=`, declined shapes such as JSON-lines, ZIP packages
 /// whose metadata exceeds the sniff caps, or an OLE container rejected by
@@ -512,8 +532,9 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
 /// extension, name, or directory entry is consulted.
 ///
 /// The pass reads only what it needs: the 64 KiB prefix ([`SNIFF_PREFIX_BYTES`])
-/// for the PDF/RTF signatures, the HTML document marker, and the CSV delimiter
-/// heuristic; for a ZIP package the bounded tail window and, past it, the
+/// for the PDF/RTF signatures, the WebVTT/SRT transcript probes, the HTML
+/// document marker, and the CSV delimiter heuristic; for a ZIP package the
+/// bounded tail window and, past it, the
 /// bounded central-directory region (capped at 17 MiB via
 /// `SEEK_DIRECTORY_REGION_CAP` and 100,000 entries; see
 /// [`crate::zip_audit::with_seekable_zip_parts`]) plus the same capped metadata
@@ -555,6 +576,12 @@ pub fn sniff_reader<R: std::io::Read + std::io::Seek>(
     }
     if let Some(format) = Format::from_bytes(&prefix) {
         return Ok(Some(Kind::from_anydoc(format).name()));
+    }
+    if looks_like_vtt(&prefix) {
+        return Ok(Some(Kind::Vtt.name()));
+    }
+    if looks_like_srt(&prefix, len > prefix.len() as u64) {
+        return Ok(Some(Kind::Srt.name()));
     }
     if looks_like_html(&prefix) {
         return Ok(Some(Kind::Html.name()));
@@ -670,6 +697,8 @@ enum Rendered {
         header: msg_impl::Header,
         body: MessageBody,
     },
+    /// Lazy transcript cues: only the requested output form is rendered.
+    Transcript(Vec<VttCue>),
 }
 
 impl Rendered {
@@ -682,6 +711,7 @@ impl Rendered {
                 out.push_str(body);
                 out
             }
+            Rendered::Transcript(cues) => vtt::render_markdown(&cues),
         }
     }
 
@@ -694,6 +724,7 @@ impl Rendered {
             Rendered::Split { header, body } => {
                 join_message_text(header.to_text(), body.into_text())
             }
+            Rendered::Transcript(cues) => vtt::render_text(&cues),
         }
     }
 }
@@ -714,6 +745,10 @@ fn join_message_text(header: String, body: String) -> String {
 fn input_ceiling_refusal(engine: Engine, size: usize, limit: usize) -> DocumentError {
     let why = match engine {
         Engine::Msg => "the msg engine reads the whole container into resident memory",
+        Engine::Vtt => {
+            "the vtt engine holds decoded text, buffered cues, and rendered output \
+             in resident memory"
+        }
         _ => {
             "that lane amplifies input into resident memory at a measured multiple \
              — 2026-09-09: ~146x worst case on anydoc's delimiter formats, \
@@ -799,14 +834,14 @@ fn route(
     // A zero ceiling is caller nonsense, not a policy: it would either
     // refuse every input ("0.0 vs 0.0") or, on empty input, silently mean
     // "no document may exceed nothing" while converting nothing at all.
-    // The binding layer already refuses it under the GIL; this makes the
-    // core self-sufficient (the same self-sufficiency doctrine as
-    // markdown_pages' selection normalization).
+    // Keeping the check here makes the core self-sufficient and lets the
+    // binding sequence it after resolve and capability routing (the same
+    // self-sufficiency doctrine as markdown_pages' selection normalization).
+    let kind = resolve(bytes, name_hint, format)?;
+    let engine = engine_for(kind, backend)?;
     if options.max_bytes.is_some_and(|limit| limit == 0) {
         return Err(DocumentError::Convert("max_bytes must be positive".into()));
     }
-    let kind = resolve(bytes, name_hint, format)?;
-    let engine = engine_for(kind, backend)?;
     if pages.is_some() {
         if kind != Kind::Pdf {
             return Err(DocumentError::Pages(format!(
@@ -856,14 +891,15 @@ fn route(
     // budgets, and the seam's stricter container audit below:
     // [audit_oxide_container]),
     // HTML (~23x input: the converter holds the whole input and output at
-    // once; a 48 MiB doctype HTML peaked at 1118 MiB, measured), and msg
-    // (whole container plus bounded property/body streams).
+    // once; a 48 MiB doctype HTML peaked at 1118 MiB, measured), msg
+    // (whole container plus bounded property/body streams), and vtt/srt
+    // (decoded text, buffered cues, and rendered output).
     // What no ceiling here does is bound OUTPUT generally: inflated bytes
     // are capped on the office lanes (engine-side, and at the seam on either
     // lane), and msg's RTF decompressor has its own 16 MiB output cap.
     if matches!(
         engine,
-        Engine::Anydoc | Engine::OfficeOxide | Engine::Html2Md | Engine::Msg
+        Engine::Anydoc | Engine::OfficeOxide | Engine::Html2Md | Engine::Msg | Engine::Vtt
     ) {
         let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
         if bytes.len() > limit {
@@ -950,6 +986,7 @@ fn render(
             })
         }
         Engine::Msg => message_markdown(&bytes),
+        Engine::Vtt => vtt::parse_cues(&bytes, kind).map(Rendered::Transcript),
     }
 }
 
@@ -1093,8 +1130,8 @@ fn resolve_provisional_ceiling(
 /// `format` is `None`, ZIP local-header and OLE2 container signatures also
 /// classify as metered before any `name_hint` fallback so a large container
 /// whose directory sits past the sniff prefix cannot inherit `.pdf`. A
-/// metered lane (anydoc/office_oxide/html/msg) in either the newline-trimmed
-/// head or the untrimmed prefix always returns `DEFAULT_ANYDOC_INPUT_LIMIT`;
+/// metered lane (anydoc/office_oxide/html/msg/vtt/srt) in either the
+/// newline-trimmed head or the untrimmed prefix always returns `DEFAULT_ANYDOC_INPUT_LIMIT`;
 /// only when neither view resolves metered and at least one POSITIVELY
 /// resolves to the unmetered pdf lane does this return `fallback`. A prefix
 /// whose lane cannot be told at all (a truncated ZIP central directory, a
@@ -1120,7 +1157,7 @@ pub fn provisional_read_ceiling(
         let engine = engine_for(kind, backend).ok()?;
         Some(match engine {
             Engine::PdfOxide => ProvisionalLane::Unmetered,
-            Engine::OfficeOxide | Engine::Anydoc | Engine::Html2Md | Engine::Msg => {
+            Engine::OfficeOxide | Engine::Anydoc | Engine::Html2Md | Engine::Msg | Engine::Vtt => {
                 ProvisionalLane::Metered
             }
         })
@@ -1182,7 +1219,8 @@ fn resolve(
 /// The content-marker sniffer: binary signatures first (with ZIP packages
 /// inspected through a bounded metadata-only preflight so sniffing can never
 /// materialize unbounded archive entries or inflate large payloads), then the
-/// HTML document marker, then the CSV delimiter heuristic.
+/// WebVTT/SRT transcript signatures, the HTML document marker, and the CSV
+/// delimiter heuristic.
 fn sniff_kind(bytes: &[u8]) -> Option<Kind> {
     if bytes.starts_with(&ZIP_LOCAL_HEADER_SIG) {
         return sniff_zip_bounded(bytes);
@@ -1203,6 +1241,12 @@ fn sniff_kind(bytes: &[u8]) -> Option<Kind> {
     // property table) never reaches this row.
     if is_ole_container(bytes) && msg_impl::is_msg_ole(bytes) {
         return Some(Kind::Msg);
+    }
+    if looks_like_vtt(bytes) {
+        return Some(Kind::Vtt);
+    }
+    if looks_like_srt(bytes, bytes.len() > SNIFF_PREFIX_BYTES) {
+        return Some(Kind::Srt);
     }
     if looks_like_html(bytes) {
         return Some(Kind::Html);

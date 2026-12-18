@@ -145,6 +145,8 @@ def test_fuzz_loops_run_the_same_targets_and_supply_curated_seeds(
     shutil.copy2(_REPO / "Makefile", tmp_path / "Makefile")
     seeded_targets = (
         "documents_msg",
+        "documents_nonpdf",
+        "documents_vtt",
         "jcs",
         "fuzzy_align_tokens",
         "chunk_markdown",

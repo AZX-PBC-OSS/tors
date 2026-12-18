@@ -126,26 +126,31 @@ discovered units only there) and, when the target has one, the tracked
 `fuzz/seeds/<target>/` directory as a read-only corpus second: a curated seed
 is what makes a short pass reach an exact 36-byte UUID, ISO date, IPv4, or
 OOXML shape an unseeded run cannot synthesize. For raw byte-slice targets, add
-the input as a small UTF-8 file there; for typed `Arbitrary` targets such as
+the input as a small file there (UTF-8 for text grammars, raw bytes for binary
+formats such as `documents_vtt`); for typed `Arbitrary` targets such as
 `documents_nonpdf`, seeds are binary-framed for `Input<'a>` as
 `<u32 selector><u16 LE ceiling><remaining payload>` (a raw ZIP starting with
 `PK\x03\x04` dropped into `fuzz/seeds/documents_nonpdf/` has selector bytes
 `0x04034b50`, which `arbitrary` maps to variant 0 — `NonPdfFormat::Html` —
-silently testing HTML instead of XLSX). To regenerate the XLSX seed, build a
-deterministic workbook ZIP with `_xlsx_package` in `tests/documents.py`,
-prepend `struct.pack("<IH", 0x44444445, len(zip_bytes))` (selecting
-`NonPdfFormat::Xlsx` with `ceiling == len(zip_bytes)`), write it to
+silently testing HTML instead of XLSX). The enum has 18 variants, so a
+selector is mapped through `(selector * 18) >> 32`. To regenerate the XLSX
+seed, build a deterministic workbook ZIP with `_xlsx_package` in
+`tests/documents.py`, prepend `struct.pack("<IH", 0x44444445, len(zip_bytes))`
+(selecting `NonPdfFormat::Xlsx` with `ceiling == len(zip_bytes)`), write it to
 `fuzz/seeds/documents_nonpdf/xlsx_temporal_structure`, and confirm startup
 validation passes with `cargo +nightly fuzz run documents_nonpdf
 fuzz/seeds/documents_nonpdf -- -runs=0` (which runs `verify_xlsx_seed` in the
 target's `init` hook and replays the seed read-only). The PPTX seed is framed
 the same way: build a deck with `generate_pptx_structure` in `tests/documents.py`,
-prepend `struct.pack("<IH", 0x77777777, len(zip_bytes))` (selecting
+prepend `struct.pack("<IH", 0x6AAAAAAA, len(zip_bytes))` (selecting
 `NonPdfFormat::Pptx`), write it to
 `fuzz/seeds/documents_nonpdf/pptx_structure`, and confirm `verify_pptx_seed`
 passes the same way; `tests/test_documents_structure.py` also replays that seed
 through `document_structure`, so a seed that stops being a deck fails the test
-suite rather than silently leaving the pptx contract unexercised. The `fuzz/` crate is
+suite rather than silently leaving the pptx contract unexercised. The
+transcript seed directory `fuzz/seeds/documents_vtt/` holds raw WebVTT/SRT
+bytes (no framing); `documents_vtt` re-verifies every committed seed at startup.
+The `fuzz/` crate is
 intentionally outside the Cargo workspace, so it never affects the main
 `cargo build`/`cargo test` at the repo root. A crash writes a repro case to
 `fuzz/artifacts/<target>/` (gitignored, local-only). Reproduce it directly

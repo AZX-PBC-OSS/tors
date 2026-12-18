@@ -25,6 +25,7 @@ mod msg;
 mod odf;
 mod sniffing;
 mod structure;
+mod vtt;
 mod xlsx;
 mod zip;
 use super::*;

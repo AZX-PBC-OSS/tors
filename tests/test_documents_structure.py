@@ -83,17 +83,20 @@ else:
         DocumentStructure,
         DocxCell,
         DocxStructure,
+        Format,
         HtmlStructure,
         OdpStructure,
         OdsStructure,
         OdtStructure,
         PptxStructure,
+        VttStructure,
         XlsxStructure,
         document_structure,
         to_markdown,
     )
 
     from tors.documents import document_structure as shim_document_structure
+    from tors.documents import sniff as shim_sniff
 
 
 def _xlsx_worksheet(rows: str) -> str:
@@ -2154,9 +2157,9 @@ class TestDocumentStructure:
             / "fuzz/seeds/documents_nonpdf/pptx_structure"
         ).read_bytes()
         selector, ceiling = struct.unpack("<IH", seed[:6])
-        # arbitrary's derive maps the selector into the enum's 16 variants with
+        # arbitrary's derive maps the selector into the enum's 18 variants with
         # a multiply-shift: bucket 7 is `NonPdfFormat::Pptx`, the `PptxStructure` lane.
-        assert (selector * 16) >> 32 == 7
+        assert (selector * 18) >> 32 == 7
         assert ceiling == len(seed) - 6
         payload = document_structure(data=seed[6:]).payload
         assert isinstance(payload, PptxStructure)
@@ -2196,10 +2199,44 @@ class TestDocumentStructure:
                 / name
             ).read_bytes()
             selector, ceiling = struct.unpack("<IH", seed[:6])
-            assert (selector * 16) >> 32 == bucket, name
+            assert (selector * 18) >> 32 == bucket, name
             assert ceiling == len(seed) - 6, name
             payload = document_structure(data=seed[6:]).payload
             assert isinstance(payload, cls), name
+
+    def test_the_transcript_fuzz_seeds_replay_through_the_live_surface(self) -> None:
+        """The committed framed VTT/SRT seeds replay through the live Python
+        `document_structure` entry point: a parseable seed produces a
+        VttStructure in its framed dialect, while a committed empty or
+        cue-less SRT seed (which cannot be sniffed) fails closed with the
+        specified conversion error."""
+        directory = (
+            Path(__file__).resolve().parent.parent / "fuzz/seeds/documents_nonpdf"
+        )
+        replayed: set[str] = set()
+        for seed_path in sorted(directory.iterdir()):
+            if not seed_path.is_file():
+                continue
+            seed = seed_path.read_bytes()
+            assert len(seed) > 6, seed_path.name
+            selector, ceiling = struct.unpack("<IH", seed[:6])
+            bucket = (selector * 18) >> 32
+            if bucket not in (16, 17):
+                continue
+            expected_format = "vtt" if bucket == 16 else "srt"
+            payload = seed[6:]
+            assert ceiling == len(payload), seed_path.name
+            replayed.add(expected_format)
+            if shim_sniff(data=payload) in (Format.VTT, Format.SRT):
+                report = shim_document_structure(data=payload, format=expected_format)
+                assert report.format == expected_format, seed_path.name
+                assert isinstance(report.payload, VttStructure), seed_path.name
+            else:
+                assert expected_format == "srt", seed_path.name
+                with pytest.raises(ValueError) as exc_info:
+                    shim_document_structure(data=payload, format="srt")
+                assert str(exc_info.value) == "srt: no valid subtitle cues", seed_path.name
+        assert replayed == {"vtt", "srt"}
 
     # --- the html payload -------------------------------------------------
 

@@ -616,11 +616,11 @@ pub mod chunk_impl;
 pub mod chunk_markdown_impl;
 #[cfg(feature = "full")]
 pub mod chunk_quality_impl;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "documents"))]
 pub mod decode_impl;
 #[cfg(feature = "full")]
 pub mod diff_impl;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "documents"))]
 pub mod encoding_impl;
 #[cfg(feature = "full")]
 pub mod fence_impl;
@@ -814,11 +814,11 @@ pub mod url_impl;
 // `full`-only.
 #[cfg(feature = "redaction")]
 pub mod url_scan_impl;
-#[cfg(feature = "utf16")]
+#[cfg(any(feature = "utf16", feature = "documents"))]
 pub mod utf16_impl;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "documents"))]
 pub mod utf32_impl;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "documents"))]
 pub mod utf8_impl;
 #[cfg(feature = "full")]
 pub mod uuid_impl;

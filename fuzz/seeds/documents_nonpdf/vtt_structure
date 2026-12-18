@@ -1,0 +1,19 @@
+ªªªêJWEBVTT Kind: captions
+Language: en
+
+NOTE
+Seed note line 1
+Seed note line 2
+
+STYLE
+::cue { color: yellow; }
+
+00:00:00.500 --> 00:00:02.000
+<v Alice>Hello &amp; welcome
+<ruby>base<rt>annotation</rt></ruby>
+
+00:00:xx.000 --> 00:00:03.000
+malformed timing block
+
+00:00:02.000 --> 00:00:01.000
+<v Alice><v Bob>Overlapping inverted cue

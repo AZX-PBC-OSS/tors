@@ -82,6 +82,8 @@ else:
         Table,
         TextLine,
         TextSpan,
+        VttCue,
+        VttStructure,
         Word,
         XlsxStructure,
         document_structure,
@@ -943,6 +945,23 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
             "method",
             "is_inline",
         ],
+        "VttStructure": [
+            "cues",
+            "header",
+            "notes",
+            "unreadable_parts",
+            "entries_truncated",
+            "text_truncated",
+        ],
+        "VttCue": [
+            "index",
+            "cue_id",
+            "start_ms",
+            "end_ms",
+            "speakers",
+            "speaker",
+            "text",
+        ],
     }
     for stub in (_PAYLOAD_STUB, _SHIM_STUB):
         for name, fields in field_lists.items():
@@ -995,6 +1014,10 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
     odt = document_structure(data=generate_odt_structure()).payload
     ods = document_structure(data=generate_ods_structure()).payload
     odp = document_structure(data=generate_odp_structure()).payload
+    vtt = document_structure(
+        data=b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Alice>Hi</v>\n"
+    ).payload
+    assert isinstance(vtt, VttStructure), "the vtt fixture serves the vtt payload"
     assert isinstance(msg, MsgStructure), "the .msg fixture serves the msg payload"
     assert isinstance(pptx, PptxStructure), "the pptx fixture serves the pptx payload"
     assert isinstance(odt, OdtStructure), "the odt fixture serves the odt payload"
@@ -1033,6 +1056,8 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         "OdfCell": type(ods.sheets[0].cells[0]),
         "OdfLink": type(next(block.links[0] for block in odt.blocks if block.links)),
         "OdfImage": type(next(block.images[0] for block in odt.blocks if block.images)),
+        "VttStructure": VttStructure,
+        "VttCue": VttCue,
     }
     for name, fields in field_lists.items():
         live_class = live_classes.get(name)
@@ -1043,10 +1068,10 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         live = {n for n in vars(live_class) if not n.startswith("_")}
         assert live == set(fields), f"{name}: the live getter set drifted: {live}"
 
-    # The new msg classes' stubs and getter sets are only half the
+    # The msg and vtt classes' stubs and getter sets are only half the
     # read-only contract: every live property must reject assignment too.
-    msg_instances = (msg, msg.sender, msg.attachments[0])
-    for instance in msg_instances:
+    read_only_instances = (msg, msg.sender, msg.attachments[0], vtt, vtt.cues[0])
+    for instance in read_only_instances:
         assert instance is not None
         for field in field_lists[type(instance).__name__]:
             with pytest.raises(AttributeError):

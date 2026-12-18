@@ -676,6 +676,40 @@ class TestErrorKindsAndSpecialFiles:
         with pytest.raises(ValueError, match="max_bytes"):
             to_text(path=str(p), max_bytes=0)
 
+    def test_zero_budget_preserves_late_container_capability_refusal(
+        self, tmp_path: Path
+    ) -> None:
+        """A late ZIP directory, not a misleading suffix, owns backend routing."""
+        raw = _fat_stored_odt()
+        path = tmp_path / "large.pdf"
+        path.write_bytes(raw)
+
+        with pytest.raises(ValueError) as from_data:
+            to_text(data=raw, backend="oxide", max_bytes=0)
+        with pytest.raises(ValueError) as from_path:
+            to_text(path=str(path), backend="oxide", max_bytes=0)
+
+        assert 'backend "oxide" cannot read format "odt"' in str(from_data.value)
+        assert str(from_path.value) == str(from_data.value)
+
+    def test_zero_budget_does_not_route_by_an_embedded_archive(
+        self, tmp_path: Path
+    ) -> None:
+        """An unresolved outer ZIP must not inherit an embedded document's kind."""
+        path = tmp_path / "large.pdf"
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as outer:
+            outer.writestr("embedded.odt", ENGINES_CORPUS["odt_rich"])
+            outer.writestr("padding.bin", b"x" * (128 * 1024))
+        raw = path.read_bytes()
+
+        with pytest.raises(ValueError) as from_data:
+            to_text(data=raw, backend="oxide", max_bytes=0)
+        with pytest.raises(ValueError) as from_path:
+            to_text(path=str(path), backend="oxide", max_bytes=0)
+
+        assert "unrecognized content and no name to consult" in str(from_data.value)
+        assert "max_bytes must be positive" in str(from_path.value)
+
     @pytest.mark.skipif(not Path("/proc/self/maps").exists(), reason="procfs is Linux-only")
     def test_proc_self_maps_with_tiny_budget_refuses_by_bytes_read(self) -> None:
         """Procfs files report ``st_size=0`` while streaming unbounded bytes;

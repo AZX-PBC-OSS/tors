@@ -249,16 +249,18 @@ When reporting, include:
 - **Native parsing of untrusted documents**: `tors.documents` hands four native
   third-party engines (`pdf_oxide`, `anydoc`, `office_oxide`,
   `html-to-markdown-rs`) document bytes a caller cannot trust, parses
-  Outlook `.msg` in its own MS-OXMSG engine (`src/msg_impl.rs`), and parses
-  ODF packages in its own bounded streaming `quick-xml` reader
-  (`src/documents_impl/odf.rs`), so parser-level
+  Outlook `.msg` in its own MS-OXMSG engine (`src/msg_impl.rs`), parses ODF
+  packages in its own bounded streaming `quick-xml` reader
+  (`src/documents_impl/odf.rs`), and parses WebVTT/SRT transcripts in its own
+  native transcript parser (`src/documents_impl/vtt.rs`), so parser-level
   memory safety, hangs, and crashes are in scope on every entry point
   (`sniff`, `to_markdown`/`to_text`, `document_structure`, the PDF-only calls,
   and `page_geometry`/`page_layout`/`page_tables`/`page_images`/
   `page_text_chars`, by `path=` or `data=`). The resource-ceiling
   threat model is part of this surface: the explicit `max_bytes=` pre-read bound
   (every lane), the 32 MiB default post-read ceiling on the amplifying lanes
-  (anydoc, office_oxide, html, msg, odf; the geometry surfaces' office leg
+  (anydoc, office_oxide, html, msg, odf, and the native WebVTT/SRT transcript
+  lane; the geometry surfaces' office leg
   included, on `page_geometry`, `page_layout`, `page_tables`, `page_images`, and
   `page_text_chars` alike; their
   PDF row and their other no-geometry rows carry no default ceiling, with the
@@ -296,6 +298,27 @@ When reporting, include:
   or unreadable manifest is recorded in `unreadable_parts` without inspecting
   its declarations when plaintext `content.xml` parses cleanly; a body element
   that disagrees with the resolved format is a typed refusal.
+  The native WebVTT/SRT transcript lane (`src/documents_impl/vtt.rs`) is pure
+  safe Rust: zero DOM, zero regexes, no recursion, and one O(N) pass over the
+  metered input. It shares the 32 MiB default input ceiling (explicit
+  `max_bytes=` is enforced pre-read on `path=` and pre-parse on `data=`) and
+  decodes through the shared BOM-aware `decode_replace` path (UTF-8, UTF-16,
+  and UTF-32 BOMs, four-byte BOMs checked before two-byte ones, bounded 64 KiB
+  heuristic fallback for legacy encodings), replacing NUL with `U+FFFD` in
+  both dialects. Anti-quadratic guarantees: the WebVTT tokenizer is one
+  forward pass with a fixed 64-entry iterative node stack (nesting past 64
+  skips only that cue with a bounded diagnostic, never recursive descent),
+  `STYLE` and `REGION` blocks are skipped in O(1) auxiliary memory, and the
+  SRT compatibility tokenizer carries per-line `no_closing_gt` and
+  `no_closing_brace` flags so unterminated `<...` or `{\...` sequences scan
+  forward at most once. `StructureBudget` charges each emitted cue, every
+  distinct speaker within every emitted cue (closing the single-cue-many-voices
+  object-count bypass), each `NOTE` body, a nonempty `header`, and each
+  diagnostic; metadata fields cap at 32,768 Unicode scalars, prose is omitted
+  whole on a budget stop, and `unreadable_parts` stops at 100 diagnostics.
+  Both the dedicated `documents_vtt` raw-byte target and the extended
+  `documents_nonpdf` framed dispatch target run in the committed CI fuzz loops
+  over their committed seed corpora.
   The `.msg` lane carries its own bounds, all security findings under the same
   rule: CFB access is non-recursive and guarded before `cfb` materializes the
   container (the directory chain is walked from the FAT under a 50,000-entry

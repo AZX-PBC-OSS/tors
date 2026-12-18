@@ -174,7 +174,10 @@ and structure probes, `html_title`/`html_extract`, the cross-page
 running-furniture detector `detect_page_furniture`, and the two metadata
 entries `sniff` and `has_macros`), each
 an unconditional `asyncio.to_thread` over the typed wrapper in
-`tors_documents`. The conversion and probe entries scale with document size;
+`tors_documents`. The native WebVTT/SRT transcript surface (`Format.VTT`,
+`Format.SRT`, `VttStructure`, `VttCue`) rides those same wrapped
+`document_structure`, `to_markdown`, and `to_text` spellings, so it adds no
+separate async function. The conversion and probe entries scale with document size;
 for `sniff` and `has_macros`, the `path=` lane opens a file and seeks through
 container metadata while the `data=` lane is a bounded in-memory pass wrapped
 for surface symmetry (on small in-memory payloads the thread hop can exceed

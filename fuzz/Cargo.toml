@@ -517,6 +517,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "documents_vtt"
+path = "fuzz_targets/documents_vtt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "jcs"
 path = "fuzz_targets/jcs.rs"
 test = false

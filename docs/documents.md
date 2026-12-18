@@ -2,9 +2,9 @@
 
 `tors.documents` converts document formats to GitHub-Flavored Markdown or plain
 text: PDF, the office and text formats (doc/docx, xls/xlsx, ppt/pptx, rtf,
-odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, and HTML. It also
-extracts PDF outlines (bookmarks) and AcroForm terminal fields and widgets with
-their page placement and geometry. It answers
+odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, WebVTT and SRT
+transcripts, and HTML. It also extracts PDF outlines (bookmarks) and AcroForm
+terminal fields and widgets with their page placement and geometry. It answers
 two metadata questions over the same containers without converting them: which
 format these bytes are (`sniff`) and whether an office container carries macro
 evidence (`has_macros`, fail-closed). The whole
@@ -214,11 +214,15 @@ The rules in brief:
   accepted as a name and resolves onto the csv kind; the resolved and sniffed
   name is always `"csv"`, never `"tsv"`. `xlsb` is vocabulary only: the name
   routes the Excel kind, but genuine xlsb content is BIFF12 `.bin` sheets, not
-  worksheet XML, and is refused (the engines do not read it). `None` sniffs
-  the format from content markers (the PDF header, the RTF open group, OLE
-  stream names, the ZIP package mimetype, the HTML document marker, with a
+  worksheet XML, and is refused (the engines do not read it). `vtt` (alias
+  `webvtt`) and `srt` name the native WebVTT and SRT transcript formats. `None`
+  sniffs the format from content markers in this order: the PDF header, the
+  RTF open group, OLE stream names, the ZIP package mimetype, the exact W3C
+  WebVTT signature, the anchored SRT cue grammar (before CSV, because SRT
+  timing lines carry commas), the HTML document marker, and a
   delimiter-agreement heuristic over the first 64 KiB UTF-8 prefix for
-  signature-less CSV), with the path's
+  signature-less CSV (transcript details are in
+  [WebVTT and SRT transcripts](#webvtt-and-srt-transcripts)), with the path's
   extension as the fallback, so a mislabeled file still converts. OLE stream
   names are corroborated by the message's MAPI property table, so a legacy
   `doc`/`xls`/`ppt` container is never taken for an Outlook message. The returned
@@ -237,7 +241,10 @@ The rules in brief:
   guard before opening the container. `None` is not an error: it covers
   unrecognized content (including signature-less text such as non-CSV prose or
   JSON-lines), ZIP packages whose metadata exceeds the sniff caps, and OLE
-  containers rejected by the pre-open directory guard.
+  containers rejected by the pre-open directory guard. It recognizes the exact
+  WebVTT signature and the anchored SRT cue witness; the transcript rules,
+  including UTF-16/UTF-32 BOM handling and the 1-cue SRT plus Block-2 guard,
+  are in [WebVTT and SRT transcripts](#webvtt-and-srt-transcripts).
 - `has_macros(path=None, *, data=None)` answers the security question: whether
   an OOXML package, ODF package, or OLE2 compound file carries macro evidence.
   `True` for a `vbaProject.bin` part, Word's `vbaData` part, an XLM macro
@@ -457,8 +464,9 @@ The rules in brief:
   sniff/read their bounded 64 KiB prefix), overriding the default in either
   direction; `None` reads `path=` under a two-phase ceiling (a bounded prefix
   picks the lane, then the rest of the file is read bounded during the read at
-  the 32 MiB default ceiling on the metered/amplifying lanes — anydoc,
-  office_oxide, HTML, msg, and odf; the HTML converter alone holds input and
+  the 32 MiB default ceiling on the metered/amplifying lanes: anydoc,
+  office_oxide, HTML, msg, odf, and the native WebVTT/SRT transcript parser;
+  the HTML converter alone holds input and
   output in memory at once, measured at ~23x input — or under `MAX_INPUT_READ`,
   the finite 512 MiB backstop, on the PDF lane), while already-resident `data=`
   bytes are checked by the core on entry against that lane's 32 MiB default
@@ -691,14 +699,16 @@ it does to every PDF surface.
 
 ## The engine matrix
 
-Five engines — the four third-party engines plus the crate's own `.msg`
-reader — routed per format family: head-to-head measurement for the
-third-party families, and the crate's own reader for `.msg`, which no
-third-party engine in the tree reads. The full comparison lives in the
-`documents_impl` crate docs; the suites pinning it are
+The four third-party engines plus the crate's own `.msg` reader, ODF structure
+reader, and WebVTT/SRT transcript parser are routed per format family:
+head-to-head measurement for the third-party families, while the crate's own
+bounded readers serve `.msg` (no third-party engine in the tree reads
+MS-OXMSG), ODF structure, and native WebVTT/SRT transcripts. The full
+comparison lives in the `documents_impl` crate docs; the suites pinning it are
 `tests/test_documents_engines.py` (the conversion matrix),
 `tests/test_documents_pdf_surfaces.py` (the PDF-only family's backend lanes),
-and `tests/test_documents_msg.py` (the `.msg` row).
+`tests/test_documents_msg.py` (the `.msg` row), and
+`tests/test_documents_vtt.py` (the transcript row).
 `backend="auto"` is the measured-best lane; a forced backend raises on a format
 its engine cannot read, never a silent fallback:
 
@@ -715,6 +725,7 @@ its engine cannot read, never a silent fallback:
 | epub | anydoc | `ValueError` | anydoc |
 | csv / tsv | anydoc | `ValueError` | anydoc |
 | msg | the crate's own MS-OXMSG reader | `ValueError` | `ValueError` |
+| vtt / srt (incl. `webvtt` alias) | the crate's native transcript parser | `ValueError` | `ValueError` |
 
 `xlsb` is absent on purpose: the name routes the Excel kind, but genuine xlsb
 content (BIFF12 `.bin` sheets, not worksheet XML) is refused by both engines
@@ -763,8 +774,11 @@ cumulative-read, and decompression limits and the typed `MsgStructure` /
 `unreadable_parts` surface without adding extra crate trees, keeping the
 dependency graph minimal (`docs/dependencies.md`). Forced
 third-party lanes (`backend="oxide"` / `"anydoc"`) are capability refusals,
-never silent fallbacks. See [Outlook messages](#outlook-messages-msg) below
-for the lane's scope and bounds.
+never silent fallbacks. The transcript row is the crate's own zero-DOM,
+zero-regex, non-recursive pure-Rust parser; its sniffing, extraction, budget,
+and conversion contract is in [WebVTT and SRT transcripts](#webvtt-and-srt-transcripts)
+below. See [Outlook messages](#outlook-messages-msg) below for the message
+lane's scope and bounds.
 
 Every probe-able cell above was verified against the committed fixtures in
 `tests/engines_corpus/`, the OOXML alias containers included (`docm`/`xlsm`/
@@ -883,6 +897,219 @@ fmt, markdown = tors.documents.to_markdown(data=generate_msg_structure())
 #  <alice@example.com>\n\n...")
 ```
 
+## WebVTT and SRT transcripts
+
+WebVTT (`.vtt`, `Format.VTT`, also accepted as `format="webvtt"` or `.webvtt`)
+and SubRip (`.srt`, `Format.SRT`) are parsed by the crate's own native
+transcript parser (`src/documents_impl/vtt.rs`): pure safe Rust, zero DOM, zero
+regexes, no recursion, and one O(N) pass over the metered input. Both wire
+formats share one structured payload, `VttStructure` (`VttCue` entries), while
+`report.format` and `Converted.format` report which wire format was parsed.
+
+**Sniffing and explicit format.** `sniff()` and content-resolved conversion
+check the WebVTT signature before the SRT witness and both before the HTML
+marker and the CSV heuristic (SRT timing lines carry commas):
+
+- **WebVTT** requires the exact W3C §6.1 signature at offset 0 (after an
+  optional BOM): uppercase ASCII `WEBVTT` followed by end of input, ASCII space,
+  tab, CR, or LF. Leading whitespace, case folding, `WEBVTT\0`, `WEBVTT2`, and
+  `WEBVTT_foo` are rejected. Once the signature and legal seventh character
+  match, a later NUL byte in the 64 KiB sniff prefix does not veto VTT; full
+  parsing replaces NUL with `U+FFFD`.
+- **SRT** requires at least one anchored, complete strong cue inside the 64 KiB
+  sniff prefix (or at true end of input): an ASCII-decimal index line, an
+  immediately following canonical `HH:MM:SS,mmm --> HH:MM:SS,mmm` timing line
+  with optional trailing settings, and at least one nonempty payload line,
+  ending at a blank line or true EOF. Leading blank lines are skipped. When the
+  prefix ends inside Cue 1 it is not SRT. When another non-blank block starts
+  within the prefix (Block 2), it must begin like a compatible SRT cue witness
+  or be a clean prefix truncation of one; fully visible ordinary prose there
+  rejects SRT. NUL and disallowed C0 control bytes anywhere in the inspected
+  prefix reject SRT (tab, LF, and CR are allowed). The witness scans raw bytes
+  directly when there is no BOM, so CP1252 and other legacy bytes need not be
+  valid UTF-8. Sniffing checks grammar only, never timestamp ordering or `u64`
+  overflow. Numberless SRT is not auto-sniffed, but parses through `.srt` or
+  explicit `format="srt"`. Dot-millisecond SRT is also not auto-sniffed;
+  v1 accepts only comma-millisecond timestamps, so those files are rejected
+  even when named or explicitly formatted.
+- **BOM interoperability.** UTF-8, UTF-16LE/BE, and UTF-32LE/BE BOMs are
+  recognized for both dialects. Four-byte BOMs are checked before two-byte BOMs
+  so UTF-32LE (`FF FE 00 00`) never collides with UTF-16LE (`FF FE`), and
+  prefix probes decode only complete code units inside the 64 KiB prefix.
+  `sniff(data=...)` and `sniff(path=...)` inspect the same 64 KiB prefix and
+  distinguish true end of input from prefix truncation.
+- **Explicit `format=` is authoritative and never re-sniffed.** `format="vtt"`
+  (alias `"webvtt"`, leading dot and case accepted) requires the valid WebVTT
+  signature and rejects SRT bytes; `format="srt"` rejects input that starts
+  with a valid WebVTT signature.
+
+**Routing.** On `backend="auto"` (the default) both formats route to the native
+parser. `backend="oxide"` and `backend="anydoc"` are the conversion lane's
+`UnsupportedBackend` refusal naming `use backend='auto'`. `has_macros` answers
+`False` (non-ZIP, non-OLE), and the geometry probes (`page_geometry`,
+`page_layout`, `page_tables`, `page_images`, `page_text_chars`) answer their
+single-flow no-geometry row without running an engine. `pages=`, `password=`,
+`exclude_tags=`, and `max_cell_chars=` are refused by name. The lane joins the
+32 MiB default metered input ceiling (explicit `max_bytes=` binds pre-read on
+`path=` and pre-parse on `data=`); on the default `data=` ceiling path, its
+over-ceiling refusal names decoded text, buffered cues, and rendered output
+rather than the office amplification figures (default `path=` and explicit
+`max_bytes=` refusals use the standard budget refusal wording).
+
+**Structure payload (`VttStructure` / `VttCue`).**
+
+- `VttStructure.cues`: timed `VttCue` entries in document order, never sorted.
+- `VttStructure.header`: raw WebVTT header text (signature-line trailing text
+  plus pre-cue header lines, LF-normalized, excluding the `WEBVTT` token and
+  separating blank lines); `None` when empty and always `None` for SRT.
+- `VttStructure.notes`: WebVTT `NOTE` bodies in document order (text after
+  `NOTE` and its optional space/tab or first line terminator, later lines
+  preserved with LF endings); always `[]` for SRT.
+- `VttStructure.unreadable_parts`: bounded `"line N: <reason>"` diagnostics for
+  skipped malformed timing blocks, stray non-cue blocks, and cues skipped past
+  the 64-entry nesting limit. Capped at 100.
+- `VttStructure.entries_truncated` / `text_truncated`: truncation flags (below).
+- `VttCue.index`: contiguous 0-based position in the emitted `cues` list after
+  skipped blocks and budget truncation.
+- `VttCue.cue_id`: verbatim WebVTT identifier line or SRT counter string
+  (leading zeroes preserved); `None` when omitted.
+- `VttCue.start_ms` / `end_ms`: exact integer milliseconds computed with
+  checked `u64` arithmetic, never floating point.
+- `VttCue.speakers`: distinct nonempty WebVTT `<v>` voice names in
+  first-appearance order, exact-name deduplicated within the cue; always `[]`
+  for SRT.
+- `VttCue.speaker`: derived property returning `speakers[0]` when
+  `len(speakers) == 1`, otherwise `None`. It stores nothing.
+- `VttCue.text`: semantic plain cue text with dialect-appropriate markup
+  stripped and internal `\n` preserved. Empty cues stay in the structure and are
+  skipped during conversion.
+
+**Timestamp recovery.** Valid timestamps parse with 2 or more ASCII hour digits,
+`MM` and `SS` in `00..=59`, and exactly three millisecond digits: `MM:SS.mmm`
+or `HH:MM:SS.mmm` with a dot for WebVTT; canonical `HH:MM:SS,mmm` with a comma
+for SRT. Overlapping cues, equal starts, nonmonotonic starts, zero-duration
+cues, and inverted cues (`end_ms < start_ms`) are preserved verbatim in
+document order with no diagnostic. Malformed timing syntax (negative time,
+missing fields, wrong separator, wrong fraction length, `MM >= 60`, `SS >= 60`,
+invalid `-->`, or `u64` overflow) skips only that block, records a bounded
+`"line N: ..."` diagnostic, and continues. Nothing is clamped to zero.
+
+**WebVTT markup.** Cue text runs through the W3C §6.4/§6.6 tokenizer with a
+fixed 64-entry iterative stack. Recognized case-sensitive tags are `c`, `i`,
+`b`, `u`, `ruby`, `rt`, `v`, and `lang`; unknown tags are consumed as markup
+and discarded. `<rt>` excludes its text only when it opens directly under an
+active `<ruby>`, so `<ruby>base<rt>annotation</rt></ruby>` yields `"base"` and
+`<rt>outside</rt>` yields `"outside"`. Bare `<` enters the tag tokenizer (`a <
+b` yields `"a "`, `x<5` yields `"x"`). Inline timestamps such as
+`<00:01:02.345>` are omitted and never affect `start_ms`/`end_ms`. `<v>` voice
+annotations skip class suffixes, unescape HTML entities once, collapse ASCII
+whitespace runs, and trim outer whitespace; `<V>` is an unknown tag and never
+creates a speaker. Entity decoding runs once per data token and once per voice
+annotation through the full HTML5 character-reference table, never over
+concatenated text after tags were removed: `&lt;b&gt;` yields `"<b>"`,
+`&amp;amp;` yields `"&amp;"`, and `&am<i></i>p;` yields `"&amp;"`. Plain
+`Name:`, `Speaker:`, and `>> ALICE:` text never infers speakers. `STYLE` and
+`REGION` blocks are skipped in O(1) memory with no diagnostic; cue settings
+after an end timestamp are ignored cleanly; `<br>` is an unknown tag and does
+not insert a newline.
+
+**SRT markup.** SRT uses a separate compatibility tokenizer: complete
+case-insensitive `b`, `i`, `u`, `s`, and `font` tags (with attributes) and
+their closing tags strip; complete `<br>`, `<br/>`, and whitespace variants
+become `\n`; complete same-line ASS override blocks `{\...}` strip. Unknown
+tags (including `<v Alice>`), bare `<`, non-ASS braces, and HTML entities stay
+literal (`Fish &amp; Chips <b>bold</b> & raw` yields `"Fish &amp; Chips bold &
+raw"`). Per-line `no_closing_gt` and `no_closing_brace` flags keep unterminated
+`<` or `{\` sequences linear: each scan moves forward at most once.
+
+**Conversion.** `to_markdown` and `to_text` render directly from parsed cues
+without going through the GFM strip, so spoken `*`, `_`, and `\` survive
+`to_text` verbatim. Cues whose `text.trim()` is empty are skipped. A cue with
+exactly one distinct speaker (`cue.speaker` is not `None`) renders
+`**{name}:** {text}` in Markdown and `{name}: {text}` in plain text; a cue
+with zero or multiple speakers renders `{text}` unlabelled in both. Paragraphs
+join with `"\n\n"` and no trailing newline. Timestamps, headers, `NOTE`
+blocks, `STYLE`, `REGION`, and cue settings are omitted. A valid zero-cue
+WebVTT succeeds and renders `""`; an empty or cue-less SRT fails closed with
+`ValueError("srt: no valid subtitle cues")`.
+
+**Budget and truncation.** The shared `StructureBudget` bounds every emitted
+item: each cue spends one entry plus its text and optional `cue_id` bytes,
+every distinct speaker within every emitted cue spends one entry plus its bytes
+(closing the single-cue-many-voices object-count bypass), each `NOTE` body, a
+nonempty `header`, and each diagnostic spend one entry plus their bytes. The
+200,000-entry and 64 MiB cumulative-text caps are shared. Metadata fields
+(`header`, `cue_id`, each speaker name, and each diagnostic) cap at 32,768
+Unicode scalars and set `text_truncated` when shortened. Prose (`VttCue.text`,
+`NOTE` bodies) is never truncated mid-entry: an entry that does not fit is
+omitted whole, setting `entries_truncated` (and `text_truncated` when the text
+ceiling triggered). Diagnostics stop after 100 and set `entries_truncated` on
+overflow.
+
+Worked examples:
+
+```python
+import tors.documents
+
+vtt = b"""WEBVTT Kind: captions
+Language: en-US
+
+NOTE
+Weekly sync summary
+
+00:00:01.000 --> 00:00:02.000
+<v Alice>Hello &amp; welcome</v>
+
+00:00:03.000 --> 00:00:04.000
+<v Alice>Hi <v Bob>there</v></v>"""
+
+report = tors.documents.document_structure(data=vtt)
+report.format
+# 'vtt'
+structure = report.payload
+isinstance(structure, tors.documents.VttStructure)
+# True
+structure.header
+# 'Kind: captions\nLanguage: en-US'
+structure.notes
+# ['Weekly sync summary']
+first, second = structure.cues
+(first.index, first.start_ms, first.end_ms, first.speakers, first.text)
+# (0, 1000, 2000, ['Alice'], 'Hello & welcome')
+first.speaker
+# 'Alice'
+(second.speakers, second.speaker, second.text)
+# (['Alice', 'Bob'], None, 'Hi there')
+tors.documents.to_markdown(data=vtt)
+# (Format.VTT, '**Alice:** Hello & welcome\n\nHi there')
+tors.documents.to_text(data=vtt)
+# (Format.VTT, 'Alice: Hello & welcome\n\nHi there')
+```
+
+```python
+import tors.documents
+
+srt = b"""1
+00:00:01,000 --> 00:00:02,000
+Fish &amp; Chips <b>bold</b> & raw
+
+2
+00:00:03,000 --> 00:00:04,000
+{\\an8}Top line<br>second line"""
+
+report = tors.documents.document_structure(data=srt)
+report.format
+# 'srt'
+structure = report.payload
+(isinstance(structure, tors.documents.VttStructure), structure.header, structure.notes)
+# (True, None, [])
+[(cue.index, cue.cue_id, cue.start_ms, cue.end_ms, cue.speakers, cue.text) for cue in structure.cues]
+# [(0, '1', 1000, 2000, [], 'Fish &amp; Chips bold & raw'),
+#  (1, '2', 3000, 4000, [], 'Top line\nsecond line')]
+tors.documents.to_text(data=srt)
+# (Format.SRT, 'Fish &amp; Chips bold & raw\n\nTop line\nsecond line')
+```
+
 ## Page geometry and layout
 
 `page_geometry` and `page_layout` are the two geometry probes: per unit of
@@ -929,7 +1156,7 @@ geometry at all", and the two deliberately disagree:
 | pptx | slide | slide count | office_oxide (raw layer) | `ValueError` |
 | xlsx | worksheet | worksheet count | office_oxide (count only) | `ValueError` |
 | doc / xls / ppt | section | section count | office_oxide (IR count) | `ValueError` |
-| html / csv / tsv / rtf / epub / odt / ods / odp / msg | document | exactly 1 (`[None]`) | no engine runs | the same `[None]` with otherwise valid arguments; no capability refusal |
+| html / csv / tsv / rtf / epub / odt / ods / odp / msg / vtt / srt | document | exactly 1 (`[None]`) | no engine runs | the same `[None]` with otherwise valid arguments; no capability refusal |
 
 The worksheet count is the raw layer's kind-filtered WORKSHEETS
 (`SheetKind::Worksheet | Macro`): a chartsheet or dialog tab is not a
@@ -1149,7 +1376,7 @@ is the worst answer — so there the entry's `format` field marks
 |---|---|
 | pdf | the spatial detector's tables, per-cell boxes in render space |
 | office families | `[]` with `tables_refused: false` (capability statement; the `format` field is the marker) |
-| html / csv / tsv / rtf / epub / odt / ods / odp / msg | `[]` at the one `geometry=None` entry |
+| html / csv / tsv / rtf / epub / odt / ods / odp / msg / vtt / srt | `[]` at the one `geometry=None` entry |
 
 Three honesty laws ride on the boxes, and one flag:
 
@@ -1332,7 +1559,7 @@ chars; the whole-span box is the span's own, never the union.
 whose resolved `format` discriminates and whose `payload` is exactly one of
 `DocxStructure` / `XlsxStructure` / `PptxStructure` / `OdtStructure` /
 `OdsStructure` / `OdpStructure` / `HtmlStructure` /
-`MsgStructure` (narrow
+`MsgStructure` / `VttStructure` (narrow
 with `isinstance(report.payload, ...)`). It answers a different question from
 everything above — not "how do I render this document" and not "where is
 its content on a page", but **who can parse structure at all**: which
@@ -1349,6 +1576,7 @@ values, sheet bounds) as their own engines see it.
 | odp | `OdpStructure` — slides, frame blocks, speaker notes, comments | the same reader | served on `backend="auto"` only; frames carry text-box prose, never shape geometry |
 | html / htm / xhtml | `HtmlStructure` — the node array (the nine kinds), link annotations, table grids | html-to-markdown-rs (the conversion lane's own parse + structure collector) | the conversion output is discarded; the surface returns structure only |
 | msg | `MsgStructure` — sender, To/Cc/Bcc, envelope fields, raw body parts, metadata-only attachments | the crate's own MS-OXMSG reader | SMTP preferred over X.500; `body_html` is `None` for an MS-OXRTFEX `\fromhtml1` message (v1 does not de-encapsulate it) |
+| vtt / srt (incl. `webvtt` alias) | `VttStructure`: timed cues, cue ids, exact ms timestamps, speakers, semantic text, WebVTT header and `NOTE` bodies, bounded diagnostics | the crate's native transcript parser | served on `backend="auto"` only; one payload for both wire formats, with the format on `report.format` ([details](#webvtt-and-srt-transcripts)) |
 | pdf | refused | — | PDF's structure answer is already two surfaces: `page_layout` + `page_tables` |
 | doc / xls / ppt | refused | — | office_oxide's converter-internal IR is not a raw layer (the converter's structure is a rendering choice) |
 | rtf / epub / csv | refused | — | no parse tree anywhere; the format converts fine ("no structure surface", never "unreadable") |
@@ -1383,7 +1611,9 @@ are served by this crate's own streaming reader on `backend="auto"` only:
 cannot read ODF), while `backend="anydoc"` is a capability refusal because
 anydoc's ODF lane serves whole-document markdown only. html's and
 msg's forced backends are conversion's own `UnsupportedBackend` pair,
-byte-identical. An
+byte-identical; vtt/srt are served by the native transcript parser on
+`backend="auto"` only, with `backend="oxide"` and `backend="anydoc"`
+conversion's `UnsupportedBackend` pair (and `format="webvtt"` aliases `vtt`). An
 OLE container under the Excel kind refuses with the union message — it is a
 legacy xls workbook OR an encrypted xlsx package, both CFB, and the seam
 cannot disambiguate without a full legacy parse, so it never diagnoses one.
@@ -1399,10 +1629,16 @@ The surface-wide laws:
   `PptxStructure.unreadable_parts`, `PptxSlide.damage`,
   `OdtStructure.unreadable_parts`, `OdsStructure.unreadable_parts`,
   `OdpStructure.unreadable_parts`,
-  `XlsxStructure.unreadable_sheets`, `XlsxStructure.unreadable_parts`, and
+  `XlsxStructure.unreadable_sheets`, `XlsxStructure.unreadable_parts`,
+  `VttStructure.unreadable_parts`, and
   `XlsxSheet.damage` carry the raw layers' own cannot-parse and salvage
   records (capped at `max_cell_chars` on XLSX, and at 32,768 scalar values
-  per entry with a 100-entry list on DOCX/PPTX/ODF); the intact parts are served.
+  per entry with a 100-entry list on DOCX/PPTX/ODF/VTT/SRT); the intact parts are served.
+  `VttStructure.unreadable_parts` records skipped malformed timing blocks,
+  stray non-cue blocks, and cues skipped past the 64-entry nesting limit as
+  bounded `"line N: ..."` diagnostics; readable non-conformance (overlaps,
+  nonmonotonic starts, zero-duration and inverted cues, duplicate WebVTT cue
+  ids, missing or nonsequential SRT counters) emits no diagnostic.
   An ODF package's corrupt, unreadable, or over-cap (> 2 MiB)
   `META-INF/manifest.xml` is reported there without inspecting its declarations
   only when the plaintext `content.xml` parsed cleanly; a readable manifest
@@ -1422,8 +1658,8 @@ The surface-wide laws:
   at 32; a resource-safety refusal fails the msg
   call instead of truncating, and its own list caps (2,048 recipients,
   2,048 attachments) raise `entries_truncated`.
-- **The office/ODF/html entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`
-  (200,000) bounds the DOCX/XLSX/PPTX/ODF/HTML entry lists in document order as
+- **The structure entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`
+  (200,000) bounds the DOCX/XLSX/PPTX/ODF/HTML/VTT/SRT entry lists in document order as
   ONE running budget that counts every materialized entry OBJECT: docx
   blocks, nested tables, table cells, links, images, section breaks, and
   reported footnote/endnote/comment counts; xlsx metadata entries
@@ -1432,8 +1668,13 @@ The surface-wide laws:
   shapes, paragraphs, tables, cells, links, images, comments, notes, and
   unreadable parts; ODF blocks, tables and their cells, links, images,
   note/comment bodies, sheets, slides, and unreadable parts; html nodes AND
-  the grid cells inside a table node — every emitted entry spends 1 from
-  the same 200,000-entry cap. The walk stops building at zero remaining:
+  the grid cells inside a table node; VTT/SRT cues, every distinct speaker
+  within each emitted cue, `NOTE` bodies, a nonempty header, and diagnostics;
+  every emitted entry spends 1 from
+  the same 200,000-entry cap. Transcript metadata fields (`header`, `cue_id`,
+  speaker names, and diagnostics) cap at 32,768 scalar values and set
+  `text_truncated` when shortened; transcript prose is bounded by the
+  cumulative text budget alone. The walk stops building at zero remaining:
   the kept prefix stays in document order (parents-before-children holds
   on html; a stopped table keeps its grid metadata, its kept cells
   row-major; cells inside a stopped table drop with the table; on xlsx,
@@ -1447,15 +1688,17 @@ The surface-wide laws:
   budget to its live text accumulators during the walk. It never refuses. The msg
   row's caps are its own (2,048 recipients, 2,048 attachments, 32
   `unreadable_parts`; see the loss law above).
-- **One text budget, truncate-with-marker.** Every DOCX, XLSX, PPTX, and
-  ODF payload
+- **One text budget, truncate-with-marker.** Every DOCX, XLSX, PPTX, ODF,
+  and VTT/SRT (`VttStructure`) payload
   keeps its emitted UTF-8 text inside `MAX_STRUCTURE_TEXT_BYTES` (64 MiB — twice the
   default 32 MiB input ceiling) of cumulatively emitted text, and its
   bounded metadata fields (names, style ids, hrefs, anchors, tooltips, alt
-  text, markers, unreadable-part names, damage notices) inside a
+  text, markers, unreadable-part names, damage notices, and the transcript
+  header, cue ids, speaker names, and diagnostics) inside a
   32,768-scalar-value per-field cap. Prose — `DocxBlock.text`,
   `DocxCell.text`, `PptxParagraph.text`, `PptxCell.text`,
-  `OdfBlock.text`, `OdfCell.text`, the
+  `OdfBlock.text`, `OdfCell.text`, `VttCue.text` and `VttStructure.notes`
+  bodies, the
   `DocxLink.text`/`PptxLink.text`/`OdfLink.text` runs they carry, and a slide
   comment's body — is bounded by
   the cumulative budget alone: a legitimate long paragraph is never chopped,
@@ -1513,8 +1756,8 @@ The surface-wide laws:
   followers, never incremented for local `max_cell_chars` formula capping),
   and `XlsxSheet.comments_truncated` reports upstream or local comment-list
   omission.
-  A non-`None` `max_cell_chars` on a docx, pptx, odt, odp, html, or msg row is a
-  `ValueError`;
+  A non-`None` `max_cell_chars` on a docx, pptx, odt, odp, html, msg, or
+  vtt/srt row is a `ValueError`;
   the knob serves xlsx and ods and is never silently ignored. A `bool`/non-`int`
   is a `TypeError` and a non-positive value a `ValueError`; type/negative-value
   marshalling runs under the GIL, while zero is refused core-side after the
@@ -1524,7 +1767,7 @@ The surface-wide laws:
   binary-input refusal; `format="docx"` on pdf bytes is the office leg's
   typed parse error; the fix-it is `sniff()`.
 - **An explicit `max_bytes=` binds pre-read; `None` keeps the 32 MiB
-  default ceiling on every served row.** The conversion lane's ~23×
+  default ceiling on every served row, the native transcript lane included.** The conversion lane's ~23×
   measured HTML amplification is a LOWER bound for the structure lane
   (which also holds the node array); the office legs' amplification is
   bounded by the audit + ceiling pair every oxide lane carries.
@@ -1681,6 +1924,10 @@ Per-format disclosures a consumer should read before relying on the fields:
   the cell. The used range is COMPUTED
   from the parsed cells (styled-empty cells included); the declared
   `<dimension>` rides beside it for provenance, never as the source.
+- **vtt/srt.** One unified `VttStructure` serves both wire formats; the wire
+  format is `report.format`, never a payload field. The dialect, sniffing,
+  timestamp recovery, speaker, `NOTE`, and budget rules are in
+  [WebVTT and SRT transcripts](#webvtt-and-srt-transcripts).
 - **html.** The node kinds are the NINE the live collector emits
   (`heading`, `paragraph`, `list`, `list_item`, `table`, `image`, `code`,
   `quote`, `group`); an unreachable variant is a typed refusal, never a

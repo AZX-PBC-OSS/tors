@@ -1,0 +1,14 @@
+WEBVTT Kind: captions
+
+NOTE
+Summary line
+second line
+
+STYLE
+::cue { color: red; }
+
+REGION
+id:fred width:40%
+
+00:00:01.000 --> 00:00:02.000
+Visible cue

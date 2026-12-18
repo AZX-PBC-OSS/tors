@@ -2080,12 +2080,14 @@ class TestTranscriptRecipeExamples:
         # the count-based twin: two content lines per window
         assert tors.chunk_by_lines(thread, 2) == [(0, 131), (132, 145)]
 
-    def test_section_2_webvtt_cues(self) -> None:
-        # the doc's triple-quoted block, spelled as implicit concatenation
-        # (the suite's own long-literal idiom) so no line exceeds the lint
-        # gate; the string value is byte-identical to the doc's
+    def test_section_2_parse_webvtt_and_render_cues(self) -> None:
+        import tors.documents
+
         vtt = (
             "WEBVTT\n"
+            "\n"
+            "NOTE\n"
+            "Weekly sync summary\n"
             "\n"
             "00:00:01.000 --> 00:00:04.000\n"
             "<v Nathan>Welcome to the weekly sync.\n"
@@ -2097,9 +2099,38 @@ class TestTranscriptRecipeExamples:
             "00:00:09.500 --> 00:00:12.000\n"
             "<v Nathan>Great. Let's aim for Thursday then."
         )
-        assert tors.chunk_hierarchical(vtt, 120) == [(0, 75), (77, 124), (124, 232), (234, 309)]
+        report = tors.documents.document_structure(data=vtt.encode())
+        assert report.format == "vtt"
+        structure = report.payload
+        assert type(structure).__name__ == "VttStructure"
+        assert structure.notes == ["Weekly sync summary"]
+        assert [
+            (cue.index, cue.start_ms, cue.end_ms, cue.speaker, cue.text)
+            for cue in structure.cues
+        ] == [
+            (0, 1000, 4000, "Nathan", "Welcome to the weekly sync."),
+            (
+                1,
+                4000,
+                9500,
+                "Priya",
+                "Thanks. We briefed the U.S. team on the numbers yesterday, and they "
+                "asked for a follow-up meeting. The budget holds.",
+            ),
+            (2, 9500, 12000, "Nathan", "Great. Let's aim for Thursday then."),
+        ]
+        fmt, markdown = tors.documents.to_markdown(data=vtt.encode())
+        assert fmt is tors.documents.Format.VTT
+        assert markdown == (
+            "**Nathan:** Welcome to the weekly sync.\n\n"
+            "**Priya:** Thanks. We briefed the U.S. team on the numbers yesterday, and "
+            "they asked for a follow-up meeting. The budget holds.\n\n"
+            "**Nathan:** Great. Let's aim for Thursday then."
+        )
 
-    def test_section_3_srt_cues(self) -> None:
+    def test_section_3_parse_srt_and_render_text(self) -> None:
+        import tors.documents
+
         srt = (
             "1\n"
             "00:00:01,000 --> 00:00:04,000\n"
@@ -2110,14 +2141,171 @@ class TestTranscriptRecipeExamples:
             "Thanks. We briefed the U.S. team on the numbers yesterday, and they "
             "asked for a follow-up meeting. The budget holds."
         )
-        assert tors.chunk_hierarchical(srt, 120) == [(0, 59), (61, 101), (101, 209)]
-
-    def test_section_4_sentence_bounds_on_one_cue(self) -> None:
-        cue = (
-            "Thanks. We briefed the U.S. team on the numbers yesterday, and "
-            "they asked for a follow-up meeting. The budget holds."
+        report = tors.documents.document_structure(data=srt.encode())
+        assert report.format == "srt"
+        structure = report.payload
+        assert (structure.header, structure.notes) == (None, [])
+        assert [
+            (cue.cue_id, cue.start_ms, cue.end_ms, cue.speaker, cue.text)
+            for cue in structure.cues
+        ] == [
+            ("1", 1000, 4000, None, "Welcome to the weekly sync."),
+            (
+                "2",
+                4000,
+                9500,
+                None,
+                "Thanks. We briefed the U.S. team on the numbers yesterday, and they "
+                "asked for a follow-up meeting. The budget holds.",
+            ),
+        ]
+        fmt, text = tors.documents.to_text(data=srt.encode())
+        assert fmt is tors.documents.Format.SRT
+        assert text == (
+            "Welcome to the weekly sync.\n\n"
+            "Thanks. We briefed the U.S. team on the numbers yesterday, and they "
+            "asked for a follow-up meeting. The budget holds."
         )
+
+    def test_section_4_compose_oversized_cue_with_base_tors(self) -> None:
+        import tors.documents
+
+        srt = (
+            "1\n"
+            "00:00:01,000 --> 00:00:04,000\n"
+            "Welcome to the weekly sync.\n"
+            "\n"
+            "2\n"
+            "00:00:04,000 --> 00:00:09,500\n"
+            "Thanks. We briefed the U.S. team on the numbers yesterday, and they "
+            "asked for a follow-up meeting. The budget holds."
+        )
+        structure = tors.documents.document_structure(data=srt.encode()).payload
+        cue = structure.cues[1].text
         assert tors.sentence_bounds(cue) == [(0, 8), (8, 99), (99, 116)]
+        assert [cue[start:end] for start, end in tors.sentence_bounds(cue)] == [
+            "Thanks. ",
+            "We briefed the U.S. team on the numbers yesterday, and they asked for a "
+            "follow-up meeting. ",
+            "The budget holds.",
+        ]
+        assert tors.chunk_hierarchical(cue, 60) == [(0, 8), (8, 68), (68, 116)]
+        assert [cue[start:end] for start, end in tors.chunk_hierarchical(cue, 60)] == [
+            "Thanks. ",
+            "We briefed the U.S. team on the numbers yesterday, and they ",
+            "asked for a follow-up meeting. The budget holds.",
+        ]
+
+
+class TestDocumentsTranscriptExamples:
+    """docs/documents.md's WebVTT and SRT worked examples and docs/api.md's
+    transcript structure, conversion, and sniff examples, re-derived against
+    the built extension."""
+
+    def test_documents_worked_vtt_example(self) -> None:
+        import tors.documents
+
+        vtt = (
+            b"WEBVTT Kind: captions\nLanguage: en-US\n\n"
+            b"NOTE\nWeekly sync summary\n\n"
+            b"00:00:01.000 --> 00:00:02.000\n<v Alice>Hello &amp; welcome</v>\n\n"
+            b"00:00:03.000 --> 00:00:04.000\n<v Alice>Hi <v Bob>there</v></v>"
+        )
+        report = tors.documents.document_structure(data=vtt)
+        assert report.format == "vtt"
+        structure = report.payload
+        assert isinstance(structure, tors.documents.VttStructure)
+        assert structure.header == "Kind: captions\nLanguage: en-US"
+        assert structure.notes == ["Weekly sync summary"]
+        first, second = structure.cues
+        assert (first.index, first.start_ms, first.end_ms, first.speakers, first.text) == (
+            0,
+            1000,
+            2000,
+            ["Alice"],
+            "Hello & welcome",
+        )
+        assert first.speaker == "Alice"
+        assert (second.speakers, second.speaker, second.text) == (
+            ["Alice", "Bob"],
+            None,
+            "Hi there",
+        )
+        assert tors.documents.to_markdown(data=vtt) == (
+            tors.documents.Format.VTT,
+            "**Alice:** Hello & welcome\n\nHi there",
+        )
+        assert tors.documents.to_text(data=vtt) == (
+            tors.documents.Format.VTT,
+            "Alice: Hello & welcome\n\nHi there",
+        )
+
+    def test_documents_worked_srt_example(self) -> None:
+        import tors.documents
+
+        srt = (
+            b"1\n00:00:01,000 --> 00:00:02,000\n"
+            b"Fish &amp; Chips <b>bold</b> & raw\n\n"
+            b"2\n00:00:03,000 --> 00:00:04,000\n"
+            b"{\\an8}Top line<br>second line"
+        )
+        report = tors.documents.document_structure(data=srt)
+        assert report.format == "srt"
+        structure = report.payload
+        assert isinstance(structure, tors.documents.VttStructure)
+        assert structure.header is None
+        assert structure.notes == []
+        assert [
+            (cue.index, cue.cue_id, cue.start_ms, cue.end_ms, cue.speakers, cue.text)
+            for cue in structure.cues
+        ] == [
+            (0, "1", 1000, 2000, [], "Fish &amp; Chips bold & raw"),
+            (1, "2", 3000, 4000, [], "Top line\nsecond line"),
+        ]
+        assert tors.documents.to_text(data=srt) == (
+            tors.documents.Format.SRT,
+            "Fish &amp; Chips bold & raw\n\nTop line\nsecond line",
+        )
+
+    def test_api_document_structure_transcript_examples(self) -> None:
+        import tors.documents
+
+        transcript = (
+            b"WEBVTT Kind: captions\nLanguage: en-US\n\n"
+            b"00:00:01.000 --> 00:00:02.000\n<v Alice>Hello &amp; welcome</v>\n"
+        )
+        report = tors.documents.document_structure(data=transcript)
+        assert report.format == "vtt"
+        payload = report.payload
+        assert isinstance(payload, tors.documents.VttStructure)
+        assert payload.header == "Kind: captions\nLanguage: en-US"
+        cue = payload.cues[0]
+        assert (cue.start_ms, cue.end_ms, cue.speakers, cue.speaker, cue.text) == (
+            1000,
+            2000,
+            ["Alice"],
+            "Alice",
+            "Hello & welcome",
+        )
+        assert tors.documents.to_markdown(data=transcript) == (
+            tors.documents.Format.VTT,
+            "**Alice:** Hello & welcome",
+        )
+
+        srt = b"1\n00:00:01,000 --> 00:00:02,000\nFish &amp; Chips <b>bold</b>\n"
+        assert tors.documents.to_text(data=srt) == (
+            tors.documents.Format.SRT,
+            "Fish &amp; Chips bold",
+        )
+
+    def test_api_sniff_transcript_examples(self) -> None:
+        import tors.documents
+
+        assert tors.documents.sniff(b"WEBVTT\n\n...") is tors.documents.Format.VTT
+        assert (
+            tors.documents.sniff(b"1\n00:00:01,000 --> 00:00:02,000\nHi\n")
+            is tors.documents.Format.SRT
+        )
 
 
 class TestRandomGenerationExamples:
