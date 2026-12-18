@@ -15,6 +15,7 @@
 //! codepoint coordinates the Python view exposes.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 
 /// The largest trimmed candidate line the detector considers, in Unicode
@@ -22,6 +23,12 @@ use std::fmt;
 /// header or footer, and bounding them keeps per-candidate normalisation
 /// small.
 const MAX_CANDIDATE_SCALARS: usize = 256;
+
+/// The inclusive maximum number of non-empty lines inspected at either edge.
+const MAX_LINE_SLOTS: usize = 16;
+
+/// The inclusive minimum supporting page count for detection.
+const MIN_PAGES_FLOOR: usize = 2;
 
 /// Which physical edge of the page a furniture line or pattern belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -105,21 +112,30 @@ impl FurnitureEvidence {
 /// Caller-tuned detection knobs. `Default` is the documented Python default:
 /// three header lines, three footer lines, at least three non-empty pages,
 /// and a 0.5 coverage ratio.
+///
+/// Supported domain: `header_lines` and `footer_lines` in `0..=16`,
+/// `min_pages >= 2`, and finite `min_ratio` in `(0.0, 1.0]`. Out-of-domain
+/// line counts clamp to `16`, `min_pages` below `2` clamps to `2`, and a
+/// non-finite or out-of-range `min_ratio` yields an empty report with
+/// accurate page counts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct FurnitureOptions {
-    /// Maximum non-empty lines considered from the top edge of each page.
-    /// Zero disables header detection.
+    /// Maximum non-empty lines considered from the top edge of each page
+    /// (`0..=16`; values above `16` are clamped to `16`, and `0` disables
+    /// header detection).
     pub header_lines: usize,
-    /// Maximum non-empty lines considered from the bottom edge of each page.
-    /// Zero disables footer detection.
+    /// Maximum non-empty lines considered from the bottom edge of each page
+    /// (`0..=16`; values above `16` are clamped to `16`, and `0` disables
+    /// footer detection).
     pub footer_lines: usize,
     /// Minimum number of non-empty pages in the document and in a supporting
-    /// evidence lane.
+    /// evidence lane (`>= 2`; smaller values are clamped to `2`).
     pub min_pages: usize,
-    /// Minimum document-wide quorum coverage. Parity quorums floor their
-    /// lane coverage at `max(min_ratio, 0.60)`; run evidence has its own
-    /// thresholds, and post-peel coverage is not revalidated against this.
+    /// Minimum document-wide quorum coverage (finite float in `(0.0, 1.0]`).
+    /// Parity quorums floor their lane coverage at `max(min_ratio, 0.60)`;
+    /// run evidence has its own thresholds, and post-peel coverage is not
+    /// revalidated against this.
     pub min_ratio: f64,
 }
 
@@ -165,9 +181,10 @@ impl FurnitureOptions {
     }
 }
 
-/// One detected running pattern. `pages` and `coverage` reflect the surviving
-/// matches after edge peeling, while `sample` is the first observed trimmed
-/// original line for the cluster.
+/// One detected running pattern. `parity` and `evidence` reflect pre-peel
+/// qualification while `pages` and `coverage` are recomputed from the
+/// surviving matches after edge peeling, and `sample` is the first observed
+/// trimmed original line for the cluster.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct FurniturePattern {
@@ -216,18 +233,21 @@ pub struct FurnitureLine {
 }
 
 /// The complete detection report for one document.
+///
+/// Fields are private so `lines` and its retained per-line expectations stay
+/// aligned by construction.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct FurnitureReport {
     /// Number of physical pages examined.
-    pub page_count: usize,
+    page_count: usize,
     /// Number of pages with at least one non-blank line. Coverage uses this
     /// denominator while physical page indices and parity stay unchanged.
-    pub non_empty_page_count: usize,
+    non_empty_page_count: usize,
     /// Qualified patterns in deterministic first-seen order.
-    pub patterns: Vec<FurniturePattern>,
+    patterns: Vec<FurniturePattern>,
     /// Surviving matched lines in ascending `(page_index, line_index)` order.
-    pub lines: Vec<FurnitureLine>,
+    lines: Vec<FurnitureLine>,
     /// Exact content and terminator expected for each entry in `lines`,
     /// retained for fail-closed stripping without exposing it in the public
     /// line shape.
@@ -235,6 +255,37 @@ pub struct FurnitureReport {
 }
 
 impl FurnitureReport {
+    fn empty(page_count: usize, non_empty_page_count: usize) -> Self {
+        Self {
+            page_count,
+            non_empty_page_count,
+            patterns: Vec::new(),
+            lines: Vec::new(),
+            expected_lines: Vec::new(),
+        }
+    }
+
+    /// Number of physical pages examined.
+    pub fn page_count(&self) -> usize {
+        self.page_count
+    }
+
+    /// Number of pages with at least one non-blank line. Coverage uses this
+    /// denominator while physical page indices and parity stay unchanged.
+    pub fn non_empty_page_count(&self) -> usize {
+        self.non_empty_page_count
+    }
+
+    /// Qualified patterns in deterministic first-seen order.
+    pub fn patterns(&self) -> &[FurniturePattern] {
+        &self.patterns
+    }
+
+    /// Surviving matched lines in ascending `(page_index, line_index)` order.
+    pub fn lines(&self) -> &[FurnitureLine] {
+        &self.lines
+    }
+
     /// The exact detected line content for the line at `line_position` in
     /// [`FurnitureReport::lines`], excluding its terminator. Returns `None`
     /// when the position is out of range.
@@ -256,6 +307,31 @@ impl FurnitureReport {
             })
     }
 
+    /// Iterate over every matched line paired with its retained content and
+    /// terminator expectation, in ascending `(page_index, line_index)` order.
+    pub fn line_expectations(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (FurnitureLine, FurnitureLineExpectation<'_>)> {
+        debug_assert_eq!(self.lines.len(), self.expected_lines.len());
+        self.lines
+            .iter()
+            .copied()
+            .zip(
+                self.expected_lines
+                    .iter()
+                    .map(|expected| FurnitureLineExpectation {
+                        content: expected.text.as_str(),
+                        terminator: expected.terminator,
+                    }),
+            )
+    }
+
+    /// Consume the report and return its qualified patterns in deterministic
+    /// first-seen order.
+    pub fn into_patterns(self) -> Vec<FurniturePattern> {
+        self.patterns
+    }
+
     /// Verify the supplied pages against this report and remove every matched
     /// physical line in `band`, including its original line terminator.
     pub fn strip(
@@ -263,22 +339,8 @@ impl FurnitureReport {
         pages: &[&str],
         band: FurnitureStripBand,
     ) -> Result<FurnitureStripResult, FurnitureError> {
-        strip_with_expected(
-            self.page_count,
-            self.lines
-                .iter()
-                .copied()
-                .zip(
-                    self.expected_lines
-                        .iter()
-                        .map(|expected| FurnitureLineExpectation {
-                            content: expected.text.as_str(),
-                            terminator: expected.terminator,
-                        }),
-                ),
-            pages,
-            band,
-        )
+        debug_assert_eq!(self.lines.len(), self.expected_lines.len());
+        strip_with_expected(self.page_count, self.line_expectations(), pages, band)
     }
 }
 
@@ -721,11 +783,37 @@ fn pagination_number_positions(tokens: &[NormalizedToken]) -> Option<Vec<usize>>
     }
 }
 
+fn is_currency_or_percent(c: char) -> bool {
+    matches!(
+        c,
+        '$' | '\u{FF04}' | '€' | '£' | '\u{FFE1}' | '¥' | '\u{FFE5}' | '%' | '\u{FF05}'
+    )
+}
+
+fn is_decimal_or_group_sep(c: char) -> bool {
+    matches!(c, '.' | ',' | '\u{FF0E}' | '\u{FF0C}')
+}
+
+fn is_outline_bullet_or_dash(c: char) -> bool {
+    matches!(
+        c,
+        '-' | '\u{FF0D}'
+            | '*'
+            | '\u{2022}'
+            | '\u{2023}'
+            | '\u{25E6}'
+            | '\u{25AA}'
+            | '\u{25AB}'
+            | '\u{00B7}'
+            | '\u{30FB}'
+    )
+}
+
 fn has_decimal_or_grouped_amount(exact: &str) -> bool {
     let mut previous: Option<char> = None;
     let mut chars = exact.chars().peekable();
     while let Some(c) = chars.next() {
-        if (c == '.' || c == ',')
+        if is_decimal_or_group_sep(c)
             && let (Some(prev), Some(&next)) = (previous, chars.peek())
             && decimal_digit_value(prev).is_some()
             && decimal_digit_value(next).is_some()
@@ -739,6 +827,12 @@ fn has_decimal_or_grouped_amount(exact: &str) -> bool {
 
 fn has_outline_prefix(exact: &str) -> bool {
     let mut chars = exact.chars().peekable();
+    if chars.peek().is_some_and(|&c| is_outline_bullet_or_dash(c)) {
+        chars.next();
+        while chars.peek().is_some_and(|&c| c.is_whitespace()) {
+            chars.next();
+        }
+    }
     match chars.peek() {
         Some(&c) if decimal_digit_value(c).is_some() => {}
         _ => return false,
@@ -750,7 +844,7 @@ fn has_outline_prefix(exact: &str) -> bool {
             break;
         }
     }
-    matches!(chars.next(), Some('.') | Some(')'))
+    matches!(chars.next(), Some('.' | ')' | '\u{FF0E}' | '\u{FF09}'))
 }
 
 const HEADING_KEYWORDS: &[&str] = &[
@@ -802,10 +896,7 @@ fn has_heading_keyword(tokens: &[NormalizedToken]) -> bool {
 }
 
 fn numeric_template(tokens: &[NormalizedToken], exact: &str) -> Option<NumericTemplate> {
-    if exact
-        .chars()
-        .any(|c| matches!(c, '$' | '€' | '£' | '¥' | '%'))
-    {
+    if exact.chars().any(is_currency_or_percent) {
         return None;
     }
     if has_decimal_or_grouped_amount(exact) || has_outline_prefix(exact) {
@@ -877,28 +968,67 @@ struct Occurrence {
     values: Vec<Option<u64>>,
 }
 
-struct Cluster {
+enum FirstValues {
+    Empty,
+    One(u64),
+    Boxed(Box<[Option<u64>]>),
+}
+
+impl FirstValues {
+    fn from_vec(values: Vec<Option<u64>>) -> Self {
+        match values.as_slice() {
+            [] => Self::Empty,
+            [Some(value)] => Self::One(*value),
+            _ => Self::Boxed(values.into_boxed_slice()),
+        }
+    }
+
+    fn into_vec(self) -> Vec<Option<u64>> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(value) => vec![Some(value)],
+            Self::Boxed(values) => values.into_vec(),
+        }
+    }
+}
+
+enum InternedCluster<'a> {
+    Pending {
+        first_seen_seq: usize,
+        first_page: usize,
+        sample: &'a str,
+        first_values: FirstValues,
+    },
+    Promoted(usize),
+}
+
+struct Cluster<'a> {
+    first_seen_seq: usize,
     band: FurnitureBand,
     slot: usize,
     fingerprint: FurnitureFingerprint,
     template: String,
-    sample: String,
+    sample: &'a str,
     occurrences: Vec<Occurrence>,
 }
 
-struct DiscoveryState {
-    /// Interning map only: output order always comes from `clusters`.
-    interner: HashMap<ClusterKey, usize>,
-    clusters: Vec<Cluster>,
+struct DiscoveryState<'a> {
+    /// Interning map only: output order always comes from `first_seen_seq`.
+    interner: HashMap<ClusterKey, InternedCluster<'a>>,
+    clusters: Vec<Cluster<'a>>,
     candidate_counts: [Vec<usize>; 2],
+    exact_cluster_counts: [Vec<usize>; 2],
+    next_seq: usize,
 }
 
-impl DiscoveryState {
+impl<'a> DiscoveryState<'a> {
     fn new(header_lines: usize, footer_lines: usize) -> Self {
         Self {
             interner: HashMap::new(),
             clusters: Vec::new(),
             candidate_counts: [vec![0; header_lines], vec![0; footer_lines]],
+            exact_cluster_counts: [vec![0; header_lines], vec![0; footer_lines]],
+            next_seq: 0,
         }
     }
 
@@ -908,7 +1038,7 @@ impl DiscoveryState {
         slot: usize,
         fingerprint: FurnitureFingerprint,
         template: String,
-        sample: &str,
+        sample: &'a str,
         occurrence: Occurrence,
     ) {
         let key = ClusterKey {
@@ -917,34 +1047,72 @@ impl DiscoveryState {
             fingerprint,
             template,
         };
-        let index = if let Some(&index) = self.interner.get(&key) {
-            index
-        } else {
-            let index = self.clusters.len();
-            self.clusters.push(Cluster {
-                band,
-                slot,
-                fingerprint,
-                template: key.template.clone(),
-                sample: sample.to_string(),
-                occurrences: Vec::new(),
-            });
-            self.interner.insert(key, index);
-            index
-        };
-        let cluster = &mut self.clusters[index];
-        if cluster
-            .occurrences
-            .last()
-            .is_none_or(|last| last.page_index != occurrence.page_index)
-        {
-            cluster.occurrences.push(occurrence);
+        match self.interner.entry(key) {
+            Entry::Vacant(entry) => {
+                if fingerprint == FurnitureFingerprint::Exact
+                    && let Some(count) = self.exact_cluster_counts[band.index()].get_mut(slot)
+                {
+                    *count += 1;
+                }
+                let first_seen_seq = self.next_seq;
+                self.next_seq += 1;
+                entry.insert(InternedCluster::Pending {
+                    first_seen_seq,
+                    first_page: occurrence.page_index,
+                    sample,
+                    first_values: FirstValues::from_vec(occurrence.values),
+                });
+            }
+            Entry::Occupied(mut entry) => match entry.get_mut() {
+                InternedCluster::Pending { first_page, .. } => {
+                    if *first_page == occurrence.page_index {
+                        return;
+                    }
+                    let template = entry.key().template.clone();
+                    let index = self.clusters.len();
+                    let previous = entry.insert(InternedCluster::Promoted(index));
+                    let InternedCluster::Pending {
+                        first_seen_seq,
+                        first_page,
+                        sample,
+                        first_values,
+                    } = previous
+                    else {
+                        unreachable!("occupied pending entry just matched Pending");
+                    };
+                    self.clusters.push(Cluster {
+                        first_seen_seq,
+                        band,
+                        slot,
+                        fingerprint,
+                        template,
+                        sample,
+                        occurrences: vec![
+                            Occurrence {
+                                page_index: first_page,
+                                values: first_values.into_vec(),
+                            },
+                            occurrence,
+                        ],
+                    });
+                }
+                InternedCluster::Promoted(index) => {
+                    let cluster = &mut self.clusters[*index];
+                    if cluster
+                        .occurrences
+                        .last()
+                        .is_none_or(|last| last.page_index != occurrence.page_index)
+                    {
+                        cluster.occurrences.push(occurrence);
+                    }
+                }
+            },
         }
     }
 
     fn register_candidate(
         &mut self,
-        line: &PhysicalLine<'_>,
+        line: &PhysicalLine<'a>,
         band: FurnitureBand,
         slot: usize,
         page_index: usize,
@@ -1044,7 +1212,7 @@ fn numeric_pair_valid(previous: &Occurrence, current: &Occurrence, tracked: usiz
 /// Find a single page-tracking numeric slot for a numeric-template cluster,
 /// retain every run of at least `min_pages`, and return the union of those
 /// run pages in ascending physical order.
-fn numeric_run_pages(cluster: &Cluster, min_pages: usize) -> Option<Vec<usize>> {
+fn numeric_run_pages(cluster: &Cluster<'_>, min_pages: usize) -> Option<Vec<usize>> {
     let occurrences = &cluster.occurrences;
     let slot_count = occurrences.first()?.values.len();
     if slot_count == 0 {
@@ -1137,7 +1305,7 @@ fn longest_contiguous_run(support_pages: &[usize], positions: &[Option<usize>]) 
 }
 
 fn evaluate_evidence(
-    cluster: &Cluster,
+    cluster: &Cluster<'_>,
     support_pages: &[usize],
     context: &EvidenceContext,
 ) -> Option<(FurnitureParity, FurnitureEvidence)> {
@@ -1219,6 +1387,12 @@ fn evaluate_evidence(
 struct SlotPatternLookup {
     exact: HashMap<String, usize>,
     numeric: HashMap<String, usize>,
+}
+
+impl SlotPatternLookup {
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.numeric.is_empty()
+    }
 }
 
 fn pattern_better(candidate: usize, incumbent: usize, patterns: &[FurniturePattern]) -> bool {
@@ -1317,7 +1491,18 @@ fn choose_slot_pattern(
 /// Detect cross-page running header and footer patterns over a document's
 /// physical pages and return the deterministic report.
 pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> FurnitureReport {
-    let mut discovery = DiscoveryState::new(options.header_lines, options.footer_lines);
+    let header_lines = options.header_lines.min(MAX_LINE_SLOTS);
+    let footer_lines = options.footer_lines.min(MAX_LINE_SLOTS);
+    let min_pages = options.min_pages.max(MIN_PAGES_FLOOR);
+    let invalid_ratio =
+        !options.min_ratio.is_finite() || options.min_ratio <= 0.0 || options.min_ratio > 1.0;
+
+    if invalid_ratio || (header_lines == 0 && footer_lines == 0) || pages.len() < min_pages {
+        let non_empty_page_count = pages.iter().filter(|&&page| !is_blank_line(page)).count();
+        return FurnitureReport::empty(pages.len(), non_empty_page_count);
+    }
+
+    let mut discovery = DiscoveryState::new(header_lines, footer_lines);
 
     let mut non_empty_page_count = 0usize;
     let mut non_empty_pages = Vec::new();
@@ -1334,11 +1519,8 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
         non_empty_page_count += 1;
         non_empty_pages.push(page_index);
 
-        let (head_count, tail_count) = discovery_split(
-            non_empty_lines.len(),
-            options.header_lines,
-            options.footer_lines,
-        );
+        let (head_count, tail_count) =
+            discovery_split(non_empty_lines.len(), header_lines, footer_lines);
         for (slot, line) in non_empty_lines[..head_count].iter().enumerate() {
             discovery.register_candidate(line, FurnitureBand::Header, slot, page_index);
         }
@@ -1349,48 +1531,30 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
         }
     }
 
-    if non_empty_page_count < options.min_pages {
-        return FurnitureReport {
-            page_count: pages.len(),
-            non_empty_page_count,
-            patterns: Vec::new(),
-            lines: Vec::new(),
-            expected_lines: Vec::new(),
-        };
+    if non_empty_page_count < min_pages {
+        return FurnitureReport::empty(pages.len(), non_empty_page_count);
     }
 
     let DiscoveryState {
-        clusters,
+        mut clusters,
         candidate_counts,
+        exact_cluster_counts,
         ..
     } = discovery;
 
-    let mut exact_cluster_counts = [
-        vec![0usize; options.header_lines],
-        vec![0usize; options.footer_lines],
-    ];
-    for cluster in &clusters {
-        if cluster.fingerprint == FurnitureFingerprint::Exact
-            && let Some(count) = exact_cluster_counts[cluster.band.index()].get_mut(cluster.slot)
-        {
-            *count += 1;
-        }
-    }
+    clusters.sort_unstable_by_key(|cluster| cluster.first_seen_seq);
 
     let mut non_empty_positions = vec![None; pages.len()];
     let mut parity_positions = [vec![None; pages.len()], vec![None; pages.len()]];
     let mut parity_denominators = [0usize; 2];
-    for (position, &page_index) in non_empty_pages.iter().enumerate() {
+    for (position, page_index) in non_empty_pages.into_iter().enumerate() {
         non_empty_positions[page_index] = Some(position);
         let parity_index = if page_index % 2 == 0 { 0 } else { 1 };
         parity_positions[parity_index][page_index] = Some(parity_denominators[parity_index]);
         parity_denominators[parity_index] += 1;
     }
 
-    let mut tvs = [
-        vec![0.0f64; options.header_lines],
-        vec![0.0f64; options.footer_lines],
-    ];
+    let mut tvs = [vec![0.0f64; header_lines], vec![0.0f64; footer_lines]];
     for band_index in 0..2 {
         for slot in 0..tvs[band_index].len() {
             let total = candidate_counts[band_index][slot];
@@ -1403,7 +1567,7 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
 
     let evidence_context = EvidenceContext {
         non_empty_page_count,
-        min_pages: options.min_pages,
+        min_pages,
         min_ratio: options.min_ratio,
         non_empty_positions,
         parity_positions,
@@ -1412,7 +1576,7 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
     };
 
     let mut patterns: Vec<FurniturePattern> = Vec::new();
-    for cluster in &clusters {
+    for cluster in clusters {
         let support_pages = if cluster.fingerprint == FurnitureFingerprint::Exact {
             cluster
                 .occurrences
@@ -1420,16 +1584,16 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
                 .map(|occurrence| occurrence.page_index)
                 .collect()
         } else {
-            let Some(pages) = numeric_run_pages(cluster, options.min_pages) else {
+            let Some(pages) = numeric_run_pages(&cluster, min_pages) else {
                 continue;
             };
             pages
         };
-        if support_pages.len() < options.min_pages {
+        if support_pages.len() < min_pages {
             continue;
         }
         let Some((parity, evidence)) =
-            evaluate_evidence(cluster, &support_pages, &evidence_context)
+            evaluate_evidence(&cluster, &support_pages, &evidence_context)
         else {
             continue;
         };
@@ -1438,30 +1602,25 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
             band: cluster.band,
             slot: cluster.slot,
             fingerprint: cluster.fingerprint,
-            template: cluster.template.clone(),
-            sample: cluster.sample.clone(),
+            template: cluster.template,
+            sample: cluster.sample.to_string(),
             pages: support_pages,
             coverage,
             parity,
             evidence,
         });
     }
+    drop(evidence_context);
 
     if patterns.is_empty() {
-        return FurnitureReport {
-            page_count: pages.len(),
-            non_empty_page_count,
-            patterns: Vec::new(),
-            lines: Vec::new(),
-            expected_lines: Vec::new(),
-        };
+        return FurnitureReport::empty(pages.len(), non_empty_page_count);
     }
 
     let mut lookup = [
-        (0..options.header_lines)
+        (0..header_lines)
             .map(|_| SlotPatternLookup::default())
             .collect::<Vec<_>>(),
-        (0..options.footer_lines)
+        (0..footer_lines)
             .map(|_| SlotPatternLookup::default())
             .collect::<Vec<_>>(),
     ];
@@ -1494,8 +1653,11 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
         let mut matches: Vec<Option<PageMatch>> = (0..lines.len()).map(|_| None).collect();
         let mut analysis_cache: HashMap<usize, Option<LineAnalysis>> = HashMap::new();
 
-        let header_slots = options.header_lines.min(non_empty_lines.len());
+        let header_slots = header_lines.min(non_empty_lines.len());
         for slot in 0..header_slots {
+            if lookup[0][slot].is_empty() {
+                continue;
+            }
             let line = non_empty_lines[slot];
             let Some(analysis) = analysis_for_line(&mut analysis_cache, line) else {
                 continue;
@@ -1513,8 +1675,11 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
             );
         }
 
-        let footer_slots = options.footer_lines.min(non_empty_lines.len());
+        let footer_slots = footer_lines.min(non_empty_lines.len());
         for slot in 0..footer_slots {
+            if lookup[1][slot].is_empty() {
+                continue;
+            }
             let line = non_empty_lines[non_empty_lines.len() - 1 - slot];
             let Some(analysis) = analysis_for_line(&mut analysis_cache, line) else {
                 continue;

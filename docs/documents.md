@@ -1746,7 +1746,9 @@ the canonical `template`, the first observed `sample`, the matched `pages`
 (after edge peeling), the `coverage` fraction of non-empty pages, the
 `parity` scope (`"all"`, `"odd"`, or `"even"`; parity is 1-based, so odd
 means human pages 1, 3, 5 and even means 2, 4, 6), and the `evidence` lane
-(`"quorum"` or `"run"`) that qualified it. Each `FurnitureLine` carries
+(`"quorum"` or `"run"`) that qualified it. `parity` and `evidence` reflect
+pre-peel qualification, while `pages` and `coverage` are recomputed from
+the matches surviving edge peeling. Each `FurnitureLine` carries
 `page_index`, `line_index` (physical, blank lines included), `band`, the
 half-open codepoint span `start`/`end` into that page string, and the
 `pattern_index` of the pattern it belongs to.

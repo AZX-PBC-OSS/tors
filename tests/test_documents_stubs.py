@@ -67,6 +67,8 @@ else:
         ColumnLayout,
         DocumentStructure,
         DocxStructure,
+        FurnitureLine,
+        FurniturePattern,
         HtmlStructure,
         ImageBox,
         MsgStructure,
@@ -74,6 +76,7 @@ else:
         OdsStructure,
         OdtStructure,
         PageClassification,
+        PageFurniture,
         PageLayout,
         PageTables,
         PdfClassification,
@@ -84,6 +87,7 @@ else:
         TextSpan,
         Word,
         XlsxStructure,
+        detect_page_furniture,
         document_structure,
         page_geometry,
         page_layout,
@@ -1128,3 +1132,96 @@ def test_pdf_classification_and_page_classification_carry_read_only_fields() -> 
         getattr(page, field)
         with pytest.raises(AttributeError):
             setattr(page, field, None)
+
+
+def test_page_furniture_classes_carry_read_only_fields_and_methods() -> None:
+    """``PageFurniture``, ``FurniturePattern``, and ``FurnitureLine`` declare
+    exact read-only property sets (no setters or writable attributes) plus
+    ``PageFurniture``'s ``page_lines`` and ``strip`` methods in both package
+    stubs, and match the live classes."""
+    property_lists = {
+        "FurniturePattern": [
+            "band",
+            "slot",
+            "fingerprint",
+            "template",
+            "sample",
+            "pages",
+            "coverage",
+            "parity",
+            "evidence",
+        ],
+        "FurnitureLine": [
+            "page_index",
+            "line_index",
+            "band",
+            "start",
+            "end",
+            "pattern_index",
+        ],
+        "PageFurniture": [
+            "page_count",
+            "non_empty_page_count",
+            "patterns",
+            "lines",
+        ],
+    }
+    method_lists = {
+        "FurniturePattern": [],
+        "FurnitureLine": [],
+        "PageFurniture": ["page_lines", "strip"],
+    }
+    live_classes = {
+        "FurniturePattern": FurniturePattern,
+        "FurnitureLine": FurnitureLine,
+        "PageFurniture": PageFurniture,
+    }
+    for stub in (_PAYLOAD_STUB, _SHIM_STUB):
+        for name, fields in property_lists.items():
+            node = _stub_class(stub, name)
+            properties: set[str] = set()
+            methods: set[str] = set()
+            setters: set[str] = set()
+            assignments: list[str] = []
+            for stmt in node.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    decorators = stmt.decorator_list
+                    if any(
+                        isinstance(dec, ast.Attribute) and dec.attr == "setter"
+                        for dec in decorators
+                    ):
+                        setters.add(stmt.name)
+                    elif any(
+                        isinstance(dec, ast.Name) and dec.id == "property" for dec in decorators
+                    ):
+                        properties.add(stmt.name)
+                    elif not stmt.name.startswith("_"):
+                        methods.add(stmt.name)
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    assignments.append(stmt.target.id)
+            assert properties == set(fields), f"{stub}: {name} property set drifted: {properties}"
+            assert methods == set(method_lists[name]), (
+                f"{stub}: {name} method set drifted: {methods}"
+            )
+            assert not setters, f"{stub}: {name} grew a setter: {setters}"
+            assert not assignments, f"{stub}: {name} has a writable attribute: {assignments}"
+
+    for name, cls in live_classes.items():
+        live_public = {n for n in vars(cls) if not n.startswith("_")}
+        expected_public = set(property_lists[name]) | set(method_lists[name])
+        assert live_public == expected_public, f"{name}: live class surface drifted: {live_public}"
+
+    report = detect_page_furniture(
+        [
+            "Running Header\nBody alpha\nPage 1\n",
+            "Running Header\nBody bravo\nPage 2\n",
+            "Running Header\nBody charlie\nPage 3\n",
+        ]
+    )
+    pattern = report.patterns[0]
+    line = report.lines[0]
+    for instance in (report, pattern, line):
+        for field in property_lists[type(instance).__name__]:
+            getattr(instance, field)
+            with pytest.raises(AttributeError):
+                setattr(instance, field, None)

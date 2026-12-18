@@ -3016,7 +3016,9 @@ def document_structure(
 class FurniturePattern:
     """One detected running header or footer pattern: the normalised template,
     the first observed line, the matched pages after edge peeling, and the
-    evidence lane that qualified it. Read-only and structurally comparable."""
+    evidence lane that qualified it. ``parity`` and ``evidence`` reflect
+    pre-peel qualification while ``pages`` and ``coverage`` are recomputed
+    after peeling. Read-only and structurally comparable."""
     @property
     def band(self) -> Literal["header", "footer"]:
         """The physical edge the pattern belongs to."""
@@ -3034,16 +3036,18 @@ class FurniturePattern:
         """The first observed trimmed original line, terminator excluded."""
     @property
     def pages(self) -> list[int]:
-        """The zero-based matched pages after peeling, ascending and unique."""
+        """The zero-based matched pages after peeling, ascending and unique.
+        Returns a fresh list on each access; bind once before looping."""
     @property
     def coverage(self) -> float:
         """The fraction of non-empty pages the pattern covers after peeling."""
     @property
     def parity(self) -> Literal["all", "odd", "even"]:
-        """The page-parity scope that supported the pattern."""
+        """The page-parity scope that supported the pattern during pre-peel
+        qualification."""
     @property
     def evidence(self) -> Literal["quorum", "run"]:
-        """The evidence lane that qualified the pattern."""
+        """The evidence lane that qualified the pattern before edge peeling."""
 
 class FurnitureLine:
     """One matched physical line in a page string. Offsets are half-open Python
@@ -3078,10 +3082,13 @@ class PageFurniture:
         """The number of pages with at least one non-empty line."""
     @property
     def patterns(self) -> list[FurniturePattern]:
-        """The qualified patterns in deterministic first-seen order."""
+        """The qualified patterns in deterministic first-seen order. Returns a
+        fresh list on each access; bind once before looping."""
     @property
     def lines(self) -> list[FurnitureLine]:
-        """The matched lines in ascending page and line index order."""
+        """The matched lines in ascending page and line index order. Returns a
+        fresh list on each access; bind once before looping, or use
+        ``page_lines(page_index)`` for per-page lookups."""
     def page_lines(self, page_index: int) -> list[FurnitureLine]:
         """The matched lines on one page; `IndexError` when out of range."""
     def strip(

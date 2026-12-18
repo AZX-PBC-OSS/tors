@@ -57,6 +57,10 @@
 //!   reader, the html
 //!   node surface, the msg MAPI metadata surface; the
 //!   refused rows answer the format-level table's own ValueError)
+//! - `detect_page_furniture`: the cross-page running-header and footer
+//!   detector over per-page strings you already hold, returning a frozen
+//!   `Arc`-backed `PageFurniture` report with per-page line lookup and exact
+//!   fail-closed `strip`
 //!
 //! GIL model (the crate-wide discipline, applied per function): the
 //! argument borrow of the path string plus argument validation happen
@@ -67,8 +71,12 @@
 //! either — and the exception mapping and return marshalling happen
 //! after the GIL is reacquired. Nothing raises from inside the detached
 //! region. The residue classes are `pdf_extract`'s (documented on it) for
-//! every function here: the O(output) string marshalling, plus
-//! `to_markdown`/`to_text`'s two-string tuple.
+//! string-returning calls (the O(output) string marshalling, plus
+//! `to_markdown`/`to_text`'s two-string tuple), while `Arc`-backed native
+//! reports such as `document_structure` and `detect_page_furniture` wrap
+//! their shared payload in O(1) under the GIL and `PageFurniture.strip`
+//! allocates new Python strings only for modified pages while returning
+//! untouched page `str` objects by identity.
 
 use std::borrow::Cow;
 use std::path::PathBuf;

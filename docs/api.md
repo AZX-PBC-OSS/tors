@@ -14851,11 +14851,25 @@ outside; 0 disables that band). `min_pages=` is the minimum non-empty page
 count the document and each supporting evidence lane must carry (2 or
 more; the default 3 emits no patterns for a two-page document). For the
 document-wide quorum, `min_ratio=` is the minimum fraction of non-empty
-pages a candidate must cover (a finite float in (0.0, 1.0]). Parity and
-run evidence carry their own thresholds, but the parity quorum floors its
-lane coverage at `max(min_ratio, 0.60)`, so raising `min_ratio` past 0.60
-also tightens parity detection; the report recomputes coverage after
-peeling.
+pages a candidate must cover (a finite float in (0.0, 1.0]). A parity
+quorum requires at least `min_pages` matches in one 1-based parity lane,
+at least 85% of the cluster's support in that lane, and lane coverage of
+at least `max(min_ratio, 0.60)`. Run evidence applies only when the slot's
+textual variability score (distinct exact fingerprints divided by total
+candidate occurrences) is strictly below 0.50, requiring a contiguous
+non-empty-page run of at least `max(min_pages, 4)` pages overall or
+`max(min_pages, 3)` pages within one parity lane.
+
+**Candidate rules**: trimmed candidate lines must contain at least one
+alphanumeric character (punctuation-only dividers are skipped) and be at
+most 256 Unicode scalars long. On the numeric track, canonical
+case-uniform Roman numerals collapse only in standalone folios (such as
+`iv` or `- iv -`) or explicit pagination cues (such as `page iv`, `p. iv`,
+or `iv of x`). Lines containing currency or percent signs (ASCII or
+fullwidth), decimal or comma-grouped numbers (including dotted section
+folios such as `Page 4.1`), numeric outline prefixes (including bullet- or
+dash-prefixed forms), or single-number heading labels (such as
+`Chapter 1`) are excluded from numeric-template clustering.
 
 **Errors**: a bare `str`, `bytes`, or `bytearray` for `pages` is a
 `TypeError` (`pages must be a sequence of str, not a bare str`), as is a
@@ -14910,9 +14924,12 @@ The frozen, structurally comparable report
 - `non_empty_page_count: int`: the number of pages with at least one
   non-empty line (the denominator `coverage` is measured against).
 - `patterns: list[FurniturePattern]`: the qualified patterns in
-  deterministic first-seen order.
+  deterministic first-seen order. Returns a fresh list on each access;
+  bind once before looping.
 - `lines: list[FurnitureLine]`: every matched physical line, in ascending
-  page and line index order.
+  page and line index order. Returns a fresh list on each access; bind
+  once before looping, or use `page_lines(page_index)` for per-page
+  lookups.
 - `page_lines(page_index: int) -> list[FurnitureLine]`: the matched lines
   on one page (`IndexError` out of range; `page_index must be in 0..N, got
   V`).
@@ -14930,7 +14947,9 @@ The frozen, structurally comparable report
 ## `tors.documents.FurniturePattern`
 
 One detected running header or footer pattern; `==` is structural (the
-nine fields). Attributes:
+nine fields). `parity` and `evidence` reflect pre-peel qualification,
+while `pages` and `coverage` are recomputed from the matches surviving
+edge peeling. Attributes:
 
 - `band: Literal["header", "footer"]`: the physical edge the pattern
   belongs to.
@@ -14942,14 +14961,15 @@ nine fields). Attributes:
 - `sample: str`: the first observed trimmed original line, terminator
   excluded.
 - `pages: list[int]`: the zero-based matched pages after peeling,
-  ascending and unique.
+  ascending and unique. Returns a fresh list on each access; bind once
+  before looping.
 - `coverage: float`: the fraction of non-empty pages the pattern covers
   after peeling.
 - `parity: Literal["all", "odd", "even"]`: the 1-based human-page parity
-  scope that supported the pattern: `"odd"` maps to indices `0, 2, 4, ...`,
-  and `"even"` to indices `1, 3, 5, ...`.
+  scope that supported the pattern during pre-peel qualification: `"odd"`
+  maps to indices `0, 2, 4, ...`, and `"even"` to indices `1, 3, 5, ...`.
 - `evidence: Literal["quorum", "run"]`: the evidence lane that qualified
-  it.
+  the pattern before edge peeling.
 
 ## `tors.documents.FurnitureLine`
 

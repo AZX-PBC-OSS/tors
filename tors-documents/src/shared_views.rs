@@ -764,32 +764,30 @@ pub(crate) struct SharedPageFurniture {
 }
 
 impl From<documents_impl::FurnitureReport> for SharedPageFurniture {
-    fn from(mut report: documents_impl::FurnitureReport) -> Self {
-        let line_count = report.lines.len();
+    fn from(report: documents_impl::FurnitureReport) -> Self {
+        let page_count = report.page_count();
+        let non_empty_page_count = report.non_empty_page_count();
+        let line_expectations = report.line_expectations();
+        let line_count = line_expectations.len();
+        let mut lines = Vec::with_capacity(line_count);
         let mut expected_lines = Vec::with_capacity(line_count);
         let mut terminators = Vec::with_capacity(line_count);
-        for position in 0..line_count {
-            let expected = report
-                .expected_line(position)
-                .expect("a furniture report retains one expectation per matched line");
+        for (line, expected) in line_expectations {
+            lines.push(Arc::new(SharedFurnitureLine { line }));
             expected_lines.push(Arc::<str>::from(expected.content));
             terminators.push(expected.terminator);
         }
         let patterns = shared_leaves(
-            std::mem::take(&mut report.patterns)
+            report
+                .into_patterns()
                 .into_iter()
                 .map(SharedFurniturePattern::from),
         );
-        let lines = shared_leaves(
-            std::mem::take(&mut report.lines)
-                .into_iter()
-                .map(|line| SharedFurnitureLine { line }),
-        );
         Self {
-            page_count: report.page_count,
-            non_empty_page_count: report.non_empty_page_count,
+            page_count,
+            non_empty_page_count,
             patterns,
-            lines,
+            lines: lines.into(),
             expected_lines: expected_lines.into(),
             terminators: terminators.into(),
         }
@@ -802,6 +800,8 @@ impl SharedPageFurniture {
         pages: &[&str],
         band: documents_impl::FurnitureStripBand,
     ) -> Result<documents_impl::FurnitureStripResult, documents_impl::FurnitureError> {
+        debug_assert_eq!(self.lines.len(), self.expected_lines.len());
+        debug_assert_eq!(self.lines.len(), self.terminators.len());
         documents_impl::strip_with_expected(
             self.page_count,
             self.lines.iter().map(|line| line.line).zip(
@@ -2102,7 +2102,7 @@ mod tests {
         let report = furniture_report();
         assert_field_mutations_break_equality::<_, SharedFurniturePattern>(
             "FurniturePattern",
-            report.patterns[0].clone(),
+            report.patterns()[0].clone(),
             vec![
                 ("band", |p| p.band = documents_impl::FurnitureBand::Footer),
                 ("slot", |p| p.slot = 1),
@@ -2125,7 +2125,7 @@ mod tests {
         assert_field_mutations_break_equality::<_, SharedFurnitureLine>(
             "FurnitureLine",
             SharedFurnitureLine {
-                line: report.lines[0],
+                line: report.lines()[0],
             },
             vec![
                 ("page_index", |l| l.line.page_index = 1),

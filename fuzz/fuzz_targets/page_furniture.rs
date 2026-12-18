@@ -75,21 +75,21 @@ fn check_pages(pages: &[&str]) -> FurnitureReport {
     assert_eq!(report, repeat, "detection must be deterministic: {pages:?}");
 
     assert_eq!(
-        report.page_count,
+        report.page_count(),
         pages.len(),
         "report page count must match the input"
     );
     assert!(
-        report.non_empty_page_count <= report.page_count,
+        report.non_empty_page_count() <= report.page_count(),
         "non-empty page count exceeds page count: {report:?}"
     );
 
     let boundaries: Vec<Vec<usize>> = pages.iter().map(|page| char_boundaries(page)).collect();
     let mut previous_position: Option<(usize, usize)> = None;
     let mut previous_end: Option<(usize, usize)> = None;
-    let mut pages_for_pattern: Vec<Vec<usize>> = vec![Vec::new(); report.patterns.len()];
+    let mut pages_for_pattern: Vec<Vec<usize>> = vec![Vec::new(); report.patterns().len()];
 
-    for (line_position, line) in report.lines.iter().enumerate() {
+    for (line_position, line) in report.lines().iter().enumerate() {
         assert!(
             line.page_index < pages.len(),
             "line page index out of range: {line:?}"
@@ -179,10 +179,10 @@ fn check_pages(pages: &[&str]) -> FurnitureReport {
         );
 
         assert!(
-            line.pattern_index < report.patterns.len(),
+            line.pattern_index < report.patterns().len(),
             "pattern index out of range: {line:?}"
         );
-        let pattern = &report.patterns[line.pattern_index];
+        let pattern = &report.patterns()[line.pattern_index];
         assert_eq!(
             pattern.band, line.band,
             "line and pattern bands must agree: {line:?}"
@@ -193,7 +193,7 @@ fn check_pages(pages: &[&str]) -> FurnitureReport {
         }
     }
 
-    for (pattern_index, pattern) in report.patterns.iter().enumerate() {
+    for (pattern_index, pattern) in report.patterns().iter().enumerate() {
         assert!(
             !pattern.pages.is_empty(),
             "a qualified pattern must reference at least one matched line: {pattern:?}"
@@ -214,10 +214,10 @@ fn check_pages(pages: &[&str]) -> FurnitureReport {
             "pattern pages must match the unique ascending pages of its lines: {pattern:?}"
         );
         assert!(
-            report.non_empty_page_count > 0,
+            report.non_empty_page_count() > 0,
             "a pattern requires at least one non-empty page"
         );
-        let expected_coverage = pattern.pages.len() as f64 / report.non_empty_page_count as f64;
+        let expected_coverage = pattern.pages.len() as f64 / report.non_empty_page_count() as f64;
         assert_eq!(
             pattern.coverage, expected_coverage,
             "pattern coverage must equal matched non-empty pages over non-empty pages: {pattern:?}"
@@ -247,7 +247,7 @@ fn check_committed_seed(name: &str, bytes: &[u8]) -> FurnitureReport {
     let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
     let report = check_pages(&pages);
     assert!(
-        report.page_count >= 3,
+        report.page_count() >= 3,
         "committed seed {name} lost its multi-page framing"
     );
     report
@@ -261,7 +261,7 @@ fn seed_pattern<'a>(
     template: &str,
 ) -> &'a FurniturePattern {
     report
-        .patterns
+        .patterns()
         .iter()
         .find(|pattern| {
             pattern.band == band
@@ -271,7 +271,7 @@ fn seed_pattern<'a>(
         .unwrap_or_else(|| {
             panic!(
                 "committed seed {name} missing {band:?} {fingerprint:?} pattern {template:?}: {:#?}",
-                report.patterns
+                report.patterns()
             )
         })
 }
@@ -365,11 +365,11 @@ fn verify_committed_seeds() {
         "ledger volume 2026",
     );
     assert!(
-        overflow.patterns.iter().all(|pattern| {
+        overflow.patterns().iter().all(|pattern| {
             pattern.fingerprint == FurnitureFingerprint::Exact || pattern.template != "page #"
         }),
         "overflowing folios must not form a numeric progression: {:#?}",
-        overflow.patterns
+        overflow.patterns()
     );
 
     let traps = check_committed_seed(
@@ -377,17 +377,17 @@ fn verify_committed_seeds() {
         include_bytes!("../seeds/page_furniture/financial-outline-traps.txt"),
     );
     assert!(
-        traps.patterns.is_empty(),
+        traps.patterns().is_empty(),
         "financial and outline traps produced furniture: {:#?}",
-        traps.patterns
+        traps.patterns()
     );
 
     let unicode = check_committed_seed(
         "non-bmp-unicode-and-blank-page.txt",
         include_bytes!("../seeds/page_furniture/non-bmp-unicode-and-blank-page.txt"),
     );
-    assert_eq!(unicode.page_count, 6);
-    assert_eq!(unicode.non_empty_page_count, 5);
+    assert_eq!(unicode.page_count(), 6);
+    assert_eq!(unicode.non_empty_page_count(), 5);
     seed_pattern(
         "non-bmp-unicode-and-blank-page.txt",
         &unicode,
@@ -446,7 +446,7 @@ fn reference_strip(
     let mut output = vec![None; pages.len()];
     // Group matches once instead of rescanning the full report for every page.
     let mut selected_by_page = vec![Vec::new(); pages.len()];
-    for line in &report.lines {
+    for line in report.lines() {
         if band_includes(band, line.band) {
             selected_by_page[line.page_index].push(line);
         }

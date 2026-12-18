@@ -514,6 +514,15 @@ class _FailingIndexLookup:
         raise RuntimeError("index lookup failed")
 
 
+class _AttributeErrorInIndex:
+    def __index__(self) -> int:
+        raise AttributeError("custom index failure")
+
+
+class _NonCallableIndex:
+    __index__ = 42
+
+
 class _FailingFloatConversion:
     def __float__(self) -> float:
         raise RuntimeError("float conversion failed")
@@ -623,10 +632,20 @@ def test_detect_validation_matrix_rejects_bad_pages_and_options() -> None:
 
 
 def test_protocol_conversion_exceptions_propagate() -> None:
+    pages = _strip_corpus()
+    report = detect_page_furniture(pages)
     with pytest.raises(RuntimeError, match="index lookup failed"):
-        detect_page_furniture(_strip_corpus(), min_pages=_FailingIndexLookup())
+        detect_page_furniture(pages, min_pages=_FailingIndexLookup())
+    with pytest.raises(AttributeError, match="custom index failure"):
+        detect_page_furniture(pages, min_pages=_AttributeErrorInIndex())
+    with pytest.raises(AttributeError, match="custom index failure"):
+        report.page_lines(_AttributeErrorInIndex())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="min_pages"):
+        detect_page_furniture(pages, min_pages=_NonCallableIndex())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="page_index"):
+        report.page_lines(_NonCallableIndex())  # type: ignore[arg-type]
     with pytest.raises(RuntimeError, match="float conversion failed"):
-        detect_page_furniture(_strip_corpus(), min_ratio=_FailingFloatConversion())
+        detect_page_furniture(pages, min_ratio=_FailingFloatConversion())
 
 
 def test_generic_sequence_iteration_and_page_cap() -> None:

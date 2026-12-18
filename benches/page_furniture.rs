@@ -108,26 +108,26 @@ fn bench_strip(c: &mut Criterion) {
         let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
         let report = detect_page_furniture(&pages, FurnitureOptions::default());
         assert_eq!(
-            report.patterns.len(),
+            report.patterns().len(),
             2,
             "the realistic corpus must produce exactly its header and footer patterns"
         );
         assert!(
             report
-                .patterns
+                .patterns()
                 .iter()
                 .any(|pattern| pattern.band == FurnitureBand::Header),
             "the realistic corpus lost its header workload"
         );
         assert!(
             report
-                .patterns
+                .patterns()
                 .iter()
                 .any(|pattern| pattern.band == FurnitureBand::Footer),
             "the realistic corpus lost its footer workload"
         );
         assert_eq!(
-            report.lines.len(),
+            report.lines().len(),
             page_count * 2,
             "the realistic corpus must strip one header and one footer from every page"
         );
@@ -148,7 +148,7 @@ fn bench_strip(c: &mut Criterion) {
     let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
     let report = detect_page_furniture(&pages, FurnitureOptions::default());
     assert!(
-        report.lines.is_empty(),
+        report.lines().is_empty(),
         "the all-unique corpus must not produce matched furniture lines"
     );
     group.throughput(Throughput::Bytes(total_bytes(&owned)));

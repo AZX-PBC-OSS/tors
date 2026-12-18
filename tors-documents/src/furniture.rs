@@ -35,16 +35,25 @@ fn pages_too_many() -> PyErr {
     PyValueError::new_err(PAGES_CAP_ERROR)
 }
 
-/// A strict Python index argument: `__index__` must be present, must not be a
-/// bool, and must return an int (never a bool). Missing or non-int results are
-/// `TypeError`s naming the argument; caller-raised protocol errors propagate.
+/// A strict Python index argument: `__index__` must be present, callable,
+/// must not be a bool, and must return an int (never a bool). Missing,
+/// non-callable, or non-int results are `TypeError`s naming the argument;
+/// caller-raised protocol errors propagate.
 fn extract_index<'py>(value: &Bound<'py, PyAny>, parameter: &str) -> PyResult<Bound<'py, PyInt>> {
     if value.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(format!(
             "{parameter} must be an int, not bool"
         )));
     }
-    let index = value.call_method0("__index__").map_err(|error| {
+    if value.is_exact_instance_of::<PyInt>() {
+        return value.clone().cast_into::<PyInt>().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "{parameter} must be an int, not {}",
+                type_name(value)
+            ))
+        });
+    }
+    let method = value.getattr("__index__").map_err(|error| {
         if error.is_instance_of::<PyAttributeError>(value.py()) {
             PyTypeError::new_err(format!(
                 "{parameter} must be an int, not {}",
@@ -54,7 +63,14 @@ fn extract_index<'py>(value: &Bound<'py, PyAny>, parameter: &str) -> PyResult<Bo
             error
         }
     })?;
-    if index.is_instance_of::<PyBool>() || index.cast::<PyInt>().is_err() {
+    if !method.is_callable() {
+        return Err(PyTypeError::new_err(format!(
+            "{parameter} must be an int, not {}",
+            type_name(value)
+        )));
+    }
+    let index = method.call0()?;
+    if index.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(format!(
             "{parameter} must be an int, not {}",
             type_name(value)
