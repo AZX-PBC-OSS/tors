@@ -833,9 +833,9 @@ fn route(
     // A zero ceiling is caller nonsense, not a policy: it would either
     // refuse every input ("0.0 vs 0.0") or, on empty input, silently mean
     // "no document may exceed nothing" while converting nothing at all.
-    // The binding layer already refuses it under the GIL; this makes the
-    // core self-sufficient (the same self-sufficiency doctrine as
-    // markdown_pages' selection normalization).
+    // Keeping the check here makes the core self-sufficient and lets the
+    // binding sequence it after resolve and capability routing (the same
+    // self-sufficiency doctrine as markdown_pages' selection normalization).
     let kind = resolve(bytes, name_hint, format)?;
     let engine = engine_for(kind, backend)?;
     if options.max_bytes.is_some_and(|limit| limit == 0) {

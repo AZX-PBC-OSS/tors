@@ -43,7 +43,7 @@ class Backend(StrEnum):
     the geometry surfaces (``page_geometry``/``page_layout``) ``AUTO``
     and ``OXIDE`` are additionally identical for every format (the
     geometry lane is a property of the format, not a choice), and the
-    no-geometry formats (html/csv/rtf/epub/odt/ods/odp/msg) answer the same
+    no-geometry formats (html/csv/rtf/epub/odt/ods/odp/msg/vtt/srt) answer the same
     single entry on every backend — ``ANYDOC`` included, with otherwise
     valid arguments: no engine runs there, so no backend is capability-refused
     and nothing is fallen back. The ``password=`` and ``max_pages=``
@@ -62,7 +62,9 @@ class Format(StrEnum):
     without enum churn. ``tsv`` maps onto the csv kind: it is an accepted
     INPUT name, never a resolved or sniffed one (those report ``csv``).
     ``msg`` is the Outlook message engine this wheel ships itself: both an
-    accepted ``format=`` name and a resolved/sniffed one."""
+    accepted ``format=`` name and a resolved/sniffed one. ``vtt`` and
+    ``srt`` are the transcript wire names (``webvtt`` is an accepted
+    ``format=`` alias for ``vtt``)."""
 
     PDF = "pdf"
     HTML = "html"
@@ -80,6 +82,8 @@ class Format(StrEnum):
     CSV = "csv"
     TSV = "tsv"
     MSG = "msg"
+    VTT = "vtt"
+    SRT = "srt"
 
 class PageKind(StrEnum):
     """One page's ``pdf_classify`` verdict. ``EMPTY`` is distinct from
@@ -1043,13 +1047,13 @@ def to_markdown(
     exclude_tags: Sequence[str] | None = None,
 ) -> tuple[Format, str]:
     """Convert any working-format document (pdf, doc/docx, xls/xlsx,
-    ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv, html, msg) to GitHub-Flavored
+    ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv, html, msg, vtt/srt) to GitHub-Flavored
     Markdown on the measured-best engine for its format. ``path=`` must
     name a regular file (FIFOs/devices/sockets are refused before the
     read). ``password=`` unlocks an encrypted PDF (the PDF kinds only);
     an explicit ``max_bytes=`` is binding on every engine lane, checked
     before a byte is read or copied, while ``None`` bounds the read in two
-    phases: the metered anydoc/oxide/HTML/MSG lanes refuse during the read at
+    phases: the metered anydoc/oxide/HTML/MSG/VTT/SRT lanes refuse during the read at
     the 32 MiB default, and the PDF lane reads under the 512 MiB backstop.
     ``exclude_tags=`` drops HTML elements and all of their descendants
     before anything renders (``HTML_BOILERPLATE_TAGS`` is the ready-made
@@ -1072,7 +1076,8 @@ def to_text(
     with the markdown
     normalized to plain text: one text shape for every format and
     engine. A plain ``.msg`` body is already literal text and bypasses
-    Markdown stripping. Returns ``(Format, text)``."""
+    Markdown stripping. WebVTT/SRT cues likewise render directly, preserving
+    literal ``*``, ``_``, and ``\\``. Returns ``(Format, text)``."""
 
 def html_extract(
     path: str | os.PathLike[str] | None = None,
@@ -1151,8 +1156,9 @@ def sniff(
     """The content-marker format detector: what a content-sniffed
     ``to_markdown`` call (without an explicit ``format=`` override) would
     resolve these bytes to from content alone, never from a name or an
-    extension (including UTF-8, UTF-16LE, and UTF-16BE BOM-prefixed HTML
-    documents, where UTF-16 marker detection inspects the first 2,048 bytes
+    extension (including the WebVTT/SRT signatures with UTF-8, UTF-16, and
+    UTF-32 BOM interoperability, plus UTF-8, UTF-16LE, and UTF-16BE
+    BOM-prefixed HTML documents, where UTF-16 marker detection inspects the first 2,048 bytes
     / 1,024 code units after the BOM while preserving the no-fragment
     rule). ZIP packages are inspected via a bounded metadata-only preflight
     and OLE containers walk their directory/FAT chain behind a pre-open
@@ -1523,7 +1529,7 @@ def page_geometry(
     slide size, EMU ÷ 12700.0, ``None`` everywhere when undeclared),
     xlsx worksheets (all ``None``: an unbounded grid is not a page),
     legacy doc/xls/ppt sections (all ``None``), and exactly one ``None``
-    entry for the single-flow formats (html/csv/rtf/epub/odt/ods/odp/msg:
+    entry for the single-flow formats (html/csv/rtf/epub/odt/ods/odp/msg/vtt/srt:
     unit = whole document). ``[]`` only for zero units. ``format=``
     names the format (explicit name wins over sniff wins over
     extension); ``backend=`` is ``"auto"``/``"oxide"`` — identical on
@@ -1791,8 +1797,9 @@ class DocumentStructure:
         | OdpStructure
         | HtmlStructure
         | MsgStructure
+        | VttStructure
     ):
-        """The per-format structure: exactly one of the eight payload
+        """The per-format structure: exactly one of the nine payload
         classes by construction. A fresh native object per access,
         structurally equal to its siblings."""
 
@@ -2981,6 +2988,69 @@ class MsgAttachment:
         """Whether the attachment is an inline part (``content_id``
         present)."""
 
+class VttStructure:
+    """The unified WebVTT/SRT transcript payload: timed cues in document
+    order, an optional WebVTT header, WebVTT ``NOTE`` bodies, bounded
+    recovery diagnostics, and the truncation flags. The wire format is the
+    report's ``format`` (``"vtt"`` or ``"srt"``), never duplicated here.
+    ``==`` is structural (all six fields)."""
+    @property
+    def cues(self) -> list[VttCue]:
+        """The timed cues in document order: never sorted; overlaps,
+        nonmonotonic starts, zero-duration, and inverted cues stay
+        verbatim."""
+    @property
+    def header(self) -> str | None:
+        """Raw WebVTT header text (signature-line trailing text plus
+        pre-cue header lines, LF-normalized); ``None`` when empty and
+        always ``None`` for SRT."""
+    @property
+    def notes(self) -> list[str]:
+        """WebVTT ``NOTE`` bodies in document order; always empty for
+        SRT."""
+    @property
+    def unreadable_parts(self) -> list[str]:
+        """Bounded ``"line N: <reason>"`` diagnostics for skipped
+        malformed cue blocks, stray non-cue blocks, and cues skipped past
+        the 64-entry nesting depth limit."""
+    @property
+    def entries_truncated(self) -> bool:
+        """True when the structure budget or diagnostic cap stopped
+        emission."""
+    @property
+    def text_truncated(self) -> bool:
+        """True when the cumulative text budget omitted an entry or a
+        metadata field was capped at 32,768 Unicode scalar values."""
+
+class VttCue:
+    """One timed WebVTT or SRT cue; ``==`` is structural (all six stored
+    fields; ``speaker`` is derived)."""
+    @property
+    def index(self) -> int:
+        """Contiguous 0-based position in the emitted ``cues`` list."""
+    @property
+    def cue_id(self) -> str | None:
+        """Verbatim cue identifier (WebVTT identifier line or SRT counter
+        string, leading zeroes preserved); ``None`` when omitted."""
+    @property
+    def start_ms(self) -> int:
+        """Exact start time in integer milliseconds."""
+    @property
+    def end_ms(self) -> int:
+        """Exact end time in integer milliseconds."""
+    @property
+    def speakers(self) -> list[str]:
+        """Distinct nonempty WebVTT ``<v>`` voice names in
+        first-appearance order; always empty for SRT."""
+    @property
+    def speaker(self) -> str | None:
+        """Derived convenience property: ``speakers[0]`` iff exactly one
+        distinct speaker, otherwise ``None``."""
+    @property
+    def text(self) -> str:
+        """Semantic plain cue text with dialect markup stripped and
+        internal newlines preserved."""
+
 def document_structure(
     path: str | os.PathLike[str] | None = None,
     data: bytes | None = None,
@@ -2993,7 +3063,7 @@ def document_structure(
     ``format`` discriminates and whose ``payload`` is exactly one of
     :class:`DocxStructure` / :class:`XlsxStructure` / :class:`PptxStructure`
     / :class:`OdtStructure` / :class:`OdsStructure` / :class:`OdpStructure`
-    / :class:`HtmlStructure` / :class:`MsgStructure`
+    / :class:`HtmlStructure` / :class:`MsgStructure` / :class:`VttStructure`
     (isinstance narrowing). docx: the raw layer's blocks (headings via the
     ladder — ``level`` clamped 1..=6 plus the raw ``outline_level`` —
     effective-property list state, block text, table grids with
@@ -3023,7 +3093,10 @@ def document_structure(
     ranges, table grids with spans/header flags) — the conversion output
     discarded; msg: the crate's own MS-OXMSG reader (sender, To/Cc/Bcc with
     SMTP over X.500 spellings, envelope fields, sent/received kept apart,
-    every body part raw, metadata-only attachments, ``unreadable_parts``).
+    every body part raw, metadata-only attachments, ``unreadable_parts``);
+    vtt: the unified WebVTT/SRT transcript payload (timed cues with
+    optional cue ids and distinct ``<v>`` speakers, WebVTT header and
+    ``NOTE`` bodies, and bounded diagnostics).
     Entries carry container anchors, never boxes. Every refused format (pdf,
     doc/xls/ppt, rtf/epub/csv) refuses on EVERY backend
     with a format-level ValueError fired before the authoritative
@@ -3038,9 +3111,10 @@ def document_structure(
     UnsupportedBackend refusal because office_oxide cannot read ODF, while
     ``backend="anydoc"`` is a capability refusal because anydoc's ODF lane is
     whole-document markdown only); html's and msg's forced backends are
-    conversion's own
-    UnsupportedBackend pair; an OLE container under the Excel kind
-    refuses with the legacy-xls-or-encrypted-xlsx union message.
+    conversion's own UnsupportedBackend pair; vtt/srt are served natively
+    on ``backend="auto"`` only (``backend="oxide"`` and ``backend="anydoc"``
+    are conversion's UnsupportedBackend pair); an OLE container under the
+    Excel kind refuses with the legacy-xls-or-encrypted-xlsx union message.
     ``format=`` is trusted and never re-sniffed (``sniff()`` is the
     fix-it). There is NO ``password=``: no served format accepts one. An
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
@@ -3068,7 +3142,7 @@ def document_structure(
     (including per-cell ``number_format`` strings) also stays inside the 64 MiB
     cumulative emitted-text budget; capped items report their truncation
     flag and either bound sets ``text_truncated`` on the payload. A
-    non-``None`` cap on docx/pptx/odt/odp/html/msg is a ``ValueError``. A
+    non-``None`` cap on docx/pptx/odt/odp/html/msg/vtt/srt is a ``ValueError``. A
     number-format
     code past 255 scalar values is omitted, reported on
     ``number_format_omitted``. The whole read+resolve+structure pass runs

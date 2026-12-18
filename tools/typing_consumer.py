@@ -916,6 +916,13 @@ elif isinstance(structure_payload, tors.documents.OdpStructure):
             assert isinstance(note_block.text, str)
         for comment_block in odp_slide.comments:
             assert isinstance(comment_block.text, str)
+elif isinstance(structure_payload, tors.documents.VttStructure):
+    vtt_structure_payload: tors.documents.VttStructure = structure_payload
+    vtt_structure_cues: list[tors.documents.VttCue] = vtt_structure_payload.cues
+    assert vtt_structure_payload.header is None or isinstance(vtt_structure_payload.header, str)
+    for transcript_cue in vtt_structure_cues:
+        assert isinstance(transcript_cue, tors.documents.VttCue)
+        assert transcript_cue.speaker is None or isinstance(transcript_cue.speaker, str)
 else:
     assert isinstance(structure_payload, tors.documents.HtmlStructure)
 
@@ -1098,6 +1105,7 @@ msg_payload: (
     | tors.documents.OdpStructure
     | tors.documents.HtmlStructure
     | tors.documents.MsgStructure
+    | tors.documents.VttStructure
 ) = msg_report.payload
 assert isinstance(msg_payload, tors.documents.MsgStructure)
 sender: tors.documents.MsgPerson | None = msg_payload.sender
@@ -1115,6 +1123,59 @@ assert msg_payload.body_format in {"html", "rtf", "plain", "none"}
 assert sender is None or sender.address_type is None or isinstance(sender.address_type, str)
 for group in recipient_lists:
     assert all(isinstance(person, tors.documents.MsgPerson) for person in group)
+
+# The WebVTT/SRT transcript surface: both wire formats resolve through Format
+# and narrow the one-of structure payload to VttStructure/VttCue.
+vtt_format: tors.documents.Format = tors.documents.Format.VTT
+assert vtt_format == "vtt"
+vtt_bytes = (
+    b"WEBVTT\nKind: captions\n\nNOTE\nsummary\n\n"
+    b"00:00:01.000 --> 00:00:02.000\n<v Alice>Hello</v>\n"
+)
+assert tors.documents.sniff(data=vtt_bytes) is vtt_format
+vtt_report: tors.documents.DocumentStructure = tors.documents.document_structure(
+    data=vtt_bytes
+)
+assert vtt_report.format == "vtt"
+vtt_payload = vtt_report.payload
+if not isinstance(vtt_payload, tors.documents.VttStructure):
+    raise AssertionError("a vtt report must carry a VttStructure payload")
+vtt_header: str | None = vtt_payload.header
+assert vtt_header == "Kind: captions"
+vtt_notes: list[str] = vtt_payload.notes
+assert vtt_notes == ["summary"]
+vtt_diagnostics: list[str] = vtt_payload.unreadable_parts
+assert vtt_diagnostics == []
+assert not vtt_payload.entries_truncated and not vtt_payload.text_truncated
+vtt_cues: list[tors.documents.VttCue] = vtt_payload.cues
+assert len(vtt_cues) == 1
+vtt_cue: tors.documents.VttCue = vtt_cues[0]
+assert vtt_cue.index == 0 and vtt_cue.cue_id is None
+assert vtt_cue.start_ms == 1000 and vtt_cue.end_ms == 2000
+vtt_speakers: list[str] = vtt_cue.speakers
+assert vtt_speakers == ["Alice"] and vtt_cue.speaker == "Alice"
+assert vtt_cue.text == "Hello"
+resolved_vtt, vtt_markdown = tors.documents.to_markdown(data=vtt_bytes)
+assert resolved_vtt is tors.documents.Format.VTT
+assert vtt_markdown == "**Alice:** Hello"
+resolved_text_vtt, vtt_plain = tors.documents.to_text(data=vtt_bytes)
+assert resolved_text_vtt is tors.documents.Format.VTT and vtt_plain == "Alice: Hello"
+srt_format: tors.documents.Format = tors.documents.Format.SRT
+assert srt_format == "srt"
+srt_bytes = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n"
+assert tors.documents.sniff(data=srt_bytes) is srt_format
+srt_payload = tors.documents.document_structure(data=srt_bytes).payload
+assert isinstance(srt_payload, tors.documents.VttStructure)
+assert tors.documents.page_geometry(data=vtt_bytes) == [None]
+assert tors.documents.has_macros(data=vtt_bytes) is False
+
+
+async def _consume_transcript_aio() -> tors.documents.DocumentStructure:
+    return await tors.documents.aio.document_structure(data=vtt_bytes)
+
+
+aio_vtt_report = asyncio.run(_consume_transcript_aio())
+assert isinstance(aio_vtt_report.payload, tors.documents.VttStructure)
 
 # The compiled-redaction surface: the direct mapping schema, the typed
 # builders that produce it, and every scan method's typed answer. The

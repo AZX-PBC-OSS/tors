@@ -710,6 +710,57 @@ impl From<msg_impl::MsgStructure> for SharedMsgStructure {
     }
 }
 
+/// One WebVTT/SRT cue: [`documents_impl::VttCue`] with its optional id,
+/// speaker list, and text each independently shared, so a retained cue
+/// never keeps its parent structure or sibling cues alive.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedVttCue {
+    pub(crate) index: usize,
+    pub(crate) cue_id: Option<Arc<str>>,
+    pub(crate) start_ms: u64,
+    pub(crate) end_ms: u64,
+    pub(crate) speakers: Arc<[Arc<str>]>,
+    pub(crate) text: Arc<str>,
+}
+
+impl From<documents_impl::VttCue> for SharedVttCue {
+    fn from(cue: documents_impl::VttCue) -> Self {
+        Self {
+            index: cue.index,
+            cue_id: cue.cue_id.map(Arc::<str>::from),
+            start_ms: cue.start_ms,
+            end_ms: cue.end_ms,
+            speakers: shared_strs(cue.speakers),
+            text: Arc::from(cue.text),
+        }
+    }
+}
+
+/// The unified WebVTT/SRT transcript payload: [`documents_impl::VttStructure`]
+/// with its cue list, header, notes, and diagnostics shared element-wise.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedVttStructure {
+    pub(crate) cues: Arc<[Arc<SharedVttCue>]>,
+    pub(crate) header: Option<Arc<str>>,
+    pub(crate) notes: Arc<[Arc<str>]>,
+    pub(crate) unreadable_parts: Arc<[Arc<str>]>,
+    pub(crate) entries_truncated: bool,
+    pub(crate) text_truncated: bool,
+}
+
+impl From<documents_impl::VttStructure> for SharedVttStructure {
+    fn from(vtt: documents_impl::VttStructure) -> Self {
+        Self {
+            cues: shared_leaves(vtt.cues.into_iter().map(SharedVttCue::from)),
+            header: vtt.header.map(Arc::<str>::from),
+            notes: shared_strs(vtt.notes),
+            unreadable_parts: shared_strs(vtt.unreadable_parts),
+            entries_truncated: vtt.entries_truncated,
+            text_truncated: vtt.text_truncated,
+        }
+    }
+}
+
 /// One detected running furniture pattern: [`documents_impl::FurniturePattern`]
 /// with its owned strings shared and its matched-page list a shared slice.
 #[derive(Debug, PartialEq)]
@@ -899,6 +950,7 @@ pub(crate) enum SharedStructurePayload {
     Odp(Arc<SharedOdpStructure>),
     Html(Arc<SharedHtmlStructure>),
     Msg(Arc<SharedMsgStructure>),
+    Vtt(Arc<SharedVttStructure>),
     /// The core enum is `#[non_exhaustive]`, so a payload variant this
     /// binding does not project is representable; the `payload` getter
     /// refuses it loudly rather than inventing a shape for it.
@@ -932,6 +984,9 @@ impl From<documents_impl::StructurePayload> for SharedStructurePayload {
             documents_impl::StructurePayload::Msg(message) => Self::Msg(Arc::new(
                 SharedMsgStructure::from(Arc::unwrap_or_clone(message)),
             )),
+            documents_impl::StructurePayload::Vtt(vtt) => {
+                Self::Vtt(Arc::new(SharedVttStructure::from(vtt)))
+            }
             _ => Self::Unsupported,
         }
     }
@@ -946,7 +1001,7 @@ mod tests {
     use super::*;
     use crate::{
         DocxStructure, HtmlStructure, MsgStructure, OdpStructure, OdsStructure, OdtStructure,
-        PageImagesData, PptxStructure, XlsxStructure,
+        PageImagesData, PptxStructure, VttStructure, XlsxStructure,
     };
 
     fn assert_dropped<T: ?Sized>(name: &str, weak: &Weak<T>) {
@@ -2290,5 +2345,80 @@ mod tests {
         terminators[0] = documents_impl::FurnitureLineTerminator::CrLf;
         changed.terminators = terminators.into();
         assert_ne!(baseline, changed);
+    }
+
+    fn vtt_cue(index: usize, text: &str) -> documents_impl::VttCue {
+        let mut cue = documents_impl::VttCue::default();
+        cue.index = index;
+        cue.cue_id = Some(format!("cue-{index}"));
+        cue.start_ms = 1_000 + index as u64;
+        cue.end_ms = 2_000 + index as u64;
+        cue.speakers = vec!["Alice".to_string()];
+        cue.text = text.to_string();
+        cue
+    }
+
+    #[test]
+    fn vtt_leaf_getters_release_structure_and_siblings() {
+        let mut transcript = documents_impl::VttStructure::default();
+        transcript.cues = vec![vtt_cue(0, "kept cue"), vtt_cue(1, "sibling cue")];
+        transcript.header = Some("Kind: captions".to_string());
+        transcript.notes = vec!["note".to_string()];
+        transcript.unreadable_parts = vec!["line 1: skipped".to_string()];
+        let shared = Arc::new(SharedVttStructure::from(transcript));
+        let parent = Arc::downgrade(&shared);
+        let kept_cue = Arc::downgrade(&shared.cues[0]);
+        let sibling_cue = Arc::downgrade(&shared.cues[1]);
+        let note = Arc::downgrade(&shared.notes[0]);
+        let transcript = VttStructure { inner: shared };
+        let cues = transcript.cues();
+        let cue = cues.into_iter().next().expect("the fixture has a cue");
+
+        drop(transcript);
+
+        assert_dropped("the VTT structure", &parent);
+        assert_dropped("the sibling VTT cue", &sibling_cue);
+        assert_dropped("the VTT note", &note);
+        assert_eq!(cue.text(), "kept cue");
+        assert_eq!(cue.speaker(), Some("Alice"));
+        drop(cue);
+        assert_dropped("the retained VTT cue", &kept_cue);
+    }
+
+    #[test]
+    fn vtt_views_project_every_field_for_equality() {
+        let cue = vtt_cue(0, "Hello");
+        assert_field_mutations_break_equality::<_, SharedVttCue>(
+            "VttCue",
+            cue.clone(),
+            vec![
+                ("index", |c| c.index = 1),
+                ("cue_id", |c| c.cue_id = None),
+                ("start_ms", |c| c.start_ms = 2_000),
+                ("end_ms", |c| c.end_ms = 3_000),
+                ("speakers", |c| c.speakers.clear()),
+                ("text", |c| c.text = "Other".to_string()),
+            ],
+        );
+
+        let mut transcript = documents_impl::VttStructure::default();
+        transcript.cues = vec![cue];
+        transcript.header = Some("Kind: captions".to_string());
+        transcript.notes = vec!["note".to_string()];
+        transcript.unreadable_parts = vec!["line 1: skipped".to_string()];
+        transcript.entries_truncated = false;
+        transcript.text_truncated = false;
+        assert_field_mutations_break_equality::<_, SharedVttStructure>(
+            "VttStructure",
+            transcript,
+            vec![
+                ("cues", |s| s.cues.clear()),
+                ("header", |s| s.header = None),
+                ("notes", |s| s.notes.clear()),
+                ("unreadable_parts", |s| s.unreadable_parts.clear()),
+                ("entries_truncated", |s| s.entries_truncated = true),
+                ("text_truncated", |s| s.text_truncated = true),
+            ],
+        );
     }
 }

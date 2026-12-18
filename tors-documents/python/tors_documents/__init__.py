@@ -10,9 +10,10 @@ name, not the surface callers should target.
 The engines, chosen per family by head-to-head measurement (see
 ``tors-core``'s ``documents_impl`` docs): pdf_oxide for PDF (two-column
 reading order, ``[text](uri)`` link annotations, heading detection), anydoc
-for the office/rtf/odt/epub/csv families, the HTML lane's own engine, and
-this crate's MS-OXMSG reader for Outlook MSG. Every function releases the
-GIL for its whole native pass.
+for the office/rtf/odt/epub/csv families, the HTML lane's own engine, this
+crate's MS-OXMSG reader for Outlook MSG, and this crate's native WebVTT/SRT
+transcript parser. Every function releases the GIL for its whole native
+pass.
 
 The typed surface: ``Backend``/``Format``/``PageKind`` are ``StrEnum``
 subclasses: each member is its accepted string (``str(Format.DOCX) == "docx"``,
@@ -95,6 +96,8 @@ from tors_documents._tors_documents import (
     TextChar,
     TextLine,
     TextSpan,
+    VttCue,
+    VttStructure,
     Word,
     XlsxCell,
     XlsxComment,
@@ -213,6 +216,8 @@ __all__ = [
     "TextChar",
     "TextLine",
     "TextSpan",
+    "VttCue",
+    "VttStructure",
     "Word",
     "XlsxCell",
     "XlsxComment",
@@ -249,8 +254,9 @@ __all__ = [
 
 class Backend(StrEnum):
     """The engine selector. ``AUTO`` routes by the measured table (PDF to
-    pdf_oxide, HTML to its own engine, the office/text families to anydoc, and
-    Outlook MSG to this crate's reader);
+    pdf_oxide, HTML to its own engine, the office/text families to anydoc,
+    Outlook MSG to this crate's reader, and WebVTT/SRT to this crate's
+    transcript parser);
     ``OXIDE`` forces the oxide family (pdf_oxide for PDF, office_oxide for
     the OOXML/legacy office formats); ``ANYDOC`` forces anydoc. A forced
     backend raises on a format it cannot read, never a silent fallback.
@@ -259,7 +265,7 @@ class Backend(StrEnum):
     (``page_geometry``/``page_layout``) ``AUTO`` and ``OXIDE`` are
     additionally identical for every format (the geometry lane is a
     property of the format, not a choice), and the no-geometry formats
-    (html/csv/rtf/epub/odt/ods/odp/msg) answer the same single entry on every
+    (html/csv/rtf/epub/odt/ods/odp/msg/vtt/srt) answer the same single entry on every
     backend — ``ANYDOC`` included, with otherwise valid arguments: no
     engine runs there, so no backend is capability-refused and nothing is
     fallen back. The ``password=`` and ``max_pages=`` applicability refusals
@@ -277,9 +283,11 @@ class Format(StrEnum):
     plain strings the Rust validator accepts (container variants like
     ``docm``/``xlsm``/``ppsx``) keep working without enum churn. ``msg`` is
     the Outlook message engine this wheel ships itself: both an accepted
-    ``format=`` name and a resolved/sniffed one. The set is
-    maintained in lockstep with the engine's vocabulary; a resolved name
-    outside it is a bug, surfaced as ``ValueError``."""
+    ``format=`` name and a resolved/sniffed one. ``vtt`` and ``srt`` are
+    the transcript wire names (``webvtt`` is an accepted ``format=`` alias
+    for ``vtt``). The set is maintained in lockstep with the engine's
+    vocabulary; a resolved name outside it is a bug, surfaced as
+    ``ValueError``."""
 
     PDF = "pdf"
     HTML = "html"
@@ -297,6 +305,8 @@ class Format(StrEnum):
     CSV = "csv"
     TSV = "tsv"
     MSG = "msg"
+    VTT = "vtt"
+    SRT = "srt"
 
 
 class PageKind(StrEnum):
@@ -388,7 +398,7 @@ def to_markdown(
     encrypted PDF (the PDF kinds only; a password on any other format is
     a clean error); an explicit ``max_bytes=`` is binding on every engine
     lane, checked before a byte is read or copied, while ``None`` bounds
-    the read in two phases: the metered anydoc/oxide/HTML/MSG lanes refuse during
+    the read in two phases: the metered anydoc/oxide/HTML/MSG/VTT/SRT lanes refuse during
     the read at the 32 MiB default ceiling (HTML amplifies ~23x input,
     measured), and the pdf lane reads
     under the finite 512 MiB backstop. ``exclude_tags=`` drops HTML
@@ -426,7 +436,8 @@ def to_text(
     with the markdown
     normalized to plain text: one text shape for every format and
     engine. A plain ``.msg`` body is already literal text and bypasses
-    Markdown stripping. Returns ``(Format, text)``."""
+    Markdown stripping. WebVTT/SRT cues likewise render directly, preserving
+    literal ``*``, ``_``, and ``\\``. Returns ``(Format, text)``."""
     resolved, text = _native_to_text(
         _coerce_path(path),
         data,
@@ -560,8 +571,9 @@ def sniff(
     """The content-marker format detector: what a content-sniffed
     ``to_markdown`` call (without an explicit ``format=`` override) would
     resolve these bytes to from content alone, never from a name or an
-    extension (including UTF-8, UTF-16LE, and UTF-16BE BOM-prefixed HTML
-    documents, where UTF-16 marker detection inspects the first 2,048 bytes
+    extension (including the WebVTT/SRT signatures with UTF-8, UTF-16, and
+    UTF-32 BOM interoperability, plus UTF-8, UTF-16LE, and UTF-16BE
+    BOM-prefixed HTML documents, where UTF-16 marker detection inspects the first 2,048 bytes
     / 1,024 code units after the BOM while preserving the no-fragment rule).
     Inspects ZIP packages via a bounded metadata-only preflight and walks OLE
     container directory/FAT chains behind a pre-open 50,000-entry directory
@@ -973,8 +985,8 @@ def page_geometry(
     function's docstring): one entry per unit of the resolved format —
     PDF pages, docx sections, pptx slides, xlsx worksheets, legacy
     sections — ``None`` where that unit declares no geometry, exactly one
-    ``[None]`` entry for the single-flow formats (html/csv/rtf/epub/msg and
-    the ODF family, unit = whole document), ``[]`` only for zero units.
+    ``[None]`` entry for the single-flow formats (html/csv/rtf/epub/msg/vtt/srt
+    and the ODF family, unit = whole document), ``[]`` only for zero units.
     Entries are the native :class:`PageGeometry` (exposed directly, with
     structural ``==`` — the deliberate deviation from the
     PdfClassification wrapper precedent, stated in its docstring).
@@ -1301,7 +1313,8 @@ def document_structure(
     :class:`DocxStructure` / :class:`XlsxStructure` /
     :class:`PptxStructure` / :class:`OdtStructure` /
     :class:`OdsStructure` / :class:`OdpStructure` / :class:`HtmlStructure` /
-    :class:`MsgStructure` — narrow with ``isinstance(report.payload, ...)``.
+    :class:`MsgStructure` / :class:`VttStructure` — narrow with
+    ``isinstance(report.payload, ...)``.
     docx: the body's
     blocks (headings with ``level`` clamped 1..=6 plus the raw
     ``outline_level``, effective-property list state, block text, tables
@@ -1337,7 +1350,13 @@ def document_structure(
     ranges and url/title, table grids with spans and header flags) — the
     conversion output discarded; msg: the crate's own MS-OXMSG reader (sender,
     To/Cc/Bcc recipients, envelope fields, raw body parts, and metadata-only
-    attachments). Entries carry container anchors, never boxes. ``backend=``
+    attachments); vtt: the native WebVTT/SRT transcript parser's unified
+    payload (timed cues with optional cue ids and distinct ``<v>`` speakers,
+    WebVTT header and ``NOTE`` bodies, and bounded recovery diagnostics; the
+    wire format is ``report.format``, never duplicated in the payload,
+    overlaps/nonmonotonic/zero-duration/inverted cues stay verbatim, and a
+    valid zero-cue WebVTT succeeds with empty cues while an empty or
+    cue-less SRT fails closed). Entries carry container anchors, never boxes. ``backend=``
     is ``"auto"``/``"oxide"`` (identical on the served office rows); every
     refused format (pdf, doc/xls/ppt, rtf/epub/csv) refuses
     on every backend with a format-level ``ValueError`` fired before the
@@ -1352,8 +1371,10 @@ def document_structure(
     ``UnsupportedBackend`` refusal because office_oxide cannot read ODF, while
     ``backend="anydoc"`` is a capability refusal because anydoc's ODF lane is
     whole-document markdown only); html's and msg's forced backends are
-    conversion's own ``UnsupportedBackend`` pair, and an OLE container under the Excel
-    kind refuses with the legacy-xls-or-encrypted-xlsx union message.
+    conversion's own ``UnsupportedBackend`` pair; vtt/srt are served natively
+    on ``backend="auto"`` only (``backend="oxide"`` and ``backend="anydoc"``
+    are conversion's ``UnsupportedBackend`` pair), and an OLE container under
+    the Excel kind refuses with the legacy-xls-or-encrypted-xlsx union message.
     ``format=`` is trusted and never re-sniffed (``sniff()`` is the
     fix-it). There is NO ``password=``: no served format accepts one. An
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
@@ -1378,7 +1399,7 @@ def document_structure(
     32,768 scalar values each (prose is never shortened: an entry whose
     text does not fit is omitted whole); capped items report their truncation
     flag and either bound sets ``text_truncated`` on the payload. A
-    non-``None`` cap on docx/pptx/odt/odp/html/msg is a ``ValueError``. A number-format
+    non-``None`` cap on docx/pptx/odt/odp/html/msg/vtt/srt is a ``ValueError``. A number-format
     code past 255 scalar values is omitted, reported on
     ``number_format_omitted``. The whole read+resolve+structure pass runs
     GIL-free."""

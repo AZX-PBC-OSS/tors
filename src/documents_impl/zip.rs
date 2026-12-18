@@ -289,9 +289,10 @@ pub(super) const LATE_ZIP_WINDOW_BYTES: usize = 1024 * 1024;
 /// window. A marker found in a non-whole prefix is not sufficient: it may
 /// belong to an embedded archive rather than the outer package.
 ///
-/// Both callers are the read's own decisions: the capability probe (so a
-/// refused row is refused before the read) and the provisional ceiling (so a
-/// ZIP-backed no-geometry row keeps its unmetered lane). Content beats a
+/// Callers are the read's own decisions: the capability probe (so a refused
+/// row is refused before the read), the provisional ceiling (so a ZIP-backed
+/// no-geometry row keeps its unmetered lane), and zero-budget conversion (so
+/// capability routing still precedes the value refusal). Content beats a
 /// suffix either way: a `.pdf`-named ODT package is answered, and read, by its
 /// real row.
 pub fn sniff_late_zip_container(
