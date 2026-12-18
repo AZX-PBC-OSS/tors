@@ -1796,6 +1796,11 @@ def test_frame_led_credentials_stay_atomic_under_a_matching_prefix_allowlist(
             "CustomScheme public-",
             r'Authorization: CustomScheme public-\"a, *** status=200 "',
         ),
+        (
+            'Authorization: public-a"x,token="a,b", SECRETM7RK00',
+            "public-",
+            'Authorization: public-a"x,***,***", SECRETM7RK00',
+        ),
     ],
     ids=[
         "compact-param",
@@ -1809,6 +1814,7 @@ def test_frame_led_credentials_stay_atomic_under_a_matching_prefix_allowlist(
         "quote-closes-at-the-list-span",
         "quote-closes-after-the-list-span",
         "escaped-quote-desynchronizes-after-the-list-span",
+        "scheme-less-mid-value-quote-preserves-fixed-point",
     ],
 )
 def test_strict_auth_allowlist_preserves_list_boundaries(

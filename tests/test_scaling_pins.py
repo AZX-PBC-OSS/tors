@@ -1188,7 +1188,7 @@ class TestApiKeyHeaderListScaling:
         unit = '","k":\\"x"'
         _assert_exact_then_linear(
             lambda count: "x-api-key: k," + unit * count,
-            lambda _count: "x-api-key: ***",
+            lambda _count: 'x-api-key: ***"',
             _API_KEY_LIST_RULES,
             small=16_000,
             large=64_000,

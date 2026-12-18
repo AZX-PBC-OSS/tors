@@ -3483,6 +3483,7 @@ def _strict_value_end_scan(
                     # Record punctuation: end the span without rewinding the
                     # OWS before the comma, keeping the original geometry.
                     return i
+                open_quote = None
                 if (
                     comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST
                     and not _is_glued_eq_padding_before_hspace(text, nxt)

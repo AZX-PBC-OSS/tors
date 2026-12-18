@@ -585,37 +585,49 @@ fn marshal_chunks(py: Python<'_>, output: PythonChunkMarkdown) -> PyResult<Py<Py
     build_list_chunked(py, chunks.len(), |py, index| {
         let chunk = &chunks[index];
         let section_id = chunk.section_id;
-        let section_tuple =
-            if let Some(cached) = section_tuples.get(section_id).and_then(Option::as_ref) {
-                cached.clone_ref(py)
-            } else {
-                let title_ids = section_title_ids
-                    .get(section_id)
-                    .expect("every chunk's section id has a title-id path");
-                let mut elements: Vec<Py<PyString>> = Vec::with_capacity(title_ids.len());
-                for &title_id in title_ids.iter() {
-                    let slot = title_strings
-                        .get_mut(title_id)
-                        .expect("every title id indexes the title table");
-                    if slot.is_none() {
-                        let title = titles
-                            .get(title_id)
-                            .expect("every title id has an interned title");
-                        *slot = Some(PyString::new(py, title.as_ref()).unbind());
-                    }
-                    elements.push(
-                        slot.as_ref()
-                            .expect("the title slot was populated above")
-                            .clone_ref(py),
-                    );
+        let section_tuple = if let Some(cached) =
+            section_tuples.get(section_id).and_then(Option::as_ref)
+        {
+            cached.clone_ref(py)
+        } else {
+            let title_ids = section_title_ids
+                .get(section_id)
+                .expect("every chunk's section id has a title-id path");
+            let mut elements: Vec<Py<PyString>> = Vec::with_capacity(title_ids.len());
+            for &title_id in title_ids.iter() {
+                let slot = title_strings
+                    .get_mut(title_id)
+                    .expect("every title id indexes the title table");
+                if slot.is_none() {
+                    let title = titles
+                        .get(title_id)
+                        .expect("every title id has an interned title");
+                    *slot = Some(PyString::new(py, title.as_ref()).unbind());
                 }
-                let tuple = PyTuple::new(py, elements)?.unbind();
-                *section_tuples
-                    .get_mut(section_id)
-                    .expect("every chunk's section id indexes the tuple table") =
-                    Some(tuple.clone_ref(py));
-                tuple
-            };
+                elements.push(
+                    slot.as_ref()
+                        .expect("the title slot was populated above")
+                        .clone_ref(py),
+                );
+            }
+            let tuple = PyTuple::new(py, elements)?;
+            // SAFETY: `tuple` is an immutable tuple whose elements are all
+            // `PyString` objects (which cannot participate in reference
+            // cycles), and `PyObject_GC_UnTrack` is idempotent.
+            #[expect(
+                unsafe_code,
+                reason = "CPython stable-ABI PyObject_GC_UnTrack (idempotent) on an immutable tuple of str headings that cannot participate in reference cycles"
+            )]
+            unsafe {
+                pyo3::ffi::PyObject_GC_UnTrack(tuple.as_ptr().cast());
+            }
+            let tuple = tuple.unbind();
+            *section_tuples
+                .get_mut(section_id)
+                .expect("every chunk's section id indexes the tuple table") =
+                Some(tuple.clone_ref(py));
+            tuple
+        };
         let dict = PyDict::new(py);
         dict.set_item(start_key, chunk.start)?;
         dict.set_item(end_key, chunk.end)?;

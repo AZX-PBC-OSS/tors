@@ -5037,12 +5037,13 @@ class TestApiKeyHeaders:
             ('x-api-key: k1, "k2"', 'x-api-key: ***, "k2"'),
             ('x-api-key: k1, "k2", k3', 'x-api-key: ***, "k2", k3'),
             ("x-api-key: k1, (k2), k3", "x-api-key: ***), k3"),
-            # Mid-value quotes open and close inside a bare element while
-            # still stopping at trailing fields and owner-valid anchors.
+            # Mid-value quotes open and close within a bare element (resetting
+            # across list separators) while stopping at trailing fields and
+            # owner-valid anchors.
             ('x-api-key: msg="ok"', "x-api-key: ***"),
-            ('x-api-key: k1 "a, b"', "x-api-key: ***"),
+            ('x-api-key: k1 "a, b"', 'x-api-key: ***"'),
             ('x-api-key: msg="ok" request_id=abc', "x-api-key: *** request_id=abc"),
-            ('x-api-key: k1 "a, b" request_id=abc', "x-api-key: *** request_id=abc"),
+            ('x-api-key: k1 "a, b" request_id=abc', 'x-api-key: ***" request_id=abc'),
             ('x-api-key: k1 "a"Cookie: sid=1', "x-api-key: ***Cookie: sid=1"),
             ('x-api-key: k1 "a" Cookie: sid=1', "x-api-key: *** Cookie: sid=1"),
             (r'x-api-key: k1,\"k2\"', "x-api-key: ***"),
