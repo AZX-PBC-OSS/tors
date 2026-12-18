@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.28.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.27.0...v0.28.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* **scrub,documents:** (1) Introduced in commit 0e8b595d ([#511](https://github.com/AZX-PBC-OSS/tors/issues/511)): tors::redactor_impl::RedactorErrorKind adds RoundLimitExceeded and is marked #[non_exhaustive], so downstream Rust exhaustive matches must handle the new variant or add a wildcard arm (Python and WASM/JS APIs are unchanged). (2) Introduced in this commit: auth_headers, auth_headers_extended, auth_headers_strict, api_key_headers, bare_bearer, bare_bearer_strict, and the default/all log presets now preserve a valid PEM private-key header (-----BEGIN PRIVATE KEY----- or -----BEGIN <words> PRIVATE KEY[ BLOCK]-----) at the start of a credential value for secret_tokens instead of overwriting the header and leaving the PEM body readable; auth_headers_strict, api_key_headers, and the all log preset also preserve owner-valid header and parameter anchors (such as Cookie:/Set-Cookie: with an RFC 6265 <cookie-name>= pair, x-api-key:, and OAuth/API-key parameters with non-empty values) at value start for their owning lanes while failing closed on owner-declined payloads. (3) Introduced in commit 23a0ccff (#508): ColumnLayout.crossing_ratio now includes table bands and minor orientation frames in addition to crossing rows, and single-column ColumnLayout.left_line_count now counts emitted visual lines including rebuilt table records and minor frames.
+* **scrub:** The opt-in `bare_bearer` and `bare_bearer_strict` log-scrubbing rules (and the `"all"` / `log:all` presets that include them) now mask bare `Bearer` credentials terminated by `!`, `?`, `#`, `&`, `|`, exact literal escaped whitespace (`\n`, `\r`, `\t`), or a trailing `:` before whitespace, escaped whitespace, or end of input (outside reserved header and OAuth anchor names). Inputs that previously left those credentials unmasked now mask the token to `***` (or the configured replacement). `LOG_RULES_DEFAULT`, `auth_headers`, and `auth_headers_strict` are unchanged.
+* **scrub:** auth_headers_strict now fails closed on bare unknown-scheme Authorization values instead of treating them as non-credential prose. Authorization: opaque_tok status=500 and Authorization: opaque_tok status=200 mask whole to Authorization: ***, where earlier releases returned Authorization: *** status=500. Authorization: CustomScheme k1, k2 and Authorization: CustomScheme k1, status=200 mask whole, where earlier releases returned Authorization: ***, k2 and Authorization: ***, status=200. Authorization: ,, no longer fabricates ***: a comma-only value is left unchanged, where earlier releases returned Authorization: ***,. Glued empty or padding-only name=/name== candidates after spaces also fail closed (Authorization: ) abc==, Authorization: &abc==, Authorization: Bearer "unclosed abc==, and x-api-key: prefix abc== mask whole rather than terminating the value in the clear) in both auth_headers_strict and api_key_headers. Trailing whitespace-delimited logfmt fields, recognized header/PEM anchors, query fields, and outer closers keep their own lane. LOG_RULES_DEFAULT, auth_headers, auth_headers_extended, AUTH_HEADER_SCHEMES, the known-scheme single-credential boundary (Authorization: Bearer k1, k2 -> Authorization: Bearer ***, k2), and all public API signatures are unchanged.
+
+### Features
+
+* **canon:** add RFC 8785 JCS canonical_json_jcs and content_hash(spec="jcs") ([#514](https://github.com/AZX-PBC-OSS/tors/issues/514)) ([65b0b61](https://github.com/AZX-PBC-OSS/tors/commit/65b0b61ec47c09548ec9e99cb30f5bdfa5fe1a83))
+* **chunk:** add section-aware Markdown chunking chunk_markdown ([#520](https://github.com/AZX-PBC-OSS/tors/issues/520)) ([c5402a2](https://github.com/AZX-PBC-OSS/tors/commit/c5402a2122f24643c4cfd794af1ec167c925803e))
+* **documents:** add multi-table reading order and rotated-page visual frames ([#508](https://github.com/AZX-PBC-OSS/tors/issues/508)) ([23a0ccf](https://github.com/AZX-PBC-OSS/tors/commit/23a0ccffba66f4d644c67cfc187198cacb26ccfd))
+* **fuzzy:** add semi-global fuzzy token alignment fuzzy_align_tokens ([#519](https://github.com/AZX-PBC-OSS/tors/issues/519)) ([1682124](https://github.com/AZX-PBC-OSS/tors/commit/16821244163e744ab9413da3b0689323fa944c7d))
+* **redactor:** add bounded max_rounds convergence and zero-regex Rule.url ([#511](https://github.com/AZX-PBC-OSS/tors/issues/511)) ([0e8b595](https://github.com/AZX-PBC-OSS/tors/commit/0e8b595d6227aaef601c286f4f7716888bd1b26c))
+* **text:** add real-word filter to word_bounds, word_bounds_iter, and word_count ([#506](https://github.com/AZX-PBC-OSS/tors/issues/506)) ([cac5ff1](https://github.com/AZX-PBC-OSS/tors/commit/cac5ff19cd09bcce561a8482f076eb877e19c28c))
+
+
+### Bug Fixes
+
+* **scrub,documents:** harden strict log-scrubbing anchor preservation and PDF layout detection ([#521](https://github.com/AZX-PBC-OSS/tors/issues/521)) ([40c9070](https://github.com/AZX-PBC-OSS/tors/commit/40c9070ccb65ed771900b912df6affd1883a4444))
+* **scrub:** fail closed on auth_headers_strict unknown-scheme credentials and padded token68 ([#510](https://github.com/AZX-PBC-OSS/tors/issues/510)) ([91a4a95](https://github.com/AZX-PBC-OSS/tors/commit/91a4a95f952ea55285b8d924ff71b27f385af379))
+* **scrub:** recognize punctuation delimiters after bare_bearer and bare_bearer_strict credentials ([#513](https://github.com/AZX-PBC-OSS/tors/issues/513)) ([c5514c6](https://github.com/AZX-PBC-OSS/tors/commit/c5514c6abfae874b236f2cd92dffd5e46419e562))
+
+
+### Performance Improvements
+
+* **text,py:** stream word/sentence chunking and optimize GC-safe slice_to_list ([#512](https://github.com/AZX-PBC-OSS/tors/issues/512)) ([1ef86d7](https://github.com/AZX-PBC-OSS/tors/commit/1ef86d7d8cc5deda86dbfe6b0738612bdc7301dc))
+
 ## [0.27.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.26.0...v0.27.0) (2026-12-16)
 
 
