@@ -344,16 +344,9 @@ pub fn fuzzy_align_tokens(
         // substitution can also cost zero, so the DP is skipped.
         // The operation list is the query's matches, bounded by the query
         // length, so the traceback cap does not apply here.
-        let operations = validated.include_ops.then(|| {
-            (0..query.len())
-                .map(|query_index| TokenAlignmentOp {
-                    kind: AlignmentOpKind::Match,
-                    query_index: Some(query_index),
-                    haystack_index: Some(start + query_index),
-                    cost_ppm: 0,
-                })
-                .collect()
-        });
+        let operations = validated
+            .include_ops
+            .then(|| exact_match_operations(query.len(), start));
         // The prefix filter and direct operation construction can outlive the
         // exact scan's last periodic check. Do not return success after expiry.
         budget.expired()?;
@@ -514,6 +507,20 @@ fn leftmost_exact_match(
         }
     }
     Ok(None)
+}
+
+/// The direct operation list for an exact contiguous occurrence. This path
+/// needs no traceback matrix, including when the full DP confirmed that an
+/// earlier fuzzy span did not outrank the occurrence.
+fn exact_match_operations(query_len: usize, start: usize) -> Vec<TokenAlignmentOp> {
+    (0..query_len)
+        .map(|query_index| TokenAlignmentOp {
+            kind: AlignmentOpKind::Match,
+            query_index: Some(query_index),
+            haystack_index: Some(start + query_index),
+            cost_ppm: 0,
+        })
+        .collect()
 }
 
 /// A candidate haystack span with its total alignment cost.
@@ -712,6 +719,11 @@ impl<'a> PreparedAlignment<'a> {
     ) -> Result<Vec<TokenAlignmentOp>, FuzzyAlignError> {
         let m = self.patterns.len();
         let span_len = span.span_len();
+        if span.cost_ppm == 0
+            && self.query_ids.as_slice() == &self.haystack_ids[span.start..span.end]
+        {
+            return Ok(exact_match_operations(m, span.start));
+        }
         let width = span_len + 1;
         let cells = traceback_cells(m, span_len)?;
         let mut steps: Vec<u8> = Vec::new();
@@ -1857,6 +1869,40 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn an_exact_match_after_the_fast_path_guard_still_skips_traceback() {
+        // A long query token makes the fast path check for an earlier zero-cost
+        // fuzzy span. When the full DP still selects the exact occurrence, its
+        // operation list must use the direct match path rather than the capped
+        // traceback matrix.
+        let long = "a".repeat(2 * COST_SCALE as usize + 1);
+        let mut query = vec!["a"; 2047];
+        query.push(long.as_str());
+        let mut haystack = vec!["x"];
+        haystack.extend(query.iter().copied());
+        let alignment = fuzzy_align_tokens(
+            &query,
+            &haystack,
+            &AlignConfig {
+                include_ops: true,
+                ..AlignConfig::default()
+            },
+        )
+        .expect("an exact occurrence does not need a traceback matrix")
+        .expect("the exact occurrence is positive evidence");
+        assert_eq!(
+            (alignment.start, alignment.end, alignment.cost_ppm),
+            (1, 2049, 0)
+        );
+        let operations = alignment.operations.unwrap();
+        assert_eq!(operations.len(), query.len());
+        assert!(operations.iter().all(|operation| {
+            operation.kind == AlignmentOpKind::Match && operation.cost_ppm == 0
+        }));
+        assert_eq!(operations[0].haystack_index, Some(1));
+        assert_eq!(operations[2047].haystack_index, Some(2048));
     }
 
     #[test]
