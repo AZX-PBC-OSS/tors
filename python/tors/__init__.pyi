@@ -58,6 +58,9 @@ from ._types import (
     LogRulePreset as LogRulePreset,
 )
 from ._types import (
+    MarkdownChunk as MarkdownChunk,
+)
+from ._types import (
     PiiRuleName as PiiRuleName,
 )
 from ._types import (
@@ -2677,6 +2680,28 @@ def chunk_hierarchical(
     overlap: int = 0,
     overlap_boundary: Literal["grapheme", "word"] = "grapheme",
 ) -> list[tuple[int, int]]: ...
+
+# Section-aware Markdown chunking into offset-only `MarkdownChunk` dicts:
+# `start`/`end` are Python str index (codepoint) offsets with
+# `text[start:end]` the verbatim chunk, and `section_path` is the enclosing ATX
+# heading titles outermost first (() for preamble content). Fenced code blocks
+# and GFM pipe tables stay atomic (an atomic block wider than max_chars is one
+# oversized chunk); container-marker lines keep nested fences and tables opaque
+# prose, while continuation lines matching the top-level grammar follow it.
+# Overlap is word-aligned and confined to one section, never repeating an
+# atomic block or heading line. max_chars < 1, overlap < 0, and
+# overlap >= max_chars raise ValueError before the empty-text return; empty or
+# whitespace-only text returns [].
+#
+# GIL note: the scan, packing, and offset conversion run under one py.detach;
+# the return marshalling is chunked GIL-yielding dict construction with interned
+# keys and cached per-title strings and per-section path tuples.
+def chunk_markdown(
+    text: str,
+    max_chars: int,
+    *,
+    overlap: int = 0,
+) -> list[MarkdownChunk]: ...
 
 # Token-budget chunking measured by the caller's own token counter (the
 # CompiledLemmaDict-style measured exception: a Python callable inside the

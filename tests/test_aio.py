@@ -173,6 +173,8 @@ class TestAwaitCorrectness:
             ("chunk_by_lines", ("l1\nl2\nl3\nl4\nl5", 2), {}),
             ("chunk_cdc", (b"x" * 20_000,), {}),
             ("chunk_hierarchical", ("One. Two. Three. Four.", 8), {}),
+            ("chunk_markdown", ("# Title\n\nbody text", 12), {}),
+            ("chunk_markdown", ("# Title\n\nalpha beta gamma", 12), {"overlap": 4}),
             # the two 2026 chunk-evaluation/report surfaces, same sweep
             ("chunk_quality", ([(0, 8), (8, 17)], "cats are cute and cats are fun"), {}),
             (

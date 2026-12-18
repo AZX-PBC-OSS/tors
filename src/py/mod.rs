@@ -237,6 +237,57 @@ impl SliceListItem for (usize, usize) {
     }
 }
 
+/// Allocate a fresh Python list of exactly `len` NULL slots and hide it from
+/// the cyclic GC until every slot holds a real object.
+///
+/// `PyList_New` registers the new list with the cyclic GC while all `len` slots
+/// are still NULL. Untracking it immediately keeps any garbage collection (the
+/// marshalled items are container allocations, which can start one) and any
+/// other thread running `gc.get_objects()` across a `py.detach` from ever
+/// seeing an empty slot. The caller fills every slot and then calls
+/// [`track_filled_list`]. On any error or unwind the list is dropped while
+/// still untracked, and its dealloc untracks again (idempotent) and releases
+/// every slot, which is NULL-safe.
+pub(crate) fn new_untracked_list<'py>(py: Python<'py>, len: usize) -> PyResult<Bound<'py, PyList>> {
+    let len = pyo3::ffi::Py_ssize_t::try_from(len)
+        .map_err(|_| PyOverflowError::new_err("more items than a Python list can hold"))?;
+    #[expect(
+        unsafe_code,
+        reason = "CPython stable-ABI PyList_New returns a new strong reference (or NULL with an exception set) to a list whose slots are all NULL, which from_owned_ptr_or_err takes ownership of"
+    )]
+    let list = unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyList_New(len)) }?
+        .cast_into::<PyList>()?;
+    // SAFETY: the list was just created, nothing else holds a reference to it,
+    // and every slot is still NULL, so untracking it here hides it from the
+    // cyclic GC and from any other thread until the caller has populated all
+    // `len` slots. `PyObject_GC_UnTrack` is idempotent on an untracked object
+    // and this list is tracked on return from `PyList_New`.
+    #[expect(
+        unsafe_code,
+        reason = "CPython stable-ABI PyObject_GC_UnTrack on a freshly allocated, still-empty list that must stay invisible to the cyclic GC until fully populated"
+    )]
+    unsafe {
+        pyo3::ffi::PyObject_GC_UnTrack(list.as_ptr().cast());
+    }
+    Ok(list)
+}
+
+/// Re-expose a list created by [`new_untracked_list`] to the cyclic GC once
+/// every slot holds a valid object.
+pub(crate) fn track_filled_list(list: &Bound<'_, PyList>) {
+    // SAFETY: every slot 0..len now holds a valid object the list owns, so the
+    // list is safe to expose to the cyclic GC again. Tracking it once is the
+    // inverse of the untrack in `new_untracked_list`; nothing else tracked it
+    // in between.
+    #[expect(
+        unsafe_code,
+        reason = "CPython stable-ABI PyObject_GC_Track restoring a fully populated list to the cyclic GC so callers can build reference cycles through it"
+    )]
+    unsafe {
+        pyo3::ffi::PyObject_GC_Track(list.as_ptr().cast());
+    }
+}
+
 /// Marshal a slice of copyable Python-convertible items as a fresh Python
 /// list of exactly `items.len()` entries, releasing the GIL once per
 /// `GIL_YIELD_INTERVAL` (checked every `GIL_YIELD_CHUNK` items) on large
@@ -253,15 +304,8 @@ impl SliceListItem for (usize, usize) {
 /// plain `Vec` marshalling: sentences are far sparser than the families above,
 /// so its O(sentences) residue is proportionally smaller.
 ///
-/// GC contract, and the reason this is the crate's only list filled slot by
-/// slot: `PyList_New` registers the new list with the cyclic GC while all `len`
-/// slots are still NULL. The list is untracked immediately and re-tracked only
-/// once every slot holds a real object, so no garbage collection (the item
-/// tuples are container allocations, which can start one) and no other thread
-/// running `gc.get_objects()` across the `py.detach` below can ever read a slot
-/// that is still empty. On any error or unwind the list is dropped while still
-/// untracked, and its dealloc untracks again (idempotent) and releases every
-/// slot, which is NULL-safe.
+/// GC contract: the list comes from [`new_untracked_list`] and is re-tracked by
+/// [`track_filled_list`] only after every slot holds a real object.
 pub(crate) fn slice_to_list<'py, T>(py: Python<'py>, items: &[T]) -> PyResult<Py<PyList>>
 where
     T: SliceListItem,
@@ -269,26 +313,7 @@ where
     if items.is_empty() {
         return Ok(PyList::empty(py).unbind());
     }
-    let len = pyo3::ffi::Py_ssize_t::try_from(items.len())
-        .map_err(|_| PyOverflowError::new_err("more items than a Python list can hold"))?;
-    #[expect(
-        unsafe_code,
-        reason = "CPython stable-ABI PyList_New returns a new strong reference (or NULL with an exception set) to a list whose slots are all NULL, which from_owned_ptr_or_err takes ownership of"
-    )]
-    let list = unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyList_New(len)) }?
-        .cast_into::<PyList>()?;
-    // SAFETY: the list was just created, nothing else holds a reference to it,
-    // and every slot is still NULL, so untracking it here hides it from the
-    // cyclic GC and from any other thread until the fill loop below has
-    // populated all `len` slots. `PyObject_GC_UnTrack` is idempotent on an
-    // untracked object and this list is tracked on return from `PyList_New`.
-    #[expect(
-        unsafe_code,
-        reason = "CPython stable-ABI PyObject_GC_UnTrack on a freshly allocated, still-empty list that must stay invisible to the cyclic GC until fully populated"
-    )]
-    unsafe {
-        pyo3::ffi::PyObject_GC_UnTrack(list.as_ptr().cast());
-    }
+    let list = new_untracked_list(py, items.len())?;
     // No clock read and no detach at all for lists of one chunk or less.
     let mut cadence = ChunkedYield::over(items.len());
     let mut state = T::init_state();
@@ -297,16 +322,7 @@ where
         let py_item = item.into_list_item(py, items.get(index + 1).copied(), &mut state)?;
         list.set_item(index, py_item)?;
     }
-    // SAFETY: every slot 0..len now holds a valid object the list owns, so the
-    // list is safe to expose to the cyclic GC again. Tracking it once is the
-    // inverse of the untrack above; nothing else tracked it in between.
-    #[expect(
-        unsafe_code,
-        reason = "CPython stable-ABI PyObject_GC_Track restoring a fully populated list to the cyclic GC so callers can build reference cycles through it"
-    )]
-    unsafe {
-        pyo3::ffi::PyObject_GC_Track(list.as_ptr().cast());
-    }
+    track_filled_list(&list);
     Ok(list.unbind())
 }
 

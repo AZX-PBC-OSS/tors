@@ -1099,6 +1099,7 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(chunk_by_lines, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_by_lines_iter, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_hierarchical, m)?)?;
+    m.add_function(wrap_pyfunction!(chunk_markdown, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_to_budget, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_to_offsets, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_overlap_cost, m)?)?;

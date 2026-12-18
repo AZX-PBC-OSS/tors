@@ -276,6 +276,30 @@ class TestChunkHierarchicalSeparatorScaling:
         )
 
 
+# --- chunk_markdown: cached section paths ------------------------------------------
+
+
+class TestChunkMarkdownScaling:
+    @pytest.mark.timing
+    def test_long_ancestor_titles_stay_linear(self) -> None:
+        """Building a section path must reuse ancestor title ids, not rehash
+        the ancestor's full text for every child section."""
+
+        def document(title_len: int, children: int) -> str:
+            return f"# {'a' * title_len}\n" + "".join(
+                f"## child {index}\nbody\n" for index in range(children)
+            )
+
+        small_text = document(8_000, 500)
+        large_text = document(32_000, 2_000)
+        _assert_linear_pair(
+            lambda: tors.chunk_markdown(small_text, 1_000),
+            lambda: tors.chunk_markdown(large_text, 1_000),
+            factor=4,
+            label="the long-ancestor section-path pin",
+        )
+
+
 # --- scrub_pii: PEM flood + escape-dense text --------------------------------------
 #
 # PEM flood shape: every header a different algorithm word (the

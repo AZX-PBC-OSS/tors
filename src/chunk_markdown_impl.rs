@@ -112,6 +112,78 @@ impl MarkdownChunk {
     }
 }
 
+/// The pyo3 boundary's cached-index view of one call's chunks.
+///
+/// `titles` holds each distinct heading title once, addressed by the dense id
+/// the packer assigned it; `section_title_ids` is indexed by the same dense
+/// section id as [`MarkdownChunk::section_id`] and records the title ids of
+/// that section's path outermost first. That lets the binding cache one
+/// `Py<PyString>` per title and one `Py<PyTuple>` per section with O(1) Vec
+/// indexing instead of hashing strings per chunk.
+#[cfg(feature = "python")]
+pub(crate) struct PythonChunkMarkdown {
+    pub(crate) chunks: Vec<MarkdownChunk>,
+    pub(crate) titles: Vec<Arc<str>>,
+    pub(crate) section_title_ids: Vec<Arc<[usize]>>,
+}
+
+fn validate_budget(max_chars: usize, overlap: usize) -> Result<(), ChunkMarkdownError> {
+    if max_chars == 0 {
+        return Err(ChunkMarkdownError::InvalidMaxChars);
+    }
+    if overlap >= max_chars {
+        return Err(ChunkMarkdownError::InvalidOverlap { overlap, max_chars });
+    }
+    Ok(())
+}
+
+/// Scan and pack `text` into the chunker state. Both public spellings share
+/// this one path so their packing can never drift apart.
+fn pack_markdown(text: &str, max_chars: usize, overlap: usize) -> Packer<'_> {
+    let blocks = markdown_blocks_impl::scan_blocks(text);
+    let mut packer = Packer::new(text, max_chars, overlap);
+    packer.run(&blocks);
+    packer
+}
+
+/// Collect the emitted chunks and rewrite their codepoint offsets to UTF-8 byte
+/// offsets. Starts and ends are each strictly ascending, so two forward walks
+/// convert every boundary in one pass apiece.
+fn finish_chunks(text: &str, packer: Packer<'_>) -> Vec<MarkdownChunk> {
+    let mut chunks: Vec<MarkdownChunk> = packer.emitted.into_iter().map(|out| out.chunk).collect();
+    codepoints_to_bytes(text, chunks.iter_mut().map(|chunk| &mut chunk.start));
+    codepoints_to_bytes(text, chunks.iter_mut().map(|chunk| &mut chunk.end));
+    chunks
+}
+
+/// The pyo3 boundary's entry point: same validation, packing, and byte-offset
+/// conversion as [`chunk_markdown`], plus the dense title and section-path
+/// tables the binding caches its Python strings and tuples against.
+#[cfg(feature = "python")]
+pub(crate) fn chunk_markdown_for_python(
+    text: &str,
+    max_chars: usize,
+    overlap: usize,
+) -> Result<PythonChunkMarkdown, ChunkMarkdownError> {
+    validate_budget(max_chars, overlap)?;
+    if text.trim().is_empty() {
+        return Ok(PythonChunkMarkdown {
+            chunks: Vec::new(),
+            titles: Vec::new(),
+            section_title_ids: Vec::new(),
+        });
+    }
+    let mut packer = pack_markdown(text, max_chars, overlap);
+    let titles = std::mem::take(&mut packer.titles.arcs);
+    let section_title_ids = std::mem::take(&mut packer.section_title_ids);
+    let chunks = finish_chunks(text, packer);
+    Ok(PythonChunkMarkdown {
+        chunks,
+        titles,
+        section_title_ids,
+    })
+}
+
 /// Chunk `text` into section-aware spans of at most `max_chars` codepoints,
 /// with `overlap` codepoints of word-aligned trailing context repeated between
 /// consecutive chunks of the same section.
@@ -130,25 +202,13 @@ pub fn chunk_markdown(
     max_chars: usize,
     overlap: usize,
 ) -> Result<Vec<MarkdownChunk>, ChunkMarkdownError> {
-    if max_chars == 0 {
-        return Err(ChunkMarkdownError::InvalidMaxChars);
-    }
-    if overlap >= max_chars {
-        return Err(ChunkMarkdownError::InvalidOverlap { overlap, max_chars });
-    }
+    validate_budget(max_chars, overlap)?;
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let blocks = markdown_blocks_impl::scan_blocks(text);
-    let mut packer = Packer::new(text, max_chars, overlap);
-    packer.run(&blocks);
-    let mut chunks: Vec<MarkdownChunk> = packer.emitted.into_iter().map(|out| out.chunk).collect();
+    let packer = pack_markdown(text, max_chars, overlap);
     // The packer works in codepoints; the public contract is byte offsets.
-    // Starts and ends are each strictly ascending, so two forward walks convert
-    // every boundary in one pass apiece.
-    codepoints_to_bytes(text, chunks.iter_mut().map(|chunk| &mut chunk.start));
-    codepoints_to_bytes(text, chunks.iter_mut().map(|chunk| &mut chunk.end));
-    Ok(chunks)
+    Ok(finish_chunks(text, packer))
 }
 
 /// The section a chunk is being packed under.
@@ -158,8 +218,10 @@ struct Section {
     id: usize,
     /// The interned path shared by every chunk of the section.
     path: Arc<[Arc<str>]>,
-    /// Open heading ancestors: `(level, interned title)`, ascending by level.
-    stack: Vec<(u8, Arc<str>)>,
+    /// Open heading ancestors: `(level, interned title, dense title id)`,
+    /// ascending by level. Carrying the id avoids rehashing a long ancestor
+    /// title every time a child section builds its path.
+    stack: Vec<(u8, Arc<str>, usize)>,
 }
 
 impl Section {
@@ -410,6 +472,34 @@ fn codepoints_to_bytes<'a>(text: &str, boundaries: impl IntoIterator<Item = &'a 
     }
 }
 
+/// Interned heading titles: repeated titles share one `Arc<str>` and one dense
+/// id, so both the Rust section paths and the Python boundary's cache tables
+/// address a title without hashing its text per chunk.
+struct TitleTable<'a> {
+    ids: HashMap<&'a str, usize>,
+    arcs: Vec<Arc<str>>,
+}
+
+impl<'a> TitleTable<'a> {
+    fn new() -> Self {
+        Self {
+            ids: HashMap::new(),
+            arcs: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, title: &'a str) -> (Arc<str>, usize) {
+        if let Some(&id) = self.ids.get(title) {
+            return (Arc::clone(&self.arcs[id]), id);
+        }
+        let id = self.arcs.len();
+        let interned: Arc<str> = Arc::from(title);
+        self.ids.insert(title, id);
+        self.arcs.push(Arc::clone(&interned));
+        (interned, id)
+    }
+}
+
 /// The packing state for one call.
 struct Packer<'a> {
     text: &'a str,
@@ -418,9 +508,12 @@ struct Packer<'a> {
     section: Section,
     pending: Option<PendingChunk<'a>>,
     emitted: Vec<EmittedChunk<'a>>,
-    /// Interned heading titles: repeated titles share one `Arc<str>`, which keeps
-    /// per-section paths cheap and gives a per-title consumer a stable identity.
-    titles: HashMap<&'a str, Arc<str>>,
+    /// Interned heading titles, shared across sections with the same title.
+    titles: TitleTable<'a>,
+    /// Per dense section id, the title ids of its path outermost first. Built
+    /// only for the pyo3 boundary, which caches one Python tuple per section.
+    #[cfg(feature = "python")]
+    section_title_ids: Vec<Arc<[usize]>>,
     bounds: ProseBounds<'a>,
     graphemes: Option<GraphemeIndex>,
 }
@@ -434,7 +527,9 @@ impl<'a> Packer<'a> {
             section: Section::preamble(),
             pending: None,
             emitted: Vec::new(),
-            titles: HashMap::new(),
+            titles: TitleTable::new(),
+            #[cfg(feature = "python")]
+            section_title_ids: vec![Arc::from(Vec::<usize>::new())],
             bounds: ProseBounds::EMPTY,
             graphemes: None,
         }
@@ -463,24 +558,30 @@ impl<'a> Packer<'a> {
             .section
             .stack
             .last()
-            .is_some_and(|&(level, _)| level >= heading.level)
+            .is_some_and(|&(level, _, _)| level >= heading.level)
         {
             self.section.stack.pop();
         }
         if !heading.title.is_empty() {
-            let title = Arc::clone(
-                self.titles
-                    .entry(heading.title)
-                    .or_insert_with(|| Arc::from(heading.title)),
-            );
-            self.section.stack.push((heading.level, title));
+            let (title, title_id) = self.titles.intern(heading.title);
+            self.section.stack.push((heading.level, title, title_id));
         }
         self.section.path = self
             .section
             .stack
             .iter()
-            .map(|(_, title)| Arc::clone(title))
+            .map(|(_, title, _)| Arc::clone(title))
             .collect();
+        #[cfg(feature = "python")]
+        {
+            let title_ids: Vec<usize> = self
+                .section
+                .stack
+                .iter()
+                .map(|(_, _, title_id)| *title_id)
+                .collect();
+            self.section_title_ids.push(Arc::from(title_ids));
+        }
     }
 
     /// Pack one prose block (or one ATX heading line, when `heading_line`), as

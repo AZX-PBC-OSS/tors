@@ -27,6 +27,7 @@ from tors import (
     LimitExceededAction,
     LogRuleName,
     LogRulePreset,
+    MarkdownChunk,
     PiiRuleName,
     RepairAction,
     ScrubPiiReport,
@@ -311,6 +312,12 @@ async def chunk_hierarchical(
     overlap: int = 0,
     overlap_boundary: Literal["grapheme", "word"] = "grapheme",
 ) -> list[tuple[int, int]]: ...
+async def chunk_markdown(
+    text: str,
+    max_chars: int,
+    *,
+    overlap: int = 0,
+) -> list[MarkdownChunk]: ...
 async def chunk_to_budget(
     text: str,
     token_counter: Callable[[str], int],
