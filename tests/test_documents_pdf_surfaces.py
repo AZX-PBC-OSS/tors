@@ -23,6 +23,7 @@ skips cleanly when the payload wheel is not installed.
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 import typing
 from concurrent.futures import ThreadPoolExecutor
@@ -3177,5 +3178,323 @@ class TestAsyncPdfDocument:
                 ctx_allow_finish.set()
             assert ctx_task is not None
             assert await ctx_task == expected
+
+        asyncio.run(scenario())
+
+
+def _pdf_content_stream(text: str, x: int = 72, y: int = 740) -> bytes:
+    body = f"BT /F1 12 Tf {x} {y} Td ({text}) Tj ET".encode("ascii")
+    return f"<< /Length {len(body)} >>\nstream\n".encode("ascii") + body + b"\nendstream"
+
+
+def _assembled_inspection_pdf() -> bytes:
+    """A realistic three-page PDF carrying every inspection surface at once:
+    nested outlines (explicit, named, URI, and remote destinations), an
+    AcroForm spanning text, checkbox, radio, choice, signature, and
+    annots-placed fields, two link annotations, page text, and a rotated,
+    cropped middle page."""
+    return pdf_from_objects(
+        [
+            # 1 Catalog
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 20 0 R /AcroForm 21 0 R "
+            b"/Names << /Dests 22 0 R >> >>",
+            # 2 Page tree
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+            # 3 Page 0: plain, with text, link, and three widget annotations
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R "
+            b"/Annots [29 0 R 10 0 R 12 0 R 14 0 R 15 0 R] >>",
+            # 4 Page 1: rotated a quarter turn and cropped
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/CropBox [100 100 500 700] /Rotate 90 "
+            b"/Resources << /Font << /F1 6 0 R >> >> /Contents 8 0 R "
+            b"/Annots [30 0 R 16 0 R] >>",
+            # 5 Page 2: the annots-placed widget's page
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 6 0 R >> >> /Contents 9 0 R "
+            b"/Annots [19 0 R] >>",
+            # 6 Font
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            # 7-9 Page content streams
+            _pdf_content_stream("Welcome to the handbook"),
+            _pdf_content_stream("Second page details", 120, 640),
+            _pdf_content_stream("Third page notes"),
+            # 10 Merged text field and widget on page 0
+            b"<< /T (full_name) /FT /Tx /V (Ada Lovelace) /TU (Full name) /Ff 2 "
+            b"/Subtype /Widget /Rect [72 700 280 724] /P 3 0 R >>",
+            # 11-12 Checkbox field and widget
+            b"<< /T (subscribe) /FT /Btn /V /Yes /Kids [12 0 R] >>",
+            b"<< /Subtype /Widget /Rect [72 660 90 678] /AS /Yes "
+            b"/AP << /N << /Yes << >> /Off << >> >> >> /P 3 0 R >>",
+            # 13-15 Radio group with two widgets
+            b"<< /T (plan) /FT /Btn /Ff 32768 /Kids [14 0 R 15 0 R] >>",
+            b"<< /Subtype /Widget /Rect [92 660 110 678] /AS /Choice "
+            b"/AP << /N << /Choice << >> /Off << >> >> >> /P 3 0 R >>",
+            b"<< /Subtype /Widget /Rect [112 660 130 678] /AS /Off "
+            b"/AP << /N << /Choice2 << >> /Off << >> >> >> /P 3 0 R >>",
+            # 16 Combo field and widget on the rotated, cropped page 1
+            b"<< /T (country) /FT /Ch /Ff 131072 /V (US) "
+            b"/Opt [(US) [(CA) (Canada)] (GB)] /Subtype /Widget "
+            b"/Rect [150 200 350 260] /P 4 0 R >>",
+            # 17 Headless signature field
+            b"<< /T (approval) /FT /Sig /V << /Type /Sig /Name (reviewer) >> >>",
+            # 18-19 Text field whose widget has no /P and is found via /Annots
+            b"<< /T (notes) /FT /Tx /V (Checked on arrival) /Kids [19 0 R] >>",
+            b"<< /Subtype /Widget /Rect [60 60 260 120] >>",
+            # 20 Outline root
+            b"<< /Type /Outlines /First 23 0 R >>",
+            # 21 AcroForm field roots
+            b"<< /Fields [10 0 R 11 0 R 13 0 R 16 0 R 17 0 R 18 0 R] >>",
+            # 22 Named-destination tree
+            b"<< /Names [(chapter-three) [5 0 R /Fit]] >>",
+            # 23-28 Outline tree: explicit, nested named, URI, and remote
+            b"<< /Title (Start) /Dest [3 0 R /Fit] /Next 27 0 R /First 24 0 R >>",
+            b"<< /Title (Details) /Dest [4 0 R /Fit] /Next 25 0 R /First 26 0 R >>",
+            b"<< /Title (Named via GoTo) /A << /S /GoTo /D (chapter-three) >> >>",
+            b"<< /Title (Chapter three) /Dest (chapter-three) >>",
+            b"<< /Title (Remote link) /A << /S /URI "
+            b"/URI (https://example.com/guide) >> /Next 28 0 R >>",
+            b"<< /Title (Remote file) /A << /S /GoToR /D [4 0 R /Fit] "
+            b"/F (other.pdf) >> >>",
+            # 29-30 Link annotations on pages 0 and 1
+            b"<< /Type /Annot /Subtype /Link /Rect [72 620 300 640] "
+            b"/A << /S /URI /URI (https://example.com/guide) >> >>",
+            b"<< /Type /Annot /Subtype /Link /Rect [120 120 300 160] "
+            b"/A << /S /URI /URI (https://example.com/second) >> >>",
+        ]
+    )
+
+
+def _assert_assembled_views(
+    page_count: int,
+    geometry: list,
+    outlines: list,
+    fields: list,
+    links: list[list[str]],
+) -> None:
+    """Cross-surface alignment for the assembled document: outlines, form
+    fields, links, and geometry agree on one page numbering and render frame."""
+    assert page_count == 3
+    assert len(geometry) == page_count
+    assert [(entry.rotation, entry.width_pt, entry.height_pt) for entry in geometry] == [
+        (0, 612.0, 792.0),
+        (90, 600.0, 400.0),
+        (0, 612.0, 792.0),
+    ]
+    assert [entry.crop for entry in geometry] == [
+        None,
+        (100.0, 100.0, 500.0, 700.0),
+        None,
+    ]
+    assert links == [
+        ["https://example.com/guide"],
+        ["https://example.com/second"],
+        [],
+    ]
+    assert [
+        (item.title, item.level, item.parent, item.page_index, item.uri)
+        for item in outlines
+    ] == [
+        ("Start", 0, None, 0, None),
+        ("Details", 1, 0, 1, None),
+        ("Chapter three", 2, 1, 2, None),
+        ("Named via GoTo", 1, 0, 2, None),
+        ("Remote link", 0, None, None, "https://example.com/guide"),
+        ("Remote file", 0, None, None, None),
+    ]
+    for index, item in enumerate(outlines):
+        assert (item.parent is None) if item.level == 0 else (item.parent < index)
+        if item.page_index is not None:
+            assert 0 <= item.page_index < page_count
+    assert outlines[4].uri == links[0][0]
+
+    assert [field.name for field in fields] == [
+        "full_name",
+        "subscribe",
+        "plan",
+        "country",
+        "approval",
+        "notes",
+    ]
+    by_name = {field.name: field for field in fields}
+    full_name = by_name["full_name"]
+    assert (
+        full_name.field_type,
+        full_name.value,
+        full_name.tooltip,
+        full_name.flags,
+        full_name.read_only,
+        full_name.required,
+        full_name.page_index,
+    ) == ("text", "Ada Lovelace", "Full name", 2, False, True, 0)
+    assert full_name.bbox == pytest.approx((72.0, 700.0, 208.0, 24.0))
+
+    subscribe = by_name["subscribe"]
+    assert (subscribe.field_type, subscribe.value) == ("checkbox", True)
+    assert (
+        subscribe.widgets[0].page_index,
+        subscribe.widgets[0].appearance_state,
+        subscribe.widgets[0].on_state,
+    ) == (0, "Yes", "Yes")
+
+    plan = by_name["plan"]
+    assert (plan.field_type, plan.value) == ("radio", "Choice")
+    assert [(widget.appearance_state, widget.on_state) for widget in plan.widgets] == [
+        ("Choice", "Choice"),
+        ("Off", "Choice2"),
+    ]
+
+    country = by_name["country"]
+    assert (country.field_type, country.value) == ("combo_box", "US")
+    assert country.options == [
+        ("US", "US"),
+        ("CA", "Canada"),
+        ("GB", "GB"),
+    ]
+    assert country.page_index == 1
+    assert country.bbox == pytest.approx((100.0, 150.0, 60.0, 200.0))
+
+    approval = by_name["approval"]
+    assert (approval.field_type, approval.value, approval.widgets) == (
+        "signature",
+        True,
+        [],
+    )
+    assert approval.page_index is None
+    assert approval.bbox is None
+
+    notes = by_name["notes"]
+    assert (notes.field_type, notes.value) == ("text", "Checked on arrival")
+    assert notes.page_index == 2
+    assert notes.bbox == pytest.approx((60.0, 60.0, 200.0, 60.0))
+
+    for field in fields:
+        first = field.widgets[0] if field.widgets else None
+        assert field.page_index == (first.page_index if first is not None else None)
+        assert field.bbox == (first.bbox if first is not None else None)
+        for widget in field.widgets:
+            if widget.page_index is None:
+                assert widget.bbox is None
+                continue
+            assert 0 <= widget.page_index < page_count
+            assert widget.bbox is not None
+            x, y, width, height = widget.bbox
+            box = geometry[widget.page_index]
+            assert x >= 0.0 and y >= 0.0 and width >= 0.0 and height >= 0.0
+            assert x + width <= box.width_pt
+            assert y + height <= box.height_pt
+
+
+class TestAssembledPdfInspectionDocument:
+    """One realistic multi-feature PDF driven through both handle doors:
+    outlines, form fields, geometry, links, and text agree on one document,
+    closed handles refuse every read, and retained views stay valid after the
+    document is gone."""
+
+    def test_sync_handle_reads_align_and_retained_views_survive_close(self) -> None:
+        raw = _assembled_inspection_pdf()
+        expected_outlines = pdf_outlines(data=raw)
+        expected_fields = pdf_form_fields(data=raw)
+        expected_geometry = page_geometry(data=raw)
+        expected_links = pdf_link_uris(data=raw)
+        expected_page_text = pdf_page_text(data=raw)
+        assert pdf_page_count(data=raw) == 3
+        assert len(pdf_extract(data=raw)[0]) == 3
+
+        document = PdfDocument.open(data=raw)
+        page_count = document.page_count
+        outlines = document.outlines()
+        fields = document.form_fields()
+        geometry = document.page_geometry()
+        links = document.link_uris()
+        page_text = document.page_text()
+        _assert_assembled_views(page_count, geometry, outlines, fields, links)
+        assert outlines == expected_outlines
+        assert fields == expected_fields
+        assert geometry == expected_geometry
+        assert links == expected_links
+        assert page_text == expected_page_text
+        assert len(page_text) == page_count
+        assert "Welcome to the handbook" in page_text[0]
+        assert "Second page details" in page_text[1]
+        assert "Third page notes" in page_text[2]
+
+        document.close()
+        assert document.closed is True
+        for read in (
+            document.outlines,
+            document.form_fields,
+            document.page_geometry,
+            document.link_uris,
+            document.page_text,
+        ):
+            with pytest.raises(ValueError) as raised:
+                read()
+            assert type(raised.value) is ValueError
+            assert str(raised.value) == "PdfDocument is closed"
+            _assert_untagged(raised.value)
+
+        # The last bound method also owns the handle.
+        del document, read
+        gc.collect()
+        _assert_assembled_views(page_count, geometry, outlines, fields, links)
+        assert outlines == expected_outlines
+        assert fields == expected_fields
+        assert fields[0].value == "Ada Lovelace"
+        assert fields[0].widgets[0].bbox == pytest.approx((72.0, 700.0, 208.0, 24.0))
+        assert links == expected_links
+        assert page_text == expected_page_text
+
+    def test_async_open_pdf_reads_align_and_retained_views_survive_close(self) -> None:
+        from tors.documents import aio as shim_aio
+
+        raw = _assembled_inspection_pdf()
+        expected_outlines = pdf_outlines(data=raw)
+        expected_fields = pdf_form_fields(data=raw)
+        expected_geometry = page_geometry(data=raw)
+        expected_links = pdf_link_uris(data=raw)
+        expected_page_text = pdf_page_text(data=raw)
+
+        async def scenario() -> None:
+            async with shim_aio.open_pdf(data=raw) as document:
+                page_count = document.page_count
+                outlines = await document.outlines()
+                fields = await document.form_fields()
+                geometry = await document.page_geometry()
+                links = await document.link_uris()
+                page_text = await document.page_text()
+            assert document.closed is True
+            _assert_assembled_views(page_count, geometry, outlines, fields, links)
+            assert outlines == expected_outlines
+            assert fields == expected_fields
+            assert geometry == expected_geometry
+            assert links == expected_links
+            assert page_text == expected_page_text
+            assert len(page_text) == page_count
+            assert "Second page details" in page_text[1]
+
+            for read in (
+                document.outlines,
+                document.form_fields,
+                document.page_geometry,
+                document.link_uris,
+                document.page_text,
+            ):
+                with pytest.raises(ValueError) as raised:
+                    await read()
+                assert type(raised.value) is ValueError
+                assert str(raised.value) == "PdfDocument is closed"
+                _assert_untagged(raised.value)
+
+            # The last bound method also owns the handle.
+            del document, read
+            gc.collect()
+            _assert_assembled_views(page_count, geometry, outlines, fields, links)
+            assert outlines == expected_outlines
+            assert fields == expected_fields
+            assert fields[0].value == "Ada Lovelace"
+            assert fields[0].widgets[0].bbox == pytest.approx((72.0, 700.0, 208.0, 24.0))
+            assert links == expected_links
+            assert page_text == expected_page_text
 
         asyncio.run(scenario())

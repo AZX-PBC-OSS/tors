@@ -3450,6 +3450,91 @@ class TestDocumentsPdfAnalysisScaling:
         )
 
 
+class TestDocumentsPdfInspectionScaling:
+    @pytest.mark.timing
+    def test_pdf_outlines_and_pages_stay_near_linear(self) -> None:
+        """Bookmarks and pages both grow 4x (400 pages / 1,600 bookmarks
+        -> 1,600 pages / 6,400 bookmarks) through `pdf_outlines`. The explicit
+        destinations resolve through one page index rather than a per-bookmark
+        page scan, so the growth stays near 4x while any O(B x P) regression
+        reads ~16x against the 3.0x-per-doubling gate."""
+        import tors.documents as documents
+        from documents import generate_pdf_bookmarks
+
+        small_pdf = generate_pdf_bookmarks(400, 1_600)
+        large_pdf = generate_pdf_bookmarks(1_600, 6_400)
+        small_items = documents.pdf_outlines(data=small_pdf)
+        large_items = documents.pdf_outlines(data=large_pdf)
+        assert len(small_items) == 1_600
+        assert len(large_items) == 6_400
+        assert all(item.page_index is not None for item in small_items)
+        assert all(item.page_index is not None for item in large_items)
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_outlines(data=small_pdf),
+            lambda: documents.pdf_outlines(data=large_pdf),
+            factor=4,
+            label="the bookmark and page scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_pdf_outline_named_destinations_stay_near_linear(self) -> None:
+        """Named destinations and the bookmarks that resolve them both grow
+        4x (3,000 destinations / 1,200 bookmarks -> 12,000 / 4,800) through
+        `pdf_outlines`. The name tree is indexed once per call, so the work is
+        O(P + B + N); rebuilding or scanning the tree per bookmark would read
+        ~16x against the 3.0x-per-doubling gate."""
+        import tors.documents as documents
+        from documents import generate_pdf_named_destinations
+
+        small_pdf = generate_pdf_named_destinations(10, 3_000, 1_200)
+        large_pdf = generate_pdf_named_destinations(10, 12_000, 4_800)
+        small_items = documents.pdf_outlines(data=small_pdf)
+        large_items = documents.pdf_outlines(data=large_pdf)
+        assert len(small_items) == 1_200
+        assert len(large_items) == 4_800
+        assert [item.page_index for item in small_items[:11]] == list(range(10)) + [0]
+        assert all(item.page_index is not None for item in large_items)
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_outlines(data=small_pdf),
+            lambda: documents.pdf_outlines(data=large_pdf),
+            factor=4,
+            label="the named-destination index scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_pdf_form_fields_widgets_and_pages_stay_near_linear(self) -> None:
+        """Form fields, widgets, and pages all grow 4x (60 pages / 300 fields
+        / 600 widgets -> 240 pages / 1,200 fields / 2,400 widgets) through
+        `pdf_form_fields`. Widget `/P` placement resolves through one page
+        index, so the work is O(P + F + W) and the growth stays near 4x while
+        any per-widget page scan reads ~16x against the gate."""
+        import tors.documents as documents
+        from documents import generate_pdf_form_tree
+
+        small_pdf = generate_pdf_form_tree(60, 300, 2)
+        large_pdf = generate_pdf_form_tree(240, 1_200, 2)
+        small_fields = documents.pdf_form_fields(data=small_pdf)
+        large_fields = documents.pdf_form_fields(data=large_pdf)
+        assert len(small_fields) == 300
+        assert len(large_fields) == 1_200
+        assert sum(len(field.widgets) for field in small_fields) == 600
+        assert sum(len(field.widgets) for field in large_fields) == 2_400
+        assert all(
+            widget.page_index is not None and widget.bbox is not None
+            for field in large_fields
+            for widget in field.widgets
+        )
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_form_fields(data=small_pdf),
+            lambda: documents.pdf_form_fields(data=large_pdf),
+            factor=4,
+            label="the form field and widget scaling pin",
+        )
+
+
 # The scaling fixtures below lay their content out on a page of FIXED extent and
 # grow it downwards (or, for the rotated page, rightwards). Growing the page with
 # the content moves the engine's page-relative heuristics too, so a pair built

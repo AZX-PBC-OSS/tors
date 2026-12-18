@@ -3995,6 +3995,60 @@ def test_compiled_regex_operations_release_the_gil() -> None:
     _assert_operations_release_gil(operations, repetitions=8)
 
 
+def test_pdf_outlines_releases_the_gil() -> None:
+    """Bookmark extraction leaves the interpreter schedulable: the standalone
+    ``pdf_outlines`` call reads, opens, and walks the document inside one
+    ``py.detach``, and the open ``PdfDocument.outlines`` method detaches the
+    same native pass from its cloned handle. Each operation gets its own
+    observation window with automatic GIL switching disabled, so a wrapper
+    that dropped the detach holds the whole extraction and leaves the
+    heartbeat at its baseline."""
+    import tors.documents as documents
+    from documents import generate_pdf_bookmarks
+
+    pdf = generate_pdf_bookmarks(200, 800)
+    assert len(documents.pdf_outlines(data=pdf)) == 800
+    document = documents.PdfDocument.open(data=pdf)
+    try:
+        assert len(document.outlines()) == 800
+        _assert_operations_release_gil(
+            (
+                ("pdf_outlines", lambda: documents.pdf_outlines(data=pdf)),
+                ("PdfDocument.outlines", document.outlines),
+            ),
+            repetitions=4,
+        )
+    finally:
+        document.close()
+
+
+def test_pdf_form_fields_releases_the_gil() -> None:
+    """AcroForm extraction leaves the interpreter schedulable: the standalone
+    ``pdf_form_fields`` call reads, opens, walks the field tree, and builds
+    the shared field views inside one ``py.detach``, and the open
+    ``PdfDocument.form_fields`` method detaches the same native pass from its
+    cloned handle. Each operation gets its own observation window with
+    automatic GIL switching disabled, so a wrapper that dropped the detach
+    holds the whole extraction and leaves the heartbeat at its baseline."""
+    import tors.documents as documents
+    from documents import generate_pdf_form_tree
+
+    pdf = generate_pdf_form_tree(80, 400, 2)
+    assert len(documents.pdf_form_fields(data=pdf)) == 400
+    document = documents.PdfDocument.open(data=pdf)
+    try:
+        assert len(document.form_fields()) == 400
+        _assert_operations_release_gil(
+            (
+                ("pdf_form_fields", lambda: documents.pdf_form_fields(data=pdf)),
+                ("PdfDocument.form_fields", document.form_fields),
+            ),
+            repetitions=4,
+        )
+    finally:
+        document.close()
+
+
 @pytest.mark.parametrize("size_bytes", [32 * _MIB], ids=["32MiB"])
 def test_sentence_bounds_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     size_bytes: int,

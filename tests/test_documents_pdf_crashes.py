@@ -63,7 +63,9 @@ from tors.documents import (
     page_text_chars,
     pdf_classify,
     pdf_extract,
+    pdf_form_fields,
     pdf_link_uris,
+    pdf_outlines,
     pdf_page_count,
     pdf_page_labels,
     pdf_page_markdown,
@@ -76,7 +78,7 @@ from tors.documents import (
 _PDF_TWO_PAGE = ENGINES_CORPUS["pdf_two_page"]
 _REPORT_PDF = Path(__file__).parent / "corpus" / "report.pdf"
 
-# Every public PDF entry point that opens a document: all sixteen share
+# Every public PDF entry point that opens a document: all eighteen share
 # pdf_impl's open()-shaped seam, so the depth bomb must refuse on all of
 # them, not just the ones the reporter happened to try. pdf_page_labels
 # rides the same open() door (the extractor engine-side is not auth-gated,
@@ -86,7 +88,9 @@ _REPORT_PDF = Path(__file__).parent / "corpus" / "report.pdf"
 # the same open-shaped pass minus the door check (it reports the locked
 # state instead of raising) — the depth scans run before the parse either
 # way, so the refusal contract is shared; PdfDocument.open is the reusable
-# handle doorway over the same validated open prologue.
+# handle doorway over the same validated open prologue; pdf_outlines and
+# pdf_form_fields ride the same open prologue before walking the object
+# graph.
 _ENTRY_POINTS = (
     PdfDocument.open,
     to_markdown,
@@ -104,6 +108,8 @@ _ENTRY_POINTS = (
     pdf_security,
     pdf_classify,
     pdf_link_uris,
+    pdf_outlines,
+    pdf_form_fields,
 )
 
 # The death-by-signal codes a catchable refusal must never produce: SIGSEGV
@@ -351,68 +357,76 @@ class TestAnAbsurdPagesRangeIsACatchableRefusal:
 # runs the same depth scan over the inflated bytes; these cells pin
 # the whole class green, no xfail: both shapes refuse catchably.
 
-_COMPRESSED_PROBE = r"""
-import sys
+_COMPRESSED_PDF_BUILDER = r"""
 import zlib
+
+
+def _xref_row(kind, a, b):  # one xref-stream entry, /W [1 4 2]
+    return bytes([kind]) + a.to_bytes(4, "big") + b.to_bytes(2, "big")
+
+
+def compressed_bomb_pdf(kind):
+    n = 20000
+    bomb = b"[" * n + b"]" * n
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = {}
+    if kind == "objstm":
+        # The /Root catalog lives INSIDE the FlateDecode object stream: the
+        # bomb rides in the inflated object text, invisible to a raw-byte scan.
+        pairs = b"1 0\n"
+        flow = zlib.compress(pairs + b"<< /Type /Catalog /X " + bomb + b" >>")
+        offsets[2] = len(out)
+        out += b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+        offsets[3] = len(out)
+        out += (
+            b"3 0 obj\n<< /Type /ObjStm /N 1 /First " + str(len(pairs)).encode()
+            + b" /Filter /FlateDecode /Length " + str(len(flow)).encode()
+            + b" >>\nstream\n" + flow + b"\nendstream\nendobj\n"
+        )
+        rows = (
+            _xref_row(0, 0, 65535) + _xref_row(2, 3, 0)
+            + _xref_row(1, offsets[2], 0) + _xref_row(1, offsets[3], 0)
+        )
+    else:
+        # A valid compressed xref stream: real entries for a valid document,
+        # then the bomb as trailing bytes in the INFLATED data (binary data,
+        # never object syntax; pdf_oxide converted this shape pre-fix at every N).
+        offsets[1] = len(out)
+        out += b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        offsets[2] = len(out)
+        out += b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+        offsets[3] = len(out)
+        out += b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+        rows = (
+            _xref_row(0, 0, 65535) + _xref_row(1, offsets[1], 0)
+            + _xref_row(1, offsets[2], 0) + _xref_row(1, offsets[3], 0) + bomb
+        )
+    # The xref stream itself (object 4) closes the file; its own entry points
+    # at its start, known before it is written.
+    xref_at = len(out)
+    rows += _xref_row(1, xref_at, 0)
+    data = zlib.compress(rows)
+    out += (
+        b"4 0 obj\n<< /Type /XRef /Size 5 /W [1 4 2] /Root 1 0 R"
+        b" /Filter /FlateDecode /Length " + str(len(data)).encode()
+        + b" >>\nstream\n" + data + b"\nendstream\nendobj\nstartxref\n"
+        + str(xref_at).encode() + b"\n%%EOF\n"
+    )
+    return bytes(out)
+"""
+
+_COMPRESSED_PROBE = _COMPRESSED_PDF_BUILDER + r"""
+import sys
 
 import tors.documents as d
 
 kind, fn = sys.argv[1], sys.argv[2]
-N = 20000
-
-
-def row(type_, a, b):  # one xref-stream entry, /W [1 4 2]
-    return bytes([type_]) + a.to_bytes(4, "big") + b.to_bytes(2, "big")
-
-
-bomb = b"[" * N + b"]" * N
-out = bytearray(b"%PDF-1.7\n")
-offsets = {}
-if kind == "objstm":
-    # The /Root catalog lives INSIDE the FlateDecode object stream: the
-    # bomb rides in the inflated object text, invisible to a raw-byte scan.
-    pairs = b"1 0\n"
-    flow = zlib.compress(pairs + b"<< /Type /Catalog /X " + bomb + b" >>")
-    offsets[2] = len(out)
-    out += b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
-    offsets[3] = len(out)
-    out += (
-        b"3 0 obj\n<< /Type /ObjStm /N 1 /First " + str(len(pairs)).encode()
-        + b" /Filter /FlateDecode /Length " + str(len(flow)).encode()
-        + b" >>\nstream\n" + flow + b"\nendstream\nendobj\n"
-    )
-    rows = row(0, 0, 65535) + row(2, 3, 0) + row(1, offsets[2], 0) + row(1, offsets[3], 0)
-else:
-    # A valid compressed xref stream: real entries for a valid document,
-    # then the bomb as trailing bytes in the INFLATED data (binary data,
-    # never object syntax; pdf_oxide converted this shape pre-fix at every N).
-    offsets[1] = len(out)
-    out += b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
-    offsets[2] = len(out)
-    out += b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
-    offsets[3] = len(out)
-    out += b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
-    rows = (
-        row(0, 0, 65535) + row(1, offsets[1], 0) + row(1, offsets[2], 0)
-        + row(1, offsets[3], 0) + bomb
-    )
-# The xref stream itself (object 4) closes the file; its own entry points
-# at its start, known before it is written.
-xref_at = len(out)
-rows += row(1, xref_at, 0)
-data = zlib.compress(rows)
-out += (
-    b"4 0 obj\n<< /Type /XRef /Size 5 /W [1 4 2] /Root 1 0 R"
-    b" /Filter /FlateDecode /Length " + str(len(data)).encode()
-    + b" >>\nstream\n" + data + b"\nendstream\nendobj\nstartxref\n"
-    + str(xref_at).encode() + b"\n%%EOF\n"
-)
-
+out = compressed_bomb_pdf(kind)
 try:
     target = d
     for attr in fn.split("."):
         target = getattr(target, attr)
-    result = target(data=bytes(out))
+    result = target(data=out)
     if hasattr(result, "close"):
         result.close()
     print(f"CONVERTED {result!r}"[:120])
@@ -440,6 +454,8 @@ class TestCompressedStreamBombsRefuseCatchably:
             pdf_page_text,
             to_markdown,
             pdf_classify,
+            pdf_outlines,
+            pdf_form_fields,
         ],
         ids=lambda call: call.__qualname__,
     )
@@ -452,6 +468,215 @@ class TestCompressedStreamBombsRefuseCatchably:
         assert report.startswith("ValueError"), (
             f"{fn.__qualname__} did not refuse the {kind} bomb hidden in the "
             f"compressed stream with a ValueError: {report!r}"
+        )
+
+
+_HOSTILE_GRAPH_CHILD = _COMPRESSED_PDF_BUILDER + r"""
+import resource
+import sys
+
+import tors.documents as d
+
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+try:
+    _limit = 2 * 1024**3
+    resource.setrlimit(resource.RLIMIT_AS, (_limit, _limit))
+except (ValueError, OSError):
+    pass
+
+shape, surface, entry = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+def objects_pdf(objects):
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode("ascii") + body + b"\nendobj\n"
+    xref_at = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode("ascii")
+    out += b"0000000000 65535 f \n"
+    for offset in offsets[1:]:
+        out += f"{offset:010d} 00000 n \n".encode("ascii")
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n".encode("ascii")
+        + f"startxref\n{xref_at}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(out)
+
+
+def base_objects(catalog_extra):
+    return [
+        b"<< /Type /Catalog /Pages 2 0 R " + catalog_extra + b" >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+    ]
+
+
+def build(shape):
+    if shape in ("objstm", "xref"):
+        return compressed_bomb_pdf(shape)
+    if shape == "outline_cycle":
+        return objects_pdf(
+            base_objects(b"/Outlines 4 0 R")
+            + [
+                b"<< /Type /Outlines /First 5 0 R >>",
+                b"<< /Title (A) /Next 5 0 R >>",
+            ]
+        )
+    if shape == "outline_dag":
+        return objects_pdf(
+            base_objects(b"/Outlines 4 0 R")
+            + [
+                b"<< /Type /Outlines /First 5 0 R >>",
+                b"<< /Title (A) /Next 6 0 R /First 7 0 R >>",
+                b"<< /Title (B) /First 7 0 R >>",
+                b"<< /Title (Shared) >>",
+            ]
+        )
+    if shape == "outline_depth":
+        depth = 140
+        items = []
+        for index in range(depth):
+            child = f" /First {6 + index} 0 R" if index + 1 < depth else ""
+            items.append(f"<< /Title (L{index}){child} >>".encode("ascii"))
+        return objects_pdf(
+            base_objects(b"/Outlines 4 0 R")
+            + [b"<< /Type /Outlines /First 5 0 R >>", *items]
+        )
+    if shape == "outline_name_tree_cycle":
+        return objects_pdf(
+            base_objects(b"/Outlines 4 0 R /Names << /Dests 6 0 R >>")
+            + [
+                b"<< /Type /Outlines /First 5 0 R >>",
+                b"<< /Title (A) /Dest (target) >>",
+                b"<< /Kids [6 0 R] >>",
+            ]
+        )
+    if shape == "form_cycle":
+        return objects_pdf(
+            base_objects(b"/AcroForm 4 0 R")
+            + [
+                b"<< /Fields [5 0 R] >>",
+                b"<< /T (loop) /Kids [5 0 R] >>",
+            ]
+        )
+    if shape == "form_dag":
+        depth = 30
+        fields = []
+        for level in range(depth):
+            for branch in range(2):
+                if level + 1 < depth:
+                    next_a = 5 + 2 * (level + 1)
+                    kids = f"{next_a} 0 R {next_a + 1} 0 R"
+                    fields.append(
+                        f"<< /T (n{level}_{branch}) /FT /Tx /Kids [{kids}] >>".encode("ascii")
+                    )
+                else:
+                    fields.append(f"<< /T (leaf{level}_{branch}) /FT /Tx >>".encode("ascii"))
+        return objects_pdf(
+            base_objects(b"/AcroForm 4 0 R")
+            + [b"<< /Fields [5 0 R] >>", *fields]
+        )
+    if shape == "form_depth":
+        depth = 140
+        fields = []
+        for index in range(depth):
+            if index + 1 < depth:
+                fields.append(
+                    f"<< /T (n{index}) /FT /Tx /Kids [{6 + index} 0 R] >>".encode("ascii")
+                )
+            else:
+                fields.append(f"<< /T (leaf{index}) /FT /Tx >>".encode("ascii"))
+        return objects_pdf(
+            base_objects(b"/AcroForm 4 0 R")
+            + [b"<< /Fields [5 0 R] >>", *fields]
+        )
+    raise AssertionError(f"unknown shape {shape!r}")
+
+
+data = build(shape)
+
+
+def invoke():
+    if entry == "standalone":
+        target = d.pdf_outlines if surface == "outlines" else d.pdf_form_fields
+        return target(data=data)
+    doc = d.PdfDocument.open(data=data)
+    try:
+        return doc.outlines() if surface == "outlines" else doc.form_fields()
+    finally:
+        doc.close()
+
+
+try:
+    result = invoke()
+    print(f"CONVERTED {result!r}"[:120])
+except BaseException as exc:  # the pin's green shape: caught, named, exit 0
+    print(f"{type(exc).__name__}: {str(exc)[:200]}")
+"""
+
+
+class TestHostileOutlineAndFormGraphsRefuseCatchably:
+    """Hostile outline and form object graphs and compressed-stream bombs
+    refuse catchably with ``ValueError`` through both the standalone entry
+    points and an open ``PdfDocument`` handle, never by signal death, abort,
+    or OOM (the child runs under an address-space belt and an explicit
+    timeout)."""
+
+    @pytest.mark.parametrize("entry", ["standalone", "handle"], ids=str)
+    @pytest.mark.parametrize(
+        ("shape", "surface", "message"),
+        [
+            ("outline_cycle", "outlines", "cyclic or duplicate"),
+            ("outline_dag", "outlines", "cyclic or duplicate"),
+            ("outline_depth", "outlines", "nesting depth"),
+            ("outline_name_tree_cycle", "outlines", "name tree"),
+            ("form_cycle", "form_fields", "circular or duplicate"),
+            ("form_dag", "form_fields", "circular or duplicate"),
+            ("form_depth", "form_fields", "nesting depth"),
+        ],
+        ids=[
+            "outline-cycle",
+            "outline-dag",
+            "outline-depth",
+            "outline-name-tree-cycle",
+            "form-cycle",
+            "form-dag",
+            "form-depth",
+        ],
+    )
+    def test_hostile_graph_refuses_catchably(
+        self, shape: str, surface: str, message: str, entry: str
+    ) -> None:
+        done = _probe(_HOSTILE_GRAPH_CHILD, shape, surface, entry, timeout=30.0)
+        report = _child_outcome(done, f"{surface} {shape} via the {entry} entry")
+        assert report.startswith("ValueError"), (
+            f"{surface} did not refuse {shape} through the {entry} entry with a "
+            f"ValueError: {report!r}"
+        )
+        assert message in report, (
+            f"the {surface} {shape} refusal through the {entry} entry did not name "
+            f"the rejection ({message!r}): {report!r}"
+        )
+
+    @pytest.mark.parametrize("entry", ["standalone", "handle"], ids=str)
+    @pytest.mark.parametrize("surface", ["outlines", "form_fields"], ids=str)
+    @pytest.mark.parametrize("shape", ["objstm", "xref"], ids=str)
+    def test_compressed_stream_bomb_refuses_catchably_across_entries(
+        self, shape: str, surface: str, entry: str
+    ) -> None:
+        done = _probe(_HOSTILE_GRAPH_CHILD, shape, surface, entry, timeout=30.0)
+        report = _child_outcome(
+            done, f"{surface} compressed {shape} bomb via the {entry} entry"
+        )
+        assert report.startswith("ValueError"), (
+            f"{surface} did not refuse the compressed {shape} bomb through the "
+            f"{entry} entry with a ValueError: {report!r}"
+        )
+        assert "nests arrays/dictionaries" in report, (
+            f"the {surface} compressed {shape} refusal through the {entry} entry "
+            f"did not land at the nesting pre-scan: {report!r}"
         )
 
 

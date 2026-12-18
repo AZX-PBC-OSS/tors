@@ -781,6 +781,28 @@ class TestPdfFormFieldHostility:
         with pytest.raises(ValueError, match="text budget"):
             pdf_form_fields(data=over)
 
+    @pytest.mark.parametrize("option_kind", ["string", "name"])
+    def test_text_budget_charges_both_choice_option_strings(self, option_kind: str) -> None:
+        cap = 16 * 1024 * 1024
+        half = cap // 2
+
+        def option(size: int) -> bytes:
+            if option_kind == "string":
+                return f"<EFBBBF{'61' * size}>".encode()
+            return b"/" + b"a" * size
+
+        # A single-value /Opt entry is emitted as both export value and
+        # display label, so its retained text counts twice against the budget.
+        at_cap = _form_pdf([b"<< /FT /Ch /Ff 131072 /Opt [" + option(half) + b"] >>"])
+        (field,) = pdf_form_fields(data=at_cap)
+        assert len(field.options) == 1
+        assert len(field.options[0][0]) == half
+        assert len(field.options[0][1]) == half
+
+        over = _form_pdf([b"<< /FT /Ch /Ff 131072 /Opt [" + option(half + 1) + b"] >>"])
+        with pytest.raises(ValueError, match="text budget"):
+            pdf_form_fields(data=over)
+
     def test_node_budget_charges_options_and_examined_annots(self) -> None:
         at_cap_options = " ".join("()" for _ in range(199_997))
         at_cap_pdf = _form_pdf(

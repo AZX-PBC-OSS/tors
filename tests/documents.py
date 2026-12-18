@@ -2836,6 +2836,116 @@ def generate_pdf_pages(count: int) -> bytes:
     return pdf_from_objects(objects)
 
 
+def generate_pdf_bookmarks(page_count: int, bookmark_count: int) -> bytes:
+    """A `page_count`-page PDF with `bookmark_count` bookmarks in a flat
+    `/Next` chain whose explicit destinations cycle across the pages. The
+    scaling/load shape for bookmark extraction: both the page tree and the
+    outline list grow with the caller's size, so a per-bookmark page scan
+    reads superlinear while the indexed walk stays linear."""
+    page_ids = [3 + page for page in range(page_count)]
+    root_id = 3 + page_count
+    first_id = 4 + page_count
+    objects = [
+        f"<< /Type /Catalog /Pages 2 0 R /Outlines {root_id} 0 R >>".encode("ascii"),
+        (
+            f"<< /Type /Pages /Kids [{' '.join(f'{i} 0 R' for i in page_ids)}] "
+            f"/Count {page_count} >>"
+        ).encode("ascii"),
+        *(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>" for _ in range(page_count)),
+        f"<< /Type /Outlines /First {first_id} 0 R >>".encode("ascii"),
+    ]
+    for index in range(bookmark_count):
+        object_id = first_id + index
+        next_entry = f" /Next {object_id + 1} 0 R" if index + 1 < bookmark_count else ""
+        page_id = page_ids[index % page_count]
+        objects.append(
+            f"<< /Title (Bookmark {index}) /Dest [{page_id} 0 R /Fit]{next_entry} >>".encode(
+                "ascii"
+            )
+        )
+    return pdf_from_objects(objects)
+
+
+def generate_pdf_named_destinations(
+    page_count: int, destination_count: int, bookmark_count: int
+) -> bytes:
+    """A `page_count`-page PDF with `destination_count` named destinations in
+    a `/Names -> /Dests` tree and `bookmark_count` bookmarks pointing at them.
+    Both the name tree and the outline list grow with the caller's size, so a
+    per-bookmark tree walk reads superlinear while the single-pass index stays
+    linear."""
+    page_ids = [3 + page for page in range(page_count)]
+    root_id = 3 + page_count
+    names_id = root_id + 1
+    first_id = names_id + 1
+    pairs = " ".join(
+        f"(dest{index}) [{page_ids[index % page_count]} 0 R /Fit]"
+        for index in range(destination_count)
+    )
+    objects = [
+        (
+            f"<< /Type /Catalog /Pages 2 0 R /Outlines {root_id} 0 R "
+            f"/Names << /Dests {names_id} 0 R >> >>"
+        ).encode("ascii"),
+        (
+            f"<< /Type /Pages /Kids [{' '.join(f'{i} 0 R' for i in page_ids)}] "
+            f"/Count {page_count} >>"
+        ).encode("ascii"),
+        *(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>" for _ in range(page_count)),
+        f"<< /Type /Outlines /First {first_id} 0 R >>".encode("ascii"),
+        f"<< /Names [{pairs}] >>".encode("ascii"),
+    ]
+    for index in range(bookmark_count):
+        object_id = first_id + index
+        next_entry = f" /Next {object_id + 1} 0 R" if index + 1 < bookmark_count else ""
+        objects.append(
+            f"<< /Title (B{index}) /Dest (dest{index % destination_count}){next_entry} >>".encode(
+                "ascii"
+            )
+        )
+    return pdf_from_objects(objects)
+
+
+def generate_pdf_form_tree(
+    page_count: int, field_count: int, widgets_per_field: int = 2
+) -> bytes:
+    """A `page_count`-page PDF whose AcroForm lists `field_count` text fields,
+    each with `widgets_per_field` widgets placed across the pages through
+    `/P`. Both the page tree and the field/widget list grow with the caller's
+    size, so a per-widget page scan reads superlinear while the page-indexed
+    walk stays linear."""
+    page_ids = [3 + page for page in range(page_count)]
+    acroform_id = 3 + page_count
+    first_field_id = acroform_id + 1
+    first_widget_id = first_field_id + field_count
+    objects = [
+        f"<< /Type /Catalog /Pages 2 0 R /AcroForm {acroform_id} 0 R >>".encode("ascii"),
+        (
+            f"<< /Type /Pages /Kids [{' '.join(f'{i} 0 R' for i in page_ids)}] "
+            f"/Count {page_count} >>"
+        ).encode("ascii"),
+        *(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>" for _ in range(page_count)),
+        (
+            "<< /Fields ["
+            + " ".join(f"{first_field_id + index} 0 R" for index in range(field_count))
+            + "] >>"
+        ).encode("ascii"),
+    ]
+    for index in range(field_count):
+        widget_ids = [
+            first_widget_id + index * widgets_per_field + offset
+            for offset in range(widgets_per_field)
+        ]
+        kids = " ".join(f"{widget_id} 0 R" for widget_id in widget_ids)
+        objects.append(
+            f"<< /T (field{index}) /FT /Tx /V (value{index}) /Kids [{kids}] >>".encode("ascii")
+        )
+    for index in range(field_count * widgets_per_field):
+        page_id = page_ids[index % page_count]
+        objects.append(f"<< /Rect [10 20 110 40] /P {page_id} 0 R >>".encode("ascii"))
+    return pdf_from_objects(objects)
+
+
 def generate_pdf_crop_partial() -> bytes:
     """A CropBox that HANGS OFF the MediaBox's edge ([300 300 800 900] on
     [0 0 612 792]): the partial-overlap golden — the entry is the

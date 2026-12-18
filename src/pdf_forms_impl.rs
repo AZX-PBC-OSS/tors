@@ -530,10 +530,14 @@ fn local_choice_options(
         match resolved {
             Object::String(bytes) => {
                 let value = decode_pdf_text_string(&bytes, budget)?;
+                // Both emitted strings retain the decoded text, so charge the
+                // clone as well as the decoded value.
+                budget.charge_text_bytes(value.len())?;
                 options.push((value.clone(), value));
             }
             Object::Name(name) => {
                 let value = retain_name(&name, budget)?;
+                budget.charge_text_bytes(value.len())?;
                 options.push((value.clone(), value));
             }
             Object::Array(pair) => {
