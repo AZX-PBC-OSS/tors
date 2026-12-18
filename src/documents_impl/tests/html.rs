@@ -1676,6 +1676,32 @@ fn unclosed_script_and_style_never_leak_and_non_html_contexts_stay_intact() {
 }
 
 #[test]
+fn noscript_rawtext_keeps_nested_script_spelling_untouched() {
+    // A `<noscript>` body is raw text: an inner `<script>` spelling is text,
+    // not an open script element, so there is nothing to close at EOF.
+    let html = "<noscript><script>foo</noscript><p>bar</p>";
+    let closed = close_unterminated_script_or_style(html);
+    assert_eq!(closed.as_ref(), html);
+    assert!(matches!(closed, Cow::Borrowed(_)));
+}
+
+#[test]
+fn noscript_rawtext_resumes_script_tracking_across_a_feed_boundary() {
+    // The noscript end tag straddles two feeds. Its nested script spelling
+    // stays text, then the real script after it is tracked and closed at EOF.
+    let prefix = "<noscript><script>foo";
+    let html = format!(
+        "{prefix}{}</noscript><script>bar",
+        "x".repeat(FEED_CHUNK - prefix.len() - 2)
+    );
+    assert_eq!(html.as_bytes()[FEED_CHUNK - 2..FEED_CHUNK], *b"</");
+    assert_eq!(
+        close_unterminated_script_or_style(&html).as_ref(),
+        format!("{html}</script>")
+    );
+}
+
+#[test]
 fn unterminated_rawtext_closes_at_every_feed_boundary_shift() {
     // The scanner hands the tokenizer bounded FEED_CHUNK slices, so an open
     // tag, its raw text, and an end tag can each straddle a feed boundary.

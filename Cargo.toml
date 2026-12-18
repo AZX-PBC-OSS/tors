@@ -288,7 +288,7 @@ anydoc = { version = "0.2.4", optional = true }
 # mid-cycle; 0.1.17 behavior is pinned by the full test suite, which verified
 # this lift on the 2026-12 deps rev.
 office_oxide = { version = "=0.1.17", optional = true }
-# The HTML lane of the documents surface (`src/documents_impl/html.rs`): neither
+# The HTML lane of the documents surface (`src/documents_impl/html/`): neither
 # anydoc nor office_oxide reads HTML, so the lane has its own engine.
 # html-to-markdown-rs (MIT, xberg-io, 1.2M downloads) is the measured pick
 # over the alternatives (2026-09, over a polluted-head fixture — title,
@@ -308,7 +308,7 @@ office_oxide = { version = "=0.1.17", optional = true }
 # schemars/serde/image — an HTTP-serving + MCP + image stack) are pure
 # weight for this lane. The caret bounds to <4.
 html-to-markdown-rs = { version = "3.12", default-features = false, optional = true }
-# The HTML lane's `<title>` parser (`src/documents_impl/html.rs` `TitleTokenSink`):
+# The HTML lane's `<title>` parser (`src/documents_impl/html/mod.rs` `TitleTokenSink`):
 # a streaming WHATWG HTML5 tokenizer driven as a zero-DOM `TokenSink`
 # (strictly O(n) in input length, immune to nesting depth).
 # NOT new weight: html-to-markdown-rs already pulls html5ever 0.40 into

@@ -1,17 +1,15 @@
 //! The HTML surfaces: the markdown conversion lane, the fused title plus
 //! markdown extraction, and the zero-DOM streaming title scanner. Byte-boundary
-//! decoding lives in `crate::html_encoding`; this module owns the tokenizer
-//! work over it.
+//! decoding lives in `crate::html_encoding`; `stream` owns the shared bounded
+//! feed window and `context` owns the shared HTML5 context tracking and text
+//! normalization.
+
+mod context;
+mod stream;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 
-use encoding_rs::{CoderResult, Encoding};
-use html5ever::LocalName;
-use html5ever::buffer_queue::BufferQueue;
-use html5ever::interface::TokenizerResult;
-use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{
     Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
@@ -19,6 +17,11 @@ use html5ever::tokenizer::{
 use memchr::memchr;
 
 use crate::html_encoding::{HtmlDecoding, html_decoding, html_text, is_html_whitespace};
+
+use self::context::{ForeignNs, HtmlContextStack, normalize_html_text};
+#[cfg(test)]
+pub(super) use self::stream::FEED_CHUNK;
+use self::stream::{feed_chunk, stream_decoded};
 
 use super::DocumentError::Convert;
 use super::{Backend, ConvertOptions, DocumentError, Engine, HtmlExtracted, route};
@@ -179,7 +182,7 @@ impl TokenSink for UnclosedScriptStyleSink {
                 state.in_rawtext = true;
                 TokenSinkResult::RawData(RawKind::Rcdata)
             }
-            "xmp" | "iframe" | "noembed" | "noframes" => {
+            "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => {
                 state.in_rawtext = true;
                 TokenSinkResult::RawData(RawKind::Rawtext)
             }
@@ -210,13 +213,10 @@ pub(super) fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
             ..Default::default()
         },
     );
-    let mut rest = html;
-    while !rest.is_empty() {
-        let end = feed_end(rest);
-        let (chunk, tail) = rest.split_at(end);
+    stream_decoded(HtmlDecoding::Borrowed(html), |chunk| {
         feed_chunk(&tokenizer, chunk);
-        rest = tail;
-    }
+        true
+    });
     tokenizer.end();
     match tokenizer.sink.state.into_inner().open_rawtext {
         Some(tag) => {
@@ -228,37 +228,6 @@ pub(super) fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
             Cow::Owned(closed)
         }
         None => Cow::Borrowed(html),
-    }
-}
-
-/// The lane's stream window: the tokenizer is fed — and a document the lane
-/// must transcode is decoded — in slices of this size, so the parser's working
-/// set and the decode buffer each stay at one 8 KiB window.
-pub(super) const FEED_CHUNK: usize = 8 * 1024;
-
-/// The end of the next bounded feed into a stream tokenizer: at most
-/// [`FEED_CHUNK`] bytes, extended to the next character boundary so a feed is
-/// always a whole `&str` slice (the tokenizer reads characters, not bytes).
-fn feed_end(rest: &str) -> usize {
-    let mut end = FEED_CHUNK.min(rest.len());
-    while !rest.is_char_boundary(end) {
-        end += 1;
-    }
-    end
-}
-
-/// Drive `tokenizer` to `Done` over one fresh [`BufferQueue`], so the queue
-/// (and the tendril it owns) is released before the next feed.
-fn feed_chunk<S: TokenSink>(tokenizer: &Tokenizer<S>, chunk: &str) {
-    let queue = BufferQueue::default();
-    queue.push_back(StrTendril::from(chunk));
-    loop {
-        match tokenizer.feed(&queue) {
-            TokenizerResult::Done => return,
-            // A script end tag suspends tokenization for the sink's handle;
-            // this lane's sinks ignore the handle, so resume immediately.
-            TokenizerResult::Script(..) | TokenizerResult::EncodingIndicator(..) => continue,
-        }
     }
 }
 
@@ -334,10 +303,7 @@ pub fn html_extract_cow(
 /// the body; valid UTF-8 is scanned in place.
 pub fn html_title(bytes: &[u8], max_chars: Option<usize>) -> Option<String> {
     let mut scanner = TitleScanner::new();
-    match html_decoding(bytes) {
-        HtmlDecoding::Borrowed(text) => scanner.push_str(text),
-        HtmlDecoding::Transcoded(encoding, body) => scanner.push_decoded(encoding, body),
-    }
+    scanner.scan(html_decoding(bytes));
     finalize_title(&scanner.finish()?, max_chars)
 }
 
@@ -354,7 +320,7 @@ pub(super) fn html_title_from_str(html: &str, max_chars: Option<usize>) -> Optio
 /// see an entity-encoded `<` (`&lt;b&gt;` is character data, not license to
 /// delete the text around it after decoding).
 fn finalize_title(raw: &str, max_chars: Option<usize>) -> Option<String> {
-    normalize_title(&crate::html_impl::unescape(&strip_markup(raw)), max_chars)
+    normalize_html_text(&crate::html_impl::unescape(&strip_markup(raw)), max_chars)
 }
 
 /// The first HTML-namespace `<title>` element's text, captured by
@@ -369,9 +335,10 @@ fn finalize_title(raw: &str, max_chars: Option<usize>) -> Option<String> {
 /// references included) happens once, in [`finalize_title`], after markup
 /// stripping.
 ///
-/// Text is fed in bounded [`FEED_CHUNK`] slices and stops immediately once the
-/// captured title closes (or a frameset / `<plaintext>` rules out any title),
-/// so a multi-MiB document with the title in its head never reads the body.
+/// Text is streamed in bounded [`FEED_CHUNK`] slices and stops immediately
+/// once the captured title closes (or a frameset / `<plaintext>` rules out
+/// any title), so a multi-MiB document with the title in its head never reads
+/// the body.
 struct TitleScanner {
     tokenizer: Tokenizer<TitleTokenSink>,
 }
@@ -399,11 +366,24 @@ impl TitleScanner {
 
     /// Scan `text`: any chunking is equivalent, because the tokenizer resumes
     /// its state across feeds.
-    fn push_str(&mut self, mut rest: &str) {
+    fn push_str(&mut self, text: &str) {
+        self.scan(HtmlDecoding::Borrowed(text));
+    }
+
+    /// Stream a document: decode it in bounded slices, feeding each to the
+    /// scan and stopping as soon as the scan is done, so a title in the head
+    /// never transcodes the body.
+    fn scan(&mut self, decoding: HtmlDecoding<'_>) {
+        stream_decoded(decoding, |chunk| self.feed_window(chunk));
+    }
+
+    /// Feed one bounded decoded window, committing every possible title start
+    /// tag before its RCDATA. Returns `false` once the scan has its answer.
+    fn feed_window(&mut self, mut rest: &str) -> bool {
         while !rest.is_empty() {
             let capturing = self.tokenizer.sink.capturing.get();
-            let mut end = feed_end(rest);
-            if !capturing && let Some(gt) = memchr(b'>', &rest.as_bytes()[..end]) {
+            let mut end = rest.len();
+            if !capturing && let Some(gt) = memchr(b'>', rest.as_bytes()) {
                 // Commit every possible title start tag before feeding its
                 // text. A `>` inside a quoted value merely adds one harmless
                 // feed boundary; the real tag-closing `>` gets one too.
@@ -414,54 +394,21 @@ impl TitleScanner {
             // replacement is a single-byte decision (`&` -> `&amp;`), so
             // chunks may split anywhere — even mid-reference; the escaped
             // source reference (`&amp;nbsp;` for `&nbsp;`) arrives intact and
-            // decodes back to its own spelling. The escaped chunk is at most
-            // five times the FEED_CHUNK slice, never the document.
-            let chunk = if capturing {
+            // decodes back to its own spelling. A window without `&` borrows;
+            // an escaped window is at most five times `FEED_CHUNK`, never the
+            // document.
+            let chunk = if capturing && memchr(b'&', chunk.as_bytes()).is_some() {
                 Cow::Owned(chunk.replace('&', "&amp;"))
             } else {
                 Cow::Borrowed(chunk)
             };
             feed_chunk(&self.tokenizer, &chunk);
             if self.is_done() {
-                return;
+                return false;
             }
             rest = tail;
         }
-    }
-
-    /// Stream a document the lane must transcode: decode it in bounded slices,
-    /// feeding each to the scan and stopping as soon as the scan is done, so a
-    /// title in the head never transcodes the body.
-    fn push_decoded(&mut self, encoding: &'static Encoding, body: &[u8]) {
-        let mut decoder = encoding.new_decoder_without_bom_handling();
-        // `decode_to_string` fills the string's spare capacity, so clearing
-        // (not reallocating) each round keeps the decoded window at one
-        // [`FEED_CHUNK`] while the scan consumes it.
-        let mut decoded = String::with_capacity(FEED_CHUNK);
-        let mut tail = body;
-        'stream: loop {
-            let end = tail.len().min(FEED_CHUNK);
-            let is_last = end == tail.len();
-            let (slice, rest) = tail.split_at(end);
-            let mut src = slice;
-            loop {
-                decoded.clear();
-                let (result, read, _replaced) =
-                    decoder.decode_to_string(src, &mut decoded, is_last);
-                src = &src[read..];
-                self.push_str(&decoded);
-                if self.is_done() {
-                    break 'stream;
-                }
-                if result == CoderResult::InputEmpty {
-                    break;
-                }
-            }
-            if is_last {
-                break;
-            }
-            tail = rest;
-        }
+        true
     }
 
     /// Whether the scan already has its answer, so a streaming caller can stop
@@ -479,45 +426,6 @@ impl TitleScanner {
         }
         self.tokenizer.sink.state.into_inner().title
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ForeignNs {
-    Svg,
-    MathMl,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IntegrationPoint {
-    None,
-    SvgHtml,
-    MathMlText,
-    MathMlHtmlXml,
-    MathMlOtherXml,
-}
-
-enum HtmlContextFrame {
-    HtmlTemplate,
-    Foreign {
-        ns: ForeignNs,
-        name: LocalName,
-        integration: IntegrationPoint,
-    },
-    HtmlInForeign(LocalName),
-}
-
-/// Shared O(1)-indexed HTML5 foreign-content, integration-point, and
-/// `<template>` context stack used by both [`TitleTokenSink`] and
-/// [`UnclosedScriptStyleSink`] so their namespace/integration tracking cannot
-/// diverge.
-#[derive(Default)]
-struct HtmlContextStack {
-    stack: Vec<HtmlContextFrame>,
-    template_indices: Vec<usize>,
-    html_indices: Vec<usize>,
-    foreign_indices: Vec<usize>,
-    foreign_positions: HashMap<LocalName, Vec<usize>>,
-    html_in_foreign_positions: HashMap<LocalName, Vec<usize>>,
 }
 
 struct TitleScanState {
@@ -560,112 +468,6 @@ fn is_hidden_input(tag: &Tag) -> bool {
         .is_some_and(|attr| attr.value.eq_ignore_ascii_case("hidden"))
 }
 
-fn is_mathml_html_annotation_xml(tag: &Tag) -> bool {
-    tag.attrs
-        .iter()
-        .find(|attr| attr.name.ns.is_empty() && &*attr.name.local == "encoding")
-        .is_some_and(|attr| {
-            attr.value.eq_ignore_ascii_case("text/html")
-                || attr.value.eq_ignore_ascii_case("application/xhtml+xml")
-        })
-}
-
-fn foreign_integration_point(ns: ForeignNs, tag: &Tag) -> IntegrationPoint {
-    match ns {
-        ForeignNs::Svg => match &*tag.name {
-            "foreignobject" | "desc" | "title" => IntegrationPoint::SvgHtml,
-            _ => IntegrationPoint::None,
-        },
-        ForeignNs::MathMl => match &*tag.name {
-            "mi" | "mo" | "mn" | "ms" | "mtext" => IntegrationPoint::MathMlText,
-            "annotation-xml" => {
-                if is_mathml_html_annotation_xml(tag) {
-                    IntegrationPoint::MathMlHtmlXml
-                } else {
-                    IntegrationPoint::MathMlOtherXml
-                }
-            }
-            _ => IntegrationPoint::None,
-        },
-    }
-}
-
-fn is_foreign_breakout_start_tag(tag: &Tag) -> bool {
-    matches!(
-        &*tag.name,
-        "b" | "big"
-            | "blockquote"
-            | "body"
-            | "br"
-            | "center"
-            | "code"
-            | "dd"
-            | "div"
-            | "dl"
-            | "dt"
-            | "em"
-            | "embed"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "head"
-            | "hr"
-            | "i"
-            | "img"
-            | "li"
-            | "listing"
-            | "menu"
-            | "meta"
-            | "nobr"
-            | "ol"
-            | "p"
-            | "pre"
-            | "ruby"
-            | "s"
-            | "small"
-            | "span"
-            | "strong"
-            | "strike"
-            | "sub"
-            | "sup"
-            | "table"
-            | "tt"
-            | "u"
-            | "ul"
-            | "var"
-    ) || (&*tag.name == "font"
-        && tag.attrs.iter().any(|attr| {
-            attr.name.ns.is_empty() && matches!(&*attr.name.local, "color" | "face" | "size")
-        }))
-}
-
-fn is_html_void_tag(name: &str) -> bool {
-    matches!(
-        name,
-        "area"
-            | "base"
-            | "basefont"
-            | "bgsound"
-            | "br"
-            | "col"
-            | "embed"
-            | "frame"
-            | "hr"
-            | "img"
-            | "input"
-            | "keygen"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
-}
-
 fn clears_frameset_ok(name: &str) -> bool {
     matches!(
         name,
@@ -693,214 +495,6 @@ fn clears_frameset_ok(name: &str) -> bool {
             | "wbr"
             | "xmp"
     )
-}
-
-impl HtmlContextStack {
-    fn in_foreign_namespace(&self) -> bool {
-        matches!(self.stack.last(), Some(HtmlContextFrame::Foreign { .. }))
-    }
-
-    fn in_template(&self) -> bool {
-        !self.template_indices.is_empty()
-    }
-
-    fn push_frame(&mut self, frame: HtmlContextFrame) {
-        let idx = self.stack.len();
-        match &frame {
-            HtmlContextFrame::HtmlTemplate => {
-                self.template_indices.push(idx);
-                self.html_indices.push(idx);
-            }
-            HtmlContextFrame::Foreign { name, .. } => {
-                self.foreign_indices.push(idx);
-                self.foreign_positions
-                    .entry(name.clone())
-                    .or_default()
-                    .push(idx);
-            }
-            HtmlContextFrame::HtmlInForeign(name) => {
-                self.html_indices.push(idx);
-                self.html_in_foreign_positions
-                    .entry(name.clone())
-                    .or_default()
-                    .push(idx);
-            }
-        }
-        self.stack.push(frame);
-    }
-
-    fn pop_frame(&mut self) {
-        let Some(frame) = self.stack.pop() else {
-            return;
-        };
-        match frame {
-            HtmlContextFrame::HtmlTemplate => {
-                self.template_indices.pop();
-                self.html_indices.pop();
-            }
-            HtmlContextFrame::Foreign { name, .. } => {
-                self.foreign_indices.pop();
-                if let Some(positions) = self.foreign_positions.get_mut(&name) {
-                    positions.pop();
-                    if positions.is_empty() {
-                        self.foreign_positions.remove(&name);
-                    }
-                }
-            }
-            HtmlContextFrame::HtmlInForeign(name) => {
-                self.html_indices.pop();
-                if let Some(positions) = self.html_in_foreign_positions.get_mut(&name) {
-                    positions.pop();
-                    if positions.is_empty() {
-                        self.html_in_foreign_positions.remove(&name);
-                    }
-                }
-            }
-        }
-    }
-
-    fn pop_to(&mut self, len: usize) {
-        while self.stack.len() > len {
-            self.pop_frame();
-        }
-    }
-
-    fn push_template(&mut self) {
-        self.push_frame(HtmlContextFrame::HtmlTemplate);
-    }
-
-    fn push_foreign_root(&mut self, ns: ForeignNs, name: LocalName) {
-        self.push_frame(HtmlContextFrame::Foreign {
-            ns,
-            name,
-            integration: IntegrationPoint::None,
-        });
-    }
-
-    fn push_html_element_if_in_foreign(&mut self, name: LocalName) {
-        if !self.foreign_indices.is_empty() && !is_html_void_tag(&name) {
-            self.push_frame(HtmlContextFrame::HtmlInForeign(name));
-        }
-    }
-
-    fn is_foreign_token(&self, token: &Token) -> bool {
-        let Some(HtmlContextFrame::Foreign { integration, .. }) = self.stack.last() else {
-            return false;
-        };
-        match integration {
-            IntegrationPoint::None => true,
-            IntegrationPoint::SvgHtml | IntegrationPoint::MathMlHtmlXml => !matches!(
-                token,
-                Token::CharacterTokens(_)
-                    | Token::NullCharacterToken
-                    | Token::TagToken(Tag {
-                        kind: TagKind::StartTag,
-                        ..
-                    })
-            ),
-            IntegrationPoint::MathMlText => match token {
-                Token::CharacterTokens(_) | Token::NullCharacterToken => false,
-                Token::TagToken(Tag {
-                    kind: TagKind::StartTag,
-                    name,
-                    ..
-                }) => matches!(&**name, "mglyph" | "malignmark"),
-                _ => true,
-            },
-            IntegrationPoint::MathMlOtherXml => !matches!(
-                token,
-                Token::TagToken(Tag {
-                    kind: TagKind::StartTag,
-                    name,
-                    ..
-                }) if &**name == "svg"
-            ),
-        }
-    }
-
-    fn breakout_foreign(&mut self) {
-        while matches!(
-            self.stack.last(),
-            Some(HtmlContextFrame::Foreign {
-                integration: IntegrationPoint::None
-                    | IntegrationPoint::MathMlHtmlXml
-                    | IntegrationPoint::MathMlOtherXml,
-                ..
-            })
-        ) {
-            self.pop_frame();
-        }
-    }
-
-    /// Process a tag when [`Self::is_foreign_token`] returned `true`.
-    /// Returns `None` if consumed in foreign content, or `Some(tag)` when HTML5
-    /// rules break out of foreign content or reprocess the tag in HTML.
-    fn process_foreign_tag(&mut self, tag: Tag) -> Option<Tag> {
-        if tag.kind == TagKind::StartTag {
-            if is_foreign_breakout_start_tag(&tag) {
-                self.breakout_foreign();
-                return Some(tag);
-            }
-            if !tag.self_closing
-                && let Some(&HtmlContextFrame::Foreign { ns, .. }) = self.stack.last()
-            {
-                let integration = foreign_integration_point(ns, &tag);
-                self.push_frame(HtmlContextFrame::Foreign {
-                    ns,
-                    name: tag.name,
-                    integration,
-                });
-            }
-            return None;
-        }
-
-        if matches!(&*tag.name, "br" | "p") {
-            self.breakout_foreign();
-            return Some(tag);
-        }
-
-        let top_html = self.html_indices.last().copied();
-        if let Some(idx) = self
-            .foreign_positions
-            .get(&tag.name)
-            .and_then(|v| v.last())
-            .copied()
-            && top_html.is_none_or(|h| idx > h)
-        {
-            self.pop_to(idx);
-            return None;
-        }
-        // Unmatched foreign end tag: walk reached an HTML element (either an
-        // explicit frame or the implicit document `body`), so reprocess in HTML.
-        Some(tag)
-    }
-
-    fn process_html_end_tag(&mut self, name: &LocalName) {
-        if &**name == "template" {
-            if let Some(&idx) = self.template_indices.last() {
-                self.pop_to(idx);
-            }
-            return;
-        }
-        if !self.foreign_indices.is_empty() {
-            let barrier = self
-                .foreign_indices
-                .last()
-                .copied()
-                .into_iter()
-                .chain(self.template_indices.last().copied())
-                .max();
-            if let Some(idx) = self
-                .html_in_foreign_positions
-                .get(name)
-                .and_then(|v| v.last())
-                .copied()
-                && barrier.is_none_or(|b| idx > b)
-            {
-                self.pop_to(idx);
-            }
-        }
-    }
 }
 
 impl TitleScanState {
@@ -1136,43 +730,4 @@ fn strip_markup(text: &str) -> Cow<'_, str> {
     }
     out.push_str(&text[last..]);
     Cow::Owned(out)
-}
-
-/// The title's text content, sanitized for a database column: C0 controls
-/// and DEL replaced with spaces (PostgreSQL cannot store a NUL, and a
-/// control character in a title is noise, not identity), Unicode
-/// whitespace collapsed to single spaces and trimmed, then truncated at
-/// `max_chars` codepoints. `None` when nothing but whitespace/controls
-/// was left.
-///
-/// The text arrives entity-decoded exactly once (`html_title` decoded it
-/// after markup stripping): a second decode would turn the literal title
-/// `&amp;amp;` into `&`, and stripping before the decode is what keeps an
-/// entity-encoded `<` (`&lt;b&gt;`) from being read as markup.
-fn normalize_title(text: &str, max_chars: Option<usize>) -> Option<String> {
-    let limit = max_chars.unwrap_or(usize::MAX);
-    // A codepoint is at most four UTF-8 bytes, so this reserves the whole
-    // output without ever allocating past the caller's budget.
-    let mut out = String::with_capacity(text.len().min(limit.saturating_mul(4)));
-    let mut emitted = 0usize;
-    let mut pending_space = false;
-    for ch in text.chars() {
-        let ch = if ch.is_ascii_control() { ' ' } else { ch };
-        if ch.is_whitespace() {
-            pending_space = emitted > 0;
-            continue;
-        }
-        let needed = usize::from(pending_space) + 1;
-        if emitted + needed > limit {
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            emitted += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        emitted += 1;
-    }
-    (!out.is_empty()).then_some(out)
 }
