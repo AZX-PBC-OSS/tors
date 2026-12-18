@@ -318,6 +318,55 @@ class HtmlExtractResult:
         """The GFM markdown with every ``exclude_tags=`` element (and its
         nested descendants) dropped, and no YAML frontmatter."""
 
+class HtmlLink:
+    """One clickable HTML hyperlink (``<a>`` or ``<area>``) in document
+    order, exposed as the native frozen pyclass: ``==`` is structural over
+    all six fields and ``__repr__`` previews each text field."""
+    @property
+    def tag(self) -> Literal["a", "area"]:
+        """``"a"`` or ``"area"``."""
+    @property
+    def text(self) -> str:
+        """The normalized visible anchor text (``<area>`` uses the
+        normalized ``alt`` attribute, or ``""`` when absent)."""
+    @property
+    def href(self) -> str:
+        """The raw tokenizer-decoded ``href`` attribute, never trimmed,
+        re-escaped, or canonicalized."""
+    @property
+    def resolved_href(self) -> str | None:
+        """The WHATWG-resolved URL when resolution succeeds and the scheme
+        is ``http``, ``https``, ``mailto``, or ``tel``; ``None`` for
+        disallowed schemes, unusable relative URLs, and any truncated or
+        over-budget URL."""
+    @property
+    def rel(self) -> str | None:
+        """The raw decoded ``rel`` attribute, or ``None`` when absent."""
+    @property
+    def title(self) -> str | None:
+        """The raw decoded ``title`` attribute, or ``None`` when absent."""
+
+class HtmlLinksResult:
+    """One ``html_links`` answer: the admitted links, the effective base URL,
+    and the truncation flags, exposed as the native frozen pyclass: ``==`` is
+    structural over all four fields, and ``__repr__`` previews at most four
+    links with 120-codepoint string previews."""
+    @property
+    def links(self) -> list[HtmlLink]:
+        """The admitted links in document order, duplicates preserved
+        verbatim."""
+    @property
+    def base_url(self) -> str | None:
+        """The effective base URL, or ``None`` when no usable base exists."""
+    @property
+    def entries_truncated(self) -> bool:
+        """True when the entry ceiling or the cumulative text budget omitted
+        a link (or the links after it)."""
+    @property
+    def text_truncated(self) -> bool:
+        """True when a metadata field was capped, an entry's text was omitted
+        by the budget, or a resolved URL was truncated or over budget."""
+
 class PageGeometry:
     """One ``page_geometry`` entry: a unit's declared render box, in
     points — the native pyclass exposed directly (no Python wrapper view:
@@ -1074,11 +1123,11 @@ def html_extract(
     exclude_tags: Sequence[str] | None = None,
     max_bytes: int | None = None,
     max_title_chars: int | None = None,
+    main_content: bool = False,
 ) -> HtmlExtractResult:
     """The document's own title and its boilerplate-stripped GFM markdown
-    from ONE read and ONE byte-boundary encoding decode (BOM → 1,024-byte
-    ``<meta>`` prescan → UTF-8 → bounded ``chardetng`` fallback): ``.title``
-    is scanned from the raw HTML before ``exclude_tags=`` applies (excluding
+    from one file read, one decode, one detached native call: ``.title`` is
+    scanned from the raw HTML before ``exclude_tags=`` applies (excluding
     ``head``/``title`` cannot erase it), and ``.markdown`` carries no YAML
     frontmatter (a body that legitimately opens with a ``---`` rule keeps
     it). ``exclude_tags=`` takes validated tag names; ``max_title_chars`` is
@@ -1086,7 +1135,37 @@ def html_extract(
     the read or copy, and under ``None`` the conversion lane's 32 MiB
     default ceiling applies on both lanes (a ``path=`` read refuses
     pre-read; an over-ceiling ``data=`` call refuses before the scan,
-    without copying the caller's bytes). Runs GIL-free."""
+    without copying the caller's bytes). ``main_content=True`` selects the
+    primary article body after the bounded source-HTML ``exclude_tags``
+    filter and preflight, raising ``ValueError`` when no readable content
+    remains instead of falling back to the whole page; Readability is
+    heuristic, so a link index may still return a body candidate. Runs
+    GIL-free."""
+
+def html_links(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    base_url: str | None = None,
+    max_bytes: int | None = None,
+    max_links: int | None = None,
+) -> HtmlLinksResult:
+    """The clickable HTML hyperlinks (``<a>`` and ``<area>`` elements with
+    an ``href``) in document order from a file or from bytes, duplicates
+    preserved verbatim. The pass is one zero-DOM streaming tokenizer walk:
+    comments, raw-text bodies, ``<template>`` fragments, and foreign
+    non-integration ``<svg>``/``<math>`` content never yield links, HTML
+    integration points are ordinary HTML again. A nested ``<a>`` closes an
+    in-scope outer anchor; beyond a scope barrier, the outer anchor stays open
+    until that barrier closes. ``<link>`` and ``<base>`` are never emitted; an empty
+    ``href=""`` is emitted. ``base_url`` is validated before any read; the
+    first in-document ``<base href>`` consumes the base slot and late bases
+    still resolve earlier links. ``resolved_href`` is ``None`` for active
+    schemes, unusable relative URLs, and truncated or over-budget URLs.
+    ``max_links`` bounds retained entries (200,000 hard cap), and
+    ``max_bytes`` binds before the read or copy while under ``None`` a
+    ``path=`` read uses the 32 MiB default ceiling and ``data=`` is scanned
+    as supplied. Runs GIL-free."""
 
 def html_title(
     path: str | os.PathLike[str] | None = None,
@@ -1104,9 +1183,7 @@ def html_title(
     elements, and ``<template>`` fragments never win. SVG/MathML-namespace
     titles are foreign; titles under HTML integration points are HTML and
     can win. A frameset document holds no title. Scanning runs in strictly
-    O(n) time regardless of nesting depth (no DOM tree is built). One known
-    limitation: the tokenizer sink tracks no "in select" insertion mode,
-    so a title inside ``<select>`` becomes the document's title. Nested
+    O(n) time regardless of nesting depth (no DOM tree is built). Nested
     markup is stripped, entities decoded, C0 controls and DEL become
     spaces (no NUL survives), whitespace collapses, and ``max_chars``
     truncates at that many codepoints (positive). ``max_bytes`` binds

@@ -57,7 +57,8 @@ resolves this wheel; the matching versions install side by side.
   surface is, the engine table, and why the split into two wheels
 - [The full API reference](https://azx-pbc-oss.github.io/tors/api/#torsdocuments):
   the conversion pair (`to_markdown`/`to_text`), format sniffing (`sniff`),
-  macro detection (`has_macros`), and the HTML lane (`html_title`/`html_extract`), the PDF-only
+  macro detection (`has_macros`), and the HTML lane
+  (`html_title`/`html_extract`/`html_links`), the PDF-only
   probes
   (`pdf_extract`/`pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`/`pdf_page_text`/`pdf_security`/`pdf_classify`/`pdf_link_uris`/`pdf_outlines`/`pdf_form_fields`),
   the geometry probes
@@ -71,7 +72,7 @@ resolves this wheel; the matching versions install side by side.
   `PdfPermissions`, `PageClassification`, `ColumnLayout`, `PageGeometry`, `PageLayout`,
   `PageTables`, `PageImagesData`, `PageCharsData`, `PdfOutlineItem`, `PdfFormWidget`,
   `PdfFormField`, `DocumentStructure`,
-  `HtmlExtractResult`, `NeedsOcrError`, the box and cell types (`TextSpan`,
+  `HtmlExtractResult`, `HtmlLink`, `HtmlLinksResult`, `NeedsOcrError`, the box and cell types (`TextSpan`,
   `TextLine`, `ImageBox`, `TextChar`, `ImageBytes`, `PageImageEntry`, `Cell`,
   `Row`, `Table`, `Word`), the per-format payload types
   (`DocxStructure`/`DocxBlock`/`DocxTable`/`DocxCell`/`DocxLink`/`DocxImage`,

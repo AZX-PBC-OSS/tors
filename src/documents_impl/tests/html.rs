@@ -472,11 +472,9 @@ fn html_title_reads_mglyph_and_malignmark_as_foreign_under_a_mathml_text_point()
 
 #[test]
 fn html_title_selects_title_elements_inside_a_select() {
-    // `TitleScanState` is a streaming zero-DOM tokenizer sink and
-    // tracks no "in select" insertion mode, so a `<title>` start tag
-    // inside a `<select>` is captured whenever `!in_template` and no
-    // title has been captured yet (the known limitation documented in
-    // `docs/documents.md` and `docs/api.md`).
+    // html5ever parses a select's children with the ordinary in-body rules,
+    // so a `<title>` start tag inside a `<select>` is captured whenever
+    // `!in_template` and no title has been captured yet.
     assert_eq!(
         title_of("<select><title>fake</title></select><title>Real</title>"),
         Some("fake".to_string())
@@ -657,16 +655,31 @@ fn html_title_end_tags_respect_html_template_barriers_and_foreign_names() {
         ),
         None
     );
-    // A select's title token is an element under html5ever (no "in
-    // select" insertion mode, see the select test above), so the
-    // outer `</svg>` end tag does not expose a dropped token here —
-    // the select's own title is simply the first one.
+    // Under the live WHATWG in-body rules for `<select>` (see the select test
+    // above), `<title>` inside `<select>` is an ordinary HTML title element,
+    // so the outer `</svg>` does not close it and its title is the first one.
     assert_eq!(
         title_of(
             "<svg><foreignObject><select></svg><title>fake</title>\
                  </select></foreignObject></svg><title>Real</title>"
         ),
         Some("fake".to_string())
+    );
+    // An HTML end tag reprocessed out of a nested non-barrier foreign subtree
+    // pops the nested foreign frames above the matched HTML element so a
+    // following `<title>` inside `<foreignObject>` stays HTML.
+    assert_eq!(
+        title_of("<svg><foreignObject><div><svg><rect></div><title>Real</title>"),
+        Some("Real".to_string())
+    );
+    // A `</br>` end tag closes an open `<p>` inside an integration point so
+    // the enclosing `</foreignObject>` still matches as foreign.
+    assert_eq!(
+        title_of(
+            "<svg><foreignObject><p>x</br></foreignObject>\
+             <title>Foreign</title></svg><title>Real</title>"
+        ),
+        Some("Real".to_string())
     );
 }
 
@@ -1673,6 +1686,32 @@ fn unclosed_script_and_style_never_leak_and_non_html_contexts_stay_intact() {
         .output;
         assert!(md.contains("kept"), "{benign}: lost body content: {md:?}");
     }
+}
+
+#[test]
+fn noscript_rawtext_keeps_nested_script_spelling_untouched() {
+    // A `<noscript>` body is raw text: an inner `<script>` spelling is text,
+    // not an open script element, so there is nothing to close at EOF.
+    let html = "<noscript><script>foo</noscript><p>bar</p>";
+    let closed = close_unterminated_script_or_style(html);
+    assert_eq!(closed.as_ref(), html);
+    assert!(matches!(closed, Cow::Borrowed(_)));
+}
+
+#[test]
+fn noscript_rawtext_resumes_script_tracking_across_a_feed_boundary() {
+    // The noscript end tag straddles two feeds. Its nested script spelling
+    // stays text, then the real script after it is tracked and closed at EOF.
+    let prefix = "<noscript><script>foo";
+    let html = format!(
+        "{prefix}{}</noscript><script>bar",
+        "x".repeat(FEED_CHUNK - prefix.len() - 2)
+    );
+    assert_eq!(html.as_bytes()[FEED_CHUNK - 2..FEED_CHUNK], *b"</");
+    assert_eq!(
+        close_unterminated_script_or_style(&html).as_ref(),
+        format!("{html}</script>")
+    );
 }
 
 #[test]

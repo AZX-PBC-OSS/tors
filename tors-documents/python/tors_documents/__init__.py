@@ -52,6 +52,8 @@ from tors_documents._tors_documents import (
     HtmlExtractResult,
     HtmlGrid,
     HtmlGridCell,
+    HtmlLink,
+    HtmlLinksResult,
     HtmlNode,
     HtmlStructure,
     ImageBox,
@@ -122,6 +124,7 @@ from tors_documents._tors_documents import (
 from tors_documents._tors_documents import document_structure as _native_document_structure
 from tors_documents._tors_documents import has_macros as _native_has_macros
 from tors_documents._tors_documents import html_extract as _native_html_extract
+from tors_documents._tors_documents import html_links as _native_html_links
 from tors_documents._tors_documents import html_title as _native_html_title
 from tors_documents._tors_documents import page_geometry as _native_page_geometry
 from tors_documents._tors_documents import page_images as _native_page_images
@@ -169,6 +172,8 @@ __all__ = [
     "HtmlExtractResult",
     "HtmlGrid",
     "HtmlGridCell",
+    "HtmlLink",
+    "HtmlLinksResult",
     "HtmlNode",
     "HtmlStructure",
     "ImageBox",
@@ -230,6 +235,7 @@ __all__ = [
     "document_structure",
     "has_macros",
     "html_extract",
+    "html_links",
     "html_title",
     "page_geometry",
     "page_images",
@@ -458,13 +464,12 @@ def html_extract(
     exclude_tags: Sequence[str] | None = None,
     max_bytes: int | None = None,
     max_title_chars: int | None = None,
+    main_content: bool = False,
 ) -> HtmlExtractResult:
     """The document's own title and its boilerplate-stripped GFM markdown
-    from ONE read, ONE byte-boundary encoding decode (BOM → 1,024-byte
-    ``<meta>`` prescan → UTF-8 → bounded ``chardetng`` fallback), and one
-    native pass (the full contract is the native function's docstring), for
-    HTML ingestion: the caller that wants both answers pays for one file
-    read instead of two.
+    from one file read, one decode, one detached native call (the full
+    contract is the native function's docstring), for HTML ingestion: the
+    caller that wants both answers pays for one file read instead of two.
 
     The bytes are an HTML document by contract (the HTML lane's
     forced-format entry). ``exclude_tags=`` drops elements and all of their
@@ -477,13 +482,65 @@ def html_extract(
     before any read or copy, and with ``None`` the conversion lane's 32 MiB
     default ceiling applies on both lanes: a ``path=`` read is refused
     pre-read, while a ``data=`` call refuses before the scan or the
-    conversion, without copying the caller's bytes. Runs GIL-free."""
+    conversion, without copying the caller's bytes. ``main_content`` is a
+    strict bool: with ``True`` the primary article body is selected after
+    the bounded source-HTML ``exclude_tags`` filter and preflight, and a
+    document with no readable content raises ``ValueError`` instead of
+    falling back to the whole page. Readability is heuristic, so a link
+    index may still return a body candidate. Runs GIL-free."""
     return _native_html_extract(
         _coerce_path(path),
         data=data,
         exclude_tags=exclude_tags,
         max_bytes=max_bytes,
         max_title_chars=max_title_chars,
+        main_content=main_content,
+    )
+
+
+def html_links(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    base_url: str | None = None,
+    max_bytes: int | None = None,
+    max_links: int | None = None,
+) -> HtmlLinksResult:
+    """The clickable HTML hyperlinks (``<a>`` and ``<area>`` elements with an
+    ``href``) in document order from a file or from bytes, duplicates
+    preserved verbatim (the full contract is the native function's
+    docstring). The pass is one zero-DOM streaming tokenizer walk, so no DOM
+    is built: comments, raw-text bodies, ``<template>`` fragments, and
+    foreign non-integration ``<svg>``/``<math>`` content never yield links,
+    while HTML integration points are ordinary HTML again. A nested ``<a>``
+    closes an in-scope outer anchor; beyond a scope barrier, the outer anchor
+    stays open until that barrier closes. ``<link>`` and ``<base>`` are never
+    emitted; an empty ``href=""`` is emitted.
+
+    Each :class:`HtmlLink` carries the normalized visible ``text`` (``<area>``
+    uses its normalized ``alt``), the raw tokenizer-decoded ``href``, optional
+    raw ``rel`` and ``title``, and ``resolved_href``, the WHATWG-resolved URL
+    when resolution succeeds and the scheme is ``http``, ``https``,
+    ``mailto``, or ``tel`` (``None`` for active schemes, unusable relative
+    URLs, and any truncated or over-budget URL). ``base_url`` is an optional
+    absolute ``http`` or ``https`` URL with a host, validated before any read;
+    the first in-document ``<base href>`` outside a ``<template>`` consumes the
+    document-base slot (falling back to ``base_url`` and setting
+    ``text_truncated`` if truncated, so without a fallback relative hrefs stay
+    unresolved while absolute allowed-scheme hrefs can still resolve) and late
+    bases still resolve earlier links uniformly.
+
+    ``max_links`` bounds retained entries (``None`` keeps the 200,000 hard
+    cap). ``max_bytes`` binds before the read or copy; with ``None`` a
+    ``path=`` read is bounded by the HTML lane's 32 MiB default ceiling while
+    caller-held ``data=`` is scanned as supplied, matching ``html_title``.
+    Runs GIL-free."""
+    return _native_html_links(
+        _coerce_path(path),
+        data=data,
+        base_url=base_url,
+        max_bytes=max_bytes,
+        max_links=max_links,
     )
 
 
@@ -509,9 +566,7 @@ def html_title(
     foreign, while a title under an HTML integration point is an HTML
     element and can win. A frameset document holds no title. Scanning runs
     in strictly O(n) time regardless of nesting depth (no DOM tree is
-    built). One known limitation: the tokenizer sink tracks no "in select"
-    insertion mode, so a ``<title>`` inside a ``<select>`` becomes the
-    document's title where a browser drops it. Nested markup is stripped
+    built). Nested markup is stripped
     (``Q3 <b>Results</b>`` reads as ``Q3 Results``), entities are decoded,
     C0 controls and DEL become spaces (a NUL can never reach PostgreSQL),
     whitespace collapses to single spaces, and ``max_chars`` truncates at

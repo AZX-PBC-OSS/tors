@@ -38,6 +38,9 @@ from tors_documents.aio import (
     html_extract as html_extract,
 )
 from tors_documents.aio import (
+    html_links as html_links,
+)
+from tors_documents.aio import (
     html_title as html_title,
 )
 from tors_documents.aio import (
@@ -104,6 +107,7 @@ __all__ = [
     "document_structure",
     "has_macros",
     "html_extract",
+    "html_links",
     "html_title",
     "open_pdf",
     "page_geometry",

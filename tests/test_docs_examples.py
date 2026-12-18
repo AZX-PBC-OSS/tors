@@ -3307,6 +3307,49 @@ class TestDocumentsHtmlExtractExamples:
             "> Mention the Q3 outage.\n\n```\nx = 1\n```\n"
         )
 
+    def test_html_extract_main_content_example(self) -> None:
+        import tors.documents
+
+        page = (
+            b"<html><head><title>Ferry timetable</title></head><body>"
+            b"<nav><a href='/'>Home</a></nav>"
+            b"<article><h1>Harbor ferries</h1>"
+            b"<p>The first crossing leaves at six in the morning.</p>"
+            b"<p>The last boat returns at nine in the evening.</p>"
+            b"</article><footer>Copyright 2026</footer></body></html>"
+        )
+        selected = tors.documents.html_extract(data=page, main_content=True)
+
+        assert selected.title == "Ferry timetable"
+        assert selected.markdown == (
+            "## Harbor ferries\n\n"
+            "The first crossing leaves at six in the morning.\n\n"
+            "The last boat returns at nine in the evening.\n"
+        )
+
+
+class TestDocumentsHtmlLinksExamples:
+    """docs/api.md's html_links section example, re-derived against the
+    built extension."""
+
+    def test_html_links_example(self) -> None:
+        import tors.documents
+
+        page = (
+            b"<html><head><base href='https://handbook.example.com/docs/'></head><body>"
+            b"<a href='torque' rel='nofollow'>Torque tables</a>"
+            b"<a href='javascript:void(0)'>Menu</a>"
+            b"</body></html>"
+        )
+        result = tors.documents.html_links(data=page)
+
+        assert result.base_url == "https://handbook.example.com/docs/"
+        assert result.links[0].text == "Torque tables"
+        assert result.links[0].href == "torque"
+        assert result.links[0].resolved_href == "https://handbook.example.com/docs/torque"
+        assert result.links[0].rel == "nofollow"
+        assert result.links[1].resolved_href is None
+
 
 class TestIndexExamples:
     """docs/index.md's quick-start literals."""

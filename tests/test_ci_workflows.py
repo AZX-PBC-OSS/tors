@@ -101,10 +101,17 @@ def test_lean_graph_step_rejects_a_forbidden_crate(tmp_path: Path) -> None:
     )
 
     # The .msg engine's container and CRC crates ship only with `documents`,
-    # and ryu-js only with `full`: a regression that reaches either lean graph
-    # through a feature must fail, on the root graph and on tors-wasm's own
-    # copy of the guard.
-    for crate in ("cfb v0.14.4", "crc32fast v1.5.6", "ryu-js v1.0.4"):
+    # ryu-js only with `full`, and legible/url only with `documents` (the
+    # HTML main-content adapter and link resolver): a regression that reaches
+    # either lean graph through a feature must fail, on the root graph and on
+    # tors-wasm's own copy of the guard.
+    for crate in (
+        "cfb v0.14.4",
+        "crc32fast v1.5.6",
+        "ryu-js v1.0.4",
+        "legible v0.5.1",
+        "url v2.5.9",
+    ):
         name = crate.split()[0]
         lean_hit = _run_lean_graph_script(
             tmp_path / f"lean-{name}",
@@ -151,6 +158,8 @@ def test_fuzz_loops_run_the_same_targets_and_supply_curated_seeds(
         "fuzzy_align_tokens",
         "chunk_markdown",
         "page_furniture",
+        "html_links",
+        "html_main_content",
     )
     for target in seeded_targets:
         seeds = tmp_path / "fuzz/seeds" / target

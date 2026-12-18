@@ -87,6 +87,7 @@ else:
         Word,
         XlsxStructure,
         document_structure,
+        html_links,
         page_geometry,
         page_layout,
         pdf_classify,
@@ -896,6 +897,8 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         ],
         "XlsxHyperlink": ["cell_ref", "href", "anchor", "tooltip", "text_truncated"],
         "XlsxComment": ["cell_ref", "author", "text", "text_truncated"],
+        "HtmlLink": ["tag", "text", "href", "resolved_href", "rel", "title"],
+        "HtmlLinksResult": ["links", "base_url", "entries_truncated", "text_truncated"],
         "HtmlStructure": ["nodes", "entries_truncated"],
         "HtmlNode": [
             "id",
@@ -1009,6 +1012,7 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
     xlsx = document_structure(data=generate_xlsx_structure()).payload
     xlsx_with_comment = document_structure(data=generate_xlsx_shared_text("hi", 1)).payload
     html = document_structure(data=generate_html_structure()).payload
+    links = html_links(data=b'<a href="/x">x</a>')
     msg = document_structure(data=generate_msg_structure()).payload
     pptx = document_structure(data=generate_pptx_structure()).payload
     odt = document_structure(data=generate_odt_structure()).payload
@@ -1036,6 +1040,8 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         "XlsxHyperlink": type(xlsx.sheets[0].hyperlinks[0]),
         "XlsxComment": type(xlsx_with_comment.sheets[0].comments[0]),
         "HtmlNode": type(html.nodes[0]),
+        "HtmlLink": type(links.links[0]),
+        "HtmlLinksResult": type(links),
         "MsgStructure": MsgStructure,
         "MsgPerson": type(msg.sender),
         "MsgAttachment": type(msg.attachments[0]),

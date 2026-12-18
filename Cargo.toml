@@ -288,7 +288,7 @@ anydoc = { version = "0.2.4", optional = true }
 # mid-cycle; 0.1.17 behavior is pinned by the full test suite, which verified
 # this lift on the 2026-12 deps rev.
 office_oxide = { version = "=0.1.17", optional = true }
-# The HTML lane of the documents surface (`src/documents_impl/html.rs`): neither
+# The HTML lane of the documents surface (`src/documents_impl/html/`): neither
 # anydoc nor office_oxide reads HTML, so the lane has its own engine.
 # html-to-markdown-rs (MIT, xberg-io, 1.2M downloads) is the measured pick
 # over the alternatives (2026-09, over a polluted-head fixture — title,
@@ -308,13 +308,31 @@ office_oxide = { version = "=0.1.17", optional = true }
 # schemars/serde/image — an HTTP-serving + MCP + image stack) are pure
 # weight for this lane. The caret bounds to <4.
 html-to-markdown-rs = { version = "3.12", default-features = false, optional = true }
-# The HTML lane's `<title>` parser (`src/documents_impl/html.rs` `TitleTokenSink`):
-# a streaming WHATWG HTML5 tokenizer driven as a zero-DOM `TokenSink`
-# (strictly O(n) in input length, immune to nesting depth).
+# The HTML lane's zero-DOM token scanners (`html/mod.rs` `TitleTokenSink` and
+# `html/links.rs`): a streaming WHATWG HTML5 tokenizer driven by zero-DOM
+# `TokenSink` implementations (strictly O(n) in input length, immune to nesting depth).
 # NOT new weight: html-to-markdown-rs already pulls html5ever 0.40 into
 # every lock, so this is a direct API edge to a compiled crate, same as
 # flate2 above. Optional behind `documents` for the same reason.
 html5ever = { version = "0.40", optional = true }
+# The zero-DOM link extractor's WHATWG URL resolver
+# (`src/documents_impl/html/links.rs`): relative `<base href>` and link
+# resolution, scheme normalization, and base-capability checks. MIT OR
+# Apache-2.0, already locked at 2.5.9 in every documents lockfile through
+# html-to-markdown-rs, so this direct edge adds no package. Optional behind
+# `documents` for the same reason html5ever is.
+url = { version = "2.5.9", optional = true }
+# The main-content extractor (`src/documents_impl/html/main_content.rs`): a
+# Rust port of Mozilla's Readability.js that selects the primary article body
+# from untrusted HTML without in-tree heuristics. Apache-2.0, MSRV 1.90,
+# `default-features = false` (the optional `tracing` feature is unused),
+# exact pin `=0.5.1` so a behaviour or parser change lands deliberately. It
+# currently carries its own html5ever 0.39 / markup5ever 0.39 lane beside this
+# crate's 0.40 lane; the duplicate parser is temporary and documented in
+# `docs/dependencies.md`. Strictly private inside `main_content.rs` and
+# optional behind `documents`, so the base wheel and WASM graphs stay free of
+# it.
+legible = { version = "=0.5.1", default-features = false, optional = true }
 # Inflate for the PDF depth pre-scan's compressed-object layer
 # (`src/pdf_impl.rs` `scan_stream_object`): a /Type /ObjStm or /Type /XRef
 # payload is a FlateDecode stream whose CONTENTS pdf_oxide parses with the
@@ -474,6 +492,8 @@ documents = [
     "dep:office_oxide",
     "dep:html-to-markdown-rs",
     "dep:html5ever",
+    "dep:url",
+    "dep:legible",
     "dep:flate2",
     "dep:memchr",
     # The .msg engine's own dependencies: the CFB container reader, the
@@ -692,6 +712,11 @@ harness = false
 # its benchmark is gated on `documents` as well.
 [[bench]]
 name = "documents_vtt"
+required-features = ["documents"]
+harness = false
+
+[[bench]]
+name = "html"
 required-features = ["documents"]
 harness = false
 

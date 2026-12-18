@@ -43,13 +43,15 @@ Every base crate below is an optional dependency owned by a cargo feature
 (`Cargo.toml`'s `[features]`, `src/lib.rs`'s "Cargo features" section):
 `redaction` owns memchr/anstyle-parse/sha2/const-hex/aho-corasick, `fold` owns
 unicode-normalization, `python` owns pyo3, `documents` owns the four
-third-party engines (plus html5ever, flate2, cfb, crc32fast, encoding_rs,
-chardetng, simdutf8, sha2, jiff, memchr, quick-xml, and unicode-properties), and
-`full` owns the rest of the base set. `simdutf8` and `sha2` are enabled by both
-`full` and `documents`, adding zero new crates. That split is what
+third-party format engines plus the main-content extractor `legible`, the URL
+resolver `url`, `html5ever`, `flate2`, `cfb`, `crc32fast`, `encoding_rs`,
+`chardetng`, `simdutf8`, `sha2`, `jiff`, `memchr`, `quick-xml`, and
+`unicode-properties`, and `full` owns the rest of the base set. `simdutf8` and
+`sha2` are enabled by both `full` and `documents`, adding zero new crates. That
+split is what
 makes `redaction,utf16` (and `redaction,fold,utf16`, the graph the WASM
-binding ships) a WASM-safe pure-Rust graph. Only the engines' rows
-name their feature (the `*(optional, ...)*` marks); every normal-dependency
+binding ships) a WASM-safe pure-Rust graph. Only the engine and documents
+companion rows name their feature (the `*(optional, ...)*` marks); every normal-dependency
 row is optional today, and the mapping above names its owner. The `*(dev)*`
 rows remain non-optional within the host-only test/bench dependency table.
 
@@ -89,7 +91,9 @@ rows remain non-optional within the host-only test/bench dependency table.
 | anydoc *(optional, `documents`)* | 0.2.5 | MIT | the payload's office/text engine (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv) |
 | office_oxide *(optional, `documents`)* | 0.1.17 | MIT OR Apache-2.0 | the payload's caller-selectable `backend="oxide"` lane; already compiled in via pdf_oxide's tree, so the direct edge adds no new package |
 | html-to-markdown-rs *(optional, `documents`)* | 3.19.1 | MIT | the payload's HTML engine; default-features off (its optional HTTP/MCP stack stays out) |
-| html5ever *(optional, `documents`)* | 0.40.1 | MIT OR Apache-2.0 | the HTML lane's `<title>` parser (a streaming `html5ever::tokenizer` driven by the zero-DOM `TitleTokenSink` in `src/documents_impl/html.rs`: strictly O(n) in input length, immune to nesting depth); already in the lock as html-to-markdown-rs's own transitive, so the direct edge adds no new package (the aho-corasick/flate2 precedent) |
+| html5ever *(optional, `documents`)* | 0.40.1 | MIT OR Apache-2.0 | the HTML lane's zero-DOM tokenizer for `<title>` and clickable links (streaming `html5ever::tokenizer` passes driven by `TitleTokenSink` in `src/documents_impl/html/mod.rs` and the link scanner in `src/documents_impl/html/links.rs`: strictly O(n) in input length, immune to nesting depth); already in the lock as html-to-markdown-rs's own transitive, so the direct edge adds no new package (the aho-corasick/flate2 precedent) |
+| url *(optional, `documents`)* | 2.5.9 | MIT OR Apache-2.0 | the zero-DOM link extractor's WHATWG URL resolver (`src/documents_impl/html/links.rs`): relative `<base href>` and link resolution, scheme normalization, and base-capability checks. Already locked at 2.5.9 in every documents lockfile through html-to-markdown-rs, so the direct edge adds no package; optional behind `documents` so the base wheel and WASM graphs stay free of it |
+| legible *(optional, `documents`)* | 0.5.1 | Apache-2.0 | the `html_extract(..., main_content=True)` article extractor (`src/documents_impl/html/main_content.rs`), a Rust port of Mozilla's Readability.js. `default-features = false` (its optional `tracing` feature is unused), exact pin `=0.5.1` so behaviour or parser changes land deliberately, and strictly private inside the adapter: no `legible` type appears in the public API. Optional behind `documents`, so the base wheel and WASM graphs stay free of it |
 | flate2 *(optional, `documents`)* | 1.1.11 | MIT OR Apache-2.0 | FlateDecode stream inflation for the PDF depth pre-scan's compressed `/ObjStm` and `/XRef` streams (`src/pdf_impl.rs`); `default-features = false`, `features = ["zlib-rs"]` only; already in the lock as pdf_oxide's own decoder, so the direct edge adds no new package |
 | cfb *(optional, `documents`)* | 0.14.0 | MIT | the `.msg` engine's [MS-CFB] compound-file reader (`src/msg_impl.rs`: header/FAT/MiniFAT/directory access behind the guarded open, with per-stream buffers pinned to 8 KiB); already in the lock as anydoc's own CFB reader, so the direct edge adds no new package |
 | crc32fast *(optional, `documents`)* | 1.5.6 | MIT OR Apache-2.0 | the `.msg` RTF decompressor's MS-OXRTFCP CRC-32 verification (the protocol's raw reflected polynomial, seeded and complemented through the crate's `new_with_initial`/`finalize` pair); already in the lock as flate2's checksum dependency, so the direct edge adds no new package |
@@ -99,6 +103,58 @@ rows remain non-optional within the host-only test/bench dependency table.
 | strsim *(dev)* | 0.11.1 | MIT | differential oracle for levenshtein/jaro/jaro_winkler tests |
 | uuid *(dev, `v4` feature)* | 1.29.3 | Apache-2.0 OR MIT | the random bench's `Uuid::new_v4()` comparator (the crate's own getrandom-per-call constructor — verified in its source; the thread-cached engine is the separate opt-in `fast-rng` feature): as a dev-dependency its features unify only into test/bench builds, never the published crate's |
 | zip *(dev)* | 9.9.0 | MIT | host-only differential oracle for the ZIP container audit (`src/documents_impl/tests/zip.rs`), comparing `zip_parts` and `local_header` field-for-field against `zip::ZipArchive`; `default-features = false`, `features = ["deflate-flate2-zlib-rs"]`; already locked at 9.9.0 via `anydoc` and `office_oxide`, so this dev edge adds zero new packages |
+
+### Main-content extractor, URL resolver, and the temporary duplicate parser lane
+
+- **Dependency rationale:** `legible 0.5.1` (Apache-2.0, optional under
+  `documents`, strictly private in `src/documents_impl/html/main_content.rs`)
+  implements the Readability heuristic for `html_extract(..., main_content=True)`
+  rather than an in-tree scorer. It has no `unsafe`, pulls no CSS selector or
+  MPL-licensed parser stack, and is pinned exactly at `=0.5.1` so a behaviour
+  change lands deliberately. `url 2.5.9` (MIT OR Apache-2.0, optional under
+  `documents`, used by the scanner in `src/documents_impl/html/links.rs` and
+  its public option type in `src/documents_impl/types.rs`) resolves `html_links`
+  targets with the WHATWG URL algorithm and was already locked at
+  2.5.9 through html-to-markdown-rs, so its direct edge adds no package. Neither
+  crate needs a new `deny.toml` allowlist entry, and neither reaches the base
+  wheel or the WASM graph because both are gated behind `documents`.
+- **Temporary duplicate parser lane:** `legible 0.5.1` pulls a 9-crate
+  duplicate parser lane (`html5ever 0.39.0`, `markup5ever 0.39.0`,
+  `phf 0.13.1`, `phf_codegen 0.13.1`, `phf_generator 0.13.1`,
+  `phf_shared 0.13.1`, `string_cache 0.9.0`, `string_cache_codegen 0.6.1`, and
+  `web_atoms 0.2.6`) alongside this repository's own `html5ever 0.40.1` /
+  `markup5ever 0.40.0` / `phf 0.14.0` / `string_cache 0.11.0` /
+  `web_atoms 0.3.0` lane. Together with `legible 0.5.1` itself, that adds 10
+  lock entries (taking the `--all-features` resolved graph from 360 to 370
+  packages), and `deny.toml` sets `multiple-versions = "warn"` so the ban gate
+  reports the overlap rather than denying it. The duplication is temporary:
+  the lift condition is the next published `legible` release adopting
+  `html5ever 0.40` and lazy output rendering (so it no longer eagerly builds
+  `markdown_content`); re-pin to that release and drop the duplicate lane.
+- **Zero-DOM streaming passes over `html5ever::Tokenizer`:** `html_links`,
+  `PreflightState`/`PreflightSink`, and the pre-`legible` `exclude_tags` filter
+  drive `html5ever::Tokenizer` directly with a shared indexed
+  `ImplicitCloseStack` rather than `html5ever::TreeBuilder` or a streaming DOM
+  rewriter crate (`lol-html`). Building a DOM with `TreeBuilder` would defeat
+  the pre-DOM resource ceilings and double peak memory on large pages, while
+  adding a separate HTML rewriter crate would introduce another parser and
+  dependency tree that diverges from `html5ever`'s tokenization and HTML5
+  implicit-close rules.
+- **Single-maintainer risk mitigation:** the dependency is boxed behind a
+  narrow private adapter (`src/documents_impl/html/main_content.rs`) with no
+  leaked types, the exact `=0.5.1` pin makes upgrades deliberate, and
+  `PreflightState`/`PreflightSink` bounds elements, implicit-close depth,
+  headings, metas, title/heading scalars, and Markdown prefix amplification
+  before `legible` allocates its DOM. The public `main_content=True` seam is
+  deferrable if a reproducible extraction defect appears, without weakening
+  the parser gates or falling back to a custom in-tree Readability scorer.
+- **Measured wheel-size impact:** on a clean release build
+  (macOS arm64, thin LTO, codegen-units 1, strip symbols), comparing the
+  pre-change baseline `c5402a21` with the landed feature: the
+  `tors-documents` wheel grew from 14,042,659 to 14,477,351 bytes (+434,692
+  bytes, +3.10%); the stripped `.so` inside the wheel grew from 29,186,768 to
+  30,294,592 bytes (+1,107,824 bytes, +3.80%); the SBOM grew from 381,640 to
+  394,176 bytes (+12,536). The base `tors` wheel and WASM package are unchanged.
 
 ## Maintenance notes
 
@@ -157,25 +213,24 @@ rows remain non-optional within the host-only test/bench dependency table.
 
 ## Transitive closure
 
-At the current lock state (360 `Cargo.lock` entries including tors-core
-itself, i.e. 359 dependency packages incl. dev and the documents engine
+At the current lock state (370 `Cargo.lock` entries including tors-core
+itself, i.e. 369 dependency packages incl. dev and the documents engine
 tree, derived with `cargo metadata --all-features --locked` over the current
 lock):
-175 `MIT OR Apache-2.0`, 65 MIT (fastcdc, strsim, anydoc, and twox-hash
+180 `MIT OR Apache-2.0`, 69 MIT (fastcdc, strsim, anydoc, and twox-hash
 among them), 29
 `Apache-2.0 OR MIT` (chardetng, autocfg, uuid, and the hashing surface's
 ctutils/cmov arrivals), 18 `Unicode-3.0` (the unicode-rs table crates),
 8 `Unlicense OR MIT` (aho-corasick, memchr, jiff)
-and 4 `Unlicense/MIT` (csv, same-file, walkdir), 9 `MIT/Apache-2.0`
-(version_check, winapi, siphasher) plus 2 `Apache-2.0/MIT`
+and 4 `Unlicense/MIT` (csv, csv-core, same-file, walkdir), 9 `MIT/Apache-2.0`
+(version_check, winapi) plus 2 `Apache-2.0/MIT`
 (rs_merkle, bytecount) and 1 `Apache-2.0 / MIT` (fnv), three more spellings
-of the same dual grant, 8 Apache-2.0 (rphonetic,
-soundex/metaphone's crate, among them), 6 BSD-3-Clause (the brotli
+of the same dual grant, 9 Apache-2.0 (rphonetic, legible, among them), 6 BSD-3-Clause (the brotli
 alloc-no-stdlib/alloc-stdlib pairs, both majors, and tiny-skia/
 tiny-skia-path), 2 `Apache-2.0 WITH LLVM-exception
 OR Apache-2.0 OR MIT` (wasip2, wit-bindgen), 3 `Zlib OR Apache-2.0 OR MIT`
-(tinyvec, bytemuck), 2 `MIT OR Apache-2.0 OR Zlib` (tinyvec_macros, the
-zune image crates) and 2 `MIT OR Zlib OR Apache-2.0` (miniz_oxide, both
+(tinyvec, bytemuck), 2 `MIT OR Apache-2.0 OR Zlib` (the zune image crates)
+and 2 `MIT OR Zlib OR Apache-2.0` (miniz_oxide, both
 versions), 3 Zlib (foldhash, slotmap, zlib-rs: engine-tree arrivals), 2
 `BSD-2-Clause OR Apache-2.0 OR MIT` (zerocopy), 2 `BSD-3-Clause OR
 Apache-2.0` (moxcms, pxfm, the engines' color management), 2 `MIT OR
@@ -225,19 +280,23 @@ getrandom 0.3 was already in the base runtime graph via jsonschema's ahash),
 all of them `MIT OR Apache-2.0`/`Apache-2.0 OR MIT` and all already
 license-gated in their dev/engine positions.
 
-The four `documents` engines are the same story one feature later:
-feature-gated (default OFF), so they are absent from the base wheel's build
-and present in the payload's.
+The `documents` engines and their documents-exclusive companions (`pdf_oxide`,
+`anydoc`, `office_oxide`, `html-to-markdown-rs`, `html5ever`, `legible`,
+`url`, `flate2`, `cfb`, and `crc32fast`) are the same story one feature
+later: gated only under `documents` (default OFF), so they are absent from
+the base wheel's build and present in the payload's (shared crates that
+`full` also enables, such as `memchr`, `chardetng`, `encoding_rs`, and
+`jiff`, already ride the base wheel).
 
 ## Gate coverage
 
 `make deny` and CI's cargo-deny step run at the repo root and cover the full
 engine tree: `deny.toml`'s `[graph] all-features = true` resolves every cargo
 feature of the workspace into the checked graph, `documents` included. The
-root lock's 360 entries carry
-pdf_oxide/anydoc/office_oxide/html-to-markdown-rs/html5ever/flate2/cfb/crc32fast and their transitive trees,
-resolution is metadata-only (nothing links), and the check passes over all of
-them.
+root lock's 370 entries carry
+pdf_oxide/anydoc/office_oxide/html-to-markdown-rs/html5ever/url/legible/flate2/cfb/crc32fast
+and their transitive trees, resolution is metadata-only (nothing links), and
+the check passes over all of them.
 
 The payload-manifest invocation (`cargo deny --manifest-path
 tors-documents/Cargo.toml check licenses advisories bans sources`) also passes at the

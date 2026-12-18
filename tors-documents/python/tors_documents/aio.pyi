@@ -32,6 +32,7 @@ from tors_documents import (
     DocumentStructure,
     Format,
     HtmlExtractResult,
+    HtmlLinksResult,
     PageCharsData,
     PageFurniture,
     PageGeometry,
@@ -79,7 +80,16 @@ async def html_extract(
     exclude_tags: Sequence[str] | None = ...,
     max_bytes: int | None = ...,
     max_title_chars: int | None = ...,
+    main_content: bool = ...,
 ) -> HtmlExtractResult: ...
+async def html_links(
+    path: str | os.PathLike[str] | None = ...,
+    *,
+    data: bytes | None = ...,
+    base_url: str | None = ...,
+    max_bytes: int | None = ...,
+    max_links: int | None = ...,
+) -> HtmlLinksResult: ...
 async def html_title(
     path: str | os.PathLike[str] | None = ...,
     *,

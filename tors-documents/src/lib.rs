@@ -16,6 +16,8 @@
 //! - [`html_title`]/[`html_extract`]: the HTML lane's own `<title>` scan,
 //!   and its fused one-read pass returning that title and the
 //!   boilerplate-stripped GFM markdown together
+//! - [`html_links`]: the zero-DOM streaming clickable-link extractor over
+//!   the same HTML lane, with base URL resolution and bounded output
 //! - [`pdf_extract`]: the per-page text probe + whole-document markdown in
 //!   one pass over one open PDF
 //! - [`pdf_page_count`]: the page tree and nothing else
@@ -9159,9 +9161,7 @@ fn convert(
 /// integration point's children are HTML again, so a `<title>` under
 /// `<foreignObject>` or `<mtext>` IS an HTML title; nor does a `<title>` token
 /// win where a frameset document drops it (a frameset document can hold no
-/// title element at all). One known limitation: the tokenizer sink tracks no
-/// "in select" insertion mode, so a `<title>` token inside a `<select>`
-/// becomes the document's title where a browser drops it. The
+/// title element at all). The
 /// extracted text is markup-stripped
 /// (`Q3 <b>Results</b>` → `Q3 Results`), entity-decoded once, and sanitized
 /// for a database column: C0 controls and DEL become spaces (a NUL arrives
@@ -9256,6 +9256,190 @@ impl HtmlExtractResult {
     }
 }
 
+/// One clickable HTML hyperlink (`<a>` or `<area>`) in document order,
+/// exposed as the native frozen pyclass. `tag` is `"a"` or `"area"`,
+/// `text` is the normalized visible anchor text (`<area>` uses the normalized
+/// `alt` attribute), `href` is the raw tokenizer-decoded attribute,
+/// `resolved_href` is the WHATWG-resolved URL only for `http`, `https`,
+/// `mailto`, and `tel` targets, and `rel`/`title` are the raw decoded
+/// attributes (`None` when absent, `""` when present and empty). `==` is
+/// structural over all six fields and `__repr__` previews each text field.
+#[pyclass(frozen, module = "_tors_documents")]
+pub struct HtmlLink {
+    inner: Arc<documents_impl::HtmlLink>,
+}
+
+#[pymethods]
+impl HtmlLink {
+    /// `"a"` or `"area"`.
+    #[getter]
+    fn tag(&self) -> &'static str {
+        self.inner.tag
+    }
+
+    /// Normalized visible anchor text (`<area>` uses the normalized `alt`
+    /// attribute, or `""` when absent).
+    #[getter]
+    fn text(&self) -> &str {
+        &self.inner.text
+    }
+
+    /// The raw tokenizer-decoded `href` attribute, never trimmed, re-escaped,
+    /// or canonicalized.
+    #[getter]
+    fn href(&self) -> &str {
+        &self.inner.href
+    }
+
+    /// The WHATWG-resolved URL when resolution succeeds and the scheme is
+    /// one of `http`, `https`, `mailto`, or `tel`; `None` for disallowed
+    /// schemes, unusable relative URLs, or any truncated or over-budget URL.
+    #[getter]
+    fn resolved_href(&self) -> Option<&str> {
+        self.inner.resolved_href.as_deref()
+    }
+
+    /// The raw decoded `rel` attribute, or `None` when absent.
+    #[getter]
+    fn rel(&self) -> Option<&str> {
+        self.inner.rel.as_deref()
+    }
+
+    /// The raw decoded `title` attribute, or `None` when absent.
+    #[getter]
+    fn title(&self) -> Option<&str> {
+        self.inner.title.as_deref()
+    }
+
+    /// Structural equality over all six fields.
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        html_link_repr(&self.inner)
+    }
+}
+
+/// The shared `html_links` result payload: the links are held behind `Arc`
+/// so each `links` getter materializes fresh native objects without copying
+/// the result's text on every access.
+struct HtmlLinksResultData {
+    links: Vec<Arc<documents_impl::HtmlLink>>,
+    base_url: Option<String>,
+    entries_truncated: bool,
+    text_truncated: bool,
+}
+
+/// The `html_links` result: the admitted links in document order, the
+/// effective base URL (field-capped at 32,768 scalar values), and the two
+/// truncation flags. Exposed as the native frozen pyclass; `==` is structural
+/// over all four fields and `__repr__` previews at most four links with
+/// 120-codepoint string previews.
+#[pyclass(frozen, module = "_tors_documents")]
+pub struct HtmlLinksResult {
+    inner: Arc<HtmlLinksResultData>,
+}
+
+impl HtmlLinksResult {
+    fn from_result(result: documents_impl::HtmlLinksResult) -> Self {
+        Self {
+            inner: Arc::new(HtmlLinksResultData {
+                links: result.links.into_iter().map(Arc::new).collect(),
+                base_url: result.base_url,
+                entries_truncated: result.entries_truncated,
+                text_truncated: result.text_truncated,
+            }),
+        }
+    }
+}
+
+#[pymethods]
+impl HtmlLinksResult {
+    /// The admitted links in document order, duplicates preserved verbatim.
+    /// Each access materializes a fresh list of native objects sharing the
+    /// result's text without copying it.
+    #[getter]
+    fn links(&self) -> Vec<HtmlLink> {
+        self.inner
+            .links
+            .iter()
+            .map(|link| HtmlLink {
+                inner: Arc::clone(link),
+            })
+            .collect()
+    }
+
+    /// The effective base URL, or `None` when no usable base exists.
+    #[getter]
+    fn base_url(&self) -> Option<&str> {
+        self.inner.base_url.as_deref()
+    }
+
+    /// True when the entry ceiling or the cumulative text budget omitted a
+    /// link (or the links after it).
+    #[getter]
+    fn entries_truncated(&self) -> bool {
+        self.inner.entries_truncated
+    }
+
+    /// True when a metadata field was capped, an entry's text was omitted by
+    /// the text budget, or a resolved URL was truncated or over budget.
+    #[getter]
+    fn text_truncated(&self) -> bool {
+        self.inner.text_truncated
+    }
+
+    /// Structural equality over all four fields.
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner.links == other.inner.links
+            && self.inner.base_url == other.inner.base_url
+            && self.inner.entries_truncated == other.inner.entries_truncated
+            && self.inner.text_truncated == other.inner.text_truncated
+    }
+
+    fn __repr__(&self) -> String {
+        html_links_result_repr(&self.inner)
+    }
+}
+
+/// How many links an `HtmlLinksResult` repr previews before the remainder
+/// marker.
+const HTML_LINKS_REPR_PREVIEW: usize = 4;
+
+fn html_link_repr(link: &documents_impl::HtmlLink) -> String {
+    format!(
+        "HtmlLink(tag={:?}, text={}, href={}, resolved_href={}, rel={}, title={})",
+        link.tag,
+        text_preview_repr(&link.text),
+        text_preview_repr(&link.href),
+        option_text_preview_repr(link.resolved_href.as_deref()),
+        option_text_preview_repr(link.rel.as_deref()),
+        option_text_preview_repr(link.title.as_deref()),
+    )
+}
+
+fn html_links_result_repr(result: &HtmlLinksResultData) -> String {
+    let shown = result.links.len().min(HTML_LINKS_REPR_PREVIEW);
+    let mut links = result.links[..shown]
+        .iter()
+        .map(|link| html_link_repr(link))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if result.links.len() > shown {
+        if !links.is_empty() {
+            links.push_str(", ");
+        }
+        links.push_str(&format!("\u{2026} {} more", result.links.len() - shown));
+    }
+    format!(
+        "HtmlLinksResult(links=[{links}], base_url={}, entries_truncated={}, text_truncated={})",
+        option_text_preview_repr(result.base_url.as_deref()),
+        result.entries_truncated,
+        result.text_truncated,
+    )
+}
+
 /// The `HtmlExtractResult` repr, the Python shape (the repr law: never the
 /// Rust Debug): both text fields bounded to previews — a page's title and
 /// markdown can each be document-sized, and the repr is a shape preview,
@@ -9285,10 +9469,9 @@ fn text_preview_repr(text: &str) -> String {
 }
 
 /// `tors.documents.html_extract(path=None, *, data=None, exclude_tags=None,
-/// max_bytes=None, max_title_chars=None) -> HtmlExtractResult` (or
-/// `html_extract(data=...)`): one HTML file read, one byte-boundary encoding
-/// decode (BOM → 1,024-byte `<meta>` prescan → UTF-8 → bounded `chardetng`
-/// fallback), one native pass, and the document's own title plus its
+/// max_bytes=None, max_title_chars=None, main_content=False) ->
+/// HtmlExtractResult` (or `html_extract(data=...)`): one file read, one
+/// decode, one detached native call, and the document's own title plus its
 /// boilerplate-stripped GFM markdown.
 ///
 /// The fused pass for HTML ingestion: the caller that wants both answers
@@ -9308,6 +9491,22 @@ fn text_preview_repr(text: &str) -> String {
 /// exclusion drops the element and its nested descendants, never merely
 /// unwrapping it.
 ///
+/// `main_content` is a strict `bool` (default `False`; an explicit `None`,
+/// `int`, or `str` is a `TypeError`). With `True`, the raw title is still
+/// scanned first, `exclude_tags` runs as a bounded source-HTML subtree
+/// filter before extraction (so excluding `h1`/`h2`/`table` is applied to the
+/// source rather than after Legible's heading rewrite, enforcing 200,000
+/// elements, 256 depth, and a 256 MiB serialized output ceiling), a bounded
+/// zero-DOM preflight enforces the element, depth, heading, meta, title/heading
+/// scalar, and Markdown prefix-amplification ceilings, and Legible selects
+/// the primary article body with classes preserved for fenced code blocks.
+/// There is no whole-page boilerplate fallback: a document with no readable
+/// content raises `ValueError("html main-content extraction found no readable
+/// content")`. Readability is heuristic, so a link-index page may still yield
+/// a body candidate rather than raising. When exclusions remove the last
+/// visible body content and no retained image/script content remains,
+/// `.markdown` is `""` and the raw title is still returned.
+///
 /// `max_title_chars` bounds the title's codepoints (a positive int: `0` and
 /// negatives are refused, not silently empty); the markdown is unbounded by
 /// it. An explicit `max_bytes` binds before a byte is read (path) or before
@@ -9320,12 +9519,12 @@ fn text_preview_repr(text: &str) -> String {
 /// `bytes`, the shared source-spine convention.
 ///
 /// GIL model: the whole argument marshalling under the GIL (`parse_source`,
-/// `parse_max_bytes`, `parse_exclude_tags`, `parse_max_title_chars`), the
-/// whole read+scan+convert pass under one `py.detach`, then the result's
-/// marshalling. Errors are the conversion pair's own: `OSError` for an
-/// unreadable file, `ValueError` for a refusal.
+/// `parse_max_bytes`, `parse_exclude_tags`, `parse_max_title_chars`,
+/// `parse_main_content`), the whole read+scan+convert pass under one
+/// `py.detach`, then the result's marshalling. Errors are the conversion
+/// pair's own: `OSError` for an unreadable file, `ValueError` for a refusal.
 #[pyfunction(
-    signature = (path = None, *, data = None, exclude_tags = None, max_bytes = None, max_title_chars = None)
+    signature = (path = None, *, data = None, exclude_tags = None, max_bytes = None, max_title_chars = None, main_content = None)
 )]
 pub fn html_extract(
     py: Python<'_>,
@@ -9334,11 +9533,13 @@ pub fn html_extract(
     exclude_tags: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
     max_title_chars: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = preserve_explicit_none)] main_content: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<HtmlExtractResult> {
     let source = parse_source(path, data, "html_extract")?;
     let max_bytes = parse_max_bytes(max_bytes)?;
     let exclude_tags = parse_exclude_tags(exclude_tags, "html_extract")?;
     let max_title_chars = parse_max_title_chars(max_title_chars)?;
+    let main_content = parse_main_content(main_content)?;
     match py.detach(move || {
         // The HTML lane's read gate, exactly `html_title`'s: the regular-file
         // refusal and the explicit `max_bytes` before a byte is read or
@@ -9346,20 +9547,111 @@ pub fn html_extract(
         let (bytes, _, _) = source
             .into_input(max_bytes, Some("html"), Backend::Auto)
             .map_err(input_document_error)?;
-        documents_impl::html_extract_cow(
+        documents_impl::html_extract_with_options_cow(
             bytes,
             max_title_chars,
-            documents_impl::ConvertOptions {
-                max_bytes,
-                exclude_tags: exclude_tags.as_deref(),
-                ..Default::default()
-            },
+            documents_impl::HtmlExtractOptions::new(
+                documents_impl::ConvertOptions {
+                    max_bytes,
+                    exclude_tags: exclude_tags.as_deref(),
+                    ..Default::default()
+                },
+                main_content,
+            ),
         )
     }) {
         Ok(extracted) => Ok(HtmlExtractResult {
             title: extracted.title,
             markdown: extracted.markdown,
         }),
+        Err(err) => Err(document_error(py, err)?),
+    }
+}
+
+/// `tors.documents.html_links(path=None, *, data=None, base_url=None,
+/// max_bytes=None, max_links=None) -> HtmlLinksResult` (or
+/// `html_links(data=...)`): the clickable HTML hyperlinks (`<a>` and `<area>`
+/// elements carrying an `href`) in document order, duplicates preserved
+/// verbatim, with two-phase `<base href>` resolution, scheme allow-listing,
+/// and bounded output.
+///
+/// The pass is one zero-DOM `html5ever::tokenizer` walk over the shared
+/// bounded 8 KiB decoded windows (`documents_impl::html_links`): one file
+/// read, one byte-boundary decode, one detached native call. No DOM is built,
+/// comments and raw-text bodies never yield links, `<template>` and foreign
+/// `<svg>`/`<math>` non-integration content are skipped while HTML integration
+/// points are ordinary HTML again, and anchor nesting follows the HTML5 scope
+/// rules: a nested `<a>` closes an in-scope outer anchor, while a nested `<a>`
+/// beyond a scope barrier such as `<table>` leaves the outer anchor open until
+/// that barrier closes, so their shared descendants contribute to both texts.
+/// `<link>` and `<base>` are never emitted as links;
+/// an empty `href=""` is emitted. `text` is the normalized visible anchor text
+/// (`<area>` uses the normalized `alt` attribute); `href`, `rel`, and `title`
+/// are the raw tokenizer-decoded attributes (entities decoded once by the
+/// tokenizer, never trimmed or re-escaped).
+///
+/// `base_url` is an optional absolute, base-capable `http` or `https` URL with
+/// a host, validated under the GIL before any file is read (`TypeError` on a
+/// non-str, `ValueError` on a malformed, relative, or non-HTTP(S) value). The
+/// first HTML-namespace `<base>` carrying `href` outside a `<template>`
+/// consumes the document-base slot (even when invalid, disallowed, or
+/// truncated); it resolves against the caller fallback, setting
+/// `text_truncated` when cut and falling back to the caller `base_url` rather
+/// than trying a later `<base>` (without a fallback, relative hrefs remain
+/// unresolved while absolute allowed-scheme hrefs can still resolve). Retained
+/// links resolve after the scan, so a late `<base>` applies to earlier links
+/// too; `resolved_href` is `Some` only for `http`/`https`/`mailto`/`tel`
+/// results, `None` for active schemes, malformed URLs, relative URLs without a
+/// usable base, and any truncated or over-budget URL.
+///
+/// `max_links` bounds the retained entries (`None` keeps the 200,000 hard cap;
+/// zero or negative values are `ValueError`, bool or non-int `TypeError`;
+/// values above the hard cap are accepted). Observing one link past the cap
+/// sets `entries_truncated`. Pathological nesting past 4,096 simultaneously
+/// open element frames fails closed with `ValueError` (flat and properly
+/// closed pages of any element count stream cleanly). `max_bytes` binds
+/// strictly before the read
+/// (`path=`) or before the scan (`data=`); under `None`, `path=` is bounded by
+/// the HTML lane's 32 MiB default read ceiling while caller-held `data=` is
+/// scanned as supplied, matching `html_title`. Metadata fields are capped at
+/// 32,768 scalar values and anchor text is bounded by the cumulative 64 MiB
+/// text budget, with any cut reported by `text_truncated`; a truncated raw
+/// `href` or an over-cap/over-budget resolved URL always leaves
+/// `resolved_href` as `None`.
+///
+/// `data=` is strict `bytes` (anything else a `TypeError` naming the type
+/// only). The whole argument marshal and validation runs under the GIL, the
+/// read, scan, and resolution pass under one `py.detach`, and the result's
+/// marshalling after it. Errors are the conversion pair's own: `OSError` for
+/// an unreadable file, `ValueError` for a refusal.
+#[pyfunction(
+    signature = (path = None, *, data = None, base_url = None, max_bytes = None, max_links = None)
+)]
+pub fn html_links(
+    py: Python<'_>,
+    path: Option<&Bound<'_, PyAny>>,
+    data: Option<&Bound<'_, PyAny>>,
+    base_url: Option<&Bound<'_, PyAny>>,
+    max_bytes: Option<&Bound<'_, PyAny>>,
+    max_links: Option<&Bound<'_, PyAny>>,
+) -> PyResult<HtmlLinksResult> {
+    let source = parse_source(path, data, "html_links")?;
+    let max_bytes = parse_max_bytes(max_bytes)?;
+    let mut options = parse_html_links_base_url(base_url)?;
+    let max_links = parse_max_links(max_links)?;
+    if let Some(max_bytes) = max_bytes {
+        options = options.with_max_bytes(max_bytes);
+    }
+    if let Some(max_links) = max_links {
+        options = options.with_max_links(max_links);
+    }
+    match py.detach(move || {
+        let (bytes, _, _) = source
+            .into_input(max_bytes, Some("html"), Backend::Auto)
+            .map_err(input_document_error)?;
+        documents_impl::html_links(&bytes, &options)
+    }) {
+        Ok(result) => Ok(HtmlLinksResult::from_result(result)),
         Err(err) => Err(document_error(py, err)?),
     }
 }
@@ -10814,6 +11106,48 @@ fn parse_max_title_chars(max_title_chars: Option<&Bound<'_, PyAny>>) -> PyResult
     )
 }
 
+/// Marshal `html_links`'s `max_links=` argument under the GIL: `None` keeps
+/// the shared 200,000-entry hard cap, otherwise a positive int. A bool or
+/// non-int is a `TypeError`, zero or negative a `ValueError`; values above
+/// the hard cap are accepted and the core caps them at 200,000.
+fn parse_max_links(max_links: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
+    parse_positive_count(
+        max_links,
+        "max_links",
+        "the maximum number of links to extract",
+        ZeroRefusal::Binding,
+    )
+}
+
+/// Marshal `html_links`'s `base_url=` argument under the GIL and validate it
+/// into parsed options before any file is read or bytes are scanned: `None`
+/// leaves the caller fallback unset, a non-str is a `TypeError`, and a
+/// malformed, relative, or non-HTTP(S) URL is a `ValueError`.
+fn parse_html_links_base_url(
+    base_url: Option<&Bound<'_, PyAny>>,
+) -> PyResult<documents_impl::HtmlLinksOptions> {
+    let Some(base_url) = base_url else {
+        return documents_impl::HtmlLinksOptions::new(None)
+            .map_err(|err| PyValueError::new_err(err.to_string()));
+    };
+    let text = base_url
+        .cast::<PyString>()
+        .map_err(|_| {
+            PyTypeError::new_err(format!(
+                "base_url must be a str (an absolute http or https URL), not {}",
+                type_name(base_url)
+            ))
+        })?
+        .to_str()
+        .map_err(|_| {
+            PyValueError::new_err(
+                "base_url must be valid Unicode (no lone surrogates), not a str carrying them",
+            )
+        })?;
+    documents_impl::HtmlLinksOptions::new(Some(text))
+        .map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
 /// Preserve a supplied optional argument, including Python's `None`. PyO3's
 /// ordinary `Option` extraction maps both an omitted argument and an explicit
 /// `None` to Rust's `None`; this extractor runs only for a supplied argument, so
@@ -10824,6 +11158,23 @@ fn preserve_explicit_none<'a, 'py>(
     value: &'a Bound<'py, PyAny>,
 ) -> PyResult<Option<&'a Bound<'py, PyAny>>> {
     Ok(Some(value))
+}
+
+/// Parse and validate the `main_content=` flag under the GIL, before any work
+/// runs: `None` is the omitted argument's default, while an explicit Python
+/// `None` arrives as `Some` and is refused. Anything but a `bool` is a
+/// `TypeError` naming the argument.
+fn parse_main_content(value: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    match value.cast::<PyBool>() {
+        Ok(flag) => Ok(flag.is_true()),
+        Err(_) => Err(PyTypeError::new_err(format!(
+            "main_content must be a bool (true to extract the primary article body), not {}",
+            py_repr(value)
+        ))),
+    }
 }
 
 /// Parse and validate the `treat_invisible_text_as_scanned=` flag under the
@@ -11994,6 +12345,8 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<FurniturePattern>()?;
     m.add_class::<FurnitureLine>()?;
     m.add_class::<PageFurniture>()?;
+    m.add_class::<HtmlLink>()?;
+    m.add_class::<HtmlLinksResult>()?;
     m.add_function(wrap_pyfunction!(furniture::detect_page_furniture, m)?)?;
     m.add_function(wrap_pyfunction!(page_geometry, m)?)?;
     m.add_function(wrap_pyfunction!(page_layout, m)?)?;
@@ -12015,6 +12368,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(to_text, m)?)?;
     m.add_function(wrap_pyfunction!(html_title, m)?)?;
     m.add_function(wrap_pyfunction!(html_extract, m)?)?;
+    m.add_function(wrap_pyfunction!(html_links, m)?)?;
     m.add_function(wrap_pyfunction!(sniff, m)?)?;
     m.add_function(wrap_pyfunction!(has_macros, m)?)?;
     Ok(())

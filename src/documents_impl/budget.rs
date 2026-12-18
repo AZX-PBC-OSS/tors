@@ -67,9 +67,9 @@ impl StructureBudget {
         }
     }
 
-    /// A budget with explicit ceilings: the unit tests drive fixture-scale
+    /// A budget with explicit ceilings: the link extractor pins its
+    /// `max_links` entry ceiling this way, and unit tests drive fixture-scale
     /// arithmetic instead of 200,000 entries and 64 MiB of text.
-    #[cfg(test)]
     pub(super) fn with_ceilings(entries: usize, text_bytes: usize) -> Self {
         Self {
             remaining_entries: entries,
@@ -154,6 +154,13 @@ impl StructureBudget {
     /// budget: the entry is omitted whole, so both loss flags are set.
     pub(super) fn note_text_overflow(&mut self) {
         self.entries_truncated = true;
+        self.text_truncated = true;
+    }
+
+    /// Record text that was dropped while no entry was omitted (a metadata
+    /// field capped at the shared ceiling, or a resolved URL that did not fit
+    /// the remaining text budget).
+    pub(super) fn note_text_truncated(&mut self) {
         self.text_truncated = true;
     }
 

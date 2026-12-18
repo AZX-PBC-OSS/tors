@@ -91,6 +91,7 @@ else:
         NeedsOcrError,
         document_structure,
         has_macros,
+        html_links,
         page_geometry,
         pdf_classify,
         pdf_extract,
@@ -1375,6 +1376,27 @@ def test_has_macros_path_in_a_thread_keeps_the_event_loop_at_heartbeat_granulari
     def op() -> None:
         for _ in range(reps):
             has_macros(path)
+
+    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+
+
+@pytest.mark.timing
+def test_html_links_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
+    """The link scan and post-scan URL resolution run in the detached native
+    pass, with only the small result payload crossing back onto the GIL."""
+    from test_gil_release import _assert_loop_stays_responsive
+
+    page = b'<a href="/report">Report</a>' + b" " * (16 * 1024 * 1024)
+    sample = html_links(data=page, base_url="https://example.com/docs/")
+    assert sample.links[0].resolved_href == "https://example.com/report"
+
+    reps = _calibrate_gil_batch_reps(
+        lambda: html_links(data=page, base_url="https://example.com/docs/")
+    )
+
+    def op() -> None:
+        for _ in range(reps):
+            html_links(data=page, base_url="https://example.com/docs/")
 
     asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 

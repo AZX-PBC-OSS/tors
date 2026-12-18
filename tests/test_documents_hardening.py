@@ -47,6 +47,7 @@ from tors_documents import (
     document_structure,
     has_macros,
     html_extract,
+    html_links,
     html_title,
     page_geometry,
     page_images,
@@ -174,6 +175,7 @@ class TestNonRegularPathsAreTypedRefusals:
             to_text,
             html_title,
             html_extract,
+            html_links,
             page_geometry,
             page_layout,
             page_tables,
@@ -467,6 +469,7 @@ class TestDataRefusalNamesTheTypeOnly:
             page_text_chars,
             html_title,
             html_extract,
+            html_links,
         ],
         ids=[
             "to_markdown",
@@ -479,6 +482,7 @@ class TestDataRefusalNamesTheTypeOnly:
             "page_text_chars",
             "html_title",
             "html_extract",
+            "html_links",
         ],
     )
     @pytest.mark.parametrize(
@@ -516,6 +520,7 @@ class TestNulInPathIsAValueError:
             to_text,
             html_title,
             html_extract,
+            html_links,
             page_geometry,
             page_layout,
             page_tables,
@@ -555,6 +560,7 @@ class TestPathCoercionNamesTheArgument:
             to_text,
             html_title,
             html_extract,
+            html_links,
             has_macros,
             pytest.param(lambda p: sniff(path=p), id="sniff"),
             page_geometry,

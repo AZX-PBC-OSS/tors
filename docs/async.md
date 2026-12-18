@@ -168,9 +168,9 @@ cost more than the call at every realistic size; call them directly from a
 coroutine.
 
 The documents payload is the other module with an async surface of its own:
-`tors.documents.aio` wraps that surface's twenty-three functions (the conversion
+`tors.documents.aio` wraps that surface's twenty-four functions (the conversion
 pair, the PDF family including `pdf_outlines` and `pdf_form_fields`, the page
-and structure probes, `html_title`/`html_extract`, the cross-page
+and structure probes, `html_title`/`html_extract`/`html_links`, the cross-page
 running-furniture detector `detect_page_furniture`, and the two metadata
 entries `sniff` and `has_macros`), each
 an unconditional `asyncio.to_thread` over the typed wrapper in
