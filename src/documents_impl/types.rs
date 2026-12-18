@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use anydoc::Format;
+use url::Url;
 
 use self::DocumentError::{Convert, Io};
 use crate::msg_impl;
@@ -174,6 +175,129 @@ pub struct Converted {
 pub struct HtmlExtracted {
     pub title: Option<String>,
     pub markdown: String,
+}
+
+/// One clickable HTML hyperlink (`<a>` or `<area>`) in document order.
+///
+/// `text` is the normalized visible anchor text (`<area>` uses the normalized
+/// `alt` attribute, or `""` when absent). `href`, `rel`, and `title` are the
+/// tokenizer-decoded attribute values: entities are decoded once by the HTML
+/// tokenizer, and the raw `href` is never trimmed, re-escaped, or canonicalized.
+/// `resolved_href` is the WHATWG-resolved URL when resolution succeeds and its
+/// scheme is one of `http`, `https`, `mailto`, or `tel`; it is `None` for
+/// disallowed schemes, malformed or relative URLs without a usable base, and
+/// any URL that was truncated or exceeded the text budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HtmlLink {
+    pub tag: &'static str,
+    pub text: String,
+    pub href: String,
+    pub resolved_href: Option<String>,
+    pub rel: Option<String>,
+    pub title: Option<String>,
+}
+
+/// The result of one zero-DOM streaming link extraction pass: the admitted
+/// links in document order, the effective base URL (field-capped at
+/// [`DEFAULT_STRUCTURE_FIELD_CHARS`](crate::documents_impl::DEFAULT_STRUCTURE_FIELD_CHARS)
+/// scalars), and the two truncation flags the shared structure budget reports.
+/// `entries_truncated` records links omitted by the `max_links` ceiling or the
+/// cumulative text budget; `text_truncated` records any capped metadata field,
+/// omitted entry text, or unusable resolved URL.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HtmlLinksResult {
+    pub links: Vec<HtmlLink>,
+    pub base_url: Option<String>,
+    pub entries_truncated: bool,
+    pub text_truncated: bool,
+}
+
+/// Whether `url` can serve as a document base URL: an absolute `http` or
+/// `https` URL with a host.
+pub(super) fn is_base_capable_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https") && url.host().is_some()
+}
+
+/// The caller-tuned knobs for zero-DOM HTML link extraction: the optional
+/// caller fallback base URL, the input byte ceiling, and the link entry
+/// ceiling.
+///
+/// [`Default`] leaves every knob unset: no fallback base URL, no explicit byte
+/// ceiling, and the shared [`MAX_STRUCTURE_ENTRIES`] ceiling. A caller base URL
+/// must be an absolute, base-capable `http` or `https` URL with a host, which
+/// [`HtmlLinksOptions::new`] validates before any bytes are read or scanned.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct HtmlLinksOptions {
+    max_bytes: Option<usize>,
+    base_url: Option<Url>,
+    max_links: Option<usize>,
+}
+
+impl HtmlLinksOptions {
+    /// Build options with an optional caller fallback base URL. `None` leaves
+    /// the fallback unset; `Some` must parse as an absolute, base-capable
+    /// `http` or `https` URL with a host, otherwise this returns
+    /// [`DocumentError::Convert`].
+    pub fn new(base_url: Option<&str>) -> Result<Self, DocumentError> {
+        let base_url = match base_url {
+            None => None,
+            Some(raw) => {
+                let parsed = Url::parse(raw).map_err(|err| {
+                    Convert(format!(
+                        "base_url must be an absolute http or https URL with a host, \
+                         not {raw:?} ({err})"
+                    ))
+                })?;
+                if !is_base_capable_url(&parsed) {
+                    let reason = if matches!(parsed.scheme(), "http" | "https") {
+                        "the URL has no host".to_string()
+                    } else {
+                        format!("the scheme is {:?}", parsed.scheme())
+                    };
+                    return Err(Convert(format!(
+                        "base_url must be an absolute http or https URL with a host, \
+                         not {raw:?} ({reason})"
+                    )));
+                }
+                Some(parsed)
+            }
+        };
+        Ok(Self {
+            max_bytes: None,
+            base_url,
+            max_links: None,
+        })
+    }
+
+    /// Set the input byte ceiling. It binds before the scan and, at the
+    /// binding layer, before any file read.
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Set the maximum number of link entries to retain.
+    #[must_use]
+    pub fn with_max_links(mut self, max_links: usize) -> Self {
+        self.max_links = Some(max_links);
+        self
+    }
+
+    pub fn max_bytes(&self) -> Option<usize> {
+        self.max_bytes
+    }
+
+    pub fn max_links(&self) -> Option<usize> {
+        self.max_links
+    }
+
+    pub fn base_url(&self) -> Option<&Url> {
+        self.base_url.as_ref()
+    }
 }
 
 /// Why a conversion could not run. The binding layer maps `Io` to `OSError`,

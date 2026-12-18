@@ -1630,6 +1630,68 @@ class TestHtmlTitleTranscodeStaysBounded:
         )
 
 
+_HTML_LINKS_NESTED_AREA_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+
+from tors_documents import html_links
+
+path, nested = sys.argv[1], sys.argv[2] == "nested"
+with open(path, "rb") as handle:
+    page = handle.read()
+before, _ = _peak_kib()
+result = html_links(data=page)
+after, source = _peak_kib()
+assert len(result.links) == (2 if nested else 1), len(result.links)
+assert result.links[-1].tag == "area"
+assert len(result.links[-1].text) == 33 * 1024 * 1024
+assert result.entries_truncated and result.text_truncated
+print(f"hwm={after - before} kB source={source}")
+"""
+)
+
+
+def _write_three_area_page(path: Path, *, nested: bool) -> None:
+    with path.open("wb") as handle:
+        if nested:
+            handle.write(b'<a href="/outer">')
+        for index in range(3):
+            handle.write(f'<area href="/{index}" alt="'.encode())
+            for _ in range(33):
+                handle.write(b"x" * (1024 * 1024))
+            handle.write(b'">')
+        if nested:
+            handle.write(b"</a>")
+
+
+class TestHtmlLinksNestedAreaStaysBounded:
+    def test_queued_areas_share_the_cumulative_text_budget(self, tmp_path: Path) -> None:
+        nested_path = tmp_path / "nested-areas.html"
+        standalone_path = tmp_path / "standalone-areas.html"
+        _write_three_area_page(nested_path, nested=True)
+        _write_three_area_page(standalone_path, nested=False)
+
+        nested = _run_subprocess(
+            _HTML_LINKS_NESTED_AREA_CHILD, str(nested_path), "nested", timeout=60.0
+        )
+        standalone = _run_subprocess(
+            _HTML_LINKS_NESTED_AREA_CHILD, str(standalone_path), "standalone", timeout=60.0
+        )
+        nested_report = f"rc={nested.returncode}\n{nested.stdout}\n{nested.stderr}"
+        standalone_report = f"rc={standalone.returncode}\n{standalone.stdout}\n{standalone.stderr}"
+        assert nested.returncode == 0, nested_report
+        assert standalone.returncode == 0, standalone_report
+
+        nested_growth = _hwm_kb(nested_report)
+        standalone_growth = _hwm_kb(standalone_report)
+        assert nested_growth <= standalone_growth + 8 * 1024, (
+            f"queueing areas inside an anchor retained {nested_growth} KiB versus "
+            f"{standalone_growth} KiB when the same entries were admitted immediately: "
+            "the deferred entries did not share the cumulative text budget"
+        )
+
+
 # --- shared getter access and retained-leaf lifetimes ------------------------
 
 # Every entry of the five payload fixtures below owns `_SHARED_VIEW_TEXT`

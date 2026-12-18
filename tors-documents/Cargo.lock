@@ -2502,6 +2502,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-properties",
  "unicode-segmentation",
+ "url",
  "uuid",
 ]
 

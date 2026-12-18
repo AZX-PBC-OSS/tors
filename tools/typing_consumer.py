@@ -412,6 +412,22 @@ extracted: tors.documents.HtmlExtractResult = tors.documents.html_extract(
 assert extracted.title == plain
 assert extracted.markdown == markdown
 
+# The zero-DOM link surface: the native frozen result and link classes, with
+# the typed link attributes and allowed-scheme resolution.
+home_page_links: tors.documents.HtmlLinksResult = tors.documents.html_links(
+    data=page, base_url="https://example.com/docs/"
+)
+home_link: tors.documents.HtmlLink = home_page_links.links[0]
+home_tag: Literal["a", "area"] = home_link.tag
+assert home_tag == "a"
+assert home_link.text == "Home"
+assert home_link.href == "/"
+assert home_link.resolved_href == "https://example.com/"
+assert home_link.rel is None and home_link.title is None
+assert home_page_links.base_url == "https://example.com/docs/"
+assert not home_page_links.entries_truncated
+assert not home_page_links.text_truncated
+
 # The macro detector and sniff's path lane: a regular file the surface opens
 # through its own stat-first gate, and the in-memory spelling beside it.
 with tempfile.TemporaryDirectory() as scratch:
@@ -938,6 +954,11 @@ async def _consume_aio() -> None:
     )
     assert aio_extracted.title == await tors.documents.aio.html_title(data=page) == plain
     assert aio_extracted == extracted
+
+    aio_links: tors.documents.HtmlLinksResult = await tors.documents.aio.html_links(
+        data=page, base_url="https://example.com/docs/"
+    )
+    assert aio_links == home_page_links
 
     aio_sniffed: tors.documents.Format | None = await tors.documents.aio.sniff(data=page)
     assert aio_sniffed == sniffed_path
@@ -1946,3 +1967,9 @@ if TYPE_CHECKING:
     _ = tors.documents.aio.detect_page_furniture(
         furniture_pages, min_pages="3"  # pyright: ignore[reportArgumentType]
     )
+
+    # `html_links` arguments are typed across both lanes: the base URL is a
+    # str or None and the two budgets are ints or None.
+    _ = tors.documents.html_links(data=page, base_url=123)  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.html_links(data=page, max_links="5")  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.aio.html_links(data=page, max_bytes="5")  # pyright: ignore[reportArgumentType]

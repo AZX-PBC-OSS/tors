@@ -94,6 +94,7 @@ _WRAPPED = (
     "to_text",
     "html_title",
     "html_extract",
+    "html_links",
     "has_macros",
     "sniff",
 )

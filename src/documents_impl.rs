@@ -130,7 +130,7 @@
 //! stays `documents_impl::*`: `types` holds the shared vocabulary, `zip` the
 //! container classification and the oxide decompression audit, `macros` the
 //! fail-closed OOXML/ODF/OLE2 macro inspection, `html` the
-//! markdown lane and the title scan, `pages` the geometry/layout/table/image
+//! markdown lane and the title and link scans, `pages` the geometry/layout/table/image
 //! surfaces, `structure` the structure table and entry points, `docx`, `xlsx`,
 //! `pptx`, and `odf` their structure builders, `furniture` the cross-page
 //! running header/footer detector and exact stripper, `vtt` the WebVTT/SRT
@@ -186,7 +186,7 @@ pub use self::furniture::{
     FurniturePattern, FurnitureReport, FurnitureStripBand, FurnitureStripResult,
     detect_page_furniture, strip, strip_with_expected,
 };
-pub use self::html::{html_extract, html_extract_cow, html_title};
+pub use self::html::{html_extract, html_extract_cow, html_links, html_title};
 pub use self::macros::{has_macros, has_macros_reader};
 pub use self::pages::{
     is_no_geometry_format, page_geometry, page_geometry_cow, page_geometry_with_max_pages,
@@ -205,13 +205,13 @@ pub use self::structure::{
 pub use self::types::{
     ConvertOptions, Converted, DEFAULT_ANYDOC_INPUT_LIMIT, DEFAULT_XLSX_CELL_CHARS, DocumentError,
     DocxBlock, DocxCell, DocxImage, DocxLink, DocxStructure, DocxTable, HtmlAnnotation,
-    HtmlExtracted, HtmlGrid, HtmlGridCell, HtmlNode, HtmlStructure, Kind, MAX_STRUCTURE_ENTRIES,
-    MAX_STRUCTURE_TEXT_BYTES, MAX_XLSX_STRUCTURE_TEXT_BYTES, OXIDE_MAX_TOTAL_DECOMPRESSED,
-    OdfBlock, OdfCell, OdfImage, OdfLink, OdfScalar, OdfTable, OdpSlide, OdpStructure,
-    OdsStructure, OdtStructure, PageGeometry, PptxCell, PptxComment, PptxImage, PptxLink,
-    PptxParagraph, PptxShape, PptxSlide, PptxStructure, PptxTable, StructureOptions,
-    StructurePayload, StructureReport, VttCue, VttStructure, XlsxCell, XlsxComment,
-    XlsxDefinedName, XlsxHyperlink, XlsxScalar, XlsxSheet, XlsxStructure,
+    HtmlExtracted, HtmlGrid, HtmlGridCell, HtmlLink, HtmlLinksOptions, HtmlLinksResult, HtmlNode,
+    HtmlStructure, Kind, MAX_STRUCTURE_ENTRIES, MAX_STRUCTURE_TEXT_BYTES,
+    MAX_XLSX_STRUCTURE_TEXT_BYTES, OXIDE_MAX_TOTAL_DECOMPRESSED, OdfBlock, OdfCell, OdfImage,
+    OdfLink, OdfScalar, OdfTable, OdpSlide, OdpStructure, OdsStructure, OdtStructure, PageGeometry,
+    PptxCell, PptxComment, PptxImage, PptxLink, PptxParagraph, PptxShape, PptxSlide, PptxStructure,
+    PptxTable, StructureOptions, StructurePayload, StructureReport, VttCue, VttStructure, XlsxCell,
+    XlsxComment, XlsxDefinedName, XlsxHyperlink, XlsxScalar, XlsxSheet, XlsxStructure,
     validate_structure_cell_cap,
 };
 pub use self::zip::{sniff_late_zip_bytes, sniff_late_zip_container, zip_prefix_may_be_late};

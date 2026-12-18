@@ -1,7 +1,7 @@
 //! The shared bounded streaming driver for the HTML lane: decoded bytes are
 //! turned into tokenizer feed windows once here, so every zero-DOM pass
-//! (`TitleScanner`, `UnclosedScriptStyleSink`, and later link and main-content
-//! scanners) shares the same 8 KiB transcode-and-feed policy.
+//! (`TitleScanner`, `UnclosedScriptStyleSink`, the link scanner, and later
+//! main-content scanners) shares the same 8 KiB transcode-and-feed policy.
 
 use encoding_rs::CoderResult;
 use html5ever::buffer_queue::BufferQueue;
@@ -11,9 +11,9 @@ use html5ever::tokenizer::{TokenSink, Tokenizer};
 
 use crate::html_encoding::HtmlDecoding;
 
-/// The lane's stream window: the tokenizer is fed — and a document the lane
-/// must transcode is decoded — in slices of this size, so the parser's working
-/// set and the decode buffer each stay at one 8 KiB window.
+/// The lane's stream window: tokenizer feeds and transcoding decode windows
+/// use this size, so the parser's working set and the decode buffer each stay
+/// at one 8 KiB window.
 pub(crate) const FEED_CHUNK: usize = 8 * 1024;
 
 /// The end of the next bounded feed into a stream tokenizer: at most

@@ -472,11 +472,9 @@ fn html_title_reads_mglyph_and_malignmark_as_foreign_under_a_mathml_text_point()
 
 #[test]
 fn html_title_selects_title_elements_inside_a_select() {
-    // `TitleScanState` is a streaming zero-DOM tokenizer sink and
-    // tracks no "in select" insertion mode, so a `<title>` start tag
-    // inside a `<select>` is captured whenever `!in_template` and no
-    // title has been captured yet (the known limitation documented in
-    // `docs/documents.md` and `docs/api.md`).
+    // html5ever parses a select's children with the ordinary in-body rules,
+    // so a `<title>` start tag inside a `<select>` is captured whenever
+    // `!in_template` and no title has been captured yet.
     assert_eq!(
         title_of("<select><title>fake</title></select><title>Real</title>"),
         Some("fake".to_string())

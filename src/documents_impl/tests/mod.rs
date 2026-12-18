@@ -19,6 +19,7 @@ mod errors;
 mod furniture;
 mod geometry;
 mod html;
+mod html_links;
 mod macros;
 mod metering;
 mod msg;

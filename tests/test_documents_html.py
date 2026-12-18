@@ -804,9 +804,8 @@ class TestHtmlTitle:
         """A frameset document's insertion mode drops title tokens whole —
         they must not become document titles merely because their spelling
         looks like markup outside a raw-text or foreign subtree. html5ever
-        0.40 has no "in select" insertion mode, so a select's title token
-        is an element like any other and, being first, IS the title (see
-        the known limitation in ``docs/documents.md``)."""
+        parses a select's children with the ordinary in-body rules, so its
+        title token is an element like any other and, being first, IS the title."""
         assert documents.html_title(data=page) == expected
         assert documents.html_extract(data=page).title == expected
 
@@ -980,10 +979,9 @@ class TestHtmlTitle:
         assert documents.html_title(data=page.encode()) == "Real"
 
     def test_a_select_title_token_inside_foreign_content_is_an_element(self) -> None:
-        """html5ever has no "in select" insertion mode, so the select's
-        own title token is an element; the ``</svg>`` end tag above it
-        cannot change that (see the known limitation in
-        ``docs/documents.md``)."""
+        """html5ever parses a select's children with the ordinary in-body
+        rules, so its title token is an element; the ``</svg>`` end tag above
+        it cannot change that."""
         page = (
             b"<svg><foreignObject><select></svg><title>fake</title>"
             b"</select></foreignObject></svg><title>Real</title>"

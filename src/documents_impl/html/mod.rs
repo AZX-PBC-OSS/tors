@@ -1,10 +1,11 @@
 //! The HTML surfaces: the markdown conversion lane, the fused title plus
-//! markdown extraction, and the zero-DOM streaming title scanner. Byte-boundary
-//! decoding lives in `crate::html_encoding`; `stream` owns the shared bounded
-//! feed window and `context` owns the shared HTML5 context tracking and text
-//! normalization.
+//! markdown extraction, the zero-DOM streaming title scanner, and the zero-DOM
+//! streaming link extractor. Byte-boundary decoding lives in
+//! `crate::html_encoding`; `stream` owns the shared bounded feed window and
+//! `context` owns the shared HTML5 context tracking and text normalization.
 
 mod context;
+mod links;
 mod stream;
 
 use std::borrow::Cow;
@@ -19,6 +20,9 @@ use memchr::memchr;
 use crate::html_encoding::{HtmlDecoding, html_decoding, html_text, is_html_whitespace};
 
 use self::context::{ForeignNs, HtmlContextStack, normalize_html_text};
+pub use self::links::html_links;
+#[cfg(test)]
+pub(super) use self::links::html_links_with_budget;
 #[cfg(test)]
 pub(super) use self::stream::FEED_CHUNK;
 use self::stream::{feed_chunk, stream_decoded};

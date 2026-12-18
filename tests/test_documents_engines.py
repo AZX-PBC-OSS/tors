@@ -91,6 +91,7 @@ else:
         NeedsOcrError,
         document_structure,
         has_macros,
+        html_links,
         page_geometry,
         pdf_classify,
         pdf_extract,
@@ -1190,6 +1191,22 @@ def test_concurrent_conversions_are_identical(tmp_path: Path) -> None:
         thread.join()
     assert errors == []
     assert sorted(results) == sorted(expected)
+
+
+@pytest.mark.timing
+def test_html_links_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
+    """The link scan and post-scan URL resolution run in the detached native
+    pass, with only the small result payload crossing back onto the GIL."""
+    from test_gil_release import _assert_loop_stays_responsive
+
+    page = b'<a href="/report">Report</a>' + b" " * (16 * 1024 * 1024)
+
+    def op() -> None:
+        for _ in range(3):
+            result = html_links(data=page, base_url="https://example.com/docs/")
+            assert result.links[0].resolved_href == "https://example.com/report"
+
+    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 @pytest.mark.timing

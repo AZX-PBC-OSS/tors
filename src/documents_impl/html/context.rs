@@ -40,6 +40,7 @@ pub(super) struct HtmlContextStack {
     stack: Vec<HtmlContextFrame>,
     template_indices: Vec<usize>,
     html_indices: Vec<usize>,
+    special_html_indices: Vec<usize>,
     foreign_indices: Vec<usize>,
     foreign_positions: HashMap<LocalName, Vec<usize>>,
     html_in_foreign_positions: HashMap<LocalName, Vec<usize>>,
@@ -151,6 +152,188 @@ fn is_html_void_tag(name: &str) -> bool {
     )
 }
 
+/// HTML elements in the WHATWG special category. A generic in-body end tag
+/// stops at one of these instead of closing an ordinary ancestor above it.
+fn is_html_special_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "applet"
+            | "area"
+            | "article"
+            | "aside"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "button"
+            | "caption"
+            | "center"
+            | "col"
+            | "colgroup"
+            | "dd"
+            | "details"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "embed"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "frame"
+            | "frameset"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "html"
+            | "iframe"
+            | "img"
+            | "input"
+            | "keygen"
+            | "li"
+            | "link"
+            | "listing"
+            | "main"
+            | "marquee"
+            | "menu"
+            | "meta"
+            | "nav"
+            | "noembed"
+            | "noframes"
+            | "noscript"
+            | "object"
+            | "ol"
+            | "p"
+            | "param"
+            | "plaintext"
+            | "pre"
+            | "script"
+            | "search"
+            | "section"
+            | "select"
+            | "source"
+            | "style"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "template"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "title"
+            | "tr"
+            | "track"
+            | "ul"
+            | "wbr"
+            | "xmp"
+    )
+}
+
+/// Whether an end tag uses the generic in-body algorithm rather than one of
+/// the element-specific scope, adoption-agency, or formatting rules.
+fn is_generic_html_end_tag(name: &str) -> bool {
+    !matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "button"
+            | "center"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "header"
+            | "hgroup"
+            | "listing"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "pre"
+            | "search"
+            | "section"
+            | "select"
+            | "summary"
+            | "ul"
+            | "form"
+            | "p"
+            | "li"
+            | "dd"
+            | "dt"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "a"
+            | "b"
+            | "big"
+            | "code"
+            | "em"
+            | "font"
+            | "i"
+            | "nobr"
+            | "s"
+            | "small"
+            | "strike"
+            | "strong"
+            | "tt"
+            | "u"
+            | "applet"
+            | "marquee"
+            | "object"
+            | "br"
+            | "body"
+            | "html"
+            | "table"
+            | "frameset"
+    )
+}
+
+/// Start tags that do not push an element under the in-body rules. The table
+/// elements are ignored there; `html` and `body` only merge attributes into
+/// their existing elements.
+fn html_start_tag_pushes_no_element_in_body(name: &str) -> bool {
+    matches!(
+        name,
+        "html"
+            | "body"
+            | "caption"
+            | "col"
+            | "colgroup"
+            | "frame"
+            | "head"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+    )
+}
+
 impl HtmlContextStack {
     pub(super) fn in_foreign_namespace(&self) -> bool {
         matches!(self.stack.last(), Some(HtmlContextFrame::Foreign { .. }))
@@ -176,6 +359,9 @@ impl HtmlContextStack {
             }
             HtmlContextFrame::HtmlInForeign(name) => {
                 self.html_indices.push(idx);
+                if is_html_special_tag(name) {
+                    self.special_html_indices.push(idx);
+                }
                 self.html_in_foreign_positions
                     .entry(name.clone())
                     .or_default()
@@ -205,6 +391,9 @@ impl HtmlContextStack {
             }
             HtmlContextFrame::HtmlInForeign(name) => {
                 self.html_indices.pop();
+                if is_html_special_tag(&name) {
+                    self.special_html_indices.pop();
+                }
                 if let Some(positions) = self.html_in_foreign_positions.get_mut(&name) {
                     positions.pop();
                     if positions.is_empty() {
@@ -234,7 +423,10 @@ impl HtmlContextStack {
     }
 
     pub(super) fn push_html_element_if_in_foreign(&mut self, name: LocalName) {
-        if !self.foreign_indices.is_empty() && !is_html_void_tag(&name) {
+        if !self.foreign_indices.is_empty()
+            && !is_html_void_tag(&name)
+            && !html_start_tag_pushes_no_element_in_body(&name)
+        {
             self.push_frame(HtmlContextFrame::HtmlInForeign(name));
         }
     }
@@ -278,9 +470,7 @@ impl HtmlContextStack {
         while matches!(
             self.stack.last(),
             Some(HtmlContextFrame::Foreign {
-                integration: IntegrationPoint::None
-                    | IntegrationPoint::MathMlHtmlXml
-                    | IntegrationPoint::MathMlOtherXml,
+                integration: IntegrationPoint::None | IntegrationPoint::MathMlOtherXml,
                 ..
             })
         ) {
@@ -353,9 +543,98 @@ impl HtmlContextStack {
                 .copied()
                 && barrier.is_none_or(|b| idx > b)
             {
+                if is_generic_html_end_tag(name)
+                    && self
+                        .special_html_indices
+                        .last()
+                        .is_some_and(|&special_idx| special_idx > idx)
+                {
+                    return;
+                }
                 self.pop_to(idx);
             }
         }
+    }
+}
+
+/// Streaming form of [`normalize_html_text`]: appends entity-decoded text in
+/// bounded chunks and applies the same sanitization, whitespace collapse,
+/// trimming, and scalar ceiling, so a caller can stop appending once a byte
+/// allowance is spent without first materializing the raw text.
+pub(super) struct HtmlTextNormalizer {
+    out: String,
+    emitted: usize,
+    pending_space: bool,
+    limit: usize,
+    byte_limit: usize,
+    byte_overflow: bool,
+}
+
+impl HtmlTextNormalizer {
+    /// A normalizer bounded by `max_chars` Unicode scalar values and no byte
+    /// ceiling.
+    pub(super) fn new(max_chars: Option<usize>) -> Self {
+        Self::with_byte_limit(max_chars, usize::MAX)
+    }
+
+    /// A normalizer bounded by `max_chars` scalar values and `max_bytes` UTF-8
+    /// bytes. Once the emitted output would exceed `max_bytes`, the normalizer
+    /// stops appending and reports [`Self::byte_overflowed`].
+    pub(super) fn with_byte_limit(max_chars: Option<usize>, max_bytes: usize) -> Self {
+        Self {
+            out: String::new(),
+            emitted: 0,
+            pending_space: false,
+            limit: max_chars.unwrap_or(usize::MAX),
+            byte_limit: max_bytes,
+            byte_overflow: false,
+        }
+    }
+
+    pub(super) fn push_str(&mut self, text: &str) {
+        if self.byte_overflow || self.emitted >= self.limit {
+            return;
+        }
+        for ch in text.chars() {
+            let ch = if ch.is_ascii_control() { ' ' } else { ch };
+            if ch.is_whitespace() {
+                self.pending_space = self.emitted > 0;
+                continue;
+            }
+            let needed = usize::from(self.pending_space) + 1;
+            if self.emitted + needed > self.limit {
+                break;
+            }
+            let byte_needed = usize::from(self.pending_space) + ch.len_utf8();
+            if self.out.len() + byte_needed > self.byte_limit {
+                self.byte_overflow = true;
+                return;
+            }
+            if self.pending_space {
+                self.out.push(' ');
+                self.emitted += 1;
+                self.pending_space = false;
+            }
+            self.out.push(ch);
+            self.emitted += 1;
+        }
+    }
+
+    /// The normalized UTF-8 bytes emitted so far.
+    pub(super) fn byte_len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Whether appending stopped because the output would exceed the byte
+    /// ceiling.
+    pub(super) fn byte_overflowed(&self) -> bool {
+        self.byte_overflow
+    }
+
+    /// The normalized text, or `None` when nothing but whitespace/controls was
+    /// present.
+    pub(super) fn finish(self) -> Option<String> {
+        (!self.out.is_empty()).then_some(self.out)
     }
 }
 
@@ -368,29 +647,7 @@ impl HtmlContextStack {
 /// The text arrives entity-decoded exactly once: a second decode would turn
 /// the literal `&amp;amp;` into `&`.
 pub(super) fn normalize_html_text(text: &str, max_chars: Option<usize>) -> Option<String> {
-    let limit = max_chars.unwrap_or(usize::MAX);
-    // A codepoint is at most four UTF-8 bytes, so this reserves the whole
-    // output without ever allocating past the caller's budget.
-    let mut out = String::with_capacity(text.len().min(limit.saturating_mul(4)));
-    let mut emitted = 0usize;
-    let mut pending_space = false;
-    for ch in text.chars() {
-        let ch = if ch.is_ascii_control() { ' ' } else { ch };
-        if ch.is_whitespace() {
-            pending_space = emitted > 0;
-            continue;
-        }
-        let needed = usize::from(pending_space) + 1;
-        if emitted + needed > limit {
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            emitted += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        emitted += 1;
-    }
-    (!out.is_empty()).then_some(out)
+    let mut normalizer = HtmlTextNormalizer::new(max_chars);
+    normalizer.push_str(text);
+    normalizer.finish()
 }
