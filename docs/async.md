@@ -88,9 +88,10 @@ real corpus or document, real overhead next to a microsecond-scale call over a
 short string. The fuzzy-metric twins (`levenshtein`/`jaro`/
 `jaro_winkler`, the ranking metrics, `similarity_ratio`/
 `get_close_matches`) are included for uniformity and completeness
-rather than for the hop, while `fuzzy_align_tokens` scales with the query
-length times the haystack token count on its full DP path (its exact-match
-fast path is linear in the haystack), so a short token pair is a microsecond
+rather than for the hop, while `fuzzy_align_tokens` evaluates `O(m * n)`
+token-DP cells (plus memoized per-pair character distance when
+`token_threshold < 1.0`) on its full DP path (its exact-match fast path is
+`O(n + m)`), so a short token pair is a microsecond
 call the hop outruns and a document-scale haystack with a multi-token query
 is the shape the twin exists for; the five O(n) counter and SimHash twins
 (`word_count`, `sentence_count`, `grapheme_count`, `simhash64`, `simhash128`)

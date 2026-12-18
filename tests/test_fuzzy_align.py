@@ -201,7 +201,7 @@ def _assert_operations_reconstruct(
             next_query += 1
             next_haystack += 1
         elif kind == "substitute":
-            assert 0.0 < operation["cost"] <= 1.0
+            assert 0.0 <= operation["cost"] <= 1.0
             assert operation["query_index"] == next_query
             assert operation["haystack_index"] == next_haystack
             assert query[next_query] != haystack[next_haystack]
@@ -532,6 +532,7 @@ class TestOperations:
                 }
             ],
         }
+        _assert_operations_reconstruct(alignment, [base], [near])
 
     def test_long_token_fallback_matches_the_reference_at_the_threshold_grid(self) -> None:
         query = ["🦀" + "ab" * 40 + "XY"]

@@ -5,7 +5,9 @@ use pyo3::types::{PyDict, PyString};
 use crate::fuzzy_align_impl::{
     self, AlignConfig, AlignmentOpKind, FuzzyAlignError, TokenAlignment, TokenAlignmentOp,
 };
-use crate::py::_borrow::{borrow_str_sequence, timeout_err, validate_unit_interval};
+use crate::py::_borrow::{
+    borrow_str_sequence, timeout_err, validate_unit_interval, value_error_with_kind,
+};
 use crate::py::{SliceListItem, slice_to_list};
 use crate::validate_deadline_ms;
 
@@ -76,9 +78,7 @@ fn align_error(py: Python<'_>, err: FuzzyAlignError) -> PyErr {
     match err {
         FuzzyAlignError::DeadlineExceeded(exceeded) => timeout_err(exceeded.message()),
         FuzzyAlignError::TracebackLimitExceeded { .. } => {
-            let py_err = PyValueError::new_err(err.to_string());
-            let _ = py_err.value(py).setattr("kind", TRACEBACK_LIMIT_KIND);
-            py_err
+            value_error_with_kind(py, err.to_string(), Some(TRACEBACK_LIMIT_KIND))
         }
         FuzzyAlignError::AllocationFailed => PyMemoryError::new_err(err.to_string()),
         // The three config refusals are unreachable from Python because the
@@ -98,41 +98,45 @@ fn align_error(py: Python<'_>, err: FuzzyAlignError) -> PyErr {
 ///
 /// The returned `TokenAlignment` dict is `{"start", "end", "score", "cost",
 /// "operations"}`: `haystack[start:end]` is the aligned span, `score` is
-/// `(len(query) - cost) / len(query)` in `(0.0, 1.0]`, `cost` the total
-/// alignment cost in unit gaps (0.0 for an exact occurrence), and
-/// `operations` the ordered `TokenAlignmentOp` list when `include_ops=True`
-/// and `None` otherwise. See `src/fuzzy_align_impl.rs` for the algorithm:
-/// exact fixed-point costs, a leftmost exact-match fast path, Sellers'
-/// semi-global DP over an O(len(query)) rolling column pair with
-/// deterministic `(cost, span length, start)` selection, and an opt-in
-/// bounded traceback whose operation costs sum to the alignment cost.
+/// `(len(query) - cost) / len(query)` in `(0.0, 1.0]`, `cost` is the total
+/// alignment cost in unit gaps (`0.0` for an exact occurrence), and
+/// `operations` is the ordered `TokenAlignmentOp` list when
+/// `include_ops=True` and `None` otherwise. Costs use exact fixed-point
+/// arithmetic (`1e-6` resolution); exact contiguous occurrences normally
+/// take an `O(n + m)` leftmost scan over interned token IDs, while the
+/// general path runs Sellers' semi-global DP over `O(m * n)` token cells
+/// with `O(m)` rolling DP state, deterministic `(cost, span length, start)`
+/// selection, and an opt-in bounded traceback whose operation costs sum to
+/// `cost`.
 ///
-/// `token_threshold` (in `[0.0, 1.0]`) is the minimum normalized character
-/// similarity for two tokens to be aligned as a fuzzy substitution; `1.0`
-/// accepts exact tokens only (tokenization stays the caller's job, so
-/// `query`/`haystack` are token sequences, not raw text). `min_score`
-/// (in `[0.0, 1.0]`) is the minimum score an alignment must reach; the
-/// comparison is exact, so a score sitting exactly on the threshold is
-/// accepted. Empty `query` or `haystack` returns `None`, but only after the
-/// scalar options are validated, so a bad threshold is reported even for
-/// empty input.
+/// `token_threshold` (in `[0.0, 1.0]`, default `0.8`) is the minimum
+/// normalized character similarity for two different tokens to align as a
+/// fuzzy substitution, defined using unit-cost Levenshtein distance over
+/// Python `str` characters (Unicode scalar values) as
+/// `1 - levenshtein(a, b) / max(len(a), len(b))` rounded to `1e-6`. `1.0`
+/// accepts exact tokens only and skips character-distance work; `0.0`
+/// accepts every pair at its unthresholded normalized distance.
+/// Tokenization and case folding stay the caller's job. `min_score` (in
+/// `[0.0, 1.0]`, default `0.0`) is the minimum score an alignment must
+/// reach; the comparison is exact, so a score sitting on the threshold is
+/// accepted. Empty `query` or `haystack` returns `None`, after the scalar
+/// options are validated.
 ///
 /// Both sequences accept any `Sequence[str]`: a bare `str`, a generator, a
-/// mapping, or a scalar is a `TypeError`, a custom sequence yielding more
-/// than `MAX_BATCH_ITEMS` items a `ValueError`, and a lone surrogate a
-/// `UnicodeEncodeError`, all at the boundary before any work.
-/// `deadline_ms` bounds the whole call (`TimeoutError` on expiry, partial
-/// results discarded). When the full DP runs, `include_ops=True` on a
-/// selected span that would need more than the traceback cell cap raises
-/// `ValueError` with `.kind == "traceback_limit_exceeded"` before allocating,
-/// and reusing the span without operations is the documented retry. An exact
-/// occurrence instead emits its match operations directly without a matrix.
+/// mapping, or a scalar raises `TypeError`; a non-`str` item raises
+/// `TypeError`; a custom sequence yielding more than 1,000,000 items raises
+/// `ValueError`; and a lone surrogate raises `UnicodeEncodeError`, all at
+/// the boundary before any work. `deadline_ms` bounds the whole call
+/// (`TimeoutError` on expiry, partial results discarded). When the full DP
+/// runs, `include_ops=True` on a selected span that needs more than
+/// 4,194,304 traceback cells raises `ValueError` with
+/// `.kind == "traceback_limit_exceeded"` before allocating; retrying with
+/// `include_ops=False` keeps the linear-memory path. An exact occurrence
+/// emits its match operations directly without a traceback matrix.
 ///
-/// GIL model: the scalar validation and both sequence borrows under the GIL,
-/// the whole alignment pass (the exact-match scan, the DP, and the optional
-/// traceback) under one `py.detach`, then the O(operations) dict
-/// marshalling, which for the operation list is the shared chunked,
-/// GIL-yielding `slice_to_list` fill.
+/// GIL model: scalar validation and both sequence borrows run under the
+/// GIL, the alignment pass runs under one `py.detach`, and dict marshalling
+/// uses the chunked, GIL-yielding list builder for `operations`.
 #[pyfunction(signature = (query, haystack, *, token_threshold = 0.8, min_score = 0.0, include_ops = false, deadline_ms = None))]
 pub fn fuzzy_align_tokens(
     py: Python<'_>,

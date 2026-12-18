@@ -26,11 +26,15 @@
 //! Identical tokens cost nothing. Two different tokens cost
 //! `round((d / max(chars_a, chars_b)) * COST_SCALE)` when their normalized
 //! character-level Levenshtein distance `d` clears `token_threshold`, and a
-//! full unit gap otherwise. Two exact integer prefilters (the length ratio,
+//! full unit gap otherwise. When `token_threshold == 1.0`, only identical
+//! tokens match, so pattern preparation and character inspection are skipped
+//! completely. Otherwise, two exact integer prefilters (the length ratio,
 //! then the edit budget the threshold allows) reject almost every unrelated
-//! pair in O(1) without touching the characters. The character distance
-//! itself comes from the prepared Myers bit-vector helper in `fuzzy_impl`
-//! for tokens of at most 64 characters and from its banded DP beyond that.
+//! pair in O(1) before running character-distance work. The character
+//! distance itself comes from the prepared Myers bit-vector helper in
+//! `fuzzy_impl` for tokens of at most 64 characters and from its banded DP
+//! beyond that, with distinct candidate pairs memoized up to
+//! `MAX_PAIR_CACHE_ENTRIES` (65,536) entries per call.
 //!
 //! Thresholding is what keeps unrelated boundary tokens from being swallowed:
 //! at the default `token_threshold = 0.8`, `"hello"` and `"zebra"`
@@ -47,9 +51,12 @@
 //! haystack index its path started at, and the global best is selected by
 //! `(cost ascending, span length ascending, start ascending)`, so the answer
 //! is deterministic and prefers the shortest span at equal cost. The DP state
-//! is O(m), independent of the haystack length; apart from the borrowed input
-//! slices, the call additionally holds the interned id vectors (one `usize`
-//! per token) and one prepared pattern per query token.
+//! is O(m), independent of the haystack length. Transient per-call memory
+//! additionally holds the interned id vectors (one `usize` per token), and
+//! when `token_threshold < 1.0`, one prepared pattern per unique query token,
+//! a lazy per-column `Vec<char>` (4 bytes per character) for columns that
+//! reach character distance, and the bounded per-call pair cache (up to
+//! 65,536 entries).
 //!
 //! An exact contiguous occurrence of the query is normally answered first by
 //! a leftmost KMP scan over interned token ids in O(n + m), because such a
@@ -72,11 +79,12 @@
 //!
 //! # Deadlines
 //!
-//! `deadline_ms` bounds the whole call cooperatively: the exact-match scan,
-//! every 65,536 DP cell updates, every outer column boundary of both stages,
-//! and the prepared-distance helper's own loops all consult the shared
-//! `fuzzy_impl` budget. An expired budget discards the partial result and
-//! returns [`FuzzyAlignError::DeadlineExceeded`].
+//! `deadline_ms` bounds the whole call cooperatively: preparation (token
+//! interning and query pattern construction), the exact-match scan, every
+//! 65,536 DP cell updates in both stages, long-token banded character
+//! distance, and the final return gate all consult the shared `fuzzy_impl`
+//! budget. An expired budget discards the partial result and returns
+//! [`FuzzyAlignError::DeadlineExceeded`].
 //!
 //! ```
 //! use tors::fuzzy_align_impl::{AlignConfig, fuzzy_align_tokens};
@@ -108,9 +116,12 @@ pub const MAX_TRACE_CELLS: usize = 4_194_304;
 /// The cost of a whole-token insertion or deletion: one full unit.
 const GAP_COST: u64 = COST_SCALE;
 
-/// DP cell updates between cooperative deadline checks inside the two
-/// stages, the same cadence `diff_impl` uses for its scan.
+/// DP cell updates (or combined token+byte preparation work) between
+/// cooperative deadline checks, the same cadence `diff_impl` uses for its scan.
 const DEADLINE_CHECK_INTERVAL: usize = 65_536;
+
+/// Maximum distinct non-identical token pairs cached per alignment call.
+const MAX_PAIR_CACHE_ENTRIES: usize = 65_536;
 
 /// The whole alignment exceeded its caller-supplied budget, so the partial
 /// result was discarded. Carries both numbers the message names.
@@ -162,7 +173,7 @@ impl Default for AlignConfig {
 
 /// The kind of one operation in an alignment.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AlignmentOpKind {
     /// Two identical tokens aligned to each other.
     Match,
@@ -176,7 +187,7 @@ pub enum AlignmentOpKind {
 
 /// One operation of an alignment.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TokenAlignmentOp {
     /// Which operation this is.
     pub kind: AlignmentOpKind,
@@ -309,7 +320,9 @@ impl From<MetricDeadlineExceeded> for FuzzyAlignError {
 ///
 /// The call never panics on any input. It runs in O(m + n) time when the
 /// query occurs exactly and no non-identical substitution can round to zero,
-/// and in O(m * n) DP time with O(m) DP state otherwise.
+/// and evaluates O(m * n) token-DP cells with O(m) rolling DP state
+/// otherwise (plus memoized per-pair character distance when
+/// `token_threshold < 1.0`).
 pub fn fuzzy_align_tokens(
     query: &[&str],
     haystack: &[&str],
@@ -320,7 +333,7 @@ pub fn fuzzy_align_tokens(
         return Ok(None);
     }
     let budget = &validated.budget;
-    let (query_ids, haystack_ids) = intern_token_ids(query, haystack);
+    let (query_ids, haystack_ids, unique_query_count) = intern_token_ids(query, haystack, budget)?;
 
     let exact_start = leftmost_exact_match(&query_ids, &haystack_ids, budget)?;
     let exact_start = exact_start.filter(|&start| {
@@ -359,14 +372,17 @@ pub fn fuzzy_align_tokens(
         }));
     }
 
-    let alignment = PreparedAlignment::new(
+    let mut alignment = PreparedAlignment::new(
         query,
         haystack,
         query_ids,
         haystack_ids,
+        unique_query_count,
         validated.threshold_ppm,
-    );
+        budget,
+    )?;
     let Some(span) = alignment.best_span(validated.min_score_ppm, budget)? else {
+        budget.expired()?;
         return Ok(None);
     };
     let query_cost = (query.len() as u64).saturating_mul(COST_SCALE);
@@ -435,19 +451,36 @@ fn to_ppm(value: f64) -> u64 {
 }
 
 /// Interns both token sequences into one id space, so equal ids mean equal
-/// token text across the query and the haystack.
-fn intern_token_ids<'a>(query: &[&'a str], haystack: &[&'a str]) -> (Vec<usize>, Vec<usize>) {
-    let mut interner: HashMap<&'a str, usize> =
-        HashMap::with_capacity(query.len() + haystack.len());
-    let query_ids = query
-        .iter()
-        .map(|&token| intern_token(&mut interner, token))
-        .collect();
-    let haystack_ids = haystack
-        .iter()
-        .map(|&token| intern_token(&mut interner, token))
-        .collect();
-    (query_ids, haystack_ids)
+/// token text across the query and the haystack. Because `query` is interned
+/// first, distinct query tokens occupy contiguous ids `0..unique_query_count`.
+fn intern_token_ids<'a>(
+    query: &[&'a str],
+    haystack: &[&'a str],
+    budget: &Budget,
+) -> Result<(Vec<usize>, Vec<usize>, usize), FuzzyAlignError> {
+    budget.expired()?;
+    let mut interner: HashMap<&'a str, usize> = HashMap::with_capacity(query.len().min(4_096));
+    let mut work = 0usize;
+    let mut query_ids = Vec::with_capacity(query.len());
+    for &token in query {
+        query_ids.push(intern_token(&mut interner, token));
+        work = work.saturating_add(1).saturating_add(token.len());
+        if work >= DEADLINE_CHECK_INTERVAL {
+            budget.expired()?;
+            work = 0;
+        }
+    }
+    let unique_query_count = interner.len();
+    let mut haystack_ids = Vec::with_capacity(haystack.len());
+    for &token in haystack {
+        haystack_ids.push(intern_token(&mut interner, token));
+        work = work.saturating_add(1).saturating_add(token.len());
+        if work >= DEADLINE_CHECK_INTERVAL {
+            budget.expired()?;
+            work = 0;
+        }
+    }
+    Ok((query_ids, haystack_ids, unique_query_count))
 }
 
 fn intern_token<'a>(interner: &mut HashMap<&'a str, usize>, token: &'a str) -> usize {
@@ -487,7 +520,7 @@ fn leftmost_exact_match(
             matched += 1;
         }
         failure[i] = matched;
-        if i % DEADLINE_CHECK_INTERVAL == 0 {
+        if i.is_multiple_of(DEADLINE_CHECK_INTERVAL) {
             budget.expired()?;
         }
     }
@@ -502,7 +535,7 @@ fn leftmost_exact_match(
         if matched == m {
             return Ok(Some(position + 1 - m));
         }
-        if position % DEADLINE_CHECK_INTERVAL == 0 {
+        if (position + 1).is_multiple_of(DEADLINE_CHECK_INTERVAL) {
             budget.expired()?;
         }
     }
@@ -552,12 +585,19 @@ struct Cell {
 }
 
 /// The per-call inputs both stages share, with the derived data (interned
-/// ids and prepared query patterns) computed once.
+/// ids, deduplicated query patterns, and a bounded per-call pair cache)
+/// computed once.
 struct PreparedAlignment<'a> {
     haystack: &'a [&'a str],
     query_ids: Vec<usize>,
     haystack_ids: Vec<usize>,
+    /// Indexed by interned `query_id` (`0..unique_query_count`). Empty when
+    /// `threshold_ppm == COST_SCALE`, because exact-only matching never inspects
+    /// characters.
     patterns: Vec<PreparedPattern>,
+    /// Bounded memo table for `(query_id, haystack_id) -> cost_ppm` pairs that
+    /// pass the O(1) length/budget prefilters.
+    pair_costs: HashMap<(usize, usize), u32>,
     threshold_ppm: u64,
 }
 
@@ -567,44 +607,65 @@ impl<'a> PreparedAlignment<'a> {
         haystack: &'a [&'a str],
         query_ids: Vec<usize>,
         haystack_ids: Vec<usize>,
+        unique_query_count: usize,
         threshold_ppm: u64,
-    ) -> Self {
-        let patterns = query
-            .iter()
-            .map(|token| PreparedPattern::new(token))
-            .collect();
-        Self {
+        budget: &Budget,
+    ) -> Result<Self, FuzzyAlignError> {
+        budget.expired()?;
+        let patterns = if threshold_ppm == COST_SCALE {
+            Vec::new()
+        } else {
+            let mut patterns = Vec::with_capacity(unique_query_count);
+            let mut work = 0usize;
+            for (&query_id, &token) in query_ids.iter().zip(query) {
+                if query_id == patterns.len() {
+                    patterns.push(PreparedPattern::new(token));
+                    work = work.saturating_add(1).saturating_add(token.len());
+                } else {
+                    work = work.saturating_add(1);
+                }
+                if work >= DEADLINE_CHECK_INTERVAL {
+                    budget.expired()?;
+                    work = 0;
+                }
+            }
+            debug_assert_eq!(patterns.len(), unique_query_count);
+            patterns
+        };
+        Ok(Self {
             haystack,
             query_ids,
             haystack_ids,
             patterns,
+            pair_costs: HashMap::new(),
             threshold_ppm,
-        }
+        })
     }
 
     /// The cost of aligning query token `query_index` with the haystack token
     /// the column carries, per the thresholded normalized-Levenshtein rule.
     fn substitution_cost(
-        &self,
+        &mut self,
         query_index: usize,
         column: &mut HaystackColumn<'_>,
         budget: &Budget,
     ) -> Result<u64, FuzzyAlignError> {
-        if self.query_ids[query_index] == column.id {
+        let query_id = self.query_ids[query_index];
+        if query_id == column.id {
             return Ok(0);
         }
-        let query_len = self.patterns[query_index].char_len();
-        let haystack_len = column.char_len();
-        let longest = query_len.max(haystack_len);
-        let shortest = query_len.min(haystack_len);
         // A threshold of 1.0 admits exact tokens only, and the equality
         // check above already handled those.
         if self.threshold_ppm == COST_SCALE {
             return Ok(GAP_COST);
         }
+        let query_len = self.patterns[query_id].char_len();
+        let haystack_len = column.char_len();
+        let longest = query_len.max(haystack_len);
+        let shortest = query_len.min(haystack_len);
         let scale = u128::from(COST_SCALE);
         // Prefilter 1: the length ratio alone puts the pair below the
-        // threshold, so the characters never have to be examined.
+        // threshold, so character distance does not need to run.
         if (shortest as u128) * scale < u128::from(self.threshold_ppm) * (longest as u128) {
             return Ok(GAP_COST);
         }
@@ -616,28 +677,37 @@ impl<'a> PreparedAlignment<'a> {
         if max_dist == 0 {
             return Ok(GAP_COST);
         }
+        let pair = (query_id, column.id);
+        if let Some(&cached) = self.pair_costs.get(&pair) {
+            return Ok(u64::from(cached));
+        }
         let max_dist = max_dist as usize;
-        let Some(distance) =
-            self.patterns[query_index].distance_within(column.characters(), max_dist, budget)?
-        else {
-            return Ok(GAP_COST);
-        };
-        // Half-up rounding of `distance * SCALE / longest` in exact integer
-        // arithmetic: the acceptance test above guarantees distance <=
-        // max_dist, so the quotient cannot exceed SCALE.
-        let cost = ((distance as u128) * scale + (longest as u128) / 2) / (longest as u128);
-        Ok(cost as u64)
+        let cost_ppm: u32 =
+            match self.patterns[query_id].distance_within(column.characters(), max_dist, budget)? {
+                // Half-up rounding of `distance * SCALE / longest` in exact integer
+                // arithmetic: the acceptance test above guarantees distance <=
+                // max_dist, so the quotient cannot exceed SCALE.
+                Some(distance) => {
+                    (((distance as u128) * scale + (longest as u128) / 2) / (longest as u128))
+                        as u32
+                }
+                None => GAP_COST as u32,
+            };
+        if self.pair_costs.len() < MAX_PAIR_CACHE_ENTRIES {
+            self.pair_costs.insert(pair, cost_ppm);
+        }
+        Ok(u64::from(cost_ppm))
     }
 
     /// Stage 1: Sellers' semi-global DP over two rolling columns, with the
     /// deterministic span selection and the exact acceptance gate.
     fn best_span(
-        &self,
+        &mut self,
         min_score_ppm: u64,
         budget: &Budget,
     ) -> Result<Option<Span>, FuzzyAlignError> {
         budget.expired()?;
-        let m = self.patterns.len();
+        let m = self.query_ids.len();
         let n = self.haystack.len();
         let gap = GAP_COST;
         // Column 0: the empty haystack prefix costs one gap per query token
@@ -692,7 +762,6 @@ impl<'a> PreparedAlignment<'a> {
                 best = candidate;
             }
             std::mem::swap(&mut prev, &mut curr);
-            budget.expired()?;
         }
 
         // Positive evidence only: a cost at or above `m * gap` means the
@@ -713,11 +782,12 @@ impl<'a> PreparedAlignment<'a> {
     /// Stage 2: the bounded global traceback over the selected span, walked
     /// back into the operation list.
     fn operations(
-        &self,
+        &mut self,
         span: &Span,
         budget: &Budget,
     ) -> Result<Vec<TokenAlignmentOp>, FuzzyAlignError> {
-        let m = self.patterns.len();
+        budget.expired()?;
+        let m = self.query_ids.len();
         let span_len = span.span_len();
         if span.cost_ppm == 0
             && self.query_ids.as_slice() == &self.haystack_ids[span.start..span.end]
@@ -777,7 +847,6 @@ impl<'a> PreparedAlignment<'a> {
                 }
             }
             std::mem::swap(&mut prev, &mut curr);
-            budget.expired()?;
         }
         debug_assert_eq!(
             prev[m], span.cost_ppm,
@@ -904,7 +973,13 @@ impl<'a> HaystackColumn<'a> {
 
     fn char_len(&mut self) -> usize {
         let text = self.text;
-        *self.char_len.get_or_insert_with(|| text.chars().count())
+        *self.char_len.get_or_insert_with(|| {
+            if text.is_ascii() {
+                text.len()
+            } else {
+                text.chars().count()
+            }
+        })
     }
 
     fn characters(&mut self) -> &[char] {
@@ -967,8 +1042,19 @@ mod tests {
         haystack: &'a [&'a str],
         threshold_ppm: u64,
     ) -> PreparedAlignment<'a> {
-        let (query_ids, haystack_ids) = intern_token_ids(query, haystack);
-        PreparedAlignment::new(query, haystack, query_ids, haystack_ids, threshold_ppm)
+        let budget = Budget::new(None);
+        let (query_ids, haystack_ids, unique_query_count) =
+            intern_token_ids(query, haystack, &budget).unwrap();
+        PreparedAlignment::new(
+            query,
+            haystack,
+            query_ids,
+            haystack_ids,
+            unique_query_count,
+            threshold_ppm,
+            &budget,
+        )
+        .unwrap()
     }
 
     fn dp_only(
@@ -977,7 +1063,7 @@ mod tests {
         config: &AlignConfig,
     ) -> Option<(usize, usize, u64)> {
         let validated = config.validate().ok()?;
-        let alignment = prepare(query, haystack, validated.threshold_ppm);
+        let mut alignment = prepare(query, haystack, validated.threshold_ppm);
         let span = alignment
             .best_span(validated.min_score_ppm, &validated.budget)
             .ok()
@@ -1113,7 +1199,7 @@ mod tests {
                     next_haystack += 1;
                 }
                 AlignmentOpKind::Substitute => {
-                    assert!(operation.cost_ppm > 0);
+                    assert!(operation.cost_ppm <= GAP_COST);
                     assert_eq!(operation.query_index, Some(next_query));
                     assert_eq!(operation.haystack_index, Some(next_haystack));
                     assert_ne!(query[next_query], haystack[next_haystack]);
@@ -1343,7 +1429,7 @@ mod tests {
         // Stage 1 directly: two equal-cost single-token spans, leftmost wins.
         let query = ["x"];
         let haystack = ["a", "x", "b", "x"];
-        let alignment = prepare(&query, &haystack, 800_000);
+        let mut alignment = prepare(&query, &haystack, 800_000);
         let span = alignment.best_span(0, &Budget::new(None)).unwrap().unwrap();
         assert_eq!((span.start, span.end), (1, 2));
         assert_eq!(
@@ -1612,14 +1698,14 @@ mod tests {
 
     #[test]
     fn a_zero_deadline_stops_the_stage_one_sweep() {
-        // No exact contiguous match, so the sweep runs; the budget is
-        // consulted after the first column of real work, which defeats a
-        // zero-duration deadline deterministically.
+        // A zero-duration wall-clock budget expires on Stage 1 (either at entry
+        // or once the periodic cell-update check runs across > 65,536 cells),
+        // returning DeadlineExceeded with the expected deadline and message.
         let query = ["alpha"; 64];
-        let haystack: Vec<&str> = (0..1_000)
+        let haystack: Vec<&str> = (0..1_100)
             .map(|index| if index % 2 == 0 { "alpha" } else { "gamma" })
             .collect();
-        let alignment = prepare(&query, &haystack, 800_000);
+        let mut alignment = prepare(&query, &haystack, 800_000);
         let err = alignment
             .best_span(0, &Budget::new(Some(0.0)))
             .expect_err("a zero-duration deadline must expire");
@@ -1634,6 +1720,128 @@ mod tests {
             }
             other => panic!("unexpected error {other:?}"),
         }
+    }
+
+    #[test]
+    fn intern_token_ids_checks_deadline_mid_loop() {
+        // Entry check passes (1 -> 0); the token+byte work counter crosses
+        // DEADLINE_CHECK_INTERVAL inside both the query and haystack loops.
+        let big = "a".repeat(DEADLINE_CHECK_INTERVAL / 2 + 1);
+        let query_big = [big.as_str(), big.as_str()];
+        let err = intern_token_ids(&query_big, &["x"], &Budget::expire_after_checks(1, 1.0))
+            .expect_err("query interning loop must check the budget mid-loop");
+        assert!(matches!(
+            err,
+            FuzzyAlignError::DeadlineExceeded(DeadlineExceeded {
+                deadline_ms: 1.0,
+                ..
+            })
+        ));
+
+        let haystack_big = [big.as_str(), big.as_str()];
+        let err = intern_token_ids(&["x"], &haystack_big, &Budget::expire_after_checks(1, 2.0))
+            .expect_err("haystack interning loop must check the budget mid-loop");
+        assert!(matches!(
+            err,
+            FuzzyAlignError::DeadlineExceeded(DeadlineExceeded {
+                deadline_ms: 2.0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn prepared_alignment_checks_deadline_mid_loop() {
+        // Entry check passes (1 -> 0); unique query pattern construction
+        // crosses DEADLINE_CHECK_INTERVAL bytes and triggers the mid-loop check.
+        let first = "a".repeat(DEADLINE_CHECK_INTERVAL / 2 + 1);
+        let second = "b".repeat(DEADLINE_CHECK_INTERVAL / 2 + 1);
+        let query = [first.as_str(), second.as_str()];
+        let haystack = ["x"];
+        let (query_ids, haystack_ids, unique_query_count) =
+            intern_token_ids(&query, &haystack, &Budget::new(None)).unwrap();
+        let err = match PreparedAlignment::new(
+            &query,
+            &haystack,
+            query_ids,
+            haystack_ids,
+            unique_query_count,
+            800_000,
+            &Budget::expire_after_checks(1, 3.0),
+        ) {
+            Ok(_) => panic!("pattern preparation loop must check the budget mid-loop"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            FuzzyAlignError::DeadlineExceeded(DeadlineExceeded {
+                deadline_ms: 3.0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn leftmost_exact_match_checks_deadline_mid_scan() {
+        // Entry check passes (1 -> 0); scanning DEADLINE_CHECK_INTERVAL
+        // non-matching haystack tokens triggers the mid-scan check.
+        let query_ids = [0usize];
+        let haystack_ids = vec![1usize; DEADLINE_CHECK_INTERVAL];
+        let err = leftmost_exact_match(
+            &query_ids,
+            &haystack_ids,
+            &Budget::expire_after_checks(1, 4.0),
+        )
+        .expect_err("exact-match scan must check the budget mid-loop");
+        assert!(matches!(
+            err,
+            FuzzyAlignError::DeadlineExceeded(DeadlineExceeded {
+                deadline_ms: 4.0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn stage_one_best_span_checks_deadline_mid_loop() {
+        // Entry check passes (1 -> 0); 64 * 1,025 = 65,600 cell updates cross
+        // DEADLINE_CHECK_INTERVAL. COST_SCALE keeps every cell O(1) so only
+        // Stage 1's own cell-update check runs inside the loop.
+        let query = ["alpha"; 64];
+        let haystack = ["beta"; 1_025];
+        let mut alignment = prepare(&query, &haystack, COST_SCALE);
+        let err = alignment
+            .best_span(0, &Budget::expire_after_checks(1, 5.0))
+            .expect_err("stage 1 DP must check the budget every DEADLINE_CHECK_INTERVAL cells");
+        assert!(matches!(
+            err,
+            FuzzyAlignError::DeadlineExceeded(DeadlineExceeded {
+                deadline_ms: 5.0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn stage_two_operations_checks_deadline_mid_loop() {
+        // Entry check passes (1 -> 0); 256 * 256 = 65,536 cell updates hit
+        // DEADLINE_CHECK_INTERVAL inside Stage 2's global DP loop.
+        let query = ["alpha"; 256];
+        let mut haystack = vec!["alpha"; 256];
+        haystack[128] = "beta";
+        let mut alignment = prepare(&query, &haystack, COST_SCALE);
+        let span = alignment.best_span(0, &Budget::new(None)).unwrap().unwrap();
+        assert_eq!((span.start, span.end), (0, 256));
+        let err = alignment
+            .operations(&span, &Budget::expire_after_checks(1, 6.0))
+            .expect_err("stage 2 DP must check the budget every DEADLINE_CHECK_INTERVAL cells");
+        assert!(matches!(
+            err,
+            FuzzyAlignError::DeadlineExceeded(DeadlineExceeded {
+                deadline_ms: 6.0,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1775,7 +1983,7 @@ mod tests {
         // over this explicit span. Stage 2 must choose the diagonal path.
         let query = ["a", "b"];
         let haystack = ["b", "a"];
-        let alignment = prepare(&query, &haystack, COST_SCALE);
+        let mut alignment = prepare(&query, &haystack, COST_SCALE);
         let span = Span {
             cost_ppm: 2 * GAP_COST,
             start: 0,
@@ -1954,5 +2162,127 @@ mod tests {
         .unwrap()
         .expect("the exact match is positive evidence");
         assert_eq!(exact.operations.unwrap().len(), 2048);
+    }
+
+    // --- preparation dedup, exact-only bypass, and bounded pair cache ------
+
+    #[test]
+    fn exact_only_threshold_skips_pattern_preparation_and_pair_cache() {
+        let query = ["alpha", "beta", "alpha", "gamma"];
+        let haystack = ["alpha", "other", "alpha", "gamma"];
+        let mut alignment = prepare(&query, &haystack, COST_SCALE);
+        assert!(
+            alignment.patterns.is_empty(),
+            "exact-only threshold must not prepare character patterns"
+        );
+        let span = alignment
+            .best_span(0, &Budget::new(None))
+            .unwrap()
+            .expect("three exact tokens provide positive evidence");
+        assert!(
+            alignment.pair_costs.is_empty(),
+            "exact-only threshold must never populate the pair cache"
+        );
+        let ops = alignment.operations(&span, &Budget::new(None)).unwrap();
+        let expected = reference_alignment(&query, &haystack, &config_with(1.0)).unwrap();
+        assert_eq!((span.start, span.end, span.cost_ppm), expected);
+        let full = fuzzy_align_tokens(
+            &query,
+            &haystack,
+            &AlignConfig {
+                token_threshold: 1.0,
+                include_ops: true,
+                ..AlignConfig::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(full.operations.as_ref().unwrap(), &ops);
+        assert_operations_reconstruct(&full, &query, &haystack);
+    }
+
+    #[test]
+    fn repeated_vocabulary_dedups_patterns_and_matches_reference_with_cache() {
+        // Repeated tokens in both query and haystack exercise query-pattern
+        // deduplication and per-call pair-cost cache hits across thresholds.
+        let query = ["colour", "fox", "colour", "brown", "fox", "colour"];
+        let haystack = [
+            "zebra", "color", "fox", "colour", "brwon", "fox", "color", "zebra", "color", "fox",
+        ];
+        for threshold in [0.0, 0.75, 0.8, 1.0] {
+            let threshold_ppm = to_ppm(threshold);
+            let mut alignment = prepare(&query, &haystack, threshold_ppm);
+            if threshold_ppm == COST_SCALE {
+                assert!(alignment.patterns.is_empty());
+            } else {
+                // Only 3 distinct query tokens: "colour", "fox", "brown".
+                assert_eq!(alignment.patterns.len(), 3);
+            }
+            let config = AlignConfig {
+                token_threshold: threshold,
+                include_ops: true,
+                ..AlignConfig::default()
+            };
+            let actual = fuzzy_align_tokens(&query, &haystack, &config).unwrap();
+            let expected = reference_alignment(&query, &haystack, &config);
+            let span = alignment.best_span(0, &Budget::new(None)).unwrap();
+            if threshold_ppm < COST_SCALE {
+                assert!(
+                    !alignment.pair_costs.is_empty(),
+                    "fuzzy sweep should populate the pair cache at threshold {threshold}"
+                );
+            } else {
+                assert!(alignment.pair_costs.is_empty());
+            }
+            match (&actual, expected, span) {
+                (Some(actual), Some((start, end, cost)), Some(span)) => {
+                    assert_eq!(
+                        (actual.start, actual.end, actual.cost_ppm),
+                        (start, end, cost)
+                    );
+                    assert_eq!((span.start, span.end, span.cost_ppm), (start, end, cost));
+                    assert_operations_reconstruct(actual, &query, &haystack);
+                }
+                (None, None, None) => {}
+                other => panic!("threshold {threshold} mismatch: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pair_cache_respects_entry_cap_and_keeps_exact_costs() {
+        // 260 distinct query tokens * 260 distinct haystack tokens = 67,600
+        // non-identical same-length pairs, exceeding MAX_PAIR_CACHE_ENTRIES
+        // (65,536) at threshold 0.0 so every pair reaches the cache path.
+        let query_owned: Vec<String> = (0..260).map(|i| format!("a{i:05}")).collect();
+        let haystack_owned: Vec<String> = (0..260).map(|i| format!("b{i:05}")).collect();
+        let query: Vec<&str> = query_owned.iter().map(String::as_str).collect();
+        let haystack: Vec<&str> = haystack_owned.iter().map(String::as_str).collect();
+        let mut alignment = prepare(&query, &haystack, 0);
+        let span = alignment
+            .best_span(0, &Budget::new(None))
+            .unwrap()
+            .expect("threshold 0.0 gives positive similarity on shared digits");
+        assert_eq!(
+            alignment.pair_costs.len(),
+            MAX_PAIR_CACHE_ENTRIES,
+            "pair cache must stop inserting once MAX_PAIR_CACHE_ENTRIES is reached"
+        );
+        // Querying a pair that arrived past the cap still returns the exact
+        // uncached reference cost without overflowing the cache cap.
+        let last_q = query.len() - 1;
+        let last_h = haystack.len() - 1;
+        let mut col = HaystackColumn::new(alignment.haystack_ids[last_h], haystack[last_h]);
+        let got = alignment
+            .substitution_cost(last_q, &mut col, &Budget::new(None))
+            .unwrap();
+        let expected = reference_substitution_cost(query[last_q], haystack[last_h], 0);
+        assert_eq!(got, expected);
+        assert_eq!(alignment.pair_costs.len(), MAX_PAIR_CACHE_ENTRIES);
+        // Stage 2 over the selected span must also reproduce Stage 1's cost
+        // even when some pairs sit past the cache cap.
+        let ops = alignment.operations(&span, &Budget::new(None)).unwrap();
+        let op_cost: u64 = ops.iter().map(|op| op.cost_ppm).sum();
+        assert_eq!(op_cost, span.cost_ppm);
     }
 }

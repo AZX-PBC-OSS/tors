@@ -17,9 +17,15 @@
 //!   the worst case, the DP sweeps to the end and returns `None`. Pinned so
 //!   an accidental shortcut that answers cheaply shows up.
 //! - `fuzzy_typo_threshold_1_0`: the same typo workload at
-//!   `token_threshold = 1.0` (exact tokens only, every non-identical pair
-//!   rejected by the O(1) prefilters) against the default 0.8 cell,
-//!   isolating what the prepared-character-distance work adds.
+//!   `token_threshold = 1.0` (exact tokens only, skipping pattern preparation
+//!   and character inspection) against the default 0.8 cell, isolating what
+//!   the prepared-character-distance work adds.
+//! - `fuzzy_typo_deadline`: the 2k typo workload with a generous
+//!   `deadline_ms = Some(60_000.0)` beside the unbounded cell so cooperative
+//!   deadline check overhead is visible directly.
+//! - `fuzzy_repeated_vocab`: an 8-token typo query over 2k tokens of
+//!   repetitive prose vocabulary so per-call pair-cost memoization is visible
+//!   under realistic repeated-word text.
 //!
 //! Run locally with
 //! `cargo bench --no-default-features --features full --bench fuzzy_align`.
@@ -60,10 +66,11 @@ const FILLER_SENTENCE_WORDS: [&str; 7] = [
 ];
 
 /// The non-exhaustive config's one construction site in this bench.
-fn config(token_threshold: f64, include_ops: bool) -> AlignConfig {
+fn config(token_threshold: f64, include_ops: bool, deadline_ms: Option<f64>) -> AlignConfig {
     let mut config = AlignConfig::default();
     config.token_threshold = token_threshold;
     config.include_ops = include_ops;
+    config.deadline_ms = deadline_ms;
     config
 }
 
@@ -123,6 +130,23 @@ fn haystack_with_phrase(tokens: usize, phrase: &[&str]) -> Vec<String> {
     out
 }
 
+/// A repetitive-vocabulary haystack of roughly `tokens` words: cycles through
+/// `FILLER_SENTENCE_WORDS` without per-sentence numbers so distinct token pairs
+/// repeat heavily across the DP sweep, with `phrase` spliced once near the middle.
+fn repeated_vocab_haystack(tokens: usize, phrase: &[&str]) -> Vec<String> {
+    let repeats = tokens / FILLER_SENTENCE_WORDS.len();
+    let splice_at = repeats / 2;
+    let mut out: Vec<String> = Vec::with_capacity(tokens + phrase.len());
+    for count in 0..repeats {
+        if count == splice_at {
+            out.extend(phrase.iter().copied().map(str::to_owned));
+        } else {
+            out.extend(FILLER_SENTENCE_WORDS.map(str::to_owned));
+        }
+    }
+    out
+}
+
 /// The haystack as borrowed `&str` tokens, the core call's input shape.
 fn token_refs(tokens: &[String]) -> Vec<&str> {
     tokens.iter().map(String::as_str).collect()
@@ -141,9 +165,10 @@ fn bench_fuzzy_align(c: &mut Criterion) {
         "the shared prose recipe must still supply the whole bench query"
     );
     let phrase_refs: Vec<&str> = phrase.iter().map(String::as_str).collect();
-    let default_config = config(0.8, false);
-    let ops_config = config(0.8, true);
-    let exact_only_config = config(1.0, false);
+    let default_config = config(0.8, false, None);
+    let ops_config = config(0.8, true, None);
+    let exact_only_config = config(1.0, false, None);
+    let deadline_config = config(0.8, false, Some(60_000.0));
 
     let mut group = c.benchmark_group("fuzzy_align_tokens");
 
@@ -250,9 +275,9 @@ fn bench_fuzzy_align(c: &mut Criterion) {
         },
     );
 
-    // token_threshold = 1.0 on the same 2k typo workload: every non-identical
-    // pair is rejected by the O(1) prefilters, next to the default-0.8 cell
-    // above.
+    // token_threshold = 1.0 on the same 2k typo workload: exact-only mode
+    // skips pattern preparation and character inspection, next to the
+    // default-0.8 cell above.
     group.bench_with_input(
         BenchmarkId::new("fuzzy_typo_threshold_1_0", 2_000),
         &(&hay_refs, &typo_refs),
@@ -263,6 +288,71 @@ fn bench_fuzzy_align(c: &mut Criterion) {
                     black_box(hay),
                     black_box(&exact_only_config),
                 )
+            })
+        },
+    );
+
+    // deadline_ms = Some(60_000.0) on the same 2k typo workload, isolating
+    // cooperative deadline check overhead next to the unbounded cell.
+    let deadline_found = fuzzy_align_tokens(&typo_refs, &hay_refs, &deadline_config)
+        .expect("a 60s deadline must not expire")
+        .expect("the deadline cell must find the spliced phrase");
+    assert!(
+        deadline_found.cost_ppm > 0,
+        "the deadline cell must run the fuzzy DP"
+    );
+    group.bench_with_input(
+        BenchmarkId::new("fuzzy_typo_deadline", 2_000),
+        &(&hay_refs, &typo_refs),
+        |b, (hay, query)| {
+            b.iter(|| {
+                fuzzy_align_tokens(
+                    black_box(query),
+                    black_box(hay),
+                    black_box(&deadline_config),
+                )
+            })
+        },
+    );
+
+    // Repeated-vocabulary fuzzy workload: an 8-token typo query over 2k tokens
+    // of repetitive prose so per-call pair-cost memoization hits heavily.
+    let short_phrase = &phrase_refs[..8];
+    let short_typos = typo_query(short_phrase);
+    let short_typo_refs: Vec<&str> = short_typos.iter().map(String::as_str).collect();
+    let repeated_haystack = repeated_vocab_haystack(2_000, short_phrase);
+    let repeated_hay_refs = token_refs(&repeated_haystack);
+    let repeated_found = fuzzy_align_tokens(&short_typo_refs, &repeated_hay_refs, &default_config)
+        .expect("the bench config is valid")
+        .expect("the repeated-vocab typo query must land on the spliced phrase");
+    let repeated_expected_start = repeated_haystack
+        .windows(short_phrase.len())
+        .position(|window| {
+            window
+                .iter()
+                .map(String::as_str)
+                .eq(short_phrase.iter().copied())
+        })
+        .expect("the repeated-vocab haystack contains the spliced phrase");
+    assert_eq!(
+        (repeated_found.start, repeated_found.end),
+        (
+            repeated_expected_start,
+            repeated_expected_start + short_phrase.len()
+        ),
+        "the repeated-vocab cell must land on the spliced phrase"
+    );
+    assert!(
+        repeated_found.cost_ppm > 0,
+        "the repeated-vocab cell must exercise the fuzzy DP"
+    );
+    group.throughput(Throughput::Bytes(haystack_bytes(&repeated_haystack)));
+    group.bench_with_input(
+        BenchmarkId::new("fuzzy_repeated_vocab", 2_000),
+        &(&repeated_hay_refs, &short_typo_refs),
+        |b, (hay, query)| {
+            b.iter(|| {
+                fuzzy_align_tokens(black_box(query), black_box(hay), black_box(&default_config))
             })
         },
     );

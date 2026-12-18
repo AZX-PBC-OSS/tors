@@ -97,6 +97,8 @@ fn exceeded_after(started: Instant, deadline_ms: Option<f64>) -> Option<Deadline
 pub(crate) struct Budget {
     deadline_ms: Option<f64>,
     started: Instant,
+    #[cfg(test)]
+    remaining_checks: Option<std::cell::Cell<usize>>,
 }
 
 impl Budget {
@@ -104,6 +106,19 @@ impl Budget {
         Budget {
             deadline_ms,
             started: Instant::now(),
+            #[cfg(test)]
+            remaining_checks: None,
+        }
+    }
+
+    /// Test-only deterministic budget that passes `pass_checks` calls to
+    /// [`Self::expired`] and returns [`DeadlineExceeded`] on the next check.
+    #[cfg(test)]
+    pub(crate) fn expire_after_checks(pass_checks: usize, deadline_ms: f64) -> Self {
+        Budget {
+            deadline_ms: Some(deadline_ms),
+            started: Instant::now(),
+            remaining_checks: Some(std::cell::Cell::new(pass_checks)),
         }
     }
 
@@ -111,6 +126,19 @@ impl Budget {
     /// the shared `diff_impl::elapsed_exceeds` arithmetic. Never fires for
     /// an unbounded budget.
     pub(crate) fn expired(&self) -> Result<(), DeadlineExceeded> {
+        #[cfg(test)]
+        if let Some(ref cell) = self.remaining_checks {
+            let remaining = cell.get();
+            if remaining == 0 {
+                let deadline_ms = self.deadline_ms.unwrap_or(0.0);
+                return Err(DeadlineExceeded {
+                    deadline_ms,
+                    elapsed_ms: deadline_ms + 1.0,
+                });
+            }
+            cell.set(remaining - 1);
+            return Ok(());
+        }
         match exceeded_after(self.started, self.deadline_ms) {
             Some(err) => Err(err),
             None => Ok(()),
@@ -235,10 +263,16 @@ impl PreparedPattern {
         budget: &Budget,
     ) -> Result<usize, DeadlineExceeded> {
         if self.chars.is_empty() {
+            budget.expired()?;
             return Ok(text.len());
         }
         if !self.peq.is_empty() {
-            return self.myers_distance(text, budget);
+            let distance = self.myers_distance(text, budget)?;
+            // Single-call callers (such as `levenshtein`) rely on a tail check
+            // so texts shorter than the 1024-character in-loop cadence still
+            // observe an expired budget before returning.
+            budget.expired()?;
+            return Ok(distance);
         }
         levenshtein_dp(&self.chars, text, budget)
     }
@@ -322,17 +356,11 @@ impl PreparedPattern {
             mh <<= 1;
             pv = (mh | !(xv | ph)) & self.all_ones;
             mv = (ph & xv) & self.all_ones;
-            if idx % 1024 == 0 {
+            if (idx + 1).is_multiple_of(1024) {
                 budget.expired()?;
             }
         }
         debug_assert!(score >= 0, "edit distance cannot go negative");
-        // The tail: the in-loop check fires only every 1024 text positions,
-        // so a text shorter than that (or one whose overrun lands between
-        // check points) is verdicted here, after the compute, against the
-        // same clock. Every return path of the distance helpers now consults
-        // the budget.
-        budget.expired()?;
         Ok(score as usize)
     }
 
@@ -1215,8 +1243,8 @@ mod tests {
         // 16 MiB (memcmp, ~0.7 ms measured: a 0.1 ms budget), the
         // empty-side materialization of 16 MiB (chars().collect, tens of
         // ms: a 1 ms budget), and the sub-check-point bit-vector tail (a
-        // 200-char pair whose single in-loop check at idx 0 runs before
-        // any work, so only the tail can verdict it).
+        // 200-char pair never reaches the 1024-char in-loop cadence, so only
+        // the tail check in `PreparedPattern::distance` can verdict it).
         let big = "a".repeat(16 * 1024 * 1024);
         let err = levenshtein(&big, &big, Some(0.1)).unwrap_err();
         assert!(
@@ -1234,8 +1262,8 @@ mod tests {
             "jaro empty-side materialization must consult the budget"
         );
         // Sub-check-point compute: 200 chars of two-letter noise whose DP
-        // cannot outlive 1ms, so a 0.0001ms budget is the only way the
-        // tail fires (the in-loop check at idx 0 runs before any work).
+        // cannot outlive 1ms, so a 0.0001ms budget exercises the tail check
+        // in `PreparedPattern::distance` (below the 1024-char in-loop cadence).
         let a = random_two_letter(200, 11);
         let b = random_two_letter(200, 22);
         let err = levenshtein(&a, &b, Some(0.0001)).unwrap_err();
