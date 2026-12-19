@@ -374,14 +374,14 @@
 //!   closer-led credential), a following nonempty `[ \t]+name[ \t]*=value`
 //!   field, an owner-valid anchor at value start or mid-value (including
 //!   after a quote, escape, or non-word/non-`-` separator), or a trailing
-//!   `,`/`;` before Python whitespace, `&`, or end of text. Value-start and
-//!   mid-value anchors are preserved only when they satisfy their owning
-//!   lane's grammar: a valid PEM private-key header
-//!   (`-----BEGIN PRIVATE KEY-----` or
-//!   `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`) for `secret_tokens` /
-//!   `pem_key_truncated`, `Cookie:` / `Set-Cookie:` with an RFC 6265
-//!   `<cookie-name>=` pair for `cookie_headers`, an OAuth parameter key with a
-//!   non-empty value for `oauth_tokens`, an API-key header for
+//!   `,`/`;` before Python whitespace, `&`, or end of text. A valid PEM
+//!   private-key header (`-----BEGIN PRIVATE KEY-----` or
+//!   `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`) is preserved
+//!   unconditionally. Every other value-start and mid-value anchor is
+//!   preserved only when its owning lane is active and the anchor satisfies
+//!   that lane's complete-coverage grammar: `Cookie:` / `Set-Cookie:` with an
+//!   RFC 6265 `<cookie-name>=` pair for `cookie_headers`, an OAuth parameter
+//!   key with a non-empty value for `oauth_tokens`, an API-key header for
 //!   `api_key_headers`, or a nested auth header for `auth_headers_strict`.
 //!   Payloads that fail the owning lane's grammar (such as
 //!   `Authorization: Cookie: plainsecretvalue`,
@@ -8130,7 +8130,7 @@ fn is_delegable_anchor_at(
             }
         }
     }
-    if !verdict && !extra_chain_positions.is_empty() {
+    if !verdict && first_chain_position.is_some() {
         if let Some(first) = first_chain_position {
             memo.record_failed_chain_starts(query_field, &[first]);
         }
@@ -11165,6 +11165,26 @@ mod tests {
             text, second, anchors, false, &mut memo
         ));
         assert_eq!(memo.last_anchor.map(|entry| entry.0), Some(second_pos));
+    }
+
+    #[test]
+    fn two_hop_failures_memoize_the_second_anchor() {
+        let text = "access_token=t;refresh_token=u secret";
+        let second_pos = text.find("refresh_token").expect("second anchor");
+        let first = classify_anchor_at(text, 0).expect("first OAuth anchor");
+        let anchors = PreservedAnchors {
+            oauth: true,
+            ..PreservedAnchors::default()
+        };
+        let mut memo = AnchorScanMemo::default();
+
+        assert!(!is_delegable_anchor_at(
+            text, first, anchors, false, &mut memo
+        ));
+        assert!(
+            memo.failed_chain_hit(second_pos, false),
+            "a failing two-hop chain must cache its second anchor"
+        );
     }
 
     #[test]

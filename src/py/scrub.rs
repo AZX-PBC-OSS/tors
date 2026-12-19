@@ -88,14 +88,14 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `Authorization: CustomScheme k1, k2` both become `Authorization: ***`,
 /// while `Authorization: ,,` stays unchanged, trailing logfmt fields survive,
 /// `abc=` and `abc==` stay credential material, and a `'` or `&` never joins
-/// an unknown scheme name; value-start and mid-value anchors, including
-/// post-quote and post-escape anchors, are preserved only when their owning
-/// lane is active and they satisfy that owner's complete-coverage grammar: a
-/// valid PEM private-key header `-----BEGIN PRIVATE KEY-----` or
-/// `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----` for
-/// `secret_tokens`/`pem_key_truncated`, `Cookie:`/`Set-Cookie:` with an RFC
-/// 6265 `<cookie-name>=` pair for `cookie_headers`, an OAuth parameter key
-/// with a non-empty value for `oauth_tokens`, an API-key header for
+/// an unknown scheme name; a valid PEM private-key header
+/// `-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`
+/// is preserved unconditionally. Every other value-start and mid-value anchor,
+/// including post-quote and post-escape anchors, is preserved only when its
+/// owning lane is active and the anchor satisfies that owner's
+/// complete-coverage grammar: `Cookie:`/`Set-Cookie:` with an RFC 6265
+/// `<cookie-name>=` pair for `cookie_headers`, an OAuth parameter key with a
+/// non-empty value for `oauth_tokens`, an API-key header for
 /// `api_key_headers`, and a nested auth header for `auth_headers_strict`.
 /// Partial owners (`oauth_tokens` and quoted/escaped-quoted `cookie_headers`)
 /// require a complete value at a safe boundary (EOF or EOL, an outer closer,

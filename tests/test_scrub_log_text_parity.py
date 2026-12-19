@@ -126,7 +126,7 @@ over four alphabets) and nightly lanes (the exhaustive short-string sweeps
 over the param-rule alphabet — 67,200 cells — the conninfo quoted-value
 grammar — 635 cells — and the OAuth escape value class — 29,524 cells — the
 ``sweep`` lane, json_repair's precedent — and the ``timing`` wall-ceiling
-cells). Lane counts are reported per lane, never as one combined headline
+and growth-ratio cells). Lane counts are reported per lane, never as one combined headline
 presented as the per-PR gate: per-PR is the default selection
 (``-m "not timing and not sweep"``); sweep + timing run once on the 3.12 leg.
 """
@@ -149,6 +149,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 import tors
+from loop_harness import first_clean_ratio, min_wall_pair_ms
 from reference import (
     _CRED_PARAM_NAMES,
     _CRED_PARAM_NAMES_EXTENDED,
@@ -3453,7 +3454,7 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
         (
             LOG_RULES_ALL,
             "Authorization: Bearer X-Authorization: Basic secret123\n",
-            "X-Authorization: Basic ***",
+            "Authorization: Bearer ***",
         ),
     ],
     ids=[
@@ -3479,6 +3480,138 @@ def test_auth_anchor_preservation_flood_stays_within_wall_ceiling(
     assert _min_wall_ms(lambda: tors.scrub_log_text(text, rules)) < 60.0, rules
     large = text + text
     assert _min_wall_ms(lambda: tors.scrub_log_text(large, rules)) < 60.0, rules
+
+
+def _single_hop_handoff_flood(count: int) -> str:
+    return "x-api-key: " + "access_token=a|" * count + " secret"
+
+
+def _nested_delimiter_handoff_flood(count: int) -> str:
+    return "x-api-key:access_token=" * count + "tok"
+
+
+def _multi_hop_chain_flood(count: int) -> str:
+    return "x-api-key: " + "access_token=t;" * count + " secret"
+
+
+def _quoted_cookie_chain_flood(count: int) -> str:
+    return "x-api-key: " + 'Cookie: "sid=a" ' * count + "secret"
+
+
+def _backslash_quote_lookahead_flood(count: int) -> str:
+    return '{"hdr": "Authorization: ' + r'\\" ' * count + 'a"}'
+
+
+def _backslash_whitespace_lookahead_flood(count: int) -> str:
+    return (
+        '{"hdr": "Authorization: '
+        + "\\" * count
+        + '" '
+        + " " * count
+        + 'a"}'
+    )
+
+
+def _assert_flood_grows_linearly(
+    build,
+    expected: str,
+    rules: str | list[str],
+    *,
+    small: int,
+    label: str,
+) -> None:
+    sizes = (small, 2 * small, 4 * small)
+    texts = [build(count) for count in sizes]
+    for text in texts:
+        out = tors.scrub_log_text(text, rules)
+        assert out == expected, label
+        assert tors.scrub_log_text(out, rules) == out, label
+
+    def measure() -> list[float]:
+        walls: list[float] = []
+        for index in range(len(texts) - 1):
+            small_ms, large_ms = min_wall_pair_ms(
+                lambda text=texts[index]: tors.scrub_log_text(text, rules),
+                lambda text=texts[index + 1]: tors.scrub_log_text(text, rules),
+            )
+            walls.extend([small_ms, large_ms])
+        return walls
+
+    def check(pair) -> None:
+        small_ms, large_ms = pair
+        # A linear path measures about 2.0-2.3x per doubling on a quiet box;
+        # a quadratic step measures about 4x.
+        assert large_ms < 3.0 * small_ms, (
+            f"{label} grew {small_ms:.2f}ms -> {large_ms:.2f}ms for a 2x input"
+        )
+
+    first_clean_ratio(measure, check, samples=3, label=label)
+
+
+@pytest.mark.timing
+@pytest.mark.parametrize(
+    ("build", "expected", "rules", "small", "label"),
+    [
+        (
+            _single_hop_handoff_flood,
+            "x-api-key: ***",
+            ["api_key_headers", "oauth_tokens"],
+            20_000,
+            "the single-hop interval-subsumption flood",
+        ),
+        (
+            _nested_delimiter_handoff_flood,
+            "x-api-key:access_token=***",
+            ["api_key_headers", "oauth_tokens"],
+            10_000,
+            "the nested delimiter interval-subsumption flood",
+        ),
+        (
+            _multi_hop_chain_flood,
+            "x-api-key: ***",
+            ["api_key_headers", "oauth_tokens"],
+            10_000,
+            "the multi-hop failing chain flood",
+        ),
+        (
+            _quoted_cookie_chain_flood,
+            "x-api-key: ***",
+            ["api_key_headers", "cookie_headers"],
+            10_000,
+            "the quoted Cookie multi-hop failing chain flood",
+        ),
+        (
+            _backslash_quote_lookahead_flood,
+            '{"hdr": "Authorization: ***"}',
+            ["auth_headers_strict"],
+            200_000,
+            "the backslash-quote lookahead flood",
+        ),
+        (
+            _backslash_whitespace_lookahead_flood,
+            '{"hdr": "Authorization: ***"}',
+            ["auth_headers_strict"],
+            1_000_000,
+            "the backslash and whitespace lookahead flood",
+        ),
+    ],
+    ids=[
+        "single-hop-handoff",
+        "nested-delimiter-handoff",
+        "multi-hop-chain",
+        "quoted-cookie-chain",
+        "backslash-quote-lookahead",
+        "backslash-whitespace-lookahead",
+    ],
+)
+def test_anchor_handoff_and_quote_lookahead_floods_stay_linear(
+    build, expected: str, rules: str | list[str], small: int, label: str
+) -> None:
+    """The interval-subsumption memo, failing-chain hop recording, and
+    backslash/whitespace lookahead must all stay linear across N, 2N, and
+    4N: exact scrubbed output and one-call fixed point at every size, then
+    both adjacent doublings inside one shared-wall measurement."""
+    _assert_flood_grows_linearly(build, expected, rules, small=small, label=label)
 
 
 @pytest.mark.timing

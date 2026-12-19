@@ -28,9 +28,19 @@
 //! the default chain preserves its Cookie and OAuth anchors, and mid-value PEM
 //! private-key bodies never survive the default, full, or bare-Bearer secret
 //! token lanes; every planted shape is also a one-call fixed point.
+//! The structured generator shared with the `redactor` target adds the full
+//! anchor-family x owner-mask x delimiter x separator x tail matrix, nested
+//! `Authorization` ownership subsets, query `&` non-credential siblings, and
+//! `json.dumps`/`repr()` containers with backslash runs, checking secret
+//! absence, frame and sibling preservation, fixed points, UTF-8 span
+//! boundaries, and `CompiledRedactor` agreement.
 
 #![no_main]
 
+#[path = "anchor_handoff.rs"]
+mod anchor_handoff;
+
+use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use tors::pii_impl::{PiiRules, scrub_pii_report_with_limit, scrub_pii_with_limit};
 use tors::redactor_impl::LimitPolicy;
@@ -96,6 +106,19 @@ fn assert_trailing_field_kept(rules: RuleSet, shapes: &[String]) {
 }
 
 fuzz_target!(|s: &str| {
+    // The input-independent cells run once per fuzzing process; generated
+    // cases still run on every iteration.
+    static FIXED_MATRIX: std::sync::Once = std::sync::Once::new();
+    FIXED_MATRIX.call_once(anchor_handoff::check_fixed_matrix);
+    if let Ok(case) = anchor_handoff::AnchorCase::arbitrary(&mut Unstructured::new(s.as_bytes())) {
+        anchor_handoff::check_anchor_case(&case);
+    }
+    if let Ok(case) =
+        anchor_handoff::SerializerCase::arbitrary(&mut Unstructured::new(s.as_bytes()))
+    {
+        anchor_handoff::check_serializer_case(&case);
+    }
+
     // Input limits, over the raw fuzzer string: the cap counts scalars, is
     // inclusive, and is enforced before any rule runs (an empty selection is the
     // identity lane), while the redact policy answers owned and never the

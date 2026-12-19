@@ -123,15 +123,15 @@ legacy hyphen-prefixed or Unicode-folded auth headers under strict and
 API-key lanes (which fail closed across them instead of delegating),
 and the difference between default one-round staged `CompiledRedactor` passes
 and `scrub_log_text`'s ordered multi-round fixed point. Anchor delegation across
-lanes follows the same contract: value-start and mid-value (including post-quote
-and post-escape) anchors are preserved only when their owning lane is active
-and they satisfy that owner's complete-coverage grammar (a valid PEM private
-key header `-----BEGIN PRIVATE KEY-----` or
-`-----BEGIN <words> PRIVATE KEY[ BLOCK]-----` for
-`secret_tokens`/`pem_key_truncated`, `Cookie:`/`Set-Cookie:` with an RFC 6265
-`<cookie-name>=` for `cookie_headers`, an OAuth parameter key with a non-empty
-value for `oauth_tokens`, an API-key header for `api_key_headers`, and a nested
-auth header for `auth_headers_strict`). Partial owners (`oauth_tokens` and
+lanes follows the same contract: a valid PEM private-key header
+`-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`
+is preserved unconditionally. Every other value-start and mid-value anchor
+(including post-quote and post-escape) is preserved only when its owning lane
+is active and the anchor satisfies that owner's complete-coverage grammar:
+`Cookie:`/`Set-Cookie:` with an RFC 6265 `<cookie-name>=` for `cookie_headers`,
+an OAuth parameter key with a non-empty value for `oauth_tokens`, an API-key
+header for `api_key_headers`, and a nested auth header for
+`auth_headers_strict`. Partial owners (`oauth_tokens` and
 quoted/escaped-quoted `cookie_headers`) require a complete value at a safe
 boundary (EOF or EOL, an outer closer, a trailing non-anchor logfmt field, or
 a clean iterative anchor chain); multi-word, quoted, list, glued, non-query

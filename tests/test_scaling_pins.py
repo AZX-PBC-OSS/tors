@@ -28,7 +28,9 @@ the value start would be quadratic in the element count), the
 auth_headers_strict unknown-scheme floods (comma-OWS lists, padding-shaped
 elements, direct-comma ``#auth-param`` transitions, long ``tchar`` schemes,
 preserved-prefix empty commas, and the compiled ``allow_prefixes`` split of
-such a list), deep and wide repair_json schemas,
+such a list), the anchor-handoff interval-subsumption and failing multi-hop
+chain floods, the quoted Cookie chain flood, the backslash and whitespace
+lookahead floods, deep and wide repair_json schemas,
 match-dense replace_many inputs, deeply-nested and backtick-heavy
 documents HTML, the PDF page-analysis shapes (dense two-column pages,
 alternating wrapped table bands, wide schedules, quarter-turned columns, and
@@ -1052,6 +1054,43 @@ def _assert_exact_then_linear(
     )
 
 
+def _assert_exact_then_linear_steps(
+    build: Callable[[int], str],
+    expected: Callable[[int], str],
+    rules: str | list[str],
+    *,
+    small: int,
+    label: str,
+) -> None:
+    """Pin the exact scrub output at ``N``, ``2N``, and ``4N``, then assert
+    linear growth across both doublings in one shared-wall measurement.
+
+    Two adjacent equal-span pairs judged together guard the whole sweep: the
+    first doubling catches an early superlinear knee and the second catches a
+    later one. Each pair repeats its shorter side to the longer side's wall so
+    ambient load inflates both sides together (the file's shared convention).
+    """
+    sizes = (small, 2 * small, 4 * small)
+    texts = [build(count) for count in sizes]
+    for count, text in zip(sizes, texts, strict=True):
+        assert tors.scrub_log_text(text, rules) == expected(count)
+
+    def measure() -> list[float]:
+        walls: list[float] = []
+        for index in range(len(texts) - 1):
+            small_ms, large_ms = min_wall_pair_ms(
+                lambda text=texts[index]: tors.scrub_log_text(text, rules),
+                lambda text=texts[index + 1]: tors.scrub_log_text(text, rules),
+            )
+            walls.extend([small_ms, large_ms])
+        return walls
+
+    def check(pair: Sequence[float]) -> None:
+        _assert_linear_per_doubling(pair[0], pair[1], 2, LINEAR_GATE_PER_DOUBLING)
+
+    first_clean_ratio(measure, check, samples=3, label=label)
+
+
 def _assert_api_key_list_exact_then_linear(
     build: Callable[[int], str],
     expected: Callable[[int], str],
@@ -1478,6 +1517,107 @@ class TestAuthHeadersStrictFloodScaling:
             small=_STRICT_AUTH_SMALL_ELEMENTS,
             large=_STRICT_AUTH_LARGE_ELEMENTS,
             label="the strict-auth preserved-prefix empty-comma flood pin",
+        )
+
+
+# --- scrub_log_text: anchor-handoff and quote-lookahead floods ---------------------
+#
+# The interval-subsumption memo bounds every partial-owner scan to one value
+# span; failing multi-hop chains record their hop offsets; and the backslash
+# and whitespace lookahead paths stay single forward walks. Each cell pins
+# exact output at N, 2N, and 4N and both adjacent growth ratios.
+
+
+class TestAnchorHandoffAndQuoteLookaheadScaling:
+    @pytest.mark.timing
+    def test_a_single_hop_interval_subsumption_flood_stays_linear(self) -> None:
+        """`x-api-key: ` followed by N pipe-separated dirty OAuth anchors and a
+        credential tail (N -> 2N -> 4N): the first value scan rejects the dirty
+        tail and records its span, so every later anchor hits interval
+        subsumption in O(1). A restarted scan per anchor grows quadratically."""
+        _assert_exact_then_linear_steps(
+            lambda count: "x-api-key: " + "access_token=a|" * count + " secret",
+            lambda _count: "x-api-key: ***",
+            ["api_key_headers", "oauth_tokens"],
+            small=20_000,
+            label="the single-hop interval-subsumption flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_nested_delimiter_interval_subsumption_flood_stays_linear(self) -> None:
+        """Back-to-back glued `x-api-key:access_token=` delimiters ending in a
+        clean token (N -> 2N -> 4N): one value scan covers the whole run and
+        every later delimiter subsumes into it in O(1)."""
+        _assert_exact_then_linear_steps(
+            lambda count: "x-api-key:access_token=" * count + "tok",
+            lambda _count: "x-api-key:access_token=***",
+            ["api_key_headers", "oauth_tokens"],
+            small=10_000,
+            label="the nested delimiter interval-subsumption flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_multi_hop_failing_chain_flood_stays_linear(self) -> None:
+        """N semicolon-separated clean OAuth hops followed by a credential
+        tail (N -> 2N -> 4N): the chain fails closed at the tail and records
+        each hop offset once, so no hop is expanded twice across the record."""
+        _assert_exact_then_linear_steps(
+            lambda count: "x-api-key: " + "access_token=t;" * count + " secret",
+            lambda _count: "x-api-key: ***",
+            ["api_key_headers", "oauth_tokens"],
+            small=10_000,
+            label="the multi-hop failing chain flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_quoted_cookie_multi_hop_failing_chain_flood_stays_linear(self) -> None:
+        """N space-separated quoted `Cookie:` hops followed by a credential
+        tail (N -> 2N -> 4N): the partial cookie owner fails closed at the
+        tail, and its quoted owner spans subsume into one forward scan."""
+        _assert_exact_then_linear_steps(
+            lambda count: "x-api-key: " + 'Cookie: "sid=a" ' * count + "secret",
+            lambda _count: "x-api-key: ***",
+            ["api_key_headers", "cookie_headers"],
+            small=10_000,
+            label="the quoted Cookie multi-hop failing chain flood pin",
+        )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("build", "small", "label"),
+        [
+            (
+                lambda count: '{"hdr": "Authorization: '
+                + r'\\" ' * count
+                + 'a"}',
+                200_000,
+                "the backslash-quote lookahead flood pin",
+            ),
+            (
+                lambda count: '{"hdr": "Authorization: '
+                + "\\" * count
+                + '" '
+                + " " * count
+                + 'a"}',
+                1_000_000,
+                "the backslash and whitespace lookahead flood pin",
+            ),
+        ],
+        ids=["backslash-quote", "backslash-whitespace"],
+    )
+    def test_backslash_and_whitespace_lookahead_floods_stay_linear(
+        self, build: Callable[[int], str], small: int, label: str
+    ) -> None:
+        """JSON-embedded `Authorization:` values with growing even backslash
+        runs or a growing backslash run followed by a whitespace run
+        (N -> 2N -> 4N). The suffix lookahead must advance once per run rather
+        than rescanning the remainder per quote or backslash."""
+        _assert_exact_then_linear_steps(
+            build,
+            lambda _count: '{"hdr": "Authorization: ***"}',
+            ["auth_headers_strict"],
+            small=small,
+            label=label,
         )
 
 

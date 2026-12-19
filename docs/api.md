@@ -1764,11 +1764,11 @@ Twenty names, one closed set:
   `Authorization: ***&next=1`, `Authorization: CustomScheme abc&` becomes
   `Authorization: ***&`, `x-api-key: access_token=tok&secret2` becomes
   `x-api-key: ***`, and `x_api_key=access_token=tok&secret2` becomes
-  `x_api_key=access_token=***&secret2`. Value-start and mid-value anchors are
-  preserved only when they satisfy their owning lane's grammar: a valid PEM
-  private-key header (`-----BEGIN PRIVATE KEY-----` or
-  `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`) delegates
-  to `secret_tokens`/`pem_key_truncated`, `Cookie:`/`Set-Cookie:` with an RFC
+  `x_api_key=access_token=***&secret2`. A valid PEM private-key header
+  (`-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`)
+  is preserved unconditionally. Every other value-start and mid-value anchor
+  is preserved only when its owning lane is active and the anchor satisfies
+  that lane's complete-coverage grammar: `Cookie:`/`Set-Cookie:` with an RFC
   6265 `<cookie-name>=` delegates to `cookie_headers`, an OAuth parameter key
   with a non-empty value delegates to `oauth_tokens`, an API-key header
   delegates to `api_key_headers`, and a nested auth header delegates to

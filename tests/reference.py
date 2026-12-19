@@ -5433,9 +5433,8 @@ def _is_delegable_anchor_at(
             extra_chain_positions.append(next_pos)
         hop_index += 1
         candidate = next_candidate
-    if not verdict and extra_chain_positions:
-        if first_chain_position is not None:
-            memo.record_failed_chain_starts(query_field, [first_chain_position])
+    if not verdict and first_chain_position is not None:
+        memo.record_failed_chain_starts(query_field, [first_chain_position])
         memo.record_failed_chain_starts(query_field, extra_chain_positions)
     for hop in (hop0, hop1, *extra_hops):
         if hop is not None:
