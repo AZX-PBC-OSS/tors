@@ -578,8 +578,8 @@ test("the log preset constants select what the module selects", () => {
 test("scrubLogText masks an api_key_headers comma-OWS list until a terminator", () => {
   // A bare api-key value masks bare list elements across RFC 9110 comma-OWS
   // separators until a terminator, while a trailing logfmt field, an outer
-  // closer, a following header, or elements after a quoted or closer-bearing
-  // item keep their text.
+  // closer, or elements after a quoted or closer-bearing item keep their text.
+  // A foreign anchor without its owning lane fails closed.
   const cases = [
     // Multi-value comma-OWS lists, compact commas included.
     ["x-api-key: k1, k2", "x-api-key: ***"],
@@ -616,12 +616,12 @@ test("scrubLogText masks an api_key_headers comma-OWS list until a terminator", 
     ["x-api-key: ,", "x-api-key: ,"],
     ["x-api-key: , , ", "x-api-key: , , "],
     ["x-api-key: , request_id=abc", "x-api-key: , request_id=abc"],
-    // Boundaries: an outer closer, a following header (including one glued to
-    // punctuation), quoted or closer-bearing elements, and ordinary prose
-    // after a bare header name.
+    // Boundaries: an outer closer, an unowned following header (including one
+    // glued to punctuation), quoted or closer-bearing elements, and ordinary
+    // prose after a bare header name.
     ["(x-api-key: k1, k2)", "(x-api-key: ***)"],
-    ["x-api-key: k1, Cookie: sid=1", "x-api-key: ***, Cookie: sid=1"],
-    ["x-api-key: k1, |Cookie: sid=1", "x-api-key: ***, |Cookie: sid=1"],
+    ["x-api-key: k1, Cookie: sid=1", "x-api-key: ***"],
+    ["x-api-key: k1, |Cookie: sid=1", "x-api-key: ***"],
     ['x-api-key: "k1", k2', 'x-api-key: "***", k2'],
     ['x-api-key: k1, "k2", k3', 'x-api-key: ***, "k2", k3'],
     ["x-api-key: k1, (k2), k3", "x-api-key: ***), k3"],
@@ -632,6 +632,11 @@ test("scrubLogText masks an api_key_headers comma-OWS list until a terminator", 
     // One call is the fixed point, so a later pass over the output changes nothing.
     assert.equal(scrubLogText(expected, ["api_key_headers"]), expected, expected);
   }
+  assert.equal(
+    scrubLogText("x-api-key: k1, Cookie: sid=1", ["api_key_headers", "cookie_headers"]),
+    "x-api-key: ***, Cookie: ***",
+    "an active cookie owner receives the complete anchor",
+  );
 
   // The lane is opt-in: the default chain leaves the whole list alone, while
   // `all` and the rule's own name mask it.
@@ -735,7 +740,14 @@ test("known scheme credentials keep trailing log prose and stay fixed points", (
   }
   assert.equal(
     scrubLogText("Authorization: Bearer abcdef123456,Cookie: sid=secret", ["auth_headers_strict"]),
-    "Authorization: Bearer ***,Cookie: sid=secret",
+    "Authorization: Bearer ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer abcdef123456,Cookie: sid=secret", [
+      "auth_headers_strict",
+      "cookie_headers",
+    ]),
+    "Authorization: Bearer ***,Cookie: ***",
   );
   assert.equal(
     scrubLogText("Authorization: Bearer abcdef123456,Cookie: sid=secret", LOG_RULES_ALL),
@@ -919,7 +931,7 @@ test("padded token68 siblings mask on both header lanes", () => {
 test("unknown-scheme guards keep frames, anchors, and preserved prefixes", () => {
   // The scheme scan excludes the quote and `&` bytes that frame an enclosing
   // repro/JSON string or a flattened query field, never consumes an inline
-  // header or PEM anchor, and leaves a recognized anchor for its own lane. A
+  // header or PEM anchor, and leaves an owned anchor for its own lane. A
   // preserved prefix is the already-redacted form rather than a scheme.
   const rules = ["auth_headers_strict"];
   for (const [text, expected] of [
@@ -937,18 +949,17 @@ test("unknown-scheme guards keep frames, anchors, and preserved prefixes", () =>
       "Authorization: opaque_tok Authorization=Bearer secret",
       "Authorization: *** Authorization=Bearer ***",
     ],
-    ["Authorization: opaque_tok x-api-key=k1 k2", "Authorization: *** x-api-key=k1 k2"],
-    ["Authorization: CustomScheme access_token=secret", "Authorization: *** access_token=secret"],
-    ["Authorization: opaque_tok Cookie: sid=1", "Authorization: *** Cookie: sid=1"],
+    ["Authorization: opaque_tok x-api-key=k1 k2", "Authorization: ***"],
+    ["Authorization: CustomScheme access_token=secret", "Authorization: ***"],
+    ["Authorization: opaque_tok Cookie: sid=1", "Authorization: ***"],
     ["Authorization: *** status=200", "Authorization: *** status=200"],
     [
       "Authorization: github~abc1234def56 status=200",
       "Authorization: github~abc1234def56 status=200",
     ],
-    // An empty recognized anchor keeps its boundary, while an empty
-    // non-anchor token is still credential material.
-    ["Authorization: *** x-api-key=", "Authorization: *** x-api-key="],
-    ["Authorization: opaque_tok x-api-key=", "Authorization: *** x-api-key="],
+    // An empty anchor without an active owner masks as credential material.
+    ["Authorization: *** x-api-key=", "Authorization: *** ***"],
+    ["Authorization: opaque_tok x-api-key=", "Authorization: ***"],
     ["Authorization: *** abc=", "Authorization: *** ***"],
     // A desynchronized quote owns its glued tail, while an outer JSON or repro
     // quote still frames the record.
@@ -1124,19 +1135,292 @@ test("strict auth combinations preserve active-owner anchors across schemes and 
     }
   }
 
-  for (const text of [
-    "Authorization: Cookie: sid=secret123",
-    "Authorization: Bearer x-api-key: secret123",
-    "Authorization: access_token = secret123",
+  for (const [text, expected] of [
+    ["Authorization: Cookie: sid=secret123", "Authorization: ***"],
+    ["Authorization: Bearer x-api-key: secret123", "Authorization: Bearer ***"],
+    ["Authorization: access_token = secret123", "Authorization: ***"],
   ]) {
     const strictAlone = scrubLogText(text, ["auth_headers_strict"]);
-    assert.equal(strictAlone, text, "strict alone preserves owner-valid anchors");
+    assert.equal(strictAlone, expected, "strict alone fails closed on an unowned anchor");
     assert.equal(
       scrubLogText(text, ["auth_headers", "auth_headers_strict"]),
-      strictAlone,
-      "adding auth_headers without an owner keeps strict delegation",
+      expected,
+      "adding auth_headers without an owner keeps strict fail-closed behavior",
     );
   }
+});
+
+test("anchor handoffs require active complete owners across lanes", () => {
+  for (const [rules, text, expected, secrets] of [
+    ["all", "x-api-key: access_token=prefix secret123", "x-api-key: ***", ["secret123"]],
+    ["all", "x-api-key: refresh_token=tok1 tok2", "x-api-key: ***", ["tok1", "tok2"]],
+    [
+      ["auth_headers_strict"],
+      "Authorization: Bearer access_token=prefix secret123",
+      "Authorization: Bearer ***",
+      ["secret123"],
+    ],
+    ["all", 'x-api-key: access_token="tok1" secret2', "x-api-key: ***", ["tok1", "secret2"]],
+    ["all", "x-api-key: access_token=tok1, k2", "x-api-key: ***", ["tok1", "k2"]],
+    ["all", "x-api-key: access_token=, secret123", "x-api-key: ***", ["secret123"]],
+    [
+      "all",
+      'x-api-key: Cookie: "sid=tok1" secret2',
+      "x-api-key: ***",
+      ["tok1", "secret2"],
+    ],
+    ["all", 'x-api-key: Cookie: "sid=a" access_token=tok2 c', "x-api-key: ***", ["tok2"]],
+    ["all", "x-api-key: access_token=s1&secret2", "x-api-key: ***", ["secret2"]],
+    [
+      ["api_key_headers"],
+      "x-api-key: Authorization: Custom secret123",
+      "x-api-key: ***",
+      ["secret123"],
+    ],
+    [
+      ["api_key_headers"],
+      "x-api-key: Cookie: sid=secret123",
+      "x-api-key: ***",
+      ["sid=secret123"],
+    ],
+    [
+      ["api_key_headers"],
+      "x-api-key: access_token=secret123",
+      "x-api-key: ***",
+      ["secret123"],
+    ],
+    [
+      ["api_key_headers", "auth_headers"],
+      "x-api-key: Authorization: Bearer secret123",
+      "x-api-key: ***",
+      ["secret123"],
+    ],
+    [
+      ["auth_headers_strict"],
+      "Authorization: x-api-key: secret123",
+      "Authorization: ***",
+      ["secret123"],
+    ],
+  ]) {
+    assertAnchoredMask(rules, text, expected, { secrets });
+  }
+
+  for (const [rules, text, expected, anchors, secrets] of [
+    ["all", "x-api-key: access_token=secret123", "x-api-key: access_token=***", ["access_token=***"], ["secret123"]],
+    [
+      "all",
+      'x-api-key: access_token="secret123"',
+      'x-api-key: access_token="***"',
+      ['access_token="***"'],
+      ["secret123"],
+    ],
+    [
+      "all",
+      "x-api-key: access_token=s1&status=200",
+      "x-api-key: access_token=***&status=200",
+      ["access_token=***&status=200"],
+      ["s1"],
+    ],
+    [
+      "all",
+      "x-api-key: access_token=s1&refresh_token=s2",
+      "x-api-key: access_token=***&refresh_token=***",
+      ["refresh_token=***"],
+      ["s1", "s2"],
+    ],
+    [
+      "all",
+      "x_api_key=access_token=s1&next=1",
+      "x_api_key=access_token=***&next=1",
+      ["access_token=***&next=1"],
+      ["s1"],
+    ],
+    [
+      "all",
+      'x-api-key: Cookie: "sid=tok1"',
+      'x-api-key: Cookie: "***"',
+      ['Cookie: "***"'],
+      ["sid=tok1"],
+    ],
+    [
+      "all",
+      'Authorization: Cookie: "sid=tok1" status=200',
+      'Authorization: Cookie: "***" status=200',
+      ['Cookie: "***" status=200'],
+      ["sid=tok1"],
+    ],
+    [
+      ["api_key_headers", "auth_headers_strict"],
+      "x-api-key: Authorization: Bearer secret123",
+      "x-api-key: Authorization: Bearer ***",
+      ["Authorization: Bearer ***"],
+      ["secret123"],
+    ],
+    [
+      ["api_key_headers", "cookie_headers"],
+      "x-api-key: Cookie: sid=secret123",
+      "x-api-key: Cookie: ***",
+      ["Cookie: ***"],
+      ["sid=secret123"],
+    ],
+    [
+      "default",
+      "Authorization: Bearer access_token=s1 db connection dropped",
+      "Authorization: Bearer *** db connection dropped",
+      ["db connection dropped"],
+      ["s1"],
+    ],
+    [
+      "default",
+      "Authorization: Bearer x-api-key:s1 request failed",
+      "Authorization: Bearer *** request failed",
+      ["request failed"],
+      ["s1"],
+    ],
+    [
+      "default",
+      "Authorization: Bearer access_token=s1",
+      "Authorization: Bearer access_token=***",
+      ["access_token=***"],
+      ["s1"],
+    ],
+    [
+      "default",
+      "Authorization: Bearer Cookie: sid=secret123",
+      "Authorization: Bearer Cookie: ***",
+      ["Cookie: ***"],
+      ["sid=secret123"],
+    ],
+  ]) {
+    assertAnchoredMask(rules, text, expected, { anchors, secrets });
+  }
+
+  for (const header of ["Cookie", "Set-Cookie"]) {
+    assertAnchoredMask(
+      ["api_key_headers", "cookie_headers", "oauth_tokens"],
+      `x-api-key: ${header}: "sid=tok1" access_token=tok2`,
+      `x-api-key: ${header}: "***" access_token=***`,
+      { anchors: ["access_token=***"], secrets: ["tok1", "tok2"] },
+    );
+    assertAnchoredMask("all", `x-api-key: ${header}: "sid=tok1" secret2`, "x-api-key: ***", {
+      secrets: ["tok1", "secret2"],
+    });
+  }
+});
+
+test("repr-escaped frames mask across sibling lanes and preserve siblings", () => {
+  for (const [rules, text, expected, secrets] of [
+    [
+      ["auth_headers_strict"],
+      String.raw`{'payload': '{"hdr": "Authorization: CustomScheme token=\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}`,
+      ["raw-secret"],
+    ],
+    [
+      ["auth_headers_strict"],
+      String.raw`{'payload': '{"msg": "failed Authorization: CustomScheme token=\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"msg": "failed Authorization: ***", "next": "safe"}'}`,
+      ["raw-secret"],
+    ],
+    [
+      ["auth_headers_strict"],
+      String.raw`{"hdr": "Authorization: foo\\", "next": "safe"}`,
+      String.raw`{"hdr": "Authorization: ***", "next": "safe"}`,
+      [],
+    ],
+    [
+      ["auth_headers_strict"],
+      String.raw`curl -H "Authorization: token=\\" https://x`,
+      String.raw`curl -H "Authorization: ***`,
+      [],
+    ],
+    [
+      ["auth_headers_extended"],
+      String.raw`{'payload': '{"hdr": "Authorization: Digest username=\\"alice\\", response=\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"hdr": "Authorization: Digest ***", "next": "safe"}'}`,
+      ["alice", "raw-secret"],
+    ],
+    [
+      ["auth_headers_extended"],
+      String.raw`{'payload': '{"msg": "failed Authorization: Digest username=\\"alice\\", response=\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"msg": "failed Authorization: Digest ***", "next": "safe"}'}`,
+      ["alice", "raw-secret"],
+    ],
+    [
+      ["api_key_headers"],
+      String.raw`{'payload': '{"hdr": "x-api-key: token=\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"hdr": "x-api-key: ***", "next": "safe"}'}`,
+      ["raw-secret"],
+    ],
+    [
+      ["cookie_headers"],
+      String.raw`{'payload': '{"hdr": "Cookie: sid=\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"hdr": "Cookie: ***", "next": "safe"}'}`,
+      ["raw-secret"],
+    ],
+    [
+      ["cookie_headers"],
+      String.raw`{'payload': '{"hdr": "Cookie: sid=\\"raw-secret\\"; HttpOnly; auth=\\"secret2\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"hdr": "Cookie: ***", "next": "safe"}'}`,
+      ["raw-secret", "secret2"],
+    ],
+    [
+      ["cookie_headers"],
+      String.raw`{"msg":"hdr Cookie: sid=abc\\","level":"INFO"}`,
+      String.raw`{"msg":"hdr Cookie: ***","level":"INFO"}`,
+      [],
+    ],
+    [
+      ["cookie_headers"],
+      String.raw`{\"Cookie\": \"sid=\\\"raw-secret\\\"\"}`,
+      String.raw`{\"Cookie\": \"***\"}`,
+      ["raw-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{'payload': '{"hdr": "access_token=\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"hdr": "access_token=***", "next": "safe"}'}`,
+      ["raw-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{'payload': '{"access_token": "\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"access_token": "***", "next": "safe"}'}`,
+      ["raw-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"access_token": "secret\\", "next": "safe"}`,
+      String.raw`{"access_token": "***", "next": "safe"}`,
+      ["secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`"client_assertion": "\u005aabc\\\\""`,
+      String.raw`"client_assertion": "***""`,
+      ["abc"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`access_token=\\"raw-secret\\""`,
+      String.raw`access_token=***"`,
+      ["raw-secret"],
+    ],
+  ]) {
+    assertAnchoredMask(rules, text, expected, { secrets });
+  }
+  assertAnchoredMask(
+    ["auth_headers_strict"],
+    String.raw`Authorization=CustomScheme token=\\"a&b\\"&next=1`,
+    "Authorization=***&next=1",
+    { secrets: ["a&b"] },
+  );
+  assertAnchoredMask(
+    ["auth_headers_strict"],
+    String.raw`Authorization: Digest username=\\"abcdef", realm=\\"x\\"`,
+    "Authorization: Digest ***",
+    { secrets: ["abcdef"] },
+  );
 });
 
 test("standalone auth header lanes keep masking anchor-shaped values", () => {
@@ -1338,8 +1622,8 @@ test("mid-value PEM headers and redacted prefixes stabilize in one round", () =>
     [
       LOG_RULES_ALL,
       "Authorization: Bearer x-api-key=secret123, secret456",
-      "Authorization: Bearer ***",
-      [],
+      "Authorization: Bearer x-api-key=***",
+      ["x-api-key=***"],
       ["secret123", "secret456"],
     ],
     [
@@ -1684,34 +1968,45 @@ test("the legacy auth complement covers hyphen, Unicode, bare lanes, and outer c
     });
   }
 
-  for (const [text, expected, anchor] of [
-    [
-      "Authorization: Bearer X-Authorization: Basic secret123",
-      "Authorization: Bearer X-Authorization: Basic ***",
-      "X-Authorization: Basic ***",
-    ],
-    [
-      "Authorization: Bearer Author\u0130zation: Basic secret123",
-      "Authorization: Bearer Author\u0130zation: Basic ***",
-      "Author\u0130zation: Basic ***",
-    ],
-    [
-      "Authorization: Bearer Authorization: Basic secret123",
-      "Authorization: Bearer Authorization: Basic ***",
-      "Authorization: Basic ***",
-    ],
+  for (const [text, shaped] of [
+    ["Authorization: Bearer X-Authorization: Basic secret123", "X-Authorization: Basic ***"],
+    ["Authorization: Bearer Author\u0130zation: Basic secret123", "Author\u0130zation: Basic ***"],
   ]) {
-    for (const rules of ["default", "all", ["auth_headers"]]) {
-      assertAnchoredMask(rules, text, expected, {
-        anchors: [anchor],
+    for (const rules of ["default", ["auth_headers"]]) {
+      assertAnchoredMask(rules, text, `Authorization: Bearer ${shaped}`, {
+        anchors: [shaped],
+        secrets: ["secret123"],
+      });
+    }
+    for (const rules of ["all", ["auth_headers", "auth_headers_strict"]]) {
+      assertAnchoredMask(rules, text, "Authorization: Bearer ***", {
+        anchors: [],
         secrets: ["secret123"],
       });
     }
   }
-  for (const rules of ["default", "all", ["auth_headers"]]) {
+  for (const rules of ["default", "all", ["auth_headers"], ["auth_headers", "auth_headers_strict"]]) {
+    assertAnchoredMask(
+      rules,
+      "Authorization: Bearer Authorization: Basic secret123",
+      "Authorization: Bearer Authorization: Basic ***",
+      { anchors: ["Authorization: Basic ***"], secrets: ["secret123"] },
+    );
+  }
+  for (const rules of ["default", ["auth_headers"]]) {
     assert.equal(
       scrubLogText("Authorization: Bearer Authorization=opaque_tok", rules),
       "Authorization: Bearer ***",
+    );
+    assert.equal(
+      scrubLogText("Authorization: Bearer X-Authorization:opaque_tok", rules),
+      "Authorization: Bearer ***",
+    );
+  }
+  for (const rules of ["all", ["auth_headers", "auth_headers_strict"]]) {
+    assert.equal(
+      scrubLogText("Authorization: Bearer Authorization=opaque_tok", rules),
+      "Authorization: Bearer Authorization=***",
     );
     assert.equal(
       scrubLogText("Authorization: Bearer X-Authorization:opaque_tok", rules),

@@ -2657,7 +2657,7 @@
       "rules": [
         { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
       ],
-      "text": "{'payload': '{\"hdr\": \"Authorization: CustomScheme token=\\\"raw-secret\\\"\", \"next\": \"safe\"}'}",
+      "text": "{'payload': '{\"hdr\": \"Authorization: CustomScheme token=\\\\\"raw-secret\\\\\"\", \"next\": \"safe\"}'}",
       "scrub": "{'payload': '{\"hdr\": \"Authorization: ***\", \"next\": \"safe\"}'}"
     },
     {
@@ -2665,7 +2665,7 @@
       "rules": [
         { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
       ],
-      "text": "{'payload': '{\"msg\": \"failed Authorization: CustomScheme token=\\\"raw-secret\\\"\", \"next\": \"safe\"}'}",
+      "text": "{'payload': '{\"msg\": \"failed Authorization: CustomScheme token=\\\\\"raw-secret\\\\\"\", \"next\": \"safe\"}'}",
       "scrub": "{'payload': '{\"msg\": \"failed Authorization: ***\", \"next\": \"safe\"}'}"
     }
   ],

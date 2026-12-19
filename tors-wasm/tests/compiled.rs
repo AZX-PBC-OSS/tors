@@ -484,6 +484,119 @@ fn a_compiled_log_api_key_lane_masks_a_comma_ows_list() {
 }
 
 #[test]
+fn composed_builtins_gate_handoffs_and_preserve_repr_frames() {
+    let builtin = |spec: &str| {
+        compiled(json!({"rules": [
+            {"kind": "builtin", "name": "lane", "builtin": spec}
+        ]}))
+    };
+
+    let standalone = builtin("log:api_key_headers");
+    for (text, expected) in [
+        ("x-api-key: Cookie: sid=secret123", "x-api-key: ***"),
+        ("x-api-key: access_token=prefix secret123", "x-api-key: ***"),
+        ("x-api-key: access_token=secret123", "x-api-key: ***"),
+    ] {
+        assert_eq!(
+            standalone.scrub(text).expect("a scan"),
+            expected,
+            "{text:?}"
+        );
+        assert_eq!(
+            standalone.scrub(expected).expect("a scan"),
+            expected,
+            "{text:?} is a fixed point"
+        );
+    }
+
+    let legacy_only = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"},
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers"}
+    ]}));
+    assert_eq!(
+        legacy_only
+            .scrub("x-api-key: Authorization: Bearer secret123")
+            .expect("a scan"),
+        "x-api-key: ***"
+    );
+
+    let paired = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"},
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens"},
+        {"kind": "builtin", "name": "cookies", "builtin": "log:cookie_headers"},
+        {"kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict"}
+    ]}));
+    for (text, expected) in [
+        (
+            "x-api-key: access_token=secret123",
+            "x-api-key: access_token=***",
+        ),
+        ("x-api-key: access_token=prefix secret123", "x-api-key: ***"),
+        (
+            r#"x-api-key: Cookie: "sid=tok1""#,
+            r#"x-api-key: Cookie: "***""#,
+        ),
+        (r#"x-api-key: Cookie: "sid=tok1" secret2"#, "x-api-key: ***"),
+        (
+            "x-api-key: Authorization: Bearer secret123",
+            "x-api-key: Authorization: Bearer ***",
+        ),
+    ] {
+        assert_eq!(paired.scrub(text).expect("a scan"), expected, "{text:?}");
+        assert_eq!(
+            paired.scrub(expected).expect("a scan"),
+            expected,
+            "{text:?} is a fixed point"
+        );
+    }
+
+    let staged_forward = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers", "stage": 0},
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 1},
+        {"kind": "builtin", "name": "cookies", "builtin": "log:cookie_headers", "stage": 1},
+        {"kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict", "stage": 1}
+    ]}));
+    let staged_reverse = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "builtin", "name": "cookies", "builtin": "log:cookie_headers", "stage": 0},
+        {"kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict", "stage": 0},
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers", "stage": 1}
+    ]}));
+    for text in [
+        "x-api-key: access_token=prefix secret123\nx-api-key: Cookie: \"sid=tok1\" secret2\nx-api-key: Authorization: Custom secret789",
+        "x-api-key: access_token=secret123\nx-api-key: Cookie: \"sid=tok1\"\nx-api-key: Authorization: Bearer secret789",
+    ] {
+        let forward = staged_forward.scrub(text).expect("a scan");
+        let reverse = staged_reverse.scrub(text).expect("a scan");
+        assert_eq!(forward, reverse, "{text:?} is stage-order independent");
+        assert!(
+            !forward.contains("secret123")
+                && !forward.contains("secret2")
+                && !forward.contains("secret789")
+                && !forward.contains("tok1"),
+            "{text:?} leaked credential material: {forward:?}"
+        );
+        assert_eq!(
+            staged_forward.scrub(&forward).expect("a scan"),
+            forward,
+            "{text:?} is a fixed point"
+        );
+        let report = parse_json(&staged_forward.scrub_report_json(text).expect("a report"));
+        assert_eq!(report["text"], forward, "{text:?} report text");
+        let resolved = parse_json(&staged_forward.find_spans_json(text, true).expect("a scan"));
+        assert_eq!(spans(&resolved), spans(&report), "{text:?} span agreement");
+    }
+
+    let family = builtin("log:all");
+    let repr = r#"{'payload': '{"hdr": "Authorization: CustomScheme token=\\"raw-secret\\"", "next": "safe"}'}"#;
+    let expected = r#"{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}"#;
+    assert_eq!(family.scrub(repr).expect("a scan"), expected);
+    assert_eq!(family.scrub(expected).expect("a scan"), expected);
+    let report = parse_json(&family.scrub_report_json(repr).expect("a report"));
+    assert_eq!(report["text"], expected);
+}
+
+#[test]
 fn a_compiled_bare_bearer_lane_masks_delimiter_terminated_tokens_with_utf16_spans() {
     // The four reported shapes reach the compiled builtins whole. The isolated
     // bare lanes leave the surrounding prose untouched; the whole-log preset

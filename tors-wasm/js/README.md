@@ -129,17 +129,29 @@ scrubLogText("x-api-key: k1, k2 request_id=abc", ["api_key_headers"]);
 scrubLogText("x-api-key: ***, k2", ["api_key_headers"]);
 // "x-api-key: ***, ***"
 scrubLogText("x-api-key: k1, Cookie: sid=1", ["api_key_headers"]);
-// "x-api-key: ***, Cookie: sid=1"
+// "x-api-key: ***"
+scrubLogText("x-api-key: k1, Cookie: sid=1", ["api_key_headers", "cookie_headers"]);
+// "x-api-key: ***, Cookie: ***"
 scrubLogText("x-api-key: prefix abc=", ["api_key_headers"]);
 // "x-api-key: ***" (single `=` padding stays credential material)
 scrubLogText("x-api-key: prefix abc==", ["api_key_headers"]);
 // "x-api-key: ***" (a padded token68 is credential material, not a field)
 ```
 
-Trailing whitespace-delimited logfmt fields, owner-valid header, OAuth, and PEM
-private-key anchors, query fields, and outer closers stay outside the mask
-(so `x-api-key: k1, Cookie: sid=1` becomes `x-api-key: ***, Cookie: sid=1`),
-while owner-declined payloads such as `x-api-key: Cookie: plainsecretvalue` and
+Trailing whitespace-delimited non-anchor logfmt fields, active-owner anchors
+with complete coverage, query fields, and outer closers stay outside the mask,
+while inactive or owner-declined reserved anchors shadow generic logfmt
+preservation and fail closed. Under standalone `api_key_headers` the foreign
+anchors are unowned: `x-api-key: k1, Cookie: sid=1` and
+`x-api-key: Cookie: sid=secret123` become `x-api-key: ***`. With
+`cookie_headers` paired, `x-api-key: k1, Cookie: sid=1` becomes
+`x-api-key: ***, Cookie: ***` and `x-api-key: Cookie: "sid=tok1"` becomes
+`x-api-key: Cookie: "***"`; partial tails fail closed
+(`x-api-key: access_token=prefix secret123` and
+`x-api-key: Cookie: "sid=tok1" secret2` become `x-api-key: ***`). Nested
+own-lane API-key headers remain iterative (`x-api-key: k1, x-api-key: k2`
+becomes `x-api-key: ***, x-api-key: ***`), while owner-declined payloads such
+as `x-api-key: Cookie: plainsecretvalue` and
 `x-api-key: "-----BEGIN secret123"` fail closed to `***`, and a value made only
 of commas and whitespace keeps its own text instead of fabricating a `***`.
 `auth_headers_strict` masks an unknown-scheme bare comma-OWS list whole
@@ -183,14 +195,33 @@ scheme-less lists, a quoted or closer-led element after `, ` ends masking just
 like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
 `Authorization: ***, "value"`), whereas a leading `#auth-param` list
 (`Authorization: CustomScheme id=1, "value"`) fails closed to
-`Authorization: ***`. Value-start and mid-value (including post-quote and
-post-escape) anchors are preserved only when they satisfy their owning lane's
-grammar: a valid PEM private-key header (`-----BEGIN PRIVATE KEY-----` or
-`-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`) delegates to
-`secret_tokens`/`pem_key_truncated`, `Cookie:`/`Set-Cookie:` with an RFC 6265
-`<cookie-name>=` delegates to `cookie_headers`, an OAuth parameter key with a
-non-empty value delegates to `oauth_tokens`, an API-key header delegates to
-`api_key_headers`, and a nested auth header delegates to `auth_headers_strict`.
+`Authorization: ***`. A valid PEM private-key header
+(`-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`)
+is preserved unconditionally. Every other value-start and mid-value anchor
+(including post-quote and post-escape) is preserved only when its owning lane
+is active and the anchor satisfies that lane's complete-coverage grammar:
+`Cookie:`/`Set-Cookie:` with an RFC 6265 `<cookie-name>=` delegates to
+`cookie_headers`, an OAuth parameter key with a non-empty value delegates to
+`oauth_tokens`, an API-key header delegates to `api_key_headers`, and a nested
+auth header delegates to `auth_headers_strict`.
+Partial owners (`oauth_tokens` and quoted or escaped-quoted `cookie_headers`)
+require a complete value at a safe boundary (EOF or EOL, an outer closer, a
+trailing non-anchor logfmt field, or a clean iterative anchor chain);
+multi-word, quoted, list, glued, non-query `&`, and dirty-chain tails fail
+closed at the outer lane. Strict and API-key lanes gate nested
+`Authorization`/`Proxy-Authorization`/`proxy_authorization` headers strictly
+on `auth_headers_strict` being active, never on the legacy `auth_headers`
+lane, and never delegate legacy hyphen-prefixed or Unicode-folded auth
+headers (`Authorization: Bearer X-Authorization: Basic secret123` becomes
+`Authorization: Bearer ***`). Running `auth_headers_strict` without a companion
+owning lane fails closed over foreign anchors
+(`Authorization: Cookie: sid=secret123` becomes `Authorization: ***` and
+`Authorization: Bearer x-api-key: secret123` becomes
+`Authorization: Bearer ***`), while composing the owning lane preserves a
+complete anchor (`Authorization: Cookie: sid=secret123` becomes
+`Authorization: Cookie: ***`). Inactive or owner-declined reserved anchors
+shadow generic logfmt preservation and fail closed
+(`x-api-key: k1, access_token=prefix secret123` becomes `x-api-key: ***`).
 Payloads that fail the owning lane's grammar (for example
 `Authorization: Cookie: plainsecretvalue`,
 `Authorization: -----BEGIN secret123`, and
@@ -243,6 +274,41 @@ anchor (such as a newline or invisible scalar before `Cookie:` or
 `access_token:`) is restored for the folded owner scan, so each owner still
 masks its own value and a folded candidate cannot overwrite another anchor.
 
+Non-query `&` ends a colon-framed value only before a complete active handoff,
+a non-anchor logfmt field, or an empty record tail, while `&` in an
+`=`-delimited query field ends the field unconditionally:
+`x-api-key: access_token=tok&secret2` becomes `x-api-key: ***`, while
+`x_api_key=access_token=tok&secret2` becomes
+`x_api_key=access_token=***&secret2` and
+`x-api-key: access_token=tok&refresh_token=tok2` becomes
+`x-api-key: access_token=***&refresh_token=***`.
+
+Across the auth-header, API-key, cookie, and OAuth lanes, quote-aware frames
+scan maximal backslash runs rather than consuming pairs. A plain unescaped
+outer quote closes an enclosing JSON or Python-repr string, repr-escaped inner
+quotes (`\\"`) stay credential content or defer to a later outer quote, and a
+real JSON string ending in a literal escaped backslash
+(`{"hdr": "Authorization: foo\\", "next": "safe"}`) closes at the true outer
+quote with sibling fields intact. Nested escaped frames follow their modular
+depth (`1 mod 4` closer and `3 mod 4` inner quote for one escape level;
+`2 mod 8` closer and `6 mod 8` inner quote for two), and literal `\uXXXX`
+escapes are never decoded into delimiters. Double-escaped OAuth parameter
+values (`access_token=\\"raw-secret\\"`) mask whole including their nested
+quotes, while a quoted OAuth subframe inside an escaped outer JSON string
+preserves its `3 mod 8` delimiter quotes and the outer `1 mod 4` closer.
+Trailing escaped backslashes before safe logfmt keep that logfmt
+(`"Authorization: foo\\" status=200`), while ambiguous unframed shell text
+after `\\"` such as `curl -H "Authorization: token=\\" https://x` fails closed
+through the end of the line.
+
+Two shapes remain out of scope and are not resolved by the active-owner
+handoff rules: basic `auth_headers` keeps its single-token value grammar and
+does not parse `#auth-param` lists, so standalone
+`Authorization: Bearer token="raw-secret"` becomes
+`Authorization: Bearer ***"raw-secret"`; and the bare-Bearer lanes still
+exempt reserved `name=` and `name:` keys such as
+`Bearer access_token: secret123` without consulting active owners.
+
 ```ts
 scrubLogText("Authorization: Bearer x-api-key: secret123", "all");
 // "Authorization: Bearer x-api-key: ***"
@@ -259,6 +325,24 @@ scrubLogText(
   "default",
 );
 // "Authorization: Bearer ***"
+scrubLogText("Authorization: Cookie: sid=secret123", ["auth_headers_strict"]);
+// "Authorization: ***"
+scrubLogText("Authorization: Cookie: sid=secret123", ["auth_headers_strict", "cookie_headers"]);
+// "Authorization: Cookie: ***"
+scrubLogText("x-api-key: access_token=prefix secret123", "all");
+// "x-api-key: ***"
+scrubLogText('x-api-key: Cookie: "sid=tok1" secret2', "all");
+// "x-api-key: ***"
+scrubLogText("x-api-key: access_token=tok&secret2", "all");
+// "x-api-key: ***"
+scrubLogText("x_api_key=access_token=tok&secret2", "all");
+// "x_api_key=access_token=***&secret2"
+scrubLogText('{"hdr": "Authorization: foo\\\\", "next": "safe"}', ["auth_headers_strict"]);
+// '{"hdr": "Authorization: ***", "next": "safe"}'
+scrubLogText('Authorization: Bearer token="raw-secret"', ["auth_headers"]);
+// 'Authorization: Bearer ***"raw-secret"'
+scrubLogText("Bearer access_token: secret123", ["bare_bearer"]);
+// "Bearer access_token: secret123"
 ```
 
 Disclosed `auth_headers_strict` residuals (material after a resolved single
@@ -276,6 +360,10 @@ credential that the lane cannot distinguish from diagnostic prose):
   under `LOG_RULES_ALL`
 - nested unknown scheme: `Authorization: Bearer CustomScheme secret-value`
   becomes `Authorization: Bearer *** secret-value`
+- legacy hyphen-prefixed or Unicode-folded nested auth header:
+  `Authorization: Bearer X-Authorization: Basic secret123` becomes
+  `Authorization: Bearer ***` under `LOG_RULES_ALL`, while standalone
+  `auth_headers` preserves the legacy anchor
 - non-ASCII homoglyph key:
   `Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2` becomes
   `Proxy-Authorization: Digest *** api_\u212aey=hunter2`

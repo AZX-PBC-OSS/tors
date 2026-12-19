@@ -204,13 +204,33 @@ test("docs api-key comma-OWS list examples match runtime behavior", () => {
     scrubLogText("x-api-key: ***, k2", ["api_key_headers"]),
     "x-api-key: ***, ***",
   );
-  // The documented boundaries: a following header, ordinary prose that masks
-  // as value content, a preserved trailing field, a quoted suffix, and the
-  // comma-only value that keeps its own text.
+  // The documented boundaries: an active-owner following header, ordinary
+  // prose that masks as value content, a preserved trailing field, a quoted
+  // suffix, and the comma-only value that keeps its own text.
   assert.equal(scrubLogText("x-api-key: missing, retrying", ["api_key_headers"]), "x-api-key: ***");
   assert.equal(
     scrubLogText("x-api-key: k1, Cookie: sid=1", ["api_key_headers"]),
-    "x-api-key: ***, Cookie: sid=1",
+    "x-api-key: ***",
+  );
+  assert.equal(
+    scrubLogText("x-api-key: k1, Cookie: sid=1", ["api_key_headers", "cookie_headers"]),
+    "x-api-key: ***, Cookie: ***",
+  );
+  assert.equal(
+    scrubLogText("x-api-key: Cookie: \"sid=tok1\"", ["api_key_headers", "cookie_headers"]),
+    "x-api-key: Cookie: \"***\"",
+  );
+  assert.equal(
+    scrubLogText("x-api-key: access_token=prefix secret123", "all"),
+    "x-api-key: ***",
+  );
+  assert.equal(
+    scrubLogText('x-api-key: Cookie: "sid=tok1" secret2', "all"),
+    "x-api-key: ***",
+  );
+  assert.equal(
+    scrubLogText("x-api-key: k1, x-api-key: k2", ["api_key_headers"]),
+    "x-api-key: ***, x-api-key: ***",
   );
   assert.equal(
     scrubLogText("x-api-key: k1, k2=pad", ["api_key_headers"]),
@@ -338,7 +358,22 @@ test("docs auth_headers_strict unknown-scheme fail-closed examples match runtime
   );
   assert.equal(
     scrubLogText("Authorization: opaque_tok access_token=secret", ["auth_headers_strict"]),
-    "Authorization: *** access_token=secret",
+    "Authorization: ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Cookie: sid=secret123", ["auth_headers_strict"]),
+    "Authorization: ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Cookie: sid=secret123", [
+      "auth_headers_strict",
+      "cookie_headers",
+    ]),
+    "Authorization: Cookie: ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer x-api-key: secret123", ["auth_headers_strict"]),
+    "Authorization: Bearer ***",
   );
   assert.equal(
     scrubLogText("Authorization: opaque_tok, next=1", ["auth_headers_strict"]),
@@ -439,6 +474,68 @@ test("docs auth lane interaction and anchor preservation examples match runtime 
     assert.equal(scrubLogText(text, rules), expected, `${text} in ${JSON.stringify(rules)}`);
     assert.equal(scrubLogText(expected, rules), expected, `${expected} is a fixed point`);
   }
+});
+
+test("docs active-owner handoff, repr-escape, and deferral examples match runtime behavior", () => {
+  assert.equal(
+    scrubLogText("Authorization: Bearer X-Authorization: Basic secret123", LOG_RULES_ALL),
+    "Authorization: Bearer ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer X-Authorization: Basic secret123", LOG_RULES_DEFAULT),
+    "Authorization: Bearer X-Authorization: Basic ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer X-Authorization: Basic secret123", ["auth_headers"]),
+    "Authorization: Bearer X-Authorization: Basic ***",
+  );
+
+  for (const [text, expected] of [
+    ["x-api-key: access_token=tok&secret2", "x-api-key: ***"],
+    ["x_api_key=access_token=tok&secret2", "x_api_key=access_token=***&secret2"],
+    [
+      "x-api-key: access_token=tok&refresh_token=tok2",
+      "x-api-key: access_token=***&refresh_token=***",
+    ],
+  ]) {
+    assert.equal(scrubLogText(text, "all"), expected, text);
+    assert.equal(scrubLogText(expected, "all"), expected, `${text} fixed point`);
+  }
+
+  const rawTrailing = String.raw`{"hdr": "Authorization: foo\\", "next": "safe"}`;
+  const rawTrailingExpected = String.raw`{"hdr": "Authorization: ***", "next": "safe"}`;
+  assert.equal(scrubLogText(rawTrailing, ["auth_headers_strict"]), rawTrailingExpected);
+  assert.equal(scrubLogText(rawTrailingExpected, ["auth_headers_strict"]), rawTrailingExpected);
+
+  const reprHeader = String.raw`{'payload': '{"hdr": "Authorization: CustomScheme token=\\"raw-secret\\"", "next": "safe"}'}`;
+  const reprHeaderExpected = String.raw`{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}`;
+  assert.equal(scrubLogText(reprHeader, ["auth_headers_strict"]), reprHeaderExpected);
+  assert.equal(scrubLogText(reprHeaderExpected, ["auth_headers_strict"]), reprHeaderExpected);
+  const reprBare = String.raw`{'payload': '{"msg": "failed Authorization: CustomScheme token=\\"raw-secret\\"", "next": "safe"}'}`;
+  const reprBareExpected = String.raw`{'payload': '{"msg": "failed Authorization: ***", "next": "safe"}'}`;
+  assert.equal(scrubLogText(reprBare, ["auth_headers_strict"]), reprBareExpected);
+  const safeLogfmt = String.raw`"Authorization: foo\\" status=200`;
+  const safeLogfmtExpected = String.raw`"Authorization: ***" status=200`;
+  assert.equal(scrubLogText(safeLogfmt, ["auth_headers_strict"]), safeLogfmtExpected);
+  assert.equal(scrubLogText(safeLogfmtExpected, ["auth_headers_strict"]), safeLogfmtExpected);
+  const nestedOauth = String.raw`{"payload": "{\"hdr\": \"access_token=\\\"raw-secret\\\"\", \"next\": \"safe\"}"}`;
+  const nestedOauthExpected = String.raw`{"payload": "{\"hdr\": \"access_token=\\\"***\\\"\", \"next\": \"safe\"}"}`;
+  assert.equal(scrubLogText(nestedOauth, ["oauth_tokens"]), nestedOauthExpected);
+  assert.equal(scrubLogText(nestedOauthExpected, ["oauth_tokens"]), nestedOauthExpected);
+  const unframedShell = String.raw`curl -H "Authorization: token=\\" https://x`;
+  assert.equal(scrubLogText(unframedShell, ["auth_headers_strict"]), String.raw`curl -H "Authorization: ***`);
+  assert.equal(
+    scrubLogText(String.raw`access_token=\\"raw-secret\\""`, ["oauth_tokens"]),
+    String.raw`access_token=***"`,
+  );
+  assert.equal(
+    scrubLogText('Authorization: Bearer token="raw-secret"', ["auth_headers"]),
+    'Authorization: Bearer ***"raw-secret"',
+  );
+  assert.equal(
+    scrubLogText("Bearer access_token: secret123", ["bare_bearer"]),
+    "Bearer access_token: secret123",
+  );
 });
 
 test("docs rule exemption and kv option examples match runtime behavior", () => {

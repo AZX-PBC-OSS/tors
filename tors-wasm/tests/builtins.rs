@@ -1035,8 +1035,9 @@ fn log_scrub_keeps_urls_anchors_and_challenges_whole_at_the_widened_boundary() {
 fn log_scrub_masks_an_api_key_header_comma_ows_list() {
     // A bare `*api-key` value masks bare list elements across RFC 9110
     // comma-OWS separators until a terminator, while a trailing
-    // whitespace-delimited logfmt field, an outer closer, a following header,
-    // or bare elements after a quoted or closer-bearing item keep their text.
+    // whitespace-delimited logfmt field, an outer closer, or bare elements
+    // after a quoted or closer-bearing item keep their text. A foreign anchor
+    // without its owning lane fails closed.
     for (text, expected) in [
         // Multi-value comma-OWS lists, compact commas included.
         ("x-api-key: k1, k2", "x-api-key: ***"),
@@ -1082,18 +1083,12 @@ fn log_scrub_masks_an_api_key_header_comma_ows_list() {
         ("x-api-key: ,", "x-api-key: ,"),
         ("x-api-key: , , ", "x-api-key: , , "),
         ("x-api-key: , request_id=abc", "x-api-key: , request_id=abc"),
-        // Boundaries: an outer closer, a following header (including one
-        // glued to punctuation), quoted or closer-bearing elements, and
+        // Boundaries: an outer closer, an unowned following header (including
+        // one glued to punctuation), quoted or closer-bearing elements, and
         // ordinary prose after a bare header name.
         ("(x-api-key: k1, k2)", "(x-api-key: ***)"),
-        (
-            "x-api-key: k1, Cookie: sid=1",
-            "x-api-key: ***, Cookie: sid=1",
-        ),
-        (
-            "x-api-key: k1, |Cookie: sid=1",
-            "x-api-key: ***, |Cookie: sid=1",
-        ),
+        ("x-api-key: k1, Cookie: sid=1", "x-api-key: ***"),
+        ("x-api-key: k1, |Cookie: sid=1", "x-api-key: ***"),
         (r#"x-api-key: "k1", k2"#, r#"x-api-key: "***", k2"#),
         (r#"x-api-key: k1, "k2", k3"#, r#"x-api-key: ***, "k2", k3"#),
         ("x-api-key: k1, (k2), k3", "x-api-key: ***), k3"),
@@ -1414,7 +1409,7 @@ fn known_scheme_credentials_keep_trailing_log_prose() {
             Some(r#"["auth_headers_strict"]"#),
         )
         .expect("the binding accepts the name"),
-        "Authorization: Bearer ***,Cookie: sid=secret"
+        "Authorization: Bearer ***"
     );
     assert_eq!(
         core::scrub_log_text(
@@ -1830,8 +1825,8 @@ fn padded_token68_siblings_mask_on_both_header_lanes() {
 fn unknown_scheme_guards_keep_frames_anchors_and_prefixes() {
     // The scheme scan excludes the quote and `&` bytes that frame an enclosing
     // repro/JSON string or a flattened query field, never consumes an inline
-    // header or PEM anchor, and leaves a recognized anchor for its own lane.
-    // A preserved prefix is the already-redacted form rather than a scheme.
+    // header or PEM anchor, and leaves an owned anchor for its own lane. A
+    // preserved prefix is the already-redacted form rather than a scheme.
     for (text, expected) in [
         (
             "Error('failed Authorization: opaque_tok' status=200)",
@@ -1852,15 +1847,15 @@ fn unknown_scheme_guards_keep_frames_anchors_and_prefixes() {
         ),
         (
             "Authorization: opaque_tok x-api-key=k1 k2",
-            "Authorization: *** x-api-key=k1 k2",
+            "Authorization: ***",
         ),
         (
             "Authorization: CustomScheme access_token=secret",
-            "Authorization: *** access_token=secret",
+            "Authorization: ***",
         ),
         (
             "Authorization: opaque_tok Cookie: sid=1",
-            "Authorization: *** Cookie: sid=1",
+            "Authorization: ***",
         ),
         (
             "Authorization: *** status=200",
@@ -1870,16 +1865,9 @@ fn unknown_scheme_guards_keep_frames_anchors_and_prefixes() {
             "Authorization: github~abc1234def56 status=200",
             "Authorization: github~abc1234def56 status=200",
         ),
-        // An empty recognized anchor keeps its boundary, while an empty
-        // non-anchor token is still credential material.
-        (
-            "Authorization: *** x-api-key=",
-            "Authorization: *** x-api-key=",
-        ),
-        (
-            "Authorization: opaque_tok x-api-key=",
-            "Authorization: *** x-api-key=",
-        ),
+        // An empty anchor without an active owner masks as credential material.
+        ("Authorization: *** x-api-key=", "Authorization: *** ***"),
+        ("Authorization: opaque_tok x-api-key=", "Authorization: ***"),
         ("Authorization: *** abc=", "Authorization: *** ***"),
         // A desynchronized quote owns its glued tail, while an outer JSON or
         // repro quote still frames the record.
@@ -2139,24 +2127,625 @@ fn strict_auth_combinations_preserve_active_owner_anchors() {
         }
     }
 
-    for text in [
-        "Authorization: Cookie: sid=secret123",
-        "Authorization: Bearer x-api-key: secret123",
-        "Authorization: access_token = secret123",
+    for (text, expected) in [
+        ("Authorization: Cookie: sid=secret123", "Authorization: ***"),
+        (
+            "Authorization: Bearer x-api-key: secret123",
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: access_token = secret123",
+            "Authorization: ***",
+        ),
     ] {
         let strict_alone = core::scrub_log_text(text, Some(r#"["auth_headers_strict"]"#))
             .expect("a valid selection");
         assert_eq!(
-            strict_alone, text,
-            "strict alone preserves owner-valid anchors"
+            strict_alone, expected,
+            "strict alone fails closed on an unowned anchor"
         );
         assert_eq!(
             core::scrub_log_text(text, Some(r#"["auth_headers","auth_headers_strict"]"#))
                 .expect("a valid selection"),
-            strict_alone,
-            "adding auth_headers without an owner keeps strict delegation"
+            expected,
+            "adding auth_headers without an owner keeps strict fail-closed behavior"
         );
     }
+}
+
+#[test]
+fn anchor_handoffs_require_active_complete_owners() {
+    let failing: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "all",
+            "x-api-key: access_token=prefix secret123",
+            "x-api-key: ***",
+            &["secret123"],
+        ),
+        (
+            "all",
+            "x-api-key: refresh_token=tok1 tok2",
+            "x-api-key: ***",
+            &["tok1", "tok2"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token: prefix secret123",
+            "x-api-key: ***",
+            &["secret123"],
+        ),
+        (
+            "all",
+            "Authorization: access_token=prefix secret123",
+            "Authorization: ***",
+            &["secret123"],
+        ),
+        (
+            "all",
+            "Authorization: access_token: prefix secret123",
+            "Authorization: ***",
+            &["secret123"],
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Bearer access_token=prefix secret123",
+            "Authorization: Bearer ***",
+            &["secret123"],
+        ),
+        (
+            "all",
+            "Authorization: CustomScheme access_token=prefix secret123",
+            "Authorization: ***",
+            &["secret123"],
+        ),
+        (
+            "all",
+            "Authorization: opaque_tok|access_token=tok1 tok2",
+            "Authorization: ***",
+            &["tok1", "tok2"],
+        ),
+        (
+            "all",
+            r#"x-api-key: access_token="tok1 secret2""#,
+            "x-api-key: ***",
+            &["tok1", "secret2"],
+        ),
+        (
+            "all",
+            r#"x-api-key: access_token="tok1" secret2"#,
+            "x-api-key: ***",
+            &["tok1", "secret2"],
+        ),
+        (
+            "all",
+            r#"x-api-key: access_token=\"tok1\" secret2"#,
+            "x-api-key: ***",
+            &["tok1", "secret2"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=tok1, k2",
+            "x-api-key: ***",
+            &["tok1", "k2"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=tok1,k2",
+            "x-api-key: ***",
+            &["tok1", "k2"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=tok1;secret2",
+            "x-api-key: ***",
+            &["tok1", "secret2"],
+        ),
+        (
+            "all",
+            r#"x-api-key: access_token=tok1"secret2"#,
+            "x-api-key: ***",
+            &["tok1", "secret2"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=, secret123",
+            "x-api-key: ***",
+            &["secret123"],
+        ),
+        (
+            "all",
+            "x-api-key: k1, access_token=prefix secret123",
+            "x-api-key: ***",
+            &["k1", "secret123"],
+        ),
+        (
+            "all",
+            "x-api-key: k1 access_token=prefix secret123",
+            "x-api-key: ***",
+            &["k1", "secret123"],
+        ),
+        (
+            "all",
+            "x-api-key: k1|access_token=prefix secret123",
+            "x-api-key: ***",
+            &["k1", "secret123"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=t1 refresh_token=t2 secret3",
+            "x-api-key: ***",
+            &["t1", "t2", "secret3"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=t1 refresh_token=t2 request failed",
+            "x-api-key: ***",
+            &["t1", "t2"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=t1;refresh_token=t2 secret3",
+            "x-api-key: ***",
+            &["t1", "t2", "secret3"],
+        ),
+        (
+            "all",
+            r#"x-api-key: Cookie: "sid=tok1" secret2"#,
+            "x-api-key: ***",
+            &["tok1", "secret2"],
+        ),
+        (
+            "all",
+            r#"Authorization: Cookie: "sid=tok1" secret2"#,
+            "Authorization: ***",
+            &["tok1", "secret2"],
+        ),
+        (
+            "all",
+            r#"x-api-key: Cookie: "sid=tok1", k2"#,
+            "x-api-key: ***",
+            &["tok1", "k2"],
+        ),
+        (
+            "all",
+            r#"Authorization: Cookie: \"sid=tok1\" secret2"#,
+            "Authorization: ***",
+            &["tok1", "secret2"],
+        ),
+        (
+            "all",
+            r#"x-api-key: Cookie: "sid=a" access_token=tok2 c"#,
+            "x-api-key: ***",
+            &["tok2"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=tok&secret2",
+            "x-api-key: ***",
+            &["secret2"],
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            "x-api-key: Authorization: Custom secret123",
+            "x-api-key: ***",
+            &["secret123"],
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            "x-api-key: Cookie: sid=secret123",
+            "x-api-key: ***",
+            &["sid=secret123"],
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            "x-api-key: access_token=secret123",
+            "x-api-key: ***",
+            &["secret123"],
+        ),
+        (
+            r#"["api_key_headers","auth_headers"]"#,
+            "x-api-key: Authorization: Bearer secret123",
+            "x-api-key: ***",
+            &["secret123"],
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: x-api-key: secret123",
+            "Authorization: ***",
+            &["secret123"],
+        ),
+    ];
+    for &(rules, text, expected, secrets) in failing {
+        assert_auth_mask(rules, text, expected, None, secrets);
+    }
+
+    let delegating: &[(&str, &str, &str, &str, &[&str])] = &[
+        (
+            "all",
+            "x-api-key: access_token=secret123",
+            "x-api-key: access_token=***",
+            "access_token=***",
+            &["secret123"],
+        ),
+        (
+            "all",
+            r#"x-api-key: access_token="secret123""#,
+            r#"x-api-key: access_token="***""#,
+            r#"access_token="***""#,
+            &["secret123"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=secret123 status=200",
+            "x-api-key: access_token=*** status=200",
+            "access_token=***",
+            &["secret123"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=secret123, status=200",
+            "x-api-key: access_token=***, status=200",
+            "access_token=***",
+            &["secret123"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=t1 refresh_token=t2",
+            "x-api-key: access_token=*** refresh_token=***",
+            "refresh_token=***",
+            &["t1", "t2"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=t1 Cookie: sid=secret2",
+            "x-api-key: access_token=*** Cookie: ***",
+            "Cookie: ***",
+            &["t1", "sid=secret2"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=s1&status=200",
+            "x-api-key: access_token=***&status=200",
+            "access_token=***",
+            &["s1"],
+        ),
+        (
+            "all",
+            "x-api-key: access_token=s1&refresh_token=s2",
+            "x-api-key: access_token=***&refresh_token=***",
+            "refresh_token=***",
+            &["s1", "s2"],
+        ),
+        (
+            "all",
+            "x_api_key=access_token=s1&next=1",
+            "x_api_key=access_token=***&next=1",
+            "access_token=***",
+            &["s1"],
+        ),
+        (
+            "all",
+            "Authorization: CustomScheme access_token=secret",
+            "Authorization: *** access_token=***",
+            "access_token=***",
+            &["secret"],
+        ),
+        (
+            "all",
+            "Authorization: opaque_tok|access_token=s1",
+            "Authorization: ***|access_token=***",
+            "access_token=***",
+            &["opaque_tok", "s1"],
+        ),
+        (
+            "all",
+            r#"x-api-key: Cookie: "sid=tok1""#,
+            r#"x-api-key: Cookie: "***""#,
+            r#"Cookie: "***""#,
+            &["sid=tok1"],
+        ),
+        (
+            "all",
+            r#"Authorization: Cookie: "sid=tok1" status=200"#,
+            r#"Authorization: Cookie: "***" status=200"#,
+            r#"Cookie: "***""#,
+            &["sid=tok1"],
+        ),
+        (
+            "all",
+            r#"x-api-key: Cookie: "sid=a" access_token=tok2"#,
+            r#"x-api-key: Cookie: "***" access_token=***"#,
+            "access_token=***",
+            &["tok2"],
+        ),
+        (
+            r#"["api_key_headers","auth_headers_strict"]"#,
+            "x-api-key: Authorization: Bearer secret123",
+            "x-api-key: Authorization: Bearer ***",
+            "Authorization: Bearer ***",
+            &["secret123"],
+        ),
+        (
+            r#"["api_key_headers","cookie_headers"]"#,
+            "x-api-key: Cookie: sid=secret123",
+            "x-api-key: Cookie: ***",
+            "Cookie: ***",
+            &["sid=secret123"],
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            "x-api-key: k1, x-api-key: k2",
+            "x-api-key: ***, x-api-key: ***",
+            "x-api-key: ***",
+            &["k1", "k2"],
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Authorization: Bearer s1",
+            "Authorization: Authorization: Bearer ***",
+            "Authorization: Bearer ***",
+            &["s1"],
+        ),
+        (
+            "all",
+            r#"{"msg": "x-api-key: access_token=secret123", "next": "safe"}"#,
+            r#"{"msg": "x-api-key: access_token=***", "next": "safe"}"#,
+            "access_token=***",
+            &["secret123"],
+        ),
+        (
+            "default",
+            "Authorization: Bearer access_token=s1 db connection dropped",
+            "Authorization: Bearer *** db connection dropped",
+            "db connection dropped",
+            &["s1"],
+        ),
+        (
+            "default",
+            "Authorization: Bearer x-api-key:s1 request failed",
+            "Authorization: Bearer *** request failed",
+            "request failed",
+            &["s1"],
+        ),
+        (
+            "default",
+            "Authorization: Bearer access_token=s1",
+            "Authorization: Bearer access_token=***",
+            "access_token=***",
+            &["s1"],
+        ),
+        (
+            "default",
+            "Authorization: Bearer Cookie: sid=secret123",
+            "Authorization: Bearer Cookie: ***",
+            "Cookie: ***",
+            &["sid=secret123"],
+        ),
+    ];
+    for &(rules, text, expected, anchor, secrets) in delegating {
+        assert_auth_mask(rules, text, expected, Some(anchor), secrets);
+    }
+
+    for header in ["Cookie", "Set-Cookie"] {
+        let clean = format!("x-api-key: {header}: \"sid=tok1\" access_token=tok2");
+        let expected = format!("x-api-key: {header}: \"***\" access_token=***");
+        assert_auth_mask(
+            r#"["api_key_headers","cookie_headers","oauth_tokens"]"#,
+            &clean,
+            &expected,
+            Some("access_token=***"),
+            &["tok1", "tok2"],
+        );
+        let dirty = format!("x-api-key: {header}: \"sid=tok1\" secret2");
+        assert_auth_mask("all", &dirty, "x-api-key: ***", None, &["tok1", "secret2"]);
+    }
+
+    for name in [
+        "x-goog-api-key",
+        "x_goog_api_key",
+        "x-api-key",
+        "x_api_key",
+        "api-key",
+        "api_key",
+    ] {
+        for delimiter in [":", "="] {
+            let gated = format!("{name}{delimiter} access_token=prefix secret123");
+            assert_auth_mask(
+                r#"["api_key_headers","oauth_tokens"]"#,
+                &gated,
+                &format!("{name}{delimiter} ***"),
+                None,
+                &["secret123"],
+            );
+            let clean = format!("{name}{delimiter} access_token=secret123");
+            assert_auth_mask(
+                r#"["api_key_headers","oauth_tokens"]"#,
+                &clean,
+                &format!("{name}{delimiter} access_token=***"),
+                Some("access_token=***"),
+                &["secret123"],
+            );
+        }
+        let unowned = format!("{name}: Authorization: Custom secret123");
+        assert_auth_mask(
+            r#"["api_key_headers"]"#,
+            &unowned,
+            &format!("{name}: ***"),
+            None,
+            &["secret123"],
+        );
+    }
+
+    for name in [
+        "client_assertion",
+        "clientAssertion",
+        "refresh_token",
+        "client_secret",
+        "refreshToken",
+        "access_token",
+        "clientSecret",
+        "accessToken",
+        "id_token",
+        "idToken",
+    ] {
+        for delimiter in [":", "="] {
+            let tail = format!("x-api-key: {name}{delimiter}prefix secret123");
+            assert_auth_mask(
+                r#"["api_key_headers","oauth_tokens"]"#,
+                &tail,
+                "x-api-key: ***",
+                None,
+                &["secret123"],
+            );
+            let clean = format!("x-api-key: {name}{delimiter}secret123");
+            let expected = format!("x-api-key: {name}{delimiter}***");
+            assert_auth_mask(
+                r#"["api_key_headers","oauth_tokens"]"#,
+                &clean,
+                &expected,
+                Some(&expected),
+                &["secret123"],
+            );
+        }
+    }
+}
+
+#[test]
+fn repr_escaped_frames_mask_across_sibling_lanes_and_preserve_siblings() {
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"{'payload': '{"hdr": "Authorization: CustomScheme token=\\"raw-secret\\"", "next": "safe"}'}"#,
+            r#"{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"{'payload': '{"msg": "failed Authorization: CustomScheme token=\\"raw-secret\\"", "next": "safe"}'}"#,
+            r#"{'payload': '{"msg": "failed Authorization: ***", "next": "safe"}'}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"{"hdr": "Authorization: foo\\", "next": "safe"}"#,
+            r#"{"hdr": "Authorization: ***", "next": "safe"}"#,
+            &[],
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"curl -H "Authorization: token=\\" https://x"#,
+            r#"curl -H "Authorization: ***"#,
+            &[],
+        ),
+        (
+            r#"["auth_headers_extended"]"#,
+            r#"{'payload': '{"hdr": "Authorization: Digest username=\\"alice\\", response=\\"raw-secret\\"", "next": "safe"}'}"#,
+            r#"{'payload': '{"hdr": "Authorization: Digest ***", "next": "safe"}'}"#,
+            &["alice", "raw-secret"],
+        ),
+        (
+            r#"["auth_headers_extended"]"#,
+            r#"{'payload': '{"msg": "failed Authorization: Digest username=\\"alice\\", response=\\"raw-secret\\"", "next": "safe"}'}"#,
+            r#"{'payload': '{"msg": "failed Authorization: Digest ***", "next": "safe"}'}"#,
+            &["alice", "raw-secret"],
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"{'payload': '{"hdr": "x-api-key: token=\\"raw-secret\\"", "next": "safe"}'}"#,
+            r#"{'payload': '{"hdr": "x-api-key: ***", "next": "safe"}'}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"{'payload': '{"x-api-key": "\\"raw-secret\\"", "next": "safe"}'}"#,
+            r#"{'payload': '{"x-api-key": "***", "next": "safe"}'}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["cookie_headers"]"#,
+            r#"{'payload': '{"hdr": "Cookie: sid=\\"raw-secret\\"", "next": "safe"}'}"#,
+            r#"{'payload': '{"hdr": "Cookie: ***", "next": "safe"}'}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["cookie_headers"]"#,
+            r#"{'payload': '{"hdr": "Cookie: sid=\\"raw-secret\\"; HttpOnly; auth=\\"secret2\\"", "next": "safe"}'}"#,
+            r#"{'payload': '{"hdr": "Cookie: ***", "next": "safe"}'}"#,
+            &["raw-secret", "secret2"],
+        ),
+        (
+            r#"["cookie_headers"]"#,
+            r#"{'payload': '{"msg": "hdr Cookie: sid=\\"a\\", b=\\"raw-secret\\"", "next": "safe"}'}"#,
+            r#"{'payload': '{"msg": "hdr Cookie: ***", "next": "safe"}'}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["cookie_headers"]"#,
+            r#"{"msg":"hdr Cookie: sid=abc\\","level":"INFO"}"#,
+            r#"{"msg":"hdr Cookie: ***","level":"INFO"}"#,
+            &[],
+        ),
+        (
+            r#"["cookie_headers"]"#,
+            r#"{\"Cookie\": \"sid=\\\"raw-secret\\\"\"}"#,
+            r#"{\"Cookie\": \"***\"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{'payload': '{"hdr": "access_token=\\"raw-secret\\"", "next": "safe"}'}"#,
+            r#"{'payload': '{"hdr": "access_token=***", "next": "safe"}'}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{'payload': '{"access_token": "\\"raw-secret\\"", "next": "safe"}'}"#,
+            r#"{'payload': '{"access_token": "***", "next": "safe"}'}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"access_token": "secret\\", "next": "safe"}"#,
+            r#"{"access_token": "***", "next": "safe"}"#,
+            &["secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#""access_token": "secret\\"""#,
+            r#""access_token": "***"""#,
+            &["secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#""client_assertion": "\u005aabc\\\\"""#,
+            r#""client_assertion": "***"""#,
+            &["abc"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"access_token=\\"raw-secret\\"""#,
+            r#"access_token=***""#,
+            &["raw-secret"],
+        ),
+    ];
+    for &(rules, text, expected, secrets) in cases {
+        assert_auth_mask(rules, text, expected, None, secrets);
+    }
+
+    assert_auth_mask(
+        r#"["auth_headers_strict"]"#,
+        r#"Authorization=CustomScheme token=\\"a&b\\"&next=1"#,
+        "Authorization=***&next=1",
+        None,
+        &["a&b"],
+    );
+    assert_auth_mask(
+        r#"["auth_headers_strict"]"#,
+        r#"Authorization: Digest username=\\"abcdef", realm=\\"x\\""#,
+        "Authorization: Digest ***",
+        None,
+        &["abcdef"],
+    );
 }
 
 #[test]
@@ -2348,8 +2937,8 @@ fn default_chain_mid_value_pem_and_redacted_prefixes_stay_fixed_points() {
         (
             "all",
             "Authorization: Bearer x-api-key=secret123, secret456",
-            "Authorization: Bearer ***",
-            None,
+            "Authorization: Bearer x-api-key=***",
+            Some("x-api-key=***"),
             vec!["secret123", "secret456"],
         ),
         (
