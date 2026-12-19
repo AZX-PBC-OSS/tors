@@ -562,3 +562,17 @@ path = "fuzz_targets/html_main_content.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "documents_images_ooxml"
+path = "fuzz_targets/documents_images_ooxml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "documents_images_html"
+path = "fuzz_targets/documents_images_html.rs"
+test = false
+doc = false
+bench = false

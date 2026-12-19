@@ -1,0 +1,309 @@
+//! The shared checked XML event driver for OOXML package parts.
+//!
+//! One streaming `quick-xml` loop owns the DTD/entity/single-root refusal
+//! rules, an optional nesting-depth ceiling, and OOXML namespace
+//! classification so the macro scanner, OPC metadata parsers, and placement
+//! walkers share one parser contract instead of each re-deriving it.
+
+use std::borrow::Cow;
+
+use quick_xml::events::{BytesEnd, Event};
+use quick_xml::name::ResolveResult;
+use quick_xml::{NsReader, XmlVersion};
+
+/// The nesting ceiling for OOXML package and placement XML parts.
+pub(super) const MAX_PLACEMENT_XML_DEPTH: usize = 100;
+
+const WORD_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "http://purl.oclc.org/ooxml/wordprocessingml/main",
+];
+const DRAWING_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "http://purl.oclc.org/ooxml/drawingml/main",
+];
+const WORD_DRAWING_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+    "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing",
+];
+const PICTURE_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/drawingml/2006/picture",
+    "http://purl.oclc.org/ooxml/drawingml/picture",
+];
+const PRESENTATION_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/presentationml/2006/main",
+    "http://purl.oclc.org/ooxml/presentationml/main",
+];
+const SPREADSHEET_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "http://purl.oclc.org/ooxml/spreadsheetml/main",
+];
+const SPREADSHEET_DRAWING_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+    "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing",
+];
+const VML_NAMESPACE: &str = "urn:schemas-microsoft-com:vml";
+const OFFICE_NAMESPACE: &str = "urn:schemas-microsoft-com:office:office";
+const MARKUP_COMPATIBILITY_NAMESPACE: &str =
+    "http://schemas.openxmlformats.org/markup-compatibility/2006";
+
+/// The OOXML namespaces the placement walkers distinguish. Anything else is
+/// [`Other`](Self::Other); an element with no namespace is
+/// [`None`](Self::None).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OoxmlNs {
+    Word,
+    Drawing,
+    WordDrawing,
+    Picture,
+    Presentation,
+    Spreadsheet,
+    SpreadsheetDrawing,
+    Vml,
+    Office,
+    MarkupCompatibility,
+    Other,
+    None,
+}
+
+fn classify_namespace(result: ResolveResult<'_>) -> OoxmlNs {
+    match result {
+        ResolveResult::Bound(namespace) => {
+            let name = namespace.as_ref();
+            if WORD_NAMESPACES.contains(&name) {
+                OoxmlNs::Word
+            } else if DRAWING_NAMESPACES.contains(&name) {
+                OoxmlNs::Drawing
+            } else if WORD_DRAWING_NAMESPACES.contains(&name) {
+                OoxmlNs::WordDrawing
+            } else if PICTURE_NAMESPACES.contains(&name) {
+                OoxmlNs::Picture
+            } else if PRESENTATION_NAMESPACES.contains(&name) {
+                OoxmlNs::Presentation
+            } else if SPREADSHEET_NAMESPACES.contains(&name) {
+                OoxmlNs::Spreadsheet
+            } else if SPREADSHEET_DRAWING_NAMESPACES.contains(&name) {
+                OoxmlNs::SpreadsheetDrawing
+            } else if name == VML_NAMESPACE {
+                OoxmlNs::Vml
+            } else if name == OFFICE_NAMESPACE {
+                OoxmlNs::Office
+            } else if name == MARKUP_COMPATIBILITY_NAMESPACE {
+                OoxmlNs::MarkupCompatibility
+            } else {
+                OoxmlNs::Other
+            }
+        }
+        ResolveResult::Unbound | ResolveResult::Unknown(_) => OoxmlNs::None,
+    }
+}
+
+/// One start or empty element with its namespace classification and local
+/// name already separated.
+pub(super) struct XmlElement<'a> {
+    pub(super) ns: OoxmlNs,
+    pub(super) start: quick_xml::events::BytesStart<'a>,
+}
+
+impl XmlElement<'_> {
+    pub(super) fn local(&self) -> &str {
+        self.start.local_name().into_inner()
+    }
+}
+
+pub(super) struct XmlEnd<'a> {
+    pub(super) ns: OoxmlNs,
+    end: BytesEnd<'a>,
+}
+
+impl XmlEnd<'_> {
+    pub(super) fn local(&self) -> &str {
+        self.end.local_name().into_inner()
+    }
+}
+
+/// One accepted checked XML event. Text and CDATA both arrive as [`Text`],
+/// with general references resolved (only XML's predefined entities and
+/// character references are admitted).
+pub(super) enum XmlEvent<'a> {
+    Start(XmlElement<'a>),
+    Empty(XmlElement<'a>),
+    End(XmlEnd<'a>),
+    Text(Cow<'a, str>),
+}
+
+/// Why a checked XML document was refused.
+pub(super) enum XmlError {
+    Malformed(String),
+    MultipleRoots,
+    MissingRoot,
+    UnclosedElement,
+    TextOutsideRoot,
+    CDataOutsideRoot,
+    EntityOutsideRoot,
+    Doctype,
+    UnresolvedEntity,
+    TooDeep { limit: usize },
+}
+
+impl std::fmt::Display for XmlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed(detail) => write!(f, "its XML did not parse: {detail}"),
+            Self::MultipleRoots => write!(f, "its XML carries more than one document root"),
+            Self::MissingRoot => write!(f, "its XML has no document root"),
+            Self::UnclosedElement => write!(f, "its XML ended with an unclosed element"),
+            Self::TextOutsideRoot => write!(f, "its XML carries text outside the document root"),
+            Self::CDataOutsideRoot => write!(f, "its XML carries CDATA outside the document root"),
+            Self::EntityOutsideRoot => {
+                write!(
+                    f,
+                    "its XML carries an entity reference outside the document root"
+                )
+            }
+            Self::Doctype => write!(f, "it declares a document type definition"),
+            Self::UnresolvedEntity => {
+                write!(f, "it references an entity that only a DTD could resolve")
+            }
+            Self::TooDeep { limit } => {
+                write!(f, "its XML nests elements deeper than {limit} levels")
+            }
+        }
+    }
+}
+
+/// Whether a general entity reference resolves without a DTD: a character
+/// reference or one of XML's five predefined entities.
+pub(super) fn resolves_without_a_dtd(reference: &str) -> bool {
+    // Let quick-xml validate the whole reference, including the numeric
+    // character's syntax and codepoint, rather than accepting every `#` prefix.
+    quick_xml::escape::unescape(&format!("&{reference};")).is_ok()
+}
+
+/// The checked streaming XML reader.
+pub(super) struct CheckedXml<'a> {
+    reader: NsReader<&'a [u8]>,
+    depth: usize,
+    root_seen: bool,
+    max_depth: Option<usize>,
+}
+
+impl<'a> CheckedXml<'a> {
+    pub(super) fn new(xml: &'a [u8], max_depth: Option<usize>) -> Self {
+        let xml = xml.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(xml);
+        let mut reader = NsReader::from_reader(xml);
+        reader.config_mut().enable_all_checks(true);
+        Self {
+            reader,
+            depth: 0,
+            root_seen: false,
+            max_depth,
+        }
+    }
+
+    /// The current open-element depth (0 before the root and after it closes).
+    pub(super) fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub(super) fn next_event(&mut self) -> Result<Option<XmlEvent<'a>>, XmlError> {
+        loop {
+            let (ns, event) = self
+                .reader
+                .read_resolved_event()
+                .map_err(|err| XmlError::Malformed(err.to_string()))?;
+            match event {
+                Event::Start(element) => {
+                    if self.depth == 0 {
+                        if self.root_seen {
+                            return Err(XmlError::MultipleRoots);
+                        }
+                        self.root_seen = true;
+                    }
+                    self.depth += 1;
+                    if let Some(limit) = self.max_depth
+                        && self.depth > limit
+                    {
+                        return Err(XmlError::TooDeep { limit });
+                    }
+                    let namespace = classify_namespace(ns);
+                    return Ok(Some(XmlEvent::Start(XmlElement {
+                        ns: namespace,
+                        start: element,
+                    })));
+                }
+                Event::Empty(element) => {
+                    if self.depth == 0 {
+                        if self.root_seen {
+                            return Err(XmlError::MultipleRoots);
+                        }
+                        self.root_seen = true;
+                    }
+                    if let Some(limit) = self.max_depth
+                        && self.depth.saturating_add(1) > limit
+                    {
+                        return Err(XmlError::TooDeep { limit });
+                    }
+                    let namespace = classify_namespace(ns);
+                    return Ok(Some(XmlEvent::Empty(XmlElement {
+                        ns: namespace,
+                        start: element,
+                    })));
+                }
+                Event::End(element) => {
+                    self.depth = self.depth.saturating_sub(1);
+                    let namespace = classify_namespace(ns);
+                    return Ok(Some(XmlEvent::End(XmlEnd {
+                        ns: namespace,
+                        end: element,
+                    })));
+                }
+                Event::Text(text) => {
+                    let text = text.xml_content(XmlVersion::Implicit1_0);
+                    if self.depth == 0 {
+                        if text
+                            .bytes()
+                            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+                        {
+                            continue;
+                        }
+                        return Err(XmlError::TextOutsideRoot);
+                    }
+                    return Ok(Some(XmlEvent::Text(text)));
+                }
+                Event::CData(data) => {
+                    if self.depth == 0 {
+                        return Err(XmlError::CDataOutsideRoot);
+                    }
+                    return Ok(Some(XmlEvent::Text(
+                        data.xml_content(XmlVersion::Implicit1_0),
+                    )));
+                }
+                Event::GeneralRef(reference) => {
+                    let raw = reference.as_ref();
+                    if self.depth == 0 {
+                        return Err(XmlError::EntityOutsideRoot);
+                    }
+                    if !resolves_without_a_dtd(raw) {
+                        return Err(XmlError::UnresolvedEntity);
+                    }
+                    let raw_ref = format!("&{raw};");
+                    let resolved = quick_xml::escape::unescape(&raw_ref)
+                        .map_err(|err| XmlError::Malformed(err.to_string()))?;
+                    return Ok(Some(XmlEvent::Text(Cow::Owned(resolved.into_owned()))));
+                }
+                Event::DocType(_) => return Err(XmlError::Doctype),
+                Event::Comment(_) | Event::PI(_) | Event::Decl(_) => continue,
+                Event::Eof => {
+                    if self.depth != 0 {
+                        return Err(XmlError::UnclosedElement);
+                    }
+                    if !self.root_seen {
+                        return Err(XmlError::MissingRoot);
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}

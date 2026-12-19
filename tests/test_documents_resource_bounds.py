@@ -92,6 +92,7 @@ from documents import (
     _odf_bytes,
     _odf_content,
     generate_docx_blocks,
+    generate_docx_images_scaled,
     generate_docx_shared_leaves,
     generate_html_nodes,
     generate_html_shared_leaves,
@@ -2360,3 +2361,118 @@ class TestReprStaysBounded:
         for obj in (long_pptx, long_pptx.slides[0], long_paragraph):
             rendered = repr(obj)
             assert sys.getsizeof(rendered) < 20_000, (type(obj).__name__, sys.getsizeof(rendered))
+
+
+# --- document_images include_bytes peak vs retained memory -------------------
+
+_DOCUMENT_IMAGES_COUNT = 16
+_DOCUMENT_IMAGES_PAYLOAD_BYTES = 1536 * 1024
+_DOCUMENT_IMAGES_TOTAL_BYTES = _DOCUMENT_IMAGES_COUNT * _DOCUMENT_IMAGES_PAYLOAD_BYTES
+_DOCUMENT_IMAGES_TOTAL_KIB = _DOCUMENT_IMAGES_TOTAL_BYTES // 1024
+
+# Incremental VmHWM/VmRSS growth around one OOXML path call. With
+# include_bytes=True the unique payloads are retained by the shared result;
+# with include_bytes=False only one per-source scratch buffer is live at a
+# time. The gap between the two modes is therefore roughly the retained
+# payload total (24 MiB), far above the conservative 8 MiB bound.
+_DOCUMENT_IMAGES_MEMORY_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+
+from tors_documents import document_images
+
+mode, path, count = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+def _rss_kib():
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+before_peak, _ = _peak_kib()
+before_rss = _rss_kib()
+result = document_images(path, include_bytes=(mode == "with"))
+after_peak, source = _peak_kib()
+after_rss = _rss_kib()
+assert len(result.images) == count, len(result.images)
+for image in result.images:
+    if mode == "with":
+        assert image.data is not None and len(image.data) == image.size_bytes
+    else:
+        assert image.data is None
+print(
+    f"mode={mode} count={len(result.images)} "
+    f"peak_growth={after_peak - before_peak} "
+    f"rss_growth={after_rss - before_rss} source={source}"
+)
+"""
+)
+
+
+def _document_images_memory_report(
+    report: str, mode: str
+) -> tuple[int, int, str]:
+    found = re.search(
+        rf"^mode={mode} count=(\d+) peak_growth=(-?\d+) rss_growth=(-?\d+) source=(\w+)$",
+        report,
+        re.M,
+    )
+    assert found, f"the document_images {mode} probe did not report its outcome:\n{report}"
+    return int(found.group(2)), int(found.group(3)), found.group(4)
+
+
+class TestDocumentImagesMemoryBounds:
+    def test_document_images_include_bytes_peak_and_retained_bounds(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "images.docx"
+        path.write_bytes(
+            generate_docx_images_scaled(
+                _DOCUMENT_IMAGES_COUNT,
+                _DOCUMENT_IMAGES_PAYLOAD_BYTES,
+                compression=zipfile.ZIP_STORED,
+            )
+        )
+        reports: dict[str, str] = {}
+        for mode in ("with", "without"):
+            done = _run_subprocess(
+                _DOCUMENT_IMAGES_MEMORY_CHILD,
+                mode,
+                str(path),
+                str(_DOCUMENT_IMAGES_COUNT),
+                timeout=120.0,
+            )
+            report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+            assert done.returncode not in _KILLED_RCS, report
+            assert done.returncode == 0, report
+            reports[mode] = done.stdout
+
+        with_peak, with_rss, source = _document_images_memory_report(
+            reports["with"], "with"
+        )
+        without_peak, without_rss, _ = _document_images_memory_report(
+            reports["without"], "without"
+        )
+        peak_rss.skip_unmeasurable_peak(source)
+        reserve_kib = 8 * 1024
+        assert without_peak < reserve_kib, (
+            f"include_bytes=False peaked at +{without_peak} KiB for 24 MiB of unique "
+            f"payloads: the per-source scratch buffer must be bounded by one source"
+        )
+        assert with_peak - without_peak > reserve_kib, (
+            f"include_bytes=True peaked at +{with_peak} KiB vs +{without_peak} KiB "
+            "without bytes: the retained payloads are not reflected in the peak"
+        )
+        assert with_rss - without_rss > reserve_kib, (
+            f"include_bytes=True retained +{with_rss} KiB RSS vs +{without_rss} KiB "
+            "without bytes for a 24 MiB payload set"
+        )
+        assert with_rss > _DOCUMENT_IMAGES_TOTAL_KIB * 0.9, (
+            f"include_bytes=True retained only +{with_rss} KiB RSS for "
+            f"{_DOCUMENT_IMAGES_TOTAL_BYTES} bytes of image payloads"
+        )

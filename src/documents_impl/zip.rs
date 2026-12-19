@@ -578,3 +578,40 @@ fn build_stored_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_le_bytes()); // comment len
     out
 }
+
+/// Strip any leading path separators (either slash direction) from a ZIP
+/// member path.
+pub(super) fn trim_leading_path_separators(mut name: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = name.split_first() {
+        if *first == b'/' || *first == b'\\' {
+            name = rest;
+        } else {
+            break;
+        }
+    }
+    name
+}
+
+/// Whether `name` is exactly `wanted`, comparing ASCII case-insensitively with
+/// `\` read as `/`. `wanted` is lowercased ASCII.
+pub(super) fn path_equals(name: &[u8], wanted: &[u8]) -> bool {
+    name.len() == wanted.len() && path_segment_matches(name, wanted)
+}
+
+/// Whether `name` opens with `prefix`, under the same comparison.
+pub(super) fn path_starts_with(name: &[u8], prefix: &[u8]) -> bool {
+    name.len() >= prefix.len() && path_segment_matches(&name[..prefix.len()], prefix)
+}
+
+/// Byte-wise comparison of two equal-length path prefixes: ASCII case folded,
+/// with `\` and `/` the same separator.
+pub(super) fn path_segment_matches(name: &[u8], wanted: &[u8]) -> bool {
+    name.iter().zip(wanted).all(|(&byte, &wanted)| {
+        let folded = if byte == b'\\' {
+            b'/'
+        } else {
+            byte.to_ascii_lowercase()
+        };
+        folded == wanted
+    })
+}

@@ -319,7 +319,8 @@ When reporting, include:
   (`src/documents_impl/odf.rs`), and parses WebVTT/SRT transcripts in its own
   native transcript parser (`src/documents_impl/vtt.rs`), so parser-level
   memory safety, hangs, and crashes are in scope on every entry point
-  (`sniff`, `to_markdown`/`to_text`, `document_structure`, the PDF-only calls,
+  (`sniff`, `to_markdown`/`to_text`, `document_structure`, `document_images`,
+  the PDF-only calls,
   and `page_geometry`/`page_layout`/`page_tables`/`page_images`/
   `page_text_chars`, by `path=` or `data=`). The resource-ceiling
   threat model is part of this surface: the explicit `max_bytes=` pre-read bound
@@ -349,6 +350,26 @@ When reporting, include:
   eager inflate-and-hold, not every read. A
   bypass, degradation, or regression of those caps is a security finding
   here, not just a bug.
+  `document_images` (`src/documents_impl/images.rs`, with the OOXML/HTML
+  placement walkers) never opens unreferenced archive entries and gates every
+  selected part through the hardened seekable/memory ZIP readers (local-header
+  match, method/encryption flags, per-part caps, inflate-ratio guard, streaming
+  CRC-32, and a 512 MiB cumulative backstop), parses `.rels`/placement XML
+  with a checked single-root DTD/entity-refusing driver at depth 100, and
+  never fetches `TargetMode="External"` relationships, `http(s)` URLs, or
+  local paths. Its header-only image probing never decodes pixels or allocates
+  from declared dimensions; PNG `pHYs`/JPEG APP0 `JFIF\0` DPI and raster
+  dimensions come from bounded header scans (1 MiB cap) behind the BMP
+  signed-height, VP8 keyframe/chunk-length and 14-bit dimension, and ICO
+  directory-length guards. Returned bytes are raw,
+  unsanitized document payloads: an `image/svg+xml` payload can carry active
+  script/XSS vectors if rendered unsanitized in a browser or webview. All text
+  metadata (`source_path`, `location`, `section_label`, `heading`, `alt_text`,
+  `caption`) is untrusted input and must not be joined onto filesystem paths
+  without containment checks, injected into HTML, or treated as trusted model
+  instructions. No EXIF orientation or downstream pixel cap is enforced, so a
+  tiny compressed PNG can legally declare enormous pixel dimensions; renderers
+  and vision pipelines must apply their own overflow-safe pixel cap.
   The ODF structure reader runs the same container audit over the ODF
   package before extracting anything, then reads only `content.xml`
   (128 MiB cap) and the optional `META-INF/manifest.xml` (2 MiB cap); it

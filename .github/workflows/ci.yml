@@ -137,19 +137,20 @@ jobs:
         # 17.0.0 (`=0.1.25` in tors-wasm/Cargo.lock, the version the root,
         # documents, and fuzz locks resolve) — while every host-, Python-, regex-,
         # and document-bound crate stays forbidden. `cfb`/`crc32fast` (the .msg
-        # engine's container and CRC crates) and `ryu-js` (the `full`-only RFC
-        # 8785 number formatter) are on both lists as feature-edge tripwires:
-        # finding one here means the gating that keeps this surface WASM-safe
-        # and small has widened behind it.
+        # engine's container and CRC crates), `legible`/`url`/`data-url`/
+        # `imagesize` (the documents HTML/data-URL/image helpers), and `ryu-js`
+        # (the `full`-only RFC 8785 number formatter) are on both lists as
+        # feature-edge tripwires: finding one here means the gating that keeps
+        # this surface WASM-safe and small has widened behind it.
         run: |
           set -e
           tree=$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none)
-          if grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) " <<<"$tree"; then
+          if grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|data-url|imagesize|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) " <<<"$tree"; then
             echo "::error::the lean redaction,utf16 library graph contains a forbidden crate"
             exit 1
           fi
           wasm_tree=$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none)
-          if grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) " <<<"$wasm_tree"; then
+          if grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|data-url|imagesize|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) " <<<"$wasm_tree"; then
             echo "::error::the tors-wasm normal graph contains a forbidden crate"
             exit 1
           fi
@@ -663,7 +664,7 @@ jobs:
     runs-on: ubuntu-latest
     # Cold nightly toolchain rollovers rebuild both fuzz profiles: the default
     # debug-assertion build (~15m) and documents_nonpdf's `-O` release build
-    # (~14m), plus 65 targets x 15s (~17m) plus cache save (~2m), about 48m in
+    # (~14m), plus 67 targets x 15s (~17m) plus cache save (~2m), about 48m in
     # total. 30m cut off Post Cache cargo and prevented main from populating
     # the new nightly cache; 45m sat on the cold-run edge and timed out, so the
     # ceiling leaves headroom for a cold run while warm-cache runs still take
@@ -740,10 +741,13 @@ jobs:
         # traps framed for the target (see the Makefile's FUZZ_TARGETS note).
         # html_links and html_main_content carry the zero-DOM link extractor's
         # bounds/URL invariants and the main-content preflight/title parity.
+        # documents_images_ooxml and documents_images_html drive the bounded
+        # OOXML/HTML embedded-image extractor with explicit formats only and
+        # curated DOCX/PPTX/XLSX and HTML seed corpora (the Makefile's note).
         working-directory: fuzz
         run: |
           set -e
-          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg documents_vtt strip_html_tags compiled_regex jcs fuzzy_align_tokens chunk_markdown page_furniture html_links html_main_content; do
+          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg documents_vtt strip_html_tags compiled_regex jcs fuzzy_align_tokens chunk_markdown page_furniture html_links html_main_content documents_images_ooxml documents_images_html; do
             echo "=== $t ==="
             mkdir -p "corpus/$t"
             seeds=()

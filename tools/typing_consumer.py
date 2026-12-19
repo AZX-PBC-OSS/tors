@@ -946,6 +946,77 @@ elif isinstance(structure_payload, tors.documents.VttStructure):
 else:
     assert isinstance(structure_payload, tors.documents.HtmlStructure)
 
+# document_images: sync and async calls, every property, and the closed
+# Literal format set.
+images_result: tors.documents.DocumentImagesResult = tors.documents.document_images(
+    data=page,
+    include_bytes=True,
+    max_bytes=None,
+    max_images=16,
+    max_image_bytes=1024,
+    max_total_bytes=4096,
+)
+images_without_bytes: tors.documents.DocumentImagesResult = (
+    tors.documents.document_images(
+        path=None, data=page, format="html", include_bytes=False
+    )
+)
+images_format: Literal["docx", "xlsx", "pptx", "html"] = images_result.format
+images_entries: list[tors.documents.DocumentImage] = images_result.images
+images_truncated: bool = images_result.entries_truncated
+images_bytes_truncated: bool = images_result.bytes_truncated
+images_text_truncated: bool = images_result.text_truncated
+images_skipped: int = images_result.skipped_oversized
+images_unreadable: list[str] = images_result.unreadable_parts
+for image in images_entries:
+    image_index: int = image.index
+    image_media_type: str = image.media_type
+    image_format: str | None = image.format
+    image_width: int | None = image.width_px
+    image_height: int | None = image.height_px
+    image_dpi: int | None = image.dpi
+    image_size: int = image.size_bytes
+    image_sha256: str = image.sha256
+    image_source_path: str | None = image.source_path
+    image_location: str | None = image.location
+    image_section: int = image.section
+    image_section_label: str | None = image.section_label
+    image_heading: str | None = image.heading
+    image_alt_text: str | None = image.alt_text
+    image_caption: str | None = image.caption
+    image_data: bytes | None = image.data
+    assert image_index >= 0 and image_size >= 0 and image_section >= 0
+    assert image_media_type and len(image_sha256) == 64
+    assert image_format is None or isinstance(image_format, str)
+    assert image_width is None or image_width > 0
+    assert image_height is None or image_height > 0
+    assert image_dpi is None or image_dpi > 0
+    assert image_source_path is None or isinstance(image_source_path, str)
+    assert image_location is None or isinstance(image_location, str)
+    assert image_section_label is None or isinstance(image_section_label, str)
+    assert image_heading is None or isinstance(image_heading, str)
+    assert image_alt_text is None or isinstance(image_alt_text, str)
+    assert image_caption is None or isinstance(image_caption, str)
+    assert image_data is None or isinstance(image_data, bytes)
+assert not images_truncated and not images_bytes_truncated and not images_text_truncated
+assert images_skipped >= 0 and images_unreadable == []
+match images_format:
+    case "docx" | "xlsx" | "pptx" | "html":
+        pass
+    case _:
+        assert_never(images_format)
+assert images_without_bytes.format == images_format
+
+
+async def _consume_document_images_aio() -> tors.documents.DocumentImagesResult:
+    return await tors.documents.aio.document_images(
+        data=page, include_bytes=False, max_images=1
+    )
+
+
+aio_images = asyncio.run(_consume_document_images_aio())
+assert aio_images.format == images_format
+
 
 async def _consume_aio() -> None:
     aio_fmt, aio_markdown = await tors.documents.aio.to_markdown(
@@ -1987,3 +2058,9 @@ if TYPE_CHECKING:
     # `html_extract`'s `main_content=` is a strict bool on both lanes.
     _ = tors.documents.html_extract(data=page, main_content="yes")  # pyright: ignore[reportArgumentType]
     _ = tors.documents.aio.html_extract(data=page, main_content=1)  # pyright: ignore[reportArgumentType]
+
+    # `document_images`' `include_bytes=` is a strict bool and its numeric
+    # limits are ints or None on both lanes.
+    _ = tors.documents.document_images(data=page, include_bytes="yes")  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.document_images(data=page, max_images="5")  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.aio.document_images(data=page, max_total_bytes="5")  # pyright: ignore[reportArgumentType]

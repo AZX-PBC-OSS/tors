@@ -12849,7 +12849,10 @@ transcripts, and HTML, converted
 to GitHub-Flavored Markdown or plain text, with native work GIL-released on every call,
 the same discipline as every function above. Beyond conversion, the [`document_structure`](#torsdocumentsdocument_structure)
 probe serves the office/ODF/html/msg/transcript families' parse trees: the structure surface for
-docx/xlsx/pptx/odt/ods/odp/html/msg/vtt/srt; PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
+docx/xlsx/pptx/odt/ods/odp/html/msg/vtt/srt; [`document_images`](#torsdocumentsdocument_images)
+extracts bounded per-placement embedded images from XML OOXML packages and
+inline HTML `data:image/*` elements (PDF image handles and bytes are
+[`page_images`](#torsdocumentspage_images)); PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
 its per-page content surfaces are
 [`pdf_page_markdown`](#torsdocumentspdf_page_markdown),
 [`pdf_page_text`](#torsdocumentspdf_page_text),
@@ -12920,8 +12923,9 @@ copy starved the same ping for ~78 ms); the whole native pass (file read when
 strip) runs inside `py.detach` — the capability-probing surfaces
 (`page_geometry`, `page_layout`, `page_tables`, `page_images`,
 `page_text_chars`, `document_structure`) split it into two, the pre-read
-probe and the authoritative read, never holding the GIL for either — and
-exceptions are constructed after
+probe and the authoritative read, never holding the GIL for either;
+`document_images` keeps its probe and authoritative read in one detached
+pass, and exceptions are constructed after
 the GIL is reacquired; nothing raises from inside the detached region. The
 hazard this removes is concrete: the official pdf_oxide pyo3 wheel
 measures as GIL-held per call (worst heartbeat gap 23.6ms on a 9-page
@@ -15360,7 +15364,8 @@ needs certainty about the paint count must compare `len(images)` with the
 render's. Identity: `(page_index, paint_order)` pairs with `page_layout`'s
 `images`: the two surfaces are separate opens, so a changed file between the
 calls breaks the pairing. Office rows carry `images: []` with `format`
-provenance (a DOCX's images are real and are not served).
+provenance (embedded-image placements for XML OOXML come from
+[`document_images`](#torsdocumentsdocument_images)).
 
 ```python
 import sys
@@ -16791,6 +16796,112 @@ preserved). `VttCue` and `VttStructure` are frozen read-only native classes;
 a retained `VttCue` does not keep its parent structure or sibling cues
 alive.
 
+## `tors.documents.document_images`
+
+```python
+def document_images(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    format: Format | str | None = None,
+    include_bytes: bool = True,
+    max_bytes: int | None = None,
+    max_images: int | None = None,
+    max_image_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+) -> DocumentImagesResult: ...
+```
+
+The bounded, relationship-driven, per-placement embedded-image extractor for
+XML OOXML packages (`docx`/`docm`/`dotx`/`dotm`, `pptx`/`pptm`/`ppsx`/`ppsm`/
+`potx`/`potm`, `xlsx`/`xlsm`/`xltx`/`xltm`) and inline HTML `data:image/*`
+elements (`<img src>`, `<input type="image" src>`, and SVG `<image href\|xlink:href>`).
+All options after `path` are strictly keyword-only. There is no `backend=`,
+`password=`, `pages=`, `decode=`, `elements=`, or `schemes=` parameter.
+
+Each returned [`DocumentImage`](#torsdocumentsdocumentimage) is one placement
+in deterministic reading or presentation order with verified raw bytes
+(optional), SHA-256, header-probed dimensions and isotropic DPI, provenance
+(`source_path`, `location`, `section`, `section_label`, `heading`), and
+explicit accessibility/caption metadata (`alt_text`, `caption`). Repeated
+placements of one underlying source stay distinct entries sharing one decoded/
+inflated payload; `.data` returns a fresh copy-on-access `bytes`.
+
+`include_bytes=False` performs the same bounded verification, CRC checking,
+header/DPI probing, and SHA-256 hashing into a per-source scratch buffer that
+is dropped after metadata construction: every metadata field, counter, flag,
+and diagnostic is identical, `data` is `None`, and zero Python image `bytes`
+are allocated. This is bounded verification/hashing, not zero-work header-only
+scanning.
+
+`max_images` defaults to 256 (clamped to 10,000) and counts admitted
+placements; `max_image_bytes` defaults to 16 MiB (clamped to 128 MiB) and
+`max_total_bytes` to 64 MiB (clamped to 512 MiB), both keyed by the normalized
+OPC member path (or exact tokenizer-decoded HTML `data:` URL). Repeated
+placements of one logo share one source and charge `max_total_bytes` once, so
+`sum(image.size_bytes)` can exceed `max_total_bytes` while native retained
+payload remains bounded by it. An explicit `max_bytes` binds before the
+authoritative read (OOXML path default 512 MiB, HTML path default 32 MiB;
+caller-held `data=` is scanned as supplied).
+
+Refused formats fail closed with `ValueError` before whole-file reads: PDF
+(use [`page_images`](#torsdocumentspage_images)), XLSB, ODF, legacy
+OLE2/encrypted CFB, MSG, RTF, EPUB, CSV/TSV, VTT/SRT, unknown, and interleaved
+OPC ZIP.
+A supported document with zero in-scope placements succeeds with
+`images=[]`. OOXML v1 covers DOCX main-body placements (not headers, footers,
+footnotes, endnotes, or comments), PPTX slides (not layouts, masters, or
+notes), and XLSX worksheet drawings (not legacy VML or rich-value cell
+images). External URLs and unreferenced orphan media are never fetched or
+emitted; v1 excludes HTML `<object data>`, CSS `url(...)`, `srcset`,
+`<video poster>`, `<embed>`, and `<link>`.
+
+Returned bytes are raw, unsanitized document payloads (SVG can carry active
+script/XSS when rendered unsanitized); all text provenance fields are
+untrusted input; header probing never decodes pixels or allocates from
+declared dimensions, but dimensions are encoded intrinsic dimensions without
+EXIF rotation or a pixel cap, so downstream renderers must apply their own
+overflow-safe pixel cap. There is no network or secondary filesystem access.
+
+**Async**: `await tors.documents.aio.document_images(...)` runs this under
+`asyncio.to_thread`; task cancellation detaches the await without interrupting
+in-flight native work on the executor thread.
+
+## `tors.documents.DocumentImage`
+
+The frozen native placement view. Attributes: `index: int` (0-based ordinal),
+`media_type: str` (canonical lowercase MIME essence),
+`format: str | None` (`"png"`, `"jpeg"`, `"gif"`, `"webp"`, `"bmp"`,
+`"tiff"`, `"ico"`, `"svg"`, `"emf"`, `"wmf"`, or `None`),
+`width_px`/`height_px: int | None` (encoded intrinsic dimensions from
+header-only probing), `dpi: int | None` (exact isotropic declared DPI from
+PNG `pHYs` or JPEG APP0 `JFIF\0`), `size_bytes: int` (verified
+inflated/decoded count), `sha256: str` (lowercase 64-character hex),
+`source_path: str | None` (normalized OPC archive member path, `None` for
+HTML), `location: str | None` (substrate-honest placement anchor:
+`<part>#<rId>` for DOCX/PPTX, A1 `from` cell or `None` for XLSX, and
+`img[N]`/`input[N]`/`svg-image[N]` for HTML), `section: int` (logical
+provenance ordinal: `0` before the first non-empty heading and `1..N` for
+non-empty headings on DOCX/HTML (not a DOCX `sectPr` index); 0-based slide
+or worksheet index `0..N-1` on PPTX/XLSX), `section_label: str |
+None` (structural slide/worksheet name), `heading: str | None`,
+`alt_text: str | None`, `caption: str | None`, and `data: bytes | None` (fresh
+immutable copy per access when `include_bytes=True`). `==` is structural over
+all fields including raw bytes; `repr` never prints raw image bytes and
+bounds string previews to 120 codepoints.
+
+## `tors.documents.DocumentImagesResult`
+
+The frozen native `document_images` report; `==` is structural. Attributes:
+`format: Literal["docx", "xlsx", "pptx", "html"]`, `images:
+list[DocumentImage]` (fresh list on each access), `entries_truncated: bool`,
+`bytes_truncated: bool`, `text_truncated: bool`, `skipped_oversized: int`
+(placements whose unique source exceeded `max_image_bytes`; per-image oversize
+alone sets neither truncation flag), and `unreadable_parts: list[str]`
+(bounded recoverable diagnostics, capped at 100 entries and 32,768 scalars per
+string, fresh list on each access). `repr` previews at most three images and
+three diagnostics with `… N more`.
+
 ## `tors.documents.PageGeometry`
 
 One `page_geometry` entry: a unit's declared render box, in points. The
@@ -17037,16 +17148,16 @@ never disagree.
 
 ## `tors.documents.aio`
 
-The awaitable spellings of the twenty-four input-scaling functions
+The awaitable spellings of the twenty-five input-scaling functions
 (`to_markdown`, `to_text`, `sniff`, `has_macros`, `html_extract`,
 `html_title`, `html_links`, `pdf_classify`, `pdf_extract`, `pdf_form_fields`,
 `pdf_outlines`, `pdf_page_count`, `pdf_page_labels`, `pdf_page_markdown`,
 `pdf_page_text`, `pdf_security`, `pdf_link_uris`, `page_geometry`,
 `page_layout`, `page_tables`, `page_images`, `page_text_chars`,
-`document_structure`, `detect_page_furniture`), each an unconditional
+`document_structure`, `document_images`, `detect_page_furniture`), each an unconditional
 `asyncio.to_thread` dispatch, signatures identical to the sync spellings
 (`sniff` takes `data` positionally and `sniff(path=...)` for files;
-`detect_page_furniture` takes `pages` positionally; the other twenty-two take
+`detect_page_furniture` takes `pages` positionally; the other twenty-three take
 `path` positionally with `data=` for bytes; pinned by the suite).
 The native WebVTT/SRT transcript surface (`Format.VTT`, `Format.SRT`,
 `VttStructure`, `VttCue`) is served by the same wrapped `document_structure`,
