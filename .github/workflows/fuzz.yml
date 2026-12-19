@@ -26,8 +26,10 @@ env:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
-    # Cold nightly rebuild (~14m) plus 65 targets x 30s (~33m with startup
-    # overhead) plus cache save and optional artifact upload.
+    # Cold nightly rebuild builds both fuzz profiles (~15m default
+    # debug-assertion plus ~14m for documents_nonpdf's `-O` release build) plus
+    # 65 targets x 30s (~33m with startup overhead) plus cache save and
+    # optional artifact upload.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -159,7 +159,9 @@ with `cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<crash-file>`.
 `-O` flag because `office_oxide 0.1.17` has an unchecked depth decrement in
 `pptx::slide::skip_to_end_of` that panics on malformed slide XML under
 cargo-fuzz's default debug-assertion build; pass `-O` when invoking that
-target directly too (`cargo +nightly fuzz run -O documents_nonpdf ...`).
+target directly too (`cargo +nightly fuzz run -O documents_nonpdf ...`). The
+first run builds that profile for the dependency graph and later runs reuse
+it; the CI fuzz jobs cache both profiles.
 
 ## Commit style
 
