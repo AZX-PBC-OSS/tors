@@ -163,6 +163,8 @@ def test_fuzz_loops_run_the_same_targets_and_supply_curated_seeds(
         "page_furniture",
         "html_links",
         "html_main_content",
+        "documents_images_ooxml",
+        "documents_images_html",
     )
     for target in seeded_targets:
         seeds = tmp_path / "fuzz/seeds" / target

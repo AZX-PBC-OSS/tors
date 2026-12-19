@@ -283,8 +283,8 @@ test: dev
 
 # Run the criterion suite (CI only compiles it, with --no-run).
 # `full` covers the base benches and `documents` adds the document-engine
-# benches (`page_furniture`, `documents_vtt`, `html`), so both features are
-# required to compile the whole bench set.
+# benches (`page_furniture`, `documents_vtt`, `documents_images`, `html`), so
+# both features are required to compile the whole bench set.
 bench:
 	cargo bench --locked --no-default-features --features full,documents
 
@@ -506,7 +506,18 @@ gen-html-table:
 # every preflight ceiling failing closed. Curated seeds under
 # fuzz/seeds/html_links/ and fuzz/seeds/html_main_content/ replay ordinary
 # HTML pages covering those shapes.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg documents_vtt strip_html_tags compiled_regex jcs fuzzy_align_tokens chunk_markdown page_furniture html_links html_main_content
+#
+# documents_images_ooxml and documents_images_html joined with the bounded
+# OOXML/HTML embedded-image extractor: explicit-format calls only (never
+# format=None, keeping upstream pdf_oxide unreachable), tight placement/
+# per-source/total caps in both include_bytes modes, determinism, sequential
+# indices, independent sha256 oracle checks, metadata parity, and HTML
+# image/* media types. Curated seeds under
+# fuzz/seeds/documents_images_ooxml/ and fuzz/seeds/documents_images_html/
+# carry minimal DOCX/PPTX/XLSX packages with all seven raster plus three
+# vector image formats, WPT data: URLs, quoted HTML attributes, and truncated
+# header fixtures.
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg documents_vtt strip_html_tags compiled_regex jcs fuzzy_align_tokens chunk_markdown page_furniture html_links html_main_content documents_images_ooxml documents_images_html
 
 # Every fuzz run reads the target's gitignored writable corpus dir first
 # (libFuzzer writes newly discovered units only there) and, when the target
