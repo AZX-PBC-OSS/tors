@@ -227,6 +227,13 @@ def test_fuzz_loops_run_the_same_targets_and_supply_curated_seeds(
             assert any(arg.endswith(f"seeds/{target}") for arg in call), (
                 f"{label} ran {target} without its curated seeds: {call}"
             )
+        # documents_nonpdf must keep the `-O` workaround for office_oxide
+        # 0.1.17's unchecked depth decrement under cargo-fuzz's default
+        # debug-assertion build, and no other target should inherit it.
+        for call in calls:
+            assert ("-O" in call) == (call[3] == "documents_nonpdf"), (
+                f"{label} fuzz call misapplied -O: {call}"
+            )
 
 
 def test_release_lock_sync_rewrites_both_npm_lockfile_versions(tmp_path: Path) -> None:

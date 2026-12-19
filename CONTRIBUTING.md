@@ -155,6 +155,11 @@ intentionally outside the Cargo workspace, so it never affects the main
 `cargo build`/`cargo test` at the repo root. A crash writes a repro case to
 `fuzz/artifacts/<target>/` (gitignored, local-only). Reproduce it directly
 with `cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<crash-file>`.
+`make fuzz-quick` and `make fuzz` run `documents_nonpdf` with cargo-fuzz's
+`-O` flag because `office_oxide 0.1.17` has an unchecked depth decrement in
+`pptx::slide::skip_to_end_of` that panics on malformed slide XML under
+cargo-fuzz's default debug-assertion build; pass `-O` when invoking that
+target directly too (`cargo +nightly fuzz run -O documents_nonpdf ...`).
 
 ## Commit style
 

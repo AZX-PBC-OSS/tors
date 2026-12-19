@@ -432,6 +432,16 @@ gen-html-table:
 # temporal and text-bound invariants through the real document_structure
 # path.
 #
+# documents_nonpdf runs under cargo-fuzz's `-O` (release profile) instead of
+# the default debug-assertion/overflow-check build: office_oxide 0.1.17's
+# pptx::slide::skip_to_end_of (src/pptx/slide.rs:978) decrements a u32 depth
+# for every End event without a nonzero guard, so malformed slide XML with a
+# mismatched closing tag underflows under -Cdebug-assertions and aborts via
+# libfuzzer-sys's panic hook before office_oxide's parse thread can return the
+# panic as an engine error. `-O` keeps ASan and every Rust `assert!` check
+# while dropping the debug-profile overflow checks; every other available
+# target keeps the default debug-assertion build.
+#
 # documents_msg joined with the .msg (OLE2/MAPI) container engine and its
 # MS-OXRTFCP decompressor: every container surface is driven with an explicit
 # format="msg" (never a sniffed answer, so pdf_oxide stays unreachable) and
@@ -506,14 +516,16 @@ fuzz-quick:
 	@for t in $(FUZZ_TARGETS); do \
 		echo "=== $$t (30s) ==="; \
 		$(FUZZ_CORPUS_INIT) \
-		cargo +nightly fuzz run $$t fuzz/corpus/$$t $$seeds -- -max_total_time=30 -close_fd_mask=3 || exit 1; \
+		set --; if [ "$$t" = documents_nonpdf ]; then set -- -O; fi; \
+		cargo +nightly fuzz run $$t fuzz/corpus/$$t $$seeds "$$@" -- -max_total_time=30 -close_fd_mask=3 || exit 1; \
 	done
 
 fuzz:
 	@for t in $(FUZZ_TARGETS); do \
 		echo "=== $$t ==="; \
 		$(FUZZ_CORPUS_INIT) \
-		cargo +nightly fuzz run $$t fuzz/corpus/$$t $$seeds || exit 1; \
+		set --; if [ "$$t" = documents_nonpdf ]; then set -- -O; fi; \
+		cargo +nightly fuzz run $$t fuzz/corpus/$$t $$seeds "$$@" || exit 1; \
 	done
 
 # Regenerate the deterministic document corpus (tests/corpus/): the five
