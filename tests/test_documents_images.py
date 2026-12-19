@@ -454,6 +454,22 @@ class TestArgumentValidation:
             documents.document_images(data=pdf, max_bytes=len(pdf) - 1)
         assert "page_images" not in str(raised.value)
 
+    def test_ooxml_path_default_input_ceiling(self, tmp_path: Path) -> None:
+        path = tmp_path / "sparse.docx"
+        ceiling = 512 * 1024 * 1024
+        with path.open("wb") as handle:
+            handle.truncate(ceiling + 1)
+
+        with pytest.raises(ValueError, match="document_images input ceiling") as raised:
+            documents.document_images(path, format="docx")
+        assert "512.0 MiB" in str(raised.value)
+
+        with path.open("wb") as handle:
+            handle.truncate(ceiling)
+        with pytest.raises(ValueError) as exact_fit:
+            documents.document_images(path, format="docx")
+        assert "document_images input ceiling" not in str(exact_fit.value)
+
     def test_limits_are_wired_to_the_core_budget_state_machine(self) -> None:
         raw = generate_docx_images()
         truncated = documents.document_images(data=raw, max_images=1)

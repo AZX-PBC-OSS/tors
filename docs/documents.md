@@ -1464,6 +1464,20 @@ completeness with `entries_truncated`, `bytes_truncated`, `text_truncated`,
 `skipped_oversized`, and `unreadable_parts` (bounded diagnostics, capped at
 100 entries and 32,768 scalars per string; never raw URLs or payload bytes).
 
+```python
+# the report's completeness verdict: read it before trusting the placements
+(result.entries_truncated, result.bytes_truncated, result.text_truncated)
+# (False, False, False)
+(result.skipped_oversized, result.unreadable_parts)
+# (0, [])
+```
+
+A tightened budget makes the flags speak: `max_image_bytes=32` skips every
+placement whose unique source exceeds 32 bytes (`skipped_oversized == 3` on
+the quickstart's document, `images == []`), and `max_total_bytes=50` stops
+extraction at the unique-source budget (`bytes_truncated` and
+`entries_truncated` both `True`).
+
 `include_bytes=False` is **not** zero-work header-only scanning: it performs
 the same bounded inflation/decoding, CRC verification, header/DPI probing, and
 SHA-256 hashing into a per-source scratch buffer that is dropped after
