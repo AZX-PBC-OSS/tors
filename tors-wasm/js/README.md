@@ -732,7 +732,24 @@ the caller's UTF-16 coordinates. `options.mode` defaults to
 overlap resolution is per stage across the staged splice (so cross-stage spans
 can overlap in input coordinates), while `false` runs an input-only, no-splice
 diagnostic scan over the raw and folded lanes separately (not necessarily a
-superset of resolved mode):
+superset of resolved mode).
+
+Within a stage, overlapping candidates are grouped by their provisional match
+union and ranked by highest `priority`, longest original span, earliest start,
+lowest rule index, and longest capture. Overlapping candidates merge into a
+fail-closed union except when every member is either a `context` rule with
+`redactTarget: "value"` and a non-empty value capture sharing the same value
+start, or a capture-targeting `kv` rule (`preserveKey: true` or `mask_capture`,
+excluding `drop`) sharing the exact same non-empty value capture and closing
+boundary, in which case the ranked winner preserves its frame and value extent.
+For same-value `context` alternatives, equal-priority rules sharing an anchor
+pick the longer match, while a higher-priority shorter alternative
+intentionally leaves any loser-only tail outside the edit. Any incompatible
+candidate joining the cluster reverts it to whole-union redaction. In a
+non-alternative cluster, a frame-preserving winner also falls back to
+whole-union redaction if the union expands past it or any non-empty losing
+candidate's redaction window lies outside its capture, except for an exact
+same-span full-match priority override against a non-empty capture.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";

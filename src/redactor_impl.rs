@@ -95,16 +95,35 @@
 //!
 //! # Fail-closed overlap resolution
 //!
-//! And overlapping survivors of one stage are grouped into a cluster whose
-//! union `[min(start)..max(end)]` is redacted whole, so no fragment of a
-//! partially-overlapping second secret is left in clear. The cluster's
-//! metadata (rule, label, replacement, and the `counts` entry) comes from
-//! its **winning** candidate, ranked by
-//! `(priority desc, original span length desc, original start asc, rule
-//! index asc)`. A `token` replacement digests the whole union slice, and
-//! a `mask_capture` replacement whose union grew past the winning
-//! candidate's own bounds masks the union whole rather than trusting a
-//! capture frame that no longer describes it.
+//! Overlapping survivors within one stage are grouped by their provisional
+//! match union `[min(start)..max(end)]`. The cluster's metadata (rule, label,
+//! replacement, and `counts` entry) comes from its **winning** candidate,
+//! ranked by `(priority desc, original span length desc, original start asc,
+//! rule index asc, capture length desc)`.
+//!
+//! Two narrow same-value cases resolve as alternative recognizers for one
+//! field and emit the winning candidate's own match geometry instead of the
+//! cluster union:
+//!
+//! - every candidate in the cluster is a `context` rule with
+//!   `redact_target = Value` and a non-empty value capture, and all share the
+//!   same value start (`cap.start`); or
+//! - every candidate in the cluster is a capture-targeting `kv` rule
+//!   (`preserve_key = true` or `mask_capture`, excluding `drop`) and all share
+//!   the exact same non-empty value capture and closing boundary (`cap` and
+//!   `end`).
+//!
+//! Membership still uses the provisional union while scanning, so any
+//! incompatible candidate that overlaps even a losing alternative's tail
+//! joins the cluster and forces the ordinary fail-closed union for the whole
+//! cluster. In every non-alternative cluster, the union `[min(start)..max(end)]`
+//! is redacted whole whenever the union expanded past the winning candidate,
+//! or whenever any losing candidate's redaction window falls outside the
+//! winner's capture (except an exact same-span full-match override against a
+//! non-empty capture). A `token` replacement digests the rendered window, and
+//! a `mask_capture` replacement whose union expanded or failed capture
+//! coverage masks the whole union rather than trusting a frame that no longer
+//! covers every secret in the cluster.
 //!
 //! `scrub_folded` runs that pipeline per stage: fold the stage input, detect
 //! over the folded text, and filter, resolve and splice, mapping each
@@ -1958,7 +1977,8 @@ pub enum Replace {
     Drop,
     /// Preserve the match's non-secret frame and replace only the captured
     /// value sub-span with `mask` (falling back to the whole union when a
-    /// fail-closed merge grew past the winning rule's bounds).
+    /// fail-closed merge grew past the winning rule's bounds or left a losing
+    /// candidate's redaction window uncovered).
     MaskCapture(String),
 }
 
@@ -2953,11 +2973,19 @@ struct InputSpan {
 }
 
 /// A resolved (disjoint) span plus the candidate that owns its metadata.
+///
+/// `capture_covers_cluster` permits a frame-preserving winner to render only
+/// `winner.cap` (checked alongside `!expanded` and `rule_targets_capture` in
+/// `render_window`): true for a singleton, a non-empty same-value alternative
+/// group, or an unexpanded cluster where every non-empty loser redaction window
+/// is covered by `winner.cap` (or is an exact same-span full-match override
+/// against a non-empty capture).
 #[derive(Clone, Copy, Debug)]
 struct Resolved {
     start: usize,
     end: usize,
     winner: Candidate,
+    capture_covers_cluster: bool,
 }
 
 /// Where a folded scan records what each stage replaced, in the input text's
@@ -3838,8 +3866,9 @@ impl CompiledRedactor {
     /// The unresolved fold report: the input folded ONCE, then both lanes
     /// scanned rule by rule with their own contained-candidate cursors. Each
     /// lane keeps its allowlist, validator, and containment verdicts, so an
-    /// overlapping candidate in the other lane survives instead of merging
-    /// into a fail-closed union the way the resolved report does.
+    /// overlapping candidate in the other lane survives instead of resolving
+    /// through the same-value alternative and fail-closed union rules the
+    /// resolved report applies.
     fn find_spans_folded_unresolved(
         &self,
         text: &str,
@@ -4185,7 +4214,7 @@ impl CompiledRedactor {
             }
             _ => Vec::new(),
         };
-        let mut covered = 0usize;
+        let mut covered: Option<Candidate> = None;
         let mut keep = |candidate: &Candidate| match self.filter(candidate, scan, text, &mut map) {
             Verdict::Keep => {
                 if walk == CandidateWalk::FirstSurvivor {
@@ -4195,11 +4224,42 @@ impl CompiledRedactor {
                 }
                 // Containment is a mapped-original question: a candidate an
                 // earlier survivor of this rule already covered is redundant.
+                // Check both ends because `AhoCorasick::find_overlapping_iter`
+                // (used by `Prefix` and `Context`) emits in ascending end order,
+                // so an inner pattern ending earlier (`e1 < e2`, `s2 < s1`) can
+                // reach the same match end before the enclosing match arrives.
                 let mapped = map(candidate);
-                if mapped.end <= covered {
-                    return Verdict::Drop;
+                if let Some(covering) = covered
+                    && mapped.start >= covering.start
+                    && mapped.end <= covering.end
+                {
+                    // A contained candidate is redundant only when its
+                    // redaction window is covered and it cannot change
+                    // alternative poisoning. Otherwise `resolve` still needs
+                    // it for capture coverage or to prevent a narrowed union.
+                    let capture_covered = match covering.cap {
+                        Some(cap) if rule_targets_capture(rule) => {
+                            candidate_window_covered(rule, &mapped, cap)
+                        }
+                        _ => true,
+                    };
+                    let can_form_alternatives = match &rule.kind {
+                        RuleKind::Context { .. } => rule.replace_capture,
+                        RuleKind::Kv(_) => rule_targets_capture(rule),
+                        _ => false,
+                    };
+                    let alternative_compatible = !can_form_alternatives
+                        || same_value_alternative(&mapped, &covering, &self.rules);
+                    if capture_covered && alternative_compatible {
+                        return Verdict::Drop;
+                    }
                 }
-                covered = mapped.end;
+                if covered.is_none_or(|current| {
+                    mapped.end > current.end
+                        || (mapped.end == current.end && mapped.start < current.start)
+                }) {
+                    covered = Some(mapped);
+                }
                 survivor(mapped)
             }
             verdict => verdict,
@@ -4842,21 +4902,45 @@ thread_local! {
     static TEMPLATE_RENDERED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Does `rule` preserve a frame around its capture when it owns an unexpanded
+/// span?
+fn rule_targets_capture(rule: &CompiledRule) -> bool {
+    match &rule.replace {
+        Replace::MaskCapture(_) => true,
+        // KV's Drop deliberately removes the whole pair; a context Drop
+        // still honours its independent value/full target.
+        Replace::Drop => rule.replace_capture && matches!(rule.kind, RuleKind::Context { .. }),
+        Replace::Literal(_) | Replace::Template(_) | Replace::Token(_) => rule.replace_capture,
+    }
+}
+
+/// The byte slice a single candidate asks to redact on its own.
+fn candidate_window(rule: &CompiledRule, candidate: &Candidate) -> (usize, usize) {
+    match candidate.cap {
+        Some(cap) if rule_targets_capture(rule) => cap,
+        _ => (candidate.start, candidate.end),
+    }
+}
+
+/// Is a candidate's non-empty redaction window contained in `cap`?
+fn candidate_window_covered(
+    rule: &CompiledRule,
+    candidate: &Candidate,
+    cap: (usize, usize),
+) -> bool {
+    let (start, end) = candidate_window(rule, candidate);
+    start >= end || (start >= cap.0 && end <= cap.1)
+}
+
 /// The source window a rule replaces, shared by rendering and the exact
 /// rendered-length calculation.
 fn render_window(rule: &CompiledRule, span: &Resolved) -> (usize, usize) {
     let winner = span.winner;
     let expanded = span.start != winner.start || span.end != winner.end;
     // Frame-preserving rules replace only their capture. A fail-closed merge
-    // beyond the winning candidate makes the whole union the window instead.
-    let targets_capture = !expanded
-        && match &rule.replace {
-            Replace::MaskCapture(_) => true,
-            // KV's Drop deliberately removes the whole pair; a context Drop
-            // still honours its independent value/full target.
-            Replace::Drop => rule.replace_capture && matches!(rule.kind, RuleKind::Context { .. }),
-            Replace::Literal(_) | Replace::Template(_) | Replace::Token(_) => rule.replace_capture,
-        };
+    // beyond the winning candidate, or an uncovered loser outside the winner's
+    // capture, makes the whole union the window instead.
+    let targets_capture = !expanded && span.capture_covers_cluster && rule_targets_capture(rule);
     match winner.cap {
         Some(cap) if targets_capture => cap,
         _ => (span.start, span.end),
@@ -5019,7 +5103,122 @@ fn order_by_key(keys: &[usize]) -> Vec<usize> {
     order
 }
 
-/// Group overlapping candidates within one stage into fail-closed unions.
+/// Are `a` and `b` mutually compatible same-value alternative recognizers?
+///
+/// Both clauses require a non-empty value capture and define disjoint
+/// equivalence keys:
+/// - `Context` with `redact_target="value"` (`replace_capture == true`) and a
+///   non-empty value capture sharing `cap.start` (alternative value grammars
+///   for the same field, including nested trigger phrases and folded
+///   leading-invisible alignments);
+/// - `Kv` with capture-targeting replacement (`preserve_key=true` or
+///   `MaskCapture`, excluding `Drop` and `preserve_key=false`) sharing the same
+///   non-empty value capture `cap` and closing boundary `end` (nested key
+///   suffixes or folded leading-invisible alignments with identical unquoted
+///   value and closing framing, zero tail-drop risk).
+fn same_value_alternative(a: &Candidate, b: &Candidate, rules: &[CompiledRule]) -> bool {
+    let rule_a = &rules[a.rule];
+    let rule_b = &rules[b.rule];
+    match (&rule_a.kind, &rule_b.kind) {
+        (RuleKind::Context { .. }, RuleKind::Context { .. })
+            if rule_a.replace_capture && rule_b.replace_capture =>
+        {
+            matches!((a.cap, b.cap), (Some((sa, ea)), Some((sb, eb))) if sa < ea && sb < eb && sa == sb)
+        }
+        (RuleKind::Kv(_), RuleKind::Kv(_))
+            if rule_targets_capture(rule_a) && rule_targets_capture(rule_b) =>
+        {
+            matches!(a.cap, Some((s, e)) if s < e) && a.cap == b.cap && a.end == b.end
+        }
+        _ => false,
+    }
+}
+
+/// For an unexpanded non-alternative cluster with a frame-preserving winner,
+/// verify that every non-empty candidate redaction window in `cluster` is
+/// covered by `winner.cap` (or is an exact same-span full-match priority
+/// override against a non-empty capture).
+fn cluster_capture_covers(
+    candidates: &[Candidate],
+    cluster: &[usize],
+    rules: &[CompiledRule],
+    winner: Candidate,
+) -> bool {
+    let winner_rule = &rules[winner.rule];
+    let Some((cap_start, cap_end)) = winner.cap.filter(|_| rule_targets_capture(winner_rule))
+    else {
+        return false;
+    };
+    if cluster.len() <= 1 || (cap_start == winner.start && cap_end == winner.end) {
+        return true;
+    }
+    for &idx in cluster {
+        let c = candidates[idx];
+        let c_rule = &rules[c.rule];
+        let covered = candidate_window_covered(c_rule, &c, (cap_start, cap_end))
+            || (!rule_targets_capture(c_rule)
+                && c.start == winner.start
+                && c.end == winner.end
+                && cap_start < cap_end);
+        if !covered {
+            return false;
+        }
+    }
+    true
+}
+
+/// Active overlap cluster tracked during `resolve`.
+struct ActiveCluster {
+    union_start: usize,
+    union_end: usize,
+    winner: Candidate,
+    cluster_lo: usize,
+    alternatives_only: bool,
+}
+
+fn emit_cluster(
+    cluster: ActiveCluster,
+    cluster_hi: usize,
+    candidates: &[Candidate],
+    order: &[usize],
+    rules: &[CompiledRule],
+) -> Resolved {
+    if cluster.alternatives_only {
+        debug_assert!(
+            cluster_hi - cluster.cluster_lo <= 1 || cluster.winner.cap.is_some_and(|(s, e)| s < e),
+            "multi-candidate same-value alternative cluster must have a non-empty winner capture",
+        );
+        return Resolved {
+            start: cluster.winner.start,
+            end: cluster.winner.end,
+            winner: cluster.winner,
+            capture_covers_cluster: true,
+        };
+    }
+    let expanded =
+        cluster.union_start != cluster.winner.start || cluster.union_end != cluster.winner.end;
+    let capture_covers_cluster = !expanded
+        && cluster_capture_covers(
+            candidates,
+            &order[cluster.cluster_lo..cluster_hi],
+            rules,
+            cluster.winner,
+        );
+    Resolved {
+        start: cluster.union_start,
+        end: cluster.union_end,
+        winner: cluster.winner,
+        capture_covers_cluster,
+    }
+}
+
+/// Group overlapping candidates within one stage into resolved disjoint spans.
+///
+/// Cluster membership always uses the provisional match union `[min(start),
+/// max(end))`. If every candidate in the cluster is a compatible same-value
+/// alternative, the ranked winner's own match geometry is emitted; otherwise
+/// the provisional match union is emitted with capture coverage verified before
+/// any frame-preserving render.
 fn resolve(candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolved> {
     // Start order only: the cluster below merges every equal-start and
     // overlapping candidate, and `beats` breaks ties fail-closed down to
@@ -5028,27 +5227,43 @@ fn resolve(candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolved> 
     let starts: Vec<usize> = candidates.iter().map(|c| c.start).collect();
     let order = order_by_key(&starts);
     let mut out: Vec<Resolved> = Vec::new();
-    let mut cluster: Option<(usize, usize, Candidate)> = None;
-    for index in order {
+    let mut cluster: Option<ActiveCluster> = None;
+    for (pos, &index) in order.iter().enumerate() {
         let candidate = candidates[index];
         match &mut cluster {
-            Some((start, end, winner)) if candidate.start < *end => {
-                *end = (*end).max(candidate.end);
-                *start = (*start).min(candidate.start);
-                if beats(&candidate, winner, rules) {
-                    *winner = candidate;
+            Some(active) if candidate.start < active.union_end => {
+                if active.alternatives_only {
+                    active.alternatives_only =
+                        same_value_alternative(&candidate, &active.winner, rules);
+                }
+                active.union_end = active.union_end.max(candidate.end);
+                active.union_start = active.union_start.min(candidate.start);
+                if beats(&candidate, &active.winner, rules) {
+                    active.winner = candidate;
                 }
             }
             _ => {
-                if let Some((start, end, winner)) = cluster.take() {
-                    out.push(Resolved { start, end, winner });
+                if let Some(finished) = cluster.take() {
+                    out.push(emit_cluster(finished, pos, &candidates, &order, rules));
                 }
-                cluster = Some((candidate.start, candidate.end, candidate));
+                cluster = Some(ActiveCluster {
+                    union_start: candidate.start,
+                    union_end: candidate.end,
+                    winner: candidate,
+                    cluster_lo: pos,
+                    alternatives_only: true,
+                });
             }
         }
     }
-    if let Some((start, end, winner)) = cluster {
-        out.push(Resolved { start, end, winner });
+    if let Some(finished) = cluster {
+        out.push(emit_cluster(
+            finished,
+            order.len(),
+            &candidates,
+            &order,
+            rules,
+        ));
     }
     out
 }
@@ -9906,6 +10121,1215 @@ mod tests {
         assert_eq!(scrub(&redactor, "abcdefghijklmno!"), "<mask>!");
         // unexpanded: the capture frame survives
         assert_eq!(scrub(&redactor, "abcdefghij!"), "abcdef<mask>!");
+    }
+
+    // --- same-value overlap resolution -------------------------------------
+
+    /// A `context` rule matching the JSON array value of `set-cookie` or
+    /// `x-api-key`. `peel` adds the trailing delimiter run (`non_ws_delim`)
+    /// that lets the lower-priority recognizer consume the closing brace.
+    fn json_array_context(name: &str, priority: i16, peel: bool) -> RuleSpec {
+        let mut segments = vec![
+            Seg::Literal {
+                value: " [\"".to_owned(),
+                case_insensitive: false,
+                capture: false,
+            },
+            Seg::Repeat {
+                item: Box::new(Seg::Run {
+                    charset: custom(
+                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=;/ _.-",
+                    ),
+                    min: 1,
+                    max: None,
+                    maximal: true,
+                    capture: false,
+                }),
+                min: 1,
+                max: 16,
+                sep: Some("\", \"".to_owned()),
+                capture: false,
+            },
+            Seg::Literal {
+                value: "\"]".to_owned(),
+                case_insensitive: false,
+                capture: false,
+            },
+        ];
+        if peel {
+            segments.push(Seg::Run {
+                charset: Charset::NonWsDelim,
+                min: 1,
+                max: Some(1),
+                maximal: true,
+                capture: false,
+            });
+        }
+        let mut spec = rule(
+            name,
+            RuleSpecKind::Context {
+                phrases: vec!["set-cookie\"".to_owned(), "x-api-key\"".to_owned()],
+                value_segments: segments,
+                sep_chars: ":".to_owned(),
+                max_sep_bytes: 1,
+                case_insensitive: true,
+                left: Boundary::Word,
+                right: Boundary::Word,
+                target: RedactTarget::Value,
+            },
+        );
+        spec.priority = priority;
+        spec.replace = Some(Replace::Literal(" \"***\"".to_owned()));
+        spec
+    }
+
+    #[test]
+    fn same_value_context_alternatives_preserve_json_frames() {
+        let text = r#"{"set-cookie": ["session=abc; Path=/"]}"#;
+        let nested = r#"{"headers": {"x-api-key": ["k1", "k2"]}, "status": 200}"#;
+        let specs = || {
+            vec![
+                json_array_context("full_array", 4, false),
+                json_array_context("prefix_peel", 3, true),
+            ]
+        };
+        let redactor = compile(specs());
+        assert_eq!(scrub(&redactor, text), r#"{"set-cookie": "***"}"#);
+        assert_eq!(
+            scrub(&redactor, nested),
+            r#"{"headers": {"x-api-key": "***"}, "status": 200}"#
+        );
+
+        let report = redactor.scrub_report(text).expect("scan runs");
+        assert_eq!(report.text, r#"{"set-cookie": "***"}"#);
+        assert_eq!(geometry(&report.spans), vec![(2, 38)]);
+        assert_eq!(report.spans[0].rule, "full_array");
+        assert_eq!(report.counts, vec![("full_array".to_owned(), 1)]);
+        assert_eq!(
+            geometry(&redactor.find_spans(nested, true).expect("scan runs")),
+            vec![(14, 38)]
+        );
+        for name in fold_impl::MODE_NAMES {
+            let mode = fold_impl::Mode::from_name(name).expect("a listed mode parses");
+            let fullstop = mode.folds_fullstop();
+            assert_eq!(
+                redactor
+                    .scrub_folded(text, mode, fullstop, None)
+                    .expect("folded scan runs"),
+                r#"{"set-cookie": "***"}"#,
+                "folded parity in {name}"
+            );
+            assert_eq!(
+                redactor
+                    .scrub_folded(nested, mode, fullstop, None)
+                    .expect("folded scan runs"),
+                r#"{"headers": {"x-api-key": "***"}, "status": 200}"#,
+                "nested folded parity in {name}"
+            );
+        }
+
+        let unresolved = redactor.find_spans(text, false).expect("scan runs");
+        let unresolved_nested = redactor.find_spans(nested, false).expect("scan runs");
+        assert_eq!(geometry(&unresolved_nested), vec![(14, 38), (14, 39)]);
+        assert_eq!(geometry(&unresolved), vec![(2, 38), (2, 39)]);
+        assert_eq!(
+            unresolved
+                .iter()
+                .map(|span| span.rule.as_str())
+                .collect::<Vec<_>>(),
+            vec!["full_array", "prefix_peel"]
+        );
+        assert!(redactor.contains(text).expect("scan runs"));
+        assert_eq!(
+            redactor.matched_labels(text).expect("scan runs"),
+            vec!["full_array", "prefix_peel"]
+        );
+
+        // One changing round converges and the output is a borrowed fixed
+        // point on rescan.
+        let two = CompiledRedactor::compile_with_options(specs(), round_options(2))
+            .expect("specs compile");
+        assert_eq!(scrub(&two, text), r#"{"set-cookie": "***"}"#);
+        assert!(matches!(
+            two.scrub(r#"{"set-cookie": "***"}"#).expect("scan runs"),
+            Cow::Borrowed(fixed) if fixed == r#"{"set-cookie": "***"}"#
+        ));
+
+        // One resolved span fits a one-span budget; the two unresolved
+        // survivors need two.
+        let one_span = CompiledRedactor::compile(specs(), None, Some(1)).expect("compiles");
+        assert_eq!(scrub(&one_span, text), r#"{"set-cookie": "***"}"#);
+        assert_eq!(
+            one_span
+                .find_spans(text, false)
+                .expect_err("two unresolved survivors exceed one span")
+                .kind(),
+            RedactorErrorKind::SpanLimitExceeded
+        );
+        let two_spans = CompiledRedactor::compile(specs(), None, Some(2)).expect("compiles");
+        assert_eq!(
+            geometry(&two_spans.find_spans(text, false).expect("two fit")),
+            vec![(2, 38), (2, 39)]
+        );
+    }
+
+    /// A `context` rule for `phrase<sep><value>` with the value segments
+    /// supplied, left and right boundaries open and the value target selected.
+    fn context_value(name: &str, phrase: &str, sep: &str, value: Vec<Seg>) -> RuleSpec {
+        rule(
+            name,
+            RuleSpecKind::Context {
+                phrases: vec![phrase.to_owned()],
+                value_segments: value,
+                sep_chars: sep.to_owned(),
+                max_sep_bytes: sep.len(),
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+                target: RedactTarget::Value,
+            },
+        )
+    }
+
+    /// A `kv` rule with the key-matching and replacement options the
+    /// same-value overlap tests vary.
+    fn kv_spec(
+        name: &str,
+        keys: &[&str],
+        key_match: KeyMatch,
+        quote_modes: Vec<QuoteMode>,
+        priority: i16,
+        preserve_key: bool,
+    ) -> RuleSpec {
+        let mut spec = rule(
+            name,
+            RuleSpecKind::Kv {
+                keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+                key_match,
+                separators: "._-".to_owned(),
+                anchors: Vec::new(),
+                allow_spaces: false,
+                quote_modes,
+                case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
+                preserve_key,
+            },
+        );
+        spec.priority = priority;
+        spec
+    }
+
+    #[test]
+    fn same_value_context_alternatives_fold_and_preserve_nested_phrases() {
+        let specs = || {
+            vec![
+                json_array_context("full_array", 4, false),
+                json_array_context("prefix_peel", 3, true),
+            ]
+        };
+
+        // A leading invisible scalar is dropped by the fold; the folded and
+        // raw candidates map back to the same value start and still resolve
+        // as same-value alternatives.
+        let leading = "{\"\u{200b}set-cookie\": [\"session=abc; Path=/\"]}";
+        let redactor = compile(specs());
+        assert_eq!(
+            scrub(&redactor, leading),
+            "{\"\u{200b}set-cookie\": \"***\"}"
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(leading, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("folded scan runs"),
+            "{\"\u{200b}set-cookie\": \"***\"}"
+        );
+        assert!(
+            redactor
+                .contains_folded(leading, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("folded scan runs")
+        );
+        let folded_spans = redactor
+            .find_spans_folded(leading, fold_impl::Mode::AsciiPrintable, false, None, true)
+            .expect("folded scan runs");
+        assert_eq!(folded_spans.len(), 1);
+        assert_eq!(folded_spans[0].rule, "full_array");
+        assert_eq!(
+            redactor.matched_labels(leading).expect("scan runs"),
+            vec!["full_array", "prefix_peel"]
+        );
+
+        // An unrelated trailing invisible keeps the fold mutated while both
+        // lanes produce the same JSON span.
+        let trailing = "{\"set-cookie\": [\"session=abc; Path=/\"]}\u{200b}";
+        assert_eq!(
+            redactor
+                .scrub_folded(trailing, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("folded scan runs"),
+            "{\"set-cookie\": \"***\"}\u{200b}"
+        );
+
+        // A fold-revealed fullwidth trigger and brackets map the redaction
+        // back over the original scalars and preserve the frame.
+        #[cfg(feature = "fold")]
+        {
+            let fullwidth = "{\"\u{ff53}et-cookie\": \u{ff3b}\"session=abc; Path=/\"\u{ff3d}}";
+            assert_eq!(
+                redactor
+                    .scrub_folded(fullwidth, fold_impl::Mode::NfkcInvisible, true, None)
+                    .expect("folded scan runs"),
+                "{\"\u{ff53}et-cookie\": \"***\"}"
+            );
+        }
+
+        // Nested trigger phrases share the same value start. The winner's own
+        // match geometry decides the span start, and a preceding span stays
+        // disjoint.
+        let nested_rule = |name: &str, phrase: &str, priority: i16| {
+            let mut spec = json_array_context(name, priority, false);
+            if let RuleSpecKind::Context { phrases, .. } = &mut spec.kind {
+                *phrases = vec![phrase.to_owned()];
+            }
+            spec
+        };
+        let text = "{\"set-cookie\": [\"session=abc; Path=/\"]}";
+        for (cookie_priority, set_cookie_priority, expected_start) in
+            [(10, 0, 6usize), (0, 10, 2usize)]
+        {
+            let redactor = compile(vec![
+                nested_rule("short", "cookie\"", cookie_priority),
+                nested_rule("long", "set-cookie\"", set_cookie_priority),
+                {
+                    let mut prefix = rule("open", literal_segments(&["{\""]));
+                    prefix.priority = 20;
+                    prefix.replace = Some(Replace::Literal("<<".to_owned()));
+                    prefix
+                },
+            ]);
+            let report = redactor.scrub_report(text).expect("scan runs");
+            assert_eq!(report.text, "<<set-cookie\": \"***\"}");
+            assert_eq!(geometry(&report.spans), vec![(0, 2), (expected_start, 38)]);
+            assert_eq!(
+                report.spans[1].rule,
+                if cookie_priority > set_cookie_priority {
+                    "short"
+                } else {
+                    "long"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn same_value_context_alternatives_pin_the_winners_value_extent() {
+        let short = |name: &str, priority: i16| {
+            let mut spec = context_value(
+                name,
+                "key",
+                ":",
+                vec![Seg::Run {
+                    charset: Charset::Alpha,
+                    min: 1,
+                    max: Some(1),
+                    maximal: false,
+                    capture: false,
+                }],
+            );
+            spec.priority = priority;
+            spec
+        };
+        let long = |name: &str, priority: i16| {
+            let mut spec = context_value(name, "key", ":", vec![run(Charset::Alpha, 1, None)]);
+            spec.priority = priority;
+            spec
+        };
+
+        // A higher-priority shorter alternative owns the value extent; equal
+        // priority still picks the longer match fail closed.
+        let shorter = compile(vec![short("short", 4), long("long", 3)]);
+        assert_eq!(scrub(&shorter, "key:abcdef"), "key:***bcdef");
+        let equal = compile(vec![short("short", 3), long("long", 3)]);
+        assert_eq!(scrub(&equal, "key:abcdef"), "key:***");
+
+        // Every replacement mode uses the winner's capture for a same-value
+        // alternative cluster.
+        let token_digest = pii_impl::token_digest(REDACTOR_DEFAULT_SALT, "a");
+        let cases = [
+            (None, "key:***bcdef".to_owned()),
+            (
+                Some(Replace::Template("[{rule}]".to_owned())),
+                "key:[short]bcdef".to_owned(),
+            ),
+            (
+                Some(Replace::Token(None)),
+                format!("key:~{token_digest}bcdef"),
+            ),
+            (Some(Replace::Drop), "key:bcdef".to_owned()),
+            (
+                Some(Replace::MaskCapture("###".to_owned())),
+                "key:###bcdef".to_owned(),
+            ),
+        ];
+        for (replace, expected) in &cases {
+            let mut a = short("short", 4);
+            let mut b = long("long", 3);
+            a.replace = replace.clone();
+            b.replace = replace.clone();
+            assert_eq!(
+                scrub(&compile(vec![a, b]), "key:abcdef"),
+                *expected,
+                "replacement {replace:?}"
+            );
+        }
+
+        // An incompatible bridge over the losing tail poisons the cluster and
+        // forces the whole union through every replacement mode.
+        let union_digest = pii_impl::token_digest(REDACTOR_DEFAULT_SALT, "key:abcdef");
+        let bridge_cases = [
+            (None, "***".to_owned()),
+            (
+                Some(Replace::Template("[{rule}]".to_owned())),
+                "[short]".to_owned(),
+            ),
+            (Some(Replace::Token(None)), format!("~{union_digest}")),
+            (Some(Replace::Drop), String::new()),
+            (
+                Some(Replace::MaskCapture("###".to_owned())),
+                "###".to_owned(),
+            ),
+        ];
+        for (replace, expected) in &bridge_cases {
+            let mut a = short("short", 4);
+            let mut b = long("long", 3);
+            a.replace = replace.clone();
+            b.replace = replace.clone();
+            let bridge = rule("bridge", literal_segments(&["bcdef"]));
+            assert_eq!(
+                scrub(&compile(vec![a, b, bridge]), "key:abcdef"),
+                *expected,
+                "bridge replacement {replace:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_value_kv_alternatives_preserve_the_full_key_and_exclusions() {
+        let key = || {
+            kv_spec(
+                "key",
+                &["key"],
+                KeyMatch::Substring,
+                vec![QuoteMode::Unquoted],
+                10,
+                true,
+            )
+        };
+        let api_key = |priority: i16| {
+            kv_spec(
+                "api_key",
+                &["api_key"],
+                KeyMatch::Substring,
+                vec![QuoteMode::Unquoted],
+                priority,
+                true,
+            )
+        };
+
+        let text = "api_key=secret";
+        let report = compile(vec![key(), api_key(0)])
+            .scrub_report(text)
+            .expect("scan runs");
+        assert_eq!(report.text, "api_key=***");
+        assert_eq!(geometry(&report.spans), vec![(4, 14)]);
+        assert_eq!(report.spans[0].rule, "key");
+
+        // The longer key winning by priority still owns the full span and
+        // preserves the key frame.
+        let longer = compile(vec![key(), api_key(20)]);
+        assert_eq!(scrub(&longer, text), "api_key=***");
+        assert_eq!(
+            geometry(&longer.find_spans(text, true).expect("scan runs")),
+            vec![(0, 14)]
+        );
+
+        // `mask_capture` targets the value independently of `preserve_key`.
+        let mut masked_key = kv_spec(
+            "masked_key",
+            &["key"],
+            KeyMatch::Substring,
+            vec![QuoteMode::Unquoted],
+            10,
+            false,
+        );
+        masked_key.replace = Some(Replace::MaskCapture("###".to_owned()));
+        assert_eq!(
+            scrub(&compile(vec![masked_key, api_key(0)]), text),
+            "api_key=###"
+        );
+
+        // Folded and raw nested-key candidates project to the same capture
+        // and closing boundary, so the shorter key still preserves the frame.
+        let leading = "\u{200b}api_key=secret";
+        let folded = compile(vec![key(), api_key(0)]);
+        assert_eq!(
+            folded
+                .scrub_folded(leading, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("folded scan runs"),
+            "\u{200b}api_key=***"
+        );
+        let spans = folded
+            .find_spans_folded(leading, fold_impl::Mode::AsciiPrintable, false, None, true)
+            .expect("folded scan runs");
+        assert_eq!(geometry(&spans), vec![(5, 15)]);
+        assert_eq!(spans[0].rule, "key");
+
+        // Drop and preserve_key=false are not capture-preserving alternatives.
+        let mut dropped = key();
+        dropped.replace = Some(Replace::Drop);
+        assert_eq!(scrub(&compile(vec![dropped, api_key(0)]), text), "");
+        let no_key = kv_spec(
+            "key",
+            &["key"],
+            KeyMatch::Substring,
+            vec![QuoteMode::Unquoted],
+            10,
+            false,
+        );
+        assert_eq!(scrub(&compile(vec![no_key, api_key(0)]), text), "***");
+
+        // Different captures and closing bounds on the same field stay on the
+        // fail-closed union path.
+        let mixed_quotes = kv_spec(
+            "password",
+            &["password"],
+            KeyMatch::Substring,
+            vec![QuoteMode::Unquoted, QuoteMode::Double],
+            10,
+            true,
+        );
+        let nested_quotes = "password=x:password=\"secret\"";
+        assert_eq!(scrub(&compile(vec![mixed_quotes]), nested_quotes), "***");
+
+        // A kv and a context candidate for the same value are never
+        // same-value alternatives, even when their value starts match.
+        let cross_text = "api_password=secret";
+        let kv = kv_spec(
+            "kv",
+            &["api_password"],
+            KeyMatch::Substring,
+            vec![QuoteMode::Unquoted],
+            0,
+            true,
+        );
+        let mut context_rule =
+            context_value("ctx", "password", "=", vec![run(Charset::Token, 1, None)]);
+        context_rule.priority = 10;
+        assert_eq!(scrub(&compile(vec![context_rule, kv]), cross_text), "***");
+    }
+
+    #[test]
+    fn incompatible_cluster_members_poison_same_value_alternatives() {
+        // A and B are same-value alternatives; C overlaps only B's tail and
+        // must still join the provisional union cluster.
+        let value_rule = |name: &str, max: usize, priority: i16| {
+            let mut spec = context_value(
+                name,
+                "key",
+                ":",
+                vec![Seg::Run {
+                    charset: Charset::Alpha,
+                    min: 1,
+                    max: Some(max),
+                    maximal: true,
+                    capture: false,
+                }],
+            );
+            spec.priority = priority;
+            spec
+        };
+        let text = "key:abcdefghij";
+        let a = value_rule("a", 3, 4);
+        let b = value_rule("b", 6, 3);
+        let c = rule("c", literal_segments(&["defghij"]));
+        let report = compile(vec![a, b, c])
+            .scrub_report(text)
+            .expect("scan runs");
+        assert_eq!(report.text, "***");
+        assert_eq!(geometry(&report.spans), vec![(0, 14)]);
+        assert_eq!(report.spans[0].rule, "a");
+
+        // Poisoning is permanent: a compatible candidate arriving after the
+        // incompatible one cannot restore same-value alternative selection.
+        let text = "key:abcdef";
+        let a = value_rule("a", 1, 10);
+        let b = value_rule("b", 2, 0);
+        let c = value_rule("c", 3, 0);
+        let bridge = rule("bridge", literal_segments(&["key:"]));
+        let mut trailing = context_value(
+            "trailing",
+            "ey",
+            ":",
+            vec![Seg::Run {
+                charset: Charset::Alpha,
+                min: 1,
+                max: Some(6),
+                maximal: true,
+                capture: false,
+            }],
+        );
+        trailing.priority = 0;
+        let redactor = compile(vec![a, b, c, bridge, trailing]);
+        assert_eq!(scrub(&redactor, text), "***");
+        assert_eq!(
+            geometry(&redactor.find_spans(text, true).expect("scan runs")),
+            vec![(0, 10)]
+        );
+    }
+
+    #[test]
+    fn incompatible_contained_context_candidates_still_poison_alternatives() {
+        let mut nested = context_value("nested", "key", ":", vec![run(custom("abcdef:"), 1, None)]);
+        if let RuleSpecKind::Context { phrases, .. } = &mut nested.kind {
+            *phrases = vec!["key".to_owned(), "abc".to_owned()];
+        }
+        let mut short = context_value(
+            "short",
+            "key",
+            ":",
+            vec![Seg::Run {
+                charset: Charset::Alpha,
+                min: 1,
+                max: Some(3),
+                maximal: true,
+                capture: false,
+            }],
+        );
+        short.priority = 10;
+
+        // The enclosing `key` candidate contains the `abc` candidate, but
+        // their value starts differ. Containment must not discard that
+        // incompatible loser before it can poison the shortened winner.
+        assert_eq!(scrub(&compile(vec![nested, short]), "key:abc:def"), "***");
+    }
+
+    #[test]
+    fn incompatible_contained_kv_candidates_still_poison_alternatives() {
+        let nested = kv_spec(
+            "nested",
+            &["api_key", "key"],
+            KeyMatch::Substring,
+            vec![QuoteMode::Unquoted],
+            0,
+            true,
+        );
+        let winner = kv_spec(
+            "winner",
+            &["key"],
+            KeyMatch::Substring,
+            vec![QuoteMode::Unquoted],
+            10,
+            true,
+        );
+
+        // The nested `key=secret` candidate has a different capture from its
+        // enclosing `api_key` candidate, so it must survive containment and
+        // force the union instead of preserving the outer key frame.
+        assert_eq!(
+            scrub(&compile(vec![nested, winner]), "api_key=key=secret"),
+            "***"
+        );
+    }
+
+    #[test]
+    fn contained_segment_capture_outside_covering_capture_forces_union() {
+        let mut nested = rule(
+            "nested",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Run {
+                        charset: Charset::Alpha,
+                        min: 1,
+                        max: Some(1),
+                        maximal: false,
+                        capture: true,
+                    },
+                    Seg::Literal {
+                        value: ":".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                    run(custom("abcdef:"), 1, None),
+                ],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        nested.replace = Some(Replace::MaskCapture("***".to_owned()));
+
+        // The enclosing candidate captures only `a`. Its contained `bc:def`
+        // candidate captures `b`, which the enclosing mask cannot cover.
+        assert_eq!(scrub(&compile(vec![nested]), "a:bc:def"), "***");
+    }
+
+    #[test]
+    fn capture_coverage_guard_preserves_same_span_override_idioms() {
+        let token_key = "azxdev_1234567890abcdef12345678";
+        for (prefix_priority, builtin_priority, expected) in [(10, 0, "azxdev_***"), (0, 10, "***")]
+        {
+            let mut pref = prefix("token_keep", &["azxdev_"], 8);
+            pref.priority = prefix_priority;
+            pref.replace = Some(Replace::MaskCapture("***".to_owned()));
+            let mut builtin = rule(
+                "secrets",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse("secret:all").expect("known preset"),
+                },
+            );
+            builtin.priority = builtin_priority;
+            assert_eq!(scrub(&compile(vec![pref, builtin]), token_key), expected);
+        }
+
+        let field = |name: &str, target: RedactTarget, priority: i16| {
+            let mut spec =
+                context_value(name, "x-api-key", ":", vec![run(Charset::Token, 1, None)]);
+            if let RuleSpecKind::Context { target: t, .. } = &mut spec.kind {
+                *t = target;
+            }
+            spec.priority = priority;
+            spec
+        };
+        for (value_priority, full_priority, expected) in [(10, 0, "x-api-key:***"), (0, 10, "***")]
+        {
+            let value = field("value", RedactTarget::Value, value_priority);
+            let full = field("full", RedactTarget::Full, full_priority);
+            assert_eq!(
+                scrub(&compile(vec![value, full]), "x-api-key:secret"),
+                expected
+            );
+        }
+
+        for (keep_priority, drop_priority, expected) in [(10, 0, "password=***"), (0, 10, "***")] {
+            let keep = kv_spec(
+                "keep",
+                &["password"],
+                KeyMatch::Substring,
+                vec![QuoteMode::Unquoted],
+                keep_priority,
+                true,
+            );
+            let drop_key = kv_spec(
+                "drop_key",
+                &["password"],
+                KeyMatch::Substring,
+                vec![QuoteMode::Unquoted],
+                drop_priority,
+                false,
+            );
+            assert_eq!(
+                scrub(&compile(vec![keep, drop_key]), "password=secret"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn capture_coverage_guard_closes_frame_and_empty_capture_leaks() {
+        let anchor = || {
+            let mut spec = context_value(
+                "anchor",
+                "alice@example.com",
+                ": ",
+                vec![run(Charset::Token, 1, None)],
+            );
+            spec.priority = 10;
+            spec
+        };
+        let text = "alice@example.com: secret123";
+
+        // A disjoint PII match sits in the winner's unredacted anchor.
+        let pii = || {
+            rule(
+                "email",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse("pii:contact_email").expect("known preset"),
+                },
+            )
+        };
+        let report = compile(vec![anchor(), pii()])
+            .scrub_report(text)
+            .expect("scan runs");
+        assert_eq!(report.text, "***");
+        assert_eq!(geometry(&report.spans), vec![(0, 28)]);
+        assert_eq!(report.spans[0].rule, "anchor");
+
+        // Token rendering also digests the whole unexpanded union, not just
+        // the winning capture that failed to cover the anchor's PII.
+        let mut token_anchor = anchor();
+        token_anchor.replace = Some(Replace::Token(None));
+        let digest = pii_impl::token_digest(REDACTOR_DEFAULT_SALT, text);
+        assert_eq!(
+            scrub(&compile(vec![token_anchor, pii()]), text),
+            format!("~{digest}")
+        );
+
+        // A partial frame and capture overlap is uncovered too.
+        let partial = rule("partial", literal_segments(&["alice@example.com: s"]));
+        assert_eq!(scrub(&compile(vec![anchor(), partial]), text), "***");
+
+        // An empty-capture winner cannot claim coverage over a non-empty loser.
+        let mut empty_winner = context_value(
+            "empty_winner",
+            "key",
+            ": ",
+            vec![Seg::Run {
+                charset: Charset::Token,
+                min: 0,
+                max: Some(0),
+                maximal: true,
+                capture: false,
+            }],
+        );
+        empty_winner.priority = 10;
+        let prefix_loser = rule("prefix_loser", literal_segments(&["key: "]));
+        assert_eq!(
+            scrub(&compile(vec![empty_winner, prefix_loser]), "key: "),
+            "***"
+        );
+
+        // An empty-capture loser covers zero bytes and does not force fallback.
+        let mut winner = context_value("winner", "key", ": ", vec![run(Charset::Token, 1, None)]);
+        winner.priority = 10;
+        let mut empty_loser = context_value(
+            "empty_loser",
+            "key",
+            ":",
+            vec![Seg::Run {
+                charset: Charset::Token,
+                min: 0,
+                max: Some(0),
+                maximal: true,
+                capture: false,
+            }],
+        );
+        empty_loser.priority = 0;
+        assert_eq!(
+            scrub(&compile(vec![winner, empty_loser]), "key: secret"),
+            "key: ***"
+        );
+
+        // A frame-preserving loser with a shifted capture start is uncovered.
+        let mut winner = context_value("winner", "key", ": ", vec![run(Charset::Token, 1, None)]);
+        winner.priority = 10;
+        let mut shifted = context_value(
+            "shifted",
+            "key",
+            ":",
+            vec![Seg::Literal {
+                value: " secret".to_owned(),
+                case_insensitive: false,
+                capture: false,
+            }],
+        );
+        shifted.priority = 0;
+        assert_eq!(scrub(&compile(vec![winner, shifted]), "key: secret"), "***");
+
+        // A builtin or literal wholly inside the winner's capture keeps the
+        // frame because every loser window is covered.
+        let token_key = "azxdev_1234567890abcdef12345678";
+        let kv = kv_spec(
+            "kv",
+            &["password"],
+            KeyMatch::Substring,
+            vec![QuoteMode::Unquoted],
+            10,
+            true,
+        );
+        let builtin = rule(
+            "secrets",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("secret:all").expect("known preset"),
+            },
+        );
+        assert_eq!(
+            scrub(
+                &compile(vec![kv, builtin]),
+                &format!("password={token_key}")
+            ),
+            "password=***"
+        );
+
+        let mut winner = context_value("winner", "key", ": ", vec![run(Charset::Token, 1, None)]);
+        winner.priority = 10;
+        let inner = rule("inner", literal_segments(&["secret"]));
+        assert_eq!(
+            scrub(&compile(vec![winner, inner]), "key: super-secret"),
+            "key: ***"
+        );
+
+        // An empty-capture Context(Value) winner sharing cap.start with a
+        // non-empty Context(Value) loser cannot qualify as a same-value
+        // alternative; it falls back to the fail-closed union instead of
+        // leaving the loser's value in the clear.
+        let empty_value_seg = || {
+            vec![Seg::Run {
+                charset: Charset::Token,
+                min: 0,
+                max: Some(0),
+                maximal: true,
+                capture: false,
+            }]
+        };
+        let mut empty_winner = context_value("empty_winner", "key", ": ", empty_value_seg());
+        empty_winner.priority = 10;
+        let mut non_empty_loser = context_value(
+            "non_empty_loser",
+            "key",
+            ": ",
+            vec![run(Charset::Token, 1, None)],
+        );
+        non_empty_loser.priority = 0;
+        let report = compile(vec![empty_winner, non_empty_loser])
+            .scrub_report("key: secret")
+            .expect("scan runs");
+        assert_eq!(report.text, "***");
+        assert_eq!(geometry(&report.spans), vec![(0, 11)]);
+        assert_eq!(report.spans[0].rule, "empty_winner");
+
+        // Reversing priorities: a non-empty Context(Value) winner sharing exact
+        // cap.start with an empty-capture Context(Value) loser still preserves
+        // its frame because the empty loser covers zero bytes.
+        let mut non_empty_winner = context_value(
+            "non_empty_winner",
+            "key",
+            ": ",
+            vec![run(Charset::Token, 1, None)],
+        );
+        non_empty_winner.priority = 10;
+        let mut empty_same_start_loser =
+            context_value("empty_same_start_loser", "key", ": ", empty_value_seg());
+        empty_same_start_loser.priority = 0;
+        assert_eq!(
+            scrub(
+                &compile(vec![non_empty_winner, empty_same_start_loser]),
+                "key: secret"
+            ),
+            "key: ***"
+        );
+
+        // Two same-span empty-capture Context(Value) rules on "key: " and a
+        // solo empty-capture rule on "key: " both preserve the frame.
+        let mut empty_high = context_value("empty_high", "key", ": ", empty_value_seg());
+        empty_high.priority = 10;
+        let mut empty_low = context_value("empty_low", "key", ": ", empty_value_seg());
+        empty_low.priority = 0;
+        assert_eq!(
+            scrub(&compile(vec![empty_high, empty_low]), "key: "),
+            "key: ***"
+        );
+        let solo_empty = context_value("solo_empty", "key", ": ", empty_value_seg());
+        assert_eq!(scrub(&compile(vec![solo_empty]), "key: "), "key: ***");
+
+        // A nullable Context(Value) rule (min: 0) on a folded leading-invisible
+        // value produces an empty raw capture and a non-empty folded capture;
+        // the non-empty folded winner preserves the frame and masks the secret.
+        let nullable = context_value("nullable", "key", ": ", vec![run(Charset::Token, 0, None)]);
+        assert_eq!(
+            compile(vec![nullable])
+                .scrub_folded(
+                    "key: \u{200b}secret",
+                    fold_impl::Mode::AsciiPrintable,
+                    false,
+                    None,
+                )
+                .expect("folded scan runs"),
+            "key: ***"
+        );
+    }
+
+    #[test]
+    fn enclosing_matches_survive_inner_substring_patterns() {
+        for prefixes in [["key", "api-key-"], ["api-key-", "key"]] {
+            let mut spec = prefix("p", &prefixes, 4);
+            if let RuleSpecKind::Prefix { left, .. } = &mut spec.kind {
+                *left = Boundary::Word;
+            }
+            let redactor = compile(vec![spec]);
+            let report = redactor.scrub_report("api-key-12345").expect("scan runs");
+            assert_eq!(report.text, "***", "prefixes {prefixes:?}");
+            assert_eq!(geometry(&report.spans), vec![(0, 13)]);
+        }
+
+        for phrases in [["cookie", "set-cookie:"], ["set-cookie:", "cookie"]] {
+            let spec = rule(
+                "c",
+                RuleSpecKind::Context {
+                    phrases: phrases.iter().map(|p| (*p).to_owned()).collect(),
+                    value_segments: vec![run(Charset::Token, 4, None)],
+                    sep_chars: ": ".to_owned(),
+                    max_sep_bytes: 2,
+                    case_insensitive: false,
+                    left: Boundary::Word,
+                    right: Boundary::Word,
+                    target: RedactTarget::Full,
+                },
+            );
+            let report = compile(vec![spec])
+                .scrub_report("set-cookie: abcd")
+                .expect("scan runs");
+            assert_eq!(report.text, "***", "phrases {phrases:?}");
+            assert_eq!(geometry(&report.spans), vec![(0, 16)]);
+        }
+
+        // The folded lane keeps the enclosing match as well, including when
+        // the inner match ends earlier in folded coordinates.
+        for prefixes in [["key", "api-key-"], ["api-key-", "key"]] {
+            let mut spec = prefix("p", &prefixes, 4);
+            if let RuleSpecKind::Prefix { left, .. } = &mut spec.kind {
+                *left = Boundary::Word;
+            }
+            let redactor = compile(vec![spec]);
+            assert_eq!(
+                redactor
+                    .scrub_folded(
+                        "api-\u{200b}key-12345",
+                        fold_impl::Mode::AsciiPrintable,
+                        false,
+                        None,
+                    )
+                    .expect("folded scan runs"),
+                "***",
+                "folded prefixes {prefixes:?}"
+            );
+        }
+        for phrases in [["cookie", "set-cookie:"], ["set-cookie:", "cookie"]] {
+            let spec = rule(
+                "c",
+                RuleSpecKind::Context {
+                    phrases: phrases.iter().map(|p| (*p).to_owned()).collect(),
+                    value_segments: vec![run(Charset::Token, 4, None)],
+                    sep_chars: ": ".to_owned(),
+                    max_sep_bytes: 2,
+                    case_insensitive: false,
+                    left: Boundary::Word,
+                    right: Boundary::Word,
+                    target: RedactTarget::Full,
+                },
+            );
+            let redactor = compile(vec![spec]);
+            assert_eq!(
+                redactor
+                    .scrub_folded(
+                        "set-\u{200b}cookie: abcd",
+                        fold_impl::Mode::AsciiPrintable,
+                        false,
+                        None,
+                    )
+                    .expect("folded scan runs"),
+                "***",
+                "folded phrases {phrases:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn equal_end_suffix_patterns_respect_rejection_and_allowlists() {
+        for prefixes in [["key-", "api-key-"], ["api-key-", "key-"]] {
+            let mut spec = prefix("p", &prefixes, 4);
+            if let RuleSpecKind::Prefix { left, .. } = &mut spec.kind {
+                *left = Boundary::Word;
+            }
+            assert_eq!(
+                scrub(&compile(vec![spec]), "api-key-12345"),
+                "***",
+                "prefixes {prefixes:?}"
+            );
+
+            let mut allowed = prefix("p", &prefixes, 4);
+            if let RuleSpecKind::Prefix { left, .. } = &mut allowed.kind {
+                *left = Boundary::Word;
+            }
+            allowed.allow_exact = vec!["api-key-12345".to_owned()];
+            assert_eq!(
+                scrub(&compile(vec![allowed]), "api-key-12345"),
+                "api-***",
+                "allowlisted enclosing prefix {prefixes:?}"
+            );
+            let mut folded = prefix("p", &prefixes, 4);
+            if let RuleSpecKind::Prefix { left, .. } = &mut folded.kind {
+                *left = Boundary::Word;
+            }
+            assert_eq!(
+                compile(vec![folded])
+                    .scrub_folded(
+                        "api-\u{200b}key-12345",
+                        fold_impl::Mode::AsciiPrintable,
+                        false,
+                        None,
+                    )
+                    .expect("folded scan runs"),
+                "***",
+                "folded equal-end prefixes {prefixes:?}"
+            );
+        }
+
+        let equal_end_context = |phrases: &[&str]| {
+            rule(
+                "c",
+                RuleSpecKind::Context {
+                    phrases: phrases.iter().map(|p| (*p).to_owned()).collect(),
+                    value_segments: vec![run(Charset::Token, 4, None)],
+                    sep_chars: ": ".to_owned(),
+                    max_sep_bytes: 2,
+                    case_insensitive: false,
+                    left: Boundary::Word,
+                    right: Boundary::Word,
+                    target: RedactTarget::Full,
+                },
+            )
+        };
+        for phrases in [["cookie", "set-cookie"], ["set-cookie", "cookie"]] {
+            assert_eq!(
+                scrub(
+                    &compile(vec![equal_end_context(&phrases)]),
+                    "set-cookie: abcd"
+                ),
+                "***",
+                "phrases {phrases:?}"
+            );
+            let mut allowed = equal_end_context(&phrases);
+            allowed.allow_exact = vec!["set-cookie: abcd".to_owned()];
+            assert_eq!(
+                scrub(&compile(vec![allowed]), "set-cookie: abcd"),
+                "set-***",
+                "allowlisted enclosing context {phrases:?}"
+            );
+            assert_eq!(
+                compile(vec![equal_end_context(&phrases)])
+                    .scrub_folded(
+                        "set-\u{200b}cookie: abcd",
+                        fold_impl::Mode::AsciiPrintable,
+                        false,
+                        None,
+                    )
+                    .expect("folded scan runs"),
+                "***",
+                "folded equal-end context {phrases:?}"
+            );
+        }
+
+        // A validator-rejected enclosing literal leaves the inner suffix
+        // match enumerable.
+        let mut card = literals("card", &["378282246310005", "card-378282246310005"]);
+        card.validator = Some(Validator::Luhn);
+        assert_eq!(
+            scrub(&compile(vec![card]), "card-378282246310005"),
+            "card-***"
+        );
+    }
+
+    #[test]
+    fn allowlisted_and_rejected_high_priority_alternatives_disappear_before_clustering() {
+        let specs = |mut full: RuleSpec| {
+            let mut peel = json_array_context("prefix_peel", 3, true);
+            peel.priority = 3;
+            full.priority = 4;
+            vec![full, peel]
+        };
+        let text = "{\"set-cookie\": [\"session=abc; Path=/\"]}";
+
+        let mut full = json_array_context("full_array", 4, false);
+        full.allow_exact = vec!["SET-COOKIE\": [\"SESSION=ABC; PATH=/\"]".to_owned()];
+        full.allow_case_insensitive = true;
+        let report = compile(specs(full)).scrub_report(text).expect("scan runs");
+        assert_eq!(report.text, "{\"set-cookie\": \"***\"");
+        assert_eq!(geometry(&report.spans), vec![(2, 39)]);
+        assert_eq!(report.spans[0].rule, "prefix_peel");
+
+        let mut rejected = json_array_context("full_array", 4, false);
+        rejected.validator = Some(Validator::HasDigit);
+        let report = compile(specs(rejected))
+            .scrub_report(text)
+            .expect("scan runs");
+        assert_eq!(report.text, "{\"set-cookie\": \"***\"");
+        assert_eq!(geometry(&report.spans), vec![(2, 39)]);
+        assert_eq!(report.spans[0].rule, "prefix_peel");
+    }
+
+    #[test]
+    fn same_value_alternative_provenance_keeps_loser_only_outer_bytes_intact() {
+        let text = "{\"set-cookie\": [\"session=abc; Path=/\"]}";
+        let mut close = rule("close", literal_segments(&["}"]));
+        close.stage = 1;
+        close.replace = Some(Replace::Literal("]".to_owned()));
+        let specs = vec![
+            json_array_context("full_array", 4, false),
+            json_array_context("prefix_peel", 3, true),
+            close,
+        ];
+        let redactor = compile(specs);
+        let report = redactor.scrub_report(text).expect("scan runs");
+        assert_eq!(report.text, "{\"set-cookie\": \"***\"]");
+        assert_eq!(geometry(&report.spans), vec![(2, 38), (38, 39)]);
+        assert_eq!(report.spans[1].rule, "close");
+
+        // A later-stage edit wholly inside a losing nested phrase's prefix
+        // also maps back to the input rather than to the narrowed winner.
+        let mut short = json_array_context("short", 10, false);
+        if let RuleSpecKind::Context { phrases, .. } = &mut short.kind {
+            *phrases = vec!["cookie\"".to_owned()];
+        }
+        let mut long = json_array_context("long", 0, false);
+        if let RuleSpecKind::Context { phrases, .. } = &mut long.kind {
+            *phrases = vec!["set-cookie\"".to_owned()];
+        }
+        let mut lost_prefix = rule("lost_prefix", literal_segments(&["set-"]));
+        lost_prefix.stage = 1;
+        lost_prefix.replace = Some(Replace::Literal("<".to_owned()));
+        let redactor = compile(vec![short, long, lost_prefix]);
+        let report = redactor.scrub_report(text).expect("scan runs");
+        assert_eq!(report.text, "{\"<cookie\": \"***\"}");
+        assert_eq!(geometry(&report.spans), vec![(2, 6), (6, 38)]);
+        assert_eq!(report.spans[0].rule, "lost_prefix");
+        assert_eq!(report.spans[1].rule, "short");
+
+        // An unrelated trailing invisible forces both folded and raw lanes
+        // without expanding the later prefix match across a deletion gap.
+        let trailing = "{\"set-cookie\": [\"session=abc; Path=/\"]}\u{200b}";
+        assert_eq!(
+            redactor
+                .scrub_folded(trailing, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("folded scan runs"),
+            "{\"<cookie\": \"***\"}\u{200b}"
+        );
+        let folded = redactor
+            .find_spans_folded(trailing, fold_impl::Mode::AsciiPrintable, false, None, true)
+            .expect("folded scan runs");
+        assert_eq!(geometry(&folded), vec![(2, 6), (6, 38)]);
+        assert_eq!(folded[0].rule, "lost_prefix");
+        assert_eq!(folded[1].rule, "short");
+
+        // A masked surrogate in the same stage's tail survives the splice
+        // with its printability position carried into the later stage.
+        let mut ak = prefix("ak", &["ak-"], 4);
+        ak.stage = 1;
+        let redactor = compile(vec![
+            json_array_context("full_array", 4, false),
+            json_array_context("prefix_peel", 3, true),
+            ak,
+        ]);
+        let text = "{\"set-cookie\": [\"session=abc; Path=/\"]} ak-\u{fffd}abc12345";
+        let masked_position = text
+            .chars()
+            .position(|scalar| scalar == '\u{fffd}')
+            .expect("the fixture carries the surrogate");
+        assert_eq!(
+            redactor
+                .scrub_folded_masked(text, RENDERLESS, false, None, &[masked_position],)
+                .expect("folded scan runs"),
+            "{\"set-cookie\": \"***\"} ***"
+        );
     }
 
     #[test]
@@ -14946,6 +16370,7 @@ mod tests {
                     cap: None,
                     rule: 0,
                 },
+                capture_covers_cluster: true,
             },
             Resolved {
                 start: 10,
@@ -14956,6 +16381,7 @@ mod tests {
                     cap: None,
                     rule: 1,
                 },
+                capture_covers_cluster: true,
             },
         ];
         let (mapped, next) = map.splice(&spans, &[0, 9]);
@@ -14978,6 +16404,7 @@ mod tests {
                     cap: None,
                     rule: 0,
                 },
+                capture_covers_cluster: true,
             },
             Resolved {
                 start: 4,
@@ -14988,6 +16415,7 @@ mod tests {
                     cap: None,
                     rule: 0,
                 },
+                capture_covers_cluster: true,
             },
         ];
         let len = next.len;

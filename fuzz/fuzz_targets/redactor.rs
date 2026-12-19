@@ -55,7 +55,10 @@
 //! a second changing edit is refused), the **non-retriggering idempotence**
 //! lane, the **api-key list boundary** lane
 //! (every RFC 9110 comma-OWS element masks and the logfmt field behind the list
-//! stays, both alone and in `log:all`), the **strict auth list boundary** lane
+//! stays, both alone and in `log:all`), the **same-value overlap resolution**
+//! cell (frame-preserving JSON alternatives, folded leading invisibles,
+//! incompatible bridge poisoning, capture coverage, and inner-substring
+//! containment), the **strict auth list boundary** lane
 //! (unknown-scheme credential shapes mask, the logfmt field behind a credential
 //! stays, a prefix-exempt list splits while `allow_exact`, `#auth-param` lists,
 //! and quoted values stay atomic), the checked `max_spans` budget (the
@@ -1274,6 +1277,307 @@ fn check_idempotence() {
     assert_idempotent(&placeholder, "a sk-abc12345 b");
 }
 
+/// Same-value overlap resolution: frame-preserving JSON array values,
+/// folded leading invisibles, incompatible bridge poisoning, capture
+/// coverage, and inner-substring containment all hold on the real compiled
+/// engine. Each fixed cell asserts exact outputs and spans in addition to
+/// the general invariants `check_one` and `check_multi_round` verify.
+fn check_same_value_overlap_resolution() {
+    fn json_array_context(name: &str, priority: i16, peel: bool) -> RuleSpec {
+        let mut segments = vec![
+            Seg::Literal {
+                value: " [\"".to_owned(),
+                case_insensitive: false,
+                capture: false,
+            },
+            Seg::Repeat {
+                item: Box::new(Seg::Run {
+                    charset: Charset::from_chars(
+                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=;/ _.-",
+                    )
+                    .expect("ASCII custom charset"),
+                    min: 1,
+                    max: None,
+                    maximal: true,
+                    capture: false,
+                }),
+                min: 1,
+                max: 16,
+                sep: Some("\", \"".to_owned()),
+                capture: false,
+            },
+            Seg::Literal {
+                value: "\"]".to_owned(),
+                case_insensitive: false,
+                capture: false,
+            },
+        ];
+        if peel {
+            segments.push(Seg::Run {
+                charset: Charset::NonWsDelim,
+                min: 1,
+                max: Some(1),
+                maximal: true,
+                capture: false,
+            });
+        }
+        let mut spec = rule(
+            name,
+            RuleSpecKind::Context {
+                phrases: vec!["set-cookie\"".to_owned(), "x-api-key\"".to_owned()],
+                value_segments: segments,
+                sep_chars: ":".to_owned(),
+                max_sep_bytes: 1,
+                case_insensitive: true,
+                left: Boundary::Word,
+                right: Boundary::Word,
+                target: RedactTarget::Value,
+            },
+        );
+        spec.priority = priority;
+        spec.replace = Some(Replace::Literal(" \"***\"".to_owned()));
+        spec
+    }
+
+    let json_specs = || {
+        vec![
+            json_array_context("full_array", 4, false),
+            json_array_context("prefix_peel", 3, true),
+        ]
+    };
+    let samples = [
+        (
+            "{\"set-cookie\": [\"session=abc; Path=/\"]}",
+            "{\"set-cookie\": \"***\"}",
+            (2usize, 38usize),
+        ),
+        (
+            "{\"headers\": {\"x-api-key\": [\"k1\", \"k2\"]}, \"status\": 200}",
+            "{\"headers\": {\"x-api-key\": \"***\"}, \"status\": 200}",
+            (14usize, 38usize),
+        ),
+    ];
+    for (text, expected, (start, end)) in samples {
+        let redactor = CompiledRedactor::compile(json_specs(), None, None).expect("compiles");
+        assert_eq!(redactor.scrub(text).expect("no budget set"), expected);
+        let report = redactor.scrub_report(text).expect("no budget set");
+        assert_eq!(report.text, expected);
+        assert_eq!(report.spans.len(), 1);
+        assert_eq!((report.spans[0].start, report.spans[0].end), (start, end));
+        assert_eq!(report.spans[0].rule, "full_array");
+        let unresolved = redactor.find_spans(text, false).expect("no budget set");
+        assert_eq!(unresolved.len(), 2);
+        for name in tors::fold_impl::MODE_NAMES {
+            let mode = tors::fold_impl::Mode::from_name(name).expect("a listed mode parses");
+            let fullstop = mode.folds_fullstop();
+            assert_eq!(
+                redactor
+                    .scrub_folded(text, mode, fullstop, None)
+                    .expect("no budget set"),
+                expected,
+                "folded parity in {name}"
+            );
+        }
+        assert!(matches!(
+            redactor.scrub(expected).expect("no budget set"),
+            Cow::Borrowed(fixed) if fixed == expected
+        ));
+        check_one(text, json_specs());
+        check_multi_round(text, json_specs, 2);
+    }
+
+    let leading = "{\"\u{200b}set-cookie\": [\"session=abc; Path=/\"]}";
+    let expected_leading = "{\"\u{200b}set-cookie\": \"***\"}";
+    let redactor = CompiledRedactor::compile(json_specs(), None, None).expect("compiles");
+    assert_eq!(
+        redactor
+            .scrub_folded(leading, tors::fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("no budget set"),
+        expected_leading
+    );
+    check_one(leading, json_specs());
+
+    fn value_rule(name: &str, max: usize, priority: i16) -> RuleSpec {
+        let mut spec = rule(
+            name,
+            RuleSpecKind::Context {
+                phrases: vec!["key".to_owned()],
+                value_segments: vec![Seg::Run {
+                    charset: Charset::Alpha,
+                    min: 1,
+                    max: Some(max),
+                    maximal: true,
+                    capture: false,
+                }],
+                sep_chars: ":".to_owned(),
+                max_sep_bytes: 1,
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+                target: RedactTarget::Value,
+            },
+        );
+        spec.priority = priority;
+        spec
+    }
+    let bridge_specs = || {
+        vec![
+            value_rule("a", 3, 4),
+            value_rule("b", 6, 3),
+            rule(
+                "c",
+                RuleSpecKind::Literals {
+                    literals: vec!["defghij".to_owned()],
+                    case_insensitive: false,
+                    left: Boundary::None,
+                    right: Boundary::None,
+                },
+            ),
+        ]
+    };
+    let bridge_text = "key:abcdefghij";
+    let redactor = CompiledRedactor::compile(bridge_specs(), None, None).expect("compiles");
+    assert_eq!(redactor.scrub(bridge_text).expect("no budget set"), "***");
+    let bridge_report = redactor.scrub_report(bridge_text).expect("no budget set");
+    assert_eq!(bridge_report.spans.len(), 1);
+    assert_eq!(
+        (bridge_report.spans[0].start, bridge_report.spans[0].end),
+        (0, 14)
+    );
+    check_one(bridge_text, bridge_specs());
+
+    let anchor_text = "alice@example.com: secret123";
+    let anchor_specs = || {
+        let mut anchor = rule(
+            "anchor",
+            RuleSpecKind::Context {
+                phrases: vec!["alice@example.com".to_owned()],
+                value_segments: vec![Seg::Run {
+                    charset: Charset::Token,
+                    min: 1,
+                    max: None,
+                    maximal: true,
+                    capture: false,
+                }],
+                sep_chars: ": ".to_owned(),
+                max_sep_bytes: 2,
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+                target: RedactTarget::Value,
+            },
+        );
+        anchor.priority = 10;
+        let email = rule(
+            "email",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("pii:contact_email").expect("a known builtin"),
+            },
+        );
+        vec![anchor, email]
+    };
+    assert_eq!(
+        CompiledRedactor::compile(anchor_specs(), None, None)
+            .expect("compiles")
+            .scrub(anchor_text)
+            .expect("no budget set"),
+        "***"
+    );
+    check_one(anchor_text, anchor_specs());
+
+    let override_text = "azxdev_1234567890abcdef12345678";
+    let override_specs = || {
+        let mut keep = rule(
+            "token_keep",
+            RuleSpecKind::Prefix {
+                prefixes: vec!["azxdev_".to_owned()],
+                min_tail: 8,
+                max_tail: None,
+                maximal: true,
+                tail_charset: Charset::Token,
+                case_insensitive: false,
+                left: Boundary::Token,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        );
+        keep.priority = 10;
+        keep.replace = Some(Replace::MaskCapture("***".to_owned()));
+        let secrets = rule(
+            "secrets",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("secret:all").expect("a known builtin"),
+            },
+        );
+        vec![keep, secrets]
+    };
+    assert_eq!(
+        CompiledRedactor::compile(override_specs(), None, None)
+            .expect("compiles")
+            .scrub(override_text)
+            .expect("no budget set"),
+        "azxdev_***"
+    );
+    check_one(override_text, override_specs());
+
+    let prefix_text = "api-key-12345";
+    let prefix_specs = || {
+        vec![rule(
+            "p",
+            RuleSpecKind::Prefix {
+                prefixes: vec!["key".to_owned(), "api-key-".to_owned()],
+                min_tail: 4,
+                max_tail: None,
+                maximal: true,
+                tail_charset: Charset::Token,
+                case_insensitive: false,
+                left: Boundary::Word,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        )]
+    };
+    assert_eq!(
+        CompiledRedactor::compile(prefix_specs(), None, None)
+            .expect("compiles")
+            .scrub(prefix_text)
+            .expect("no budget set"),
+        "***"
+    );
+    check_one(prefix_text, prefix_specs());
+
+    let context_text = "set-cookie: abcd";
+    let context_specs = || {
+        vec![rule(
+            "c",
+            RuleSpecKind::Context {
+                phrases: vec!["cookie".to_owned(), "set-cookie:".to_owned()],
+                value_segments: vec![Seg::Run {
+                    charset: Charset::Token,
+                    min: 4,
+                    max: None,
+                    maximal: true,
+                    capture: false,
+                }],
+                sep_chars: ": ".to_owned(),
+                max_sep_bytes: 2,
+                case_insensitive: false,
+                left: Boundary::Word,
+                right: Boundary::Word,
+                target: RedactTarget::Full,
+            },
+        )]
+    };
+    assert_eq!(
+        CompiledRedactor::compile(context_specs(), None, None)
+            .expect("compiles")
+            .scrub(context_text)
+            .expect("no budget set"),
+        "***"
+    );
+    check_one(context_text, context_specs());
+}
+
 /// The punctuation-delimited bare-Bearer widening, pinned through the
 /// compiled engine: both bare lanes mask the credential behind every newly
 /// admitted delimiter (a phrase-closing `:`, `!`, `?`, `#`, `&`, `|`, and
@@ -1996,6 +2300,7 @@ fuzz_target!(|data: &[u8]| {
     // decode must never silently skip the invariants the target exists to
     // assert.
     check_max_spans();
+    check_same_value_overlap_resolution();
     check_round_span_budget();
     check_folded_round_lane_independence();
     check_idempotence();

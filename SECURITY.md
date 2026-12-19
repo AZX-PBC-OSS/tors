@@ -152,6 +152,30 @@ the error identifies the rule and stage still firing at the limit without
 including matched input bytes so the caller can inspect the rule interaction
 or raise `max_rounds` deliberately.
 
+Same-stage overlap resolution in `CompiledRedactor` follows two explicit
+boundaries. First, when every surviving candidate in an overlap cluster is
+either a `context` rule with `redact_target="value"` and a non-empty value
+sharing the same value start, or a capture-targeting `kv` rule
+(`preserve_key=True` or `mask_capture`, excluding `drop`) sharing the exact
+same non-empty value capture and closing boundary, the candidates act as
+alternative grammars for that field and the ranked winner (highest priority,
+longest original span, earliest start, lowest rule index, longest capture)
+selects the redacted value extent, preserving the anchor or key frame and any
+non-secret delimiter outside the winner's value. When a `context` value rule
+with a shorter value outranks a longer-value `context` rule on the same field
+under that ranking order (higher priority, or at equal priority a longer full
+original span including the anchor), the winning rule is authoritative for that
+value's extent and leaves any loser-only tail outside the edit; when rules
+share the same anchor at equal priority, the longer match still wins
+fail-closed, and any incompatible rule overlapping any member of the cluster
+reverts the whole cluster to fail-closed union redaction. Second, in every
+non-alternative cluster, a frame-preserving winner falls back to whole-union
+redaction if the union expands past the winner or if any non-empty losing
+candidate's redaction window falls outside the winner's capture (for example,
+a secret or PII span inside an unredacted anchor phrase), while exact same-span
+full-match priority overrides against a non-empty capture continue to honor the
+higher-priority frame.
+
 The `url` rule's `allow_hosts` field carries its own disclosed boundaries.
 The rule matches a whole RFC 3986 ASCII URL token (scheme through path,
 query, and fragment) by a linear, regex-free scan, and `allow_hosts` (an

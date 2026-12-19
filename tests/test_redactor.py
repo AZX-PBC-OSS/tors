@@ -5747,6 +5747,85 @@ def test_an_expanded_mask_capture_falls_back_to_the_whole_union() -> None:
     assert redactor.scrub("abcdefghijklmno!") == "<mask>!"
 
 
+def test_same_value_context_alternatives_preserve_json_frames() -> None:
+    array_chars = (
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=;/ _.-"
+    )
+
+    def array_context(name: str, priority: int, peel: bool) -> dict[str, object]:
+        value_segments: list[dict[str, object]] = [
+            {"kind": "literal", "value": ' ["'},
+            {
+                "kind": "repeat",
+                "item": {
+                    "kind": "run",
+                    "charset": {"chars": array_chars},
+                    "min": 1,
+                    "maximal": True,
+                },
+                "min": 1,
+                "max": 16,
+                "sep": '", "',
+            },
+            {"kind": "literal", "value": '"]'},
+        ]
+        if peel:
+            value_segments.append(
+                {"kind": "run", "charset": "non_ws_delim", "min": 1, "max": 1}
+            )
+        return {
+            "kind": "context",
+            "name": name,
+            "priority": priority,
+            "phrases": ['set-cookie"', 'x-api-key"'],
+            "value_segments": value_segments,
+            "sep_chars": ":",
+            "max_sep_bytes": 1,
+            "left_boundary": "word",
+            "right_boundary": "word",
+            "redact_target": "value",
+            "replace": tors.Replace.literal(' "***"'),
+        }
+
+    rules = [array_context("full_array", 4, False), array_context("prefix_peel", 3, True)]
+    redactor = tors.CompiledRedactor(rules)
+    two_rounds = tors.CompiledRedactor(rules, max_rounds=2)
+    cases = [
+        (
+            '{"set-cookie": ["session=abc; Path=/"]}',
+            '{"set-cookie": "***"}',
+            [{"start": 2, "end": 38, "rule": "full_array", "label": "full_array"}],
+            [
+                {"start": 2, "end": 38, "rule": "full_array", "label": "full_array"},
+                {"start": 2, "end": 39, "rule": "prefix_peel", "label": "prefix_peel"},
+            ],
+        ),
+        (
+            '{"headers": {"x-api-key": ["k1", "k2"]}, "status": 200}',
+            '{"headers": {"x-api-key": "***"}, "status": 200}',
+            [{"start": 14, "end": 38, "rule": "full_array", "label": "full_array"}],
+            [
+                {"start": 14, "end": 38, "rule": "full_array", "label": "full_array"},
+                {"start": 14, "end": 39, "rule": "prefix_peel", "label": "prefix_peel"},
+            ],
+        ),
+    ]
+    for text, expected, resolved, unresolved in cases:
+        assert redactor.scrub(text) == expected
+        report = redactor.scrub_report(text)
+        assert report["text"] == expected
+        assert report["counts"] == {"full_array": 1}
+        assert report["spans"] == resolved
+        assert redactor.find_spans(text) == resolved
+        assert redactor.find_spans(text, resolve_overlaps=False) == unresolved
+        assert redactor.contains(text) is True
+        assert redactor.matched_labels(text) == ["full_array", "prefix_peel"]
+        assert redactor.scrub_folded(text, mode="ascii_printable") == expected
+        assert redactor.find_spans_folded(text, mode="ascii_printable") == resolved
+        assert two_rounds.scrub(text) == expected
+        assert two_rounds.scrub(expected) is expected
+
+
 def test_scrub_folded_preserves_stage_semantics_when_the_fold_is_not_identity() -> None:
     rules = [
         {
