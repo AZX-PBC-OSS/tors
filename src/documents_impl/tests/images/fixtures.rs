@@ -136,8 +136,10 @@ pub(super) fn gif(version: &[u8; 6], width: u16, height: u16) -> Vec<u8> {
 pub(super) fn webp_vp8(raw_width: u16, raw_height: u16) -> Vec<u8> {
     let mut out = vec![0u8; 30];
     out[0..4].copy_from_slice(b"RIFF");
+    out[4..8].copy_from_slice(&22u32.to_le_bytes());
     out[8..12].copy_from_slice(b"WEBP");
     out[12..16].copy_from_slice(b"VP8 ");
+    out[16..20].copy_from_slice(&10u32.to_le_bytes());
     out[20..23].copy_from_slice(&[0x10, 0x00, 0x00]);
     out[23..26].copy_from_slice(&[0x9D, 0x01, 0x2A]);
     out[26..28].copy_from_slice(&raw_width.to_le_bytes());
