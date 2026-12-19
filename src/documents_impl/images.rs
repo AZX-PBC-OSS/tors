@@ -911,8 +911,8 @@ fn is_mime_token(value: &str) -> bool {
 }
 
 fn looks_like_non_image_container(bytes: &[u8]) -> bool {
-    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
-        let brand = bytes.get(8..12).unwrap_or(b"");
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
         let is_image_brand = matches!(
             brand,
             b"avif"
@@ -1060,12 +1060,21 @@ fn detect_raster_magic(prefix: &[u8]) -> Option<RasterFormat> {
 fn probe_raster_dimensions(prefix: &[u8], raster: RasterFormat) -> Option<(u32, u32)> {
     match raster {
         RasterFormat::Bmp => bmp_guarded_dimensions(prefix),
+        RasterFormat::Ico => ico_guarded_dimensions(prefix),
         RasterFormat::Webp => {
             if prefix.get(12..16) == Some(b"VP8 ") {
                 // RFC 6386 §9.1: a lossy frame carries its start code before
                 // the two dimension fields, whose upper two bits are the
                 // horizontal/vertical scale factors, not dimension bits.
                 if prefix.len() < 30 || prefix.get(23..26) != Some(&[0x9D, 0x01, 0x2A]) {
+                    return None;
+                }
+                // Only a key frame carries the start code and dimensions.
+                if prefix[20] & 1 != 0 {
+                    return None;
+                }
+                let chunk_len = usize::try_from(le32(prefix, 16)?).ok()?;
+                if chunk_len < 10 {
                     return None;
                 }
                 let width = u16::from_le_bytes([prefix[26], prefix[27]]) & 0x3FFF;
@@ -1089,6 +1098,15 @@ fn sanitize_dimensions((width, height): (usize, usize)) -> Option<(u32, u32)> {
     let width = u32::try_from(width).ok()?;
     let height = u32::try_from(height).ok()?;
     (width > 0 && height > 0).then_some((width, height))
+}
+
+fn ico_guarded_dimensions(prefix: &[u8]) -> Option<(u32, u32)> {
+    let entry_count = usize::from(le16(prefix, 4)?);
+    let directory_len = entry_count.checked_mul(16)?.checked_add(6)?;
+    if directory_len > prefix.len() {
+        return None;
+    }
+    raster_size_via_imagesize(prefix).and_then(sanitize_dimensions)
 }
 
 fn bmp_guarded_dimensions(prefix: &[u8]) -> Option<(u32, u32)> {
@@ -1467,7 +1485,7 @@ impl ImagesCollector {
                     data,
                 };
                 let index = self.images.len();
-                let outcome = self.emit_admitted(&source, placement, true);
+                let outcome = self.emit_admitted(&source, placement);
                 let tracked = emitted_index(outcome, index);
                 self.cache
                     .insert(Arc::from(key), Arc::new(CachedSource::Admitted(source)));
@@ -1508,7 +1526,7 @@ impl ImagesCollector {
         placement: ImagePlacement,
     ) -> PlacementOutcome {
         match cached.as_ref() {
-            CachedSource::Admitted(source) => self.emit_admitted(source, placement, false),
+            CachedSource::Admitted(source) => self.emit_admitted(source, placement),
             CachedSource::Oversized => {
                 self.skipped_oversized = self.skipped_oversized.saturating_add(1);
                 PlacementOutcome::SkippedOversize
@@ -1549,18 +1567,15 @@ impl ImagesCollector {
         &mut self,
         source: &AdmittedSource,
         placement: ImagePlacement,
-        emit_diagnostics: bool,
     ) -> PlacementOutcome {
         if self.images.len() >= self.limits.max_images {
             self.entries_truncated = true;
             self.stopped = true;
             return PlacementOutcome::Stopped;
         }
-        if emit_diagnostics {
-            for diagnostic in &source.classification.diagnostics {
-                if !self.push_placement_diagnostic(diagnostic, &placement) {
-                    return PlacementOutcome::Stopped;
-                }
+        for diagnostic in &source.classification.diagnostics {
+            if !self.push_placement_diagnostic(diagnostic, &placement) {
+                return PlacementOutcome::Stopped;
             }
         }
         let (section_label, section_cut) = normalize_text_field(placement.section_label, false);

@@ -253,6 +253,22 @@ fn bmp_signed_height_and_vp8_scale_bit_guards_hold() {
     assert_eq!(zero_after_mask.width_px, None);
     assert_eq!(zero_after_mask.height_px, None);
 
+    let mut short_chunk = webp_vp8(55, 66);
+    short_chunk[16..20].copy_from_slice(&1u32.to_le_bytes());
+    let short_chunk = classify_image(&short_chunk, html_origin("image/webp"));
+    assert_eq!(short_chunk.format, Some("webp"));
+    assert_eq!(short_chunk.width_px, None);
+    assert_eq!(short_chunk.height_px, None);
+    assert!(!short_chunk.diagnostics.is_empty());
+
+    let mut large_valid = webp_vp8(55, 66);
+    large_valid[16..20].copy_from_slice(&(2u32 * 1024 * 1024).to_le_bytes());
+    large_valid.resize(2 * 1024 * 1024 + 20, 0);
+    let riff_len = (large_valid.len() - 8) as u32;
+    large_valid[4..8].copy_from_slice(&riff_len.to_le_bytes());
+    let large_valid = classify_image(&large_valid, html_origin("image/webp"));
+    assert_dimensions(&large_valid, 55, 66);
+
     let mut invalid_frame = webp_vp8(55, 66);
     invalid_frame[23..26].copy_from_slice(&[0, 0, 0]);
     let invalid_frame = classify_image(&invalid_frame, html_origin("image/webp"));
@@ -260,6 +276,33 @@ fn bmp_signed_height_and_vp8_scale_bit_guards_hold() {
     assert_eq!(invalid_frame.width_px, None);
     assert_eq!(invalid_frame.height_px, None);
     assert!(!invalid_frame.diagnostics.is_empty());
+
+    let mut interframe = webp_vp8(55, 66);
+    interframe[20] |= 1;
+    let interframe = classify_image(&interframe, html_origin("image/webp"));
+    assert_eq!(interframe.format, Some("webp"));
+    assert_eq!(interframe.width_px, None);
+    assert_eq!(interframe.height_px, None);
+    assert!(!interframe.diagnostics.is_empty());
+}
+
+#[test]
+fn ico_truncated_directory_degrades_to_unknown_dimensions() {
+    let complete = ico(&[(16, 16), (64, 32)]);
+    let full = classify_image(&complete, html_origin("image/vnd.microsoft.icon"));
+    assert_dimensions(&full, 64, 32);
+
+    for truncated_len in [22, 23, 37] {
+        let truncated = classify_image(
+            &complete[..truncated_len],
+            html_origin("image/vnd.microsoft.icon"),
+        );
+        assert_eq!(truncated.format, Some("ico"));
+        assert_eq!(truncated.width_px, None);
+        assert_eq!(truncated.height_px, None);
+        assert_eq!(truncated.dpi, None);
+        assert!(!truncated.diagnostics.is_empty());
+    }
 }
 
 #[test]
@@ -481,6 +524,18 @@ fn unrecognized_and_non_image_fallbacks_follow_origin_rules() {
     assert_eq!(jxl.media_type, "image/jxl");
     assert_eq!(jxl.format, None);
     assert!(jxl.diagnostics.is_empty());
+
+    for truncated_len in [8, 11] {
+        let mut truncated = vec![0u8; truncated_len];
+        truncated[4..8].copy_from_slice(b"ftyp");
+        let classification = classify_image(&truncated, ooxml_origin(Some("image/avif")));
+        assert_eq!(classification.media_type, "image/avif");
+        assert_eq!(classification.format, None);
+        assert!(
+            classification.diagnostics.is_empty(),
+            "a brand-less ftyp prefix cannot establish a non-image container"
+        );
+    }
 
     let mut mp4 = vec![0u8; 24];
     mp4[4..8].copy_from_slice(b"ftyp");

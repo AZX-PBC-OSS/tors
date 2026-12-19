@@ -690,6 +690,15 @@ fn magic_bytes_correct_declared_subtype_with_mismatch_diagnostic() {
     assert_eq!(matching.images[0].media_type, "image/jpeg");
     assert_eq!(matching.unreadable_parts, Vec::<String>::new());
 
+    let repeated_url = percent_url("image/png", &jpeg_bytes);
+    let repeated = extract_html(&format!(
+        "<img src=\"{repeated_url}\"><img src=\"{repeated_url}\">"
+    ));
+    assert_eq!(repeated.images.len(), 2);
+    assert_eq!(repeated.unreadable_parts.len(), 2);
+    assert!(repeated.unreadable_parts[0].starts_with("img[0]:"));
+    assert!(repeated.unreadable_parts[1].starts_with("img[1]:"));
+
     let unknown_declared = extract_html(&format!(
         "<img src=\"{}\">",
         percent_url("image/avif", b"not recognized")
