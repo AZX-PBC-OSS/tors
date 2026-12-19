@@ -3029,16 +3029,70 @@ def test_strict_auth_subsumption_does_not_override_independent_lane_priority(
 
 
 def test_folded_fire_predicates_project_strict_auth_companions_without_allowlists() -> None:
-    text = "Authori\u200bzation: Bearer abcdef123456"
     redactor = tors.CompiledRedactor(
         [
             tors.Rule.builtin("strict", "log:auth_headers_strict"),
             tors.Rule.builtin("companion", "log:auth_headers"),
         ]
     )
+    for text in (
+        "Authori\u200bzation: Bearer abcdef123456",
+        "Authori\u200bzation: Bearer abcdef1234567890",
+    ):
+        mode = "nfkc_default_ignorable"
+        out = redactor.scrub_folded(text, mode=mode)
+        assert out == "Authori\u200bzation: Bearer ***"
+        spans = redactor.find_spans_folded(text, mode=mode, resolve_overlaps=False)
+        assert [s["label"] for s in spans] == ["strict"]
+        assert redactor.contains_folded(text, mode=mode) is True
+        assert redactor.matched_labels_folded(text, mode=mode) == ["strict"]
 
-    assert redactor.contains_folded(text) is True
-    assert redactor.matched_labels_folded(text) == ["strict"]
+
+@pytest.mark.parametrize(
+    "preset",
+    ["log:default", "log:all", "log:auth_headers"],
+    ids=["default", "all", "auth-headers"],
+)
+def test_compiled_redactor_preserves_nested_legacy_auth_anchors(preset: str) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", preset)])
+    for text, expected in (
+        (
+            "Authorization: Bearer X-Authorization: Basic secret123",
+            "Authorization: Bearer X-Authorization: Basic ***",
+        ),
+        (
+            "Authorization: Bearer Author\u0130zation: Basic secret123",
+            "Authorization: Bearer Author\u0130zation: Basic ***",
+        ),
+        (
+            "Authorization: Bearer Authorization: Basic secret123",
+            "Authorization: Bearer Authorization: Basic ***",
+        ),
+    ):
+        raw = redactor.scrub(text)
+        assert raw == expected
+        assert "secret123" not in raw
+        assert redactor.scrub(raw) == raw
+        folded = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+        assert folded == expected
+        assert redactor.scrub_folded(folded, mode="nfkc_default_ignorable") == folded
+
+    deleted_nl_x = "Authorization: Bearer\nX-Authorization: Basic secret123"
+    want_nl_x = (
+        "Authorization: ***\nX-Authorization: Basic ***"
+        if preset == "log:all"
+        else "Authorization: Bearer\nX-Authorization: Basic ***"
+    )
+    assert redactor.scrub(deleted_nl_x) == want_nl_x
+    assert redactor.scrub_folded(deleted_nl_x, mode="ascii_printable") == want_nl_x
+    deleted_nl_uni = "Authorization: Bearer\nAuthor\u0130zation: Basic secret123"
+    want_nl_uni = (
+        "Authorization: ***\nAuthor\u0130zation: Basic ***"
+        if preset == "log:all"
+        else "Authorization: Bearer\nAuthor\u0130zation: Basic ***"
+    )
+    assert redactor.scrub(deleted_nl_uni) == want_nl_uni
+    assert redactor.scrub_folded(deleted_nl_uni, mode="renderless") == want_nl_uni
 
 
 def test_an_exempt_strict_builtin_allows_a_folded_auth_companion() -> None:

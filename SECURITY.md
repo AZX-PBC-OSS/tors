@@ -139,7 +139,7 @@ another builtin compiled into the same `CompiledRedactor`, the non-strict auth
 scanners preserve that owner's valid anchors so the owning lane masks the
 following secret. Valid mid-value PEM private-key headers are preserved
 unconditionally across the auth and bare-Bearer lanes because the header text
-is never credential material; the PEM body is left to `secret_tokens` or
+is never credential material; the PEM key block is left to `secret_tokens` or
 `pem_key_truncated`. A pre-existing `***` immediately before a preserved anchor
 keeps its exact width in one round, so
 `Authorization: Bearer ***Cookie: sid=secret123` becomes
@@ -157,7 +157,7 @@ Under `LOG_RULES_DEFAULT`, the default tuple includes `auth_headers`,
 `auth_headers_extended` with no companion owning lane keep their existing
 behavior on non-PEM anchor-shaped values, such as
 `Authorization: Bearer Cookie:sid=secret123` becoming
-`Authorization: Bearer ***`. A `CompiledRedactor` folds active owners across
+`Authorization: Bearer ***`. A `CompiledRedactor` unions active owners across
 all builtin rules in its spec, so separately composed same-stage or
 multi-stage builtins preserve each other's valid anchors just like `log:all`,
 while standalone compiled auth builtins keep the same non-regression. Those

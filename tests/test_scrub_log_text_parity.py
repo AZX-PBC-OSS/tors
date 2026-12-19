@@ -3003,7 +3003,7 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
 
 @pytest.mark.timing
 @pytest.mark.parametrize(
-    ("rules", "unit"),
+    ("rules", "unit", "expect_masked"),
     [
         (
             [
@@ -3014,18 +3014,38 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
                 "oauth_tokens",
             ],
             "Authorization: Bearer ",
+            False,
         ),
-        (LOG_RULES_ALL, "Authorization: Bearer "),
+        (LOG_RULES_ALL, "Authorization: Bearer ", False),
+        (
+            LOG_RULES_DEFAULT,
+            "Authorization: Bearer Cookie: sid=secret123\n",
+            True,
+        ),
+        (
+            LOG_RULES_ALL,
+            "Authorization: Bearer X-Authorization: Basic secret123\n",
+            True,
+        ),
     ],
-    ids=["strict-complement-and-owners", "all-preset"],
+    ids=[
+        "strict-complement-and-owners",
+        "all-preset",
+        "default-active-cookie-owner",
+        "all-nested-legacy-anchor",
+    ],
 )
 def test_auth_anchor_preservation_flood_stays_within_wall_ceiling(
-    rules: list[str], unit: str
+    rules: list[str], unit: str, expect_masked: bool
 ) -> None:
     """Strict subsumption, the legacy complement, and active-owner anchor
-    scans stay linear on repeated near-miss auth headers (200KB and 400KB
-    inside 60ms)."""
+    scans stay linear on repeated near-miss and nested-anchor auth headers
+    (200KB and 400KB inside 60ms)."""
     text = unit * (200_000 // len(unit))
+    out = tors.scrub_log_text(text, rules)
+    if expect_masked:
+        assert out != text
+        assert "secret123" not in out
     assert _min_wall_ms(lambda: tors.scrub_log_text(text, rules)) < 60.0, rules
     large = text + text
     assert _min_wall_ms(lambda: tors.scrub_log_text(large, rules)) < 60.0, rules
@@ -3055,3 +3075,14 @@ def test_cookie_headers_stays_within_wall_ceiling_on_accepted_shapes(unit: str) 
     assert _min_wall_ms(lambda: tors.scrub_log_text(text, ["cookie_headers"])) < 60.0, unit
     large = text + text
     assert _min_wall_ms(lambda: tors.scrub_log_text(large, ["cookie_headers"])) < 60.0, unit
+
+
+def test_reference_oracle_handles_string_preset_names_explicitly() -> None:
+    sample = "Authorization: Bearer X-Authorization: Basic secret123"
+    for preset in ("default", "all"):
+        assert reference_scrub_log_text(sample, preset) == tors.scrub_log_text(sample, preset)
+        assert reference_scrub_log_text(sample, preset) == (
+            "Authorization: Bearer X-Authorization: Basic ***"
+        )
+    with pytest.raises(ValueError, match="unknown rules preset"):
+        reference_scrub_log_text(sample, "bogus")

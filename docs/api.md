@@ -1735,7 +1735,7 @@ Twenty names, one closed set:
   preserve that owner's valid anchors so the owning lane masks the following
   secret. Valid mid-value PEM private-key headers are preserved
   unconditionally across the auth and bare-Bearer lanes because the header
-  text is never credential material; the PEM body belongs to
+  text is never credential material; the PEM key block belongs to
   `secret_tokens`/`pem_key_truncated`. A pre-existing `***` immediately before
   a preserved anchor keeps its exact width in one round, so
   `Authorization: Bearer ***Cookie: sid=secret123` becomes
@@ -1749,7 +1749,7 @@ Twenty names, one closed set:
   `Authorization: Bearer x-api-key:secret123`,
   `Authorization: Bearer x-api-key=secret123`, and
   `Authorization: Bearer Authorization=opaque_tok` remain fully masked
-  because `api_key_headers` is opt-in. A `CompiledRedactor` folds the active
+  because `api_key_headers` is opt-in. A `CompiledRedactor` unions the active
   owners of all its compiled builtin rules at compile time, so separately
   composed same-stage or multi-stage builtins preserve each other's valid
   anchors just like `log:all`, while standalone compiled `log:auth_headers`
@@ -4721,7 +4721,7 @@ does not re-scan its own output. Each `log:*` builtin scans that pass's input
 independently and `CompiledRedactor` resolves overlapping spans within that
 pass under the fail-closed rules in [The pipeline](#the-pipeline), and a
 `log:`/`secret:`/`pii:` preset does the same for its whole family as ONE
-rule. A compiled redactor folds the active anchor-owning families of all its
+rule. A compiled redactor unions the active anchor-owning families of all its
 compiled builtin rules at compile time and threads that union into each
 builtin scan, so separately composed same-stage or multi-stage builtins
 preserve each other's valid auth-header anchors just like `log:all`; each
@@ -5434,8 +5434,8 @@ closed.scrub("\U0001f510" * 9)
 ### Methods
 
 `scrub(text)` returns the redacted string (the original object whenever the final output equals the input, whether no rule fired or its replacements reproduced it).
-`contains(text)` is the early-exit boolean: it stops at the first
-surviving span rather than building the output. It is still fallible: under
+`contains(text)` is the fire-predicate boolean: outside a same-stage strict-auth composition it stops at the first
+surviving span rather than building the output; in a same-stage strict-auth composition it collects candidates first so post-filter subsumption can decide which companion candidates survive. It is still fallible: under
 `on_limit_exceeded="throw"` an input past `max_input_chars` raises rather
 than answering `False`. `find_spans(text)`
 returns `RedactorSpan` records (`{"start", "end", "rule", "label"}`, the
@@ -5596,10 +5596,14 @@ non-empty exactly when `contains(text)` is `True`. Because it is the
 unresolved, no-splice scan, a rule whose span loses overlap resolution in a
 staging pipeline is still named. The outer native classification walk collects
 no report span list, performs no per-scan label sort, and allocates no Rust
-label strings: the labels are numbered and sorted at compile time, each rule
-stops at its first surviving candidate, a rule whose label already fired is not
-scanned again, and the scan stops once every distinct label has fired. Builtin
-detectors still run their own scan internally, and the returned Python list and
+label strings: the labels are numbered and sorted at compile time. Outside a
+same-stage strict-auth composition, each rule stops at its first surviving
+candidate, a rule whose label already fired is not scanned again, and the scan
+stops once every distinct label has fired; in a same-stage strict-auth
+composition, candidates are collected across the composition before
+post-filter strict subsumption runs, so suppressed companion rules cannot fire
+and those per-rule, already-fired, and complete-label early exits do not apply.
+Builtin detectors still run their own scan internally, and the returned Python list and
 its strings are marshalled normally. `max_spans` does not apply because
 classification emits no span list (so `find_spans` can still raise
 `span_limit_exceeded` where `matched_labels` succeeds), and a limit overflow
@@ -5649,16 +5653,29 @@ cennan.matched_labels_folded(token, mode="ascii_printable")
 
 ### `scrub_folded`
 
-`scrub_folded` runs the fold → detect → unfold → splice-the-original
+`scrub_folded` runs the fold -> detect -> unfold -> splice-the-original
 path: it folds the input under `mode`/`fold_fullstop`/
-`max_chars` (`fold_with_offsets`'s arguments and errors), detects on the
-folded text **and** on the unfolded text, then applies the
+`max_chars` (`fold_with_offsets`'s arguments and errors), prepares the folded
+scan text (restoring fold-deleted or NFKC-glued boundaries before active
+owner anchors for builtin-bearing redactors), detects on that prepared folded
+text **and** on the unfolded text, then applies the
 allowlist/validator/resolution pipeline, mapping folded candidates back with
 the offset map for the allowlist and containment, and splices the **original**
 text. That order is the correctness property:
-detection sees what a reader sees, while the output is the input with only
-the matched spans replaced — an invisibly-spliced token is removed whole, and
-the surrounding text is never folded away.
+detection sees the prepared folded view of what a reader sees, while the output
+is the input with only the matched spans replaced: an invisibly-spliced token
+is removed whole, and the surrounding text is never folded away.
+
+In a folded scan with builtin rules, owner-valid anchors recognized in the
+folded text are projected back into original coordinates so raw and folded
+builtin candidates cannot overwrite an anchor whose spelling the fold repaired
+(for example, an invisible scalar inside `x-api-key:` keeps its original
+spelling while `api_key_headers` masks the following secret). When the fold
+deletes a separator between a value and an active header or key anchor (or
+NFKC glues them without deleting a scalar), the deleted separator (or a
+synthetic boundary space) is restored in the prepared folded scan text so each
+owner still sees its left boundary and masks its own value without clobbering
+the anchor.
 
 Detection spans both lanes because a fold is lossy, and a lossy fold can
 only destroy a match the raw bytes carried: dropping `\t`, `\n`, or a
@@ -5729,19 +5746,26 @@ jwt_rules.scrub_folded("x\t" + jwt, mode="renderless")
 ### `contains_folded`
 
 `contains_folded` takes `scrub_folded`'s arguments and answers its **fire
-predicate**: `True` as soon as one candidate survives the allowlist and
-validator filters, `False` otherwise. It answers without splicing, and it
+predicate**: `True` when at least one candidate survives the allowlist,
+validator, and (for same-stage strict-auth compositions) post-filter
+subsumption rules, `False` otherwise. It answers without splicing, and it
 is `contains`'s answer extended by the fold, never narrowed by it. It is
 cheaper than `scrub_folded`: no splice, no offset tables unless a rule
-declares an allowlist or URL host exemptions, and a raw match answers before the folded lane runs,
-though a clean input that the fold does mutate pays both scans. Parity with
+declares an allowlist or URL host exemptions, the redactor has a same-stage
+strict-auth composition, or a builtin rule reconciles or restores folded owner
+or PEM anchors, and outside a same-stage strict-auth composition a raw match
+answers before the folded lane runs, though a clean input that the fold does
+mutate pays both scans. Parity with
 `scrub_folded` is exact, not a text difference: a rule whose replacement
 reproduces its match still answers `True`, and a candidate whose validator
 rejects its own lane's capture answers `False` (a folded-lane rule validates
 the folded bytes). Two consequences worth naming:
 
-- the predicate answers per the first surviving candidate, so a stage that
-  fires stops the scan before later stages run;
+- outside a same-stage strict-auth composition, the predicate answers per the
+  first surviving candidate, so a stage that fires stops the scan before later
+  stages run; in a same-stage strict-auth composition, candidates are collected
+  across both lanes before post-filter subsumption decides whether any
+  candidate survives;
 - `max_chars` and `fold_fullstop` refuse exactly as they do in
   `scrub_folded` (`ValueError`), because the fold is the same call.
 

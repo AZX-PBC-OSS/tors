@@ -4533,17 +4533,77 @@ test("strict auth subsumption keeps independent preset lanes and folded companio
     );
   }
 
+  for (const foldedText of [
+    "Authori\u200bzation: Bearer abcdef123456",
+    "Authori\u200bzation: Bearer abcdef1234567890",
+  ]) {
+    withHandle(
+      CompiledRedactor.fromRules([
+        Rule.builtin("strict", "log:auth_headers_strict"),
+        Rule.builtin("companion", "log:auth_headers"),
+      ]),
+      (redactor) => {
+        const mode = "nfkc_default_ignorable";
+        assert.equal(redactor.scrubFolded(foldedText, mode), "Authori\u200bzation: Bearer ***");
+        const spanLabels = redactor
+          .findSpansFolded(foldedText, { mode, resolveOverlaps: false })
+          .map((span) => span.label);
+        assert.deepEqual(spanLabels, ["strict"]);
+        assert.equal(redactor.containsFolded(foldedText, mode), true);
+        assert.deepEqual(redactor.matchedLabelsFolded(foldedText, { mode }), spanLabels);
+      },
+    );
+  }
+  for (const preset of ["log:default", "log:all", "log:auth_headers"]) {
+    withHandle(CompiledRedactor.fromRules([Rule.builtin("auth", preset)]), (redactor) => {
+      for (const [text, expected] of [
+        [
+          "Authorization: Bearer X-Authorization: Basic secret123",
+          "Authorization: Bearer X-Authorization: Basic ***",
+        ],
+        [
+          "Authorization: Bearer Author\u0130zation: Basic secret123",
+          "Authorization: Bearer Author\u0130zation: Basic ***",
+        ],
+        [
+          "Authorization: Bearer Authorization: Basic secret123",
+          "Authorization: Bearer Authorization: Basic ***",
+        ],
+      ]) {
+        assert.equal(redactor.scrub(text), expected, `${preset} raw`);
+        assert.equal(
+          redactor.scrubFolded(text, "nfkc_default_ignorable"),
+          expected,
+          `${preset} folded`,
+        );
+      }
+      const wantNlX =
+        preset === "log:all"
+          ? "Authorization: ***\nX-Authorization: Basic ***"
+          : "Authorization: Bearer\nX-Authorization: Basic ***";
+      assert.equal(
+        redactor.scrubFolded(
+          "Authorization: Bearer\nX-Authorization: Basic secret123",
+          "ascii_printable",
+        ),
+        wantNlX,
+        `${preset} deleted newline X-Authorization`,
+      );
+      const wantNlUni =
+        preset === "log:all"
+          ? "Authorization: ***\nAuthor\u0130zation: Basic ***"
+          : "Authorization: Bearer\nAuthor\u0130zation: Basic ***";
+      assert.equal(
+        redactor.scrubFolded(
+          "Authorization: Bearer\nAuthor\u0130zation: Basic secret123",
+          "renderless",
+        ),
+        wantNlUni,
+        `${preset} deleted newline Unicode Authorization`,
+      );
+    });
+  }
   const foldedText = "Authori\u200bzation: Bearer abcdef123456";
-  withHandle(
-    CompiledRedactor.fromRules([
-      Rule.builtin("strict", "log:auth_headers_strict"),
-      Rule.builtin("companion", "log:auth_headers"),
-    ]),
-    (redactor) => {
-      assert.equal(redactor.containsFolded(foldedText), true);
-      assert.deepEqual(redactor.matchedLabelsFolded(foldedText), ["strict"]);
-    },
-  );
   withHandle(
     CompiledRedactor.fromRules([
       Rule.builtin("strict", "log:auth_headers_strict", {

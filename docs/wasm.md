@@ -226,7 +226,7 @@ another builtin compiled into the same `CompiledRedactor`, the non-strict auth
 scanners preserve its valid anchors so the owning lane masks the following
 secret. Valid mid-value PEM private-key headers are preserved unconditionally
 across the auth and bare-Bearer lanes because the header text is never
-credential material; the PEM body is left to `secret_tokens` or
+credential material; the PEM key block is left to `secret_tokens` or
 `pem_key_truncated`. A pre-existing `***` immediately before a preserved anchor
 keeps its exact width in one round, so
 `Authorization: Bearer ***Cookie: sid=secret123` becomes
@@ -244,10 +244,14 @@ and masks the secret. Under `LOG_RULES_DEFAULT`, the default tuple includes
 `Authorization: Bearer x-api-key:secret123`,
 `Authorization: Bearer x-api-key=secret123`, and
 `Authorization: Bearer Authorization=opaque_tok` remain fully masked. A
-`CompiledRedactor` folds the active owners across all builtin rules in its
+`CompiledRedactor` unions the active owners across all builtin rules in its
 spec, so separately composed same-stage or multi-stage builtins preserve each
 other's anchors just like `log:all`, while standalone compiled auth builtins
-keep the same non-regression as the scrub functions. In a folded scan, an
+keep the same non-regression as the scrub functions. In a same-stage
+strict-auth composition (`log:auth_headers_strict` or `log:all` alongside
+`log:auth_headers` or `log:auth_headers_extended` in the same stage), surviving
+strict candidates subsume overlapping companion candidates only after each
+rule's own allowlist and validator filters. In a folded scan, an
 anchor whose spelling the fold repaired (for example an invisible scalar
 inside `x-api-key:`) keeps its original spelling while the owning lane masks
 the following secret. A separator the fold deletes between a value and an
@@ -892,11 +896,15 @@ match skips only that candidate and leaves nested candidates of the same rule in
 folded exemption never suppresses a match the raw scan found on its own. `containsFolded(text,
 mode?, maxChars?, foldFullstop?)` is the same detection without the splice: it
 folds once and answers whether any candidate survives, so it saves the splice
-and (unless a rule declares an allowlist or URL host exemptions, or a builtin
-rule can reconcile folded owner anchors) the offset tables. Outside a
-same-stage strict-auth composition it stops at the first survivor; that
-composition collects candidates before applying strict subsumption. An
-identity fold runs only the raw scan, and a raw match answers before the
+and (unless a rule declares an allowlist or URL host exemptions, the redactor
+has a same-stage strict-auth composition, or a builtin rule reconciles or
+restores folded owner or PEM anchors) the offset tables. Outside a
+same-stage strict-auth composition it stops at the first survivor; in that
+composition, surviving strict candidates subsume overlapping companion
+candidates only after each rule's own allowlist and validator filters, so both
+lanes collect candidates before suppression. An
+identity fold runs only the raw scan, and outside a same-stage strict-auth
+composition a raw match answers before the
 folded lane runs, though a clean input the fold does mutate pays both scans.
 It answers `true` for any rule that fires, even one whose replacement
 reproduces the match, and takes `mode`, `maxChars` and `foldFullstop` exactly

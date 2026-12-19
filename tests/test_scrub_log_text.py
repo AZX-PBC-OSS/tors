@@ -5797,6 +5797,89 @@ class TestAuthAnchorPreservation:
         )
 
     @pytest.mark.parametrize(
+        ("text", "expected", "anchor"),
+        [
+            (
+                "Authorization: Bearer X-Authorization: Basic secret123",
+                "Authorization: Bearer X-Authorization: Basic ***",
+                "X-Authorization: Basic ***",
+            ),
+            (
+                "Authorization: Bearer Authorİzation: Basic secret123",
+                "Authorization: Bearer Authorİzation: Basic ***",
+                "Authorİzation: Basic ***",
+            ),
+            (
+                "Authorization: Bearer Authorization: Basic secret123",
+                "Authorization: Bearer Authorization: Basic ***",
+                "Authorization: Basic ***",
+            ),
+            (
+                "Authorization: Bearer X-Custom-Authorization: Basic secret123",
+                "Authorization: Bearer X-Custom-Authorization: Basic ***",
+                "X-Custom-Authorization: Basic ***",
+            ),
+        ],
+        ids=[
+            "nested-x-authorization",
+            "nested-unicode-authorization",
+            "nested-canonical-authorization",
+            "nested-long-hyphen-authorization",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "rules",
+        [LOG_RULES_DEFAULT, LOG_RULES_ALL, AUTH],
+        ids=["default", "all", "auth-headers"],
+    )
+    def test_active_legacy_auth_headers_preserve_owner_valid_nested_anchors(
+        self,
+        rules: list[str],
+        text: str,
+        expected: str,
+        anchor: str,
+    ) -> None:
+        _assert_anchor_fixed_point(
+            text,
+            rules,
+            expected,
+            anchor=anchor,
+            secrets=("secret123",),
+        )
+
+    def test_nested_legacy_headers_without_a_legacy_scheme_fail_closed(self) -> None:
+        for rules in (LOG_RULES_DEFAULT, LOG_RULES_ALL, AUTH):
+            assert (
+                scrub_log_text("Authorization: Bearer Authorization=opaque_tok", rules)
+                == "Authorization: Bearer ***"
+            )
+            assert (
+                scrub_log_text("Authorization: Bearer X-Authorization:opaque_tok", rules)
+                == "Authorization: Bearer ***"
+            )
+            assert (
+                reference.reference_scrub_log_text(
+                    "Authorization: Bearer X-Authorization:opaque_tok", rules
+                )
+                == "Authorization: Bearer ***"
+            )
+        assert (
+            scrub_log_text("Authorization: X-Authorization: opaque_tok", LOG_RULES_ALL)
+            == "Authorization: ***"
+        )
+        assert (
+            scrub_log_text("x-api-key: X-Authorization: opaque_tok", LOG_RULES_ALL)
+            == "x-api-key: ***"
+        )
+        _assert_anchor_fixed_point(
+            "x-api-key: X-Authorization: Basic secret123",
+            LOG_RULES_ALL,
+            "x-api-key: X-Authorization: Basic ***",
+            anchor="X-Authorization: Basic ***",
+            secrets=("secret123",),
+        )
+
+    @pytest.mark.parametrize(
         "rules",
         [BARE_BEARER, BARE_BEARER_STRICT],
         ids=["bare-bearer", "bare-bearer-strict"],

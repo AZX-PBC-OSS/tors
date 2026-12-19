@@ -1683,6 +1683,45 @@ test("the legacy auth complement covers hyphen, Unicode, bare lanes, and outer c
       secrets: ["abcdefghijklmnop1", "opaque_tok"],
     });
   }
+
+  for (const [text, expected, anchor] of [
+    [
+      "Authorization: Bearer X-Authorization: Basic secret123",
+      "Authorization: Bearer X-Authorization: Basic ***",
+      "X-Authorization: Basic ***",
+    ],
+    [
+      "Authorization: Bearer Author\u0130zation: Basic secret123",
+      "Authorization: Bearer Author\u0130zation: Basic ***",
+      "Author\u0130zation: Basic ***",
+    ],
+    [
+      "Authorization: Bearer Authorization: Basic secret123",
+      "Authorization: Bearer Authorization: Basic ***",
+      "Authorization: Basic ***",
+    ],
+  ]) {
+    for (const rules of ["default", "all", ["auth_headers"]]) {
+      assertAnchoredMask(rules, text, expected, {
+        anchors: [anchor],
+        secrets: ["secret123"],
+      });
+    }
+  }
+  for (const rules of ["default", "all", ["auth_headers"]]) {
+    assert.equal(
+      scrubLogText("Authorization: Bearer Authorization=opaque_tok", rules),
+      "Authorization: Bearer ***",
+    );
+    assert.equal(
+      scrubLogText("Authorization: Bearer X-Authorization:opaque_tok", rules),
+      "Authorization: Bearer ***",
+    );
+  }
+  assert.equal(
+    scrubLogText("Authorization: X-Authorization: opaque_tok", "all"),
+    "Authorization: ***",
+  );
 });
 
 test("the all preset composes the opt-in lanes with the default chain", () => {

@@ -210,7 +210,7 @@ another builtin compiled into the same `CompiledRedactor`, the non-strict auth
 scanners preserve its valid anchors so the owning lane masks the following
 secret. Valid mid-value PEM private-key headers are preserved unconditionally
 across the auth and bare-Bearer lanes because the header text is never
-credential material; the PEM body is left to `secret_tokens` or
+credential material; the PEM key block is left to `secret_tokens` or
 `pem_key_truncated`. A pre-existing `***` immediately before a preserved anchor
 keeps its exact width in one round, so
 `Authorization: Bearer ***Cookie: sid=secret123` becomes
@@ -228,10 +228,14 @@ and masks the secret. Under `LOG_RULES_DEFAULT`, the default tuple includes
 `Authorization: Bearer x-api-key:secret123`,
 `Authorization: Bearer x-api-key=secret123`, and
 `Authorization: Bearer Authorization=opaque_tok` remain fully masked. A
-`CompiledRedactor` folds the active owners across all builtin rules in its
+`CompiledRedactor` unions the active owners across all builtin rules in its
 spec, so separately composed same-stage or multi-stage builtins preserve each
 other's anchors just like `log:all`, while standalone compiled auth builtins
-keep the same non-regression as the scrub functions. In a folded scan, an
+keep the same non-regression as the scrub functions. In a same-stage
+strict-auth composition (`log:auth_headers_strict` or `log:all` alongside
+`log:auth_headers` or `log:auth_headers_extended` in the same stage), surviving
+strict candidates subsume overlapping companion candidates only after each
+rule's own allowlist and validator filters. In a folded scan, an
 anchor whose spelling the fold repaired (for example an invisible scalar
 inside `x-api-key:`) keeps its original spelling while the owning lane masks
 the following secret. A separator the fold deletes between a value and an

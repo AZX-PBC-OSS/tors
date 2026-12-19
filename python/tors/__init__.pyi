@@ -1280,14 +1280,18 @@ class CompiledRedactor:
     multi-round output may be longer than ``max_input_chars`` admits. Raise
     ``max_rounds`` when one of your rules has to read another's output; the
     built-in ``log:*`` chain in ``scrub_log_text`` already reapplies itself
-    until the text stops changing. A compiled redactor folds the active
+    until the text stops changing. A compiled redactor unions the active
     anchor-owning families of all its compiled builtin rules at compile time
     and threads that union into each builtin scan, so separately composed
     same-stage or multi-stage builtins preserve each other's valid auth-header
     anchors just like ``log:all``; each rule keeps its own name, label, stage,
     priority, replacement, and allowlists, and a standalone compiled
     ``log:auth_headers`` or ``log:auth_headers_extended`` keeps the standalone
-    non-regression. When staging rules across passes, place
+    non-regression. In a same-stage strict-auth composition
+    (``log:auth_headers_strict`` or ``log:all`` paired with
+    ``log:auth_headers`` or ``log:auth_headers_extended`` in the same stage),
+    surviving strict candidates subsume overlapping companion candidates only
+    after each rule's own allowlist and validator filters. When staging rules across passes, place
     credential rules (``log:bare_bearer``, ``log:bare_bearer_strict``,
     ``log:auth_headers``, ``log:auth_headers_extended``,
     ``log:auth_headers_strict``, ``log:api_key_headers``, and ``secret:*``
