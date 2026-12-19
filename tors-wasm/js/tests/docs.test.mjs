@@ -376,6 +376,71 @@ test("docs auth_headers_strict unknown-scheme fail-closed examples match runtime
   );
 });
 
+test("docs auth lane interaction and anchor preservation examples match runtime behavior", () => {
+  const cases = [
+    ["Authorization: Bearer x-api-key: secret123", "all", "Authorization: Bearer x-api-key: ***"],
+    [
+      "Authorization: Bearer Cookie: sid=secret123",
+      "default",
+      "Authorization: Bearer Cookie: ***",
+    ],
+    [
+      "(Authorization: Bearer abcdef123456)",
+      "all",
+      "(Authorization: Bearer ***)",
+    ],
+    [
+      "Authorization: Bearer x-api-key:secret123",
+      ["auth_headers"],
+      "Authorization: Bearer ***",
+    ],
+    [
+      "Authorization: Bearer x-api-key:secret123",
+      ["auth_headers", "api_key_headers"],
+      "Authorization: Bearer x-api-key:***",
+    ],
+    [
+      "Authorization: Bearer tok/-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
+      "default",
+      "Authorization: Bearer ***",
+    ],
+    [
+      "Authorization: Bearer access_token : secret123",
+      "default",
+      "Authorization: Bearer access_token : ***",
+    ],
+    [
+      "Authorization: Bearer x-api-key=secret123",
+      "default",
+      "Authorization: Bearer ***",
+    ],
+    [
+      "Authorization: Bearer Authorization=opaque_tok",
+      "default",
+      "Authorization: Bearer ***",
+    ],
+    [
+      "Authorization: Bearer ***Cookie: sid=secret123",
+      "all",
+      "Authorization: Bearer ***Cookie: ***",
+    ],
+    ["X-Authorization: Bearer abc", "all", "X-Authorization: Bearer ***"],
+    ["Authorİzation: Bearer abc", "all", "Authorİzation: Bearer ***"],
+    ["Authorızation: Bearer abc", "all", "Authorızation: Bearer ***"],
+    ["proxy_authorızation: Bearer abc", "all", "proxy_authorızation: Bearer ***"],
+    ["bearer foo-bearer ab1234", "all", "bearer *** ***"],
+    [
+      "Authorization: Bearer *** Bearer 1234567890",
+      "all",
+      "Authorization: Bearer *** Bearer ***",
+    ],
+  ];
+  for (const [text, rules, expected] of cases) {
+    assert.equal(scrubLogText(text, rules), expected, `${text} in ${JSON.stringify(rules)}`);
+    assert.equal(scrubLogText(expected, rules), expected, `${expected} is a fixed point`);
+  }
+});
+
 test("docs rule exemption and kv option examples match runtime behavior", () => {
   const exempting = CompiledRedactor.fromRules([
     Rule.kv("creds", ["password"], {

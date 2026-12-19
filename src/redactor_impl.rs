@@ -221,7 +221,11 @@ use crate::key_matcher_impl::{KeyScanScratch, KvSuffixHit, is_key_continue};
 use crate::limit_impl;
 use crate::pii_impl::{self, PiiRules};
 use crate::redactor_error::Result;
-use crate::scrub_impl::{AllowMatch, LogRule, RuleSet, is_python_space};
+use crate::scrub_impl::{
+    AllowMatch, LogRule, PreparedFoldedAnchors, PreservedAnchors, RuleSet, header_left_boundary_ok,
+    is_python_space, legacy_hyphen_suffix_frame_end, preserved_anchor_frame_end_with,
+    preserved_anchor_spans_split,
+};
 use crate::secret_impl::SecretRules;
 use crate::url_scan_impl::{UrlScanner, UrlSpan};
 
@@ -2089,18 +2093,68 @@ impl BuiltinRule {
         }
     }
 
+    /// The owner-valid anchors this builtin's lanes preserve, folded into a
+    /// literal `CompiledRedactor`'s compile-time ownership metadata.
+    fn owned_anchors(self) -> PreservedAnchors {
+        match self {
+            Self::Log(rule) => RuleSet::from_rule(rule).owned_anchors(),
+            Self::LogPreset(rules) => rules.owned_anchors(),
+            Self::Secret(_) | Self::Pii(_) => PreservedAnchors::default(),
+        }
+    }
+
+    /// The active header/key anchors whose folded scan boundaries may need
+    /// restoring after a separator fold deletion.
+    fn folded_scan_anchors(self) -> PreservedAnchors {
+        match self {
+            Self::Log(rule) => RuleSet::from_rule(rule).folded_scan_anchors(),
+            Self::LogPreset(rules) => rules.folded_scan_anchors(),
+            Self::Secret(_) | Self::Pii(_) => PreservedAnchors::default(),
+        }
+    }
+
+    /// Whether this builtin must be subsumed by a same-stage
+    /// `auth_headers_strict` builtin: the legacy/extended auth lanes without
+    /// owning strict themselves. A preset that already selects strict resolves
+    /// its own lanes and is not a companion.
+    fn is_strict_auth_companion(self) -> bool {
+        match self {
+            Self::Log(rule) => RuleSet::from_rule(rule).is_strict_auth_companion(),
+            Self::LogPreset(rules) => rules.is_strict_auth_companion(),
+            Self::Secret(_) | Self::Pii(_) => false,
+        }
+    }
+
     /// The spans this rule alone redacts, in input byte coordinates. `allow`
     /// receives a candidate's span and decides whether its substitution
     /// applies; callers map that span onto the original lane before answering.
+    /// `extra_anchors` carries the companion owners compiled into the same
+    /// redactor, so separately composed builtins preserve each other's anchors.
+    /// `strict_auth` lists the spans that came from the strict auth lane so the
+    /// redactor can subsume legacy/extended siblings after filtering.
     fn spans(
         self,
         text: &str,
         salt: &str,
         allow: Option<&mut dyn FnMut(usize, usize) -> AllowMatch>,
-    ) -> Vec<(usize, usize)> {
+        extra_anchors: PreservedAnchors,
+        strict_companion: bool,
+    ) -> BuiltinSpans {
+        let from_rule = |spans: crate::scrub_impl::RuleSpans| BuiltinSpans {
+            spans: spans.spans,
+            strict_auth: spans.strict_auth,
+            auth_companion: spans.auth_companion,
+        };
         match self {
-            Self::Log(rule) => RuleSet::from_rule(rule).spans_with_allowlist(text, allow),
-            Self::LogPreset(rules) => rules.spans_with_allowlist(text, allow),
+            Self::Log(rule) => from_rule(RuleSet::from_rule(rule).spans_with_allowlist(
+                text,
+                allow,
+                extra_anchors,
+                strict_companion,
+            )),
+            Self::LogPreset(rules) => {
+                from_rule(rules.spans_with_allowlist(text, allow, extra_anchors, strict_companion))
+            }
             Self::Secret(rules) => {
                 let spans = if let Some(allow_fn) = allow {
                     crate::secret_impl::scan_secrets_with_allowlist(text, rules, |start, end| {
@@ -2109,10 +2163,14 @@ impl BuiltinRule {
                 } else {
                     crate::secret_impl::scan_secrets(text, rules)
                 };
-                spans
-                    .into_iter()
-                    .map(|span| (span.start, span.end))
-                    .collect()
+                BuiltinSpans {
+                    spans: spans
+                        .into_iter()
+                        .map(|span| (span.start, span.end))
+                        .collect(),
+                    strict_auth: Vec::new(),
+                    auth_companion: Vec::new(),
+                }
             }
             // The PII report applies the exemption while assembling its
             // internal passes, so an exempt candidate cannot consume text a
@@ -2125,14 +2183,31 @@ impl BuiltinRule {
                 } else {
                     pii_impl::scrub_pii_report(text, rules, salt)
                 };
-                report
-                    .spans
-                    .into_iter()
-                    .map(|span| (span.start, span.end))
-                    .collect()
+                BuiltinSpans {
+                    spans: report
+                        .spans
+                        .into_iter()
+                        .map(|span| (span.start, span.end))
+                        .collect(),
+                    strict_auth: Vec::new(),
+                    auth_companion: Vec::new(),
+                }
             }
         }
     }
+}
+
+/// One builtin rule's raw scan result. `strict_auth` is the sorted subset of
+/// `spans` owned by the strict auth-header lane; a candidate built from one of
+/// those spans can subsume a same-stage legacy/extended companion after that
+/// companion's own exemptions have already been applied.
+#[derive(Default)]
+struct BuiltinSpans {
+    spans: Vec<(usize, usize)>,
+    strict_auth: Vec<(usize, usize)>,
+    /// The basic/extended auth subset eligible for strict subsumption. This
+    /// is span-level provenance because a preset also emits independent lanes.
+    auth_companion: Vec<(usize, usize)>,
 }
 
 /// How a `kv` rule's configured key relates to the text before the
@@ -2641,6 +2716,12 @@ impl CompiledRule {
         self.has_allowlist() || matches!(&self.kind, RuleKind::Url(scan) if scan.has_allow_hosts())
     }
 
+    /// Whether this rule is a legacy/extended auth builtin that a same-stage
+    /// strict auth builtin must subsume after filters run.
+    fn is_strict_auth_companion(&self) -> bool {
+        matches!(&self.kind, RuleKind::Builtin(builtin) if builtin.is_strict_auth_companion())
+    }
+
     /// The text `allow_exact`/`allow_prefixes` are matched against: a `kv`
     /// candidate's unquoted value (the same target as its validator), the
     /// full match for every other kind. An exempt `kv` match still spends
@@ -2800,6 +2881,45 @@ struct Candidate {
     cap: Option<(usize, usize)>,
     /// The rule index.
     rule: usize,
+    /// Whether this candidate came from a strict auth-header lane and can
+    /// subsume a same-stage legacy/extended companion candidate.
+    strict_auth: bool,
+    /// Whether this candidate came from the basic/extended auth subset of a
+    /// companion builtin, rather than an independent lane in that builtin.
+    auth_companion: bool,
+}
+
+/// Source Unicode scalar index for a folded start boundary `index`, or `None`
+/// when `index` is at folded EOF (`origins.len()`).
+///
+/// A deletion immediately before the first kept scalar may itself be
+/// credential material (`ascii_printable` drops printable non-ASCII too). Start
+/// after the previous kept source scalar, not at the current one, so that gap
+/// cannot survive redaction. Repeated origins are an NFKC expansion, not a
+/// deletion gap: taking the minimum keeps the whole expanded source scalar.
+fn folded_start_origin(origins: &[usize], index: usize) -> Option<usize> {
+    let current = *origins.get(index)?;
+    let previous_end = if index == 0 {
+        0
+    } else {
+        origins[index - 1].saturating_add(1)
+    };
+    Some(previous_end.min(current))
+}
+
+/// Source Unicode scalar index for a folded end boundary `index`, or `None`
+/// when `index` is at a non-empty fold's EOF (`origins.len()`).
+///
+/// Extends through a deletion gap to the next kept scalar, and through
+/// trailing deletions at EOF. Repeated origins still collapse an NFKC
+/// expansion to its one source scalar.
+fn folded_end_origin(origins: &[usize], index: usize) -> Option<usize> {
+    if index == 0 {
+        return Some(0);
+    }
+    let next = *origins.get(index)?;
+    let last_end = origins[index - 1].saturating_add(1);
+    Some(last_end.max(next))
 }
 
 /// O(1) candidate-boundary mapping after one linear table construction.
@@ -2818,49 +2938,14 @@ impl FoldedMapper {
         original_offsets.push(original.len());
         let original_chars = original_offsets.len() - 1;
         let map_start = |index: usize| {
-            if index == folded_chars {
-                return original_offsets[original_chars];
-            }
-            let current = origins
-                .get(index)
-                .copied()
-                .unwrap_or(index)
-                .min(original_chars);
-            // A deletion immediately before the first kept scalar may itself
-            // be credential material (`ascii_printable` drops printable
-            // non-ASCII too). Start after the previous kept source scalar,
-            // not at the current one, so that gap cannot survive redaction.
-            // Repeated origins are an NFKC expansion, not a deletion gap:
-            // taking the minimum keeps the whole expanded source scalar.
-            let previous_end = if index == 0 {
-                0
-            } else {
-                origins
-                    .get(index - 1)
-                    .copied()
-                    .map_or(index, |origin| origin + 1)
-                    .min(original_chars)
-            };
-            original_offsets[previous_end.min(current)]
+            folded_start_origin(origins, index).map_or(original_offsets[original_chars], |origin| {
+                original_offsets[origin.min(original_chars)]
+            })
         };
         let map_end = |index: usize| {
-            if index == 0 {
-                return 0;
-            }
-            let last_end = origins
-                .get(index - 1)
-                .copied()
-                .map_or(index, |origin| origin + 1)
-                .min(original_chars);
-            // Likewise, extend through a deletion gap to the next kept
-            // scalar, and through trailing deletions at EOF. Repeated origins
-            // still collapse an NFKC expansion to its one source scalar.
-            let next = origins
-                .get(index)
-                .copied()
-                .unwrap_or(original_chars)
-                .min(original_chars);
-            original_offsets[last_end.max(next)]
+            folded_end_origin(origins, index).map_or(original_offsets[original_chars], |origin| {
+                original_offsets[origin.min(original_chars)]
+            })
         };
         let mut boundaries = vec![(0, 0); folded_text.len() + 1];
         for (index, (byte, _)) in folded_text.char_indices().enumerate() {
@@ -2887,15 +2972,251 @@ impl FoldedMapper {
             end: self.boundaries[candidate.end].1,
             cap,
             rule: candidate.rule,
+            strict_auth: candidate.strict_auth,
+            auth_companion: candidate.auth_companion,
         }
+    }
+
+    /// Project any folded byte span `[start, end)` of step boundaries onto the
+    /// stage text, using the same boundary map as [`Self::map`].
+    #[cfg(all(test, feature = "fold"))]
+    fn map_span(&self, start: usize, end: usize) -> (usize, usize) {
+        (self.boundaries[start].0, self.boundaries[end].1)
+    }
+}
+
+/// Forward-only cursor mapping nondecreasing Unicode scalar indices in
+/// `original` to byte offsets without allocating a full-text offset table.
+struct SourceByteCursor<'a> {
+    chars: std::str::CharIndices<'a>,
+    original_len: usize,
+    char_index: usize,
+    byte: usize,
+}
+
+impl<'a> SourceByteCursor<'a> {
+    fn new(original: &'a str) -> Self {
+        let mut chars = original.char_indices();
+        let byte = chars.next().map_or(original.len(), |(b, _)| b);
+        Self {
+            chars,
+            original_len: original.len(),
+            char_index: 0,
+            byte,
+        }
+    }
+
+    fn byte_at(&mut self, target_char: usize) -> usize {
+        debug_assert!(target_char >= self.char_index);
+        while self.char_index < target_char {
+            self.char_index += 1;
+            self.byte = self.chars.next().map_or(self.original_len, |(b, _)| b);
+        }
+        self.byte
+    }
+}
+
+/// Project sorted, non-overlapping folded byte spans in place onto `original`'s
+/// byte coordinates, matching [`FoldedMapper::map_span`] byte-for-byte without
+/// allocating a [`FoldedMapper`] table.
+///
+/// Uses two independent monotonic [`SourceByteCursor`]s (one for start
+/// boundaries, one for end boundaries): because `origins` is nondecreasing,
+/// both `min(origins[k - 1] + 1, origins[k])` and `max(origins[k - 1] + 1,
+/// origins[k])` are individually nondecreasing even across NFKC repeated
+/// origins and deletion gaps between adjacent spans.
+fn map_sorted_folded_spans(
+    original: &str,
+    folded_text: &str,
+    origins: &[usize],
+    spans: &mut [(usize, usize)],
+) {
+    if spans.is_empty() {
+        return;
+    }
+    let folded_chars = origins.len();
+    debug_assert_eq!(folded_text.chars().count(), folded_chars);
+    debug_assert!(origins.windows(2).all(|pair| pair[0] <= pair[1]));
+    let mut folded_iter = folded_text.char_indices();
+    let mut folded_char_idx = 0usize;
+    let mut folded_byte = folded_iter.next().map_or(folded_text.len(), |(b, _)| b);
+    let mut folded_char_at = |target_byte: usize| -> usize {
+        debug_assert!(target_byte >= folded_byte);
+        while folded_byte < target_byte {
+            folded_char_idx += 1;
+            folded_byte = folded_iter.next().map_or(folded_text.len(), |(b, _)| b);
+        }
+        debug_assert_eq!(folded_byte, target_byte);
+        folded_char_idx
+    };
+    let mut start_cursor = SourceByteCursor::new(original);
+    let mut end_cursor = SourceByteCursor::new(original);
+    for span in spans {
+        let (start, end) = *span;
+        debug_assert!(start <= end && end <= folded_text.len());
+        let start_idx = folded_char_at(start);
+        let end_idx = folded_char_at(end);
+        let orig_start = folded_start_origin(origins, start_idx)
+            .map_or(original.len(), |origin| start_cursor.byte_at(origin));
+        let orig_end = folded_end_origin(origins, end_idx)
+            .map_or(original.len(), |origin| end_cursor.byte_at(origin));
+        *span = (orig_start, orig_end);
+    }
+}
+
+/// Request-scoped lazy folded-lane projection and anchor state, shared across
+/// unchanged stages of one round and reset whenever a stage splices and
+/// refolds.
+#[derive(Default)]
+struct FoldedCache {
+    mapper: Option<FoldedMapper>,
+    anchors: Option<PreparedFoldedAnchors>,
+}
+
+/// Concrete candidate-projection dispatch shared by every lane walk so
+/// [`CompiledRedactor::collect_lane_survivors`] compiles once instead of
+/// monomorphizing per closure shape.
+enum LaneMapper<'a> {
+    Raw,
+    Folded {
+        original: &'a str,
+        folded: &'a str,
+        origins: Option<&'a [usize]>,
+        mapper: &'a mut Option<FoldedMapper>,
+    },
+}
+
+impl LaneMapper<'_> {
+    fn map(&mut self, candidate: &Candidate) -> Candidate {
+        match self {
+            Self::Raw => *candidate,
+            Self::Folded {
+                original,
+                folded,
+                origins,
+                mapper,
+            } => {
+                let origins = origins
+                    .expect("folded candidate projection requires a mutated fold with offsets");
+                mapper
+                    .get_or_insert_with(|| FoldedMapper::new(original, folded, origins))
+                    .map(candidate)
+            }
+        }
+    }
+}
+
+fn lane_mapper<'a>(
+    lane: Lane,
+    original: &'a str,
+    folded: Option<&'a MutatedFold>,
+    mapper: &'a mut Option<FoldedMapper>,
+) -> LaneMapper<'a> {
+    match lane {
+        Lane::Raw => LaneMapper::Raw,
+        Lane::Folded => {
+            let folded = folded.expect("folded lane requires a mutated fold");
+            LaneMapper::Folded {
+                original,
+                folded: folded.text.as_str(),
+                origins: folded.origins.as_deref(),
+                mapper,
+            }
+        }
+    }
+}
+
+/// Concrete survivor consumer shared by every lane walk so
+/// [`CompiledRedactor::collect_lane_survivors`] compiles once.
+enum SurvivorSink<'a, 'r> {
+    Candidates(&'a mut Vec<Candidate>),
+    Unresolved(&'a mut UnresolvedSpans<'r>),
+    FirstHit(&'a mut bool),
+}
+
+impl SurvivorSink<'_, '_> {
+    fn push(&mut self, candidate: Candidate) -> Verdict {
+        match self {
+            Self::Candidates(out) => {
+                out.push(candidate);
+                Verdict::Keep
+            }
+            Self::Unresolved(report) => report.keep(candidate),
+            Self::FirstHit(fired) => {
+                **fired = true;
+                Verdict::Stop
+            }
+        }
+    }
+}
+
+fn anchor_spans_for_lane(anchors: &PreparedFoldedAnchors, lane: Lane) -> &[(usize, usize)] {
+    match anchors {
+        PreparedFoldedAnchors::Empty => &[],
+        PreparedFoldedAnchors::Shared(spans) => spans,
+        PreparedFoldedAnchors::Split { raw, folded } => match lane {
+            Lane::Raw => raw,
+            Lane::Folded => folded,
+        },
+    }
+}
+
+/// A linear merge over the folded scan's sorted, non-overlapping anchor spans
+/// across one rule lane's start-ordered candidates. The cursor advances only
+/// past anchors already ended at the candidate start; candidate spans never
+/// rewrite an anchor. A candidate starting before an anchor keeps its prefix,
+/// one starting inside an anchor keeps only the suffix past it, and one wholly
+/// inside an anchor is dropped.
+struct AnchorCursor<'a> {
+    anchors: &'a [(usize, usize)],
+    next: usize,
+}
+
+impl<'a> AnchorCursor<'a> {
+    fn new(anchors: &'a [(usize, usize)]) -> Self {
+        Self { anchors, next: 0 }
+    }
+
+    fn trim(&mut self, mut candidate: Candidate) -> Option<Candidate> {
+        while self.next < self.anchors.len() && self.anchors[self.next].1 <= candidate.start {
+            self.next += 1;
+        }
+        let mut index = self.next;
+        while index < self.anchors.len() {
+            let (anchor_start, anchor_end) = self.anchors[index];
+            if candidate.end <= anchor_start {
+                self.next = index;
+                return (candidate.end > candidate.start).then_some(candidate);
+            }
+            if candidate.start < anchor_start {
+                candidate.end = anchor_start;
+                self.next = index;
+                return (candidate.end > candidate.start).then_some(candidate);
+            }
+            if candidate.end <= anchor_end {
+                self.next = index;
+                return None;
+            }
+            candidate.start = anchor_end;
+            index += 1;
+        }
+        self.next = index;
+        (candidate.end > candidate.start).then_some(candidate)
     }
 }
 
 /// A mutated fold detached from its input lifetime, carrying the origin map
 /// required to project folded candidates back to stage byte coordinates.
 struct MutatedFold {
+    /// The folded scan text, with fold-deleted source separators restored
+    /// before active header/key anchors whose left boundary they supplied (or
+    /// a synthetic space when NFKC gluing deleted nothing).
     text: String,
-    origins: Vec<usize>,
+    /// Per scan-text scalar source scalar index, when offsets were requested.
+    /// Restored separators carry their original source indices; a synthetic
+    /// space maps to the preceding source scalar whose NFKC expansion glued
+    /// the anchor to a word, keeping that scalar outside the redacted span.
+    origins: Option<Vec<usize>>,
 }
 
 /// Carry a [`PrintabilityMask`] across one folded stage's splice: every masked
@@ -3365,6 +3686,23 @@ pub struct CompiledRedactor {
     /// scan before later stages run.
     fire_order: Vec<usize>,
     salt: String,
+    /// The union of every compiled builtin rule's active anchor owners, folded
+    /// once at compile time so each builtin scan sees which companion lanes
+    /// are present in the same redactor without changing per-rule isolation.
+    preserved_anchors: PreservedAnchors,
+    /// The union of every compiled builtin's active header/key anchor frames,
+    /// used only to restore fold-deleted source boundaries before a folded
+    /// scan. It includes basic/extended auth frames that are not cross-lane
+    /// preserved anchors.
+    folded_scan_anchors: PreservedAnchors,
+    /// Bit `stage` is set when a compiled builtin in that same stage selects
+    /// `auth_headers_strict`: same-stage legacy/extended companions scan
+    /// outside strict frames and keep fallback spans inside them; after each
+    /// rule's own filters, surviving strict candidates subsume overlapping
+    /// companion candidates. This matches the fused preset's strict
+    /// subsumption without changing cross-stage rule isolation or letting an
+    /// exempt strict candidate hide a companion's secret.
+    strict_auth_stages: u8,
     max_spans: Option<usize>,
     max_input_chars: Option<usize>,
     limit_policy: LimitPolicy,
@@ -3424,8 +3762,19 @@ impl CompiledRedactor {
         };
         check_spec_budget(spec_bytes)?;
         let mut rules = Vec::with_capacity(specs.len());
+        let mut preserved_anchors = PreservedAnchors::default();
+        let mut folded_scan_anchors = PreservedAnchors::default();
+        let mut strict_auth_stages = 0u8;
         for (index, spec) in specs.into_iter().enumerate() {
             let (rule, bytes) = compile_rule(spec, index)?;
+            if let RuleKind::Builtin(builtin) = &rule.kind {
+                let owned = builtin.owned_anchors();
+                preserved_anchors |= owned;
+                folded_scan_anchors |= builtin.folded_scan_anchors();
+                if owned.auth_strict {
+                    strict_auth_stages |= 1 << rule.stage;
+                }
+            }
             spec_bytes = spec_bytes.saturating_add(bytes);
             check_spec_budget(spec_bytes)?;
             rules.push(rule);
@@ -3437,6 +3786,9 @@ impl CompiledRedactor {
             distinct_labels,
             fire_order,
             salt: salt.unwrap_or_else(|| REDACTOR_DEFAULT_SALT.to_owned()),
+            preserved_anchors,
+            folded_scan_anchors,
+            strict_auth_stages,
             max_spans,
             max_input_chars,
             limit_policy,
@@ -3479,9 +3831,11 @@ impl CompiledRedactor {
         )
     }
 
-    /// Does at least one rule fire? Stops at the first surviving candidate,
-    /// so a hit costs one rule's scan. This is the fire predicate, not a
-    /// text-difference predicate: a replacement that
+    /// Does at least one rule fire? Ordinary compositions stop at the first
+    /// surviving candidate, so a hit costs one rule's scan. A same-stage
+    /// strict-auth composition may scan additional rules because companion
+    /// labels are known only after post-filter subsumption. This is the fire
+    /// predicate, not a text-difference predicate: a replacement that
     /// happens to reproduce the matched text still answers `true` while
     /// [`Self::scrub`] returns the input unchanged. Under
     /// [`LimitPolicy::Redact`] an input past `max_input_chars` answers `true`
@@ -3512,11 +3866,13 @@ impl CompiledRedactor {
     /// `find_spans(text, false)`. When the compared calls complete within
     /// their configured budgets, it is non-empty exactly when
     /// [`Self::contains`] is true and equal to that report's label set, sorted.
-    /// Each rule stops at its first surviving candidate, a rule whose label
-    /// already fired is not scanned at all, and the scan stops once every
-    /// distinct label has fired. The outer walk collects no report span list,
-    /// performs no per-scan label sort, and allocates no Rust label strings
-    /// (builtin detectors still run their own scan internally).
+    /// Outside same-stage strict-auth compositions, each rule stops at its
+    /// first surviving candidate, a rule whose label already fired is not
+    /// scanned at all, and the scan stops once every distinct label has fired.
+    /// Strict-auth compositions collect candidates before recording labels so
+    /// suppressed companions cannot fire. The outer walk collects no report
+    /// span list, performs no per-scan label sort, and allocates no Rust label
+    /// strings (builtin detectors still run their own scan internally).
     ///
     /// A limit overflow always refuses, whatever the [`LimitPolicy`]: a
     /// classification that could not be completed must never look clean (even
@@ -3574,7 +3930,7 @@ impl CompiledRedactor {
             return Ok(Vec::new());
         }
         let mut fired = FiredLabels::new(self.distinct_labels.len());
-        self.fire_labels(text, mutated_fold(&folded), &mut fired);
+        self.fire_labels(text, folded.as_ref(), &mut fired);
         Ok(fired.labels(&self.distinct_labels))
     }
 
@@ -3592,27 +3948,50 @@ impl CompiledRedactor {
         if !resolve_overlaps {
             self.check_input_chars(text)?;
             let mut scan = ValidatorScan::new(text);
-            let mut spans: Vec<InputSpan> = Vec::new();
-            for index in 0..self.rules.len() {
-                self.collect_lane_survivors(
-                    index,
-                    CandidateWalk::All,
-                    |candidate| *candidate,
-                    text,
-                    &mut scan,
-                    |candidate| {
-                        spans.push(InputSpan {
-                            start: candidate.start,
-                            end: candidate.end,
-                            rule: index,
-                        });
-                        Verdict::Keep
-                    },
-                );
-                self.check_spans(spans.len())?;
+            let mut cache = FoldedCache::default();
+            let mut report = UnresolvedSpans::new(self, false);
+            if self.has_strict_subsumed_auth_composition() {
+                let mut candidates = Vec::new();
+                for index in 0..self.rules.len() {
+                    self.collect_lane_survivors(
+                        index,
+                        CandidateWalk::All,
+                        Lane::Raw,
+                        None,
+                        &mut cache,
+                        text,
+                        &mut scan,
+                        &mut SurvivorSink::Candidates(&mut candidates),
+                    );
+                }
+                self.suppress_strict_subsumed_auth(&mut candidates);
+                for candidate in candidates {
+                    report.keep(candidate);
+                    if report.overflow.is_some() {
+                        break;
+                    }
+                }
+            } else {
+                for index in 0..self.rules.len() {
+                    self.collect_lane_survivors(
+                        index,
+                        CandidateWalk::All,
+                        Lane::Raw,
+                        None,
+                        &mut cache,
+                        text,
+                        &mut scan,
+                        &mut SurvivorSink::Unresolved(&mut report),
+                    );
+                    if report.overflow.is_some() {
+                        break;
+                    }
+                }
             }
-            self.check_list(&spans)?;
-            return Ok(report_spans(&self.rules, text, &spans));
+            if let Some(error) = report.overflow {
+                return Err(error);
+            }
+            return Ok(report_spans(&self.rules, text, &report.spans));
         }
         // `raw_pipeline` reports each stage's spans in start order, so one
         // extra pass puts the whole report in order without a comparison sort.
@@ -3891,51 +4270,77 @@ impl CompiledRedactor {
         // An identity fold's own bytes are the raw bytes, so only a mutated
         // fold has a second lane to scan, and only two lanes can project the
         // same candidate twice.
-        let mutated_origins: Option<&[usize]> = mutated_fold(&folded).map(|mutated| {
-            let origins = mutated
-                .origins
-                .as_deref()
-                .expect("mutated fold requested with offsets carries an origin map");
-            debug_assert_eq!(origins.len(), mutated.chars);
-            origins
-        });
-        let mut mapper = None;
+        let folded = self.detach_prepared_fold(text, folded);
+        let folded_text = folded.as_ref().map(|folded| folded.text.as_str());
+        let mut cache = FoldedCache::default();
         // Each lane keeps its own validator memo: the folded and raw texts
         // share byte offsets but not bytes, so one lane's cached verdict must
         // never answer the other's capture.
-        let mut folded_scan = ValidatorScan::new(folded.text.as_ref());
+        let mut folded_scan = ValidatorScan::new(folded_text.unwrap_or(text));
         let mut raw_scan = ValidatorScan::new(text);
-        let mut report = UnresolvedSpans::new(self, mutated_origins.is_some());
-        for index in 0..self.rules.len() {
-            if let Some(origins) = mutated_origins {
-                let mapper = &mut mapper;
+        let mut report = UnresolvedSpans::new(self, folded.is_some());
+        if self.has_strict_subsumed_auth_composition() {
+            let mut candidates = Vec::new();
+            for index in 0..self.rules.len() {
+                if folded.is_some() {
+                    self.collect_lane_survivors(
+                        index,
+                        CandidateWalk::All,
+                        Lane::Folded,
+                        folded.as_ref(),
+                        &mut cache,
+                        text,
+                        &mut folded_scan,
+                        &mut SurvivorSink::Candidates(&mut candidates),
+                    );
+                }
                 self.collect_lane_survivors(
                     index,
                     CandidateWalk::All,
-                    |candidate| {
-                        mapper
-                            .get_or_insert_with(|| {
-                                FoldedMapper::new(text, folded.text.as_ref(), origins)
-                            })
-                            .map(candidate)
-                    },
-                    text,
-                    &mut folded_scan,
-                    |candidate| report.keep(candidate),
-                );
-            }
-            if report.overflow.is_none() {
-                self.collect_lane_survivors(
-                    index,
-                    CandidateWalk::All,
-                    |candidate| *candidate,
+                    Lane::Raw,
+                    folded.as_ref(),
+                    &mut cache,
                     text,
                     &mut raw_scan,
-                    |candidate| report.keep(candidate),
+                    &mut SurvivorSink::Candidates(&mut candidates),
                 );
             }
-            if report.overflow.is_some() {
-                break;
+            self.suppress_strict_subsumed_auth(&mut candidates);
+            for candidate in candidates {
+                report.keep(candidate);
+                if report.overflow.is_some() {
+                    break;
+                }
+            }
+        } else {
+            for index in 0..self.rules.len() {
+                if folded.is_some() {
+                    self.collect_lane_survivors(
+                        index,
+                        CandidateWalk::All,
+                        Lane::Folded,
+                        folded.as_ref(),
+                        &mut cache,
+                        text,
+                        &mut folded_scan,
+                        &mut SurvivorSink::Unresolved(&mut report),
+                    );
+                }
+                if report.overflow.is_none() {
+                    self.collect_lane_survivors(
+                        index,
+                        CandidateWalk::All,
+                        Lane::Raw,
+                        folded.as_ref(),
+                        &mut cache,
+                        text,
+                        &mut raw_scan,
+                        &mut SurvivorSink::Unresolved(&mut report),
+                    );
+                }
+                if report.overflow.is_some() {
+                    break;
+                }
             }
         }
         match report.overflow {
@@ -3979,7 +4384,7 @@ impl CompiledRedactor {
             fullstop: fold_fullstop,
             max_chars,
         };
-        let mut fold = detach_fold(fold_args.apply(text, mask)?);
+        let mut fold = self.detach_prepared_fold(text, fold_args.apply(text, mask)?);
         // A rule-free redactor cannot match, so no stage can splice: the fold
         // above is the whole scan, and it already enforced the fold arguments.
         if self.is_empty() {
@@ -3999,7 +4404,7 @@ impl CompiledRedactor {
                 // The next round folds the previous round's output with the
                 // mask that followed its splice; the confirmation pass reads
                 // that same fold, so no iteration pays for two folds.
-                fold = detach_fold(fold_args.apply(&out, &next_mask)?);
+                fold = self.detach_prepared_fold(&out, fold_args.apply(&out, &next_mask)?);
                 if changed_rounds >= self.max_rounds {
                     self.confirm_folded(&out, fold.as_ref(), self.max_rounds, &ceiling)?;
                     break;
@@ -4034,10 +4439,18 @@ impl CompiledRedactor {
         let mut spliced: Option<String> = None;
         let mut carried: Vec<usize> = mask.to_vec();
         let mut changed = false;
+        let mut cache = FoldedCache::default();
         for stage in 0..=3u8 {
             let source = spliced.as_deref().unwrap_or(text);
-            let Some(splice) =
-                self.folded_stage(source, stage, fold.as_ref(), &carried, caps, ledger)?
+            let Some(splice) = self.folded_stage(
+                source,
+                stage,
+                fold.as_ref(),
+                &mut cache,
+                &carried,
+                caps,
+                ledger,
+            )?
             else {
                 continue;
             };
@@ -4047,7 +4460,11 @@ impl CompiledRedactor {
             // The last stage's output is folded by the next round's driver, so
             // a single-round scan never folds a text no stage reads.
             if stage < 3 {
-                fold = detach_fold(fold_args.apply(&splice.text, &splice.mask)?);
+                fold = self.detach_prepared_fold(
+                    &splice.text,
+                    fold_args.apply(&splice.text, &splice.mask)?,
+                );
+                cache = FoldedCache::default();
             }
             spliced = Some(splice.text);
             carried = splice.mask;
@@ -4070,8 +4487,9 @@ impl CompiledRedactor {
         rounds: usize,
         ceiling: &GrowthCeiling,
     ) -> Result<()> {
+        let mut cache = FoldedCache::default();
         for stage in 0..=3u8 {
-            let surviving = self.stage_candidates(text, stage, fold);
+            let surviving = self.stage_candidates(text, stage, fold, &mut cache);
             if surviving.is_empty() {
                 continue;
             }
@@ -4086,16 +4504,21 @@ impl CompiledRedactor {
     /// none changed bytes, so the caller keeps its current text and mask;
     /// `Some` is the stage's one splice, with
     /// the [`PrintabilityMask`] that follows it into the next stage.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stage driver threads borrowed round state without allocating a wrapper"
+    )]
     fn folded_stage(
         &self,
         text: &str,
         stage: u8,
         folded: Option<&MutatedFold>,
+        cache: &mut FoldedCache,
         mask: PrintabilityMask<'_>,
         caps: RoundCaps<'_>,
         ledger: &mut RoundLedger,
     ) -> Result<Option<StageSplice>> {
-        let surviving = self.stage_candidates(text, stage, folded);
+        let surviving = self.stage_candidates(text, stage, folded, cache);
         if surviving.is_empty() {
             return Ok(None);
         }
@@ -4119,11 +4542,11 @@ impl CompiledRedactor {
         text: &str,
         stage: u8,
         folded: Option<&MutatedFold>,
+        cache: &mut FoldedCache,
     ) -> Vec<Candidate> {
-        // Each lane validates against its own bytes. The offset tables are
-        // built on the first folded candidate that needs them, so a rejected
-        // candidate cannot spend a span that hides a valid overlap.
-        let mut mapper = None;
+        // Each lane validates against its own bytes. Projection and anchor
+        // state live in `cache` and are built lazily only when needed, then
+        // reused across unchanged stages of the same round.
         let mut folded_scan =
             ValidatorScan::new(folded.map_or(text, |folded| folded.text.as_str()));
         let mut raw_scan = ValidatorScan::new(text);
@@ -4132,24 +4555,16 @@ impl CompiledRedactor {
             if rule.stage != stage {
                 continue;
             }
-            if let Some(folded) = folded {
-                let mapper = &mut mapper;
+            if folded.is_some() {
                 self.collect_lane_survivors(
                     index,
                     CandidateWalk::All,
-                    |candidate| {
-                        mapper
-                            .get_or_insert_with(|| {
-                                FoldedMapper::new(text, &folded.text, &folded.origins)
-                            })
-                            .map(candidate)
-                    },
+                    Lane::Folded,
+                    folded,
+                    cache,
                     text,
                     &mut folded_scan,
-                    |candidate| {
-                        surviving.push(candidate);
-                        Verdict::Keep
-                    },
+                    &mut SurvivorSink::Candidates(&mut surviving),
                 );
             }
             // Raw lane with its own contained-candidate cursor: a later-offset
@@ -4159,68 +4574,185 @@ impl CompiledRedactor {
             self.collect_lane_survivors(
                 index,
                 CandidateWalk::All,
-                |candidate| *candidate,
+                Lane::Raw,
+                folded,
+                cache,
                 text,
                 &mut raw_scan,
-                |candidate| {
-                    surviving.push(candidate);
-                    Verdict::Keep
-                },
+                &mut SurvivorSink::Candidates(&mut surviving),
             );
         }
+        self.suppress_strict_subsumed_auth(&mut surviving);
         surviving
+    }
+
+    /// Whether this redactor has a same-stage strict auth builtin paired with
+    /// a legacy/extended auth companion, so candidate collection needs the
+    /// post-filter strict-subsumption pass.
+    fn has_strict_subsumed_auth_composition(&self) -> bool {
+        self.strict_auth_stages != 0
+            && self.rules.iter().any(|rule| {
+                self.strict_auth_stages & (1 << rule.stage) != 0 && rule.is_strict_auth_companion()
+            })
+    }
+
+    /// Drop companion legacy/extended auth candidates that overlap a surviving
+    /// strict-auth candidate from the same stage. This runs AFTER every rule's
+    /// allowlist and validator filters, so an exempt strict candidate cannot
+    /// suppress an independent companion candidate. Ordered two-pointer walks
+    /// keep suppression linear; only the mark pass reorders indices, leaving
+    /// the candidate vector's resolution and reporting order unchanged.
+    fn suppress_strict_subsumed_auth(&self, candidates: &mut Vec<Candidate>) {
+        if !self.has_strict_subsumed_auth_composition()
+            || !candidates.iter().any(|candidate| candidate.strict_auth)
+        {
+            return;
+        }
+        let mut strict = std::array::from_fn::<_, 4, _>(|_| Vec::new());
+        let mut companions = std::array::from_fn::<_, 4, _>(|_| Vec::new());
+        for (index, candidate) in candidates.iter().enumerate() {
+            let stage = usize::from(self.rules[candidate.rule].stage);
+            if candidate.strict_auth {
+                strict[stage].push(index);
+            } else if candidate.auth_companion {
+                companions[stage].push(index);
+            }
+        }
+        let mut suppressed = vec![false; candidates.len()];
+        for stage in 0..4 {
+            let strict_order = order_by_key(
+                &strict[stage]
+                    .iter()
+                    .map(|&index| candidates[index].start)
+                    .collect::<Vec<_>>(),
+            );
+            let companion_order = order_by_key(
+                &companions[stage]
+                    .iter()
+                    .map(|&index| candidates[index].start)
+                    .collect::<Vec<_>>(),
+            );
+            let mut strict_cursor = 0usize;
+            for companion_position in companion_order {
+                let companion_index = companions[stage][companion_position];
+                let companion = candidates[companion_index];
+                while strict_cursor < strict_order.len() {
+                    let strict_index = strict[stage][strict_order[strict_cursor]];
+                    if candidates[strict_index].end > companion.start {
+                        break;
+                    }
+                    strict_cursor += 1;
+                }
+                if strict_cursor < strict_order.len() {
+                    let strict_index = strict[stage][strict_order[strict_cursor]];
+                    suppressed[companion_index] = candidates[strict_index].start < companion.end;
+                }
+            }
+        }
+        let mut index = 0usize;
+        candidates.retain(|_| {
+            let keep = !suppressed[index];
+            index += 1;
+            keep
+        });
     }
 
     /// Collect one rule's survivors from one lane. Candidates are enumerated
     /// over `scan.text` (so a validator reads the exact bytes the rule matched)
-    /// and `map` translates them into `text`'s byte coordinates for the
-    /// allowlist, containment, and `CandidateWalk::All` survivors (while
-    /// `CandidateWalk::FirstSurvivor` passes the raw lane candidate to
-    /// `survivor` so fire predicates without an allowlist skip projection).
-    /// The raw lane's candidates are already in those coordinates, which is why
-    /// its map is the identity. `walk` is what the caller needs from the
-    /// enumeration, and `survivor` decides what to do with each surviving
-    /// candidate, in source order.
+    /// and projected via `lane` / `cache` into `text`'s byte coordinates for
+    /// allowlist checks, containment, anchor reconciliation, and
+    /// `CandidateWalk::All` survivors (while `CandidateWalk::FirstSurvivor`
+    /// passes the unprojected candidate to `survivor` when no anchor
+    /// reconciliation applies, so fire predicates without an allowlist skip
+    /// projection). Both `LaneMapper` and `SurvivorSink` are concrete enums so
+    /// this walk compiles once across every caller.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single concrete walk collapses 12 WASM monomorphizations into 1"
+    )]
     fn collect_lane_survivors(
         &self,
         index: usize,
         walk: CandidateWalk,
-        mut map: impl FnMut(&Candidate) -> Candidate,
+        lane: Lane,
+        folded: Option<&MutatedFold>,
+        cache: &mut FoldedCache,
         text: &str,
         scan: &mut ValidatorScan<'_>,
-        mut survivor: impl FnMut(Candidate) -> Verdict,
+        survivor: &mut SurvivorSink<'_, '_>,
     ) {
         let rule = &self.rules[index];
         let source = scan.text;
+        let strict_companion = self.strict_auth_stages & (1 << rule.stage) != 0;
+        let is_builtin = matches!(rule.kind, RuleKind::Builtin(_));
         // A builtin's internal passes need the same original-text exemption
         // decision as the outer filter. Compute their spans before `keep`
         // borrows the mapper for validation, containment, and collection.
         let builtin_spans = match &rule.kind {
             RuleKind::Builtin(builtin) => {
                 if rule.has_allowlist() {
+                    let mut map = lane_mapper(lane, text, folded, &mut cache.mapper);
                     let mut allow = |start, end| {
-                        let mapped = map(&Candidate {
+                        let mapped = map.map(&Candidate {
                             start,
                             end,
                             cap: None,
                             rule: index,
+                            strict_auth: false,
+                            auth_companion: false,
                         });
                         rule.allowlist.match_kind(&text[mapped.start..mapped.end])
                     };
-                    builtin.spans(source, &self.salt, Some(&mut allow))
+                    builtin.spans(
+                        source,
+                        &self.salt,
+                        Some(&mut allow),
+                        self.preserved_anchors,
+                        strict_companion,
+                    )
                 } else {
-                    builtin.spans(source, &self.salt, None)
+                    builtin.spans(
+                        source,
+                        &self.salt,
+                        None,
+                        self.preserved_anchors,
+                        strict_companion,
+                    )
                 }
             }
-            _ => Vec::new(),
+            _ => BuiltinSpans::default(),
         };
+        let anchor_spans: &[(usize, usize)] = if is_builtin
+            && !builtin_spans.spans.is_empty()
+            && self.needs_folded_anchor_reconciliation()
+            && let Some(folded) = folded
+            && let Some(origins) = folded.origins.as_deref()
+        {
+            let prepared = cache
+                .anchors
+                .get_or_insert_with(|| self.prepare_folded_anchors(text, &folded.text, origins));
+            anchor_spans_for_lane(prepared, lane)
+        } else {
+            &[]
+        };
+        let mut anchor_cursor = AnchorCursor::new(anchor_spans);
+        let mut map = lane_mapper(lane, text, folded, &mut cache.mapper);
         let mut covered: Option<Candidate> = None;
         let mut keep = |candidate: &Candidate| match self.filter(candidate, scan, text, &mut map) {
             Verdict::Keep => {
                 if walk == CandidateWalk::FirstSurvivor {
                     // The fire predicate stops at the first survivor and does
-                    // not project spans when no rule carries an allowlist.
-                    return survivor(*candidate);
+                    // not project spans when no rule carries an allowlist or
+                    // folded anchor reconciliation.
+                    let candidate = if is_builtin && !anchor_spans.is_empty() {
+                        match anchor_cursor.trim(map.map(candidate)) {
+                            Some(trimmed) => trimmed,
+                            None => return Verdict::Drop,
+                        }
+                    } else {
+                        *candidate
+                    };
+                    return survivor.push(candidate);
                 }
                 // Containment is a mapped-original question: a candidate an
                 // earlier survivor of this rule already covered is redundant.
@@ -4228,7 +4760,15 @@ impl CompiledRedactor {
                 // (used by `Prefix` and `Context`) emits in ascending end order,
                 // so an inner pattern ending earlier (`e1 < e2`, `s2 < s1`) can
                 // reach the same match end before the enclosing match arrives.
-                let mapped = map(candidate);
+                let mapped = map.map(candidate);
+                let mapped = if is_builtin && !anchor_spans.is_empty() {
+                    match anchor_cursor.trim(mapped) {
+                        Some(trimmed) => trimmed,
+                        None => return Verdict::Drop,
+                    }
+                } else {
+                    mapped
+                };
                 if let Some(covering) = covered
                     && mapped.start >= covering.start
                     && mapped.end <= covering.end
@@ -4260,7 +4800,7 @@ impl CompiledRedactor {
                 }) {
                     covered = Some(mapped);
                 }
-                survivor(mapped)
+                survivor.push(mapped)
             }
             verdict => verdict,
         };
@@ -4273,10 +4813,10 @@ impl CompiledRedactor {
     ///
     /// The fold runs once, and no stage splice decides whether a rule fires,
     /// so each rule is walked once. The candidate projection table is built
-    /// only when a rule with an exemption produces a candidate, and the
-    /// exemption reads the candidate projected onto the ORIGINAL `text`; the
-    /// validator reads the folded capture the rule matched, so the two agree
-    /// with `scrub_folded`. An identity fold answers from the raw lane alone,
+    /// only when a rule with an exemption produces a candidate or a builtin
+    /// rule needs folded owner-anchor coordinates, and the exemption reads the
+    /// candidate projected onto the ORIGINAL `text`; the validator reads the
+    /// folded capture the rule matched, so the two agree with `scrub_folded`. An identity fold answers from the raw lane alone,
     /// and a mutated fold asks the raw lane first: a raw match answers before
     /// the folded lane runs, and only a clean raw scan pays for the
     /// fold-revealed lane.
@@ -4320,7 +4860,7 @@ impl CompiledRedactor {
         let mut fired = FiredLabels::stop_after_first();
         // A raw match answers before the folded lane runs, and an identity
         // fold's own bytes ARE the raw bytes, so its lane cannot answer.
-        self.fire_labels(text, mutated_fold(&folded), &mut fired);
+        self.fire_labels(text, folded.as_ref(), &mut fired);
         Ok(!fired.is_empty())
     }
 
@@ -4330,23 +4870,26 @@ impl CompiledRedactor {
     /// The fold arguments are checked BEFORE the input cap, so an incoherent
     /// `fold_fullstop` is always `Refused`, never reported as (or swallowed by
     /// the policy as) a limit overflow. Offsets are requested only when an
-    /// allowlist or URL host exemption needs to project a folded candidate
-    /// back onto `text`; a validator reads its own lane's bytes and needs none.
-    fn detection_fold<'a>(
+    /// allowlist, URL host exemption, same-stage strict-auth composition, or a
+    /// builtin that reconciles or restores folded owner or PEM anchors needs
+    /// them; a validator reads its own lane's bytes and needs none.
+    fn detection_fold(
         &self,
-        text: &'a str,
+        text: &str,
         mode: fold_impl::Mode,
         fold_fullstop: bool,
         max_chars: Option<usize>,
         mask: PrintabilityMask<'_>,
-    ) -> Result<fold_impl::Folded<'a>> {
+    ) -> Result<Option<MutatedFold>> {
         fold_impl::check_fold_options(mode, fold_fullstop).map_err(RedactorError::from_fold)?;
         self.check_input_chars(text)?;
-        let need_offsets = self
-            .rules
-            .iter()
-            .any(CompiledRule::needs_original_projection);
-        fold_impl::fold_with_offsets_masked(
+        let need_offsets = self.has_strict_subsumed_auth_composition()
+            || self.needs_folded_anchor_reconciliation()
+            || self
+                .rules
+                .iter()
+                .any(CompiledRule::needs_original_projection);
+        let folded = fold_impl::fold_with_offsets_masked(
             text,
             mode,
             fold_fullstop,
@@ -4354,12 +4897,265 @@ impl CompiledRedactor {
             need_offsets,
             mask,
         )
-        .map_err(RedactorError::from_fold)
+        .map_err(RedactorError::from_fold)?;
+        Ok(self.detach_prepared_fold(text, folded))
+    }
+
+    /// Whether any compiled builtin needs folded owner or PEM anchor
+    /// reconciliation or folded boundary restoration, so detection-only folds
+    /// must retain source offset tables.
+    fn needs_folded_anchor_reconciliation(&self) -> bool {
+        debug_assert!(!self.preserved_anchors.any() || self.folded_scan_anchors.any());
+        self.folded_scan_anchors.any() || self.has_pem_preserving_lane()
+    }
+
+    /// Whether a compiled builtin owns PEM private-key blocks and therefore
+    /// masks their headers as well as their bodies.
+    fn has_pem_owner(&self) -> bool {
+        self.rules.iter().any(|rule| match &rule.kind {
+            RuleKind::Builtin(
+                BuiltinRule::Log(LogRule::SecretTokens | LogRule::PemKeyTruncated)
+                | BuiltinRule::LogPreset(_),
+            ) => true,
+            RuleKind::Builtin(BuiltinRule::Secret(rules)) => {
+                rules.pem_key() || rules.pem_key_truncated()
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether a compiled log lane preserves PEM headers for a separate owner.
+    fn has_pem_preserving_lane(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            matches!(
+                &rule.kind,
+                RuleKind::Builtin(
+                    BuiltinRule::Log(
+                        LogRule::AuthHeaders
+                            | LogRule::AuthHeadersExtended
+                            | LogRule::AuthHeadersStrict
+                            | LogRule::BareBearer
+                            | LogRule::BareBearerStrict
+                            | LogRule::ApiKeyHeaders,
+                    ) | BuiltinRule::LogPreset(_),
+                )
+            )
+        })
+    }
+
+    /// Scan `folded_text` once for owner-valid and PEM anchor frames and
+    /// project them onto `text`'s byte coordinates without building a
+    /// [`FoldedMapper`]. Called lazily by [`Self::collect_lane_survivors`]
+    /// only when a builtin actually produces spans on a mutated fold.
+    fn prepare_folded_anchors(
+        &self,
+        text: &str,
+        folded_text: &str,
+        origins: &[usize],
+    ) -> PreparedFoldedAnchors {
+        let raw_include_pem = self.has_pem_preserving_lane();
+        let folded_include_pem = raw_include_pem && !self.has_pem_owner();
+        let mut anchors = preserved_anchor_spans_split(
+            folded_text,
+            self.preserved_anchors,
+            raw_include_pem,
+            folded_include_pem,
+        );
+        match &mut anchors {
+            PreparedFoldedAnchors::Empty => {}
+            PreparedFoldedAnchors::Shared(spans) => {
+                map_sorted_folded_spans(text, folded_text, origins, spans);
+            }
+            PreparedFoldedAnchors::Split { raw, folded } => {
+                map_sorted_folded_spans(text, folded_text, origins, raw);
+                map_sorted_folded_spans(text, folded_text, origins, folded);
+            }
+        }
+        anchors
+    }
+
+    /// Detach a mutated fold from its borrowed input lifetime and prepare its
+    /// scan text. Identity folds return `None`; a mutated fold without offset
+    /// tables (only possible for a rule set that never projects a folded
+    /// candidate) keeps its raw folded bytes.
+    fn detach_prepared_fold(
+        &self,
+        original: &str,
+        folded: fold_impl::Folded<'_>,
+    ) -> Option<MutatedFold> {
+        if matches!(folded.text, Cow::Borrowed(_)) {
+            return None;
+        }
+        let text = folded.text.into_owned();
+        let (text, origins) = match folded.origins {
+            Some(origins) => {
+                debug_assert_eq!(origins.len(), text.chars().count());
+                let (text, origins) = self.restore_folded_boundaries(original, text, origins);
+                (text, Some(origins))
+            }
+            None => (text, None),
+        };
+        Some(MutatedFold { text, origins })
+    }
+
+    /// Restore fold-deleted source scalars before every active header/key
+    /// anchor frame whose original left boundary the fold erased (or insert a
+    /// synthetic space when NFKC gluing deleted nothing), so folded owner
+    /// scans see the boundary and stop a preceding value before the anchor.
+    /// Each restored scalar keeps its original source identity for projection.
+    fn restore_folded_boundaries(
+        &self,
+        original: &str,
+        folded_text: String,
+        origins: Vec<usize>,
+    ) -> (String, Vec<usize>) {
+        let anchors = self.folded_scan_anchors;
+        // A secret-owning rule masks the PEM block, so its folded candidate
+        // also consumes a deleted preceding separator to keep the redacted
+        // output a fixed point. Without such an owner, an auth or bare-Bearer
+        // lane still needs that separator restored so it cannot consume the
+        // preserved PEM header. Other builtin-only redactors need no PEM scan.
+        let restore_pem_boundaries = self.has_pem_preserving_lane() && !self.has_pem_owner();
+        if origins.is_empty() || (!anchors.any() && !restore_pem_boundaries) {
+            return (folded_text, origins);
+        }
+        debug_assert_eq!(origins.len(), folded_text.chars().count());
+        // Origins are nondecreasing, so one forward source cursor answers byte
+        // offsets without allocating a second full-text index table.
+        let mut source_chars = original.char_indices();
+        let mut next_source = 0usize;
+        let mut source_byte = 0usize;
+        let mut source_byte_at = |char_index: usize| {
+            while next_source <= char_index {
+                next_source += 1;
+                source_byte = source_chars.next().map_or(original.len(), |(byte, _)| byte);
+            }
+            source_byte
+        };
+        let bytes = folded_text.as_bytes();
+        // (folded byte, source char start/end, original byte start/end, prev origin).
+        // A non-empty source range restores the original fold-deleted scalars
+        // byte for byte (so newlines keep their line semantics); an empty range
+        // inserts a synthetic space for NFKC gluing that deleted nothing.
+        let mut insertions: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
+        // Strictly monotonic run tracker for >19-byte hyphen-prefixed legacy
+        // auth anchors so each ASCII name run is scanned at most once even
+        // under zero-width-interleaved inputs.
+        let mut legacy_run_end = 0usize;
+        let mut legacy_run_match: Option<(usize, usize)> = None;
+        let mut byte = 0usize;
+        let mut k = 0usize;
+        while byte < bytes.len() {
+            let ch = folded_text[byte..]
+                .chars()
+                .next()
+                .expect("byte index is a char boundary");
+            if bytes[byte].is_ascii_alphanumeric()
+                || (restore_pem_boundaries && bytes[byte] == b'-')
+            {
+                let origin_gap = k > 0 && origins[k] > origins[k - 1].saturating_add(1);
+                let folded_boundary_ok = header_left_boundary_ok(bytes, byte);
+                let needs_restore = !folded_boundary_ok
+                    || (origin_gap
+                        && !folded_text[..byte]
+                            .chars()
+                            .next_back()
+                            .is_some_and(is_python_space));
+                if needs_restore {
+                    let source = origins[k];
+                    let (start, end) = if origin_gap {
+                        (origins[k - 1].saturating_add(1), source)
+                    } else {
+                        (source, source)
+                    };
+                    let from = source_byte_at(start);
+                    let to = source_byte_at(end);
+                    if header_left_boundary_ok(original.as_bytes(), to) {
+                        let frame_end = preserved_anchor_frame_end_with(
+                            &folded_text,
+                            byte,
+                            anchors,
+                            restore_pem_boundaries,
+                        )
+                        .or_else(|| {
+                            if !(anchors.auth_legacy && bytes[byte].is_ascii_alphanumeric()) {
+                                return None;
+                            }
+                            if byte >= legacy_run_end {
+                                let mut run_end = byte;
+                                let mut found = None;
+                                while run_end < bytes.len()
+                                    && (bytes[run_end].is_ascii_alphanumeric()
+                                        || matches!(bytes[run_end], b'_' | b'.' | b'-'))
+                                {
+                                    if found.is_none()
+                                        && bytes[run_end] == b'-'
+                                        && run_end > byte
+                                        && let Some(end) =
+                                            legacy_hyphen_suffix_frame_end(&folded_text, run_end)
+                                    {
+                                        found = Some((run_end, end));
+                                    }
+                                    run_end += 1;
+                                }
+                                legacy_run_end = run_end;
+                                legacy_run_match = found;
+                            }
+                            legacy_run_match.and_then(|(h, end)| (h > byte).then_some(end))
+                        });
+                        if let Some(frame_end) = frame_end {
+                            let prev_origin = if k > 0 { origins[k - 1] } else { 0 };
+                            insertions.push((byte, start, end, from, to, prev_origin));
+                            k += folded_text[byte..frame_end].chars().count();
+                            byte = frame_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            byte += ch.len_utf8();
+            k += 1;
+        }
+        if insertions.is_empty() {
+            return (folded_text, origins);
+        }
+        let restored: usize = insertions
+            .iter()
+            .map(|&(_, start, end, _, _, _)| (end - start).max(1))
+            .sum();
+        let mut text = String::with_capacity(folded_text.len().saturating_add(restored));
+        let mut prepared_origins = Vec::with_capacity(origins.len().saturating_add(restored));
+        let mut next_insertion = insertions.into_iter().peekable();
+        for ((position, ch), origin) in folded_text.char_indices().zip(origins) {
+            while next_insertion
+                .peek()
+                .is_some_and(|&(at, _, _, _, _, _)| at == position)
+            {
+                let (_, start, end, from, to, prev_origin) =
+                    next_insertion.next().expect("peeked insertion exists");
+                if start < end {
+                    let mut source = start;
+                    for restored_char in original[from..to].chars() {
+                        text.push(restored_char);
+                        prepared_origins.push(source);
+                        source += 1;
+                    }
+                    debug_assert_eq!(source, end);
+                } else {
+                    text.push(' ');
+                    prepared_origins.push(prev_origin);
+                }
+            }
+            text.push(ch);
+            prepared_origins.push(origin);
+        }
+        (text, prepared_origins)
     }
 
     /// The surviving candidates of one stage, filters applied.
     fn candidates(&self, stage: u8, text: &str) -> Vec<Candidate> {
         let mut scan = ValidatorScan::new(text);
+        let mut cache = FoldedCache::default();
         let mut out = Vec::new();
         for (index, rule) in self.rules.iter().enumerate() {
             if rule.stage != stage {
@@ -4368,15 +5164,15 @@ impl CompiledRedactor {
             self.collect_lane_survivors(
                 index,
                 CandidateWalk::All,
-                |candidate| *candidate,
+                Lane::Raw,
+                None,
+                &mut cache,
                 text,
                 &mut scan,
-                |candidate| {
-                    out.push(candidate);
-                    Verdict::Keep
-                },
+                &mut SurvivorSink::Candidates(&mut out),
             );
         }
+        self.suppress_strict_subsumed_auth(&mut out);
         out
     }
 
@@ -4400,7 +5196,7 @@ impl CompiledRedactor {
         candidate: &Candidate,
         scan: &mut ValidatorScan<'_>,
         text: &str,
-        mut map: impl FnMut(&Candidate) -> Candidate,
+        map: &mut LaneMapper<'_>,
     ) -> Verdict {
         if candidate.end <= candidate.start {
             return Verdict::Drop;
@@ -4409,7 +5205,7 @@ impl CompiledRedactor {
         if rule.needs_original_projection() {
             // Both exemptions are mapped-original questions, so both read the
             // same projection and neither reads a folded lane's own bytes.
-            let mapped = map(candidate);
+            let mapped = map.map(candidate);
             if rule.allowlist.allows(rule.allowlist_subject(&mapped, text))
                 || rule.host_exempts(&mapped, text)
             {
@@ -4435,56 +5231,37 @@ impl CompiledRedactor {
     /// as `fired` is complete (which [`FiredLabels::stop_after_first`] makes
     /// the first survivor).
     ///
-    /// The raw lane runs first: it needs no offset table, so a raw answer
-    /// lands before the folded lane pays for the projection. Within each lane,
-    /// rules run in `fire_order` (`(stage, declaration index)`), so earlier
-    /// stages can stop `contains` / `contains_folded` before later stages run
-    /// without repeating stage scans.
+    /// The raw lane runs first without building [`FoldedMapper`] or running
+    /// the folded candidate lane (raw builtin hits still project folded anchors
+    /// lazily for trimming when a mutated fold carries them), so a raw hit
+    /// returns before the folded candidate lane runs. Within each lane, rules
+    /// run in `fire_order` (`(stage, declaration index)`), so earlier stages
+    /// can stop `contains` / `contains_folded` before later stages run without
+    /// repeating stage scans.
     ///
-    /// Both lanes go through ONE projection closure: the enumeration behind it
-    /// is monomorphized per closure shape, and it is large, so a second lane
-    /// shaped as its own closure would duplicate the whole candidate walk in
-    /// the shipped WASM module (tors-wasm/js/wasm-size-budget.json).
-    fn fire_labels(
-        &self,
-        text: &str,
-        folded: Option<&fold_impl::Folded<'_>>,
-        fired: &mut FiredLabels,
-    ) {
-        let folded_text = folded.map(|folded| folded.text.as_ref());
-        let origins = folded.and_then(|folded| folded.origins.as_deref());
-        let mut mapper = None;
+    /// The strict-subsumption path collects both lanes before a single
+    /// cross-lane suppression pass; the ordinary path keeps the early exits
+    /// above.
+    fn fire_labels(&self, text: &str, folded: Option<&MutatedFold>, fired: &mut FiredLabels) {
+        if self.has_strict_subsumed_auth_composition() {
+            self.fire_labels_subsumed_auth(text, folded, fired);
+            return;
+        }
+        let mut cache = FoldedCache::default();
         let mut raw_scan = ValidatorScan::new(text);
-        let mut folded_scan = ValidatorScan::new(folded_text.unwrap_or(text));
+        let mut folded_scan = folded.map(|folded| ValidatorScan::new(folded.text.as_str()));
         for lane in [Lane::Raw, Lane::Folded] {
-            if lane == Lane::Folded && folded_text.is_none() {
-                return;
-            }
             let scan = match lane {
                 Lane::Raw => &mut raw_scan,
-                Lane::Folded => &mut folded_scan,
+                Lane::Folded => {
+                    let Some(scan) = folded_scan.as_mut() else {
+                        return;
+                    };
+                    scan
+                }
             };
             for &index in &self.fire_order {
-                self.fire_label(
-                    index,
-                    fired,
-                    |candidate| {
-                        if lane == Lane::Raw {
-                            return *candidate;
-                        }
-                        let (folded_text, origins) = (
-                            folded_text.expect("the folded lane has a folded text"),
-                            origins.expect(
-                                "exemption projection requires a mutated fold with offsets",
-                            ),
-                        );
-                        mapper
-                            .get_or_insert_with(|| FoldedMapper::new(text, folded_text, origins))
-                            .map(candidate)
-                    },
-                    text,
-                    scan,
-                );
+                self.fire_label(index, fired, lane, folded, &mut cache, text, scan);
                 if fired.is_complete() {
                     return;
                 }
@@ -4492,37 +5269,98 @@ impl CompiledRedactor {
         }
     }
 
+    /// The [`Self::fire_labels`] path for a same-stage strict-auth composition:
+    /// collect every rule's surviving candidates across both raw and folded
+    /// lanes, apply one cross-lane strict subsumption pass after per-rule
+    /// filters, then record the surviving labels.
+    fn fire_labels_subsumed_auth(
+        &self,
+        text: &str,
+        folded: Option<&MutatedFold>,
+        fired: &mut FiredLabels,
+    ) {
+        let mut cache = FoldedCache::default();
+        let mut raw_scan = ValidatorScan::new(text);
+        let mut folded_scan = folded.map(|folded| ValidatorScan::new(folded.text.as_str()));
+        let mut candidates = Vec::new();
+        for lane in [Lane::Raw, Lane::Folded] {
+            let scan = match lane {
+                Lane::Raw => &mut raw_scan,
+                Lane::Folded => {
+                    let Some(scan) = folded_scan.as_mut() else {
+                        break;
+                    };
+                    scan
+                }
+            };
+            for index in 0..self.rules.len() {
+                self.collect_lane_survivors(
+                    index,
+                    CandidateWalk::All,
+                    lane,
+                    folded,
+                    &mut cache,
+                    text,
+                    scan,
+                    &mut SurvivorSink::Candidates(&mut candidates),
+                );
+            }
+        }
+        self.suppress_strict_subsumed_auth(&mut candidates);
+        for candidate in candidates {
+            fired.insert(self.rules[candidate.rule].label_id.into());
+            if fired.is_complete() {
+                return;
+            }
+        }
+    }
+
     /// Does rule `index` have a surviving candidate in `scan`'s lane? This is
     /// the shared fire predicate: `FirstSurvivor` stops at the rule's first
-    /// surviving candidate, so a hit costs one rule's scan, and `map` is only
-    /// consulted when the rule declares an allowlist or URL host exemption.
+    /// surviving candidate, so a hit costs one rule's scan, and projection is
+    /// consulted only when the rule declares an allowlist, URL host exemption,
+    /// or folded anchor reconciliation.
     fn rule_fires(
         &self,
         index: usize,
-        map: impl FnMut(&Candidate) -> Candidate,
+        lane: Lane,
+        folded: Option<&MutatedFold>,
+        cache: &mut FoldedCache,
         text: &str,
         scan: &mut ValidatorScan<'_>,
     ) -> bool {
         let mut fired = false;
-        self.collect_lane_survivors(index, CandidateWalk::FirstSurvivor, map, text, scan, |_| {
-            fired = true;
-            Verdict::Stop
-        });
+        self.collect_lane_survivors(
+            index,
+            CandidateWalk::FirstSurvivor,
+            lane,
+            folded,
+            cache,
+            text,
+            scan,
+            &mut SurvivorSink::FirstHit(&mut fired),
+        );
         fired
     }
 
     /// Record rule `index`'s label in `fired` when it fires, skipping the scan
     /// entirely when an earlier rule already fired the same label.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards lane and shared FoldedCache without allocating a wrapper"
+    )]
     fn fire_label(
         &self,
         index: usize,
         fired: &mut FiredLabels,
-        map: impl FnMut(&Candidate) -> Candidate,
+        lane: Lane,
+        folded: Option<&MutatedFold>,
+        cache: &mut FoldedCache,
         text: &str,
         scan: &mut ValidatorScan<'_>,
     ) {
         let id = usize::from(self.rules[index].label_id);
-        if !fired.has(id) && self.rule_fires(index, map, text, scan) {
+        if !fired.has(id) && self.rule_fires(index, lane, folded, cache, text, scan) {
             fired.insert(id);
         }
     }
@@ -4558,10 +5396,6 @@ impl CompiledRedactor {
             }
             (outcome, _) => outcome,
         }
-    }
-
-    fn check_list(&self, spans: &[InputSpan]) -> Result<()> {
-        self.check_spans(spans.len())
     }
 
     /// Append one resolved span's replacement for the current stage text,
@@ -4843,34 +5677,6 @@ fn borrowed_if_unchanged<'a>(out: Cow<'a, str>, text: &'a str) -> Cow<'a, str> {
     match out {
         Cow::Owned(out) if out == text => Cow::Borrowed(text),
         other => other,
-    }
-}
-
-/// Detach a mutated fold from its borrowed input lifetime so a later no-op
-/// stage can reuse it without refolding; identity folds return `None`.
-/// Callers must pass a fold produced with `with_offsets = true`.
-fn detach_fold(folded: fold_impl::Folded<'_>) -> Option<MutatedFold> {
-    if matches!(folded.text, Cow::Borrowed(_)) {
-        return None;
-    }
-    let origins = folded
-        .origins
-        .expect("mutated fold requested with offsets carries an origin map");
-    debug_assert_eq!(origins.len(), folded.chars);
-    Some(MutatedFold {
-        text: folded.text.into_owned(),
-        origins,
-    })
-}
-
-/// The mutated lane of `folded`, or `None` for an identity fold whose own
-/// bytes ARE the raw bytes. `Cow::Borrowed` is the fold's identity signal;
-/// `origins` also records whether offsets were requested, so it cannot answer
-/// this.
-fn mutated_fold<'a, 't>(folded: &'a fold_impl::Folded<'t>) -> Option<&'a fold_impl::Folded<'t>> {
-    match folded.text {
-        Cow::Borrowed(_) => None,
-        Cow::Owned(_) => Some(folded),
     }
 }
 
@@ -5345,23 +6151,41 @@ enum CandidateWalk {
 /// the folded capture while it allowlists the candidate projected back onto
 /// the original stage text. `builtin_spans` carries builtin spans whose
 /// internal exemptions already used that projection; every other kind passes
-/// `&[]`.
+/// an empty `BuiltinSpans`.
 fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
     rule: &CompiledRule,
     index: usize,
     walk: CandidateWalk,
     text: &str,
     keep: &mut F,
-    builtin_spans: &[(usize, usize)],
+    builtin_spans: &BuiltinSpans,
 ) {
     match &rule.kind {
         RuleKind::Builtin(_) => {
-            for &(start, end) in builtin_spans {
+            // Provenance lists are deduplicated subsets of `spans` in the same
+            // merge order, so membership needs no per-candidate binary search.
+            // A wider independent lane can contain a strict span; carry that
+            // ownership on the wider candidate because per-rule containment
+            // will suppress the nested strict candidate before cross-rule
+            // strict subsumption runs.
+            let mut strict_index = 0usize;
+            let mut companion_index = 0usize;
+            for &span in &builtin_spans.spans {
+                let (start, end) = span;
+                let strict_auth = builtin_spans.strict_auth.get(strict_index).is_some_and(
+                    |&(strict_start, strict_end)| start <= strict_start && strict_end <= end,
+                );
+                strict_index += usize::from(strict_auth);
+                let auth_companion =
+                    builtin_spans.auth_companion.get(companion_index) == Some(&span);
+                companion_index += usize::from(auth_companion);
                 let candidate = Candidate {
                     start,
                     end,
                     cap: None,
                     rule: index,
+                    strict_auth,
+                    auth_companion,
                 };
                 if matches!(keep(&candidate), Verdict::Stop) {
                     break;
@@ -5428,6 +6252,8 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     end,
                     cap: Some((tail_start, end)),
                     rule: index,
+                    strict_auth: false,
+                    auth_companion: false,
                 };
                 if matches!(keep(&candidate), Verdict::Stop) {
                     break;
@@ -5454,6 +6280,8 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                         end,
                         cap,
                         rule: index,
+                        strict_auth: false,
+                        auth_companion: false,
                     };
                     // A contained survivor is redundant and the caller
                     // suppresses it, but a later match can extend beyond this
@@ -5530,6 +6358,8 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     end: value_end,
                     cap: Some((value_start, value_end)),
                     rule: index,
+                    strict_auth: false,
+                    auth_companion: false,
                 };
                 if matches!(keep(&candidate), Verdict::Stop) {
                     break;
@@ -5557,6 +6387,8 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     end: span.end,
                     cap: None,
                     rule: index,
+                    strict_auth: false,
+                    auth_companion: false,
                 };
                 match keep(&candidate) {
                     Verdict::Stop => std::ops::ControlFlow::Break(()),
@@ -5621,6 +6453,8 @@ fn literal_candidates_with_pending_hook<F: FnMut(&Candidate) -> Verdict>(
                 end: hit.end(),
                 cap: None,
                 rule: index,
+                strict_auth: false,
+                auth_companion: false,
             };
             if matches!(keep(&candidate), Verdict::Stop) {
                 return;
@@ -5673,6 +6507,8 @@ fn drain_literal_start<F: FnMut(&Candidate) -> Verdict>(
             end,
             cap: None,
             rule: index,
+            strict_auth: false,
+            auth_companion: false,
         };
         if matches!(keep(&candidate), Verdict::Stop) {
             return true;
@@ -5827,6 +6663,8 @@ fn kv_candidates(
             end: value.end,
             cap: Some(value.inner),
             rule: index,
+            strict_auth: false,
+            auth_companion: false,
         };
         // An allowlisted pair is the operator declaring the region safe and
         // spends its value. Every other verdict leaves later delimiters
@@ -7273,6 +8111,14 @@ mod tests {
             "E('msg\\nDETAIL: secret') https://u:p@ss\\nDETAIL:x@h",
             "Bearer eyJabcdefghij.eyJabcdefghij.abcdefghij",
             "-----BEGIN PRIVATE KEY-----\nabc",
+            "Authorization: Bearer x-api-key: secret123",
+            "Authorization: Bearer Cookie: sid=secret123",
+            "Authorization: Bearer x-api-key:secret123",
+            "Authorization: Bearer Cookie:sid=secret123",
+            "Authorization: DPoP x-api-key: secret123",
+            "Authorization: proxy_authorization : secret123",
+            "Authorization: Bearer ***Cookie: sid=secret123",
+            "Authorization: Bearer tok/-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
         ];
         for (preset, names) in [
             (
@@ -7309,6 +8155,618 @@ mod tests {
                     "{preset} disagreed with its individual rules on {text:?}"
                 );
             }
+        }
+    }
+
+    fn builtin_rule(name: &str, spec: &str) -> RuleSpec {
+        rule(
+            name,
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse(spec).expect("a known builtin spec"),
+            },
+        )
+    }
+
+    #[test]
+    fn compiled_redactor_preserves_active_owner_anchors_across_compositions() {
+        let all = compile(vec![builtin_rule("all", "log:all")]);
+        for (text, want) in [
+            (
+                "Authorization: Bearer x-api-key: secret123",
+                "Authorization: Bearer x-api-key: ***",
+            ),
+            (
+                "Authorization: Bearer Cookie: sid=secret123",
+                "Authorization: Bearer Cookie: ***",
+            ),
+            (
+                "Authorization: DPoP access_token: secret123",
+                "Authorization: DPoP access_token: ***",
+            ),
+            (
+                "Authorization: proxy_authorization : secret123",
+                "Authorization: proxy_authorization : ***",
+            ),
+        ] {
+            assert_eq!(scrub(&all, text), want, "log:all on {text:?}");
+        }
+        let default = compile(vec![builtin_rule("default", "log:default")]);
+        for (text, want) in [
+            (
+                "Authorization: Bearer Cookie: sid=secret123",
+                "Authorization: Bearer Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer access_token : secret123",
+                "Authorization: Bearer access_token : ***",
+            ),
+            (
+                "Authorization: Bearer x-api-key:secret123",
+                "Authorization: Bearer ***",
+            ),
+        ] {
+            assert_eq!(scrub(&default, text), want, "log:default on {text:?}");
+        }
+        let compositions: Vec<(Vec<RuleSpec>, &str, &str)> = vec![
+            (
+                vec![
+                    builtin_rule("auth", "log:auth_headers"),
+                    builtin_rule("cookie", "log:cookie_headers"),
+                ],
+                "Authorization: Bearer Cookie: sid=secret123",
+                "Authorization: Bearer Cookie: ***",
+            ),
+            (
+                vec![
+                    builtin_rule("auth", "log:auth_headers"),
+                    builtin_rule("oauth", "log:oauth_tokens"),
+                ],
+                "Authorization: Bearer access_token=secret123",
+                "Authorization: Bearer access_token=***",
+            ),
+            (
+                vec![
+                    builtin_rule("auth", "log:auth_headers"),
+                    builtin_rule("keys", "log:api_key_headers"),
+                ],
+                "Authorization: Bearer x-api-key: secret123",
+                "Authorization: Bearer x-api-key: ***",
+            ),
+            (
+                vec![
+                    builtin_rule("ext", "log:auth_headers_extended"),
+                    builtin_rule("cookie", "log:cookie_headers"),
+                ],
+                "Authorization: DPoP Cookie: sid=secret123",
+                "Authorization: DPoP Cookie: ***",
+            ),
+            (
+                vec![
+                    builtin_rule("ext", "log:auth_headers_extended"),
+                    builtin_rule("keys", "log:api_key_headers"),
+                ],
+                "Authorization: DPoP x-api-key: secret123",
+                "Authorization: DPoP x-api-key: ***",
+            ),
+            (
+                vec![
+                    builtin_rule("ext", "log:auth_headers_extended"),
+                    builtin_rule("oauth", "log:oauth_tokens"),
+                ],
+                "Authorization: DPoP access_token: secret123",
+                "Authorization: DPoP access_token: ***",
+            ),
+            (
+                vec![
+                    RuleSpec {
+                        stage: 0,
+                        ..builtin_rule("auth", "log:auth_headers")
+                    },
+                    RuleSpec {
+                        stage: 1,
+                        ..builtin_rule("cookie", "log:cookie_headers")
+                    },
+                ],
+                "Authorization: Bearer Cookie: sid=secret123",
+                "Authorization: Bearer Cookie: ***",
+            ),
+            (
+                vec![
+                    RuleSpec {
+                        stage: 0,
+                        ..builtin_rule("auth", "log:auth_headers")
+                    },
+                    RuleSpec {
+                        stage: 1,
+                        ..builtin_rule("keys", "log:api_key_headers")
+                    },
+                ],
+                "Authorization: Bearer x-api-key: secret123",
+                "Authorization: Bearer x-api-key: ***",
+            ),
+            (
+                vec![
+                    RuleSpec {
+                        stage: 0,
+                        ..builtin_rule("auth", "log:auth_headers_extended")
+                    },
+                    RuleSpec {
+                        stage: 1,
+                        ..builtin_rule("oauth", "log:oauth_tokens")
+                    },
+                ],
+                "Authorization: DPoP access_token: secret123",
+                "Authorization: DPoP access_token: ***",
+            ),
+        ];
+        for (specs, text, want) in compositions {
+            let redactor = compile(specs);
+            assert_eq!(scrub(&redactor, text), want, "composition on {text:?}");
+            assert!(redactor.contains(text).expect("contains runs"));
+            assert_eq!(scrub(&redactor, want), want, "2-call fixed point");
+        }
+    }
+
+    #[test]
+    fn compiled_redactor_full_auth_stage_chain_preserves_owner_anchors() {
+        for (owner, text, want) in [
+            (
+                "log:cookie_headers",
+                "Authorization: Bearer Cookie: sid=secret123",
+                "Authorization: Bearer Cookie: ***",
+            ),
+            (
+                "log:api_key_headers",
+                "Authorization: DPoP x-api-key: secret123",
+                "Authorization: DPoP x-api-key: ***",
+            ),
+            (
+                "log:oauth_tokens",
+                "Authorization: access_token = secret123",
+                "Authorization: access_token = ***",
+            ),
+        ] {
+            let redactor = compile(vec![
+                RuleSpec {
+                    stage: 0,
+                    ..builtin_rule("auth", "log:auth_headers")
+                },
+                RuleSpec {
+                    stage: 1,
+                    ..builtin_rule("extended", "log:auth_headers_extended")
+                },
+                RuleSpec {
+                    stage: 2,
+                    ..builtin_rule("strict", "log:auth_headers_strict")
+                },
+                RuleSpec {
+                    stage: 3,
+                    ..builtin_rule("owner", owner)
+                },
+            ]);
+            assert_eq!(scrub(&redactor, text), want, "{owner} on {text:?}");
+            assert_eq!(scrub(&redactor, want), want, "2-call fixed point");
+            assert!(redactor.contains(text).expect("contains runs"));
+        }
+    }
+
+    #[test]
+    fn compiled_redactor_reports_and_folded_scans_preserve_owner_anchors() {
+        let redactor = compile(vec![
+            RuleSpec {
+                stage: 0,
+                ..builtin_rule("auth", "log:auth_headers")
+            },
+            RuleSpec {
+                stage: 1,
+                ..builtin_rule("cookie", "log:cookie_headers")
+            },
+        ]);
+        let text = "Authorization: Bearer Cookie: sid=secret123";
+        let want = "Authorization: Bearer Cookie: ***";
+        assert_eq!(scrub(&redactor, text), want);
+        assert!(redactor.contains(text).expect("contains runs"));
+        assert_eq!(
+            redactor.matched_labels(text).expect("labels run"),
+            vec!["cookie"]
+        );
+        let spans = redactor.find_spans(text, true).expect("spans run");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            (spans[0].rule.as_str(), spans[0].label.as_str()),
+            ("cookie", "cookie")
+        );
+        assert_eq!(&text[spans[0].start..spans[0].end], "sid=secret123");
+        let report = redactor.scrub_report(text).expect("report runs");
+        assert_eq!(report.text, want);
+        assert_eq!(report.spans, spans);
+        assert_eq!(report.counts, vec![("cookie".to_owned(), 1)]);
+        let mode = fold_impl::Mode::AsciiPrintable;
+        assert_eq!(
+            redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("folded scrub runs"),
+            want
+        );
+        assert!(
+            redactor
+                .contains_folded(text, mode, false, None)
+                .expect("folded contains runs")
+        );
+        assert_eq!(
+            redactor
+                .matched_labels_folded(text, mode, false, None)
+                .expect("folded labels run"),
+            vec!["cookie"]
+        );
+
+        let split = "Authori\u{200b}zation: Bearer Co\u{200b}okie: sid=secret123";
+        let split_want = "Authori\u{200b}zation: Bearer Co\u{200b}okie: ***";
+        assert!(!redactor.contains(split).expect("raw scan runs"));
+        assert_eq!(
+            redactor
+                .scrub_folded(split, mode, false, None)
+                .expect("mutated folded scrub runs"),
+            split_want
+        );
+        assert!(
+            redactor
+                .contains_folded(split, mode, false, None)
+                .expect("mutated folded contains runs")
+        );
+        assert_eq!(
+            redactor
+                .matched_labels_folded(split, mode, false, None)
+                .expect("mutated folded labels run"),
+            vec!["cookie"]
+        );
+        let folded_spans = redactor
+            .find_spans_folded(split, mode, false, None, true)
+            .expect("mutated folded spans run");
+        assert_eq!(folded_spans.len(), 1);
+        assert_eq!(folded_spans[0].rule, "cookie");
+        assert_eq!(
+            split
+                .chars()
+                .skip(folded_spans[0].start)
+                .take(folded_spans[0].end - folded_spans[0].start)
+                .collect::<String>(),
+            "sid=secret123"
+        );
+    }
+
+    #[test]
+    fn folded_owner_anchors_survive_a_raw_auth_candidate() {
+        let text = "Authorization: Bearer x-api-\u{200b}key: secret123";
+        let expected = "Authorization: Bearer x-api-\u{200b}key: ***";
+        let mode = fold_impl::Mode::AsciiPrintable;
+        for (rules, owner) in [
+            (vec![builtin_rule("all", "log:all")], "all"),
+            (
+                vec![
+                    builtin_rule("auth", "log:auth_headers"),
+                    builtin_rule("keys", "log:api_key_headers"),
+                ],
+                "keys",
+            ),
+        ] {
+            let redactor = compile(rules);
+            let out = redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("folded scrub runs");
+            assert_eq!(out, expected, "{owner}");
+            assert_eq!(
+                redactor
+                    .scrub_folded(&out, mode, false, None)
+                    .expect("second folded scrub runs"),
+                expected,
+                "{owner} fixed point"
+            );
+            assert_eq!(
+                redactor
+                    .matched_labels_folded(text, mode, false, None)
+                    .expect("folded labels run"),
+                vec![owner],
+                "{owner} owns the only surviving label"
+            );
+            let spans = redactor
+                .find_spans_folded(text, mode, false, None, true)
+                .expect("folded spans run");
+            assert_eq!(spans.len(), 1, "{owner}");
+            assert_eq!(spans[0].rule, owner);
+            assert_eq!(
+                text.chars()
+                    .skip(spans[0].start)
+                    .take(spans[0].end - spans[0].start)
+                    .collect::<String>(),
+                "secret123",
+                "{owner} masks only the secret"
+            );
+            assert!(
+                redactor
+                    .contains_folded(text, mode, false, None)
+                    .expect("folded contains runs"),
+                "{owner}"
+            );
+        }
+    }
+
+    #[test]
+    fn folded_deleted_separators_do_not_strand_owner_anchors() {
+        let text = "Authorization: Bearer x-api-\u{200b}key: secret123\nCookie: sid=secret456\naccess_\u{200b}token: secret789";
+        let expected =
+            "Authorization: Bearer x-api-\u{200b}key: ***\nCookie: ***\naccess_\u{200b}token: ***";
+        let mode = fold_impl::Mode::AsciiPrintable;
+        let redactor = compile(vec![builtin_rule("all", "log:all")]);
+        let out = redactor
+            .scrub_folded(text, mode, false, None)
+            .expect("folded scrub runs");
+        assert_eq!(out, expected);
+        assert_eq!(
+            redactor
+                .scrub_folded(&out, mode, false, None)
+                .expect("second folded scrub runs"),
+            expected,
+            "folded result is a fixed point"
+        );
+        for secret in ["secret123", "secret456", "secret789"] {
+            assert!(!out.contains(secret), "leaked {secret}");
+        }
+        for anchor in [
+            "x-api-\u{200b}key: ***",
+            "Cookie: ***",
+            "access_\u{200b}token: ***",
+        ] {
+            assert!(out.contains(anchor), "lost {anchor}");
+        }
+        let spans = redactor
+            .find_spans_folded(text, mode, false, None, false)
+            .expect("folded spans run");
+        assert_eq!(spans.len(), 3, "one surviving span per owner value");
+    }
+
+    #[test]
+    fn folded_bare_bearer_preserves_a_mid_value_pem_header() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----";
+        for spec in ["log:bare_bearer", "log:bare_bearer_strict"] {
+            let redactor = compile(vec![builtin_rule("bearer", spec)]);
+            let text = format!("Bearer abcdef123456\n{pem}");
+            let expected = format!("Bearer ***\n{pem}");
+            let out = redactor
+                .scrub_folded(&text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("folded bare-Bearer scrub runs");
+            assert_eq!(out, expected, "{spec}");
+            assert_eq!(
+                redactor
+                    .scrub_folded(&out, fold_impl::Mode::AsciiPrintable, false, None)
+                    .expect("second folded bare-Bearer scrub runs"),
+                expected,
+                "{spec} fixed point"
+            );
+
+            #[cfg(feature = "fold")]
+            {
+                let text = format!("Bearer abcdef123456\u{fb00}{pem}");
+                let expected = format!("Bearer ***\u{fb00}{pem}");
+                let out = redactor
+                    .scrub_folded(&text, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+                    .expect("NFKC folded bare-Bearer scrub runs");
+                assert_eq!(out, expected, "{spec} NFKC");
+                assert_eq!(
+                    redactor
+                        .scrub_folded(&out, fold_impl::Mode::NfkcDefaultIgnorable, false, None,)
+                        .expect("second NFKC folded bare-Bearer scrub runs"),
+                    expected,
+                    "{spec} NFKC fixed point"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn folded_pem_reconciliation_is_scoped_to_pem_preserving_lanes() {
+        let redactor = compile(vec![rule(
+            "literal",
+            RuleSpecKind::Literals {
+                literals: vec!["abcdef-----BEGIN PRIVATE KEY-----".to_owned()],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        )]);
+        let out = redactor
+            .scrub_folded(
+                "abcdef\u{e9}-----BEGIN PRIVATE KEY-----",
+                fold_impl::Mode::AsciiPrintable,
+                false,
+                None,
+            )
+            .expect("folded literal scrub runs");
+        assert_eq!(out, "***");
+    }
+
+    #[test]
+    fn folded_anchor_reconciliation_stays_linear_over_dense_fields() {
+        let fields = 4_000;
+        let text = format!("{}\u{200b}", "x-api-key: secret123 ".repeat(fields));
+        let redactor = compile(vec![builtin_rule("all", "log:all")]);
+        let out = redactor
+            .scrub_folded(&text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("dense folded scrub runs");
+        assert_eq!(out.matches("x-api-key: ***").count(), fields);
+        assert_eq!(out.matches("secret123").count(), 0);
+        // The shared empty separator after the final field is trimmed by the
+        // converged stage, matching the single-field case.
+        assert_eq!(out.len(), text.len() - fields * 6 - "\u{200b}".len() - 1);
+    }
+
+    #[test]
+    fn anchor_cursor_reconciles_dense_spans_without_rescans() {
+        let anchors: Vec<(usize, usize)> = (0..20_000).map(|i| (i * 8, i * 8 + 4)).collect();
+        let mut cursor = AnchorCursor::new(&anchors);
+        let mut last_next = 0;
+        for i in 0..20_000 {
+            let candidate = Candidate {
+                start: i * 8 + 5,
+                end: i * 8 + 7,
+                cap: None,
+                rule: 0,
+                strict_auth: false,
+                auth_companion: false,
+            };
+            let trimmed = cursor
+                .trim(candidate)
+                .expect("value after its anchor survives");
+            assert_eq!(trimmed.start, candidate.start);
+            assert_eq!(trimmed.end, candidate.end);
+            assert!(
+                cursor.next >= last_next,
+                "anchor cursor never rescans backwards"
+            );
+            last_next = cursor.next;
+        }
+        assert_eq!(cursor.next, anchors.len());
+    }
+
+    #[test]
+    fn strict_auth_provenance_survives_fusion_with_another_preset_lane() {
+        let jwt = format!("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.{}", "A".repeat(43));
+        let text = format!("Authorization: Bearer {jwt}");
+        let redactor = compile(vec![
+            builtin_rule("all", "log:all"),
+            builtin_rule("companion", "log:auth_headers"),
+        ]);
+
+        let out = scrub(&redactor, &text);
+        assert_eq!(out, "Authorization: ***");
+        assert!(!out.contains(&jwt));
+        assert!(out.starts_with("Authorization: "));
+        assert_eq!(scrub(&redactor, &out), out);
+        assert_eq!(
+            redactor.matched_labels(&text).expect("labels run"),
+            vec!["all"]
+        );
+        let spans = redactor.find_spans(&text, false).expect("spans run");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].rule, "all");
+        assert_eq!((spans[0].start, spans[0].end), (15, text.len()));
+
+        let exempt_outer = compile(vec![
+            RuleSpec {
+                allow_exact: vec![format!("Bearer {jwt}")],
+                ..builtin_rule("all", "log:all")
+            },
+            builtin_rule("companion", "log:auth_headers"),
+        ]);
+        let out = scrub(&exempt_outer, &text);
+        assert_eq!(out, "Authorization: Bearer ***");
+        assert_eq!(scrub(&exempt_outer, &out), out);
+        assert_eq!(
+            exempt_outer.matched_labels(&text).expect("labels run"),
+            vec!["all"]
+        );
+        let spans = exempt_outer.find_spans(&text, false).expect("spans run");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].rule, "all");
+        assert_eq!((spans[0].start, spans[0].end), (22, text.len()));
+    }
+
+    #[test]
+    fn compiled_redactor_allowlists_and_standalone_builtins_keep_anchor_contracts() {
+        let allowed_secret = compile(vec![RuleSpec {
+            allow_exact: vec!["secret123".to_owned()],
+            ..builtin_rule("all", "log:all")
+        }]);
+        assert_eq!(
+            scrub(
+                &allowed_secret,
+                "Authorization: Bearer x-api-key: secret123"
+            ),
+            "Authorization: Bearer x-api-key: secret123"
+        );
+        let allowed_anchor = compile(vec![RuleSpec {
+            allow_exact: vec!["x-api-key:".to_owned()],
+            ..builtin_rule("all", "log:all")
+        }]);
+        assert_eq!(
+            scrub(
+                &allowed_anchor,
+                "Authorization: Bearer x-api-key: secret123"
+            ),
+            "Authorization: Bearer x-api-key: ***"
+        );
+        for (spec, text, want) in [
+            (
+                "log:auth_headers",
+                "Authorization: Bearer Cookie:sid=secret123",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "log:auth_headers_extended",
+                "Authorization: Bearer Cookie:sid=secret123",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "log:auth_headers",
+                "Authorization: Bearer x-api-key=secret123",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "log:auth_headers_extended",
+                "Authorization: Bearer x-api-key=secret123",
+                "Authorization: Bearer ***",
+            ),
+        ] {
+            let redactor = compile(vec![builtin_rule("only", spec)]);
+            assert_eq!(scrub(&redactor, text), want, "{spec} on {text:?}");
+        }
+    }
+
+    #[test]
+    fn exempt_strict_auth_builtin_does_not_suppress_independent_companions() {
+        let text = "Authorization: Bearer abcdef123456";
+        let want = "Authorization: Bearer ***";
+        for spec in ["log:auth_headers", "log:auth_headers_extended"] {
+            let redactor = compile(vec![
+                RuleSpec {
+                    allow_exact: vec!["abcdef123456".to_owned()],
+                    ..builtin_rule("strict", "log:auth_headers_strict")
+                },
+                builtin_rule("companion", spec),
+            ]);
+            assert_eq!(scrub(&redactor, text), want, "{spec}");
+            assert_eq!(scrub(&redactor, want), want, "{spec} fixed point");
+            assert!(redactor.contains(text).expect("contains runs"));
+            assert_eq!(
+                redactor.matched_labels(text).expect("labels run"),
+                vec!["companion"],
+                "{spec}"
+            );
+            let spans = redactor.find_spans(text, false).expect("spans run");
+            assert_eq!(
+                spans
+                    .iter()
+                    .map(|span| (span.start, span.end, span.rule.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![(22, 34, "companion")],
+                "{spec}"
+            );
+
+            let strict_wins = compile(vec![
+                builtin_rule("companion", spec),
+                builtin_rule("strict", "log:auth_headers_strict"),
+            ]);
+            let framed = "(Authorization: Bearer abcdef123456)";
+            assert_eq!(
+                scrub(&strict_wins, framed),
+                "(Authorization: Bearer ***)",
+                "{spec}"
+            );
+            assert_eq!(
+                strict_wins.matched_labels(framed).expect("labels run"),
+                vec!["strict"],
+                "{spec}"
+            );
         }
     }
 
@@ -16369,6 +17827,8 @@ mod tests {
                     end: 5,
                     cap: None,
                     rule: 0,
+                    strict_auth: false,
+                    auth_companion: false,
                 },
                 capture_covers_cluster: true,
             },
@@ -16380,6 +17840,8 @@ mod tests {
                     end: 12,
                     cap: None,
                     rule: 1,
+                    strict_auth: false,
+                    auth_companion: false,
                 },
                 capture_covers_cluster: true,
             },
@@ -16403,6 +17865,8 @@ mod tests {
                     end: 1,
                     cap: None,
                     rule: 0,
+                    strict_auth: false,
+                    auth_companion: false,
                 },
                 capture_covers_cluster: true,
             },
@@ -16414,6 +17878,8 @@ mod tests {
                     end: 6,
                     cap: None,
                     rule: 0,
+                    strict_auth: false,
+                    auth_companion: false,
                 },
                 capture_covers_cluster: true,
             },
@@ -16439,5 +17905,373 @@ mod tests {
         assert_eq!(scrub(&redactor, "sk-sk-sk-"), "sk-sk-sk-");
         // A valid inner tail is enough: the union still starts leftmost.
         assert_eq!(scrub(&redactor, "sk-sk-9"), "***");
+    }
+
+    #[cfg(feature = "fold")]
+    fn builtin_spec(name: &str, spec: &str) -> RuleSpec {
+        rule(
+            name,
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse(spec).expect("known builtin"),
+            },
+        )
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn compiled_redactor_preserves_nested_legacy_auth_anchors_raw_and_folded() {
+        for preset in ["log:default", "log:all", "log:auth_headers"] {
+            let redactor = compile(vec![builtin_spec("auth", preset)]);
+            for (text, want) in [
+                (
+                    "Authorization: Bearer X-Authorization: Basic secret123",
+                    "Authorization: Bearer X-Authorization: Basic ***",
+                ),
+                (
+                    "Authorization: Bearer Author\u{0130}zation: Basic secret123",
+                    "Authorization: Bearer Author\u{0130}zation: Basic ***",
+                ),
+                (
+                    "Authorization: Bearer Authorization: Basic secret123",
+                    "Authorization: Bearer Authorization: Basic ***",
+                ),
+            ] {
+                assert_eq!(scrub(&redactor, text), want, "{preset} raw: {text:?}");
+                let folded = redactor
+                    .scrub_folded(text, fold_impl::Mode::NfkcDefaultIgnorable, true, None)
+                    .expect("folded scan runs");
+                assert_eq!(folded, want, "{preset} folded: {text:?}");
+                assert!(!folded.contains("secret123"));
+            }
+            // Deleted-separator folded cases keep the legacy header and mask its secret,
+            // matching the raw scan's treatment of the outer `Bearer\n` line.
+            let nl_x = "Authorization: Bearer\nX-Authorization: Basic secret123";
+            let want_nl_x = if preset == "log:all" {
+                "Authorization: ***\nX-Authorization: Basic ***"
+            } else {
+                "Authorization: Bearer\nX-Authorization: Basic ***"
+            };
+            assert_eq!(scrub(&redactor, nl_x), want_nl_x, "{preset} raw nl_x");
+            let out_x = redactor
+                .scrub_folded(nl_x, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("folded scan runs");
+            assert_eq!(
+                out_x, want_nl_x,
+                "{preset} ascii_printable deleted newline before X-Authorization"
+            );
+            let nl_uni = "Authorization: Bearer\nAuthor\u{0130}zation: Basic secret123";
+            let want_nl_uni = if preset == "log:all" {
+                "Authorization: ***\nAuthor\u{0130}zation: Basic ***"
+            } else {
+                "Authorization: Bearer\nAuthor\u{0130}zation: Basic ***"
+            };
+            assert_eq!(scrub(&redactor, nl_uni), want_nl_uni, "{preset} raw nl_uni");
+            let out_uni = redactor
+                .scrub_folded(
+                    nl_uni,
+                    fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+                    false,
+                    None,
+                )
+                .expect("folded scan runs");
+            assert_eq!(
+                out_uni, want_nl_uni,
+                "{preset} renderless deleted newline before Unicode Authorization"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn matched_labels_folded_applies_strict_subsumption_across_raw_and_folded_lanes() {
+        let redactor = compile(vec![
+            builtin_spec("strict", "log:auth_headers_strict"),
+            builtin_spec("companion", "log:auth_headers"),
+        ]);
+        // Long token ensures the raw `auth_headers` bare-scheme arm matches
+        // `Bearer abcdef1234567890` in the raw lane while `auth_headers_strict`
+        // only matches in the folded lane once `\u{200b}` is dropped.
+        let text = "Authori\u{200b}zation: Bearer abcdef1234567890";
+        let mode = fold_impl::Mode::NfkcDefaultIgnorable;
+        let out = redactor
+            .scrub_folded(text, mode, true, None)
+            .expect("folded scrub runs");
+        assert_eq!(out, "Authori\u{200b}zation: Bearer ***");
+        let spans = redactor
+            .find_spans_folded(text, mode, true, None, false)
+            .expect("folded spans run");
+        let span_labels: Vec<&str> = spans.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(span_labels, vec!["strict"]);
+        assert_eq!(
+            redactor
+                .matched_labels_folded(text, mode, true, None)
+                .expect("folded labels run"),
+            span_labels
+        );
+        assert!(
+            redactor
+                .contains_folded(text, mode, true, None)
+                .expect("folded contains runs")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn detection_fold_skips_offset_tables_for_non_projecting_builtins() {
+        let text = "hello\u{200b}world";
+        let mode = fold_impl::Mode::NfkcDefaultIgnorable;
+        for spec in ["secret:all", "pii:default", "log:jwt_tokens"] {
+            let redactor = compile(vec![builtin_spec("r", spec)]);
+            let fold = redactor
+                .detection_fold(text, mode, true, None, &[])
+                .expect("detection fold runs")
+                .expect("mutated fold");
+            assert!(
+                fold.origins.is_none(),
+                "{spec} should not allocate an offset table in detection_fold"
+            );
+        }
+        for spec in [
+            "log:bare_bearer",
+            "log:auth_headers_extended",
+            "log:auth_headers_strict",
+            "log:all",
+        ] {
+            let redactor = compile(vec![builtin_spec("r", spec)]);
+            let fold = redactor
+                .detection_fold(text, mode, true, None, &[])
+                .expect("detection fold runs")
+                .expect("mutated fold");
+            assert!(
+                fold.origins.is_some(),
+                "{spec} requires an offset table in detection_fold"
+            );
+        }
+        let mut allowlisted = builtin_spec("jwt", "log:jwt_tokens");
+        allowlisted.allow_exact = vec!["dummy".to_owned()];
+        let redactor = compile(vec![allowlisted]);
+        let fold = redactor
+            .detection_fold(text, mode, true, None, &[])
+            .expect("detection fold runs")
+            .expect("mutated fold");
+        assert!(
+            fold.origins.is_some(),
+            "allowlisted builtin requires an offset table in detection_fold"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn map_sorted_folded_spans_matches_folded_mapper_byte_for_byte() {
+        let cases: &[(&str, fold_impl::Mode, bool)] = &[
+            // Deletions at start, middle, and EOF.
+            (
+                "\u{200b}ab\u{200b}\u{200b}cd\u{200b}",
+                fold_impl::Mode::NfkcDefaultIgnorable,
+                true,
+            ),
+            // NFKC 1-to-many expansions (repeated origins) mixed with deletions.
+            (
+                "ﬁ\u{200b}ﬀ™x-api-key:①②",
+                fold_impl::Mode::NfkcDefaultIgnorable,
+                true,
+            ),
+            // Astral 4-byte UTF-8 scalars with deletions and ascii_printable drops.
+            ("🔐ab🔐🔐cd🔐", fold_impl::Mode::AsciiPrintable, false),
+            // Mixed NFKC ligature + astral + trailing deletion at EOF.
+            (
+                "😀ﬃ\u{200c}Cookie: sid=1\u{200b}",
+                fold_impl::Mode::NfkcInvisible,
+                true,
+            ),
+        ];
+        for &(original, mode, fullstop) in cases {
+            let folded =
+                fold_impl::fold_with_offsets_masked(original, mode, fullstop, None, true, &[])
+                    .expect("fold succeeds");
+            let folded_text = folded.text.as_ref();
+            let origins = folded.origins.as_deref().expect("origins requested");
+            let mapper = FoldedMapper::new(original, folded_text, origins);
+            let boundaries: Vec<usize> = folded_text
+                .char_indices()
+                .map(|(b, _)| b)
+                .chain(std::iter::once(folded_text.len()))
+                .collect();
+            // Test adjacent single-char spans (including across NFKC repeats
+            // and deletion gaps), multi-char spans, and EOF-touching spans.
+            let adjacent: Vec<(usize, usize)> =
+                boundaries.windows(2).map(|w| (w[0], w[1])).collect();
+            let mut got = adjacent.clone();
+            map_sorted_folded_spans(original, folded_text, origins, &mut got);
+            let expected: Vec<(usize, usize)> = adjacent
+                .iter()
+                .map(|&(s, e)| mapper.map_span(s, e))
+                .collect();
+            assert_eq!(got, expected, "adjacent spans mismatch for {original:?}");
+
+            // Also test non-adjacent spans including zero-width at start and EOF.
+            let mut mixed = vec![
+                (0, 0),
+                (0, folded_text.len()),
+                (folded_text.len(), folded_text.len()),
+            ];
+            let expected_mixed: Vec<(usize, usize)> =
+                mixed.iter().map(|&(s, e)| mapper.map_span(s, e)).collect();
+            // `map_sorted_folded_spans` expects non-overlapping sorted spans;
+            // test each individually and pairwise non-overlapping.
+            for (span, want) in mixed.drain(..).zip(expected_mixed) {
+                let mut single = vec![span];
+                map_sorted_folded_spans(original, folded_text, origins, &mut single);
+                assert_eq!(single[0], want, "single span {span:?} for {original:?}");
+            }
+            if boundaries.len() >= 4 {
+                let pairs = vec![
+                    (boundaries[0], boundaries[1]),
+                    (boundaries[2], boundaries[boundaries.len() - 1]),
+                ];
+                let expected_pairs: Vec<(usize, usize)> =
+                    pairs.iter().map(|&(s, e)| mapper.map_span(s, e)).collect();
+                let mut got_pairs = pairs;
+                map_sorted_folded_spans(original, folded_text, origins, &mut got_pairs);
+                assert_eq!(got_pairs, expected_pairs, "pair spans for {original:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn renderless_fold_restores_deleted_newline_before_legacy_auth_headers() {
+        let mode = fold_impl::Mode::Strip(fold_impl::StripMode::Renderless);
+        let default_redactor = compile(vec![builtin_spec("auth", "log:default")]);
+        for (text, want) in [
+            (
+                "Authorization: Bearer abc\nAuthorization: Basic secret123",
+                "Authorization: Bearer ***\nAuthorization: Basic ***",
+            ),
+            (
+                "Authorization: Bearer abc\nAuthorization=Basic secret123",
+                "Authorization: Bearer ***\nAuthorization=Basic ***",
+            ),
+            (
+                "Authorization: Bearer abc\nproxy_authorization: Basic secret123",
+                "Authorization: Bearer ***\nproxy_authorization: Basic ***",
+            ),
+        ] {
+            let out = default_redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("renderless scrub runs");
+            assert_eq!(out, want, "{text:?}");
+            assert!(!out.contains("secret123"), "{out:?}");
+            assert_eq!(
+                default_redactor
+                    .scrub_folded(&out, mode, false, None)
+                    .expect("fixed point runs"),
+                out
+            );
+        }
+
+        let all_redactor = compile(vec![builtin_spec("auth", "log:all")]);
+        let unicode_text = "Authorization: Bearer abc\nAuthor\u{0131}zation: Basic secret123";
+        let unicode_want = "Authorization: Bearer ***\nAuthor\u{0131}zation: Basic ***";
+        let out = all_redactor
+            .scrub_folded(unicode_text, mode, false, None)
+            .expect("renderless unicode scrub runs");
+        assert_eq!(out, unicode_want);
+        assert!(!out.contains("secret123"));
+        assert_eq!(
+            all_redactor
+                .scrub_folded(&out, mode, false, None)
+                .expect("fixed point runs"),
+            out
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_scans_preserve_long_hyphen_prefixed_legacy_auth_anchors() {
+        for preset in ["log:default", "log:all"] {
+            let redactor = compile(vec![builtin_spec("auth", preset)]);
+            for (text, want) in [
+                (
+                    "Authorization: Bearer X-Very-Long-Custom-Prefix-Authori\u{200b}zation: Basic secret123",
+                    "Authorization: Bearer X-Very-Long-Custom-Prefix-Authori\u{200b}zation: Basic ***",
+                ),
+                (
+                    "Authorization: Bearer tok|X-Very-Long-Custom-Prefix-Authori\u{200b}zation: Basic secret123",
+                    "Authorization: Bearer ***|X-Very-Long-Custom-Prefix-Authori\u{200b}zation: Basic ***",
+                ),
+            ] {
+                let out = redactor
+                    .scrub_folded(text, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+                    .expect("folded scrub runs");
+                assert_eq!(out, want, "{preset} on {text:?}");
+                assert!(!out.contains("secret123"));
+                assert_eq!(
+                    redactor
+                        .scrub_folded(&out, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+                        .expect("fixed point runs"),
+                    out
+                );
+            }
+
+            let nl_text = "Authorization: Bearer abc\nX-Very-Long-Custom-Prefix-Authorization: Basic secret123";
+            let nl_want =
+                "Authorization: Bearer ***\nX-Very-Long-Custom-Prefix-Authorization: Basic ***";
+            let renderless = fold_impl::Mode::Strip(fold_impl::StripMode::Renderless);
+            let out = redactor
+                .scrub_folded(nl_text, renderless, false, None)
+                .expect("renderless long hyphen scrub runs");
+            assert_eq!(out, nl_want, "{preset} renderless");
+            assert!(!out.contains("secret123"));
+            assert_eq!(
+                redactor
+                    .scrub_folded(&out, renderless, false, None)
+                    .expect("fixed point runs"),
+                out
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn staged_folded_splice_resets_cache_and_projects_later_stage_spans() {
+        let mut stage0 = builtin_spec("auth", "log:auth_headers");
+        stage0.stage = 0;
+        let mut stage1 = builtin_spec("cookie", "log:cookie_headers");
+        stage1.stage = 1;
+        let redactor = compile(vec![stage0, stage1]);
+
+        let text = "Authorization: Bearer abcdef1234567890 Co\u{200b}okie: sid=secret123";
+        let mode = fold_impl::Mode::NfkcDefaultIgnorable;
+        let want = "Authorization: Bearer *** Co\u{200b}okie: ***";
+
+        let out = redactor
+            .scrub_folded(text, mode, false, None)
+            .expect("staged folded scrub runs");
+        assert_eq!(out, want);
+        assert!(!out.contains("abcdef1234567890"));
+        assert!(!out.contains("secret123"));
+
+        let spans = redactor
+            .find_spans_folded(text, mode, false, None, true)
+            .expect("staged folded spans run");
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| (
+                    span.start,
+                    span.end,
+                    span.rule.as_str(),
+                    span.label.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![(22, 38, "auth", "auth"), (48, 61, "cookie", "cookie")]
+        );
+        assert_eq!(
+            redactor
+                .matched_labels_folded(text, mode, false, None)
+                .expect("folded labels run"),
+            vec!["auth", "cookie"]
+        );
     }
 }

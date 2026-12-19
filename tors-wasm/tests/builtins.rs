@@ -1938,6 +1938,632 @@ fn unknown_scheme_guards_keep_frames_anchors_and_prefixes() {
     }
 }
 
+/// Asserts `rules` mask `text` to `expected`, preserve every anchor, remove every
+/// secret, and leave a fixed point on a second call.
+fn assert_auth_mask(
+    rules: &str,
+    text: &str,
+    expected: &str,
+    anchor: Option<&str>,
+    secrets: &[&str],
+) {
+    let once = core::scrub_log_text(text, Some(rules))
+        .unwrap_or_else(|error| panic!("{rules}: {text:?}: {}", error.to_json()));
+    assert_eq!(once, expected, "{text:?} in {rules}");
+    assert_eq!(
+        core::scrub_log_text(&once, Some(rules)).expect("the same selection"),
+        once,
+        "{text:?} in {rules} is a fixed point"
+    );
+    if let Some(anchor) = anchor {
+        assert!(
+            once.contains(anchor),
+            "{text:?} in {rules} lost {anchor:?}: {once:?}"
+        );
+    }
+    for secret in secrets {
+        assert!(
+            !once.contains(secret),
+            "{text:?} in {rules} leaked {secret:?}: {once:?}"
+        );
+    }
+}
+
+#[test]
+fn strict_auth_combinations_preserve_active_owner_anchors() {
+    let combos = [
+        "all",
+        r#"["auth_headers","auth_headers_strict","api_key_headers","cookie_headers","oauth_tokens"]"#,
+        r#"["auth_headers_extended","auth_headers_strict","api_key_headers","cookie_headers","oauth_tokens"]"#,
+    ];
+    for rules in combos {
+        for scheme in ["Bearer", "Token", "Basic", "DPoP"] {
+            for (tail, want_tail, anchor, secret) in [
+                (
+                    "x-api-key: secret123",
+                    "x-api-key: ***",
+                    "x-api-key: ***",
+                    "secret123",
+                ),
+                (
+                    "Cookie: sid=secret123",
+                    "Cookie: ***",
+                    "Cookie: ***",
+                    "sid=secret123",
+                ),
+            ] {
+                let text = format!("Authorization: {scheme} {tail}");
+                assert_auth_mask(
+                    rules,
+                    &text,
+                    &format!("Authorization: {scheme} {want_tail}"),
+                    Some(anchor),
+                    &[secret],
+                );
+            }
+        }
+        for scheme in tors::scrub_impl::AUTH_HEADER_SCHEMES {
+            for (tail, want_tail, anchor, secret) in [
+                (
+                    "x-api-key: secret123",
+                    "x-api-key: ***",
+                    "x-api-key: ***",
+                    "secret123",
+                ),
+                (
+                    "Cookie: sid=secret123",
+                    "Cookie: ***",
+                    "Cookie: ***",
+                    "sid=secret123",
+                ),
+            ] {
+                let text = format!("Authorization: {scheme} {tail}");
+                assert_auth_mask(
+                    rules,
+                    &text,
+                    &format!("Authorization: {scheme} {want_tail}"),
+                    Some(anchor),
+                    &[secret],
+                );
+            }
+        }
+        for name in [
+            "Authorization",
+            "Proxy-Authorization",
+            "proxy_authorization",
+        ] {
+            let text = format!("{name}: Bearer x-api-key: secret123");
+            assert_auth_mask(
+                rules,
+                &text,
+                &format!("{name}: Bearer x-api-key: ***"),
+                Some("x-api-key: ***"),
+                &["secret123"],
+            );
+            let text = format!("{name}=Bearer x-api-key: secret123&next=1");
+            assert_auth_mask(
+                rules,
+                &text,
+                &format!("{name}=Bearer x-api-key: ***&next=1"),
+                Some("x-api-key: ***&next=1"),
+                &["secret123"],
+            );
+        }
+        for (text, expected, anchor, secret) in [
+            (
+                "Authorization: x-api-key : secret123",
+                "Authorization: x-api-key : ***",
+                "x-api-key : ***",
+                "secret123",
+            ),
+            (
+                "Authorization: access_token = secret123",
+                "Authorization: access_token = ***",
+                "access_token = ***",
+                "secret123",
+            ),
+            (
+                "Authorization: proxy_authorization : secret123",
+                "Authorization: proxy_authorization : ***",
+                "proxy_authorization : ***",
+                "secret123",
+            ),
+            (
+                "Authorization: Authorization: opaque_tok",
+                "Authorization: Authorization: ***",
+                "Authorization: Authorization: ***",
+                "opaque_tok",
+            ),
+            (
+                "Authorization: Bearer Authorization: opaque_tok",
+                "Authorization: Bearer Authorization: ***",
+                "Authorization: Bearer Authorization: ***",
+                "opaque_tok",
+            ),
+        ] {
+            assert_auth_mask(rules, text, expected, Some(anchor), &[secret]);
+        }
+        for name in [
+            "x-goog-api-key",
+            "x_goog_api_key",
+            "x-api-key",
+            "x_api_key",
+            "api-key",
+            "api_key",
+        ] {
+            for (text, expected) in [
+                (
+                    format!("Authorization: {name}: secret123"),
+                    format!("Authorization: {name}: ***"),
+                ),
+                (
+                    format!("Authorization: {name}=secret123"),
+                    format!("Authorization: {name}=***"),
+                ),
+                (
+                    format!("Authorization: Bearer {name}: secret123"),
+                    format!("Authorization: Bearer {name}: ***"),
+                ),
+            ] {
+                assert_auth_mask(rules, &text, &expected, Some(&expected), &["secret123"]);
+            }
+        }
+        for name in [
+            "client_assertion",
+            "clientAssertion",
+            "refresh_token",
+            "client_secret",
+            "refreshToken",
+            "access_token",
+            "clientSecret",
+            "accessToken",
+            "id_token",
+            "idToken",
+        ] {
+            for (text, expected) in [
+                (
+                    format!("Authorization: {name}: secret123"),
+                    format!("Authorization: {name}: ***"),
+                ),
+                (
+                    format!("Authorization: {name}=secret123"),
+                    format!("Authorization: {name}=***"),
+                ),
+                (
+                    format!("Authorization: Bearer {name}: secret123"),
+                    format!("Authorization: Bearer {name}: ***"),
+                ),
+            ] {
+                assert_auth_mask(rules, &text, &expected, Some(&expected), &["secret123"]);
+            }
+        }
+    }
+
+    for text in [
+        "Authorization: Cookie: sid=secret123",
+        "Authorization: Bearer x-api-key: secret123",
+        "Authorization: access_token = secret123",
+    ] {
+        let strict_alone = core::scrub_log_text(text, Some(r#"["auth_headers_strict"]"#))
+            .expect("a valid selection");
+        assert_eq!(
+            strict_alone, text,
+            "strict alone preserves owner-valid anchors"
+        );
+        assert_eq!(
+            core::scrub_log_text(text, Some(r#"["auth_headers","auth_headers_strict"]"#))
+                .expect("a valid selection"),
+            strict_alone,
+            "adding auth_headers without an owner keeps strict delegation"
+        );
+    }
+}
+
+#[test]
+fn standalone_auth_lanes_keep_masking_anchor_shaped_values() {
+    for rules in [r#"["auth_headers"]"#, r#"["auth_headers_extended"]"#] {
+        for (text, secret) in [
+            (
+                "Authorization: Bearer Cookie:sid=secret123",
+                "sid=secret123",
+            ),
+            ("Authorization: Bearer access_token:secret123", "secret123"),
+            ("Authorization: Bearer access_token=secret123", "secret123"),
+            ("Authorization: Bearer x-api-key:secret123", "secret123"),
+            ("Authorization: Bearer x-api-key=secret123", "secret123"),
+            (
+                "Authorization: Bearer Authorization=opaque_tok",
+                "opaque_tok",
+            ),
+        ] {
+            assert_auth_mask(rules, text, "Authorization: Bearer ***", None, &[secret]);
+        }
+    }
+    for (text, secret) in [
+        ("Authorization: DPoP Cookie:sid=secret123", "sid=secret123"),
+        ("Authorization: DPoP access_token:secret123", "secret123"),
+        ("Authorization: DPoP x-api-key:secret123", "secret123"),
+    ] {
+        assert_auth_mask(
+            r#"["auth_headers_extended"]"#,
+            text,
+            "Authorization: DPoP ***",
+            None,
+            &[secret],
+        );
+    }
+    for (text, secret) in [
+        ("Bearer Cookie:sid=secret123", "sid=secret123"),
+        ("Bearer access_token:secret123", "secret123"),
+        ("Bearer access_token=secret123", "secret123"),
+    ] {
+        assert_auth_mask(r#"["auth_headers"]"#, text, "Bearer ***", None, &[secret]);
+    }
+    for (rules, text, expected, anchor, secret) in [
+        (
+            r#"["auth_headers","cookie_headers"]"#,
+            "Authorization: Bearer Cookie:sid=secret123",
+            "Authorization: Bearer Cookie:***",
+            "Cookie:***",
+            "sid=secret123",
+        ),
+        (
+            r#"["auth_headers","oauth_tokens"]"#,
+            "Authorization: Bearer access_token=secret123",
+            "Authorization: Bearer access_token=***",
+            "access_token=***",
+            "secret123",
+        ),
+        (
+            r#"["auth_headers","api_key_headers"]"#,
+            "Authorization: Bearer x-api-key:secret123",
+            "Authorization: Bearer x-api-key:***",
+            "x-api-key:***",
+            "secret123",
+        ),
+        (
+            r#"["auth_headers_extended","cookie_headers"]"#,
+            "Authorization: DPoP Cookie:sid=secret123",
+            "Authorization: DPoP Cookie:***",
+            "Cookie:***",
+            "sid=secret123",
+        ),
+        (
+            r#"["auth_headers_extended","oauth_tokens"]"#,
+            "Authorization: DPoP access_token:secret123",
+            "Authorization: DPoP access_token:***",
+            "access_token:***",
+            "secret123",
+        ),
+        (
+            r#"["auth_headers_extended","api_key_headers"]"#,
+            "Authorization: DPoP x-api-key:secret123",
+            "Authorization: DPoP x-api-key:***",
+            "x-api-key:***",
+            "secret123",
+        ),
+        (
+            r#"["auth_headers","cookie_headers"]"#,
+            "Bearer Cookie:sid=secret123",
+            "Bearer Cookie:***",
+            "Cookie:***",
+            "sid=secret123",
+        ),
+    ] {
+        assert_auth_mask(rules, text, expected, Some(anchor), &[secret]);
+    }
+}
+
+#[test]
+fn default_chain_mid_value_pem_and_redacted_prefixes_stay_fixed_points() {
+    let pem = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----";
+    for (text, expected, anchors, secrets) in [
+        (
+            "Authorization: Bearer Cookie: sid=secret123",
+            "Authorization: Bearer Cookie: ***",
+            vec!["Cookie: ***"],
+            vec!["sid=secret123"],
+        ),
+        (
+            "Authorization: Bearer Set-Cookie: sid=secret123",
+            "Authorization: Bearer Set-Cookie: ***",
+            vec!["Set-Cookie: ***"],
+            vec!["sid=secret123"],
+        ),
+        (
+            "Authorization: Bearer access_token : secret123",
+            "Authorization: Bearer access_token : ***",
+            vec!["access_token : ***"],
+            vec!["secret123"],
+        ),
+        (
+            "Authorization: Bearer access_token = secret123",
+            "Authorization: Bearer access_token = ***",
+            vec!["access_token = ***"],
+            vec!["secret123"],
+        ),
+        (
+            r#"Authorization: "Bearer Cookie: sid=secret123""#,
+            r#"Authorization: "Bearer Cookie: ***"#,
+            vec!["Cookie: ***"],
+            vec!["sid=secret123"],
+        ),
+        (
+            "Authorization: Bearer tok|Cookie: sid=secret123",
+            "Authorization: Bearer ***|Cookie: ***",
+            vec!["|Cookie: ***"],
+            vec!["tok", "sid=secret123"],
+        ),
+        (
+            "Authorization: Bearer x-api-key:secret123",
+            "Authorization: Bearer ***",
+            vec![],
+            vec!["secret123"],
+        ),
+        (
+            "Authorization: Bearer x-api-key=secret123",
+            "Authorization: Bearer ***",
+            vec![],
+            vec!["secret123"],
+        ),
+        (
+            "Authorization: Bearer Authorization=opaque_tok",
+            "Authorization: Bearer ***",
+            vec![],
+            vec!["opaque_tok"],
+        ),
+    ] {
+        assert_auth_mask(
+            "default",
+            text,
+            expected,
+            anchors.first().copied(),
+            &secrets,
+        );
+        for anchor in &anchors {
+            assert!(
+                core::scrub_log_text(text, Some("default"))
+                    .expect("the default chain")
+                    .contains(anchor),
+                "{text:?} lost {anchor:?}"
+            );
+        }
+    }
+
+    for (rules, text, expected, anchor, secrets) in [
+        (
+            "default",
+            &format!("Authorization: Bearer tok/{pem}") as &str,
+            "Authorization: Bearer ***",
+            None,
+            vec!["tok", "BODY"],
+        ),
+        (
+            "all",
+            "Authorization: Bearer tok1234567890|x-api-key: secret123",
+            "Authorization: Bearer ***|x-api-key: ***",
+            Some("x-api-key: ***"),
+            vec!["tok1234567890", "secret123"],
+        ),
+        (
+            "all",
+            "Authorization: Bearer x-api-key=secret123, secret456",
+            "Authorization: Bearer ***",
+            None,
+            vec!["secret123", "secret456"],
+        ),
+        (
+            "all",
+            "Authorization: CustomScheme Bearer x-api-key=secret123, secret456",
+            "Authorization: *** x-api-key=***",
+            Some("x-api-key=***"),
+            vec!["secret123", "secret456"],
+        ),
+        (
+            "all",
+            "Authorization: Bearer ***Cookie: sid=secret123",
+            "Authorization: Bearer ***Cookie: ***",
+            Some("***Cookie: ***"),
+            vec!["sid=secret123"],
+        ),
+        (
+            "default",
+            "Authorization: Bearer ***Cookie: sid=secret123",
+            "Authorization: Bearer ***Cookie: ***",
+            Some("***Cookie: ***"),
+            vec!["sid=secret123"],
+        ),
+        (
+            "all",
+            "**Cookie: sid=secret123",
+            "**Cookie: ***",
+            Some("**Cookie: ***"),
+            vec!["sid=secret123"],
+        ),
+        (
+            "all",
+            "****Cookie: sid=secret123",
+            "****Cookie: ***",
+            Some("****Cookie: ***"),
+            vec!["sid=secret123"],
+        ),
+        (
+            "all",
+            "***x-api-key: secret123",
+            "***x-api-key: ***",
+            Some("***x-api-key: ***"),
+            vec!["secret123"],
+        ),
+        (
+            r#"["bare_bearer","secret_tokens"]"#,
+            "Bearer abcdef123456/-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
+            "Bearer ***/***",
+            None,
+            vec!["abcdef123456", "BODY"],
+        ),
+        (
+            r#"["bare_bearer_strict","secret_tokens"]"#,
+            "Bearer abcdef123456/-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
+            "Bearer ***/***",
+            None,
+            vec!["abcdef123456", "BODY"],
+        ),
+        (
+            r#"["bare_bearer","secret_tokens"]"#,
+            "Bearer abc/-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
+            "Bearer abc/***",
+            None,
+            vec!["BODY", "-----BEGIN PRIVATE KEY-----"],
+        ),
+    ] {
+        assert_auth_mask(rules, text, expected, anchor, &secrets);
+        assert!(!expected.contains("*****"), "star run grew in {expected:?}");
+    }
+
+    for rules in [r#"["auth_headers"]"#, r#"["auth_headers_extended"]"#] {
+        let text = format!("Authorization: Bearer tok1234567890/{pem}");
+        assert_auth_mask(
+            rules,
+            &text,
+            &format!("Authorization: Bearer ***/{pem}"),
+            Some("-----BEGIN PRIVATE KEY-----"),
+            &["tok1234567890"],
+        );
+    }
+    let long_prefix = format!("Authorization: abcdefghijklmnop1234/{pem}");
+    assert_auth_mask(
+        r#"["auth_headers_extended"]"#,
+        &long_prefix,
+        &format!("Authorization: ***/{pem}"),
+        Some("-----BEGIN PRIVATE KEY-----"),
+        &["abcdefghijklmnop1234"],
+    );
+    let short_prefix = format!("Authorization: tok1234567890/{pem}");
+    assert_auth_mask(
+        r#"["auth_headers_extended","secret_tokens"]"#,
+        &short_prefix,
+        "Authorization: tok1234567890/***",
+        Some("tok1234567890"),
+        &["BODY", "-----BEGIN PRIVATE KEY-----"],
+    );
+}
+
+#[test]
+fn legacy_auth_complement_covers_hyphen_unicode_and_outer_closers() {
+    for (text, expected, anchor, secrets) in [
+        (
+            "X-Authorization: Bearer abc",
+            "X-Authorization: Bearer ***",
+            "X-Authorization: Bearer",
+            vec!["abc"],
+        ),
+        (
+            "X-Authorization: Bearer x-api-key: secret123",
+            "X-Authorization: Bearer x-api-key: ***",
+            "x-api-key: ***",
+            vec!["secret123"],
+        ),
+        (
+            "Authorİzation: Bearer abc",
+            "Authorİzation: Bearer ***",
+            "Authorİzation: Bearer",
+            vec!["abc"],
+        ),
+        (
+            "Authorızation: Bearer abc",
+            "Authorızation: Bearer ***",
+            "Authorızation: Bearer",
+            vec!["abc"],
+        ),
+        (
+            "proxy_authorızation: Bearer abc",
+            "proxy_authorızation: Bearer ***",
+            "proxy_authorızation: Bearer",
+            vec!["abc"],
+        ),
+        (
+            "Proxy-Authorization: Bearer x-api-key: secret123",
+            "Proxy-Authorization: Bearer x-api-key: ***",
+            "x-api-key: ***",
+            vec!["secret123"],
+        ),
+        (
+            "X-Authorization: Bearer abc|Authorization: Bearer opaque_tok",
+            "X-Authorization: Bearer ***|Authorization: Bearer ***",
+            "Authorization: Bearer ***",
+            vec!["abc", "opaque_tok"],
+        ),
+        (
+            "Bearer abcdefghijklmnop1|Authorization: Bearer opaque_tok",
+            "Bearer ***|Authorization: Bearer ***",
+            "Authorization: Bearer ***",
+            vec!["abcdefghijklmnop1", "opaque_tok"],
+        ),
+        (
+            "Authorization: Bearer *** Bearer 1234567890",
+            "Authorization: Bearer *** Bearer ***",
+            "Authorization: Bearer *** Bearer ***",
+            vec!["1234567890"],
+        ),
+        (
+            "Authorization: Bearer *** Token a123456789012345",
+            "Authorization: Bearer *** Token ***",
+            "Authorization: Bearer *** Token ***",
+            vec!["a123456789012345"],
+        ),
+        (
+            "bearer foo-bearer ab1234",
+            "bearer *** ***",
+            "bearer",
+            vec!["foo-bearer", "ab1234"],
+        ),
+        (
+            "(Authorization: Bearer abcdef123456)",
+            "(Authorization: Bearer ***)",
+            "(Authorization: Bearer ***)",
+            vec!["abcdef123456"],
+        ),
+        (
+            "(Authorization: Bearer abcdef1234567890)",
+            "(Authorization: Bearer ***)",
+            "(Authorization: Bearer ***)",
+            vec!["abcdef1234567890"],
+        ),
+        (
+            "Bearer abcdef1234567890éAuthorization: Bearer opaque_tok",
+            "Bearer ***éAuthorization: Bearer ***",
+            "éAuthorization: Bearer ***",
+            vec!["abcdef1234567890", "opaque_tok"],
+        ),
+        (
+            "Authorization: opaqueéCookie: sid=secret123",
+            "Authorization: ***éCookie: ***",
+            "éCookie: ***",
+            vec!["sid=secret123"],
+        ),
+    ] {
+        assert_auth_mask("all", text, expected, Some(anchor), &secrets);
+    }
+
+    for header in [
+        "X-Authorization",
+        "X-Forwarded-Authorization",
+        "Authorİzation",
+        "Authorızation",
+        "proxy_authorızation",
+    ] {
+        let text = format!("Bearer abcdefghijklmnop1|{header}: Bearer opaque_tok");
+        let expected = format!("Bearer ***|{header}: Bearer ***");
+        assert_auth_mask(
+            r#"["auth_headers","auth_headers_strict"]"#,
+            &text,
+            &expected,
+            Some(&format!("{header}: Bearer ***")),
+            &["abcdefghijklmnop1", "opaque_tok"],
+        );
+    }
+}
+
 #[test]
 fn log_scrub_rule_errors_are_coded() {
     for (rules, expected) in [

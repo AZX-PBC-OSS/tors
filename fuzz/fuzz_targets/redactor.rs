@@ -63,7 +63,11 @@
 //! stays, a prefix-exempt list splits while `allow_exact`, `#auth-param` lists,
 //! and quoted values stay atomic), the checked `max_spans` budget (the
 //! exact count succeeds, one below it errors; never a silent truncation), the
-//! key-matcher agreement above, and the **input-cap** lane (the exact scalar
+//! key-matcher agreement above, the **anchor-delegation** lane (the published
+//! log presets and separately composed same-stage or multi-stage builtin rules
+//! remove a planted credential payload while keeping the owner anchor, with
+//! `scrub`, `scrub_report`, and `find_spans` agreeing and the output a one-call
+//! fixed point), and the **input-cap** lane (the exact scalar
 //! count accepts, one fewer refuses under both policies,
 //! `LimitPolicy::Redact` answers only the bounded-work limits, and every span
 //! report refuses). The idempotence lane is
@@ -2008,6 +2012,248 @@ fn check_auth_header_list_boundaries() {
     }
 }
 
+/// A fuzzer-derived alphanumeric secret payload. The fixed prefix keeps the
+/// payload valid for every credential value grammar even on an empty input.
+fn planted_secret(data: &[u8]) -> String {
+    let mut secret = String::from("s3cret");
+    secret.extend(
+        data.iter()
+            .filter(|byte| byte.is_ascii_alphanumeric())
+            .take(24)
+            .map(|byte| char::from(*byte)),
+    );
+    secret
+}
+
+/// Assert `redactor` removes `secret` from `text`, keeps `anchor` in the
+/// output when one is required, reports spans consistent with its scrubbed
+/// text, and settles at a fixed point after one call.
+fn assert_scrubbed(
+    redactor: &CompiledRedactor,
+    name: &str,
+    text: &str,
+    anchor: Option<&str>,
+    secret: &str,
+    disjoint: bool,
+) {
+    let out = redactor.scrub(text).expect("no budget set").into_owned();
+    assert!(
+        !out.contains(secret),
+        "credential value survived the compiled scrub: case={name} text={text:?} out={out:?}"
+    );
+    if let Some(anchor) = anchor {
+        assert!(
+            out.contains(anchor),
+            "owner anchor was overwritten: case={name} anchor={anchor:?} text={text:?} out={out:?}"
+        );
+    }
+    let report = redactor.scrub_report(text).expect("no budget set");
+    assert_eq!(
+        report.text, out,
+        "the report's text is not scrub's: case={name} text={text:?}"
+    );
+    let spans = redactor.find_spans(text, true).expect("no budget set");
+    assert_eq!(
+        report.spans, spans,
+        "the report's spans are not find_spans': case={name} text={text:?}"
+    );
+    assert!(
+        !spans.is_empty(),
+        "a scrubbed credential reported no spans: case={name} text={text:?}"
+    );
+    check_spans(text, &spans, disjoint);
+    assert!(
+        matches!(
+            redactor.scrub(&out).expect("no budget set"),
+            Cow::Borrowed(fixed) if fixed == out.as_str()
+        ),
+        "the scrubbed output was not a fixed point: case={name} out={out:?}"
+    );
+}
+
+/// The owner-anchor delegation invariant across the published log presets and
+/// separately composed same-stage and multi-stage builtins: a planted
+/// credential payload never survives, the active owner anchor stays, the scrub
+/// report and span list agree with the scrub, and the output is a one-call
+/// fixed point.
+fn check_anchor_delegation(secret: &str) {
+    let build = |name: &str, spec: &str| {
+        rule(
+            name,
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse(spec).expect("a known builtin spec"),
+            },
+        )
+    };
+    let compile = |specs: Vec<RuleSpec>| {
+        CompiledRedactor::compile(specs, None, None).expect("the planted spec compiles")
+    };
+    let pem_body = format!("pem{secret}");
+    let pem_block = format!("-----BEGIN PRIVATE KEY-----\n{pem_body}\n-----END PRIVATE KEY-----");
+
+    let all = compile(vec![build("all", "log:all")]);
+    for (text, anchor) in [
+        (
+            format!("Authorization: Bearer x-api-key: {secret}"),
+            "x-api-key:",
+        ),
+        (
+            format!("Authorization: Bearer Cookie: sid={secret}"),
+            "Cookie:",
+        ),
+        (
+            format!("Authorization: DPoP access_token: {secret}"),
+            "access_token:",
+        ),
+        (
+            format!("Authorization: proxy_authorization : {secret}"),
+            "proxy_authorization :",
+        ),
+    ] {
+        assert_scrubbed(&all, "log:all", &text, Some(anchor), secret, true);
+    }
+    assert_scrubbed(
+        &all,
+        "log:all",
+        &format!("Authorization: Bearer {pem_block}"),
+        None,
+        &pem_body,
+        true,
+    );
+
+    let default = compile(vec![build("default", "log:default")]);
+    for (text, anchor) in [
+        (
+            format!("Authorization: Bearer Cookie: sid={secret}"),
+            "Cookie:",
+        ),
+        (
+            format!("Authorization: Bearer access_token : {secret}"),
+            "access_token :",
+        ),
+    ] {
+        assert_scrubbed(&default, "log:default", &text, Some(anchor), secret, true);
+    }
+    for text in [
+        format!("Authorization: Bearer x-api-key:{secret}"),
+        format!("Authorization: Bearer x-api-key={secret}"),
+        format!("Authorization: Bearer Authorization={secret}"),
+    ] {
+        assert_scrubbed(&default, "log:default", &text, None, secret, true);
+    }
+    assert_scrubbed(
+        &default,
+        "log:default",
+        &format!("Authorization: Bearer {pem_block}"),
+        None,
+        &pem_body,
+        true,
+    );
+
+    let companion_shapes = [
+        (
+            "log:cookie_headers",
+            format!("Authorization: Bearer Cookie: sid={secret}"),
+            Some("Cookie:"),
+            secret,
+        ),
+        (
+            "log:api_key_headers",
+            format!("Authorization: Bearer x-api-key: {secret}"),
+            Some("x-api-key:"),
+            secret,
+        ),
+        (
+            "log:oauth_tokens",
+            format!("Authorization: Bearer access_token : {secret}"),
+            Some("access_token :"),
+            secret,
+        ),
+        (
+            "log:secret_tokens",
+            format!("Authorization: Bearer {pem_block}"),
+            None,
+            pem_body.as_str(),
+        ),
+    ];
+    for (spec, text, anchor, wanted_secret) in companion_shapes {
+        let same_stage = compile(vec![
+            build("auth", "log:auth_headers"),
+            build("owner", spec),
+        ]);
+        assert_scrubbed(
+            &same_stage,
+            &format!("same-stage {spec}"),
+            &text,
+            anchor,
+            wanted_secret,
+            true,
+        );
+
+        let multi_stage = compile(vec![
+            RuleSpec {
+                stage: 0,
+                ..build("auth", "log:auth_headers")
+            },
+            RuleSpec {
+                stage: 1,
+                ..build("owner", spec)
+            },
+        ]);
+        assert_scrubbed(
+            &multi_stage,
+            &format!("multi-stage {spec}"),
+            &text,
+            anchor,
+            wanted_secret,
+            false,
+        );
+    }
+
+    // A mid-value PEM header stays intact so secret tokens redact the body,
+    // and a bounded two-round redactor converges the single-pass `***/***`
+    // value into a fixed point.
+    let mid_value_pem = format!("Authorization: Bearer tok/{pem_block}");
+    let compile_converged = |specs: Vec<RuleSpec>| {
+        let mut options = CompiledRedactorOptions::default();
+        options.max_rounds = 2;
+        CompiledRedactor::compile_with_options(specs, options).expect("the planted spec compiles")
+    };
+    let all_converged = compile_converged(vec![build("all", "log:all")]);
+    let default_converged = compile_converged(vec![build("default", "log:default")]);
+    for (redactor, name) in [
+        (&all_converged, "log:all"),
+        (&default_converged, "log:default"),
+    ] {
+        assert_scrubbed(redactor, name, &mid_value_pem, None, &pem_body, false);
+    }
+    for (name, specs) in [
+        (
+            "same-stage log:secret_tokens",
+            vec![
+                build("auth", "log:auth_headers"),
+                build("owner", "log:secret_tokens"),
+            ],
+        ),
+        (
+            "multi-stage log:secret_tokens",
+            vec![
+                RuleSpec {
+                    stage: 0,
+                    ..build("auth", "log:auth_headers")
+                },
+                RuleSpec {
+                    stage: 1,
+                    ..build("owner", "log:secret_tokens")
+                },
+            ],
+        ),
+    ] {
+        let redactor = compile_converged(specs);
+        assert_scrubbed(&redactor, name, &mid_value_pem, None, &pem_body, false);
+    }
+}
+
 /// The assembled pipeline: one literal rule beside all seven namespace presets
 /// in a single compiled redactor, over text carrying a shape from every family.
 /// The generated pairs exercise the kinds one at a time; this cell runs the
@@ -2307,6 +2553,7 @@ fuzz_target!(|data: &[u8]| {
     check_bare_bearer_punctuation();
     check_api_key_list_boundaries();
     check_auth_header_list_boundaries();
+    check_anchor_delegation(&planted_secret(data));
     check_combined_presets();
 
     let Ok(case) = Case::arbitrary_take_rest(Unstructured::new(data)) else {

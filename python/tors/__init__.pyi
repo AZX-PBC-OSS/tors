@@ -492,12 +492,22 @@ def scrub_secrets_report(
 # auth header for auth_headers_strict), while payloads that fail the owning
 # lane's grammar (e.g. `Authorization: Cookie: plainsecretvalue`,
 # `Authorization: -----BEGIN secret123`, `Authorization: access_token=, secret123`)
-# fail closed to `***`; because each lane scans independently (required for
-# CompiledRedactor), running auth_headers_strict, api_key_headers,
-# auth_headers, auth_headers_extended, bare_bearer, or bare_bearer_strict without the
-# corresponding companion lane leaves owner-valid nested anchors verbatim, so
-# compose the companion lanes (cookie_headers, api_key_headers, oauth_tokens,
-# secret_tokens/pem_key_truncated) or use LOG_RULES_ALL for end-to-end coverage),
+# fail closed to `***`; when auth_headers_strict is selected it completely
+# subsumes auth_headers_extended, and paired with auth_headers it runs that
+# lane only as a legacy complement outside strict-owned header frames,
+# preserving hyphen-prefixed *Authorization: suffixes, CPython IGNORECASE
+# Unicode-folded header names, standalone Bearer/Token/Basic credentials, and
+# outer structural closers such as `)` under LOG_RULES_ALL; when an owning lane
+# is active in the selected rules or in another builtin compiled into the same
+# CompiledRedactor, non-strict auth scanners preserve that owner's valid
+# anchors so it masks the following credential, and valid mid-value PEM
+# private-key headers are preserved unconditionally across the auth and
+# bare-Bearer lanes; a pre-existing `***` immediately before a preserved anchor
+# keeps its exact width in one round; standalone auth_headers and
+# auth_headers_extended with no companion owning lane keep their existing
+# non-PEM behavior, so compose the companion lanes (cookie_headers,
+# api_key_headers, oauth_tokens, secret_tokens/pem_key_truncated) or use
+# LOG_RULES_ALL for end-to-end coverage),
 # and the opt-in
 # bare_bearer_strict rule (the same boundaries and guards as bare_bearer, with
 # a six-byte floor plus one alphanumeric instead of the two shape guards;
@@ -505,8 +515,9 @@ def scrub_secrets_report(
 # bearer authentication required -> bearer *** required): every selected grammar scans the
 # input and the union of their value spans is spliced, keeping the widest
 # selected span across the active lanes on overlapping matches while ensuring
-# a framed header value never hides a following bare-Bearer credential
-# (without touching log:auth_headers' pinned standalone contract). The opt-in
+# a framed header value never hides a following bare-Bearer credential;
+# bare_bearer and bare_bearer_strict remain independent lanes and both apply
+# when selected together. The opt-in
 # api_key_headers rule is its OWN pass, immediately after cookie_headers and
 # before oauth_tokens: it masks the six x-goog-api-key / x_goog_api_key /
 # x-api-key / x_api_key / api-key / api_key header values up to the strict
@@ -531,6 +542,23 @@ def scrub_secrets_report(
 # repr-flattened DETAIL run is FAIL-CLOSED -- a delimiter miss (an
 # unterminated repr, or one with text after the quote) scrubs through
 # end of line, never left alone.
+#
+# Owner-anchor preservation follows the selected rules and, inside a
+# CompiledRedactor, every builtin compiled into that redactor: the owning lanes
+# are cookie_headers, oauth_tokens, api_key_headers, and auth_headers_strict,
+# plus unconditional valid-PEM header protection. LOG_RULES_DEFAULT includes
+# auth_headers, cookie_headers, oauth_tokens, and secret_tokens, so a default
+# call turns `Authorization: Bearer Cookie: sid=secret123` into
+# `Authorization: Bearer Cookie: ***` and
+# `Authorization: Bearer access_token : secret123` into
+# `Authorization: Bearer access_token : ***`, while
+# `Authorization: Bearer x-api-key:secret123` and
+# `Authorization: Bearer x-api-key=secret123` remain `Authorization: Bearer ***`
+# because api_key_headers is opt-in. Separately composed same-stage or
+# multi-stage builtins in a CompiledRedactor preserve each other's valid
+# anchors just like LOG_RULES_ALL, while standalone compiled
+# log:auth_headers/log:auth_headers_extended keep the standalone
+# non-regression.
 #
 # One call returns the stable, fully redacted value: the chain repeats
 # over its own output until the value stops changing (capped at 32 whole
@@ -1252,7 +1280,19 @@ class CompiledRedactor:
     multi-round output may be longer than ``max_input_chars`` admits. Raise
     ``max_rounds`` when one of your rules has to read another's output; the
     built-in ``log:*`` chain in ``scrub_log_text`` already reapplies itself
-    until the text stops changing. When staging rules across passes, place
+    until the text stops changing. A compiled redactor unions the active
+    anchor-owning families of all its compiled builtin rules at compile time
+    and threads that union into each builtin scan, so separately composed
+    same-stage or multi-stage builtins preserve each other's valid auth-header
+    anchors just like ``log:all``; each rule keeps its own name, label, stage,
+    priority, replacement, and allowlists, and a standalone compiled
+    ``log:auth_headers`` or ``log:auth_headers_extended`` keeps the standalone
+    non-regression. In a same-stage strict-auth composition
+    (``log:auth_headers_strict`` or ``log:all`` paired with
+    ``log:auth_headers``, ``log:auth_headers_extended``, or ``log:default`` in
+    the same stage),
+    surviving strict candidates subsume overlapping companion candidates only
+    after each rule's own allowlist and validator filters. When staging rules across passes, place
     credential rules (``log:bare_bearer``, ``log:bare_bearer_strict``,
     ``log:auth_headers``, ``log:auth_headers_extended``,
     ``log:auth_headers_strict``, ``log:api_key_headers``, and ``secret:*``

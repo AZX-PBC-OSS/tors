@@ -65,8 +65,7 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// passwordless scanners run fused when both are selected), mask
 /// `Authorization` credentials and guarded
 /// standalone `Bearer`/`Token`/`Basic` credentials (combined with the
-/// opt-in `bare_bearer` and `bare_bearer_strict` rules via independent scans
-/// and overlap union, which
+/// opt-in `bare_bearer` and `bare_bearer_strict` rules, which
 /// mask token-shaped bare `Bearer <token>` spans the conservative
 /// bare-scheme guard spares: the value run ends at whitespace, a structural
 /// closer, a prose punctuation delimiter (`!`, `?`, `#`, `&`, `|`), a literal
@@ -101,14 +100,23 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// while payloads that fail the owning lane's grammar such as
 /// `Authorization: Cookie: plainsecretvalue`,
 /// `Authorization: -----BEGIN secret123`, and
-/// `Authorization: access_token=, secret123` fail closed to `***`; because
-/// each lane scans independently as required for `CompiledRedactor`, running
-/// `auth_headers_strict`, `api_key_headers`, `auth_headers`,
-/// `auth_headers_extended`, `bare_bearer`, or `bare_bearer_strict` without the
-/// corresponding companion lane leaves owner-valid nested anchors verbatim, so
-/// compose the companion lanes `cookie_headers`, `api_key_headers`,
-/// `oauth_tokens`, and `secret_tokens`/`pem_key_truncated` or use
-/// `LOG_RULES_ALL` for end-to-end coverage),
+/// `Authorization: access_token=, secret123` fail closed to `***`; when
+/// `auth_headers_strict` is selected it completely subsumes
+/// `auth_headers_extended`, and paired with `auth_headers` it runs that lane
+/// only as a legacy complement outside strict-owned header frames, preserving
+/// hyphen-prefixed `*Authorization:` suffixes, CPython `re.IGNORECASE`
+/// Unicode-folded header names, standalone `Bearer`/`Token`/`Basic`
+/// credentials, and outer structural closers such as `)` under
+/// `LOG_RULES_ALL`, while `bare_bearer` and `bare_bearer_strict` remain
+/// independent lanes and both apply when selected; when an owning lane is
+/// active in the selected rules or in another builtin compiled into the same
+/// `CompiledRedactor`, non-strict auth scanners preserve that owner's valid
+/// anchors so it masks the following credential, and valid mid-value PEM
+/// private-key headers are preserved unconditionally across the auth and
+/// bare-Bearer lanes because the header text is never credential material; a
+/// pre-existing `***` immediately before a preserved anchor keeps its exact
+/// width in one round, and standalone `auth_headers`/`auth_headers_extended`
+/// with no companion owning lane keep their existing non-PEM behavior),
 /// `Cookie`/`Set-Cookie`
 /// header values, the opt-in `api_key_headers` values in their own pass
 /// (bare list elements across RFC 9110 comma-OWS separators until a
@@ -139,7 +147,25 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// and `api_key_headers`); a sequence selects exactly the rule names it
 /// lists; `rules=[]` is
 /// the identity; duplicates dedupe and caller order is irrelevant (rule
-/// interaction is why order is a contract, not a choice).
+/// interaction is why order is a contract, not a choice). Owner-anchor
+/// preservation follows the selected rules and, inside a `CompiledRedactor`,
+/// every builtin compiled into that redactor: the owning lanes are
+/// `cookie_headers`, `oauth_tokens`, `api_key_headers`, and
+/// `auth_headers_strict`, plus unconditional valid-PEM header protection.
+/// Because `LOG_RULES_DEFAULT` includes `auth_headers`, `cookie_headers`,
+/// `oauth_tokens`, and `secret_tokens`, a default call turns
+/// `Authorization: Bearer Cookie: sid=secret123` into
+/// `Authorization: Bearer Cookie: ***` and
+/// `Authorization: Bearer access_token : secret123` into
+/// `Authorization: Bearer access_token : ***`, while
+/// `Authorization: Bearer x-api-key:secret123` and
+/// `Authorization: Bearer x-api-key=secret123` remain
+/// `Authorization: Bearer ***` because `api_key_headers` is opt-in.
+/// Separately composed same-stage or multi-stage builtins in a
+/// `CompiledRedactor` preserve each other's valid anchors just like
+/// `LOG_RULES_ALL`, while standalone compiled
+/// `log:auth_headers`/`log:auth_headers_extended` keep the standalone
+/// non-regression.
 ///
 /// One-call contract: the chain repeats over its own output until the value
 /// stops changing (capped at the core's round budget; a value still

@@ -2780,6 +2780,30 @@ class TestCompiledRedactorScaling:
         )
 
     @pytest.mark.timing
+    def test_same_stage_strict_auth_subsumption_stays_linear(self) -> None:
+        """Surviving strict spans suppress companion spans in one ordered walk,
+        not a strict-by-companion comparison for every repeated header."""
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("strict", "log:auth_headers_strict"),
+                tors.Rule.builtin("companion", "log:auth_headers"),
+            ]
+        )
+        unit = "Authorization: Bearer abcdef123456\n"
+        small = unit * 4_000
+        large = unit * 16_000
+        expected_unit = "Authorization: Bearer ***\n"
+        assert redactor.scrub(small) == expected_unit * 4_000
+        assert redactor.scrub(large) == expected_unit * 16_000
+
+        _assert_process_cpu_growth(
+            lambda: redactor.scrub(small),
+            lambda: redactor.scrub(large),
+            factor=4,
+            label="the same-stage strict-auth subsumption pin",
+        )
+
+    @pytest.mark.timing
     def test_log_all_preset_stays_linear(self) -> None:
         """The fused `log:all` preset runs every log lane once and k-way merges
         their start-ordered span streams before splicing."""

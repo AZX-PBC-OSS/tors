@@ -830,6 +830,74 @@ class TestApiReferenceExamples:
         assert tors.scrub_log_text(text) == "x://u:***@h"
         assert tors.scrub_log_text(tors.scrub_log_text(text)) == "x://u:***@h"
 
+    def test_scrub_log_text_auth_anchor_preservation_examples(self) -> None:
+        # docs/api.md's auth anchor delegation and active-owner examples,
+        # pinned byte-exact: strict subsumption, default owner closure, the
+        # exact-*** fixed point, standalone non-regression, paired owner
+        # preservation, mid-value PEM preservation, outer closers, and the
+        # independent bare lanes.
+        assert (
+            tors.scrub_log_text("Authorization: Bearer x-api-key: secret123", "all")
+            == "Authorization: Bearer x-api-key: ***"
+        )
+        assert (
+            tors.scrub_log_text("Authorization: Bearer Cookie: sid=secret123")
+            == "Authorization: Bearer Cookie: ***"
+        )
+        assert (
+            tors.scrub_log_text("Authorization: Bearer ***Cookie: sid=secret123")
+            == "Authorization: Bearer ***Cookie: ***"
+        )
+        assert (
+            tors.scrub_log_text(
+                "Authorization: Bearer Cookie:sid=secret123", ["auth_headers"]
+            )
+            == "Authorization: Bearer ***"
+        )
+        assert (
+            tors.scrub_log_text(
+                "Authorization: Bearer Cookie:sid=secret123",
+                ["auth_headers", "cookie_headers"],
+            )
+            == "Authorization: Bearer Cookie:***"
+        )
+        assert (
+            tors.scrub_log_text(
+                "Authorization: Bearer tok/-----BEGIN PRIVATE KEY-----\n"
+                "BODY\n-----END PRIVATE KEY-----"
+            )
+            == "Authorization: Bearer ***"
+        )
+        assert (
+            tors.scrub_log_text("Authorization: Bearer access_token : secret123")
+            == "Authorization: Bearer access_token : ***"
+        )
+        for text in (
+            "Authorization: Bearer x-api-key:secret123",
+            "Authorization: Bearer x-api-key=secret123",
+            "Authorization: Bearer Authorization=opaque_tok",
+        ):
+            assert tors.scrub_log_text(text) == "Authorization: Bearer ***", text
+        assert (
+            tors.scrub_log_text(
+                "Authorization: Cookie: plainsecretvalue", ["auth_headers_strict"]
+            )
+            == "Authorization: ***"
+        )
+        assert (
+            tors.scrub_log_text(
+                "Bearer abcdef123456/-----BEGIN PRIVATE KEY-----", ["bare_bearer"]
+            )
+            == "Bearer ***/-----BEGIN PRIVATE KEY-----"
+        )
+        assert (
+            tors.scrub_log_text("(Authorization: Bearer abcdef123456)", "all")
+            == "(Authorization: Bearer ***)"
+        )
+        assert (
+            tors.scrub_log_text("bearer foo-bearer ab1234", "all") == "bearer *** ***"
+        )
+
     def test_scrub_log_text_auth_headers_bare_scheme_examples(self) -> None:
         # docs/api.md's auth_headers bullet, pinned byte-exact: behind the
         # header name the scheme identifies the credential, while a bare
@@ -1489,6 +1557,52 @@ class TestCompiledRedactorExamples:
         )
         assert worker.scrub("Bearer opaque-token-1234567890abcdef") == "Bearer ***"
         assert worker.scrub("Bearer abc+4155552671xyz") == "Bearer ***"
+
+    def test_composed_builtin_anchor_preservation_examples(self) -> None:
+        # docs/api.md's composed shared-owner examples, pinned byte-exact:
+        # same-stage and multi-stage builtins preserve each other's anchors,
+        # standalone compiled auth keeps the non-regression, and log:all
+        # allowlists keep the anchor while judging the secret.
+        same_stage = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("auth", "log:auth_headers"),
+                tors.Rule.builtin("keys", "log:api_key_headers"),
+            ]
+        )
+        assert same_stage.scrub("Authorization: Bearer x-api-key: secret123") == (
+            "Authorization: Bearer x-api-key: ***"
+        )
+        staged = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("auth", "log:auth_headers", stage=0),
+                tors.Rule.builtin("cookie", "log:cookie_headers", stage=1),
+            ]
+        )
+        assert staged.scrub("Authorization: Bearer Cookie: sid=secret123") == (
+            "Authorization: Bearer Cookie: ***"
+        )
+        standalone = tors.CompiledRedactor(
+            [tors.Rule.builtin("auth", "log:auth_headers")]
+        )
+        assert standalone.scrub("Authorization: Bearer Cookie:sid=secret123") == (
+            "Authorization: Bearer ***"
+        )
+        all_preset = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+        assert all_preset.scrub("Authorization: Bearer Cookie: sid=secret123") == (
+            "Authorization: Bearer Cookie: ***"
+        )
+        allow_secret = tors.CompiledRedactor(
+            [tors.Rule.builtin("all", "log:all", allow_exact=["secret123"])]
+        )
+        assert allow_secret.scrub("Authorization: Bearer x-api-key: secret123") == (
+            "Authorization: Bearer x-api-key: secret123"
+        )
+        allow_anchor = tors.CompiledRedactor(
+            [tors.Rule.builtin("all", "log:all", allow_exact=["x-api-key:"])]
+        )
+        assert allow_anchor.scrub("Authorization: Bearer x-api-key: secret123") == (
+            "Authorization: Bearer x-api-key: ***"
+        )
 
     def test_optin_log_builtin_examples(self) -> None:
         # docs/api.md's `log:` builtin examples for the two opt-in lanes.

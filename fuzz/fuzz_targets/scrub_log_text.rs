@@ -23,6 +23,11 @@
 //! (padded `token68`, unquoted parameters, comma-OWS lists, direct-comma
 //! `#auth-param` transitions, quote- and closer-led values) and the padded
 //! `token68` siblings on both `Authorization` and `x-api-key`.
+//! Strict-combined selections preserve the owner anchors they delegate to
+//! (`x-api-key:`, `Cookie:`) across the framed header names and known schemes,
+//! the default chain preserves its Cookie and OAuth anchors, and mid-value PEM
+//! private-key bodies never survive the default, full, or bare-Bearer secret
+//! token lanes; every planted shape is also a one-call fixed point.
 
 #![no_main]
 
@@ -31,6 +36,17 @@ use tors::pii_impl::{PiiRules, scrub_pii_report_with_limit, scrub_pii_with_limit
 use tors::redactor_impl::LimitPolicy;
 use tors::scrub_impl::{LOG_RULES_ALL_NAMES, RuleSet, scrub_log_text, scrub_log_text_with_limit};
 use tors::secret_impl::{SecretRules, scrub_secrets_report_with_limit, scrub_secrets_with_limit};
+
+/// Assert a scrubbed shape is a one-call fixed point under `rules`: a second
+/// public call returns the exact same value.
+fn assert_one_call_fixed_point(rules: RuleSet, shape: &str, out: &str) {
+    let refire = scrub_log_text(out, rules);
+    assert_eq!(
+        refire.as_ref(),
+        out,
+        "the scrubbed shape is not a one-call fixed point: rules={rules:?} shape={shape:?} out={out:?} refire={refire:?}"
+    );
+}
 
 /// Assert `secret` never survives `rules` in any of the planted `shapes`, and
 /// that each scrubbed shape is a one-call fixed point under the same rules
@@ -43,12 +59,26 @@ fn assert_secret_absent(secret: &str, rules: RuleSet, shapes: &[String]) {
             !out.contains(secret),
             "credential value survived the scrub: rules={rules:?} secret={secret:?} shape={shape:?} out={out:?}"
         );
-        let refire = scrub_log_text(&out, rules);
-        assert_eq!(
-            refire.as_ref(),
-            out.as_ref(),
-            "the scrubbed shape is not a one-call fixed point: rules={rules:?} shape={shape:?} out={out:?} refire={refire:?}"
+        assert_one_call_fixed_point(rules, shape, out.as_ref());
+    }
+}
+
+/// Assert `secret` never survives `rules` in any planted anchor delegation,
+/// that each shape's owner anchor text stays in the output so the owning lane
+/// can redact the trailing value, and that every output is a one-call fixed
+/// point.
+fn assert_secret_absent_with_anchor(secret: &str, rules: RuleSet, shapes: &[(String, &str)]) {
+    for (shape, anchor) in shapes {
+        let out = scrub_log_text(shape, rules);
+        assert!(
+            !out.contains(secret),
+            "credential value survived the scrub: rules={rules:?} secret={secret:?} shape={shape:?} out={out:?}"
         );
+        assert!(
+            out.contains(anchor),
+            "owner anchor was overwritten: rules={rules:?} anchor={anchor:?} shape={shape:?} out={out:?}"
+        );
+        assert_one_call_fixed_point(rules, shape, out.as_ref());
     }
 }
 
@@ -777,6 +807,97 @@ fuzz_target!(|s: &str| {
     assert_secret_absent(&secret, RuleSet::ALL, &api_key_padded_with_field);
     assert_trailing_field_kept(RuleSet::API_KEY_HEADERS, &api_key_padded_with_field);
     assert_trailing_field_kept(RuleSet::ALL, &api_key_padded_with_field);
+
+    // Strict-combined anchor delegation: framed auth values keep the owner
+    // anchors so the owning lanes redact the trailing secret, under the full
+    // chain and combined strict-plus-owner selections.
+    let owners = RuleSet::API_KEY_HEADERS | RuleSet::COOKIE_HEADERS | RuleSet::OAUTH_TOKENS;
+    let strict_owner_combos = [
+        RuleSet::ALL,
+        RuleSet::AUTH_HEADERS_STRICT | owners,
+        RuleSet::AUTH_HEADERS | RuleSet::AUTH_HEADERS_STRICT | owners,
+        RuleSet::AUTH_HEADERS_EXTENDED | RuleSet::AUTH_HEADERS_STRICT | owners,
+    ];
+    let mut strict_delegation_shapes = Vec::new();
+    for header in ["Authorization", "Proxy-Authorization"] {
+        for scheme in ["Bearer", "Token", "Basic", "DPoP"] {
+            strict_delegation_shapes.push((
+                format!("{header}: {scheme} x-api-key: {secret}"),
+                "x-api-key:",
+            ));
+            strict_delegation_shapes.push((
+                format!("{header}: {scheme} Cookie: sid={secret}"),
+                "Cookie:",
+            ));
+        }
+    }
+    for rules in strict_owner_combos {
+        assert_secret_absent_with_anchor(&secret, rules, &strict_delegation_shapes);
+    }
+
+    // The default chain closes its Cookie and OAuth anchor leaks while keeping
+    // the other credential masks whole, and preserves mid-value PEM private-key
+    // headers so the secret-token lane redacts the body.
+    assert_secret_absent_with_anchor(
+        &secret,
+        RuleSet::DEFAULT,
+        &[
+            (
+                format!("Authorization: Bearer Cookie: sid={secret}"),
+                "Cookie:",
+            ),
+            (
+                format!("Authorization: Bearer Set-Cookie: sid={secret}"),
+                "Set-Cookie:",
+            ),
+            (
+                format!("Authorization: Bearer access_token : {secret}"),
+                "access_token :",
+            ),
+            (
+                format!("Authorization: Bearer access_token = {secret}"),
+                "access_token =",
+            ),
+        ],
+    );
+    assert_secret_absent(
+        &secret,
+        RuleSet::DEFAULT,
+        &[
+            format!("Authorization: Bearer x-api-key:{secret}"),
+            format!("Authorization: Bearer x-api-key={secret}"),
+            format!("Authorization: Bearer Authorization={secret}"),
+        ],
+    );
+
+    // Mid-value PEM private-key bodies never survive the default and full
+    // chains, or the bare-Bearer lanes paired with secret tokens.
+    let pem_body = format!("pem{secret}");
+    let mid_value_pem =
+        format!("-----BEGIN PRIVATE KEY-----\n{pem_body}\n-----END PRIVATE KEY-----");
+    assert_secret_absent(
+        &pem_body,
+        RuleSet::DEFAULT,
+        &[format!("Authorization: Bearer tok/{mid_value_pem}")],
+    );
+    assert_secret_absent(
+        &pem_body,
+        RuleSet::ALL,
+        &[
+            format!("Authorization: Bearer tok/{mid_value_pem}"),
+            format!("Authorization: tok1234567890/{mid_value_pem}"),
+        ],
+    );
+    for rules in [
+        RuleSet::BARE_BEARER | RuleSet::SECRET_TOKENS,
+        RuleSet::BARE_BEARER_STRICT | RuleSet::SECRET_TOKENS,
+    ] {
+        assert_secret_absent(
+            &pem_body,
+            rules,
+            &[format!("Bearer abcdef123456/{mid_value_pem}")],
+        );
+    }
 
     // A nested scheme at a flattened record boundary still masks its inner
     // credential and preserves the separator and following record.
