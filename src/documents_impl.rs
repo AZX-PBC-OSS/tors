@@ -131,8 +131,9 @@
 //! container classification and the oxide decompression audit, `macros` the
 //! fail-closed OOXML/ODF/OLE2 macro inspection, `html` the
 //! markdown lane and the title and link scans, `images` the embedded-image API and
-//! budget engine, `docx_images` its WordprocessingML walker, `opc`/`xml` the
-//! checked package helpers, `pages` the geometry/layout/table/image surfaces,
+//! budget engine, `docx_images`/`pptx_images`/`xlsx_images` its OOXML walkers,
+//! `ooxml_images` their shared media admission, `opc`/`xml` the checked package
+//! helpers, `pages` the geometry/layout/table/image surfaces,
 //! `structure` the structure table and entry points, `docx`, `xlsx`,
 //! `pptx`, and `odf` their structure builders, `furniture` the cross-page
 //! running header/footer detector and exact stripper, `vtt` the WebVTT/SRT
@@ -153,15 +154,18 @@ mod html;
 mod images;
 mod macros;
 mod odf;
+mod ooxml_images;
 mod opc;
 mod pages;
 mod pptx;
+mod pptx_images;
 mod structure;
 #[cfg(test)]
 mod tests;
 mod types;
 mod vtt;
 mod xlsx;
+mod xlsx_images;
 mod xml;
 mod zip;
 

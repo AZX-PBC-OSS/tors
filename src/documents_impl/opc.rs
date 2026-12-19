@@ -25,13 +25,9 @@ pub(super) const RELS_CAP: usize = 512 * 1024;
 pub(super) const PLACEMENT_XML_CAP: usize = 64 * 1024 * 1024;
 pub(super) const CUMULATIVE_READ_CAP: u64 = 512 * 1024 * 1024;
 
-const OFFICE_DOCUMENT_TYPES: [&str; 2] = [
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
-    "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
-];
-const IMAGE_RELATIONSHIP_TYPES: [&str; 2] = [
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
-    "http://purl.oclc.org/ooxml/officeDocument/relationships/image",
+const STANDARD_RELATIONSHIP_PREFIXES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/",
 ];
 
 /// One source of selected-part reads: the whole input slice, or the seekable
@@ -570,14 +566,37 @@ impl OpcRels {
     }
 }
 
+fn is_standard_relationship_type(rel_type: &str, tail: &str) -> bool {
+    STANDARD_RELATIONSHIP_PREFIXES.iter().any(|prefix| {
+        rel_type
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest == tail)
+    })
+}
+
 /// Whether `rel_type` names an Office document main-part relationship.
 pub(super) fn is_office_document_type(rel_type: &str) -> bool {
-    OFFICE_DOCUMENT_TYPES.contains(&rel_type)
+    is_standard_relationship_type(rel_type, "officeDocument")
 }
 
 /// Whether `rel_type` names an embedded image relationship.
 pub(super) fn is_image_relationship_type(rel_type: &str) -> bool {
-    IMAGE_RELATIONSHIP_TYPES.contains(&rel_type)
+    is_standard_relationship_type(rel_type, "image")
+}
+
+/// Whether `rel_type` names a presentation slide relationship.
+pub(super) fn is_slide_relationship_type(rel_type: &str) -> bool {
+    is_standard_relationship_type(rel_type, "slide")
+}
+
+/// Whether `rel_type` names a spreadsheet worksheet relationship.
+pub(super) fn is_worksheet_relationship_type(rel_type: &str) -> bool {
+    is_standard_relationship_type(rel_type, "worksheet")
+}
+
+/// Whether `rel_type` names a spreadsheet drawing relationship.
+pub(super) fn is_drawing_relationship_type(rel_type: &str) -> bool {
+    is_standard_relationship_type(rel_type, "drawing")
 }
 
 /// Whether `rel_type` names a known audio or video relationship; those targets

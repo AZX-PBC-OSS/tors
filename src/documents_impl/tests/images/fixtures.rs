@@ -281,3 +281,106 @@ pub(super) fn bounded_source(
         }
     }
 }
+
+pub(super) fn package_owned(entries: &[(String, u16, Vec<u8>)]) -> Vec<u8> {
+    let refs: Vec<Entry<'_>> = entries
+        .iter()
+        .map(|(name, method, body)| Entry::honest(name, body.as_slice(), *method))
+        .collect();
+    assemble(&refs)
+}
+
+pub(super) fn rels_xml_modes(rels: &[(&str, &str, &str, &str)]) -> String {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+    );
+    for (id, rel_type, target, mode) in rels {
+        let mode_attr = if mode.is_empty() {
+            String::new()
+        } else {
+            format!(" TargetMode=\"{mode}\"")
+        };
+        xml.push_str(&format!(
+            "<Relationship Id=\"{id}\" Type=\"{rel_type}\" Target=\"{target}\"{mode_attr}/>"
+        ));
+    }
+    xml.push_str("</Relationships>");
+    xml
+}
+
+pub(super) fn rels_xml(rels: &[(&str, &str, &str)]) -> String {
+    let with_modes: Vec<(&str, &str, &str, &str)> = rels
+        .iter()
+        .map(|&(id, rel_type, target)| (id, rel_type, target, ""))
+        .collect();
+    rels_xml_modes(&with_modes)
+}
+
+pub(super) const XLSX_CONTENT_TYPES: &[u8] = b"<?xml version=\"1.0\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Default Extension=\"png\" ContentType=\"image/png\"/>\
+<Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>\
+</Types>";
+
+pub(super) const XLSX_ROOT_RELS: &[u8] = b"<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
+</Relationships>";
+
+pub(super) fn minimal_xlsx_entries() -> Vec<(String, u16, Vec<u8>)> {
+    let workbook = "<?xml version=\"1.0\"?>\
+<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheets/></workbook>";
+    vec![
+        (
+            "[Content_Types].xml".to_string(),
+            0,
+            XLSX_CONTENT_TYPES.to_vec(),
+        ),
+        ("_rels/.rels".to_string(), 0, XLSX_ROOT_RELS.to_vec()),
+        (
+            "xl/workbook.xml".to_string(),
+            0,
+            workbook.as_bytes().to_vec(),
+        ),
+    ]
+}
+
+pub(super) fn minimal_xlsx_package() -> Vec<u8> {
+    package_owned(&minimal_xlsx_entries())
+}
+
+/// Assert `include_bytes=True` and `include_bytes=False` results agree on
+/// every field, flag, counter, and diagnostic, differing only in `data`.
+pub(super) fn assert_include_bytes_parity(
+    with: &DocumentImagesResult,
+    without: &DocumentImagesResult,
+) {
+    assert_eq!(with.format, without.format);
+    assert_eq!(with.entries_truncated, without.entries_truncated);
+    assert_eq!(with.bytes_truncated, without.bytes_truncated);
+    assert_eq!(with.text_truncated, without.text_truncated);
+    assert_eq!(with.skipped_oversized, without.skipped_oversized);
+    assert_eq!(with.unreadable_parts, without.unreadable_parts);
+    assert_eq!(with.images.len(), without.images.len());
+    for (with, without) in with.images.iter().zip(&without.images) {
+        assert_eq!(with.index, without.index);
+        assert_eq!(with.media_type, without.media_type);
+        assert_eq!(with.format, without.format);
+        assert_eq!(with.width_px, without.width_px);
+        assert_eq!(with.height_px, without.height_px);
+        assert_eq!(with.dpi, without.dpi);
+        assert_eq!(with.size_bytes, without.size_bytes);
+        assert_eq!(with.sha256, without.sha256);
+        assert_eq!(with.source_path, without.source_path);
+        assert_eq!(with.location, without.location);
+        assert_eq!(with.section, without.section);
+        assert_eq!(with.section_label, without.section_label);
+        assert_eq!(with.heading, without.heading);
+        assert_eq!(with.alt_text, without.alt_text);
+        assert_eq!(with.caption, without.caption);
+        assert!(with.data.is_some());
+        assert!(without.data.is_none());
+    }
+}

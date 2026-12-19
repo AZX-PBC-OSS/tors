@@ -1,16 +1,19 @@
 //! Behavioural coverage for `document_images`, split by owning mechanism:
 //! header-only image classification ([`classifier`]), fail-closed format
 //! routing ([`routing`]), the unique-source budget/cache state machine
-//! ([`budget`]), and DOCX OOXML package extraction ([`docx`]).
+//! ([`budget`]), and OOXML package extraction ([`docx`], [`pptx`], [`xlsx`]).
 //!
-//! Shared byte builders and seam helpers live in [`fixtures`]; the DOCX
-//! package builder stays with the DOCX tests that own its contract.
+//! Shared byte builders, package helpers, and seam helpers live in
+//! [`fixtures`]; each package builder stays with the tests that own its
+//! contract.
 
 mod budget;
 mod classifier;
 mod docx;
 mod fixtures;
+mod pptx;
 mod routing;
+mod xlsx;
 
 use std::sync::Arc;
 

@@ -30,6 +30,18 @@ const PICTURE_NAMESPACES: [&str; 2] = [
     "http://schemas.openxmlformats.org/drawingml/2006/picture",
     "http://purl.oclc.org/ooxml/drawingml/picture",
 ];
+const PRESENTATION_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/presentationml/2006/main",
+    "http://purl.oclc.org/ooxml/presentationml/main",
+];
+const SPREADSHEET_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "http://purl.oclc.org/ooxml/spreadsheetml/main",
+];
+const SPREADSHEET_DRAWING_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+    "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing",
+];
 const VML_NAMESPACE: &str = "urn:schemas-microsoft-com:vml";
 const OFFICE_NAMESPACE: &str = "urn:schemas-microsoft-com:office:office";
 
@@ -42,6 +54,9 @@ pub(super) enum OoxmlNs {
     Drawing,
     WordDrawing,
     Picture,
+    Presentation,
+    Spreadsheet,
+    SpreadsheetDrawing,
     Vml,
     Office,
     Other,
@@ -60,6 +75,12 @@ fn classify_namespace(result: ResolveResult<'_>) -> OoxmlNs {
                 OoxmlNs::WordDrawing
             } else if PICTURE_NAMESPACES.contains(&name) {
                 OoxmlNs::Picture
+            } else if PRESENTATION_NAMESPACES.contains(&name) {
+                OoxmlNs::Presentation
+            } else if SPREADSHEET_NAMESPACES.contains(&name) {
+                OoxmlNs::Spreadsheet
+            } else if SPREADSHEET_DRAWING_NAMESPACES.contains(&name) {
+                OoxmlNs::SpreadsheetDrawing
             } else if name == VML_NAMESPACE {
                 OoxmlNs::Vml
             } else if name == OFFICE_NAMESPACE {
