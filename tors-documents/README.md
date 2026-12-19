@@ -9,9 +9,12 @@ families, html-to-markdown-rs for HTML, the crate's own MS-OXMSG reader for
 `.msg`, the crate's own native transcript parser for WebVTT/SRT, office_oxide
 as the caller-selectable `backend="oxide"` lane). It also extracts PDF outlines
 (bookmarks) and AcroForm terminal fields and widgets with their page placement
-and render-space geometry. The whole read + sniff + convert
+and render-space geometry, and extracts bounded per-placement embedded images
+from XML OOXML packages and inline HTML `data:image/*` elements
+(`document_images` / `DocumentImage` / `DocumentImagesResult`). The whole read + sniff + convert
 pass runs under `py.detach` (the capability-probing surfaces split it into a
-pre-read probe and the authoritative read), so the GIL stays free for the
+pre-read probe and the authoritative read; `document_images` keeps both in one
+detached pass), so the GIL stays free for the
 rest of your program while a large document converts.
 
 ## Install
@@ -63,7 +66,8 @@ resolves this wheel; the matching versions install side by side.
   (`pdf_extract`/`pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`/`pdf_page_text`/`pdf_security`/`pdf_classify`/`pdf_link_uris`/`pdf_outlines`/`pdf_form_fields`),
   the geometry probes
   (`page_geometry`/`page_layout`/`page_tables`/`page_images`/`page_text_chars`),
-  the cross-page running-header/footer detector (`detect_page_furniture` with
+  the embedded-image placement extractor (`document_images` with the
+  `DocumentImage`/`DocumentImagesResult` report types), the cross-page running-header/footer detector (`detect_page_furniture` with
   the `PageFurniture`/`FurniturePattern`/`FurnitureLine` report types),
   the reusable `PdfDocument` handle (opened once, read many times; the
   awaitable `AsyncPdfDocument`/`open_pdf` live in `tors.documents.aio`),

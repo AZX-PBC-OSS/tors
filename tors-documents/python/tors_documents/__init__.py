@@ -39,6 +39,8 @@ from typing import Literal
 from tors_documents._tors_documents import (
     Cell,
     ColumnLayout,
+    DocumentImage,
+    DocumentImagesResult,
     DocumentStructure,
     DocxBlock,
     DocxCell,
@@ -121,6 +123,7 @@ from tors_documents._tors_documents import __version__ as __version__
 from tors_documents._tors_documents import (
     detect_page_furniture as _native_detect_page_furniture,
 )
+from tors_documents._tors_documents import document_images as _native_document_images
 from tors_documents._tors_documents import document_structure as _native_document_structure
 from tors_documents._tors_documents import has_macros as _native_has_macros
 from tors_documents._tors_documents import html_extract as _native_html_extract
@@ -158,6 +161,8 @@ __all__ = [
     "Backend",
     "Cell",
     "ColumnLayout",
+    "DocumentImage",
+    "DocumentImagesResult",
     "DocumentStructure",
     "DocxBlock",
     "DocxCell",
@@ -232,6 +237,7 @@ __all__ = [
     "XlsxStructure",
     "__version__",
     "detect_page_furniture",
+    "document_images",
     "document_structure",
     "has_macros",
     "html_extract",
@@ -1281,8 +1287,9 @@ def page_images(
     (retrying healthy pages with ``pages=[i]`` isolates them, while retrying
     an over-budget page alone refuses identically and skipping it avoids its
     refusal); a decode failure is a visible typed entry, siblings intact;
-    office rows carry ``images: []`` with ``format`` provenance (a
-    DOCX's images are real and are not served). Identity:
+    office rows carry ``images: []`` with ``format`` provenance (PDF page
+    images only: XML OOXML embedded-image placements for docx/pptx/xlsx are
+    served by ``document_images``). Identity:
     ``(page_index, paint_order)`` pairs with ``page_layout``'s
     ``images`` — the two surfaces are separate opens, so a changed file
     between the calls breaks the pairing. ``pages=``,
@@ -1351,6 +1358,50 @@ def page_text_chars(
         backend,
         pages,
         max_bytes,
+    )
+
+
+def document_images(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    format: Format | str | None = None,
+    include_bytes: bool = True,
+    max_bytes: int | None = None,
+    max_images: int | None = None,
+    max_image_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+) -> DocumentImagesResult:
+    """Extract embedded-image placements from an XML OOXML package
+    (docx/docm/dotx/dotm, pptx/pptm/ppsx/ppsm/potx/potm,
+    xlsx/xlsm/xltx/xltm) or inline HTML ``data:image/*`` elements (the full
+    contract is the native function's docstring). Each :class:`DocumentImage`
+    is one placement in reading or presentation order with verified raw bytes
+    (optional), SHA-256, header-probed dimensions and isotropic DPI, structural
+    provenance, and accessibility metadata; repeated placements of one source
+    share one payload.
+
+    ``include_bytes=False`` returns the identical metadata, counters, flags,
+    and diagnostics with ``data=None`` and zero Python image ``bytes`` while
+    still performing the bounded verification and hashing pass. ``max_images``
+    defaults to 256 (clamped to 10,000), ``max_image_bytes`` to 16 MiB (clamped
+    to 128 MiB), and ``max_total_bytes`` to 64 MiB (clamped to 512 MiB); an
+    explicit ``max_bytes`` binds before the authoritative read. Refused formats
+    (PDF, XLSB, ODF, legacy OLE2/encrypted CFB, MSG, RTF, EPUB, CSV/TSV,
+    unknown, interleaved OPC) fail closed with ``ValueError`` before whole-file
+    reads: PDF callers want ``page_images`` instead. The call takes no
+    ``password=``, fetches no external relationships or URLs, and returns raw,
+    unsanitized payload bytes (an SVG payload can carry active script). Runs
+    GIL-free."""
+    return _native_document_images(
+        _coerce_path(path),
+        data=data,
+        format=format,
+        include_bytes=include_bytes,
+        max_bytes=max_bytes,
+        max_images=max_images,
+        max_image_bytes=max_image_bytes,
+        max_total_bytes=max_total_bytes,
     )
 
 

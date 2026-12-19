@@ -4,13 +4,16 @@
 text: PDF, the office and text formats (doc/docx, xls/xlsx, ppt/pptx, rtf,
 odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, WebVTT and SRT
 transcripts, and HTML. It also extracts PDF outlines (bookmarks) and AcroForm
-terminal fields and widgets with their page placement and geometry. It answers
+terminal fields and widgets with their page placement and geometry, and
+extracts bounded per-placement embedded images from XML OOXML packages and
+inline HTML `data:image/*` elements (`document_images`). It answers
 two metadata questions over the same containers without converting them: which
 format these bytes are (`sniff`) and whether an office container carries macro
 evidence (`has_macros`, fail-closed). The whole
 read + sniff + convert pass runs inside `py.detach` — the capability-probing
 surfaces split it into two, the pre-read probe and the authoritative read,
-never holding the GIL for either — so the GIL stays free
+never holding the GIL for either (`document_images` keeps both in one
+detached pass) — so the GIL stays free
 for the rest of your program while a large document converts. It ships as a
 second wheel:
 
@@ -130,6 +133,9 @@ page_text_chars(path=None, data=None, format=None, password=None,
                 backend="auto", pages=None, max_bytes=None) -> list[PageCharsData]
 document_structure(path=None, data=None, format=None, backend="auto",
                    max_bytes=None, max_cell_chars=None) -> DocumentStructure
+document_images(path=None, *, data=None, format=None, include_bytes=True,
+                max_bytes=None, max_images=None, max_image_bytes=None,
+                max_total_bytes=None) -> DocumentImagesResult
 detect_page_furniture(pages, *, header_lines=3, footer_lines=3,
                       min_pages=3, min_ratio=0.5) -> PageFurniture
 PdfDocument.open(path=None, data=None, password=None, backend="auto",
@@ -1425,6 +1431,88 @@ Three honesty laws ride on the boxes, and one flag:
   identity join. Use `page_tables` for the grid and cell text, `page_layout`
   for everything else, and accept the overlap; do not subtract cell bboxes.
 
+## Embedded image placements
+
+`document_images` is the bounded, relationship-driven, per-placement
+embedded-image extractor for XML OOXML packages (docx/docm/dotx/dotm,
+pptx/pptm/ppsx/ppsm/potx/potm, xlsx/xlsm/xltx/xltm) and inline HTML
+`data:image/*` elements. PDF callers use
+[`page_images`](#page-image-bytes) instead: `document_images` refuses PDF with a
+`ValueError` naming `page_images`.
+
+```python
+import tors.documents
+
+result = tors.documents.document_images("report.docx", include_bytes=True)
+for image in result.images:
+    image.index, image.media_type, image.format, image.sha256
+    image.width_px, image.height_px, image.dpi, image.size_bytes
+    image.source_path, image.location, image.section, image.section_label
+    image.heading, image.alt_text, image.caption
+    # image.data is the raw, unsanitized payload bytes
+
+# metadata-only cache preflight: identical metadata, counters, flags, and
+# diagnostics, with data=None and zero Python image bytes allocated
+meta = tors.documents.document_images("report.docx", include_bytes=False)
+keys = [(image.sha256, image.size_bytes) for image in meta.images]
+```
+
+Each `DocumentImage` is one placement in reading or presentation order with
+verified raw bytes (when `include_bytes=True`), SHA-256, header-probed
+dimensions and isotropic DPI, structural provenance, and explicit
+accessibility metadata. Repeated placements of one underlying source stay
+distinct entries with distinct provenance while sharing one native payload;
+the Python `.data` getter returns a fresh copy-on-access `bytes`. Check
+completeness with `entries_truncated`, `bytes_truncated`, `text_truncated`,
+`skipped_oversized`, and `unreadable_parts` (bounded diagnostics, capped at
+100 entries and 32,768 scalars per string; never raw URLs or payload bytes).
+
+`include_bytes=False` is **not** zero-work header-only scanning: it performs
+the same bounded inflation/decoding, CRC verification, header/DPI probing, and
+SHA-256 hashing into a per-source scratch buffer that is dropped after
+metadata construction. Every field, counter, flag, and diagnostic is identical
+to `include_bytes=True` except `data is None`, and no Python image `bytes` are
+allocated.
+
+| Format / container | Behavior |
+|---|---|
+| `docx`/`docm`/`dotx`/`dotm` | Serve main-body DrawingML and legacy VML placements (tables and text boxes included; headers/footers/notes/comments are out of v1 scope) |
+| `pptx`/`pptm`/`ppsx`/`ppsm`/`potx`/`potm` | Serve presentation-order slides, grouped shapes in preorder; layouts/masters/notes are out of v1 scope |
+| `xlsx`/`xlsm`/`xltx`/`xltm` | Serve workbook sheets -> worksheet relationships -> drawings -> media; worksheet row XML is never opened; shared drawings emit distinct placements per sheet; legacy VML and rich-value cell images are out of v1 scope |
+| `html`/`htm`/`xhtml` | Serve inline `data:image/*` on `<img src>`, `<input type="image" src>`, and SVG `<image href\|xlink:href>` |
+| `pdf` | Refuse with `ValueError` directing callers to `page_images` |
+| `xlsb` | Refuse (`ValueError`): BIFF12 binary workbook/drawing parts have no XML placement surface |
+| `odt`/`ods`/`odp` | Refuse (`ValueError`): ODF per-entry encryption metadata and inline binary data are deferred |
+| `doc`/`xls`/`ppt`, encrypted OOXML (OLE CFB) | Refuse (`ValueError`): legacy binary Office and encrypted containers are not served; `document_images` takes no `password=` |
+| `msg`, `rtf`, `epub`, `csv`/`tsv`, unknown, interleaved OPC ZIP | Refuse (`ValueError`) |
+
+Exact HTML coverage is limited to `<img src>`, `<input type="image" src>`,
+and SVG `<image href>` / `<image xlink:href>` (`href` wins). Explicit v1
+exclusions: `<object data>`, CSS `url(...)` in `<style>` or `style=""`,
+`<img srcset>`, `<source srcset>`, `<video poster>`, `<embed>`, and `<link>`.
+External URLs and unreferenced orphan media are never fetched or emitted.
+
+Budget accounting is placement-count vs unique-source: `max_images` (default
+256, clamped to 10,000) counts admitted placements; `max_image_bytes` (default
+16 MiB, clamped to 128 MiB) and `max_total_bytes` (default 64 MiB, clamped to
+512 MiB) are keyed by the normalized OPC member path (or exact decoded HTML
+`data:` URL). A logo placed repeatedly emits several placements sharing one
+`Arc<[u8]>` and charges `max_total_bytes` once, so `sum(img.size_bytes)` can
+legitimately exceed `max_total_bytes` while native retained payload stays
+bounded by it. An explicit `max_bytes` binds before the authoritative read
+(OOXML path default 512 MiB; HTML path default 32 MiB; caller-held `data=` is
+scanned as supplied).
+
+Security notes: returned bytes are raw, unsanitized document payloads (an SVG
+can carry active script/XSS vectors if rendered unsanitized); `source_path`,
+`location`, `section_label`, `heading`, `alt_text`, and `caption` are
+untrusted input and must not be joined onto filesystem paths or injected into
+HTML; header probing never decodes pixels and never allocates from declared
+dimensions, but `width_px`/`height_px` report encoded intrinsic dimensions
+without EXIF rotation or a pixel cap, so downstream renderers and vision
+pipelines must apply their own overflow-safe pixel cap. No network fetch or
+secondary filesystem access occurs.
+
 ## Page image bytes
 
 `page_images` is the content seam behind `page_layout`'s image handles:
@@ -1435,8 +1523,9 @@ with each image's evidence in the page's declared render space (the same
 mapped boxes `page_layout`'s `images` carry), and — only under `decode` —
 the bytes behind the handles. `pages=`/`backend=`/`password=`/`max_bytes=`
 and the refusal order are `page_layout`'s exactly; office rows carry
-`images: []` with `format` provenance (a DOCX's images are real and are not
-served — the per-format capability statement, not a content judgment).
+`images: []` with `format` provenance (embedded-image placements for XML
+OOXML come from [`document_images`](#embedded-image-placements); the per-format
+capability statement is not a content judgment).
 
 The decode knob (two modes): `decode=None` (the default) decodes nothing
 — metadata only, every `data.kind == "not_requested"`, the cheap law.
@@ -2257,13 +2346,13 @@ hop it explicitly when the loop must stay free
 
 ## Async and the GIL
 
-`tors.documents.aio` gives the twenty-four input-scaling functions
+`tors.documents.aio` gives the twenty-five input-scaling functions
 (`to_markdown`, `to_text`, `sniff`, `has_macros`, `html_extract`,
 `html_title`, `html_links`, `pdf_extract`, `pdf_outlines`, `pdf_form_fields`,
 `pdf_page_count`, `pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`,
 `pdf_security`, `pdf_classify`, `pdf_link_uris`, `page_geometry`,
 `page_layout`, `page_tables`, `page_images`, `page_text_chars`,
-`document_structure`, `detect_page_furniture`)
+`document_structure`, `document_images`, `detect_page_furniture`)
 their `asyncio.to_thread` twins: same signatures, same discipline as
 [`tors.aio`](async.md) (an unconditional thread hop, never a size-based
 branch). `sniff` and `has_macros` are wrapped like the rest: on `path=` both
@@ -2286,7 +2375,8 @@ payload calls the crate's Rust API directly under `py.detach` instead.
 The bands are pinned by the heartbeat-granularity gates in
 `tests/test_documents_engines.py`, `tests/test_documents_html_main_content.py`,
 `tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
-`tests/test_documents_structure.py`, and `tests/test_pdf.py` (`timing`-lane
+`tests/test_documents_structure.py`, `tests/test_pdf.py`, and
+`tests/test_gil_release.py` (`timing`-lane
 marked; CI's matrix legs deselect the lane, one 3.12 leg runs it), alongside
 the 8-thread byte-identical concurrency gates in
 `tests/test_documents_engines.py`, `tests/test_documents_html.py`,

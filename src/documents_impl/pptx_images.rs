@@ -12,7 +12,8 @@ use crate::zip_audit::ZipPart;
 use super::DocumentError;
 use super::images::{ImageLimits, ImagePlacement, ImagesCollector, normalize_text_value};
 use super::ooxml_images::{
-    OoxmlPackage, admit_ooxml_placement, attributes, imagedata_attributes, prefixed_attribute,
+    AlternateContentTracker, OoxmlPackage, admit_ooxml_placement, attributes, imagedata_attributes,
+    prefixed_attribute,
 };
 use super::opc::{
     OpcContentTypes, OpcIndex, OpcRels, PLACEMENT_XML_CAP, PackageReader, PartSource,
@@ -164,6 +165,7 @@ fn scan_slide_metadata(xml: &[u8]) -> Result<SlideMetadata, DocumentError> {
     let mut title_cut = false;
     let mut shape: Option<TitleShape> = None;
     let mut in_text = false;
+    let mut alternate_content = AlternateContentTracker::default();
     while let Some(event) = checked
         .next_event()
         .map_err(|err| DocumentError::Convert(format!("document_images: slide {err}")))?
@@ -175,6 +177,13 @@ fn scan_slide_metadata(xml: &[u8]) -> Result<SlideMetadata, DocumentError> {
                 let element_depth = if empty { depth + 1 } else { depth };
                 let ns = element.ns;
                 let local = element.local();
+                if ns == OoxmlNs::MarkupCompatibility {
+                    alternate_content.start(local, empty);
+                    continue;
+                }
+                if alternate_content.skip_content() {
+                    continue;
+                }
                 if !root_seen {
                     root_seen = true;
                     if ns != OoxmlNs::Presentation || local != "sld" {
@@ -182,6 +191,9 @@ fn scan_slide_metadata(xml: &[u8]) -> Result<SlideMetadata, DocumentError> {
                             "document_images: slide root is not p:sld".into(),
                         ));
                     }
+                }
+                if matches!((ns, local), (OoxmlNs::Presentation, "sp" | "pic")) {
+                    alternate_content.note_shape();
                 }
                 match (ns, local) {
                     (OoxmlNs::Presentation, "cSld") => {
@@ -222,7 +234,8 @@ fn scan_slide_metadata(xml: &[u8]) -> Result<SlideMetadata, DocumentError> {
                 }
             }
             XmlEvent::Text(text) => {
-                if in_text
+                if !alternate_content.skip_content()
+                    && in_text
                     && let Some(shape) = shape.as_mut()
                     && shape.is_title
                 {
@@ -236,6 +249,13 @@ fn scan_slide_metadata(xml: &[u8]) -> Result<SlideMetadata, DocumentError> {
                 }
             }
             XmlEvent::End(element) => {
+                if element.ns == OoxmlNs::MarkupCompatibility {
+                    alternate_content.end(element.local());
+                    continue;
+                }
+                if alternate_content.skip_content() {
+                    continue;
+                }
                 if element.ns == OoxmlNs::Drawing && element.local() == "t" {
                     in_text = false;
                 } else if element.ns == OoxmlNs::Presentation
@@ -299,6 +319,7 @@ struct SlideWalker<'a, 'n, S: PartSource> {
     reader: &'a mut PackageReader<S>,
     collector: &'a mut ImagesCollector,
     alt_scopes: Vec<AltScope>,
+    alternate_content: AlternateContentTracker,
     root_seen: bool,
 }
 
@@ -313,6 +334,7 @@ impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
             reader,
             collector,
             alt_scopes: Vec::new(),
+            alternate_content: AlternateContentTracker::default(),
             root_seen: false,
         }
     }
@@ -328,15 +350,26 @@ impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
                 XmlEvent::Start(element) => {
                     let (ns, local) = (element.ns, element.local());
                     self.check_root(ns, local)?;
-                    self.handle_element(ns, local, &element.start, depth, false)?;
+                    if ns == OoxmlNs::MarkupCompatibility {
+                        self.alternate_content.start(local, false);
+                    } else if !self.alternate_content.skip_content() {
+                        self.handle_element(ns, local, &element.start, depth, false)?;
+                    }
                 }
                 XmlEvent::Empty(element) => {
                     let (ns, local) = (element.ns, element.local());
                     self.check_root(ns, local)?;
-                    self.handle_element(ns, local, &element.start, depth + 1, true)?;
+                    if ns == OoxmlNs::MarkupCompatibility {
+                        self.alternate_content.start(local, true);
+                    } else if !self.alternate_content.skip_content() {
+                        self.handle_element(ns, local, &element.start, depth + 1, true)?;
+                    }
                 }
                 XmlEvent::End(element) => {
-                    if element.ns == OoxmlNs::Presentation
+                    if element.ns == OoxmlNs::MarkupCompatibility {
+                        self.alternate_content.end(element.local());
+                    } else if !self.alternate_content.skip_content()
+                        && element.ns == OoxmlNs::Presentation
                         && matches!(element.local(), "pic" | "sp")
                         && self
                             .alt_scopes
@@ -376,6 +409,9 @@ impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
         depth: usize,
         empty: bool,
     ) -> Result<(), DocumentError> {
+        if matches!((ns, local), (OoxmlNs::Presentation, "pic" | "sp")) {
+            self.alternate_content.note_shape();
+        }
         match (ns, local) {
             (OoxmlNs::Presentation, "pic" | "sp") if !empty => {
                 self.alt_scopes.push(AltScope { depth, descr: None });

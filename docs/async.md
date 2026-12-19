@@ -168,9 +168,10 @@ cost more than the call at every realistic size; call them directly from a
 coroutine.
 
 The documents payload is the other module with an async surface of its own:
-`tors.documents.aio` wraps that surface's twenty-four functions (the conversion
+`tors.documents.aio` wraps that surface's twenty-five functions (the conversion
 pair, the PDF family including `pdf_outlines` and `pdf_form_fields`, the page
-and structure probes, `html_title`/`html_extract`/`html_links`, the cross-page
+and structure probes, the embedded-image placement extractor
+`document_images`, `html_title`/`html_extract`/`html_links`, the cross-page
 running-furniture detector `detect_page_furniture`, and the two metadata
 entries `sniff` and `has_macros`), each
 an unconditional `asyncio.to_thread` over the typed wrapper in
@@ -189,9 +190,10 @@ loops). It also carries the reusable PDF handle's awaitable form:
 `security()` is the cached snapshot, plus `open_pdf(...)` as its async context
 manager. The PDF family's awaitable `pdf_outlines` and `pdf_form_fields`,
 and the handle's `await doc.outlines()` / `await doc.form_fields()`, follow
-the same unconditional thread-hop rule. See
-[`tors.documents.aio`](api.md#torsdocumentsaio) for the cancellation
-semantics, which are this module's and stated there in full. The furniture
+the same unconditional thread-hop rule. Cancelling any of these awaitables
+detaches the await only; it does not interrupt the in-flight native work on
+the executor thread. See [`tors.documents.aio`](api.md#torsdocumentsaio) for
+the full cancellation semantics and their executor-pool cost. The furniture
 detector's `strip` has no awaitable spelling (a sync in-memory pass over
 strings the report was built from), so a coroutine that strips pairs the
 two hops: `report = await tors.documents.aio.detect_page_furniture(pages)`,

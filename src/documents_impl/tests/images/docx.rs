@@ -564,6 +564,68 @@ fn docx_preserves_order_around_a_text_box_within_one_paragraph() {
 }
 
 #[test]
+fn docx_alternate_content_emits_one_rendering_per_picture() {
+    let modern = drawing_xml("rIdModern", "", "")
+        .replace("<w:r>", "")
+        .replace("</w:r>", "");
+    let modern_fallback =
+        "<w:pict><v:shape><v:imagedata r:id=\"rIdModernFallback\"/></v:shape></w:pict>";
+    let legacy = "<w:pict><v:shape><v:imagedata r:id=\"rIdLegacy\"/></v:shape></w:pict>";
+    let body = paragraph_xml(&format!(
+        "<w:r><mc:AlternateContent \
+         xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">\
+         <mc:Choice Requires=\"a\">{modern}</mc:Choice>\
+         <mc:Fallback>{modern_fallback}</mc:Fallback></mc:AlternateContent></w:r>"
+    )) + &paragraph_xml(&format!(
+        "<w:r><mc:AlternateContent \
+         xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" \
+         xmlns:future=\"urn:future\">\
+         <mc:Choice Requires=\"future\"><future:rendering/></mc:Choice>\
+         <mc:Fallback>{legacy}</mc:Fallback></mc:AlternateContent></w:r>"
+    ));
+    let rels = [
+        ("rIdModern", IMAGE_REL, "media/shared.png"),
+        ("rIdModernFallback", IMAGE_REL, "media/shared.png"),
+        ("rIdLegacy", IMAGE_REL, "media/shared.png"),
+    ];
+    let image = png(2, 2);
+    let media = [("word/media/shared.png", 0u16, image.as_slice())];
+    let docx = docx_package(&body, &rels, &media);
+    let options = DocumentImagesOptions::default();
+
+    for (label, result) in [
+        (
+            "bytes",
+            document_images(&docx, Some("alternate.docx"), None, &options),
+        ),
+        (
+            "reader",
+            document_images_reader(
+                &mut std::io::Cursor::new(&docx),
+                docx.len() as u64,
+                Some("alternate.docx"),
+                None,
+                &options,
+            ),
+        ),
+    ] {
+        let result = result.unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(
+            result
+                .images
+                .iter()
+                .map(|image| image.location.as_deref())
+                .collect::<Vec<_>>(),
+            vec![
+                Some("word/document.xml#rIdModern"),
+                Some("word/document.xml#rIdLegacy")
+            ],
+            "{label}: each AlternateContent block is one visual placement"
+        );
+    }
+}
+
+#[test]
 fn docx_headings_and_captions_preserve_run_whitespace() {
     let heading = styled_paragraph(
         "Heading1",

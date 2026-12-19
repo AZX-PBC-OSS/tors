@@ -523,6 +523,100 @@ fn xlsx_placement_cap_stops_before_later_drawing_parts() {
 }
 
 #[test]
+fn xlsx_alternate_content_emits_one_rendering_per_picture() {
+    let alternate = |choice: &str, fallback: &str| {
+        format!(
+            "<mc:AlternateContent \
+             xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">\
+             <mc:Choice Requires=\"xdr\">{choice}</mc:Choice>\
+             <mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"
+        )
+    };
+    let drawing = drawing_xml(&format!(
+        "{}{}",
+        one_cell_anchor(
+            (0, 0),
+            &alternate(
+                &picture_xml("rIdModern", ""),
+                &picture_xml("rIdModernFallback", "")
+            )
+        ),
+        one_cell_anchor(
+            (1, 1),
+            &alternate(
+                "<future:rendering xmlns:future=\"urn:future\"/>",
+                &picture_xml("rIdLegacy", "")
+            )
+        )
+    ));
+    let workbook = workbook_xml(&[("Alternates", "rIdSheet1")]);
+    let workbook_rels = rels_xml(&[("rIdSheet1", XLSX_WORKSHEET_REL, "worksheets/sheet1.xml")]);
+    let mut entries = base_xlsx_entries(&workbook, &workbook_rels);
+    entries.push((
+        "xl/worksheets/_rels/sheet1.xml.rels".into(),
+        0,
+        rels_xml(&[("rIdDraw", XLSX_DRAWING_REL, "../drawings/drawing1.xml")]).into_bytes(),
+    ));
+    entries.push((
+        "xl/worksheets/sheet1.xml".into(),
+        0,
+        worksheet_placeholder(),
+    ));
+    entries.push(("xl/drawings/drawing1.xml".into(), 0, drawing.into_bytes()));
+    entries.push((
+        "xl/drawings/_rels/drawing1.xml.rels".into(),
+        0,
+        rels_xml(&[
+            ("rIdModern", XLSX_IMAGE_REL, "../media/shared.png"),
+            ("rIdModernFallback", XLSX_IMAGE_REL, "../media/shared.png"),
+            ("rIdLegacy", XLSX_IMAGE_REL, "../media/shared.png"),
+        ])
+        .into_bytes(),
+    ));
+    let image = png(2, 2);
+    entries.push(("xl/media/shared.png".into(), 0, image));
+    let book = package_owned(&entries);
+    let options = DocumentImagesOptions::default();
+
+    for (label, result) in [
+        (
+            "bytes",
+            document_images(&book, Some("alternate.xlsx"), None, &options),
+        ),
+        (
+            "reader",
+            document_images_reader(
+                &mut std::io::Cursor::new(&book),
+                book.len() as u64,
+                Some("alternate.xlsx"),
+                None,
+                &options,
+            ),
+        ),
+    ] {
+        let result = result.unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(
+            result
+                .images
+                .iter()
+                .map(|image| image.location.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("A1"), Some("B2")],
+            "{label}: each AlternateContent block is one visual placement"
+        );
+        assert_eq!(
+            result
+                .images
+                .iter()
+                .map(|image| image.source_path.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("xl/media/shared.png"), Some("xl/media/shared.png")],
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn xlsx_invalid_and_overflowing_anchor_coordinates_degrade_to_none() {
     let workbook = workbook_xml(&[("Coordinates", "rIdSheet1")]);
     let workbook_rels = rels_xml(&[("rIdSheet1", XLSX_WORKSHEET_REL, "worksheets/sheet1.xml")]);

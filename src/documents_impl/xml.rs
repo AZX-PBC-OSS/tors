@@ -44,6 +44,8 @@ const SPREADSHEET_DRAWING_NAMESPACES: [&str; 2] = [
 ];
 const VML_NAMESPACE: &str = "urn:schemas-microsoft-com:vml";
 const OFFICE_NAMESPACE: &str = "urn:schemas-microsoft-com:office:office";
+const MARKUP_COMPATIBILITY_NAMESPACE: &str =
+    "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
 /// The OOXML namespaces the placement walkers distinguish. Anything else is
 /// [`Other`](Self::Other); an element with no namespace is
@@ -59,6 +61,7 @@ pub(super) enum OoxmlNs {
     SpreadsheetDrawing,
     Vml,
     Office,
+    MarkupCompatibility,
     Other,
     None,
 }
@@ -85,6 +88,8 @@ fn classify_namespace(result: ResolveResult<'_>) -> OoxmlNs {
                 OoxmlNs::Vml
             } else if name == OFFICE_NAMESPACE {
                 OoxmlNs::Office
+            } else if name == MARKUP_COMPATIBILITY_NAMESPACE {
+                OoxmlNs::MarkupCompatibility
             } else {
                 OoxmlNs::Other
             }
