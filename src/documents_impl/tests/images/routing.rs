@@ -285,7 +285,7 @@ fn legacy_excel_format_names_refuse_before_container_probing() {
 
 #[test]
 fn xlsx_content_and_explicit_format_outrank_excel_name_hints() {
-    let xlsx = zip_of(&[("xl/workbook.xml", b"<workbook/>")]);
+    let xlsx = minimal_xlsx_package();
     let options = DocumentImagesOptions::default();
     for name_hint in ["book.xls", "book.xlsb"] {
         for format in [None, Some("xlsx")] {
@@ -305,11 +305,11 @@ fn xlsx_content_and_explicit_format_outrank_excel_name_hints() {
                     ),
                 ),
             ] {
-                let err = result.unwrap_err();
-                assert!(
-                    err.to_string().contains("not yet implemented"),
-                    "{label}: the {name_hint} suffix overrode the XLSX lane: {err}"
-                );
+                let result = result.unwrap_or_else(|err| {
+                    panic!("{label}: the {name_hint} suffix overrode the XLSX lane: {err}")
+                });
+                assert_eq!(result.format, "xlsx");
+                assert!(result.images.is_empty());
             }
             for container in [None, Some(Kind::Excel)] {
                 assert_eq!(
@@ -408,31 +408,29 @@ fn supported_formats_probe_as_capable_and_entry_points_fail_closed_at_the_planne
 #[test]
 fn outer_xlsx_container_outranks_an_embedded_xlsb_footer_in_the_prefix() {
     let embedded = zip_of(&[("xl/workbook.bin", b"binary workbook")]);
-    let outer = zip_of(&[
-        ("embeddings/book.xlsb", embedded.as_slice()),
-        ("xl/workbook.xml", b"<workbook/>"),
-        ("padding.bin", vec![0; 70_000].as_slice()),
-    ]);
+    let mut outer_entries = minimal_xlsx_entries();
+    outer_entries.push(("embeddings/book.xlsb".into(), 0, embedded.clone()));
+    outer_entries.push(("padding.bin".into(), 0, vec![0; 70_000]));
+    let outer = package_owned(&outer_entries);
     assert!(outer.len() > SNIFF_PREFIX_BYTES);
     let options = DocumentImagesOptions::default();
 
-    let err = document_images(&outer, Some("outer.xlsx"), Some("xlsx"), &options).unwrap_err();
-    assert!(
-        err.to_string().contains("not yet implemented"),
-        "the embedded workbook misrouted the outer XLSX bytes: {err}"
-    );
-    let err = document_images_reader(
+    let result = document_images(&outer, Some("outer.xlsx"), Some("xlsx"), &options)
+        .unwrap_or_else(|err| {
+            panic!("the embedded workbook misrouted the outer XLSX bytes: {err}")
+        });
+    assert_eq!(result.format, "xlsx");
+    assert!(result.images.is_empty());
+    let result = document_images_reader(
         &mut std::io::Cursor::new(&outer),
         outer.len() as u64,
         Some("outer.xlsx"),
         Some("xlsx"),
         &options,
     )
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("not yet implemented"),
-        "the embedded workbook misrouted the outer XLSX: {err}"
-    );
+    .unwrap_or_else(|err| panic!("the embedded workbook misrouted the outer XLSX: {err}"));
+    assert_eq!(result.format, "xlsx");
+    assert!(result.images.is_empty());
     for format in [None, Some("xlsx")] {
         for container in [None, Some(Kind::Excel)] {
             assert_eq!(
@@ -452,15 +450,21 @@ fn outer_xlsx_container_outranks_an_embedded_xlsb_footer_in_the_prefix() {
 
     // The prefix can also end exactly at the embedded archive's EOCD. That
     // alignment must not make the inner workbook look like the outer file.
+    let mut prefix_entries = minimal_xlsx_entries();
+    let workbook_entry = prefix_entries.pop().expect("minimal xlsx workbook entry");
+    let fixed_len: usize = prefix_entries
+        .iter()
+        .map(|(name, _, body)| 30 + name.len() + body.len())
+        .sum();
     let padding_len = SNIFF_PREFIX_BYTES
+        - fixed_len
         - (30 + "padding.bin".len())
         - (30 + "embeddings/book.xlsb".len())
         - embedded.len();
-    let aligned_outer = zip_of(&[
-        ("padding.bin", vec![0; padding_len].as_slice()),
-        ("embeddings/book.xlsb", embedded.as_slice()),
-        ("xl/workbook.xml", b"<workbook/>"),
-    ]);
+    prefix_entries.push(("padding.bin".into(), 0, vec![0; padding_len]));
+    prefix_entries.push(("embeddings/book.xlsb".into(), 0, embedded.clone()));
+    prefix_entries.push(workbook_entry);
+    let aligned_outer = package_owned(&prefix_entries);
     let aligned_prefix = &aligned_outer[..SNIFF_PREFIX_BYTES];
     assert_eq!(
         &aligned_prefix[SNIFF_PREFIX_BYTES - 22..SNIFF_PREFIX_BYTES - 18],
@@ -482,11 +486,11 @@ fn outer_xlsx_container_outranks_an_embedded_xlsb_footer_in_the_prefix() {
             ),
         ),
     ] {
-        let err = result.unwrap_err();
-        assert!(
-            err.to_string().contains("not yet implemented"),
-            "{label}: an embedded terminal footer misrouted the outer XLSX: {err}"
-        );
+        let result = result.unwrap_or_else(|err| {
+            panic!("{label}: an embedded terminal footer misrouted the outer XLSX: {err}")
+        });
+        assert_eq!(result.format, "xlsx");
+        assert!(result.images.is_empty());
     }
     for format in [None, Some("xlsx")] {
         for container in [None, Some(Kind::Excel)] {

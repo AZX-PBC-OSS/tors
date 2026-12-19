@@ -61,32 +61,6 @@ fn drawing_xml(rid: &str, docpr_attrs: &str, cnv_attrs: &str) -> String {
     )
 }
 
-fn rels_xml_modes(rels: &[(&str, &str, &str, &str)]) -> String {
-    let mut xml = String::from(
-        "<?xml version=\"1.0\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
-    );
-    for (id, rel_type, target, mode) in rels {
-        let mode_attr = if mode.is_empty() {
-            String::new()
-        } else {
-            format!(" TargetMode=\"{mode}\"")
-        };
-        xml.push_str(&format!(
-            "<Relationship Id=\"{id}\" Type=\"{rel_type}\" Target=\"{target}\"{mode_attr}/>"
-        ));
-    }
-    xml.push_str("</Relationships>");
-    xml
-}
-
-fn rels_xml(rels: &[(&str, &str, &str)]) -> String {
-    let with_modes: Vec<(&str, &str, &str, &str)> = rels
-        .iter()
-        .map(|&(id, rel_type, target)| (id, rel_type, target, ""))
-        .collect();
-    rels_xml_modes(&with_modes)
-}
-
 fn standard_docx_entries(
     document_body: &str,
     rels: &[(&str, &str, &str)],
@@ -114,14 +88,6 @@ fn standard_docx_entries(
         entries.push(((*name).to_string(), *method, body.to_vec()));
     }
     entries
-}
-
-fn package_owned(entries: &[(String, u16, Vec<u8>)]) -> Vec<u8> {
-    let refs: Vec<Entry<'_>> = entries
-        .iter()
-        .map(|(name, method, body)| Entry::honest(name, body.as_slice(), *method))
-        .collect();
-    assemble(&refs)
 }
 
 fn docx_package(
@@ -415,25 +381,7 @@ fn docx_extracts_provenance_alt_caption_and_shared_media() {
         &DocumentImagesOptions::default().with_include_bytes(false),
     )
     .unwrap();
-    assert_eq!(meta.images.len(), result.images.len());
-    for (with, without) in result.images.iter().zip(&meta.images) {
-        assert_eq!(with.index, without.index);
-        assert_eq!(with.media_type, without.media_type);
-        assert_eq!(with.format, without.format);
-        assert_eq!(with.width_px, without.width_px);
-        assert_eq!(with.height_px, without.height_px);
-        assert_eq!(with.dpi, without.dpi);
-        assert_eq!(with.size_bytes, without.size_bytes);
-        assert_eq!(with.sha256, without.sha256);
-        assert_eq!(with.source_path, without.source_path);
-        assert_eq!(with.location, without.location);
-        assert_eq!(with.section, without.section);
-        assert_eq!(with.heading, without.heading);
-        assert_eq!(with.alt_text, without.alt_text);
-        assert_eq!(with.caption, without.caption);
-        assert!(with.data.is_some());
-        assert!(without.data.is_none());
-    }
+    assert_include_bytes_parity(&result, &meta);
 }
 
 #[test]
@@ -613,6 +561,50 @@ fn docx_preserves_order_around_a_text_box_within_one_paragraph() {
             .collect::<Vec<_>>(),
         vec![None, None, Some("After caption")]
     );
+}
+
+#[test]
+fn docx_headings_and_captions_preserve_run_whitespace() {
+    let heading = styled_paragraph(
+        "Heading1",
+        "<w:r><w:t>Chapter</w:t><w:tab/><w:t>One</w:t><w:br/><w:t>Two</w:t></w:r>",
+    );
+    let image = paragraph_xml(&drawing_xml("rIdPic", "", ""));
+    let caption = styled_paragraph(
+        "Caption",
+        "<w:r><w:t>Figure</w:t><w:tab/><w:t>One</w:t><w:cr/><w:t>Two</w:t></w:r>",
+    );
+    let body = format!("{heading}{image}{caption}");
+    let img = png(2, 2);
+    let document = docx_package(
+        &body,
+        &[("rIdPic", IMAGE_REL, "media/pic.png")],
+        &[("word/media/pic.png", 0, &img)],
+    );
+    let options = DocumentImagesOptions::default();
+    for (label, result) in [
+        (
+            "bytes",
+            document_images(&document, Some("whitespace.docx"), None, &options),
+        ),
+        (
+            "reader",
+            document_images_reader(
+                &mut std::io::Cursor::new(&document),
+                document.len() as u64,
+                Some("whitespace.docx"),
+                None,
+                &options,
+            ),
+        ),
+    ] {
+        let result = result.unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(result.images.len(), 1, "{label}");
+        let image = &result.images[0];
+        assert_eq!(image.section, 1, "{label}");
+        assert_eq!(image.heading.as_deref(), Some("Chapter One Two"), "{label}");
+        assert_eq!(image.caption.as_deref(), Some("Figure One Two"), "{label}");
+    }
 }
 
 #[test]

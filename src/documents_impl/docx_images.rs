@@ -10,16 +10,14 @@ use std::sync::Arc;
 
 use quick_xml::events::BytesStart;
 
-use crate::zip_audit::{CheckedPartOutcome, ZipPart};
+use crate::zip_audit::ZipPart;
 
 use super::DocumentError;
-use super::images::{
-    ImageLimits, ImageOrigin, ImagePlacement, ImagesCollector, SourceRead, normalize_text_value,
-};
+use super::images::{ImageLimits, ImagePlacement, ImagesCollector, normalize_text_value};
+use super::ooxml_images::{OoxmlPackage, admit_ooxml_placement, attributes, imagedata_attributes};
 use super::opc::{
     OpcContentTypes, OpcIndex, OpcRels, PLACEMENT_XML_CAP, PackageReader, PartSource,
-    is_audio_or_video_relationship_type, is_image_relationship_type, load_content_types, load_rels,
-    resolve_office_document,
+    load_content_types, load_rels, resolve_office_document,
 };
 use super::xml::{CheckedXml, MAX_PLACEMENT_XML_DEPTH, OoxmlNs, XmlEvent};
 
@@ -276,6 +274,13 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
                 return Ok(false);
             }
             match local {
+                "tab" | "br" | "cr" => {
+                    if self.ppr_depth.is_none()
+                        && let Some(paragraph) = self.paragraphs.last_mut()
+                    {
+                        paragraph.text.push(' ');
+                    }
+                }
                 "p" => {
                     let id = self.next_paragraph_id;
                     self.next_paragraph_id += 1;
@@ -502,8 +507,6 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
         };
         let paragraph_id = paragraph.id;
         let within_heading = self.paragraphs.iter().any(|paragraph| paragraph.is_heading);
-        // Synthetic cache keys start with NUL, which the strict OPC index
-        // rejects in every real member name, so diagnostics cannot alias media.
         let location = format!("{}#{}", self.main_part, rid);
         let placement = ImagePlacement {
             source_path: None,
@@ -515,97 +518,19 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
             caption: None,
             text_cut: alt_cut,
         };
-        let emitted_index = if let Some(rel) = self.main_rels.get(&rid) {
-            if rel.target.is_none()
-                || is_audio_or_video_relationship_type(&rel.rel_type)
-                || !is_image_relationship_type(&rel.rel_type)
-            {
-                None
-            } else {
-                let target = rel.target.as_deref().unwrap_or_default().to_string();
-                if let Some(part_index) = self.index.find(&target) {
-                    let canonical = self.index.name(part_index).to_string();
-                    if self.content_types.declares_audio_or_video(&canonical) {
-                        None
-                    } else {
-                        let declared = self.content_types.lookup(&canonical).map(str::to_string);
-                        let mut placement = placement;
-                        placement.source_path = Some(canonical.clone());
-                        let max_image_bytes = self.collector.limits().max_image_bytes;
-                        let part = &self.parts[part_index];
-                        let reader = &mut self.reader;
-                        let collector = &mut self.collector;
-                        let (_, emitted) = collector.admit_placement_tracked(
-                            &canonical,
-                            placement,
-                            ImageOrigin::Ooxml {
-                                declared_media_type: declared.as_deref(),
-                            },
-                            |read_cap| {
-                                let crate::zip_audit::CheckedPartRead { outcome, produced } =
-                                    reader.read_part(part, read_cap)?;
-                                match outcome {
-                                    CheckedPartOutcome::Complete(bytes) => {
-                                        Ok(SourceRead::Complete(bytes))
-                                    }
-                                    CheckedPartOutcome::ExceedsCap { stored_span_len } => {
-                                        if part.method == 0
-                                            && stored_span_len
-                                                .is_some_and(|span| span > max_image_bytes as u64)
-                                        {
-                                            Ok(SourceRead::StoredOversize)
-                                        } else {
-                                            Ok(SourceRead::OverCap {
-                                                inspected: usize::try_from(produced)
-                                                    .unwrap_or(usize::MAX),
-                                            })
-                                        }
-                                    }
-                                }
-                            },
-                        )?;
-                        emitted
-                    }
-                } else {
-                    let diagnostic = format!(
-                        "image relationship target '{}' is missing from the package",
-                        target
-                    );
-                    let key = format!("\0missing-target:{}", target);
-                    self.collector.admit_placement(
-                        &key,
-                        placement,
-                        ImageOrigin::Ooxml {
-                            declared_media_type: None,
-                        },
-                        |_| {
-                            Ok(SourceRead::Malformed {
-                                inspected: 0,
-                                diagnostic,
-                            })
-                        },
-                    )?;
-                    None
-                }
-            }
-        } else {
-            let diagnostic = format!("image relationship id '{}' is not declared", rid);
-            let key = format!("\0missing-rid:{}", rid);
-            self.collector.admit_placement(
-                &key,
-                placement,
-                ImageOrigin::Ooxml {
-                    declared_media_type: None,
-                },
-                |_| {
-                    Ok(SourceRead::Malformed {
-                        inspected: 0,
-                        diagnostic,
-                    })
-                },
-            )?;
-            None
+        let package = OoxmlPackage {
+            parts: self.parts,
+            index: &self.index,
+            content_types: &self.content_types,
+            rels: &self.main_rels,
         };
+        let emitted_index = admit_ooxml_placement(
+            &package,
+            &mut self.reader,
+            &mut self.collector,
+            &rid,
+            placement,
+        )?;
         let Some(index) = emitted_index else {
             return Ok(());
         };
@@ -643,74 +568,6 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
         }
         Ok(())
     }
-}
-
-/// Read the named attributes (ASCII-case-insensitively by local name),
-/// unescaping only matching values.
-fn attributes(
-    element: &BytesStart<'_>,
-    wanted: &[&str],
-) -> Result<Vec<Option<String>>, DocumentError> {
-    let mut values: Vec<Option<String>> = vec![None; wanted.len()];
-    for attribute in element.attributes() {
-        let attribute = attribute.map_err(|err| {
-            DocumentError::Convert(format!(
-                "document_images: main document attribute did not parse: {err}"
-            ))
-        })?;
-        let local = attribute.key.local_name();
-        let local = local.as_ref();
-        let Some(index) = wanted
-            .iter()
-            .position(|name| local.eq_ignore_ascii_case(name))
-        else {
-            continue;
-        };
-        let value = attribute
-            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-            .map_err(|err| {
-                DocumentError::Convert(format!(
-                    "document_images: main document attribute value did not unescape: {err}"
-                ))
-            })?;
-        values[index] = Some(value.into_owned());
-    }
-    Ok(values)
-}
-
-fn imagedata_attributes(
-    element: &BytesStart<'_>,
-) -> Result<(Option<String>, Option<String>), DocumentError> {
-    let mut id = None;
-    let mut relid = None;
-    for attribute in element.attributes() {
-        let attribute = attribute.map_err(|err| {
-            DocumentError::Convert(format!(
-                "document_images: main document attribute did not parse: {err}"
-            ))
-        })?;
-        let local = attribute.key.local_name();
-        let local = local.as_ref();
-        let is_prefixed = attribute.key.prefix().is_some();
-        let slot = if is_prefixed && local.eq_ignore_ascii_case("id") {
-            Some(&mut id)
-        } else if local.eq_ignore_ascii_case("relid") {
-            Some(&mut relid)
-        } else {
-            None
-        };
-        if let Some(slot) = slot {
-            let value = attribute
-                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                .map_err(|err| {
-                    DocumentError::Convert(format!(
-                        "document_images: main document attribute value did not unescape: {err}"
-                    ))
-                })?;
-            *slot = Some(value.into_owned());
-        }
-    }
-    Ok((id, relid))
 }
 
 fn is_heading_style(raw: &str) -> bool {

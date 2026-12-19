@@ -15,7 +15,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "the remaining PPTX/XLSX and HTML placement walkers consume this shared classifier, budget collector, and HTML-origin branch"
+        reason = "the remaining HTML placement walker consumes the HTML-origin branch of the shared classifier"
     )
 )]
 
@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bounded_io::read_bounded_into;
 use crate::zip_audit::{
-    ZIP_CENTRAL_SIG, ZIP_EOCD_SIG, ZIP_LOCAL_HEADER_SIG, ZipSeekError, ZipWindow,
+    ZIP_CENTRAL_SIG, ZIP_EOCD_SIG, ZIP_LOCAL_HEADER_SIG, ZipPart, ZipSeekError, ZipWindow,
     first_eocd_zip_parts, first_eocd_zip_parts_fail_closed, is_ole_container, le16, le32,
     read_zip_part_from_seekable, with_seekable_zip_parts, with_seekable_zip_parts_fail_closed,
 };
@@ -36,12 +36,14 @@ use super::budget::{DEFAULT_STRUCTURE_FIELD_CHARS, MAX_UNREADABLE_PARTS, cap_fie
 use super::docx_images;
 use super::html::normalize_html_text;
 use super::opc;
+use super::pptx_images;
 use super::types::{
     DEFAULT_MAX_DOCUMENT_IMAGE_BYTES, DEFAULT_MAX_DOCUMENT_IMAGES,
     DEFAULT_MAX_DOCUMENT_IMAGES_TOTAL_BYTES, DocumentError, DocumentImage, DocumentImagesOptions,
     DocumentImagesResult, Kind, MAX_DOCUMENT_IMAGE_BYTES, MAX_DOCUMENT_IMAGES,
     MAX_DOCUMENT_IMAGES_TOTAL_BYTES,
 };
+use super::xlsx_images;
 use super::zip::sniff_zip_parts;
 use super::{DEFAULT_ANYDOC_INPUT_LIMIT, SNIFF_PREFIX_BYTES, ceiling_refusal, sniff_kind};
 
@@ -94,7 +96,9 @@ pub fn document_images(
     reject_excel_binary_variants(kind, name_hint, format, false, extension_only)?;
     match lane {
         ImagesLane::Docx => extract_docx_bytes(bytes, &limits),
-        _ => Err(planned_seam(lane)),
+        ImagesLane::Pptx => extract_pptx_bytes(bytes, &limits),
+        ImagesLane::Xlsx => extract_xlsx_bytes(bytes, &limits),
+        ImagesLane::Html => Err(planned_seam(lane)),
     }
 }
 
@@ -135,7 +139,9 @@ pub fn document_images_reader<R: std::io::Read + std::io::Seek>(
     }
     match lane {
         ImagesLane::Docx => extract_docx_reader(reader, len, &limits),
-        _ => Err(planned_seam(lane)),
+        ImagesLane::Pptx => extract_pptx_reader(reader, len, &limits),
+        ImagesLane::Xlsx => extract_xlsx_reader(reader, len, &limits),
+        ImagesLane::Html => Err(planned_seam(lane)),
     }
 }
 
@@ -287,19 +293,70 @@ fn images_engine_for_probe(kind: Kind, bytes: &[u8]) -> Result<Option<ImagesLane
     images_engine_with_prefix(kind, bytes, false).map(Some)
 }
 
+fn resolve_memory_parts<'a>(
+    bytes: &'a [u8],
+    format: &str,
+) -> Result<Vec<ZipPart<'a>>, DocumentError> {
+    first_eocd_zip_parts_fail_closed(ZipWindow::whole(bytes)).ok_or_else(|| {
+        DocumentError::Convert(format!(
+            "document_images: the {format} container's zip directory could not be resolved within \
+             the bounded directory caps"
+        ))
+    })
+}
+
+fn walk_seekable_package<R, T>(
+    reader: &mut R,
+    len: u64,
+    format: &str,
+    walk: impl FnMut(&mut R, &[ZipPart<'_>]) -> Result<T, DocumentError>,
+) -> Result<T, DocumentError>
+where
+    R: Read + Seek,
+{
+    let walked = with_seekable_zip_parts_fail_closed(reader, len, walk);
+    match walked {
+        Ok(Some(result)) => result,
+        Ok(None) => Err(DocumentError::Convert(format!(
+            "document_images: the {format} container's zip directory could not be resolved within \
+             the bounded directory caps"
+        ))),
+        Err(ZipSeekError::Io(err)) => Err(DocumentError::Io(err)),
+        Err(ZipSeekError::OverCap(why)) => Err(DocumentError::Convert(format!(
+            "document_images: the {format} container's zip directory exceeded a bounded read cap: \
+             {why}"
+        ))),
+        Err(ZipSeekError::Unresolved(why)) => Err(DocumentError::Convert(format!(
+            "document_images: the {format} container's zip directory could not be resolved: {why}"
+        ))),
+    }
+}
+
 fn extract_docx_bytes(
     bytes: &[u8],
     limits: &ImageLimits,
 ) -> Result<DocumentImagesResult, DocumentError> {
-    let parts = first_eocd_zip_parts_fail_closed(ZipWindow::whole(bytes)).ok_or_else(|| {
-        DocumentError::Convert(
-            "document_images: the docx container's zip directory could not be resolved within \
-             the bounded directory caps"
-                .into(),
-        )
-    })?;
+    let parts = resolve_memory_parts(bytes, "docx")?;
     let reader = opc::PackageReader::new(opc::MemoryPartSource { bytes });
     docx_images::extract_docx_package(&parts, reader, limits)
+}
+
+fn extract_pptx_bytes(
+    bytes: &[u8],
+    limits: &ImageLimits,
+) -> Result<DocumentImagesResult, DocumentError> {
+    let parts = resolve_memory_parts(bytes, "pptx")?;
+    let reader = opc::PackageReader::new(opc::MemoryPartSource { bytes });
+    pptx_images::extract_pptx_package(&parts, reader, limits)
+}
+
+fn extract_xlsx_bytes(
+    bytes: &[u8],
+    limits: &ImageLimits,
+) -> Result<DocumentImagesResult, DocumentError> {
+    let parts = resolve_memory_parts(bytes, "xlsx")?;
+    let reader = opc::PackageReader::new(opc::MemoryPartSource { bytes });
+    xlsx_images::extract_xlsx_package(&parts, reader, limits)
 }
 
 fn extract_docx_reader<R: Read + Seek>(
@@ -307,26 +364,32 @@ fn extract_docx_reader<R: Read + Seek>(
     len: u64,
     limits: &ImageLimits,
 ) -> Result<DocumentImagesResult, DocumentError> {
-    let walked = with_seekable_zip_parts_fail_closed(reader, len, |reader, parts| {
+    walk_seekable_package(reader, len, "docx", |reader, parts| {
         let package_reader = opc::PackageReader::new(opc::SeekablePartSource { reader, len });
         docx_images::extract_docx_package(parts, package_reader, limits)
-    });
-    match walked {
-        Ok(Some(result)) => result,
-        Ok(None) => Err(DocumentError::Convert(
-            "document_images: the docx container's zip directory could not be resolved within \
-             the bounded directory caps"
-                .into(),
-        )),
-        Err(ZipSeekError::Io(err)) => Err(DocumentError::Io(err)),
-        Err(ZipSeekError::OverCap(why)) => Err(DocumentError::Convert(format!(
-            "document_images: the docx container's zip directory exceeded a bounded read cap: \
-             {why}"
-        ))),
-        Err(ZipSeekError::Unresolved(why)) => Err(DocumentError::Convert(format!(
-            "document_images: the docx container's zip directory could not be resolved: {why}"
-        ))),
-    }
+    })
+}
+
+fn extract_pptx_reader<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+    limits: &ImageLimits,
+) -> Result<DocumentImagesResult, DocumentError> {
+    walk_seekable_package(reader, len, "pptx", |reader, parts| {
+        let package_reader = opc::PackageReader::new(opc::SeekablePartSource { reader, len });
+        pptx_images::extract_pptx_package(parts, package_reader, limits)
+    })
+}
+
+fn extract_xlsx_reader<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+    limits: &ImageLimits,
+) -> Result<DocumentImagesResult, DocumentError> {
+    walk_seekable_package(reader, len, "xlsx", |reader, parts| {
+        let package_reader = opc::PackageReader::new(opc::SeekablePartSource { reader, len });
+        xlsx_images::extract_xlsx_package(parts, package_reader, limits)
+    })
 }
 
 fn planned_seam(lane: ImagesLane) -> DocumentError {
