@@ -19,6 +19,7 @@ mod errors;
 mod furniture;
 mod geometry;
 mod html;
+mod html_images;
 mod html_links;
 mod html_main_content;
 mod images;

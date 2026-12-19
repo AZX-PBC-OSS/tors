@@ -1304,6 +1304,19 @@ impl HtmlContextStack {
         matches!(self.stack.last(), Some(HtmlContextFrame::Foreign { .. }))
     }
 
+    /// Whether the active foreign-content frame is an SVG element. Callers
+    /// that already tested [`Self::is_foreign_token`] use this to distinguish
+    /// SVG elements such as `<image>` from same-named MathML elements.
+    pub(super) fn in_svg_foreign_content(&self) -> bool {
+        matches!(
+            self.stack.last(),
+            Some(HtmlContextFrame::Foreign {
+                ns: ForeignNs::Svg,
+                ..
+            })
+        )
+    }
+
     pub(super) fn in_template(&self) -> bool {
         !self.template_indices.is_empty()
     }

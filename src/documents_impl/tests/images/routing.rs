@@ -348,7 +348,7 @@ fn reader_honors_explicit_refusals_before_inspecting_zip_directories() {
 }
 
 #[test]
-fn supported_formats_probe_as_capable_and_entry_points_fail_closed_at_the_planned_seam() {
+fn supported_formats_probe_as_capable_and_html_entry_points_extract_inline_images() {
     let options = DocumentImagesOptions::default();
     let html = b"<!DOCTYPE html><html><body><img src=\"data:image/png;base64,\"></body></html>";
     assert_eq!(
@@ -377,20 +377,26 @@ fn supported_formats_probe_as_capable_and_entry_points_fail_closed_at_the_planne
         );
     }
 
-    let err = document_images(html, None, Some("html"), &options).unwrap_err();
-    assert!(matches!(err, DocumentError::Convert(_)));
-    assert!(err.to_string().contains("html") && err.to_string().contains("not yet implemented"));
-    let mut reader = std::io::Cursor::new(html);
-    let err = document_images_reader(
-        &mut reader,
-        html.len() as u64,
-        Some("page.html"),
-        None,
-        &options,
-    )
-    .unwrap_err();
-    assert!(matches!(err, DocumentError::Convert(_)));
-    assert!(err.to_string().contains("html"));
+    for (label, result) in [
+        ("bytes", document_images(html, None, Some("html"), &options)),
+        ("reader", {
+            let mut reader = std::io::Cursor::new(html);
+            document_images_reader(
+                &mut reader,
+                html.len() as u64,
+                Some("page.html"),
+                None,
+                &options,
+            )
+        }),
+    ] {
+        let result = result.unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(result.format, "html");
+        assert_eq!(result.images.len(), 1);
+        assert_eq!(result.images[0].location.as_deref(), Some("img[0]"));
+        assert_eq!(result.images[0].media_type, "image/png");
+        assert_eq!(result.images[0].size_bytes, 0);
+    }
 
     let mut reader = std::io::Cursor::new(html);
     let err = document_images_reader(

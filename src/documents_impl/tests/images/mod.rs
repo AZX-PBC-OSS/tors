@@ -10,7 +10,7 @@
 mod budget;
 mod classifier;
 mod docx;
-mod fixtures;
+pub(super) mod fixtures;
 mod pptx;
 mod routing;
 mod xlsx;
