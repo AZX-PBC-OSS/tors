@@ -28,7 +28,13 @@ import pytest
 
 import tors
 import tors.aio
-from documents import ENGINES_DIR, pdf_from_objects, pdf_page_objects
+from documents import (
+    ENGINES_DIR,
+    generate_docx_images,
+    generate_pdf_link,
+    pdf_from_objects,
+    pdf_page_objects,
+)
 
 
 class TestReadmeExamples:
@@ -3822,6 +3828,185 @@ class TestPageContentExamples:
         assert "".join(c.char for c in page.chars[:5]) == "Hello"
         # y is the baseline; descenders hang below the box's bottom edge
         assert page.chars[0].bbox[:2] == (72.0, 700.0)
+
+
+class TestDocumentImagesExamples:
+    """docs/documents.md's embedded-image-placements section examples,
+    re-derived against the built extension: the extraction quickstart (path
+    lane, ``include_bytes=True``), the metadata-only cache-preflight recipe
+    (``include_bytes=False`` + ``img.sha256``), the completeness-check
+    literals, the PDF refusal naming ``page_images``, and the async usage the
+    API reference states."""
+
+    @staticmethod
+    def _report_docx(tmp_path: Path) -> Path:
+        """The quickstart's ``report.docx``: the deterministic three-placement
+        document (a logo placed twice plus a detail image) written to the
+        path the docs' snippet opens."""
+        path = tmp_path / "report.docx"
+        path.write_bytes(generate_docx_images())
+        return path
+
+    def test_document_images_quickstart(self, tmp_path: Path) -> None:
+        """docs/documents.md's quickstart loop, every documented field pinned
+        byte-exact against the built extension."""
+        import hashlib
+
+        import tors.documents
+
+        result = tors.documents.document_images(self._report_docx(tmp_path), include_bytes=True)
+        assert (result.format, len(result.images)) == ("docx", 3)
+        logo = result.images[0]
+        assert (
+            logo.index,
+            logo.media_type,
+            logo.format,
+            logo.width_px,
+            logo.height_px,
+            logo.dpi,
+        ) == (0, "image/png", "png", 10, 20, None)
+        assert (
+            logo.source_path,
+            logo.location,
+            logo.section,
+            logo.section_label,
+        ) == ("word/media/logo.png", "word/document.xml#rId1", 1, None)
+        assert (logo.heading, logo.alt_text, logo.caption) == (
+            "Overview",
+            "Logo alt",
+            "Logo caption",
+        )
+        assert logo.size_bytes == 58
+        assert logo.sha256 == "680446acfc6004b77c43ef40f9b0d861b958f0efc7b93b6f8055bbfd6813167a"
+        # the data is the verified raw payload; the hash matches it
+        assert len(logo.data) == logo.size_bytes
+        assert hashlib.sha256(logo.data).hexdigest() == logo.sha256
+        # the second placement is the same source re-placed: distinct
+        # provenance, one shared payload hash
+        repeat = result.images[1]
+        assert repeat.sha256 == logo.sha256
+        assert repeat.location == "word/document.xml#rId2"
+        assert result.images[2].sha256 == (
+            "c84f3e484e75fc45b96c59e6649cd7e49fa2200bdc9b6f9233fcb4d617b22f6d"
+        )
+
+    def test_document_images_cache_preflight_example(self, tmp_path: Path) -> None:
+        """docs/documents.md's metadata-only cache-preflight recipe:
+        ``include_bytes=False`` returns identical metadata with ``data=None``
+        and zero Python image bytes."""
+        import tors.documents
+
+        path = self._report_docx(tmp_path)
+        eager = tors.documents.document_images(path, include_bytes=True)
+        meta = tors.documents.document_images(path, include_bytes=False)
+        keys = [(image.sha256, image.size_bytes) for image in meta.images]
+        assert keys == [
+            (
+                "680446acfc6004b77c43ef40f9b0d861b958f0efc7b93b6f8055bbfd6813167a",
+                58,
+            ),
+            (
+                "680446acfc6004b77c43ef40f9b0d861b958f0efc7b93b6f8055bbfd6813167a",
+                58,
+            ),
+            (
+                "c84f3e484e75fc45b96c59e6649cd7e49fa2200bdc9b6f9233fcb4d617b22f6d",
+                58,
+            ),
+        ]
+        assert all(image.data is None for image in meta.images)
+        # identical metadata, counters, flags, and diagnostics
+        for eager_image, meta_image in zip(eager.images, meta.images, strict=True):
+            assert (
+                eager_image.media_type,
+                eager_image.format,
+                eager_image.width_px,
+                eager_image.height_px,
+                eager_image.dpi,
+                eager_image.size_bytes,
+                eager_image.sha256,
+                eager_image.source_path,
+                eager_image.location,
+            ) == (
+                meta_image.media_type,
+                meta_image.format,
+                meta_image.width_px,
+                meta_image.height_px,
+                meta_image.dpi,
+                meta_image.size_bytes,
+                meta_image.sha256,
+                meta_image.source_path,
+                meta_image.location,
+            )
+        assert (eager.entries_truncated, eager.bytes_truncated, eager.text_truncated) == (
+            meta.entries_truncated,
+            meta.bytes_truncated,
+            meta.text_truncated,
+        )
+        assert (eager.skipped_oversized, eager.unreadable_parts) == (
+            meta.skipped_oversized,
+            meta.unreadable_parts,
+        )
+
+    def test_document_images_completeness_check_example(self, tmp_path: Path) -> None:
+        """docs/documents.md's completeness-check snippet: the clean report's
+        literals, and the flags speaking under tightened budgets."""
+        import tors.documents
+
+        result = tors.documents.document_images(self._report_docx(tmp_path))
+        assert (
+            result.entries_truncated,
+            result.bytes_truncated,
+            result.text_truncated,
+        ) == (False, False, False)
+        assert (result.skipped_oversized, result.unreadable_parts) == (0, [])
+
+        # the documented degradation: a per-placement ceiling skips placements
+        # whose unique source exceeds it; the unique-source total budget stops
+        # extraction
+        skipped = tors.documents.document_images(self._report_docx(tmp_path), max_image_bytes=32)
+        assert (len(skipped.images), skipped.skipped_oversized) == (0, 3)
+        assert (
+            skipped.entries_truncated,
+            skipped.bytes_truncated,
+            skipped.text_truncated,
+        ) == (False, False, False)
+        budget_stopped = tors.documents.document_images(
+            self._report_docx(tmp_path), max_total_bytes=50
+        )
+        assert budget_stopped.images == []
+        assert (budget_stopped.bytes_truncated, budget_stopped.entries_truncated) == (
+            True,
+            True,
+        )
+
+    def test_document_images_pdf_refusal_names_page_images(self) -> None:
+        """The documented fail-closed PDF refusal: the message names
+        ``page_images``, raised before any whole-file read."""
+        import tors.documents
+
+        with pytest.raises(ValueError) as exc:
+            tors.documents.document_images(data=generate_pdf_link())
+        assert str(exc.value) == (
+            "document_images cannot serve pdf: PDF images are served by "
+            "page_images (page-indexed, positioned image handles with bytes "
+            "under its decode option); use page_images for PDF documents"
+        )
+
+    def test_document_images_async_usage_example(self, tmp_path: Path) -> None:
+        """The async usage docs/api.md states: ``await
+        tors.documents.aio.document_images(...)`` returns the same report as
+        the sync spelling."""
+        import tors.documents
+        import tors.documents.aio
+
+        path = self._report_docx(tmp_path)
+        sync_result = tors.documents.document_images(path)
+
+        async def run() -> None:
+            assert await tors.documents.aio.document_images(path) == sync_result
+
+        asyncio.run(run())
 
 
 class TestPageFurnitureExamples:
