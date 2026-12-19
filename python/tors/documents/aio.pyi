@@ -29,6 +29,7 @@ from typing import Literal
 
 from tors.documents import (
     Backend,
+    DocumentImagesResult,
     DocumentStructure,
     Format,
     HtmlExtractResult,
@@ -238,6 +239,17 @@ async def page_text_chars(
     pages: int | list[int] | tuple[int, int] | None = ...,
     max_bytes: int | None = ...,
 ) -> list[PageCharsData]: ...
+async def document_images(
+    path: str | os.PathLike[str] | None = ...,
+    *,
+    data: bytes | None = ...,
+    format: Format | str | None = ...,
+    include_bytes: bool = ...,
+    max_bytes: int | None = ...,
+    max_images: int | None = ...,
+    max_image_bytes: int | None = ...,
+    max_total_bytes: int | None = ...,
+) -> DocumentImagesResult: ...
 async def document_structure(
     path: str | os.PathLike[str] | None = ...,
     data: bytes | None = ...,

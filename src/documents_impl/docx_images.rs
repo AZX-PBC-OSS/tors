@@ -14,7 +14,9 @@ use crate::zip_audit::ZipPart;
 
 use super::DocumentError;
 use super::images::{ImageLimits, ImagePlacement, ImagesCollector, normalize_text_value};
-use super::ooxml_images::{OoxmlPackage, admit_ooxml_placement, attributes, imagedata_attributes};
+use super::ooxml_images::{
+    AlternateContentTracker, OoxmlPackage, admit_ooxml_placement, attributes, imagedata_attributes,
+};
 use super::opc::{
     OpcContentTypes, OpcIndex, OpcRels, PLACEMENT_XML_CAP, PackageReader, PartSource,
     load_content_types, load_rels, resolve_office_document,
@@ -48,6 +50,7 @@ pub(super) fn extract_docx_package<S: PartSource>(
         main_part,
         reader,
         collector: ImagesCollector::new(*limits),
+        alternate_content: AlternateContentTracker::default(),
         paragraphs: Vec::new(),
         drawings: Vec::new(),
         ppr_depth: None,
@@ -109,6 +112,7 @@ struct DocxExtractor<'p, 'n, S: PartSource> {
     main_part: String,
     reader: PackageReader<S>,
     collector: ImagesCollector,
+    alternate_content: AlternateContentTracker,
     paragraphs: Vec<ParagraphState>,
     drawings: Vec<DrawingAlt>,
     ppr_depth: Option<usize>,
@@ -149,14 +153,17 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
             let depth = checked.depth();
             match event {
                 XmlEvent::Text(text) => {
-                    if self.text_depth > 0
+                    if !self.alternate_content.skip_content()
+                        && self.text_depth > 0
                         && let Some(paragraph) = self.paragraphs.last_mut()
                     {
                         paragraph.text.push_str(&text);
                     }
                 }
                 XmlEvent::End(end) => {
-                    if end.ns == OoxmlNs::Word {
+                    if end.ns == OoxmlNs::MarkupCompatibility {
+                        self.alternate_content.end(end.local());
+                    } else if !self.alternate_content.skip_content() && end.ns == OoxmlNs::Word {
                         match end.local() {
                             "t" => self.text_depth = self.text_depth.saturating_sub(1),
                             "pPr" => {
@@ -236,7 +243,18 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
             self.body_seen = true;
         }
 
+        if ns == OoxmlNs::MarkupCompatibility {
+            self.alternate_content.start(local, empty);
+            return Ok(false);
+        }
+        if self.alternate_content.skip_content() {
+            return Ok(false);
+        }
+
         if ns == OoxmlNs::Word {
+            if matches!(local, "drawing" | "pict") {
+                self.alternate_content.note_shape();
+            }
             if local == "pPr" {
                 if !empty {
                     self.ppr_depth = Some(depth);

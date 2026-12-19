@@ -18,6 +18,70 @@ use super::opc::{
     is_audio_or_video_relationship_type, is_image_relationship_type,
 };
 
+/// Streaming markup-compatibility branch selection. Each AlternateContent
+/// block is one visual shape: the first Choice with a recognized shape wins,
+/// and Fallback is read only when no Choice yields one. Recognized shapes are
+/// reported by the format walkers through [`Self::note_shape`].
+#[derive(Default)]
+pub(super) struct AlternateContentTracker {
+    stack: Vec<AlternateContent>,
+}
+
+#[derive(Default)]
+struct AlternateContent {
+    choice_has_shape: bool,
+    branch_suppressed: bool,
+}
+
+impl AlternateContentTracker {
+    pub(super) fn start(&mut self, local: &str, empty: bool) {
+        match local {
+            "AlternateContent" => {
+                if !empty {
+                    self.stack.push(AlternateContent::default());
+                }
+            }
+            "Choice" | "Fallback" => {
+                if let Some(current) = self.stack.last_mut() {
+                    current.branch_suppressed = current.choice_has_shape;
+                    if empty {
+                        current.branch_suppressed = false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn end(&mut self, local: &str) {
+        match local {
+            "AlternateContent" => {
+                self.stack.pop();
+            }
+            "Choice" | "Fallback" => {
+                if let Some(current) = self.stack.last_mut() {
+                    current.branch_suppressed = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn skip_content(&self) -> bool {
+        self.stack
+            .iter()
+            .any(|alternate| alternate.branch_suppressed)
+    }
+
+    pub(super) fn note_shape(&mut self) {
+        for alternate in &mut self.stack {
+            if !alternate.branch_suppressed {
+                alternate.choice_has_shape = true;
+            }
+        }
+    }
+}
+
 /// The selected package metadata and one `.rels` map a walker resolves image
 /// relationship ids through.
 pub(super) struct OoxmlPackage<'a, 'n> {

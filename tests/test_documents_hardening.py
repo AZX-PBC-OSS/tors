@@ -44,6 +44,7 @@ from typing import Any
 
 import pytest
 from tors_documents import (
+    document_images,
     document_structure,
     has_macros,
     html_extract,
@@ -179,6 +180,7 @@ class TestNonRegularPathsAreTypedRefusals:
             page_geometry,
             page_layout,
             page_tables,
+            document_images,
             document_structure,
             pdf_classify,
             pdf_extract,
@@ -284,9 +286,11 @@ for label, call in (
             to_markdown,
             pdf_page_count,
             has_macros,
+            document_images,
             lambda p: sniff(path=p),
             lambda p: asyncio.run(payload_aio.has_macros(p)),
             lambda p: asyncio.run(payload_aio.sniff(path=p)),
+            lambda p: asyncio.run(payload_aio.document_images(p)),
         )
         for call in calls:
             with pytest.raises(OSError) as dir_exc:
@@ -426,6 +430,93 @@ finally:
             )
 
 
+class TestDocumentImagesPreOpenRefusals:
+    """``document_images`` shares the regular-file and path gates: a FIFO is
+    refused before open(2), a directory keeps its pinned OSError, a missing
+    path keeps FileNotFoundError, and NUL/lone-surrogate paths refuse as
+    ValueErrors naming ``path`` before any filesystem access."""
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
+    def test_fifo_is_refused_before_open(self, tmp_path: Path) -> None:
+        fifo = tmp_path / "feed.docx"
+        os.mkfifo(fifo)
+        code = r"""
+import asyncio, sys
+from tors_documents import aio as payload_aio, document_images
+for label, call in (
+    ("sync", lambda: document_images(sys.argv[1])),
+    ("aio", lambda: asyncio.run(payload_aio.document_images(sys.argv[1]))),
+):
+    try:
+        call()
+        print(f"{label}:ANSWERED")
+    except BaseException as exc:
+        print(f"{label}:{type(exc).__name__}: {exc}")
+"""
+        report = _run_or_fail(code, str(fifo), timeout=20)
+        assert "sync:ValueError: path must name a regular file" in report, report
+        assert "aio:ValueError: path must name a regular file" in report, report
+        assert report.count("FIFO") == 2, report
+
+    @pytest.mark.parametrize(
+        ("label", "path_value", "exception", "needle"),
+        [
+            ("nul", "feed\x00name.docx", ValueError, "null"),
+            ("surrogate", "\ud800", ValueError, "lone surrogates"),
+        ],
+    )
+    def test_invalid_path_is_refused_before_open(
+        self,
+        label: str,
+        path_value: str,
+        exception: type[BaseException],
+        needle: str,
+    ) -> None:
+        from tors_documents import aio as payload_aio
+
+        with pytest.raises(exception, match=needle) as raised:
+            document_images(path_value)
+        assert "path" in str(raised.value), label
+        with pytest.raises(exception, match=needle) as raised:
+            asyncio.run(payload_aio.document_images(path_value))
+        assert "path" in str(raised.value), label
+
+    def test_directory_and_missing_path_keep_pinned_errors(self, tmp_path: Path) -> None:
+        from tors_documents import aio as payload_aio
+
+        for call in (
+            document_images,
+            lambda p: asyncio.run(payload_aio.document_images(p)),
+        ):
+            with pytest.raises(OSError) as dir_exc:
+                call(str(tmp_path))
+            if sys.platform == "linux":
+                assert isinstance(dir_exc.value, IsADirectoryError)
+            with pytest.raises(FileNotFoundError):
+                call(str(tmp_path / "nope.docx"))
+
+    @pytest.mark.parametrize(
+        ("kwargs", "exception", "needle"),
+        [
+            ({"include_bytes": "yes"}, TypeError, "include_bytes"),
+            ({"max_bytes": 0}, ValueError, "max_bytes"),
+            ({"max_images": 0}, ValueError, "max_images"),
+            ({"max_image_bytes": -1}, ValueError, "max_image_bytes"),
+            ({"max_total_bytes": True}, TypeError, "max_total_bytes"),
+        ],
+    )
+    def test_argument_validation_precedes_filesystem_access(
+        self,
+        tmp_path: Path,
+        kwargs: dict[str, Any],
+        exception: type[BaseException],
+        needle: str,
+    ) -> None:
+        missing = str(tmp_path / "missing.docx")
+        with pytest.raises(exception, match=needle):
+            document_images(missing, **kwargs)
+
+
 # --- the data= refusal carries the type, never the content ------------------
 
 
@@ -470,6 +561,7 @@ class TestDataRefusalNamesTheTypeOnly:
             html_title,
             html_extract,
             html_links,
+            document_images,
         ],
         ids=[
             "to_markdown",
@@ -483,6 +575,7 @@ class TestDataRefusalNamesTheTypeOnly:
             "html_title",
             "html_extract",
             "html_links",
+            "document_images",
         ],
     )
     @pytest.mark.parametrize(
@@ -524,6 +617,7 @@ class TestNulInPathIsAValueError:
             page_geometry,
             page_layout,
             page_tables,
+            document_images,
             document_structure,
             pdf_page_count,
             pdf_classify,
@@ -566,6 +660,7 @@ class TestPathCoercionNamesTheArgument:
             page_geometry,
             page_layout,
             page_tables,
+            document_images,
             document_structure,
             pdf_classify,
             pdf_extract,

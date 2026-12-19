@@ -574,6 +574,79 @@ fn pptx_accepts_all_presentation_family_spellings() {
 }
 
 #[test]
+fn pptx_alternate_content_emits_one_rendering_per_picture() {
+    let alternate = |choice: &str, fallback: &str| {
+        format!(
+            "<mc:AlternateContent \
+             xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">\
+             <mc:Choice Requires=\"a\">{choice}</mc:Choice>\
+             <mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"
+        )
+    };
+    let slide = slide_xml(
+        Some("Alternates"),
+        &format!(
+            "{}{}",
+            alternate(
+                &picture_xml("rIdModern", ""),
+                &picture_xml("rIdModernFallback", "")
+            ),
+            alternate(
+                "<future:rendering xmlns:future=\"urn:future\"/>",
+                &picture_xml("rIdLegacy", "")
+            )
+        ),
+    );
+    let image = png(2, 2);
+    let deck = pptx_package(
+        &presentation_xml(&["rIdSlide1"]),
+        &[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")],
+        &[("ppt/slides/slide1.xml", &slide)],
+        &[(
+            "ppt/slides/_rels/slide1.xml.rels",
+            &[
+                ("rIdModern", PPTX_IMAGE_REL, "../media/shared.png"),
+                ("rIdModernFallback", PPTX_IMAGE_REL, "../media/shared.png"),
+                ("rIdLegacy", PPTX_IMAGE_REL, "../media/shared.png"),
+            ],
+        )],
+        &[("ppt/media/shared.png", 0, &image)],
+    );
+    let options = DocumentImagesOptions::default();
+
+    for (label, result) in [
+        (
+            "bytes",
+            document_images(&deck, Some("alternate.pptx"), None, &options),
+        ),
+        (
+            "reader",
+            document_images_reader(
+                &mut std::io::Cursor::new(&deck),
+                deck.len() as u64,
+                Some("alternate.pptx"),
+                None,
+                &options,
+            ),
+        ),
+    ] {
+        let result = result.unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(
+            result
+                .images
+                .iter()
+                .map(|image| image.location.as_deref())
+                .collect::<Vec<_>>(),
+            vec![
+                Some("ppt/slides/slide1.xml#rIdModern"),
+                Some("ppt/slides/slide1.xml#rIdLegacy")
+            ],
+            "{label}: each AlternateContent block is one visual placement"
+        );
+    }
+}
+
+#[test]
 fn pptx_title_preserves_run_whitespace() {
     let title = title_shape(
         "title",

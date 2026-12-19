@@ -11,7 +11,9 @@ use crate::zip_audit::ZipPart;
 
 use super::DocumentError;
 use super::images::{ImageLimits, ImagePlacement, ImagesCollector, normalize_text_value};
-use super::ooxml_images::{OoxmlPackage, admit_ooxml_placement, attributes, prefixed_attribute};
+use super::ooxml_images::{
+    AlternateContentTracker, OoxmlPackage, admit_ooxml_placement, attributes, prefixed_attribute,
+};
 use super::opc::{
     OpcContentTypes, OpcIndex, OpcRels, PLACEMENT_XML_CAP, PackageReader, PartSource,
     is_drawing_relationship_type, is_worksheet_relationship_type, load_content_types, load_rels,
@@ -242,6 +244,7 @@ struct DrawingWalker<'a, 'n, S: PartSource> {
     reader: &'a mut PackageReader<S>,
     collector: &'a mut ImagesCollector,
     alt_scopes: Vec<AltScope>,
+    alternate_content: AlternateContentTracker,
     anchor: Option<AnchorState>,
     root_seen: bool,
 }
@@ -257,6 +260,7 @@ impl<'a, 'n, S: PartSource> DrawingWalker<'a, 'n, S> {
             reader,
             collector,
             alt_scopes: Vec::new(),
+            alternate_content: AlternateContentTracker::default(),
             anchor: None,
             root_seen: false,
         }
@@ -273,18 +277,31 @@ impl<'a, 'n, S: PartSource> DrawingWalker<'a, 'n, S> {
                 XmlEvent::Start(element) => {
                     let (ns, local) = (element.ns, element.local());
                     self.check_root(ns, local)?;
-                    self.handle_element(ns, local, &element.start, depth, false)?;
+                    if ns == OoxmlNs::MarkupCompatibility {
+                        self.alternate_content.start(local, false);
+                    } else if !self.alternate_content.skip_content() {
+                        self.handle_element(ns, local, &element.start, depth, false)?;
+                    }
                 }
                 XmlEvent::Empty(element) => {
                     let (ns, local) = (element.ns, element.local());
                     self.check_root(ns, local)?;
-                    self.handle_element(ns, local, &element.start, depth + 1, true)?;
+                    if ns == OoxmlNs::MarkupCompatibility {
+                        self.alternate_content.start(local, true);
+                    } else if !self.alternate_content.skip_content() {
+                        self.handle_element(ns, local, &element.start, depth + 1, true)?;
+                    }
                 }
                 XmlEvent::End(element) => {
-                    self.handle_end(element.ns, element.local(), depth);
+                    if element.ns == OoxmlNs::MarkupCompatibility {
+                        self.alternate_content.end(element.local());
+                    } else if !self.alternate_content.skip_content() {
+                        self.handle_end(element.ns, element.local(), depth);
+                    }
                 }
                 XmlEvent::Text(text) => {
-                    if let Some(anchor) = self.anchor.as_mut()
+                    if !self.alternate_content.skip_content()
+                        && let Some(anchor) = self.anchor.as_mut()
                         && anchor.coord_field.is_some()
                     {
                         anchor.coord_buf.push_str(&text);
@@ -319,6 +336,9 @@ impl<'a, 'n, S: PartSource> DrawingWalker<'a, 'n, S> {
         depth: usize,
         empty: bool,
     ) -> Result<(), DocumentError> {
+        if matches!((ns, local), (OoxmlNs::SpreadsheetDrawing, "pic" | "sp")) {
+            self.alternate_content.note_shape();
+        }
         match (ns, local) {
             (OoxmlNs::SpreadsheetDrawing, "oneCellAnchor" | "twoCellAnchor" | "absoluteAnchor")
                 if !empty =>

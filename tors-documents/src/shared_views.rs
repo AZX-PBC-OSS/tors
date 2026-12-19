@@ -992,6 +992,80 @@ impl From<documents_impl::StructurePayload> for SharedStructurePayload {
     }
 }
 
+/// One `document_images` placement: [`documents_impl::DocumentImage`] with its
+/// metadata strings shared and its bytes the core's own `Arc<[u8]>` handle, so
+/// duplicate placements of one source share a single payload allocation while
+/// every leaf stays independently droppable.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedDocumentImage {
+    pub(crate) index: usize,
+    pub(crate) media_type: Arc<str>,
+    pub(crate) format: Option<&'static str>,
+    pub(crate) width_px: Option<u32>,
+    pub(crate) height_px: Option<u32>,
+    pub(crate) dpi: Option<u32>,
+    pub(crate) size_bytes: usize,
+    pub(crate) sha256: Arc<str>,
+    pub(crate) source_path: Option<Arc<str>>,
+    pub(crate) location: Option<Arc<str>>,
+    pub(crate) section: usize,
+    pub(crate) section_label: Option<Arc<str>>,
+    pub(crate) heading: Option<Arc<str>>,
+    pub(crate) alt_text: Option<Arc<str>>,
+    pub(crate) caption: Option<Arc<str>>,
+    pub(crate) data: Option<Arc<[u8]>>,
+}
+
+impl From<documents_impl::DocumentImage> for SharedDocumentImage {
+    fn from(image: documents_impl::DocumentImage) -> Self {
+        Self {
+            index: image.index,
+            media_type: Arc::from(image.media_type),
+            format: image.format,
+            width_px: image.width_px,
+            height_px: image.height_px,
+            dpi: image.dpi,
+            size_bytes: image.size_bytes,
+            sha256: Arc::from(image.sha256),
+            source_path: image.source_path.map(Arc::<str>::from),
+            location: image.location.map(Arc::<str>::from),
+            section: image.section,
+            section_label: image.section_label.map(Arc::<str>::from),
+            heading: image.heading.map(Arc::<str>::from),
+            alt_text: image.alt_text.map(Arc::<str>::from),
+            caption: image.caption.map(Arc::<str>::from),
+            data: image.data,
+        }
+    }
+}
+
+/// The `document_images` report: [`documents_impl::DocumentImagesResult`] with
+/// its placements and diagnostics shared element-wise.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedDocumentImagesResult {
+    pub(crate) format: &'static str,
+    pub(crate) images: Arc<[Arc<SharedDocumentImage>]>,
+    pub(crate) entries_truncated: bool,
+    pub(crate) bytes_truncated: bool,
+    pub(crate) text_truncated: bool,
+    pub(crate) skipped_oversized: usize,
+    pub(crate) unreadable_parts: Arc<[Arc<str>]>,
+}
+
+impl From<documents_impl::DocumentImagesResult> for SharedDocumentImagesResult {
+    fn from(result: documents_impl::DocumentImagesResult) -> Self {
+        Self {
+            format: result.format,
+            images: shared_leaves(result.images.into_iter().map(SharedDocumentImage::from)),
+            entries_truncated: result.entries_truncated,
+            bytes_truncated: result.bytes_truncated,
+            text_truncated: result.text_truncated,
+            skipped_oversized: result.skipped_oversized,
+            unreadable_parts: shared_strs(result.unreadable_parts),
+        }
+    }
+}
+
 // Standalone `tors-documents` unit tests must remain GIL-free: this crate
 // builds with `pyo3/extension-module` and does not link `libpython`.
 #[cfg(test)]
@@ -2383,6 +2457,116 @@ mod tests {
         assert_eq!(cue.speaker(), Some("Alice"));
         drop(cue);
         assert_dropped("the retained VTT cue", &kept_cue);
+    }
+
+    fn document_images_result() -> documents_impl::DocumentImagesResult {
+        let data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let html = format!(
+            "<h1>Intro</h1><img src=\"{data_url}\" alt=\"logo\"><img src=\"{data_url}\" alt=\"again\">"
+        );
+        documents_impl::document_images(
+            html.as_bytes(),
+            None,
+            Some("html"),
+            &documents_impl::DocumentImagesOptions::default(),
+        )
+        .expect("the embedded-PNG fixture parses")
+    }
+
+    #[test]
+    fn document_image_leaf_releases_parent_and_siblings() {
+        let shared = Arc::new(SharedDocumentImagesResult::from(document_images_result()));
+        assert_eq!(shared.images.len(), 2);
+        let parent = Arc::downgrade(&shared);
+        let sibling = Arc::downgrade(&shared.images[1]);
+        let result = crate::DocumentImagesResult { inner: shared };
+        let leaf = crate::DocumentImage {
+            inner: Arc::clone(&result.inner.images[0]),
+        };
+
+        drop(result);
+
+        assert_dropped("the document_images report", &parent);
+        assert_dropped("the sibling document image", &sibling);
+        assert_eq!(leaf.inner.media_type.as_ref(), "image/png");
+        assert_eq!(leaf.inner.format, Some("png"));
+        assert_eq!(leaf.inner.alt_text.as_deref(), Some("logo"));
+    }
+
+    #[test]
+    fn document_image_duplicate_placements_share_one_payload() {
+        let core = document_images_result();
+        let first = core.images[0]
+            .data
+            .as_ref()
+            .expect("include_bytes defaults true");
+        let second = core.images[1]
+            .data
+            .as_ref()
+            .expect("include_bytes defaults true");
+        assert!(Arc::ptr_eq(first, second));
+
+        let shared = SharedDocumentImagesResult::from(core);
+        let first = shared.images[0]
+            .data
+            .as_ref()
+            .expect("include_bytes defaults true");
+        let second = shared.images[1]
+            .data
+            .as_ref()
+            .expect("include_bytes defaults true");
+        assert!(
+            Arc::ptr_eq(first, second),
+            "duplicate placements must keep sharing one Arc<[u8]> payload"
+        );
+    }
+
+    #[test]
+    fn document_images_views_project_every_field_for_equality() {
+        let result = document_images_result();
+        assert_field_mutations_break_equality::<_, SharedDocumentImage>(
+            "DocumentImage",
+            result.images[0].clone(),
+            vec![
+                ("index", |i| i.index = 7),
+                ("media_type", |i| i.media_type = "image/gif".to_string()),
+                ("format", |i| i.format = None),
+                ("width_px", |i| i.width_px = Some(9)),
+                ("height_px", |i| i.height_px = Some(9)),
+                ("dpi", |i| i.dpi = Some(300)),
+                ("size_bytes", |i| i.size_bytes += 1),
+                ("sha256", |i| i.sha256 = "0".repeat(64)),
+                ("source_path", |i| {
+                    i.source_path = Some("word/media/image1.png".to_string())
+                }),
+                ("location", |i| {
+                    i.location = Some("word/document.xml#rId9".to_string())
+                }),
+                ("section", |i| i.section += 1),
+                ("section_label", |i| {
+                    i.section_label = Some("Slide 1".to_string())
+                }),
+                ("heading", |i| i.heading = Some("Other heading".to_string())),
+                ("alt_text", |i| i.alt_text = Some("other".to_string())),
+                ("caption", |i| i.caption = Some("cap".to_string())),
+                ("data", |i| i.data = Some(Arc::from(&b"changed"[..]))),
+            ],
+        );
+        assert_field_mutations_break_equality::<_, SharedDocumentImagesResult>(
+            "DocumentImagesResult",
+            result,
+            vec![
+                ("format", |r| r.format = "docx"),
+                ("images", |r| r.images.clear()),
+                ("entries_truncated", |r| r.entries_truncated = true),
+                ("bytes_truncated", |r| r.bytes_truncated = true),
+                ("text_truncated", |r| r.text_truncated = true),
+                ("skipped_oversized", |r| r.skipped_oversized += 1),
+                ("unreadable_parts", |r| {
+                    r.unreadable_parts.push("part: unreadable".to_string())
+                }),
+            ],
+        );
     }
 
     #[test]
