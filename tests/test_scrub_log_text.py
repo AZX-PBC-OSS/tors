@@ -7139,6 +7139,258 @@ class TestReprEscapedContainers:
         assert scrub_log_text(masked, LOG_RULES_ALL) == masked
         self._assert_shape_sibling(masked, shape, "msg")
 
+    @pytest.mark.parametrize("shape", ["raw", "raw_array"])
+    @pytest.mark.parametrize(
+        ("value", "expected_value"),
+        [
+            (
+                'access_token="a", "sibling": "safe", "c": "raw-secret"',
+                'access_token="***"',
+            ),
+            ('access_token="a" raw-secret', 'access_token="***'),
+            ('access_token="a"}raw-secret', 'access_token="***'),
+            ('access_token="a"]raw-secret', 'access_token="***'),
+            ('access_token="a")raw-secret', 'access_token="***'),
+            (
+                'access_token="a", status=200, c="raw-secret"',
+                'access_token="***"',
+            ),
+            (
+                'access_token="a" status=200 raw-secret',
+                'access_token="***',
+            ),
+            (
+                'access_token="a" status=200',
+                'access_token="***" status=200',
+            ),
+            (
+                'access_token="a"} status=200',
+                'access_token="***"} status=200',
+            ),
+            (
+                'access_token="a"}]} status=200',
+                'access_token="***"}]} status=200',
+            ),
+            (
+                'access_token="a", status=200',
+                'access_token="***", status=200',
+            ),
+        ],
+    )
+    def test_raw_embedded_oauth_values_distinguish_content_from_clean_suffixes(
+        self, shape: str, value: str, expected_value: str
+    ) -> None:
+        text = self._serialize(value, shape)
+        expected = self._serialize(expected_value, shape)
+
+        masked = scrub_log_text(text, OAUTH)
+
+        assert masked == expected
+        assert reference_scrub_log_text(text, OAUTH) == expected
+        assert "raw-secret" not in masked
+        assert scrub_log_text(masked, OAUTH) == masked
+        redactor = CompiledRedactor([Rule.builtin("oauth", "log:oauth_tokens")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub_report(text)["text"] == expected
+        assert redactor.scrub(expected) == expected
+        self._assert_shape_sibling(masked, shape)
+
+    @pytest.mark.parametrize("shape", ["raw", "raw_array"])
+    @pytest.mark.parametrize(
+        "suffix",
+        [
+            "}raw-secret",
+            "]raw-secret",
+            ")raw-secret",
+            ">raw-secret",
+            "|raw-secret",
+            "/raw-secret",
+            ":raw-secret",
+            "=raw-secret",
+            ",raw-secret",
+            ";raw-secret",
+            "&raw-secret",
+            " raw-secret",
+            "\traw-secret",
+            "\\raw-secret",
+            "'raw-secret",
+            '"raw-secret',
+            "{raw-secret",
+            "[raw-secret",
+        ],
+    )
+    def test_raw_embedded_oauth_value_masks_every_dirty_post_quote_suffix(
+        self, shape: str, suffix: str
+    ) -> None:
+        text = self._serialize(f'access_token="a"{suffix}', shape)
+
+        masked = scrub_log_text(text, OAUTH)
+
+        assert "raw-secret" not in masked
+        assert reference_scrub_log_text(text, OAUTH) == masked
+        assert scrub_log_text(masked, OAUTH) == masked
+        redactor = CompiledRedactor([Rule.builtin("oauth", "log:oauth_tokens")])
+        assert redactor.scrub(text) == masked
+        assert redactor.scrub(masked) == masked
+        self._assert_shape_sibling(masked, shape)
+
+    @pytest.mark.parametrize("depth", [1, 2], ids=["json", "double-encoded-json"])
+    @pytest.mark.parametrize(
+        ("value", "expected_value"),
+        [
+            ('access_token="a" raw-secret', 'access_token="***'),
+            ('access_token="a" raw-secret\\', 'access_token="***'),
+            ('access_token="a" raw-secret\\\\', 'access_token="***'),
+            ('access_token="a"}raw-secret', 'access_token="***'),
+            ('access_token="a" status=200', 'access_token="***" status=200'),
+        ],
+    )
+    def test_top_level_json_string_survives_oauth_suffixes(
+        self, depth: int, value: str, expected_value: str
+    ) -> None:
+        text = value
+        expected = expected_value
+        for _ in range(depth):
+            text = json.dumps(text)
+            expected = json.dumps(expected)
+
+        masked = scrub_log_text(text, OAUTH)
+
+        assert masked == expected
+        decoded = masked
+        for _ in range(depth):
+            decoded = json.loads(decoded)
+        assert decoded == expected_value
+        assert reference_scrub_log_text(text, OAUTH) == expected
+        assert scrub_log_text(masked, OAUTH) == masked
+        redactor = CompiledRedactor([Rule.builtin("oauth", "log:oauth_tokens")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(expected) == expected
+
+    @pytest.mark.parametrize("closer", ["}", "]", ")"])
+    def test_unwrapped_escaped_oauth_value_masks_glued_structural_suffix(
+        self, closer: str
+    ) -> None:
+        text = f'access_token=\\"a\\"{closer}raw-secret'
+        expected = 'access_token=\\"***'
+
+        assert scrub_log_text(text, OAUTH) == expected
+        assert reference_scrub_log_text(text, OAUTH) == expected
+        redactor = CompiledRedactor([Rule.builtin("oauth", "log:oauth_tokens")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(expected) == expected
+        assert redactor.scrub_folded(
+            f"\u200b{text}", mode="nfkc_default_ignorable"
+        ) == f"\u200b{expected}"
+
+        outer_text = f'x-api-key: {text}'
+        outer_rules = API_KEY + OAUTH
+        assert scrub_log_text(outer_text, outer_rules) == "x-api-key: ***"
+        assert reference_scrub_log_text(outer_text, outer_rules) == "x-api-key: ***"
+        outer_redactor = CompiledRedactor(
+            [
+                Rule.builtin("api_key", "log:api_key_headers"),
+                Rule.builtin("oauth", "log:oauth_tokens"),
+            ]
+        )
+        assert outer_redactor.scrub_folded(
+            f"\u200b{outer_text}", mode="nfkc_default_ignorable"
+        ) == "\u200bx-api-key: ***"
+
+    @pytest.mark.parametrize("shape", ["raw", "raw_array"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            'x-api-key: access_token="a", status=200, c="raw-secret"',
+            'x-api-key: access_token="a", "sibling": "safe", "c": "raw-secret"',
+            'x-api-key: access_token="a" raw-secret',
+            'x-api-key: access_token="a"}raw-secret',
+            'x-api-key: access_token="a"]raw-secret',
+            'x-api-key: access_token="a")raw-secret',
+        ],
+    )
+    def test_raw_embedded_dirty_oauth_handoff_fails_closed(
+        self, shape: str, value: str
+    ) -> None:
+        text = self._serialize(value, shape)
+        expected = self._serialize("x-api-key: ***", shape)
+        rules = API_KEY + OAUTH
+
+        masked = scrub_log_text(text, rules)
+
+        assert masked == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert "raw-secret" not in masked
+        assert scrub_log_text(masked, rules) == masked
+        redactor = CompiledRedactor(
+            [
+                Rule.builtin("api_key", "log:api_key_headers"),
+                Rule.builtin("oauth", "log:oauth_tokens"),
+            ]
+        )
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(expected) == expected
+        self._assert_shape_sibling(masked, shape)
+
+    def test_escaped_oauth_value_preserves_following_quoted_record(self) -> None:
+        text = r'\"access_token\": \"x\\\\y\" \"next\": \"safe\"'
+        expected = r'\"access_token\": \"***\" \"next\": \"safe\"'
+
+        assert scrub_log_text(text, OAUTH) == expected
+        assert reference_scrub_log_text(text, OAUTH) == expected
+        redactor = CompiledRedactor([Rule.builtin("oauth", "log:oauth_tokens")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(expected) == expected
+
+    @pytest.mark.parametrize("shape", ["raw", "repr", "repr_solo", "raw_array"])
+    @pytest.mark.parametrize(
+        ("rules", "value", "expected_value"),
+        [
+            (
+                AUTH_STRICT,
+                'Authorization: CustomScheme token="raw-secret", "fake": "tail-secret',
+                "Authorization: ***",
+            ),
+            (
+                AUTH_EXTENDED,
+                'Authorization: Digest username="alice", '
+                'response="raw-secret\\", "fake": "tail-secret',
+                "Authorization: Digest ***",
+            ),
+            (
+                API_KEY,
+                'x-api-key: "raw-secret", status=200, "fake": "tail-secret',
+                "x-api-key: ***",
+            ),
+            (
+                COOKIE,
+                'Cookie: sid="raw-secret"; status=200; auth="tail-secret',
+                "Cookie: ***",
+            ),
+            (
+                OAUTH,
+                'access_token="raw-secret", "fake": "tail-secret',
+                "access_token=***",
+            ),
+        ],
+    )
+    def test_unterminated_values_with_sibling_shaped_content_fail_closed(
+        self, shape: str, rules: list[str], value: str, expected_value: str
+    ) -> None:
+        text = self._serialize(value, shape)
+        expected = self._serialize(expected_value, shape)
+        if shape in ("raw", "raw_array") and rules == OAUTH:
+            expected = self._serialize('access_token="***', shape)
+
+        masked = scrub_log_text(text, rules)
+
+        assert masked == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert "raw-secret" not in masked
+        assert "tail-secret" not in masked
+        assert scrub_log_text(masked, rules) == masked
+        self._assert_shape_sibling(masked, shape)
+
     @pytest.mark.parametrize(
         ("text", "expected"),
         [
@@ -7574,7 +7826,7 @@ class TestPresignedUrlSigs:
         ):
             assert scrub_log_text(text, PRESIGNED) is text, text
             assert "***~" not in scrub_log_text(text, PRESIGNED), text
-        # A glued suffix is not a token, so the probe does not fire and the
+        # A glued suffix is not a token, so the candidate does not match and the
         # value falls through to the signature class, which stops at the `~`
         # (the class's own documented boundary; `~` is not a URL signature
         # byte). The `AKIA` head is masked and the digest tail stays.

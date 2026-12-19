@@ -1620,6 +1620,23 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             label=label,
         )
 
+    @pytest.mark.timing
+    def test_a_structural_closer_run_lookahead_stays_linear(self) -> None:
+        """A saved escaped-OAuth closer followed by N structural closers and a
+        clean logfmt suffix (N -> 2N -> 4N). The suffix classifier must consume
+        the whole run once instead of reclassifying it at every bracket."""
+        _assert_exact_then_linear_steps(
+            lambda count: '{"hdr": "access_token=\\"a\\"'
+            + "}" * count
+            + ' status=200"}',
+            lambda count: '{"hdr": "access_token=\\"***\\"'
+            + "}" * count
+            + ' status=200"}',
+            ["oauth_tokens"],
+            small=100_000,
+            label="the structural-closer lookahead flood pin",
+        )
+
 
 # --- repair_json: deep + wide schemas ----------------------------------------------
 

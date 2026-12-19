@@ -2727,6 +2727,96 @@ fn repr_escaped_frames_mask_across_sibling_lanes_and_preserve_siblings() {
             r#"access_token=***""#,
             &["raw-secret"],
         ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", \"sibling\": \"safe\", \"c\": \"raw-secret\"", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\"", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", status=200, c=\"raw-secret\"", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\"", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\"}raw-secret", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\"]raw-secret", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\")raw-secret", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["api_key_headers","oauth_tokens"]"#,
+            r#"{"hdr": "x-api-key: access_token=\"a\", status=200, c=\"raw-secret\"", "next": "safe"}"#,
+            r#"{"hdr": "x-api-key: ***", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["api_key_headers","oauth_tokens"]"#,
+            r#"{"hdr": "x-api-key: access_token=\"a\"}raw-secret", "next": "safe"}"#,
+            r#"{"hdr": "x-api-key: ***", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["api_key_headers","oauth_tokens"]"#,
+            r#"{"hdr": "x-api-key: access_token=\"a\"]raw-secret", "next": "safe"}"#,
+            r#"{"hdr": "x-api-key: ***", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["api_key_headers","oauth_tokens"]"#,
+            r#"{"hdr": "x-api-key: access_token=\"a\")raw-secret", "next": "safe"}"#,
+            r#"{"hdr": "x-api-key: ***", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"raw-secret\", \"fake\": \"tail-secret", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***", "next": "safe"}"#,
+            &["raw-secret", "tail-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\" status=200", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\" status=200", "next": "safe"}"#,
+            &[],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"\"access_token\": \"x\\\\y\" \"next\": \"safe\""#,
+            r#"\"access_token\": \"***\" \"next\": \"safe\""#,
+            &[],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#""\\"access_token=\\\"a\\\"}raw-secret\"""#,
+            r#""\\"access_token=\\\"***\"""#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#""\\"access_token=\\\"a\\\" raw-secret\\\\\"""#,
+            r#""\\"access_token=\\\"***\"""#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#""\\"access_token=\\\"a\\\" status=200\"""#,
+            r#""\\"access_token=\\\"***\\\" status=200\"""#,
+            &[],
+        ),
     ];
     for &(rules, text, expected, secrets) in cases {
         assert_auth_mask(rules, text, expected, None, secrets);

@@ -1406,6 +1406,72 @@ test("repr-escaped frames mask across sibling lanes and preserve siblings", () =
       String.raw`access_token=***"`,
       ["raw-secret"],
     ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", \"sibling\": \"safe\", \"c\": \"raw-secret\"", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\"", "next": "safe"}`,
+      ["raw-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", status=200, c=\"raw-secret\"", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\"", "next": "safe"}`,
+      ["raw-secret"],
+    ],
+    ...["}", "]", ")"].map((closer) => [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\"${closer}raw-secret", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***", "next": "safe"}`,
+      ["raw-secret"],
+    ]),
+    [
+      ["api_key_headers", "oauth_tokens"],
+      String.raw`{"hdr": "x-api-key: access_token=\"a\", status=200, c=\"raw-secret\"", "next": "safe"}`,
+      String.raw`{"hdr": "x-api-key: ***", "next": "safe"}`,
+      ["raw-secret"],
+    ],
+    ...["}", "]", ")"].map((closer) => [
+      ["api_key_headers", "oauth_tokens"],
+      String.raw`{"hdr": "x-api-key: access_token=\"a\"${closer}raw-secret", "next": "safe"}`,
+      String.raw`{"hdr": "x-api-key: ***", "next": "safe"}`,
+      ["raw-secret"],
+    ]),
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"raw-secret\", \"fake\": \"tail-secret", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***", "next": "safe"}`,
+      ["raw-secret", "tail-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\" status=200", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\" status=200", "next": "safe"}`,
+      [],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`\"access_token\": \"x\\\\y\" \"next\": \"safe\"`,
+      String.raw`\"access_token\": \"***\" \"next\": \"safe\"`,
+      [],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`"\\"access_token=\\\"a\\\"}raw-secret\""`,
+      String.raw`"\\"access_token=\\\"***\""`,
+      ["raw-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`"\\"access_token=\\\"a\\\" raw-secret\\\\\""`,
+      String.raw`"\\"access_token=\\\"***\""`,
+      ["raw-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`"\\"access_token=\\\"a\\\" status=200\""`,
+      String.raw`"\\"access_token=\\\"***\\\" status=200\""`,
+      [],
+    ],
   ]) {
     assertAnchoredMask(rules, text, expected, { secrets });
   }

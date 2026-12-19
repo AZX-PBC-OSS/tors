@@ -7936,7 +7936,7 @@ fn evaluate_partial_anchor(
                 };
             }
             let before_name = skip_hspace_back(bytes, candidate.start, 0);
-            let double_enclosed = match frame {
+            let frame_enclosed = match frame {
                 OAuthValueFrame::DoubleEscapedQuoted(quote) => {
                     matches!(
                         quote_frame_before(bytes, val_start, 0),
@@ -7946,17 +7946,22 @@ fn evaluate_partial_anchor(
                         Some((QuoteFrame::Plain(q), _)) if q == quote
                     )
                 }
+                OAuthValueFrame::EscapedQuoted(quote) => {
+                    matches!(
+                        quote_frame_before(bytes, before_name, 0),
+                        Some((QuoteFrame::Escaped(q), _)) if q == quote
+                    )
+                }
                 OAuthValueFrame::Unquoted
                 | OAuthValueFrame::Quoted(_)
-                | OAuthValueFrame::EscapedQuoted(_)
                 | OAuthValueFrame::EscapedWrapperQuoted(_) => false,
             };
-            let Some((_, val_end)) = oauth_value_span(
+            let Some((_, val_end, escaped_candidate_closed)) = oauth_value_span(
                 text,
                 val_start,
                 frame,
                 query_field,
-                double_enclosed,
+                frame_enclosed,
                 &mut memo.quote_closer,
             ) else {
                 return PartialStep::Verdict {
@@ -7973,6 +7978,13 @@ fn evaluate_partial_anchor(
                     final_end,
                 })
             };
+            if escaped_candidate_closed {
+                return PartialStep::Verdict {
+                    delegable: false,
+                    owned_end: val_end,
+                    record: record(val_end),
+                };
+            }
             let final_end = match frame {
                 OAuthValueFrame::Unquoted => val_end,
                 OAuthValueFrame::Quoted(quote) => {
@@ -9243,34 +9255,41 @@ fn escaped_quote_is_closing(text: &str, after: usize) -> bool {
 /// delimiter or the end confirms the latest candidate as the closing frame.
 /// Maximal backslash runs distinguish escaped quotes from literal backslashes,
 /// so a value ending in an escaped backslash (`"secret\\"`) still closes at
-/// the quote that follows it.
+/// the quote that follows it. The tuple's third element records an escaped
+/// candidate closer consumed into a dirty suffix, which a partial-owner
+/// handoff must reject rather than treating the whole suffix as a clean value.
 fn oauth_value_span(
     text: &str,
     i: usize,
     frame: OAuthValueFrame,
     query_field: bool,
-    double_frame_enclosed: bool,
+    frame_enclosed: bool,
     quote_closer_memo: &mut QuoteCloserMemo,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, bool)> {
     match frame {
         OAuthValueFrame::Unquoted => {
             oauth_value_span_unquoted(text, i, query_field, quote_closer_memo)
+                .map(|(start, end)| (start, end, false))
         }
         OAuthValueFrame::Quoted(quote) => {
             oauth_value_span_quoted(text, i, quote, query_field, quote_closer_memo)
+                .map(|(start, end)| (start, end, false))
         }
-        OAuthValueFrame::EscapedQuoted(quote) => {
-            oauth_value_span_escaped(text, i, quote, query_field, quote_closer_memo)
-        }
-        OAuthValueFrame::DoubleEscapedQuoted(quote) => oauth_value_span_double_escaped(
+        OAuthValueFrame::EscapedQuoted(quote) => oauth_value_span_escaped(
             text,
             i,
             quote,
-            double_frame_enclosed,
+            query_field,
+            frame_enclosed,
             quote_closer_memo,
         ),
+        OAuthValueFrame::DoubleEscapedQuoted(quote) => {
+            oauth_value_span_double_escaped(text, i, quote, frame_enclosed, quote_closer_memo)
+                .map(|(start, end)| (start, end, false))
+        }
         OAuthValueFrame::EscapedWrapperQuoted(quote) => {
             oauth_value_span_escaped_wrapper(text, i, quote, quote_closer_memo)
+                .map(|(start, end)| (start, end, false))
         }
     }
 }
@@ -9352,6 +9371,14 @@ fn oauth_value_span_escaped_wrapper(
             }
             let next = bytes[end];
             if next == quote {
+                if slashes % 4 == 1
+                    && bytes.get(end + 1) == Some(&quote)
+                    && (matches!(bytes.get(end + 2), None | Some(b'\r' | b'\n'))
+                        || is_json_outer_quote_closer(text, end + 1, memo))
+                {
+                    let final_end = deferred_safe.unwrap_or(end - 1);
+                    return (final_end > start).then_some((start, final_end));
+                }
                 let rem = slashes % 8;
                 if rem == 3 {
                     let decision = escaped_wrapper_outer_quote_decision(text, end, quote, memo)
@@ -9571,17 +9598,126 @@ fn oauth_value_span_escaped(
     start: usize,
     quote: u8,
     query_field: bool,
+    enclosed: bool,
     memo: &mut QuoteCloserMemo,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, bool)> {
     let bytes = text.as_bytes();
     let limit = bytes.len();
     let mut end = start;
     let mut structural_close: Option<usize> = None;
     let mut escaped_quote_content = false;
+    let mut fail_closed = false;
+    let mut candidate_closed = false;
     while end < limit {
         let b = bytes[end];
         if matches!(b, b'\r' | b'\n') {
             break;
+        }
+        if fail_closed {
+            if b == b'\\' {
+                let run_start = end;
+                while end < limit && bytes[end] == b'\\' {
+                    end += 1;
+                }
+                if end < limit
+                    && bytes[end] == quote
+                    && (end - run_start) % 4 == 1
+                    && bytes.get(end + 1) == Some(&quote)
+                    && (matches!(bytes.get(end + 2), None | Some(b'\r' | b'\n'))
+                        || is_json_outer_quote_closer(text, end + 1, memo))
+                {
+                    end -= 1;
+                    break;
+                }
+                continue;
+            }
+            if b == quote
+                && (matches!(bytes.get(end + 1), None | Some(b'\r' | b'\n'))
+                    || is_json_outer_quote_closer(text, end, memo))
+            {
+                break;
+            }
+            end += text[end..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        if structural_close.is_some() && matches!(b, b' ' | b'\t' | b',' | b';' | b'&') {
+            let next = if matches!(b, b' ' | b'\t') {
+                skip_hspace(bytes, end)
+            } else {
+                skip_hspace(bytes, end + 1)
+            };
+            if matches!(bytes.get(next), None | Some(b'\r' | b'\n')) {
+                return structural_close.map(|end| (start, end, false));
+            }
+            if is_non_anchor_logfmt_field_at(text, next) {
+                end = next;
+                continue;
+            }
+            structural_close = None;
+            candidate_closed = true;
+            fail_closed = true;
+            continue;
+        }
+        if structural_close.is_some() && matches!(b, b'}' | b']' | b')') {
+            let quote_pos = structural_close.unwrap() + 1;
+            let mut next = quote_pos + 1;
+            while matches!(bytes.get(next), Some(b'}' | b']' | b')')) {
+                next += 1;
+            }
+            next = skip_hspace(bytes, next);
+            if bytes.get(next) == Some(&quote) {
+                end = next;
+                continue;
+            }
+            let decision = classify_even_quote_suffix_with_following_key(
+                text,
+                quote_pos,
+                quote,
+                query_field,
+                !enclosed,
+                memo,
+            );
+            match decision {
+                PlainQuoteDecision::Close => {
+                    return structural_close.map(|end| (start, end, false));
+                }
+                PlainQuoteDecision::DeferSafe => {
+                    end = next;
+                    continue;
+                }
+                PlainQuoteDecision::Content => {
+                    structural_close = None;
+                    candidate_closed = true;
+                    fail_closed = true;
+                    continue;
+                }
+            }
+        }
+        if structural_close.is_some() && matches!(b, b'"' | b'\'') {
+            let decision = classify_even_quote_suffix_with_following_key(
+                text,
+                end,
+                b,
+                query_field,
+                !enclosed,
+                memo,
+            );
+            if decision == PlainQuoteDecision::Close {
+                return structural_close.map(|end| (start, end, false));
+            }
+            if decision == PlainQuoteDecision::Content {
+                structural_close = None;
+                candidate_closed = true;
+                fail_closed = true;
+            }
+            end += 1;
+            continue;
+        }
+        if structural_close.is_some() && b == b'\\' {
+            structural_close = None;
+            candidate_closed = true;
+            fail_closed = true;
+            continue;
         }
         if b == b'\\' {
             let run_start = end;
@@ -9599,26 +9735,83 @@ fn oauth_value_span_escaped(
                 if rem == 1 && slashes == 1 {
                     structural_close = None;
                     if escaped_quote_is_closing(text, end + 1) {
-                        end -= 1;
-                        break;
+                        if end - 1 <= start {
+                            return None;
+                        }
+                        let mut decision = classify_even_quote_suffix_with_following_key(
+                            text,
+                            end,
+                            quote,
+                            query_field,
+                            !enclosed,
+                            memo,
+                        );
+                        if enclosed
+                            && decision == PlainQuoteDecision::Content
+                            && matches!(bytes.get(end + 1), Some(b' ' | b'\t'))
+                        {
+                            let next = skip_hspace(bytes, end + 1);
+                            if is_complete_following_quoted_key_at_quote_frame(
+                                text,
+                                next,
+                                query_field,
+                                false,
+                                memo,
+                            ) {
+                                decision = PlainQuoteDecision::Close;
+                            }
+                        }
+                        if matches!(bytes.get(end + 1), Some(b'"' | b'\'')) {
+                            decision = classify_even_quote_suffix_with_following_key(
+                                text,
+                                end + 1,
+                                bytes[end + 1],
+                                query_field,
+                                !enclosed,
+                                memo,
+                            );
+                            if decision == PlainQuoteDecision::Content {
+                                candidate_closed = true;
+                                fail_closed = true;
+                                end += 1;
+                                continue;
+                            }
+                        }
+                        match decision {
+                            PlainQuoteDecision::Close => {
+                                end -= 1;
+                                break;
+                            }
+                            PlainQuoteDecision::DeferSafe => {
+                                structural_close = Some(end - 1);
+                                escaped_quote_content = false;
+                            }
+                            PlainQuoteDecision::Content => {
+                                candidate_closed = true;
+                                escaped_quote_content = true;
+                            }
+                        }
+                        end += 1;
+                        continue;
                     }
                     if matches!(bytes.get(end + 1), Some(b'}' | b']' | b')')) {
                         structural_close = Some(end - 1);
                         escaped_quote_content = false;
                     } else {
+                        candidate_closed = true;
                         escaped_quote_content = true;
                     }
                     end += 1;
                     continue;
                 }
                 if rem == 1 {
-                    if classify_even_quote_suffix(text, end, quote, query_field, memo)
-                        != PlainQuoteDecision::Content
-                    {
+                    let decision = classify_even_quote_suffix(text, end, quote, query_field, memo);
+                    if decision != PlainQuoteDecision::Content {
                         structural_close = None;
                         end -= 1;
                         break;
                     }
+                    candidate_closed = true;
                     if matches!(bytes.get(end + 1), Some(b'}' | b']' | b')')) {
                         structural_close = Some(end - 1);
                         escaped_quote_content = false;
@@ -9667,8 +9860,12 @@ fn oauth_value_span_escaped(
         }
         end += c.len_utf8();
     }
-    let final_end = structural_close.unwrap_or(end);
-    (final_end > start).then_some((start, final_end))
+    let final_end = if fail_closed {
+        end
+    } else {
+        structural_close.unwrap_or(end)
+    };
+    (final_end > start).then_some((start, final_end, candidate_closed))
 }
 
 /// Whole span of a double-escaped OAuth value. An enclosed value continues to
@@ -9839,7 +10036,7 @@ fn mask_oauth_tokens_edits(text: &str) -> Vec<(usize, usize)> {
         let before_name = skip_hspace_back(bytes, name_start, cursor);
         // A direct JSON value has its outer quote immediately before the
         // opener; an embedded parameter inherits the quote before its name.
-        let double_frame_enclosed = match frame {
+        let frame_enclosed = match frame {
             OAuthValueFrame::DoubleEscapedQuoted(quote) => {
                 matches!(
                     quote_frame_before(bytes, i, cursor),
@@ -9849,20 +10046,20 @@ fn mask_oauth_tokens_edits(text: &str) -> Vec<(usize, usize)> {
                     Some((QuoteFrame::Plain(q), _)) if q == quote
                 )
             }
+            OAuthValueFrame::EscapedQuoted(quote) => {
+                matches!(
+                    quote_frame_before(bytes, before_name, cursor),
+                    Some((QuoteFrame::Escaped(q), _)) if q == quote
+                )
+            }
             OAuthValueFrame::Unquoted
             | OAuthValueFrame::Quoted(_)
-            | OAuthValueFrame::EscapedQuoted(_)
             | OAuthValueFrame::EscapedWrapperQuoted(_) => false,
         };
 
-        let Some((value_start, end)) = oauth_value_span(
-            text,
-            i,
-            frame,
-            query_field,
-            double_frame_enclosed,
-            &mut quote_memo,
-        ) else {
+        let Some((value_start, end, _)) =
+            oauth_value_span(text, i, frame, query_field, frame_enclosed, &mut quote_memo)
+        else {
             continue;
         };
         edits.push((value_start, end));
