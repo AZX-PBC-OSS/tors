@@ -130,8 +130,10 @@
 //! stays `documents_impl::*`: `types` holds the shared vocabulary, `zip` the
 //! container classification and the oxide decompression audit, `macros` the
 //! fail-closed OOXML/ODF/OLE2 macro inspection, `html` the
-//! markdown lane and the title and link scans, `pages` the geometry/layout/table/image
-//! surfaces, `structure` the structure table and entry points, `docx`, `xlsx`,
+//! markdown lane and the title and link scans, `images` the embedded-image API and
+//! budget engine, `docx_images` its WordprocessingML walker, `opc`/`xml` the
+//! checked package helpers, `pages` the geometry/layout/table/image surfaces,
+//! `structure` the structure table and entry points, `docx`, `xlsx`,
 //! `pptx`, and `odf` their structure builders, `furniture` the cross-page
 //! running header/footer detector and exact stripper, `vtt` the WebVTT/SRT
 //! parser, and `budget` the entry and text ceilings those builders share. The
@@ -145,11 +147,13 @@
 // `documents_impl::*` exactly as it was when this was one file.
 mod budget;
 mod docx;
+mod docx_images;
 mod furniture;
 mod html;
 mod images;
 mod macros;
 mod odf;
+mod opc;
 mod pages;
 mod pptx;
 mod structure;
@@ -158,6 +162,7 @@ mod tests;
 mod types;
 mod vtt;
 mod xlsx;
+mod xml;
 mod zip;
 
 use std::borrow::Cow;

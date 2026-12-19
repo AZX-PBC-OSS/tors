@@ -34,8 +34,9 @@ use super::budget::{
     Admission, DEFAULT_STRUCTURE_FIELD_CHARS, MAX_UNREADABLE_PARTS, StructureBudget, cap_field,
     cap_text,
 };
-use super::macros::{ODF_MANIFEST_CAP, resolves_without_a_dtd};
+use super::macros::ODF_MANIFEST_CAP;
 use super::types::DEFAULT_XLSX_CELL_CHARS;
+use super::xml::resolves_without_a_dtd;
 use super::zip::audit_odf_container;
 use super::{
     DocumentError, Kind, OdfBlock, OdfCell, OdfImage, OdfLink, OdfScalar, OdfTable, OdpSlide,
