@@ -15,7 +15,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "shared classifier and budget collector seam consumed by the OOXML and HTML placement walkers landing in companion changes"
+        reason = "the remaining PPTX/XLSX and HTML placement walkers consume this shared classifier, budget collector, and HTML-origin branch"
     )
 )]
 
@@ -28,12 +28,14 @@ use sha2::{Digest, Sha256};
 use crate::bounded_io::read_bounded_into;
 use crate::zip_audit::{
     ZIP_CENTRAL_SIG, ZIP_EOCD_SIG, ZIP_LOCAL_HEADER_SIG, ZipSeekError, ZipWindow,
-    first_eocd_zip_parts, is_ole_container, le16, le32, read_zip_part_from_seekable,
-    with_seekable_zip_parts,
+    first_eocd_zip_parts, first_eocd_zip_parts_fail_closed, is_ole_container, le16, le32,
+    read_zip_part_from_seekable, with_seekable_zip_parts, with_seekable_zip_parts_fail_closed,
 };
 
 use super::budget::{DEFAULT_STRUCTURE_FIELD_CHARS, MAX_UNREADABLE_PARTS, cap_field, cap_text};
+use super::docx_images;
 use super::html::normalize_html_text;
+use super::opc;
 use super::types::{
     DEFAULT_MAX_DOCUMENT_IMAGE_BYTES, DEFAULT_MAX_DOCUMENT_IMAGES,
     DEFAULT_MAX_DOCUMENT_IMAGES_TOTAL_BYTES, DocumentError, DocumentImage, DocumentImagesOptions,
@@ -77,7 +79,7 @@ pub fn document_images(
     format: Option<&str>,
     options: &DocumentImagesOptions,
 ) -> Result<DocumentImagesResult, DocumentError> {
-    let _limits = ImageLimits::from_options(options)?;
+    let limits = ImageLimits::from_options(options)?;
     check_data_ceiling(u64::try_from(bytes.len()).unwrap_or(u64::MAX), options)?;
     let (kind, extension_only) = match resolve_images_with_authority(bytes, name_hint, format) {
         Ok((kind, authoritative)) => (kind, !authoritative),
@@ -90,7 +92,10 @@ pub fn document_images(
     };
     let lane = images_engine(kind, bytes)?;
     reject_excel_binary_variants(kind, name_hint, format, false, extension_only)?;
-    Err(planned_seam(lane))
+    match lane {
+        ImagesLane::Docx => extract_docx_bytes(bytes, &limits),
+        _ => Err(planned_seam(lane)),
+    }
 }
 
 /// [`document_images`] over a seekable reader and its opened length: the
@@ -104,7 +109,7 @@ pub fn document_images_reader<R: std::io::Read + std::io::Seek>(
     format: Option<&str>,
     options: &DocumentImagesOptions,
 ) -> Result<DocumentImagesResult, DocumentError> {
-    let _limits = ImageLimits::from_options(options)?;
+    let limits = ImageLimits::from_options(options)?;
     if let Some(limit) = options.max_bytes {
         check_reader_ceiling(len, limit)?;
     }
@@ -128,7 +133,10 @@ pub fn document_images_reader<R: std::io::Read + std::io::Seek>(
     {
         check_reader_ceiling(len, limit)?;
     }
-    Err(planned_seam(lane))
+    match lane {
+        ImagesLane::Docx => extract_docx_reader(reader, len, &limits),
+        _ => Err(planned_seam(lane)),
+    }
 }
 
 /// The pre-read capability probe: the refusal `document_images` would raise,
@@ -277,6 +285,48 @@ fn images_engine_for_probe(kind: Kind, bytes: &[u8]) -> Result<Option<ImagesLane
         }
     }
     images_engine_with_prefix(kind, bytes, false).map(Some)
+}
+
+fn extract_docx_bytes(
+    bytes: &[u8],
+    limits: &ImageLimits,
+) -> Result<DocumentImagesResult, DocumentError> {
+    let parts = first_eocd_zip_parts_fail_closed(ZipWindow::whole(bytes)).ok_or_else(|| {
+        DocumentError::Convert(
+            "document_images: the docx container's zip directory could not be resolved within \
+             the bounded directory caps"
+                .into(),
+        )
+    })?;
+    let reader = opc::PackageReader::new(opc::MemoryPartSource { bytes });
+    docx_images::extract_docx_package(&parts, reader, limits)
+}
+
+fn extract_docx_reader<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+    limits: &ImageLimits,
+) -> Result<DocumentImagesResult, DocumentError> {
+    let walked = with_seekable_zip_parts_fail_closed(reader, len, |reader, parts| {
+        let package_reader = opc::PackageReader::new(opc::SeekablePartSource { reader, len });
+        docx_images::extract_docx_package(parts, package_reader, limits)
+    });
+    match walked {
+        Ok(Some(result)) => result,
+        Ok(None) => Err(DocumentError::Convert(
+            "document_images: the docx container's zip directory could not be resolved within \
+             the bounded directory caps"
+                .into(),
+        )),
+        Err(ZipSeekError::Io(err)) => Err(DocumentError::Io(err)),
+        Err(ZipSeekError::OverCap(why)) => Err(DocumentError::Convert(format!(
+            "document_images: the docx container's zip directory exceeded a bounded read cap: \
+             {why}"
+        ))),
+        Err(ZipSeekError::Unresolved(why)) => Err(DocumentError::Convert(format!(
+            "document_images: the docx container's zip directory could not be resolved: {why}"
+        ))),
+    }
 }
 
 fn planned_seam(lane: ImagesLane) -> DocumentError {
@@ -935,9 +985,10 @@ fn probe_raster_dimensions(prefix: &[u8], raster: RasterFormat) -> Option<(u32, 
         RasterFormat::Bmp => bmp_guarded_dimensions(prefix),
         RasterFormat::Webp => {
             if prefix.get(12..16) == Some(b"VP8 ") {
-                // RFC 6386 §9.1: the upper two bits of each raw u16 are the
+                // RFC 6386 §9.1: a lossy frame carries its start code before
+                // the two dimension fields, whose upper two bits are the
                 // horizontal/vertical scale factors, not dimension bits.
-                if prefix.len() < 30 {
+                if prefix.len() < 30 || prefix.get(23..26) != Some(&[0x9D, 0x01, 0x2A]) {
                     return None;
                 }
                 let width = u16::from_le_bytes([prefix[26], prefix[27]]) & 0x3FFF;
@@ -1194,6 +1245,9 @@ pub(super) struct ImagePlacement {
     pub heading: Option<String>,
     pub alt_text: Option<String>,
     pub caption: Option<String>,
+    /// Already capped/truncated by the walker; the collector folds this into
+    /// its result-level `text_truncated` flag.
+    pub text_cut: bool,
 }
 
 /// What one bounded source acquisition produced under its read cap.
@@ -1208,6 +1262,9 @@ pub(super) enum SourceRead {
         inspected: usize,
         diagnostic: String,
     },
+    /// A stored ZIP media part whose verified stored span exceeds the
+    /// per-image cap: skipped with zero bytes charged and zero copy work.
+    StoredOversize,
 }
 
 /// The result of handling one placement against the collection budget.
@@ -1283,11 +1340,31 @@ impl ImagesCollector {
     where
         F: FnOnce(usize) -> Result<SourceRead, DocumentError>,
     {
+        let (outcome, _) = self.admit_placement_tracked(key, placement, origin, fetch)?;
+        Ok(outcome)
+    }
+
+    /// Like [`admit_placement`](Self::admit_placement), also returning the
+    /// emitted result index so a walker can attach deferred provenance or
+    /// caption metadata after paragraph close without retaining every
+    /// placement in a pending queue.
+    pub(super) fn admit_placement_tracked<F>(
+        &mut self,
+        key: &str,
+        placement: ImagePlacement,
+        origin: ImageOrigin<'_>,
+        fetch: F,
+    ) -> Result<(PlacementOutcome, Option<usize>), DocumentError>
+    where
+        F: FnOnce(usize) -> Result<SourceRead, DocumentError>,
+    {
         if self.stopped {
-            return Ok(PlacementOutcome::Stopped);
+            return Ok((PlacementOutcome::Stopped, None));
         }
         if let Some(cached) = self.cache.get(key).cloned() {
-            return Ok(self.handle_cached_entry(cached, placement));
+            let index = self.images.len();
+            let outcome = self.handle_cached_entry(cached, placement);
+            return Ok((outcome, emitted_index(outcome, index)));
         }
         let remaining = self.limits.max_total_bytes.saturating_sub(self.spent);
         let read_cap = self.limits.max_image_bytes.min(remaining);
@@ -1296,7 +1373,10 @@ impl ImagesCollector {
                 let produced = bytes.len();
                 if produced > read_cap {
                     let inspected = produced.min(read_cap.saturating_add(1));
-                    return Ok(self.handle_overflow(key, inspected, remaining, read_cap));
+                    return Ok((
+                        self.handle_overflow(key, inspected, remaining, read_cap),
+                        None,
+                    ));
                 }
                 self.spent = self.spent.saturating_add(produced);
                 let classification = classify_image(&bytes, origin);
@@ -1309,14 +1389,17 @@ impl ImagesCollector {
                     classification,
                     data,
                 };
+                let index = self.images.len();
                 let outcome = self.emit_admitted(&source, placement, true);
+                let tracked = emitted_index(outcome, index);
                 self.cache
                     .insert(Arc::from(key), Arc::new(CachedSource::Admitted(source)));
-                Ok(outcome)
+                Ok((outcome, tracked))
             }
-            SourceRead::OverCap { inspected } => {
-                Ok(self.handle_overflow(key, inspected, remaining, read_cap))
-            }
+            SourceRead::OverCap { inspected } => Ok((
+                self.handle_overflow(key, inspected, remaining, read_cap),
+                None,
+            )),
             SourceRead::Malformed {
                 inspected,
                 diagnostic,
@@ -1331,29 +1414,15 @@ impl ImagesCollector {
                 let stored = cap_field(&diagnostic).0.to_string();
                 self.cache
                     .insert(Arc::from(key), Arc::new(CachedSource::Unreadable(stored)));
-                Ok(outcome)
+                Ok((outcome, None))
+            }
+            SourceRead::StoredOversize => {
+                self.cache
+                    .insert(Arc::from(key), Arc::new(CachedSource::Oversized));
+                self.skipped_oversized = self.skipped_oversized.saturating_add(1);
+                Ok((PlacementOutcome::SkippedOversize, None))
             }
         }
-    }
-
-    /// Handle a stored ZIP media part whose physically verified stored span
-    /// strictly exceeds `max_image_bytes`: skipped with 0 bytes charged and 0
-    /// copy work, cached as oversized.
-    pub(super) fn admit_stored_oversize(
-        &mut self,
-        key: &str,
-        placement: ImagePlacement,
-    ) -> PlacementOutcome {
-        if self.stopped {
-            return PlacementOutcome::Stopped;
-        }
-        if let Some(cached) = self.cache.get(key).cloned() {
-            return self.handle_cached_entry(cached, placement);
-        }
-        self.cache
-            .insert(Arc::from(key), Arc::new(CachedSource::Oversized));
-        self.skipped_oversized = self.skipped_oversized.saturating_add(1);
-        PlacementOutcome::SkippedOversize
     }
 
     fn handle_cached_entry(
@@ -1421,7 +1490,8 @@ impl ImagesCollector {
         let (heading, heading_cut) = normalize_text_field(placement.heading, false);
         let (alt_text, alt_cut) = normalize_text_field(placement.alt_text, true);
         let (caption, caption_cut) = normalize_text_field(placement.caption, false);
-        self.text_truncated |= section_cut || heading_cut || alt_cut || caption_cut;
+        self.text_truncated |=
+            placement.text_cut || section_cut || heading_cut || alt_cut || caption_cut;
         let index = self.images.len();
         let data = if self.limits.include_bytes {
             source.data.clone()
@@ -1483,6 +1553,34 @@ impl ImagesCollector {
         true
     }
 
+    /// Replace an already-emitted image's heading once its paragraph resolves.
+    pub(super) fn assign_heading(&mut self, index: usize, heading: Option<String>, cut: bool) {
+        let (heading, field_cut) = normalize_text_field(heading, false);
+        self.text_truncated |= cut || field_cut;
+        self.images[index].heading = heading;
+    }
+
+    /// Replace an already-emitted image's caption once lookahead resolves it.
+    pub(super) fn assign_caption(&mut self, index: usize, caption: Option<String>, cut: bool) {
+        let (caption, field_cut) = normalize_text_field(caption, false);
+        self.text_truncated |= cut || field_cut;
+        self.images[index].caption = caption;
+    }
+
+    /// Replace an already-emitted image's section when a heading resolves it.
+    pub(super) fn assign_section(&mut self, index: usize, section: usize) {
+        self.images[index].section = section;
+    }
+
+    /// Compact heading-candidate ordinals after nested paragraphs have closed.
+    pub(super) fn renumber_sections(&mut self, mapping: &[usize]) {
+        for image in &mut self.images {
+            if image.section > 0 {
+                image.section = mapping[image.section - 1];
+            }
+        }
+    }
+
     pub(super) fn finish(self, format: &'static str) -> DocumentImagesResult {
         DocumentImagesResult {
             format,
@@ -1496,14 +1594,24 @@ impl ImagesCollector {
     }
 }
 
+fn emitted_index(outcome: PlacementOutcome, index: usize) -> Option<usize> {
+    matches!(outcome, PlacementOutcome::Emitted).then_some(index)
+}
+
 fn normalize_text_field(value: Option<String>, preserve_empty: bool) -> (Option<String>, bool) {
     let Some(raw) = value else {
         return (None, false);
     };
+    normalize_text_value(&raw, preserve_empty)
+}
+
+/// Normalize and cap one already-extracted human text field, returning the
+/// field and whether it was cut at [`DEFAULT_STRUCTURE_FIELD_CHARS`].
+pub(super) fn normalize_text_value(raw: &str, preserve_empty: bool) -> (Option<String>, bool) {
     // The first excess output can be a collapsed space plus its following
     // character, so two scalars of lookahead are needed to detect every cut.
     let probe_limit = DEFAULT_STRUCTURE_FIELD_CHARS.saturating_add(2);
-    let Some(normalized) = normalize_html_text(&raw, Some(probe_limit)) else {
+    let Some(normalized) = normalize_html_text(raw, Some(probe_limit)) else {
         return if preserve_empty {
             (Some(String::new()), false)
         } else {

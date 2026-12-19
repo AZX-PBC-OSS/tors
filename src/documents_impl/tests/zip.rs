@@ -34,31 +34,31 @@ pub(super) fn zip_container(parts: &[(&str, u16, &[u8], Option<u32>)]) -> Vec<u8
 /// kept apart. The concise [`zip_container`] table builds honest entries;
 /// the local/central smuggling fixtures below set the disagreements
 /// explicitly.
-struct Entry<'a> {
-    name: &'a str,
-    body: &'a [u8],
+pub(super) struct Entry<'a> {
+    pub(super) name: &'a str,
+    pub(super) body: &'a [u8],
     /// The compression method both records carry unless `local_method` lies.
-    method: u16,
+    pub(super) method: u16,
     /// The central record's declared uncompressed size (`None`: the real
     /// one).
-    declare: Option<u64>,
+    pub(super) declare: Option<u64>,
     /// The central record's declared compressed size (`None`: the real one).
-    declare_compressed: Option<u64>,
+    pub(super) declare_compressed: Option<u64>,
     /// The format's general-purpose flags in the central record.
-    flags: u16,
+    pub(super) flags: u16,
     /// Names the local header's file name instead of `name`.
-    local_name: Option<&'a str>,
+    pub(super) local_name: Option<&'a str>,
     /// The compression method written into the local header only.
-    local_method: Option<u16>,
+    pub(super) local_method: Option<u16>,
     /// The general-purpose flags written into the local header only.
-    local_flags: u16,
+    pub(super) local_flags: u16,
     /// Writes bit 3 in both records and zero CRC/sizes in the local header:
     /// the streaming-writer shape.
-    streaming: bool,
+    pub(super) streaming: bool,
 }
 
 impl<'a> Entry<'a> {
-    fn honest(name: &'a str, body: &'a [u8], method: u16) -> Self {
+    pub(super) fn honest(name: &'a str, body: &'a [u8], method: u16) -> Self {
         Self {
             name,
             body,
@@ -76,9 +76,11 @@ impl<'a> Entry<'a> {
 
 /// Write `entries` as a whole ZIP container: locals, data, central directory,
 /// end-of-directory record.
-fn assemble(entries: &[Entry<'_>]) -> Vec<u8> {
+type AssembledRecord<'e, 'a> = (u32, &'e Entry<'a>, Vec<u8>, u64, u64, u32);
+
+pub(super) fn assemble(entries: &[Entry<'_>]) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut records: Vec<(u32, &Entry<'_>, Vec<u8>, u64, u64)> = Vec::new();
+    let mut records: Vec<AssembledRecord<'_, '_>> = Vec::new();
     for entry in entries {
         let (data, compressed_size) = match entry.method {
             8 => {
@@ -89,6 +91,7 @@ fn assemble(entries: &[Entry<'_>]) -> Vec<u8> {
             _ => (entry.body.to_vec(), entry.body.len() as u64),
         };
         let actual = entry.body.len() as u64;
+        let crc = crc32fast::hash(entry.body);
         let offset = out.len() as u32;
         let local_name = entry.local_name.unwrap_or(entry.name).as_bytes();
         let local_flags = entry.local_flags | if entry.streaming { 0x08 } else { 0 };
@@ -102,17 +105,17 @@ fn assemble(entries: &[Entry<'_>]) -> Vec<u8> {
         out.extend_from_slice(&local_flags.to_le_bytes());
         out.extend_from_slice(&entry.local_method.unwrap_or(entry.method).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&(local_compressed as u32).to_le_bytes());
         out.extend_from_slice(&(local_uncompressed as u32).to_le_bytes());
         out.extend_from_slice(&(local_name.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(local_name);
         out.extend_from_slice(&data);
-        records.push((offset, entry, data, compressed_size, actual));
+        records.push((offset, entry, data, compressed_size, actual, crc));
     }
     let cd_offset = out.len() as u32;
-    for (offset, entry, _data, compressed_size, actual) in &records {
+    for (offset, entry, _data, compressed_size, actual, crc) in &records {
         let name = entry.name.as_bytes();
         let declared = entry.declare.unwrap_or(*actual);
         let declared_compressed = entry.declare_compressed.unwrap_or(*compressed_size);
@@ -123,7 +126,7 @@ fn assemble(entries: &[Entry<'_>]) -> Vec<u8> {
         out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&entry.method.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&(declared_compressed as u32).to_le_bytes());
         out.extend_from_slice(&(declared as u32).to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -915,11 +918,221 @@ fn zip_audit_directory_resolution_matches_zip_archive_oracle() {
                 entry.header_start(),
                 "{label}[{idx}]: header_start"
             );
+            assert_eq!(part.crc32, entry.crc32(), "{label}[{idx}]: crc32");
             assert_eq!(
                 Some(local.data_start as u64),
                 entry.data_start(),
                 "{label}[{idx}]: data_start"
             );
         }
+    }
+}
+
+#[test]
+fn checked_selected_part_reads_match_zip_archive_and_enforce_integrity() {
+    let stored_body = b"stored payload bytes";
+    let deflated_body = b"<w:t>deflated payload bytes</w:t>".repeat(8);
+    let bytes = assemble(&[
+        Entry::honest("stored.bin", stored_body, 0),
+        Entry::honest("deflated.xml", &deflated_body, 8),
+    ]);
+    let parts = zip_parts(&bytes, ZipAuditLimits::DEFAULT.max_entries)
+        .unwrap()
+        .expect("valid directory");
+
+    let mut archive =
+        ::zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).expect("zip oracle opens");
+    for (idx, part) in parts.iter().enumerate() {
+        use std::io::Read as _;
+        let mut oracle = Vec::new();
+        archive
+            .by_index(idx)
+            .expect("oracle entry")
+            .read_to_end(&mut oracle)
+            .expect("oracle read");
+        let memory = read_zip_part_bounded_checked(&bytes, part, oracle.len())
+            .unwrap_or_else(|err| panic!("part {idx}: {err}", err = err.reason));
+        assert_eq!(memory.produced as usize, oracle.len());
+        let CheckedPartOutcome::Complete(complete) = memory.outcome else {
+            panic!("part {idx}: checked memory read should complete at its exact cap");
+        };
+        assert_eq!(complete, oracle, "part {idx}: memory bytes match oracle");
+
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        let seekable = read_zip_part_from_seekable_checked(
+            &mut cursor,
+            bytes.len() as u64,
+            part,
+            oracle.len(),
+        )
+        .unwrap_or_else(|err| panic!("part {idx}: {err}", err = err.reason));
+        assert_eq!(seekable.produced as usize, oracle.len());
+        let CheckedPartOutcome::Complete(complete) = seekable.outcome else {
+            panic!("part {idx}: checked seekable read should complete at its exact cap");
+        };
+        assert_eq!(complete, oracle, "part {idx}: seekable bytes match oracle");
+
+        let cap = oracle.len() - 1;
+        let over = read_zip_part_bounded_checked(&bytes, part, cap)
+            .unwrap_or_else(|err| panic!("part {idx}: {err}", err = err.reason));
+        assert_eq!(over.produced as usize, cap + 1);
+        let CheckedPartOutcome::ExceedsCap { stored_span_len } = over.outcome else {
+            panic!("part {idx}: one byte under the cap must exceed it");
+        };
+        assert_eq!(
+            stored_span_len,
+            (part.method == 0).then_some(oracle.len() as u64),
+            "part {idx}: stored spans report their verified length"
+        );
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        let over = read_zip_part_from_seekable_checked(&mut cursor, bytes.len() as u64, part, cap)
+            .unwrap_or_else(|err| panic!("part {idx}: {err}", err = err.reason));
+        assert_eq!(over.produced as usize, cap + 1);
+        assert!(matches!(
+            over.outcome,
+            CheckedPartOutcome::ExceedsCap { .. }
+        ));
+    }
+
+    // A central CRC mismatch is a checked-read failure while legacy readers
+    // keep their compatibility semantics (they never verified CRC).
+    let mut bad_crc = assemble(&[Entry::honest("word/document.xml", b"<w:document/>", 0)]);
+    let central = bad_crc
+        .windows(4)
+        .position(|window| window == ZIP_CENTRAL_SIG)
+        .expect("central directory present");
+    bad_crc[central + 16] ^= 0xFF;
+    let parts = zip_parts(&bad_crc, usize::MAX).unwrap().unwrap();
+    for checked in [
+        read_zip_part_bounded_checked(&bad_crc, &parts[0], 1024).err(),
+        read_zip_part_from_seekable_checked(
+            &mut std::io::Cursor::new(bad_crc.as_slice()),
+            bad_crc.len() as u64,
+            &parts[0],
+            1024,
+        )
+        .err(),
+    ] {
+        let err = checked.expect("CRC mismatch must fail the checked reader");
+        assert!(
+            matches!(err.reason, CheckedPartErrorReason::CrcMismatch { .. }),
+            "{err:?}"
+        );
+        assert_eq!(err.produced, b"<w:document/>".len() as u64);
+    }
+    assert!(matches!(
+        read_zip_part_bounded(&bad_crc, &parts[0], 1024),
+        BoundedPart::Ok(_)
+    ));
+
+    // Local/central disagreement, unsupported compression, and encryption are
+    // all refused by both checked readers before any payload is produced.
+    let mismatch = assemble(&[Entry {
+        local_name: Some("word/other.xml"),
+        ..Entry::honest("word/document.xml", b"<w:document/>", 0)
+    }]);
+    let unsupported = assemble(&[Entry::honest("word/document.xml", b"x", 99)]);
+    let encrypted = assemble(&[Entry {
+        flags: 1,
+        local_flags: 1,
+        ..Entry::honest("word/document.xml", b"<w:document/>", 0)
+    }]);
+    for (label, container, expected) in [
+        ("local/central mismatch", &mismatch, "local"),
+        ("unsupported method", &unsupported, "compression method"),
+        ("encrypted part", &encrypted, "encrypted"),
+    ] {
+        let parts = zip_parts(container, usize::MAX).unwrap().unwrap();
+        let memory = read_zip_part_bounded_checked(container, &parts[0], 1024)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: memory checked read must refuse"));
+        let seekable = read_zip_part_from_seekable_checked(
+            &mut std::io::Cursor::new(container.as_slice()),
+            container.len() as u64,
+            &parts[0],
+            1024,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{label}: seekable checked read must refuse"));
+        for err in [memory, seekable] {
+            assert!(
+                err.reason.to_string().contains(expected),
+                "{label}: {}",
+                err.reason
+            );
+            assert_eq!(err.produced, 0, "{label}");
+        }
+        assert!(matches!(
+            read_zip_part_bounded(container, &parts[0], 1024),
+            BoundedPart::Unreadable
+        ));
+    }
+
+    // A deflated part inflating far past the 1,000x / 16 MiB ratio guard fails
+    // closed in both checked readers.
+    let bomb_body = vec![0u8; 16 * 1024 * 1024 + 4096];
+    let bomb = assemble(&[Entry::honest("word/document.xml", &bomb_body, 8)]);
+    let parts = zip_parts(&bomb, usize::MAX).unwrap().unwrap();
+    for err in [
+        read_zip_part_bounded_checked(&bomb, &parts[0], 64 * 1024 * 1024)
+            .expect_err("memory ratio guard"),
+        read_zip_part_from_seekable_checked(
+            &mut std::io::Cursor::new(bomb.as_slice()),
+            bomb.len() as u64,
+            &parts[0],
+            64 * 1024 * 1024,
+        )
+        .expect_err("seekable ratio guard"),
+    ] {
+        assert!(
+            matches!(
+                err.reason,
+                CheckedPartErrorReason::Zip(ZipAuditError::InflatedRatio { .. })
+            ),
+            "{err:?}"
+        );
+        assert!(err.produced > 16 * 1024 * 1024);
+    }
+}
+
+#[test]
+fn checked_selected_part_reads_reject_every_truncated_deflate_prefix() {
+    let body = b"a complete deflate stream whose final block must be present";
+    let stream = deflate(body);
+    for end in 0..stream.len() {
+        let container = assemble(&[Entry {
+            declare_compressed: Some(end as u64),
+            ..Entry::honest("word/document.xml", body, 8)
+        }]);
+        let parts = zip_parts(&container, usize::MAX).unwrap().unwrap();
+        let memory = read_zip_part_bounded_checked(&container, &parts[0], 1024);
+        assert!(
+            matches!(
+                memory,
+                Err(CheckedPartError {
+                    reason: CheckedPartErrorReason::MalformedDeflate { .. },
+                    ..
+                })
+            ),
+            "memory reader accepted a {end}-byte prefix of the {}-byte stream",
+            stream.len()
+        );
+        let seekable = read_zip_part_from_seekable_checked(
+            &mut std::io::Cursor::new(container.as_slice()),
+            container.len() as u64,
+            &parts[0],
+            1024,
+        );
+        assert!(
+            matches!(
+                seekable,
+                Err(CheckedPartError {
+                    reason: CheckedPartErrorReason::MalformedDeflate { .. },
+                    ..
+                })
+            ),
+            "seekable reader accepted a {end}-byte prefix of the {}-byte stream",
+            stream.len()
+        );
     }
 }
