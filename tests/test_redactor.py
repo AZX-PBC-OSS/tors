@@ -3055,7 +3055,7 @@ def test_folded_fire_predicates_project_strict_auth_companions_without_allowlist
 )
 def test_compiled_redactor_preserves_nested_legacy_auth_anchors(preset: str) -> None:
     redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", preset)])
-    for text, expected in (
+    for text, legacy_expected in (
         (
             "Authorization: Bearer X-Authorization: Basic secret123",
             "Authorization: Bearer X-Authorization: Basic ***",
@@ -3064,11 +3064,10 @@ def test_compiled_redactor_preserves_nested_legacy_auth_anchors(preset: str) -> 
             "Authorization: Bearer Author\u0130zation: Basic secret123",
             "Authorization: Bearer Author\u0130zation: Basic ***",
         ),
-        (
-            "Authorization: Bearer Authorization: Basic secret123",
-            "Authorization: Bearer Authorization: Basic ***",
-        ),
     ):
+        expected = (
+            "Authorization: Bearer ***" if preset == "log:all" else legacy_expected
+        )
         raw = redactor.scrub(text)
         assert raw == expected
         assert "secret123" not in raw
@@ -3076,6 +3075,15 @@ def test_compiled_redactor_preserves_nested_legacy_auth_anchors(preset: str) -> 
         folded = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
         assert folded == expected
         assert redactor.scrub_folded(folded, mode="nfkc_default_ignorable") == folded
+    text = "Authorization: Bearer Authorization: Basic secret123"
+    expected = "Authorization: Bearer Authorization: Basic ***"
+    raw = redactor.scrub(text)
+    assert raw == expected
+    assert "secret123" not in raw
+    assert redactor.scrub(raw) == raw
+    folded = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+    assert folded == expected
+    assert redactor.scrub_folded(folded, mode="nfkc_default_ignorable") == folded
 
     deleted_nl_x = "Authorization: Bearer\nX-Authorization: Basic secret123"
     want_nl_x = (
@@ -3141,16 +3149,29 @@ def test_compiled_redactor_handles_legacy_boundary_wrapper_closer_and_long_hyphe
     )
 
     long_folded_hdr = "X-Very-Long-Custom-Prefix-Authori\u200bzation"
-    for redactor in (default_redactor, all_redactor):
-        for text, expected in (
+    for redactor, long_expected in (
+        (
+            default_redactor,
             (
-                f"Authorization: Bearer {long_folded_hdr}: Basic secret123",
                 f"Authorization: Bearer {long_folded_hdr}: Basic ***",
-            ),
-            (
-                f"Authorization: Bearer tok|{long_folded_hdr}: Basic secret123",
                 f"Authorization: Bearer ***|{long_folded_hdr}: Basic ***",
             ),
+        ),
+        (
+            all_redactor,
+            (
+                "Authorization: Bearer ***",
+                "Authorization: Bearer ***",
+            ),
+        ),
+    ):
+        for text, expected in zip(
+            (
+                f"Authorization: Bearer {long_folded_hdr}: Basic secret123",
+                f"Authorization: Bearer tok|{long_folded_hdr}: Basic secret123",
+            ),
+            long_expected,
+            strict=True,
         ):
             out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
             assert out == expected
@@ -3338,11 +3359,11 @@ def test_composed_auth_and_secret_builtins_converge_across_rounds() -> None:
     [
         (
             'Authorization: Bearer Cookie: "sid=secret123"\u200b',
-            'Authorization: Bearer Cookie: "***"\u200b',
+            "Authorization: Bearer ***",
         ),
         (
             'Authorization: Bearer access_token: "secret123"\u200b',
-            'Authorization: Bearer access_token: "***"\u200b',
+            "Authorization: Bearer ***",
         ),
         (
             'Authorization: Bearer x-api-key: "secret123"\u200b',
@@ -3365,6 +3386,49 @@ def test_folded_owner_anchors_keep_quoted_value_redaction_geometry(
     assert redactor.find_spans_folded(
         text, mode="nfkc_default_ignorable"
     ) == redactor.find_spans(text)
+
+
+def test_folded_legacy_auth_anchor_reconciliation_survives_api_key_companion() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("auth", "log:auth_headers"),
+            tors.Rule.builtin("keys", "log:api_key_headers"),
+        ]
+    )
+    text = "Authorization: Bearer X-Authori\u200bzation: Basic secret123"
+    expected = "Authorization: Bearer X-Authori\u200bzation: Basic ***"
+
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "secret123" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == expected
+
+
+def test_failed_structural_anchor_handoff_fails_closed_across_redactor_scans() -> None:
+    text = '\u200bx-api-key: access_token="a"} secret'
+    expected = "\u200bx-api-key: ***"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("keys", "log:api_key_headers"),
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+        ]
+    )
+    expected_spans = [
+        {"start": 12, "end": len(text), "rule": "keys", "label": "keys"}
+    ]
+
+    assert redactor.scrub(text) == expected
+    assert redactor.scrub(expected) is expected
+    assert redactor.scrub_report(text)["text"] == expected
+    assert redactor.find_spans(text) == expected_spans
+    assert redactor.scrub_folded(text, mode="nfkc_default_ignorable") == expected
+    assert redactor.scrub_folded(expected, mode="nfkc_default_ignorable") == expected
+    assert (
+        redactor.find_spans_folded(text, mode="nfkc_default_ignorable")
+        == expected_spans
+    )
+    assert redactor.contains_folded(text, mode="nfkc_default_ignorable") is True
 
 
 @pytest.mark.parametrize(

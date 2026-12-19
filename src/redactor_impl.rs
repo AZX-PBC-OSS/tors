@@ -222,8 +222,9 @@ use crate::limit_impl;
 use crate::pii_impl::{self, PiiRules};
 use crate::redactor_error::Result;
 use crate::scrub_impl::{
-    AllowMatch, LogRule, PreparedFoldedAnchors, PreservedAnchors, RuleSet, header_left_boundary_ok,
-    is_python_space, legacy_hyphen_suffix_frame_end, preserved_anchor_frame_end_with,
+    AllowMatch, AnchorScanMemo, LogRule, PreparedFoldedAnchors, PreservedAnchors, RuleSet,
+    header_left_boundary_ok, is_python_space, legacy_hyphen_suffix_frame_end,
+    preserved_anchor_frame_end_with_memo, preserved_anchor_raw_frame_valid,
     preserved_anchor_spans_split,
 };
 use crate::secret_impl::SecretRules;
@@ -2103,6 +2104,14 @@ impl BuiltinRule {
         }
     }
 
+    /// Whether this builtin's strict or API-key lanes must reconcile folded
+    /// candidates without legacy auth anchors. Other log lanes retain the
+    /// legacy anchors their own delegation contract preserves.
+    fn uses_legacy_free_anchor_frames(self) -> bool {
+        let owned = self.owned_anchors();
+        owned.auth_strict || owned.api_key
+    }
+
     /// The active header/key anchors whose folded scan boundaries may need
     /// restoring after a separator fold deletion.
     fn folded_scan_anchors(self) -> PreservedAnchors {
@@ -3071,6 +3080,7 @@ fn map_sorted_folded_spans(
 struct FoldedCache {
     mapper: Option<FoldedMapper>,
     anchors: Option<PreparedFoldedAnchors>,
+    anchors_without_legacy: Option<PreparedFoldedAnchors>,
 }
 
 /// Concrete candidate-projection dispatch shared by every lane walk so
@@ -4685,6 +4695,8 @@ impl CompiledRedactor {
         let source = scan.text;
         let strict_companion = self.strict_auth_stages & (1 << rule.stage) != 0;
         let is_builtin = matches!(rule.kind, RuleKind::Builtin(_));
+        let without_legacy = matches!(&rule.kind,
+            RuleKind::Builtin(builtin) if builtin.uses_legacy_free_anchor_frames());
         // A builtin's internal passes need the same original-text exemption
         // decision as the outer filter. Compute their spans before `keep`
         // borrows the mapper for validation, containment, and collection.
@@ -4728,9 +4740,15 @@ impl CompiledRedactor {
             && let Some(folded) = folded
             && let Some(origins) = folded.origins.as_deref()
         {
-            let prepared = cache
-                .anchors
-                .get_or_insert_with(|| self.prepare_folded_anchors(text, &folded.text, origins));
+            let prepared = if without_legacy {
+                cache.anchors_without_legacy.get_or_insert_with(|| {
+                    self.prepare_folded_anchors(text, &folded.text, origins, true)
+                })
+            } else {
+                cache.anchors.get_or_insert_with(|| {
+                    self.prepare_folded_anchors(text, &folded.text, origins, false)
+                })
+            };
             anchor_spans_for_lane(prepared, lane)
         } else {
             &[]
@@ -4952,23 +4970,48 @@ impl CompiledRedactor {
         text: &str,
         folded_text: &str,
         origins: &[usize],
+        without_legacy: bool,
     ) -> PreparedFoldedAnchors {
         let raw_include_pem = self.has_pem_preserving_lane();
         let folded_include_pem = raw_include_pem && !self.has_pem_owner();
+        // `without_legacy` selects the strict/API-key reconciliation policy:
+        // those lanes fail closed across legacy auth frames instead of carving
+        // them out. Non-strict reconciliation and boundary restoration retain
+        // the full anchor set their delegation contract preserves.
+        let anchor_frames = if without_legacy {
+            self.preserved_anchors.without_legacy()
+        } else {
+            self.preserved_anchors
+        };
         let mut anchors = preserved_anchor_spans_split(
             folded_text,
-            self.preserved_anchors,
+            anchor_frames,
             raw_include_pem,
             folded_include_pem,
         );
+        let mut raw_memo = AnchorScanMemo::default();
         match &mut anchors {
             PreparedFoldedAnchors::Empty => {}
             PreparedFoldedAnchors::Shared(spans) => {
                 map_sorted_folded_spans(text, folded_text, origins, spans);
+                let raw: Vec<_> = spans
+                    .iter()
+                    .copied()
+                    .filter(|&span| {
+                        preserved_anchor_raw_frame_valid(text, span, anchor_frames, &mut raw_memo)
+                    })
+                    .collect();
+                if raw != *spans {
+                    let folded = spans.clone();
+                    anchors = PreparedFoldedAnchors::Split { raw, folded };
+                }
             }
             PreparedFoldedAnchors::Split { raw, folded } => {
                 map_sorted_folded_spans(text, folded_text, origins, raw);
                 map_sorted_folded_spans(text, folded_text, origins, folded);
+                raw.retain(|&span| {
+                    preserved_anchor_raw_frame_valid(text, span, anchor_frames, &mut raw_memo)
+                });
             }
         }
         anchors
@@ -5045,6 +5088,7 @@ impl CompiledRedactor {
         let mut legacy_run_match: Option<(usize, usize)> = None;
         let mut byte = 0usize;
         let mut k = 0usize;
+        let mut anchor_memo = AnchorScanMemo::default();
         while byte < bytes.len() {
             let ch = folded_text[byte..]
                 .chars()
@@ -5071,11 +5115,12 @@ impl CompiledRedactor {
                     let from = source_byte_at(start);
                     let to = source_byte_at(end);
                     if header_left_boundary_ok(original.as_bytes(), to) {
-                        let frame_end = preserved_anchor_frame_end_with(
+                        let frame_end = preserved_anchor_frame_end_with_memo(
                             &folded_text,
                             byte,
                             anchors,
                             restore_pem_boundaries,
+                            &mut anchor_memo,
                         )
                         .or_else(|| {
                             if !(anchors.auth_legacy && bytes[byte].is_ascii_alphanumeric()) {
@@ -17922,7 +17967,7 @@ mod tests {
     fn compiled_redactor_preserves_nested_legacy_auth_anchors_raw_and_folded() {
         for preset in ["log:default", "log:all", "log:auth_headers"] {
             let redactor = compile(vec![builtin_spec("auth", preset)]);
-            for (text, want) in [
+            for (text, legacy_want) in [
                 (
                     "Authorization: Bearer X-Authorization: Basic secret123",
                     "Authorization: Bearer X-Authorization: Basic ***",
@@ -17931,11 +17976,12 @@ mod tests {
                     "Authorization: Bearer Author\u{0130}zation: Basic secret123",
                     "Authorization: Bearer Author\u{0130}zation: Basic ***",
                 ),
-                (
-                    "Authorization: Bearer Authorization: Basic secret123",
-                    "Authorization: Bearer Authorization: Basic ***",
-                ),
             ] {
+                let want = if preset == "log:all" {
+                    "Authorization: Bearer ***"
+                } else {
+                    legacy_want
+                };
                 assert_eq!(scrub(&redactor, text), want, "{preset} raw: {text:?}");
                 let folded = redactor
                     .scrub_folded(text, fold_impl::Mode::NfkcDefaultIgnorable, true, None)
@@ -17943,6 +17989,14 @@ mod tests {
                 assert_eq!(folded, want, "{preset} folded: {text:?}");
                 assert!(!folded.contains("secret123"));
             }
+            let text = "Authorization: Bearer Authorization: Basic secret123";
+            let want = "Authorization: Bearer Authorization: Basic ***";
+            assert_eq!(scrub(&redactor, text), want, "{preset} raw canonical");
+            let folded = redactor
+                .scrub_folded(text, fold_impl::Mode::NfkcDefaultIgnorable, true, None)
+                .expect("folded scan runs");
+            assert_eq!(folded, want, "{preset} folded canonical");
+            assert!(!folded.contains("secret123"));
             // Deleted-separator folded cases keep the legacy header and mask its secret,
             // matching the raw scan's treatment of the outer `Bearer\n` line.
             let nl_x = "Authorization: Bearer\nX-Authorization: Basic secret123";
@@ -17979,6 +18033,28 @@ mod tests {
                 "{preset} renderless deleted newline before Unicode Authorization"
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_legacy_anchor_reconciliation_survives_api_key_companion() {
+        let redactor = compile(vec![
+            builtin_spec("auth", "log:auth_headers"),
+            builtin_spec("keys", "log:api_key_headers"),
+        ]);
+        let text = "Authorization: Bearer X-Authori\u{200b}zation: Basic secret123";
+        let want = "Authorization: Bearer X-Authori\u{200b}zation: Basic ***";
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::NfkcDefaultIgnorable, true, None)
+            .expect("folded scan runs");
+        assert_eq!(out, want);
+        assert!(!out.contains("secret123"));
+        assert_eq!(
+            redactor
+                .scrub_folded(&out, fold_impl::Mode::NfkcDefaultIgnorable, true, None)
+                .expect("fixed-point scan runs"),
+            want
+        );
     }
 
     #[test]
@@ -18191,7 +18267,7 @@ mod tests {
     fn folded_scans_preserve_long_hyphen_prefixed_legacy_auth_anchors() {
         for preset in ["log:default", "log:all"] {
             let redactor = compile(vec![builtin_spec("auth", preset)]);
-            for (text, want) in [
+            for (text, legacy_want) in [
                 (
                     "Authorization: Bearer X-Very-Long-Custom-Prefix-Authori\u{200b}zation: Basic secret123",
                     "Authorization: Bearer X-Very-Long-Custom-Prefix-Authori\u{200b}zation: Basic ***",
@@ -18201,6 +18277,11 @@ mod tests {
                     "Authorization: Bearer ***|X-Very-Long-Custom-Prefix-Authori\u{200b}zation: Basic ***",
                 ),
             ] {
+                let want = if preset == "log:all" {
+                    "Authorization: Bearer ***"
+                } else {
+                    legacy_want
+                };
                 let out = redactor
                     .scrub_folded(text, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
                     .expect("folded scrub runs");

@@ -29,6 +29,7 @@ import math
 import re
 import struct
 import unicodedata
+from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
@@ -900,7 +901,6 @@ class _PreservedAnchors(NamedTuple):
 
 
 _ANCHORS_NONE = _PreservedAnchors()
-_ANCHORS_ALL = _PreservedAnchors(cookie=True, oauth=True, api_key=True, auth_strict=True)
 
 #: The ``Authorization`` header frame: the name (case-insensitive) with an
 #: optional quote frame on either side (JSON/repr/escaped spellings), the
@@ -1958,7 +1958,10 @@ def _auth_word_left_boundary_ok(text: str, name_start: int) -> bool:
 
 
 def _auth_headers_value(
-    text: str, pos: int, anchors: _PreservedAnchors = _ANCHORS_NONE
+    text: str,
+    pos: int,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
 ) -> tuple[int, int] | None:
     """The value span of the framed/named `auth_headers` arms at `pos`, or
     `None`: the framed `Authorization:` arm masks behind its word-byte (plus
@@ -1994,7 +1997,8 @@ def _auth_headers_value(
     start, end = m.span("value")
     if _is_pem_private_key_header_at(text, start):
         return None
-    clamped_end = _anchor_prefix_end(text, start, end, anchors)
+    query_field = m.group("delimiter") == "="
+    clamped_end = _anchor_prefix_end(text, start, end, anchors, query_field, memo)
     if clamped_end is None:
         return None
     end = clamped_end
@@ -2013,7 +2017,10 @@ def _auth_headers_value(
 
 
 def _bare_scheme_value(
-    text: str, pos: int, anchors: _PreservedAnchors = _ANCHORS_NONE
+    text: str,
+    pos: int,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
 ) -> tuple[int, int] | None:
     """The standalone `<scheme> <value>` credential span at `pos`, or `None`:
     without a header frame nothing distinguishes a credential from prose, so
@@ -2025,7 +2032,7 @@ def _bare_scheme_value(
     if m is None:
         return None
     start, end = m.span("value")
-    clamped_end = _anchor_prefix_end(text, start, end, anchors)
+    clamped_end = _anchor_prefix_end(text, start, end, anchors, False, memo)
     if clamped_end is None:
         return None
     end = clamped_end
@@ -2189,8 +2196,13 @@ def _auth_frame_closer_len(kind: str) -> int:
 
 
 def _is_non_anchor_logfmt_field_at(text: str, pos: int) -> bool:
-    """Whether `pos` opens a plain nonempty logfmt `name=value` field."""
-    return _is_strict_nonempty_eq_field_at(text, pos)
+    """Whether `pos` opens a plain nonempty logfmt `name=value` field that is
+    not a reserved anchor spelling. Reserved anchors shadow generic logfmt
+    even when inactive or rejected."""
+    return (
+        _classify_anchor_at(text, pos) is None
+        and _is_strict_nonempty_eq_field_at(text, pos)
+    )
 
 
 def _is_complete_following_quoted_key_at_quote_frame(
@@ -2209,7 +2221,7 @@ def _is_complete_following_quoted_key_at_quote_frame(
     if memo.in_following_key_lookahead:
         return _following_quoted_key_value_start(text, key_pos + length) is not None
     return _is_complete_following_quoted_key(
-        text, key_pos + length, query_field, memo, _ANCHORS_ALL
+        text, key_pos + length, query_field, memo
     )
 
 
@@ -2301,10 +2313,13 @@ def _classify_even_quote_suffix_with_following_key(
             return "defer_safe"
         return "content"
     if ch == "&":
-        if query_field:
-            return "close"
+        # In a query field the `&` ends the value, but the quote before it may
+        # be a repr-escaped inner quote rather than the container closer.
+        # Defer until a later plain quote proves it was content; at EOL/EOF an
+        # undecided quote still closes the container.
         if (
-            after + 1 >= n
+            query_field
+            or after + 1 >= n
             or text[after + 1] in "\r\n"
             or _is_non_anchor_logfmt_field_at(text, after + 1)
         ):
@@ -2519,7 +2534,32 @@ class _QuoteCloserMemo:
 
     def __init__(self) -> None:
         self._slots: dict[tuple[str, str, bool], tuple[int, int | None]] = {}
+        self._next_plain_quote: dict[str, tuple[int, int, int | None]] = {}
         self.in_following_key_lookahead = False
+
+    def next_plain_quote_before_eol(
+        self, text: str, start: int, quote: str
+    ) -> int | None:
+        cached = self._next_plain_quote.get(quote)
+        if cached is not None and start >= cached[0] and start <= cached[1]:
+            return cached[2]
+        i = start
+        found: int | None = None
+        scanned_end = len(text)
+        while i < len(text):
+            ch = text[i]
+            if ch in "\r\n":
+                scanned_end = i
+                break
+            if ch == quote and (i == 0 or text[i - 1] != "\\"):
+                found = i
+                scanned_end = i
+                break
+            i += 1
+        if found is None:
+            scanned_end = i
+        self._next_plain_quote[quote] = (start, scanned_end, found)
+        return found
 
     def find(
         self,
@@ -2548,6 +2588,91 @@ class _QuoteCloserMemo:
         closer = pos if outcome == "closed" else None
         self._slots[key] = (pos, closer)
         return closer
+
+
+class _OwnerSpanMemo(NamedTuple):
+    raw_end: int = 0
+    final_end: int = 0
+    delegable: bool = False
+
+
+_OAUTH_FRAME_SLOTS: dict[tuple[str, str], int] = {
+    ("unquoted", ""): 0,
+    ("quoted", '"'): 1,
+    ("quoted", "'"): 2,
+    ("escaped_quoted", '"'): 3,
+    ("escaped_quoted", "'"): 4,
+    ("double_escaped_quoted", '"'): 5,
+    ("double_escaped_quoted", "'"): 6,
+    ("escaped_wrapper_quoted", '"'): 7,
+    ("escaped_wrapper_quoted", "'"): 8,
+}
+_COOKIE_FRAME_SLOTS: dict[tuple[str, str], int] = {
+    ("quoted", '"'): 0,
+    ("quoted", "'"): 1,
+    ("escaped_quoted", '"'): 2,
+    ("escaped_quoted", "'"): 3,
+}
+
+
+class _AnchorScanMemo:
+    """Stack-scoped anchor scan memo mirroring the Rust `AnchorScanMemo`:
+    quote-closer watermark, partial-owner interval subsumption slots, exact
+    last-candidate cache, and cold-path failed multi-hop chain offsets."""
+
+    def __init__(self) -> None:
+        self.quote_closer = _QuoteCloserMemo()
+        self.oauth_spans: list[list[_OwnerSpanMemo]] = [
+            [_OwnerSpanMemo(), _OwnerSpanMemo()] for _ in range(9)
+        ]
+        self.cookie_ends: list[list[_OwnerSpanMemo]] = [
+            [_OwnerSpanMemo(), _OwnerSpanMemo()] for _ in range(4)
+        ]
+        self.last_anchor: tuple[int, bool, bool, int] | None = None
+        self.failed_chain_starts: list[list[int]] = [[], []]
+        self.failed_chain_cursor: list[int] = [0, 0]
+
+    def lookup_span(
+        self, kind: str, slot: int, query_field: bool, val_start: int
+    ) -> _OwnerSpanMemo | None:
+        table = self.oauth_spans if kind == "oauth" else self.cookie_ends
+        entry = table[slot][int(query_field)]
+        return entry if val_start < entry.raw_end else None
+
+    def store_span(
+        self,
+        kind: str,
+        slot: int,
+        query_field: bool,
+        raw_end: int,
+        final_end: int,
+        delegable: bool,
+    ) -> None:
+        table = self.oauth_spans if kind == "oauth" else self.cookie_ends
+        table[slot][int(query_field)] = _OwnerSpanMemo(raw_end, final_end, delegable)
+
+    def failed_chain_hit(self, pos: int, query_field: bool) -> bool:
+        index = int(query_field)
+        starts = self.failed_chain_starts[index]
+        if not starts:
+            return False
+        cursor = self.failed_chain_cursor[index]
+        if cursor < len(starts) and starts[cursor] <= pos:
+            while cursor < len(starts) and starts[cursor] < pos:
+                cursor += 1
+            self.failed_chain_cursor[index] = cursor
+            return cursor < len(starts) and starts[cursor] == pos
+        index = bisect_left(starts, pos)
+        return index < len(starts) and starts[index] == pos
+
+    def record_failed_chain_starts(
+        self, query_field: bool, positions: Sequence[int]
+    ) -> None:
+        starts = self.failed_chain_starts[int(query_field)]
+        for pos in positions:
+            index = bisect_left(starts, pos)
+            if index == len(starts) or starts[index] != pos:
+                starts.insert(index, pos)
 
 
 def _auth_quote_closer(
@@ -2899,7 +3024,7 @@ def _known_scheme_credential(
     scheme_end: int,
     frame: tuple[str, str],
     query_field: bool,
-    memo: _QuoteCloserMemo,
+    memo: _AnchorScanMemo,
     *,
     strict_bare: bool = False,
     anchors: _PreservedAnchors = _ANCHORS_NONE,
@@ -2916,10 +3041,33 @@ def _known_scheme_credential(
         return None
     if kind == "bare":
         stop_at_amp = quote == "="
+        if strict_bare:
+            candidate = _classify_anchor_at(text, start)
+            if candidate is not None:
+                if _is_delegable_anchor_at(
+                    text, candidate, anchors, stop_at_amp, memo
+                ):
+                    return None
+                end = _strict_known_scheme_bare_fail_closed_end(
+                    text, start, stop_at_amp, anchors, memo
+                )
+                return _checked_auth_span(text, (start, end))
+        else:
+            candidate = _classify_anchor_at(text, start)
+            if candidate is not None and _is_delegable_anchor_at(
+                text, candidate, anchors, stop_at_amp, memo
+            ):
+                return None
         param_kind, param_pos = _classify_auth_param_start(text, start)
         if param_kind == "valid":
             return _checked_auth_span(
-                text, (start, _auth_param_list_end(text, start, stop_at_amp, memo))
+                text,
+                (
+                    start,
+                    _auth_param_list_end(
+                        text, start, stop_at_amp, memo.quote_closer
+                    ),
+                ),
             )
         if param_kind == "malformed":
             return _checked_auth_span(
@@ -2934,12 +3082,14 @@ def _known_scheme_credential(
             not text[end].isspace() and text[end] not in _AUTH_EXT_TOKEN_STOPS
         ):
             end += 1
-        clamped_end = _anchor_prefix_end(text, start, end, anchors)
+        clamped_end = _anchor_prefix_end(
+            text, start, end, anchors, stop_at_amp, memo
+        )
         if clamped_end is None:
             return None
         return _checked_auth_span(text, (start, clamped_end))
     frame_end = _auth_value_frame_end(
-        text, start, kind, quote, query_field, memo
+        text, start, kind, quote, query_field, memo.quote_closer
     )
     if start >= frame_end:
         return None
@@ -2951,7 +3101,7 @@ def _strict_known_scheme_bare_value(
     start: int,
     query_field: bool,
     anchors: _PreservedAnchors,
-    memo: _QuoteCloserMemo,
+    memo: _AnchorScanMemo,
 ) -> tuple[int, int] | None:
     """The bare non-parameter credential after a known scheme, resolved at the
     RFC 9110 single-credential boundary so trailing log prose survives.
@@ -2967,7 +3117,22 @@ def _strict_known_scheme_bare_value(
     resolved credential."""
     n = len(text)
     cur = _skip_python_non_eol_space(text, start)
-    if cur >= n or text[cur] in "\r\n" or _is_anchor_at(text, cur, anchors):
+    if cur >= n or text[cur] in "\r\n":
+        return None
+    candidate = _classify_anchor_at(text, cur)
+    if candidate is not None:
+        if _is_delegable_anchor_at(text, candidate, anchors, query_field, memo):
+            return None
+        end = _strict_known_scheme_bare_fail_closed_end(
+            text, cur, query_field, anchors, memo
+        )
+        return _checked_auth_span(text, (start, end))
+    if _is_legacy_auth_header_anchor_at(text, cur):
+        end = _strict_known_scheme_bare_fail_closed_end(
+            text, cur, query_field, anchors, memo
+        )
+        return _checked_auth_span(text, (start, end))
+    if _is_anchor_at(text, cur, anchors, query_field, memo):
         return None
     while True:
         for scheme in _AUTH_HEADER_SCHEMES_LOWER:
@@ -2979,19 +3144,40 @@ def _strict_known_scheme_bare_value(
         if scheme_end >= n or text[scheme_end] not in " \t":
             break
         next_content = _skip_python_non_eol_space(text, _skip_hspace(text, scheme_end))
+        if next_content < n and text[next_content] not in "\r\n":
+            nested = _classify_anchor_at(text, next_content)
+            if nested is not None:
+                if not _is_delegable_anchor_at(
+                    text, nested, anchors, query_field, memo
+                ):
+                    end = _strict_known_scheme_bare_fail_closed_end(
+                        text, next_content, query_field, anchors, memo
+                    )
+                    return _checked_auth_span(text, (start, end))
+            elif _is_legacy_auth_header_anchor_at(text, next_content):
+                end = _strict_known_scheme_bare_fail_closed_end(
+                    text, next_content, query_field, anchors, memo
+                )
+                return _checked_auth_span(text, (start, end))
         if (
             next_content >= n
             or text[next_content] in "\r\n"
-            or _is_anchor_at(text, next_content, anchors)
-            or _is_anchor_separator_at(text, next_content, anchors)
-            or _is_empty_outer_frame_at(text, next_content, query_field, anchors)
+            or _is_anchor_at(text, next_content, anchors, query_field, memo)
+            or _is_anchor_separator_at(
+                text, next_content, anchors, query_field, memo
+            )
+            or _is_empty_outer_frame_at(
+                text, next_content, query_field, anchors, memo
+            )
             or (
                 text[next_content] == "\\"
                 and (
                     text[next_content + 1 : next_content + 2] in ("", "n", "r")
                     or (
                         text[next_content + 1 : next_content + 2] == "t"
-                        and _is_anchor_at(text, next_content + 2, anchors)
+                        and _is_anchor_at(
+                            text, next_content + 2, anchors, query_field, memo
+                        )
                     )
                 )
             )
@@ -3004,7 +3190,12 @@ def _strict_known_scheme_bare_value(
         if param_kind == "valid":
             return _checked_auth_span(
                 text,
-                (start, _auth_param_list_end(text, next_content, query_field, memo)),
+                (
+                    start,
+                    _auth_param_list_end(
+                        text, next_content, query_field, memo.quote_closer
+                    ),
+                ),
             )
         if param_kind == "malformed":
             return _checked_auth_span(
@@ -3041,43 +3232,71 @@ def _strict_known_scheme_bare_value(
             text,
             (
                 start,
-                _strict_known_scheme_bare_fail_closed_end(text, cur, query_field, anchors),
+                _strict_known_scheme_bare_fail_closed_end(
+                    text, cur, query_field, anchors, memo
+                ),
             ),
         )
     if cur < n and text[cur] in "&)]}>":
-        if _is_empty_outer_frame_at(text, cur, query_field, anchors):
+        if _is_empty_outer_frame_at(text, cur, query_field, anchors, memo):
             return None
         return _checked_auth_span(
             text,
             (
                 start,
                 _strict_known_scheme_bare_fail_closed_end(
-                    text, cur + 1, query_field, anchors
+                    text, cur + 1, query_field, anchors, memo
                 ),
             ),
         )
     if cur >= n:
         return None
-    if text.startswith("***", cur) and _is_anchor_at(text, cur + 3, anchors):
+    if text.startswith("***", cur) and _is_anchor_at(
+        text, cur + 3, anchors, query_field, memo
+    ):
         return _checked_auth_span(text, (start, cur + 3))
     end = cur
     legacy_name_start: int | None = None
     legacy_name_separator: int | None = None
-    while (
-        end < n
-        and not text[end].isspace()
-        and text[end] not in _AUTH_EXT_TOKEN_STOPS
-        and not (query_field and text[end] == "&")
-        and not _is_anchor_separator_at(text, end, anchors)
-    ):
-        if anchors.auth_legacy:
-            ch = text[end]
-            if (
-                ch == "-"
-                and legacy_name_start is not None
-                and legacy_name_start < end
-                and _legacy_auth_header_frame_at(text, end + 1, word_only=True)
-            ):
+    while end < n:
+        c = text[end]
+        if (
+            c.isspace()
+            or c in _AUTH_EXT_TOKEN_STOPS
+            or c == "&"
+            or _is_anchor_separator_at(text, end, anchors, query_field, memo)
+        ):
+            break
+        next_index = end + 1
+        is_separator = (
+            not (_is_ascii_alnum(c) or c == "_")
+            and c not in "-'\"\\"
+            if ord(c) < 0x80
+            else True
+        )
+        if (
+            is_separator
+            and _is_reserved_anchor_shape_at(text, next_index)
+            and not _is_anchor_at(
+                text, next_index, anchors, query_field, memo
+            )
+        ):
+            return _checked_auth_span(
+                text,
+                (
+                    start,
+                    _strict_known_scheme_bare_fail_closed_end(
+                        text, end, query_field, anchors, memo
+                    ),
+                ),
+            )
+        if (
+            c == "-"
+            and legacy_name_start is not None
+            and legacy_name_start < end
+            and _legacy_auth_header_frame_at(text, end + 1, word_only=True)
+        ):
+            if anchors.auth_legacy:
                 if legacy_name_start == cur + 3 and text.startswith("***", cur):
                     return _checked_auth_span(text, (start, cur + 3))
                 anchor_start = (
@@ -3088,12 +3307,21 @@ def _strict_known_scheme_bare_value(
                 if anchor_start == cur:
                     return None
                 return _checked_auth_span(text, (start, anchor_start))
-            if _is_ascii_alnum(ch):
-                if legacy_name_start is None:
-                    legacy_name_start = end
-            elif ch not in "_.-":
-                legacy_name_start = None
-                legacy_name_separator = end
+            return _checked_auth_span(
+                text,
+                (
+                    start,
+                    _strict_known_scheme_bare_fail_closed_end(
+                        text, end, query_field, anchors, memo
+                    ),
+                ),
+            )
+        if _is_ascii_alnum(c):
+            if legacy_name_start is None:
+                legacy_name_start = end
+        elif c not in "_.-":
+            legacy_name_start = None
+            legacy_name_separator = end
         end += 1
     if end == cur:
         # `,` and `;` cannot open an RFC 9110 token, so a punctuation-led
@@ -3103,22 +3331,48 @@ def _strict_known_scheme_bare_value(
             text,
             (
                 start,
-                _strict_known_scheme_bare_fail_closed_end(text, cur, query_field, anchors),
+                _strict_known_scheme_bare_fail_closed_end(
+                    text, cur, query_field, anchors, memo
+                ),
+            ),
+        )
+    spaced = _skip_python_non_eol_space(text, end)
+    if (
+        spaced > end
+        and _is_reserved_anchor_shape_at(text, spaced)
+        and not _is_anchor_at(text, spaced, anchors, query_field, memo)
+    ):
+        return _checked_auth_span(
+            text,
+            (
+                start,
+                _strict_known_scheme_bare_fail_closed_end(
+                    text, end, query_field, anchors, memo
+                ),
             ),
         )
     final_end = (
         end
-        if _is_strict_known_scheme_token_tail_boundary(text, end, query_field, anchors)
-        else _strict_known_scheme_bare_fail_closed_end(text, end, query_field, anchors)
+        if _is_strict_known_scheme_token_tail_boundary(
+            text, end, query_field, anchors, memo
+        )
+        else _strict_known_scheme_bare_fail_closed_end(
+            text, end, query_field, anchors, memo
+        )
     )
     return _checked_auth_span(text, (start, final_end))
 
 
-def _is_anchor_separator_at(text: str, i: int, anchors: _PreservedAnchors) -> bool:
+def _is_anchor_separator_at(
+    text: str,
+    i: int,
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
+) -> bool:
     """Whether `i` is an ASCII non-word, non-`-` separator (other than quotes
     and backslashes, which have their own framing rules) or a non-ASCII
-    scalar immediately before an anchor enabled in `anchors`. Non-ASCII
-    scalars use the same left-boundary rule as `_header_left_boundary_ok`."""
+    scalar immediately before an anchor enabled in `anchors`."""
     if i >= len(text):
         return False
     ch = text[i]
@@ -3126,50 +3380,86 @@ def _is_anchor_separator_at(text: str, i: int, anchors: _PreservedAnchors) -> bo
         return (
             not (_is_ascii_alnum(ch) or ch == "_")
             and ch not in "-'\"\\"
-            and _is_anchor_at(text, i + 1, anchors)
+            and _is_anchor_at(text, i + 1, anchors, query_field, memo)
         )
-    return _is_anchor_at(text, i + 1, anchors)
+    return _is_anchor_at(text, i + 1, anchors, query_field, memo)
 
 
 def _strict_known_scheme_bare_fail_closed_end(
-    text: str, scan_from: int, query_field: bool, anchors: _PreservedAnchors = _ANCHORS_ALL
+    text: str,
+    scan_from: int,
+    query_field: bool,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
 ) -> int:
-    """The fail-closed end of a malformed non-quoted bare known-scheme value
-    from `scan_from`. Advances with `_strict_value_end`, continuing across
-    glued quotes, non-query `&` separators without a following anchor, or
-    structural runs that do not cleanly close an outer frame, while stopping at
-    clean outer closers, query `&` separators, record tails, fields, and
-    recognized anchors."""
+    """The fail-closed end of a malformed non-quoted bare known-scheme value."""
     n = len(text)
-    quote_memo = _QuoteCloserMemo()
-    end = _strict_value_end(text, scan_from, anchors)
+    end = _strict_value_end_scan(
+        text,
+        scan_from,
+        _STRICT_COMMA_RECORD_TAIL,
+        query_field,
+        anchors,
+        memo,
+    )
     while end < n:
         ch = text[end]
         if ch == "&":
-            if query_field or _is_anchor_at(text, end + 1, anchors):
+            if (
+                query_field
+                or _is_strict_record_tail(text, end + 1)
+                or _is_strict_field_or_delegable_anchor_at(
+                    text, end + 1, anchors, query_field, memo
+                )
+            ):
                 break
-            end = _strict_value_end(text, end + 1, anchors)
+            end = _strict_value_end_scan(
+                text,
+                end + 1,
+                _STRICT_COMMA_RECORD_TAIL,
+                query_field,
+                anchors,
+                memo,
+            )
             continue
         if ch in "\"'":
             if _is_strict_outer_quote_closer(
-                text, end + 1, query_field, quote_memo, anchors
+                text, end + 1, query_field, memo, anchors
             ):
                 break
-            end = _strict_value_end(text, end + 1, anchors)
+            end = _strict_value_end_scan(
+                text,
+                end + 1,
+                _STRICT_COMMA_RECORD_TAIL,
+                query_field,
+                anchors,
+                memo,
+            )
             continue
         if ch in ")]}>":
             content = _strict_frame_run_glued_content_start(
-                text, end, query_field, anchors
+                text, end, query_field, anchors, memo
             )
             if content is not None:
-                end = _strict_value_end(text, content, anchors)
+                end = _strict_value_end_scan(
+                    text,
+                    content,
+                    _STRICT_COMMA_RECORD_TAIL,
+                    query_field,
+                    anchors,
+                    memo,
+                )
                 continue
         break
     return end
 
 
 def _is_strict_known_scheme_token_tail_boundary(
-    text: str, i: int, query_field: bool, anchors: _PreservedAnchors = _ANCHORS_ALL
+    text: str,
+    i: int,
+    query_field: bool,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
 ) -> bool:
     """Whether the stop character at `i` after an ordinary bare known-scheme
     token is a clean single-token boundary rather than a glued malformed tail."""
@@ -3178,21 +3468,38 @@ def _is_strict_known_scheme_token_tail_boundary(
         return True
     ch = text[i]
     if ch == "&":
-        return query_field or _is_anchor_at(text, i + 1, anchors)
+        return (
+            query_field
+            or _is_strict_record_tail(text, i + 1)
+            or _is_strict_field_or_delegable_anchor_at(
+                text, i + 1, anchors, query_field, memo
+            )
+        )
     if ch in ",;":
-        return _is_strict_record_tail(text, i + 1) or _is_anchor_at(text, i + 1, anchors)
+        return _is_strict_record_tail(text, i + 1) or _is_anchor_at(
+            text, i + 1, anchors, query_field, memo
+        )
     if ch in ")]}>":
-        return _strict_frame_run_glued_content_start(text, i, query_field, anchors) is None
+        return (
+            _strict_frame_run_glued_content_start(
+                text, i, query_field, anchors, memo
+            )
+            is None
+        )
     if ch in "\"'":
-        return _is_strict_outer_quote_closer(text, i + 1, query_field, anchors=anchors)
+        return _is_strict_outer_quote_closer(
+            text, i + 1, query_field, memo, anchors
+        )
     if ch == "\\":
         nxt = text[i + 1 : i + 2]
         if nxt == "" or nxt in "\r\nnr":
             return True
         if nxt == "t":
-            return _is_anchor_at(text, i + 2, anchors)
+            return _is_anchor_at(text, i + 2, anchors, query_field, memo)
         if nxt in "\"'":
-            return _is_strict_outer_quote_closer(text, i + 2, query_field, anchors=anchors)
+            return _is_strict_outer_quote_closer(
+                text, i + 2, query_field, memo, anchors
+            )
         return False
     return True
 
@@ -3204,86 +3511,123 @@ def _strict_known_scheme_quoted(
     frame: tuple[str, str],
     query_field: bool,
     anchors: _PreservedAnchors,
-    memo: _QuoteCloserMemo,
+    memo: _AnchorScanMemo,
 ) -> tuple[int, int] | None:
-    """The span of a quoted credential whose content starts at `value`, masked
-    from `start`: a quote closed at a clean tail boundary ends the credential
-    there, so trailing log prose survives; an empty outer quote frame is not a
-    credential; an unclosed or quote-desynchronized frame fails closed to the
-    record end."""
+    """The span of a quoted credential whose content starts at `value`."""
     kind, quote = frame
-    if _is_strict_known_scheme_quote_empty(text, value, frame, query_field, anchors):
+    if _is_strict_known_scheme_quote_empty(
+        text, value, frame, query_field, anchors, memo
+    ):
         return None
     double_frame = kind == "double_escaped_quoted"
     nested_frame = double_frame or kind == "escaped_quoted"
-    outcome, pos = _scan_auth_quote_closer(text, value, kind, quote, query_field, memo)
+    outcome, pos = _scan_auth_quote_closer(
+        text, value, kind, quote, query_field, memo.quote_closer
+    )
     closed_end: int | None = None
     if outcome == "closed":
         closed_end = pos + _auth_frame_closer_len(kind)
     elif (
         outcome == "malformed"
         and double_frame
-        and _is_json_outer_quote_closer(text, pos, memo)
+        and _is_json_outer_quote_closer(text, pos, memo.quote_closer)
     ):
         return _checked_auth_span(text, (start, pos))
     if closed_end is not None and (
         _is_strict_known_scheme_quoted_tail_boundary(
-            text, closed_end, query_field, anchors
+            text, closed_end, query_field, anchors, memo
         )
-        or (nested_frame and _is_json_outer_quote_closer(text, closed_end, memo))
+        or (
+            nested_frame
+            and _is_json_outer_quote_closer(text, closed_end, memo.quote_closer)
+        )
     ):
         return _checked_auth_span(text, (start, closed_end))
-    # A malformed frame can contain the quote or closer that made it
-    # malformed. Glued content after a structural run is credential content,
-    # not a clean outer-frame boundary. Each scan starts after the previous
-    # one's terminator, keeping this O(N).
-    # A closed but desynchronized value owns everything through that closer;
-    # start with its malformed tail rather than stopping at an earlier frame
-    # delimiter and leaving the closer's glued content visible.
     scan_from = closed_end if closed_end is not None else value
     stop_at_query_amp = closed_end is not None and query_field
-    end = _strict_value_end(text, scan_from, anchors)
+    end = _strict_value_end_scan(
+        text,
+        scan_from,
+        _STRICT_COMMA_RECORD_TAIL,
+        stop_at_query_amp,
+        anchors,
+        memo,
+    )
     while end < len(text):
         ch = text[end]
         if ch == "&":
-            if stop_at_query_amp or _is_anchor_at(text, end + 1, anchors):
+            if stop_at_query_amp or _is_anchor_at(
+                text, end + 1, anchors, stop_at_query_amp, memo
+            ):
                 break
-            end = _strict_value_end(text, end + 1, anchors)
+            end = _strict_value_end_scan(
+                text,
+                end + 1,
+                _STRICT_COMMA_RECORD_TAIL,
+                stop_at_query_amp,
+                anchors,
+                memo,
+            )
             continue
         if ch in "\"'":
-            end = _strict_value_end(text, end + 1, anchors)
+            end = _strict_value_end_scan(
+                text,
+                end + 1,
+                _STRICT_COMMA_RECORD_TAIL,
+                stop_at_query_amp,
+                anchors,
+                memo,
+            )
             continue
         if ch in ")]}>":
             content = _strict_frame_run_glued_content_start(
-                text, end, stop_at_query_amp, anchors
+                text, end, stop_at_query_amp, anchors, memo
             )
             if content is not None:
-                end = _strict_value_end(text, content, anchors)
+                end = _strict_value_end_scan(
+                    text,
+                    content,
+                    _STRICT_COMMA_RECORD_TAIL,
+                    stop_at_query_amp,
+                    anchors,
+                    memo,
+                )
                 continue
         break
     return _checked_auth_span(text, (start, end))
 
 
 def _is_strict_known_scheme_quoted_tail_boundary(
-    text: str, i: int, query_field: bool, anchors: _PreservedAnchors = _ANCHORS_ALL
+    text: str,
+    i: int,
+    query_field: bool,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
 ) -> bool:
-    """Whether a closed quote ends a bare known-scheme credential. Unlike an
-    `#auth-param` or wrapped header value, this value has no outer quote frame,
-    so another literal or escaped quote directly after the closer is
-    desynchronization rather than a clean tail boundary. A `,` or `;` is a
-    boundary only before a record tail or recognized anchor; `&` is a boundary
-    in query fields or before a recognized anchor; other structural closers are
-    boundaries only when no credential content is glued to their run."""
+    """Whether a closed quote ends a bare known-scheme credential."""
     n = len(text)
     if i >= n:
         return True
     ch = text[i]
     if ch in ",;":
-        return _is_strict_record_tail(text, i + 1) or _is_anchor_at(text, i + 1, anchors)
+        return _is_strict_record_tail(text, i + 1) or _is_anchor_at(
+            text, i + 1, anchors, query_field, memo
+        )
     if ch == "&":
-        return query_field or _is_anchor_at(text, i + 1, anchors)
+        return (
+            query_field
+            or _is_strict_record_tail(text, i + 1)
+            or _is_strict_field_or_delegable_anchor_at(
+                text, i + 1, anchors, query_field, memo
+            )
+        )
     if ch in ")]}>":
-        return _strict_frame_run_glued_content_start(text, i, query_field, anchors) is None
+        return (
+            _strict_frame_run_glued_content_start(
+                text, i, query_field, anchors, memo
+            )
+            is None
+        )
     if ch in "\"'":
         return False
     if ch == "\\":
@@ -3291,12 +3635,12 @@ def _is_strict_known_scheme_quoted_tail_boundary(
         if nxt == "" or nxt in "\r\nnr":
             return True
         if nxt == "t":
-            return _is_anchor_at(text, i + 2, anchors)
+            return _is_anchor_at(text, i + 2, anchors, query_field, memo)
         return False
     return (
         ch.isspace()
-        or _is_anchor_at(text, i, anchors)
-        or _is_anchor_separator_at(text, i, anchors)
+        or _is_anchor_at(text, i, anchors, query_field, memo)
+        or _is_anchor_separator_at(text, i, anchors, query_field, memo)
     )
 
 
@@ -3322,7 +3666,6 @@ def _is_complete_following_quoted_key(
     key_start: int,
     query_field: bool,
     memo: _QuoteCloserMemo | None = None,
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
 ) -> bool:
     """Whether `key_start` opens a quoted key whose value is either unquoted or
     a complete closed quote at a clean tail boundary (or before another compact
@@ -3352,8 +3695,9 @@ def _is_complete_following_quoted_key(
     if value_closer is None:
         return False
     closer_end = value_closer + _auth_frame_closer_len(value_kind)
+    tail_memo = _AnchorScanMemo()
     if _is_strict_known_scheme_quoted_tail_boundary(
-        text, closer_end, query_field, anchors
+        text, closer_end, query_field, _ANCHORS_NONE, tail_memo
     ):
         return True
     if text[closer_end : closer_end + 1] == ",":
@@ -3371,14 +3715,13 @@ def _is_strict_outer_quote_closer(
     text: str,
     after_quote: int,
     query_field: bool,
-    memo: _QuoteCloserMemo | None = None,
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
+    memo: _AnchorScanMemo,
+    anchors: _PreservedAnchors,
 ) -> bool:
     """Whether a quote immediately before `after_quote` cleanly closes an outer
-    frame (such as an embedded JSON or repr string) rather than gluing more
-    credential material to the token."""
+    frame (such as an embedded JSON or repr string)."""
     if _is_strict_known_scheme_quoted_tail_boundary(
-        text, after_quote, query_field, anchors
+        text, after_quote, query_field, anchors, memo
     ):
         return True
     if text[after_quote : after_quote + 1] == ",":
@@ -3386,7 +3729,10 @@ def _is_strict_outer_quote_closer(
         if next_frame is not None:
             _, next_len = next_frame
             return _is_complete_following_quoted_key(
-                text, after_quote + 1 + next_len, query_field, memo, anchors
+                text,
+                after_quote + 1 + next_len,
+                query_field,
+                memo.quote_closer,
             )
     return False
 
@@ -3394,30 +3740,31 @@ def _is_strict_outer_quote_closer(
 def _strict_frame_run_glued_content_start(
     text: str,
     i: int,
-    stop_at_query_amp: bool,
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
+    query_field: bool,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
 ) -> int | None:
     """The non-whitespace credential content glued directly to frame
-    punctuation. A following field, query separator (when `stop_at_query_amp`
-    holds), or header anchor is a clean boundary for its own lane, not content
-    for the malformed value."""
+    punctuation."""
     while i < len(text) and text[i] in ",;:&)]}>\"'":
-        if stop_at_query_amp and text[i] == "&":
+        if query_field and text[i] == "&":
             return None
         i += 1
     if text[i : i + 1] == "\\":
         following = text[i + 1 : i + 2]
         if following in ("", "n", "r") or (
-            following == "t" and _is_anchor_at(text, i + 2, anchors)
+            following == "t"
+            and _is_anchor_at(text, i + 2, anchors, query_field, memo)
         ):
             return None
-    elif _is_anchor_separator_at(text, i, anchors):
+    elif _is_anchor_separator_at(text, i, anchors, query_field, memo):
         return None
     if (
         i < len(text)
         and not text[i].isspace()
-        and not _is_anchor_at(text, i, anchors)
-        and not _is_strict_nonempty_eq_field_at(text, i)
+        and not _is_strict_field_or_delegable_anchor_at(
+            text, i, anchors, query_field, memo
+        )
     ):
         return i
     return None
@@ -3428,7 +3775,8 @@ def _is_strict_known_scheme_quote_empty(
     value: int,
     frame: tuple[str, str],
     query_field: bool,
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
 ) -> bool:
     """Whether a quoted credential is empty. Escaped frames recognize their
     two-byte closer where a plain frame recognizes its quote; an unescaped
@@ -3458,19 +3806,21 @@ def _is_strict_known_scheme_quote_empty(
         and value + 2 < len(text)
         and text[value + 2] == quote
     )
-    empty_memo = _QuoteCloserMemo()
     plain_empty = (
         not escaped and not double_escaped and value < len(text) and text[value] == quote
     )
     if nested_empty or plain_empty:
         end = value + _auth_frame_closer_len(kind)
         return _is_strict_known_scheme_quoted_tail_boundary(
-            text, end, query_field, anchors
-        ) or ((escaped or double_escaped) and _is_json_outer_quote_closer(text, end, empty_memo))
+            text, end, query_field, anchors, memo
+        ) or (
+            (escaped or double_escaped)
+            and _is_json_outer_quote_closer(text, end, memo.quote_closer)
+        )
     if desynced:
         return False
     closer = _find_auth_quote_closer(
-        text, value, kind, quote, query_field, empty_memo
+        text, value, kind, quote, query_field, memo.quote_closer
     )
     if closer is not None:
         # The quote can open a following key in an outer flattened record only
@@ -3481,9 +3831,14 @@ def _is_strict_known_scheme_quote_empty(
         )
         closer_end = closer + _auth_frame_closer_len(kind)
         return content_free and _is_complete_following_quoted_key(
-            text, closer_end, query_field, anchors=anchors
+            text, closer_end, query_field, memo.quote_closer
         )
-    if _strict_frame_run_glued_content_start(text, value, False, anchors) is not None:
+    if (
+        _strict_frame_run_glued_content_start(
+            text, value, query_field, anchors, memo
+        )
+        is not None
+    ):
         return False
     end = _skip_python_non_eol_space(text, value)
     if end >= len(text) or text[end] in "\r\n":
@@ -3498,7 +3853,8 @@ def _is_empty_outer_frame_at(
     text: str,
     pos: int,
     query_field: bool,
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
 ) -> bool:
     """Whether the value character at `pos` closes an enclosing frame or
     flattened field instead of opening credential content: an empty quoted
@@ -3512,7 +3868,7 @@ def _is_empty_outer_frame_at(
     ch = text[pos]
     if ch in "\"'":
         return _is_strict_known_scheme_quote_empty(
-            text, pos + 1, ("quoted", ch), query_field, anchors
+            text, pos + 1, ("quoted", ch), query_field, anchors, memo
         )
     if ch == "\\":
         if pos + 2 < len(text) and text[pos + 1] == "\\" and text[pos + 2] in "\"'":
@@ -3522,22 +3878,31 @@ def _is_empty_outer_frame_at(
                 ("double_escaped_quoted", text[pos + 2]),
                 query_field,
                 anchors,
+                memo,
             )
         if pos + 1 < len(text) and text[pos + 1] in "\"'":
             return _is_strict_known_scheme_quote_empty(
-                text, pos + 2, ("escaped_quoted", text[pos + 1]), query_field, anchors
+                text,
+                pos + 2,
+                ("escaped_quoted", text[pos + 1]),
+                query_field,
+                anchors,
+                memo,
             )
     if ch == "&":
         return (
             query_field
-            or _is_leading_closer_empty_after(text, pos + 1, anchors)
-            or _is_anchor_at(text, pos + 1, anchors)
-            or _is_strict_nonempty_eq_field_at(text, pos + 1)
+            or _is_leading_closer_empty_after(
+                text, pos + 1, anchors, query_field, memo
+            )
+            or _is_strict_field_or_delegable_anchor_at(
+                text, pos + 1, anchors, query_field, memo
+            )
         )
     if ch in ")]}>":
-        return _is_leading_closer_empty_after(text, pos + 1, anchors) or _is_anchor_at(
-            text, pos + 1, anchors
-        )
+        return _is_leading_closer_empty_after(
+            text, pos + 1, anchors, query_field, memo
+        ) or _is_anchor_at(text, pos + 1, anchors, query_field, memo)
     return False
 
 
@@ -3550,7 +3915,11 @@ _AUTH_TCHAR: frozenset[str] = frozenset(
 
 
 def _unknown_auth_scheme_credential_start(
-    text: str, value_start: int, anchors: _PreservedAnchors = _ANCHORS_ALL
+    text: str,
+    value_start: int,
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
 ) -> tuple[int, int] | None:
     """The scheme end and credential start of a bare value that opens with an
     unknown RFC 9110 scheme, or `None` when it does not.
@@ -3562,9 +3931,14 @@ def _unknown_auth_scheme_credential_start(
     PEM anchor never enter this mode, and a non-word scheme character glued to a
     recognized header or PEM anchor ends it so the anchor keeps its own lane."""
     n = len(text)
-    if _strict_preserved_prefix_end(text, value_start, anchors) is not None:
+    if (
+        _strict_preserved_prefix_end(
+            text, value_start, anchors, query_field, memo
+        )
+        is not None
+    ):
         return None
-    if _is_anchor_at(text, value_start, anchors):
+    if _is_anchor_at(text, value_start, anchors, query_field, memo):
         return None
     scheme_end = value_start
     while scheme_end < n:
@@ -3575,7 +3949,9 @@ def _unknown_auth_scheme_credential_start(
         if (
             not is_word
             and ch != "-"
-            and _is_anchor_at(text, scheme_end + 1, anchors)
+            and _is_anchor_at(
+                text, scheme_end + 1, anchors, query_field, memo
+            )
         ):
             return None
         scheme_end += 1
@@ -3604,7 +3980,7 @@ def _auth_extended_value(
     frame: tuple[str, str],
     query_field: bool,
     anchors: _PreservedAnchors,
-    memo: _QuoteCloserMemo,
+    memo: _AnchorScanMemo,
 ) -> tuple[int, int] | None:
     """The credential span of one `Authorization`/`Proxy-Authorization` value,
     or `None`: a closed-table scheme followed by `[ \\t]+` (then the rest of a
@@ -3623,7 +3999,9 @@ def _auth_extended_value(
     end = token[1]
     after = _skip_hspace(text, end)
     if kind == "bare":
-        clamped_end = _anchor_prefix_end(text, token[0], token[1], anchors)
+        clamped_end = _anchor_prefix_end(
+            text, token[0], token[1], anchors, query_field, memo
+        )
         if clamped_end is None:
             return None
         if clamped_end < token[1]:
@@ -3692,7 +4070,7 @@ def _header_lane_spans(
     text: str,
     names: tuple[str, ...],
     value_at: Callable[
-        [str, int, tuple[str, str], bool, _QuoteCloserMemo],
+        [str, int, tuple[str, str], bool, _AnchorScanMemo],
         tuple[int, int] | None,
     ],
     *,
@@ -3705,7 +4083,7 @@ def _header_lane_spans(
     `auth_headers` complement must skip. Delimiter-driven with a monotonic
     cursor, mirroring the live scanner's `:`/`=` walk in linear time."""
     spans: list[tuple[int, int]] = []
-    memo = _QuoteCloserMemo()
+    memo = _AnchorScanMemo()
     cursor = 0
     next_colon = text.find(":")
     next_equals = text.find("=")
@@ -3789,9 +4167,11 @@ def _auth_headers_rule_spans(
     """The legacy `auth_headers` pass's edits: the framed/named arms plus a
     standalone `<scheme> <value>` credential, preserving active-owner anchors."""
 
+    memo = _AnchorScanMemo()
+
     def span_at(candidate_text: str, pos: int) -> tuple[int, int] | None:
-        return _auth_headers_value(candidate_text, pos, anchors) or _bare_scheme_value(
-            candidate_text, pos, anchors
+        return _auth_headers_value(candidate_text, pos, anchors, memo) or _bare_scheme_value(
+            candidate_text, pos, anchors, memo
         )
 
     return _auth_bearer_spans(text, span_at)
@@ -3809,7 +4189,7 @@ def _auth_headers_extended_spans(
         value_start: int,
         frame: tuple[str, str],
         query_field: bool,
-        memo: _QuoteCloserMemo,
+        memo: _AnchorScanMemo,
     ) -> tuple[int, int] | None:
         return _auth_extended_value(
             candidate_text, value_start, frame, query_field, anchors, memo
@@ -3821,8 +4201,9 @@ def _auth_headers_extended_spans(
 def _auth_headers_strict_spans(
     text: str,
     strict_frames: list[tuple[int, int]] | None = None,
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
+    anchors: _PreservedAnchors = _ANCHORS_NONE,
 ) -> list[tuple[int, int]]:
+    anchors = anchors._replace(auth_legacy=False)
     """The `auth_headers_strict` pass's edits: a known scheme keeps the
     extended grammar's own credential span, and every value no scheme vouches
     for fails closed to `***`. When `strict_frames` is supplied, every
@@ -3833,7 +4214,7 @@ def _auth_headers_strict_spans(
         value_start: int,
         frame: tuple[str, str],
         query_field: bool,
-        memo: _QuoteCloserMemo,
+        memo: _AnchorScanMemo,
     ) -> tuple[int, int] | None:
         return _strict_auth_value(
             candidate_text, value_start, frame, query_field, anchors, memo
@@ -3855,6 +4236,7 @@ def _auth_headers_strict_complement_spans(
     One linear pass over `text` with both `pos` and `frame_idx` strictly
     monotonic."""
     spans: list[tuple[int, int]] = []
+    memo = _AnchorScanMemo()
     frame_idx = 0
     pos = 0
     n = len(text)
@@ -3864,8 +4246,8 @@ def _auth_headers_strict_complement_spans(
         if frame_idx < len(strict_frames) and pos >= strict_frames[frame_idx][0]:
             pos = strict_frames[frame_idx][1]
             continue
-        span = _auth_headers_value(text, pos, anchors) or _bare_scheme_value(
-            text, pos, anchors
+        span = _auth_headers_value(text, pos, anchors, memo) or _bare_scheme_value(
+            text, pos, anchors, memo
         )
         if span is not None:
             spans.append(span)
@@ -3881,7 +4263,7 @@ def _strict_auth_value(
     frame: tuple[str, str],
     delimiter_query_field: bool,
     anchors: _PreservedAnchors,
-    memo: _QuoteCloserMemo,
+    memo: _AnchorScanMemo,
 ) -> tuple[int, int] | None:
     """The credential span of a strict auth-header value: a known scheme
     delegates to `_known_scheme_credential(..., strict_bare=True)`, a bare
@@ -3901,13 +4283,36 @@ def _strict_auth_value(
         )
     kind, quote = frame
     if kind == "bare":
-        unknown = _unknown_auth_scheme_credential_start(text, value_start, anchors)
+        stop_at_amp = quote == "="
+        unknown = (
+            _unknown_auth_scheme_credential_start(
+                text, value_start, anchors, stop_at_amp, memo
+            )
+            if not _is_reserved_anchor_shape_at(text, value_start)
+            else None
+        )
         if unknown is not None:
             scheme_end, credential_start = unknown
-            stop_at_amp = quote == "="
             if credential_start >= len(text) or text[credential_start] in "\r\n":
                 return _checked_auth_span(text, (value_start, credential_start))
-            anchor = _is_anchor_at(text, credential_start, anchors)
+            candidate = _classify_anchor_at(text, credential_start)
+            if candidate is not None:
+                if _is_delegable_anchor_at(
+                    text, candidate, anchors, stop_at_amp, memo
+                ):
+                    return _checked_auth_span(text, (value_start, scheme_end))
+                end = _strict_known_scheme_bare_fail_closed_end(
+                    text, credential_start, stop_at_amp, anchors, memo
+                )
+                return _checked_auth_span(text, (value_start, end))
+            if _is_legacy_auth_header_anchor_at(text, credential_start):
+                end = _strict_known_scheme_bare_fail_closed_end(
+                    text, credential_start, stop_at_amp, anchors, memo
+                )
+                return _checked_auth_span(text, (value_start, end))
+            anchor = _is_anchor_at(
+                text, credential_start, anchors, stop_at_amp, memo
+            )
             # A `=` glued to the name and followed by a spaced value is the
             # shape a padded `token68` takes before log prose, so it fails
             # closed rather than being read as a field or `#auth-param`.
@@ -3926,7 +4331,10 @@ def _strict_auth_value(
                     )
                 if param_kind == "valid":
                     end, saw_comma_or_quote = _auth_param_list_end_detailed(
-                        text, credential_start, stop_at_amp, memo
+                        text,
+                        credential_start,
+                        stop_at_amp,
+                        memo.quote_closer,
                     )
                     # A parameter list, or any non-anchor parameter, is the
                     # unknown scheme's own credential. A lone anchored
@@ -3941,6 +4349,7 @@ def _strict_auth_value(
                             _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST,
                             stop_at_amp,
                             anchors,
+                            memo,
                         )
                         return _checked_auth_span(text, (value_start, end))
                     return _strict_opaque_value(
@@ -3959,6 +4368,7 @@ def _strict_auth_value(
                 stop_at_amp,
                 _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST,
                 anchors,
+                memo,
             )
             return _checked_auth_span(text, (value_start, end))
     return _strict_opaque_value(
@@ -3972,7 +4382,7 @@ def _strict_opaque_value(
     frame: tuple[str, str],
     delimiter_query_field: bool,
     anchors: _PreservedAnchors,
-    memo: _QuoteCloserMemo,
+    memo: _AnchorScanMemo,
 ) -> tuple[int, int] | None:
     """The strict value span of a header value no scheme vouches for.
 
@@ -3985,11 +4395,17 @@ def _strict_opaque_value(
     a `scrub_secrets` correlation token verbatim."""
     kind, quote = frame
     if kind == "bare":
-        return _strict_comma_ows_list_value(text, value_start, quote == "=", anchors)
+        return _strict_comma_ows_list_value(
+            text, value_start, quote == "=", anchors, memo
+        )
     if _is_pem_private_key_header_at(text, value_start):
         return None
+    if kind == "wrapper_quoted" and _is_anchor_at(
+        text, value_start, anchors, delimiter_query_field, memo
+    ):
+        return None
     end = _auth_value_frame_end(
-        text, value_start, kind, quote, delimiter_query_field, memo
+        text, value_start, kind, quote, delimiter_query_field, memo.quote_closer
     )
     if not text[value_start:end].strip():
         return None
@@ -4011,14 +4427,18 @@ _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST = "unknown_scheme_ows_list"
 
 
 def _strict_preserved_prefix_end(
-    text: str, start: int, anchors: _PreservedAnchors = _ANCHORS_ALL
+    text: str,
+    start: int,
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
 ) -> int | None:
     """The end of an already-redacted value prefix at `start`: an exact `***`
     or a `scrub_secrets` correlation token that closes at a value boundary
     stays visible."""
     if text.startswith("***", start) and (
         _is_strict_value_boundary(text, start + 3)
-        or _is_anchor_at(text, start + 3, anchors)
+        or _is_anchor_at(text, start + 3, anchors, query_field, memo)
     ):
         return start + 3
     token_end = _correlation_token_end(text, start)
@@ -4047,7 +4467,8 @@ def _strict_comma_ows_list_value(
     text: str,
     value_start: int,
     query_field: bool,
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
 ) -> tuple[int, int] | None:
     """The bare strict value span of a header value no scheme vouches for: a
     leading `***` or `scrub_secrets` correlation token at a clean value boundary
@@ -4059,7 +4480,9 @@ def _strict_comma_ows_list_value(
     preserved prefix traverses the rest of the list and trailing elements mask
     while the prefix and any later redacted element survive as one-round fixed
     points. Every step moves `start` forward, so the traversal stays linear."""
-    preserved = _strict_preserved_prefix_end(text, value_start, anchors)
+    preserved = _strict_preserved_prefix_end(
+        text, value_start, anchors, query_field, memo
+    )
     start = value_start if preserved is None else preserved
     if start > value_start:
         while True:
@@ -4067,7 +4490,7 @@ def _strict_comma_ows_list_value(
             if after_ws >= len(text) or text[after_ws] != ",":
                 break
             next_elem = _comma_ows_list_continuation(
-                text, after_ws, _STRICT_COMMA_OWS_LIST, anchors
+                text, after_ws, _STRICT_COMMA_OWS_LIST, anchors, query_field, memo
             )
             if next_elem is None:
                 return None
@@ -4076,19 +4499,28 @@ def _strict_comma_ows_list_value(
                 # next element is classified on the next iteration.
                 start = next_elem
                 continue
-            next_end = _strict_preserved_prefix_end(text, next_elem, anchors)
+            next_end = _strict_preserved_prefix_end(
+                text, next_elem, anchors, query_field, memo
+            )
             if next_end is not None:
                 start = next_end
                 continue
             end = _strict_value_end_scan(
-                text, next_elem, _STRICT_COMMA_OWS_LIST, query_field, anchors
+                text,
+                next_elem,
+                _STRICT_COMMA_OWS_LIST,
+                query_field,
+                anchors,
+                memo,
             )
             return _checked_comma_ows_list_span(text, (next_elem, end))
     if start > value_start:
         if (
             start < len(text)
             and text[start] in " \t"
-            and not _is_strict_field_start(text, start, anchors)
+            and not _is_strict_field_start(
+                text, start, anchors, query_field, memo
+            )
         ):
             end = _strict_bare_content_end_with_mode(
                 text,
@@ -4096,14 +4528,20 @@ def _strict_comma_ows_list_value(
                 query_field,
                 _STRICT_COMMA_OWS_LIST,
                 anchors,
+                memo,
             )
         else:
             end = _strict_value_end_scan(
-                text, start, _STRICT_COMMA_OWS_LIST, query_field, anchors
+                text,
+                start,
+                _STRICT_COMMA_OWS_LIST,
+                query_field,
+                anchors,
+                memo,
             )
     else:
         end = _strict_bare_content_end_with_mode(
-            text, start, query_field, _STRICT_COMMA_OWS_LIST, anchors
+            text, start, query_field, _STRICT_COMMA_OWS_LIST, anchors, memo
         )
     if _is_comma_ows_empty_span(text[start:end]):
         return None
@@ -4116,7 +4554,12 @@ def _strict_comma_ows_list_value(
 
 
 def _is_leading_quote_empty_after(
-    text: str, pos: int, quote: str, anchors: _PreservedAnchors = _ANCHORS_ALL
+    text: str,
+    pos: int,
+    quote: str,
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
 ) -> bool:
     if pos >= len(text):
         return True
@@ -4131,11 +4574,15 @@ def _is_leading_quote_empty_after(
     after = text[nxt]
     if after in "\r\n" or after in _STRICT_LEADING_QUOTE_EMPTY:
         return True
-    return _is_strict_field_start(text, nxt, anchors)
+    return _is_strict_field_start(text, nxt, anchors, query_field, memo)
 
 
 def _is_leading_closer_empty_after(
-    text: str, pos: int, anchors: _PreservedAnchors = _ANCHORS_ALL
+    text: str,
+    pos: int,
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
 ) -> bool:
     if pos >= len(text):
         return True
@@ -4150,7 +4597,7 @@ def _is_leading_closer_empty_after(
     after = text[nxt]
     if after in "\r\n" or after in _STRICT_LEADING_CLOSER_EMPTY:
         return True
-    return _is_strict_field_start(text, nxt, anchors)
+    return _is_strict_field_start(text, nxt, anchors, query_field, memo)
 
 
 def _strict_bare_content_end_with_mode(
@@ -4158,7 +4605,8 @@ def _strict_bare_content_end_with_mode(
     start: int,
     query_field: bool,
     comma_mode: str,
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
 ) -> int:
     if start >= len(text) or text[start] in "\r\n":
         return start
@@ -4168,43 +4616,54 @@ def _strict_bare_content_end_with_mode(
         # predicate so a quote or closer run with a glued credential suffix is
         # not mistaken for an empty outer frame. The leading predicate still
         # rejects field-shaped unclosed content before that recheck.
-        empty = _is_leading_quote_empty_after(text, start + 1, ch, anchors) and (
+        empty = _is_leading_quote_empty_after(
+            text, start + 1, ch, anchors, query_field, memo
+        ) and (
             comma_mode != _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST
             or _is_strict_known_scheme_quote_empty(
-                text, start + 1, ("quoted", ch), query_field, anchors
+                text,
+                start + 1,
+                ("quoted", ch),
+                query_field,
+                anchors,
+                memo,
             )
         )
         if empty:
             return start
-        mem = _QuoteCloserMemo()
         closer = _find_auth_quote_closer(
-            text, start + 1, "quoted", ch, query_field, mem
+            text, start + 1, "quoted", ch, query_field, memo.quote_closer
         )
-        # A closed quote owns everything through its closer: whether the closer
-        # sits at a clean tail boundary or has credential content glued to it,
-        # the value resumes after the closer. That masks a desynchronized tail
-        # (`CustomScheme "a"secret`) instead of leaking it, while an enclosing
-        # JSON or repr quote still ends the scan, and a following field still
-        # survives. An unclosed quote resumes after the opening quote and fails
-        # closed to the record end.
         scan_from = closer + 1 if closer is not None else start + 1
-        return _strict_value_end_scan(text, scan_from, comma_mode, query_field, anchors)
+        return _strict_value_end_scan(
+            text, scan_from, comma_mode, query_field, anchors, memo
+        )
     if ch == "&":
         if (
             query_field
-            or _is_leading_closer_empty_after(text, start + 1, anchors)
-            or _is_anchor_at(text, start + 1, anchors)
-            or _is_strict_nonempty_eq_field_at(text, start + 1)
+            or _is_leading_closer_empty_after(
+                text, start + 1, anchors, query_field, memo
+            )
+            or _is_strict_record_tail(text, start + 1)
+            or _is_strict_field_or_delegable_anchor_at(
+                text, start + 1, anchors, query_field, memo
+            )
         ):
             return start
-        return _strict_value_end_scan(text, start + 1, comma_mode, query_field, anchors)
+        return _strict_value_end_scan(
+            text, start + 1, comma_mode, query_field, anchors, memo
+        )
     if ch in ")]}>":
-        if _is_leading_closer_empty_after(text, start + 1, anchors) or _is_anchor_at(
-            text, start + 1, anchors
-        ):
+        if _is_leading_closer_empty_after(
+            text, start + 1, anchors, query_field, memo
+        ) or _is_anchor_at(text, start + 1, anchors, query_field, memo):
             return start
-        return _strict_value_end_scan(text, start + 1, comma_mode, query_field, anchors)
-    return _strict_value_end_scan(text, start, comma_mode, query_field, anchors)
+        return _strict_value_end_scan(
+            text, start + 1, comma_mode, query_field, anchors, memo
+        )
+    return _strict_value_end_scan(
+        text, start, comma_mode, query_field, anchors, memo
+    )
 
 
 def _skip_python_non_eol_space(text: str, i: int) -> int:
@@ -4214,49 +4673,63 @@ def _skip_python_non_eol_space(text: str, i: int) -> int:
     return i
 
 
-def _strict_value_end(
-    text: str, start: int, anchors: _PreservedAnchors = _ANCHORS_ALL
-) -> int:
-    """The strict lanes' original comma rule."""
-    return _strict_value_end_scan(text, start, _STRICT_COMMA_RECORD_TAIL, False, anchors)
-
-
 def _strict_value_end_scan(
     text: str,
     start: int,
     comma_mode: str,
     query_field: bool,
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
 ) -> int:
-    """The exclusive end of a bare strict header value from `start`: the
-    earliest of (1) a real or literal `\\r`/`\\n` separator or end of text,
-    (2) `&`, (3) an unquoted structural closer, (4) a following `name =`
-    field, (5) a recognized header/key anchor or PEM `-----BEGIN ` header after
-    any non-word/non-`-` separator or whitespace, or (6) a trailing `,`/`;` at
-    a record boundary. `comma_mode` changes comma handling and, for
-    `unknown_scheme_ows_list`, structural terminators: `record_tail` ends the
-    value at record punctuation, while the list modes follow an RFC 9110 list
-    separator into the next element. The unknown-scheme mode hands a following
-    `#auth-param` element to the parameter-list parser and continues across a
-    quote, `&`, or closer with glued credential content, but still stops at a
-    clean outer boundary. Each comma is classified once and the cursor only
-    moves forward, so the scan is O(N)."""
-    if _is_anchor_at(text, start, anchors):
-        return start
-    if text.startswith("***", start) and _is_anchor_at(text, start + 3, anchors):
-        return start + 3
+    """The exclusive end of a bare strict header value from `start`."""
     n = len(text)
+    if _is_anchor_at(text, start, anchors, query_field, memo):
+        return start
+    fail_closed_anchor_start = _is_reserved_anchor_shape_at(text, start)
+    if text.startswith("***", start) and _is_anchor_at(
+        text, start + 3, anchors, query_field, memo
+    ):
+        return start + 3
     i = start
     open_quote: str | None = None
-    quote_memo = _QuoteCloserMemo()
     while i < n:
         ch = text[i]
+        if fail_closed_anchor_start and ch in ")]}>":
+            decision, next_pos = _handoff_tail_transition(text, i, query_field, memo)
+            if decision == "accept":
+                return i
+            if decision == "reject":
+                i += 1
+                continue
+            assert next_pos is not None
+            i = next_pos
+            continue
         if ch in "\r\n":
             return i
-        if ch in "&)]}>":
+        if ch == "&":
+            if (
+                query_field
+                or _is_strict_record_tail(text, i + 1)
+                or _is_strict_field_or_delegable_anchor_at(
+                    text, i + 1, anchors, query_field, memo
+                )
+            ):
+                return i
+            if _is_reserved_anchor_shape_at(text, i + 1):
+                fail_closed_anchor_start = True
             if comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST:
                 content = _strict_frame_run_glued_content_start(
-                    text, i, query_field, anchors
+                    text, i, query_field, anchors, memo
+                )
+                if content is not None:
+                    i = content
+                    continue
+            i += 1
+            continue
+        if ch in ')]}>':
+            if comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST:
+                content = _strict_frame_run_glued_content_start(
+                    text, i, query_field, anchors, memo
                 )
                 if content is not None:
                     i = content
@@ -4267,90 +4740,125 @@ def _strict_value_end_scan(
                 if open_quote == ch:
                     open_quote = None
                     i += 1
-                    if _is_anchor_at(text, i, anchors):
+                    if _is_anchor_at(text, i, anchors, query_field, memo):
                         return i
+                    if _is_reserved_anchor_shape_at(text, i):
+                        fail_closed_anchor_start = True
                     continue
                 if not _is_strict_outer_quote_closer(
-                    text, i + 1, query_field, quote_memo, anchors
+                    text, i + 1, query_field, memo, anchors
                 ):
                     if open_quote is None:
                         open_quote = ch
                     i += 1
-                    if _is_anchor_at(text, i, anchors):
+                    if _is_anchor_at(text, i, anchors, query_field, memo):
                         return i
+                    if _is_reserved_anchor_shape_at(text, i):
+                        fail_closed_anchor_start = True
                     continue
             elif comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST:
                 if not _is_strict_outer_quote_closer(
-                    text, i + 1, query_field, quote_memo, anchors
+                    text, i + 1, query_field, memo, anchors
                 ):
                     i += 1
-                    if _is_anchor_at(text, i, anchors):
+                    if _is_anchor_at(text, i, anchors, query_field, memo):
                         return i
+                    if _is_reserved_anchor_shape_at(text, i):
+                        fail_closed_anchor_start = True
                     continue
             return i
-        if ch in ",;":
-            if ch == "," and comma_mode != _STRICT_COMMA_RECORD_TAIL:
-                nxt = _comma_ows_list_continuation(text, i, comma_mode, anchors)
+        if ch == ",":
+            if comma_mode == _STRICT_COMMA_RECORD_TAIL:
+                if _is_strict_record_tail(text, i + 1) or _is_anchor_at(
+                    text, i + 1, anchors, query_field, memo
+                ):
+                    return i
+                if _is_reserved_anchor_shape_at(text, i + 1):
+                    fail_closed_anchor_start = True
+            else:
+                nxt = _comma_ows_list_continuation(
+                    text, i, comma_mode, anchors, query_field, memo
+                )
                 if nxt is None:
-                    # Record punctuation: end the span without rewinding the
-                    # OWS before the comma, keeping the original geometry.
                     return i
                 open_quote = None
+                if _is_reserved_anchor_shape_at(text, nxt):
+                    fail_closed_anchor_start = True
                 if (
                     comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST
                     and not _is_glued_eq_padding_before_hspace(text, nxt)
                 ):
-                    # A comma-introduced `#auth-param` belongs to the unknown
-                    # scheme's credential, so the parameter-list parser owns the
-                    # rest of the list: masking its end keeps a later logfmt field
-                    # while a secret parameter never leaks.
                     param_kind, param_pos = _classify_auth_param_start(text, nxt)
                     if param_kind == "valid":
-                        # A non-field suffix after the parsed list is credential
-                        # material too, so resume at the parsed end.
                         i = _auth_param_list_end_detailed(
-                            text, nxt, query_field, quote_memo
+                            text, nxt, query_field, memo.quote_closer
                         )[0]
                         continue
                     if param_kind == "malformed":
                         return _auth_bare_fail_closed_end(text, param_pos, query_field)
                 i = nxt
                 continue
-            if _is_strict_record_tail(text, i + 1) or _is_anchor_at(
-                text, i + 1, anchors
+        if ch == ";":
+            nxt = _skip_hspace(text, i + 1)
+            had_ows = nxt > i + 1
+            if (
+                nxt >= n
+                or text[nxt] in "\r\n"
+                or _is_anchor_at(text, nxt, anchors, query_field, memo)
+                or (
+                    had_ows
+                    and _is_strict_field_or_delegable_anchor_at(
+                        text, nxt, anchors, query_field, memo
+                    )
+                )
             ):
                 return i
+            if _is_reserved_anchor_shape_at(text, nxt):
+                fail_closed_anchor_start = True
         elif ch in " \t":
-            if _is_strict_field_start(text, i, anchors):
-                return i
-            i = _skip_hspace(text, i)
+            name_start = _skip_hspace(text, i)
+            if not fail_closed_anchor_start:
+                if _is_strict_field_start(text, i, anchors, query_field, memo):
+                    return i
+                if _is_reserved_anchor_shape_at(text, name_start):
+                    fail_closed_anchor_start = True
+            i = name_start
             continue
         elif ch == "\\":
             nxt = text[i + 1] if i + 1 < n else ""
             if nxt in "nr":
                 return i
-            if nxt == "t" and _is_anchor_at(text, i + 2, anchors):
+            if nxt == "t" and _is_anchor_at(
+                text, i + 2, anchors, query_field, memo
+            ):
                 return i
             if nxt and nxt not in "\r\n":
                 i += 2
-                if _is_anchor_at(text, i, anchors):
+                if _is_anchor_at(text, i, anchors, query_field, memo):
                     return i
+                if _is_reserved_anchor_shape_at(text, i):
+                    fail_closed_anchor_start = True
                 continue
             return i
         elif ch.isspace():
             nxt_pos = _skip_python_non_eol_space(text, i + 1)
-            if _is_anchor_at(text, nxt_pos, anchors):
+            if _is_anchor_at(text, nxt_pos, anchors, query_field, memo):
                 return i
+            if _is_reserved_anchor_shape_at(text, nxt_pos):
+                fail_closed_anchor_start = True
             i = nxt_pos
             continue
         elif ord(ch) < 0x80 and ch not in _HEADER_LEFT_BLOCKED:
-            if _is_anchor_at(text, i + 1, anchors):
+            if _is_anchor_at(text, i + 1, anchors, query_field, memo):
                 return i
+            if _is_reserved_anchor_shape_at(text, i + 1):
+                fail_closed_anchor_start = True
         elif ord(ch) >= 0x80:
-            # Every non-ASCII scalar is a header left boundary, not only the
-            # Unicode whitespace that ends this value class.
-            if _is_anchor_at(text, i + 1, anchors):
+            nxt_pos = i + 1
+            if _is_anchor_at(text, nxt_pos, anchors, query_field, memo):
                 return i
+            if _is_reserved_anchor_shape_at(text, nxt_pos):
+                fail_closed_anchor_start = True
         i += 1
     return n
 
@@ -4359,27 +4867,19 @@ def _comma_ows_list_continuation(
     text: str,
     comma_pos: int,
     comma_mode: str,
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
 ) -> int | None:
     """The first character of the list element after the comma at `comma_pos`
-    when that comma continues the value under `comma_mode`, or `None` when the
-    comma is record punctuation.
-
-    A compact comma (no OWS after it) keeps the strict walk's fail-closed rule:
-    a record tail or an anchor on the next character ends the value. A comma
-    followed by OWS is a list separator unless the next element is a terminator
-    or a construct the walk must leave to its owning rule: a closer or quote, a
-    backslash-escaped terminator, a non-word separator glued to a header/PEM
-    anchor, or a header/PEM anchor itself. `comma_ows_list` additionally leaves
-    a nonempty `name=value` field to the logfmt lane, while
-    `unknown_scheme_ows_list` treats that same shape as the unknown scheme's
-    own `#auth-param`."""
+    when that comma continues the value under `comma_mode`."""
     n = len(text)
     nxt = _skip_hspace(text, comma_pos + 1)
-    if _is_strict_record_tail(text, nxt) or _is_anchor_at(text, nxt, anchors):
+    if _is_strict_record_tail(text, nxt) or _is_anchor_at(
+        text, nxt, anchors, query_field, memo
+    ):
         return None
     if nxt == comma_pos + 1:
-        # Compact comma (zero SP/HTAB after `,`).
         return nxt
     if nxt >= n:
         return None
@@ -4390,13 +4890,15 @@ def _comma_ows_list_continuation(
         escaped = text[nxt + 1] if nxt + 1 < n else ""
         if not escaped or escaped in "nr\r\n\"'":
             return None
-        if escaped == "t" and _is_anchor_at(text, nxt + 2, anchors):
+        if escaped == "t" and _is_anchor_at(
+            text, nxt + 2, anchors, query_field, memo
+        ):
             return None
         return nxt
     if ord(ch) < 0x80 and ch not in _HEADER_LEFT_BLOCKED and ch != ",":
-        if _is_anchor_at(text, nxt + 1, anchors):
+        if _is_anchor_at(text, nxt + 1, anchors, query_field, memo):
             return None
-    if comma_mode == _STRICT_COMMA_OWS_LIST and _is_strict_nonempty_eq_field_at(
+    if comma_mode == _STRICT_COMMA_OWS_LIST and _is_non_anchor_logfmt_field_at(
         text, nxt
     ):
         return None
@@ -4493,7 +4995,7 @@ def _is_pem_private_key_header_at(text: str, pos: int) -> bool:
     )
 
 
-def _is_cookie_header_anchor_at(text: str, colon: int) -> bool:
+def _is_cookie_header_value_start_valid(text: str, colon: int) -> bool:
     n = len(text)
     after_colon = _skip_hspace(text, colon + 1)
     qf = _quote_frame_at(text, after_colon)
@@ -4535,81 +5037,444 @@ def _escaped_quote_is_closing(text: str, after: int) -> bool:
     return c.isspace() or c in ",;&\"'"
 
 
-def _is_oauth_anchor_at(text: str, delim: int) -> bool:
-    value = _skip_hspace(text, delim + 1)
-    qf = _quote_frame_at(text, value)
-    if qf is None:
-        frame = "unquoted"
-        i = value
-    else:
-        (is_escaped, _quote), qlen = qf
-        frame = "escaped" if is_escaped else "quoted"
-        i = value + qlen
-    if i >= len(text):
-        return False
-    c = text[i]
-    if c == "\\":
-        if i + 1 >= len(text):
-            return False
-        nxt = text[i + 1]
-        if nxt in "\"'":
-            if frame == "unquoted":
-                return False
-            if frame == "escaped":
-                return (
-                    not _escaped_quote_is_closing(text, i + 2)
-                    and text[i + 2 : i + 3] not in ("}", "]", ")")
-                )
-        return True
-    return _is_oauth_value_char(c)
+class _AnchorCandidate(NamedTuple):
+    family: str
+    start: int
+    delimiter: int | None
 
 
-def _is_anchor_at(text: str, pos: int, anchors: _PreservedAnchors) -> bool:
+def _classify_anchor_at(text: str, pos: int) -> _AnchorCandidate | None:
+    """Recognize any reserved anchor at `pos` regardless of active owners or
+    tail completeness. Bounded by `_MAX_STRICT_ANCHOR_LEN`."""
     n = len(text)
     if pos >= n:
-        return False
+        return None
     if _is_pem_private_key_header_at(text, pos):
-        return True
-    if not anchors.any():
-        return False
+        return _AnchorCandidate("pem", pos, None)
     if not _is_ascii_alnum(text[pos]):
-        return False
+        return None
     cap = min(pos + _MAX_STRICT_ANCHOR_LEN + 1, n)
     j = pos + 1
     while j < cap and text[j] in _STRICT_FIELD_NAME:
         j += 1
-    if j - pos <= _MAX_STRICT_ANCHOR_LEN:
-        name = _ascii_lower(text[pos:j])
-        after = _skip_hspace(text, j)
-        canonical = False
-        if after < n and text[after] == ":":
-            canonical = (
-                (anchors.auth_strict and name in _AUTH_HEADER_ANCHORS)
-                or (anchors.api_key and name in _API_KEY_ANCHORS)
-                or (
-                    anchors.cookie
-                    and name in _STRICT_COOKIE_HEADER_NAMES
-                    and _is_cookie_header_anchor_at(text, after)
-                )
-                or (
-                    anchors.oauth
-                    and name in _STRICT_OAUTH_KEY_NAMES
-                    and _is_oauth_anchor_at(text, after)
-                )
+    if j - pos > _MAX_STRICT_ANCHOR_LEN:
+        return None
+    name = _ascii_lower(text[pos:j])
+    after = _skip_hspace(text, j)
+    if after >= n:
+        return None
+    delimiter = text[after]
+    if delimiter == ":":
+        if name in _AUTH_HEADER_ANCHORS:
+            family = "auth_strict"
+        elif name in _API_KEY_ANCHORS:
+            family = "api_key"
+        elif name in _STRICT_COOKIE_HEADER_NAMES and _is_cookie_header_value_start_valid(
+            text, after
+        ):
+            family = "cookie"
+        elif name in _STRICT_OAUTH_KEY_NAMES:
+            family = "oauth"
+        else:
+            return None
+    elif delimiter == "=":
+        if name in _AUTH_HEADER_ANCHORS:
+            family = "auth_strict"
+        elif name in _API_KEY_ANCHORS:
+            family = "api_key"
+        elif name in _STRICT_OAUTH_KEY_NAMES:
+            family = "oauth"
+        else:
+            return None
+    else:
+        return None
+    return _AnchorCandidate(family, pos, after)
+
+
+def _is_reserved_anchor_shape_at(text: str, pos: int) -> bool:
+    return _classify_anchor_at(text, pos) is not None or _is_legacy_auth_header_anchor_at(
+        text, pos
+    )
+
+
+def _handoff_outer_quote_transition(
+    text: str,
+    after_quote: int,
+    query_field: bool,
+    memo: _AnchorScanMemo,
+) -> tuple[str, int | None]:
+    """Classify an outer quote without recursively delegating the next anchor."""
+    if _classify_anchor_at(text, after_quote) is not None:
+        return ("continue", after_quote)
+    if after_quote < len(text):
+        ch = text[after_quote]
+        separator = (
+            not (_is_ascii_alnum(ch) or ch == "_") and ch not in "-'\"\\"
+            if ord(ch) < 0x80
+            else True
+        )
+        if (
+            separator
+            and _classify_anchor_at(text, after_quote + 1) is not None
+            and (ch != "&" or not query_field)
+        ):
+            return ("continue", after_quote + 1)
+    if _is_strict_outer_quote_closer(
+        text, after_quote, query_field, memo, _ANCHORS_NONE
+    ):
+        return ("accept", None)
+    return ("reject", None)
+
+
+def _handoff_tail_transition(
+    text: str,
+    after: int,
+    query_field: bool,
+    memo: _AnchorScanMemo,
+) -> tuple[str, int | None]:
+    """Validate the tail after a partial owner's accepted value span."""
+    n = len(text)
+    if after >= n:
+        return ("accept", None)
+    ch = text[after]
+    if ch in "\r\n":
+        return ("accept", None)
+    if ch in ")]}>":
+        k = after
+        while k < n and text[k] in ')]}>':
+            k += 1
+        nxt = _skip_hspace(text, k)
+        if nxt >= n or text[nxt] in "\r\n":
+            return ("accept", None)
+        if text[nxt] in "\"'":
+            return _handoff_outer_quote_transition(text, nxt + 1, query_field, memo)
+        if text[nxt] == ",":
+            n2 = _skip_hspace(text, nxt + 1)
+            if _is_complete_following_quoted_key(
+                text, n2, query_field, memo.quote_closer
+            ) or _is_non_anchor_logfmt_field_at(text, n2):
+                return ("accept", None)
+            if _classify_anchor_at(text, n2) is not None:
+                return ("continue", n2)
+            return ("reject", None)
+        if _is_non_anchor_logfmt_field_at(text, nxt):
+            return ("accept", None)
+        if _classify_anchor_at(text, nxt) is not None:
+            return ("continue", nxt)
+        if _is_strict_record_tail(text, nxt):
+            return ("accept", None)
+        return ("reject", None)
+    if ch in "\"'":
+        return _handoff_outer_quote_transition(text, after + 1, query_field, memo)
+    if ch == "\\":
+        nxt = text[after + 1] if after + 1 < n else ""
+        if nxt == "" or nxt in "\r\nnr":
+            return ("accept", None)
+        if nxt in "\"'":
+            return _handoff_outer_quote_transition(text, after + 2, query_field, memo)
+        if nxt == "t":
+            return ("continue", after + 2)
+        return ("reject", None)
+    if ch == "&":
+        if query_field:
+            return ("accept", None)
+        if _is_strict_record_tail(text, after + 1):
+            return ("accept", None)
+        if _is_non_anchor_logfmt_field_at(text, after + 1):
+            return ("accept", None)
+        return ("continue", after + 1)
+    if ch == ",":
+        nxt = _skip_hspace(text, after + 1)
+        if nxt == after + 1:
+            return (
+                ("accept", None)
+                if _is_strict_record_tail(text, nxt)
+                else ("continue", nxt)
             )
-        elif after < n and text[after] == "=":
-            canonical = (
-                (anchors.auth_strict and name in _AUTH_HEADER_ANCHORS)
-                or (anchors.api_key and name in _API_KEY_ANCHORS)
-                or (
-                    anchors.oauth
-                    and name in _STRICT_OAUTH_KEY_NAMES
-                    and _is_oauth_anchor_at(text, after)
-                )
+        if nxt >= n or text[nxt] in "\r\n;)]}>\"'":
+            return ("accept", None)
+        if text[nxt] == "\\":
+            esc = text[nxt + 1 : nxt + 2]
+            if esc == "" or esc in "nr\r\n\"'":
+                return ("accept", None)
+            if esc == "t":
+                return ("continue", nxt + 2)
+            return ("continue", nxt)
+        if _is_non_anchor_logfmt_field_at(text, nxt):
+            return ("accept", None)
+        return ("continue", nxt)
+    if ch == ";":
+        nxt = _skip_hspace(text, after + 1)
+        if nxt >= n or text[nxt] in "\r\n" or _is_non_anchor_logfmt_field_at(text, nxt):
+            return ("accept", None)
+        return ("continue", nxt)
+    if ch in " \t":
+        nxt = _skip_hspace(text, after)
+        if nxt >= n or text[nxt] in "\r\n":
+            return ("accept", None)
+        if _is_non_anchor_logfmt_field_at(text, nxt):
+            return ("accept", None)
+        return ("continue", nxt)
+    if ch.isspace():
+        nxt = _skip_python_non_eol_space(text, after)
+        if nxt >= n or text[nxt] in "\r\n":
+            return ("accept", None)
+        return ("continue", nxt)
+    if ord(ch) < 0x80 and ch not in _HEADER_LEFT_BLOCKED and ch != "-":
+        return ("continue", after + 1)
+    return ("reject", None)
+
+
+def _evaluate_partial_anchor(
+    text: str,
+    candidate: _AnchorCandidate,
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
+) -> tuple[str, bool, int, tuple[str, int, int, int] | None, int | None]:
+    """Evaluate one partial-owner candidate. Returns
+    `(kind, delegable, owned_end, hop, next_pos)` where `kind` is `verdict` or
+    `continue` and `hop` is `(slot_kind, slot, raw_end, final_end)`."""
+    n = len(text)
+    delim = candidate.delimiter
+    if delim is None:
+        return ("verdict", False, candidate.start, None, None)
+    if candidate.family == "cookie":
+        if not anchors.cookie:
+            return ("verdict", False, delim, None, None)
+        after = _skip_hspace(text, delim + 1)
+        qf = _quote_frame_at(text, after)
+        if qf is None:
+            return ("verdict", True, delim, None, None)
+        (escaped, quote), open_len = qf
+        kind = "escaped_quoted" if escaped else "quoted"
+        slot = _COOKIE_FRAME_SLOTS.get((kind, quote))
+        if slot is None:
+            return ("verdict", False, after, None, None)
+        value_start = after + open_len
+        entry = memo.lookup_span("cookie", slot, query_field, value_start)
+        if entry is not None:
+            return ("verdict", entry.delegable, entry.final_end, None, None)
+        eq = value_start
+        while eq < n and text[eq] in _COOKIE_NAME_CHARS:
+            eq += 1
+        if eq > value_start and eq < n and text[eq] == "=":
+            scan_start = eq + 1
+        elif text.startswith("***", value_start):
+            scan_start = value_start + 3
+        else:
+            scan_start = value_start
+        val_end = _cookie_value_end(text, scan_start, kind, quote, memo)
+        if escaped:
+            if text[val_end : val_end + 2] == "\\" + quote:
+                final_end: int | None = val_end + 2
+            elif val_end >= n or text[val_end] in "\r\n":
+                final_end = val_end
+            else:
+                final_end = None
+        else:
+            if val_end < n and text[val_end] == quote:
+                final_end = val_end + 1
+            elif val_end >= n or text[val_end] in "\r\n":
+                final_end = val_end
+            else:
+                final_end = None
+        if final_end is None:
+            return (
+                "verdict",
+                False,
+                val_end,
+                ("cookie", slot, val_end, val_end),
+                None,
             )
-        if canonical:
+        hop = ("cookie", slot, val_end, final_end)
+        decision, next_pos = _handoff_tail_transition(
+            text, final_end, query_field, memo
+        )
+        if decision == "accept":
+            return ("verdict", True, final_end, hop, None)
+        if decision == "reject":
+            return ("verdict", False, final_end, hop, None)
+        return ("continue", False, final_end, hop, next_pos)
+    # oauth
+    if not anchors.oauth:
+        return ("verdict", False, delim, None, None)
+    frame, val_start = _oauth_value_frame_after(text, delim)
+    slot = _OAUTH_FRAME_SLOTS.get(frame)
+    if slot is not None:
+        entry = memo.lookup_span("oauth", slot, query_field, val_start)
+        if entry is not None:
+            return ("verdict", entry.delegable, entry.final_end, None, None)
+    before_name = candidate.start
+    while before_name > 0 and text[before_name - 1] in " \t":
+        before_name -= 1
+    double_enclosed = False
+    if frame[0] == "double_escaped_quoted":
+        value_frame_before = _quote_frame_before(text, val_start, 0)
+        name_frame_before = _quote_frame_before(text, before_name, 0)
+        double_enclosed = (
+            value_frame_before is not None
+            and not value_frame_before[0][0]
+            and value_frame_before[0][1] == frame[1]
+        ) or (
+            name_frame_before is not None
+            and not name_frame_before[0][0]
+            and name_frame_before[0][1] == frame[1]
+        )
+    span = _oauth_value_span(
+        text, val_start, frame, query_field, double_enclosed, memo.quote_closer
+    )
+    if span is None:
+        return ("verdict", False, val_start, None, None)
+    val_end = span[1]
+
+    def record(end: int) -> tuple[str, int, int, int] | None:
+        if slot is None:
+            return None
+        return ("oauth", slot, val_end, end)
+
+    kind, quote = frame
+    if kind == "unquoted":
+        final_end = val_end
+    elif kind == "quoted":
+        if val_end < n and text[val_end] == quote:
+            final_end = val_end + 1
+        elif val_end >= n or text[val_end] in "\r\n":
+            final_end = val_end
+        else:
+            return ("verdict", False, val_end, record(val_end), None)
+    elif kind == "escaped_quoted":
+        if text[val_end : val_end + 2] == "\\" + quote:
+            final_end = val_end + 2
+        elif val_end >= n or text[val_end] in "\r\n":
+            final_end = val_end
+        else:
+            return ("verdict", False, val_end, record(val_end), None)
+    else:
+        final_end = val_end
+    hop = record(final_end)
+    decision, next_pos = _handoff_tail_transition(
+        text, final_end, query_field, memo
+    )
+    if decision == "accept":
+        return ("verdict", True, final_end, hop, None)
+    if decision == "reject" or hop is None:
+        return ("verdict", False, final_end, hop, None)
+    return ("continue", False, final_end, hop, next_pos)
+
+
+def _is_delegable_anchor_at(
+    text: str,
+    candidate: _AnchorCandidate,
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
+) -> bool:
+    """True only when `candidate` is owned by an active rule in `anchors` and
+    its owning lane covers the complete credential suffix through a safe suffix
+    or clean iterative multi-hop chain."""
+    start_pos = candidate.start
+    if memo.last_anchor is not None:
+        pos, qf, delegable, owned_end = memo.last_anchor
+        assert owned_end >= pos
+        if pos == start_pos and qf == query_field:
+            return delegable
+    if memo.failed_chain_hit(start_pos, query_field):
+        memo.last_anchor = (start_pos, query_field, False, start_pos)
+        return False
+    hop_index = 0
+    hop0: tuple[str, int, int, int] | None = None
+    hop1: tuple[str, int, int, int] | None = None
+    extra_hops: list[tuple[str, int, int, int]] = []
+    first_chain_position: int | None = None
+    extra_chain_positions: list[int] = []
+    owned_end = start_pos
+    verdict = False
+    while True:
+        if candidate.family == "pem":
+            verdict = True
+            break
+        if candidate.family == "auth_strict":
+            verdict = anchors.auth_strict
+            break
+        if candidate.family == "api_key":
+            verdict = anchors.api_key
+            break
+        kind, delegable, step_owned_end, hop, next_pos = _evaluate_partial_anchor(
+            text, candidate, anchors, query_field, memo
+        )
+        if kind == "verdict":
+            if hop is not None:
+                if hop_index == 0:
+                    hop0 = hop
+                elif hop_index == 1:
+                    hop1 = hop
+                else:
+                    extra_hops.append(hop)
+            if hop_index == 0:
+                owned_end = step_owned_end
+            verdict = delegable
+            break
+        assert hop is not None and next_pos is not None
+        if hop_index == 0:
+            owned_end = hop[3]
+            hop0 = hop
+        elif hop_index == 1:
+            hop1 = hop
+        else:
+            extra_hops.append(hop)
+        next_candidate = _classify_anchor_at(text, next_pos)
+        if next_candidate is None:
+            verdict = False
+            break
+        if first_chain_position is None:
+            first_chain_position = next_pos
+        else:
+            extra_chain_positions.append(next_pos)
+        hop_index += 1
+        candidate = next_candidate
+    if not verdict and extra_chain_positions:
+        if first_chain_position is not None:
+            memo.record_failed_chain_starts(query_field, [first_chain_position])
+        memo.record_failed_chain_starts(query_field, extra_chain_positions)
+    for hop in (hop0, hop1, *extra_hops):
+        if hop is not None:
+            memo.store_span(hop[0], hop[1], query_field, hop[2], hop[3], verdict)
+    memo.last_anchor = (start_pos, query_field, verdict, owned_end)
+    return verdict
+
+
+def _is_anchor_at(
+    text: str,
+    pos: int,
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
+) -> bool:
+    candidate = _classify_anchor_at(text, pos)
+    if candidate is not None:
+        if _is_delegable_anchor_at(text, candidate, anchors, query_field, memo):
             return True
     return anchors.auth_legacy and _is_legacy_auth_header_anchor_at(text, pos)
+
+
+def _is_strict_field_or_delegable_anchor_at(
+    text: str,
+    pos: int,
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
+) -> bool:
+    candidate = _classify_anchor_at(text, pos)
+    if candidate is not None:
+        if _is_delegable_anchor_at(text, candidate, anchors, query_field, memo):
+            return True
+        if anchors.auth_legacy and _is_legacy_auth_header_anchor_at(text, pos):
+            return True
+        return False
+    if anchors.auth_legacy and _is_legacy_auth_header_anchor_at(text, pos):
+        return True
+    return _is_strict_nonempty_eq_field_at(text, pos)
 
 
 _LEGACY_AUTH_ANCHOR_FRAME_RE = re.compile(
@@ -4675,7 +5540,12 @@ def _is_legacy_auth_header_anchor_at(text: str, pos: int) -> bool:
 
 
 def _anchor_prefix_end(
-    text: str, start: int, end: int, anchors: _PreservedAnchors
+    text: str,
+    start: int,
+    end: int,
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
 ) -> int | None:
     """Clamp a bare candidate value `(start, end)` so it never overwrites a
     valid PEM private-key header or any anchor enabled in `anchors`.
@@ -4684,9 +5554,11 @@ def _anchor_prefix_end(
     `***` prefix sits immediately before one (preventing `***Cookie:` from
     clamping at the third `*` into `**` and growing once to `****Cookie:`), or
     when an anchor-introducing separator sits at `start`."""
-    if _is_anchor_at(text, start, anchors):
+    if _is_anchor_at(text, start, anchors, query_field, memo):
         return None
-    if text.startswith("***", start, end) and _is_anchor_at(text, start + 3, anchors):
+    if text.startswith("***", start, end) and _is_anchor_at(
+        text, start + 3, anchors, query_field, memo
+    ):
         return None
     i = start
     legacy_name_start: int | None = None
@@ -4719,27 +5591,31 @@ def _anchor_prefix_end(
             elif ch not in "_.-":
                 legacy_name_start = None
                 legacy_name_separator = i
-        if _is_anchor_separator_at(text, i, anchors):
+        if _is_anchor_separator_at(text, i, anchors, query_field, memo):
             return i if i > start else None
         i += 1
     return end
 
 
 def _is_strict_field_start(
-    text: str, i: int, anchors: _PreservedAnchors = _ANCHORS_ALL
+    text: str,
+    i: int,
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
 ) -> bool:
     """Whether the horizontal-whitespace run at `i` opens a following
-    owner-valid header/key anchor, PEM private-key header, or nonempty
-    `name = value` field."""
+    owner-valid anchor or non-anchor `name = value` field."""
     name_start = _skip_hspace(text, i)
-    return _is_anchor_at(text, name_start, anchors) or _is_strict_nonempty_eq_field_at(
-        text, name_start
+    return _is_strict_field_or_delegable_anchor_at(
+        text, name_start, anchors, query_field, memo
     )
 
 
 def _api_key_headers_spans(
-    text: str, anchors: _PreservedAnchors = _ANCHORS_ALL
+    text: str, anchors: _PreservedAnchors
 ) -> list[tuple[int, int]]:
+    anchors = anchors._replace(auth_legacy=False)
     """The `api_key_headers` pass's edits: the six `*api-key`/`api_key`
     header values, each bare value failing closed across its RFC 9110
     comma-OWS list."""
@@ -4749,7 +5625,7 @@ def _api_key_headers_spans(
         value_start: int,
         frame: tuple[str, str],
         query_field: bool,
-        memo: _QuoteCloserMemo,
+        memo: _AnchorScanMemo,
     ) -> tuple[int, int] | None:
         return _strict_opaque_value(
             candidate_text, value_start, frame, query_field, anchors, memo
@@ -4759,7 +5635,7 @@ def _api_key_headers_spans(
 
 
 def _api_key_headers_mask(
-    text: str, anchors: _PreservedAnchors = _ANCHORS_ALL
+    text: str, anchors: _PreservedAnchors
 ) -> str:
     """The `api_key_headers` pass: preserve the header frame verbatim and mask
     every value to `***`."""
@@ -4829,19 +5705,16 @@ def _auth_bearer_mask(
         auth_strict=auth_headers_strict,
         auth_legacy=auth_headers,
     )
-    strict_anchors = _ANCHORS_ALL._replace(auth_legacy=auth_headers)
     lists: list[list[tuple[int, int]]] = []
     if auth_headers_strict:
         if auth_headers:
             strict_frames: list[tuple[int, int]] = []
-            lists.append(
-                _auth_headers_strict_spans(text, strict_frames, strict_anchors)
-            )
+            lists.append(_auth_headers_strict_spans(text, strict_frames, anchors))
             lists.append(
                 _auth_headers_strict_complement_spans(text, strict_frames, anchors)
             )
         else:
-            lists.append(_auth_headers_strict_spans(text, anchors=strict_anchors))
+            lists.append(_auth_headers_strict_spans(text, anchors=anchors))
     elif auth_headers_extended:
         if auth_headers:
             lists.append(_auth_headers_rule_spans(text, anchors))
@@ -4870,13 +5743,13 @@ def _cookie_value_end(
     start: int,
     frame_kind: str,
     frame_quote: str,
-    quote_closer_memo: _QuoteCloserMemo,
+    memo: _AnchorScanMemo,
 ) -> int:
     """The exclusive end of one cookie value under its framing."""
     n = len(text)
     if frame_kind in ("quoted", "wrapper"):
         return _scan_header_container_closer(
-            text, start, frame_quote, False, quote_closer_memo
+            text, start, frame_quote, False, memo.quote_closer
         )[1]
     i = start
     if frame_kind == "bare":
@@ -4902,7 +5775,7 @@ def _cookie_value_end(
                         i += 1
                         continue
                     decision = _classify_even_quote_suffix(
-                        text, i, nxt, False, quote_closer_memo
+                        text, i, nxt, False, memo.quote_closer
                     )
                     if decision == "close":
                         return i
@@ -4918,6 +5791,10 @@ def _cookie_value_end(
                 while k < n and text[k] in (" ", "\t"):
                     k += 1
                 if k < n and text[k] in (",", "}", "]", "\r", "\n"):
+                    return i
+                if k < n and text[k] == ")" and _is_strict_outer_quote_closer(
+                    text, k, False, memo, _ANCHORS_NONE
+                ):
                     return i
                 i = k
                 continue
@@ -4944,7 +5821,7 @@ def _cookie_value_end(
                     slashes >= 5
                     and slashes % 4 == 1
                     and _classify_even_quote_suffix(
-                        text, i, quote, False, quote_closer_memo
+                        text, i, quote, False, memo.quote_closer
                     )
                     != "content"
                 ):
@@ -4969,7 +5846,7 @@ def _cookie_headers_mask(text: str) -> str:
     n = len(text)
     out: list[str] = []
     out_pos = 0
-    quote_memo = _QuoteCloserMemo()
+    memo = _AnchorScanMemo()
     cursor = 0
     search_pos = 0
     while True:
@@ -5059,9 +5936,7 @@ def _cookie_headers_mask(text: str) -> str:
         if eq == value_start or eq >= n or text[eq] != "=":
             continue
 
-        value_end = _cookie_value_end(
-            text, eq + 1, frame_kind, frame_quote, quote_memo
-        )
+        value_end = _cookie_value_end(text, eq + 1, frame_kind, frame_quote, memo)
         if _is_correlation_token(text[value_start:value_end]):
             # Already the redacted form: keep it whole and resume past it, so
             # its interior is never rescanned.
@@ -5202,8 +6077,12 @@ def reference_scrub_log_text_once(
     # x-api-key=secret` line therefore never gets rescanned inside the family
     # union.
     if "api_key_headers" in selected:
-        api_key_anchors = _ANCHORS_ALL._replace(
-            auth_legacy="auth_headers" in selected
+        api_key_anchors = _PreservedAnchors(
+            cookie="cookie_headers" in selected,
+            oauth="oauth_tokens" in selected,
+            api_key=True,
+            auth_strict="auth_headers_strict" in selected,
+            auth_legacy="auth_headers" in selected,
         )
         text = _api_key_headers_mask(text, api_key_anchors)
     if "oauth_tokens" in selected:
@@ -5892,7 +6771,15 @@ def _oauth_value_span_unquoted(
                     deferred_safe = None
                     break
                 if decision == "defer_safe":
-                    deferred_safe = end
+                    quote_pos = end
+                    end += 1
+                    if memo.next_plain_quote_before_eol(text, end, nxt) is not None:
+                        # A later plain quote proves this even-run quote is
+                        # inner content; mask it and leave the safe suffix.
+                        deferred_safe = end
+                        break
+                    deferred_safe = quote_pos
+                    continue
                 end += 1
                 continue
             if slashes % 2 == 1:
@@ -6089,7 +6976,23 @@ def _oauth_value_span_double_escaped(
             deferred_safe = None
             fail_closed = True
             continue
-        if not enclosed and deferred_safe is not None and ch in "\\\"'":
+        if not enclosed and deferred_safe is not None and ch in "\"'":
+            # A plain quote that closes the enclosing JSON object proves the
+            # deferred canonical closer was the frame end, so keep the clean
+            # suffix and stop before the outer quote. Any other quote leaves
+            # the suffix ambiguous and fails closed through the line.
+            if (
+                ch == quote
+                and _classify_even_quote_suffix_with_following_key(
+                    text, cur, quote, False, True, memo
+                )
+                == "close"
+            ):
+                return (start, deferred_safe)
+            deferred_safe = None
+            fail_closed = True
+            continue
+        if not enclosed and deferred_safe is not None and ch == "\\":
             deferred_safe = None
             fail_closed = True
             continue

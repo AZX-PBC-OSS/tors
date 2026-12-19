@@ -2136,11 +2136,11 @@
         {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"}
       ],
       "text": "x-api-key: msg=\"ok\"\nx-api-key: k1 \"a, b\" request_id=abc\nx-api-key: k1 \"a\"Cookie: sid=1",
-      "scrub": "x-api-key: ***\nx-api-key: ***\" request_id=abc\nx-api-key: ***Cookie: sid=1",
+      "scrub": "x-api-key: ***\nx-api-key: ***\" request_id=abc\nx-api-key: ***",
       "spans": [
         {"start": 11, "end": 19, "rule": "keys", "label": "keys"},
         {"start": 31, "end": 39, "rule": "keys", "label": "keys"},
-        {"start": 67, "end": 73, "rule": "keys", "label": "keys"}
+        {"start": 67, "end": 86, "rule": "keys", "label": "keys"}
       ],
       "labels": ["keys"],
       "report_counts": {"keys": 3},
@@ -2608,6 +2608,65 @@
       "scrub": "Authorization: ***",
       "labels": ["all"],
       "contains": true
+    },
+    {
+      "name": "anchor-handoff-api-key-active-owner-gating",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: Authorization: Custom secret123\nx-api-key: Cookie: sid=secret456\nx-api-key: access_token=secret789\nx-api-key: k1, x-api-key: k2",
+      "scrub": "x-api-key: ***\nx-api-key: ***\nx-api-key: ***\nx-api-key: ***, x-api-key: ***"
+    },
+    {
+      "name": "anchor-handoff-paired-owners-delegate-clean-values",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" },
+        { "kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens" },
+        { "kind": "builtin", "name": "cookies", "builtin": "log:cookie_headers" },
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "x-api-key: access_token=secret123\nx-api-key: access_token=prefix secret456\nx-api-key: Cookie: \"sid=tok1\" secret2\nx-api-key: Cookie: \"sid=tok1\"\nx-api-key: Authorization: Bearer secret789",
+      "scrub": "x-api-key: access_token=***\nx-api-key: ***\nx-api-key: ***\nx-api-key: Cookie: \"***\"\nx-api-key: Authorization: Bearer ***"
+    },
+    {
+      "name": "anchor-handoff-query-and-colon-ampersand-contract",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "x-api-key: access_token=tok&secret2\nx-api-key: access_token=tok&status=200\nx_api_key=access_token=tok&secret2\nAuthorization: opaque_tok&next=1\nAuthorization: CustomScheme abc&",
+      "scrub": "x-api-key: ***\nx-api-key: access_token=***&status=200\nx_api_key=access_token=***&secret2\nAuthorization: ***&next=1\nAuthorization: ***&"
+    },
+    {
+      "name": "anchor-handoff-allowlist-exact-exempts-delegated-value",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all", "allow_exact": ["tok1"] }
+      ],
+      "text": "x-api-key: access_token=tok1",
+      "scrub": "x-api-key: access_token=tok1"
+    },
+    {
+      "name": "anchor-handoff-allowlist-prefix-splits-bare-list",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all", "allow_prefixes": ["access_token=tok1"] }
+      ],
+      "text": "x-api-key: access_token=tok1, k2",
+      "scrub": "x-api-key: access_token=tok1, ***"
+    },
+    {
+      "name": "repr-escaped-json-header-masking-preserves-sibling",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{'payload': '{\"hdr\": \"Authorization: CustomScheme token=\\\"raw-secret\\\"\", \"next\": \"safe\"}'}",
+      "scrub": "{'payload': '{\"hdr\": \"Authorization: ***\", \"next\": \"safe\"}'}"
+    },
+    {
+      "name": "repr-escaped-json-bare-frame-masking-preserves-sibling",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{'payload': '{\"msg\": \"failed Authorization: CustomScheme token=\\\"raw-secret\\\"\", \"next\": \"safe\"}'}",
+      "scrub": "{'payload': '{\"msg\": \"failed Authorization: ***\", \"next\": \"safe\"}'}"
     }
   ],
   "refusals": [

@@ -3501,11 +3501,11 @@ class TestAuthHeadersStrict:
             ),
             (
                 "Authorization: opaque_tok x-api-key=k1 k2",
-                "Authorization: *** x-api-key=k1 k2",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme access_token=secret",
-                "Authorization: *** access_token=secret",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme k2=v2, access_token=secret",
@@ -3513,7 +3513,7 @@ class TestAuthHeadersStrict:
             ),
             (
                 "Authorization: opaque_tok Cookie: sid=1",
-                "Authorization: *** Cookie: sid=1",
+                "Authorization: ***",
             ),
             # Preserved prefixes are the already-redacted form, not schemes.
             ("Authorization: *** status=200", "Authorization: *** status=200"),
@@ -3521,10 +3521,10 @@ class TestAuthHeadersStrict:
                 "Authorization: github~abc1234def56 status=200",
                 "Authorization: github~abc1234def56 status=200",
             ),
-            # An empty recognized anchor keeps its boundary, while an empty
-            # non-anchor token is still credential material.
-            ("Authorization: *** x-api-key=", "Authorization: *** x-api-key="),
-            ("Authorization: opaque_tok x-api-key=", "Authorization: *** x-api-key="),
+            # A rejected reserved anchor after a preserved prefix fails
+            # closed as credential content.
+            ("Authorization: *** x-api-key=", "Authorization: *** ***"),
+            ("Authorization: opaque_tok x-api-key=", "Authorization: ***"),
             ("Authorization: *** abc=", "Authorization: *** ***"),
             # A desynchronized quote owns its glued tail, while an outer JSON or
             # repr quote still frames the record.
@@ -4072,7 +4072,7 @@ class TestAuthHeadersStrict:
             ),
             (
                 'Authorization: Bearer "secret"&tenant=acme',
-                "Authorization: Bearer ***",
+                "Authorization: Bearer ***&tenant=acme",
             ),
             (
                 'Authorization: Bearer "secret"&foo',
@@ -4080,19 +4080,19 @@ class TestAuthHeadersStrict:
             ),
             (
                 "Authorization: Bearer tok&tenant=acme",
-                "Authorization: Bearer ***",
+                "Authorization: Bearer ***&tenant=acme",
             ),
             (
                 "Authorization: Bearer ***&db=1",
-                "Authorization: Bearer ***",
+                "Authorization: Bearer ***&db=1",
             ),
             (
                 "Authorization: Bearer github~0123456789ab&db=1",
-                "Authorization: Bearer ***",
+                "Authorization: Bearer github~0123456789ab&db=1",
             ),
             (
                 "Authorization: Bearer )secret&tenant=acme",
-                "Authorization: Bearer ***",
+                "Authorization: Bearer ***&tenant=acme",
             ),
             (
                 'Authorization: Bearer "unclosed&tenant=acme',
@@ -4130,7 +4130,7 @@ class TestAuthHeadersStrict:
         [
             (
                 "Authorization: Bearer abcdef123456,Cookie: sid=secret",
-                "Authorization: Bearer ***,Cookie: sid=secret",
+                "Authorization: Bearer ***",
                 "Authorization: Bearer ***,Cookie: ***",
             ),
             (
@@ -4140,17 +4140,17 @@ class TestAuthHeadersStrict:
             ),
             (
                 "Authorization: Bearer Token |Cookie: sid=secret",
-                "Authorization: Bearer *** |Cookie: sid=secret",
+                "Authorization: Bearer ***",
                 "Authorization: Bearer *** |Cookie: ***",
             ),
             (
                 r"Authorization: Bearer abcdef123456\tCookie: sid=secret",
-                r"Authorization: Bearer ***\tCookie: sid=secret",
+                "Authorization: Bearer ***",
                 r"Authorization: Bearer ***\tCookie: ***",
             ),
             (
                 r'Authorization: Bearer "abc"\tCookie: sid=secret',
-                r"Authorization: Bearer ***\tCookie: sid=secret",
+                "Authorization: Bearer ***",
                 r"Authorization: Bearer ***\tCookie: ***",
             ),
             (
@@ -4210,12 +4210,12 @@ class TestAuthHeadersStrict:
             ),
             (
                 "Authorization: Bearer Token Cookie: sid=secret",
-                "Authorization: Bearer *** Cookie: sid=secret",
+                "Authorization: Bearer ***",
                 "Authorization: Bearer *** Cookie: ***",
             ),
             (
                 "Authorization: Bearer Token ,Cookie: sid=secret",
-                "Authorization: Bearer *** ,Cookie: sid=secret",
+                "Authorization: Bearer ***",
                 "Authorization: Bearer *** ,Cookie: ***",
             ),
         ],
@@ -4240,22 +4240,22 @@ class TestAuthHeadersStrict:
         [
             (
                 'Authorization: Bearer "secret"|Cookie: sid=secret',
-                "Authorization: Bearer ***|Cookie: sid=secret",
+                "Authorization: Bearer ***",
                 "Authorization: Bearer ***|Cookie: ***",
             ),
             (
                 'Authorization: Bearer "secret"&Cookie: sid=secret',
-                "Authorization: Bearer ***&Cookie: sid=secret",
+                "Authorization: Bearer ***",
                 "Authorization: Bearer ***&Cookie: ***",
             ),
             (
                 "Authorization: Bearer ***|Cookie: sid=secret",
-                "Authorization: Bearer ***|Cookie: sid=secret",
+                "Authorization: Bearer ***",
                 "Authorization: Bearer ***|Cookie: ***",
             ),
             (
                 "Authorization: Bearer ***&Cookie: sid=secret",
-                "Authorization: Bearer ***&Cookie: sid=secret",
+                "Authorization: Bearer ***",
                 "Authorization: Bearer ***&Cookie: ***",
             ),
         ],
@@ -4346,7 +4346,6 @@ class TestAuthHeadersStrict:
             "Authorization: ",
             "(Authorization: )",
             "(Authorization: ) status=200",
-            "(Authorization: ) Cookie: sid=1",
             "[Authorization: ]",
             "{Authorization: }",
             "<Authorization: >",
@@ -4376,6 +4375,8 @@ class TestAuthHeadersStrict:
 
     def test_empty_closer_frame_before_cookie_preserves_cookie_for_all(self) -> None:
         text = "(Authorization: ) Cookie: sid=1"
+        assert scrub_log_text(text, AUTH_STRICT) == "(Authorization: ***"
+        assert reference_scrub_log_text(text, AUTH_STRICT) == "(Authorization: ***"
         expected = "(Authorization: ) Cookie: ***"
         assert scrub_log_text(text, LOG_RULES_ALL) == expected
         assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
@@ -4392,47 +4393,47 @@ class TestAuthHeadersStrict:
         [
             (
                 "Authorization: opaque_tok;Set-Cookie: session=gHp4xQ2mN8;Path=/",
-                "Authorization: ***;Set-Cookie: session=gHp4xQ2mN8;Path=/",
+                "Authorization: ***",
                 "Authorization: ***;Set-Cookie: ***",
             ),
             (
                 "Authorization: opaque_tok;Cookie: session=gHp4xQ2mN8",
-                "Authorization: ***;Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***",
                 "Authorization: ***;Cookie: ***",
             ),
             (
                 "Authorization: opaque_tok,Cookie: session=gHp4xQ2mN8",
-                "Authorization: ***,Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***",
                 "Authorization: ***,Cookie: ***",
             ),
             (
                 "Authorization: opaque_tok|Cookie: session=gHp4xQ2mN8",
-                "Authorization: ***|Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***",
                 "Authorization: ***|Cookie: ***",
             ),
             (
                 "Authorization: opaque_tok=Cookie: session=gHp4xQ2mN8",
-                "Authorization: ***=Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***",
                 "Authorization: ***=Cookie: ***",
             ),
             (
                 "Authorization: opaque_tok\u00a0Cookie: session=gHp4xQ2mN8",
-                "Authorization: ***\u00a0Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***",
                 "Authorization: ***\u00a0Cookie: ***",
             ),
             (
                 "Authorization=opaque_tok;Set-Cookie: session=gHp4xQ2mN8;Path=/",
-                "Authorization=***;Set-Cookie: session=gHp4xQ2mN8;Path=/",
+                "Authorization=***",
                 "Authorization=***;Set-Cookie: ***",
             ),
             (
                 '{"msg":"hdr Authorization: opaque_tok;Set-Cookie: session=gHp4xQ2mN8;Path=/"}',
-                '{"msg":"hdr Authorization: ***;Set-Cookie: session=gHp4xQ2mN8;Path=/"}',
+                '{"msg":"hdr Authorization: ***"}',
                 '{"msg":"hdr Authorization: ***;Set-Cookie: ***"}',
             ),
             (
                 "Authorization: opaque_tok Cookie: sid=abc123",
-                "Authorization: *** Cookie: sid=abc123",
+                "Authorization: ***",
                 "Authorization: *** Cookie: ***",
             ),
             (
@@ -4454,7 +4455,7 @@ class TestAuthHeadersStrict:
             ),
             (
                 "Authorization: opaque_tok;x-api-key: sk-live-1",
-                "Authorization: ***;x-api-key: sk-live-1",
+                "Authorization: ***",
                 "Authorization: ***;x-api-key: ***",
             ),
         ],
@@ -4496,35 +4497,35 @@ class TestAuthHeadersStrict:
             (
                 "Authorization: Cookie: sid=secret123",
                 AUTH_STRICT,
-                "Authorization: Cookie: sid=secret123",
+                "Authorization: ***",
                 "Authorization: Cookie: ***",
                 "Authorization: Cookie: ***",
             ),
             (
                 "x-api-key: Cookie: sid=secret123",
                 API_KEY,
-                "x-api-key: Cookie: sid=secret123",
+                "x-api-key: ***",
                 "x-api-key: Cookie: ***",
                 "x-api-key: Cookie: ***",
             ),
             (
                 "Authorization: Cookie : sid=secret123",
                 AUTH_STRICT,
-                "Authorization: Cookie : sid=secret123",
+                "Authorization: ***",
                 "Authorization: Cookie : ***",
                 "Authorization: Cookie : ***",
             ),
             (
                 "Authorization: x-api-key : secret123",
                 AUTH_STRICT,
-                "Authorization: x-api-key : secret123",
+                "Authorization: ***",
                 "Authorization: x-api-key : ***",
                 "Authorization: x-api-key : secret123",
             ),
             (
                 "Authorization: access_token = secret123",
                 AUTH_STRICT,
-                "Authorization: access_token = secret123",
+                "Authorization: ***",
                 "Authorization: access_token = ***",
                 "Authorization: access_token = ***",
             ),
@@ -4592,21 +4593,21 @@ class TestAuthHeadersStrict:
             (
                 'Authorization: Bearer tok"Cookie: sid=secret123',
                 AUTH_STRICT,
-                'Authorization: Bearer ***"Cookie: sid=secret123',
+                "Authorization: Bearer ***",
                 'Authorization: Bearer ***"Cookie: ***',
                 'Authorization: Bearer ***"Cookie: ***',
             ),
             (
                 'Authorization: CustomScheme "a"Cookie: sid=secret123',
                 AUTH_STRICT,
-                "Authorization: ***Cookie: sid=secret123",
+                "Authorization: ***",
                 "Authorization: ***Cookie: ***",
                 'Authorization: CustomScheme "a"Cookie: ***',
             ),
             (
                 'Authorization: CustomScheme tok"Cookie: sid=secret123',
                 AUTH_STRICT,
-                'Authorization: ***"Cookie: sid=secret123',
+                "Authorization: ***",
                 'Authorization: ***"Cookie: ***',
                 'Authorization: CustomScheme tok"Cookie: ***',
             ),
@@ -4652,42 +4653,42 @@ class TestAuthHeadersStrict:
             (
                 'Authorization: Cookie: "sid=secret123"',
                 AUTH_STRICT,
-                'Authorization: Cookie: "sid=secret123"',
+                "Authorization: ***",
                 'Authorization: Cookie: "***"',
                 'Authorization: Cookie: "***"',
             ),
             (
                 r'Authorization: Cookie: \"sid=secret123\"',
                 AUTH_STRICT,
-                r'Authorization: Cookie: \"sid=secret123\"',
+                "Authorization: ***",
                 r'Authorization: Cookie: \"***\"',
                 r'Authorization: Cookie: \"***\"',
             ),
             (
                 '{"msg": "req Authorization: Cookie: sid=secret123"}',
                 AUTH_STRICT,
-                '{"msg": "req Authorization: Cookie: sid=secret123"}',
+                '{"msg": "req Authorization: ***"}',
                 '{"msg": "req Authorization: Cookie: ***"}',
                 '{"msg": "req Authorization: Cookie: ***"}',
             ),
             (
                 "Authorization: Bearer tok'Cookie: sid=secret123'",
                 AUTH_STRICT,
-                "Authorization: Bearer ***'Cookie: sid=secret123'",
+                "Authorization: Bearer ***'",
                 "Authorization: Bearer ***'Cookie: ***'",
                 "Authorization: Bearer ***'Cookie: ***'",
             ),
             (
                 'Authorization: access_token="secret123"',
                 AUTH_STRICT,
-                'Authorization: access_token="secret123"',
+                "Authorization: ***",
                 'Authorization: access_token="***"',
                 'Authorization: access_token="***"',
             ),
             (
                 r'Authorization: access_token=\"secret123\"',
                 AUTH_STRICT,
-                r'Authorization: access_token=\"secret123\"',
+                "Authorization: ***",
                 r'Authorization: access_token=\"***\"',
                 r'Authorization: access_token=\"***\"',
             ),
@@ -4748,8 +4749,8 @@ class TestAuthHeadersStrict:
         text = "Error('Authorization: Cookie: sid=secret123')"
         for rules, expected in (
             (AUTH_STRICT, "Error('Authorization: ***')"),
-            (LOG_RULES_ALL, "Error('Authorization: ***')"),
-            (LOG_RULES_DEFAULT, "Error('Authorization: Cookie: ***"),
+            (LOG_RULES_ALL, "Error('Authorization: Cookie: ***')"),
+            (LOG_RULES_DEFAULT, "Error('Authorization: Cookie: ***')"),
         ):
             out = scrub_log_text(text, rules)
             assert out == expected, (rules, text)
@@ -5442,8 +5443,8 @@ class TestAuthAnchorPreservation:
             (
                 "Authorization: Bearer x-api-key=secret123, secret456",
                 LOG_RULES_ALL,
-                "Authorization: Bearer ***",
-                None,
+                "Authorization: Bearer x-api-key=***",
+                "x-api-key=***",
                 ("secret123", "secret456"),
             ),
             (
@@ -5587,30 +5588,32 @@ class TestAuthAnchorPreservation:
         )
         assert "*****" not in out, out
 
-    def test_strict_lane_without_an_owner_keeps_the_anchor_verbatim(self) -> None:
-        for text, owner, secret in (
+    def test_strict_lane_without_an_owner_fails_closed(self) -> None:
+        for text, owner, expected, secret in (
             (
                 "Authorization: Cookie: sid=secret123",
                 COOKIE,
+                "Authorization: ***",
                 "sid=secret123",
             ),
             (
                 "Authorization: Bearer x-api-key: secret123",
                 API_KEY,
+                "Authorization: Bearer ***",
                 "secret123",
             ),
             (
                 "Authorization: access_token = secret123",
                 OAUTH,
+                "Authorization: ***",
                 "secret123",
             ),
         ):
             for rules in (AUTH_STRICT, ["auth_headers", "auth_headers_strict"]):
-                assert scrub_log_text(text, rules) == text, (text, rules)
-                assert reference.reference_scrub_log_text_once(text, rules) == text, (
-                    text,
-                    rules,
-                )
+                assert scrub_log_text(text, rules) == expected, (text, rules)
+                assert (
+                    reference.reference_scrub_log_text_once(text, rules) == expected
+                ), (text, rules)
             with_owner = scrub_log_text(text, [*AUTH_STRICT, *owner])
             assert secret not in with_owner
             assert "***" in with_owner
@@ -5798,7 +5801,7 @@ class TestAuthAnchorPreservation:
         )
 
     @pytest.mark.parametrize(
-        ("text", "expected", "anchor"),
+        ("text", "legacy_expected", "anchor"),
         [
             (
                 "Authorization: Bearer X-Authorization: Basic secret123",
@@ -5811,11 +5814,6 @@ class TestAuthAnchorPreservation:
                 "Authorİzation: Basic ***",
             ),
             (
-                "Authorization: Bearer Authorization: Basic secret123",
-                "Authorization: Bearer Authorization: Basic ***",
-                "Authorization: Basic ***",
-            ),
-            (
                 "Authorization: Bearer X-Custom-Authorization: Basic secret123",
                 "Authorization: Bearer X-Custom-Authorization: Basic ***",
                 "X-Custom-Authorization: Basic ***",
@@ -5824,32 +5822,45 @@ class TestAuthAnchorPreservation:
         ids=[
             "nested-x-authorization",
             "nested-unicode-authorization",
-            "nested-canonical-authorization",
             "nested-long-hyphen-authorization",
         ],
     )
     @pytest.mark.parametrize(
         "rules",
-        [LOG_RULES_DEFAULT, LOG_RULES_ALL, AUTH],
-        ids=["default", "all", "auth-headers"],
+        [LOG_RULES_DEFAULT, AUTH],
+        ids=["default", "auth-headers"],
     )
     def test_active_legacy_auth_headers_preserve_owner_valid_nested_anchors(
         self,
         rules: list[str],
         text: str,
-        expected: str,
+        legacy_expected: str,
         anchor: str,
     ) -> None:
         _assert_anchor_fixed_point(
             text,
             rules,
-            expected,
+            legacy_expected,
             anchor=anchor,
             secrets=("secret123",),
         )
+        assert (
+            scrub_log_text(text, LOG_RULES_ALL) == "Authorization: Bearer ***"
+        )
+        assert (
+            scrub_log_text(text, AUTH_STRICT) == "Authorization: Bearer ***"
+        )
+
+    def test_canonical_nested_authorization_stays_in_the_strict_lane(self) -> None:
+        text = "Authorization: Bearer Authorization: Basic secret123"
+        expected = "Authorization: Bearer Authorization: Basic ***"
+        for rules in (LOG_RULES_DEFAULT, LOG_RULES_ALL, AUTH):
+            _assert_anchor_fixed_point(
+                text, rules, expected, anchor="Authorization: Basic ***", secrets=("secret123",)
+            )
 
     def test_nested_legacy_headers_without_a_legacy_scheme_fail_closed(self) -> None:
-        for rules in (LOG_RULES_DEFAULT, LOG_RULES_ALL, AUTH):
+        for rules in (LOG_RULES_DEFAULT, AUTH):
             assert (
                 scrub_log_text("Authorization: Bearer Authorization=opaque_tok", rules)
                 == "Authorization: Bearer ***"
@@ -5865,6 +5876,14 @@ class TestAuthAnchorPreservation:
                 == "Authorization: Bearer ***"
             )
         assert (
+            scrub_log_text("Authorization: Bearer Authorization=opaque_tok", LOG_RULES_ALL)
+            == "Authorization: Bearer Authorization=***"
+        )
+        assert (
+            scrub_log_text("Authorization: Bearer X-Authorization:opaque_tok", LOG_RULES_ALL)
+            == "Authorization: Bearer ***"
+        )
+        assert (
             scrub_log_text("Authorization: X-Authorization: opaque_tok", LOG_RULES_ALL)
             == "Authorization: ***"
         )
@@ -5875,8 +5894,7 @@ class TestAuthAnchorPreservation:
         _assert_anchor_fixed_point(
             "x-api-key: X-Authorization: Basic secret123",
             LOG_RULES_ALL,
-            "x-api-key: X-Authorization: Basic ***",
-            anchor="X-Authorization: Basic ***",
+            "x-api-key: ***",
             secrets=("secret123",),
         )
 
@@ -6229,8 +6247,8 @@ class TestApiKeyHeaders:
             ('x-api-key: k1 "a, b"', 'x-api-key: ***"'),
             ('x-api-key: msg="ok" request_id=abc', "x-api-key: *** request_id=abc"),
             ('x-api-key: k1 "a, b" request_id=abc', 'x-api-key: ***" request_id=abc'),
-            ('x-api-key: k1 "a"Cookie: sid=1', "x-api-key: ***Cookie: sid=1"),
-            ('x-api-key: k1 "a" Cookie: sid=1', "x-api-key: *** Cookie: sid=1"),
+            ('x-api-key: k1 "a"Cookie: sid=1', "x-api-key: ***"),
+            ('x-api-key: k1 "a" Cookie: sid=1', "x-api-key: ***"),
             (r'x-api-key: k1,\"k2\"', "x-api-key: ***"),
             (r'x-api-key: k1, \"k2\"', r'x-api-key: ***, \"k2\"'),
             (r'x-api-key: k1, \"', r'x-api-key: ***, \"'),
@@ -6240,14 +6258,14 @@ class TestApiKeyHeaders:
             (r"x-api-key: k1,\nk2", r"x-api-key: ***\nk2"),
             (
                 r"x-api-key: k1, \tCookie: sid=1",
-                r"x-api-key: ***, \tCookie: sid=1",
+                "x-api-key: ***",
             ),
             (
                 "x-api-key: k1, Authorization: Bearer tok",
-                "x-api-key: ***, Authorization: Bearer tok",
+                "x-api-key: ***",
             ),
-            ("x-api-key: k1, Cookie: sid=1", "x-api-key: ***, Cookie: sid=1"),
-            ("x-api-key: k1, |Cookie: sid=1", "x-api-key: ***, |Cookie: sid=1"),
+            ("x-api-key: k1, Cookie: sid=1", "x-api-key: ***"),
+            ("x-api-key: k1, |Cookie: sid=1", "x-api-key: ***"),
             ("x-api-key: k1, x-api-key: k2", "x-api-key: ***, x-api-key: ***"),
             (
                 "x-api-key: k1, -----BEGIN PRIVATE KEY-----",
@@ -6440,6 +6458,12 @@ class TestCookieHeaders:
         assert reference_scrub_log_text(text, COOKIE) == expected, text
         # Strict 1-round fixed point: re-scrubbing returns the original object.
         assert scrub_log_text(masked, COOKIE) is masked, masked
+
+    def test_bare_cookie_parenthesis_quote_requires_a_complete_repr_tail(self) -> None:
+        text = "Cookie: sid=abc')secret"
+
+        assert scrub_log_text(text, COOKIE) == "Cookie: ***"
+        assert reference_scrub_log_text(text, COOKIE) == "Cookie: ***"
 
     @pytest.mark.parametrize(
         "text",
@@ -7422,6 +7446,48 @@ class TestReprEscapedContainers:
         assert redactor.contains(text)
         assert redactor.matched_labels(text)
         assert scrub_log_text(text, AUTH_STRICT) == expected
+
+    @pytest.mark.parametrize(
+        ("rules", "value", "expected_value"),
+        [
+            (
+                API_KEY + OAUTH,
+                'x-api-key: client_assertion:"SECRETMARK42" status=200',
+                "x-api-key: client_assertion:*** status=200",
+            ),
+            (
+                API_KEY + OAUTH,
+                'x-api-key: client_assertion:\\"SECRETMARK42\\" status=200',
+                "x-api-key: client_assertion:*** status=200",
+            ),
+            (
+                API_KEY,
+                'x-api-key=client_assertion:"SECRETMARK42"&next=1',
+                "x-api-key=***",
+            ),
+            (
+                API_KEY,
+                'x-api-key=client_assertion:\\"SECRETMARK42\\"&next=1',
+                "x-api-key=***",
+            ),
+        ],
+    )
+    def test_repr_escaped_nested_oauth_frames_preserve_json_siblings(
+        self, rules: list[str], value: str, expected_value: str
+    ) -> None:
+        text = repr({"payload": json.dumps({"msg": value, "next": "safe"})})
+        expected = repr(
+            {"payload": json.dumps({"msg": expected_value, "next": "safe"})}
+        )
+
+        masked = scrub_log_text(text, rules)
+
+        assert masked == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert "SECRETMARK" not in masked
+        assert scrub_log_text(masked, rules) == masked
+        outer = ast.literal_eval(masked)
+        assert json.loads(outer["payload"])["next"] == "safe"
 
 
 class TestJwtTokens:
@@ -9331,3 +9397,311 @@ class TestHypothesisInvariants:
         # The whole DETAIL line (prefix spaces through end of line) goes,
         # leaving exactly the surrounding lines and the blank line behind.
         assert scrub_log_text(f"x\nDETAIL:{payload}\ny") == "x\n\ny"
+
+
+class TestActiveOwnerAnchorHandoffs:
+    @staticmethod
+    def _assert_fixed_point(text: str, rules: list[str], expected: str) -> None:
+        for scrub in (scrub_log_text, reference_scrub_log_text):
+            got = scrub(text, rules)
+            assert got == expected, (rules, text)
+            assert scrub(got, rules) == got, (rules, got)
+        assert reference.reference_scrub_log_text_once(text, rules) == expected, (
+            rules,
+            text,
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("x-api-key: access_token=secret123", "x-api-key: access_token=***"),
+            ("x-api-key: access_token=prefix secret123", "x-api-key: ***"),
+            ("x-api-key: refresh_token=tok1 tok2", "x-api-key: ***"),
+            ("x-api-key: access_token: prefix secret123", "x-api-key: ***"),
+            ('x-api-key: access_token="tok1 secret2"', "x-api-key: ***"),
+            ('x-api-key: access_token="tok1" secret2', "x-api-key: ***"),
+            ('x-api-key: access_token=\\"tok1\\" secret2', "x-api-key: ***"),
+            ("x-api-key: access_token=tok1, k2", "x-api-key: ***"),
+            ("x-api-key: access_token=tok1,k2", "x-api-key: ***"),
+            ("x-api-key: access_token=tok1;secret2", "x-api-key: ***"),
+            ('x-api-key: access_token=tok1"secret2', "x-api-key: ***"),
+            ("x-api-key: access_token=, secret123", "x-api-key: ***"),
+            ("x-api-key: k1, access_token=prefix secret123", "x-api-key: ***"),
+            ("x-api-key: k1 access_token=prefix secret123", "x-api-key: ***"),
+            ("x-api-key: k1|access_token=prefix secret123", "x-api-key: ***"),
+            ("x-api-key: access_token=t1 refresh_token=t2 secret3", "x-api-key: ***"),
+            (
+                "x-api-key: access_token=t1 refresh_token=t2 request failed",
+                "x-api-key: ***",
+            ),
+            (
+                "x-api-key: access_token=t1;refresh_token=t2 secret3",
+                "x-api-key: ***",
+            ),
+            ("x-api-key: access_token=tok&secret2", "x-api-key: ***"),
+            (
+                "x-api-key: access_token=tok&status=200",
+                "x-api-key: access_token=***&status=200",
+            ),
+            (
+                "x-api-key: access_token=tok&refresh_token=tok2",
+                "x-api-key: access_token=***&refresh_token=***",
+            ),
+            (
+                "x_api_key=access_token=tok&next=1",
+                "x_api_key=access_token=***&next=1",
+            ),
+            ('x-api-key: access_token="secret123"', 'x-api-key: access_token="***"'),
+            (
+                "x-api-key: access_token=secret123 status=200",
+                "x-api-key: access_token=*** status=200",
+            ),
+            (
+                "x-api-key: access_token=secret123, status=200",
+                "x-api-key: access_token=***, status=200",
+            ),
+            (
+                "x-api-key: access_token=t1 refresh_token=t2",
+                "x-api-key: access_token=*** refresh_token=***",
+            ),
+            (
+                "x-api-key: access_token=t1 Cookie: sid=secret2",
+                "x-api-key: access_token=*** Cookie: ***",
+            ),
+            (
+                '{"msg": "x-api-key: access_token=secret123", "next": "safe"}',
+                '{"msg": "x-api-key: access_token=***", "next": "safe"}',
+            ),
+            ("Authorization: opaque_tok&next=1", "Authorization: ***&next=1"),
+            ("Authorization: CustomScheme abc&", "Authorization: ***&"),
+            ("Authorization: access_token=prefix secret123", "Authorization: ***"),
+            ("Authorization: access_token: prefix secret123", "Authorization: ***"),
+            (
+                "Authorization: Bearer access_token=prefix secret123",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer access_token=prefix",
+                "Authorization: Bearer access_token=***",
+            ),
+            (
+                "Authorization: CustomScheme access_token=prefix secret123",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme access_token=secret",
+                "Authorization: *** access_token=***",
+            ),
+            (
+                "Authorization: opaque_tok|access_token=tok1 tok2",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: opaque_tok|access_token=tok",
+                "Authorization: ***|access_token=***",
+            ),
+            ('x-api-key: Cookie: "sid=tok1" secret2', "x-api-key: ***"),
+            ('Authorization: Cookie: "sid=tok1" secret2', "Authorization: ***"),
+            ('x-api-key: Cookie: "sid=tok1", k2', "x-api-key: ***"),
+            ('Authorization: Cookie: \\"sid=tok1\\" secret2', "Authorization: ***"),
+            ('x-api-key: Cookie: "sid=a" access_token=b c', "x-api-key: ***"),
+            ('x-api-key: Cookie: "sid=tok1"', 'x-api-key: Cookie: "***"'),
+            (
+                'Authorization: Cookie: "sid=tok1" status=200',
+                'Authorization: Cookie: "***" status=200',
+            ),
+            (
+                'x-api-key: Cookie: "sid=a" access_token=b',
+                'x-api-key: Cookie: "***" access_token=***',
+            ),
+            ("x-api-key: Cookie: sid=secret123", "x-api-key: Cookie: ***"),
+            (
+                "x-api-key: Authorization: Custom secret123",
+                "x-api-key: Authorization: ***",
+            ),
+            ("Authorization: x-api-key: secret123", "Authorization: x-api-key: ***"),
+            (
+                "Authorization: Cookie: sid=secret123",
+                "Authorization: Cookie: ***",
+            ),
+        ],
+    )
+    def test_coverage_complete_handoffs_under_log_all(
+        self, text: str, expected: str
+    ) -> None:
+        self._assert_fixed_point(text, list(LOG_RULES_ALL), expected)
+        assert "secret" not in scrub_log_text(text, LOG_RULES_ALL)
+
+    @pytest.mark.parametrize(
+        ("rules", "text", "expected"),
+        [
+            (
+                ["api_key_headers"],
+                "x-api-key: Authorization: Custom secret123",
+                "x-api-key: ***",
+            ),
+            (
+                [
+                    "api_key_headers",
+                    "oauth_tokens",
+                    "auth_headers",
+                    "auth_headers_extended",
+                ],
+                "x-api-key: Authorization: Bearer secret123",
+                "x-api-key: ***",
+            ),
+            (
+                ["api_key_headers", "cookie_headers"],
+                "x-api-key: Cookie: sid=secret123",
+                "x-api-key: Cookie: ***",
+            ),
+            (
+                ["api_key_headers", "auth_headers_strict"],
+                "x-api-key: Authorization: Bearer secret123",
+                "x-api-key: Authorization: Bearer ***",
+            ),
+            (
+                ["auth_headers_strict"],
+                "x-api-key: Cookie: sid=secret123",
+                "x-api-key: Cookie: sid=secret123",
+            ),
+            (
+                ["auth_headers_strict"],
+                "Authorization: Cookie: sid=secret123",
+                "Authorization: ***",
+            ),
+            (
+                ["auth_headers_strict"],
+                "Authorization: Authorization: Bearer tok",
+                "Authorization: Authorization: Bearer ***",
+            ),
+            (
+                ["auth_headers_strict", "cookie_headers"],
+                "Authorization: Cookie: sid=secret123",
+                "Authorization: Cookie: ***",
+            ),
+        ],
+    )
+    def test_active_owner_gating_matrix(
+        self, rules: list[str], text: str, expected: str
+    ) -> None:
+        self._assert_fixed_point(text, rules, expected)
+
+    def test_every_anchor_spelling_gates_the_same(self) -> None:
+        for name in reference._API_KEY_HEADER_NAMES:
+            self._assert_fixed_point(
+                f"{name}: secret123", ["api_key_headers"], f"{name}: ***"
+            )
+            self._assert_fixed_point(
+                f"Authorization: {name}: secret123",
+                ["auth_headers_strict"],
+                "Authorization: ***",
+            )
+            self._assert_fixed_point(
+                f"Authorization: {name}: secret123",
+                ["auth_headers_strict", "api_key_headers"],
+                f"Authorization: {name}: ***",
+            )
+        for name in reference._OAUTH_KEY_NAMES:
+            self._assert_fixed_point(
+                f"Authorization: {name}=secret",
+                ["auth_headers_strict"],
+                "Authorization: ***",
+            )
+            self._assert_fixed_point(
+                f"Authorization: {name}=secret",
+                ["auth_headers_strict", "oauth_tokens"],
+                f"Authorization: {name}=***",
+            )
+        for name in reference._AUTH_HEADER_NAMES:
+            self._assert_fixed_point(
+                f"{name}: secret123",
+                ["auth_headers_strict"],
+                f"{name}: ***",
+            )
+            self._assert_fixed_point(
+                f"x-api-key: {name}: secret123",
+                ["api_key_headers"],
+                "x-api-key: ***",
+            )
+            self._assert_fixed_point(
+                f"x-api-key: {name}: secret123",
+                ["api_key_headers", "auth_headers_strict"],
+                f"x-api-key: {name}: ***",
+            )
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: Bearer access_token=tok db connection dropped",
+                "Authorization: Bearer *** db connection dropped",
+            ),
+            (
+                "Authorization: Bearer x-api-key:tok request failed",
+                "Authorization: Bearer *** request failed",
+            ),
+            (
+                "Authorization: Bearer access_token=tok",
+                "Authorization: Bearer access_token=***",
+            ),
+            (
+                "Authorization: Bearer Cookie: sid=secret123",
+                "Authorization: Bearer Cookie: ***",
+            ),
+        ],
+    )
+    def test_non_strict_default_preserves_prose(self, text: str, expected: str) -> None:
+        self._assert_fixed_point(text, list(LOG_RULES_DEFAULT), expected)
+
+    def test_memoized_floods_stay_linear_and_fail_closed(self) -> None:
+        flood = "x-api-key: " + "access_token=a|" * 64 + " secret"
+        assert scrub_log_text(flood, ["api_key_headers", "oauth_tokens"]) == "x-api-key: ***"
+        nested = "x-api-key: " + "access_token=" * 64 + "tok"
+        assert (
+            scrub_log_text(nested, ["api_key_headers", "oauth_tokens"])
+            == "x-api-key: access_token=***"
+        )
+        chain = "x-api-key: " + "access_token=t;" * 64 + " secret"
+        assert scrub_log_text(chain, ["api_key_headers", "oauth_tokens"]) == "x-api-key: ***"
+
+    @pytest.mark.parametrize(
+        ("unit", "suffix"),
+        [('access_token="a"}', " secret"), ('access_token=a"&', "secret")],
+        ids=["closer", "quote-ampersand"],
+    )
+    @pytest.mark.parametrize("hops", [1, 2, 3, 400], ids=["one", "two", "three", "deep"])
+    def test_structural_handoff_chain_stays_iterative_and_fails_closed(
+        self, unit: str, suffix: str, hops: int
+    ) -> None:
+        text = "x-api-key: " + unit * hops + suffix
+        rules = ["api_key_headers", "oauth_tokens"]
+
+        assert reference_scrub_log_text(text, rules) == "x-api-key: ***"
+        masked = scrub_log_text(text, rules)
+        assert masked == "x-api-key: ***"
+        assert scrub_log_text(masked, rules) is masked
+        assert reference_scrub_log_text(masked, rules) == masked
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: Bearer secret&status=200",
+                "Authorization: Bearer ***&status=200",
+            ),
+            (
+                'Authorization: Bearer "secret"&status=200',
+                "Authorization: Bearer ***&status=200",
+            ),
+        ],
+        ids=["bare", "quoted"],
+    )
+    def test_known_scheme_non_query_ampersand_preserves_a_logfmt_sibling(
+        self, text: str, expected: str
+    ) -> None:
+        rules = ["auth_headers_strict"]
+
+        assert scrub_log_text(text, rules) == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert scrub_log_text(expected, rules) is expected

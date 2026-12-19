@@ -1450,7 +1450,19 @@ Twenty names, one closed set:
   active lane (`Cookie:`/`Set-Cookie:` with an RFC 6265 `<cookie-name>=` pair,
   an OAuth parameter key with a non-empty value, an API-key header, or a nested
   auth header) and stops its mask before the anchor so the owning lane masks
-  the following credential. A valid mid-value PEM private-key header is
+  the following credential. Partial owners (`oauth_tokens` and
+  quoted/escaped-quoted `cookie_headers`) are delegated only when their value
+  is complete at a safe boundary (EOF or EOL, an outer closer, a trailing
+  non-anchor logfmt field, or a clean iterative anchor chain); multi-word,
+  quoted, list, glued, non-query `&`, and dirty-chain tails fail closed at the
+  outer lane. Reserved anchors rejected by their owning lane shadow generic
+  logfmt field preservation and are masked closed. Handoff validation is
+  iterative and keeps one stack-allocated per-lane memo
+  (partial-owner interval subsumption slots, an exact last-candidate cache,
+  and a cold-path failed-chain list allocated only for multi-hop failing
+  chains), so scans stay strictly linear and normal paths allocate nothing for
+  the memo. A valid mid-value PEM
+  private-key header is
   preserved unconditionally because the header label is never credential
   material; `secret_tokens`/`pem_key_truncated` owns the key block. A
   pre-existing `***` immediately before a preserved anchor keeps its exact
@@ -1517,7 +1529,10 @@ Twenty names, one closed set:
   being overwritten by this lane. For `Bearer access_token: secret`,
   `Bearer Set-Cookie: sid=secret`, and `Bearer x-api-key: secret`, that
   preserves the anchor for the downstream cookie, API-key, OAuth, and KV
-  rules under the full preset. The historical `authorization` suffix rule
+  rules under the full preset. Those reserved guards do not consult active
+  owners: `Bearer access_token: secret` keeps its anchor even when
+  `oauth_tokens` is inactive. That remains a documented deferred boundary
+  outside the active-owner anchor contract. The historical `authorization` suffix rule
   can also reserve a hyphenated name whose plain value has no owning lane:
   `Bearer x-proxy-authorization: secret` and
   `Bearer my-proxy-authorization: secret` stay whole under the bare lanes
@@ -1635,8 +1650,11 @@ Twenty names, one closed set:
   anchors and valid mid-value PEM private-key headers are preserved the same
   way as `auth_headers_strict`'s anchor delegation below, so a selected
   companion owner masks the following credential instead of this lane
-  overwriting its anchor. Standalone `auth_headers_extended` with no companion
-  owning lane keeps its existing behavior on non-PEM anchor-shaped values.
+  overwriting its anchor. Active-owner gating applies to every anchor
+  handoff: only anchors whose owning lane is active in the selection or in a
+  companion compiled builtin are preserved, and owner-declined anchors fail
+  closed. Standalone `auth_headers_extended` with no companion owning lane
+  keeps its existing behavior on non-PEM anchor-shaped values.
   Part of `LOG_RULES_ALL`, never the default.
 - `auth_headers_strict` — the opt-in fail-closed auth-header lane.
   It frames the same `Authorization`, `Proxy-Authorization`, and
@@ -1674,7 +1692,7 @@ Twenty names, one closed set:
   `Authorization: Bearer <head>~<12-hex>`), which keeps the lane a one-round
   value fixed point; material glued to a bare token, closed quote, or redacted
   prefix (including compact `,` or `;` tails without a record tail or
-  recognized header anchor, glued `&` outside `=`-delimited query fields
+  complete active-owner anchor, glued `&` outside `=`-delimited query fields
   without a recognized anchor, glued closers, quotes, or backslashes) is
   credential material, so `Authorization: Bearer ***secret`,
   `Authorization: Bearer ***,hunter2secret`,
@@ -1683,8 +1701,11 @@ Twenty names, one closed set:
   `Authorization: Bearer abcdef123456)hunter2secret`, and
   `Authorization: Bearer github~abc1234def56secret` mask whole, while spaced
   record tails (`Authorization: Bearer abcdef123456, mac=secret`), recognized
-  header anchors (`Authorization: Bearer abcdef123456,Cookie: sid=secret`),
-  clean outer closers (`(Authorization: Bearer abcdef123456)`), and query `&`
+  complete anchors with an active owner
+  (`Authorization: Bearer abcdef123456,Cookie: sid=secret` becomes
+  `Authorization: Bearer ***,Cookie: ***` with `cookie_headers`, and
+  `Authorization: Bearer ***` without it), clean outer closers
+  (`(Authorization: Bearer abcdef123456)`), and query `&`
   separators (`Authorization=Bearer abcdef123456&next=1`) survive.
   A value no scheme vouches for has no grammar that could tell credential
   from prose, so the lane fails closed: `Authorization: opaque_tok` and
@@ -1718,9 +1739,10 @@ Twenty names, one closed set:
   `Authorization: opaque_tok status=500` and
   `Authorization: opaque_tok status=200` become `Authorization: ***`
   (breaking: earlier releases returned `Authorization: *** status=500`),
-  while a recognized credential-key anchor still ends the mask
+  while a recognized active credential-key anchor still ends the mask
   (`Authorization: opaque_tok access_token=secret` becomes
-  `Authorization: *** access_token=secret`). A bare `token68` credential run
+  `Authorization: *** access_token=***` when `oauth_tokens` is active, and
+  `Authorization: ***` when it is not). A bare `token68` credential run
   with trailing `=` padding is credential material, not an empty
   `name=` field, in this lane and in `api_key_headers`:
   `Authorization: Bearer abc==` becomes `Authorization: Bearer ***`,
@@ -1731,10 +1753,18 @@ Twenty names, one closed set:
   `<word> ***` gets no exemption either, so
   `Authorization: my_secret_token ***` becomes `Authorization: ***`.
   A bare value no scheme vouches for runs to the earliest strict terminator: a
-  real or literal `\r`/`\n`, `&`, an unquoted structural closer
-  (`)` `]` `}` `>` `"` `'`), an owner-valid anchor at value start or mid-value
-  (including after a quote, escape, or non-word/non-`-` separator), or a
-  trailing `,`/`;` at a record boundary. Value-start and mid-value anchors are
+  real or literal `\r`/`\n`, `&` at a query-field or safe non-query boundary,
+  an unquoted structural closer (`)` `]` `}` `>` `"` `'`), an owner-valid
+  anchor at value start or mid-value (including after a quote, escape, or
+  non-word/non-`-` separator), or a trailing `,`/`;` at a record boundary. In
+  a colon-framed value, `&` ends the value only before a complete active
+  handoff, a non-anchor logfmt field, or an empty record tail; otherwise it is
+  credential content. In an `=`-delimited query field, `&` ends the field
+  unconditionally. Thus `Authorization: opaque_tok&next=1` becomes
+  `Authorization: ***&next=1`, `Authorization: CustomScheme abc&` becomes
+  `Authorization: ***&`, `x-api-key: access_token=tok&secret2` becomes
+  `x-api-key: ***`, and `x_api_key=access_token=tok&secret2` becomes
+  `x_api_key=access_token=***&secret2`. Value-start and mid-value anchors are
   preserved only when they satisfy their owning lane's grammar: a valid PEM
   private-key header (`-----BEGIN PRIVATE KEY-----` or
   `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`) delegates
@@ -1745,17 +1775,30 @@ Twenty names, one closed set:
   `auth_headers_strict`. Payloads that fail the owning lane's grammar (for
   example `Authorization: Cookie: plainsecretvalue`,
   `Authorization: -----BEGIN secret123`, and
-  `Authorization: access_token=, secret123`) fail closed to `***`. Running
-  `auth_headers_strict` without a companion owning lane leaves owner-valid
-  nested anchors verbatim (`Authorization: Cookie: plainsecretvalue` still
-  fails closed because it does not satisfy the owning lane's grammar), while
-  composing the companion lanes (`auth_headers`, `cookie_headers`,
-  `api_key_headers`, `oauth_tokens`, `secret_tokens`/`pem_key_truncated`) or
-  using `LOG_RULES_ALL` masks the following credential. Anchor delegation follows
-  the selected rule set and any companion builtins in a `CompiledRedactor`:
-  when an owning lane is active from either source, non-strict auth scanners
-  preserve that owner's valid anchors so the owning lane masks the following
-  secret. Valid mid-value PEM private-key headers are preserved
+  `Authorization: access_token=, secret123`) fail closed to `***`.
+  Anchor delegation follows the selected rule set and any companion builtins
+  in a `CompiledRedactor`: every handoff requires an active owning lane and
+  complete coverage of the credential suffix. Strict and API-key lanes gate
+  nested `Authorization`/`Proxy-Authorization`/`proxy_authorization` headers
+  strictly on `auth_headers_strict` being active, never on the legacy
+  `auth_headers` lane, and never delegate legacy hyphen-prefixed or
+  Unicode-folded auth headers; they fail closed across them
+  (`Authorization: Bearer X-Authorization: Basic secret123` becomes
+  `Authorization: Bearer ***`). Running `auth_headers_strict` without a
+  companion owning lane fails closed over foreign anchors
+  (`Authorization: Cookie: sid=secret123` becomes `Authorization: ***`,
+  `Authorization: Bearer x-api-key: secret123` becomes
+  `Authorization: Bearer ***`, and
+  `Authorization: access_token=prefix secret123` becomes
+  `Authorization: ***`), while composing the owning lane preserves a
+  complete anchor (`Authorization: Cookie: sid=secret123` becomes
+  `Authorization: Cookie: ***` and
+  `Authorization: Bearer access_token=prefix` becomes
+  `Authorization: Bearer access_token=***`). Under `LOG_RULES_DEFAULT`
+  non-strict prose preservation masks one token
+  (`Authorization: Bearer access_token=tok db connection dropped` becomes
+  `Authorization: Bearer *** db connection dropped`). Valid mid-value PEM
+  private-key headers are preserved
   unconditionally across the auth and bare-Bearer lanes because the header
   text is never credential material; the PEM key block belongs to
   `secret_tokens`/`pem_key_truncated`. A pre-existing `***` immediately before
@@ -1819,12 +1862,12 @@ Twenty names, one closed set:
   > `Authorization: Bearer *** secret-value`); and a non-ASCII homoglyph key
   > (`Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2`, whose
   > key spells its `K` as U+212A KELVIN SIGN, becomes
-  > `Proxy-Authorization: Digest *** api_\u212aey=hunter2`). Standalone
-  > `auth_headers_strict` without `auth_headers` or `LOG_RULES_ALL` also
-  > resolves `X-Authorization:` as the single credential token in
-  > `Authorization: Bearer X-Authorization: Basic secret123` (returning
-  > `Authorization: Bearer *** Basic secret123`); composing `auth_headers` or
-  > `LOG_RULES_ALL` preserves the legacy anchor and masks `secret123`. Under
+  > `Proxy-Authorization: Digest *** api_\u212aey=hunter2`). Strict and
+  > API-key lanes never delegate legacy hyphen-prefixed or Unicode-folded
+  > auth headers; they fail closed across them
+  > (`Authorization: Bearer X-Authorization: Basic secret123` becomes
+  > `Authorization: Bearer ***`), while standalone `auth_headers` preserves
+  > the legacy anchor and masks its value. Under
   > `LOG_RULES_ALL` the `bare_bearer_strict` lane masks the trailing
   > credential in `Authorization: Bearer *** Bearer 1234567890`, which becomes
   > `Authorization: Bearer *** Bearer ***`.
@@ -1868,7 +1911,8 @@ Twenty names, one closed set:
   stay untouched), behind `:` or `=`, in the same four framings as the auth
   lanes, and masks the value up to the strict bare or quoted record boundary
   the way `auth_headers_strict`'s scheme-less arm does (preserving trailing
-  logfmt fields and following header anchors), because these headers carry a
+  non-anchor logfmt fields and active-owner anchors), because these headers
+  carry a
   bare credential with no scheme at all: `x-api-key: sk-example-token-value`,
   `x-goog-api-key: AIzaSyExampleTokenValue`,
   `{"x-goog-api-key": "example-token-value"}`, `api-key: short_tok`, and
@@ -1888,17 +1932,27 @@ Twenty names, one closed set:
   fabricating a `***`. A preserved `***` or correlation token keeps
   traversing the list, so `x-api-key: ***, k2` becomes
   `x-api-key: ***, ***`, while `x-api-key: ***, , github~0123456789ab`
-  stays unchanged. Trailing whitespace-delimited logfmt fields, owner-valid
-  header, OAuth, and PEM private-key anchors, query fields, and outer closers
-  stay outside the mask, so `x-api-key: k1, Cookie: sid=1` becomes
-  `x-api-key: ***, Cookie: sid=1`, while owner-declined payloads such as
-  `x-api-key: Cookie: plainsecretvalue` and `x-api-key: "-----BEGIN secret123"`
-  fail closed to `***`. Running `api_key_headers` without its companion lanes
-  (`auth_headers`, `cookie_headers`, `oauth_tokens`, `auth_headers_strict`,
-  `secret_tokens`/`pem_key_truncated`) leaves owner-valid nested anchors
-  verbatim; compose those lanes or use `LOG_RULES_ALL` for end-to-end coverage.
-  `auth_headers_strict` keeps its own
-  comma rule, so `Authorization: Bearer k1, k2` still becomes
+  stays unchanged. Trailing whitespace-delimited non-anchor logfmt fields,
+  active-owner anchors with complete coverage, query fields, and outer closers
+  stay outside the mask, while inactive or owner-declined reserved anchors
+  shadow generic logfmt preservation and fail closed. Under standalone
+  `api_key_headers` the foreign anchors are unowned: `x-api-key: k1, Cookie: sid=1`,
+  `x-api-key: Cookie: sid=secret123`,
+  `x-api-key: Authorization: Custom secret123`, and
+  `x-api-key: access_token=secret123` all become `x-api-key: ***`.
+  With the owning lanes paired (`cookie_headers`, `oauth_tokens`,
+  `auth_headers_strict`), complete clean anchors are delegated to their owner:
+  `x-api-key: Cookie: sid=secret123` becomes
+  `x-api-key: Cookie: ***`, `x-api-key: Cookie: "sid=tok1"` becomes
+  `x-api-key: Cookie: "***"`, `x-api-key: access_token=secret123` becomes
+  `x-api-key: access_token=***`, and
+  `x-api-key: Authorization: Bearer secret123` becomes
+  `x-api-key: Authorization: Bearer ***`; partial tails and dirty chains fail
+  closed at the outer lane (`x-api-key: access_token=prefix secret123` and
+  `x-api-key: Cookie: "sid=tok1" secret2` become `x-api-key: ***`). Nested
+  own-lane API-key headers remain iterative (`x-api-key: k1, x-api-key: k2`
+  becomes `x-api-key: ***, x-api-key: ***`). `auth_headers_strict` keeps its
+  own comma rule, so `Authorization: Bearer k1, k2` still becomes
   `Authorization: Bearer ***, k2`, and `LOG_RULES_DEFAULT` still leaves
   the lane untouched.
 

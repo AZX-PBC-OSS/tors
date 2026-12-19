@@ -2736,6 +2736,181 @@ class TestHypothesisDifferential:
         assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
 
 
+# --- active-owner anchor handoff structured property space ---------------------------
+
+_ANCHOR_API_KEY_NAMES = (
+    "x-goog-api-key",
+    "x_goog_api_key",
+    "x-api-key",
+    "x_api_key",
+    "api-key",
+    "api_key",
+)
+_ANCHOR_OAUTH_NAMES = (
+    "client_assertion",
+    "clientAssertion",
+    "refresh_token",
+    "client_secret",
+    "refreshToken",
+    "access_token",
+    "clientSecret",
+    "accessToken",
+    "id_token",
+    "idToken",
+)
+_ANCHOR_AUTH_NAMES = (
+    "proxy-authorization",
+    "proxy_authorization",
+    "authorization",
+)
+_ANCHOR_TAILS = (
+    "",
+    " status=200",
+    ", status=200",
+    ", SECRETMARK43",
+    ";SECRETMARK43",
+    "; SECRETMARK43",
+    "|SECRETMARK43",
+    "&next=1",
+    " SECRETMARK43",
+    " refresh_token=SECRETMARK43",
+    " Cookie: sid=SECRETMARK43",
+    " access_token=SECRETMARK43",
+)
+
+
+@st.composite
+def _anchor_handoff_case(draw: st.DrawFn) -> tuple[list[str], str, str, str, str, bool]:
+    outer = draw(st.sampled_from(["api_key", "auth_strict"]))
+    cookie_on, oauth_on, api_key_on, strict_on, auth_on = draw(
+        st.tuples(*(st.booleans() for _ in range(5)))
+    )
+    rules: list[str] = []
+    if cookie_on:
+        rules.append("cookie_headers")
+    if oauth_on:
+        rules.append("oauth_tokens")
+    if auth_on:
+        rules.append("auth_headers")
+    if strict_on:
+        rules.append("auth_headers_strict")
+    if api_key_on:
+        rules.append("api_key_headers")
+    if outer == "api_key" and "api_key_headers" not in rules:
+        rules.append("api_key_headers")
+    if outer == "auth_strict" and "auth_headers_strict" not in rules:
+        rules.append("auth_headers_strict")
+
+    family = draw(st.sampled_from(["api_key", "oauth", "cookie", "auth_strict"]))
+    delimiter = ":" if family == "cookie" else draw(st.sampled_from([":", "="]))
+    if family == "api_key":
+        name = draw(st.sampled_from(_ANCHOR_API_KEY_NAMES))
+        value = draw(
+            st.sampled_from(
+                [
+                    "SECRETMARK42",
+                    '"SECRETMARK42"',
+                    "'SECRETMARK42'",
+                    '\\"SECRETMARK42\\"',
+                ]
+            )
+        )
+    elif family == "oauth":
+        name = draw(st.sampled_from(_ANCHOR_OAUTH_NAMES))
+        value = draw(
+            st.sampled_from(
+                [
+                    "SECRETMARK42",
+                    '"SECRETMARK42"',
+                    "'SECRETMARK42'",
+                    '\\"SECRETMARK42\\"',
+                ]
+            )
+        )
+    elif family == "cookie":
+        name = draw(st.sampled_from(["Cookie", "Set-Cookie"]))
+        value = draw(
+            st.sampled_from(
+                [
+                    "sid=SECRETMARK42",
+                    '"sid=SECRETMARK42"',
+                    "'sid=SECRETMARK42'",
+                    '\\"sid=SECRETMARK42\\"',
+                ]
+            )
+        )
+    else:
+        name = draw(st.sampled_from(_ANCHOR_AUTH_NAMES))
+        value = draw(
+            st.sampled_from(
+                [
+                    "SECRETMARK42",
+                    "CustomScheme SECRETMARK42",
+                    "Bearer SECRETMARK42",
+                    '"SECRETMARK42"',
+                    '\\"SECRETMARK42\\"',
+                ]
+            )
+        )
+    # A bare Cookie value owns the remainder of the record through EOL, so
+    # `&next=1` is part of its value rather than a non-credential sibling.
+    avoid_amp_tail = family == "cookie" and value.startswith("sid=")
+    tails = tuple(tail for tail in _ANCHOR_TAILS if not (avoid_amp_tail and tail == "&next=1"))
+    tail = draw(st.sampled_from(tails))
+    inner = f"{name}{delimiter}{value}{tail}"
+    outer_delimiter = draw(st.sampled_from([":", "="]))
+    separator = ": " if outer_delimiter == ":" else "="
+    outer_header = "x-api-key" if outer == "api_key" else "Authorization"
+    outer_text = f"{outer_header}{separator}{inner}"
+    shape = draw(st.sampled_from(["raw", "json", "repr"]))
+    if shape == "raw":
+        text = outer_text
+    elif shape == "json":
+        text = json.dumps({"msg": outer_text, "next": "safe"})
+    else:
+        text = repr({"payload": json.dumps({"msg": outer_text, "next": "safe"})})
+    # A total owner's quoted value or known-scheme token ends at its own
+    # boundary, so prose after that boundary is not credential material.
+    quoted_value = value.startswith(('"', "'", "\\")) or value.startswith("Bearer ")
+    preserves_tail = family in ("api_key", "auth_strict") and quoted_value
+    return rules, outer_text, text, shape, tail, not preserves_tail
+
+
+class TestActiveOwnerAnchorHandoffProperties:
+    @given(case=_anchor_handoff_case())
+    @settings(max_examples=250, deadline=None)
+    def test_anchor_handoff_property_keeps_secrets_absent_and_frames_intact(
+        self, case: tuple[list[str], str, str, str, str, bool]
+    ) -> None:
+        rules, _outer_text, text, shape, tail, tail_expect_absent = case
+        got = tors.scrub_log_text(text, rules)
+        assert got == reference_scrub_log_text(text, rules), (
+            f"rules={rules} shape={shape} text={_preview_text(text)!r}"
+        )
+        assert "SECRETMARK42" not in got, (
+            f"rules={rules} shape={shape} text={_preview_text(text)!r} "
+            f"got={_preview_text(got)!r}"
+        )
+        if tail_expect_absent:
+            assert "SECRETMARK43" not in got, (
+                f"rules={rules} shape={shape} text={_preview_text(text)!r} "
+                f"got={_preview_text(got)!r}"
+            )
+        assert tors.scrub_log_text(got, rules) == got
+        _assert_one_round_parity(text, rules)
+        if tail == "&next=1" and shape == "raw":
+            assert "&next=1" in got, (
+                f"rules={rules} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+            )
+        if shape == "json":
+            parsed = json.loads(got)
+            assert parsed["next"] == "safe"
+        elif shape == "repr":
+            outer = ast.literal_eval(got)
+            parsed = json.loads(outer["payload"])
+            assert parsed["next"] == "safe"
+
+
 # --- serializer-wrapped container sweep ----------------------------------------------
 
 _SERIALIZER_SHAPES = ("raw", "repr", "repr_solo", "raw_array", "nested")
@@ -2923,6 +3098,41 @@ class TestSerializerWrappedContainers:
             assert tors.scrub_log_text(got, LOG_RULES_ALL) == got
             _assert_serializer_sibling(got, _shape_of(text))
             _assert_one_round_parity(text, [lane])
+
+    @given(
+        family=st.sampled_from(_SERIALIZER_FAMILIES),
+        run=st.integers(min_value=0, max_value=18),
+        punct=st.sampled_from(_SERIALIZER_PUNCTUATION),
+        shape=st.sampled_from(_SERIALIZER_SHAPES),
+        inner=st.text(
+            alphabet="ab\\\"',=:&;|{}[]()<>/ ", max_size=6
+        ),
+    )
+    @settings(max_examples=200, deadline=None)
+    def test_serializer_wrapped_property_keeps_siblings_and_fixed_points(
+        self,
+        family: tuple[str, str, object],
+        run: int,
+        punct: str,
+        shape: str,
+        inner: str,
+    ) -> None:
+        family_name, lane, build = family
+        value = build("raw-secret" + inner + "\\" * run, punct)
+        text = _serialize_container(value, shape)
+        got = tors.scrub_log_text(text, LOG_RULES_ALL)
+        want = reference_scrub_log_text(text, LOG_RULES_ALL)
+        assert got == want, (
+            f"family={family_name} shape={shape} len={len(text)} "
+            f"text={_preview_text(text)!r}"
+        )
+        assert "raw-secret" not in got, (
+            f"family={family_name} shape={shape} text={_preview_text(text)!r} "
+            f"got={_preview_text(got)!r}"
+        )
+        assert tors.scrub_log_text(got, LOG_RULES_ALL) == got
+        _assert_serializer_sibling(got, shape)
+        _assert_one_round_parity(text, [lane])
 
 
 def _shape_of(text: str) -> str:
@@ -3299,11 +3509,12 @@ def test_cookie_headers_stays_within_wall_ceiling_on_accepted_shapes(unit: str) 
 
 def test_reference_oracle_handles_string_preset_names_explicitly() -> None:
     sample = "Authorization: Bearer X-Authorization: Basic secret123"
-    for preset in ("default", "all"):
+    for preset, expected in (
+        ("default", "Authorization: Bearer X-Authorization: Basic ***"),
+        ("all", "Authorization: Bearer ***"),
+    ):
         assert reference_scrub_log_text(sample, preset) == tors.scrub_log_text(sample, preset)
-        assert reference_scrub_log_text(sample, preset) == (
-            "Authorization: Bearer X-Authorization: Basic ***"
-        )
+        assert reference_scrub_log_text(sample, preset) == expected
     truncated_pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIB"
     assert reference_scrub_log_text(truncated_pem, "default") == truncated_pem
     assert tors.scrub_log_text(truncated_pem, "default") == truncated_pem
