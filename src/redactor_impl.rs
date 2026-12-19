@@ -223,7 +223,8 @@ use crate::pii_impl::{self, PiiRules};
 use crate::redactor_error::Result;
 use crate::scrub_impl::{
     AllowMatch, LogRule, PreparedFoldedAnchors, PreservedAnchors, RuleSet, header_left_boundary_ok,
-    is_python_space, preserved_anchor_frame_end_with, preserved_anchor_spans_split,
+    is_python_space, legacy_hyphen_suffix_frame_end, preserved_anchor_frame_end_with,
+    preserved_anchor_spans_split,
 };
 use crate::secret_impl::SecretRules;
 use crate::url_scan_impl::{UrlScanner, UrlSpan};
@@ -2888,6 +2889,39 @@ struct Candidate {
     auth_companion: bool,
 }
 
+/// Source Unicode scalar index for a folded start boundary `index`, or `None`
+/// when `index` is at folded EOF (`origins.len()`).
+///
+/// A deletion immediately before the first kept scalar may itself be
+/// credential material (`ascii_printable` drops printable non-ASCII too). Start
+/// after the previous kept source scalar, not at the current one, so that gap
+/// cannot survive redaction. Repeated origins are an NFKC expansion, not a
+/// deletion gap: taking the minimum keeps the whole expanded source scalar.
+fn folded_start_origin(origins: &[usize], index: usize) -> Option<usize> {
+    let current = *origins.get(index)?;
+    let previous_end = if index == 0 {
+        0
+    } else {
+        origins[index - 1].saturating_add(1)
+    };
+    Some(previous_end.min(current))
+}
+
+/// Source Unicode scalar index for a folded end boundary `index`, or `None`
+/// when `index` is at a non-empty fold's EOF (`origins.len()`).
+///
+/// Extends through a deletion gap to the next kept scalar, and through
+/// trailing deletions at EOF. Repeated origins still collapse an NFKC
+/// expansion to its one source scalar.
+fn folded_end_origin(origins: &[usize], index: usize) -> Option<usize> {
+    if index == 0 {
+        return Some(0);
+    }
+    let next = *origins.get(index)?;
+    let last_end = origins[index - 1].saturating_add(1);
+    Some(last_end.max(next))
+}
+
 /// O(1) candidate-boundary mapping after one linear table construction.
 /// The tables are built lazily by the folded lane, only when a candidate
 /// exists on a mutated fold.
@@ -2904,49 +2938,14 @@ impl FoldedMapper {
         original_offsets.push(original.len());
         let original_chars = original_offsets.len() - 1;
         let map_start = |index: usize| {
-            if index == folded_chars {
-                return original_offsets[original_chars];
-            }
-            let current = origins
-                .get(index)
-                .copied()
-                .unwrap_or(index)
-                .min(original_chars);
-            // A deletion immediately before the first kept scalar may itself
-            // be credential material (`ascii_printable` drops printable
-            // non-ASCII too). Start after the previous kept source scalar,
-            // not at the current one, so that gap cannot survive redaction.
-            // Repeated origins are an NFKC expansion, not a deletion gap:
-            // taking the minimum keeps the whole expanded source scalar.
-            let previous_end = if index == 0 {
-                0
-            } else {
-                origins
-                    .get(index - 1)
-                    .copied()
-                    .map_or(index, |origin| origin + 1)
-                    .min(original_chars)
-            };
-            original_offsets[previous_end.min(current)]
+            folded_start_origin(origins, index).map_or(original_offsets[original_chars], |origin| {
+                original_offsets[origin.min(original_chars)]
+            })
         };
         let map_end = |index: usize| {
-            if index == 0 {
-                return 0;
-            }
-            let last_end = origins
-                .get(index - 1)
-                .copied()
-                .map_or(index, |origin| origin + 1)
-                .min(original_chars);
-            // Likewise, extend through a deletion gap to the next kept
-            // scalar, and through trailing deletions at EOF. Repeated origins
-            // still collapse an NFKC expansion to its one source scalar.
-            let next = origins
-                .get(index)
-                .copied()
-                .unwrap_or(original_chars)
-                .min(original_chars);
-            original_offsets[last_end.max(next)]
+            folded_end_origin(origins, index).map_or(original_offsets[original_chars], |origin| {
+                original_offsets[origin.min(original_chars)]
+            })
         };
         let mut boundaries = vec![(0, 0); folded_text.len() + 1];
         for (index, (byte, _)) in folded_text.char_indices().enumerate() {
@@ -3057,26 +3056,10 @@ fn map_sorted_folded_spans(
         debug_assert!(start <= end && end <= folded_text.len());
         let start_idx = folded_char_at(start);
         let end_idx = folded_char_at(end);
-        let orig_start = if start_idx == folded_chars {
-            original.len()
-        } else {
-            let current = origins[start_idx];
-            let previous_end = if start_idx == 0 {
-                0
-            } else {
-                origins[start_idx - 1] + 1
-            };
-            start_cursor.byte_at(previous_end.min(current))
-        };
-        let orig_end = if end_idx == 0 {
-            0
-        } else if end_idx == folded_chars {
-            original.len()
-        } else {
-            let last_end = origins[end_idx - 1] + 1;
-            let next = origins[end_idx];
-            end_cursor.byte_at(last_end.max(next))
-        };
+        let orig_start = folded_start_origin(origins, start_idx)
+            .map_or(original.len(), |origin| start_cursor.byte_at(origin));
+        let orig_end = folded_end_origin(origins, end_idx)
+            .map_or(original.len(), |origin| end_cursor.byte_at(origin));
         *span = (orig_start, orig_end);
     }
 }
@@ -4008,7 +3991,6 @@ impl CompiledRedactor {
             if let Some(error) = report.overflow {
                 return Err(error);
             }
-            self.check_list(&report.spans)?;
             return Ok(report_spans(&self.rules, text, &report.spans));
         }
         // `raw_pipeline` reports each stage's spans in start order, so one
@@ -4923,9 +4905,8 @@ impl CompiledRedactor {
     /// reconciliation or folded boundary restoration, so detection-only folds
     /// must retain source offset tables.
     fn needs_folded_anchor_reconciliation(&self) -> bool {
-        self.preserved_anchors.any()
-            || self.folded_scan_anchors.any()
-            || self.has_pem_preserving_lane()
+        debug_assert!(!self.preserved_anchors.any() || self.folded_scan_anchors.any());
+        self.folded_scan_anchors.any() || self.has_pem_preserving_lane()
     }
 
     /// Whether a compiled builtin owns PEM private-key blocks and therefore
@@ -5057,6 +5038,11 @@ impl CompiledRedactor {
         // byte for byte (so newlines keep their line semantics); an empty range
         // inserts a synthetic space for NFKC gluing that deleted nothing.
         let mut insertions: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
+        // Strictly monotonic run tracker for >19-byte hyphen-prefixed legacy
+        // auth anchors so each ASCII name run is scanned at most once even
+        // under zero-width-interleaved inputs.
+        let mut legacy_run_end = 0usize;
+        let mut legacy_run_match: Option<(usize, usize)> = None;
         let mut byte = 0usize;
         let mut k = 0usize;
         while byte < bytes.len() {
@@ -5084,19 +5070,46 @@ impl CompiledRedactor {
                     };
                     let from = source_byte_at(start);
                     let to = source_byte_at(end);
-                    if header_left_boundary_ok(original.as_bytes(), to)
-                        && let Some(frame_end) = preserved_anchor_frame_end_with(
+                    if header_left_boundary_ok(original.as_bytes(), to) {
+                        let frame_end = preserved_anchor_frame_end_with(
                             &folded_text,
                             byte,
                             anchors,
                             restore_pem_boundaries,
                         )
-                    {
-                        let prev_origin = if k > 0 { origins[k - 1] } else { 0 };
-                        insertions.push((byte, start, end, from, to, prev_origin));
-                        k += folded_text[byte..frame_end].chars().count();
-                        byte = frame_end;
-                        continue;
+                        .or_else(|| {
+                            if !(anchors.auth_legacy && bytes[byte].is_ascii_alphanumeric()) {
+                                return None;
+                            }
+                            if byte >= legacy_run_end {
+                                let mut run_end = byte;
+                                let mut found = None;
+                                while run_end < bytes.len()
+                                    && (bytes[run_end].is_ascii_alphanumeric()
+                                        || matches!(bytes[run_end], b'_' | b'.' | b'-'))
+                                {
+                                    if found.is_none()
+                                        && bytes[run_end] == b'-'
+                                        && run_end > byte
+                                        && let Some(end) =
+                                            legacy_hyphen_suffix_frame_end(&folded_text, run_end)
+                                    {
+                                        found = Some((run_end, end));
+                                    }
+                                    run_end += 1;
+                                }
+                                legacy_run_end = run_end;
+                                legacy_run_match = found;
+                            }
+                            legacy_run_match.and_then(|(h, end)| (h > byte).then_some(end))
+                        });
+                        if let Some(frame_end) = frame_end {
+                            let prev_origin = if k > 0 { origins[k - 1] } else { 0 };
+                            insertions.push((byte, start, end, from, to, prev_origin));
+                            k += folded_text[byte..frame_end].chars().count();
+                            byte = frame_end;
+                            continue;
+                        }
                     }
                 }
             }
@@ -5218,11 +5231,13 @@ impl CompiledRedactor {
     /// as `fired` is complete (which [`FiredLabels::stop_after_first`] makes
     /// the first survivor).
     ///
-    /// The raw lane runs first without eagerly building folded anchors or
-    /// projection tables, so a raw hit returns before the folded lane runs.
-    /// Within each lane, rules run in `fire_order` (`(stage, declaration
-    /// index)`), so earlier stages can stop `contains` / `contains_folded`
-    /// before later stages run without repeating stage scans.
+    /// The raw lane runs first without building [`FoldedMapper`] or running
+    /// the folded candidate lane (raw builtin hits still project folded anchors
+    /// lazily for trimming when a mutated fold carries them), so a raw hit
+    /// returns before the folded candidate lane runs. Within each lane, rules
+    /// run in `fire_order` (`(stage, declaration index)`), so earlier stages
+    /// can stop `contains` / `contains_folded` before later stages run without
+    /// repeating stage scans.
     ///
     /// The strict-subsumption path collects both lanes before a single
     /// cross-lane suppression pass; the ordinary path keeps the early exits
@@ -5381,10 +5396,6 @@ impl CompiledRedactor {
             }
             (outcome, _) => outcome,
         }
-    }
-
-    fn check_list(&self, spans: &[InputSpan]) -> Result<()> {
-        self.check_spans(spans.len())
     }
 
     /// Append one resolved span's replacement for the current stage text,
@@ -18020,7 +18031,12 @@ mod tests {
                 "{spec} should not allocate an offset table in detection_fold"
             );
         }
-        for spec in ["log:bare_bearer", "log:auth_headers_strict", "log:all"] {
+        for spec in [
+            "log:bare_bearer",
+            "log:auth_headers_extended",
+            "log:auth_headers_strict",
+            "log:all",
+        ] {
             let redactor = compile(vec![builtin_spec("r", spec)]);
             let fold = redactor
                 .detection_fold(text, mode, true, None, &[])
@@ -18120,5 +18136,142 @@ mod tests {
                 assert_eq!(got_pairs, expected_pairs, "pair spans for {original:?}");
             }
         }
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn renderless_fold_restores_deleted_newline_before_legacy_auth_headers() {
+        let mode = fold_impl::Mode::Strip(fold_impl::StripMode::Renderless);
+        let default_redactor = compile(vec![builtin_spec("auth", "log:default")]);
+        for (text, want) in [
+            (
+                "Authorization: Bearer abc\nAuthorization: Basic secret123",
+                "Authorization: Bearer ***\nAuthorization: Basic ***",
+            ),
+            (
+                "Authorization: Bearer abc\nAuthorization=Basic secret123",
+                "Authorization: Bearer ***\nAuthorization=Basic ***",
+            ),
+            (
+                "Authorization: Bearer abc\nproxy_authorization: Basic secret123",
+                "Authorization: Bearer ***\nproxy_authorization: Basic ***",
+            ),
+        ] {
+            let out = default_redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("renderless scrub runs");
+            assert_eq!(out, want, "{text:?}");
+            assert!(!out.contains("secret123"), "{out:?}");
+            assert_eq!(
+                default_redactor
+                    .scrub_folded(&out, mode, false, None)
+                    .expect("fixed point runs"),
+                out
+            );
+        }
+
+        let all_redactor = compile(vec![builtin_spec("auth", "log:all")]);
+        let unicode_text = "Authorization: Bearer abc\nAuthor\u{0131}zation: Basic secret123";
+        let unicode_want = "Authorization: Bearer ***\nAuthor\u{0131}zation: Basic ***";
+        let out = all_redactor
+            .scrub_folded(unicode_text, mode, false, None)
+            .expect("renderless unicode scrub runs");
+        assert_eq!(out, unicode_want);
+        assert!(!out.contains("secret123"));
+        assert_eq!(
+            all_redactor
+                .scrub_folded(&out, mode, false, None)
+                .expect("fixed point runs"),
+            out
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_scans_preserve_long_hyphen_prefixed_legacy_auth_anchors() {
+        for preset in ["log:default", "log:all"] {
+            let redactor = compile(vec![builtin_spec("auth", preset)]);
+            for (text, want) in [
+                (
+                    "Authorization: Bearer X-Very-Long-Custom-Prefix-Authori\u{200b}zation: Basic secret123",
+                    "Authorization: Bearer X-Very-Long-Custom-Prefix-Authori\u{200b}zation: Basic ***",
+                ),
+                (
+                    "Authorization: Bearer tok|X-Very-Long-Custom-Prefix-Authori\u{200b}zation: Basic secret123",
+                    "Authorization: Bearer ***|X-Very-Long-Custom-Prefix-Authori\u{200b}zation: Basic ***",
+                ),
+            ] {
+                let out = redactor
+                    .scrub_folded(text, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+                    .expect("folded scrub runs");
+                assert_eq!(out, want, "{preset} on {text:?}");
+                assert!(!out.contains("secret123"));
+                assert_eq!(
+                    redactor
+                        .scrub_folded(&out, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+                        .expect("fixed point runs"),
+                    out
+                );
+            }
+
+            let nl_text = "Authorization: Bearer abc\nX-Very-Long-Custom-Prefix-Authorization: Basic secret123";
+            let nl_want =
+                "Authorization: Bearer ***\nX-Very-Long-Custom-Prefix-Authorization: Basic ***";
+            let renderless = fold_impl::Mode::Strip(fold_impl::StripMode::Renderless);
+            let out = redactor
+                .scrub_folded(nl_text, renderless, false, None)
+                .expect("renderless long hyphen scrub runs");
+            assert_eq!(out, nl_want, "{preset} renderless");
+            assert!(!out.contains("secret123"));
+            assert_eq!(
+                redactor
+                    .scrub_folded(&out, renderless, false, None)
+                    .expect("fixed point runs"),
+                out
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn staged_folded_splice_resets_cache_and_projects_later_stage_spans() {
+        let mut stage0 = builtin_spec("auth", "log:auth_headers");
+        stage0.stage = 0;
+        let mut stage1 = builtin_spec("cookie", "log:cookie_headers");
+        stage1.stage = 1;
+        let redactor = compile(vec![stage0, stage1]);
+
+        let text = "Authorization: Bearer abcdef1234567890 Co\u{200b}okie: sid=secret123";
+        let mode = fold_impl::Mode::NfkcDefaultIgnorable;
+        let want = "Authorization: Bearer *** Co\u{200b}okie: ***";
+
+        let out = redactor
+            .scrub_folded(text, mode, false, None)
+            .expect("staged folded scrub runs");
+        assert_eq!(out, want);
+        assert!(!out.contains("abcdef1234567890"));
+        assert!(!out.contains("secret123"));
+
+        let spans = redactor
+            .find_spans_folded(text, mode, false, None, true)
+            .expect("staged folded spans run");
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| (
+                    span.start,
+                    span.end,
+                    span.rule.as_str(),
+                    span.label.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![(22, 38, "auth", "auth"), (48, 61, "cookie", "cookie")]
+        );
+        assert_eq!(
+            redactor
+                .matched_labels_folded(text, mode, false, None)
+                .expect("folded labels run"),
+            vec!["auth", "cookie"]
+        );
     }
 }

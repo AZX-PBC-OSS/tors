@@ -4601,6 +4601,71 @@ test("strict auth subsumption keeps independent preset lanes and folded companio
         wantNlUni,
         `${preset} deleted newline Unicode Authorization`,
       );
+      if (preset !== "log:auth_headers") {
+        for (const [longText, longWant] of [
+          [
+            "Authorization: Bearer X-Very-Long-Custom-Prefix-Authori\u200bzation: Basic secret123",
+            "Authorization: Bearer X-Very-Long-Custom-Prefix-Authori\u200bzation: Basic ***",
+          ],
+          [
+            "Authorization: Bearer tok|X-Very-Long-Custom-Prefix-Authori\u200bzation: Basic secret123",
+            "Authorization: Bearer ***|X-Very-Long-Custom-Prefix-Authori\u200bzation: Basic ***",
+          ],
+        ]) {
+          assert.equal(
+            redactor.scrubFolded(longText, "nfkc_default_ignorable"),
+            longWant,
+            `${preset} long hyphen folded`,
+          );
+        }
+        assert.equal(
+          redactor.scrubFolded(
+            "Authorization: Bearer abc\nX-Very-Long-Custom-Prefix-Authorization: Basic secret123",
+            "renderless",
+          ),
+          "Authorization: Bearer ***\nX-Very-Long-Custom-Prefix-Authorization: Basic ***",
+          `${preset} long hyphen renderless`,
+        );
+      }
+      if (preset === "log:all") {
+        assert.equal(
+          redactor.scrub("Authorization: Bearer \\cAuthor\u0131zation=Basic Basic secret123"),
+          "Authorization: Bearer ***",
+        );
+        assert.equal(
+          redactor.scrub('"Authorization: "Basic secret123'),
+          '"Authorization: "Basic ***',
+        );
+        assert.equal(
+          redactor.scrub('x-api-key: "Authorization: "Basic secret123'),
+          'x-api-key: "***"Basic ***',
+        );
+        assert.equal(
+          redactor.scrubFolded(
+            "Authorization: Bearer abc\nAuthor\u0131zation: Basic secret123",
+            "renderless",
+          ),
+          "Authorization: Bearer ***\nAuthor\u0131zation: Basic ***",
+        );
+      }
+      if (preset === "log:default") {
+        for (const [nlText, nlWant] of [
+          [
+            "Authorization: Bearer abc\nAuthorization: Basic secret123",
+            "Authorization: Bearer ***\nAuthorization: Basic ***",
+          ],
+          [
+            "Authorization: Bearer abc\nAuthorization=Basic secret123",
+            "Authorization: Bearer ***\nAuthorization=Basic ***",
+          ],
+          [
+            "Authorization: Bearer abc\nproxy_authorization: Basic secret123",
+            "Authorization: Bearer ***\nproxy_authorization: Basic ***",
+          ],
+        ]) {
+          assert.equal(redactor.scrubFolded(nlText, "renderless"), nlWant);
+        }
+      }
     });
   }
   const foldedText = "Authori\u200bzation: Bearer abcdef123456";

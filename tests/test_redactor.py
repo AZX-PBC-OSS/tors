@@ -3095,6 +3095,95 @@ def test_compiled_redactor_preserves_nested_legacy_auth_anchors(preset: str) -> 
     assert redactor.scrub_folded(deleted_nl_uni, mode="renderless") == want_nl_uni
 
 
+def test_compiled_redactor_handles_legacy_boundary_wrapper_closer_and_long_hyphen_folded() -> None:
+    all_redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    glued = "Authorization: Bearer \\cAuthor\u0131zation=Basic Basic secret123"
+    assert all_redactor.scrub(glued) == "Authorization: Bearer ***"
+    assert (
+        all_redactor.scrub_folded(glued, mode="nfkc_default_ignorable")
+        == "Authorization: Bearer ***"
+    )
+
+    for text, expected in (
+        ('"Authorization: "Basic secret123', '"Authorization: "Basic ***'),
+        ('x-api-key: "Authorization: "Basic secret123', 'x-api-key: "***"Basic ***'),
+        ('"Proxy-Authorization: "Basic secret123', '"Proxy-Authorization: "Basic ***'),
+        ('{"msg": "Authorization: "}', '{"msg": "Authorization: "}'),
+        (
+            '{"msg": "Authorization: "} Basic secret123',
+            '{"msg": "Authorization: "} Basic secret123',
+        ),
+    ):
+        assert all_redactor.scrub(text) == expected
+
+    default_redactor = tors.CompiledRedactor([tors.Rule.builtin("def", "log:default")])
+    for text, expected in (
+        (
+            "Authorization: Bearer abc\nAuthorization: Basic secret123",
+            "Authorization: Bearer ***\nAuthorization: Basic ***",
+        ),
+        (
+            "Authorization: Bearer abc\nAuthorization=Basic secret123",
+            "Authorization: Bearer ***\nAuthorization=Basic ***",
+        ),
+        (
+            "Authorization: Bearer abc\nproxy_authorization: Basic secret123",
+            "Authorization: Bearer ***\nproxy_authorization: Basic ***",
+        ),
+    ):
+        assert default_redactor.scrub_folded(text, mode="renderless") == expected
+    assert (
+        all_redactor.scrub_folded(
+            "Authorization: Bearer abc\nAuthor\u0131zation: Basic secret123",
+            mode="renderless",
+        )
+        == "Authorization: Bearer ***\nAuthor\u0131zation: Basic ***"
+    )
+
+    long_folded_hdr = "X-Very-Long-Custom-Prefix-Authori\u200bzation"
+    for redactor in (default_redactor, all_redactor):
+        for text, expected in (
+            (
+                f"Authorization: Bearer {long_folded_hdr}: Basic secret123",
+                f"Authorization: Bearer {long_folded_hdr}: Basic ***",
+            ),
+            (
+                f"Authorization: Bearer tok|{long_folded_hdr}: Basic secret123",
+                f"Authorization: Bearer ***|{long_folded_hdr}: Basic ***",
+            ),
+        ):
+            out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+            assert out == expected
+            assert "secret123" not in out
+        nl_long = (
+            "Authorization: Bearer abc\n"
+            "X-Very-Long-Custom-Prefix-Authorization: Basic secret123"
+        )
+        assert redactor.scrub_folded(nl_long, mode="renderless") == (
+            "Authorization: Bearer ***\nX-Very-Long-Custom-Prefix-Authorization: Basic ***"
+        )
+
+
+def test_staged_folded_splice_resets_cache_for_later_stage_spans_and_labels() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("auth", "log:auth_headers", stage=0),
+            tors.Rule.builtin("cookie", "log:cookie_headers", stage=1),
+        ]
+    )
+    text = "Authorization: Bearer abcdef1234567890 Co\u200bokie: sid=secret123"
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+    assert out == "Authorization: Bearer *** Co\u200bokie: ***"
+    assert redactor.find_spans_folded(text, mode="nfkc_default_ignorable") == [
+        {"start": 22, "end": 38, "rule": "auth", "label": "auth"},
+        {"start": 48, "end": 61, "rule": "cookie", "label": "cookie"},
+    ]
+    assert redactor.matched_labels_folded(text, mode="nfkc_default_ignorable") == [
+        "auth",
+        "cookie",
+    ]
+
+
 def test_an_exempt_strict_builtin_allows_a_folded_auth_companion() -> None:
     text = "Authori\u200bzation: Bearer abcdef123456"
     redactor = tors.CompiledRedactor(

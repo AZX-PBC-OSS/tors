@@ -116,6 +116,9 @@ token suffix (`Authorization: Bearer *** secretmaterial`,
 credential behind an already-masked one
 (`Authorization: Bearer *** Bearer 1234567890`), a nested unknown scheme
 (`Authorization: Bearer CustomScheme secret-value`), a non-ASCII homoglyph key,
+a standalone `auth_headers_strict` scan without `auth_headers` or
+`LOG_RULES_ALL` resolving `X-Authorization:` as a single credential token in
+`Authorization: Bearer X-Authorization: Basic secret123`,
 and the difference between default one-round staged `CompiledRedactor` passes
 and `scrub_log_text`'s ordered multi-round fixed point. Anchor delegation across
 lanes follows the same contract: value-start and mid-value (including post-quote
@@ -132,7 +135,7 @@ grammar (for example `Authorization: Cookie: plainsecretvalue`,
 `Authorization: access_token=, secret123`) fail closed to `***`. Running
 `auth_headers_strict` without a companion owning lane leaves owner-valid nested
 anchors verbatim; callers needing end-to-end coverage across nested anchors can
-compose the companion lanes (`cookie_headers`, `api_key_headers`,
+compose the companion lanes (`auth_headers`, `cookie_headers`, `api_key_headers`,
 `oauth_tokens`, `secret_tokens`/`pem_key_truncated`) or use `LOG_RULES_ALL`.
 When an owning lane is active, whether from the selected rule set or from
 another builtin compiled into the same `CompiledRedactor`, the non-strict auth

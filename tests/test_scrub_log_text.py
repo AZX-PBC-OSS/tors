@@ -5879,6 +5879,59 @@ class TestAuthAnchorPreservation:
             secrets=("secret123",),
         )
 
+    def test_word_glued_legacy_frames_do_not_act_as_anchors(self) -> None:
+        glued_unicode = "Authorization: Bearer \\cAuthor\u0131zation=Basic Basic secret123"
+        assert scrub_log_text(glued_unicode, LOG_RULES_ALL) == "Authorization: Bearer ***"
+        assert (
+            reference.reference_scrub_log_text(glued_unicode, LOG_RULES_ALL)
+            == "Authorization: Bearer ***"
+        )
+        glued_api = 'x-api-key: x\\cauthorization": Token Bearer secret123'
+        for rules in ([*AUTH, *API_KEY], LOG_RULES_ALL):
+            assert scrub_log_text(glued_api, rules) == "x-api-key: ***"
+            assert reference.reference_scrub_log_text(glued_api, rules) == "x-api-key: ***"
+
+    def test_empty_wrapper_quoted_auth_header_does_not_suppress_legacy_complement(
+        self,
+    ) -> None:
+        for text, expected in (
+            ('"Authorization: "Basic secret123', '"Authorization: "Basic ***'),
+            ('"Proxy-Authorization: "Basic secret123', '"Proxy-Authorization: "Basic ***'),
+            ('"proxy_authorization: "Basic secret123', '"proxy_authorization: "Basic ***'),
+            ('"Authorization= "Basic secret123', '"Authorization= "Basic ***'),
+            ('\\"Authorization: \\"Basic secret123', '\\"Authorization: \\"Basic ***'),
+            ("'Authorization: 'Basic secret123", "'Authorization: 'Basic ***"),
+        ):
+            for rules in (LOG_RULES_ALL, [*AUTH, *AUTH_STRICT]):
+                out = scrub_log_text(text, rules)
+                assert out == expected
+                assert "secret123" not in out
+                assert reference.reference_scrub_log_text(text, rules) == expected
+                assert scrub_log_text(out, rules) == out
+
+        nested_api = 'x-api-key: "Authorization: "Basic secret123'
+        assert scrub_log_text(nested_api, LOG_RULES_ALL) == 'x-api-key: "***"Basic ***'
+        assert (
+            reference.reference_scrub_log_text(nested_api, LOG_RULES_ALL)
+            == 'x-api-key: "***"Basic ***'
+        )
+        assert (
+            scrub_log_text(nested_api, [*AUTH, *AUTH_STRICT])
+            == 'x-api-key: "Authorization: "Basic ***'
+        )
+        assert (
+            reference.reference_scrub_log_text(nested_api, [*AUTH, *AUTH_STRICT])
+            == 'x-api-key: "Authorization: "Basic ***'
+        )
+
+        for unchanged in (
+            '{"msg": "Authorization: "}',
+            '{"msg": "Authorization: "} Basic secret123',
+        ):
+            for rules in (LOG_RULES_ALL, [*AUTH, *AUTH_STRICT]):
+                assert scrub_log_text(unchanged, rules) == unchanged
+                assert reference.reference_scrub_log_text(unchanged, rules) == unchanged
+
     @pytest.mark.parametrize(
         "rules",
         [BARE_BEARER, BARE_BEARER_STRICT],

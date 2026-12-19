@@ -249,9 +249,9 @@ spec, so separately composed same-stage or multi-stage builtins preserve each
 other's anchors just like `log:all`, while standalone compiled auth builtins
 keep the same non-regression as the scrub functions. In a same-stage
 strict-auth composition (`log:auth_headers_strict` or `log:all` alongside
-`log:auth_headers` or `log:auth_headers_extended` in the same stage), surviving
-strict candidates subsume overlapping companion candidates only after each
-rule's own allowlist and validator filters. In a folded scan, an
+`log:auth_headers`, `log:auth_headers_extended`, or `log:default` in the same
+stage), surviving strict candidates subsume overlapping companion candidates
+only after each rule's own allowlist and validator filters. In a folded scan, an
 anchor whose spelling the fold repaired (for example an invisible scalar
 inside `x-api-key:`) keeps its original spelling while the owning lane masks
 the following secret. A separator the fold deletes between a value and an

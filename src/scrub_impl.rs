@@ -4920,16 +4920,18 @@ fn mask_auth_headers_extended_edits(text: &str, anchors: PreservedAnchors) -> Ve
     )
 }
 
-/// The header frame one delimiter opens: the value frame and the index of its
-/// first value byte. Shared by every delimiter-driven header lane, so the
-/// extended, strict, and api-key grammars cannot disagree about which frame a
-/// header value sits in.
+/// The header frame one delimiter opens: the value frame, the index of its
+/// first value byte, and whether the quote immediately after the delimiter
+/// closed an outer wrapper quote (leaving the header value empty, as in
+/// `{"msg": "Authorization: "}`). Shared by every delimiter-driven header lane,
+/// so the extended, strict, and api-key grammars cannot disagree about which
+/// frame a header value sits in.
 fn auth_value_frame_at(
     text: &str,
     name_start: usize,
     delimiter: usize,
     key_had_closing_quote: bool,
-) -> (AuthValueFrame, usize) {
+) -> (AuthValueFrame, usize, bool) {
     let bytes = text.as_bytes();
     let after = skip_hspace(bytes, delimiter + 1);
     let wrapper = wrapper_quote_frame(bytes, name_start, key_had_closing_quote);
@@ -4942,11 +4944,13 @@ fn auth_value_frame_at(
                 QuoteFrame::Plain(quote) => AuthValueFrame::WrapperQuoted(quote),
                 QuoteFrame::Escaped(quote) => AuthValueFrame::EscapedQuoted(quote),
             };
-            (frame, after)
+            (frame, after, true)
         }
-        Some((QuoteFrame::Plain(quote), len)) => (AuthValueFrame::Quoted(quote), after + len),
+        Some((QuoteFrame::Plain(quote), len)) => {
+            (AuthValueFrame::Quoted(quote), after + len, false)
+        }
         Some((QuoteFrame::Escaped(quote), len)) => {
-            (AuthValueFrame::EscapedQuoted(quote), after + len)
+            (AuthValueFrame::EscapedQuoted(quote), after + len, false)
         }
         None => {
             let frame = match wrapper {
@@ -4956,7 +4960,7 @@ fn auth_value_frame_at(
                     query_field: bytes[delimiter] == b'=',
                 },
             };
-            (frame, after)
+            (frame, after, false)
         }
     }
 }
@@ -5000,7 +5004,7 @@ fn mask_header_lane_edits(
         if !header_left_boundary_ok(bytes, name_start) {
             continue;
         }
-        let (frame, value_start) =
+        let (frame, value_start, empty_wrapper_closer) =
             auth_value_frame_at(text, name_start, delimiter, key_had_closing_quote);
         let sep_start = bare_lists
             .as_ref()
@@ -5029,7 +5033,7 @@ fn mask_header_lane_edits(
             if let Some(lists) = bare_lists.as_deref_mut() {
                 lists.separators.truncate(sep_start);
             }
-            if let Some(frames) = strict_frames.as_deref_mut() {
+            if !empty_wrapper_closer && let Some(frames) = strict_frames.as_deref_mut() {
                 let frame_end = leading_known_scheme_end(text, value_start).unwrap_or(value_start);
                 record_strict_frame(frames, text, name_start, frame_end);
             }
@@ -6057,7 +6061,7 @@ fn is_strict_record_tail(text: &str, at: usize) -> bool {
 /// Longest header/key name across [`AUTH_HEADER_NAMES`], [`COOKIE_HEADER_NAMES`],
 /// [`API_KEY_HEADER_NAMES`], and [`OAUTH_KEY_NAMES`] (`proxy-authorization` /
 /// `proxy_authorization`, 19 bytes). Bounding anchor-name scans here keeps
-/// [`is_strict_anchor_at`] O(1) on arbitrary separator-dense words.
+/// [`is_anchor_at`] O(1) on arbitrary separator-dense words.
 const MAX_STRICT_ANCHOR_LEN: usize = 19;
 
 fn strict_field_name_and_after(bytes: &[u8], name_start: usize) -> Option<(&[u8], usize)> {
@@ -6210,6 +6214,15 @@ fn is_oauth_anchor_at(text: &str, delim: usize) -> bool {
 /// credential while still failing closed on payloads the owning lane would
 /// decline. PEM private-key headers are always preserved.
 fn is_anchor_at(text: &str, pos: usize, anchors: PreservedAnchors) -> bool {
+    is_anchor_at_with_boundary(text, pos, anchors, true)
+}
+
+fn is_anchor_at_with_boundary(
+    text: &str,
+    pos: usize,
+    anchors: PreservedAnchors,
+    check_legacy_boundary: bool,
+) -> bool {
     let bytes = text.as_bytes();
     if pos >= bytes.len() {
         return false;
@@ -6252,7 +6265,20 @@ fn is_anchor_at(text: &str, pos: usize, anchors: PreservedAnchors) -> bool {
             return true;
         }
     }
-    anchors.auth_legacy && is_legacy_auth_header_anchor_at(text, pos)
+    anchors.auth_legacy
+        && legacy_auth_header_anchor_value_start(text, pos, check_legacy_boundary).is_some()
+}
+
+/// The value-frame start (scheme offset) of a hyphen-prefixed legacy
+/// `*Authorization:` anchor whose `-` sits at `hyphen_pos`, or `None`.
+pub(crate) fn legacy_hyphen_suffix_frame_end(text: &str, hyphen_pos: usize) -> Option<usize> {
+    legacy_header_scheme_frame_end(
+        text,
+        hyphen_pos + 1,
+        &["authorization"],
+        b":",
+        Some(HeaderBoundary::WordByte),
+    )
 }
 
 /// The value-frame start (scheme offset) of an owner-valid legacy `auth_headers`
@@ -6261,10 +6287,31 @@ fn is_anchor_at(text: &str, pos: usize, anchors: PreservedAnchors) -> bool {
 /// shared auth name behind `=`, or a hyphen-prefixed `*Authorization:` suffix
 /// such as `X-Authorization:` (each with CPython-IGNORECASE name matching, one
 /// of [`AUTH_SCHEMES`], horizontal whitespace, and a non-empty value).
-fn legacy_auth_header_anchor_value_start(text: &str, pos: usize) -> Option<usize> {
-    if let Some(end) = legacy_header_scheme_frame_end(text, pos, &["authorization"], b":", None)
-        .or_else(|| legacy_header_scheme_frame_end(text, pos, &["proxy_authorization"], b":", None))
-        .or_else(|| legacy_header_scheme_frame_end(text, pos, &AUTH_HEADER_NAMES, b"=", None))
+///
+/// Pass `check_boundary: false` only when the caller has already validated the
+/// anchor's left boundary (for example, on the original text before a
+/// fold-deleted separator).
+fn legacy_auth_header_anchor_value_start(
+    text: &str,
+    pos: usize,
+    check_boundary: bool,
+) -> Option<usize> {
+    let word_boundary = check_boundary.then_some(HeaderBoundary::WordByte);
+    let header_boundary = check_boundary.then_some(HeaderBoundary::HeaderName);
+    if let Some(end) =
+        legacy_header_scheme_frame_end(text, pos, &["authorization"], b":", word_boundary)
+            .or_else(|| {
+                legacy_header_scheme_frame_end(
+                    text,
+                    pos,
+                    &["proxy_authorization"],
+                    b":",
+                    header_boundary,
+                )
+            })
+            .or_else(|| {
+                legacy_header_scheme_frame_end(text, pos, &AUTH_HEADER_NAMES, b"=", header_boundary)
+            })
     {
         return Some(end);
     }
@@ -6275,13 +6322,7 @@ fn legacy_auth_header_anchor_value_start(text: &str, pos: usize) -> Option<usize
         let b = bytes[j];
         if b == b'-'
             && j > pos
-            && let Some(val_start) = legacy_header_scheme_frame_end(
-                text,
-                j + 1,
-                &["authorization"],
-                b":",
-                Some(HeaderBoundary::WordByte),
-            )
+            && let Some(val_start) = legacy_hyphen_suffix_frame_end(text, j)
         {
             return Some(val_start);
         }
@@ -6293,13 +6334,8 @@ fn legacy_auth_header_anchor_value_start(text: &str, pos: usize) -> Option<usize
     None
 }
 
-/// Whether `pos` opens an owner-valid frame the legacy `auth_headers` grammar
-/// owns.
-fn is_legacy_auth_header_anchor_at(text: &str, pos: usize) -> bool {
-    legacy_auth_header_anchor_value_start(text, pos).is_some()
-}
-
-/// The strict lanes' canonical anchor set (without legacy `auth_headers`).
+/// Test helper checking [`is_anchor_at`] with the full [`PreservedAnchors::ALL`]
+/// anchor set.
 #[cfg(test)]
 fn is_strict_anchor_at(text: &str, pos: usize) -> bool {
     is_anchor_at(text, pos, PreservedAnchors::ALL)
@@ -6333,21 +6369,16 @@ fn anchor_frame_value_start(text: &str, pos: usize) -> Option<usize> {
     Some(skip_quote_frame(bytes, skip_hspace(bytes, after + 1)))
 }
 
-/// The start of the anchor `pos` protects: the separator immediately before
-/// the anchor name when one introduces it, mirroring [`anchor_prefix_end`].
-fn anchor_protect_start(text: &str, pos: usize, anchors: PreservedAnchors) -> usize {
-    if pos == 0 {
+/// The start of the anchor `pos` protects when `pos` is already known to open
+/// an owner-valid anchor: the separator immediately before the anchor name when
+/// one introduces it, mirroring [`is_anchor_separator_at`].
+fn anchor_protect_start_known_anchor(text: &str, pos: usize) -> usize {
+    let Some((prev, c)) = text[..pos].char_indices().next_back() else {
         return 0;
-    }
-    let prev = text[..pos]
-        .char_indices()
-        .next_back()
-        .map_or(0, |(index, _)| index);
-    if is_anchor_separator_at(text, prev, anchors) {
-        prev
-    } else {
-        pos
-    }
+    };
+    let is_sep = !c.is_ascii()
+        || (!is_ascii_word_byte(c as u8) && !matches!(c as u8, b'-' | b'"' | b'\'' | b'\\'));
+    if is_sep { prev } else { pos }
 }
 
 /// The value-frame start of a preserved anchor frame at `pos`, or `None` when
@@ -6365,11 +6396,11 @@ pub(crate) fn preserved_anchor_frame_end_with(
     if !include_pem && pem_private_key_header_end(text.as_bytes(), pos).is_some() {
         return None;
     }
-    if is_anchor_at(text, pos, anchors) {
+    if is_anchor_at_with_boundary(text, pos, anchors, false) {
         anchor_frame_value_start(text, pos).or_else(|| {
             anchors
                 .auth_legacy
-                .then(|| legacy_auth_header_anchor_value_start(text, pos))
+                .then(|| legacy_auth_header_anchor_value_start(text, pos, false))
                 .flatten()
         })
     } else {
@@ -6412,24 +6443,22 @@ pub(crate) fn preserved_anchor_spans_split(
         return PreparedFoldedAnchors::Empty;
     }
     let split_pem = raw_include_pem != folded_include_pem;
+    let is_name_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
     let bytes = text.as_bytes();
     let mut shared: Vec<(usize, usize)> = Vec::new();
     let mut folded_only: Option<Vec<(usize, usize)>> = None;
     let mut i = 0usize;
     while i < bytes.len() {
-        let name_byte = bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-');
-        if !name_byte {
+        if !is_name_byte(bytes[i]) {
             i += text[i..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
-        let run_start = i == 0
-            || !(bytes[i - 1].is_ascii_alphanumeric()
-                || matches!(bytes[i - 1], b'_' | b'.' | b'-'));
+        let run_start = i == 0 || !is_name_byte(bytes[i - 1]);
         if run_start
             && header_left_boundary_ok(bytes, i)
             && let Some(end) = preserved_anchor_frame_end_with(text, i, anchors, include_any_pem)
         {
-            let start = anchor_protect_start(text, i, anchors);
+            let start = anchor_protect_start_known_anchor(text, i);
             let is_pem = pem_private_key_header_end(bytes, i).is_some();
             if is_pem && split_pem {
                 if folded_only.is_none() {
@@ -6445,10 +6474,31 @@ pub(crate) fn preserved_anchor_spans_split(
             i = end.max(i + 1);
             continue;
         }
-        while i < bytes.len()
-            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-'))
-        {
-            i += 1;
+        let check_long_legacy = anchors.auth_legacy
+            && run_start
+            && bytes[i].is_ascii_alphanumeric()
+            && header_left_boundary_ok(bytes, i);
+        let mut j = i;
+        let mut matched_long_legacy = false;
+        while j < bytes.len() && is_name_byte(bytes[j]) {
+            if check_long_legacy
+                && bytes[j] == b'-'
+                && j > i
+                && let Some(end) = legacy_hyphen_suffix_frame_end(text, j)
+            {
+                let start = anchor_protect_start_known_anchor(text, i);
+                push_merged_anchor(&mut shared, start, end);
+                if let Some(folded) = &mut folded_only {
+                    push_merged_anchor(folded, start, end);
+                }
+                i = end.max(i + 1);
+                matched_long_legacy = true;
+                break;
+            }
+            j += 1;
+        }
+        if !matched_long_legacy {
+            i = j;
         }
     }
     if shared.is_empty() && folded_only.as_ref().is_none_or(Vec::is_empty) {
@@ -15268,10 +15318,95 @@ mod tests {
             RuleSet::ALL,
             "Authorization: ***",
         );
+
+        // Disclosed standalone single-credential residual: without `auth_headers`
+        // active, `auth_headers_strict` treats `X-Authorization:` as the single
+        // credential token and leaves the trailing prose/scheme unmasked.
         assert_fixed_point(
             "Authorization: Bearer X-Authorization: Basic secret123",
             RuleSet::AUTH_HEADERS_STRICT,
             "Authorization: Bearer *** Basic secret123",
         );
+
+        // Word-glued legacy frames fail their left-boundary check and must not
+        // act as anchors that truncate a preceding strict or API-key walk.
+        assert_fixed_point(
+            "Authorization: Bearer \\cAuthor\u{0131}zation=Basic Basic secret123",
+            RuleSet::ALL,
+            "Authorization: Bearer ***",
+        );
+        assert_fixed_point(
+            "x-api-key: x\\cauthorization\": Token Bearer secret123",
+            RuleSet::AUTH_HEADERS | RuleSet::API_KEY_HEADERS,
+            "x-api-key: ***",
+        );
+        assert_fixed_point(
+            "x-api-key: x\\cauthorization\": Token Bearer secret123",
+            RuleSet::ALL,
+            "x-api-key: ***",
+        );
+    }
+
+    #[test]
+    fn empty_wrapper_quoted_auth_header_does_not_suppress_legacy_complement() {
+        for (text, want) in [
+            (
+                "\"Authorization: \"Basic secret123",
+                "\"Authorization: \"Basic ***",
+            ),
+            (
+                "\"Proxy-Authorization: \"Basic secret123",
+                "\"Proxy-Authorization: \"Basic ***",
+            ),
+            (
+                "\"proxy_authorization: \"Basic secret123",
+                "\"proxy_authorization: \"Basic ***",
+            ),
+            (
+                "\"Authorization= \"Basic secret123",
+                "\"Authorization= \"Basic ***",
+            ),
+            (
+                "\\\"Authorization: \\\"Basic secret123",
+                "\\\"Authorization: \\\"Basic ***",
+            ),
+            (
+                "'Authorization: 'Basic secret123",
+                "'Authorization: 'Basic ***",
+            ),
+        ] {
+            for rules in [
+                RuleSet::ALL,
+                RuleSet::AUTH_HEADERS | RuleSet::AUTH_HEADERS_STRICT,
+            ] {
+                let out = scrub(text, rules);
+                assert!(!out.contains("secret123"), "{rules:?} on {text:?}: {out:?}");
+                assert_fixed_point(text, rules, want);
+            }
+        }
+
+        // Under `RuleSet::ALL`, `api_key_headers` also masks its quoted value
+        // while the legacy complement still masks `Basic secret123`.
+        let nested_api_key = "x-api-key: \"Authorization: \"Basic secret123";
+        assert_fixed_point(nested_api_key, RuleSet::ALL, "x-api-key: \"***\"Basic ***");
+        assert_fixed_point(
+            nested_api_key,
+            RuleSet::AUTH_HEADERS | RuleSet::AUTH_HEADERS_STRICT,
+            "x-api-key: \"Authorization: \"Basic ***",
+        );
+
+        // Empty wrapper-quoted header strings with no credential after the
+        // closing quote remain unchanged.
+        for unchanged in [
+            r#"{"msg": "Authorization: "}"#,
+            r#"{"msg": "Authorization: "} Basic secret123"#,
+        ] {
+            for rules in [
+                RuleSet::ALL,
+                RuleSet::AUTH_HEADERS | RuleSet::AUTH_HEADERS_STRICT,
+            ] {
+                assert_fixed_point(unchanged, rules, unchanged);
+            }
+        }
     }
 }

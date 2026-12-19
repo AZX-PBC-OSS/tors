@@ -916,9 +916,9 @@ _ANCHORS_ALL = _PreservedAnchors(cookie=True, oauth=True, api_key=True, auth_str
 #: in `_auth_headers_value`, including the odd-backslash `\n`/`\r`/`\t`
 #: escaped-line-separator carve-out.
 _AUTH_HEADER_FRAME_RE = re.compile(
-    r"(?:(?P<framed>(?:\\?[\"'])?Authorization(?:\\?[\"'])?[ \t]*:[ \t]*"
+    r"(?:(?P<framed>Authorization(?:\\?[\"'])?[ \t]*:[ \t]*"
     r"(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+)"
-    r"|(?P<named>(?:\\?[\"'])?(?P<named_name>"
+    r"|(?P<named>(?P<named_name>"
     + "|".join(_AUTH_HEADER_NAMES)
     + r")(?:\\?[\"'])?[ \t]*(?P<delimiter>[:=])[ \t]*"
     r"(?P<named_quote>\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+))"
@@ -3282,7 +3282,9 @@ def _header_lane_spans(
         after = _skip_hspace(text, delimiter + 1)
         wrapper_frame = _wrapper_quote_frame(text, name_start, key_had_closing_quote)
         value_frame_at = _quote_frame_at(text, after)
-        if value_frame_at is not None and wrapper_frame == value_frame_at[0]:
+        empty_wrapper_closer = value_frame_at is not None and wrapper_frame == value_frame_at[0]
+        if empty_wrapper_closer:
+            assert wrapper_frame is not None
             escaped, quote = wrapper_frame
             frame = ("escaped_quoted" if escaped else "wrapper_quoted", quote)
             value_start = after
@@ -3306,7 +3308,7 @@ def _header_lane_spans(
             if span[1] <= span[0]:
                 span = None
         if span is None:
-            if strict_frames is not None:
+            if not empty_wrapper_closer and strict_frames is not None:
                 frame_end = _leading_known_scheme_end(text, value_start) or value_start
                 _record_strict_frame(strict_frames, text, name_start, frame_end)
             continue

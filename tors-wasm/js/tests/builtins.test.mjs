@@ -1722,6 +1722,47 @@ test("the legacy auth complement covers hyphen, Unicode, bare lanes, and outer c
     scrubLogText("Authorization: X-Authorization: opaque_tok", "all"),
     "Authorization: ***",
   );
+  assert.equal(
+    scrubLogText("Authorization: Bearer \\cAuthor\u0131zation=Basic Basic secret123", "all"),
+    "Authorization: Bearer ***",
+  );
+  for (const rules of [["auth_headers", "api_key_headers"], "all"]) {
+    assert.equal(
+      scrubLogText('x-api-key: x\\cauthorization": Token Bearer secret123', rules),
+      "x-api-key: ***",
+    );
+  }
+  for (const [text, expected] of [
+    ['"Authorization: "Basic secret123', '"Authorization: "Basic ***'],
+    ['"Proxy-Authorization: "Basic secret123', '"Proxy-Authorization: "Basic ***'],
+    ['"proxy_authorization: "Basic secret123', '"proxy_authorization: "Basic ***'],
+    ['"Authorization= "Basic secret123', '"Authorization= "Basic ***'],
+    ['\\"Authorization: \\"Basic secret123', '\\"Authorization: \\"Basic ***'],
+    ["'Authorization: 'Basic secret123", "'Authorization: 'Basic ***"],
+  ]) {
+    for (const rules of ["all", ["auth_headers", "auth_headers_strict"]]) {
+      assert.equal(scrubLogText(text, rules), expected);
+    }
+  }
+  assert.equal(
+    scrubLogText('x-api-key: "Authorization: "Basic secret123', "all"),
+    'x-api-key: "***"Basic ***',
+  );
+  assert.equal(
+    scrubLogText('x-api-key: "Authorization: "Basic secret123', [
+      "auth_headers",
+      "auth_headers_strict",
+    ]),
+    'x-api-key: "Authorization: "Basic ***',
+  );
+  for (const unchanged of [
+    '{"msg": "Authorization: "}',
+    '{"msg": "Authorization: "} Basic secret123',
+  ]) {
+    for (const rules of ["all", ["auth_headers", "auth_headers_strict"]]) {
+      assert.equal(scrubLogText(unchanged, rules), unchanged);
+    }
+  }
 });
 
 test("the all preset composes the opt-in lanes with the default chain", () => {

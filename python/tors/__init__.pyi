@@ -1289,7 +1289,8 @@ class CompiledRedactor:
     ``log:auth_headers`` or ``log:auth_headers_extended`` keeps the standalone
     non-regression. In a same-stage strict-auth composition
     (``log:auth_headers_strict`` or ``log:all`` paired with
-    ``log:auth_headers`` or ``log:auth_headers_extended`` in the same stage),
+    ``log:auth_headers``, ``log:auth_headers_extended``, or ``log:default`` in
+    the same stage),
     surviving strict candidates subsume overlapping companion candidates only
     after each rule's own allowlist and validator filters. When staging rules across passes, place
     credential rules (``log:bare_bearer``, ``log:bare_bearer_strict``,

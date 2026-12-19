@@ -2685,6 +2685,21 @@ class TestHypothesisDifferential:
     @example(
         text="Authorization: CustomScheme Bearer x-api-key=secret123, secret456"
     )
+    @example(text="Authorization: Bearer \\cAuthor\u0131zation=Basic Basic secret123")
+    @example(text='x-api-key: x\\cauthorization": Token Bearer secret123')
+    @example(text='"Authorization: "Basic secret123')
+    @example(text='x-api-key: "Authorization: "Basic secret123')
+    @example(text='"Proxy-Authorization: "Basic secret123')
+    @example(text='"proxy_authorization: "Basic secret123')
+    @example(text='"Authorization= "Basic secret123')
+    @example(text='\\"Authorization: \\"Basic secret123')
+    @example(text="'Authorization: 'Basic secret123")
+    @example(text="Authorization: Bearer X-Authorization: Basic secret123")
+    @example(text="Authorization: Bearer Author\u0130zation: Basic secret123")
+    @example(text="Authorization: Bearer Proxy-Authorization=Basic secret123")
+    @example(
+        text="Authorization: Bearer X-Very-Long-Custom-Prefix-Authorization: Basic secret123"
+    )
     @given(_auth_extended_texts())
     @settings(max_examples=250, deadline=None)
     def test_header_lane_piece_composite_alphabet(self, text: str) -> None:
@@ -3003,7 +3018,7 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
 
 @pytest.mark.timing
 @pytest.mark.parametrize(
-    ("rules", "unit", "expect_masked"),
+    ("rules", "unit", "expected_fragment"),
     [
         (
             [
@@ -3014,18 +3029,18 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
                 "oauth_tokens",
             ],
             "Authorization: Bearer ",
-            False,
+            None,
         ),
-        (LOG_RULES_ALL, "Authorization: Bearer ", False),
+        (LOG_RULES_ALL, "Authorization: Bearer ", None),
         (
             LOG_RULES_DEFAULT,
             "Authorization: Bearer Cookie: sid=secret123\n",
-            True,
+            "Cookie: ***",
         ),
         (
             LOG_RULES_ALL,
             "Authorization: Bearer X-Authorization: Basic secret123\n",
-            True,
+            "X-Authorization: Basic ***",
         ),
     ],
     ids=[
@@ -3036,16 +3051,18 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
     ],
 )
 def test_auth_anchor_preservation_flood_stays_within_wall_ceiling(
-    rules: list[str], unit: str, expect_masked: bool
+    rules: list[str], unit: str, expected_fragment: str | None
 ) -> None:
     """Strict subsumption, the legacy complement, and active-owner anchor
     scans stay linear on repeated near-miss and nested-anchor auth headers
     (200KB and 400KB inside 60ms)."""
     text = unit * (200_000 // len(unit))
     out = tors.scrub_log_text(text, rules)
-    if expect_masked:
-        assert out != text
+    if expected_fragment is not None:
+        assert expected_fragment in out
         assert "secret123" not in out
+    else:
+        assert out == text
     assert _min_wall_ms(lambda: tors.scrub_log_text(text, rules)) < 60.0, rules
     large = text + text
     assert _min_wall_ms(lambda: tors.scrub_log_text(large, rules)) < 60.0, rules
@@ -3084,5 +3101,10 @@ def test_reference_oracle_handles_string_preset_names_explicitly() -> None:
         assert reference_scrub_log_text(sample, preset) == (
             "Authorization: Bearer X-Authorization: Basic ***"
         )
+    truncated_pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIB"
+    assert reference_scrub_log_text(truncated_pem, "default") == truncated_pem
+    assert tors.scrub_log_text(truncated_pem, "default") == truncated_pem
+    assert reference_scrub_log_text(truncated_pem, "all") == "***"
+    assert tors.scrub_log_text(truncated_pem, "all") == "***"
     with pytest.raises(ValueError, match="unknown rules preset"):
         reference_scrub_log_text(sample, "bogus")

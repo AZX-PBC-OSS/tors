@@ -1727,9 +1727,9 @@ Twenty names, one closed set:
   `auth_headers_strict` without a companion owning lane leaves owner-valid
   nested anchors verbatim (`Authorization: Cookie: plainsecretvalue` still
   fails closed because it does not satisfy the owning lane's grammar), while
-  composing the companion lanes (`cookie_headers`, `api_key_headers`,
-  `oauth_tokens`, `secret_tokens`/`pem_key_truncated`) or using
-  `LOG_RULES_ALL` masks the following credential. Anchor delegation follows
+  composing the companion lanes (`auth_headers`, `cookie_headers`,
+  `api_key_headers`, `oauth_tokens`, `secret_tokens`/`pem_key_truncated`) or
+  using `LOG_RULES_ALL` masks the following credential. Anchor delegation follows
   the selected rule set and any companion builtins in a `CompiledRedactor`:
   when an owning lane is active from either source, non-strict auth scanners
   preserve that owner's valid anchors so the owning lane masks the following
@@ -1797,7 +1797,12 @@ Twenty names, one closed set:
   > `Authorization: Bearer *** secret-value`); and a non-ASCII homoglyph key
   > (`Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2`, whose
   > key spells its `K` as U+212A KELVIN SIGN, becomes
-  > `Proxy-Authorization: Digest *** api_\u212aey=hunter2`). Under
+  > `Proxy-Authorization: Digest *** api_\u212aey=hunter2`). Standalone
+  > `auth_headers_strict` without `auth_headers` or `LOG_RULES_ALL` also
+  > resolves `X-Authorization:` as the single credential token in
+  > `Authorization: Bearer X-Authorization: Basic secret123` (returning
+  > `Authorization: Bearer *** Basic secret123`); composing `auth_headers` or
+  > `LOG_RULES_ALL` preserves the legacy anchor and masks `secret123`. Under
   > `LOG_RULES_ALL` the `bare_bearer_strict` lane masks the trailing
   > credential in `Authorization: Bearer *** Bearer 1234567890`, which becomes
   > `Authorization: Bearer *** Bearer ***`.
@@ -1867,7 +1872,7 @@ Twenty names, one closed set:
   `x-api-key: ***, Cookie: sid=1`, while owner-declined payloads such as
   `x-api-key: Cookie: plainsecretvalue` and `x-api-key: "-----BEGIN secret123"`
   fail closed to `***`. Running `api_key_headers` without its companion lanes
-  (`cookie_headers`, `oauth_tokens`, `auth_headers_strict`,
+  (`auth_headers`, `cookie_headers`, `oauth_tokens`, `auth_headers_strict`,
   `secret_tokens`/`pem_key_truncated`) leaves owner-valid nested anchors
   verbatim; compose those lanes or use `LOG_RULES_ALL` for end-to-end coverage.
   `auth_headers_strict` keeps its own
@@ -5033,12 +5038,12 @@ tors.CompiledRedactor([
 # 'Authorization: Bearer x-api-key: ***'  (anchor stays, secret still masks)
 ```
 
-When a stage contains both a strict auth builtin (`log:auth_headers_strict`)
-and a basic or extended auth companion (`log:auth_headers`,
-`log:auth_headers_extended`), surviving strict candidates subsume overlapping
-companion candidates only after each rule's own allowlist and validator
-filters, so an exempt strict rule cannot hide an independent companion's
-match.
+When a stage contains both a strict auth builtin (`log:auth_headers_strict` or
+`log:all`) and a builtin that selects basic or extended auth without owning
+strict (`log:auth_headers`, `log:auth_headers_extended`, or `log:default`),
+surviving strict candidates subsume overlapping companion candidates only after
+each rule's own allowlist and validator filters, so an exempt strict rule
+cannot hide an independent companion's match.
 
 **Kind `prefix`** — a marker set plus a charset-bounded tail:
 `prefixes` (non-empty), `min_tail` (>= 1, builder default 8),
@@ -5433,10 +5438,15 @@ closed.scrub("\U0001f510" * 9)
 
 ### Methods
 
-`scrub(text)` returns the redacted string (the original object whenever the final output equals the input, whether no rule fired or its replacements reproduced it).
-`contains(text)` is the fire-predicate boolean: outside a same-stage strict-auth composition it stops at the first
-surviving span rather than building the output; in a same-stage strict-auth composition it collects candidates first so post-filter subsumption can decide which companion candidates survive. It is still fallible: under
-`on_limit_exceeded="throw"` an input past `max_input_chars` raises rather
+`scrub(text)` returns the redacted string (the original object whenever the
+final output equals the input, whether no rule fired or its replacements
+reproduced it). `contains(text)` is the fire-predicate boolean: outside a
+same-stage strict-auth composition (`log:auth_headers_strict` or `log:all`
+alongside `log:auth_headers`, `log:auth_headers_extended`, or `log:default` in
+the same stage) it stops at the first surviving span rather than building the
+output; in that composition it collects candidates first so post-filter
+subsumption can decide which companion candidates survive. It is still fallible:
+under `on_limit_exceeded="throw"` an input past `max_input_chars` raises rather
 than answering `False`. `find_spans(text)`
 returns `RedactorSpan` records (`{"start", "end", "rule", "label"}`, the
 TypedDict re-exported as `tors.RedactorSpan`) in **codepoint**
@@ -5653,7 +5663,7 @@ cennan.matched_labels_folded(token, mode="ascii_printable")
 
 ### `scrub_folded`
 
-`scrub_folded` runs the fold -> detect -> unfold -> splice-the-original
+`scrub_folded` runs the fold → detect → unfold → splice-the-original
 path: it folds the input under `mode`/`fold_fullstop`/
 `max_chars` (`fold_with_offsets`'s arguments and errors), prepares the folded
 scan text (restoring fold-deleted or NFKC-glued boundaries before active
