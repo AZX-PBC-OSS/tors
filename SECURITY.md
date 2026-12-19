@@ -300,6 +300,30 @@ never ends a run or opens a quote frame. Behaviour those entries document is
 expected behaviour at the documented boundary, not a vulnerability;
 under-redaction outside the disclosed boundaries is in scope.
 
+Quote-aware framing across the auth-header, API-key, cookie, and OAuth lanes
+scans maximal backslash runs rather than consuming pairs. A plain unescaped
+outer quote closes an enclosing JSON or Python-repr string, repr-escaped inner
+quotes (`\\"`) stay credential content or defer to a later outer quote, and a
+real JSON string ending in a literal escaped backslash
+(`{"hdr": "Authorization: foo\\", "next": "safe"}`) closes at the true
+outer quote with sibling fields intact. Nested escaped frames follow their
+modular depth (`1 mod 4` closer and `3 mod 4` inner quote for one escape
+level; `2 mod 8` closer and `6 mod 8` inner quote for two), and literal
+`\uXXXX` escapes are never decoded into delimiters. Double-escaped OAuth
+parameter values (`access_token=\\"raw-secret\\"`) mask whole including
+their nested quotes, while a quoted OAuth subframe inside an escaped outer JSON
+string preserves its `3 mod 8` delimiter quotes and the outer `1 mod 4` closer.
+Trailing escaped backslashes before safe logfmt keep that
+logfmt (`"Authorization: foo\\" status=200`), while ambiguous unframed
+shell text after `\\"` such as
+`curl -H "Authorization: token=\\" https://x` fails closed through the end of
+the line. Basic `auth_headers` keeps its single-token grammar and does not
+parse `#auth-param` lists, so standalone
+`Authorization: Bearer token="raw-secret"` becomes
+`Authorization: Bearer ***"raw-secret"`; compose `auth_headers_strict` or
+`auth_headers_extended` for parameter-list credential framing. These are
+documented grammar boundaries; under-redaction outside them is in scope.
+
 When reporting, include:
 
 - **Memory safety** in the Rust extension, especially anything reachable from

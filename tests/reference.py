@@ -2180,56 +2180,336 @@ def _header_left_boundary_ok(text: str, name_start: int) -> bool:
 
 
 def _auth_frame_closer_len(kind: str) -> int:
-    """The length of a value frame's closer marker: two for an escaped
-    `\\\"`/`\\'`, one for a plain `\"`/`'`."""
+    """The length of a value frame's closer marker: three for a double
+    escaped `\\\\\"`/`\\\\'`, two for an escaped `\\\"`/`\\'`, one for a plain
+    `\"`/`'`."""
+    if kind == "double_escaped_quoted":
+        return 3
     return 2 if kind == "escaped_quoted" else 1
 
 
+def _is_non_anchor_logfmt_field_at(text: str, pos: int) -> bool:
+    """Whether `pos` opens a plain nonempty logfmt `name=value` field."""
+    return _is_strict_nonempty_eq_field_at(text, pos)
+
+
+def _is_complete_following_quoted_key_at_quote_frame(
+    text: str,
+    key_pos: int,
+    query_field: bool,
+    following_key_plain_only: bool,
+    memo: _QuoteCloserMemo,
+) -> bool:
+    frame = _quote_frame_at(text, key_pos)
+    if frame is None:
+        return False
+    (escaped, _), length = frame
+    if following_key_plain_only and escaped:
+        return False
+    if memo.in_following_key_lookahead:
+        return _following_quoted_key_value_start(text, key_pos + length) is not None
+    return _is_complete_following_quoted_key(
+        text, key_pos + length, query_field, memo, _ANCHORS_ALL
+    )
+
+
+def _classify_even_quote_suffix(
+    text: str,
+    quote_pos: int,
+    quote: str,
+    query_field: bool,
+    memo: _QuoteCloserMemo,
+) -> str:
+    return _classify_even_quote_suffix_with_following_key(
+        text, quote_pos, quote, query_field, False, memo
+    )
+
+
+def _classify_even_quote_suffix_with_following_key(
+    text: str,
+    quote_pos: int,
+    quote: str,
+    query_field: bool,
+    following_key_plain_only: bool,
+    memo: _QuoteCloserMemo,
+) -> str:
+    """Classify a quote after an even backslash run: `close`, `defer_safe`,
+    or `content`."""
+    n = len(text)
+    after = quote_pos + 1
+    if after >= n or text[after] in "\r\n":
+        return "close"
+    ch = text[after]
+    if ch == ",":
+        nxt = _skip_hspace(text, after + 1)
+        if _is_complete_following_quoted_key_at_quote_frame(
+            text, nxt, query_field, following_key_plain_only, memo
+        ):
+            return "close"
+        if (
+            nxt >= n
+            or text[nxt] in "\r\n"
+            or _is_non_anchor_logfmt_field_at(text, nxt)
+        ):
+            return "defer_safe"
+        return "content"
+    if ch in "}])":
+        k = after
+        while k < n and text[k] in "}])":
+            k += 1
+        nxt = _skip_hspace(text, k)
+        if nxt >= n or text[nxt] in "\r\n":
+            return "close"
+        other_quote = "'" if quote == '"' else '"'
+        if (
+            nxt < n
+            and text[nxt] == other_quote
+            and (
+                nxt + 1 >= n
+                or text[nxt + 1] in "\r\n}]), \t"
+            )
+        ):
+            return "close"
+        if nxt < n and text[nxt] == ",":
+            nxt2 = _skip_hspace(text, nxt + 1)
+            if _is_complete_following_quoted_key_at_quote_frame(
+                text, nxt2, query_field, following_key_plain_only, memo
+            ):
+                return "close"
+            if (
+                nxt2 < n
+                and text[nxt2] == "{"
+                and _is_complete_following_quoted_key_at_quote_frame(
+                    text,
+                    _skip_hspace(text, nxt2 + 1),
+                    query_field,
+                    following_key_plain_only,
+                    memo,
+                )
+            ):
+                return "close"
+        if _is_non_anchor_logfmt_field_at(text, nxt):
+            return "defer_safe"
+        return "content"
+    if ch in ">;":
+        nxt = _skip_hspace(text, after + 1)
+        if (
+            nxt >= n
+            or text[nxt] in "\r\n"
+            or _is_non_anchor_logfmt_field_at(text, nxt)
+        ):
+            return "defer_safe"
+        return "content"
+    if ch == "&":
+        if query_field:
+            return "close"
+        if (
+            after + 1 >= n
+            or text[after + 1] in "\r\n"
+            or _is_non_anchor_logfmt_field_at(text, after + 1)
+        ):
+            return "defer_safe"
+        return "content"
+    if ch in " \t":
+        nxt = _skip_hspace(text, after)
+        if (
+            nxt >= n
+            or text[nxt] in "\r\n"
+            or _is_non_anchor_logfmt_field_at(text, nxt)
+        ):
+            return "defer_safe"
+        return "content"
+    return "content"
+
+
+def _is_json_outer_quote_closer(
+    text: str, quote_pos: int, memo: _QuoteCloserMemo
+) -> bool:
+    """Whether the plain quote at `quote_pos` closes an outer JSON string
+    whose tail is a closing bracket run or a complete sibling key."""
+    n = len(text)
+    if quote_pos >= n or text[quote_pos] not in "\"'":
+        return False
+    quote = text[quote_pos]
+    after = quote_pos + 1
+    if after >= n:
+        return False
+    ch = text[after]
+    if ch == ",":
+        nxt = _skip_hspace(text, after + 1)
+        return _is_complete_following_quoted_key_at_quote_frame(
+            text, nxt, False, False, memo
+        )
+    if ch in "}])":
+        k = after
+        while k < n and text[k] in "}])":
+            k += 1
+        nxt = _skip_hspace(text, k)
+        if nxt >= n or text[nxt] in "\r\n":
+            return True
+        other_quote = "'" if quote == '"' else '"'
+        if (
+            nxt < n
+            and text[nxt] == other_quote
+            and (
+                nxt + 1 >= n
+                or text[nxt + 1] in "\r\n}]), \t"
+            )
+        ):
+            return True
+        if nxt < n and text[nxt] == ",":
+            nxt2 = _skip_hspace(text, nxt + 1)
+            if _is_complete_following_quoted_key_at_quote_frame(
+                text, nxt2, False, False, memo
+            ):
+                return True
+            if (
+                nxt2 < n
+                and text[nxt2] == "{"
+                and _is_complete_following_quoted_key_at_quote_frame(
+                    text, _skip_hspace(text, nxt2 + 1), False, False, memo
+                )
+            ):
+                return True
+        return False
+    return False
+
+
+def _scan_header_container_closer(
+    text: str,
+    start: int,
+    quote: str,
+    query_field: bool,
+    memo: _QuoteCloserMemo,
+) -> tuple[str, int]:
+    n = len(text)
+    i = start
+    deferred_safe: int | None = None
+    while i < n:
+        ch = text[i]
+        if ch in "\r\n":
+            if deferred_safe is not None:
+                return ("closed", deferred_safe)
+            return ("unclosed", i)
+        if ch == quote:
+            return ("closed", i)
+        if ch == "\\":
+            run_start = i
+            while i < n and text[i] == "\\":
+                i += 1
+            slashes = i - run_start
+            if i >= n or text[i] != quote:
+                continue
+            quote_pos = i
+            if slashes % 2 == 1:
+                i = quote_pos + 1
+                continue
+            decision = _classify_even_quote_suffix(
+                text, quote_pos, quote, query_field, memo
+            )
+            if decision == "close":
+                return ("closed", quote_pos)
+            if decision == "defer_safe":
+                deferred_safe = quote_pos
+            i = quote_pos + 1
+            continue
+        i += 1
+    if deferred_safe is not None:
+        return ("closed", deferred_safe)
+    return ("unclosed", n)
+
+
 def _scan_auth_quote_closer(
-    text: str, start: int, kind: str, quote: str
+    text: str,
+    start: int,
+    kind: str,
+    quote: str,
+    query_field: bool,
+    memo: _QuoteCloserMemo,
 ) -> tuple[str, int]:
     """Scan forward from `start` for a quoted frame's closer on the current
     line without performing an eager line-end scan on malformed escaped quotes.
 
     Returns `("closed", pos)`, `("unclosed", eol)`, or `("malformed", pos)`."""
     n = len(text)
-    i = start
     if kind in ("quoted", "wrapper_quoted"):
+        return _scan_header_container_closer(text, start, quote, query_field, memo)
+    i = start
+    if kind == "double_escaped_quoted":
         while i < n:
             if text[i] in "\r\n":
                 return ("unclosed", i)
-            if text[i] == "\\" and i + 1 < n and text[i + 1] not in "\r\n":
-                i += 2
-                continue
             if text[i] == quote:
-                return ("closed", i)
-            i += 1
+                return ("malformed", i)
+            if text[i] != "\\":
+                i += 1
+                continue
+            run_start = i
+            while i < n and text[i] == "\\":
+                i += 1
+            slashes = i - run_start
+            if i >= n or text[i] != quote:
+                continue
+            quote_pos = i
+            rem = slashes % 8
+            if rem == 2:
+                return ("closed", quote_pos - 2)
+            if rem == 6:
+                i = quote_pos + 1
+                continue
+            if slashes % 2 == 0 and _classify_even_quote_suffix(
+                text, quote_pos, quote, query_field, memo
+            ) == "close":
+                return ("malformed", quote_pos)
+            i = quote_pos + 1
         return ("unclosed", n)
     # escaped_quoted
     while i < n:
         if text[i] in "\r\n":
             return ("unclosed", i)
+        if text[i] == quote:
+            return ("malformed", i)
         if text[i] != "\\":
-            if text[i] == quote:
-                return ("malformed", i)
             i += 1
             continue
         run_start = i
         while i < n and text[i] == "\\":
             i += 1
-        if i < n and text[i] == quote:
-            if i - run_start == 1:
-                return ("closed", run_start)
-            i += 1
+        slashes = i - run_start
+        if i >= n or text[i] != quote:
+            continue
+        quote_pos = i
+        rem = slashes % 4
+        if rem == 1:
+            if slashes == 1 or _classify_even_quote_suffix(
+                text, quote_pos, quote, query_field, memo
+            ) != "content":
+                return ("closed", quote_pos - 1)
+            i = quote_pos + 1
+        elif rem == 3:
+            i = quote_pos + 1
+        else:
+            if _classify_even_quote_suffix(
+                text, quote_pos, quote, query_field, memo
+            ) == "close":
+                return ("malformed", quote_pos)
+            i = quote_pos + 1
     return ("unclosed", n)
 
 
 def _find_auth_quote_closer(
-    text: str, start: int, kind: str, quote: str
+    text: str,
+    start: int,
+    kind: str,
+    quote: str,
+    query_field: bool,
+    memo: _QuoteCloserMemo,
 ) -> int | None:
     """Closer offset for a quoted frame when it closes cleanly on the current
     line, or `None` when unclosed or malformed."""
-    outcome, pos = _scan_auth_quote_closer(text, start, kind, quote)
+    outcome, pos = _scan_auth_quote_closer(
+        text, start, kind, quote, query_field, memo
+    )
     return pos if outcome == "closed" else None
 
 
@@ -2238,27 +2518,53 @@ class _QuoteCloserMemo:
     the four quote-frame shapes (`quoted`/`escaped_quoted` x `"`/`'`)."""
 
     def __init__(self) -> None:
-        self._slots: dict[tuple[bool, str], tuple[int, int | None]] = {}
+        self._slots: dict[tuple[str, str, bool], tuple[int, int | None]] = {}
+        self.in_following_key_lookahead = False
 
-    def find(self, text: str, start: int, kind: str, quote: str) -> int | None:
-        key = (kind == "escaped_quoted", quote)
+    def find(
+        self,
+        text: str,
+        start: int,
+        kind: str,
+        quote: str,
+        query_field: bool,
+    ) -> int | None:
+        if kind in ("quoted", "wrapper_quoted"):
+            key_kind = "quoted"
+        elif kind == "escaped_quoted":
+            key_kind = "escaped_quoted"
+        else:
+            outcome, pos = _scan_auth_quote_closer(
+                text, start, kind, quote, query_field, self
+            )
+            return pos if outcome == "closed" else None
+        key = (key_kind, quote, query_field)
         cached = self._slots.get(key)
         if cached is not None and start < cached[0]:
             return cached[1]
-        outcome, pos = _scan_auth_quote_closer(text, start, kind, quote)
+        outcome, pos = _scan_auth_quote_closer(
+            text, start, kind, quote, query_field, self
+        )
         closer = pos if outcome == "closed" else None
         self._slots[key] = (pos, closer)
         return closer
 
 
 def _auth_quote_closer(
-    text: str, start: int, kind: str, quote: str
+    text: str,
+    start: int,
+    kind: str,
+    quote: str,
+    query_field: bool,
+    memo: _QuoteCloserMemo,
 ) -> tuple[int, bool]:
     """Where a quoted value frame starting just past its opening marker
     closes: `(closer position, True)`, or `(line/record end, False)` when the
     closer never arrives (the fail-closed answer every caller masks or
     truncates at). Nothing here scans past a real newline."""
-    outcome, pos = _scan_auth_quote_closer(text, start, kind, quote)
+    outcome, pos = _scan_auth_quote_closer(
+        text, start, kind, quote, query_field, memo
+    )
     if outcome == "closed":
         return (pos, True)
     if outcome == "unclosed":
@@ -2270,7 +2576,14 @@ def _auth_quote_closer(
     return (end, False)
 
 
-def _auth_value_frame_end(text: str, start: int, kind: str, quote: str) -> int:
+def _auth_value_frame_end(
+    text: str,
+    start: int,
+    kind: str,
+    quote: str,
+    query_field: bool,
+    memo: _QuoteCloserMemo,
+) -> int:
     """The exclusive end of the region a value frame may mask: the closer of a
     quoted frame, or the end of the line/record when the closer never arrives
     (fail closed). `bare` has no closer and never reaches this walk; its
@@ -2278,21 +2591,34 @@ def _auth_value_frame_end(text: str, start: int, kind: str, quote: str) -> int:
     rejected prefix costs no more than its own bytes."""
     if kind == "bare":
         return len(text)
-    return _auth_quote_closer(text, start, kind, quote)[0]
+    if kind in ("quoted", "wrapper_quoted"):
+        return _scan_header_container_closer(
+            text, start, quote, query_field, memo
+        )[1]
+    return _auth_quote_closer(text, start, kind, quote, query_field, memo)[0]
 
 
 def _auth_frame_closes_at(text: str, pos: int, kind: str, quote: str) -> bool:
     """Whether a quoted value frame closes immediately at `pos`: at EOF, a real
-    newline, a plain quote for `quoted`/`wrapper_quoted`, or a single-backslash
-    escaped quote for `escaped_quoted`. Used by the opaque branch to verify in
-    O(1) that its token fills the entire frame without scanning ahead on
-    rejected candidates."""
+    newline, a plain quote for `quoted`/`wrapper_quoted`, a single-backslash
+    escaped quote for `escaped_quoted`, or a double-escaped quote for
+    `double_escaped_quoted`. Used by the opaque branch to verify in O(1) that
+    its token fills the entire frame without scanning ahead on rejected
+    candidates."""
     if pos >= len(text) or text[pos] in "\r\n":
         return True
     if kind in ("quoted", "wrapper_quoted"):
         return text[pos] == quote
     if kind == "escaped_quoted":
         return text[pos] == "\\" and pos + 1 < len(text) and text[pos + 1] == quote
+    if kind == "double_escaped_quoted":
+        return (
+            text[pos] == "\\"
+            and pos + 1 < len(text)
+            and text[pos + 1] == "\\"
+            and pos + 2 < len(text)
+            and text[pos + 2] == quote
+        )
     return False
 
 
@@ -2306,21 +2632,35 @@ def _auth_bare_fail_closed_end(
     stays inside the value."""
     n = len(text)
     i = start
+    memo = _QuoteCloserMemo()
     while i < n:
+        quote_frame = _auth_param_quote_frame(text, i)
+        if quote_frame is not None:
+            (kind, quote), open_len = quote_frame
+            if stop_at_amp or kind == "double_escaped_quoted":
+                outcome, pos = _scan_auth_quote_closer(
+                    text, i + open_len, kind, quote, stop_at_amp, memo
+                )
+                if outcome == "closed":
+                    i = pos + _auth_frame_closer_len(kind)
+                    continue
+                if (
+                    outcome == "malformed"
+                    and kind == "double_escaped_quoted"
+                    and _is_json_outer_quote_closer(text, pos, memo)
+                ):
+                    return pos
+                if outcome == "malformed":
+                    end = pos
+                    while end < n and text[end] not in "\r\n":
+                        end += 1
+                    return end
+                return pos
         ch = text[i]
         if ch in "\r\n":
             return i
         if stop_at_amp and ch == "&":
             return i
-        if stop_at_amp:
-            quote_frame = _auth_param_quote_frame(text, i)
-            if quote_frame is not None:
-                (kind, quote), open_len = quote_frame
-                closer, closed = _auth_quote_closer(text, i + open_len, kind, quote)
-                if not closed:
-                    return closer
-                i = closer + _auth_frame_closer_len(kind)
-                continue
         if ch == "\\":
             if i + 1 < n and text[i + 1] in "nr":
                 return i
@@ -2377,23 +2717,32 @@ def _classify_auth_param_start(text: str, i: int) -> tuple[str, int]:
 
 def _auth_param_quote_frame(text: str, i: int) -> tuple[tuple[str, str], int] | None:
     """The value frame a `#auth-param` value opens with at `i`, and the length
-    of that opening marker: a literal quote (`quoted`) or an escaped quote
-    (`escaped_quoted`), or `None` for an unquoted token value. Shared by
+    of that opening marker: a literal quote (`quoted`), an escaped quote
+    (`escaped_quoted`), or a double-escaped quote (`double_escaped_quoted`),
+    or `None` for an unquoted token value. Shared by
     `_classify_auth_param_start` and `_auth_param_list_end` so detector and
     parser agree on the shape."""
     if i >= len(text):
         return None
     if text[i] in "\"'":
         return (("quoted", text[i]), 1)
-    if text[i] == "\\" and i + 1 < len(text) and text[i + 1] in "\"'":
-        return (("escaped_quoted", text[i + 1]), 2)
+    if text[i] == "\\":
+        if (
+            i + 2 < len(text)
+            and text[i + 1] == "\\"
+            and text[i + 2] in "\"'"
+        ):
+            return (("double_escaped_quoted", text[i + 2]), 3)
+        if i + 1 < len(text) and text[i + 1] in "\"'":
+            return (("escaped_quoted", text[i + 1]), 2)
     return None
 
 
 def _auth_param_list_end_detailed(
     text: str,
     start: int,
-    stop_at_amp: bool = False,
+    stop_at_amp: bool,
+    memo: _QuoteCloserMemo,
 ) -> tuple[int, bool]:
     """The end of the comma-separated `#auth-param` list at `start`, plus
     whether the list carried a comma, a quoted parameter value, or a
@@ -2442,12 +2791,26 @@ def _auth_param_list_end_detailed(
         if quote_frame is not None:
             saw_comma_or_quote = True
             (kind, quote), open_len = quote_frame
-            closer, closed = _auth_quote_closer(text, i + open_len, kind, quote)
-            if not closed:
-                return (closer, True)  # unclosed value: fail closed at the line end
-            i = closer + _auth_frame_closer_len(kind)
-            if not _is_auth_param_quoted_tail_boundary(text, i):
-                return (_auth_bare_fail_closed_end(text, i, stop_at_amp), True)
+            outcome, pos = _scan_auth_quote_closer(
+                text, i + open_len, kind, quote, stop_at_amp, memo
+            )
+            if outcome == "closed":
+                i = pos + _auth_frame_closer_len(kind)
+                if not _is_auth_param_quoted_tail_boundary(text, i):
+                    return (_auth_bare_fail_closed_end(text, i, stop_at_amp), True)
+            elif (
+                outcome == "malformed"
+                and kind == "double_escaped_quoted"
+                and _is_json_outer_quote_closer(text, pos, memo)
+            ):
+                return (pos, True)
+            else:
+                if outcome == "malformed":
+                    end = pos
+                    while end < n and text[end] not in "\r\n":
+                        end += 1
+                    return (end, True)
+                return (pos, True)  # unclosed value: fail closed at the line end
         else:
             value_start = i
             while i < n and (
@@ -2475,9 +2838,11 @@ def _auth_param_list_end_detailed(
     return (last_value_end, saw_comma_or_quote)
 
 
-def _auth_param_list_end(text: str, start: int, stop_at_amp: bool = False) -> int:
+def _auth_param_list_end(
+    text: str, start: int, stop_at_amp: bool, memo: _QuoteCloserMemo
+) -> int:
     """The end of the comma-separated `#auth-param` list at `start`."""
-    return _auth_param_list_end_detailed(text, start, stop_at_amp)[0]
+    return _auth_param_list_end_detailed(text, start, stop_at_amp, memo)[0]
 
 
 def _is_opaque_auth_credential(token: str) -> bool:
@@ -2533,6 +2898,8 @@ def _known_scheme_credential(
     text: str,
     scheme_end: int,
     frame: tuple[str, str],
+    query_field: bool,
+    memo: _QuoteCloserMemo,
     *,
     strict_bare: bool = False,
     anchors: _PreservedAnchors = _ANCHORS_NONE,
@@ -2552,14 +2919,16 @@ def _known_scheme_credential(
         param_kind, param_pos = _classify_auth_param_start(text, start)
         if param_kind == "valid":
             return _checked_auth_span(
-                text, (start, _auth_param_list_end(text, start, stop_at_amp))
+                text, (start, _auth_param_list_end(text, start, stop_at_amp, memo))
             )
         if param_kind == "malformed":
             return _checked_auth_span(
                 text, (start, _auth_bare_fail_closed_end(text, param_pos, stop_at_amp))
             )
         if strict_bare:
-            return _strict_known_scheme_bare_value(text, start, stop_at_amp, anchors)
+            return _strict_known_scheme_bare_value(
+                text, start, stop_at_amp, anchors, memo
+            )
         end = start
         while end < len(text) and (
             not text[end].isspace() and text[end] not in _AUTH_EXT_TOKEN_STOPS
@@ -2569,14 +2938,20 @@ def _known_scheme_credential(
         if clamped_end is None:
             return None
         return _checked_auth_span(text, (start, clamped_end))
-    frame_end = _auth_value_frame_end(text, start, kind, quote)
+    frame_end = _auth_value_frame_end(
+        text, start, kind, quote, query_field, memo
+    )
     if start >= frame_end:
         return None
     return _checked_auth_span(text, (start, frame_end))
 
 
 def _strict_known_scheme_bare_value(
-    text: str, start: int, query_field: bool, anchors: _PreservedAnchors = _ANCHORS_ALL
+    text: str,
+    start: int,
+    query_field: bool,
+    anchors: _PreservedAnchors,
+    memo: _QuoteCloserMemo,
 ) -> tuple[int, int] | None:
     """The bare non-parameter credential after a known scheme, resolved at the
     RFC 9110 single-credential boundary so trailing log prose survives.
@@ -2628,7 +3003,8 @@ def _strict_known_scheme_bare_value(
         param_kind, param_pos = _classify_auth_param_start(text, next_content)
         if param_kind == "valid":
             return _checked_auth_span(
-                text, (start, _auth_param_list_end(text, next_content, query_field))
+                text,
+                (start, _auth_param_list_end(text, next_content, query_field, memo)),
             )
         if param_kind == "malformed":
             return _checked_auth_span(
@@ -2637,13 +3013,27 @@ def _strict_known_scheme_bare_value(
         cur = next_content
     if cur < n and text[cur] in "\"'":
         return _strict_known_scheme_quoted(
-            text, start, cur + 1, ("quoted", text[cur]), query_field, anchors
+            text, start, cur + 1, ("quoted", text[cur]), query_field, anchors, memo
         )
     if cur < n and text[cur] == "\\":
+        if (
+            cur + 2 < n
+            and text[cur + 1] == "\\"
+            and text[cur + 2] in "\"'"
+        ):
+            return _strict_known_scheme_quoted(
+                text,
+                start,
+                cur + 3,
+                ("double_escaped_quoted", text[cur + 2]),
+                query_field,
+                anchors,
+                memo,
+            )
         nxt = text[cur + 1] if cur + 1 < n else ""
         if nxt in "\"'":
             return _strict_known_scheme_quoted(
-                text, start, cur + 2, ("escaped_quoted", nxt), query_field, anchors
+                text, start, cur + 2, ("escaped_quoted", nxt), query_field, anchors, memo
             )
         if nxt == "" or nxt in "nr":
             return None
@@ -2813,7 +3203,8 @@ def _strict_known_scheme_quoted(
     value: int,
     frame: tuple[str, str],
     query_field: bool,
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
+    anchors: _PreservedAnchors,
+    memo: _QuoteCloserMemo,
 ) -> tuple[int, int] | None:
     """The span of a quoted credential whose content starts at `value`, masked
     from `start`: a quote closed at a clean tail boundary ends the credential
@@ -2823,10 +3214,23 @@ def _strict_known_scheme_quoted(
     kind, quote = frame
     if _is_strict_known_scheme_quote_empty(text, value, frame, query_field, anchors):
         return None
-    closer = _find_auth_quote_closer(text, value, kind, quote)
-    closed_end = closer + _auth_frame_closer_len(kind) if closer is not None else None
-    if closed_end is not None and _is_strict_known_scheme_quoted_tail_boundary(
-        text, closed_end, query_field, anchors
+    double_frame = kind == "double_escaped_quoted"
+    nested_frame = double_frame or kind == "escaped_quoted"
+    outcome, pos = _scan_auth_quote_closer(text, value, kind, quote, query_field, memo)
+    closed_end: int | None = None
+    if outcome == "closed":
+        closed_end = pos + _auth_frame_closer_len(kind)
+    elif (
+        outcome == "malformed"
+        and double_frame
+        and _is_json_outer_quote_closer(text, pos, memo)
+    ):
+        return _checked_auth_span(text, (start, pos))
+    if closed_end is not None and (
+        _is_strict_known_scheme_quoted_tail_boundary(
+            text, closed_end, query_field, anchors
+        )
+        or (nested_frame and _is_json_outer_quote_closer(text, closed_end, memo))
     ):
         return _checked_auth_span(text, (start, closed_end))
     # A malformed frame can contain the quote or closer that made it
@@ -2933,10 +3337,17 @@ def _is_complete_following_quoted_key(
     value_kind = "escaped_quoted" if value_escaped else "quoted"
     value_start = following_value + value_len
     if memo is not None:
-        value_closer = memo.find(text, value_start, value_kind, value_quote)
+        previous = memo.in_following_key_lookahead
+        memo.in_following_key_lookahead = True
+        value_closer = memo.find(
+            text, value_start, value_kind, value_quote, query_field
+        )
+        memo.in_following_key_lookahead = previous
     else:
+        local = _QuoteCloserMemo()
+        local.in_following_key_lookahead = True
         value_closer = _find_auth_quote_closer(
-            text, value_start, value_kind, value_quote
+            text, value_start, value_kind, value_quote, query_field, local
         )
     if value_closer is None:
         return False
@@ -3030,21 +3441,37 @@ def _is_strict_known_scheme_quote_empty(
     and field-like text can be quoted credential content."""
     kind, quote = frame
     escaped = kind == "escaped_quoted"
-    desynced = escaped and value < len(text) and text[value] == quote
-    escaped_empty = (
+    double_escaped = kind == "double_escaped_quoted"
+    desynced = (escaped or double_escaped) and value < len(text) and text[value] == quote
+    nested_empty = (
         escaped
         and value < len(text)
         and text[value] == "\\"
         and value + 1 < len(text)
         and text[value + 1] == quote
+    ) or (
+        double_escaped
+        and value < len(text)
+        and text[value] == "\\"
+        and value + 1 < len(text)
+        and text[value + 1] == "\\"
+        and value + 2 < len(text)
+        and text[value + 2] == quote
     )
-    if escaped_empty or (not escaped and value < len(text) and text[value] == quote):
+    empty_memo = _QuoteCloserMemo()
+    plain_empty = (
+        not escaped and not double_escaped and value < len(text) and text[value] == quote
+    )
+    if nested_empty or plain_empty:
+        end = value + _auth_frame_closer_len(kind)
         return _is_strict_known_scheme_quoted_tail_boundary(
-            text, value + _auth_frame_closer_len(kind), query_field, anchors
-        )
+            text, end, query_field, anchors
+        ) or ((escaped or double_escaped) and _is_json_outer_quote_closer(text, end, empty_memo))
     if desynced:
         return False
-    closer = _find_auth_quote_closer(text, value, kind, quote)
+    closer = _find_auth_quote_closer(
+        text, value, kind, quote, query_field, empty_memo
+    )
     if closer is not None:
         # The quote can open a following key in an outer flattened record only
         # when everything before it is record punctuation or whitespace.
@@ -3087,10 +3514,19 @@ def _is_empty_outer_frame_at(
         return _is_strict_known_scheme_quote_empty(
             text, pos + 1, ("quoted", ch), query_field, anchors
         )
-    if ch == "\\" and pos + 1 < len(text) and text[pos + 1] in "\"'":
-        return _is_strict_known_scheme_quote_empty(
-            text, pos + 2, ("escaped_quoted", text[pos + 1]), query_field, anchors
-        )
+    if ch == "\\":
+        if pos + 2 < len(text) and text[pos + 1] == "\\" and text[pos + 2] in "\"'":
+            return _is_strict_known_scheme_quote_empty(
+                text,
+                pos + 3,
+                ("double_escaped_quoted", text[pos + 2]),
+                query_field,
+                anchors,
+            )
+        if pos + 1 < len(text) and text[pos + 1] in "\"'":
+            return _is_strict_known_scheme_quote_empty(
+                text, pos + 2, ("escaped_quoted", text[pos + 1]), query_field, anchors
+            )
     if ch == "&":
         return (
             query_field
@@ -3166,7 +3602,9 @@ def _auth_extended_value(
     text: str,
     value_start: int,
     frame: tuple[str, str],
-    anchors: _PreservedAnchors = _ANCHORS_NONE,
+    query_field: bool,
+    anchors: _PreservedAnchors,
+    memo: _QuoteCloserMemo,
 ) -> tuple[int, int] | None:
     """The credential span of one `Authorization`/`Proxy-Authorization` value,
     or `None`: a closed-table scheme followed by `[ \\t]+` (then the rest of a
@@ -3176,7 +3614,9 @@ def _auth_extended_value(
     kind, quote = frame
     scheme_end = _leading_known_scheme_end(text, value_start)
     if scheme_end is not None:
-        return _known_scheme_credential(text, scheme_end, frame, anchors=anchors)
+        return _known_scheme_credential(
+            text, scheme_end, frame, query_field, memo, anchors=anchors
+        )
     token = _opaque_auth_token(text, value_start)
     if token is None:
         return None
@@ -3213,6 +3653,7 @@ def _auth_bare_query_value_end(text: str, start: int, end: int) -> int:
     the remainder of that quote.
     """
     i = start
+    memo = _QuoteCloserMemo()
     while i < end:
         if text[i] == "&":
             return i
@@ -3221,10 +3662,19 @@ def _auth_bare_query_value_end(text: str, start: int, end: int) -> int:
             i += 1
             continue
         (kind, quote), open_len = frame
-        closer = _find_auth_quote_closer(text, i + open_len, kind, quote)
-        if closer is None:
+        outcome, pos = _scan_auth_quote_closer(
+            text, i + open_len, kind, quote, True, memo
+        )
+        if outcome == "closed":
+            i = min(pos + _auth_frame_closer_len(kind), end)
+        elif (
+            outcome == "malformed"
+            and kind == "double_escaped_quoted"
+            and _is_json_outer_quote_closer(text, pos, memo)
+        ):
+            return min(pos, end)
+        else:
             return end
-        i = min(closer + _auth_frame_closer_len(kind), end)
     return end
 
 
@@ -3241,7 +3691,10 @@ def _record_strict_frame(
 def _header_lane_spans(
     text: str,
     names: tuple[str, ...],
-    value_at: Callable[[str, int, tuple[str, str]], tuple[int, int] | None],
+    value_at: Callable[
+        [str, int, tuple[str, str], bool, _QuoteCloserMemo],
+        tuple[int, int] | None,
+    ],
     *,
     strict_frames: list[tuple[int, int]] | None = None,
 ) -> list[tuple[int, int]]:
@@ -3252,6 +3705,7 @@ def _header_lane_spans(
     `auth_headers` complement must skip. Delimiter-driven with a monotonic
     cursor, mirroring the live scanner's `:`/`=` walk in linear time."""
     spans: list[tuple[int, int]] = []
+    memo = _QuoteCloserMemo()
     cursor = 0
     next_colon = text.find(":")
     next_equals = text.find("=")
@@ -3288,6 +3742,15 @@ def _header_lane_spans(
             escaped, quote = wrapper_frame
             frame = ("escaped_quoted" if escaped else "wrapper_quoted", quote)
             value_start = after
+        elif (
+            value_frame_at is not None
+            and value_frame_at[0][0]
+            and wrapper_frame is not None
+            and not wrapper_frame[0]
+            and wrapper_frame[1] == value_frame_at[0][1]
+        ):
+            frame = ("wrapper_quoted", wrapper_frame[1])
+            value_start = after
         elif value_frame_at is not None:
             (escaped, quote), length = value_frame_at
             frame = ("escaped_quoted" if escaped else "quoted", quote)
@@ -3299,7 +3762,8 @@ def _header_lane_spans(
             else:
                 frame = ("bare", text[delimiter])
             value_start = after
-        span = value_at(text, value_start, frame)
+        query_field = text[delimiter] == "="
+        span = value_at(text, value_start, frame, query_field, memo)
         if span is not None and frame[0] == "bare" and text[delimiter] == "=":
             # A `=`-delimited bare credential is one field of a flattened
             # `key=value` dump, where `&` opens the next field, so it stops at
@@ -3341,9 +3805,15 @@ def _auth_headers_extended_spans(
     closed scheme table and the structural RFC 9110 §11.4 value grammar."""
 
     def value_at(
-        candidate_text: str, value_start: int, frame: tuple[str, str]
+        candidate_text: str,
+        value_start: int,
+        frame: tuple[str, str],
+        query_field: bool,
+        memo: _QuoteCloserMemo,
     ) -> tuple[int, int] | None:
-        return _auth_extended_value(candidate_text, value_start, frame, anchors)
+        return _auth_extended_value(
+            candidate_text, value_start, frame, query_field, anchors, memo
+        )
 
     return _header_lane_spans(text, _AUTH_HEADER_NAMES, value_at)
 
@@ -3359,9 +3829,15 @@ def _auth_headers_strict_spans(
     validated strict-owned header frame is recorded for the legacy complement."""
 
     def value_at(
-        candidate_text: str, value_start: int, frame: tuple[str, str]
+        candidate_text: str,
+        value_start: int,
+        frame: tuple[str, str],
+        query_field: bool,
+        memo: _QuoteCloserMemo,
     ) -> tuple[int, int] | None:
-        return _strict_auth_value(candidate_text, value_start, frame, anchors)
+        return _strict_auth_value(
+            candidate_text, value_start, frame, query_field, anchors, memo
+        )
 
     return _header_lane_spans(
         text, _AUTH_HEADER_NAMES, value_at, strict_frames=strict_frames
@@ -3403,7 +3879,9 @@ def _strict_auth_value(
     text: str,
     value_start: int,
     frame: tuple[str, str],
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
+    delimiter_query_field: bool,
+    anchors: _PreservedAnchors,
+    memo: _QuoteCloserMemo,
 ) -> tuple[int, int] | None:
     """The credential span of a strict auth-header value: a known scheme
     delegates to `_known_scheme_credential(..., strict_bare=True)`, a bare
@@ -3413,7 +3891,13 @@ def _strict_auth_value(
     scheme_end = _leading_known_scheme_end(text, value_start)
     if scheme_end is not None:
         return _known_scheme_credential(
-            text, scheme_end, frame, strict_bare=True, anchors=anchors
+            text,
+            scheme_end,
+            frame,
+            delimiter_query_field,
+            memo,
+            strict_bare=True,
+            anchors=anchors,
         )
     kind, quote = frame
     if kind == "bare":
@@ -3442,7 +3926,7 @@ def _strict_auth_value(
                     )
                 if param_kind == "valid":
                     end, saw_comma_or_quote = _auth_param_list_end_detailed(
-                        text, credential_start, stop_at_amp
+                        text, credential_start, stop_at_amp, memo
                     )
                     # A parameter list, or any non-anchor parameter, is the
                     # unknown scheme's own credential. A lone anchored
@@ -3459,7 +3943,14 @@ def _strict_auth_value(
                             anchors,
                         )
                         return _checked_auth_span(text, (value_start, end))
-                    return _strict_opaque_value(text, value_start, frame, anchors)
+                    return _strict_opaque_value(
+                        text,
+                        value_start,
+                        frame,
+                        delimiter_query_field,
+                        anchors,
+                        memo,
+                    )
             if anchor:
                 return _checked_auth_span(text, (value_start, scheme_end))
             end = _strict_bare_content_end_with_mode(
@@ -3470,14 +3961,18 @@ def _strict_auth_value(
                 anchors,
             )
             return _checked_auth_span(text, (value_start, end))
-    return _strict_opaque_value(text, value_start, frame, anchors)
+    return _strict_opaque_value(
+        text, value_start, frame, delimiter_query_field, anchors, memo
+    )
 
 
 def _strict_opaque_value(
     text: str,
     value_start: int,
     frame: tuple[str, str],
-    anchors: _PreservedAnchors = _ANCHORS_ALL,
+    delimiter_query_field: bool,
+    anchors: _PreservedAnchors,
+    memo: _QuoteCloserMemo,
 ) -> tuple[int, int] | None:
     """The strict value span of a header value no scheme vouches for.
 
@@ -3493,7 +3988,9 @@ def _strict_opaque_value(
         return _strict_comma_ows_list_value(text, value_start, quote == "=", anchors)
     if _is_pem_private_key_header_at(text, value_start):
         return None
-    end = _auth_value_frame_end(text, value_start, kind, quote)
+    end = _auth_value_frame_end(
+        text, value_start, kind, quote, delimiter_query_field, memo
+    )
     if not text[value_start:end].strip():
         return None
     return _checked_auth_span(text, (value_start, end))
@@ -3679,7 +4176,10 @@ def _strict_bare_content_end_with_mode(
         )
         if empty:
             return start
-        closer = _find_auth_quote_closer(text, start + 1, "quoted", ch)
+        mem = _QuoteCloserMemo()
+        closer = _find_auth_quote_closer(
+            text, start + 1, "quoted", ch, query_field, mem
+        )
         # A closed quote owns everything through its closer: whether the closer
         # sits at a clean tail boundary or has credential content glued to it,
         # the value resumes after the closer. That masks a desynchronized tail
@@ -3808,7 +4308,9 @@ def _strict_value_end_scan(
                     if param_kind == "valid":
                         # A non-field suffix after the parsed list is credential
                         # material too, so resume at the parsed end.
-                        i = _auth_param_list_end_detailed(text, nxt, query_field)[0]
+                        i = _auth_param_list_end_detailed(
+                            text, nxt, query_field, quote_memo
+                        )[0]
                         continue
                     if param_kind == "malformed":
                         return _auth_bare_fail_closed_end(text, param_pos, query_field)
@@ -4243,9 +4745,15 @@ def _api_key_headers_spans(
     comma-OWS list."""
 
     def value_at(
-        candidate_text: str, value_start: int, frame: tuple[str, str]
+        candidate_text: str,
+        value_start: int,
+        frame: tuple[str, str],
+        query_field: bool,
+        memo: _QuoteCloserMemo,
     ) -> tuple[int, int] | None:
-        return _strict_opaque_value(candidate_text, value_start, frame, anchors)
+        return _strict_opaque_value(
+            candidate_text, value_start, frame, query_field, anchors, memo
+        )
 
     return _header_lane_spans(text, _API_KEY_HEADER_NAMES, value_at)
 
@@ -4357,6 +4865,103 @@ _ASCII_WORD_CHARS: frozenset[str] = frozenset(
 )
 
 
+def _cookie_value_end(
+    text: str,
+    start: int,
+    frame_kind: str,
+    frame_quote: str,
+    quote_closer_memo: _QuoteCloserMemo,
+) -> int:
+    """The exclusive end of one cookie value under its framing."""
+    n = len(text)
+    if frame_kind in ("quoted", "wrapper"):
+        return _scan_header_container_closer(
+            text, start, frame_quote, False, quote_closer_memo
+        )[1]
+    i = start
+    if frame_kind == "bare":
+        deferred_safe: int | None = None
+        while i < n:
+            ch = text[i]
+            if ch in "\r\n":
+                return deferred_safe if deferred_safe is not None else i
+            if ch == "\\":
+                run_start = i
+                while i < n and text[i] == "\\":
+                    i += 1
+                slashes = i - run_start
+                if i >= n:
+                    return deferred_safe if deferred_safe is not None else n
+                nxt = text[i]
+                if nxt in "nr":
+                    if slashes % 2 == 1:
+                        return deferred_safe if deferred_safe is not None else i - 1
+                    continue
+                if nxt in "\"'":
+                    if slashes % 2 == 1:
+                        i += 1
+                        continue
+                    decision = _classify_even_quote_suffix(
+                        text, i, nxt, False, quote_closer_memo
+                    )
+                    if decision == "close":
+                        return i
+                    if decision == "defer_safe":
+                        deferred_safe = i
+                    i += 1
+                    continue
+                if slashes % 2 == 1:
+                    i += 1
+                continue
+            if ch in "\"'":
+                k = i + 1
+                while k < n and text[k] in (" ", "\t"):
+                    k += 1
+                if k < n and text[k] in (",", "}", "]", "\r", "\n"):
+                    return i
+                i = k
+                continue
+            i += 1
+        return deferred_safe if deferred_safe is not None else i
+    # escaped
+    quote = frame_quote
+    while i < n:
+        ch = text[i]
+        if ch in "\r\n":
+            break
+        if ch == "\\":
+            run_start = i
+            while i < n and text[i] == "\\":
+                i += 1
+            slashes = i - run_start
+            if i >= n:
+                break
+            nxt = text[i]
+            if nxt == quote:
+                if slashes == 1:
+                    return run_start
+                if (
+                    slashes >= 5
+                    and slashes % 4 == 1
+                    and _classify_even_quote_suffix(
+                        text, i, quote, False, quote_closer_memo
+                    )
+                    != "content"
+                ):
+                    return i - 1
+                i += 1
+                continue
+            if nxt in "nr":
+                if slashes % 2 == 1:
+                    return i - 1
+                continue
+            if slashes % 2 == 1:
+                i += 1
+            continue
+        i += 1
+    return i
+
+
 def _cookie_headers_mask(text: str) -> str:
     """The `cookie_headers` pass: strictly linear, colon-driven scan matching
     `Set-Cookie` and `Cookie` headers (ASCII case-insensitive), preserving
@@ -4364,6 +4969,7 @@ def _cookie_headers_mask(text: str) -> str:
     n = len(text)
     out: list[str] = []
     out_pos = 0
+    quote_memo = _QuoteCloserMemo()
     cursor = 0
     search_pos = 0
     while True:
@@ -4415,23 +5021,34 @@ def _cookie_headers_mask(text: str) -> str:
 
         frame_quote = ""
         value_quote = _quote_frame_at(text, after_colon)
-        if value_quote is not None:
+        wrapper_frame = (
+            None if key_had_closing_quote else _quote_frame_before(text, name_start, 0)
+        )
+        if wrapper_frame is not None:
+            (is_escaped, quote), length = wrapper_frame
+            open_start = name_start - length
+            if open_start != 0 and text[open_start - 1] in _ASCII_WORD_CHARS:
+                wrapper_frame = None
+        if (
+            value_quote is not None
+            and value_quote[0][0]
+            and wrapper_frame is not None
+            and not wrapper_frame[0]
+            and wrapper_frame[1] == value_quote[0][1]
+        ):
+            frame_kind = "wrapper"
+            frame_quote = wrapper_frame[1]
+            value_start = after_colon
+        elif value_quote is not None:
             (is_escaped, frame_quote), quote_len = value_quote
             frame_kind = "escaped" if is_escaped else "quoted"
             value_start = after_colon + quote_len
         else:
             value_start = after_colon
-            wrapper_frame = (
-                None if key_had_closing_quote else _quote_frame_before(text, name_start, 0)
-            )
             if wrapper_frame is not None:
                 (is_escaped, quote), length = wrapper_frame
-                open_start = name_start - length
-                if open_start == 0 or text[open_start - 1] not in _ASCII_WORD_CHARS:
-                    frame_kind = "escaped" if is_escaped else "wrapper"
-                    frame_quote = quote
-                else:
-                    frame_kind = "bare"
+                frame_kind = "escaped" if is_escaped else "wrapper"
+                frame_quote = quote
             else:
                 frame_kind = "bare"
 
@@ -4442,37 +5059,9 @@ def _cookie_headers_mask(text: str) -> str:
         if eq == value_start or eq >= n or text[eq] != "=":
             continue
 
-        # Unified single-pass value scan parameterized by frame_kind/frame_quote.
-        i = eq + 1
-        while i < n:
-            ch = text[i]
-            if ch in ("\r", "\n"):
-                break
-            if frame_kind in ("quoted", "wrapper") and ch == frame_quote:
-                break
-            if frame_kind == "bare" and ch in ('"', "'"):
-                k = i + 1
-                while k < n and text[k] in (" ", "\t"):
-                    k += 1
-                if k < n and text[k] in (",", "}", "]", "\r", "\n"):
-                    break
-                i = k
-                continue
-            if ch == "\\":
-                if i + 1 < n:
-                    nxt = text[i + 1]
-                    if frame_kind == "escaped" and nxt == frame_quote:
-                        break
-                    if frame_kind != "quoted" and nxt in ("n", "r"):
-                        break
-                    if nxt not in ("\r", "\n"):
-                        i += 2
-                        continue
-                i += 1
-                continue
-            i += 1
-
-        value_end = i
+        value_end = _cookie_value_end(
+            text, eq + 1, frame_kind, frame_quote, quote_memo
+        )
         if _is_correlation_token(text[value_start:value_end]):
             # Already the redacted form: keep it whole and resume past it, so
             # its interior is never rescanned.
@@ -5127,36 +5716,507 @@ def _mask_cred_value(m: re.Match[str]) -> str:
     return m.group(0) if preserved else m.group(1) + "***"
 
 
-def _mask_oauth_value(m: re.Match[str]) -> str:
-    """One OAuth credential match's replacement: `***`, or the value
-    unchanged when it is already a correlation token."""
-    value = m.group(4)
-    return m.group(0) if _is_correlation_token(value) else m.group(1) + "***"
+def _oauth_value_frame_after(
+    text: str, delim: int
+) -> tuple[tuple[str, str], int]:
+    value = _skip_hspace(text, delim + 1)
+    if (
+        text[value : value + 3] == "\\\\\\"
+        and value + 3 < len(text)
+        and text[value + 3] in "\"'"
+    ):
+        return (("escaped_wrapper_quoted", text[value + 3]), value + 4)
+    if (
+        text[value : value + 2] == "\\\\"
+        and value + 2 < len(text)
+        and text[value + 2] in "\"'"
+    ):
+        return (("double_escaped_quoted", text[value + 2]), value)
+    frame = _quote_frame_at(text, value)
+    if frame is None:
+        return (("unquoted", ""), value)
+    (escaped, quote), length = frame
+    return (("escaped_quoted" if escaped else "quoted", quote), value + length)
+
+
+def _oauth_value_span(
+    text: str,
+    i: int,
+    frame: tuple[str, str],
+    query_field: bool,
+    double_frame_enclosed: bool,
+    quote_closer_memo: _QuoteCloserMemo,
+) -> tuple[int, int] | None:
+    kind, quote = frame
+    if kind == "unquoted":
+        return _oauth_value_span_unquoted(text, i, query_field, quote_closer_memo)
+    if kind == "quoted":
+        return _oauth_value_span_quoted(text, i, quote, query_field, quote_closer_memo)
+    if kind == "escaped_quoted":
+        return _oauth_value_span_escaped(
+            text, i, quote, query_field, quote_closer_memo
+        )
+    if kind == "escaped_wrapper_quoted":
+        return _oauth_value_span_escaped_wrapper(text, i, quote, quote_closer_memo)
+    return _oauth_value_span_double_escaped(
+        text, i, quote, double_frame_enclosed, quote_closer_memo
+    )
+
+
+def _escaped_wrapper_outer_quote_decision(
+    text: str,
+    subframe_quote_pos: int,
+    quote: str,
+    memo: _QuoteCloserMemo,
+) -> str | None:
+    run_start = subframe_quote_pos + 1
+    if run_start >= len(text) or text[run_start] != "\\":
+        return None
+    outer_quote = run_start
+    while outer_quote < len(text) and text[outer_quote] == "\\":
+        outer_quote += 1
+    if (
+        outer_quote >= len(text)
+        or text[outer_quote] != quote
+        or (outer_quote - run_start) % 4 != 1
+    ):
+        return None
+    return _classify_even_quote_suffix(text, outer_quote, quote, False, memo)
+
+
+def _oauth_value_span_escaped_wrapper(
+    text: str,
+    start: int,
+    quote: str,
+    memo: _QuoteCloserMemo,
+) -> tuple[int, int] | None:
+    n = len(text)
+    end = start
+    deferred_safe: int | None = None
+    escaped_quote_content = False
+    while end < n:
+        ch = text[end]
+        if ch in "\r\n":
+            break
+        if deferred_safe is not None and ch in " \t,;&":
+            nxt = _skip_hspace(text, end if ch in " \t" else end + 1)
+            if nxt >= n or text[nxt] in "\r\n":
+                return (start, deferred_safe)
+            if _is_non_anchor_logfmt_field_at(text, nxt):
+                end = nxt
+                continue
+            deferred_safe = None
+            escaped_quote_content = True
+            continue
+        if ch == "\\":
+            run_start = end
+            while end < n and text[end] == "\\":
+                end += 1
+            slashes = end - run_start
+            if end >= n:
+                end = n - 1 if slashes % 2 == 1 else n
+                break
+            if text[end] == quote:
+                rem = slashes % 8
+                if rem == 3:
+                    decision = _escaped_wrapper_outer_quote_decision(
+                        text, end, quote, memo
+                    ) or _classify_even_quote_suffix(text, end, quote, False, memo)
+                    if decision == "close":
+                        return (start, end - 3) if end - 3 > start else None
+                    if decision == "defer_safe":
+                        deferred_safe = end - 3
+                        escaped_quote_content = False
+                    else:
+                        deferred_safe = None
+                        escaped_quote_content = True
+                    end += 1
+                    continue
+                if slashes % 4 == 1:
+                    decision = _classify_even_quote_suffix(
+                        text, end, quote, False, memo
+                    )
+                    if decision != "content":
+                        if deferred_safe is not None:
+                            return (start, deferred_safe)
+                        end = run_start
+                        break
+                deferred_safe = None
+                escaped_quote_content = True
+                end += 1
+                continue
+            if slashes % 2 == 1:
+                end += 1
+                continue
+            continue
+        if ch == quote:
+            deferred_safe = None
+            break
+        if not escaped_quote_content and not _is_oauth_value_char(ch):
+            break
+        end += 1
+    final_end = deferred_safe if deferred_safe is not None else end
+    return (start, final_end) if final_end > start else None
+
+
+def _oauth_value_span_unquoted(
+    text: str,
+    start: int,
+    query_field: bool,
+    memo: _QuoteCloserMemo,
+) -> tuple[int, int] | None:
+    n = len(text)
+    end = start
+    deferred_safe: int | None = None
+    while end < n:
+        ch = text[end]
+        if ch in "\r\n":
+            break
+        if ch == "\\":
+            run_start = end
+            while end < n and text[end] == "\\":
+                end += 1
+            slashes = end - run_start
+            if end >= n:
+                end = n - 1 if slashes % 2 == 1 else n
+                break
+            nxt = text[end]
+            if nxt in "\"'":
+                if slashes % 2 == 1:
+                    end -= 1
+                    break
+                decision = _classify_even_quote_suffix(
+                    text, end, nxt, query_field, memo
+                )
+                if decision == "close":
+                    deferred_safe = None
+                    break
+                if decision == "defer_safe":
+                    deferred_safe = end
+                end += 1
+                continue
+            if slashes % 2 == 1:
+                if text[end] in "\r\n":
+                    end -= 1
+                    break
+                end += 1
+            continue
+        if not _is_oauth_value_char(ch):
+            break
+        end += 1
+    final_end = deferred_safe if deferred_safe is not None else end
+    return (start, final_end) if final_end > start else None
+
+
+def _oauth_value_span_quoted(
+    text: str,
+    start: int,
+    quote: str,
+    query_field: bool,
+    memo: _QuoteCloserMemo,
+) -> tuple[int, int] | None:
+    n = len(text)
+    end = start
+    deferred_safe: int | None = None
+    escaped_quote_content = False
+    while end < n:
+        ch = text[end]
+        if ch in "\r\n":
+            break
+        if ch == "\\":
+            run_start = end
+            while end < n and text[end] == "\\":
+                end += 1
+            slashes = end - run_start
+            if end >= n:
+                end = n - 1 if slashes % 2 == 1 else n
+                break
+            nxt = text[end]
+            if nxt == quote:
+                if slashes % 2 == 1:
+                    escaped_quote_content = True
+                    end += 1
+                    continue
+                if text[end + 1 : end + 2] == quote and (
+                    end + 2 >= n or text[end + 2] in "\r\n"
+                ):
+                    deferred_safe = None
+                    break
+                decision = _classify_even_quote_suffix(
+                    text, end, quote, query_field, memo
+                )
+                if decision == "close":
+                    deferred_safe = None
+                    break
+                if decision == "defer_safe":
+                    deferred_safe = end
+                    escaped_quote_content = False
+                else:
+                    escaped_quote_content = True
+                end += 1
+                continue
+            if slashes % 2 == 1:
+                if text[end] in "\r\n":
+                    end += 1
+                    continue
+                end += 1
+            continue
+        if ch == quote:
+            deferred_safe = None
+            break
+        if not escaped_quote_content and not _is_oauth_value_char(ch):
+            break
+        end += 1
+    final_end = deferred_safe if deferred_safe is not None else end
+    return (start, final_end) if final_end > start else None
+
+
+def _oauth_value_span_escaped(
+    text: str,
+    start: int,
+    quote: str,
+    query_field: bool,
+    memo: _QuoteCloserMemo,
+) -> tuple[int, int] | None:
+    n = len(text)
+    end = start
+    structural_close: int | None = None
+    escaped_quote_content = False
+    while end < n:
+        ch = text[end]
+        if ch in "\r\n":
+            break
+        if ch == "\\":
+            run_start = end
+            while end < n and text[end] == "\\":
+                end += 1
+            slashes = end - run_start
+            if end >= n:
+                end = n - 1 if slashes % 2 == 1 else n
+                break
+            nxt = text[end]
+            if nxt == quote:
+                rem = slashes % 4
+                if rem == 1 and slashes == 1:
+                    structural_close = None
+                    if _escaped_quote_is_closing(text, end + 1):
+                        end -= 1
+                        break
+                    if text[end + 1 : end + 2] in ("}", "]", ")"):
+                        structural_close = end - 1
+                        escaped_quote_content = False
+                    else:
+                        escaped_quote_content = True
+                    end += 1
+                    continue
+                if rem == 1:
+                    if (
+                        _classify_even_quote_suffix(
+                            text, end, quote, query_field, memo
+                        )
+                        != "content"
+                    ):
+                        structural_close = None
+                        end -= 1
+                        break
+                    if text[end + 1 : end + 2] in ("}", "]", ")"):
+                        structural_close = end - 1
+                        escaped_quote_content = False
+                    else:
+                        structural_close = None
+                        escaped_quote_content = True
+                    end += 1
+                    continue
+                if rem == 3:
+                    decision = _classify_even_quote_suffix(
+                        text, end, quote, query_field, memo
+                    )
+                    if decision == "close":
+                        structural_close = None
+                        end -= 1
+                        break
+                    structural_close = end - 1 if decision == "defer_safe" else None
+                    escaped_quote_content = decision == "content"
+                    end += 1
+                    continue
+                structural_close = None
+                decision = _classify_even_quote_suffix(
+                    text, end, quote, query_field, memo
+                )
+                if decision == "close":
+                    break
+                escaped_quote_content = decision == "content"
+                end += 1
+                continue
+            if slashes % 2 == 1:
+                end += 1
+            continue
+        if ch == quote:
+            break
+        if not escaped_quote_content and not _is_oauth_value_char(ch):
+            break
+        end += 1
+    final_end = structural_close if structural_close is not None else end
+    return (start, final_end) if final_end > start else None
+
+
+def _oauth_value_span_double_escaped(
+    text: str,
+    start: int,
+    quote: str,
+    enclosed: bool,
+    memo: _QuoteCloserMemo,
+) -> tuple[int, int] | None:
+    n = len(text)
+    cur = start + 3
+    deferred_safe: int | None = None
+    fail_closed = False
+    while cur < n:
+        ch = text[cur]
+        if ch in "\r\n":
+            end = cur if fail_closed or deferred_safe is None else deferred_safe
+            return (start, end) if end > start else None
+        if fail_closed:
+            cur += 1
+            continue
+        if not enclosed and deferred_safe is not None and ch in " \t,;&":
+            nxt = _skip_hspace(text, cur if ch in " \t" else cur + 1)
+            if nxt >= n or text[nxt] in "\r\n":
+                return (start, deferred_safe)
+            if _is_non_anchor_logfmt_field_at(text, nxt):
+                cur = nxt
+                continue
+            deferred_safe = None
+            fail_closed = True
+            continue
+        if not enclosed and deferred_safe is not None and ch in "\\\"'":
+            deferred_safe = None
+            fail_closed = True
+            continue
+        if ch == "\\":
+            run_start = cur
+            while cur < n and text[cur] == "\\":
+                cur += 1
+            slashes = cur - run_start
+            if cur >= n:
+                return (start, n)
+            nxt = text[cur]
+            if nxt == quote:
+                rem = slashes % 8
+                if rem == 6:
+                    cur += 1
+                    continue
+                if enclosed:
+                    if (
+                        rem != 2
+                        and slashes % 2 == 0
+                        and _classify_even_quote_suffix_with_following_key(
+                            text, cur, quote, False, True, memo
+                        )
+                        == "close"
+                    ):
+                        return (start, cur)
+                    cur += 1
+                    continue
+                decision = _classify_even_quote_suffix_with_following_key(
+                    text, cur, quote, False, True, memo
+                )
+                if rem == 2:
+                    if decision == "close":
+                        return (start, cur + 1)
+                    if decision == "defer_safe":
+                        deferred_safe = cur + 1
+                    cur += 1
+                    continue
+                if slashes % 2 == 0 and decision == "close":
+                    return (start, cur)
+                cur += 1
+                continue
+            continue
+        if ch == quote:
+            if (
+                enclosed
+                or _classify_even_quote_suffix_with_following_key(
+                    text, cur, quote, False, True, memo
+                )
+                == "close"
+            ):
+                return (start, cur) if cur > start else None
+            fail_closed = True
+            cur += 1
+            continue
+        cur += 1
+    end = n if fail_closed or deferred_safe is None else deferred_safe
+    return (start, end) if end > start else None
+
+
+def _oauth_key_start_ci(text: str, name_end: int, floor: int) -> int | None:
+    for name in _OAUTH_KEY_NAMES:
+        cand = name_end - len(name)
+        if cand < floor:
+            continue
+        segment = text[cand:name_end]
+        if segment.isascii():
+            if segment.lower() == name.lower():
+                return cand
+        elif re.fullmatch(re.escape(name), segment, re.IGNORECASE):
+            return cand
+    return None
 
 
 def _oauth_tokens_mask(text: str) -> str:
     """Mask OAuth credential parameters, honoring escaped line-break/tab
     boundaries (`\\n`, `\\r`, `\\t` with odd backslash parity) via
     `_auth_word_left_boundary_ok`."""
-    out: list[str] = []
-    pos = 0
-    search_from = 0
     n = len(text)
-    while search_from < n:
-        m = _OAUTH_TOKEN_RE.search(text, search_from)
-        if m is None:
-            break
-        if not _auth_word_left_boundary_ok(text, m.start()):
-            search_from = m.start() + 1
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    quote_memo = _QuoteCloserMemo()
+    for delim in range(n):
+        ch = text[delim]
+        if ch not in "=:" or delim < cursor:
             continue
-        out.append(text[pos : m.start()])
-        out.append(_mask_oauth_value(m))
-        pos = m.end()
-        search_from = m.end()
-    if not out:
+        name_end = delim
+        while name_end > cursor and text[name_end - 1] in " \t":
+            name_end -= 1
+        frame_before = _quote_frame_before(text, name_end, cursor)
+        if frame_before is not None:
+            name_end -= frame_before[1]
+        while name_end > cursor and text[name_end - 1] in " \t":
+            name_end -= 1
+        name_start = _oauth_key_start_ci(text, name_end, cursor)
+        if name_start is None:
+            continue
+        if not _auth_word_left_boundary_ok(text, name_start):
+            continue
+        frame, i = _oauth_value_frame_after(text, delim)
+        before_name = name_start
+        while before_name > cursor and text[before_name - 1] in " \t":
+            before_name -= 1
+        double_frame_enclosed = False
+        if frame[0] == "double_escaped_quoted":
+            value_frame_before = _quote_frame_before(text, i, cursor)
+            name_frame_before = _quote_frame_before(text, before_name, cursor)
+            double_frame_enclosed = (
+                value_frame_before is not None
+                and not value_frame_before[0][0]
+                and value_frame_before[0][1] == frame[1]
+            ) or (
+                name_frame_before is not None
+                and not name_frame_before[0][0]
+                and name_frame_before[0][1] == frame[1]
+            )
+        span = _oauth_value_span(
+            text, i, frame, ch == "=", double_frame_enclosed, quote_memo
+        )
+        if span is None:
+            continue
+        spans.append(span)
+        cursor = span[1]
+    spans = _except_correlation_tokens(text, spans)
+    if not spans:
         return text
-    out.append(text[pos:])
-    return "".join(out)
+    return _splice_spans(text, spans)
 
 
 def _is_presigned_token_right_boundary(text: str, end: int) -> bool:

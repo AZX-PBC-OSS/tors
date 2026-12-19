@@ -1459,6 +1459,28 @@ Twenty names, one closed set:
   with no companion owning lane keeps its existing behavior on non-PEM
   anchor-shaped values, so `Authorization: Bearer Cookie:sid=secret123` still
   becomes `Authorization: Bearer ***`.
+
+  Basic `auth_headers` keeps its single-token value grammar and does not parse
+  `#auth-param` values: standalone it masks
+  `Authorization: Bearer token="raw-secret"` to
+  `Authorization: Bearer ***"raw-secret"`. Compose `auth_headers_strict` or
+  `auth_headers_extended` when parameter-list credential framing is required.
+
+  Across the auth-header, API-key, cookie, and OAuth lanes, quote-aware frames
+  scan backslash runs rather than consuming pairs. A plain unescaped outer
+  quote closes a JSON or Python-repr container, so repr-escaped inner quotes
+  (`\\"`) stay credential content or defer to a later outer quote, and a real
+  JSON string ending in a literal escaped backslash
+  (`{"hdr": "Authorization: foo\\", "next": "safe"}`) closes at the true
+  outer quote and preserves sibling fields. Nested escaped frames count maximal
+  runs by depth: `1 mod 4` closes an escaped quote and `3 mod 4` is an inner
+  escaped quote; `2 mod 8` closes a double-escaped quote and `6 mod 8` is an
+  inner escaped quote. Literal `\uXXXX` escapes are never decoded into
+  delimiters. A trailing escaped backslash followed by a safe logfmt field
+  keeps that field (`"Authorization: foo\\" status=200` becomes
+  `"Authorization: ***" status=200`), while ambiguous unframed trailing text
+  such as `curl -H "Authorization: token=\\" https://x` fails closed through
+  the end of the line.
 - `bare_bearer` — the opt-in bare-token lane: a token-shaped standalone
   `Bearer <token>` masks its value (`Bearer status-secret` → `Bearer ***`),
   covering the token shapes the `auth_headers` bare-scheme guard deliberately
@@ -1907,16 +1929,21 @@ Twenty names, one closed set:
   and JSON/Python-repr structured log records
   (`{"msg":"request had cookie: sid=abc","level":"INFO"}`) framings. The
   header frame is preserved verbatim and the entire cookie value masks to
-  `***` (never crossing real `\r`/`\n`, and stopping before literal
-  `\r\n`/`\n`/`\r` in flattened dumps so subsequent headers survive). In bare
-  frames embedded inside a JSON or Python-repr string, the scan consumes
-  backslash escapes (such as `\"` and `\\`) as value content and terminates
-  before an unescaped `"` or `'` followed (with optional horizontal
-  spaces/tabs) by `,`, `}`, `]`, or a real newline so the enclosing record
-  and sibling fields remain valid; unclosed quoted frames and bare headers
-  without such a structural closer — including bare headers inside
-  double-escaped strings or space-separated logfmt fields — fail closed to
-  EOL/EOF. To prevent prose false positives (`cookie: chocolate chip`,
+  `***` without crossing real `\r`/`\n`. Bare and escaped-quoted frames also
+  stop before literal `\r\n`/`\n`/`\r` in flattened dumps so subsequent
+  headers survive. In bare frames embedded inside a JSON or Python-repr
+  string, the scan consumes
+  backslash runs as value content and terminates before an unescaped `"` or
+  `'` followed (with optional horizontal spaces/tabs) by `,`, `}`, `]`, or a
+  real newline so the enclosing record and sibling fields remain valid. An
+  even repr-escaped run before a quote is classified as inner content, a
+  deferred safe closer, or a real outer closer, so
+  `repr({'payload': json.dumps({'msg': 'hdr Cookie: sid="a", b="raw-secret"', 'next': 'safe'})})`
+  masks the value and preserves the sibling field, while
+  `{"msg":"hdr Cookie: sid=abc\\\\","level":"INFO"}` closes at the
+  outer quote. Unclosed quoted frames, single-backslash escaped bare headers
+  without a plain outer closer, and space-separated logfmt fields still fail
+  closed to EOL/EOF. To prevent prose false positives (`cookie: chocolate chip`,
   `{"cookie": "enabled"}`) and keep masked output a strict 1-round fixed
   point (`Cookie: ***`), the value must begin with an RFC 6265
   `<cookie-name>=` token (`[A-Za-z0-9_.\-$~+]+=`). Runs immediately after
@@ -1938,7 +1965,15 @@ Twenty names, one closed set:
   A quote before a structural closer is content when a later escaped quote
   arrives before the next delimiter; otherwise it closes the value, so the
   framing survives. Unquoted values stop before quote-bearing escapes. An
-  escaped backslash before a real closing quote still closes there.
+  escaped backslash before a real closing quote still closes there. A
+  double-escaped parameter value (`access_token=\\"raw-secret\\"`, the
+  repr-of-JSON spelling) masks whole from its opening `\\"` through its closing
+  `\\"`, leaving any outer JSON quote intact; nested escaped quotes inside that
+  value (`2 mod 8` closer runs and `6 mod 8` inner quote runs) are credential
+  bytes and mask with it. An OAuth quoted subframe inside an escaped outer
+  JSON string (`3 mod 8` delimiter runs and `7 mod 8` inner escaped quote
+  runs) masks only its interior, preserving the subframe delimiter quotes and
+  leaving the outer `1 mod 4` closer and sibling fields intact.
 - `jwt_tokens` — a bare JWS compact token (`eyJ…​.eyJ…​.…`, three
   base64url segments at word boundaries) becomes `***`. The strict
   segment grammar is what keeps a three-label hostname from matching

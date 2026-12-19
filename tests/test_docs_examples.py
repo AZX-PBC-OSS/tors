@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import binascii
+import json
 import subprocess
 import sys
 import time
@@ -336,6 +337,63 @@ class TestApiReferenceExamples:
         assert (
             tors.scrub_log_text("x-api-key: sk-live-1", ["api_key_headers"])
             == "x-api-key: ***"
+        )
+
+    def test_scrub_log_text_repr_escaped_container_examples(self) -> None:
+        # docs/api.md's repr-escaped container and nested escape examples.
+        assert (
+            tors.scrub_log_text(
+                'Authorization: Bearer token="raw-secret"', ["auth_headers"]
+            )
+            == 'Authorization: Bearer ***"raw-secret"'
+        )
+        for rules in (["auth_headers_strict"], "all"):
+            assert (
+                tors.scrub_log_text(
+                    'Authorization: Bearer token="raw-secret"', rules
+                )
+                == "Authorization: Bearer ***"
+            )
+        assert (
+            tors.scrub_log_text(
+                '{"hdr": "Authorization: foo\\\\", "next": "safe"}', "all"
+            )
+            == '{"hdr": "Authorization: ***", "next": "safe"}'
+        )
+        assert (
+            tors.scrub_log_text('"Authorization: foo\\\\" status=200', "all")
+            == '"Authorization: ***" status=200'
+        )
+        assert (
+            tors.scrub_log_text('curl -H "Authorization: token=\\\\" https://x', "all")
+            == 'curl -H "Authorization: ***'
+        )
+        cookie = repr(
+            {
+                "payload": json.dumps(
+                    {
+                        "msg": 'hdr Cookie: sid="a", b="raw-secret"',
+                        "next": "safe",
+                    }
+                )
+            }
+        )
+        cookie_expected = repr(
+            {"payload": json.dumps({"msg": "hdr Cookie: ***", "next": "safe"})}
+        )
+        assert tors.scrub_log_text(cookie) == cookie_expected
+        assert (
+            tors.scrub_log_text(
+                '{"msg":"hdr Cookie: sid=abc\\\\","level":"INFO"}',
+                ["cookie_headers"],
+            )
+            == '{"msg":"hdr Cookie: ***","level":"INFO"}'
+        )
+        assert (
+            tors.scrub_log_text(
+                'access_token=\\\\"raw-secret\\\\"', ["oauth_tokens"]
+            )
+            == "access_token=***"
         )
 
     def test_scrub_log_text_api_key_comma_ows_list_examples(self) -> None:

@@ -125,7 +125,17 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// outer closers, and bare elements after a quoted or closer-bearing item
 /// stay readable, and owner-declined payloads fail closed to `***`),
 /// OAuth token parameters, bare JWTs and presigned-URL
-/// signatures, mask credential parameters in both spellings (URI query
+/// signatures (quote-aware frames across the auth-header, API-key, cookie,
+/// and OAuth lanes scan maximal backslash runs by escape depth: `1 mod 4` and
+/// `2 mod 8` closer runs preserve repr-escaped JSON outer quotes and sibling
+/// fields, `3 mod 4` and `6 mod 8` are inner escaped quotes, double-escaped
+/// OAuth values mask whole from their opening `\\"`, and quoted OAuth
+/// subframes in escaped outer JSON preserve `3 mod 8` delimiter quotes and the
+/// outer `1 mod 4` closer; literal `\uXXXX` escapes
+/// are never decoded, a trailing escaped backslash before safe logfmt keeps
+/// that field, and ambiguous unframed shell text after `\\"` fails closed
+/// through end of line; basic `auth_headers` keeps its single-token grammar
+/// and does not parse `#auth-param` values), mask credential parameters in both spellings (URI query
 /// string and libpq/env `=`-delimited keyword/value conninfo,
 /// case-insensitively, `[ \t]*` allowed around the `=`, quoted and unquoted
 /// values), and mask secret-token material (the `secret_impl` high-precision

@@ -517,7 +517,18 @@ def scrub_secrets_report(
 # selected span across the active lanes on overlapping matches while ensuring
 # a framed header value never hides a following bare-Bearer credential;
 # bare_bearer and bare_bearer_strict remain independent lanes and both apply
-# when selected together. The opt-in
+# when selected together.
+# Quote-aware frames across the auth-header, api_key_headers, cookie_headers,
+# and oauth_tokens lanes scan maximal backslash runs by escape depth: 1 mod 4
+# and 2 mod 8 closer runs preserve repr-escaped JSON outer quotes and sibling
+# fields, 3 mod 4 and 6 mod 8 are inner escaped quotes, double-escaped OAuth
+# parameter values mask whole from their opening \\" including nested quotes,
+# and quoted OAuth subframes in escaped outer JSON preserve 3 mod 8 delimiter
+# quotes and the outer 1 mod 4 closer. Literal \uXXXX escapes are never decoded, a trailing escaped
+# backslash before safe logfmt keeps that field, and ambiguous unframed shell
+# text after \\" fails closed through end of line. Basic auth_headers keeps
+# its single-token grammar and does not parse #auth-param values.
+# The opt-in
 # api_key_headers rule is its OWN pass, immediately after cookie_headers and
 # before oauth_tokens: it masks the six x-goog-api-key / x_goog_api_key /
 # x-api-key / x_api_key / api-key / api_key header values up to the strict

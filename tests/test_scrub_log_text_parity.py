@@ -113,9 +113,8 @@ is already the redacted form; a value holding a token AND other material
 (userinfo with a username, a multi-pair cookie) is never exempt. Both sides
 implement the one rule: the Python side filters the lane span lists
 (``_except_correlation_tokens``) and gives the regex-driven lanes a
-replacement function (``_mask_cred_value``, ``_mask_oauth_value``,
-``_mask_presigned_value``) because a substitution cannot leave a value
-unwritten.
+replacement function (``_mask_cred_value``, ``_mask_presigned_value``)
+because a substitution cannot leave a value unwritten.
 
 Why the failure mode needs this file: silent under-redaction. A port bug
 that leaves a row value or a password in the output crashes nothing and
@@ -134,9 +133,12 @@ presented as the per-PR gate: per-PR is the default selection
 
 from __future__ import annotations
 
+import ast
 import functools
 import itertools
+import json
 import pathlib
+import random
 import re
 import subprocess
 import sys
@@ -2732,6 +2734,207 @@ class TestHypothesisDifferential:
             assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
             _assert_one_round_parity(text, rules)
         assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
+
+
+# --- serializer-wrapped container sweep ----------------------------------------------
+
+_SERIALIZER_SHAPES = ("raw", "repr", "repr_solo", "raw_array", "nested")
+_SERIALIZER_PUNCTUATION = (
+    ")",
+    "]",
+    "}",
+    ">",
+    "&",
+    ";",
+    "'",
+    '"',
+    "\\",
+    "{",
+    "[",
+    ",",
+    "=",
+    ":",
+    "|",
+    " ",
+)
+_SERIALIZER_FAMILIES: tuple[tuple[str, str, object], ...] = (
+    (
+        "auth_custom",
+        "auth_headers_strict",
+        lambda inner, tail: f'Authorization: CustomScheme token="{inner}"{tail}',
+    ),
+    (
+        "auth_digest",
+        "auth_headers_strict",
+        lambda inner, tail: f'Authorization: Digest username="alice", response="{inner}"{tail}',
+    ),
+    ("api_key", "api_key_headers", lambda inner, tail: f'x-api-key: "{inner}"{tail}'),
+    ("cookie", "cookie_headers", lambda inner, tail: f'Cookie: sid="{inner}"{tail}'),
+    ("oauth", "oauth_tokens", lambda inner, tail: f'access_token="{inner}"{tail}'),
+)
+
+
+def _serialize_container(value: str, shape: str) -> str:
+    if shape == "raw":
+        return json.dumps({"hdr": value, "next": "safe"})
+    if shape == "repr":
+        return repr({"payload": json.dumps({"hdr": value, "next": "safe"})})
+    if shape == "repr_solo":
+        return repr(json.dumps({"hdr": value, "next": "safe"}))
+    if shape == "nested":
+        return json.dumps({"payload": json.dumps({"hdr": value, "next": "safe"})})
+    return json.dumps([{"hdr": value}, {"next": "safe"}])
+
+
+def _assert_serializer_sibling(
+    masked: str, shape: str, *, require_mask: bool = True
+) -> None:
+    if shape == "raw":
+        parsed = json.loads(masked)
+        assert parsed["next"] == "safe"
+        assert not require_mask or "***" in parsed["hdr"]
+    elif shape == "raw_array":
+        parsed = json.loads(masked)
+        assert parsed[1]["next"] == "safe"
+        assert not require_mask or "***" in parsed[0]["hdr"]
+    elif shape == "repr":
+        outer = ast.literal_eval(masked)
+        assert isinstance(outer, dict)
+        inner = json.loads(outer["payload"])
+        assert inner["next"] == "safe"
+        assert not require_mask or "***" in inner["hdr"]
+    elif shape == "nested":
+        outer = json.loads(masked)
+        inner = json.loads(outer["payload"])
+        assert inner["next"] == "safe"
+        assert not require_mask or "***" in inner["hdr"]
+    else:
+        inner = json.loads(ast.literal_eval(masked))
+        assert inner["next"] == "safe"
+        assert not require_mask or "***" in inner["hdr"]
+
+
+def _serializer_structured_texts() -> list[tuple[str, str, str]]:
+    cases: list[tuple[str, str, str]] = []
+    for family_name, lane, build in _SERIALIZER_FAMILIES:
+        for run in range(0, 19):
+            value = build("raw-secret" + "\\" * run, "")
+            for shape in _SERIALIZER_SHAPES:
+                cases.append((family_name, lane, _serialize_container(value, shape)))
+        for punct in _SERIALIZER_PUNCTUATION:
+            value = build("raw-secret" + punct * 2, punct)
+            for shape in _SERIALIZER_SHAPES:
+                cases.append((family_name, lane, _serialize_container(value, shape)))
+        for inner in (
+            "",
+            "\\u00e9raw-secret",
+            "\\\\u00e9raw-secret",
+            "\\\\u0022raw-secret",
+            "\\\"raw-secret",
+            "a\\\\\\\"raw-secret",
+        ):
+            value = build(inner, "")
+            for shape in _SERIALIZER_SHAPES:
+                cases.append((family_name, lane, _serialize_container(value, shape)))
+    for family_name, lane, value in (
+        (
+            "auth_custom",
+            "auth_headers_strict",
+            'Authorization: CustomScheme token="raw-secret',
+        ),
+        (
+            "auth_digest",
+            "auth_headers_strict",
+            'Authorization: Digest username="alice", response="raw-secret',
+        ),
+        ("api_key", "api_key_headers", 'x-api-key: token="raw-secret'),
+        ("cookie", "cookie_headers", 'Cookie: sid="raw-secret'),
+        ("oauth", "oauth_tokens", 'access_token="raw-secret'),
+    ):
+        for shape in _SERIALIZER_SHAPES:
+            cases.append((family_name, lane, _serialize_container(value, shape)))
+    return cases
+
+
+def _serializer_random_texts(seed: int = 1907, count: int = 96) -> list[tuple[str, str, str]]:
+    rng = random.Random(seed)
+    alphabet = _SERIALIZER_PUNCTUATION + ("a", "b", "x", "1")
+    cases: list[tuple[str, str, str]] = []
+    for _ in range(count):
+        family_name, lane, build = _SERIALIZER_FAMILIES[rng.randrange(len(_SERIALIZER_FAMILIES))]
+        body = "".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 7)))
+        run = rng.randrange(0, 19)
+        inner = "raw-secret" + body + "\\" * run
+        tail = "".join(rng.choice(_SERIALIZER_PUNCTUATION) for _ in range(rng.randrange(0, 3)))
+        shape = _SERIALIZER_SHAPES[rng.randrange(len(_SERIALIZER_SHAPES))]
+        cases.append((family_name, lane, _serialize_container(build(inner, tail), shape)))
+    return cases
+
+
+class TestSerializerWrappedContainers:
+    def test_structured_serializer_sweep_keeps_frames_and_siblings(self) -> None:
+        executed = 0
+        for family_name, lane, text in _serializer_structured_texts():
+            got = tors.scrub_log_text(text, LOG_RULES_ALL)
+            want = reference_scrub_log_text(text, LOG_RULES_ALL)
+            assert got == want, (
+                f"family={family_name} lane={lane} len={len(text)} "
+                f"text={_preview_text(text)!r}"
+            )
+            assert "raw-secret" not in got, (
+                f"lane={lane} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+            )
+            assert tors.scrub_log_text(got, LOG_RULES_ALL) == got
+            _assert_serializer_sibling(
+                got, _shape_of(text), require_mask="raw-secret" in text
+            )
+            _assert_one_round_parity(text, [lane])
+            executed += 1
+        assert executed > 0
+
+    def test_deep_sibling_key_lookup_stays_bounded_and_preserves_siblings(
+        self,
+    ) -> None:
+        payload = {"hdr": "Authorization: CustomScheme raw-secret\\"}
+        for index in range(1200):
+            payload[f"k{index}"] = "v\\"
+        payload["next"] = "safe"
+        text = repr({"payload": json.dumps(payload)})
+        got = tors.scrub_log_text(text, LOG_RULES_ALL)
+        assert got == reference_scrub_log_text(text, LOG_RULES_ALL)
+        assert "raw-secret" not in got
+        assert tors.scrub_log_text(got, LOG_RULES_ALL) == got
+        parsed = json.loads(ast.literal_eval(got)["payload"])
+        assert parsed["next"] == "safe"
+        assert parsed["hdr"] == "Authorization: ***"
+
+    def test_seeded_random_serializer_sweep_is_stable_and_sibling_preserving(
+        self,
+    ) -> None:
+        for _, lane, text in _serializer_random_texts():
+            got = tors.scrub_log_text(text, LOG_RULES_ALL)
+            want = reference_scrub_log_text(text, LOG_RULES_ALL)
+            assert got == want, (
+                f"lane={lane} len={len(text)} text={_preview_text(text)!r}"
+            )
+            assert "raw-secret" not in got, (
+                f"lane={lane} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+            )
+            assert tors.scrub_log_text(got, LOG_RULES_ALL) == got
+            _assert_serializer_sibling(got, _shape_of(text))
+            _assert_one_round_parity(text, [lane])
+
+
+def _shape_of(text: str) -> str:
+    if text.startswith("["):
+        return "raw_array"
+    if text.startswith("{'payload':"):
+        return "repr"
+    if text.startswith("'{"):
+        return "repr_solo"
+    if text.startswith('{"payload":'):
+        return "nested"
+    return "raw"
 
 
 # --- the exhaustive sweep: the param-rule alphabet ------------------------------------

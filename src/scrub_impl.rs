@@ -174,7 +174,25 @@
 //!   valid PEM private-key headers by clamping a bare value at the first
 //!   anchor-introducing separator, so a composed pass never overwrites the
 //!   anchor and strands its trailing credential. An already-redacted `***`
-//!   glued to an anchor stays a one-round fixed point.
+//!   glued to an anchor stays a one-round fixed point. Basic `auth_headers`
+//!   keeps its single-token value grammar and does not parse `#auth-param`
+//!   values, so standalone it masks
+//!   `Authorization: Bearer token="raw-secret"` to
+//!   `Authorization: Bearer ***"raw-secret"`; compose `auth_headers_strict`
+//!   or `auth_headers_extended` for parameter-list credential framing.
+//!   Across the auth-header, API-key, cookie, and OAuth lanes, quote-aware
+//!   frames scan maximal backslash runs by escape depth: a plain unescaped
+//!   outer quote closes an enclosing JSON or Python-repr string so repr-escaped
+//!   inner quotes (`\\"`) stay content or defer to a later outer quote, and a
+//!   real JSON string ending in a literal escaped backslash closes at the true
+//!   outer quote with sibling fields intact. Nested escaped frames use the
+//!   `1 mod 4` / `3 mod 4` and `2 mod 8` / `6 mod 8` closer and inner-quote
+//!   tables, literal `\uXXXX` escapes are never decoded into delimiters,
+//!   double-escaped OAuth parameter values mask whole including their nested
+//!   quotes, and escaped-wrapper OAuth subframes preserve their `3 mod 8`
+//!   delimiter quotes and outer `1 mod 4` closer. Trailing escaped
+//!   backslashes before safe logfmt keep that field, and ambiguous unframed
+//!   shell text after `\\"` fails closed through the end of the line.
 //! * `bare_bearer` (opt-in): a token-shaped bare `Bearer` credential span
 //!   masks to `Bearer ***`, covering the short and digit-free credentials
 //!   `auth_headers`' conservative bare-scheme guard deliberately spares
@@ -3547,6 +3565,9 @@ enum AuthValueFrame {
     /// Value opened by an escaped `\"` or `\'` after the separator (the
     /// repr-escaped JSON spelling).
     EscapedQuoted(u8),
+    /// Value opened by a double-escaped `\\"` or `\\'` after the separator
+    /// (a credential inside a repr-escaped JSON string).
+    DoubleEscapedQuoted(u8),
     /// Whole header wrapped in `'` or `"` (`curl -H 'Authorization: ...'`).
     WrapperQuoted(u8),
     /// Bare header value, bounded by its line or record (`query_field` is true
@@ -3560,15 +3581,17 @@ fn auth_frame_quote(frame: AuthValueFrame) -> Option<u8> {
     match frame {
         AuthValueFrame::Quoted(quote)
         | AuthValueFrame::EscapedQuoted(quote)
+        | AuthValueFrame::DoubleEscapedQuoted(quote)
         | AuthValueFrame::WrapperQuoted(quote) => Some(quote),
         AuthValueFrame::Bare { .. } => None,
     }
 }
 
-/// The byte length of a frame's closer marker: two for an escaped `\"`/`\'`,
-/// one for a plain `"`/`'`.
+/// The byte length of a frame's closer marker: three for a double-escaped
+/// `\\"`/`\\'`, two for an escaped `\"`/`\'`, one for a plain `"`/`'`.
 fn auth_frame_closer_len(frame: AuthValueFrame) -> usize {
     match frame {
+        AuthValueFrame::DoubleEscapedQuoted(_) => 3,
         AuthValueFrame::EscapedQuoted(_) => 2,
         AuthValueFrame::Quoted(_)
         | AuthValueFrame::WrapperQuoted(_)
@@ -3590,64 +3613,436 @@ enum AuthQuoteCloser {
     MalformedAt(usize),
 }
 
+/// How a quote at the end of an even backslash run is interpreted inside a
+/// plain-quote outer container or a nested escaped frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlainQuoteDecision {
+    /// The quote closes the container or frame.
+    Close,
+    /// The quote may be a safe closer only if no later plain quote appears.
+    DeferSafe,
+    /// The quote is credential content.
+    Content,
+}
+
+/// Whether `pos` opens a plain nonempty logfmt `name=value` field.
+fn is_non_anchor_logfmt_field_at(text: &str, pos: usize) -> bool {
+    is_strict_nonempty_eq_field_at(text, pos)
+}
+
+/// Whether `key_pos` opens a quoted sibling key whose value closes cleanly.
+fn is_complete_following_quoted_key_at_quote_frame(
+    text: &str,
+    key_pos: usize,
+    query_field: bool,
+    following_key_plain_only: bool,
+    memo: &mut QuoteCloserMemo,
+) -> bool {
+    let bytes = text.as_bytes();
+    let Some((frame, len)) = quote_frame_at(bytes, key_pos) else {
+        return false;
+    };
+    if following_key_plain_only && !matches!(frame, QuoteFrame::Plain(_)) {
+        return false;
+    }
+    if memo.in_following_key_lookahead {
+        return following_quoted_key_value_start(bytes, key_pos + len).is_some();
+    }
+    is_complete_following_quoted_key(
+        text,
+        key_pos + len,
+        query_field,
+        Some(memo),
+        PreservedAnchors::ALL,
+    )
+}
+
+/// Classify the suffix of a quote that follows an even backslash run.
+///
+/// The decision separates a true outer container closer from a quote that is
+/// inner credential content and from one that is safe only if no later plain
+/// quote closes the container.
+fn classify_even_quote_suffix(
+    text: &str,
+    quote_pos: usize,
+    quote: u8,
+    query_field: bool,
+    memo: &mut QuoteCloserMemo,
+) -> PlainQuoteDecision {
+    classify_even_quote_suffix_with_following_key(text, quote_pos, quote, query_field, false, memo)
+}
+
+/// Variant for a double-escaped OAuth value, whose real outer JSON sibling
+/// keys are plain quotes; escaped sibling-shaped text remains credential content.
+fn classify_even_quote_suffix_with_following_key(
+    text: &str,
+    quote_pos: usize,
+    quote: u8,
+    query_field: bool,
+    following_key_plain_only: bool,
+    memo: &mut QuoteCloserMemo,
+) -> PlainQuoteDecision {
+    let bytes = text.as_bytes();
+    let after = quote_pos + 1;
+    let Some(&b) = bytes.get(after) else {
+        return PlainQuoteDecision::Close;
+    };
+    if matches!(b, b'\r' | b'\n') {
+        return PlainQuoteDecision::Close;
+    }
+    match b {
+        b',' => {
+            let nxt = skip_hspace(bytes, after + 1);
+            if is_complete_following_quoted_key_at_quote_frame(
+                text,
+                nxt,
+                query_field,
+                following_key_plain_only,
+                memo,
+            ) {
+                return PlainQuoteDecision::Close;
+            }
+            if matches!(bytes.get(nxt), None | Some(b'\r' | b'\n'))
+                || is_non_anchor_logfmt_field_at(text, nxt)
+            {
+                PlainQuoteDecision::DeferSafe
+            } else {
+                PlainQuoteDecision::Content
+            }
+        }
+        b'}' | b']' | b')' => {
+            let mut k = after;
+            while matches!(bytes.get(k), Some(b'}' | b']' | b')')) {
+                k += 1;
+            }
+            let nxt = skip_hspace(bytes, k);
+            if matches!(bytes.get(nxt), None | Some(b'\r' | b'\n')) {
+                return PlainQuoteDecision::Close;
+            }
+            let other_quote = if quote == b'"' { b'\'' } else { b'"' };
+            if bytes.get(nxt) == Some(&other_quote)
+                && matches!(
+                    bytes.get(nxt + 1),
+                    None | Some(b'\r' | b'\n' | b'}' | b']' | b')' | b',' | b' ' | b'\t')
+                )
+            {
+                return PlainQuoteDecision::Close;
+            }
+            if bytes.get(nxt) == Some(&b',') {
+                let nxt2 = skip_hspace(bytes, nxt + 1);
+                if is_complete_following_quoted_key_at_quote_frame(
+                    text,
+                    nxt2,
+                    query_field,
+                    following_key_plain_only,
+                    memo,
+                ) {
+                    return PlainQuoteDecision::Close;
+                }
+                if bytes.get(nxt2) == Some(&b'{')
+                    && is_complete_following_quoted_key_at_quote_frame(
+                        text,
+                        skip_hspace(bytes, nxt2 + 1),
+                        query_field,
+                        following_key_plain_only,
+                        memo,
+                    )
+                {
+                    return PlainQuoteDecision::Close;
+                }
+            }
+            if is_non_anchor_logfmt_field_at(text, nxt) {
+                PlainQuoteDecision::DeferSafe
+            } else {
+                PlainQuoteDecision::Content
+            }
+        }
+        b'>' | b';' => {
+            let nxt = skip_hspace(bytes, after + 1);
+            if matches!(bytes.get(nxt), None | Some(b'\r' | b'\n'))
+                || is_non_anchor_logfmt_field_at(text, nxt)
+            {
+                PlainQuoteDecision::DeferSafe
+            } else {
+                PlainQuoteDecision::Content
+            }
+        }
+        b'&' => {
+            if query_field {
+                PlainQuoteDecision::Close
+            } else if matches!(bytes.get(after + 1), None | Some(b'\r' | b'\n'))
+                || is_non_anchor_logfmt_field_at(text, after + 1)
+            {
+                PlainQuoteDecision::DeferSafe
+            } else {
+                PlainQuoteDecision::Content
+            }
+        }
+        b' ' | b'\t' => {
+            let nxt = skip_hspace(bytes, after);
+            if matches!(bytes.get(nxt), None | Some(b'\r' | b'\n'))
+                || is_non_anchor_logfmt_field_at(text, nxt)
+            {
+                PlainQuoteDecision::DeferSafe
+            } else {
+                PlainQuoteDecision::Content
+            }
+        }
+        _ => PlainQuoteDecision::Content,
+    }
+}
+
+/// Whether the plain quote at `quote_pos` closes an outer JSON string whose
+/// remaining tail is a closing bracket run or a complete sibling key.
+fn is_json_outer_quote_closer(text: &str, quote_pos: usize, memo: &mut QuoteCloserMemo) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&quote) = bytes.get(quote_pos) else {
+        return false;
+    };
+    if !matches!(quote, b'"' | b'\'') {
+        return false;
+    }
+    let after = quote_pos + 1;
+    match bytes.get(after) {
+        Some(b',') => {
+            let nxt = skip_hspace(bytes, after + 1);
+            is_complete_following_quoted_key_at_quote_frame(text, nxt, false, false, memo)
+        }
+        Some(b'}' | b']' | b')') => {
+            let mut k = after;
+            while matches!(bytes.get(k), Some(b'}' | b']' | b')')) {
+                k += 1;
+            }
+            let nxt = skip_hspace(bytes, k);
+            if matches!(bytes.get(nxt), None | Some(b'\r' | b'\n')) {
+                return true;
+            }
+            let other_quote = if quote == b'"' { b'\'' } else { b'"' };
+            if bytes.get(nxt) == Some(&other_quote)
+                && matches!(
+                    bytes.get(nxt + 1),
+                    None | Some(b'\r' | b'\n' | b'}' | b']' | b')' | b',' | b' ' | b'\t')
+                )
+            {
+                return true;
+            }
+            if bytes.get(nxt) == Some(&b',') {
+                let nxt2 = skip_hspace(bytes, nxt + 1);
+                if is_complete_following_quoted_key_at_quote_frame(text, nxt2, false, false, memo) {
+                    return true;
+                }
+                if bytes.get(nxt2) == Some(&b'{')
+                    && is_complete_following_quoted_key_at_quote_frame(
+                        text,
+                        skip_hspace(bytes, nxt2 + 1),
+                        false,
+                        false,
+                        memo,
+                    )
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Single forward pass for a plain-quote header container: returns the true
+/// outer quote closer without backtracking, carrying only a deferred safe
+/// closer candidate. Backslash escapes and ``\uXXXX`` spellings stay content;
+/// a plain unescaped matching quote always closes, superseding any deferred
+/// candidate. An even backslash run before a quote is classified by
+/// [`classify_even_quote_suffix`], which keeps repr-escaped JSON inner quotes
+/// inside the container while closing at a real outer JSON quote or safe
+/// trailing boundary.
+fn scan_header_container_closer(
+    text: &str,
+    start: usize,
+    quote: u8,
+    query_field: bool,
+    quote_closer_memo: &mut QuoteCloserMemo,
+) -> AuthQuoteCloser {
+    let bytes = text.as_bytes();
+    let limit = bytes.len();
+    let mut i = start;
+    let mut deferred_safe: Option<usize> = None;
+    while i < limit {
+        let b = bytes[i];
+        if matches!(b, b'\r' | b'\n') {
+            return deferred_safe
+                .map_or(AuthQuoteCloser::UnclosedAtEol(i), AuthQuoteCloser::Closed);
+        }
+        if b == quote {
+            return AuthQuoteCloser::Closed(i);
+        }
+        if b == b'\\' {
+            let run_start = i;
+            while i < limit && bytes[i] == b'\\' {
+                i += 1;
+            }
+            let slashes = i - run_start;
+            if i >= limit || bytes[i] != quote {
+                continue;
+            }
+            let quote_pos = i;
+            if slashes % 2 == 1 {
+                i = quote_pos + 1;
+                continue;
+            }
+            match classify_even_quote_suffix(text, quote_pos, quote, query_field, quote_closer_memo)
+            {
+                PlainQuoteDecision::Close => {
+                    return AuthQuoteCloser::Closed(quote_pos);
+                }
+                PlainQuoteDecision::DeferSafe => {
+                    deferred_safe = Some(quote_pos);
+                    i = quote_pos + 1;
+                    continue;
+                }
+                PlainQuoteDecision::Content => {
+                    i = quote_pos + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    deferred_safe.map_or(
+        AuthQuoteCloser::UnclosedAtEol(limit),
+        AuthQuoteCloser::Closed,
+    )
+}
+
 /// Scan forward from `start` for a quoted frame's closer without performing an
 /// eager line-end scan on malformed escaped quotes.
 ///
-/// The escaped frame's closer is a quote reached through exactly one backslash.
-/// Any other backslash run decodes (one streaming unescape level) to content:
-/// `\"` closes the frame while an inner `\\\"` stays inside the value, which
-/// is what keeps a repr-escaped JSON credential whose own content carries an
-/// escaped quote from being cut short. A literal quote is malformed in this
-/// frame and terminates immediately as [`AuthQuoteCloser::MalformedAt`].
-fn scan_auth_quote_closer(text: &str, start: usize, frame: AuthValueFrame) -> AuthQuoteCloser {
+/// Plain and wrapper frames use [`scan_header_container_closer`]. Nested
+/// escaped frames count maximal backslash runs and interpret the run by
+/// modular depth: `1 mod 4` is an escaped frame closer, `3 mod 4` an inner
+/// escaped quote, and `2 mod 8` / `6 mod 8` the double-escaped closer and
+/// inner quote. Noncanonical even runs consult the suffix classifier so a real
+/// outer JSON quote still closes cleanly; a plain quote is malformed in a
+/// nested frame and is returned as [`AuthQuoteCloser::MalformedAt`].
+fn scan_auth_quote_closer(
+    text: &str,
+    start: usize,
+    frame: AuthValueFrame,
+    query_field: bool,
+    memo: &mut QuoteCloserMemo,
+) -> AuthQuoteCloser {
     let bytes = text.as_bytes();
     let limit = bytes.len();
     let Some(quote) = auth_frame_quote(frame) else {
         return AuthQuoteCloser::UnclosedAtEol(limit);
     };
-    let escaped = frame == AuthValueFrame::EscapedQuoted(quote);
-    let mut i = start;
-    while i < limit {
-        if matches!(bytes[i], b'\r' | b'\n') {
-            return AuthQuoteCloser::UnclosedAtEol(i);
+    match frame {
+        AuthValueFrame::Quoted(_) | AuthValueFrame::WrapperQuoted(_) => {
+            scan_header_container_closer(text, start, quote, query_field, memo)
         }
-        if !escaped {
-            if bytes[i] == b'\\' && i + 1 < limit && !matches!(bytes[i + 1], b'\r' | b'\n') {
-                i += 2; // an escape pair is value content, never a closer
-                continue;
+        AuthValueFrame::DoubleEscapedQuoted(_) => {
+            let mut i = start;
+            while i < limit {
+                if matches!(bytes[i], b'\r' | b'\n') {
+                    return AuthQuoteCloser::UnclosedAtEol(i);
+                }
+                if bytes[i] == quote {
+                    return AuthQuoteCloser::MalformedAt(i);
+                }
+                if bytes[i] != b'\\' {
+                    i += 1;
+                    continue;
+                }
+                let run_start = i;
+                while i < limit && bytes[i] == b'\\' {
+                    i += 1;
+                }
+                let slashes = i - run_start;
+                if i >= limit || bytes[i] != quote {
+                    continue;
+                }
+                let quote_pos = i;
+                let rem = slashes % 8;
+                if rem == 2 {
+                    return AuthQuoteCloser::Closed(quote_pos - 2);
+                }
+                if rem == 6 {
+                    i = quote_pos + 1;
+                    continue;
+                }
+                if slashes.is_multiple_of(2)
+                    && classify_even_quote_suffix(text, quote_pos, quote, query_field, memo)
+                        == PlainQuoteDecision::Close
+                {
+                    return AuthQuoteCloser::MalformedAt(quote_pos);
+                }
+                i = quote_pos + 1;
             }
-            if bytes[i] == quote {
-                return AuthQuoteCloser::Closed(i);
+            AuthQuoteCloser::UnclosedAtEol(limit)
+        }
+        AuthValueFrame::EscapedQuoted(_) => {
+            let mut i = start;
+            while i < limit {
+                if matches!(bytes[i], b'\r' | b'\n') {
+                    return AuthQuoteCloser::UnclosedAtEol(i);
+                }
+                if bytes[i] == quote {
+                    return AuthQuoteCloser::MalformedAt(i);
+                }
+                if bytes[i] != b'\\' {
+                    i += 1;
+                    continue;
+                }
+                let run_start = i;
+                while i < limit && bytes[i] == b'\\' {
+                    i += 1;
+                }
+                let slashes = i - run_start;
+                if i >= limit || bytes[i] != quote {
+                    continue;
+                }
+                let quote_pos = i;
+                match slashes % 4 {
+                    1 => {
+                        if slashes == 1
+                            || classify_even_quote_suffix(text, quote_pos, quote, query_field, memo)
+                                != PlainQuoteDecision::Content
+                        {
+                            return AuthQuoteCloser::Closed(quote_pos - 1);
+                        }
+                        i = quote_pos + 1;
+                    }
+                    3 => {
+                        i = quote_pos + 1;
+                    }
+                    _ => {
+                        if classify_even_quote_suffix(text, quote_pos, quote, query_field, memo)
+                            == PlainQuoteDecision::Close
+                        {
+                            return AuthQuoteCloser::MalformedAt(quote_pos);
+                        }
+                        i = quote_pos + 1;
+                    }
+                }
             }
-            i += 1;
-            continue;
+            AuthQuoteCloser::UnclosedAtEol(limit)
         }
-        if bytes[i] != b'\\' {
-            if bytes[i] == quote {
-                return AuthQuoteCloser::MalformedAt(i);
-            }
-            i += 1;
-            continue;
-        }
-        let run_start = i;
-        while i < limit && bytes[i] == b'\\' {
-            i += 1;
-        }
-        if i < limit && bytes[i] == quote {
-            if i - run_start == 1 {
-                return AuthQuoteCloser::Closed(run_start);
-            }
-            i += 1; // `\\\"` and longer runs: an inner escaped quote
-        }
+        AuthValueFrame::Bare { .. } => AuthQuoteCloser::UnclosedAtEol(limit),
     }
-    AuthQuoteCloser::UnclosedAtEol(limit)
 }
 
 /// Closer byte offset for a quoted frame when it closes cleanly on the current
 /// line, or `None` when unclosed or malformed (returning immediately on a
 /// malformed unescaped quote without scanning to EOL).
-fn find_auth_quote_closer(text: &str, start: usize, frame: AuthValueFrame) -> Option<usize> {
-    match scan_auth_quote_closer(text, start, frame) {
+fn find_auth_quote_closer(
+    text: &str,
+    start: usize,
+    frame: AuthValueFrame,
+    query_field: bool,
+    memo: &mut QuoteCloserMemo,
+) -> Option<usize> {
+    match scan_auth_quote_closer(text, start, frame, query_field, memo) {
         AuthQuoteCloser::Closed(pos) => Some(pos),
         AuthQuoteCloser::UnclosedAtEol(_) | AuthQuoteCloser::MalformedAt(_) => None,
     }
@@ -3657,15 +4052,19 @@ fn find_auth_quote_closer(text: &str, start: usize, frame: AuthValueFrame) -> Op
 /// four quote-frame shapes (`Plain('"')`, `Plain('\'')`, `Escaped('"')`,
 /// `Escaped('\'')`).
 ///
-/// Each slot caches `(stop_pos, closer)` from the most recent forward scan of
-/// that frame kind on the current line. Callers query positions immediately
-/// after an opening quote preceded by `:` or horizontal whitespace (never a
-/// backslash), so any query before `stop_pos` shares the exact same outcome
-/// without rescanning and every byte of the line is scanned at most once per
-/// frame kind.
+/// Each slot caches `(query_field, stop_pos, closer)` from the most recent
+/// forward scan of that frame kind on the current line. Callers query positions
+/// immediately after an opening quote preceded by `:` or horizontal whitespace
+/// (never a backslash), so any query before `stop_pos` shares the exact same
+/// outcome without rescanning and every byte of the line is scanned at most
+/// once per frame kind.
 #[derive(Default)]
 struct QuoteCloserMemo {
-    slots: [(usize, Option<usize>); 4],
+    slots: [(bool, usize, Option<usize>); 4],
+    /// True while validating the value of a following sibling key, so the
+    /// nested scan treats comma-plus-key suffixes as key presence rather than
+    /// recursing into another full key-value validation.
+    in_following_key_lookahead: bool,
 }
 
 impl QuoteCloserMemo {
@@ -3677,25 +4076,32 @@ impl QuoteCloserMemo {
             AuthValueFrame::EscapedQuoted(b'\'') => Some(3),
             AuthValueFrame::Quoted(_)
             | AuthValueFrame::EscapedQuoted(_)
+            | AuthValueFrame::DoubleEscapedQuoted(_)
             | AuthValueFrame::WrapperQuoted(_)
             | AuthValueFrame::Bare { .. } => None,
         }
     }
 
-    fn find(&mut self, text: &str, start: usize, frame: AuthValueFrame) -> Option<usize> {
+    fn find(
+        &mut self,
+        text: &str,
+        start: usize,
+        frame: AuthValueFrame,
+        query_field: bool,
+    ) -> Option<usize> {
         let Some(slot) = Self::slot_index(frame) else {
-            return find_auth_quote_closer(text, start, frame);
+            return find_auth_quote_closer(text, start, frame, query_field, self);
         };
-        let (scanned_to, cached) = self.slots[slot];
-        if start < scanned_to {
+        let (cached_query_field, scanned_to, cached) = self.slots[slot];
+        if cached_query_field == query_field && start < scanned_to {
             return cached;
         }
-        let (stop, closer) = match scan_auth_quote_closer(text, start, frame) {
+        let (stop, closer) = match scan_auth_quote_closer(text, start, frame, query_field, self) {
             AuthQuoteCloser::Closed(pos) => (pos, Some(pos)),
             AuthQuoteCloser::UnclosedAtEol(eol) => (eol, None),
             AuthQuoteCloser::MalformedAt(pos) => (pos, None),
         };
-        self.slots[slot] = (stop, closer);
+        self.slots[slot] = (query_field, stop, closer);
         closer
     }
 }
@@ -3703,8 +4109,14 @@ impl QuoteCloserMemo {
 /// Where a quoted value frame starting just past its opening marker closes:
 /// `(closer_position, true)`, or `(line_or_record_end, false)` when the closer
 /// never arrives (the fail-closed answer every caller masks or truncates at).
-fn auth_quote_closer(text: &str, start: usize, frame: AuthValueFrame) -> (usize, bool) {
-    match scan_auth_quote_closer(text, start, frame) {
+fn auth_quote_closer(
+    text: &str,
+    start: usize,
+    frame: AuthValueFrame,
+    query_field: bool,
+    memo: &mut QuoteCloserMemo,
+) -> (usize, bool) {
+    match scan_auth_quote_closer(text, start, frame, query_field, memo) {
         AuthQuoteCloser::Closed(pos) => (pos, true),
         AuthQuoteCloser::UnclosedAtEol(eol) => (eol, false),
         AuthQuoteCloser::MalformedAt(i) => {
@@ -3722,15 +4134,30 @@ fn auth_quote_closer(text: &str, start: usize, frame: AuthValueFrame) -> (usize,
 /// [`AuthValueFrame::Bare`] has no closer and never reaches this walk; its
 /// callers bound themselves with the line and the token classes, so a
 /// rejected candidate costs its own bytes rather than a scan of the line.
-fn auth_quoted_value_end(text: &str, start: usize, frame: AuthValueFrame) -> usize {
-    auth_quote_closer(text, start, frame).0
+fn auth_quoted_value_end(
+    text: &str,
+    start: usize,
+    frame: AuthValueFrame,
+    query_field: bool,
+    memo: &mut QuoteCloserMemo,
+) -> usize {
+    match frame {
+        AuthValueFrame::Quoted(quote) | AuthValueFrame::WrapperQuoted(quote) => {
+            match scan_header_container_closer(text, start, quote, query_field, memo) {
+                AuthQuoteCloser::Closed(pos)
+                | AuthQuoteCloser::UnclosedAtEol(pos)
+                | AuthQuoteCloser::MalformedAt(pos) => pos,
+            }
+        }
+        _ => auth_quote_closer(text, start, frame, query_field, memo).0,
+    }
 }
 
 /// Whether a quoted value frame closes immediately at `pos`: at EOF, a real
-/// newline, a plain quote for `Quoted`/`WrapperQuoted`, or a single-backslash
-/// escaped quote for `EscapedQuoted`. Used by the opaque branch to check in
-/// O(1) that its token fills the entire frame without scanning ahead on
-/// rejected candidates.
+/// newline, a plain quote for `Quoted`/`WrapperQuoted`, a single-backslash
+/// escaped quote for `EscapedQuoted`, or a double-escaped quote for
+/// `DoubleEscapedQuoted`. Used by the opaque branch to check in O(1) that its
+/// token fills the entire frame without scanning ahead on rejected candidates.
 fn auth_frame_closes_at(bytes: &[u8], pos: usize, frame: AuthValueFrame) -> bool {
     if pos >= bytes.len() || matches!(bytes[pos], b'\r' | b'\n') {
         return true;
@@ -3739,6 +4166,11 @@ fn auth_frame_closes_at(bytes: &[u8], pos: usize, frame: AuthValueFrame) -> bool
         AuthValueFrame::Quoted(quote) | AuthValueFrame::WrapperQuoted(quote) => bytes[pos] == quote,
         AuthValueFrame::EscapedQuoted(quote) => {
             bytes[pos] == b'\\' && bytes.get(pos + 1) == Some(&quote)
+        }
+        AuthValueFrame::DoubleEscapedQuoted(quote) => {
+            bytes[pos] == b'\\'
+                && bytes.get(pos + 1) == Some(&b'\\')
+                && bytes.get(pos + 2) == Some(&quote)
         }
         AuthValueFrame::Bare { .. } => false,
     }
@@ -3781,19 +4213,33 @@ fn auth_bare_fail_closed_end(text: &str, from: usize, stop_at_amp: bool) -> usiz
     let bytes = text.as_bytes();
     let limit = bytes.len();
     let mut i = from;
+    let mut memo = QuoteCloserMemo::default();
     while i < limit {
+        if let Some((frame, open_len)) = auth_param_quote_frame(bytes, i)
+            && (stop_at_amp || matches!(frame, AuthValueFrame::DoubleEscapedQuoted(_)))
+        {
+            match scan_auth_quote_closer(text, i + open_len, frame, stop_at_amp, &mut memo) {
+                AuthQuoteCloser::Closed(closer) => {
+                    i = closer + auth_frame_closer_len(frame);
+                    continue;
+                }
+                AuthQuoteCloser::MalformedAt(pos)
+                    if matches!(frame, AuthValueFrame::DoubleEscapedQuoted(_))
+                        && is_json_outer_quote_closer(text, pos, &mut memo) =>
+                {
+                    return pos;
+                }
+                AuthQuoteCloser::MalformedAt(pos) => {
+                    return memchr2_iter(b'\r', b'\n', &bytes[pos..])
+                        .next()
+                        .map_or(limit, |offset| pos + offset);
+                }
+                AuthQuoteCloser::UnclosedAtEol(eol) => return eol,
+            }
+        }
         match bytes[i] {
             b'\r' | b'\n' => return i,
             b'&' if stop_at_amp => return i,
-            _ if stop_at_amp && auth_param_quote_frame(bytes, i).is_some() => {
-                if let Some((frame, open_len)) = auth_param_quote_frame(bytes, i) {
-                    let (closer, closed) = auth_quote_closer(text, i + open_len, frame);
-                    if !closed {
-                        return closer;
-                    }
-                    i = closer + auth_frame_closer_len(frame);
-                }
-            }
             b'\\' => match bytes.get(i + 1) {
                 Some(b'n' | b'r') => return i,
                 Some(b'\\') => i += 2,
@@ -3864,17 +4310,25 @@ fn classify_auth_param_start(text: &str, mut i: usize) -> AuthParamStart {
 }
 
 /// The value frame a `#auth-param` value opens with at `i`, and the byte
-/// length of that opening marker: a literal quote (`Quoted`) or an escaped
-/// quote (`EscapedQuoted`), or `None` for an unquoted token value. Shared by
+/// length of that opening marker: a literal quote (`Quoted`), an escaped
+/// quote (`EscapedQuoted`), or a double-escaped quote
+/// (`DoubleEscapedQuoted`), or `None` for an unquoted token value. Shared by
 /// [`classify_auth_param_start`] and [`auth_param_list_end`] so the detector
 /// and the parser agree on the shape.
 fn auth_param_quote_frame(bytes: &[u8], i: usize) -> Option<(AuthValueFrame, usize)> {
     match bytes.get(i) {
         Some(&quote @ (b'"' | b'\'')) => Some((AuthValueFrame::Quoted(quote), 1)),
-        Some(b'\\') => match bytes.get(i + 1) {
-            Some(&quote @ (b'"' | b'\'')) => Some((AuthValueFrame::EscapedQuoted(quote), 2)),
-            _ => None,
-        },
+        Some(b'\\') => {
+            if let Some(&b'\\') = bytes.get(i + 1)
+                && let Some(&quote @ (b'"' | b'\'')) = bytes.get(i + 2)
+            {
+                return Some((AuthValueFrame::DoubleEscapedQuoted(quote), 3));
+            }
+            match bytes.get(i + 1) {
+                Some(&quote @ (b'"' | b'\'')) => Some((AuthValueFrame::EscapedQuoted(quote), 2)),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -3899,6 +4353,7 @@ fn auth_param_list_end_detailed(
     text: &str,
     from: usize,
     stop_at_amp: bool,
+    memo: &mut QuoteCloserMemo,
     mut separators: Option<&mut Vec<(usize, usize)>>,
 ) -> (usize, bool) {
     let bytes = text.as_bytes();
@@ -3953,13 +4408,28 @@ fn auth_param_list_end_detailed(
         match auth_param_quote_frame(bytes, i) {
             Some((frame, open_len)) => {
                 saw_comma_or_quote = true;
-                let (closer, closed) = auth_quote_closer(text, i + open_len, frame);
-                if !closed {
-                    return (closer, true); // unclosed value: fail closed at the line end
-                }
-                i = closer + auth_frame_closer_len(frame);
-                if !is_auth_param_quoted_tail_boundary(text, i) {
-                    return (auth_bare_fail_closed_end(text, i, stop_at_amp), true);
+                match scan_auth_quote_closer(text, i + open_len, frame, stop_at_amp, memo) {
+                    AuthQuoteCloser::Closed(closer) => {
+                        i = closer + auth_frame_closer_len(frame);
+                        if !is_auth_param_quoted_tail_boundary(text, i) {
+                            return (auth_bare_fail_closed_end(text, i, stop_at_amp), true);
+                        }
+                    }
+                    AuthQuoteCloser::MalformedAt(pos)
+                        if matches!(frame, AuthValueFrame::DoubleEscapedQuoted(_))
+                            && is_json_outer_quote_closer(text, pos, memo) =>
+                    {
+                        return (pos, true);
+                    }
+                    AuthQuoteCloser::MalformedAt(pos) => {
+                        let eol = memchr2_iter(b'\r', b'\n', &bytes[pos..])
+                            .next()
+                            .map_or(limit, |offset| pos + offset);
+                        return (eol, true);
+                    }
+                    AuthQuoteCloser::UnclosedAtEol(eol) => {
+                        return (eol, true); // unclosed value: fail closed at the line end
+                    }
                 }
             }
             None => {
@@ -3994,8 +4464,13 @@ fn auth_param_list_end_detailed(
 }
 
 /// The end of the comma-separated `#auth-param` list starting at `from`.
-fn auth_param_list_end(text: &str, from: usize, stop_at_amp: bool) -> usize {
-    auth_param_list_end_detailed(text, from, stop_at_amp, None).0
+fn auth_param_list_end(
+    text: &str,
+    from: usize,
+    stop_at_amp: bool,
+    memo: &mut QuoteCloserMemo,
+) -> usize {
+    auth_param_list_end_detailed(text, from, stop_at_amp, memo, None).0
 }
 
 /// Whether a scheme-less token is credential-shaped: it must carry an ASCII
@@ -4048,8 +4523,10 @@ fn auth_extended_value(
     text: &str,
     value_start: usize,
     frame: AuthValueFrame,
+    query_field: bool,
     _separators: Option<&mut Vec<(usize, usize)>>,
     anchors: PreservedAnchors,
+    memo: &mut QuoteCloserMemo,
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     // The closed-table scheme plus horizontal whitespace is the cheapest
@@ -4059,7 +4536,9 @@ fn auth_extended_value(
             text,
             scheme_end,
             frame,
+            query_field,
             KnownSchemeBareMode::SingleToken(anchors),
+            memo,
         );
     }
     // The opaque branch judges the token run and its credential tells, then
@@ -4086,6 +4565,7 @@ fn auth_extended_value(
         }
         AuthValueFrame::Quoted(_)
         | AuthValueFrame::EscapedQuoted(_)
+        | AuthValueFrame::DoubleEscapedQuoted(_)
         | AuthValueFrame::WrapperQuoted(_) => {
             let whole = auth_frame_closes_at(bytes, skip_hspace(bytes, end), frame);
             (token, whole)
@@ -4130,7 +4610,9 @@ fn known_scheme_credential(
     text: &str,
     scheme_end: usize,
     frame: AuthValueFrame,
+    delimiter_query_field: bool,
     bare_mode: KnownSchemeBareMode,
+    memo: &mut QuoteCloserMemo,
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let start = skip_hspace(bytes, scheme_end);
@@ -4148,9 +4630,10 @@ fn known_scheme_credential(
             // while a malformed first parameter fails closed to the bare
             // line/record end rather than masking only `name=` and exposing
             // the remaining credential material.
-            AuthParamStart::Valid => {
-                checked_auth_span(text, (start, auth_param_list_end(text, start, query_field)))
-            }
+            AuthParamStart::Valid => checked_auth_span(
+                text,
+                (start, auth_param_list_end(text, start, query_field, memo)),
+            ),
             AuthParamStart::Malformed(pos) => checked_auth_span(
                 text,
                 (start, auth_bare_fail_closed_end(text, pos, query_field)),
@@ -4162,14 +4645,15 @@ fn known_scheme_credential(
                     checked_auth_span(text, (start, end))
                 }
                 KnownSchemeBareMode::Strict(anchors) => {
-                    strict_known_scheme_bare_value(text, start, query_field, anchors)
+                    strict_known_scheme_bare_value(text, start, query_field, anchors, memo)
                 }
             },
         },
         AuthValueFrame::Quoted(_)
         | AuthValueFrame::EscapedQuoted(_)
+        | AuthValueFrame::DoubleEscapedQuoted(_)
         | AuthValueFrame::WrapperQuoted(_) => {
-            let frame_end = auth_quoted_value_end(text, start, frame);
+            let frame_end = auth_quoted_value_end(text, start, frame, delimiter_query_field, memo);
             if start >= frame_end {
                 return None;
             }
@@ -4197,6 +4681,7 @@ fn strict_known_scheme_bare_value(
     start: usize,
     query_field: bool,
     anchors: PreservedAnchors,
+    memo: &mut QuoteCloserMemo,
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut cur = skip_python_non_eol_space(text, start);
@@ -4238,7 +4723,7 @@ fn strict_known_scheme_bare_value(
             AuthParamStart::Valid => {
                 return checked_auth_span(
                     text,
-                    (start, auth_param_list_end(text, next, query_field)),
+                    (start, auth_param_list_end(text, next, query_field, memo)),
                 );
             }
             AuthParamStart::Malformed(pos) => {
@@ -4258,9 +4743,23 @@ fn strict_known_scheme_bare_value(
             AuthValueFrame::Quoted(quote),
             query_field,
             anchors,
+            memo,
         );
     }
     if bytes.get(cur) == Some(&b'\\') {
+        if bytes.get(cur + 1) == Some(&b'\\')
+            && let Some(&quote @ (b'"' | b'\'')) = bytes.get(cur + 2)
+        {
+            return strict_known_scheme_quoted(
+                text,
+                start,
+                cur + 3,
+                AuthValueFrame::DoubleEscapedQuoted(quote),
+                query_field,
+                anchors,
+                memo,
+            );
+        }
         return match bytes.get(cur + 1) {
             Some(&quote @ (b'"' | b'\'')) => strict_known_scheme_quoted(
                 text,
@@ -4269,6 +4768,7 @@ fn strict_known_scheme_bare_value(
                 AuthValueFrame::EscapedQuoted(quote),
                 query_field,
                 anchors,
+                memo,
             ),
             None | Some(b'n' | b'r') => None,
             Some(_) => checked_auth_span(
@@ -4472,14 +4972,26 @@ fn strict_known_scheme_quoted(
     frame: AuthValueFrame,
     query_field: bool,
     anchors: PreservedAnchors,
+    memo: &mut QuoteCloserMemo,
 ) -> Option<(usize, usize)> {
     if is_strict_known_scheme_quote_empty(text, value, frame, query_field, anchors) {
         return None;
     }
-    let closed_end = find_auth_quote_closer(text, value, frame)
-        .map(|closer| closer + auth_frame_closer_len(frame));
+    let double_frame = matches!(frame, AuthValueFrame::DoubleEscapedQuoted(_));
+    let nested_frame = double_frame || matches!(frame, AuthValueFrame::EscapedQuoted(_));
+    let outcome = scan_auth_quote_closer(text, value, frame, query_field, memo);
+    let closed_end = match outcome {
+        AuthQuoteCloser::Closed(closer) => Some(closer + auth_frame_closer_len(frame)),
+        AuthQuoteCloser::MalformedAt(pos)
+            if double_frame && is_json_outer_quote_closer(text, pos, memo) =>
+        {
+            return checked_auth_span(text, (start, pos));
+        }
+        _ => None,
+    };
     if let Some(closer_end) = closed_end
-        && is_strict_known_scheme_quoted_tail_boundary(text, closer_end, query_field, anchors)
+        && (is_strict_known_scheme_quoted_tail_boundary(text, closer_end, query_field, anchors)
+            || (nested_frame && is_json_outer_quote_closer(text, closer_end, memo)))
     {
         return checked_auth_span(text, (start, closer_end));
     }
@@ -4587,8 +5099,19 @@ fn is_complete_following_quoted_key(
         QuoteFrame::Escaped(quote) => AuthValueFrame::EscapedQuoted(quote),
     };
     let closer = match memo {
-        Some(m) => m.find(text, value + open_len, frame),
-        None => find_auth_quote_closer(text, value + open_len, frame),
+        Some(m) => {
+            m.in_following_key_lookahead = true;
+            let closer = m.find(text, value + open_len, frame, query_field);
+            m.in_following_key_lookahead = false;
+            closer
+        }
+        None => {
+            let mut local = QuoteCloserMemo {
+                in_following_key_lookahead: true,
+                ..QuoteCloserMemo::default()
+            };
+            find_auth_quote_closer(text, value + open_len, frame, query_field, &mut local)
+        }
     };
     let Some(closer) = closer else {
         return false;
@@ -4687,21 +5210,26 @@ fn is_strict_known_scheme_quote_empty(
     };
     let bytes = text.as_bytes();
     let escaped = matches!(frame, AuthValueFrame::EscapedQuoted(_));
-    let desynced = escaped && bytes.get(value) == Some(&quote);
-    let escaped_empty =
-        escaped && bytes.get(value) == Some(&b'\\') && bytes.get(value + 1) == Some(&quote);
-    if escaped_empty || (!escaped && bytes.get(value) == Some(&quote)) {
-        return is_strict_known_scheme_quoted_tail_boundary(
-            text,
-            value + auth_frame_closer_len(frame),
-            query_field,
-            anchors,
-        );
+    let double_escaped = matches!(frame, AuthValueFrame::DoubleEscapedQuoted(_));
+    let desynced = (escaped || double_escaped) && bytes.get(value) == Some(&quote);
+    let nested_empty =
+        (escaped && bytes.get(value) == Some(&b'\\') && bytes.get(value + 1) == Some(&quote))
+            || (double_escaped
+                && bytes.get(value) == Some(&b'\\')
+                && bytes.get(value + 1) == Some(&b'\\')
+                && bytes.get(value + 2) == Some(&quote));
+    let mut empty_memo = QuoteCloserMemo::default();
+    if nested_empty || (!escaped && !double_escaped && bytes.get(value) == Some(&quote)) {
+        let end = value + auth_frame_closer_len(frame);
+        return is_strict_known_scheme_quoted_tail_boundary(text, end, query_field, anchors)
+            || ((escaped || double_escaped)
+                && is_json_outer_quote_closer(text, end, &mut empty_memo));
     }
     if desynced {
         return false;
     }
-    if let Some(closer) = find_auth_quote_closer(text, value, frame) {
+    let closer = find_auth_quote_closer(text, value, frame, query_field, &mut empty_memo);
+    if let Some(closer) = closer {
         // The quote can open a following key in an outer flattened record only
         // when everything before it is record punctuation or whitespace.
         // Credential content before the same shape is a desynchronized value.
@@ -4768,6 +5296,16 @@ fn is_empty_outer_frame_at(
             anchors,
         ),
         Some(b'\\') => match bytes.get(pos + 1) {
+            Some(b'\\') => match bytes.get(pos + 2) {
+                Some(&quote @ (b'"' | b'\'')) => is_strict_known_scheme_quote_empty(
+                    text,
+                    pos + 3,
+                    AuthValueFrame::DoubleEscapedQuoted(quote),
+                    query_field,
+                    anchors,
+                ),
+                _ => false,
+            },
             Some(&quote @ (b'"' | b'\'')) => is_strict_known_scheme_quote_empty(
                 text,
                 pos + 2,
@@ -4888,15 +5426,26 @@ fn opaque_auth_token(bytes: &[u8], value_start: usize) -> Option<(usize, usize)>
 fn auth_bare_query_value_end(text: &str, start: usize, end: usize) -> usize {
     let bytes = text.as_bytes();
     let mut i = start;
+    let mut memo = QuoteCloserMemo::default();
     while i < end {
         if bytes[i] == b'&' {
             return i;
         }
         if let Some((frame, open_len)) = auth_param_quote_frame(bytes, i) {
-            let Some(closer) = find_auth_quote_closer(text, i + open_len, frame) else {
-                return end;
-            };
-            i = (closer + auth_frame_closer_len(frame)).min(end);
+            match scan_auth_quote_closer(text, i + open_len, frame, true, &mut memo) {
+                AuthQuoteCloser::Closed(closer) => {
+                    i = (closer + auth_frame_closer_len(frame)).min(end);
+                }
+                AuthQuoteCloser::MalformedAt(pos)
+                    if matches!(frame, AuthValueFrame::DoubleEscapedQuoted(_))
+                        && is_json_outer_quote_closer(text, pos, &mut memo) =>
+                {
+                    return pos.min(end);
+                }
+                AuthQuoteCloser::MalformedAt(_) | AuthQuoteCloser::UnclosedAtEol(_) => {
+                    return end;
+                }
+            }
         } else {
             i += text[i..].chars().next().map_or(1, char::len_utf8);
         }
@@ -4912,8 +5461,16 @@ fn mask_auth_headers_extended_edits(text: &str, anchors: PreservedAnchors) -> Ve
     mask_header_lane_edits(
         text,
         &AUTH_HEADER_NAMES,
-        |text, value_start, frame, separators| {
-            auth_extended_value(text, value_start, frame, separators, anchors)
+        |text, value_start, frame, query_field, separators, memo| {
+            auth_extended_value(
+                text,
+                value_start,
+                frame,
+                query_field,
+                separators,
+                anchors,
+                memo,
+            )
         },
         None,
         None,
@@ -4945,6 +5502,13 @@ fn auth_value_frame_at(
                 QuoteFrame::Escaped(quote) => AuthValueFrame::EscapedQuoted(quote),
             };
             (frame, after, true)
+        }
+        Some((QuoteFrame::Escaped(quote), _)) if matches!(wrapper, Some(QuoteFrame::Plain(w)) if w == quote) =>
+        {
+            // A plain-quoted wrapper is an enclosing JSON string; an escaped
+            // quote right after the separator is credential content, not a
+            // new frame. Let the wrapper container scanner own the value.
+            (AuthValueFrame::WrapperQuoted(quote), after, false)
         }
         Some((QuoteFrame::Plain(quote), len)) => {
             (AuthValueFrame::Quoted(quote), after + len, false)
@@ -4983,13 +5547,16 @@ fn mask_header_lane_edits(
         &str,
         usize,
         AuthValueFrame,
+        bool,
         Option<&mut Vec<(usize, usize)>>,
+        &mut QuoteCloserMemo,
     ) -> Option<(usize, usize)>,
     mut bare_lists: Option<&mut BareListSpans>,
     mut strict_frames: Option<&mut Vec<(usize, usize)>>,
 ) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut quote_memo = QuoteCloserMemo::default();
     let mut cursor = 0usize;
     for delimiter in memchr2_iter(b':', b'=', bytes) {
         if delimiter < cursor {
@@ -5006,6 +5573,7 @@ fn mask_header_lane_edits(
         }
         let (frame, value_start, empty_wrapper_closer) =
             auth_value_frame_at(text, name_start, delimiter, key_had_closing_quote);
+        let query_field = bytes[delimiter] == b'=';
         let sep_start = bare_lists
             .as_ref()
             .map_or(0, |lists| lists.separators.len());
@@ -5014,7 +5582,15 @@ fn mask_header_lane_edits(
         } else {
             None
         };
-        let accepted = value_at(text, value_start, frame, separators).and_then(|(start, end)| {
+        let accepted = value_at(
+            text,
+            value_start,
+            frame,
+            query_field,
+            separators,
+            &mut quote_memo,
+        )
+        .and_then(|(start, end)| {
             // A `=`-delimited bare credential is one field of a flattened
             // `key=value` dump, where an unquoted `&` opens the next field
             // (while `&` inside a quoted `#auth-param` stays inside the
@@ -5097,8 +5673,16 @@ fn mask_auth_headers_strict_edits_with(
     mask_header_lane_edits(
         text,
         &AUTH_HEADER_NAMES,
-        |text, value_start, frame, separators| {
-            strict_auth_value(text, value_start, frame, separators, anchors)
+        |text, value_start, frame, query_field, separators, memo| {
+            strict_auth_value(
+                text,
+                value_start,
+                frame,
+                query_field,
+                separators,
+                anchors,
+                memo,
+            )
         },
         bare_lists,
         strict_frames,
@@ -5148,8 +5732,10 @@ fn strict_auth_value(
     text: &str,
     value_start: usize,
     frame: AuthValueFrame,
+    delimiter_query_field: bool,
     separators: Option<&mut Vec<(usize, usize)>>,
     anchors: PreservedAnchors,
+    memo: &mut QuoteCloserMemo,
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     if let Some(scheme_end) = leading_known_scheme_end(text, value_start) {
@@ -5157,7 +5743,9 @@ fn strict_auth_value(
             text,
             scheme_end,
             frame,
+            delimiter_query_field,
             KnownSchemeBareMode::Strict(anchors),
+            memo,
         );
     }
     if let AuthValueFrame::Bare { query_field } = frame
@@ -5184,8 +5772,13 @@ fn strict_auth_value(
                     );
                 }
                 AuthParamStart::Valid => {
-                    let (end, saw_comma_or_quote) =
-                        auth_param_list_end_detailed(text, credential_start, query_field, None);
+                    let (end, saw_comma_or_quote) = auth_param_list_end_detailed(
+                        text,
+                        credential_start,
+                        query_field,
+                        memo,
+                        None,
+                    );
                     // A parameter list, or any non-anchor parameter, is the
                     // unknown scheme's own credential. A lone anchored
                     // parameter (`Authorization=Bearer secret`) is the next
@@ -5204,7 +5797,15 @@ fn strict_auth_value(
                         );
                         return checked_auth_span(text, (value_start, end));
                     }
-                    return strict_opaque_value(text, value_start, frame, separators, anchors);
+                    return strict_opaque_value(
+                        text,
+                        value_start,
+                        frame,
+                        delimiter_query_field,
+                        separators,
+                        anchors,
+                        memo,
+                    );
                 }
                 AuthParamStart::NotParam => {}
             }
@@ -5222,7 +5823,15 @@ fn strict_auth_value(
         );
         return checked_auth_span(text, (value_start, end));
     }
-    strict_opaque_value(text, value_start, frame, separators, anchors)
+    strict_opaque_value(
+        text,
+        value_start,
+        frame,
+        delimiter_query_field,
+        separators,
+        anchors,
+        memo,
+    )
 }
 
 /// The strict value span of a header value no scheme vouches for.
@@ -5240,8 +5849,10 @@ fn strict_opaque_value(
     text: &str,
     value_start: usize,
     frame: AuthValueFrame,
+    delimiter_query_field: bool,
     separators: Option<&mut Vec<(usize, usize)>>,
     anchors: PreservedAnchors,
+    memo: &mut QuoteCloserMemo,
 ) -> Option<(usize, usize)> {
     match frame {
         AuthValueFrame::Bare { query_field } => {
@@ -5249,11 +5860,12 @@ fn strict_opaque_value(
         }
         AuthValueFrame::Quoted(_)
         | AuthValueFrame::EscapedQuoted(_)
+        | AuthValueFrame::DoubleEscapedQuoted(_)
         | AuthValueFrame::WrapperQuoted(_) => {
             if is_pem_private_key_header_at(text.as_bytes(), value_start) {
                 return None;
             }
-            let end = auth_quoted_value_end(text, value_start, frame);
+            let end = auth_quoted_value_end(text, value_start, frame, delimiter_query_field, memo);
             if text[value_start..end].chars().all(is_python_space) {
                 return None;
             }
@@ -5293,8 +5905,16 @@ fn mask_api_key_headers_edits(text: &str, anchors: PreservedAnchors) -> Vec<(usi
     mask_header_lane_edits(
         text,
         &API_KEY_HEADER_NAMES,
-        |text, value_start, frame, separators| {
-            strict_opaque_value(text, value_start, frame, separators, anchors)
+        |text, value_start, frame, query_field, separators, memo| {
+            strict_opaque_value(
+                text,
+                value_start,
+                frame,
+                query_field,
+                separators,
+                anchors,
+                memo,
+            )
         },
         None,
         None,
@@ -5311,8 +5931,16 @@ fn mask_api_key_headers_edits_with_bare_lists(
     mask_header_lane_edits(
         text,
         &API_KEY_HEADER_NAMES,
-        |text, value_start, frame, separators| {
-            strict_opaque_value(text, value_start, frame, separators, anchors)
+        |text, value_start, frame, query_field, separators, memo| {
+            strict_opaque_value(
+                text,
+                value_start,
+                frame,
+                query_field,
+                separators,
+                anchors,
+                memo,
+            )
         },
         Some(bare_lists),
         None,
@@ -5601,8 +6229,15 @@ fn strict_bare_content_end_with_mode(
             // scan, and a following field still survives. An unclosed quote
             // resumes after the opening quote and fails closed to the record
             // end.
-            let scan_from = find_auth_quote_closer(text, start + 1, AuthValueFrame::Quoted(quote))
-                .map_or(start + 1, |closer| closer + 1);
+            let mut memo = QuoteCloserMemo::default();
+            let scan_from = find_auth_quote_closer(
+                text,
+                start + 1,
+                AuthValueFrame::Quoted(quote),
+                query_field,
+                &mut memo,
+            )
+            .map_or(start + 1, |closer| closer + 1);
             strict_value_end_scan(text, scan_from, comma_mode, query_field, None, anchors)
         }
         Some(b'&') => {
@@ -5853,6 +6488,7 @@ fn strict_value_end_scan(
                                                     text,
                                                     next,
                                                     query_field,
+                                                    &mut quote_memo,
                                                     separators.as_deref_mut(),
                                                 )
                                                 .0;
@@ -6180,9 +6816,24 @@ fn is_cookie_header_anchor_at(text: &str, colon: usize) -> bool {
 /// quotes.
 fn oauth_value_frame_after(bytes: &[u8], delim: usize) -> (OAuthValueFrame, usize) {
     let value = skip_hspace(bytes, delim + 1);
+    if bytes.get(value) == Some(&b'\\')
+        && bytes.get(value + 1) == Some(&b'\\')
+        && bytes.get(value + 2) == Some(&b'\\')
+        && let Some(&quote @ (b'"' | b'\'')) = bytes.get(value + 3)
+    {
+        return (OAuthValueFrame::EscapedWrapperQuoted(quote), value + 4);
+    }
+    if bytes.get(value) == Some(&b'\\')
+        && bytes.get(value + 1) == Some(&b'\\')
+        && let Some(&quote @ (b'"' | b'\'')) = bytes.get(value + 2)
+    {
+        return (OAuthValueFrame::DoubleEscapedQuoted(quote), value);
+    }
     match quote_frame_at(bytes, value) {
-        Some((QuoteFrame::Plain(_), len)) => (OAuthValueFrame::Quoted, value + len),
-        Some((QuoteFrame::Escaped(_), len)) => (OAuthValueFrame::EscapedQuoted, value + len),
+        Some((QuoteFrame::Plain(quote), len)) => (OAuthValueFrame::Quoted(quote), value + len),
+        Some((QuoteFrame::Escaped(quote), len)) => {
+            (OAuthValueFrame::EscapedQuoted(quote), value + len)
+        }
         None => (OAuthValueFrame::Unquoted, value),
     }
 }
@@ -6197,7 +6848,7 @@ fn is_oauth_anchor_at(text: &str, delim: usize) -> bool {
         None => false,
         Some('\\') => match text[i + 1..].chars().next() {
             Some('"' | '\'') if matches!(frame, OAuthValueFrame::Unquoted) => false,
-            Some('"' | '\'') if matches!(frame, OAuthValueFrame::EscapedQuoted) => {
+            Some('"' | '\'') if matches!(frame, OAuthValueFrame::EscapedQuoted(_)) => {
                 !escaped_quote_is_closing(text, i + 2)
                     && !matches!(text[i + 2..].chars().next(), Some('}' | ']' | ')'))
             }
@@ -7024,52 +7675,130 @@ enum CookieValueFrame {
 /// newline, while consuming backslash escapes as value content so `\"` inside
 /// JSON strings does not terminate early), and fails closed to EOL/EOF when
 /// unclosed or without a structural closer.
-fn cookie_value_end(text: &str, start: usize, frame: CookieValueFrame) -> usize {
+fn cookie_value_end(
+    text: &str,
+    start: usize,
+    frame: CookieValueFrame,
+    quote_closer_memo: &mut QuoteCloserMemo,
+) -> usize {
     let bytes = text.as_bytes();
-    let mut i = start;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\r' || b == b'\n' {
-            break;
-        }
-        match frame {
-            CookieValueFrame::Quoted(quote) | CookieValueFrame::WrapperQuoted(quote)
-                if b == quote =>
-            {
-                break;
+    let limit = bytes.len();
+    match frame {
+        CookieValueFrame::Quoted(quote) | CookieValueFrame::WrapperQuoted(quote) => {
+            match scan_header_container_closer(text, start, quote, false, quote_closer_memo) {
+                AuthQuoteCloser::Closed(pos)
+                | AuthQuoteCloser::UnclosedAtEol(pos)
+                | AuthQuoteCloser::MalformedAt(pos) => pos,
             }
-            CookieValueFrame::Bare if matches!(b, b'"' | b'\'') => {
-                let k = skip_hspace(bytes, i + 1);
-                if matches!(bytes.get(k), Some(b',' | b'}' | b']' | b'\r' | b'\n')) {
-                    break;
-                }
-                i = k;
-                continue;
-            }
-            _ => {}
         }
-        if b == b'\\' {
-            match bytes.get(i + 1) {
-                Some(&next) if matches!(frame, CookieValueFrame::EscapedQuoted(q) if next == q) => {
-                    break;
+        CookieValueFrame::Bare => {
+            let mut i = start;
+            let mut deferred_safe: Option<usize> = None;
+            while i < limit {
+                let b = bytes[i];
+                if b == b'\r' || b == b'\n' {
+                    return deferred_safe.unwrap_or(i);
                 }
-                Some(b'n' | b'r') if !matches!(frame, CookieValueFrame::Quoted(_)) => {
-                    break;
-                }
-                Some(&next) if next != b'\r' && next != b'\n' => {
-                    let ch_len = text[i + 1..].chars().next().map_or(1, char::len_utf8);
-                    i += 1 + ch_len;
+                if b == b'\\' {
+                    let run_start = i;
+                    while i < limit && bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    let slashes = i - run_start;
+                    if i >= limit {
+                        return deferred_safe.unwrap_or(limit);
+                    }
+                    let next = bytes[i];
+                    if matches!(next, b'n' | b'r') {
+                        if slashes % 2 == 1 {
+                            return deferred_safe.unwrap_or(i - 1);
+                        }
+                        continue;
+                    }
+                    if matches!(next, b'"' | b'\'') {
+                        if slashes % 2 == 1 {
+                            i += 1;
+                            continue;
+                        }
+                        match classify_even_quote_suffix(text, i, next, false, quote_closer_memo) {
+                            PlainQuoteDecision::Close => return i,
+                            PlainQuoteDecision::DeferSafe => {
+                                deferred_safe = Some(i);
+                                i += 1;
+                                continue;
+                            }
+                            PlainQuoteDecision::Content => {
+                                i += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    if slashes % 2 == 1 {
+                        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
                     continue;
                 }
-                _ => {
-                    i += 1;
+                if matches!(b, b'"' | b'\'') {
+                    let k = skip_hspace(bytes, i + 1);
+                    if matches!(bytes.get(k), Some(b',' | b'}' | b']' | b'\r' | b'\n')) {
+                        return i;
+                    }
+                    i = k;
                     continue;
                 }
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
             }
+            deferred_safe.unwrap_or(i)
         }
-        i += 1;
+        CookieValueFrame::EscapedQuoted(quote) => {
+            let mut i = start;
+            while i < limit {
+                let b = bytes[i];
+                if b == b'\r' || b == b'\n' {
+                    break;
+                }
+                if b == b'\\' {
+                    let run_start = i;
+                    while i < limit && bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    let slashes = i - run_start;
+                    if i >= limit {
+                        break;
+                    }
+                    let next = bytes[i];
+                    if next == quote {
+                        if slashes == 1 {
+                            return run_start;
+                        }
+                        if slashes >= 5
+                            && slashes % 4 == 1
+                            && classify_even_quote_suffix(text, i, quote, false, quote_closer_memo)
+                                != PlainQuoteDecision::Content
+                        {
+                            return i - 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(next, b'n' | b'r') {
+                        if slashes % 2 == 1 {
+                            return i - 1;
+                        }
+                        continue;
+                    }
+                    if slashes % 2 == 1 {
+                        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                    continue;
+                }
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            i
+        }
     }
-    i
 }
 
 /// Mask HTTP `Cookie` and `Set-Cookie` header values whole while preserving
@@ -7081,6 +7810,7 @@ fn cookie_value_end(text: &str, start: usize, frame: CookieValueFrame) -> usize 
 fn mask_cookie_headers_edits(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut quote_memo = QuoteCloserMemo::default();
     let mut cursor = 0usize;
     for colon in memchr_iter(b':', bytes) {
         if colon < cursor {
@@ -7096,7 +7826,18 @@ fn mask_cookie_headers_edits(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
         let after_colon = skip_hspace(bytes, colon + 1);
+        let wrapper = if !key_had_closing_quote
+            && let Some((quote_frame, len)) = quote_frame_before(bytes, name_start, 0)
+            && (name_start == len || !is_ascii_word_byte(bytes[name_start - len - 1]))
+        {
+            Some(quote_frame)
+        } else {
+            None
+        };
         let (frame, value_start) = match quote_frame_at(bytes, after_colon) {
+            Some((QuoteFrame::Escaped(quote), _)) if matches!(wrapper, Some(QuoteFrame::Plain(w)) if w == quote) => {
+                (CookieValueFrame::WrapperQuoted(quote), after_colon)
+            }
             Some((QuoteFrame::Plain(quote), len)) => {
                 (CookieValueFrame::Quoted(quote), after_colon + len)
             }
@@ -7104,16 +7845,10 @@ fn mask_cookie_headers_edits(text: &str) -> Vec<(usize, usize)> {
                 (CookieValueFrame::EscapedQuoted(quote), after_colon + len)
             }
             None => {
-                let frame = if !key_had_closing_quote
-                    && let Some((quote_frame, len)) = quote_frame_before(bytes, name_start, 0)
-                    && (name_start == len || !is_ascii_word_byte(bytes[name_start - len - 1]))
-                {
-                    match quote_frame {
-                        QuoteFrame::Plain(quote) => CookieValueFrame::WrapperQuoted(quote),
-                        QuoteFrame::Escaped(quote) => CookieValueFrame::EscapedQuoted(quote),
-                    }
-                } else {
-                    CookieValueFrame::Bare
+                let frame = match wrapper {
+                    Some(QuoteFrame::Plain(quote)) => CookieValueFrame::WrapperQuoted(quote),
+                    Some(QuoteFrame::Escaped(quote)) => CookieValueFrame::EscapedQuoted(quote),
+                    None => CookieValueFrame::Bare,
                 };
                 (frame, after_colon)
             }
@@ -7122,7 +7857,7 @@ fn mask_cookie_headers_edits(text: &str) -> Vec<(usize, usize)> {
         let Some(eq) = cookie_name_eq_at(bytes, value_start) else {
             continue;
         };
-        let value_end = cookie_value_end(text, eq + 1, frame);
+        let value_end = cookie_value_end(text, eq + 1, frame, &mut quote_memo);
         edits.push((value_start, value_end));
         cursor = value_end;
     }
@@ -7153,8 +7888,10 @@ const OAUTH_KEY_NAMES: [&str; 10] = [
 #[derive(Clone, Copy)]
 enum OAuthValueFrame {
     Unquoted,
-    Quoted,
-    EscapedQuoted,
+    Quoted(u8),
+    EscapedQuoted(u8),
+    DoubleEscapedQuoted(u8),
+    EscapedWrapperQuoted(u8),
 }
 
 /// Whether the escaped quote immediately before `after` unambiguously
@@ -7178,43 +7915,548 @@ fn escaped_quote_is_closing(text: &str, after: usize) -> bool {
 /// A quote followed by a structural closer is a saved closing candidate: a
 /// later quote-bearing escape proves the earlier one was content, while a
 /// delimiter or the end confirms the latest candidate as the closing frame.
-/// Consuming `\\` pairwise is what lets a value ending in an escaped
-/// backslash (`"secret\\"`) still close at the quote that follows it.
-fn oauth_value_span(text: &str, i: usize, frame: OAuthValueFrame) -> Option<(usize, usize)> {
-    let start = i;
-    let mut end = i;
-    let mut structural_close = None;
-    while let Some(c) = text[end..].chars().next() {
-        if c == '\\' {
-            match text[end + 1..].chars().next() {
-                Some('"' | '\'') if matches!(frame, OAuthValueFrame::Unquoted) => break,
-                Some('"' | '\'') if matches!(frame, OAuthValueFrame::EscapedQuoted) => {
-                    // Any later quote escape proves that a saved candidate was
-                    // content. If this quote is structural too, it becomes the
-                    // new candidate; if it closes unambiguously, it is the end.
-                    structural_close = None;
-                    if escaped_quote_is_closing(text, end + 2) {
+/// Maximal backslash runs distinguish escaped quotes from literal backslashes,
+/// so a value ending in an escaped backslash (`"secret\\"`) still closes at
+/// the quote that follows it.
+fn oauth_value_span(
+    text: &str,
+    i: usize,
+    frame: OAuthValueFrame,
+    query_field: bool,
+    double_frame_enclosed: bool,
+    quote_closer_memo: &mut QuoteCloserMemo,
+) -> Option<(usize, usize)> {
+    match frame {
+        OAuthValueFrame::Unquoted => {
+            oauth_value_span_unquoted(text, i, query_field, quote_closer_memo)
+        }
+        OAuthValueFrame::Quoted(quote) => {
+            oauth_value_span_quoted(text, i, quote, query_field, quote_closer_memo)
+        }
+        OAuthValueFrame::EscapedQuoted(quote) => {
+            oauth_value_span_escaped(text, i, quote, query_field, quote_closer_memo)
+        }
+        OAuthValueFrame::DoubleEscapedQuoted(quote) => oauth_value_span_double_escaped(
+            text,
+            i,
+            quote,
+            double_frame_enclosed,
+            quote_closer_memo,
+        ),
+        OAuthValueFrame::EscapedWrapperQuoted(quote) => {
+            oauth_value_span_escaped_wrapper(text, i, quote, quote_closer_memo)
+        }
+    }
+}
+
+/// Classify an outer escaped quote immediately after an OAuth subframe quote.
+/// The outer run is `1 mod 4`; deeper runs are credential content instead.
+fn escaped_wrapper_outer_quote_decision(
+    text: &str,
+    subframe_quote_pos: usize,
+    quote: u8,
+    memo: &mut QuoteCloserMemo,
+) -> Option<PlainQuoteDecision> {
+    let bytes = text.as_bytes();
+    let run_start = subframe_quote_pos + 1;
+    if bytes.get(run_start) != Some(&b'\\') {
+        return None;
+    }
+    let mut outer_quote = run_start;
+    while bytes.get(outer_quote) == Some(&b'\\') {
+        outer_quote += 1;
+    }
+    if bytes.get(outer_quote) != Some(&quote) || (outer_quote - run_start) % 4 != 1 {
+        return None;
+    }
+    Some(classify_even_quote_suffix(
+        text,
+        outer_quote,
+        quote,
+        false,
+        memo,
+    ))
+}
+
+/// The interior span of an OAuth quoted subframe inside an escaped outer
+/// container (`3 mod 8` delimiters, preserving the delimiter backslashes and
+/// outer `1 mod 4` closer).
+fn oauth_value_span_escaped_wrapper(
+    text: &str,
+    start: usize,
+    quote: u8,
+    memo: &mut QuoteCloserMemo,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let limit = bytes.len();
+    let mut end = start;
+    let mut deferred_safe: Option<usize> = None;
+    let mut escaped_quote_content = false;
+    while end < limit {
+        let b = bytes[end];
+        if matches!(b, b'\r' | b'\n') {
+            break;
+        }
+        if deferred_safe.is_some() && matches!(b, b' ' | b'\t' | b',' | b';' | b'&') {
+            let next = if matches!(b, b' ' | b'\t') {
+                skip_hspace(bytes, end)
+            } else {
+                skip_hspace(bytes, end + 1)
+            };
+            if matches!(bytes.get(next), None | Some(b'\r' | b'\n')) {
+                return deferred_safe.map(|end| (start, end));
+            }
+            if is_non_anchor_logfmt_field_at(text, next) {
+                end = next;
+                continue;
+            }
+            deferred_safe = None;
+            escaped_quote_content = true;
+            continue;
+        }
+        if b == b'\\' {
+            let run_start = end;
+            while end < limit && bytes[end] == b'\\' {
+                end += 1;
+            }
+            let slashes = end - run_start;
+            if end >= limit {
+                end = if slashes % 2 == 1 { limit - 1 } else { limit };
+                break;
+            }
+            let next = bytes[end];
+            if next == quote {
+                let rem = slashes % 8;
+                if rem == 3 {
+                    let decision = escaped_wrapper_outer_quote_decision(text, end, quote, memo)
+                        .unwrap_or_else(|| {
+                            classify_even_quote_suffix(text, end, quote, false, memo)
+                        });
+                    match decision {
+                        PlainQuoteDecision::Close => {
+                            return (end - 3 > start).then_some((start, end - 3));
+                        }
+                        PlainQuoteDecision::DeferSafe => {
+                            deferred_safe = Some(end - 3);
+                            escaped_quote_content = false;
+                        }
+                        PlainQuoteDecision::Content => {
+                            deferred_safe = None;
+                            escaped_quote_content = true;
+                        }
+                    }
+                    end += 1;
+                    continue;
+                }
+                if slashes % 4 == 1 {
+                    let decision = classify_even_quote_suffix(text, end, quote, false, memo);
+                    if decision != PlainQuoteDecision::Content {
+                        if let Some(end) = deferred_safe {
+                            return (end > start).then_some((start, end));
+                        }
+                        end = run_start;
                         break;
                     }
-                    if matches!(text[end + 2..].chars().next(), Some('}' | ']' | ')')) {
-                        structural_close = Some(end);
-                    }
-                    end += 2;
-                    continue;
                 }
-                Some(escaped) => {
-                    end += 1 + escaped.len_utf8();
-                    continue;
-                }
-                None => break,
+                deferred_safe = None;
+                escaped_quote_content = true;
+                end += 1;
+                continue;
             }
+            if slashes % 2 == 1 {
+                let c = text[end..].chars().next().unwrap();
+                end += c.len_utf8();
+                continue;
+            }
+            continue;
         }
+        if b == quote {
+            deferred_safe = None;
+            break;
+        }
+        let c = text[end..].chars().next().unwrap();
+        if !escaped_quote_content && !is_oauth_value_byte(c) {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    let final_end = deferred_safe.unwrap_or(end);
+    (final_end > start).then_some((start, final_end))
+}
+
+fn oauth_value_span_unquoted(
+    text: &str,
+    start: usize,
+    query_field: bool,
+    memo: &mut QuoteCloserMemo,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let limit = bytes.len();
+    let mut end = start;
+    let mut deferred_safe: Option<usize> = None;
+    while end < limit {
+        let b = bytes[end];
+        if matches!(b, b'\r' | b'\n') {
+            break;
+        }
+        if b == b'\\' {
+            let run_start = end;
+            while end < limit && bytes[end] == b'\\' {
+                end += 1;
+            }
+            let slashes = end - run_start;
+            if end >= limit {
+                end = if slashes % 2 == 1 { limit - 1 } else { limit };
+                break;
+            }
+            let next = bytes[end];
+            if matches!(next, b'"' | b'\'') {
+                if slashes % 2 == 1 {
+                    end -= 1;
+                    break;
+                }
+                match classify_even_quote_suffix(text, end, next, query_field, memo) {
+                    PlainQuoteDecision::Close => {
+                        deferred_safe = None;
+                        break;
+                    }
+                    PlainQuoteDecision::DeferSafe => {
+                        deferred_safe = Some(end);
+                        end += 1;
+                        continue;
+                    }
+                    PlainQuoteDecision::Content => {
+                        end += 1;
+                        continue;
+                    }
+                }
+            }
+            if slashes % 2 == 1 {
+                let c = text[end..].chars().next().unwrap();
+                if matches!(c, '\r' | '\n') {
+                    end -= 1;
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            continue;
+        }
+        let c = text[end..].chars().next().unwrap();
         if !is_oauth_value_byte(c) {
             break;
         }
         end += c.len_utf8();
     }
-    end = structural_close.unwrap_or(end);
+    let final_end = deferred_safe.unwrap_or(end);
+    (final_end > start).then_some((start, final_end))
+}
+
+fn oauth_value_span_quoted(
+    text: &str,
+    start: usize,
+    quote: u8,
+    query_field: bool,
+    memo: &mut QuoteCloserMemo,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let limit = bytes.len();
+    let mut end = start;
+    let mut deferred_safe: Option<usize> = None;
+    let mut escaped_quote_content = false;
+    while end < limit {
+        let b = bytes[end];
+        if matches!(b, b'\r' | b'\n') {
+            break;
+        }
+        if b == b'\\' {
+            let run_start = end;
+            while end < limit && bytes[end] == b'\\' {
+                end += 1;
+            }
+            let slashes = end - run_start;
+            if end >= limit {
+                end = if slashes % 2 == 1 { limit - 1 } else { limit };
+                break;
+            }
+            let next = bytes[end];
+            if next == quote {
+                if slashes % 2 == 1 {
+                    escaped_quote_content = true;
+                    end += 1;
+                    continue;
+                }
+                if bytes.get(end + 1) == Some(&quote)
+                    && matches!(bytes.get(end + 2), None | Some(b'\r' | b'\n'))
+                {
+                    deferred_safe = None;
+                    break;
+                }
+                match classify_even_quote_suffix(text, end, quote, query_field, memo) {
+                    PlainQuoteDecision::Close => {
+                        deferred_safe = None;
+                        break;
+                    }
+                    PlainQuoteDecision::DeferSafe => {
+                        deferred_safe = Some(end);
+                        escaped_quote_content = false;
+                        end += 1;
+                        continue;
+                    }
+                    PlainQuoteDecision::Content => {
+                        escaped_quote_content = true;
+                        end += 1;
+                        continue;
+                    }
+                }
+            }
+            if slashes % 2 == 1 {
+                let c = text[end..].chars().next().unwrap();
+                if matches!(c, '\r' | '\n') {
+                    end += 1;
+                    continue;
+                }
+                end += c.len_utf8();
+            }
+            continue;
+        }
+        if b == quote {
+            deferred_safe = None;
+            break;
+        }
+        let c = text[end..].chars().next().unwrap();
+        if !escaped_quote_content && !is_oauth_value_byte(c) {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    let final_end = deferred_safe.unwrap_or(end);
+    (final_end > start).then_some((start, final_end))
+}
+
+fn oauth_value_span_escaped(
+    text: &str,
+    start: usize,
+    quote: u8,
+    query_field: bool,
+    memo: &mut QuoteCloserMemo,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let limit = bytes.len();
+    let mut end = start;
+    let mut structural_close: Option<usize> = None;
+    let mut escaped_quote_content = false;
+    while end < limit {
+        let b = bytes[end];
+        if matches!(b, b'\r' | b'\n') {
+            break;
+        }
+        if b == b'\\' {
+            let run_start = end;
+            while end < limit && bytes[end] == b'\\' {
+                end += 1;
+            }
+            let slashes = end - run_start;
+            if end >= limit {
+                end = if slashes % 2 == 1 { limit - 1 } else { limit };
+                break;
+            }
+            let next = bytes[end];
+            if next == quote {
+                let rem = slashes % 4;
+                if rem == 1 && slashes == 1 {
+                    structural_close = None;
+                    if escaped_quote_is_closing(text, end + 1) {
+                        end -= 1;
+                        break;
+                    }
+                    if matches!(bytes.get(end + 1), Some(b'}' | b']' | b')')) {
+                        structural_close = Some(end - 1);
+                        escaped_quote_content = false;
+                    } else {
+                        escaped_quote_content = true;
+                    }
+                    end += 1;
+                    continue;
+                }
+                if rem == 1 {
+                    if classify_even_quote_suffix(text, end, quote, query_field, memo)
+                        != PlainQuoteDecision::Content
+                    {
+                        structural_close = None;
+                        end -= 1;
+                        break;
+                    }
+                    if matches!(bytes.get(end + 1), Some(b'}' | b']' | b')')) {
+                        structural_close = Some(end - 1);
+                        escaped_quote_content = false;
+                    } else {
+                        structural_close = None;
+                        escaped_quote_content = true;
+                    }
+                    end += 1;
+                    continue;
+                }
+                if rem == 3 {
+                    let decision = classify_even_quote_suffix(text, end, quote, query_field, memo);
+                    if decision == PlainQuoteDecision::Close {
+                        structural_close = None;
+                        end -= 1;
+                        break;
+                    }
+                    structural_close =
+                        (decision == PlainQuoteDecision::DeferSafe).then_some(end - 1);
+                    escaped_quote_content = decision == PlainQuoteDecision::Content;
+                    end += 1;
+                    continue;
+                }
+                structural_close = None;
+                let decision = classify_even_quote_suffix(text, end, quote, query_field, memo);
+                if decision == PlainQuoteDecision::Close {
+                    break;
+                }
+                escaped_quote_content = decision == PlainQuoteDecision::Content;
+                end += 1;
+                continue;
+            }
+            if slashes % 2 == 1 {
+                let c = text[end..].chars().next().unwrap();
+                end += c.len_utf8();
+                continue;
+            }
+            continue;
+        }
+        if b == quote {
+            break;
+        }
+        let c = text[end..].chars().next().unwrap();
+        if !escaped_quote_content && !is_oauth_value_byte(c) {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    let final_end = structural_close.unwrap_or(end);
+    (final_end > start).then_some((start, final_end))
+}
+
+/// Whole span of a double-escaped OAuth value. An enclosed value continues to
+/// its plain outer quote. An unframed canonical closer may defer to a safe
+/// logfmt suffix, which is validated in the same forward pass; ambiguous prose,
+/// quotes, or escapes fail closed without rescanning the suffix.
+fn oauth_value_span_double_escaped(
+    text: &str,
+    start: usize,
+    quote: u8,
+    enclosed: bool,
+    memo: &mut QuoteCloserMemo,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let limit = bytes.len();
+    let mut cur = start + 3;
+    let mut deferred_safe: Option<usize> = None;
+    let mut fail_closed = false;
+    while cur < limit {
+        let b = bytes[cur];
+        if matches!(b, b'\r' | b'\n') {
+            let end = if fail_closed {
+                cur
+            } else {
+                deferred_safe.unwrap_or(cur)
+            };
+            return (end > start).then_some((start, end));
+        }
+        if fail_closed {
+            cur += text[cur..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        if !enclosed && deferred_safe.is_some() && matches!(b, b' ' | b'\t' | b',' | b';' | b'&') {
+            let next = if matches!(b, b' ' | b'\t') {
+                skip_hspace(bytes, cur)
+            } else {
+                skip_hspace(bytes, cur + 1)
+            };
+            if matches!(bytes.get(next), None | Some(b'\r' | b'\n')) {
+                return deferred_safe.map(|end| (start, end));
+            }
+            if is_non_anchor_logfmt_field_at(text, next) {
+                cur = next;
+                continue;
+            }
+            deferred_safe = None;
+            fail_closed = true;
+            continue;
+        }
+        if !enclosed && deferred_safe.is_some() && matches!(b, b'\\' | b'"' | b'\'') {
+            deferred_safe = None;
+            fail_closed = true;
+            continue;
+        }
+        if b == b'\\' {
+            let run_start = cur;
+            while cur < limit && bytes[cur] == b'\\' {
+                cur += 1;
+            }
+            let slashes = cur - run_start;
+            if cur >= limit {
+                return Some((start, limit));
+            }
+            let next = bytes[cur];
+            if next == quote {
+                let rem = slashes % 8;
+                if rem == 6 {
+                    cur += 1;
+                    continue;
+                }
+                if enclosed {
+                    if rem != 2
+                        && slashes.is_multiple_of(2)
+                        && classify_even_quote_suffix_with_following_key(
+                            text, cur, quote, false, true, memo,
+                        ) == PlainQuoteDecision::Close
+                    {
+                        return Some((start, cur));
+                    }
+                    cur += 1;
+                    continue;
+                }
+                let decision = classify_even_quote_suffix_with_following_key(
+                    text, cur, quote, false, true, memo,
+                );
+                if rem == 2 {
+                    match decision {
+                        PlainQuoteDecision::Close => return Some((start, cur + 1)),
+                        PlainQuoteDecision::DeferSafe => deferred_safe = Some(cur + 1),
+                        PlainQuoteDecision::Content => {}
+                    }
+                    cur += 1;
+                    continue;
+                }
+                if slashes.is_multiple_of(2) && decision == PlainQuoteDecision::Close {
+                    return Some((start, cur));
+                }
+                cur += 1;
+                continue;
+            }
+            continue;
+        }
+        if b == quote {
+            if enclosed
+                || classify_even_quote_suffix_with_following_key(
+                    text, cur, quote, false, true, memo,
+                ) == PlainQuoteDecision::Close
+            {
+                return (cur > start).then_some((start, cur));
+            }
+            fail_closed = true;
+            cur += 1;
+            continue;
+        }
+        cur += text[cur..].chars().next().map_or(1, char::len_utf8);
+    }
+    let end = if fail_closed {
+        limit
+    } else {
+        deferred_safe.unwrap_or(limit)
+    };
     (end > start).then_some((start, end))
 }
 
@@ -7225,6 +8467,7 @@ fn oauth_value_span(text: &str, i: usize, frame: OAuthValueFrame) -> Option<(usi
 fn mask_oauth_tokens_edits(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut quote_memo = QuoteCloserMemo::default();
     let mut cursor = 0usize;
     for delim in memchr2_iter(b'=', b':', bytes) {
         if delim < cursor {
@@ -7243,7 +8486,31 @@ fn mask_oauth_tokens_edits(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
         let (frame, i) = oauth_value_frame_after(bytes, delim);
-        let Some((value_start, end)) = oauth_value_span(text, i, frame) else {
+        let query_field = bytes[delim] == b'=';
+        let before_name = skip_hspace_back(bytes, name_start, cursor);
+        // A direct JSON value has its outer quote immediately before the
+        // opener; an embedded parameter inherits the quote before its name.
+        let double_frame_enclosed = match frame {
+            OAuthValueFrame::DoubleEscapedQuoted(quote) => {
+                matches!(
+                    quote_frame_before(bytes, i, cursor),
+                    Some((QuoteFrame::Plain(q), _)) if q == quote
+                ) || matches!(
+                    quote_frame_before(bytes, before_name, cursor),
+                    Some((QuoteFrame::Plain(q), _)) if q == quote
+                )
+            }
+            _ => false,
+        };
+
+        let Some((value_start, end)) = oauth_value_span(
+            text,
+            i,
+            frame,
+            query_field,
+            double_frame_enclosed,
+            &mut quote_memo,
+        ) else {
             continue;
         };
         edits.push((value_start, end));
@@ -14270,13 +15537,13 @@ mod tests {
         for (text, want_default, want_all) in [
             (
                 r"Request(headers='Cookie: sid=1\naccess_token: SECRETMARK42')",
-                r"Request(headers='Cookie: ***\naccess_token: ***')",
-                r"Request(headers='Cookie: ***\naccess_token: ***')",
+                r"Request(headers='Cookie: ***')",
+                r"Request(headers='Cookie: ***')",
             ),
             (
                 r"Request(headers='Cookie: sid=1\raccess_token: SECRETMARK42')",
-                r"Request(headers='Cookie: ***\raccess_token: ***')",
-                r"Request(headers='Cookie: ***\raccess_token: ***')",
+                r"Request(headers='Cookie: ***')",
+                r"Request(headers='Cookie: ***')",
             ),
             (
                 r"Request(headers='ok\taccess_token: SECRETMARK42')",
@@ -15407,6 +16674,308 @@ mod tests {
             ] {
                 assert_fixed_point(unchanged, rules, unchanged);
             }
+        }
+    }
+
+    #[test]
+    fn nested_embedded_oauth_quoted_values_preserve_subframe_and_sibling() {
+        for (text, want) in [
+            (
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"raw-secret\\\"\", \"next\": \"safe\"}"}"#,
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"***\\\"\", \"next\": \"safe\"}"}"#,
+            ),
+            (
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"raw-secret\\\"\\\\\", \"next\": \"safe\"}"}"#,
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"***\\\"\\\\\", \"next\": \"safe\"}"}"#,
+            ),
+            (
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"a\\\\\\\"b\\\"\", \"next\": \"safe\"}"}"#,
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"***\\\"\", \"next\": \"safe\"}"}"#,
+            ),
+            (
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"a\\\\\\\\\\\"\", \"next\": \"safe\"}"}"#,
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"***\\\"\", \"next\": \"safe\"}"}"#,
+            ),
+            (
+                r#"{"payload": "{\"hdr\": \"failed access_token=\\\"raw-secret\\\"\", \"next\": \"safe\"}"}"#,
+                r#"{"payload": "{\"hdr\": \"failed access_token=\\\"***\\\"\", \"next\": \"safe\"}"}"#,
+            ),
+            (
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"a\\\", \\\"sibling\\\": \\\"safe\\\", \\\"c\\\": \\\"top-secret\\\"\", \"next\": \"safe\"}"}"#,
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"***\\\"\", \"next\": \"safe\"}"}"#,
+            ),
+            (
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"a\\\"b\\\" top-secret\\\"\", \"next\": \"safe\"}"}"#,
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"***\\\"\", \"next\": \"safe\"}"}"#,
+            ),
+            (
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"top-secret\\\" status=200\", \"next\": \"safe\"}"}"#,
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"***\\\" status=200\", \"next\": \"safe\"}"}"#,
+            ),
+            (
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"a\\\"&secret2=\\\"top-secret\\\"\", \"next\": \"safe\"}"}"#,
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"***\\\"\", \"next\": \"safe\"}"}"#,
+            ),
+            (
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"a\\\", status=200, c=\\\"top-secret\\\"\", \"next\": \"safe\"}"}"#,
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"***\\\"\", \"next\": \"safe\"}"}"#,
+            ),
+            (
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"a\\\" status=200 top-secret\\\"\", \"next\": \"safe\"}"}"#,
+                r#"{"payload": "{\"hdr\": \"access_token=\\\"***\\\"\", \"next\": \"safe\"}"}"#,
+            ),
+        ] {
+            for rules in [RuleSet::OAUTH_TOKENS, RuleSet::ALL] {
+                assert_fixed_point(text, rules, want);
+            }
+        }
+    }
+
+    #[test]
+    fn repr_escaped_containers_and_nested_escape_depths_mask_across_all_lanes() {
+        for (text, rules, want) in [
+            (
+                r#"{'payload': '{"hdr": "Authorization: CustomScheme token=\\"raw-secret\\""}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Authorization: ***"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Authorization: CustomScheme token=\\"raw-secret", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Authorization: CustomScheme \\"\\\\", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Authorization: CustomScheme token=\\"a\\"b\\" secret2", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Authorization: CustomScheme (token=\\"a\\") secret2", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Authorization: CustomScheme {token=\\"a\\"} secret2", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Authorization: CustomScheme token=\\"a\\"&secret2=\\"val\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Authorization: Digest username=\\"alice\\", response=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Authorization: Digest ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Authorization: CustomScheme token=\\"a\\\\\\"b\\", c=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Authorization: CustomScheme token=\\"\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"[{"hdr": "Authorization: foo\\"}, {"next": "safe"}]"#,
+                RuleSet::ALL,
+                r#"[{"hdr": "Authorization: ***"}, {"next": "safe"}]"#,
+            ),
+            (
+                r#"{"hdr": "Authorization: foo\\", "next": "safe"}"#,
+                RuleSet::ALL,
+                r#"{"hdr": "Authorization: ***", "next": "safe"}"#,
+            ),
+            (
+                r#"{"hdr": "access_token=raw-secret\\", "next": "safe"}"#,
+                RuleSet::OAUTH_TOKENS,
+                r#"{"hdr": "access_token=***", "next": "safe"}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "access_token=raw-secret\\\\", "next": "safe"}'}"#,
+                RuleSet::OAUTH_TOKENS,
+                r#"{'payload': '{"hdr": "access_token=***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{"hdr":"Authorization: foo\\","next":"safe"}"#,
+                RuleSet::ALL,
+                r#"{"hdr":"Authorization: ***","next":"safe"}"#,
+            ),
+            (
+                r#"{"Authorization": "foo\\", "next": "safe"}"#,
+                RuleSet::ALL,
+                r#"{"Authorization": "***", "next": "safe"}"#,
+            ),
+            (
+                r#"{"Authorization": "foo\\"}"#,
+                RuleSet::ALL,
+                r#"{"Authorization": "***"}"#,
+            ),
+            (
+                r#"{"p": "{\"hdr\": \"Authorization: foo\\\\\", \"next\": \"safe\"}"}"#,
+                RuleSet::ALL,
+                r#"{"p": "{\"hdr\": \"Authorization: ***\", \"next\": \"safe\"}"}"#,
+            ),
+            (
+                r#""Authorization: foo\\" status=200"#,
+                RuleSet::ALL,
+                r#""Authorization: ***" status=200"#,
+            ),
+            (
+                r#"{"msg":"hdr Cookie: sid=abc\\","level":"INFO"}"#,
+                RuleSet::ALL,
+                r#"{"msg":"hdr Cookie: ***","level":"INFO"}"#,
+            ),
+            (
+                r#""access_token": "secret\\"""#,
+                RuleSet::ALL,
+                r#""access_token": "***"""#,
+            ),
+            (
+                r#""client_assertion": "\u005aabc\\\\"""#,
+                RuleSet::ALL,
+                r#""client_assertion": "***"""#,
+            ),
+            (
+                r#"{'payload': '{"msg": "failed Authorization: CustomScheme token=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"msg": "failed Authorization: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"msg": "failed Authorization: CustomScheme token=\\"raw-secret", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"msg": "failed Authorization: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"msg": "failed Authorization: CustomScheme token=\\"a\\\\", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"msg": "failed Authorization: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"msg": "failed Authorization: Digest username=\\"alice\\", response=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"msg": "failed Authorization: Digest ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"msg": "failed Authorization: Bearer \\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"msg": "failed Authorization: Bearer ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"Authorization=CustomScheme token=\\"a&b\\"&next=1"#,
+                RuleSet::ALL,
+                r#"Authorization=***&next=1"#,
+            ),
+            (
+                r#"Authorization: Digest username=\\"abcdef", realm=\\"x\\""#,
+                RuleSet::ALL,
+                r#"Authorization: Digest ***"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "x-api-key: token=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "x-api-key: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"x-api-key": "\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"x-api-key": "***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Cookie: sid=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Cookie: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Cookie: sid=\\"raw-secret\\"; HttpOnly; auth=\\"secret2\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Cookie: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"msg": "hdr Cookie: sid=\\"a\\", b=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"msg": "hdr Cookie: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{\"Cookie\": \"sid=\\\"raw-secret\\\"\"}"#,
+                RuleSet::ALL,
+                r#"{\"Cookie\": \"***\"}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "access_token=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "access_token=***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"access_token": "\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"access_token": "***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Authorization: Digest username=\\"alice\\", response=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::ALL,
+                r#"{'payload': '{"hdr": "Authorization: Digest ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Authorization: CustomScheme token=\\"raw-secret\\""}'}"#,
+                RuleSet::AUTH_HEADERS_STRICT,
+                r#"{'payload': '{"hdr": "Authorization: ***"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Authorization: Digest username=\\"alice\\", response=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::AUTH_HEADERS_EXTENDED,
+                r#"{'payload': '{"hdr": "Authorization: Digest ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "x-api-key: token=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{'payload': '{"hdr": "x-api-key: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"x-api-key": "\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{'payload': '{"x-api-key": "***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Cookie: sid=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::COOKIE_HEADERS,
+                r#"{'payload': '{"hdr": "Cookie: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "Cookie: sid=\\"raw-secret\\"; HttpOnly; auth=\\"secret2\\"", "next": "safe"}'}"#,
+                RuleSet::COOKIE_HEADERS,
+                r#"{'payload': '{"hdr": "Cookie: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"msg": "hdr Cookie: sid=\\"a\\", b=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::COOKIE_HEADERS,
+                r#"{'payload': '{"msg": "hdr Cookie: ***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"hdr": "access_token=\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::OAUTH_TOKENS,
+                r#"{'payload': '{"hdr": "access_token=***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{'payload': '{"access_token": "\\"raw-secret\\"", "next": "safe"}'}"#,
+                RuleSet::OAUTH_TOKENS,
+                r#"{'payload': '{"access_token": "***", "next": "safe"}'}"#,
+            ),
+            (
+                r#"{\"Cookie\": \"sid=\\\"raw-secret\\\"\"}"#,
+                RuleSet::COOKIE_HEADERS,
+                r#"{\"Cookie\": \"***\"}"#,
+            ),
+        ] {
+            assert_fixed_point(text, rules, want);
         }
     }
 }
