@@ -661,10 +661,14 @@ jobs:
     # target of active suspicion is a local `cargo +nightly fuzz run
     # <target>`, not something this job runs.
     runs-on: ubuntu-latest
-    # Cold nightly toolchain rollovers rebuild all fuzz dependencies (~14m)
-    # plus 65 targets x 15s (~17m) plus cache save (~2m); 30m cut off Post
-    # Cache cargo and prevented main from populating the new nightly cache.
-    timeout-minutes: 45
+    # Cold nightly toolchain rollovers rebuild both fuzz profiles: the default
+    # debug-assertion build (~15m) and documents_nonpdf's `-O` release build
+    # (~14m), plus 65 targets x 15s (~17m) plus cache save (~2m), about 48m in
+    # total. 30m cut off Post Cache cargo and prevented main from populating
+    # the new nightly cache; 45m sat on the cold-run edge and timed out, so the
+    # ceiling leaves headroom for a cold run while warm-cache runs still take
+    # about 20m.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
