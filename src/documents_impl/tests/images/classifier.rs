@@ -579,3 +579,84 @@ fn unrecognized_and_non_image_fallbacks_follow_origin_rules() {
     );
     assert!(!lying_ooxml.diagnostics.is_empty());
 }
+
+#[test]
+fn recognized_mime_aliases_produce_no_mismatch_diagnostic_while_lies_still_do() {
+    let cases: Vec<(Vec<u8>, &str, &str, &str)> = vec![
+        (emf(), "image/x-emf", "image/emf", "emf"),
+        (emf(), "IMAGE/X-EMF; charset=binary", "image/emf", "emf"),
+        (wmf_aldus(), "image/x-wmf", "image/wmf", "wmf"),
+        (jpeg(12, 14), "image/jpg", "image/jpeg", "jpeg"),
+        (jpeg(12, 14), "image/pjpeg", "image/jpeg", "jpeg"),
+        (
+            ico(&[(16, 16)]),
+            "image/x-icon",
+            "image/vnd.microsoft.icon",
+            "ico",
+        ),
+        (
+            ico(&[(16, 16)]),
+            "image/ico",
+            "image/vnd.microsoft.icon",
+            "ico",
+        ),
+        (bmp(10, 10, 0, 40), "image/x-ms-bmp", "image/bmp", "bmp"),
+        (bmp(10, 10, 0, 40), "image/x-bmp", "image/bmp", "bmp"),
+        (png(8, 9), "image/x-png", "image/png", "png"),
+        (tiff(20, 10, false), "image/x-tiff", "image/tiff", "tiff"),
+        (tiff(20, 10, true), "image/tif", "image/tiff", "tiff"),
+    ];
+    for (bytes, alias, canonical, tag) in cases {
+        for (origin_name, origin) in [
+            ("html", html_origin(alias)),
+            ("ooxml", ooxml_origin(Some(alias))),
+        ] {
+            let classified = classify_image(&bytes, origin);
+            assert_eq!(classified.media_type, canonical, "{origin_name} {alias}");
+            assert_eq!(classified.format, Some(tag), "{origin_name} {alias}");
+            assert!(
+                classified.diagnostics.is_empty(),
+                "{origin_name} alias {alias} produced false mismatch diagnostic: {:?}",
+                classified.diagnostics
+            );
+        }
+    }
+
+    // A lying alias (e.g. PNG bytes declared as image/x-emf) still emits a
+    // mismatch diagnostic and reports the magic-sniffed canonical type.
+    for (origin_name, origin) in [
+        ("html", html_origin("image/x-emf")),
+        ("ooxml", ooxml_origin(Some("image/x-emf"))),
+    ] {
+        let lying = classify_image(&png(3, 4), origin);
+        assert_eq!(lying.media_type, "image/png", "{origin_name}");
+        assert_eq!(lying.format, Some("png"), "{origin_name}");
+        assert_eq!(lying.diagnostics.len(), 1, "{origin_name}");
+        assert!(
+            lying.diagnostics[0].contains("did not match"),
+            "{origin_name}: {:?}",
+            lying.diagnostics
+        );
+    }
+
+    // Unrecognized bytes retain the validated lowercase declared essence.
+    let empty_alias = classify_image(b"", html_origin("image/x-icon"));
+    assert_eq!(empty_alias.media_type, "image/x-icon");
+    assert_eq!(empty_alias.format, None);
+    assert!(empty_alias.diagnostics.is_empty());
+
+    // End-to-end HTML data URL with image/jpg alias produces zero diagnostics.
+    let jpg_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, jpeg(16, 12));
+    let html = format!(r#"<!DOCTYPE html><img src="data:image/jpg;base64,{jpg_b64}">"#);
+    let result = document_images(
+        html.as_bytes(),
+        Some("alias.html"),
+        None,
+        &DocumentImagesOptions::default(),
+    )
+    .expect("aliased HTML data URL");
+    assert_eq!(result.images.len(), 1);
+    assert_eq!(result.images[0].media_type, "image/jpeg");
+    assert_eq!(result.images[0].format, Some("jpeg"));
+    assert!(result.unreadable_parts.is_empty());
+}

@@ -72,37 +72,22 @@ fn extract_images(
             }
             let (mut file, meta) =
                 crate::open_document_file(&path).map_err(crate::input_document_error)?;
-            if format.is_none() {
-                let (prefix, _) = documents_impl::read_bounded_into(
+            let result = if format.is_none() {
+                documents_impl::document_images_reader_probed(
                     &mut file,
-                    Vec::new(),
-                    documents_impl::SNIFF_PREFIX_BYTES,
-                )
-                .map_err(documents_impl::DocumentError::Io)?;
-                let late_zip = documents_impl::zip_prefix_may_be_late(&prefix, meta.len(), format);
-                let container = if late_zip {
-                    documents_impl::sniff_late_zip_container(&mut file, meta.len(), &prefix, format)
-                        .ok()
-                        .flatten()
-                } else {
-                    None
-                };
-                if !(late_zip && container.is_none()) {
-                    documents_impl::probe_images_capability_with_container(
-                        &prefix,
-                        hint.as_deref(),
-                        format,
-                        container,
-                    )?;
-                }
-            }
-            let result = documents_impl::document_images_reader(
-                &mut file,
-                meta.len(),
-                hint.as_deref(),
-                format,
-                &options,
-            )?;
+                    meta.len(),
+                    hint.as_deref(),
+                    &options,
+                )?
+            } else {
+                documents_impl::document_images_reader(
+                    &mut file,
+                    meta.len(),
+                    hint.as_deref(),
+                    format,
+                    &options,
+                )?
+            };
             Ok(SharedDocumentImagesResult::from(result))
         }
     }
@@ -134,7 +119,7 @@ fn extract_images(
 ///
 /// Refused formats fail closed with `ValueError` before whole-file reads:
 /// PDF (use `page_images`), XLSB, ODF, legacy OLE2/encrypted CFB, MSG, RTF,
-/// EPUB, CSV/TSV, unknown, and interleaved OPC ZIP. The call takes no
+/// EPUB, CSV/TSV, VTT/SRT, unknown, and interleaved OPC ZIP. The call takes no
 /// `password=`; it never fetches external relationships or URLs, and returned
 /// bytes are raw, unsanitized document payloads (an SVG can carry active
 /// script).
@@ -333,8 +318,10 @@ impl DocumentImage {
         self.inner.location.as_deref()
     }
 
-    /// 0-based logical provenance ordinal for the placement's section, slide,
-    /// or worksheet.
+    /// Logical provenance ordinal for the placement: on DOCX and HTML, `0`
+    /// before the first non-empty heading (preamble) and `1..N` for non-empty
+    /// headings (not a DOCX `sectPr` index); on PPTX and XLSX, the 0-based
+    /// slide or worksheet index (`0..N-1`).
     #[getter]
     fn section(&self) -> usize {
         self.inner.section

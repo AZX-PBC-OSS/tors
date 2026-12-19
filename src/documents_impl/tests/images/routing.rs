@@ -726,3 +726,128 @@ fn reader_outer_container_outranks_embedded_package_sniffing() {
         "the embedded DOCX became the unknown outer ZIP's kind: {reader_message}"
     );
 }
+
+#[test]
+fn probed_reader_avoids_duplicate_prefix_and_directory_reads_while_preserving_precedence() {
+    let options = DocumentImagesOptions::default();
+
+    // 1. Large HTML (> 64 KiB): prefix is read once and reused for extraction,
+    // so total bytes read equal the file length (never len + 64 KiB).
+    let padding = "x".repeat(SNIFF_PREFIX_BYTES + 1024);
+    let html = format!("<!DOCTYPE html><html><body><p>{padding}</p></body></html>").into_bytes();
+    let mut html_reader = CountingReader::new(html.clone());
+    let html_len = html_reader.len();
+    let html_result =
+        document_images_reader_probed(&mut html_reader, html_len, Some("page.html"), &options)
+            .expect("large HTML extraction");
+    assert_eq!(html_result.format, "html");
+    assert_eq!(
+        html_reader.bytes_read(),
+        html.len(),
+        "sniffed HTML path must not re-read the 64 KiB prefix"
+    );
+
+    // 2. Small DOCX (<= 64 KiB): entire file fits in the single prefix read,
+    // so zero follow-up disk reads are needed.
+    let docx_core_entries: Vec<(String, u16, Vec<u8>)> = vec![
+        (
+            "[Content_Types].xml".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>".to_vec(),
+        ),
+        (
+            "_rels/.rels".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>".to_vec(),
+        ),
+        (
+            "word/document.xml".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p/></w:body></w:document>".to_vec(),
+        ),
+    ];
+    let small_docx = package_owned(&docx_core_entries);
+    assert!(small_docx.len() <= SNIFF_PREFIX_BYTES);
+    let mut small_reader = CountingReader::new(small_docx.clone());
+    let small_len = small_reader.len();
+    let small_result =
+        document_images_reader_probed(&mut small_reader, small_len, Some("small.docx"), &options)
+            .expect("small DOCX extraction");
+    assert_eq!(small_result.format, "docx");
+    assert_eq!(
+        small_reader.bytes_read(),
+        small_docx.len(),
+        "small DOCX fits in the single prefix read"
+    );
+
+    // 3. Large late-ZIP DOCX (> 64 KiB): the probed path pays zero extra I/O
+    // relative to the core reader and never scans the unreferenced filler blob.
+    let mut large_entries: Vec<(String, u16, Vec<u8>)> = vec![(
+        "word/media/unreferenced.bin".to_string(),
+        0,
+        vec![0u8; 4 * 1024 * 1024],
+    )];
+    large_entries.extend(docx_core_entries);
+    let large_docx = package_owned(&large_entries);
+    assert!(large_docx.len() > 4 * 1024 * 1024);
+    let mut probed_reader = CountingReader::new(large_docx.clone());
+    let large_len = probed_reader.len();
+    let probed_result =
+        document_images_reader_probed(&mut probed_reader, large_len, Some("large.docx"), &options)
+            .expect("large late-ZIP DOCX extraction");
+    let mut direct_reader = CountingReader::new(large_docx.clone());
+    let direct_result = document_images_reader(
+        &mut direct_reader,
+        large_len,
+        Some("large.docx"),
+        None,
+        &options,
+    )
+    .expect("direct late-ZIP DOCX extraction");
+    assert_eq!(probed_result, direct_result);
+    assert_eq!(
+        probed_reader.bytes_read(),
+        direct_reader.bytes_read(),
+        "probed path lane must not repeat prefix or directory probe I/O"
+    );
+    assert!(
+        probed_reader.bytes_read() < 3 * 1024 * 1024,
+        "late-ZIP DOCX must not read the unreferenced 4 MiB blob (read {} bytes)",
+        probed_reader.bytes_read()
+    );
+
+    // 4. Path-first PDF refusal precedes explicit max_bytes while reading only
+    // the bounded prefix.
+    let mut large_pdf = b"%PDF-1.7\n".to_vec();
+    large_pdf.resize(SNIFF_PREFIX_BYTES + 16 * 1024, b' ');
+    let mut pdf_reader = CountingReader::new(large_pdf);
+    let pdf_len = pdf_reader.len();
+    let pdf_err = document_images_reader_probed(
+        &mut pdf_reader,
+        pdf_len,
+        Some("large.pdf"),
+        &DocumentImagesOptions::default().with_max_bytes(1024),
+    )
+    .unwrap_err();
+    assert!(
+        pdf_err.to_string().contains("page_images"),
+        "PDF capability refusal must precede max_bytes on the probed path lane: {pdf_err}"
+    );
+    assert_eq!(pdf_reader.bytes_read(), SNIFF_PREFIX_BYTES);
+
+    // 5. Explicit max_bytes still binds supported documents and unrecognized
+    // inputs on the probed path lane.
+    let mut capped_reader = CountingReader::new(small_docx.clone());
+    let capped_len = capped_reader.len();
+    let capped_err = document_images_reader_probed(
+        &mut capped_reader,
+        capped_len,
+        Some("small.docx"),
+        &DocumentImagesOptions::default().with_max_bytes(small_docx.len() - 1),
+    )
+    .unwrap_err();
+    assert!(
+        capped_err.to_string().contains("ceiling"),
+        "explicit max_bytes must refuse an over-budget DOCX: {capped_err}"
+    );
+}

@@ -1655,3 +1655,141 @@ fn docx_cumulative_read_backstop_and_inflate_ratio_bomb_fail_closed() {
     let bomb_package = package_owned(&entries);
     assert_docx_refused("inflate-ratio bomb", &bomb_package, "inflation-ratio");
 }
+
+#[test]
+fn docx_zip_directory_entries_are_skipped_while_malformed_directories_fail_closed() {
+    let img = png(4, 5);
+    let body = paragraph_xml(&drawing_xml("rIdImg", "", ""));
+    let rels = [("rIdImg", IMAGE_REL, "media/img.png")];
+    let media = [("word/media/img.png", 0u16, img.as_slice())];
+
+    // Place valid directory-only entries ahead of actual parts so any index
+    // skew between OpcIndex and the ZipPart slice would fail immediately.
+    let mut entries = vec![
+        ("_rels/".to_string(), 0u16, Vec::new()),
+        ("word/".to_string(), 0, Vec::new()),
+        ("word/_rels/".to_string(), 0, Vec::new()),
+        ("word/media/".to_string(), 0, Vec::new()),
+        ("docProps/".to_string(), 8, Vec::new()),
+        (r"word\embeddings\".to_string(), 0, Vec::new()),
+    ];
+    entries.extend(standard_docx_entries(&body, &rels, &media));
+    let bytes = package_owned(&entries);
+    let options = DocumentImagesOptions::default();
+
+    let whole = document_images(&bytes, Some("repacked.docx"), None, &options)
+        .expect("valid OOXML package with ZIP directory items must succeed");
+    assert_eq!(whole.format, "docx");
+    assert_eq!(whole.images.len(), 1);
+    assert_eq!(
+        whole.images[0].source_path.as_deref(),
+        Some("word/media/img.png")
+    );
+    assert_eq!(
+        (whole.images[0].width_px, whole.images[0].height_px),
+        (Some(4), Some(5))
+    );
+    assert!(whole.unreadable_parts.is_empty());
+
+    let mut cursor = std::io::Cursor::new(&bytes);
+    let seekable = document_images_reader(
+        &mut cursor,
+        bytes.len() as u64,
+        Some("repacked.docx"),
+        None,
+        &options,
+    )
+    .expect("seekable reader must accept directory items identically");
+    assert_eq!(seekable, whole);
+
+    for (label, bad_dir, payload) in [
+        ("root slash", "/", b"".as_slice()),
+        ("double trailing slash", "word//", b"".as_slice()),
+        ("dot directory", "./", b"".as_slice()),
+        ("parent traversal directory", "../", b"".as_slice()),
+        ("nested traversal directory", "word/../", b"".as_slice()),
+        (
+            "non-empty trailing slash entry",
+            "word/media/",
+            b"unexpected bytes".as_slice(),
+        ),
+    ] {
+        let mut bad_entries = vec![(bad_dir.to_string(), 0u16, payload.to_vec())];
+        bad_entries.extend(standard_docx_entries(&body, &rels, &media));
+        assert_docx_refused(label, &package_owned(&bad_entries), "malformed");
+    }
+}
+
+#[test]
+fn docx_tracked_change_paragraph_properties_do_not_shadow_outer_ppr() {
+    let img_a = png(2, 2);
+    let img_b = png(3, 3);
+    let img_c = png(4, 4);
+    let body = format!(
+        // Paragraph 1: current style is Normal, but w:pPrChange holds an old
+        // Heading1 revision; must stay preamble (section 0, heading None).
+        "<w:p><w:pPr><w:pStyle w:val=\"Normal\"/>\
+         <w:pPrChange w:id=\"1\" w:author=\"A\"><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr></w:pPrChange>\
+         </w:pPr>{}{}</w:p>\
+         <w:p><w:pPr>\
+         <w:pPrChange w:id=\"2\" w:author=\"A\"><w:pPr><w:pStyle w:val=\"Caption\"/></w:pPr></w:pPrChange>\
+         </w:pPr>{}{}</w:p>\
+         <w:p><w:pPr>\
+         <w:pPrChange w:id=\"3\" w:author=\"A\"><w:pPr><w:pStyle w:val=\"Normal\"/></w:pPr></w:pPrChange>\
+         <w:outlineLvl w:val=\"0\"/>\
+         </w:pPr>{}</w:p>\
+         <w:p>{}{}</w:p>",
+        run_text("Revised body text"),
+        drawing_xml("rIdA", "", ""),
+        run_text("Following normal paragraph"),
+        drawing_xml("rIdB", "", ""),
+        run_text("Real heading after revision"),
+        run_text("Under real heading"),
+        drawing_xml("rIdC", "", ""),
+    );
+    let rels = [
+        ("rIdA", IMAGE_REL, "media/a.png"),
+        ("rIdB", IMAGE_REL, "media/b.png"),
+        ("rIdC", IMAGE_REL, "media/c.png"),
+    ];
+    let media = [
+        ("word/media/a.png", 0u16, img_a.as_slice()),
+        ("word/media/b.png", 0u16, img_b.as_slice()),
+        ("word/media/c.png", 0u16, img_c.as_slice()),
+    ];
+    let bytes = docx_package(&body, &rels, &media);
+    let result = document_images(
+        &bytes,
+        Some("revision.docx"),
+        None,
+        &DocumentImagesOptions::default(),
+    )
+    .expect("valid docx with tracked-change paragraph properties");
+
+    assert_eq!(result.images.len(), 3);
+    assert_eq!(
+        result
+            .images
+            .iter()
+            .map(|img| img.section)
+            .collect::<Vec<_>>(),
+        vec![0, 0, 1]
+    );
+    assert_eq!(
+        result
+            .images
+            .iter()
+            .map(|img| img.heading.as_deref())
+            .collect::<Vec<_>>(),
+        vec![None, None, Some("Real heading after revision")]
+    );
+    assert_eq!(
+        result
+            .images
+            .iter()
+            .map(|img| img.caption.as_deref())
+            .collect::<Vec<_>>(),
+        vec![None, None, None],
+        "a tracked-change Caption revision must not attach a caption to the preceding image"
+    );
+}

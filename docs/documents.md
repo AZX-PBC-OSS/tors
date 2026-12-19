@@ -13,7 +13,7 @@ evidence (`has_macros`, fail-closed). The whole
 read + sniff + convert pass runs inside `py.detach` — the capability-probing
 surfaces split it into two, the pre-read probe and the authoritative read,
 never holding the GIL for either (`document_images` keeps both in one
-detached pass) — so the GIL stays free
+detached pass), so the GIL stays free
 for the rest of your program while a large document converts. It ships as a
 second wheel:
 
@@ -1468,18 +1468,19 @@ completeness with `entries_truncated`, `bytes_truncated`, `text_truncated`,
 100 entries and 32,768 scalars per string; never raw URLs or payload bytes).
 
 ```python
-# the report's completeness verdict: read it before trusting the placements
+# completeness verdict on a clean extraction: read before trusting placements
 (result.entries_truncated, result.bytes_truncated, result.text_truncated)
 # (False, False, False)
 (result.skipped_oversized, result.unreadable_parts)
 # (0, [])
 ```
 
-A tightened budget makes the flags speak: `max_image_bytes=32` skips every
-placement whose unique source exceeds 32 bytes (`skipped_oversized == 3` on
-the quickstart's document, `images == []`), and `max_total_bytes=50` stops
-extraction at the unique-source budget (`bytes_truncated` and
-`entries_truncated` both `True`).
+Tightening the budgets surfaces each limit independently. For example, on a
+document containing three image placements whose unique PNG sources are 58
+bytes each, `max_image_bytes=32` skips every placement over the per-image cap
+(`skipped_oversized == 3`, `images == []`, with both truncation flags still
+`False`), while `max_total_bytes=50` stops extraction at the unique-source
+budget (`bytes_truncated` and `entries_truncated` both `True`).
 
 `include_bytes=False` is **not** zero-work header-only scanning: it performs
 the same bounded inflation/decoding, CRC verification, header/DPI probing, and
@@ -1498,7 +1499,7 @@ allocated.
 | `xlsb` | Refuse (`ValueError`): BIFF12 binary workbook/drawing parts have no XML placement surface |
 | `odt`/`ods`/`odp` | Refuse (`ValueError`): ODF per-entry encryption metadata and inline binary data are deferred |
 | `doc`/`xls`/`ppt`, encrypted OOXML (OLE CFB) | Refuse (`ValueError`): legacy binary Office and encrypted containers are not served; `document_images` takes no `password=` |
-| `msg`, `rtf`, `epub`, `csv`/`tsv`, unknown, interleaved OPC ZIP | Refuse (`ValueError`) |
+| `msg`, `rtf`, `epub`, `csv`/`tsv`, `vtt`/`srt`, unknown, interleaved OPC ZIP | Refuse (`ValueError`) |
 
 Exact HTML coverage is limited to `<img src>`, `<input type="image" src>`,
 and SVG `<image href>` / `<image xlink:href>` (`href` wins). Explicit v1

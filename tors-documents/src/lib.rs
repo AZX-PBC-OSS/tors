@@ -77,7 +77,7 @@
 //! conversion, and for `to_text` the markdown strip) runs under
 //! `py.detach` — the capability-probing surfaces split it into two, the
 //! pre-read probe and the authoritative read, never holding the GIL for
-//! either (`document_images` keeps both in one detached pass) — and the
+//! either (`document_images` keeps both in one detached pass), and the
 //! exception mapping and return marshalling happen
 //! after the GIL is reacquired. Nothing raises from inside the detached
 //! region. The residue classes are `pdf_extract`'s (documented on it) for

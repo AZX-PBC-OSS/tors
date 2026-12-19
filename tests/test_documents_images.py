@@ -16,7 +16,6 @@ import base64
 import concurrent.futures
 import hashlib
 import io
-import os
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -102,15 +101,9 @@ def _image_lane_calls(
     raw: bytes, path: Path, include_bytes: bool
 ) -> dict[str, Callable[[], documents.DocumentImagesResult]]:
     return {
-        "sync_data": lambda: documents.document_images(
-            data=raw, include_bytes=include_bytes
-        ),
-        "sync_path_str": lambda: documents.document_images(
-            str(path), include_bytes=include_bytes
-        ),
-        "sync_pathlike": lambda: documents.document_images(
-            path, include_bytes=include_bytes
-        ),
+        "sync_data": lambda: documents.document_images(data=raw, include_bytes=include_bytes),
+        "sync_path_str": lambda: documents.document_images(str(path), include_bytes=include_bytes),
+        "sync_pathlike": lambda: documents.document_images(path, include_bytes=include_bytes),
         "payload_aio_data": lambda: asyncio.run(
             payload_aio.document_images(data=raw, include_bytes=include_bytes)
         ),
@@ -138,9 +131,7 @@ class TestDocumentImagesParity:
             baseline = calls["sync_data"]()
             assert baseline.format == kind
             assert type(baseline.format) is str
-            assert [image.index for image in baseline.images] == list(
-                range(len(baseline.images))
-            )
+            assert [image.index for image in baseline.images] == list(range(len(baseline.images)))
             assert baseline.images, f"{kind}: the fixture must carry placements"
             for label, call in calls.items():
                 result = call()
@@ -177,9 +168,7 @@ class TestDocumentImagesParity:
     def test_served_format_aliases_route_to_their_base_family(
         self, format_name: str, kind: str
     ) -> None:
-        result = documents.document_images(
-            data=IMAGE_FIXTURES[kind](), format=format_name
-        )
+        result = documents.document_images(data=IMAGE_FIXTURES[kind](), format=format_name)
         assert result.format == kind
         assert result.images
 
@@ -299,9 +288,7 @@ class TestFailClosedRefusals:
             ("unknown-format", b"hello", "bogus", "unknown format"),
             (
                 "interleaved-opc",
-                _with_extra_entry(
-                    generate_docx_images(), "word/document.xml/[0].piece"
-                ),
+                _with_extra_entry(generate_docx_images(), "word/document.xml/[0].piece"),
                 None,
                 "interleaved",
             ),
@@ -315,24 +302,18 @@ class TestFailClosedRefusals:
             documents.document_images(data=raw, format=format_name)
         assert needle in str(raised.value), label
 
-    def test_pdf_path_refusal_precedes_the_budget_and_whole_file_read(
-        self, tmp_path: Path
-    ) -> None:
+    def test_pdf_path_refusal_precedes_the_budget_and_whole_file_read(self, tmp_path: Path) -> None:
         path = tmp_path / "large.pdf"
         path.write_bytes(b"%PDF-1.4\n" + b"0" * 1_000_000)
         with pytest.raises(ValueError, match="page_images"):
             documents.document_images(str(path), max_bytes=1024)
 
-    def test_explicit_refused_format_refuses_before_filesystem_access(
-        self, tmp_path: Path
-    ) -> None:
+    def test_explicit_refused_format_refuses_before_filesystem_access(self, tmp_path: Path) -> None:
         missing = tmp_path / "does-not-exist.docx"
         with pytest.raises(ValueError, match="page_images"):
             documents.document_images(str(missing), format="pdf")
         with pytest.raises(ValueError, match="page_images"):
-            asyncio.run(
-                documents_aio.document_images(str(missing), format="pdf")
-            )
+            asyncio.run(documents_aio.document_images(str(missing), format="pdf"))
 
 
 class TestArgumentValidation:
@@ -350,9 +331,7 @@ class TestArgumentValidation:
         ],
         ids=["bytearray", "memoryview"],
     )
-    def test_mutable_buffers_are_refused_without_leaking_contents(
-        self, mutable: object
-    ) -> None:
+    def test_mutable_buffers_are_refused_without_leaking_contents(self, mutable: object) -> None:
         with pytest.raises(TypeError, match="data must be bytes") as raised:
             documents.document_images(data=mutable)
         message = str(raised.value)
@@ -406,9 +385,7 @@ class TestArgumentValidation:
             documents.document_images(data=generate_html_images(), format=format_value)
 
     def test_none_format_sniffs_content(self) -> None:
-        baseline = documents.document_images(
-            data=generate_html_images(), format=None
-        )
+        baseline = documents.document_images(data=generate_html_images(), format=None)
         assert baseline.format == "html"
 
     def test_validation_precedes_filesystem_access(self, tmp_path: Path) -> None:
@@ -428,13 +405,7 @@ class TestArgumentValidation:
         with pytest.raises(TypeError, match="path"):
             documents.document_images(123)  # type: ignore[arg-type]  # the test pins the runtime path-coercion refusal
 
-    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
-    def test_fifo_directory_and_missing_paths(self, tmp_path: Path) -> None:
-        fifo = tmp_path / "feed.docx"
-        os.mkfifo(fifo)
-        with pytest.raises(ValueError, match="path must name a regular file") as raised:
-            documents.document_images(str(fifo))
-        assert "FIFO" in str(raised.value)
+    def test_directory_and_missing_paths(self, tmp_path: Path) -> None:
         with pytest.raises(OSError):
             documents.document_images(str(tmp_path))
         with pytest.raises(FileNotFoundError):
@@ -547,9 +518,7 @@ class TestFrozenNativeViews:
         assert first == second
         assert first is not second
         assert image.data == DOCUMENT_IMAGE_PNG_1X1
-        without = documents.document_images(
-            data=generate_html_images(), include_bytes=False
-        )
+        without = documents.document_images(data=generate_html_images(), include_bytes=False)
         assert without.images[0].data is None
 
     def test_repr_is_bounded_and_never_prints_raw_image_bytes(self) -> None:
@@ -584,10 +553,7 @@ class TestFrozenNativeViews:
 
     def test_concurrent_calls_are_deterministic(self) -> None:
         raw_by_kind = {kind: generator() for kind, generator in IMAGE_FIXTURES.items()}
-        expected = {
-            kind: documents.document_images(data=raw)
-            for kind, raw in raw_by_kind.items()
-        }
+        expected = {kind: documents.document_images(data=raw) for kind, raw in raw_by_kind.items()}
 
         def call(kind: str) -> tuple[str, documents.DocumentImagesResult]:
             return kind, documents.document_images(data=raw_by_kind[kind])

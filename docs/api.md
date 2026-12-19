@@ -13096,7 +13096,7 @@ strip) runs inside `py.detach` — the capability-probing surfaces
 `page_text_chars`, `document_structure`) split it into two, the pre-read
 probe and the authoritative read, never holding the GIL for either;
 `document_images` keeps its probe and authoritative read in one detached
-pass — and exceptions are constructed after
+pass, and exceptions are constructed after
 the GIL is reacquired; nothing raises from inside the detached region. The
 hazard this removes is concrete: the official pdf_oxide pyo3 wheel
 measures as GIL-held per call (worst heartbeat gap 23.6ms on a 9-page
@@ -17017,7 +17017,8 @@ caller-held `data=` is scanned as supplied).
 
 Refused formats fail closed with `ValueError` before whole-file reads: PDF
 (use [`page_images`](#torsdocumentspage_images)), XLSB, ODF, legacy
-OLE2/encrypted CFB, MSG, RTF, EPUB, CSV/TSV, unknown, and interleaved OPC ZIP.
+OLE2/encrypted CFB, MSG, RTF, EPUB, CSV/TSV, VTT/SRT, unknown, and interleaved
+OPC ZIP.
 A supported document with zero in-scope placements succeeds with
 `images=[]`. OOXML v1 covers DOCX main-body placements (not headers, footers,
 footnotes, endnotes, or comments), PPTX slides (not layouts, masters, or
@@ -17048,8 +17049,12 @@ header-only probing), `dpi: int | None` (exact isotropic declared DPI from
 PNG `pHYs` or JPEG APP0 `JFIF\0`), `size_bytes: int` (verified
 inflated/decoded count), `sha256: str` (lowercase 64-character hex),
 `source_path: str | None` (normalized OPC archive member path, `None` for
-HTML), `location: str | None` (substrate-honest placement anchor),
-`section: int` (0-based logical provenance ordinal), `section_label: str |
+HTML), `location: str | None` (substrate-honest placement anchor:
+`<part>#<rId>` for DOCX/PPTX, A1 `from` cell or `None` for XLSX, and
+`img[N]`/`input[N]`/`svg-image[N]` for HTML), `section: int` (logical
+provenance ordinal: `0` before the first non-empty heading and `1..N` for
+non-empty headings on DOCX/HTML (not a DOCX `sectPr` index); 0-based slide
+or worksheet index `0..N-1` on PPTX/XLSX), `section_label: str |
 None` (structural slide/worksheet name), `heading: str | None`,
 `alt_text: str | None`, `caption: str | None`, and `data: bytes | None` (fresh
 immutable copy per access when `include_bytes=True`). `==` is structural over
