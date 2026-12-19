@@ -231,25 +231,71 @@ fn parity_usize(value: &Value, field: &str, default: usize) -> ParseResult<usize
     }
 }
 
+fn parity_charset(value: &Value, field: &str) -> ParseResult<Charset> {
+    match value.get(field) {
+        Some(Value::String(name)) => Charset::from_name(name)
+            .ok_or_else(|| format!("{field} must be one of {:?}", Charset::NAMES)),
+        Some(Value::Object(fields)) => {
+            let chars = fields
+                .get("chars")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{field} charset object needs a chars string"))?;
+            Charset::from_chars(chars)
+                .ok_or_else(|| format!("{field} charset chars must be non-empty ASCII"))
+        }
+        Some(_) => Err(format!(
+            "{field} must be a charset name or {{\"chars\": ...}}"
+        )),
+        None => Err(format!("{field} is required")),
+    }
+}
+
+fn parity_segment(segment: &Value) -> ParseResult<Seg> {
+    let kind = parity_str(segment, "kind").ok_or_else(|| "a segment kind".to_owned())?;
+    let capture = parity_bool(segment, "capture", false)?;
+    match kind.as_str() {
+        "literal" => Ok(Seg::Literal {
+            value: parity_str(segment, "value").ok_or_else(|| "a literal value".to_owned())?,
+            case_insensitive: parity_bool(segment, "case_insensitive", false)?,
+            capture,
+        }),
+        "run" => Ok(Seg::Run {
+            charset: parity_charset(segment, "charset")?,
+            min: parity_usize(segment, "min", 1)?,
+            max: parity_opt_usize(segment, "max")?,
+            maximal: parity_bool(segment, "maximal", true)?,
+            capture,
+        }),
+        "repeat" => {
+            let item = segment
+                .get("item")
+                .ok_or_else(|| "a repeat segment needs an item".to_owned())?;
+            let max = segment
+                .get("max")
+                .and_then(Value::as_u64)
+                .and_then(|entry| usize::try_from(entry).ok())
+                .ok_or_else(|| "a repeat segment needs a non-negative integer max".to_owned())?;
+            Ok(Seg::Repeat {
+                item: Box::new(parity_segment(item)?),
+                min: parity_usize(segment, "min", 1)?,
+                max,
+                sep: parity_opt_str(segment, "sep")?,
+                capture,
+            })
+        }
+        other => Err(format!(
+            "parity adapter does not support segment kind {other:?}"
+        )),
+    }
+}
+
 fn parity_segments(value: &Value, field: &str) -> ParseResult<Vec<Seg>> {
     value
         .get(field)
         .and_then(|entry| entry.as_array())
         .into_iter()
         .flatten()
-        .map(|segment| {
-            let kind = parity_str(segment, "kind").expect("a segment kind");
-            if kind != "literal" {
-                return Err(format!(
-                    "parity adapter does not support segment kind {kind:?}"
-                ));
-            }
-            Ok(Seg::Literal {
-                value: parity_str(segment, "value").expect("a literal value"),
-                case_insensitive: parity_bool(segment, "case_insensitive", false)?,
-                capture: parity_bool(segment, "capture", false)?,
-            })
-        })
+        .map(parity_segment)
         .collect()
 }
 

@@ -2145,6 +2145,334 @@
       "labels": ["keys"],
       "report_counts": {"keys": 3},
       "contains": true
+    },
+    {
+      "name": "context-value-same-value-alternatives-preserve-frame-and-brace",
+      "rules": [
+        {
+          "kind": "context",
+          "name": "full_array",
+          "priority": 4,
+          "phrases": ["set-cookie\"", "x-api-key\""],
+          "value_segments": [
+            {"kind": "literal", "value": " [\""},
+            {
+              "kind": "repeat",
+              "item": {
+                "kind": "run",
+                "charset": {"chars": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=;/ _.-"},
+                "min": 1,
+                "max": null,
+                "maximal": true
+              },
+              "min": 1,
+              "max": 16,
+              "sep": "\", \""
+            },
+            {"kind": "literal", "value": "\"]"}
+          ],
+          "sep_chars": ":",
+          "max_sep_bytes": 1,
+          "left_boundary": "word",
+          "right_boundary": "word",
+          "redact_target": "value",
+          "replace": {"mode": "literal", "value": " \"***\""}
+        },
+        {
+          "kind": "context",
+          "name": "prefix_peel",
+          "priority": 3,
+          "phrases": ["set-cookie\"", "x-api-key\""],
+          "value_segments": [
+            {"kind": "literal", "value": " [\""},
+            {
+              "kind": "repeat",
+              "item": {
+                "kind": "run",
+                "charset": {"chars": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=;/ _.-"},
+                "min": 1,
+                "max": null,
+                "maximal": true
+              },
+              "min": 1,
+              "max": 16,
+              "sep": "\", \""
+            },
+            {"kind": "literal", "value": "\"]"},
+            {"kind": "run", "charset": "non_ws_delim", "min": 1, "max": 1, "maximal": true}
+          ],
+          "sep_chars": ":",
+          "max_sep_bytes": 1,
+          "left_boundary": "word",
+          "right_boundary": "word",
+          "redact_target": "value",
+          "replace": {"mode": "literal", "value": " \"***\""}
+        }
+      ],
+      "text": "{\"set-cookie\": [\"session=abc; Path=/\"]}",
+      "scrub": "{\"set-cookie\": \"***\"}",
+      "spans": [{"start": 2, "end": 38, "rule": "full_array", "label": "full_array"}],
+      "report_counts": {"full_array": 1},
+      "contains": true,
+      "labels": ["full_array", "prefix_peel"],
+      "fold_mode": "ascii_printable",
+      "scrub_folded": "{\"set-cookie\": \"***\"}",
+      "spans_folded": [{"start": 2, "end": 38, "rule": "full_array", "label": "full_array"}],
+      "contains_folded": true,
+      "labels_folded": ["full_array", "prefix_peel"]
+    },
+    {
+      "name": "context-value-same-value-alternatives-nested-json",
+      "rules": [
+        {
+          "kind": "context",
+          "name": "full_array",
+          "priority": 4,
+          "phrases": ["set-cookie\"", "x-api-key\""],
+          "value_segments": [
+            {"kind": "literal", "value": " [\""},
+            {
+              "kind": "repeat",
+              "item": {
+                "kind": "run",
+                "charset": {"chars": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=;/ _.-"},
+                "min": 1,
+                "max": null,
+                "maximal": true
+              },
+              "min": 1,
+              "max": 16,
+              "sep": "\", \""
+            },
+            {"kind": "literal", "value": "\"]"}
+          ],
+          "sep_chars": ":",
+          "max_sep_bytes": 1,
+          "left_boundary": "word",
+          "right_boundary": "word",
+          "redact_target": "value",
+          "replace": {"mode": "literal", "value": " \"***\""}
+        },
+        {
+          "kind": "context",
+          "name": "prefix_peel",
+          "priority": 3,
+          "phrases": ["set-cookie\"", "x-api-key\""],
+          "value_segments": [
+            {"kind": "literal", "value": " [\""},
+            {
+              "kind": "repeat",
+              "item": {
+                "kind": "run",
+                "charset": {"chars": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=;/ _.-"},
+                "min": 1,
+                "max": null,
+                "maximal": true
+              },
+              "min": 1,
+              "max": 16,
+              "sep": "\", \""
+            },
+            {"kind": "literal", "value": "\"]"},
+            {"kind": "run", "charset": "non_ws_delim", "min": 1, "max": 1, "maximal": true}
+          ],
+          "sep_chars": ":",
+          "max_sep_bytes": 1,
+          "left_boundary": "word",
+          "right_boundary": "word",
+          "redact_target": "value",
+          "replace": {"mode": "literal", "value": " \"***\""}
+        }
+      ],
+      "text": "{\"headers\": {\"x-api-key\": [\"k1\", \"k2\"]}, \"status\": 200}",
+      "scrub": "{\"headers\": {\"x-api-key\": \"***\"}, \"status\": 200}",
+      "spans": [{"start": 14, "end": 38, "rule": "full_array", "label": "full_array"}],
+      "report_counts": {"full_array": 1},
+      "contains": true,
+      "labels": ["full_array", "prefix_peel"],
+      "fold_mode": "ascii_printable",
+      "scrub_folded": "{\"headers\": {\"x-api-key\": \"***\"}, \"status\": 200}",
+      "spans_folded": [{"start": 14, "end": 38, "rule": "full_array", "label": "full_array"}],
+      "contains_folded": true,
+      "labels_folded": ["full_array", "prefix_peel"]
+    },
+    {
+      "name": "context-value-same-value-alternatives-folded-leading-invisible",
+      "rules": [
+        {
+          "kind": "context",
+          "name": "full_array",
+          "priority": 4,
+          "phrases": ["set-cookie\"", "x-api-key\""],
+          "value_segments": [
+            {"kind": "literal", "value": " [\""},
+            {
+              "kind": "repeat",
+              "item": {
+                "kind": "run",
+                "charset": {"chars": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=;/ _.-"},
+                "min": 1,
+                "max": null,
+                "maximal": true
+              },
+              "min": 1,
+              "max": 16,
+              "sep": "\", \""
+            },
+            {"kind": "literal", "value": "\"]"}
+          ],
+          "sep_chars": ":",
+          "max_sep_bytes": 1,
+          "left_boundary": "word",
+          "right_boundary": "word",
+          "redact_target": "value",
+          "replace": {"mode": "literal", "value": " \"***\""}
+        },
+        {
+          "kind": "context",
+          "name": "prefix_peel",
+          "priority": 3,
+          "phrases": ["set-cookie\"", "x-api-key\""],
+          "value_segments": [
+            {"kind": "literal", "value": " [\""},
+            {
+              "kind": "repeat",
+              "item": {
+                "kind": "run",
+                "charset": {"chars": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=;/ _.-"},
+                "min": 1,
+                "max": null,
+                "maximal": true
+              },
+              "min": 1,
+              "max": 16,
+              "sep": "\", \""
+            },
+            {"kind": "literal", "value": "\"]"},
+            {"kind": "run", "charset": "non_ws_delim", "min": 1, "max": 1, "maximal": true}
+          ],
+          "sep_chars": ":",
+          "max_sep_bytes": 1,
+          "left_boundary": "word",
+          "right_boundary": "word",
+          "redact_target": "value",
+          "replace": {"mode": "literal", "value": " \"***\""}
+        }
+      ],
+      "text": "{\"\u200bset-cookie\": [\"session=abc; Path=/\"]}",
+      "scrub": "{\"\u200bset-cookie\": \"***\"}",
+      "spans": [{"start": 3, "end": 39, "rule": "full_array", "label": "full_array"}],
+      "report_counts": {"full_array": 1},
+      "contains": true,
+      "labels": ["full_array", "prefix_peel"],
+      "fold_mode": "ascii_printable",
+      "scrub_folded": "{\"\u200bset-cookie\": \"***\"}",
+      "spans_folded": [{"start": 2, "end": 39, "rule": "full_array", "label": "full_array"}],
+      "contains_folded": true,
+      "labels_folded": ["full_array", "prefix_peel"]
+    },
+    {
+      "name": "kv-nested-same-value-preserves-full-key",
+      "rules": [
+        {"kind": "kv", "name": "key", "priority": 10, "keys": ["key"], "key_match": "substring", "anchors": [], "quote_modes": ["unquoted"], "preserve_key": true},
+        {"kind": "kv", "name": "api_key", "priority": 0, "keys": ["api_key"], "key_match": "substring", "anchors": [], "quote_modes": ["unquoted"], "preserve_key": true}
+      ],
+      "text": "api_key=secret",
+      "scrub": "api_key=***",
+      "spans": [{"start": 4, "end": 14, "rule": "key", "label": "key"}],
+      "report_counts": {"key": 1},
+      "contains": true,
+      "labels": ["api_key", "key"]
+    },
+    {
+      "name": "context-value-incompatible-bridge-forces-union",
+      "rules": [
+        {"kind": "context", "name": "a", "priority": 4, "phrases": ["key"], "value_segments": [{"kind": "run", "charset": "alpha", "min": 1, "max": 3, "maximal": true}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value"},
+        {"kind": "context", "name": "b", "priority": 3, "phrases": ["key"], "value_segments": [{"kind": "run", "charset": "alpha", "min": 1, "max": 6, "maximal": true}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value"},
+        {"kind": "segment", "name": "c", "segments": [{"kind": "literal", "value": "defghij"}], "left_boundary": "none", "right_boundary": "none"}
+      ],
+      "text": "key:abcdefghij",
+      "scrub": "***",
+      "spans": [{"start": 0, "end": 14, "rule": "a", "label": "a"}],
+      "report_counts": {"a": 1},
+      "contains": true,
+      "labels": ["a", "b", "c"]
+    },
+    {
+      "name": "context-value-pii-in-anchor-forces-union",
+      "rules": [
+        {"kind": "context", "name": "anchor", "priority": 10, "phrases": ["alice@example.com"], "value_segments": [{"kind": "run", "charset": "token", "min": 1, "maximal": true}], "sep_chars": ": ", "max_sep_bytes": 2, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value"},
+        {"kind": "builtin", "name": "email", "builtin": "pii:contact_email"}
+      ],
+      "text": "alice@example.com: secret123",
+      "scrub": "***",
+      "spans": [{"start": 0, "end": 28, "rule": "anchor", "label": "anchor"}],
+      "report_counts": {"anchor": 1},
+      "contains": true,
+      "labels": ["anchor", "email"]
+    },
+    {
+      "name": "same-span-prefix-mask-capture-over-secret-all",
+      "rules": [
+        {"kind": "prefix", "name": "token_keep", "priority": 10, "prefixes": ["azxdev_"], "min_tail": 8, "replace": {"mode": "mask_capture", "mask": "***"}},
+        {"kind": "builtin", "name": "secrets", "priority": 0, "builtin": "secret:all"}
+      ],
+      "text": "azxdev_1234567890abcdef12345678",
+      "scrub": "azxdev_***",
+      "spans": [{"start": 0, "end": 31, "rule": "token_keep", "label": "token_keep"}],
+      "report_counts": {"token_keep": 1},
+      "contains": true,
+      "labels": ["secrets", "token_keep"]
+    },
+    {
+      "name": "same-span-context-value-over-context-full",
+      "rules": [
+        {"kind": "context", "name": "value", "priority": 10, "phrases": ["x-api-key"], "value_segments": [{"kind": "run", "charset": "token", "min": 1, "maximal": true}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value"},
+        {"kind": "context", "name": "full", "priority": 0, "phrases": ["x-api-key"], "value_segments": [{"kind": "run", "charset": "token", "min": 1, "maximal": true}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "full"}
+      ],
+      "text": "x-api-key:secret",
+      "scrub": "x-api-key:***",
+      "spans": [{"start": 0, "end": 16, "rule": "value", "label": "value"}],
+      "report_counts": {"value": 1},
+      "contains": true,
+      "labels": ["full", "value"]
+    },
+    {
+      "name": "same-span-kv-preserve-key-over-drop-key",
+      "rules": [
+        {"kind": "kv", "name": "keep", "priority": 10, "keys": ["password"], "key_match": "substring", "anchors": [], "quote_modes": ["unquoted"], "preserve_key": true},
+        {"kind": "kv", "name": "drop_key", "priority": 0, "keys": ["password"], "key_match": "substring", "anchors": [], "quote_modes": ["unquoted"], "preserve_key": false}
+      ],
+      "text": "password=secret",
+      "scrub": "password=***",
+      "spans": [{"start": 0, "end": 15, "rule": "keep", "label": "keep"}],
+      "report_counts": {"keep": 1},
+      "contains": true,
+      "labels": ["drop_key", "keep"]
+    },
+    {
+      "name": "inner-substring-prefix-retains-enclosing-match",
+      "rules": [
+        {"kind": "prefix", "name": "p", "prefixes": ["key", "api-key-"], "min_tail": 4, "left_boundary": "word"}
+      ],
+      "text": "api-key-12345",
+      "scrub": "***",
+      "spans": [{"start": 0, "end": 13, "rule": "p", "label": "p"}],
+      "report_counts": {"p": 1},
+      "contains": true,
+      "labels": ["p"]
+    },
+    {
+      "name": "inner-substring-context-full-retains-enclosing-match",
+      "rules": [
+        {"kind": "context", "name": "c", "phrases": ["cookie", "set-cookie:"], "value_segments": [{"kind": "run", "charset": "token", "min": 4, "maximal": true}], "sep_chars": ": ", "max_sep_bytes": 2, "case_insensitive": false, "left_boundary": "word", "right_boundary": "word", "redact_target": "full"}
+      ],
+      "text": "set-cookie: abcd",
+      "scrub": "***",
+      "spans": [{"start": 0, "end": 16, "rule": "c", "label": "c"}],
+      "report_counts": {"c": 1},
+      "contains": true,
+      "labels": ["c"]
     }
   ],
   "refusals": [

@@ -889,6 +889,68 @@ test("report spans and findSpans are UTF-16 offsets, exact after an astral scala
   });
 });
 
+test("same-value context alternatives preserve JSON frames with UTF-16 spans", () => {
+  const arrayChars =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=;/ _.-";
+  const arrayContext = (name, priority, peel) => {
+    const valueSegments = [
+      Seg.literal(' ["'),
+      Seg.repeat(Seg.run({ chars: arrayChars }, { min: 1, maximal: true }), {
+        min: 1,
+        max: 16,
+        sep: '", "',
+      }),
+      Seg.literal('"]'),
+    ];
+    if (peel) {
+      valueSegments.push(Seg.run("non_ws_delim", { min: 1, max: 1 }));
+    }
+    return Rule.context(name, ['set-cookie"', 'x-api-key"'], valueSegments, {
+      priority,
+      sepChars: ":",
+      maxSepBytes: 1,
+      leftBoundary: "word",
+      rightBoundary: "word",
+      redactTarget: "value",
+      replace: Replace.literal(' "***"'),
+    });
+  };
+  withHandle(
+    CompiledRedactor.fromRules([
+      arrayContext("full_array", 4, false),
+      arrayContext("prefix_peel", 3, true),
+    ]),
+    (redactor) => {
+      const text = '🔐 {"set-cookie": ["session=abc; Path=/"]}';
+      const expected = '🔐 {"set-cookie": "***"}';
+      assert.equal(redactor.scrub(text), expected);
+      const report = redactor.scrubReport(text);
+      assert.equal(report.text, expected);
+      assert.deepEqual(report.counts, { full_array: 1 });
+      assert.deepEqual(report.spans, [
+        { rule: "full_array", label: "full_array", start: 5, end: 41 },
+      ]);
+      assert.equal(text.slice(5, 41), 'set-cookie": ["session=abc; Path=/\"]');
+      assert.deepEqual(redactor.findSpans(text), report.spans);
+      assert.equal(redactor.contains(text), true);
+      assert.deepEqual(redactor.matchedLabels(text), ["full_array", "prefix_peel"]);
+
+      const invisible = '🔐 {"\u200bset-cookie": ["session=abc; Path=/"]}';
+      const expectedInvisible = '🔐 {"\u200bset-cookie": "***"}';
+      assert.equal(redactor.scrub(invisible), expectedInvisible);
+      assert.equal(redactor.scrubFolded(invisible, "ascii_printable"), expectedInvisible);
+      assert.equal(redactor.containsFolded(invisible, "ascii_printable"), true);
+      assert.deepEqual(redactor.findSpansFolded(invisible, { mode: "ascii_printable" }), [
+        { rule: "full_array", label: "full_array", start: 5, end: 42 },
+      ]);
+      assert.equal(
+        invisible.slice(5, 42),
+        '\u200bset-cookie": ["session=abc; Path=/\"]',
+      );
+    },
+  );
+});
+
 test("compiled report counts preserve a rule named __proto__", () => {
   withHandle(
     CompiledRedactor.fromRules([Rule.prefix("__proto__", ["sk-"], { minTail: 4 })]),

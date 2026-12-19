@@ -447,10 +447,18 @@ export class CompiledRedactor implements Disposable {
   /**
    * The spans the rules would redact, in UTF-16 coordinates.
    *
-   * With `resolveOverlaps` (the default) a partial overlap merges into one fail-closed
-   * union, so no fragment of either match is left in clear; without it every rule's
-   * surviving candidates are reported separately, which is the diagnostic for seeing
-   * what overlapped.
+   * With `resolveOverlaps` (the default) each stage's resolved spans are replayed.
+   * Overlapping candidates merge into one fail-closed union except same-value
+   * `context` alternatives (`redactTarget: "value"` with non-empty values sharing
+   * a value start), or exact-value capture-targeting `kv` alternatives sharing
+   * the same non-empty capture and closing boundary, where the ranked winner
+   * emits its own geometry. Any incompatible candidate joining the cluster
+   * reverts it to the whole union. A frame-preserving winner also falls back to
+   * the whole union when the union expands past it or a non-empty losing
+   * candidate's redaction window lies outside its capture, except an exact
+   * same-span full-match override against a non-empty capture. Without overlap
+   * resolution every rule's surviving candidates are reported separately, which
+   * is the diagnostic for seeing what overlapped.
    */
   findSpans(text: string, resolveOverlaps = true): readonly CompiledSpan[] {
     const handle = this.#managed.live("findSpans");

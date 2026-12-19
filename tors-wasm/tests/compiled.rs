@@ -1270,6 +1270,99 @@ fn spans_resolve_overlaps_or_report_every_candidate() {
 }
 
 #[test]
+fn same_value_context_alternatives_preserve_frames_with_utf16_spans() {
+    let array_context = |name: &str, priority: u8, peel: bool| {
+        let mut segments = vec![
+            json!({"kind": "literal", "value": " [\""}),
+            json!({
+                "kind": "repeat",
+                "item": {
+                    "kind": "run",
+                    "charset": {"chars": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=;/ _.-"},
+                    "min": 1,
+                    "maximal": true
+                },
+                "min": 1,
+                "max": 16,
+                "sep": "\", \""
+            }),
+            json!({"kind": "literal", "value": "\"]"}),
+        ];
+        if peel {
+            segments.push(json!({
+                "kind": "run", "charset": "non_ws_delim", "min": 1, "max": 1
+            }));
+        }
+        json!({
+            "kind": "context",
+            "name": name,
+            "priority": priority,
+            "phrases": ["set-cookie\"", "x-api-key\""],
+            "value_segments": segments,
+            "sep_chars": ":",
+            "max_sep_bytes": 1,
+            "left_boundary": "word",
+            "right_boundary": "word",
+            "redact_target": "value",
+            "replace": {"mode": "literal", "value": " \"***\""}
+        })
+    };
+    let redactor = compiled(json!({"rules": [
+        array_context("full_array", 4, false),
+        array_context("prefix_peel", 3, true)
+    ]}));
+
+    let text = "\u{1f510} {\"set-cookie\": [\"session=abc; Path=/\"]}";
+    let expected = "\u{1f510} {\"set-cookie\": \"***\"}";
+    assert_eq!(redactor.scrub(text).expect("a scan"), expected);
+    let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+    assert_eq!(report["text"], expected);
+    assert_eq!(report["counts"], json!({"full_array": 1}));
+    assert_eq!(spans(&report), vec![(5, 41, "full_array".to_owned())]);
+    assert_eq!(report["spans"][0]["label"], "full_array");
+    assert_eq!(
+        js_slice(text, 5, 41),
+        "set-cookie\": [\"session=abc; Path=/\"]"
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &redactor.find_spans_json(text, true).expect("a scan")
+        )),
+        vec![(5, 41, "full_array".to_owned())]
+    );
+
+    // The folded lane maps the invisible scalar gap and the astral prefix back
+    // into caller UTF-16 coordinates.
+    let invisible = "\u{1f510} {\"\u{200b}set-cookie\": [\"session=abc; Path=/\"]}";
+    let expected_invisible = "\u{1f510} {\"\u{200b}set-cookie\": \"***\"}";
+    assert_eq!(
+        redactor.scrub(invisible).expect("a scan"),
+        expected_invisible
+    );
+    assert_eq!(
+        redactor
+            .scrub_folded(invisible, Some("ascii_printable"), None, None, &[])
+            .expect("a folded scan"),
+        expected_invisible
+    );
+    assert!(
+        redactor
+            .contains_folded(invisible, Some("ascii_printable"), None, None, &[])
+            .expect("a folded scan")
+    );
+    let folded = parse_json(
+        &redactor
+            .find_spans_folded_json(invisible, Some("ascii_printable"), None, None, true, &[])
+            .expect("a folded scan"),
+    );
+    assert_eq!(spans(&folded), vec![(5, 42, "full_array".to_owned())]);
+    assert_eq!(
+        js_slice(invisible, 5, 42),
+        "\u{200b}set-cookie\": [\"session=abc; Path=/\"]"
+    );
+}
+
+#[test]
 fn contains_answers_the_fire_predicate() {
     let redactor = compiled(json!({"rules": [
         {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}

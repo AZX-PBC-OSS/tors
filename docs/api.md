@@ -4621,8 +4621,9 @@ every scan method releases the GIL for its whole native pass.
 **Rounds.** With the default `max_rounds=1`,
 `CompiledRedactor` runs one scan pass and splices all resolved spans once; it
 does not re-scan its own output. Each `log:*` builtin scans that pass's input
-independently and `CompiledRedactor` unions overlapping spans in one pass, and
-a `log:`/`secret:`/`pii:` preset does the same for its whole family as ONE
+independently and `CompiledRedactor` resolves overlapping spans within that
+pass under the fail-closed rules in [The pipeline](#the-pipeline), and a
+`log:`/`secret:`/`pii:` preset does the same for its whole family as ONE
 rule. A larger `max_rounds` repeats the four stages over the previous round's
 output until a round makes no changing edits (cancelling edits across or within
 stages do not count as converged), so a redaction that exposes a later
@@ -4796,10 +4797,14 @@ dropped without spending its span, so an overlapping match starting inside it
 (such as a 15-digit run whose 16-digit outer match fails Luhn) is still
 enumerated and can fire. `kv` reads the same way: an unquoted value runs
 past `:`/`=`, so the pairs nested inside a rejected value are enumerated
-too. A `segment` or `kv` match wholly contained in an earlier survivor of
-the same rule is redundant and suppressed, but a later match that extends
-beyond it is still enumerated: same-rule and cross-rule partial overlaps
-alike resolve as [The pipeline](#the-pipeline) step 5 spells. Only an exempt
+too. A `segment`, `context`, or `kv` match wholly contained in an earlier
+survivor of the same rule is suppressed only when its redaction window is
+covered by the earlier survivor's capture (or the survivor redacts its whole
+match) and it cannot alter same-value alternative compatibility; otherwise it
+survives (visible in `resolve_overlaps=False` and fed to overlap resolution).
+A later match that extends beyond the earlier survivor is always enumerated:
+same-rule and cross-rule overlaps alike resolve as [The pipeline](#the-pipeline)
+step 5 spells. Only an exempt
 `segment` or `kv` region spends its whole span during enumeration. A folded
 scan applies that exemption within its own lane and never suppresses a match
 the raw lane found (see [`scrub_folded`](#scrub_folded)).
@@ -4985,7 +4990,9 @@ buffered, bounded by the longest literal. Candidate enumeration is
 output-sensitive: a heavily nested set can report many literals at one
 position, increasing per-position work even though the horizon bounds buffered
 starts. Two literals that partially overlap, say `"foo_bar"` and `"bar_baz"`
-on `"foo_bar_baz"`, resolve as a fail-closed union like any other rule's spans.
+on `"foo_bar_baz"`, resolve as a fail-closed union under
+[The pipeline](#the-pipeline), since literal matches are never same-value
+alternatives.
 
 **Kind `url`**: `schemes` (1..=32 RFC 3986 scheme spellings, at most 64
 ASCII bytes each, matched ASCII-case-insensitively, lowercased and deduplicated;
@@ -5086,17 +5093,40 @@ previous stage's *output*, and within a stage:
    matches from the candidate's start) and a `url` rule's `allow_hosts`;
 4. apply the rule's validator;
 5. resolve overlaps — highest `priority`, then longest original span,
-   then earliest start, then lowest rule index;
+   then earliest start, then lowest rule index, then longest capture;
 6. splice once.
 
-Two candidates that **partially** overlap are merged into a fail-closed
-union — never left as two spans with a shared byte, which would expose
-the overlap. The union `[min(start)..max(end)]` is redacted whole and
-inherits the winning rule's name, label, and replacement, and only the
-winning rule's count increments. A `Token` replacement hashes the whole
-merged slice; a `mask_capture` whose union grew past the winning rule's
-own bounds falls back to masking the whole union (it must not preserve a
-frame around a tail that is now part of the secret).
+Overlapping candidates within one stage are grouped by their provisional match
+union `[min(start)..max(end)]` and inherit the winning rule's name, label, and
+replacement, incrementing only the winning rule's count.
+
+Two narrow same-value cases resolve as alternative recognizers for one field
+and emit the winning candidate's own match geometry:
+
+- every candidate in the cluster is a `context` rule with
+  `redact_target="value"` and a non-empty value capture, and all share the same
+  value start; or
+- every candidate in the cluster is a capture-targeting `kv` rule
+  (`preserve_key=True` or `mask_capture`, excluding `drop`) and all share the
+  exact same non-empty value capture and closing boundary.
+
+Cluster membership still follows the provisional union, so any incompatible
+candidate overlapping even a losing alternative's tail joins the cluster and
+reverts the entire cluster to the ordinary fail-closed union. For same-value
+`context` alternatives, the ranked winner determines the redacted value extent
+(at equal priority with the same anchor the longer match still wins; a
+higher-priority shorter alternative intentionally leaves any loser-only tail
+outside the edit).
+
+Every other overlap uses the fail-closed match union `[min(start)..max(end)]`.
+A frame-preserving winner keeps its capture window only when the union did not
+expand past the winner's own bounds and every non-empty losing candidate's
+redaction window lies inside the winner's capture (or matches the winner's
+exact full span as an exact same-span full-match override against a non-empty
+capture). Otherwise the
+entire union is redacted whole: a `Token` replacement digests the whole merged
+slice, and `mask_capture` masks the whole union rather than preserving an
+incomplete frame.
 
 ### Captures and `mask_capture`
 
@@ -5392,8 +5422,9 @@ recognition so the credential body stays exposed (turning
 `Authorization: opaque-token-415-555-2671abcdef` into
 `Authorization: opaque-token***abcdef`). Placing credential rules in an
 earlier stage lets them consume the whole credential first; placing them in
-the same stage is equally safe because same-stage overlapping matches are
-merged into a fail-closed union covering the whole credential value.
+the same stage is equally safe because a credential and phone overlap is not
+a same-value alternative cluster, so it resolves to the fail-closed union
+covering the whole credential value.
 
 ### `matched_labels`
 

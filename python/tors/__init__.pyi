@@ -1375,7 +1375,14 @@ class CompiledRedactor:
         so ``text[span["start"]:span["end"]]`` is the matched substring. With
         ``resolve_overlaps=True`` (the default), overlap resolution is per
         stage across the staged splice, so cross-stage spans can overlap in
-        input coordinates; ``resolve_overlaps=False`` runs an input-only,
+        input coordinates; within a stage, overlapping candidates merge into a
+        fail-closed union except same-value ``context``
+        (``redact_target="value"`` with non-empty values sharing a value start)
+        or exact-value capture-targeting ``kv`` alternatives, where the ranked
+        winner keeps its own geometry unless an incompatible candidate joins
+        the cluster or a non-alternative frame-preserving winner fails capture
+        coverage (except an exact same-span full-match override against a
+        non-empty capture). ``resolve_overlaps=False`` runs an input-only,
         no-splice diagnostic scan over the raw and folded lanes separately (not
         necessarily a superset of resolved mode). Deletion gaps immediately
         before or after a match widen the span through the gap."""

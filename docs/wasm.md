@@ -184,7 +184,8 @@ unknown scheme (`Authorization: Bearer CustomScheme secret-value` becomes
 key (`Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2` becomes
 `Proxy-Authorization: Digest *** api_\u212aey=hunter2`). Selecting the lane
 alongside another auth lane scans the same input once per lane in each round
-and merges overlapping spans into their union before splicing once. A staged
+and resolves overlapping spans under the same-value alternative and fail-closed
+union rules before splicing once. A staged
 `log:auth_headers_extended` then `log:auth_headers_strict` redactor with the
 default `maxRounds: 1` applies each stage once, so
 `Authorization: Bearer Token status=500` becomes
@@ -1048,6 +1049,41 @@ try {
 }
 ```
 
+### Overlap resolution
+
+Within one stage, overlapping candidates are grouped by their provisional match
+union `[min(start), max(end))` and ranked by highest `priority`, longest
+original span, earliest start, lowest rule index, and longest capture. The
+winning candidate supplies the cluster's rule name, label, replacement, and
+count.
+
+Two same-value cases resolve as alternative recognizers for one field and emit
+the winning candidate's own match geometry instead of the cluster union:
+
+- every candidate in the cluster is a `context` rule with
+  `redactTarget: "value"` and a non-empty value capture, and all share the same
+  value start; or
+- every candidate in the cluster is a capture-targeting `kv` rule
+  (`preserveKey: true` or `mask_capture`, excluding `drop`) and all share the
+  exact same non-empty value capture and closing boundary.
+
+For same-value `context` alternatives, the ranked winner determines the
+redacted value extent: at equal priority with the same anchor the longer match
+wins, while a higher-priority shorter alternative intentionally leaves any
+loser-only tail outside the edit. Cluster membership still follows the
+provisional union, so any incompatible candidate overlapping even a losing
+alternative's tail joins the cluster and reverts the whole cluster to the
+fail-closed union.
+
+Every other overlap uses the fail-closed match union `[min(start), max(end))`.
+In a non-alternative cluster, a frame-preserving winner keeps its capture
+window only when the union did not expand past the winner's own bounds and
+every non-empty losing candidate's redaction window lies inside the winner's
+capture (or matches the winner's exact full span as an exact same-span
+full-match override against a non-empty capture). Otherwise the whole union is
+redacted. See [the pipeline](api.md#the-pipeline) for the full stage-by-stage
+specification.
+
 ### Folded spans
 
 `findSpansFolded(text, options?)` reports the spans `scrubFolded` replaces, in
@@ -1076,8 +1112,9 @@ trailing suffix unredacted, or prevent `log:auth_headers_extended` and
 recognizing a scheme-less opaque token (leaving the unreplaced credential body
 exposed, e.g. `authorization=abcdefghijkl***` or
 `Authorization: opaque-token***abcdef`). Placing credential rules in the same
-or an earlier stage masks the whole credential to `***` because same-stage
-overlapping matches merge into a fail-closed union.
+or an earlier stage masks the whole credential to `***` because a credential
+and phone overlap is not a same-value alternative cluster, so it resolves to
+the fail-closed union.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";

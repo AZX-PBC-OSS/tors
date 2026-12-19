@@ -842,10 +842,19 @@ impl Redactor {
 
     /// The redaction spans as JSON, in UTF-16 code units.
     ///
-    /// With `resolve_overlaps`, each stage's resolved spans are replayed and
-    /// overlapping candidates merge into one fail-closed union; without it,
-    /// every rule's surviving candidates are reported unresolved, so a partial
-    /// overlap shows both spans.
+    /// With `resolve_overlaps`, each stage's resolved spans are replayed.
+    /// Overlapping candidates merge into one fail-closed union except
+    /// same-value `context` alternatives (`redact_target = "value"` with
+    /// non-empty values sharing a value start) or exact-value
+    /// capture-targeting `kv` alternatives (shared non-empty capture and
+    /// closing boundary), where the ranked winner emits its own geometry. Any
+    /// incompatible candidate joining the cluster reverts it to the whole
+    /// union. A frame-preserving winner also falls back to the whole union when
+    /// the union expands past it or a non-empty losing candidate's redaction
+    /// window lies outside its capture, except an exact same-span full-match
+    /// override against a non-empty capture. Without it, every rule's surviving
+    /// candidates are reported unresolved, so a partial overlap shows both
+    /// spans.
     pub fn find_spans_json(&self, text: &str, resolve_overlaps: bool) -> Result<String, CoreError> {
         let spans = self
             .0
@@ -858,9 +867,10 @@ impl Redactor {
     ///
     /// `mode`, `fold_fullstop` and `max_chars` mean what they mean in
     /// [`Self::scrub_folded`]; `resolve_overlaps` selects between the resolved
-    /// unions and every lane's surviving candidates. A limit overflow always
-    /// refuses, whatever the compiled policy: a report can never be fabricated
-    /// from a text the engine did not scan.
+    /// spans and every lane's surviving candidates. Resolved spans follow the
+    /// same fail-closed overlap rules as [`Self::find_spans_json`]. A limit
+    /// overflow always refuses, whatever the compiled policy: a report can
+    /// never be fabricated from a text the engine did not scan.
     pub fn find_spans_folded_json(
         &self,
         text: &str,
