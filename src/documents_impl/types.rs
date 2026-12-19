@@ -386,10 +386,7 @@ pub enum DocumentError {
 
 /// The error text: byte-equal to the strings the binding layer raises on
 /// the Python side, so a Rust caller `?`-ing into `Box<dyn Error>`/anyhow
-/// sees exactly what the payload's user sees (the payload's mapping arms
-/// carry the same strings; its `UnknownFormat`/`Pages`/`Convert` arms
-/// could now collapse onto `to_string()`: noted for that crate, not
-/// changed here).
+/// sees exactly what the payload's user sees.
 impl std::fmt::Display for DocumentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2013,4 +2010,310 @@ pub struct OdfImage {
     /// The accessibility text (`svg:title`, then `svg:desc`), `None` when
     /// neither is declared.
     pub alt_text: Option<String>,
+}
+
+/// The default placement ceiling for `document_images` when `max_images` is
+/// unset.
+pub const DEFAULT_MAX_DOCUMENT_IMAGES: usize = 256;
+/// The hard placement ceiling `document_images` clamps `max_images` to.
+pub const MAX_DOCUMENT_IMAGES: usize = 10_000;
+/// The default per-unique-source byte ceiling for `document_images` (16 MiB).
+pub const DEFAULT_MAX_DOCUMENT_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// The hard per-unique-source byte ceiling `document_images` clamps
+/// `max_image_bytes` to (128 MiB).
+pub const MAX_DOCUMENT_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+/// The default unique-source inspection budget for `document_images` (64 MiB).
+pub const DEFAULT_MAX_DOCUMENT_IMAGES_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// The hard unique-source inspection budget `document_images` clamps
+/// `max_total_bytes` to (512 MiB).
+pub const MAX_DOCUMENT_IMAGES_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+
+/// The caller-tuned knobs for `document_images`.
+///
+/// [`Default`] extracts bytes, applies the shared placement/per-source/total
+/// ceilings, and lets each entry point's default input ceiling stand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DocumentImagesOptions {
+    /// Whether each [`DocumentImage::data`] carries the raw bytes. `false`
+    /// performs the same verification, probing and hashing while returning
+    /// `None` for `data`, so every other field and flag is identical.
+    pub include_bytes: bool,
+    /// The input byte ceiling; `None` applies the present lane's default (the
+    /// binding layer's pre-read ceiling on a path, no default on caller-held
+    /// data).
+    pub max_bytes: Option<usize>,
+    /// The placement count ceiling; `None` uses
+    /// [`DEFAULT_MAX_DOCUMENT_IMAGES`], clamped to [`MAX_DOCUMENT_IMAGES`].
+    pub max_images: Option<usize>,
+    /// The per-unique-source byte ceiling; `None` uses
+    /// [`DEFAULT_MAX_DOCUMENT_IMAGE_BYTES`], clamped to
+    /// [`MAX_DOCUMENT_IMAGE_BYTES`].
+    pub max_image_bytes: Option<usize>,
+    /// The unique-source inspection budget; `None` uses
+    /// [`DEFAULT_MAX_DOCUMENT_IMAGES_TOTAL_BYTES`], clamped to
+    /// [`MAX_DOCUMENT_IMAGES_TOTAL_BYTES`].
+    pub max_total_bytes: Option<usize>,
+}
+
+impl Default for DocumentImagesOptions {
+    fn default() -> Self {
+        Self {
+            include_bytes: true,
+            max_bytes: None,
+            max_images: None,
+            max_image_bytes: None,
+            max_total_bytes: None,
+        }
+    }
+}
+
+impl DocumentImagesOptions {
+    /// Set whether emitted images carry their raw bytes.
+    #[must_use]
+    pub fn with_include_bytes(mut self, value: bool) -> Self {
+        self.include_bytes = value;
+        self
+    }
+
+    /// Set the input byte ceiling.
+    #[must_use]
+    pub fn with_max_bytes(mut self, value: usize) -> Self {
+        self.max_bytes = Some(value);
+        self
+    }
+
+    /// Set the placement count ceiling.
+    #[must_use]
+    pub fn with_max_images(mut self, value: usize) -> Self {
+        self.max_images = Some(value);
+        self
+    }
+
+    /// Set the per-unique-source byte ceiling.
+    #[must_use]
+    pub fn with_max_image_bytes(mut self, value: usize) -> Self {
+        self.max_image_bytes = Some(value);
+        self
+    }
+
+    /// Set the unique-source inspection budget.
+    #[must_use]
+    pub fn with_max_total_bytes(mut self, value: usize) -> Self {
+        self.max_total_bytes = Some(value);
+        self
+    }
+}
+
+/// One embedded-image placement reported by `document_images`.
+///
+/// Repeated placements of one unique source remain distinct entries with
+/// their own provenance and share the same bytes through [`Arc`] when
+/// `include_bytes` is true.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DocumentImage {
+    /// 0-based sequential ordinal of this placement in
+    /// [`DocumentImagesResult::images`].
+    pub index: usize,
+    /// Canonical lowercase MIME essence without parameters.
+    pub media_type: String,
+    /// Canonical short format tag, or `None` for an unrecognized or deferred
+    /// `image/*` payload.
+    pub format: Option<&'static str>,
+    /// Encoded intrinsic width in pixels from header-only probing.
+    pub width_px: Option<u32>,
+    /// Encoded intrinsic height in pixels from header-only probing.
+    pub height_px: Option<u32>,
+    /// Exact isotropic declared DPI where the container declares one.
+    pub dpi: Option<u32>,
+    /// Exact verified decoded/inflated byte count.
+    pub size_bytes: usize,
+    /// Lowercase 64-character hex SHA-256 of the verified payload bytes.
+    pub sha256: String,
+    /// Normalized OPC archive member path for OOXML placements, `None` for
+    /// HTML placements.
+    pub source_path: Option<String>,
+    /// Substrate-honest placement anchor.
+    pub location: Option<String>,
+    /// 0-based logical provenance ordinal for the placement's section/slide/
+    /// sheet.
+    pub section: usize,
+    /// Structural container label (slide name or worksheet name), never an
+    /// invented UI label.
+    pub section_label: Option<String>,
+    /// Nearest logical heading or slide title.
+    pub heading: Option<String>,
+    /// Explicit alternative text only, distinct from `caption`.
+    pub alt_text: Option<String>,
+    /// Separate caption text.
+    pub caption: Option<String>,
+    /// Raw, unsanitized bytes when `include_bytes` was true, else `None`.
+    pub data: Option<Arc<[u8]>>,
+}
+
+impl std::fmt::Debug for DocumentImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentImage")
+            .field("index", &self.index)
+            .field("media_type", &DebugPreview(&self.media_type))
+            .field("format", &self.format)
+            .field("width_px", &self.width_px)
+            .field("height_px", &self.height_px)
+            .field("dpi", &self.dpi)
+            .field("size_bytes", &self.size_bytes)
+            .field("sha256", &DebugPreview(&self.sha256))
+            .field(
+                "source_path",
+                &DebugOptionPreview(self.source_path.as_deref()),
+            )
+            .field("location", &DebugOptionPreview(self.location.as_deref()))
+            .field("section", &self.section)
+            .field(
+                "section_label",
+                &DebugOptionPreview(self.section_label.as_deref()),
+            )
+            .field("heading", &DebugOptionPreview(self.heading.as_deref()))
+            .field("alt_text", &DebugOptionPreview(self.alt_text.as_deref()))
+            .field("caption", &DebugOptionPreview(self.caption.as_deref()))
+            .field("data", &DebugData(self.data.as_deref()))
+            .finish()
+    }
+}
+
+/// The result of one `document_images` pass: the resolved format, the admitted
+/// placements in reading/presentation order, and the bounded loss/truncation
+/// report.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DocumentImagesResult {
+    /// The resolved format family: `"docx"`, `"xlsx"`, `"pptx"`, or `"html"`.
+    pub format: &'static str,
+    /// Admitted placements in document order.
+    pub images: Vec<DocumentImage>,
+    /// True when a placement/entry or diagnostic was omitted at a ceiling.
+    pub entries_truncated: bool,
+    /// True when the unique-source total budget stopped extraction.
+    pub bytes_truncated: bool,
+    /// True when any human text field or diagnostic was capped at its scalar
+    /// ceiling.
+    pub text_truncated: bool,
+    /// Count of skipped placements whose unique source exceeded
+    /// `max_image_bytes`.
+    pub skipped_oversized: usize,
+    /// Bounded recoverable per-placement diagnostics.
+    pub unreadable_parts: Vec<String>,
+}
+
+impl std::fmt::Debug for DocumentImagesResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentImagesResult")
+            .field("format", &self.format)
+            .field("images", &DebugImages(&self.images))
+            .field("entries_truncated", &self.entries_truncated)
+            .field("bytes_truncated", &self.bytes_truncated)
+            .field("text_truncated", &self.text_truncated)
+            .field("skipped_oversized", &self.skipped_oversized)
+            .field("unreadable_parts", &DebugParts(&self.unreadable_parts))
+            .finish()
+    }
+}
+
+/// How many Unicode scalar values a Rust `Debug` preview shows before an
+/// ellipsis, matching the Python `__repr__` preview budget so logs stay
+/// readable even for hostile metadata fields.
+const DEBUG_PREVIEW_CHARS: usize = 120;
+/// How many list entries a `DocumentImagesResult` `Debug` preview shows.
+const DEBUG_PREVIEW_ENTRIES: usize = 3;
+
+fn debug_preview(value: &str) -> String {
+    let mut out = String::new();
+    for (index, ch) in value.chars().enumerate() {
+        if index >= DEBUG_PREVIEW_CHARS {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+struct DebugPreview<'a>(&'a str);
+
+impl std::fmt::Debug for DebugPreview<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", debug_preview(self.0))
+    }
+}
+
+struct DebugOptionPreview<'a>(Option<&'a str>);
+
+impl std::fmt::Debug for DebugOptionPreview<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(value) => write!(f, "Some({:?})", debug_preview(value)),
+            None => f.write_str("None"),
+        }
+    }
+}
+
+struct DebugData<'a>(Option<&'a [u8]>);
+
+impl std::fmt::Debug for DebugData<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(bytes) => write!(f, "<{} bytes>", bytes.len()),
+            None => f.write_str("None"),
+        }
+    }
+}
+
+struct DebugImages<'a>(&'a [DocumentImage]);
+
+impl std::fmt::Debug for DebugImages<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[")?;
+        for (index, image) in self.0.iter().take(DEBUG_PREVIEW_ENTRIES).enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{image:?}")?;
+        }
+        if self.0.len() > DEBUG_PREVIEW_ENTRIES {
+            write!(
+                f,
+                ", ... +{} more",
+                self.0.len().saturating_sub(DEBUG_PREVIEW_ENTRIES)
+            )?;
+        }
+        f.write_str("]")
+    }
+}
+
+struct DebugParts<'a>(&'a [String]);
+
+impl std::fmt::Debug for DebugParts<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[")?;
+        for (index, part) in self.0.iter().take(DEBUG_PREVIEW_ENTRIES).enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{:?}", debug_preview(part))?;
+        }
+        if self.0.len() > DEBUG_PREVIEW_ENTRIES {
+            write!(
+                f,
+                ", ... +{} more",
+                self.0.len().saturating_sub(DEBUG_PREVIEW_ENTRIES)
+            )?;
+        }
+        f.write_str("]")
+    }
 }

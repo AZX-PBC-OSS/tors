@@ -1,0 +1,1522 @@
+//! The `document_images` core: fail-closed format routing, the header-only
+//! image classifier (format, dimensions, isotropic DPI, SHA-256), and the
+//! unique-source budget/cache state machine the OOXML and HTML placement
+//! walkers share.
+//!
+//! The OOXML and HTML walkers themselves are separate lanes built on the same
+//! seam: `document_images` routes a format to its lane here, and the lanes
+//! stream placements into [`ImagesCollector`]. This module owns the header
+//! probing (never pixel decoding and never allocation proportional to declared
+//! dimensions), the zero-allocation PNG `pHYs` and JPEG APP0 `JFIF\0` DPI
+//! walkers, the bounded `max_total_bytes` unique-source budget, and the
+//! request-scoped source cache that shares one decoded/inflated payload across
+//! repeated placements.
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "shared classifier and budget collector seam consumed by the OOXML and HTML placement walkers landing in companion changes"
+    )
+)]
+
+use std::collections::HashMap;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+
+use crate::bounded_io::read_bounded_into;
+use crate::zip_audit::{
+    ZIP_CENTRAL_SIG, ZIP_EOCD_SIG, ZIP_LOCAL_HEADER_SIG, ZipSeekError, ZipWindow,
+    first_eocd_zip_parts, is_ole_container, le16, le32, read_zip_part_from_seekable,
+    with_seekable_zip_parts,
+};
+
+use super::budget::{DEFAULT_STRUCTURE_FIELD_CHARS, MAX_UNREADABLE_PARTS, cap_field, cap_text};
+use super::html::normalize_html_text;
+use super::types::{
+    DEFAULT_MAX_DOCUMENT_IMAGE_BYTES, DEFAULT_MAX_DOCUMENT_IMAGES,
+    DEFAULT_MAX_DOCUMENT_IMAGES_TOTAL_BYTES, DocumentError, DocumentImage, DocumentImagesOptions,
+    DocumentImagesResult, Kind, MAX_DOCUMENT_IMAGE_BYTES, MAX_DOCUMENT_IMAGES,
+    MAX_DOCUMENT_IMAGES_TOTAL_BYTES,
+};
+use super::zip::sniff_zip_parts;
+use super::{DEFAULT_ANYDOC_INPUT_LIMIT, SNIFF_PREFIX_BYTES, ceiling_refusal, sniff_kind};
+
+/// The bounded header-scan window for format recognition, dimensions, and DPI:
+/// 1 MiB. A header that needs more than this degrades honestly to unknown
+/// dimensions/DPI with the exact payload bytes and a bounded diagnostic.
+pub(super) const IMAGE_HEADER_SCAN_CAP: usize = 1_048_576;
+
+/// Bound for the SVG root-element sniff (optional BOM, XML declaration,
+/// comments, and doctype before `<svg`).
+const SVG_SNIFF_CAP: usize = 1_024;
+
+/// The fixed BMP file header (14 bytes) plus a `BITMAPINFOHEADER` or larger
+/// DIB header (40 bytes): the smallest bytes the signed-height guard reads.
+const BMP_FIXED_HEADER_BYTES: usize = 14 + 40;
+
+const DEFAULT_OOXML_PATH_MAX_BYTES: usize = 512 * 1024 * 1024;
+const DEFAULT_HTML_PATH_MAX_BYTES: usize = DEFAULT_ANYDOC_INPUT_LIMIT;
+
+const TYPE_MISMATCH_DIAGNOSTIC: &str = "image bytes did not match the declared media type";
+const HEADER_CAP_DIAGNOSTIC: &str =
+    "image header did not yield valid dimensions within the 1 MiB scan cap";
+const HEADER_UNPARSEABLE_DIAGNOSTIC: &str = "image header did not yield valid dimensions";
+const OOXML_NON_IMAGE_CONTAINER_DIAGNOSTIC: &str =
+    "declared image bytes matched a known non-image container signature";
+const OOXML_NO_DECLARATION_DIAGNOSTIC: &str =
+    "unrecognized image bytes with no valid image/* content type";
+const HTML_INVALID_MEDIA_TYPE_DIAGNOSTIC: &str = "invalid declared image media type";
+
+/// Extract embedded image placements from a supported XML OOXML package or
+/// HTML document.
+pub fn document_images(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    options: &DocumentImagesOptions,
+) -> Result<DocumentImagesResult, DocumentError> {
+    let _limits = ImageLimits::from_options(options)?;
+    check_data_ceiling(u64::try_from(bytes.len()).unwrap_or(u64::MAX), options)?;
+    let (kind, extension_only) = match resolve_images_with_authority(bytes, name_hint, format) {
+        Ok((kind, authoritative)) => (kind, !authoritative),
+        Err(err) => {
+            if format.is_none() && is_ole_container(bytes) {
+                return Err(unknown_ole_refusal());
+            }
+            return Err(err);
+        }
+    };
+    let lane = images_engine(kind, bytes)?;
+    reject_excel_binary_variants(kind, name_hint, format, false, extension_only)?;
+    Err(planned_seam(lane))
+}
+
+/// [`document_images`] over a seekable reader and its opened length: the
+/// payload's path-manifest entry point. Capability refusals and option
+/// validation run from a bounded prefix before any whole-file read.
+#[doc(hidden)]
+pub fn document_images_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    len: u64,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    options: &DocumentImagesOptions,
+) -> Result<DocumentImagesResult, DocumentError> {
+    let _limits = ImageLimits::from_options(options)?;
+    if let Some(limit) = options.max_bytes {
+        check_reader_ceiling(len, limit)?;
+    }
+    let prefix = read_prefix(reader, len)?;
+    let (kind, inspection, extension_only) =
+        resolve_reader_kind(reader, &prefix, len, name_hint, format)?;
+    let lane = images_engine_with_prefix(kind, &prefix, inspection.is_none())?;
+    let has_workbook_bin = inspection.as_ref().map_or_else(
+        || bytes_has_workbook_bin(&prefix),
+        |inspection| inspection.has_xlsb_workbook,
+    );
+    reject_excel_binary_variants(kind, name_hint, format, has_workbook_bin, extension_only)?;
+    let default_ceiling = match lane {
+        ImagesLane::Docx | ImagesLane::Pptx | ImagesLane::Xlsx => {
+            Some(DEFAULT_OOXML_PATH_MAX_BYTES)
+        }
+        ImagesLane::Html => Some(DEFAULT_HTML_PATH_MAX_BYTES),
+    };
+    if options.max_bytes.is_none()
+        && let Some(limit) = default_ceiling
+    {
+        check_reader_ceiling(len, limit)?;
+    }
+    Err(planned_seam(lane))
+}
+
+/// The pre-read capability probe: the refusal `document_images` would raise,
+/// resolved as far as the format resolves from the supplied bytes/prefix and
+/// the optional late-ZIP `container` kind.
+#[doc(hidden)]
+pub fn probe_images_capability_with_container(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    container: Option<Kind>,
+) -> Result<Option<Kind>, DocumentError> {
+    let zip_prefix = bytes.starts_with(&ZIP_LOCAL_HEADER_SIG);
+    if format.is_none() && container.is_none() && zip_prefix && bytes.len() == SNIFF_PREFIX_BYTES {
+        // A bounded prefix can end at an embedded package's footer. Without
+        // an outer directory answer, its apparent kind is not authoritative.
+        return Ok(None);
+    }
+    if let Some(named) = format {
+        let kind = images_kind_from_name(named)
+            .ok_or_else(|| DocumentError::Convert(format!("unknown format name {named:?}")))?;
+        let deferred = images_engine_for_probe(kind, bytes)?.is_none();
+        reject_excel_binary_variants(kind, name_hint, format, false, false)?;
+        if deferred {
+            return Ok(None);
+        }
+        return Ok(Some(kind));
+    }
+    let resolved = if zip_prefix && let Some(kind) = container {
+        Some((kind, false))
+    } else {
+        match resolve_images_with_authority(bytes, name_hint, None) {
+            Ok((kind, true)) => Some((kind, false)),
+            Ok((_, false)) if zip_prefix => container.map(|kind| (kind, false)),
+            Ok((kind, false)) => Some((kind, true)),
+            Err(_) if zip_prefix => container.map(|kind| (kind, false)),
+            Err(_) => None,
+        }
+    };
+    let Some((kind, extension_only)) = resolved else {
+        if is_ole_container(bytes) {
+            return Err(unknown_ole_refusal());
+        }
+        return Ok(None);
+    };
+    let deferred = images_engine_for_probe(kind, bytes)?.is_none();
+    reject_excel_binary_variants(kind, name_hint, format, false, extension_only)?;
+    if deferred {
+        return Ok(None);
+    }
+    Ok(Some(kind))
+}
+
+/// Which placement lane serves a resolved kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImagesLane {
+    Docx,
+    Pptx,
+    Xlsx,
+    Html,
+}
+
+/// The exhaustive `document_images` capability table. Supported lanes route
+/// here; every refused row fails closed with `DocumentError::Convert`.
+pub(super) fn images_engine(kind: Kind, bytes: &[u8]) -> Result<ImagesLane, DocumentError> {
+    images_engine_with_prefix(kind, bytes, true)
+}
+
+/// Route one resolved kind, sniffing `bytes` for XLSB only when they represent
+/// the outer archive. A bounded prefix can instead end with an embedded
+/// workbook's footer; the seekable outer directory is authoritative then.
+fn images_engine_with_prefix(
+    kind: Kind,
+    bytes: &[u8],
+    sniff_xlsb: bool,
+) -> Result<ImagesLane, DocumentError> {
+    if is_ole_container(bytes) {
+        return Err(match kind {
+            Kind::Docx => ole_refusal("docx"),
+            Kind::Pptx => ole_refusal("pptx"),
+            Kind::Excel => ole_refusal("xls"),
+            Kind::Doc | Kind::Ppt => ole_refusal(kind.name()),
+            _ => unknown_ole_refusal(),
+        });
+    }
+    match kind {
+        Kind::Docx => Ok(ImagesLane::Docx),
+        Kind::Pptx => Ok(ImagesLane::Pptx),
+        Kind::Excel => {
+            if sniff_xlsb && bytes_has_workbook_bin(bytes) {
+                return Err(xlsb_refusal());
+            }
+            Ok(ImagesLane::Xlsx)
+        }
+        Kind::Html => Ok(ImagesLane::Html),
+        Kind::Pdf => Err(DocumentError::Convert(
+            "document_images cannot serve pdf: PDF images are served by page_images \
+             (page-indexed, positioned image handles with bytes under its decode option); \
+             use page_images for PDF documents"
+                .into(),
+        )),
+        Kind::Doc | Kind::Ppt => Err(ole_refusal(kind.name())),
+        Kind::Odt | Kind::Ods | Kind::Odp => Err(DocumentError::Convert(format!(
+            "document_images cannot serve {}: ODF stores per-entry encryption in \
+             META-INF/manifest.xml and allows inline binary data, so ODF image extraction \
+             is deferred",
+            kind.name()
+        ))),
+        Kind::Msg => Err(DocumentError::Convert(
+            "document_images cannot serve msg: MAPI attachments use a distinct \
+             email-attachment model rather than document placements"
+                .into(),
+        )),
+        Kind::Rtf | Kind::Epub => Err(DocumentError::Convert(format!(
+            "document_images cannot serve {}: no embedded-image placement extractor exists \
+             for this format",
+            kind.name()
+        ))),
+        Kind::Csv => Err(DocumentError::Convert(
+            "document_images cannot serve csv/tsv: delimiter-separated text carries no \
+             embedded-image placements"
+                .into(),
+        )),
+        Kind::Vtt | Kind::Srt => Err(DocumentError::Convert(format!(
+            "document_images cannot serve {}: transcript documents carry no embedded-image \
+             placements",
+            kind.name()
+        ))),
+    }
+}
+
+/// Route a capability input without mistaking an embedded archive for the
+/// outer document. A complete Excel input below the 64 KiB sniff window has
+/// enough directory evidence to refuse XLSB; a bounded Excel ZIP prefix defers
+/// because neither its bytes nor `Kind::Excel` establishes the outer variant.
+fn images_engine_for_probe(kind: Kind, bytes: &[u8]) -> Result<Option<ImagesLane>, DocumentError> {
+    if kind == Kind::Excel {
+        // `Kind::Excel` does not distinguish XLSX from XLSB. A bounded ZIP
+        // prefix cannot prove the outer variant, even when a late directory supplied
+        // that kind, so the authoritative byte/reader path must decide it.
+        if bytes.len() >= SNIFF_PREFIX_BYTES && bytes.starts_with(&ZIP_LOCAL_HEADER_SIG) {
+            return Ok(None);
+        }
+        if bytes_has_terminal_workbook_bin(bytes) {
+            return Err(xlsb_refusal());
+        }
+    }
+    images_engine_with_prefix(kind, bytes, false).map(Some)
+}
+
+fn planned_seam(lane: ImagesLane) -> DocumentError {
+    let format = match lane {
+        ImagesLane::Docx => "docx",
+        ImagesLane::Pptx => "pptx",
+        ImagesLane::Xlsx => "xlsx",
+        ImagesLane::Html => "html",
+    };
+    DocumentError::Convert(format!(
+        "document_images: {format} image extraction is not yet implemented"
+    ))
+}
+
+fn ole_refusal(format: &str) -> DocumentError {
+    DocumentError::Convert(format!(
+        "document_images cannot serve {format}: legacy OLE2/CFB binary Office containers and \
+         encrypted OOXML packages are not supported (document_images reads XML OOXML packages \
+         and takes no password)"
+    ))
+}
+
+fn unknown_ole_refusal() -> DocumentError {
+    DocumentError::Convert(
+        "document_images cannot serve this OLE/CFB container: legacy binary Office containers \
+         and encrypted OOXML packages are not supported (document_images reads XML OOXML \
+         packages and takes no password)"
+            .into(),
+    )
+}
+
+fn xlsb_refusal() -> DocumentError {
+    DocumentError::Convert(
+        "document_images cannot serve xlsb: binary BIFF12 workbooks (xl/workbook.bin) have no \
+         XML image-placement surface; convert to xlsx first"
+            .into(),
+    )
+}
+
+fn is_xlsb_workbook_name(name: &[u8]) -> bool {
+    let mut trimmed = name;
+    while let Some((&first, rest)) = trimmed.split_first() {
+        if first == b'/' || first == b'\\' {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    trimmed.len() == b"xl/workbook.bin".len()
+        && trimmed
+            .iter()
+            .zip(b"xl/workbook.bin")
+            .all(|(&byte, &want)| {
+                let folded = if byte == b'\\' {
+                    b'/'
+                } else {
+                    byte.to_ascii_lowercase()
+                };
+                folded == want
+            })
+}
+
+fn bytes_has_workbook_bin(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(&ZIP_LOCAL_HEADER_SIG) {
+        return false;
+    }
+    first_eocd_zip_parts(ZipWindow::whole(bytes))
+        .is_some_and(|parts| parts.iter().any(|part| is_xlsb_workbook_name(part.name)))
+}
+
+fn bytes_has_terminal_workbook_bin(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(&ZIP_LOCAL_HEADER_SIG) || bytes.len() < 22 {
+        return false;
+    }
+    let first_possible = bytes.len().saturating_sub(22 + usize::from(u16::MAX));
+    let terminal_eocd = (first_possible..=bytes.len() - 22).rev().any(|pos| {
+        bytes[pos..].starts_with(&ZIP_EOCD_SIG)
+            && le16(bytes, pos + 20)
+                .is_some_and(|comment_len| pos + 22 + usize::from(comment_len) == bytes.len())
+    });
+    terminal_eocd && bytes_has_workbook_bin(bytes)
+}
+
+fn normalized_format_name(named: &str) -> &str {
+    named.trim().trim_start_matches('.').trim()
+}
+
+fn format_is(format: Option<&str>, expected: &str) -> bool {
+    format.is_some_and(|named| normalized_format_name(named).eq_ignore_ascii_case(expected))
+}
+
+fn name_extension_is(name_hint: Option<&str>, expected: &str) -> bool {
+    name_hint
+        .and_then(|hint| hint.rsplit('.').next())
+        .is_some_and(|extension| normalized_format_name(extension).eq_ignore_ascii_case(expected))
+}
+
+fn reject_excel_binary_variants(
+    kind: Kind,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    has_workbook_bin: bool,
+    extension_only: bool,
+) -> Result<(), DocumentError> {
+    let legacy_excel =
+        format_is(format, "xls") || (extension_only && name_extension_is(name_hint, "xls"));
+    if kind == Kind::Excel && legacy_excel {
+        return Err(ole_refusal("xls"));
+    }
+    let xlsb =
+        format_is(format, "xlsb") || (extension_only && name_extension_is(name_hint, "xlsb"));
+    if kind == Kind::Excel && (has_workbook_bin || xlsb) {
+        return Err(xlsb_refusal());
+    }
+    Ok(())
+}
+
+fn images_kind_from_name(named: &str) -> Option<Kind> {
+    let spelled = normalized_format_name(named);
+    match spelled.to_ascii_lowercase().as_str() {
+        "docx" | "docm" | "dotx" | "dotm" => Some(Kind::Docx),
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => Some(Kind::Pptx),
+        "xlsx" | "xlsm" | "xlsb" | "xltx" | "xltm" => Some(Kind::Excel),
+        _ => Kind::from_name(spelled),
+    }
+}
+
+fn resolve_images_with_authority(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+) -> Result<(Kind, bool), DocumentError> {
+    if let Some(named) = format {
+        return images_kind_from_name(named)
+            .map(|kind| (kind, true))
+            .ok_or_else(|| DocumentError::Convert(format!("unknown format name {named:?}")));
+    }
+    if let Some(kind) = sniff_kind(bytes) {
+        return Ok((kind, true));
+    }
+    resolve_images_name_hint(name_hint).map(|kind| (kind, false))
+}
+
+fn resolve_images_name_hint(name_hint: Option<&str>) -> Result<Kind, DocumentError> {
+    if let Some(kind) = name_hint
+        .and_then(|hint| hint.rsplit('.').next())
+        .and_then(images_kind_from_name)
+    {
+        return Ok(kind);
+    }
+    let what = match name_hint {
+        Some(hint) => format!("unrecognized content and extension: {hint}"),
+        None => "unrecognized content and no name to consult: pass format= \
+                 (or sniff(data) first)"
+            .into(),
+    };
+    Err(DocumentError::Convert(what))
+}
+
+struct SeekableZipInspection {
+    kind: Option<Kind>,
+    has_xlsb_workbook: bool,
+}
+
+fn inspect_seekable_zip<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+) -> Result<Option<SeekableZipInspection>, DocumentError> {
+    let walked = with_seekable_zip_parts(reader, len, |reader, parts| {
+        let has_xlsb_workbook = parts.iter().any(|part| is_xlsb_workbook_name(part.name));
+        let kind = sniff_zip_parts(parts, |part, cap| {
+            read_zip_part_from_seekable(reader, len, part, cap)
+        })
+        .map_err(DocumentError::Io)?;
+        Ok::<_, DocumentError>(SeekableZipInspection {
+            kind,
+            has_xlsb_workbook,
+        })
+    });
+    match walked {
+        Ok(Some(inspected)) => inspected.map(Some),
+        Ok(None) => Ok(None),
+        Err(ZipSeekError::Io(err)) => Err(DocumentError::Io(err)),
+        Err(ZipSeekError::OverCap(why)) => Err(DocumentError::Convert(format!(
+            "document_images: the container's zip directory exceeded a bounded read cap: {why}"
+        ))),
+        Err(ZipSeekError::Unresolved(why)) => Err(DocumentError::Convert(format!(
+            "document_images: the container's zip directory could not be resolved: {why}"
+        ))),
+    }
+}
+
+fn resolve_reader_kind<R: Read + Seek>(
+    reader: &mut R,
+    prefix: &[u8],
+    len: u64,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+) -> Result<(Kind, Option<SeekableZipInspection>, bool), DocumentError> {
+    let explicit_kind = format
+        .map(|named| {
+            images_kind_from_name(named)
+                .ok_or_else(|| DocumentError::Convert(format!("unknown format name {named:?}")))
+        })
+        .transpose()?;
+    if let Some(kind) = explicit_kind
+        && (kind != Kind::Excel || format_is(format, "xls") || format_is(format, "xlsb"))
+    {
+        return Ok((kind, None, false));
+    }
+    let zip_prefix = prefix.starts_with(&ZIP_LOCAL_HEADER_SIG);
+    let inspection = if zip_prefix {
+        inspect_seekable_zip(reader, len)?
+    } else {
+        None
+    };
+    if let Some(kind) = explicit_kind {
+        return Ok((kind, inspection, false));
+    }
+    // A bounded prefix can resolve a complete embedded package while the
+    // outer directory is authoritative for the document actually being read.
+    if let Some(kind) = inspection.as_ref().and_then(|inspection| inspection.kind) {
+        return Ok((kind, inspection, false));
+    }
+    if zip_prefix {
+        // The outer ZIP was inspected as far as its own bounds permit. A
+        // complete package in the prefix is embedded content, not the outer
+        // document; only the caller's suffix remains as a fallback.
+        let kind = resolve_images_name_hint(name_hint)?;
+        return Ok((kind, inspection, true));
+    }
+    match resolve_images_with_authority(prefix, name_hint, None) {
+        Ok((kind, authoritative)) => Ok((kind, inspection, !authoritative)),
+        Err(err) => {
+            if is_ole_container(prefix) {
+                Err(unknown_ole_refusal())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn read_prefix<R: Read + Seek>(reader: &mut R, len: u64) -> Result<Vec<u8>, DocumentError> {
+    let prefix_len = usize::try_from(len)
+        .unwrap_or(usize::MAX)
+        .min(SNIFF_PREFIX_BYTES);
+    reader.seek(SeekFrom::Start(0)).map_err(DocumentError::Io)?;
+    let (prefix, _) = read_bounded_into(
+        reader.by_ref().take(prefix_len as u64),
+        Vec::new(),
+        prefix_len,
+    )
+    .map_err(DocumentError::Io)?;
+    if prefix.len() != prefix_len {
+        return Err(DocumentError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "the input is shorter than the length it was opened with",
+        )));
+    }
+    Ok(prefix)
+}
+
+fn check_data_ceiling(len: u64, options: &DocumentImagesOptions) -> Result<(), DocumentError> {
+    if let Some(limit) = options.max_bytes
+        && len > u64::try_from(limit).unwrap_or(u64::MAX)
+    {
+        let size = usize::try_from(len).unwrap_or(usize::MAX);
+        return Err(ceiling_refusal(
+            "document_images",
+            "max_bytes binds before document_images scans the input",
+            size,
+            limit,
+        ));
+    }
+    Ok(())
+}
+
+fn check_reader_ceiling(len: u64, limit: usize) -> Result<(), DocumentError> {
+    if len > u64::try_from(limit).unwrap_or(u64::MAX) {
+        let size = usize::try_from(len).unwrap_or(usize::MAX);
+        return Err(ceiling_refusal(
+            "document_images",
+            "the document exceeds the document_images input ceiling",
+            size,
+            limit,
+        ));
+    }
+    Ok(())
+}
+
+/// The effective per-call placement and unique-source budgets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ImageLimits {
+    pub include_bytes: bool,
+    pub max_images: usize,
+    pub max_image_bytes: usize,
+    pub max_total_bytes: usize,
+}
+
+impl ImageLimits {
+    pub(super) fn from_options(options: &DocumentImagesOptions) -> Result<Self, DocumentError> {
+        for (name, value) in [
+            ("max_bytes", options.max_bytes),
+            ("max_images", options.max_images),
+            ("max_image_bytes", options.max_image_bytes),
+            ("max_total_bytes", options.max_total_bytes),
+        ] {
+            if value == Some(0) {
+                return Err(DocumentError::Convert(format!("{name} must be positive")));
+            }
+        }
+        Ok(Self {
+            include_bytes: options.include_bytes,
+            max_images: options
+                .max_images
+                .unwrap_or(DEFAULT_MAX_DOCUMENT_IMAGES)
+                .min(MAX_DOCUMENT_IMAGES),
+            max_image_bytes: options
+                .max_image_bytes
+                .unwrap_or(DEFAULT_MAX_DOCUMENT_IMAGE_BYTES)
+                .min(MAX_DOCUMENT_IMAGE_BYTES),
+            max_total_bytes: options
+                .max_total_bytes
+                .unwrap_or(DEFAULT_MAX_DOCUMENT_IMAGES_TOTAL_BYTES)
+                .min(MAX_DOCUMENT_IMAGES_TOTAL_BYTES),
+        })
+    }
+}
+
+/// The declared-media-type context of an image payload.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ImageOrigin<'a> {
+    /// An admitted HTML `data:image/*` URL: every emitted media type stays
+    /// `image/*`.
+    Html { declared_media_type: &'a str },
+    /// An OOXML media part, optionally backed by a `[Content_Types].xml`
+    /// declaration.
+    Ooxml {
+        declared_media_type: Option<&'a str>,
+    },
+}
+
+/// One unique source's header-only classification plus exact bytes metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ImageClassification {
+    pub media_type: String,
+    pub format: Option<&'static str>,
+    pub width_px: Option<u32>,
+    pub height_px: Option<u32>,
+    pub dpi: Option<u32>,
+    pub size_bytes: usize,
+    pub sha256: String,
+    pub diagnostics: Vec<&'static str>,
+}
+
+/// Classify and hash one verified payload without decoding pixels: recognize
+/// the magic signature, probe header dimensions and isotropic DPI under the
+/// 1 MiB scan cap, and apply the OOXML/HTML declaration fallback rules.
+pub(super) fn classify_image(bytes: &[u8], origin: ImageOrigin<'_>) -> ImageClassification {
+    let sha256 = const_hex::encode(Sha256::digest(bytes));
+    let size_bytes = bytes.len();
+    let prefix = &bytes[..bytes.len().min(IMAGE_HEADER_SCAN_CAP)];
+    let mut diagnostics: Vec<&'static str> = Vec::new();
+
+    if let Some(recognized) = detect_recognized(prefix) {
+        let canonical_media_type = recognized.media_type();
+        if declaration_mismatches(origin, canonical_media_type) {
+            diagnostics.push(TYPE_MISMATCH_DIAGNOSTIC);
+        }
+        let (width_px, height_px, dpi) = match recognized {
+            Recognized::Raster(raster) => match probe_raster_dimensions(prefix, raster) {
+                Some((width, height)) => {
+                    let dpi = if raster == RasterFormat::Png {
+                        png_phys_dpi(prefix)
+                    } else if raster == RasterFormat::Jpeg {
+                        jpeg_jfif_dpi(prefix)
+                    } else {
+                        None
+                    };
+                    (Some(width), Some(height), dpi)
+                }
+                None => {
+                    diagnostics.push(if bytes.len() > IMAGE_HEADER_SCAN_CAP {
+                        HEADER_CAP_DIAGNOSTIC
+                    } else {
+                        HEADER_UNPARSEABLE_DIAGNOSTIC
+                    });
+                    (None, None, None)
+                }
+            },
+            Recognized::Svg | Recognized::Emf | Recognized::Wmf => (None, None, None),
+        };
+        return ImageClassification {
+            media_type: canonical_media_type.to_string(),
+            format: Some(recognized.tag()),
+            width_px,
+            height_px,
+            dpi,
+            size_bytes,
+            sha256,
+            diagnostics,
+        };
+    }
+
+    match origin {
+        ImageOrigin::Html {
+            declared_media_type,
+        } => {
+            let media_type =
+                normalize_declared_image_type(declared_media_type).unwrap_or_else(|| {
+                    diagnostics.push(HTML_INVALID_MEDIA_TYPE_DIAGNOSTIC);
+                    "application/octet-stream".to_string()
+                });
+            ImageClassification {
+                media_type,
+                format: None,
+                width_px: None,
+                height_px: None,
+                dpi: None,
+                size_bytes,
+                sha256,
+                diagnostics,
+            }
+        }
+        ImageOrigin::Ooxml {
+            declared_media_type,
+        } => {
+            let declared = declared_media_type.and_then(normalize_declared_image_type);
+            let media_type = match declared {
+                Some(_) if looks_like_non_image_container(prefix) => {
+                    diagnostics.push(OOXML_NON_IMAGE_CONTAINER_DIAGNOSTIC);
+                    "application/octet-stream".to_string()
+                }
+                Some(declared) => declared,
+                None => {
+                    diagnostics.push(OOXML_NO_DECLARATION_DIAGNOSTIC);
+                    "application/octet-stream".to_string()
+                }
+            };
+            ImageClassification {
+                media_type,
+                format: None,
+                width_px: None,
+                height_px: None,
+                dpi: None,
+                size_bytes,
+                sha256,
+                diagnostics,
+            }
+        }
+    }
+}
+
+fn declaration_mismatches(origin: ImageOrigin<'_>, canonical_media_type: &str) -> bool {
+    match origin {
+        ImageOrigin::Html {
+            declared_media_type,
+        } => normalize_declared_image_type(declared_media_type)
+            .is_some_and(|declared| declared != canonical_media_type),
+        ImageOrigin::Ooxml {
+            declared_media_type,
+        } => declared_media_type.is_some_and(|declared| {
+            normalize_declared_image_type(declared).as_deref() != Some(canonical_media_type)
+        }),
+    }
+}
+
+fn normalize_declared_image_type(declared: &str) -> Option<String> {
+    let essence = declared
+        .trim()
+        .split(';')
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    let (top, subtype) = essence.split_once('/')?;
+    if top != "image" || !is_mime_token(subtype) {
+        return None;
+    }
+    Some(format!("image/{subtype}"))
+}
+
+fn is_mime_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn looks_like_non_image_container(bytes: &[u8]) -> bool {
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        let brand = bytes.get(8..12).unwrap_or(b"");
+        let is_image_brand = matches!(
+            brand,
+            b"avif"
+                | b"avis"
+                | b"heic"
+                | b"heix"
+                | b"hevc"
+                | b"hevx"
+                | b"heim"
+                | b"heis"
+                | b"hevm"
+                | b"hevs"
+                | b"avci"
+                | b"avcs"
+                | b"mif1"
+                | b"msf1"
+                | b"jxl "
+        );
+        if !is_image_brand {
+            return true;
+        }
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return true;
+    }
+    if bytes.starts_with(b"%PDF") || bytes.starts_with(b"\x7FELF") {
+        return true;
+    }
+    bytes.starts_with(&ZIP_LOCAL_HEADER_SIG)
+        || bytes.starts_with(&ZIP_CENTRAL_SIG)
+        || bytes.starts_with(&ZIP_EOCD_SIG)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recognized {
+    Raster(RasterFormat),
+    Svg,
+    Emf,
+    Wmf,
+}
+
+impl Recognized {
+    fn tag(self) -> &'static str {
+        match self {
+            Recognized::Raster(raster) => raster.tag(),
+            Recognized::Svg => "svg",
+            Recognized::Emf => "emf",
+            Recognized::Wmf => "wmf",
+        }
+    }
+
+    fn media_type(self) -> &'static str {
+        match self {
+            Recognized::Raster(raster) => raster.media_type(),
+            Recognized::Svg => "image/svg+xml",
+            Recognized::Emf => "image/emf",
+            Recognized::Wmf => "image/wmf",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RasterFormat {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+    Bmp,
+    Tiff,
+    Ico,
+}
+
+impl RasterFormat {
+    fn tag(self) -> &'static str {
+        match self {
+            RasterFormat::Png => "png",
+            RasterFormat::Jpeg => "jpeg",
+            RasterFormat::Gif => "gif",
+            RasterFormat::Webp => "webp",
+            RasterFormat::Bmp => "bmp",
+            RasterFormat::Tiff => "tiff",
+            RasterFormat::Ico => "ico",
+        }
+    }
+
+    fn media_type(self) -> &'static str {
+        match self {
+            RasterFormat::Png => "image/png",
+            RasterFormat::Jpeg => "image/jpeg",
+            RasterFormat::Gif => "image/gif",
+            RasterFormat::Webp => "image/webp",
+            RasterFormat::Bmp => "image/bmp",
+            RasterFormat::Tiff => "image/tiff",
+            RasterFormat::Ico => "image/vnd.microsoft.icon",
+        }
+    }
+}
+
+fn detect_recognized(prefix: &[u8]) -> Option<Recognized> {
+    if let Some(raster) = detect_raster_magic(prefix) {
+        return Some(Recognized::Raster(raster));
+    }
+    if is_svg(prefix) {
+        return Some(Recognized::Svg);
+    }
+    if is_emf(prefix) {
+        return Some(Recognized::Emf);
+    }
+    if is_wmf(prefix) {
+        return Some(Recognized::Wmf);
+    }
+    None
+}
+
+fn detect_raster_magic(prefix: &[u8]) -> Option<RasterFormat> {
+    if prefix.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(RasterFormat::Png);
+    }
+    if prefix.starts_with(b"\xFF\xD8\xFF") {
+        return Some(RasterFormat::Jpeg);
+    }
+    if prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a") {
+        return Some(RasterFormat::Gif);
+    }
+    if prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WEBP" {
+        return Some(RasterFormat::Webp);
+    }
+    if prefix.starts_with(b"BM") {
+        return Some(RasterFormat::Bmp);
+    }
+    if (prefix.starts_with(b"II")
+        && prefix.len() >= 4
+        && matches!(prefix[2], 0x2A | 0x2B)
+        && prefix[3] == 0)
+        || (prefix.starts_with(b"MM\x00") && prefix.len() >= 4 && matches!(prefix[3], 0x2A | 0x2B))
+    {
+        return Some(RasterFormat::Tiff);
+    }
+    if prefix.starts_with(&[0, 0, 1, 0]) {
+        return Some(RasterFormat::Ico);
+    }
+    None
+}
+
+fn probe_raster_dimensions(prefix: &[u8], raster: RasterFormat) -> Option<(u32, u32)> {
+    match raster {
+        RasterFormat::Bmp => bmp_guarded_dimensions(prefix),
+        RasterFormat::Webp => {
+            if prefix.get(12..16) == Some(b"VP8 ") {
+                // RFC 6386 §9.1: the upper two bits of each raw u16 are the
+                // horizontal/vertical scale factors, not dimension bits.
+                if prefix.len() < 30 {
+                    return None;
+                }
+                let width = u16::from_le_bytes([prefix[26], prefix[27]]) & 0x3FFF;
+                let height = u16::from_le_bytes([prefix[28], prefix[29]]) & 0x3FFF;
+                return (width > 0 && height > 0).then_some((u32::from(width), u32::from(height)));
+            }
+            raster_size_via_imagesize(prefix).and_then(sanitize_dimensions)
+        }
+        _ => raster_size_via_imagesize(prefix).and_then(sanitize_dimensions),
+    }
+}
+
+fn raster_size_via_imagesize(prefix: &[u8]) -> Option<(usize, usize)> {
+    let mut cursor = Cursor::new(prefix);
+    let image_type = imagesize::reader_type(&mut cursor).ok()?;
+    let size = image_type.reader_size(&mut cursor).ok()?;
+    Some((size.width, size.height))
+}
+
+fn sanitize_dimensions((width, height): (usize, usize)) -> Option<(u32, u32)> {
+    let width = u32::try_from(width).ok()?;
+    let height = u32::try_from(height).ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn bmp_guarded_dimensions(prefix: &[u8]) -> Option<(u32, u32)> {
+    if prefix.len() < BMP_FIXED_HEADER_BYTES {
+        return None;
+    }
+    let dib_header_size = le32(prefix, 14)?;
+    if dib_header_size < 40 {
+        return None;
+    }
+    let full_header_len = usize::try_from(dib_header_size).ok()?.checked_add(14)?;
+    if full_header_len > prefix.len() {
+        return None;
+    }
+    let width = le32(prefix, 18)? as i32;
+    let height = le32(prefix, 22)? as i32;
+    let compression = le32(prefix, 30)?;
+    if width <= 0 || height == 0 {
+        return None;
+    }
+    let height = if height > 0 {
+        height as u32
+    } else {
+        // Top-down DIBs (negative height) are legal only uncompressed or
+        // BI_BITFIELDS; a negative height elsewhere is a malformed header.
+        if !matches!(compression, 0 | 3) {
+            return None;
+        }
+        height.checked_abs()? as u32
+    };
+    Some((width as u32, height))
+}
+
+fn is_emf(prefix: &[u8]) -> bool {
+    prefix.len() >= 44 && le32(prefix, 0) == Some(1) && &prefix[40..44] == b" EMF"
+}
+
+fn is_wmf(prefix: &[u8]) -> bool {
+    prefix.starts_with(&[0xD7, 0xCD, 0xC6, 0x9A])
+        || (prefix.len() >= 18
+            && (prefix.starts_with(&[0x01, 0x00, 0x09, 0x00])
+                || prefix.starts_with(&[0x02, 0x00, 0x09, 0x00])))
+}
+
+fn is_svg(bytes: &[u8]) -> bool {
+    let mut probe = &bytes[..bytes.len().min(SVG_SNIFF_CAP)];
+    if let Some(rest) = probe.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        probe = rest;
+    }
+    probe = skip_ascii_whitespace(probe);
+    if probe.starts_with(b"<?xml") {
+        let Some(end) = probe
+            .get(..probe.len().min(1024))
+            .and_then(|window| window.windows(2).position(|pair| pair == b"?>"))
+        else {
+            return false;
+        };
+        probe = skip_ascii_whitespace(&probe[end + 2..]);
+    }
+    loop {
+        probe = skip_ascii_whitespace(probe);
+        if probe.starts_with(b"<!--") {
+            let Some(end) = probe[4..].windows(3).position(|pair| pair == b"-->") else {
+                return false;
+            };
+            let next = 4 + end + 3;
+            probe = &probe[next..];
+            continue;
+        }
+        if probe.len() >= 9 && probe[..9].eq_ignore_ascii_case(b"<!DOCTYPE") {
+            if !probe.get(9).is_some_and(|byte| byte.is_ascii_whitespace()) {
+                return false;
+            }
+            let root = skip_ascii_whitespace(&probe[9..]);
+            if !root.starts_with(b"svg")
+                || !root
+                    .get(3)
+                    .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(byte, b'[' | b'>'))
+            {
+                return false;
+            }
+            let Some(end) = find_doctype_end(probe) else {
+                return false;
+            };
+            probe = &probe[end + 1..];
+            continue;
+        }
+        break;
+    }
+    probe.starts_with(b"<svg")
+        && matches!(
+            probe.get(4),
+            Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+        )
+}
+
+fn find_doctype_end(probe: &[u8]) -> Option<usize> {
+    let mut quote = 0u8;
+    let mut bracket_depth = 0usize;
+    for (index, &byte) in probe.iter().enumerate().skip(9) {
+        match byte {
+            b'"' | b'\'' => {
+                if quote == 0 {
+                    quote = byte;
+                } else if quote == byte {
+                    quote = 0;
+                }
+            }
+            b'[' if quote == 0 => bracket_depth += 1,
+            b']' if quote == 0 => bracket_depth = bracket_depth.saturating_sub(1),
+            b'>' if quote == 0 && bracket_depth == 0 => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn skip_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn png_phys_dpi(prefix: &[u8]) -> Option<u32> {
+    if prefix.len() < 8 || &prefix[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut at = 8usize;
+    loop {
+        let header_end = at.checked_add(8)?;
+        if header_end > prefix.len() {
+            return None;
+        }
+        let length =
+            usize::try_from(u32::from_be_bytes(prefix[at..at + 4].try_into().ok()?)).ok()?;
+        let chunk_type = &prefix[at + 4..at + 8];
+        let data_start = header_end;
+        let data_end = data_start.checked_add(length)?;
+        let chunk_end = data_end.checked_add(4)?;
+        if chunk_end > prefix.len() {
+            return None;
+        }
+        if chunk_type == b"pHYs" {
+            if length != 9 {
+                return None;
+            }
+            let data = &prefix[data_start..data_end];
+            let x_ppu = u32::from_be_bytes(data[0..4].try_into().ok()?);
+            let y_ppu = u32::from_be_bytes(data[4..8].try_into().ok()?);
+            let unit = data[8];
+            if unit != 1 || x_ppu == 0 || x_ppu != y_ppu {
+                return None;
+            }
+            let dpi = (u64::from(x_ppu) * 254 + 5_000) / 10_000;
+            return u32::try_from(dpi).ok().filter(|&dpi| dpi > 0);
+        }
+        if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+            return None;
+        }
+        at = chunk_end;
+    }
+}
+
+fn jpeg_jfif_dpi(prefix: &[u8]) -> Option<u32> {
+    if prefix.len() < 2 || prefix[0] != 0xFF || prefix[1] != 0xD8 {
+        return None;
+    }
+    let mut at = 2usize;
+    while at < prefix.len() {
+        if prefix[at] != 0xFF {
+            return None;
+        }
+        while at < prefix.len() && prefix[at] == 0xFF {
+            at += 1;
+        }
+        if at >= prefix.len() {
+            return None;
+        }
+        let marker = prefix[at];
+        at += 1;
+        if marker == 0x00 {
+            return None;
+        }
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        if marker == 0x01 || marker == 0xD8 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        let length_end = at.checked_add(2)?;
+        let length_bytes = prefix.get(at..length_end)?;
+        let segment_length = usize::from(u16::from_be_bytes([length_bytes[0], length_bytes[1]]));
+        if segment_length < 2 {
+            return None;
+        }
+        let segment_end = at.checked_add(segment_length)?;
+        let payload = prefix.get(length_end..segment_end)?;
+        if marker == 0xE0 && payload.len() >= 14 && payload.starts_with(b"JFIF\0") {
+            let units = payload[7];
+            let x_density = u16::from_be_bytes([payload[8], payload[9]]);
+            let y_density = u16::from_be_bytes([payload[10], payload[11]]);
+            if x_density == 0 || x_density != y_density {
+                return None;
+            }
+            return match units {
+                1 => Some(u32::from(x_density)),
+                2 => {
+                    let dpi = (u64::from(x_density) * 254 + 50) / 100;
+                    u32::try_from(dpi).ok().filter(|&dpi| dpi > 0)
+                }
+                _ => None,
+            };
+        }
+        at = segment_end;
+    }
+    None
+}
+
+/// One placement's provenance and presentation metadata from a format walker.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ImagePlacement {
+    pub source_path: Option<String>,
+    pub location: Option<String>,
+    pub section: usize,
+    pub section_label: Option<String>,
+    pub heading: Option<String>,
+    pub alt_text: Option<String>,
+    pub caption: Option<String>,
+}
+
+/// What one bounded source acquisition produced under its read cap.
+pub(super) enum SourceRead {
+    /// The complete source bytes, at most the supplied cap.
+    Complete(Vec<u8>),
+    /// The source exceeded the cap after `inspected` produced bytes.
+    OverCap { inspected: usize },
+    /// A recoverable decode failure after `inspected` produced bytes. The
+    /// collector adds the current placement's provenance to `diagnostic`.
+    Malformed {
+        inspected: usize,
+        diagnostic: String,
+    },
+}
+
+/// The result of handling one placement against the collection budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlacementOutcome {
+    Emitted,
+    SkippedOversize,
+    Unreadable,
+    Stopped,
+}
+
+enum CachedSource {
+    Admitted(AdmittedSource),
+    Oversized,
+    Unreadable(String),
+}
+
+struct AdmittedSource {
+    classification: ImageClassification,
+    data: Option<Arc<[u8]>>,
+}
+
+/// The request-scoped placement collector: enforces the placement ceiling,
+/// the per-unique-source and total-byte budgets, the shared source cache, the
+/// diagnostic ceiling, and the human text field normalization/cap.
+pub(super) struct ImagesCollector {
+    limits: ImageLimits,
+    images: Vec<DocumentImage>,
+    unreadable_parts: Vec<String>,
+    entries_truncated: bool,
+    bytes_truncated: bool,
+    text_truncated: bool,
+    skipped_oversized: usize,
+    spent: usize,
+    stopped: bool,
+    cache: HashMap<Arc<str>, Arc<CachedSource>>,
+}
+
+impl ImagesCollector {
+    pub(super) fn new(limits: ImageLimits) -> Self {
+        Self {
+            limits,
+            images: Vec::new(),
+            unreadable_parts: Vec::new(),
+            entries_truncated: false,
+            bytes_truncated: false,
+            text_truncated: false,
+            skipped_oversized: 0,
+            spent: 0,
+            stopped: false,
+            cache: HashMap::new(),
+        }
+    }
+
+    pub(super) fn limits(&self) -> &ImageLimits {
+        &self.limits
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Handle a media placement whose first-time source acquisition is done
+    /// through `fetch(read_cap)`. Cache hits never call `fetch` and charge 0
+    /// bytes.
+    pub(super) fn admit_placement<F>(
+        &mut self,
+        key: &str,
+        placement: ImagePlacement,
+        origin: ImageOrigin<'_>,
+        fetch: F,
+    ) -> Result<PlacementOutcome, DocumentError>
+    where
+        F: FnOnce(usize) -> Result<SourceRead, DocumentError>,
+    {
+        if self.stopped {
+            return Ok(PlacementOutcome::Stopped);
+        }
+        if let Some(cached) = self.cache.get(key).cloned() {
+            return Ok(self.handle_cached_entry(cached, placement));
+        }
+        let remaining = self.limits.max_total_bytes.saturating_sub(self.spent);
+        let read_cap = self.limits.max_image_bytes.min(remaining);
+        match fetch(read_cap)? {
+            SourceRead::Complete(bytes) => {
+                let produced = bytes.len();
+                if produced > read_cap {
+                    let inspected = produced.min(read_cap.saturating_add(1));
+                    return Ok(self.handle_overflow(key, inspected, remaining, read_cap));
+                }
+                self.spent = self.spent.saturating_add(produced);
+                let classification = classify_image(&bytes, origin);
+                let data = if self.limits.include_bytes {
+                    Some(Arc::<[u8]>::from(bytes))
+                } else {
+                    None
+                };
+                let source = AdmittedSource {
+                    classification,
+                    data,
+                };
+                let outcome = self.emit_admitted(&source, placement, true);
+                self.cache
+                    .insert(Arc::from(key), Arc::new(CachedSource::Admitted(source)));
+                Ok(outcome)
+            }
+            SourceRead::OverCap { inspected } => {
+                Ok(self.handle_overflow(key, inspected, remaining, read_cap))
+            }
+            SourceRead::Malformed {
+                inspected,
+                diagnostic,
+            } => {
+                let charge = inspected.min(read_cap);
+                self.spent = self.spent.saturating_add(charge);
+                let outcome = if self.push_placement_diagnostic(&diagnostic, &placement) {
+                    PlacementOutcome::Unreadable
+                } else {
+                    PlacementOutcome::Stopped
+                };
+                let stored = cap_field(&diagnostic).0.to_string();
+                self.cache
+                    .insert(Arc::from(key), Arc::new(CachedSource::Unreadable(stored)));
+                Ok(outcome)
+            }
+        }
+    }
+
+    /// Handle a stored ZIP media part whose physically verified stored span
+    /// strictly exceeds `max_image_bytes`: skipped with 0 bytes charged and 0
+    /// copy work, cached as oversized.
+    pub(super) fn admit_stored_oversize(
+        &mut self,
+        key: &str,
+        placement: ImagePlacement,
+    ) -> PlacementOutcome {
+        if self.stopped {
+            return PlacementOutcome::Stopped;
+        }
+        if let Some(cached) = self.cache.get(key).cloned() {
+            return self.handle_cached_entry(cached, placement);
+        }
+        self.cache
+            .insert(Arc::from(key), Arc::new(CachedSource::Oversized));
+        self.skipped_oversized = self.skipped_oversized.saturating_add(1);
+        PlacementOutcome::SkippedOversize
+    }
+
+    fn handle_cached_entry(
+        &mut self,
+        cached: Arc<CachedSource>,
+        placement: ImagePlacement,
+    ) -> PlacementOutcome {
+        match cached.as_ref() {
+            CachedSource::Admitted(source) => self.emit_admitted(source, placement, false),
+            CachedSource::Oversized => {
+                self.skipped_oversized = self.skipped_oversized.saturating_add(1);
+                PlacementOutcome::SkippedOversize
+            }
+            CachedSource::Unreadable(diagnostic) => {
+                if self.push_placement_diagnostic(diagnostic, &placement) {
+                    PlacementOutcome::Unreadable
+                } else {
+                    PlacementOutcome::Stopped
+                }
+            }
+        }
+    }
+
+    fn handle_overflow(
+        &mut self,
+        key: &str,
+        inspected: usize,
+        remaining: usize,
+        read_cap: usize,
+    ) -> PlacementOutcome {
+        if self.limits.max_image_bytes < remaining {
+            let charge = inspected.min(read_cap.saturating_add(1));
+            self.spent = self.spent.saturating_add(charge);
+            self.cache
+                .insert(Arc::from(key), Arc::new(CachedSource::Oversized));
+            self.skipped_oversized = self.skipped_oversized.saturating_add(1);
+            PlacementOutcome::SkippedOversize
+        } else {
+            self.bytes_truncated = true;
+            self.entries_truncated = true;
+            self.stopped = true;
+            PlacementOutcome::Stopped
+        }
+    }
+
+    fn emit_admitted(
+        &mut self,
+        source: &AdmittedSource,
+        placement: ImagePlacement,
+        emit_diagnostics: bool,
+    ) -> PlacementOutcome {
+        if self.images.len() >= self.limits.max_images {
+            self.entries_truncated = true;
+            self.stopped = true;
+            return PlacementOutcome::Stopped;
+        }
+        if emit_diagnostics {
+            for diagnostic in &source.classification.diagnostics {
+                if !self.push_placement_diagnostic(diagnostic, &placement) {
+                    return PlacementOutcome::Stopped;
+                }
+            }
+        }
+        let (section_label, section_cut) = normalize_text_field(placement.section_label, false);
+        let (heading, heading_cut) = normalize_text_field(placement.heading, false);
+        let (alt_text, alt_cut) = normalize_text_field(placement.alt_text, true);
+        let (caption, caption_cut) = normalize_text_field(placement.caption, false);
+        self.text_truncated |= section_cut || heading_cut || alt_cut || caption_cut;
+        let index = self.images.len();
+        let data = if self.limits.include_bytes {
+            source.data.clone()
+        } else {
+            None
+        };
+        self.images.push(DocumentImage {
+            index,
+            media_type: source.classification.media_type.clone(),
+            format: source.classification.format,
+            width_px: source.classification.width_px,
+            height_px: source.classification.height_px,
+            dpi: source.classification.dpi,
+            size_bytes: source.classification.size_bytes,
+            sha256: source.classification.sha256.clone(),
+            source_path: placement.source_path,
+            location: placement.location,
+            section: placement.section,
+            section_label,
+            heading,
+            alt_text,
+            caption,
+            data,
+        });
+        PlacementOutcome::Emitted
+    }
+
+    fn push_placement_diagnostic(&mut self, diagnostic: &str, placement: &ImagePlacement) -> bool {
+        let (diagnostic, diagnostic_cut) = cap_field(diagnostic);
+        let Some(context) = placement
+            .location
+            .as_deref()
+            .or(placement.source_path.as_deref())
+        else {
+            self.text_truncated |= diagnostic_cut;
+            return self.push_diagnostic(diagnostic);
+        };
+        let context_budget = DEFAULT_STRUCTURE_FIELD_CHARS
+            .saturating_sub(diagnostic.chars().count().saturating_add(2));
+        let (context, context_cut) = cap_text(context, context_budget);
+        self.text_truncated |= diagnostic_cut || context_cut;
+        if context_budget == 0 {
+            return self.push_diagnostic(diagnostic);
+        }
+        self.push_diagnostic(&format!("{context}: {diagnostic}"))
+    }
+
+    fn push_diagnostic(&mut self, diagnostic: &str) -> bool {
+        if self.unreadable_parts.len() >= MAX_UNREADABLE_PARTS {
+            self.entries_truncated = true;
+            self.stopped = true;
+            return false;
+        }
+        let (capped, cut) = cap_field(diagnostic);
+        if cut {
+            self.text_truncated = true;
+        }
+        self.unreadable_parts.push(capped.to_string());
+        true
+    }
+
+    pub(super) fn finish(self, format: &'static str) -> DocumentImagesResult {
+        DocumentImagesResult {
+            format,
+            images: self.images,
+            entries_truncated: self.entries_truncated,
+            bytes_truncated: self.bytes_truncated,
+            text_truncated: self.text_truncated,
+            skipped_oversized: self.skipped_oversized,
+            unreadable_parts: self.unreadable_parts,
+        }
+    }
+}
+
+fn normalize_text_field(value: Option<String>, preserve_empty: bool) -> (Option<String>, bool) {
+    let Some(raw) = value else {
+        return (None, false);
+    };
+    // The first excess output can be a collapsed space plus its following
+    // character, so two scalars of lookahead are needed to detect every cut.
+    let probe_limit = DEFAULT_STRUCTURE_FIELD_CHARS.saturating_add(2);
+    let Some(normalized) = normalize_html_text(&raw, Some(probe_limit)) else {
+        return if preserve_empty {
+            (Some(String::new()), false)
+        } else {
+            (None, false)
+        };
+    };
+    if normalized.chars().count() > DEFAULT_STRUCTURE_FIELD_CHARS {
+        let cut = normalized
+            .chars()
+            .take(DEFAULT_STRUCTURE_FIELD_CHARS)
+            .collect::<String>();
+        (Some(cut), true)
+    } else {
+        (Some(normalized), false)
+    }
+}

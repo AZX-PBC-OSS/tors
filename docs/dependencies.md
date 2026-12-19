@@ -45,9 +45,10 @@ Every base crate below is an optional dependency owned by a cargo feature
 unicode-normalization, `python` owns pyo3, `documents` owns the four
 third-party format engines plus the main-content extractor `legible`, the URL
 resolver `url`, `html5ever`, `flate2`, `cfb`, `crc32fast`, `encoding_rs`,
-`chardetng`, `simdutf8`, `sha2`, `jiff`, `memchr`, `quick-xml`, and
-`unicode-properties`, and `full` owns the rest of the base set. `simdutf8` and
-`sha2` are enabled by both `full` and `documents`, adding zero new crates. That
+`chardetng`, `simdutf8`, `sha2`, `const-hex`, `jiff`, `memchr`, `quick-xml`,
+`data-url`, `imagesize`, and `unicode-properties`, and `full` owns the rest of
+the base set. `simdutf8`, `sha2`, and `const-hex` are enabled by both `full`
+and `documents`, adding zero new crates. That
 split is what
 makes `redaction,utf16` (and `redaction,fold,utf16`, the graph the WASM
 binding ships) a WASM-safe pure-Rust graph. Only the engine and documents
@@ -94,6 +95,8 @@ rows remain non-optional within the host-only test/bench dependency table.
 | html5ever *(optional, `documents`)* | 0.40.1 | MIT OR Apache-2.0 | the HTML lane's zero-DOM tokenizer for `<title>` and clickable links (streaming `html5ever::tokenizer` passes driven by `TitleTokenSink` in `src/documents_impl/html/mod.rs` and the link scanner in `src/documents_impl/html/links.rs`: strictly O(n) in input length, immune to nesting depth); already in the lock as html-to-markdown-rs's own transitive, so the direct edge adds no new package (the aho-corasick/flate2 precedent) |
 | url *(optional, `documents`)* | 2.5.9 | MIT OR Apache-2.0 | the zero-DOM link extractor's WHATWG URL resolver (`src/documents_impl/html/links.rs`): relative `<base href>` and link resolution, scheme normalization, and base-capability checks. Already locked at 2.5.9 in every documents lockfile through html-to-markdown-rs, so the direct edge adds no package; optional behind `documents` so the base wheel and WASM graphs stay free of it |
 | legible *(optional, `documents`)* | 0.5.1 | Apache-2.0 | the `html_extract(..., main_content=True)` article extractor (`src/documents_impl/html/main_content.rs`), a Rust port of Mozilla's Readability.js. `default-features = false` (its optional `tracing` feature is unused), exact pin `=0.5.1` so behaviour or parser changes land deliberately, and strictly private inside the adapter: no `legible` type appears in the public API. Optional behind `documents`, so the base wheel and WASM graphs stay free of it |
+| data-url *(optional, `documents`)* | 0.3.2 | MIT OR Apache-2.0 | Servo's WPT-backed WHATWG `data:` URL parser (`src/documents_impl/html/images.rs`), implementing Fetch Section 6 and WHATWG Infra forgiving-base64 (scheme/fragment handling, percent-decode before base64, padding/whitespace rules, default `text/plain;charset=US-ASCII` fallback). Zero normal transitive dependencies, pure safe Rust (MSRV 1.51), `default-features = false` with `std` only, strictly private (no `data-url` type crosses the public API). Its upstream MIME-parsing FIXME is mitigated by replaying the vendored, pinned WPT `base64.json`/`data-urls.json` cases offline in the HTML extraction test lane; optional behind `documents` so the base wheel and WASM graphs stay free of it |
+| imagesize *(optional, `documents`)* | 0.15.0 | MIT | the header-only raster dimension prober (`src/documents_impl/images.rs`) for the seven features `png`/`jpeg`/`gif`/`webp`/`bmp`/`tiff`/`ico` (default features off, so `heif`/`jxl` stay out and encoded-vs-oriented dimensions stay honest). Zero normal transitive dependencies and pure safe Rust; it only reads header offsets and never decodes pixels or allocates from declared dimensions. The fixed-field correctness guards live in tors rather than upstream: BMP signed-`i32` height (and top-down legality/`i32::MIN`) plus RFC 6386 VP8 14-bit dimension masking. Single-maintainer note: maintained by one author, so the dependency is boxed behind the narrow private classifier seam and the BMP/VP8 guards pin the contract independently. Optional behind `documents` so the base wheel and WASM graphs stay free of it |
 | flate2 *(optional, `documents`)* | 1.1.11 | MIT OR Apache-2.0 | FlateDecode stream inflation for the PDF depth pre-scan's compressed `/ObjStm` and `/XRef` streams (`src/pdf_impl.rs`); `default-features = false`, `features = ["zlib-rs"]` only; already in the lock as pdf_oxide's own decoder, so the direct edge adds no new package |
 | cfb *(optional, `documents`)* | 0.14.0 | MIT | the `.msg` engine's [MS-CFB] compound-file reader (`src/msg_impl.rs`: header/FAT/MiniFAT/directory access behind the guarded open, with per-stream buffers pinned to 8 KiB); already in the lock as anydoc's own CFB reader, so the direct edge adds no new package |
 | crc32fast *(optional, `documents`)* | 1.5.6 | MIT OR Apache-2.0 | the `.msg` RTF decompressor's MS-OXRTFCP CRC-32 verification (the protocol's raw reflected polynomial, seeded and complemented through the crate's `new_with_initial`/`finalize` pair); already in the lock as flate2's checksum dependency, so the direct edge adds no new package |
@@ -192,6 +195,18 @@ rows remain non-optional within the host-only test/bench dependency table.
   adoption-boundary tests call the crate directly, so a uuid 1.x grammar
   change that moved the boundary fails as a boundary move, not a silent
   acceptance or rejection shift.
+- `imagesize` (the single-maintainer risk decision): the crate is MIT,
+  zero-normal-dependency, pure safe Rust, and its seven razor-thin raster
+  format modules each read only fixed header offsets; the alternative
+  (`image` or per-format decoders) would ship pixel decoders and far more
+  code to answer a header-only question. Because upstream trusts the raw BMP
+  height and VP8 dimension fields and is maintained by one author, tors owns
+  the two fixed-field guards (BMP signed height with top-down legality and
+  `i32::MIN`, VP8 `& 0x3FFF` masking) and boxes both raster and DPI probing
+  behind the private `images.rs` classifier seam so a maintenance stall or
+  upstream change is contained. `data-url`'s upstream MIME parser carries a
+  FIXME; the HTML lane replays the pinned WPT cases offline and never
+  promotes a non-`image/*` data URL.
 - `ryu-js` and the JCS emitter: `ryu-js` (boa-dev's port of Ryu) implements
   ECMA-262 section 7.1.12.1 (`Number::toString`) with zero normal
   dependencies, `no_std`, and `Apache-2.0 OR BSL-1.0` (Apache-2.0 branch
@@ -213,12 +228,12 @@ rows remain non-optional within the host-only test/bench dependency table.
 
 ## Transitive closure
 
-At the current lock state (370 `Cargo.lock` entries including tors-core
-itself, i.e. 369 dependency packages incl. dev and the documents engine
+At the current lock state (372 `Cargo.lock` entries including tors-core
+itself, i.e. 371 dependency packages incl. dev and the documents engine
 tree, derived with `cargo metadata --all-features --locked` over the current
 lock):
-180 `MIT OR Apache-2.0`, 69 MIT (fastcdc, strsim, anydoc, and twox-hash
-among them), 29
+181 `MIT OR Apache-2.0`, 70 MIT (fastcdc, strsim, anydoc, imagesize, and
+twox-hash among them), 29
 `Apache-2.0 OR MIT` (chardetng, autocfg, uuid, and the hashing surface's
 ctutils/cmov arrivals), 18 `Unicode-3.0` (the unicode-rs table crates),
 8 `Unlicense OR MIT` (aho-corasick, memchr, jiff)
@@ -282,8 +297,8 @@ license-gated in their dev/engine positions.
 
 The `documents` engines and their documents-exclusive companions (`pdf_oxide`,
 `anydoc`, `office_oxide`, `html-to-markdown-rs`, `html5ever`, `legible`,
-`url`, `flate2`, `cfb`, and `crc32fast`) are the same story one feature
-later: gated only under `documents` (default OFF), so they are absent from
+`url`, `data-url`, `imagesize`, `flate2`, `cfb`, and `crc32fast`) are the
+same story one feature later: gated only under `documents` (default OFF), so they are absent from
 the base wheel's build and present in the payload's (shared crates that
 `full` also enables, such as `memchr`, `chardetng`, `encoding_rs`, and
 `jiff`, already ride the base wheel).
@@ -293,8 +308,8 @@ the base wheel's build and present in the payload's (shared crates that
 `make deny` and CI's cargo-deny step run at the repo root and cover the full
 engine tree: `deny.toml`'s `[graph] all-features = true` resolves every cargo
 feature of the workspace into the checked graph, `documents` included. The
-root lock's 370 entries carry
-pdf_oxide/anydoc/office_oxide/html-to-markdown-rs/html5ever/url/legible/flate2/cfb/crc32fast
+root lock's 372 entries carry
+pdf_oxide/anydoc/office_oxide/html-to-markdown-rs/html5ever/url/legible/data-url/imagesize/flate2/cfb/crc32fast
 and their transitive trees, resolution is metadata-only (nothing links), and
 the check passes over all of them.
 

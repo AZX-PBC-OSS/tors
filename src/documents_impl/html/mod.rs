@@ -16,9 +16,8 @@ use memchr::memchr;
 
 use crate::html_encoding::{HtmlDecoding, html_decoding, html_text, is_html_whitespace};
 
-use self::context::{
-    HtmlContextStack, NoscriptMode, RawTextMode, classify_rawtext_tag, normalize_html_text,
-};
+pub(super) use self::context::normalize_html_text;
+use self::context::{HtmlContextStack, NoscriptMode, RawTextMode, classify_rawtext_tag};
 pub use self::links::html_links;
 mod main_content;
 #[cfg(test)]
