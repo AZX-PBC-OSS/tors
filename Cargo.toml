@@ -587,10 +587,16 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2-z
 # the `documents`-only test lane parse the fixtures without adding the crate to
 # the `documents` library graph. `--locked` resolves the same existing package.
 serde_json = "1.0.157"
+# The document_images bench's data-URL fixture encoder: already locked as the
+# optional `base64` dependency enabled by `full`, but the documents-only bench
+# compiles without `full`, so this host-only dev edge reuses the same locked
+# crate instead of hand-rolling an encoder in the bench fixtures. `--locked`
+# resolves the same existing package.
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 
 # The base benches drive modules the lean graphs leave out, so each base
 # target declares `required-features = ["full"]` and the document-engine
-# benches (`page_furniture`, `documents_vtt`) declare
+# benches (`page_furniture`, `documents_vtt`, `documents_images`) declare
 # `required-features = ["documents"]`: `--all-targets` check/clippy then skips
 # them in the lean configurations instead of failing to resolve the modules
 # they measure, and a local run spells the matching feature set out
@@ -740,6 +746,11 @@ harness = false
 # its benchmark is gated on `documents` as well.
 [[bench]]
 name = "documents_vtt"
+required-features = ["documents"]
+harness = false
+
+[[bench]]
+name = "documents_images"
 required-features = ["documents"]
 harness = false
 
