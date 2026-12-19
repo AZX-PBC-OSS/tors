@@ -2,8 +2,9 @@
 
 The oracle is this repo's own pure-Python reference
 (``tests/reference.py::reference_scrub_log_text``): the regex-backed rules
-(paired with ``_auth_bearer_mask``'s independent-scan/overlap-union bare-scheme
-guards) and the hand-rolled pure-Python reference scanners
+(paired with ``_auth_bearer_mask``'s strict subsumption, legacy complement,
+and active-owner anchor guards) and the hand-rolled pure-Python reference
+scanners
 (``_cookie_headers_mask`` for ``cookie_headers`` and ``_secret_tokens_mask``
 for ``secret_tokens`` / ``pem_key_truncated``) live there as the single
 reference source, and the extension is pinned against them directly. Two
@@ -41,12 +42,15 @@ the current text. ``auth_headers`` runs BEFORE ``cookie_headers`` and
 whole, and its bare arm pairs the quoted pattern with value guards: a
 standalone ``Bearer``/``Token``/``Basic`` masks only when the value clears 16
 UTF-8 bytes and carries an ASCII digit, the guard
-``reference_scrub_log_text_once`` applies in ``_auth_headers_value`` (the same
+``reference_scrub_log_text_once`` applies in ``_bare_scheme_value`` (the same
 pairing discipline ``secret_tokens`` below carries). The opt-in
 ``bare_bearer``, ``bare_bearer_strict``, ``auth_headers_extended``, and
 ``auth_headers_strict`` lanes combine with
-``auth_headers`` in that same pass: each selected grammar scans the input
-independently (``bare_bearer`` matching a token-shaped ``Bearer <token>`` run:
+``auth_headers`` in that same pass: ``auth_headers_strict`` subsumes
+``auth_headers_extended`` and pairs with ``auth_headers`` through a monotonic
+strict-owned frame complement, while ``bare_bearer`` and ``bare_bearer_strict``
+remain independent overlap-union lanes (``bare_bearer`` matching a
+token-shaped ``Bearer <token>`` run:
 RFC 6750 §2.1 ``b64token``, a right boundary of end of text, Python
 whitespace, a structural closer, a punctuation delimiter (``! ? # & |``), a
 literal escaped whitespace spelling, or a direct ``:`` that closes the phrase
@@ -61,10 +65,13 @@ structural
 ``auth_headers_strict`` the same headers and frames with only the scheme table
 as an exemption, a known scheme resolving one RFC 9110 credential so trailing
 log prose survives, and a value no scheme vouches for failing closed to
-``***``) and
-overlapping value spans are unioned before splicing, keeping the widest
-selected span across the active lanes while ensuring a framed header value
-never hides a following bare-Bearer credential; the conninfo pass is ONE pass
+``***``); ``auth_headers_strict`` completely subsumes
+``auth_headers_extended`` and pairs with ``auth_headers`` as a legacy
+complement outside strict-owned header frames, while the selected lanes'
+overlapping value spans are unioned before splicing; non-strict auth scanners
+preserve the anchors owned by selected companion lanes and every valid PEM
+private-key header, so a framed header value never hides a following
+bare-Bearer credential; the conninfo pass is ONE pass
 under FOUR names (``uri_query_creds`` selects the ``[?&]`` anchor grammar over
 the six shared credential names, ``uri_query_creds_extended`` the SAME anchor
 over the extended ops-standard key set (``sig``, ``api_key``, ``sas_token``,
@@ -2644,6 +2651,40 @@ class TestHypothesisDifferential:
     @example(text="Authorization: 123 abcdef")
     @example(text="Authorization: + abcdef")
     @example(text="Authorization: ~ abcdef")
+    @example(text="Authorization: Bearer x-api-key: secret123")
+    @example(text="Authorization: Bearer Cookie: sid=secret123")
+    @example(text="Authorization: DPoP x-api-key: secret123")
+    @example(text="Authorization: proxy_authorization : secret123")
+    @example(text="Authorization: client_assertion = secret123")
+    @example(text="(Authorization: Bearer abcdef123456)")
+    @example(text="Authorization: Bearer ***Cookie: sid=secret123")
+    @example(
+        text=(
+            "Authorization: Bearer tok/-----BEGIN PRIVATE KEY-----\n"
+            "BODY\n-----END PRIVATE KEY-----"
+        )
+    )
+    @example(
+        text=(
+            "Bearer abcdef123456/-----BEGIN PRIVATE KEY-----\n"
+            "BODY\n-----END PRIVATE KEY-----"
+        )
+    )
+    @example(
+        text=(
+            "Bearer abcdef123456==/-----BEGIN PRIVATE KEY-----\n"
+            "BODY\n-----END PRIVATE KEY-----"
+        )
+    )
+    @example(text="Authorization: opaqueéCookie: sid=secret123")
+    @example(text="Bearer abcdef1234567890éAuthorization: Bearer opaque_tok")
+    @example(
+        text="Bearer abcdefghijklmnop1|X-Forwarded-Authorization: Bearer opaque_tok"
+    )
+    @example(text="Authorization: Bearer x-api-key=secret123, secret456")
+    @example(
+        text="Authorization: CustomScheme Bearer x-api-key=secret123, secret456"
+    )
     @given(_auth_extended_texts())
     @settings(max_examples=250, deadline=None)
     def test_header_lane_piece_composite_alphabet(self, text: str) -> None:
@@ -2659,6 +2700,19 @@ class TestHypothesisDifferential:
             ["auth_headers", "auth_headers_extended"],
             ["auth_headers", "bare_bearer", "auth_headers_extended"],
             ["auth_headers_extended", "jwt_tokens"],
+            ["auth_headers", "cookie_headers"],
+            ["auth_headers", "api_key_headers"],
+            ["auth_headers", "oauth_tokens"],
+            ["auth_headers_extended", "cookie_headers"],
+            ["auth_headers_extended", "api_key_headers"],
+            [
+                "auth_headers",
+                "auth_headers_strict",
+                "cookie_headers",
+                "api_key_headers",
+                "oauth_tokens",
+            ],
+            LOG_RULES_ALL,
         ):
             assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
             _assert_one_round_parity(text, rules)
@@ -2945,6 +2999,36 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
     assert _min_wall_ms(lambda: tors.scrub_log_text(text, [rule])) < 60.0, rule
     large = text + text
     assert _min_wall_ms(lambda: tors.scrub_log_text(large, [rule])) < 60.0, rule
+
+
+@pytest.mark.timing
+@pytest.mark.parametrize(
+    ("rules", "unit"),
+    [
+        (
+            [
+                "auth_headers",
+                "auth_headers_strict",
+                "cookie_headers",
+                "api_key_headers",
+                "oauth_tokens",
+            ],
+            "Authorization: Bearer ",
+        ),
+        (LOG_RULES_ALL, "Authorization: Bearer "),
+    ],
+    ids=["strict-complement-and-owners", "all-preset"],
+)
+def test_auth_anchor_preservation_flood_stays_within_wall_ceiling(
+    rules: list[str], unit: str
+) -> None:
+    """Strict subsumption, the legacy complement, and active-owner anchor
+    scans stay linear on repeated near-miss auth headers (200KB and 400KB
+    inside 60ms)."""
+    text = unit * (200_000 // len(unit))
+    assert _min_wall_ms(lambda: tors.scrub_log_text(text, rules)) < 60.0, rules
+    large = text + text
+    assert _min_wall_ms(lambda: tors.scrub_log_text(large, rules)) < 60.0, rules
 
 
 @pytest.mark.timing

@@ -1444,18 +1444,39 @@ Twenty names, one closed set:
   unmatched. A bare `=`-delimited value is one field of a flattened
   `key=value` dump and stops at `&` (`authorization=Bearer abc&next=1` →
   `authorization=Bearer ***&next=1`), while a quoted value keeps an interior
-  `&` and the `:` header frame runs to the end of the line.
+  `&` and the `:` header frame runs to the end of the line. When an owning
+  lane is active in the selected rules or in another builtin compiled into the
+  same `CompiledRedactor`, this lane preserves a valid anchor owned by that
+  active lane (`Cookie:`/`Set-Cookie:` with an RFC 6265 `<cookie-name>=` pair,
+  an OAuth parameter key with a non-empty value, an API-key header, or a nested
+  auth header) and stops its mask before the anchor so the owning lane masks
+  the following credential. A valid mid-value PEM private-key header is
+  preserved unconditionally because the header label is never credential
+  material; `secret_tokens`/`pem_key_truncated` owns the key block. A
+  pre-existing `***` immediately before a preserved anchor keeps its exact
+  width in one round (`Authorization: Bearer ***Cookie: sid=secret123`
+  becomes `Authorization: Bearer ***Cookie: ***`). Standalone `auth_headers`
+  with no companion owning lane keeps its existing behavior on non-PEM
+  anchor-shaped values, so `Authorization: Bearer Cookie:sid=secret123` still
+  becomes `Authorization: Bearer ***`.
 - `bare_bearer` — the opt-in bare-token lane: a token-shaped standalone
   `Bearer <token>` masks its value (`Bearer status-secret` → `Bearer ***`),
   covering the token shapes the `auth_headers` bare-scheme guard deliberately
   spares (runs under its 16-byte floor, and digit-free runs) when the shape
-  guards below still separate them from prose. `auth_headers` itself stays
-  byte-for-byte unchanged and unparameterized; the opt-in shape is a
-  separate named rule, and when both `auth_headers` and `bare_bearer` are
-  selected both grammars scan the input and overlapping value spans are
+  guards below still separate them from prose. Standalone `auth_headers`
+  keeps its existing masking contract on non-PEM values, and the opt-in
+  shape is a separate named rule; when both `auth_headers` and `bare_bearer`
+  are selected both grammars scan the input and overlapping value spans are
   unioned before splicing (keeping `auth_headers`' wider span on shared
   matches while ensuring a framed header value never hides a following
-  bare-Bearer credential). The contract:
+  bare-Bearer credential). `bare_bearer` and `bare_bearer_strict` remain
+  independent lanes and both still apply when selected together, so
+  `bearer foo-bearer ab1234` becomes `bearer *** ***` under
+  `LOG_RULES_ALL`. A mid-token valid PEM private-key header clamps the token
+  before its separator and the truncated prefix is revalidated through the
+  shape guard, so `Bearer abcdef123456/-----BEGIN PRIVATE KEY-----` masks
+  only `abcdef123456` and keeps the PEM header for `secret_tokens`. The
+  contract:
   the `[A-Za-z0-9_]` left word boundary; the ASCII case-insensitive scheme
   `Bearer` ONLY (never `Token` or `Basic`); a horizontal-whitespace
   separator only; and a value run of RFC 6750 §2.1 `b64token` bytes
@@ -1584,15 +1605,30 @@ Twenty names, one closed set:
   remainder of the value masks; in a bare frame a trailing non-comma log
   field (`status=200`) stays. Header name and scheme are preserved and only
   the credential becomes `***`; an already-masked `***` value is left alone.
-  When the lane is selected alongside `auth_headers`, `bare_bearer`,
-  `bare_bearer_strict`, and/or `auth_headers_strict`,
-  every selected grammar scans the same input independently and overlapping
-  value spans are merged into their union before splicing once. Part of
-  `LOG_RULES_ALL`, never the default.
+  When `auth_headers_strict` is selected alongside it, that lane completely
+  subsumes this one. Otherwise, when the lane is selected alongside `auth_headers`,
+  `bare_bearer`, and/or `bare_bearer_strict`, every selected grammar scans the
+  same input and overlapping value spans are merged into their union before
+  splicing once. In its single-token and opaque bare value arms, active owner
+  anchors and valid mid-value PEM private-key headers are preserved the same
+  way as `auth_headers_strict`'s anchor delegation below, so a selected
+  companion owner masks the following credential instead of this lane
+  overwriting its anchor. Standalone `auth_headers_extended` with no companion
+  owning lane keeps its existing behavior on non-PEM anchor-shaped values.
+  Part of `LOG_RULES_ALL`, never the default.
 - `auth_headers_strict` — the opt-in fail-closed auth-header lane.
   It frames the same `Authorization`, `Proxy-Authorization`, and
   `proxy_authorization` names in the same four framings as
-  `auth_headers_extended`. A value whose first word is in the closed
+  `auth_headers_extended`. When selected with `auth_headers_extended`, it
+  completely subsumes the extended lane. Paired with `auth_headers`, it runs
+  that legacy scan only outside strict-owned header frames, which preserves
+  hyphen-prefixed `*Authorization:` suffixes (`X-Authorization:`), CPython
+  `re.IGNORECASE` Unicode-folded header names (`Authorİzation:`,
+  `Authorızation:`, `proxy_authorızation:`), standalone `Bearer`/`Token`/`Basic`
+  credentials, and outer structural closers such as `)` under
+  `LOG_RULES_ALL` without re-masking the strict result. `bare_bearer` and
+  `bare_bearer_strict` stay independent lanes and both still apply when
+  selected together. A value whose first word is in the closed
   `tors.AUTH_HEADER_SCHEMES` table keeps its scheme prefix, reuses
   `auth_headers_extended`'s quoted-frame and `#auth-param` spans, and resolves
   a bare non-parameter credential at the RFC 9110 single-credential boundary:
@@ -1687,14 +1723,37 @@ Twenty names, one closed set:
   `auth_headers_strict`. Payloads that fail the owning lane's grammar (for
   example `Authorization: Cookie: plainsecretvalue`,
   `Authorization: -----BEGIN secret123`, and
-  `Authorization: access_token=, secret123`) fail closed to `***`. Because each
-  lane scans independently (as required for `CompiledRedactor`), running
-  `auth_headers_strict`, `api_key_headers`, `auth_headers`,
-  `auth_headers_extended`, `bare_bearer`, or `bare_bearer_strict` without the corresponding
-  companion lane leaves owner-valid nested anchors verbatim; callers needing
-  end-to-end coverage across nested anchors must compose the companion lanes
-  (`cookie_headers`, `api_key_headers`, `oauth_tokens`,
-  `secret_tokens`/`pem_key_truncated`) or use `LOG_RULES_ALL`. A `'` and
+  `Authorization: access_token=, secret123`) fail closed to `***`. Running
+  `auth_headers_strict` without a companion owning lane leaves owner-valid
+  nested anchors verbatim (`Authorization: Cookie: plainsecretvalue` still
+  fails closed because it does not satisfy the owning lane's grammar), while
+  composing the companion lanes (`cookie_headers`, `api_key_headers`,
+  `oauth_tokens`, `secret_tokens`/`pem_key_truncated`) or using
+  `LOG_RULES_ALL` masks the following credential. Anchor delegation follows
+  the selected rule set and any companion builtins in a `CompiledRedactor`:
+  when an owning lane is active from either source, non-strict auth scanners
+  preserve that owner's valid anchors so the owning lane masks the following
+  secret. Valid mid-value PEM private-key headers are preserved
+  unconditionally across the auth and bare-Bearer lanes because the header
+  text is never credential material; the PEM body belongs to
+  `secret_tokens`/`pem_key_truncated`. A pre-existing `***` immediately before
+  a preserved anchor keeps its exact width in one round, so
+  `Authorization: Bearer ***Cookie: sid=secret123` becomes
+  `Authorization: Bearer ***Cookie: ***` and never grows to `****Cookie:`.
+  Under `LOG_RULES_DEFAULT`, the default tuple includes `auth_headers`,
+  `cookie_headers`, `oauth_tokens`, and `secret_tokens`, so
+  `Authorization: Bearer Cookie: sid=secret123` becomes
+  `Authorization: Bearer Cookie: ***` and
+  `Authorization: Bearer access_token : secret123` becomes
+  `Authorization: Bearer access_token : ***`, while
+  `Authorization: Bearer x-api-key:secret123`,
+  `Authorization: Bearer x-api-key=secret123`, and
+  `Authorization: Bearer Authorization=opaque_tok` remain fully masked
+  because `api_key_headers` is opt-in. A `CompiledRedactor` folds the active
+  owners of all its compiled builtin rules at compile time, so separately
+  composed same-stage or multi-stage builtins preserve each other's valid
+  anchors just like `log:all`, while standalone compiled `log:auth_headers`
+  and `log:auth_headers_extended` keep the standalone non-regression. A `'` and
   an `&` never join an unknown scheme name, so repr-style outer quotes and
   query-`&` boundaries keep working:
   `Error('failed Authorization: opaque_tok' status=200)` masks only the
@@ -1763,8 +1822,11 @@ Twenty names, one closed set:
   still fails the predicate, so `Bearer ------` and `Bearer ......` stay. A
   second `Bearer` is a scheme introducing its own credential, so
   `Bearer Bearer 1234567890` and `Bearer bEaReR 1234567890` become
-  `Bearer Bearer ***` and `Bearer bEaReR ***`. `log:bare_bearer` alone is
-  byte-for-byte unchanged. Part of `LOG_RULES_ALL`, never the default.
+  `Bearer Bearer ***` and `Bearer bEaReR ***`. `log:bare_bearer` alone keeps its
+  existing non-PEM behavior. Both bare lanes preserve valid mid-value PEM
+  private-key headers unconditionally, clamping the token before its separator
+  and revalidating the truncated prefix. Part of `LOG_RULES_ALL`, never the
+  default.
 
   > [!IMPORTANT]
   > The disclosed tradeoff, accepted by opting in: any plain word of six or
@@ -1905,10 +1967,11 @@ Twenty names, one closed set:
 `tors.LOG_RULES_DEFAULT` in canonical
 order: `uri_userinfo` (the widest mode `uri_userinfo_full` when that opt-in
 lane is selected; `uri_userinfo` and `uri_userinfo_passwordless` fused into
-one stage when both are selected) → `pg_detail_lines` → `auth_headers`
-(combined with the opt-in `bare_bearer`, `bare_bearer_strict`,
-`auth_headers_extended`, and `auth_headers_strict` scans by overlap union when
-selected) →
+one stage when both are selected) → `pg_detail_lines` → the protocol rules
+with the auth-header family resolved as one stage: `auth_headers_strict`
+subsumes `auth_headers_extended` and pairs with `auth_headers`' legacy
+complement outside strict-owned header frames, while `bare_bearer` and
+`bare_bearer_strict` stay independent overlap-union lanes when selected →
 `cookie_headers` → `api_key_headers` → `oauth_tokens` → `jwt_tokens` →
 `presigned_url_sigs` →
 the conninfo credential pass → the unified secret pass, each
@@ -1949,6 +2012,17 @@ ends there and is not masked by the authority-inline boundary:
 Post-colon log delimiters stay inside the password scan and do not preempt
 the escaped `DETAIL:` boundary: `scrub("pg://u:hunter2&x\\nDETAIL:y@h")`
 returns `"pg://u:***"`.
+Because `LOG_RULES_DEFAULT` includes `auth_headers`, `cookie_headers`,
+`oauth_tokens`, and `secret_tokens`, the default chain preserves those lanes'
+valid anchors under non-strict auth scans:
+`Authorization: Bearer Cookie: sid=secret123` becomes
+`Authorization: Bearer Cookie: ***` and
+`Authorization: Bearer access_token : secret123` becomes
+`Authorization: Bearer access_token : ***`. `api_key_headers` is opt-in, so
+`Authorization: Bearer x-api-key:secret123`,
+`Authorization: Bearer x-api-key=secret123`, and
+`Authorization: Bearer Authorization=opaque_tok` stay
+`Authorization: Bearer ***` under the default preset.
 And `auth_headers` runs before `jwt_tokens` so
 `Authorization: Bearer eyJ…` keeps its frame — rule interaction is
 why the order is a contract, not a caller choice). The conninfo pass
@@ -2077,6 +2151,29 @@ tors.scrub_log_text(
 # challenge parameter is not a bare credential value)
 tors.scrub_log_text(r'\"Bearer dG9rZW4=\"', ["bare_bearer"])
 # '\\"Bearer ***\\"'  (a singly escaped repr frame masks its token)
+tors.scrub_log_text("Authorization: Bearer x-api-key: secret123", "all")
+# "Authorization: Bearer x-api-key: ***"  (auth_headers_strict subsumes the
+# extended lane and api_key_headers masks the preserved anchor's credential)
+tors.scrub_log_text("Authorization: Bearer Cookie: sid=secret123")
+# "Authorization: Bearer Cookie: ***"  (LOG_RULES_DEFAULT closes the Cookie leak)
+tors.scrub_log_text("Authorization: Bearer ***Cookie: sid=secret123")
+# "Authorization: Bearer ***Cookie: ***"  (one-round fixed point: exact *** prefix)
+tors.scrub_log_text("Authorization: Bearer Cookie:sid=secret123", ["auth_headers"])
+# "Authorization: Bearer ***"  (standalone auth_headers non-regression)
+tors.scrub_log_text(
+    "Authorization: Bearer Cookie:sid=secret123",
+    ["auth_headers", "cookie_headers"],
+)
+# "Authorization: Bearer Cookie:***"  (active owner preserves the anchor)
+tors.scrub_log_text(
+    "Authorization: Bearer tok/-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----"
+)
+# "Authorization: Bearer ***"  (auth delegates the mid-value PEM block to
+# secret_tokens, which masks it)
+tors.scrub_log_text("(Authorization: Bearer abcdef123456)", "all")
+# "(Authorization: Bearer ***)"  (outer structural closer preserved)
+tors.scrub_log_text("bearer foo-bearer ab1234", "all")
+# "bearer *** ***"  (independent bare_bearer and bare_bearer_strict lanes)
 ```
 
 **Async**: `await tors.aio.scrub_log_text(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
@@ -4624,7 +4721,14 @@ does not re-scan its own output. Each `log:*` builtin scans that pass's input
 independently and `CompiledRedactor` resolves overlapping spans within that
 pass under the fail-closed rules in [The pipeline](#the-pipeline), and a
 `log:`/`secret:`/`pii:` preset does the same for its whole family as ONE
-rule. A larger `max_rounds` repeats the four stages over the previous round's
+rule. A compiled redactor folds the active anchor-owning families of all its
+compiled builtin rules at compile time and threads that union into each
+builtin scan, so separately composed same-stage or multi-stage builtins
+preserve each other's valid auth-header anchors just like `log:all`; each
+rule keeps its own name, label, stage, priority, replacement, and allowlists,
+and a standalone compiled `log:auth_headers` or `log:auth_headers_extended`
+keeps the standalone non-regression. A larger `max_rounds` repeats the four
+stages over the previous round's
 output until a round makes no changing edits (cancelling edits across or within
 stages do not count as converged), so a redaction that exposes a later
 match converges inside one call; a scan still changing after the last round
@@ -4885,6 +4989,56 @@ family = tors.CompiledRedactor([
 family.scrub("Bearer status-secret card 4111111111111111")
 # 'Bearer *** card ***'
 ```
+
+A composed redactor shares active owner anchors across all of its builtin
+rules, whether they are in the same stage or in different stages:
+
+```python
+import tors
+from tors import Rule
+
+same_stage = tors.CompiledRedactor([
+    Rule.builtin("auth", "log:auth_headers"),
+    Rule.builtin("keys", "log:api_key_headers"),
+])
+same_stage.scrub("Authorization: Bearer x-api-key: secret123")
+# 'Authorization: Bearer x-api-key: ***'
+
+staged = tors.CompiledRedactor([
+    Rule.builtin("auth", "log:auth_headers", stage=0),
+    Rule.builtin("cookie", "log:cookie_headers", stage=1),
+])
+staged.scrub("Authorization: Bearer Cookie: sid=secret123")
+# 'Authorization: Bearer Cookie: ***'
+
+standalone = tors.CompiledRedactor([
+    Rule.builtin("auth", "log:auth_headers"),
+])
+standalone.scrub("Authorization: Bearer Cookie:sid=secret123")
+# 'Authorization: Bearer ***'  (standalone compiled auth keeps the non-regression)
+
+tors.CompiledRedactor([Rule.builtin("all", "log:all")]).scrub(
+    "Authorization: Bearer Cookie: sid=secret123"
+)
+# 'Authorization: Bearer Cookie: ***'  (log:all preserves active owner anchors)
+
+tors.CompiledRedactor([
+    Rule.builtin("all", "log:all", allow_exact=["secret123"]),
+]).scrub("Authorization: Bearer x-api-key: secret123")
+# 'Authorization: Bearer x-api-key: secret123'  (allow_exact exempts the secret)
+
+tors.CompiledRedactor([
+    Rule.builtin("all", "log:all", allow_exact=["x-api-key:"]),
+]).scrub("Authorization: Bearer x-api-key: secret123")
+# 'Authorization: Bearer x-api-key: ***'  (anchor stays, secret still masks)
+```
+
+When a stage contains both a strict auth builtin (`log:auth_headers_strict`)
+and a basic or extended auth companion (`log:auth_headers`,
+`log:auth_headers_extended`), surviving strict candidates subsume overlapping
+companion candidates only after each rule's own allowlist and validator
+filters, so an exempt strict rule cannot hide an independent companion's
+match.
 
 **Kind `prefix`** — a marker set plus a charset-bounded tail:
 `prefixes` (non-empty), `min_tail` (>= 1, builder default 8),

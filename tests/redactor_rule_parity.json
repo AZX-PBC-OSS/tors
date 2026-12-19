@@ -2473,6 +2473,141 @@
       "report_counts": {"c": 1},
       "contains": true,
       "labels": ["c"]
+    },
+    {
+      "name": "log-all-preserves-api-key-anchor-at-auth-value-start",
+      "rules": [
+        {"kind": "builtin", "name": "all", "builtin": "log:all"}
+      ],
+      "text": "Authorization: Bearer x-api-key: secret123",
+      "scrub": "Authorization: Bearer x-api-key: ***",
+      "labels": ["all"],
+      "contains": true
+    },
+    {
+      "name": "log-all-preserves-cookie-anchor-at-auth-value-start",
+      "rules": [
+        {"kind": "builtin", "name": "all", "builtin": "log:all"}
+      ],
+      "text": "Authorization: Bearer Cookie: sid=secret123",
+      "scrub": "Authorization: Bearer Cookie: ***",
+      "labels": ["all"],
+      "contains": true
+    },
+    {
+      "name": "log-all-preserves-spaced-proxy-authorization-anchor",
+      "rules": [
+        {"kind": "builtin", "name": "all", "builtin": "log:all"}
+      ],
+      "text": "Authorization: proxy_authorization : secret123",
+      "scrub": "Authorization: proxy_authorization : ***",
+      "labels": ["all"],
+      "contains": true
+    },
+    {
+      "name": "log-all-preserves-mid-value-pem-header",
+      "rules": [
+        {"kind": "builtin", "name": "all", "builtin": "log:all"}
+      ],
+      "text": "Authorization: Bearer tok/-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
+      "scrub": "Authorization: Bearer ***/***",
+      "labels": ["all"],
+      "contains": true
+    },
+    {
+      "name": "log-default-preserves-cookie-anchor-at-auth-value-start",
+      "rules": [
+        {"kind": "builtin", "name": "default", "builtin": "log:default"}
+      ],
+      "text": "Authorization: Bearer Cookie: sid=secret123",
+      "scrub": "Authorization: Bearer Cookie: ***",
+      "labels": ["default"],
+      "contains": true
+    },
+    {
+      "name": "composed-auth-and-cookie-builtins-preserve-cookie-anchor",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers"},
+        {"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}
+      ],
+      "text": "Authorization: Bearer Cookie: sid=secret123",
+      "scrub": "Authorization: Bearer Cookie: ***",
+      "labels": ["cookie"],
+      "contains": true
+    },
+    {
+      "name": "composed-auth-and-api-key-builtins-preserve-api-key-anchor",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers"},
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"}
+      ],
+      "text": "Authorization: Bearer x-api-key: secret123",
+      "scrub": "Authorization: Bearer x-api-key: ***",
+      "labels": ["keys"],
+      "contains": true
+    },
+    {
+      "name": "composed-extended-and-oauth-builtins-preserve-oauth-anchor",
+      "rules": [
+        {"kind": "builtin", "name": "ext", "builtin": "log:auth_headers_extended"},
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens"}
+      ],
+      "text": "Authorization: DPoP access_token: secret123",
+      "scrub": "Authorization: DPoP access_token: ***",
+      "labels": ["oauth"],
+      "contains": true
+    },
+    {
+      "name": "multi-stage-auth-and-cookie-builtins-preserve-cookie-anchor",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "stage": 0, "builtin": "log:auth_headers"},
+        {"kind": "builtin", "name": "cookie", "stage": 1, "builtin": "log:cookie_headers"}
+      ],
+      "text": "Authorization: Bearer Cookie: sid=secret123",
+      "scrub": "Authorization: Bearer Cookie: ***",
+      "labels": ["cookie"],
+      "contains": true
+    },
+    {
+      "name": "log-all-api-key-anchor-allow-exact-secret-exempts",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all",
+          "allow_exact": ["secret123"]
+        }
+      ],
+      "text": "Authorization: Bearer x-api-key: secret123",
+      "scrub": "Authorization: Bearer x-api-key: secret123",
+      "labels": [],
+      "contains": false
+    },
+    {
+      "name": "log-all-api-key-anchor-allow-exact-anchor-keeps-secret-masked",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all",
+          "allow_exact": ["x-api-key:"]
+        }
+      ],
+      "text": "Authorization: Bearer x-api-key: secret123",
+      "scrub": "Authorization: Bearer x-api-key: ***",
+      "labels": ["all"],
+      "contains": true
+    },
+    {
+      "name": "strict-auth-provenance-survives-jwt-fusion-within-log-all",
+      "rules": [
+        {"kind": "builtin", "name": "all", "builtin": "log:all"},
+        {"kind": "builtin", "name": "companion", "builtin": "log:auth_headers"}
+      ],
+      "text": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "scrub": "Authorization: ***",
+      "labels": ["all"],
+      "contains": true
     }
   ],
   "refusals": [

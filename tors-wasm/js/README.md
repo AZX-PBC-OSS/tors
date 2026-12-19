@@ -194,14 +194,68 @@ non-empty value delegates to `oauth_tokens`, an API-key header delegates to
 Payloads that fail the owning lane's grammar (for example
 `Authorization: Cookie: plainsecretvalue`,
 `Authorization: -----BEGIN secret123`, and
-`Authorization: access_token=, secret123`) fail closed to `***`. Because each
-lane scans independently (required for `CompiledRedactor`), running
-`auth_headers_strict`, `api_key_headers`, `auth_headers`,
-`auth_headers_extended`, `bare_bearer`, or `bare_bearer_strict` without the
-corresponding companion lane leaves owner-valid nested anchors verbatim;
-callers needing end-to-end coverage across nested anchors must compose the
-companion lanes (`cookie_headers`, `api_key_headers`, `oauth_tokens`,
-`secret_tokens`/`pem_key_truncated`) or use `LOG_RULES_ALL`.
+`Authorization: access_token=, secret123`) fail closed to `***`.
+
+When selected with `auth_headers_extended`, `auth_headers_strict` completely
+subsumes the extended lane. Paired with `auth_headers`, it runs that legacy scan
+only outside strict-owned header frames, which keeps hyphen-prefixed
+`*Authorization:` suffixes, Unicode-folded header names, standalone
+`Bearer`/`Token`/`Basic` credentials, and outer structural closers such as `)`
+working without re-masking the strict result. `bare_bearer` and
+`bare_bearer_strict` stay independent lanes and both still apply when selected
+together.
+
+When an owning lane is active, whether from the selected rule set or from
+another builtin compiled into the same `CompiledRedactor`, the non-strict auth
+scanners preserve its valid anchors so the owning lane masks the following
+secret. Valid mid-value PEM private-key headers are preserved unconditionally
+across the auth and bare-Bearer lanes because the header text is never
+credential material; the PEM body is left to `secret_tokens` or
+`pem_key_truncated`. A pre-existing `***` immediately before a preserved anchor
+keeps its exact width in one round, so
+`Authorization: Bearer ***Cookie: sid=secret123` becomes
+`Authorization: Bearer ***Cookie: ***` and never grows to `****Cookie:`.
+Standalone `auth_headers` and `auth_headers_extended` with no companion owning
+lane keep their existing behavior: non-PEM anchor-shaped values such as
+`Authorization: Bearer Cookie:sid=secret123` still mask to
+`Authorization: Bearer ***`, while adding the owning lane preserves the anchor
+and masks the secret. Under `LOG_RULES_DEFAULT`, the default tuple includes
+`auth_headers`, `cookie_headers`, `oauth_tokens`, and `secret_tokens`, so
+`Authorization: Bearer Cookie: sid=secret123` becomes
+`Authorization: Bearer Cookie: ***` and
+`Authorization: Bearer access_token : secret123` becomes
+`Authorization: Bearer access_token : ***`, while
+`Authorization: Bearer x-api-key:secret123`,
+`Authorization: Bearer x-api-key=secret123`, and
+`Authorization: Bearer Authorization=opaque_tok` remain fully masked. A
+`CompiledRedactor` folds the active owners across all builtin rules in its
+spec, so separately composed same-stage or multi-stage builtins preserve each
+other's anchors just like `log:all`, while standalone compiled auth builtins
+keep the same non-regression as the scrub functions. In a folded scan, an
+anchor whose spelling the fold repaired (for example an invisible scalar
+inside `x-api-key:`) keeps its original spelling while the owning lane masks
+the following secret. A separator the fold deletes between a value and an
+anchor (such as a newline or invisible scalar before `Cookie:` or
+`access_token:`) is restored for the folded owner scan, so each owner still
+masks its own value and a folded candidate cannot overwrite another anchor.
+
+```ts
+scrubLogText("Authorization: Bearer x-api-key: secret123", "all");
+// "Authorization: Bearer x-api-key: ***"
+scrubLogText("Authorization: Bearer Cookie: sid=secret123", "default");
+// "Authorization: Bearer Cookie: ***"
+scrubLogText("(Authorization: Bearer abcdef123456)", "all");
+// "(Authorization: Bearer ***)"
+scrubLogText("Authorization: Bearer x-api-key:secret123", ["auth_headers"]);
+// "Authorization: Bearer ***"
+scrubLogText("Authorization: Bearer x-api-key:secret123", ["auth_headers", "api_key_headers"]);
+// "Authorization: Bearer x-api-key:***"
+scrubLogText(
+  "Authorization: Bearer tok/-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
+  "default",
+);
+// "Authorization: Bearer ***"
+```
 
 Disclosed `auth_headers_strict` residuals (material after a resolved single
 credential that the lane cannot distinguish from diagnostic prose):

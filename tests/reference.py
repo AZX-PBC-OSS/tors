@@ -30,6 +30,7 @@ import re
 import struct
 import unicodedata
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 from hypothesis import strategies as st
 
@@ -745,8 +746,9 @@ def reference_first_invalid_offender(
 # scanners and the combined ``_auth_bearer_mask``'s bare-scheme guards), and the
 # canonical rule order (the userinfo pass first, in its widest mode when
 # uri_userinfo_full is selected, then pg_detail_lines' two segmenters, the
-# five protocol rules — auth_headers (combined with the opt-in bare_bearer
-# scan by overlap union), cookie_headers, api_key_headers, oauth_tokens, jwt_tokens,
+# five protocol rules: the auth-header family (strict subsumption with a
+# legacy complement and independent bare-Bearer lanes), cookie_headers,
+# api_key_headers, oauth_tokens, jwt_tokens,
 # presigned_url_sigs — the conninfo credential pass, and the unified secret
 # pass) is the documented application order of one round;
 # ``reference_scrub_log_text`` repeats that round to the same bounded fixed
@@ -872,6 +874,33 @@ _AUTH_HEADER_NAMES: tuple[str, ...] = (
     "authorization",
 )
 
+
+class _PreservedAnchors(NamedTuple):
+    """Anchor families whose owning lane is active, mirroring the Rust
+    `PreservedAnchors`. `auth_legacy` is enabled only inside the strict legacy
+    complement for hyphen-prefixed/Unicode-folded auth-header frames. Valid
+    PEM private-key headers are preserved unconditionally in `_is_anchor_at`,
+    independent of these flags."""
+
+    cookie: bool = False
+    oauth: bool = False
+    api_key: bool = False
+    auth_strict: bool = False
+    auth_legacy: bool = False
+
+    def any(self) -> bool:
+        return (
+            self.cookie
+            or self.oauth
+            or self.api_key
+            or self.auth_strict
+            or self.auth_legacy
+        )
+
+
+_ANCHORS_NONE = _PreservedAnchors()
+_ANCHORS_ALL = _PreservedAnchors(cookie=True, oauth=True, api_key=True, auth_strict=True)
+
 #: The ``Authorization`` header frame: the name (case-insensitive) with an
 #: optional quote frame on either side (JSON/repr/escaped spellings), the
 #: delimiter, the scheme, horizontal whitespace only, then the value. The
@@ -879,25 +908,28 @@ _AUTH_HEADER_NAMES: tuple[str, ...] = (
 #: `proxy_authorization` behind `:` or `=`, and the other shared names behind
 #: `=`, which is how the flattened dump's underscore spelling and the wire's
 #: `Proxy-Authorization=` mask (`_auth_headers_value` applies the left
-#: boundaries and the bare `=`-frame `&` stop). The third arm is a standalone
-#: credential whose scheme is its own head. The arms are named because they do
-#: not share a value contract: the frame names the credential, while a bare
-#: scheme is only one word away from ordinary prose, so `_auth_bearer_mask`
-#: applies the bare-scheme guards there. The bare arm's left-boundary
-#: lookbehind is ASCII-scoped (`(?a:...)`) so `IGNORECASE` does not pull
-#: `ſ`/`İ`/`ı`/`K` into `[A-Za-z0-9_]` while keeping Unicode case folds on the
-#: head (`Baſic`, `ToKen`, `Basİc`). Both framed arms apply their left
-#: boundary in `_auth_headers_value`, including the odd-backslash `\n`/`\r`/`\t`
+#: boundaries and the bare `=`-frame `&` stop). The standalone scheme arm is a
+#: separate grammar (`_bare_scheme_value`): the frame names the credential,
+#: while a bare scheme is only one word away from ordinary prose, so its value
+#: guards live in its own scanner. Both framed arms apply their left boundary
+#: in `_auth_headers_value`, including the odd-backslash `\n`/`\r`/`\t`
 #: escaped-line-separator carve-out.
-_AUTH_HEADER_RE = re.compile(
+_AUTH_HEADER_FRAME_RE = re.compile(
     r"(?:(?P<framed>(?:\\?[\"'])?Authorization(?:\\?[\"'])?[ \t]*:[ \t]*"
     r"(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+)"
     r"|(?P<named>(?:\\?[\"'])?(?P<named_name>"
     + "|".join(_AUTH_HEADER_NAMES)
     + r")(?:\\?[\"'])?[ \t]*(?P<delimiter>[:=])[ \t]*"
-    r"(?P<named_quote>\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+)"
-    r"|(?P<bare>(?a:(?<![A-Za-z0-9_]))(?:Bearer|Token|Basic)[ \t]+))"
+    r"(?P<named_quote>\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+))"
     r"(?P<value>" + _AUTH_VALUE + r")",
+    re.IGNORECASE,
+)
+
+#: The standalone ``<scheme> <value>`` arm of `auth_headers`. Its head folds
+#: Unicode like the framed arm (``Baſic``, ``ToKen``, ``Basİc``); the left
+#: boundary is the ASCII word-byte check applied by `_bare_scheme_value`.
+_BARE_SCHEME_RE = re.compile(
+    r"(?:Bearer|Token|Basic)[ \t]+(?P<value>" + _AUTH_VALUE + r")",
     re.IGNORECASE,
 )
 
@@ -1761,10 +1793,30 @@ def _bare_bearer_shaped_value(
     if run is None:
         return None
     pad_start = run.end()
+    mid_token_pem_end: int | None = None
+    marker = text.find("-----BEGIN ", start + 1, pad_start + 1)
+    while marker != -1:
+        if (
+            text[marker - 1] not in _ASCII_WORD_CHARS
+            and text[marker - 1] != "-"
+            and _is_pem_private_key_header_at(text, marker)
+        ):
+            mid_token_pem_end = marker - 1
+            break
+        marker = text.find("-----BEGIN ", marker + 1, pad_start + 1)
     end = pad_start
     while end < len(text) and text[end] == "=":
         end += 1
     pad_len = end - pad_start
+    # Padding ends the unpadded b64token walk before a PEM separator. Recognize
+    # that separator here as well, then validate the clamped credential below.
+    if (
+        mid_token_pem_end is None
+        and end < len(text)
+        and text[end] in "+.~/"
+        and _is_pem_private_key_header_at(text, end + 1)
+    ):
+        mid_token_pem_end = end
     # The right boundary: a quote starting here is a candidate frame, judged by
     # the guards below; a direct `:` is a phrase terminator only when it really
     # closes the phrase and the run is not itself a `key:` anchor; anything
@@ -1776,10 +1828,16 @@ def _bare_bearer_shaped_value(
         and _is_bare_bearer_colon_terminator(text, end)
         and (pad_len > 0 or not _is_bare_bearer_reserved_colon_key(text[start:pad_start]))
     )
-    if quote_at_end is None and not colon_ends_phrase and end < len(text) and not (
-        text[end] in _BARE_BEARER_RIGHT_BOUNDARY
-        or text[end].isspace()
-        or _is_escaped_whitespace_at(text, end)
+    if (
+        mid_token_pem_end is None
+        and quote_at_end is None
+        and not colon_ends_phrase
+        and end < len(text)
+        and not (
+            text[end] in _BARE_BEARER_RIGHT_BOUNDARY
+            or text[end].isspace()
+            or _is_escaped_whitespace_at(text, end)
+        )
     ):
         return None
     # Guard 1: a spaced or quoted `=`/`:` after the run marks a key/header frame
@@ -1832,16 +1890,17 @@ def _bare_bearer_shaped_value(
         and _quote_frame_at(text, after_hspace) is not None
     ):
         return None
-    token = text[start:end]
+    token_end = mid_token_pem_end if mid_token_pem_end is not None else end
+    token = text[start:token_end]
     if strict:
         # The strict shape: the length floor plus one alphanumeric byte catches
         # uniform credentials while sparing a punctuation-only run, and a
         # second `Bearer` is the inner token's scheme, not the credential.
         return (
-            (start, end)
+            (start, token_end)
             if len(token) >= _BARE_BEARER_MIN_STRONG_BYTES
             and any(_is_ascii_alnum(c) for c in token)
-            and not _is_nested_bare_bearer_scheme(text, token, end)
+            and not _is_nested_bare_bearer_scheme(text, token, token_end)
             else None
         )
     if not any(_is_ascii_letter(c) for c in token):
@@ -1865,7 +1924,7 @@ def _bare_bearer_shaped_value(
             for i in range(1, len(token) - 1)
         )
     )
-    return (start, end) if strong or hyphenated else None
+    return (start, token_end) if strong or hyphenated else None
 
 
 def _is_nested_bare_bearer_scheme(text: str, token: str, end: int) -> bool:
@@ -1897,18 +1956,21 @@ def _auth_word_left_boundary_ok(text: str, name_start: int) -> bool:
     return prev in "nrt" and _has_odd_preceding_backslashes_since(text, name_start - 1)
 
 
-def _auth_headers_value(text: str, pos: int) -> tuple[int, int] | None:
-    """The value span of the `auth_headers` arms at `pos`, or `None`: the
-    framed `Authorization:` arm masks unconditionally behind its word-byte
-    (plus escaped-separator) boundary (the header name identifies the
-    credential), the named arm needs the shared header-name left boundary,
-    and the bare arm masks only a value that clears `_BARE_AUTH_MIN_VALUE_BYTES`
-    UTF-8 bytes and carries an ASCII digit.
+def _auth_headers_value(
+    text: str, pos: int, anchors: _PreservedAnchors = _ANCHORS_NONE
+) -> tuple[int, int] | None:
+    """The value span of the framed/named `auth_headers` arms at `pos`, or
+    `None`: the framed `Authorization:` arm masks behind its word-byte (plus
+    escaped-separator) boundary (the header name identifies the credential),
+    and the named arm needs the shared header-name left boundary.
 
-    A named bare `=`-delimited value is one field of a flattened `key=value`
-    dump, so it stops at `&` (the next field's separator); a quoted value
-    keeps an interior `&`, and the `:` frame runs to the end of the line."""
-    m = _AUTH_HEADER_RE.match(text, pos)
+    The candidate value is clamped before every active owner's anchor (and any
+    valid PEM private-key header) so the owning lane masks the following
+    secret instead. A named bare `=`-delimited value is one field of a
+    flattened `key=value` dump, so it stops at `&` (the next field's
+    separator); a quoted value keeps an interior `&`, and the `:` frame runs to
+    the end of the line."""
+    m = _AUTH_HEADER_FRAME_RE.match(text, pos)
     if m is None:
         return None
     if m.group("framed") is not None and not _auth_word_left_boundary_ok(text, pos):
@@ -1928,15 +1990,13 @@ def _auth_headers_value(text: str, pos: int) -> tuple[int, int] | None:
         value_is_wrapper_quoted = (
             _wrapper_quote_frame(text, pos, key_had_closing_quote) is not None
         )
-    value = m.group("value")
-    if m.group("bare") is not None and not (
-        len(value.encode("utf-8")) >= _BARE_AUTH_MIN_VALUE_BYTES
-        and any(_is_ascii_digit(c) for c in value)
-    ):
-        return None
     start, end = m.span("value")
     if _is_pem_private_key_header_at(text, start):
         return None
+    clamped_end = _anchor_prefix_end(text, start, end, anchors)
+    if clamped_end is None:
+        return None
+    end = clamped_end
     if (
         m.group("named") is not None
         and m.group("delimiter") == "="
@@ -1948,6 +2008,31 @@ def _auth_headers_value(text: str, pos: int) -> tuple[int, int] | None:
             end = amp
         if end <= start:
             return None
+    return (start, end)
+
+
+def _bare_scheme_value(
+    text: str, pos: int, anchors: _PreservedAnchors = _ANCHORS_NONE
+) -> tuple[int, int] | None:
+    """The standalone `<scheme> <value>` credential span at `pos`, or `None`:
+    without a header frame nothing distinguishes a credential from prose, so
+    the clamped value must clear `_BARE_AUTH_MIN_VALUE_BYTES` UTF-8 bytes and
+    carry an ASCII digit."""
+    if pos > 0 and text[pos - 1] in _ASCII_WORD_CHARS:
+        return None
+    m = _BARE_SCHEME_RE.match(text, pos)
+    if m is None:
+        return None
+    start, end = m.span("value")
+    clamped_end = _anchor_prefix_end(text, start, end, anchors)
+    if clamped_end is None:
+        return None
+    end = clamped_end
+    value = text[start:end]
+    if len(value.encode("utf-8")) < _BARE_AUTH_MIN_VALUE_BYTES or not any(
+        _is_ascii_digit(c) for c in value
+    ):
+        return None
     return (start, end)
 
 
@@ -2022,12 +2107,14 @@ _API_KEY_HEADER_NAMES: tuple[str, ...] = (
     "api_key",
 )
 
-#: Lowercased anchor name sets owned by this module, split by owner predicate:
-#: header names (`AUTH_HEADER_NAMES` + `API_KEY_HEADER_NAMES`) always fail
-#: closed on non-empty values, while cookie headers and OAuth keys require
-#: their owning lane's value-start acceptance predicate.
-_STRICT_HEADER_ANCHORS: frozenset[str] = frozenset(
-    _ascii_lower(name) for name in (_AUTH_HEADER_NAMES + _API_KEY_HEADER_NAMES)
+#: Lowercased anchor name sets owned by this module: auth-header names and
+#: API-key names always fail closed on non-empty values, while cookie headers
+#: and OAuth keys require their owning lane's value-start acceptance predicate.
+_AUTH_HEADER_ANCHORS: frozenset[str] = frozenset(
+    _ascii_lower(name) for name in _AUTH_HEADER_NAMES
+)
+_API_KEY_ANCHORS: frozenset[str] = frozenset(
+    _ascii_lower(name) for name in _API_KEY_HEADER_NAMES
 )
 _STRICT_COOKIE_HEADER_NAMES: frozenset[str] = frozenset(
     _ascii_lower(name) for name in _COOKIE_HEADER_NAMES
@@ -2037,8 +2124,14 @@ _STRICT_OAUTH_KEY_NAMES: frozenset[str] = frozenset(
 )
 _MAX_STRICT_ANCHOR_LEN: int = max(
     len(name)
-    for name in (_STRICT_HEADER_ANCHORS | _STRICT_COOKIE_HEADER_NAMES | _STRICT_OAUTH_KEY_NAMES)
+    for name in (
+        _AUTH_HEADER_ANCHORS
+        | _API_KEY_ANCHORS
+        | _STRICT_COOKIE_HEADER_NAMES
+        | _STRICT_OAUTH_KEY_NAMES
+    )
 )
+
 
 #: The record boundaries a preserved (`***` or correlation token) value keeps.
 _STRICT_VALUE_BOUNDARY: frozenset[str] = frozenset("&,;)]}>")
@@ -2436,7 +2529,12 @@ def _checked_auth_span(text: str, span: tuple[int, int]) -> tuple[int, int] | No
 
 
 def _known_scheme_credential(
-    text: str, scheme_end: int, frame: tuple[str, str], *, strict_bare: bool = False
+    text: str,
+    scheme_end: int,
+    frame: tuple[str, str],
+    *,
+    strict_bare: bool = False,
+    anchors: _PreservedAnchors = _ANCHORS_NONE,
 ) -> tuple[int, int] | None:
     """The known-scheme arm shared by `auth_headers_extended` and
     `auth_headers_strict`: the scheme is matched and followed by horizontal
@@ -2466,7 +2564,10 @@ def _known_scheme_credential(
             not text[end].isspace() and text[end] not in _AUTH_EXT_TOKEN_STOPS
         ):
             end += 1
-        return _checked_auth_span(text, (start, end))
+        clamped_end = _anchor_prefix_end(text, start, end, anchors)
+        if clamped_end is None:
+            return None
+        return _checked_auth_span(text, (start, clamped_end))
     frame_end = _auth_value_frame_end(text, start, kind, quote)
     if start >= frame_end:
         return None
@@ -2583,19 +2684,27 @@ def _strict_known_scheme_bare_value(
     return _checked_auth_span(text, (start, final_end))
 
 
-def _is_strict_anchor_separator_at(text: str, i: int) -> bool:
+def _is_anchor_separator_at(text: str, i: int, anchors: _PreservedAnchors) -> bool:
     """Whether `i` is an ASCII non-word, non-`-` separator (other than quotes
-    and backslashes, which have their own framing rules) immediately before a
-    recognized header/key or PEM anchor."""
+    and backslashes, which have their own framing rules) or a non-ASCII
+    scalar immediately before an anchor enabled in `anchors`. Non-ASCII
+    scalars use the same left-boundary rule as `_header_left_boundary_ok`."""
     if i >= len(text):
         return False
     ch = text[i]
-    return (
-        ord(ch) < 128
-        and not (_is_ascii_alnum(ch) or ch == "_")
-        and ch not in "-'\"\\"
-        and _is_strict_anchor_at(text, i + 1)
-    )
+    if ord(ch) < 0x80:
+        return (
+            not (_is_ascii_alnum(ch) or ch == "_")
+            and ch not in "-'\"\\"
+            and _is_anchor_at(text, i + 1, anchors)
+        )
+    return _is_anchor_at(text, i + 1, anchors)
+
+
+def _is_strict_anchor_separator_at(text: str, i: int) -> bool:
+    """Whether `i` is a separator immediately before an anchor in the strict
+    lanes' full anchor set."""
+    return _is_anchor_separator_at(text, i, _ANCHORS_ALL)
 
 
 def _strict_known_scheme_bare_fail_closed_end(
@@ -2978,15 +3087,9 @@ def _unknown_auth_scheme_credential_start(
     return scheme_end, _skip_hspace(text, scheme_end)
 
 
-def _auth_extended_value(
-    text: str, value_start: int, frame: tuple[str, str]
-) -> tuple[int, int] | None:
-    """The credential span of one `Authorization`/`Proxy-Authorization` value,
-    or `None`: a closed-table scheme followed by `[ \\t]+` (then the rest of a
-    quoted frame, or a bare `#auth-param` list / single token), or one
-    scheme-less `token68` run at a clean boundary (the whole value inside a
-    quoted frame)."""
-    kind, quote = frame
+def _leading_known_scheme_end(text: str, value_start: int) -> int | None:
+    """The end of a closed-table auth scheme at `value_start` followed by
+    horizontal whitespace, or `None`."""
     for scheme in _AUTH_HEADER_SCHEMES_LOWER:
         scheme_end = value_start + len(scheme)
         if (
@@ -2994,14 +3097,46 @@ def _auth_extended_value(
             and scheme_end < len(text)
             and text[scheme_end] in " \t"
         ):
-            return _known_scheme_credential(text, scheme_end, frame)
+            return scheme_end
+    return None
+
+
+def _auth_extended_value(
+    text: str,
+    value_start: int,
+    frame: tuple[str, str],
+    anchors: _PreservedAnchors = _ANCHORS_NONE,
+) -> tuple[int, int] | None:
+    """The credential span of one `Authorization`/`Proxy-Authorization` value,
+    or `None`: a closed-table scheme followed by `[ \\t]+` (then the rest of a
+    quoted frame, or a bare `#auth-param` list / single token), or one
+    scheme-less `token68` run at a clean boundary (the whole value inside a
+    quoted frame)."""
+    kind, quote = frame
+    scheme_end = _leading_known_scheme_end(text, value_start)
+    if scheme_end is not None:
+        return _known_scheme_credential(text, scheme_end, frame, anchors=anchors)
     token = _opaque_auth_token(text, value_start)
     if token is None:
         return None
     end = token[1]
     after = _skip_hspace(text, end)
     if kind == "bare":
-        whole_value = end >= len(text) or text[end].isspace() or text[end] in _AUTH_EXT_TOKEN_STOPS
+        clamped_end = _anchor_prefix_end(text, token[0], token[1], anchors)
+        if clamped_end is None:
+            return None
+        if clamped_end < token[1]:
+            clamped = text[token[0] : clamped_end]
+            if len(clamped) < _OPAQUE_AUTH_MIN_BYTES or not _is_opaque_auth_credential(
+                clamped
+            ):
+                return None
+            token = (token[0], clamped_end)
+            whole_value = True
+        else:
+            whole_value = (
+                end >= len(text) or text[end].isspace() or text[end] in _AUTH_EXT_TOKEN_STOPS
+            )
     else:
         whole_value = _auth_frame_closes_at(text, after, kind, quote)
     if not whole_value:
@@ -3032,16 +3167,29 @@ def _auth_bare_query_value_end(text: str, start: int, end: int) -> int:
     return end
 
 
+def _record_strict_frame(
+    frames: list[tuple[int, int]], text: str, start: int, end: int
+) -> None:
+    """Record one strict-owned header frame monotonically, asserting the sorted
+    non-overlapping invariant the complement's monotonic cursor relies on."""
+    assert 0 <= start <= end <= len(text)
+    assert not frames or frames[-1][1] <= start
+    frames.append((start, end))
+
+
 def _header_lane_spans(
     text: str,
     names: tuple[str, ...],
     value_at: Callable[[str, int, tuple[str, str]], tuple[int, int] | None],
+    *,
+    strict_frames: list[tuple[int, int]] | None = None,
 ) -> list[tuple[int, int]]:
     """One delimiter-driven header lane: `names` frames the headers, `value_at`
     resolves the credential span of one value frame, and a `=`-delimited bare
-    value stops before the next flattened field's `&`. Delimiter-driven with a
-    monotonic cursor, mirroring the live scanner's `:`/`=` walk in linear
-    time."""
+    value stops before the next flattened field's `&`. When `strict_frames` is
+    supplied, every validated frame records the header-owned region the legacy
+    `auth_headers` complement must skip. Delimiter-driven with a monotonic
+    cursor, mirroring the live scanner's `:`/`=` walk in linear time."""
     spans: list[tuple[int, int]] = []
     cursor = 0
     next_colon = text.find(":")
@@ -3089,32 +3237,97 @@ def _header_lane_spans(
                 frame = ("bare", text[delimiter])
             value_start = after
         span = value_at(text, value_start, frame)
-        if span is None:
-            continue
-        # A `=`-delimited bare credential is one field of a flattened
-        # `key=value` dump, where `&` opens the next field, so it stops at the
-        # separator; the `:` frame runs to the end of the line.
-        if frame[0] == "bare" and text[delimiter] == "=":
+        if span is not None and frame[0] == "bare" and text[delimiter] == "=":
+            # A `=`-delimited bare credential is one field of a flattened
+            # `key=value` dump, where `&` opens the next field, so it stops at
+            # the separator; the `:` frame runs to the end of the line.
             span = (span[0], _auth_bare_query_value_end(text, span[0], span[1]))
             if span[1] <= span[0]:
-                continue
+                span = None
+        if span is None:
+            if strict_frames is not None:
+                frame_end = _leading_known_scheme_end(text, value_start) or value_start
+                _record_strict_frame(strict_frames, text, name_start, frame_end)
+            continue
+        if strict_frames is not None:
+            _record_strict_frame(strict_frames, text, name_start, span[1])
         spans.append(span)
         cursor = span[1]
     return _except_correlation_tokens(text, spans)
 
 
-def _auth_headers_extended_spans(text: str) -> list[tuple[int, int]]:
+def _auth_headers_rule_spans(
+    text: str, anchors: _PreservedAnchors = _ANCHORS_NONE
+) -> list[tuple[int, int]]:
+    """The legacy `auth_headers` pass's edits: the framed/named arms plus a
+    standalone `<scheme> <value>` credential, preserving active-owner anchors."""
+
+    def span_at(candidate_text: str, pos: int) -> tuple[int, int] | None:
+        return _auth_headers_value(candidate_text, pos, anchors) or _bare_scheme_value(
+            candidate_text, pos, anchors
+        )
+
+    return _auth_bearer_spans(text, span_at)
+
+
+def _auth_headers_extended_spans(
+    text: str, anchors: _PreservedAnchors = _ANCHORS_NONE
+) -> list[tuple[int, int]]:
     """The `auth_headers_extended` pass's edits: `Authorization`,
     `Proxy-Authorization`, and `proxy_authorization` credentials under the
     closed scheme table and the structural RFC 9110 §11.4 value grammar."""
-    return _header_lane_spans(text, _AUTH_HEADER_NAMES, _auth_extended_value)
+
+    def value_at(
+        candidate_text: str, value_start: int, frame: tuple[str, str]
+    ) -> tuple[int, int] | None:
+        return _auth_extended_value(candidate_text, value_start, frame, anchors)
+
+    return _header_lane_spans(text, _AUTH_HEADER_NAMES, value_at)
 
 
-def _auth_headers_strict_spans(text: str) -> list[tuple[int, int]]:
+def _auth_headers_strict_spans(
+    text: str,
+    strict_frames: list[tuple[int, int]] | None = None,
+) -> list[tuple[int, int]]:
     """The `auth_headers_strict` pass's edits: a known scheme keeps the
     extended grammar's own credential span, and every value no scheme vouches
-    for fails closed to `***`."""
-    return _header_lane_spans(text, _AUTH_HEADER_NAMES, _strict_auth_value)
+    for fails closed to `***`. When `strict_frames` is supplied, every
+    validated strict-owned header frame is recorded for the legacy complement."""
+    return _header_lane_spans(
+        text, _AUTH_HEADER_NAMES, _strict_auth_value, strict_frames=strict_frames
+    )
+
+
+def _auth_headers_strict_complement_spans(
+    text: str,
+    strict_frames: list[tuple[int, int]],
+    anchors: _PreservedAnchors = _ANCHORS_NONE,
+) -> list[tuple[int, int]]:
+    """Scan outside strict-owned header frames for the legacy `auth_headers`
+    grammar: standalone `Bearer`/`Token`/`Basic`, hyphen-prefixed
+    `*Authorization:` (`X-Authorization:`), and Unicode-folded header names.
+    One linear pass over `text` with both `pos` and `frame_idx` strictly
+    monotonic."""
+    anchors = anchors._replace(auth_legacy=True)
+    spans: list[tuple[int, int]] = []
+    frame_idx = 0
+    pos = 0
+    n = len(text)
+    while pos < n:
+        while frame_idx < len(strict_frames) and strict_frames[frame_idx][1] <= pos:
+            frame_idx += 1
+        if frame_idx < len(strict_frames) and pos >= strict_frames[frame_idx][0]:
+            pos = strict_frames[frame_idx][1]
+            continue
+        span = _auth_headers_value(text, pos, anchors) or _bare_scheme_value(
+            text, pos, anchors
+        )
+        if span is not None:
+            spans.append(span)
+            pos = span[1]
+        else:
+            pos += 1
+    return _except_correlation_tokens(text, spans)
 
 
 def _strict_auth_value(
@@ -3125,14 +3338,9 @@ def _strict_auth_value(
     unknown scheme resolves its credential against the `#auth-param` grammar so
     a secret parameter or list element masks while a later field survives, and
     everything else delegates to `_strict_opaque_value`."""
-    for scheme in _AUTH_HEADER_SCHEMES_LOWER:
-        scheme_end = value_start + len(scheme)
-        if (
-            _starts_with_ascii_ci(text, value_start, scheme)
-            and scheme_end < len(text)
-            and text[scheme_end] in " \t"
-        ):
-            return _known_scheme_credential(text, scheme_end, frame, strict_bare=True)
+    scheme_end = _leading_known_scheme_end(text, value_start)
+    if scheme_end is not None:
+        return _known_scheme_credential(text, scheme_end, frame, strict_bare=True)
     kind, quote = frame
     if kind == "bare":
         unknown = _unknown_auth_scheme_credential_start(text, value_start)
@@ -3530,6 +3738,11 @@ def _strict_value_end_scan(
         elif ord(ch) < 0x80 and ch not in _HEADER_LEFT_BLOCKED:
             if _is_strict_anchor_at(text, i + 1):
                 return i
+        elif ord(ch) >= 0x80:
+            # Every non-ASCII scalar is a header left boundary, not only the
+            # Unicode whitespace that ends this value class.
+            if _is_strict_anchor_at(text, i + 1):
+                return i
         i += 1
     return n
 
@@ -3738,12 +3951,14 @@ def _is_oauth_anchor_at(text: str, delim: int) -> bool:
     return _is_oauth_value_char(c)
 
 
-def _is_strict_anchor_at(text: str, pos: int) -> bool:
+def _is_anchor_at(text: str, pos: int, anchors: _PreservedAnchors) -> bool:
     n = len(text)
     if pos >= n:
         return False
     if _is_pem_private_key_header_at(text, pos):
         return True
+    if not anchors.any():
+        return False
     if not _is_ascii_alnum(text[pos]):
         return False
     cap = min(pos + _MAX_STRICT_ANCHOR_LEN + 1, n)
@@ -3754,19 +3969,136 @@ def _is_strict_anchor_at(text: str, pos: int) -> bool:
         return False
     name = _ascii_lower(text[pos:j])
     after = _skip_hspace(text, j)
-    if after >= n:
+    canonical = False
+    if after < n and text[after] == ":":
+        canonical = (
+            (anchors.auth_strict and name in _AUTH_HEADER_ANCHORS)
+            or (anchors.api_key and name in _API_KEY_ANCHORS)
+            or (
+                anchors.cookie
+                and name in _STRICT_COOKIE_HEADER_NAMES
+                and _is_cookie_header_anchor_at(text, after)
+            )
+            or (
+                anchors.oauth
+                and name in _STRICT_OAUTH_KEY_NAMES
+                and _is_oauth_anchor_at(text, after)
+            )
+        )
+    elif after < n and text[after] == "=":
+        canonical = (
+            (anchors.auth_strict and name in _AUTH_HEADER_ANCHORS)
+            or (anchors.api_key and name in _API_KEY_ANCHORS)
+            or (
+                anchors.oauth
+                and name in _STRICT_OAUTH_KEY_NAMES
+                and _is_oauth_anchor_at(text, after)
+            )
+        )
+    return canonical or (
+        anchors.auth_legacy and _is_legacy_auth_header_anchor_at(text, pos)
+    )
+
+
+_LEGACY_AUTH_ANCHOR_FRAME_RE = re.compile(
+    r"(?:(?P<word>\\?[\"']?authorization\\?[\"']?[ \t]*:)"
+    r"|(?P<proxy>\\?[\"']?proxy_authorization\\?[\"']?[ \t]*:)"
+    r"|(?P<named>\\?[\"']?(?:"
+    + "|".join(_AUTH_HEADER_NAMES)
+    + r")\\?[\"']?[ \t]*=))",
+    re.IGNORECASE,
+)
+
+
+def _legacy_auth_header_frame_at(text: str, pos: int) -> bool:
+    """Whether `pos` opens one frame the legacy `auth_headers` grammar owns:
+    `Authorization:` behind its historical word-byte boundary,
+    `proxy_authorization:` behind the shared header-name boundary, or any
+    shared auth name behind `=`.
+    """
+    m = _LEGACY_AUTH_ANCHOR_FRAME_RE.match(text, pos)
+    if m is None:
         return False
-    if text[after] == ":":
-        return (
-            name in _STRICT_HEADER_ANCHORS
-            or (name in _STRICT_COOKIE_HEADER_NAMES and _is_cookie_header_anchor_at(text, after))
-            or (name in _STRICT_OAUTH_KEY_NAMES and _is_oauth_anchor_at(text, after))
-        )
-    if text[after] == "=":
-        return name in _STRICT_HEADER_ANCHORS or (
-            name in _STRICT_OAUTH_KEY_NAMES and _is_oauth_anchor_at(text, after)
-        )
+    if m.group("word") is not None:
+        return _auth_word_left_boundary_ok(text, pos)
+    return _header_left_boundary_ok(text, pos)
+
+
+def _is_legacy_auth_header_anchor_at(text: str, pos: int) -> bool:
+    """Whether `pos` opens a legacy auth-header anchor, including a
+    hyphen-prefixed `*Authorization:` suffix such as `X-Authorization:` and
+    CPython-IGNORECASE Unicode-folded header names."""
+    if _legacy_auth_header_frame_at(text, pos):
+        return True
+    n = len(text)
+    end = min(pos + _MAX_STRICT_ANCHOR_LEN + 1, n)
+    j = pos
+    while j < end:
+        ch = text[j]
+        if ch == "-" and j > pos and _legacy_auth_header_frame_at(text, j + 1):
+            return True
+        if ch not in _STRICT_FIELD_NAME:
+            return False
+        j += 1
     return False
+
+
+def _is_strict_anchor_at(text: str, pos: int) -> bool:
+    """The strict lanes' full anchor set: every owner-valid header/key anchor
+    and every valid PEM private-key header."""
+    return _is_anchor_at(text, pos, _ANCHORS_ALL)
+
+
+def _anchor_prefix_end(
+    text: str, start: int, end: int, anchors: _PreservedAnchors
+) -> int | None:
+    """Clamp a bare candidate value `(start, end)` so it never overwrites a
+    valid PEM private-key header or any anchor enabled in `anchors`.
+
+    Returns `None` when `start` opens such an anchor, when an already-redacted
+    `***` prefix sits immediately before one (preventing `***Cookie:` from
+    clamping at the third `*` into `**` and growing once to `****Cookie:`), or
+    when an anchor-introducing separator sits at `start`."""
+    if _is_anchor_at(text, start, anchors):
+        return None
+    if text.startswith("***", start, end) and _is_anchor_at(text, start + 3, anchors):
+        return None
+    i = start
+    legacy_name_start: int | None = None
+    legacy_name_separator: int | None = None
+    while i < end:
+        ch = text[i]
+        if anchors.auth_legacy:
+            # Recognize an arbitrarily long hyphen-prefixed legacy header's
+            # bounded suffix during this forward walk, without an unbounded
+            # look-ahead at every character.
+            if ch == "-" and legacy_name_start is not None and legacy_name_start < i:
+                m = _LEGACY_AUTH_ANCHOR_FRAME_RE.match(text, i + 1)
+                if (
+                    m is not None
+                    and m.group("word") is not None
+                    and _auth_word_left_boundary_ok(text, i + 1)
+                ):
+                    if legacy_name_start == start + 3 and text.startswith(
+                        "***", start, end
+                    ):
+                        return None
+                    anchor_start = (
+                        legacy_name_separator
+                        if legacy_name_separator is not None
+                        else legacy_name_start
+                    )
+                    return anchor_start if anchor_start > start else None
+            if _is_ascii_alnum(ch):
+                if legacy_name_start is None:
+                    legacy_name_start = i
+            elif ch not in "_.-":
+                legacy_name_start = None
+                legacy_name_separator = i
+        if _is_anchor_separator_at(text, i, anchors):
+            return i if i > start else None
+        i += 1
+    return end
 
 
 def _is_strict_field_start(text: str, i: int) -> bool:
@@ -3838,23 +4170,42 @@ def _auth_bearer_mask(
     auth_headers_extended: bool = False,
     auth_headers_strict: bool = False,
     bare_bearer_strict: bool = False,
+    cookie_headers: bool = False,
+    oauth_tokens: bool = False,
+    api_key_headers: bool = False,
 ) -> str:
-    """The combined auth-header pass: every selected grammar scans `text`
-    independently and the union of their value spans is spliced once, keeping
-    the widest selected span across the active lanes on overlapping matches
-    while ensuring a framed header value never hides a following bare-Bearer
-    credential or a stricter header-grammar span."""
+    """The combined auth-header pass: `auth_headers_strict` subsumes
+    `auth_headers_extended` and pairs with `auth_headers` as a legacy
+    complement outside strict-owned header frames, while `bare_bearer` and
+    `bare_bearer_strict` stay independent overlap-union lanes. Every value
+    span is spliced once, and non-strict scanners preserve the anchors owned
+    by the selected companion lanes (and every valid PEM private-key header)."""
+    anchors = _PreservedAnchors(
+        cookie=cookie_headers,
+        oauth=oauth_tokens,
+        api_key=api_key_headers,
+        auth_strict=auth_headers_strict,
+    )
     lists: list[list[tuple[int, int]]] = []
-    if auth_headers:
-        lists.append(_auth_bearer_spans(text, _auth_headers_value))
+    if auth_headers_strict:
+        if auth_headers:
+            strict_frames: list[tuple[int, int]] = []
+            lists.append(_auth_headers_strict_spans(text, strict_frames))
+            lists.append(
+                _auth_headers_strict_complement_spans(text, strict_frames, anchors)
+            )
+        else:
+            lists.append(_auth_headers_strict_spans(text))
+    elif auth_headers_extended:
+        if auth_headers:
+            lists.append(_auth_headers_rule_spans(text, anchors))
+        lists.append(_auth_headers_extended_spans(text, anchors))
+    elif auth_headers:
+        lists.append(_auth_headers_rule_spans(text, anchors))
     if bare_bearer:
         lists.append(_auth_bearer_spans(text, _bare_bearer_value))
     if bare_bearer_strict:
         lists.append(_auth_bearer_spans(text, _bare_bearer_strict_value))
-    if auth_headers_extended:
-        lists.append(_auth_headers_extended_spans(text))
-    if auth_headers_strict:
-        lists.append(_auth_headers_strict_spans(text))
     return _splice_spans(text, _merge_overlapping_spans(*lists))
 
 
@@ -4045,10 +4396,12 @@ def reference_scrub_log_text_once(
     spells); ``[]`` is the identity. Both combined passes run ONCE regardless
     of which of their names are selected: the userinfo pass first and in
     widest mode (``uri_userinfo_full`` when selected, subsuming
-    ``uri_userinfo``), then the ``auth_headers`` pass (combined with
-    ``bare_bearer`` by overlap union at its canonical slot before
-    ``cookie_headers``/``jwt_tokens``), matching the live chain's combined
-    passes. The conninfo credential pass runs ONCE
+    ``uri_userinfo``), then the auth-header pass (``auth_headers_strict``
+    subsumes ``auth_headers_extended`` and pairs with ``auth_headers`` as a
+    legacy complement outside strict-owned frames, while ``bare_bearer`` and
+    ``bare_bearer_strict`` stay independent overlap-union lanes at its
+    canonical slot before ``cookie_headers``/``jwt_tokens``), matching the
+    live chain's combined passes. The conninfo credential pass runs ONCE
     even when several of its names are selected: the pattern each ``=``
     position answers to is the combined alternation of the SELECTED
     anchor/key-set pairs — the query anchor matches the widest selected key
@@ -4056,10 +4409,12 @@ def reference_scrub_log_text_once(
     always the shared six — the live chain's combined leftmost-first scan,
     never sequential per-anchor substitutions. The secret pass is ONE scan
     over the union of `secret_tokens` (the high-precision grammar set) and
-    `pem_key_truncated`. The auth-header pass pairs its pinned pattern with
-    the bare arm's value guards (`_auth_headers_value`), `bare_bearer` adds
-    its token-shape arm (`_bare_bearer_value`), and `cookie_headers`
-    runs its linear colon-driven reference scanner (`_cookie_headers_mask`).
+    `pem_key_truncated`. The auth-header pass pairs its pinned framed pattern
+    with the bare arm's value guards (`_bare_scheme_value`), preserves the
+    anchors owned by the selected companion lanes (and every valid PEM
+    private-key header), `bare_bearer` adds its token-shape arm
+    (`_bare_bearer_value`), and `cookie_headers` runs its linear colon-driven
+    reference scanner (`_cookie_headers_mask`).
 
     This is one round, not the public contract: the live
     ``reference_scrub_log_text`` repeats it to the bounded fixed point.
@@ -4081,10 +4436,10 @@ def reference_scrub_log_text_once(
     if "pg_detail_lines" in selected:
         text = _PG_DETAIL_RE.sub("", text)
         text = _PG_DETAIL_ESCAPED_RE.sub("", text)
-    # One auth-header pass, combining every selected grammar of the family by
-    # overlap union: the opt-in names are appended last in the published tuple
-    # but their passes share `auth_headers`' slot, which is why this dispatch is
-    # spelled in application order rather than name order.
+    # One auth-header pass: strict subsumption with the legacy complement and
+    # independent bare-Bearer lanes. The opt-in names are appended last in the
+    # published tuple but their passes share `auth_headers`' slot, which is why
+    # this dispatch is spelled in application order rather than name order.
     if (
         "auth_headers" in selected
         or "bare_bearer" in selected
@@ -4099,6 +4454,9 @@ def reference_scrub_log_text_once(
             bare_bearer_strict="bare_bearer_strict" in selected,
             auth_headers_extended="auth_headers_extended" in selected,
             auth_headers_strict="auth_headers_strict" in selected,
+            cookie_headers="cookie_headers" in selected,
+            oauth_tokens="oauth_tokens" in selected,
+            api_key_headers="api_key_headers" in selected,
         )
     if "cookie_headers" in selected:
         text = _cookie_headers_mask(text)

@@ -82,9 +82,10 @@ What this gate pins, oracle-derived literal by literal:
 - bare_bearer (opt-in): a token-shaped bare ``Bearer <token>`` span masks to
   ``Bearer ***``, covering the short and digit-free credentials
   ``auth_headers``' conservative bare-scheme guard spares. The wider shape is
-  a separate named rule (``log:auth_headers`` stays byte-for-byte pinned):
-  when both ``auth_headers`` and ``bare_bearer`` are selected, both grammars
-  scan the input and overlapping value spans are unioned before splicing.
+  a separate named rule (standalone ``auth_headers`` keeps its existing
+  non-PEM behavior): when both ``auth_headers`` and ``bare_bearer`` are
+  selected, both grammars scan the input and overlapping value spans are
+  unioned before splicing.
   The grammar: the protocol rules' ``[A-Za-z0-9_]`` left anchor, an
   ASCII case-insensitive ``Bearer`` scheme only, a horizontal-whitespace
   separator, and an RFC 6750 §2.1 ``b64token`` value run ending at end of
@@ -150,9 +151,12 @@ What this gate pins, oracle-derived literal by literal:
 - canonical order: the rules apply the userinfo pass (widest mode when
   ``uri_userinfo_full`` is selected, or fused ``uri_userinfo`` +
   ``uri_userinfo_passwordless`` when both are selected) -> pg_detail_lines ->
-  the auth pass (``auth_headers``, ``bare_bearer``, ``bare_bearer_strict``,
-  ``auth_headers_extended``, and ``auth_headers_strict`` scanned independently
-  and combined by widest-span overlap union) -> cookie_headers ->
+  the auth pass (``auth_headers_strict`` subsumes ``auth_headers_extended``
+  and pairs with ``auth_headers`` as a legacy complement outside strict-owned
+  header frames, while ``bare_bearer`` and ``bare_bearer_strict`` stay
+  independent overlap-union lanes; non-strict scanners preserve the anchors
+  owned by the selected companion lanes and every valid PEM private-key
+  header) -> cookie_headers ->
   api_key_headers -> oauth_tokens ->
   jwt_tokens -> presigned_url_sigs -> the
   conninfo pass (one pass under ``uri_query_creds``,
@@ -259,6 +263,70 @@ COOKIE = ["cookie_headers"]
 OAUTH = ["oauth_tokens"]
 JWT = ["jwt_tokens"]
 PRESIGNED = ["presigned_url_sigs"]
+SECRET_TOKENS = ["secret_tokens"]
+
+# Owner-valid anchor families whose owning lane must be selected alongside a
+# non-strict auth lane for the anchor to survive.
+_AUTH_ANCHOR_OWNER_RULES = ("api_key_headers", "cookie_headers", "oauth_tokens")
+_AUTH_STRICT_COMBOS = (
+    ("all", LOG_RULES_ALL),
+    (
+        "auth-and-strict-with-owners",
+        ["auth_headers", "auth_headers_strict", *_AUTH_ANCHOR_OWNER_RULES],
+    ),
+    (
+        "extended-and-strict-with-owners",
+        ["auth_headers_extended", "auth_headers_strict", *_AUTH_ANCHOR_OWNER_RULES],
+    ),
+)
+_AUTH_STRICT_COMBO_RULES = tuple(rules for _, rules in _AUTH_STRICT_COMBOS)
+_AUTH_STRICT_COMBO_IDS = tuple(name for name, _ in _AUTH_STRICT_COMBOS)
+_AUTH_HEADER_SPELLINGS = ("Authorization", "Proxy-Authorization", "proxy_authorization")
+_API_KEY_HEADER_SPELLINGS = (
+    "x-goog-api-key",
+    "x_goog_api_key",
+    "x-api-key",
+    "x_api_key",
+    "api-key",
+    "api_key",
+)
+_OAUTH_KEY_SPELLINGS = (
+    "client_assertion",
+    "clientAssertion",
+    "refresh_token",
+    "client_secret",
+    "refreshToken",
+    "access_token",
+    "clientSecret",
+    "accessToken",
+    "id_token",
+    "idToken",
+)
+_MID_VALUE_PEM = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----"
+
+
+def _assert_anchor_fixed_point(
+    text: str,
+    rules: collections.abc.Sequence[str],
+    expected: str,
+    *,
+    anchor: str | None = None,
+    secrets: collections.abc.Sequence[str] = (),
+) -> str:
+    """Assert exact masking, model-free secret absence, anchor preservation,
+    and 1-round / 2-call fixed-point stability; return the scrubbed output."""
+    out = scrub_log_text(text, rules)
+    assert out == expected, (text, rules)
+    assert scrub_log_text(expected, rules) == expected, (text, rules)
+    assert reference.reference_scrub_log_text_once(expected, rules) == expected, (
+        text,
+        rules,
+    )
+    if anchor is not None:
+        assert anchor in out, (text, rules, anchor)
+    for secret in secrets:
+        assert secret not in out, (text, rules, secret)
+    return out
 
 # A JWT the shape the segment grammar states: three base64url segments,
 # each opened by the base64url spelling of `{"`.
@@ -1865,8 +1933,8 @@ class TestAuthHeaders:
 
 class TestBareBearer:
     """The opt-in bare-Bearer rule: a token-shaped ``Bearer <token>`` value
-    masks as ``Bearer ***`` while ``log:auth_headers`` keeps its own
-    byte-for-byte contract; when both are selected, both grammars scan the
+    masks as ``Bearer ***`` while standalone ``log:auth_headers`` keeps its
+    existing non-PEM contract; when both are selected, both grammars scan the
     input and overlapping value spans are unioned before splicing."""
 
     @pytest.mark.parametrize(
@@ -4087,12 +4155,12 @@ class TestAuthHeadersStrict:
             (
                 "(Authorization: Bearer abcdef123456)",
                 "(Authorization: Bearer ***)",
-                "(Authorization: Bearer ***",
+                "(Authorization: Bearer ***)",
             ),
             (
                 "(Authorization: Bearer abcdef123456) db prose",
                 "(Authorization: Bearer ***) db prose",
-                "(Authorization: Bearer *** db prose",
+                "(Authorization: Bearer ***) db prose",
             ),
             (
                 "Authorization: Bearer ***, next=1",
@@ -4865,6 +4933,986 @@ class TestAuthHeadersStrict:
             assert reference_scrub_log_text(text, rules) == expected, (rules, text)
 
 
+class TestAuthAnchorPreservation:
+    @pytest.mark.parametrize(
+        "rules", _AUTH_STRICT_COMBO_RULES, ids=_AUTH_STRICT_COMBO_IDS
+    )
+    @pytest.mark.parametrize("scheme", AUTH_HEADER_SCHEMES, ids=AUTH_HEADER_SCHEMES)
+    @pytest.mark.parametrize(
+        ("tail", "expected_tail", "anchor", "secret"),
+        [
+            (
+                "x-api-key: secret123",
+                "x-api-key: ***",
+                "x-api-key: ***",
+                "secret123",
+            ),
+            (
+                "Cookie: sid=secret123",
+                "Cookie: ***",
+                "Cookie: ***",
+                "sid=secret123",
+            ),
+        ],
+        ids=["api-key-anchor", "cookie-anchor"],
+    )
+    def test_strict_combos_preserve_owner_anchors_across_schemes(
+        self,
+        rules: list[str],
+        scheme: str,
+        tail: str,
+        expected_tail: str,
+        anchor: str,
+        secret: str,
+    ) -> None:
+        text = f"Authorization: {scheme} {tail}"
+        expected = f"Authorization: {scheme} {expected_tail}"
+        _assert_anchor_fixed_point(
+            text, rules, expected, anchor=anchor, secrets=(secret,)
+        )
+
+    @pytest.mark.parametrize(
+        "rules", _AUTH_STRICT_COMBO_RULES, ids=_AUTH_STRICT_COMBO_IDS
+    )
+    @pytest.mark.parametrize(
+        "name", _AUTH_HEADER_SPELLINGS, ids=_AUTH_HEADER_SPELLINGS
+    )
+    @pytest.mark.parametrize(
+        ("text_template", "expected_template", "anchor"),
+        [
+            (
+                "{name}: Bearer x-api-key: secret123",
+                "{name}: Bearer x-api-key: ***",
+                "x-api-key: ***",
+            ),
+            (
+                "{name}=Bearer x-api-key: secret123&next=1",
+                "{name}=Bearer x-api-key: ***&next=1",
+                "x-api-key: ***&next=1",
+            ),
+        ],
+        ids=["colon-delimiter", "equals-field-tail"],
+    )
+    def test_header_names_and_delimiters_preserve_owner_anchors(
+        self,
+        rules: list[str],
+        name: str,
+        text_template: str,
+        expected_template: str,
+        anchor: str,
+    ) -> None:
+        _assert_anchor_fixed_point(
+            text_template.format(name=name),
+            rules,
+            expected_template.format(name=name),
+            anchor=anchor,
+            secrets=("secret123",),
+        )
+
+    @pytest.mark.parametrize(
+        "rules", _AUTH_STRICT_COMBO_RULES, ids=_AUTH_STRICT_COMBO_IDS
+    )
+    @pytest.mark.parametrize(
+        ("text", "expected", "anchor", "secret"),
+        [
+            (
+                "Authorization: x-api-key : secret123",
+                "Authorization: x-api-key : ***",
+                "x-api-key : ***",
+                "secret123",
+            ),
+            (
+                "Authorization: access_token = secret123",
+                "Authorization: access_token = ***",
+                "access_token = ***",
+                "secret123",
+            ),
+            (
+                "Authorization: proxy_authorization : secret123",
+                "Authorization: proxy_authorization : ***",
+                "proxy_authorization : ***",
+                "secret123",
+            ),
+            (
+                "Authorization: Authorization: opaque_tok",
+                "Authorization: Authorization: ***",
+                "Authorization: Authorization: ***",
+                "opaque_tok",
+            ),
+            (
+                "Authorization: Bearer Authorization: opaque_tok",
+                "Authorization: Bearer Authorization: ***",
+                "Authorization: Bearer Authorization: ***",
+                "opaque_tok",
+            ),
+        ],
+        ids=[
+            "spaced-api-key-anchor",
+            "spaced-oauth-anchor",
+            "spaced-proxy-authorization-anchor",
+            "nested-authorization-anchor",
+            "nested-bearer-authorization-anchor",
+        ],
+    )
+    def test_spaced_and_nested_owner_anchors_are_preserved(
+        self,
+        rules: list[str],
+        text: str,
+        expected: str,
+        anchor: str,
+        secret: str,
+    ) -> None:
+        _assert_anchor_fixed_point(
+            text, rules, expected, anchor=anchor, secrets=(secret,)
+        )
+
+    @pytest.mark.parametrize(
+        "rules", _AUTH_STRICT_COMBO_RULES, ids=_AUTH_STRICT_COMBO_IDS
+    )
+    @pytest.mark.parametrize(
+        "name", _API_KEY_HEADER_SPELLINGS, ids=_API_KEY_HEADER_SPELLINGS
+    )
+    @pytest.mark.parametrize(
+        ("text_template", "expected_template"),
+        [
+            ("Authorization: {name}: secret123", "Authorization: {name}: ***"),
+            ("Authorization: {name}=secret123", "Authorization: {name}=***"),
+            (
+                "Authorization: Bearer {name}: secret123",
+                "Authorization: Bearer {name}: ***",
+            ),
+        ],
+        ids=["header-colon", "header-equals", "after-scheme"],
+    )
+    def test_api_key_anchor_names_are_preserved(
+        self,
+        rules: list[str],
+        name: str,
+        text_template: str,
+        expected_template: str,
+    ) -> None:
+        _assert_anchor_fixed_point(
+            text_template.format(name=name),
+            rules,
+            expected_template.format(name=name),
+            anchor=expected_template.format(name=name).split(" ", 1)[-1],
+            secrets=("secret123",),
+        )
+
+    @pytest.mark.parametrize(
+        "rules", _AUTH_STRICT_COMBO_RULES, ids=_AUTH_STRICT_COMBO_IDS
+    )
+    @pytest.mark.parametrize(
+        "name", _OAUTH_KEY_SPELLINGS, ids=_OAUTH_KEY_SPELLINGS
+    )
+    @pytest.mark.parametrize(
+        ("text_template", "expected_template"),
+        [
+            ("Authorization: {name}: secret123", "Authorization: {name}: ***"),
+            ("Authorization: {name}=secret123", "Authorization: {name}=***"),
+            (
+                "Authorization: Bearer {name}: secret123",
+                "Authorization: Bearer {name}: ***",
+            ),
+        ],
+        ids=["header-colon", "header-equals", "after-scheme"],
+    )
+    def test_oauth_anchor_names_are_preserved(
+        self,
+        rules: list[str],
+        name: str,
+        text_template: str,
+        expected_template: str,
+    ) -> None:
+        _assert_anchor_fixed_point(
+            text_template.format(name=name),
+            rules,
+            expected_template.format(name=name),
+            anchor=expected_template.format(name=name).split(" ", 1)[-1],
+            secrets=("secret123",),
+        )
+
+    @pytest.mark.parametrize(
+        "rules",
+        [AUTH, AUTH_EXTENDED],
+        ids=["auth-headers", "auth-headers-extended"],
+    )
+    @pytest.mark.parametrize(
+        ("text", "secret"),
+        [
+            ("Authorization: Bearer Cookie:sid=secret123", "sid=secret123"),
+            ("Authorization: Bearer access_token:secret123", "secret123"),
+            ("Authorization: Bearer access_token=secret123", "secret123"),
+            ("Authorization: Bearer x-api-key:secret123", "secret123"),
+            ("Authorization: Bearer x-api-key=secret123", "secret123"),
+            ("Authorization: Bearer Authorization=opaque_tok", "opaque_tok"),
+        ],
+        ids=[
+            "cookie-colon",
+            "oauth-colon",
+            "oauth-equals",
+            "api-key-colon",
+            "api-key-equals",
+            "nested-authorization",
+        ],
+    )
+    def test_standalone_auth_lanes_keep_masking_anchor_shaped_values(
+        self, rules: list[str], text: str, secret: str
+    ) -> None:
+        _assert_anchor_fixed_point(
+            text, rules, "Authorization: Bearer ***", secrets=(secret,)
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "secret"),
+        [
+            ("Authorization: DPoP Cookie:sid=secret123", "sid=secret123"),
+            ("Authorization: DPoP access_token:secret123", "secret123"),
+            ("Authorization: DPoP x-api-key:secret123", "secret123"),
+        ],
+        ids=["cookie-colon", "oauth-colon", "api-key-colon"],
+    )
+    def test_standalone_extended_masks_anchor_shaped_values_after_dpop(
+        self, text: str, secret: str
+    ) -> None:
+        _assert_anchor_fixed_point(
+            text, AUTH_EXTENDED, "Authorization: DPoP ***", secrets=(secret,)
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "secret"),
+        [
+            ("Bearer Cookie:sid=secret123", "sid=secret123"),
+            ("Bearer access_token:secret123", "secret123"),
+            ("Bearer access_token=secret123", "secret123"),
+        ],
+        ids=["cookie-colon", "oauth-colon", "oauth-equals"],
+    )
+    def test_standalone_auth_headers_masks_bare_scheme_anchor_values(
+        self, text: str, secret: str
+    ) -> None:
+        _assert_anchor_fixed_point(text, AUTH, "Bearer ***", secrets=(secret,))
+
+    @pytest.mark.parametrize(
+        ("rules", "text", "expected", "anchor", "secret"),
+        [
+            (
+                [*AUTH, *COOKIE],
+                "Authorization: Bearer Cookie:sid=secret123",
+                "Authorization: Bearer Cookie:***",
+                "Cookie:***",
+                "sid=secret123",
+            ),
+            (
+                [*AUTH, *OAUTH],
+                "Authorization: Bearer access_token:secret123",
+                "Authorization: Bearer access_token:***",
+                "access_token:***",
+                "secret123",
+            ),
+            (
+                [*AUTH, *OAUTH],
+                "Authorization: Bearer access_token=secret123",
+                "Authorization: Bearer access_token=***",
+                "access_token=***",
+                "secret123",
+            ),
+            (
+                [*AUTH, *API_KEY],
+                "Authorization: Bearer x-api-key:secret123",
+                "Authorization: Bearer x-api-key:***",
+                "x-api-key:***",
+                "secret123",
+            ),
+            (
+                [*AUTH, *API_KEY],
+                "Authorization: Bearer x-api-key=secret123",
+                "Authorization: Bearer x-api-key=***",
+                "x-api-key=***",
+                "secret123",
+            ),
+            (
+                [*AUTH_EXTENDED, *COOKIE],
+                "Authorization: Bearer Cookie:sid=secret123",
+                "Authorization: Bearer Cookie:***",
+                "Cookie:***",
+                "sid=secret123",
+            ),
+            (
+                [*AUTH_EXTENDED, *OAUTH],
+                "Authorization: Bearer access_token:secret123",
+                "Authorization: Bearer access_token:***",
+                "access_token:***",
+                "secret123",
+            ),
+            (
+                [*AUTH_EXTENDED, *API_KEY],
+                "Authorization: Bearer x-api-key:secret123",
+                "Authorization: Bearer x-api-key:***",
+                "x-api-key:***",
+                "secret123",
+            ),
+            (
+                [*AUTH_EXTENDED, *COOKIE],
+                "Authorization: DPoP Cookie:sid=secret123",
+                "Authorization: DPoP Cookie:***",
+                "Cookie:***",
+                "sid=secret123",
+            ),
+            (
+                [*AUTH_EXTENDED, *OAUTH],
+                "Authorization: DPoP access_token:secret123",
+                "Authorization: DPoP access_token:***",
+                "access_token:***",
+                "secret123",
+            ),
+            (
+                [*AUTH_EXTENDED, *API_KEY],
+                "Authorization: DPoP x-api-key:secret123",
+                "Authorization: DPoP x-api-key:***",
+                "x-api-key:***",
+                "secret123",
+            ),
+            (
+                [*AUTH, *COOKIE],
+                "Bearer Cookie:sid=secret123",
+                "Bearer Cookie:***",
+                "Cookie:***",
+                "sid=secret123",
+            ),
+            (
+                [*AUTH, *OAUTH],
+                "Bearer access_token:secret123",
+                "Bearer access_token:***",
+                "access_token:***",
+                "secret123",
+            ),
+            (
+                [*AUTH, *OAUTH],
+                "Bearer access_token=secret123",
+                "Bearer access_token=***",
+                "access_token=***",
+                "secret123",
+            ),
+        ],
+        ids=[
+            "auth-cookie-header",
+            "auth-oauth-colon",
+            "auth-oauth-equals",
+            "auth-api-key-colon",
+            "auth-api-key-equals",
+            "extended-cookie-header",
+            "extended-oauth-colon",
+            "extended-api-key-colon",
+            "extended-dpop-cookie",
+            "extended-dpop-oauth",
+            "extended-dpop-api-key",
+            "auth-bare-cookie",
+            "auth-bare-oauth-colon",
+            "auth-bare-oauth-equals",
+        ],
+    )
+    def test_adding_an_owning_lane_preserves_the_anchor_and_masks_the_secret(
+        self,
+        rules: list[str],
+        text: str,
+        expected: str,
+        anchor: str,
+        secret: str,
+    ) -> None:
+        _assert_anchor_fixed_point(
+            text, rules, expected, anchor=anchor, secrets=(secret,)
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "expected", "anchor", "secrets"),
+        [
+            (
+                "Authorization: Bearer Cookie: sid=secret123",
+                "Authorization: Bearer Cookie: ***",
+                "Cookie: ***",
+                ("sid=secret123",),
+            ),
+            (
+                "Authorization: Bearer Set-Cookie: sid=secret123",
+                "Authorization: Bearer Set-Cookie: ***",
+                "Set-Cookie: ***",
+                ("sid=secret123",),
+            ),
+            (
+                "Authorization: Bearer access_token : secret123",
+                "Authorization: Bearer access_token : ***",
+                "access_token : ***",
+                ("secret123",),
+            ),
+            (
+                "Authorization: Bearer access_token = secret123",
+                "Authorization: Bearer access_token = ***",
+                "access_token = ***",
+                ("secret123",),
+            ),
+            (
+                'Authorization: "Bearer Cookie: sid=secret123"',
+                'Authorization: "Bearer Cookie: ***',
+                "Cookie: ***",
+                ("sid=secret123",),
+            ),
+            (
+                "Authorization: Bearer tok|Cookie: sid=secret123",
+                "Authorization: Bearer ***|Cookie: ***",
+                "|Cookie: ***",
+                ("sid=secret123",),
+            ),
+            (
+                "Authorization: Bearer x-api-key:secret123",
+                "Authorization: Bearer ***",
+                None,
+                ("secret123",),
+            ),
+            (
+                "Authorization: Bearer x-api-key=secret123",
+                "Authorization: Bearer ***",
+                None,
+                ("secret123",),
+            ),
+            (
+                "Authorization: Bearer Authorization=opaque_tok",
+                "Authorization: Bearer ***",
+                None,
+                ("opaque_tok",),
+            ),
+        ],
+        ids=[
+            "cookie-spaced",
+            "set-cookie-spaced",
+            "oauth-spaced-colon",
+            "oauth-spaced-equals",
+            "quoted-cookie",
+            "pipe-cookie",
+            "unspaced-api-key-colon",
+            "unspaced-api-key-equals",
+            "nested-authorization-equals",
+        ],
+    )
+    def test_default_chain_closes_owner_anchor_leaks_and_keeps_other_masks(
+        self,
+        text: str,
+        expected: str,
+        anchor: str | None,
+        secrets: tuple[str, ...],
+    ) -> None:
+        _assert_anchor_fixed_point(
+            text, LOG_RULES_DEFAULT, expected, anchor=anchor, secrets=secrets
+        )
+
+    def test_default_chain_preserves_a_mid_value_pem_header_and_redacts_the_body(
+        self,
+    ) -> None:
+        text = f"Authorization: Bearer tok/{_MID_VALUE_PEM}"
+        expected = "Authorization: Bearer ***"
+        assert (
+            reference.reference_scrub_log_text_once(text, LOG_RULES_DEFAULT)
+            == "Authorization: Bearer ***/***"
+        )
+        _assert_anchor_fixed_point(
+            text,
+            LOG_RULES_DEFAULT,
+            expected,
+            secrets=("tok/", "BODY", "-----BEGIN PRIVATE KEY-----"),
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected", "anchor", "secrets"),
+        [
+            (
+                "Authorization: Bearer tok1234567890|x-api-key: secret123",
+                LOG_RULES_ALL,
+                "Authorization: Bearer ***|x-api-key: ***",
+                "x-api-key: ***",
+                ("tok1234567890", "secret123"),
+            ),
+            (
+                "Authorization: Bearer Token tok1234567890|x-api-key: secret123",
+                LOG_RULES_ALL,
+                "Authorization: Bearer ***|x-api-key: ***",
+                "x-api-key: ***",
+                ("tok1234567890", "secret123"),
+            ),
+            (
+                "Authorization: Bearer x-api-key=secret123, secret456",
+                LOG_RULES_ALL,
+                "Authorization: Bearer ***",
+                None,
+                ("secret123", "secret456"),
+            ),
+            (
+                "Authorization: CustomScheme Bearer x-api-key=secret123, secret456",
+                LOG_RULES_ALL,
+                "Authorization: *** x-api-key=***",
+                "x-api-key=***",
+                ("secret123", "secret456"),
+            ),
+            (
+                "Authorization: client_assertion = secret123",
+                [*AUTH_EXTENDED, *OAUTH],
+                "Authorization: client_assertion = ***",
+                "client_assertion = ***",
+                ("secret123",),
+            ),
+            (
+                "Authorization: client_assertion = secret123",
+                LOG_RULES_ALL,
+                "Authorization: client_assertion = ***",
+                "client_assertion = ***",
+                ("secret123",),
+            ),
+            (
+                "Authorization: proxy_authorization : secret123",
+                LOG_RULES_ALL,
+                "Authorization: proxy_authorization : ***",
+                "proxy_authorization : ***",
+                ("secret123",),
+            ),
+            (
+                "Authorization: proxy_authorization : secret123",
+                [*AUTH_EXTENDED, *AUTH_STRICT],
+                "Authorization: proxy_authorization : ***",
+                "proxy_authorization : ***",
+                ("secret123",),
+            ),
+            (
+                f"Authorization: tok1234567890/{_MID_VALUE_PEM}",
+                LOG_RULES_ALL,
+                "Authorization: ***",
+                None,
+                ("tok1234567890", "BODY"),
+            ),
+            (
+                f"Authorization: abcdefghijklmnop1234/{_MID_VALUE_PEM}",
+                AUTH_EXTENDED,
+                f"Authorization: ***/{_MID_VALUE_PEM}",
+                "-----BEGIN PRIVATE KEY-----",
+                ("abcdefghijklmnop1234",),
+            ),
+            (
+                f"Authorization: tok1234567890/{_MID_VALUE_PEM}",
+                [*AUTH_EXTENDED, *SECRET_TOKENS],
+                "Authorization: tok1234567890/***",
+                "tok1234567890",
+                ("BODY", "-----BEGIN PRIVATE KEY-----"),
+            ),
+        ],
+        ids=[
+            "pipe-api-key-anchor",
+            "nested-token-pipe-api-key-anchor",
+            "comma-tail-fails-closed",
+            "custom-scheme-bearer-anchor",
+            "extended-oauth-param-anchor",
+            "all-oauth-param-anchor",
+            "all-proxy-authorization-anchor",
+            "extended-with-strict-proxy-authorization-anchor",
+            "opaque-pem-under-all",
+            "opaque-pem-clamped-and-revalidated",
+            "opaque-pem-short-prefix-under-threshold",
+        ],
+    )
+    def test_mid_value_anchors_and_opaque_auth_tokens_preserve_fixed_points(
+        self,
+        text: str,
+        rules: collections.abc.Sequence[str],
+        expected: str,
+        anchor: str | None,
+        secrets: tuple[str, ...],
+    ) -> None:
+        _assert_anchor_fixed_point(
+            text, rules, expected, anchor=anchor, secrets=secrets
+        )
+
+    @pytest.mark.parametrize(
+        ("rules", "text", "expected", "anchor"),
+        [
+            (
+                LOG_RULES_ALL,
+                "Authorization: Bearer ***Cookie: sid=secret123",
+                "Authorization: Bearer ***Cookie: ***",
+                "***Cookie: ***",
+            ),
+            (
+                LOG_RULES_DEFAULT,
+                "Authorization: Bearer ***Cookie: sid=secret123",
+                "Authorization: Bearer ***Cookie: ***",
+                "***Cookie: ***",
+            ),
+            (
+                LOG_RULES_ALL,
+                "**Cookie: sid=secret123",
+                "**Cookie: ***",
+                "**Cookie: ***",
+            ),
+            (
+                LOG_RULES_ALL,
+                "****Cookie: sid=secret123",
+                "****Cookie: ***",
+                "****Cookie: ***",
+            ),
+            (
+                LOG_RULES_ALL,
+                "***x-api-key: secret123",
+                "***x-api-key: ***",
+                "***x-api-key: ***",
+            ),
+        ],
+        ids=[
+            "all-redacted-prefix-before-cookie",
+            "default-redacted-prefix-before-cookie",
+            "double-star-cookie",
+            "quad-star-cookie",
+            "triple-star-api-key",
+        ],
+    )
+    def test_redacted_prefix_before_an_anchor_never_grows_and_stays_fixed(
+        self,
+        rules: list[str],
+        text: str,
+        expected: str,
+        anchor: str,
+    ) -> None:
+        out = _assert_anchor_fixed_point(
+            text,
+            rules,
+            expected,
+            anchor=anchor,
+            secrets=("sid=secret123", "secret123") if "Cookie" in text else ("secret123",),
+        )
+        assert "*****" not in out, out
+
+    def test_strict_lane_without_an_owner_keeps_the_anchor_verbatim(self) -> None:
+        for text, owner, secret in (
+            (
+                "Authorization: Cookie: sid=secret123",
+                COOKIE,
+                "sid=secret123",
+            ),
+            (
+                "Authorization: Bearer x-api-key: secret123",
+                API_KEY,
+                "secret123",
+            ),
+            (
+                "Authorization: access_token = secret123",
+                OAUTH,
+                "secret123",
+            ),
+        ):
+            for rules in (AUTH_STRICT, ["auth_headers", "auth_headers_strict"]):
+                assert scrub_log_text(text, rules) == text, (text, rules)
+                assert reference.reference_scrub_log_text_once(text, rules) == text, (
+                    text,
+                    rules,
+                )
+            with_owner = scrub_log_text(text, [*AUTH_STRICT, *owner])
+            assert secret not in with_owner
+            assert "***" in with_owner
+            assert scrub_log_text(with_owner, [*AUTH_STRICT, *owner]) == with_owner
+
+    @pytest.mark.parametrize(
+        ("text", "expected", "anchor", "secrets"),
+        [
+            (
+                "X-Authorization: Bearer abc",
+                "X-Authorization: Bearer ***",
+                "X-Authorization: Bearer ",
+                ("abc",),
+            ),
+            (
+                "X-Authorization: Bearer x-api-key: secret123",
+                "X-Authorization: Bearer x-api-key: ***",
+                "x-api-key: ***",
+                ("secret123",),
+            ),
+            (
+                "Authorİzation: Bearer abc",
+                "Authorİzation: Bearer ***",
+                "Authorİzation: Bearer ",
+                ("abc",),
+            ),
+            (
+                "Authorızation: Bearer abc",
+                "Authorızation: Bearer ***",
+                "Authorızation: Bearer ",
+                ("abc",),
+            ),
+            (
+                "proxy_authorızation: Bearer abc",
+                "proxy_authorızation: Bearer ***",
+                "proxy_authorızation: Bearer ",
+                ("abc",),
+            ),
+            (
+                "Proxy-Authorization: Bearer x-api-key: secret123",
+                "Proxy-Authorization: Bearer x-api-key: ***",
+                "x-api-key: ***",
+                ("secret123",),
+            ),
+            (
+                "X-Authorization: Bearer abc|Authorization: Bearer opaque_tok",
+                "X-Authorization: Bearer ***|Authorization: Bearer ***",
+                "Authorization: Bearer ***",
+                ("abc", "opaque_tok"),
+            ),
+            (
+                "Bearer abcdefghijklmnop1|Authorization: Bearer opaque_tok",
+                "Bearer ***|Authorization: Bearer ***",
+                "Authorization: Bearer ***",
+                ("abcdefghijklmnop1", "opaque_tok"),
+            ),
+            (
+                "Bearer abcdefghijklmnop1|X-Authorization: Bearer opaque_tok",
+                "Bearer ***|X-Authorization: Bearer ***",
+                "X-Authorization: Bearer ***",
+                ("abcdefghijklmnop1", "opaque_tok"),
+            ),
+            (
+                "Bearer abcdefghijklmnop1|Authorİzation: Bearer opaque_tok",
+                "Bearer ***|Authorİzation: Bearer ***",
+                "Authorİzation: Bearer ***",
+                ("abcdefghijklmnop1", "opaque_tok"),
+            ),
+            (
+                "Authorization: Bearer *** Bearer 1234567890",
+                "Authorization: Bearer *** Bearer ***",
+                "Authorization: Bearer *** Bearer ***",
+                ("1234567890",),
+            ),
+            (
+                "Authorization: Bearer *** Token a123456789012345",
+                "Authorization: Bearer *** Token ***",
+                "Authorization: Bearer *** Token ***",
+                ("a123456789012345",),
+            ),
+            (
+                "bearer foo-bearer ab1234",
+                "bearer *** ***",
+                "bearer ",
+                ("foo-bearer", "ab1234"),
+            ),
+            (
+                "(Authorization: Bearer abcdef123456)",
+                "(Authorization: Bearer ***)",
+                "(Authorization: Bearer ***)",
+                ("abcdef123456",),
+            ),
+            (
+                "(Authorization: Bearer abcdef1234567890)",
+                "(Authorization: Bearer ***)",
+                "(Authorization: Bearer ***)",
+                ("abcdef1234567890",),
+            ),
+            (
+                "Bearer abcdef1234567890éAuthorization: Bearer opaque_tok",
+                "Bearer ***éAuthorization: Bearer ***",
+                "éAuthorization: Bearer ***",
+                ("abcdef1234567890", "opaque_tok"),
+            ),
+            (
+                "X-Authorization: Bearer abcdef1234567890éAuthorization: Bearer opaque_tok",
+                "X-Authorization: Bearer ***éAuthorization: Bearer ***",
+                "éAuthorization: Bearer ***",
+                ("abcdef1234567890", "opaque_tok"),
+            ),
+            (
+                "Bearer abc1éAuthorization: Bearer opaque_tok",
+                "Bearer abc1éAuthorization: Bearer ***",
+                "Authorization: Bearer ***",
+                ("opaque_tok",),
+            ),
+            (
+                "Authorization: opaqueéCookie: sid=secret123",
+                "Authorization: ***éCookie: ***",
+                "éCookie: ***",
+                ("sid=secret123",),
+            ),
+        ],
+        ids=[
+            "hyphen-prefixed-authorization",
+            "hyphen-prefixed-anchor-preserved",
+            "unicode-upper-i",
+            "unicode-dotless-i",
+            "unicode-proxy-authorization",
+            "proxy-authorization-anchor-preserved",
+            "hyphen-prefix-before-nested-authorization",
+            "bare-bearer-before-nested-authorization",
+            "bare-bearer-before-hyphen-prefixed-authorization",
+            "bare-bearer-before-unicode-authorization",
+            "trailing-standalone-bearer",
+            "trailing-standalone-token",
+            "independent-bare-bearer-lanes",
+            "outer-closer-short",
+            "outer-closer-long",
+            "unicode-boundary-before-nested-authorization",
+            "hyphen-unicode-boundary-before-nested-authorization",
+            "short-bearer-before-unicode-nested-authorization",
+            "unicode-boundary-before-cookie-anchor",
+        ],
+    )
+    def test_legacy_unicode_and_outer_closer_behavior_under_all_rules(
+        self,
+        text: str,
+        expected: str,
+        anchor: str,
+        secrets: tuple[str, ...],
+    ) -> None:
+        _assert_anchor_fixed_point(
+            text, LOG_RULES_ALL, expected, anchor=anchor, secrets=secrets
+        )
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            "X-Authorization",
+            "X-Forwarded-Authorization",
+            "Authorİzation",
+            "Authorızation",
+            "proxy_authorızation",
+        ],
+        ids=[
+            "hyphen-prefixed",
+            "forwarded-authorization",
+            "unicode-upper-i",
+            "unicode-dotless-i",
+            "unicode-proxy-authorization",
+        ],
+    )
+    def test_legacy_complement_preserves_a_following_legacy_header(
+        self, header: str
+    ) -> None:
+        text = f"Bearer abcdefghijklmnop1|{header}: Bearer opaque_tok"
+        expected = f"Bearer ***|{header}: Bearer ***"
+        _assert_anchor_fixed_point(
+            text,
+            ["auth_headers", "auth_headers_strict"],
+            expected,
+            anchor=f"{header}: Bearer ***",
+            secrets=("abcdefghijklmnop1", "opaque_tok"),
+        )
+
+    @pytest.mark.parametrize(
+        "rules",
+        [BARE_BEARER, BARE_BEARER_STRICT],
+        ids=["bare-bearer", "bare-bearer-strict"],
+    )
+    def test_bare_bearer_preserves_a_mid_value_pem_header(
+        self, rules: list[str]
+    ) -> None:
+        text = f"Bearer abcdef123456/{_MID_VALUE_PEM}"
+        expected = f"Bearer ***/{_MID_VALUE_PEM}"
+        _assert_anchor_fixed_point(
+            text,
+            rules,
+            expected,
+            anchor="-----BEGIN PRIVATE KEY-----",
+            secrets=("abcdef123456",),
+        )
+
+    @pytest.mark.parametrize(
+        ("rules", "with_secret_owner"),
+        [
+            (BARE_BEARER, False),
+            (BARE_BEARER_STRICT, False),
+            ([*BARE_BEARER, *SECRET_TOKENS], True),
+            ([*BARE_BEARER_STRICT, *SECRET_TOKENS], True),
+            (LOG_RULES_ALL, True),
+        ],
+        ids=[
+            "bare-bearer",
+            "bare-bearer-strict",
+            "bare-bearer-with-secrets",
+            "bare-bearer-strict-with-secrets",
+            "all",
+        ],
+    )
+    def test_bare_bearer_preserves_a_mid_value_pem_header_after_token68_padding(
+        self, rules: list[str], with_secret_owner: bool
+    ) -> None:
+        text = f"Bearer abcdef123456==/{_MID_VALUE_PEM}"
+        expected = "Bearer ***/***" if with_secret_owner else f"Bearer ***/{_MID_VALUE_PEM}"
+        _assert_anchor_fixed_point(
+            text,
+            rules,
+            expected,
+            anchor=None if with_secret_owner else "-----BEGIN PRIVATE KEY-----",
+            secrets=("abcdef123456==", "BODY") if with_secret_owner else ("abcdef123456==",),
+        )
+
+    @pytest.mark.parametrize(
+        "rules",
+        [
+            [*BARE_BEARER, *SECRET_TOKENS],
+            [*BARE_BEARER_STRICT, *SECRET_TOKENS],
+            LOG_RULES_ALL,
+        ],
+        ids=["bare-bearer-with-secrets", "bare-bearer-strict-with-secrets", "all"],
+    )
+    def test_bare_bearer_with_secret_tokens_redacts_the_mid_value_pem_body(
+        self, rules: list[str]
+    ) -> None:
+        text = f"Bearer abcdef123456/{_MID_VALUE_PEM}"
+        _assert_anchor_fixed_point(
+            text, rules, "Bearer ***/***", secrets=("abcdef123456", "BODY")
+        )
+
+    def test_bare_bearer_rejects_a_short_prefix_before_a_mid_value_pem_header(
+        self,
+    ) -> None:
+        text = f"Bearer abc/{_MID_VALUE_PEM}"
+        _assert_anchor_fixed_point(
+            text,
+            [*BARE_BEARER, *SECRET_TOKENS],
+            "Bearer abc/***",
+            secrets=("BODY", "-----BEGIN PRIVATE KEY-----"),
+        )
+
+    @pytest.mark.parametrize(
+        "rules", [AUTH, AUTH_EXTENDED], ids=["auth-headers", "auth-headers-extended"]
+    )
+    def test_auth_lanes_preserve_a_mid_value_pem_header(self, rules: list[str]) -> None:
+        text = f"Authorization: Bearer tok1234567890/{_MID_VALUE_PEM}"
+        expected = f"Authorization: Bearer ***/{_MID_VALUE_PEM}"
+        _assert_anchor_fixed_point(
+            text,
+            rules,
+            expected,
+            anchor="-----BEGIN PRIVATE KEY-----",
+            secrets=("tok1234567890",),
+        )
+
+    @pytest.mark.parametrize(
+        "rules",
+        [[*AUTH, *SECRET_TOKENS], [*AUTH_EXTENDED, *SECRET_TOKENS]],
+        ids=["auth-headers-with-secrets", "auth-headers-extended-with-secrets"],
+    )
+    def test_auth_lanes_with_secret_tokens_redact_the_mid_value_pem_body(
+        self, rules: list[str]
+    ) -> None:
+        text = f"Authorization: Bearer tok1234567890/{_MID_VALUE_PEM}"
+        _assert_anchor_fixed_point(
+            text, rules, "Authorization: Bearer ***", secrets=("tok1234567890", "BODY")
+        )
+
+    def test_extended_lane_preserves_a_mid_value_pem_header_after_a_short_prefix(
+        self,
+    ) -> None:
+        text = f"Authorization: Bearer tok/{_MID_VALUE_PEM}"
+        expected = f"Authorization: Bearer ***/{_MID_VALUE_PEM}"
+        _assert_anchor_fixed_point(
+            text,
+            AUTH_EXTENDED,
+            expected,
+            anchor="-----BEGIN PRIVATE KEY-----",
+            secrets=("tok/",),
+        )
+
+
 class TestBareBearerStrict:
     @pytest.mark.parametrize(
         ("text", "expected"),
@@ -4917,9 +5965,9 @@ class TestBareBearerStrict:
         assert scrub_log_text(text, BARE_BEARER_STRICT) is text, text
         assert reference_scrub_log_text(text, BARE_BEARER_STRICT) == text, text
 
-    def test_bare_bearer_alone_is_unchanged(self) -> None:
+    def test_bare_bearer_alone_keeps_non_pem_behavior(self) -> None:
         # The strict shape is a separate named rule, never a parameter of the
-        # pinned `log:bare_bearer` contract.
+        # pinned `log:bare_bearer` non-PEM contract.
         for text in ("Bearer 1234567890", "Bearer SECRETTOKENVALUE", "Bearer ------"):
             assert reference_scrub_log_text(text, BARE_BEARER) == text, text
             assert scrub_log_text(text, BARE_BEARER) is text, text

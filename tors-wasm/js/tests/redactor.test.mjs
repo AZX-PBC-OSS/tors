@@ -3728,6 +3728,924 @@ test("a strict auth allowlist reports UTF-16 spans after an astral prefix", () =
   );
 });
 
+test("log presets preserve owner anchors across every scan surface", () => {
+  const privateKey = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----";
+  for (const [spec, ruleName, text, expected, secondCall, spans, anchors, secrets] of [
+    [
+      "log:all",
+      "all",
+      "Authorization: Bearer x-api-key: secret123",
+      "Authorization: Bearer x-api-key: ***",
+      "Authorization: Bearer x-api-key: ***",
+      [[33, 42]],
+      ["x-api-key: ***"],
+      ["secret123"],
+    ],
+    [
+      "log:all",
+      "all",
+      "Authorization: Bearer Cookie: sid=secret123",
+      "Authorization: Bearer Cookie: ***",
+      "Authorization: Bearer Cookie: ***",
+      [[30, 43]],
+      ["Cookie: ***"],
+      ["sid=secret123"],
+    ],
+    [
+      "log:all",
+      "all",
+      "Authorization: proxy_authorization : secret123",
+      "Authorization: proxy_authorization : ***",
+      "Authorization: proxy_authorization : ***",
+      [[37, 46]],
+      ["proxy_authorization : ***"],
+      ["secret123"],
+    ],
+    [
+      "log:all",
+      "all",
+      `Authorization: Bearer tok/${privateKey}`,
+      "Authorization: Bearer ***/***",
+      "Authorization: Bearer ***",
+      [[22, 25], [26, 84]],
+      [],
+      ["tok", "BODY"],
+    ],
+    [
+      "log:default",
+      "default",
+      "Authorization: Bearer Cookie: sid=secret123",
+      "Authorization: Bearer Cookie: ***",
+      "Authorization: Bearer Cookie: ***",
+      [[30, 43]],
+      ["Cookie: ***"],
+      ["sid=secret123"],
+    ],
+    [
+      "log:default",
+      "default",
+      "Authorization: Bearer access_token: secret123",
+      "Authorization: Bearer access_token: ***",
+      "Authorization: Bearer access_token: ***",
+      [[36, 45]],
+      ["access_token: ***"],
+      ["secret123"],
+    ],
+    [
+      "log:default",
+      "default",
+      `Authorization: Bearer tok/${privateKey}`,
+      "Authorization: Bearer ***/***",
+      "Authorization: Bearer ***",
+      [[22, 25], [26, 84]],
+      [],
+      ["tok", "BODY"],
+    ],
+    [
+      "log:default",
+      "default",
+      "Authorization: Bearer x-api-key:secret123",
+      "Authorization: Bearer ***",
+      "Authorization: Bearer ***",
+      [[22, 41]],
+      [],
+      ["secret123"],
+    ],
+    [
+      "log:default",
+      "default",
+      "Authorization: Bearer x-api-key=secret123",
+      "Authorization: Bearer ***",
+      "Authorization: Bearer ***",
+      [[22, 41]],
+      [],
+      ["secret123"],
+    ],
+    [
+      "log:default",
+      "default",
+      "Authorization: Bearer Authorization=opaque_tok",
+      "Authorization: Bearer ***",
+      "Authorization: Bearer ***",
+      [[22, 46]],
+      [],
+      ["opaque_tok"],
+    ],
+  ]) {
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin(ruleName, spec)]),
+      (redactor) => {
+        const expectedSpans = spans.map(([start, end]) => ({
+          start,
+          end,
+          rule: ruleName,
+          label: ruleName,
+        }));
+        const out = redactor.scrub(text);
+        assert.equal(out, expected, `${spec}: ${text}`);
+        assert.equal(redactor.scrub(out), secondCall, `${spec}: second call ${text}`);
+        assert.equal(
+          redactor.scrub(secondCall),
+          secondCall,
+          `${spec}: fixed point ${text}`,
+        );
+        const report = redactor.scrubReport(text);
+        assert.equal(report.text, expected, `${spec}: report text ${text}`);
+        assert.deepEqual(
+          report.counts,
+          spans.length === 0 ? {} : { [ruleName]: spans.length },
+          `${spec}: counts ${text}`,
+        );
+        assert.deepEqual(report.spans, expectedSpans, `${spec}: report spans ${text}`);
+        assert.deepEqual(redactor.findSpans(text), expectedSpans, `${spec}: findSpans ${text}`);
+        assert.equal(redactor.contains(text), true, `${spec}: contains ${text}`);
+        assert.deepEqual(redactor.matchedLabels(text), [ruleName], `${spec}: labels ${text}`);
+        assert.equal(redactor.scrubFolded(text), expected, `${spec}: folded ${text}`);
+        assert.deepEqual(
+          redactor.findSpansFolded(text),
+          expectedSpans,
+          `${spec}: folded spans ${text}`,
+        );
+        assert.equal(redactor.containsFolded(text), true, `${spec}: folded contains ${text}`);
+        assert.deepEqual(
+          redactor.matchedLabelsFolded(text),
+          [ruleName],
+          `${spec}: folded labels ${text}`,
+        );
+        for (const anchor of anchors) {
+          assert.ok(out.includes(anchor), `${spec}: ${text} lost ${anchor}`);
+        }
+        for (const secret of secrets) {
+          assert.equal(out.includes(secret), false, `${spec}: ${text} leaked ${secret}`);
+        }
+      },
+    );
+  }
+});
+
+test("folded owner anchors keep their original spelling while the secret masks", () => {
+  const text = "Authorization: Bearer x-api-\u200bkey: secret123";
+  const expected = "Authorization: Bearer x-api-\u200bkey: ***";
+  const start = text.indexOf("secret123");
+  const configurations = [
+    [[Rule.builtin("all", "log:all")], "all"],
+    [
+      [
+        Rule.builtin("auth", "log:auth_headers"),
+        Rule.builtin("keys", "log:api_key_headers"),
+      ],
+      "keys",
+    ],
+  ];
+  const outputs = configurations.map(([rules]) =>
+    withHandle(CompiledRedactor.fromRules(rules), (redactor) => redactor.scrubFolded(text)),
+  );
+  assert.deepEqual(outputs, [expected, expected]);
+
+  for (const [rules, ruleName] of configurations) {
+    withHandle(CompiledRedactor.fromRules(rules), (redactor) => {
+      const out = redactor.scrubFolded(text);
+      assert.equal(redactor.scrubFolded(out), expected, "the folded result is a fixed point");
+      assert.equal(out.includes("secret123"), false, "the secret does not survive folding");
+      assert.ok(out.includes("x-api-\u200bkey:"), "the original anchor spelling survives");
+      assert.deepEqual(redactor.findSpansFolded(text), [
+        { start, end: start + "secret123".length, rule: ruleName, label: ruleName },
+      ]);
+      assert.equal(redactor.containsFolded(text), true);
+      assert.deepEqual(redactor.matchedLabelsFolded(text), [ruleName]);
+    });
+  }
+});
+
+test("folded anchor reconciliation keeps the owner replacement and label", () => {
+  const text = "Authorization: Bearer x-api-\u200bkey: secret123";
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("auth", "log:auth_headers", { replace: Replace.literal("[auth]") }),
+      Rule.builtin("keys", "log:api_key_headers", { replace: Replace.literal("[keys]") }),
+    ]),
+    (redactor) => {
+      assert.equal(redactor.scrubFolded(text), "Authorization: Bearer x-api-\u200bkey: [keys]");
+      assert.deepEqual(redactor.matchedLabelsFolded(text), ["keys"]);
+    },
+  );
+});
+
+test("folded owner anchors preserve spelling and reporting across builtin families", () => {
+  for (const [rules, text, expected, anchor, secret, owner] of [
+    [
+      [
+        Rule.builtin("auth", "log:auth_headers"),
+        Rule.builtin("keys", "log:api_key_headers"),
+      ],
+      "Authorization: Bearer x-api-ke\uff59: secret123",
+      "Authorization: Bearer x-api-ke\uff59: ***",
+      "x-api-ke\uff59: ***",
+      "secret123",
+      "keys",
+    ],
+    [
+      [
+        Rule.builtin("auth", "log:auth_headers"),
+        Rule.builtin("keys", "log:api_key_headers"),
+      ],
+      "Authorization: Bearer x-api-\u{e0041}key: secret123",
+      "Authorization: Bearer x-api-\u{e0041}key: ***",
+      "x-api-\u{e0041}key: ***",
+      "secret123",
+      "keys",
+    ],
+    [
+      [
+        Rule.builtin("auth", "log:auth_headers"),
+        Rule.builtin("cookie", "log:cookie_headers"),
+      ],
+      "Authorization: Bearer Coo\u200bkie: sid=secret123",
+      "Authorization: Bearer Coo\u200bkie: ***",
+      "Coo\u200bkie: ***",
+      "sid=secret123",
+      "cookie",
+    ],
+    [
+      [
+        Rule.builtin("ext", "log:auth_headers_extended"),
+        Rule.builtin("oauth", "log:oauth_tokens"),
+      ],
+      "Authorization: DPoP access_\u200btoken: secret123",
+      "Authorization: DPoP access_\u200btoken: ***",
+      "access_\u200btoken: ***",
+      "secret123",
+      "oauth",
+    ],
+    [
+      [Rule.builtin("strict", "log:auth_headers_strict")],
+      "Author\u200bization: Bearer secret123",
+      "Author\u200bization: Bearer ***",
+      "Author\u200bization: Bearer ***",
+      "secret123",
+      "strict",
+    ],
+    [
+      [Rule.builtin("auth", "log:auth_headers")],
+      "Authorization: Bearer tok/-----BEGIN PRI\u200bVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
+      "Authorization: Bearer ***/-----BEGIN PRI\u200bVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
+      "-----BEGIN PRI\u200bVATE KEY-----",
+      "tok",
+      "auth",
+    ],
+  ]) {
+    withHandle(CompiledRedactor.fromRules(rules), (redactor) => {
+      const mode = "nfkc_default_ignorable";
+      const out = redactor.scrubFolded(text, mode);
+      const start = text.indexOf(secret);
+      assert.equal(out, expected, text);
+      assert.equal(redactor.scrubFolded(out, mode), expected, `${text} fixed point`);
+      assert.ok(out.includes(anchor), `${text} lost its owner anchor`);
+      assert.equal(out.includes(secret), false, `${text} leaked ${secret}`);
+      assert.deepEqual(redactor.findSpansFolded(text, { mode }), [
+        { start, end: start + secret.length, rule: owner, label: owner },
+      ]);
+      assert.equal(redactor.containsFolded(text, mode), true);
+      assert.deepEqual(redactor.matchedLabelsFolded(text, { mode }), [owner]);
+    });
+  }
+});
+
+test("folded auth preserves a PEM header after a deleted line break", () => {
+  const privateKey = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----";
+  const text = `Authorization: Bearer abcdef123456\n${privateKey}`;
+  const expected = `Authorization: Bearer ***\n${privateKey}`;
+  const mode = "ascii_printable";
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("auth", "log:auth_headers")]),
+    (redactor) => {
+      const out = redactor.scrubFolded(text, mode);
+      assert.equal(out, expected);
+      assert.equal(redactor.scrubFolded(out, mode), expected);
+      assert.equal(out.includes("abcdef123456"), false);
+      assert.ok(out.includes(privateKey));
+      assert.deepEqual(redactor.findSpansFolded(text, { mode }), [
+        { start: 22, end: 34, rule: "auth", label: "auth" },
+      ]);
+    },
+  );
+});
+
+test("folded bare-Bearer lanes preserve mid-value PEM headers", () => {
+  const privateKey = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----";
+  for (const spec of ["log:bare_bearer", "log:bare_bearer_strict"]) {
+    for (const [separator, mode] of [
+      ["\n", "ascii_printable"],
+      ["\u{fb00}", "nfkc_default_ignorable"],
+    ]) {
+      const text = `Bearer abcdef123456${separator}${privateKey}`;
+      const expected = `Bearer ***${separator}${privateKey}`;
+      withHandle(CompiledRedactor.fromRules([Rule.builtin("bearer", spec)]), (redactor) => {
+        const out = redactor.scrubFolded(text, mode);
+        assert.equal(out, expected, `${spec} ${mode}`);
+        assert.equal(redactor.scrubFolded(out, mode), expected, `${spec}: fixed point`);
+        assert.equal(out.includes("abcdef123456"), false, `${spec}: leaked the credential`);
+        assert.ok(out.includes(privateKey), `${spec}: lost the PEM header`);
+        assert.deepEqual(redactor.findSpansFolded(text, { mode }), [
+          { start: 7, end: 19, rule: "bearer", label: "bearer" },
+        ]);
+      });
+    }
+  }
+});
+
+test("folded reconciliation restores NFKC and deleted anchor boundaries", () => {
+  const cases = [
+    {
+      mode: "nfkc_default_ignorable",
+      text: "Authorization: Bearer abcdef123456\u{fb00}Coo\u200bkie: sid=secret123",
+      expected: "Authorization: Bearer ***\u{fb00}Coo\u200bkie: ***",
+      anchors: ["\u{fb00}Coo\u200bkie: ***"],
+      secrets: ["abcdef123456", "sid=secret123"],
+      spanSecrets: ["abcdef123456", "sid=secret123"],
+    },
+    {
+      mode: "nfkc_renderless",
+      text: "Authorization: Bearer x-api-ke\uff59: secret123\nCookie: sid=secret456\naccess_\u200btoken: secret789",
+      expected:
+        "Authorization: Bearer x-api-ke\uff59: ***\nCookie: ***\naccess_\u200btoken: ***",
+      anchors: ["x-api-ke\uff59: ***", "Cookie: ***", "access_\u200btoken: ***"],
+      secrets: ["secret123", "secret456", "secret789"],
+      spanSecrets: ["secret123", "sid=secret456", "secret789"],
+    },
+    {
+      mode: "ascii_printable",
+      text: "Authorization: Bearer abcdef123456\u00e9Coo\u200bkie: sid=secret123",
+      expected: "Authorization: Bearer ***\u00e9Coo\u200bkie: ***",
+      anchors: ["\u00e9Coo\u200bkie: ***"],
+      secrets: ["abcdef123456", "sid=secret123"],
+      spanSecrets: ["abcdef123456", "sid=secret123"],
+    },
+    {
+      mode: "ascii_printable",
+      text: "Authorization: Bearer abcdef123456\n-----BEGIN PRI\u200bVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
+      // The secret-owning folded span includes the deleted newline before
+      // the PEM header, keeping the redacted result a fixed point.
+      expected: "Authorization: Bearer ***",
+      anchors: ["Authorization: Bearer ***"],
+      secrets: ["abcdef123456", "BODY"],
+    },
+  ];
+  for (const { mode, text, expected, anchors, secrets, spanSecrets = [] } of cases) {
+    withHandle(CompiledRedactor.fromRules([Rule.builtin("all", "log:all")]), (redactor) => {
+      const out = redactor.scrubFolded(text, mode);
+      assert.equal(out, expected, `${mode}: ${text}`);
+      assert.equal(redactor.scrubFolded(out, mode), expected, `${mode}: fixed point`);
+      for (const anchor of anchors) {
+        assert.ok(out.includes(anchor), `${mode}: lost ${anchor}`);
+      }
+      for (const secret of secrets) {
+        assert.equal(out.includes(secret), false, `${mode}: leaked ${secret}`);
+      }
+      const spans = redactor.findSpansFolded(text, { mode });
+      for (const secret of spanSecrets) {
+        const start = text.indexOf(secret);
+        assert.ok(
+          spans.some((span) => span.start === start && span.end === start + secret.length),
+          `${mode}: missing exact ${secret} span in ${JSON.stringify(spans)}`,
+        );
+      }
+    });
+  }
+});
+
+test("folded reconciliation preserves multiple repaired anchors in one scan", () => {
+  const text =
+    "Authorization: Bearer x-api-\u200bkey: secret123\nCookie: sid=secret456\naccess_\u200btoken: secret789";
+  const expected =
+    "Authorization: Bearer x-api-\u200bkey: ***\nCookie: ***\naccess_\u200btoken: ***";
+  withHandle(CompiledRedactor.fromRules([Rule.builtin("all", "log:all")]), (redactor) => {
+    const out = redactor.scrubFolded(text);
+    assert.equal(out, expected);
+    assert.equal(redactor.scrubFolded(out), expected);
+    for (const secret of ["secret123", "secret456", "secret789"]) {
+      assert.equal(out.includes(secret), false, `leaked ${secret}`);
+    }
+    for (const anchor of ["x-api-\u200bkey: ***", "Cookie: ***", "access_\u200btoken: ***"]) {
+      assert.ok(out.includes(anchor), `lost ${anchor}`);
+    }
+    assert.deepEqual(
+      redactor.findSpansFolded(text, { resolveOverlaps: false }),
+      ["secret123", "sid=secret456", "secret789"].map((secret) => ({
+        start: text.indexOf(secret),
+        end: text.indexOf(secret) + secret.length,
+        rule: "all",
+        label: "all",
+      })),
+    );
+  });
+});
+
+test("expanded all builtins match log:all on auth composition cases", () => {
+  const privateKey = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----";
+  const expandedRules = LOG_RULES_ALL.map((name) => Rule.builtin(name, `log:${name}`));
+  for (const [text, expected, secondCall, anchor, secrets] of [
+    [
+      "Authorization: Bearer x-api-key: secret123",
+      "Authorization: Bearer x-api-key: ***",
+      "Authorization: Bearer x-api-key: ***",
+      "x-api-key: ***",
+      ["secret123"],
+    ],
+    [
+      "Authorization: Bearer Cookie: sid=secret123",
+      "Authorization: Bearer Cookie: ***",
+      "Authorization: Bearer Cookie: ***",
+      "Cookie: ***",
+      ["sid=secret123"],
+    ],
+    [
+      "Authorization: Token x-api-key: secret123",
+      "Authorization: Token x-api-key: ***",
+      "Authorization: Token x-api-key: ***",
+      "x-api-key: ***",
+      ["secret123"],
+    ],
+    [
+      "Authorization: Basic Cookie: sid=secret123",
+      "Authorization: Basic Cookie: ***",
+      "Authorization: Basic Cookie: ***",
+      "Cookie: ***",
+      ["sid=secret123"],
+    ],
+    [
+      "Authorization: DPoP x-api-key: secret123",
+      "Authorization: DPoP x-api-key: ***",
+      "Authorization: DPoP x-api-key: ***",
+      "x-api-key: ***",
+      ["secret123"],
+    ],
+    [
+      "Authorization: DPoP Cookie: sid=secret123",
+      "Authorization: DPoP Cookie: ***",
+      "Authorization: DPoP Cookie: ***",
+      "Cookie: ***",
+      ["sid=secret123"],
+    ],
+    [
+      "Authorization: proxy_authorization : secret123",
+      "Authorization: proxy_authorization : ***",
+      "Authorization: proxy_authorization : ***",
+      "proxy_authorization : ***",
+      ["secret123"],
+    ],
+    [
+      `Authorization: Bearer tok/${privateKey}`,
+      "Authorization: Bearer ***/***",
+      "Authorization: Bearer ***",
+      null,
+      ["tok", "BODY"],
+    ],
+    [
+      "(Authorization: Bearer abcdef123456)",
+      "(Authorization: Bearer ***)",
+      "(Authorization: Bearer ***)",
+      "(Authorization: Bearer ***)",
+      ["abcdef123456"],
+    ],
+  ]) {
+    for (const rules of [
+      [Rule.builtin("all", "log:all")],
+      expandedRules,
+    ]) {
+      withHandle(CompiledRedactor.fromRules(rules), (redactor) => {
+        const out = redactor.scrub(text);
+        assert.equal(out, expected, text);
+        assert.equal(redactor.scrub(out), secondCall, `${text} second call`);
+        assert.equal(redactor.scrub(secondCall), secondCall, `${text} fixed point`);
+        for (const secret of secrets) {
+          assert.equal(out.includes(secret), false, `${text} leaked ${secret}`);
+        }
+        if (anchor !== null) {
+          assert.ok(out.includes(anchor), `${text} lost ${anchor}`);
+        }
+      });
+    }
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin("all", "log:all")]),
+      (preset) => {
+        const range = (redactor) =>
+          redactor.findSpans(text).map(({ start, end }) => [start, end]);
+        withHandle(CompiledRedactor.fromRules(expandedRules), (expanded) => {
+          assert.deepEqual(range(preset), range(expanded), `${text} spans`);
+        });
+      },
+    );
+  }
+});
+
+test("composed auth builtins preserve owner anchors across same-stage and multi-stage surfaces", () => {
+  for (const [rules, text, expected, spans, ruleName, anchor, secrets] of [
+    [
+      [
+        Rule.builtin("auth", "log:auth_headers"),
+        Rule.builtin("cookie", "log:cookie_headers"),
+      ],
+      "Authorization: Bearer Cookie: sid=secret123",
+      "Authorization: Bearer Cookie: ***",
+      [[30, 43]],
+      "cookie",
+      "Cookie: ***",
+      ["sid=secret123"],
+    ],
+    [
+      [
+        Rule.builtin("auth", "log:auth_headers"),
+        Rule.builtin("keys", "log:api_key_headers"),
+      ],
+      "Authorization: Bearer x-api-key: secret123",
+      "Authorization: Bearer x-api-key: ***",
+      [[33, 42]],
+      "keys",
+      "x-api-key: ***",
+      ["secret123"],
+    ],
+    [
+      [
+        Rule.builtin("ext", "log:auth_headers_extended"),
+        Rule.builtin("oauth", "log:oauth_tokens"),
+      ],
+      "Authorization: DPoP access_token: secret123",
+      "Authorization: DPoP access_token: ***",
+      [[34, 43]],
+      "oauth",
+      "access_token: ***",
+      ["secret123"],
+    ],
+    [
+      [
+        Rule.builtin("auth", "log:auth_headers", { stage: 0 }),
+        Rule.builtin("cookie", "log:cookie_headers", { stage: 1 }),
+      ],
+      "Authorization: Bearer Cookie: sid=secret123",
+      "Authorization: Bearer Cookie: ***",
+      [[30, 43]],
+      "cookie",
+      "Cookie: ***",
+      ["sid=secret123"],
+    ],
+    [
+      [
+        Rule.builtin("auth", "log:auth_headers", { stage: 0 }),
+        Rule.builtin("ext", "log:auth_headers_extended", { stage: 1 }),
+        Rule.builtin("strict", "log:auth_headers_strict", { stage: 2 }),
+        Rule.builtin("cookie", "log:cookie_headers", { stage: 3 }),
+      ],
+      "Authorization: Bearer Cookie: sid=secret123",
+      "Authorization: Bearer Cookie: ***",
+      [[30, 43]],
+      "cookie",
+      "Cookie: ***",
+      ["sid=secret123"],
+    ],
+    [
+      [
+        Rule.builtin("auth", "log:auth_headers", { stage: 0 }),
+        Rule.builtin("oauth", "log:oauth_tokens", { stage: 1 }),
+      ],
+      "Authorization: Bearer access_token: secret123",
+      "Authorization: Bearer access_token: ***",
+      [[36, 45]],
+      "oauth",
+      "access_token: ***",
+      ["secret123"],
+    ],
+  ]) {
+    withHandle(CompiledRedactor.fromRules(rules), (redactor) => {
+      const expectedSpans = spans.map(([start, end]) => ({
+        start,
+        end,
+        rule: ruleName,
+        label: ruleName,
+      }));
+      const out = redactor.scrub(text);
+      assert.equal(out, expected, text);
+      assert.equal(redactor.scrub(out), expected, `${text} is a fixed point`);
+      assert.equal(redactor.scrubReport(text).text, expected, `${text} report text`);
+      assert.deepEqual(redactor.scrubReport(text).counts, { [ruleName]: spans.length }, text);
+      assert.deepEqual(redactor.scrubReport(text).spans, expectedSpans, text);
+      assert.deepEqual(redactor.findSpans(text), expectedSpans, `${text} spans`);
+      assert.equal(redactor.contains(text), true, `${text} contains`);
+      assert.deepEqual(redactor.matchedLabels(text), [ruleName], `${text} labels`);
+      assert.equal(redactor.scrubFolded(text), expected, `${text} folded`);
+      assert.deepEqual(redactor.findSpansFolded(text), expectedSpans, `${text} folded spans`);
+      assert.equal(redactor.containsFolded(text), true, `${text} folded contains`);
+      assert.deepEqual(redactor.matchedLabelsFolded(text), [ruleName], `${text} folded labels`);
+      assert.ok(out.includes(anchor), `${text} lost ${anchor}`);
+      for (const secret of secrets) {
+        assert.equal(out.includes(secret), false, `${text} leaked ${secret}`);
+      }
+    });
+  }
+});
+
+test("standalone compiled auth builtins keep masking anchor-shaped values", () => {
+  for (const [spec, text, expected, secret] of [
+    [
+      "log:auth_headers",
+      "Authorization: Bearer Cookie:sid=secret123",
+      "Authorization: Bearer ***",
+      "sid=secret123",
+    ],
+    [
+      "log:auth_headers",
+      "Authorization: Bearer x-api-key:secret123",
+      "Authorization: Bearer ***",
+      "secret123",
+    ],
+    ["log:auth_headers", "Bearer Cookie:sid=secret123", "Bearer ***", "sid=secret123"],
+    [
+      "log:auth_headers_extended",
+      "Authorization: DPoP access_token:secret123",
+      "Authorization: DPoP ***",
+      "secret123",
+    ],
+    [
+      "log:auth_headers_extended",
+      "Authorization: DPoP x-api-key:secret123",
+      "Authorization: DPoP ***",
+      "secret123",
+    ],
+  ]) {
+    withHandle(CompiledRedactor.fromRules([Rule.builtin("auth", spec)]), (redactor) => {
+      const out = redactor.scrub(text);
+      assert.equal(out, expected, `${spec}: ${text}`);
+      assert.equal(redactor.scrub(out), out, `${spec}: ${text} fixed point`);
+      assert.equal(out.includes(secret), false, `${spec}: ${text} leaked ${secret}`);
+      assert.equal(redactor.contains(text), true, `${spec}: ${text} contains`);
+      assert.deepEqual(redactor.matchedLabels(text), ["auth"], `${spec}: ${text} labels`);
+    });
+  }
+});
+
+test("composed auth builtins preserve following legacy headers", () => {
+  for (const header of [
+    "X-Authorization",
+    "X-Forwarded-Authorization",
+    "Authorİzation",
+    "Authorızation",
+    "proxy_authorızation",
+  ]) {
+    const text = `Bearer abcdefghijklmnop1|${header}: Bearer opaque_tok`;
+    const expected = `Bearer ***|${header}: Bearer ***`;
+    withHandle(
+      CompiledRedactor.fromRules([
+        Rule.builtin("auth", "log:auth_headers"),
+        Rule.builtin("strict", "log:auth_headers_strict"),
+      ]),
+      (redactor) => {
+        const out = redactor.scrub(text);
+        assert.equal(out, expected, header);
+        assert.equal(out.includes("abcdefghijklmnop1"), false, header);
+        assert.equal(out.includes("opaque_tok"), false, header);
+        assert.ok(out.includes(`${header}: Bearer ***`), header);
+        assert.equal(redactor.scrub(out), expected, `${header} fixed point`);
+      },
+    );
+  }
+});
+
+test("log:all allowlists preserve anchor ownership", () => {
+  for (const [allowExact, expected, labels, contains, spans] of [
+    [["secret123"], "Authorization: Bearer x-api-key: secret123", [], false, []],
+    [["x-api-key:"], "Authorization: Bearer x-api-key: ***", ["all"], true, [[33, 42]]],
+  ]) {
+    const text = "Authorization: Bearer x-api-key: secret123";
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin("all", "log:all", { allowExact })]),
+      (redactor) => {
+        const expectedSpans = spans.map(([start, end]) => ({
+          start,
+          end,
+          rule: "all",
+          label: "all",
+        }));
+        const out = redactor.scrub(text);
+        assert.equal(out, expected, JSON.stringify(allowExact));
+        assert.equal(redactor.scrub(out), out, "allowlisted result is a fixed point");
+        assert.equal(redactor.scrubReport(text).text, expected);
+        assert.deepEqual(
+          redactor.scrubReport(text).counts,
+          spans.length === 0 ? {} : { all: spans.length },
+        );
+        assert.deepEqual(redactor.scrubReport(text).spans, expectedSpans);
+        assert.deepEqual(redactor.findSpans(text), expectedSpans);
+        assert.equal(redactor.contains(text), contains);
+        assert.deepEqual(redactor.matchedLabels(text), labels);
+        assert.equal(redactor.scrubFolded(text), expected);
+        assert.equal(redactor.containsFolded(text), contains);
+        assert.deepEqual(redactor.matchedLabelsFolded(text), labels);
+      },
+    );
+  }
+});
+
+test("folded anchor reconciliation honours an allowlisted secret", () => {
+  const text = "Authorization: Bearer x-api-\u200bkey: secret123";
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("all", "log:all", { allowExact: ["secret123"] }),
+    ]),
+    (redactor) => {
+      assert.equal(redactor.scrubFolded(text), text);
+      assert.deepEqual(redactor.findSpansFolded(text), []);
+      assert.equal(redactor.containsFolded(text), false);
+      assert.deepEqual(redactor.matchedLabelsFolded(text), []);
+    },
+  );
+});
+
+test("an exempt strict builtin does not suppress an independent auth companion", () => {
+  for (const companionSpec of ["log:auth_headers", "log:auth_headers_extended"]) {
+    const text = "Authorization: Bearer abcdef123456";
+    withHandle(
+      CompiledRedactor.fromRules([
+        Rule.builtin("strict", "log:auth_headers_strict", {
+          allowExact: ["abcdef123456"],
+        }),
+        Rule.builtin("companion", companionSpec),
+      ]),
+      (redactor) => {
+        const out = redactor.scrub(text);
+        assert.equal(out, "Authorization: Bearer ***", companionSpec);
+        assert.equal(out.includes("abcdef123456"), false, companionSpec);
+        const expectedSpans = [
+          { start: 22, end: 34, rule: "companion", label: "companion" },
+        ];
+        assert.deepEqual(redactor.scrubReport(text).counts, { companion: 1 }, companionSpec);
+        assert.deepEqual(redactor.scrubReport(text).spans, expectedSpans, companionSpec);
+        assert.deepEqual(redactor.findSpans(text), expectedSpans, companionSpec);
+        assert.deepEqual(redactor.findSpans(text, false), expectedSpans, companionSpec);
+        assert.equal(redactor.contains(text), true, companionSpec);
+        assert.deepEqual(redactor.matchedLabels(text), ["companion"], companionSpec);
+        assert.equal(redactor.scrubFolded(text), out, companionSpec);
+        assert.deepEqual(redactor.findSpansFolded(text), expectedSpans, companionSpec);
+        assert.deepEqual(
+          redactor.findSpansFolded(text, { resolveOverlaps: false }),
+          expectedSpans,
+          companionSpec,
+        );
+        assert.equal(redactor.containsFolded(text), true, companionSpec);
+        assert.deepEqual(redactor.matchedLabelsFolded(text), ["companion"], companionSpec);
+        assert.equal(redactor.scrub(out), out, `${companionSpec} fixed point`);
+      },
+    );
+  }
+});
+
+test("strict auth subsumption keeps independent preset lanes and folded companions", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("strict", "log:auth_headers_strict"),
+      Rule.builtin("default", "log:default"),
+    ]),
+    (redactor) => {
+      const text = "Authorization: Bearer Cookie: sid=secret123";
+      const out = redactor.scrub(text);
+      assert.equal(out, "Authorization: Bearer Cookie: ***");
+      assert.equal(out.includes("secret123"), false);
+      assert.equal(redactor.scrub(out), out);
+    },
+  );
+
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0." + "A".repeat(43);
+  for (const scheme of ["", "Bearer "]) {
+    withHandle(
+      CompiledRedactor.fromRules([
+        Rule.builtin("strict", "log:auth_headers_strict", {
+          replace: Replace.literal("[strict]"),
+        }),
+        Rule.builtin("default", "log:default", {
+          priority: 10,
+          replace: Replace.literal("[default]"),
+        }),
+      ]),
+      (redactor) => {
+        const text = `Authorization: ${scheme}${jwt}`;
+        assert.equal(redactor.scrub(text), "Authorization: [default]", text);
+        assert.equal(redactor.findSpans(text)[0].rule, "default", text);
+      },
+    );
+  }
+
+  const foldedText = "Authori\u200bzation: Bearer abcdef123456";
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("strict", "log:auth_headers_strict"),
+      Rule.builtin("companion", "log:auth_headers"),
+    ]),
+    (redactor) => {
+      assert.equal(redactor.containsFolded(foldedText), true);
+      assert.deepEqual(redactor.matchedLabelsFolded(foldedText), ["strict"]);
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("strict", "log:auth_headers_strict", {
+        allowExact: ["abcdef123456"],
+      }),
+      Rule.builtin("companion", "log:auth_headers"),
+    ]),
+    (redactor) => {
+      const out = redactor.scrubFolded(foldedText);
+      assert.equal(out, "Authori\u200bzation: Bearer ***");
+      assert.equal(out.includes("abcdef123456"), false);
+      assert.deepEqual(redactor.findSpansFolded(foldedText, { resolveOverlaps: false }), [
+        { start: 23, end: 35, rule: "companion", label: "companion" },
+      ]);
+      assert.equal(redactor.containsFolded(foldedText), true);
+      assert.deepEqual(redactor.matchedLabelsFolded(foldedText), ["companion"]);
+      assert.equal(redactor.scrubFolded(out), out);
+    },
+  );
+});
+
+test("strict auth provenance survives fusion with another preset lane", () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0." + "A".repeat(43);
+  const text = `Authorization: Bearer ${jwt}`;
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("all", "log:all"),
+      Rule.builtin("companion", "log:auth_headers", {
+        replace: Replace.literal("[companion]"),
+      }),
+    ]),
+    (redactor) => {
+      const expectedSpans = [
+        { start: text.indexOf("Bearer"), end: text.length, rule: "all", label: "all" },
+      ];
+      const out = redactor.scrub(text);
+      assert.equal(out, "Authorization: ***");
+      assert.equal(out.includes(jwt), false, "the credential does not survive");
+      assert.ok(out.startsWith("Authorization: "), "the header anchor survives");
+      assert.equal(redactor.scrub(out), out, "the redacted output is a fixed point");
+      assert.deepEqual(redactor.matchedLabels(text), ["all"]);
+      assert.deepEqual(redactor.findSpans(text, false), expectedSpans);
+      assert.equal(redactor.scrubFolded(text), out);
+      assert.deepEqual(redactor.matchedLabelsFolded(text), ["all"]);
+      assert.deepEqual(redactor.findSpansFolded(text, { resolveOverlaps: false }), expectedSpans);
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("all", "log:all", {
+        allowExact: [text.slice(text.indexOf("Bearer"))],
+      }),
+      Rule.builtin("companion", "log:auth_headers"),
+    ]),
+    (redactor) => {
+      const out = redactor.scrub(text);
+      assert.equal(out, "Authorization: Bearer ***");
+      assert.equal(out.includes(jwt), false);
+      assert.equal(redactor.scrub(out), out);
+      assert.deepEqual(redactor.matchedLabels(text), ["all"]);
+      const expectedSpans = [
+        { start: text.indexOf(jwt), end: text.length, rule: "all", label: "all" },
+      ];
+      assert.deepEqual(redactor.findSpans(text, false), expectedSpans);
+      assert.equal(redactor.scrubFolded(text), out);
+      assert.deepEqual(redactor.matchedLabelsFolded(text), ["all"]);
+      assert.deepEqual(redactor.findSpansFolded(text, { resolveOverlaps: false }), expectedSpans);
+    },
+  );
+});
+
+test("composed auth and secret builtins converge across rounds", () => {
+  const privateKey = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----";
+  const rules = [
+    Rule.builtin("auth", "log:auth_headers", { stage: 0 }),
+    Rule.builtin("secret", "log:secret_tokens", { stage: 1 }),
+  ];
+  const text = `Authorization: Bearer tok/${privateKey}`;
+  withHandle(CompiledRedactor.fromRules(rules), (single) => {
+    assert.equal(single.scrub(text), "Authorization: Bearer ***/***");
+  });
+  withHandle(CompiledRedactor.fromRules(rules, { maxRounds: 2 }), (converged) => {
+    const out = converged.scrub(text);
+    assert.equal(out, "Authorization: Bearer ***");
+    assert.equal(converged.scrub(out), out);
+    assert.equal(out.includes("BODY"), false);
+    assert.equal(out.includes("tok/"), false);
+    const expectedSpans = [
+      { start: 22, end: 25, rule: "auth", label: "auth" },
+      { start: 22, end: 84, rule: "auth", label: "auth" },
+      { start: 26, end: 84, rule: "secret", label: "secret" },
+    ];
+    assert.equal(converged.scrubReport(text).text, out);
+    assert.deepEqual(converged.scrubReport(text).counts, { auth: 2, secret: 1 });
+    assert.deepEqual(converged.scrubReport(text).spans, expectedSpans);
+    assert.deepEqual(converged.findSpans(text), expectedSpans);
+    assert.equal(converged.contains(text), true);
+    assert.deepEqual(converged.matchedLabels(text), ["auth", "secret"]);
+  });
+});
+
 // --- the handle lifetime --------------------------------------------------
 
 test("a compiled redactor releases its handle once, and every later call refuses", () => {

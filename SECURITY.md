@@ -56,7 +56,15 @@ middle) ends masking and leaves later bare elements readable.
 and its breaking unknown-scheme changes are disclosed below), and
 `LOG_RULES_DEFAULT` leaves `api_key_headers` untouched.
 
-The auth-header lanes carry the same contract. `auth_headers_strict` ends a
+The auth-header lanes carry the same contract. When selected together,
+`auth_headers_strict` completely subsumes `auth_headers_extended`. Paired with
+`auth_headers`, it runs the legacy scan only outside strict-owned header
+frames, which preserves hyphen-prefixed `*Authorization:` suffixes, CPython
+`re.IGNORECASE` Unicode-folded header names, standalone
+`Bearer`/`Token`/`Basic` credentials, and outer structural closers such as `)`
+under `LOG_RULES_ALL` without re-masking the strict result. `bare_bearer` and
+`bare_bearer_strict` remain independent lanes and both still apply when
+selected together. `auth_headers_strict` ends a
 known-scheme credential at the RFC 9110 single-token or closed-quote boundary
 so trailing diagnostic log prose survives. Nested known schemes, leading,
 unclosed, or quote-desynchronized quoted strings, closer-led values, glued
@@ -121,16 +129,40 @@ value for `oauth_tokens`, an API-key header for `api_key_headers`, and a nested
 auth header for `auth_headers_strict`). Payloads that fail the owning lane's
 grammar (for example `Authorization: Cookie: plainsecretvalue`,
 `Authorization: -----BEGIN secret123`, and
-`Authorization: access_token=, secret123`) fail closed to `***`. Because each
-lane scans independently (required for `CompiledRedactor`), running
-`auth_headers_strict`, `api_key_headers`, `auth_headers`,
-`auth_headers_extended`, `bare_bearer`, or `bare_bearer_strict` without the corresponding
-companion lane leaves owner-valid nested anchors verbatim; callers needing
-end-to-end coverage across nested anchors must compose the companion lanes
-(`cookie_headers`, `api_key_headers`, `oauth_tokens`,
-`secret_tokens`/`pem_key_truncated`) or use `LOG_RULES_ALL`. Those are expected
-behaviour at the documented boundary, not vulnerabilities; under-redaction
-outside the disclosed boundaries is in scope.
+`Authorization: access_token=, secret123`) fail closed to `***`. Running
+`auth_headers_strict` without a companion owning lane leaves owner-valid nested
+anchors verbatim; callers needing end-to-end coverage across nested anchors can
+compose the companion lanes (`cookie_headers`, `api_key_headers`,
+`oauth_tokens`, `secret_tokens`/`pem_key_truncated`) or use `LOG_RULES_ALL`.
+When an owning lane is active, whether from the selected rule set or from
+another builtin compiled into the same `CompiledRedactor`, the non-strict auth
+scanners preserve that owner's valid anchors so the owning lane masks the
+following secret. Valid mid-value PEM private-key headers are preserved
+unconditionally across the auth and bare-Bearer lanes because the header text
+is never credential material; the PEM body is left to `secret_tokens` or
+`pem_key_truncated`. A pre-existing `***` immediately before a preserved anchor
+keeps its exact width in one round, so
+`Authorization: Bearer ***Cookie: sid=secret123` becomes
+`Authorization: Bearer ***Cookie: ***` and never grows to `****Cookie:`.
+Under `LOG_RULES_DEFAULT`, the default tuple includes `auth_headers`,
+`cookie_headers`, `oauth_tokens`, and `secret_tokens`, so
+`Authorization: Bearer Cookie: sid=secret123` becomes
+`Authorization: Bearer Cookie: ***` and
+`Authorization: Bearer access_token : secret123` becomes
+`Authorization: Bearer access_token : ***`, while
+`Authorization: Bearer x-api-key:secret123`,
+`Authorization: Bearer x-api-key=secret123`, and
+`Authorization: Bearer Authorization=opaque_tok` remain fully masked because
+`api_key_headers` is opt-in. Standalone `auth_headers` and
+`auth_headers_extended` with no companion owning lane keep their existing
+behavior on non-PEM anchor-shaped values, such as
+`Authorization: Bearer Cookie:sid=secret123` becoming
+`Authorization: Bearer ***`. A `CompiledRedactor` folds active owners across
+all builtin rules in its spec, so separately composed same-stage or
+multi-stage builtins preserve each other's valid anchors just like `log:all`,
+while standalone compiled auth builtins keep the same non-regression. Those
+are expected behaviour at the documented boundary, not vulnerabilities;
+under-redaction outside the disclosed boundaries is in scope.
 
 The compiled redactor's multi-round mode is fail-closed by construction.
 `max_rounds` (default `1`, accepted range `1..=32`) bounds how many
@@ -239,7 +271,13 @@ assignment anchors keep their names instead of being replaced by a mask. The
 and API-key header names; the `:` guard uses `authorization`, the canonical
 OAuth table, and the auth, cookie, and API-key header names. Preserving those
 anchors keeps their values visible to any downstream rule that owns them;
-it does not create an owner. The historical `authorization` suffix rule can
+it does not create an owner. Both bare lanes clamp a valid mid-value PEM
+private-key header before its separator and revalidate the truncated prefix,
+so `Bearer <token>/-----BEGIN PRIVATE KEY-----` masks only `<token>` and
+leaves the PEM header to `secret_tokens`/`pem_key_truncated`.
+`bare_bearer` and `bare_bearer_strict` stay independent lanes and both still
+apply when selected together, so `bearer foo-bearer ab1234` becomes
+`bearer *** ***` under `LOG_RULES_ALL`. The historical `authorization` suffix rule can
 also reserve a hyphenated name whose plain value has no owning lane, such as
 `x-proxy-authorization` or `my-proxy-authorization`. Opting in cannot
 re-expose a value the default chain already scrubs. A

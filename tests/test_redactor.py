@@ -2472,6 +2472,817 @@ def test_log_all_preset_matches_its_expanded_builtin_rules(
     ], text
 
 
+_PRIVATE_KEY_BLOCK = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----"
+
+
+@pytest.mark.parametrize(
+    ("spec", "rule_name", "text", "expected", "second_call", "spans", "anchor", "secrets"),
+    [
+        (
+            "log:all",
+            "all",
+            "Authorization: Bearer x-api-key: secret123",
+            "Authorization: Bearer x-api-key: ***",
+            "Authorization: Bearer x-api-key: ***",
+            [(33, 42)],
+            "x-api-key: ***",
+            ("secret123",),
+        ),
+        (
+            "log:all",
+            "all",
+            "Authorization: Bearer Cookie: sid=secret123",
+            "Authorization: Bearer Cookie: ***",
+            "Authorization: Bearer Cookie: ***",
+            [(30, 43)],
+            "Cookie: ***",
+            ("sid=secret123",),
+        ),
+        (
+            "log:all",
+            "all",
+            "Authorization: proxy_authorization : secret123",
+            "Authorization: proxy_authorization : ***",
+            "Authorization: proxy_authorization : ***",
+            [(37, 46)],
+            "proxy_authorization : ***",
+            ("secret123",),
+        ),
+        (
+            "log:all",
+            "all",
+            f"Authorization: Bearer tok/{_PRIVATE_KEY_BLOCK}",
+            "Authorization: Bearer ***/***",
+            "Authorization: Bearer ***",
+            [(22, 25), (26, 84)],
+            None,
+            ("tok", "BODY"),
+        ),
+        (
+            "log:default",
+            "default",
+            "Authorization: Bearer Cookie: sid=secret123",
+            "Authorization: Bearer Cookie: ***",
+            "Authorization: Bearer Cookie: ***",
+            [(30, 43)],
+            "Cookie: ***",
+            ("sid=secret123",),
+        ),
+        (
+            "log:default",
+            "default",
+            "Authorization: Bearer access_token: secret123",
+            "Authorization: Bearer access_token: ***",
+            "Authorization: Bearer access_token: ***",
+            [(36, 45)],
+            "access_token: ***",
+            ("secret123",),
+        ),
+        (
+            "log:default",
+            "default",
+            f"Authorization: Bearer tok/{_PRIVATE_KEY_BLOCK}",
+            "Authorization: Bearer ***/***",
+            "Authorization: Bearer ***",
+            [(22, 25), (26, 84)],
+            None,
+            ("tok", "BODY"),
+        ),
+        (
+            "log:default",
+            "default",
+            "Authorization: Bearer x-api-key:secret123",
+            "Authorization: Bearer ***",
+            "Authorization: Bearer ***",
+            [(22, 41)],
+            None,
+            ("secret123",),
+        ),
+        (
+            "log:default",
+            "default",
+            "Authorization: Bearer x-api-key=secret123",
+            "Authorization: Bearer ***",
+            "Authorization: Bearer ***",
+            [(22, 41)],
+            None,
+            ("secret123",),
+        ),
+        (
+            "log:default",
+            "default",
+            "Authorization: Bearer Authorization=opaque_tok",
+            "Authorization: Bearer ***",
+            "Authorization: Bearer ***",
+            [(22, 46)],
+            None,
+            ("opaque_tok",),
+        ),
+    ],
+    ids=[
+        "all-api-key-anchor",
+        "all-cookie-anchor",
+        "all-proxy-authorization-anchor",
+        "all-mid-value-pem",
+        "default-cookie-anchor",
+        "default-oauth-anchor",
+        "default-mid-value-pem",
+        "default-unspaced-api-key-colon",
+        "default-unspaced-api-key-equals",
+        "default-nested-authorization-equals",
+    ],
+)
+def test_log_presets_preserve_owner_anchors_across_scan_surfaces(
+    spec: str,
+    rule_name: str,
+    text: str,
+    expected: str,
+    second_call: str,
+    spans: list[tuple[int, int]],
+    anchor: str | None,
+    secrets: tuple[str, ...],
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin(rule_name, spec)])
+    out = redactor.scrub(text)
+
+    assert out == expected
+    assert redactor.scrub(out) == second_call
+    assert redactor.scrub(second_call) == second_call
+    expected_spans = [
+        {"start": start, "end": end, "rule": rule_name, "label": rule_name}
+        for start, end in spans
+    ]
+    report = redactor.scrub_report(text)
+    assert report == {
+        "text": expected,
+        "counts": {rule_name: len(spans)},
+        "spans": expected_spans,
+    }
+    assert redactor.find_spans(text) == expected_spans
+    assert redactor.contains(text) is True
+    assert redactor.matched_labels(text) == [rule_name]
+    assert redactor.scrub_folded(text) == expected
+    assert redactor.find_spans_folded(text) == expected_spans
+    assert redactor.contains_folded(text) is True
+    assert redactor.matched_labels_folded(text) == [rule_name]
+    if anchor is not None:
+        assert anchor in out
+    for secret in secrets:
+        assert secret not in out, (text, secret)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "second_call", "anchor", "secrets"),
+    [
+        (
+            "Authorization: Bearer x-api-key: secret123",
+            "Authorization: Bearer x-api-key: ***",
+            "Authorization: Bearer x-api-key: ***",
+            "x-api-key: ***",
+            ("secret123",),
+        ),
+        (
+            "Authorization: Bearer Cookie: sid=secret123",
+            "Authorization: Bearer Cookie: ***",
+            "Authorization: Bearer Cookie: ***",
+            "Cookie: ***",
+            ("sid=secret123",),
+        ),
+        (
+            "Authorization: Token x-api-key: secret123",
+            "Authorization: Token x-api-key: ***",
+            "Authorization: Token x-api-key: ***",
+            "x-api-key: ***",
+            ("secret123",),
+        ),
+        (
+            "Authorization: Basic Cookie: sid=secret123",
+            "Authorization: Basic Cookie: ***",
+            "Authorization: Basic Cookie: ***",
+            "Cookie: ***",
+            ("sid=secret123",),
+        ),
+        (
+            "Authorization: DPoP x-api-key: secret123",
+            "Authorization: DPoP x-api-key: ***",
+            "Authorization: DPoP x-api-key: ***",
+            "x-api-key: ***",
+            ("secret123",),
+        ),
+        (
+            "Authorization: DPoP Cookie: sid=secret123",
+            "Authorization: DPoP Cookie: ***",
+            "Authorization: DPoP Cookie: ***",
+            "Cookie: ***",
+            ("sid=secret123",),
+        ),
+        (
+            "Authorization: proxy_authorization : secret123",
+            "Authorization: proxy_authorization : ***",
+            "Authorization: proxy_authorization : ***",
+            "proxy_authorization : ***",
+            ("secret123",),
+        ),
+        (
+            f"Authorization: Bearer tok/{_PRIVATE_KEY_BLOCK}",
+            "Authorization: Bearer ***/***",
+            "Authorization: Bearer ***",
+            None,
+            ("tok", "BODY"),
+        ),
+        (
+            "(Authorization: Bearer abcdef123456)",
+            "(Authorization: Bearer ***)",
+            "(Authorization: Bearer ***)",
+            "(Authorization: Bearer ***)",
+            ("abcdef123456",),
+        ),
+    ],
+    ids=[
+        "bearer-api-key",
+        "bearer-cookie",
+        "token-api-key",
+        "basic-cookie",
+        "dpop-api-key",
+        "dpop-cookie",
+        "proxy-authorization-spaced",
+        "mid-value-pem",
+        "outer-closer",
+    ],
+)
+def test_expanded_all_builtins_match_log_all_on_auth_composition_cases(
+    text: str,
+    expected: str,
+    second_call: str,
+    anchor: str | None,
+    secrets: tuple[str, ...],
+) -> None:
+    preset = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    expanded = tors.CompiledRedactor(
+        [tors.Rule.builtin(name, f"log:{name}") for name in tors.LOG_RULES_ALL]
+    )
+
+    for redactor in (preset, expanded):
+        out = redactor.scrub(text)
+        assert out == expected
+        assert redactor.scrub(out) == second_call
+        assert redactor.scrub(second_call) == second_call
+        for secret in secrets:
+            assert secret not in out, (text, secret)
+        if anchor is not None:
+            assert anchor in out
+    assert [
+        (span["start"], span["end"]) for span in preset.find_spans(text)
+    ] == [
+        (span["start"], span["end"]) for span in expanded.find_spans(text)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rules", "text", "expected", "spans", "rule_name", "anchor", "secrets"),
+    [
+        (
+            [
+                tors.Rule.builtin("auth", "log:auth_headers"),
+                tors.Rule.builtin("cookie", "log:cookie_headers"),
+            ],
+            "Authorization: Bearer Cookie: sid=secret123",
+            "Authorization: Bearer Cookie: ***",
+            [(30, 43)],
+            "cookie",
+            "Cookie: ***",
+            ("sid=secret123",),
+        ),
+        (
+            [
+                tors.Rule.builtin("auth", "log:auth_headers"),
+                tors.Rule.builtin("keys", "log:api_key_headers"),
+            ],
+            "Authorization: Bearer x-api-key: secret123",
+            "Authorization: Bearer x-api-key: ***",
+            [(33, 42)],
+            "keys",
+            "x-api-key: ***",
+            ("secret123",),
+        ),
+        (
+            [
+                tors.Rule.builtin("ext", "log:auth_headers_extended"),
+                tors.Rule.builtin("oauth", "log:oauth_tokens"),
+            ],
+            "Authorization: DPoP access_token: secret123",
+            "Authorization: DPoP access_token: ***",
+            [(34, 43)],
+            "oauth",
+            "access_token: ***",
+            ("secret123",),
+        ),
+        (
+            [
+                tors.Rule.builtin("auth", "log:auth_headers", stage=0),
+                tors.Rule.builtin("cookie", "log:cookie_headers", stage=1),
+            ],
+            "Authorization: Bearer Cookie: sid=secret123",
+            "Authorization: Bearer Cookie: ***",
+            [(30, 43)],
+            "cookie",
+            "Cookie: ***",
+            ("sid=secret123",),
+        ),
+        (
+            [
+                tors.Rule.builtin("auth", "log:auth_headers", stage=0),
+                tors.Rule.builtin("ext", "log:auth_headers_extended", stage=1),
+                tors.Rule.builtin("strict", "log:auth_headers_strict", stage=2),
+                tors.Rule.builtin("cookie", "log:cookie_headers", stage=3),
+            ],
+            "Authorization: Bearer Cookie: sid=secret123",
+            "Authorization: Bearer Cookie: ***",
+            [(30, 43)],
+            "cookie",
+            "Cookie: ***",
+            ("sid=secret123",),
+        ),
+        (
+            [
+                tors.Rule.builtin("auth", "log:auth_headers", stage=0),
+                tors.Rule.builtin("oauth", "log:oauth_tokens", stage=1),
+            ],
+            "Authorization: Bearer access_token: secret123",
+            "Authorization: Bearer access_token: ***",
+            [(36, 45)],
+            "oauth",
+            "access_token: ***",
+            ("secret123",),
+        ),
+    ],
+    ids=[
+        "same-stage-auth-cookie",
+        "same-stage-auth-api-key",
+        "same-stage-extended-oauth",
+        "staged-auth-cookie",
+        "staged-auth-extended-strict-cookie",
+        "staged-auth-oauth",
+    ],
+)
+def test_composed_auth_builtins_preserve_owner_anchors_across_scan_surfaces(
+    rules: list[dict[str, object]],
+    text: str,
+    expected: str,
+    spans: list[tuple[int, int]],
+    rule_name: str,
+    anchor: str,
+    secrets: tuple[str, ...],
+) -> None:
+    redactor = tors.CompiledRedactor(rules)
+    out = redactor.scrub(text)
+
+    assert out == expected
+    assert redactor.scrub(out) == expected
+    expected_spans = [
+        {"start": start, "end": end, "rule": rule_name, "label": rule_name}
+        for start, end in spans
+    ]
+    report = redactor.scrub_report(text)
+    assert report == {
+        "text": expected,
+        "counts": {rule_name: len(spans)},
+        "spans": expected_spans,
+    }
+    assert redactor.find_spans(text) == expected_spans
+    assert redactor.contains(text) is True
+    assert redactor.matched_labels(text) == [rule_name]
+    assert redactor.scrub_folded(text) == expected
+    assert redactor.find_spans_folded(text) == expected_spans
+    assert redactor.contains_folded(text) is True
+    assert redactor.matched_labels_folded(text) == [rule_name]
+    assert anchor in out
+    for secret in secrets:
+        assert secret not in out, (text, secret)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "X-Authorization",
+        "X-Forwarded-Authorization",
+        "Authorİzation",
+        "Authorızation",
+        "proxy_authorızation",
+    ],
+    ids=[
+        "hyphen-prefixed",
+        "forwarded-authorization",
+        "unicode-upper-i",
+        "unicode-dotless-i",
+        "unicode-proxy-authorization",
+    ],
+)
+def test_composed_auth_builtins_preserve_following_legacy_headers(header: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("auth", "log:auth_headers"),
+            tors.Rule.builtin("strict", "log:auth_headers_strict"),
+        ]
+    )
+    text = f"Bearer abcdefghijklmnop1|{header}: Bearer opaque_tok"
+    expected = f"Bearer ***|{header}: Bearer ***"
+
+    out = redactor.scrub(text)
+
+    assert out == expected
+    assert "abcdefghijklmnop1" not in out
+    assert "opaque_tok" not in out
+    assert redactor.scrub(out) == expected
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "X-Authori\u200bzation",
+        "X-Forwarded-Authori\u200bzation",
+        "Authorİzati\u200bon",
+        "Authorızati\u200bon",
+        "proxy_authorızati\u200bon",
+    ],
+    ids=[
+        "hyphen-prefixed",
+        "forwarded-authorization",
+        "unicode-upper-i",
+        "unicode-dotless-i",
+        "unicode-proxy-authorization",
+    ],
+)
+def test_folded_composed_auth_preserves_repaired_legacy_headers(header: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("auth", "log:auth_headers"),
+            tors.Rule.builtin("strict", "log:auth_headers_strict"),
+        ]
+    )
+    text = f"Authorization: Bearer abcdef123456\n{header}: Bearer opaque_tok"
+    expected = f"Authorization: Bearer ***\n{header}: Bearer ***"
+    assert "opaque_tok" in redactor.scrub(text)
+
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "abcdef123456" not in out
+    assert "opaque_tok" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == expected
+    spans = redactor.find_spans_folded(text, mode="nfkc_default_ignorable")
+    secret_start = text.index("opaque_tok")
+    assert any(
+        span["start"] == secret_start and span["end"] == secret_start + len("opaque_tok")
+        for span in spans
+    )
+
+
+@pytest.mark.parametrize(
+    "companion_spec",
+    ["log:auth_headers", "log:auth_headers_extended"],
+    ids=["basic", "extended"],
+)
+def test_an_exempt_strict_builtin_does_not_suppress_an_independent_auth_builtin(
+    companion_spec: str,
+) -> None:
+    text = "Authorization: Bearer abcdef123456"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "strict", "log:auth_headers_strict", allow_exact=["abcdef123456"]
+            ),
+            tors.Rule.builtin("companion", companion_spec),
+        ]
+    )
+
+    out = redactor.scrub(text)
+
+    assert out == "Authorization: Bearer ***"
+    assert "abcdef123456" not in out
+    expected_spans = [
+        {"start": 22, "end": 34, "rule": "companion", "label": "companion"}
+    ]
+    assert redactor.scrub_report(text) == {
+        "text": out,
+        "counts": {"companion": 1},
+        "spans": expected_spans,
+    }
+    assert redactor.find_spans(text) == expected_spans
+    assert redactor.find_spans(text, resolve_overlaps=False) == expected_spans
+    assert redactor.contains(text) is True
+    assert redactor.matched_labels(text) == ["companion"]
+    assert redactor.scrub_folded(text) == out
+    assert redactor.find_spans_folded(text) == expected_spans
+    assert (
+        redactor.find_spans_folded(text, resolve_overlaps=False) == expected_spans
+    )
+    assert redactor.contains_folded(text) is True
+    assert redactor.matched_labels_folded(text) == ["companion"]
+    assert redactor.scrub(out) == out
+
+
+def test_strict_auth_subsumption_preserves_independent_preset_lanes() -> None:
+    text = "Authorization: Bearer Cookie: sid=secret123"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("strict", "log:auth_headers_strict"),
+            tors.Rule.builtin("default", "log:default"),
+        ]
+    )
+
+    out = redactor.scrub(text)
+
+    assert out == "Authorization: Bearer Cookie: ***"
+    assert "secret123" not in out
+    assert redactor.scrub(out) == out
+
+
+@pytest.mark.parametrize("scheme", ["", "Bearer "], ids=["schemeless", "bearer"])
+def test_strict_auth_subsumption_does_not_override_independent_lane_priority(
+    scheme: str,
+) -> None:
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0." + "A" * 43
+    text = f"Authorization: {scheme}{jwt}"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "strict",
+                "log:auth_headers_strict",
+                replace=tors.Replace.literal("[strict]"),
+            ),
+            tors.Rule.builtin(
+                "default",
+                "log:default",
+                priority=10,
+                replace=tors.Replace.literal("[default]"),
+            ),
+        ]
+    )
+
+    out = redactor.scrub(text)
+
+    # The default preset's higher priority wins without strict subsumption
+    # discarding its independent JWT lane.
+    assert out == "Authorization: [default]"
+    assert redactor.find_spans(text)[0]["rule"] == "default"
+
+
+def test_folded_fire_predicates_project_strict_auth_companions_without_allowlists() -> None:
+    text = "Authori\u200bzation: Bearer abcdef123456"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("strict", "log:auth_headers_strict"),
+            tors.Rule.builtin("companion", "log:auth_headers"),
+        ]
+    )
+
+    assert redactor.contains_folded(text) is True
+    assert redactor.matched_labels_folded(text) == ["strict"]
+
+
+def test_an_exempt_strict_builtin_allows_a_folded_auth_companion() -> None:
+    text = "Authori\u200bzation: Bearer abcdef123456"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "strict", "log:auth_headers_strict", allow_exact=["abcdef123456"]
+            ),
+            tors.Rule.builtin("companion", "log:auth_headers"),
+        ]
+    )
+
+    out = redactor.scrub_folded(text)
+
+    assert out == "Authori\u200bzation: Bearer ***"
+    assert "abcdef123456" not in out
+    assert redactor.find_spans_folded(text, resolve_overlaps=False) == [
+        {"start": 23, "end": 35, "rule": "companion", "label": "companion"}
+    ]
+    assert redactor.contains_folded(text) is True
+    assert redactor.matched_labels_folded(text) == ["companion"]
+    assert redactor.scrub_folded(out) == out
+
+
+@pytest.mark.parametrize(
+    ("allow_exact", "expected", "labels", "contains", "spans"),
+    [
+        (["secret123"], "Authorization: Bearer x-api-key: secret123", [], False, []),
+        (
+            ["x-api-key:"],
+            "Authorization: Bearer x-api-key: ***",
+            ["all"],
+            True,
+            [(33, 42)],
+        ),
+    ],
+    ids=["secret-exact-exempts", "anchor-exact-keeps-secret-masked"],
+)
+def test_log_all_allowlists_preserve_anchor_ownership(
+    allow_exact: list[str],
+    expected: str,
+    labels: list[str],
+    contains: bool,
+    spans: list[tuple[int, int]],
+) -> None:
+    text = "Authorization: Bearer x-api-key: secret123"
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("all", "log:all", allow_exact=allow_exact)]
+    )
+    out = redactor.scrub(text)
+
+    assert out == expected
+    assert redactor.scrub(out) == out
+    expected_spans = [
+        {"start": start, "end": end, "rule": "all", "label": "all"}
+        for start, end in spans
+    ]
+    report = redactor.scrub_report(text)
+    assert report == {
+        "text": expected,
+        "counts": {"all": len(spans)} if spans else {},
+        "spans": expected_spans,
+    }
+    assert redactor.find_spans(text) == expected_spans
+    assert redactor.contains(text) is contains
+    assert redactor.matched_labels(text) == labels
+    assert redactor.scrub_folded(text) == expected
+    assert redactor.matched_labels_folded(text) == labels
+    assert redactor.contains_folded(text) is contains
+
+
+@pytest.mark.parametrize(
+    ("spec", "text", "expected", "secret"),
+    [
+        (
+            "log:auth_headers",
+            "Authorization: Bearer Cookie:sid=secret123",
+            "Authorization: Bearer ***",
+            "sid=secret123",
+        ),
+        (
+            "log:auth_headers",
+            "Authorization: Bearer x-api-key:secret123",
+            "Authorization: Bearer ***",
+            "secret123",
+        ),
+        (
+            "log:auth_headers_extended",
+            "Authorization: DPoP access_token:secret123",
+            "Authorization: DPoP ***",
+            "secret123",
+        ),
+        (
+            "log:auth_headers_extended",
+            "Authorization: DPoP x-api-key:secret123",
+            "Authorization: DPoP ***",
+            "secret123",
+        ),
+    ],
+    ids=[
+        "auth-headers-cookie",
+        "auth-headers-api-key",
+        "auth-headers-extended-oauth",
+        "auth-headers-extended-api-key",
+    ],
+)
+def test_standalone_compiled_auth_builtins_keep_masking_anchor_shaped_values(
+    spec: str, text: str, expected: str, secret: str
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", spec)])
+    out = redactor.scrub(text)
+
+    assert out == expected
+    assert redactor.scrub(out) == out
+    assert secret not in out
+    assert redactor.contains(text) is True
+    assert redactor.matched_labels(text) == ["auth"]
+
+
+def test_composed_auth_and_secret_builtins_converge_across_rounds() -> None:
+    rules = [
+        tors.Rule.builtin("auth", "log:auth_headers", stage=0),
+        tors.Rule.builtin("secret", "log:secret_tokens", stage=1),
+    ]
+    text = f"Authorization: Bearer tok/{_PRIVATE_KEY_BLOCK}"
+    single = tors.CompiledRedactor(rules)
+    assert single.scrub(text) == "Authorization: Bearer ***/***"
+
+    converged = tors.CompiledRedactor(rules, max_rounds=2)
+    out = converged.scrub(text)
+    assert out == "Authorization: Bearer ***"
+    assert converged.scrub(out) == out
+    assert "BODY" not in out
+    assert "tok/" not in out
+    expected_spans = [
+        {"start": 22, "end": 25, "rule": "auth", "label": "auth"},
+        {"start": 22, "end": 84, "rule": "auth", "label": "auth"},
+        {"start": 26, "end": 84, "rule": "secret", "label": "secret"},
+    ]
+    report = converged.scrub_report(text)
+    assert report == {
+        "text": out,
+        "counts": {"auth": 2, "secret": 1},
+        "spans": expected_spans,
+    }
+    assert converged.find_spans(text) == expected_spans
+    assert converged.contains(text) is True
+    assert converged.matched_labels(text) == ["auth", "secret"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            'Authorization: Bearer Cookie: "sid=secret123"\u200b',
+            'Authorization: Bearer Cookie: "***"\u200b',
+        ),
+        (
+            'Authorization: Bearer access_token: "secret123"\u200b',
+            'Authorization: Bearer access_token: "***"\u200b',
+        ),
+        (
+            'Authorization: Bearer x-api-key: "secret123"\u200b',
+            'Authorization: Bearer x-api-key: "***"\u200b',
+        ),
+    ],
+    ids=["cookie", "oauth", "api-key"],
+)
+def test_folded_owner_anchors_keep_quoted_value_redaction_geometry(
+    text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    assert redactor.scrub(text) == expected
+
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "secret123" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == expected
+    assert redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable"
+    ) == redactor.find_spans(text)
+
+
+@pytest.mark.parametrize(
+    "spec", ["log:bare_bearer", "log:bare_bearer_strict"], ids=["basic", "strict"]
+)
+def test_composed_bare_bearer_and_secret_builtins_redact_padded_token_before_pem(
+    spec: str,
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("bearer", spec),
+            tors.Rule.builtin("secret", "log:secret_tokens"),
+        ]
+    )
+    text = f"Bearer abcdef123456==/{_PRIVATE_KEY_BLOCK}\nok\u200b"
+    expected = "Bearer ***/***\nok\u200b"
+
+    assert redactor.scrub(text) == expected
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "abcdef123456==" not in out
+    assert "BODY" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == expected
+    assert redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable"
+    ) == redactor.find_spans(text)
+
+
+@pytest.mark.parametrize(
+    "spec", ["log:bare_bearer", "log:bare_bearer_strict"], ids=["basic", "strict"]
+)
+@pytest.mark.parametrize(
+    ("separator", "mode"),
+    [("\n", "ascii_printable"), ("\ufb00", "nfkc_default_ignorable")],
+    ids=["deleted-newline", "nfkc-expansion"],
+)
+def test_folded_bare_bearer_preserves_a_mid_value_pem_header(
+    spec: str, separator: str, mode: str
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("bearer", spec)])
+    text = f"Bearer abcdef123456{separator}{_PRIVATE_KEY_BLOCK}"
+    expected = f"Bearer ***{separator}{_PRIVATE_KEY_BLOCK}"
+
+    out = redactor.scrub_folded(text, mode=mode)
+
+    assert out == expected
+    assert redactor.scrub_folded(out, mode=mode) == expected
+
+
+def test_folded_auth_preserves_a_pem_header_after_a_deleted_line_break() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", "log:auth_headers")])
+    text = f"Authorization: Bearer abcdef123456\n{_PRIVATE_KEY_BLOCK}"
+    expected = f"Authorization: Bearer ***\n{_PRIVATE_KEY_BLOCK}"
+
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+
+    assert out == expected
+    assert redactor.scrub_folded(out, mode="ascii_printable") == expected
+
+
 def test_composite_log_builtins_single_pass_diverges_from_ordered_chain() -> None:
     # Documented contract (`docs/api.md` "Single-pass execution (`log:*` rules)"):
     # `CompiledRedactor` scans the original text independently per builtin and

@@ -790,6 +790,24 @@ function assertMasks(rules, text, expected) {
   assert.equal(scrubLogText(once, rules), once, `${text} in ${rules.join()} is a fixed point`);
 }
 
+/**
+ * Asserts `rules` mask `text` to `expected`, preserve every anchor, remove every
+ * secret, and leave a fixed point on a second call.
+ */
+function assertAnchoredMask(rules, text, expected, { anchors = [], secrets = [] } = {}) {
+  const once = scrubLogText(text, rules);
+  const label = `${text} in ${JSON.stringify(rules)}`;
+  assert.equal(once, expected, label);
+  assert.equal(scrubLogText(once, rules), once, `${label} is a fixed point`);
+  for (const anchor of anchors) {
+    assert.ok(once.includes(anchor), `${label} lost anchor ${JSON.stringify(anchor)}`);
+  }
+  for (const secret of secrets) {
+    assert.equal(once.includes(secret), false, `${label} leaked ${JSON.stringify(secret)}`);
+  }
+  return once;
+}
+
 test("scrubLogText fails closed on bare unknown-scheme credentials", () => {
   // A value no scheme vouches for is credential material, so it masks whole.
   // An enclosing quote frame, a trailing logfmt field, a closer, a query
@@ -956,6 +974,714 @@ test("unknown-scheme guards keep frames, anchors, and preserved prefixes", () =>
     ],
   ]) {
     assertMasks(rules, text, expected);
+  }
+});
+
+test("strict auth combinations preserve active-owner anchors across schemes and owners", () => {
+  const owners = ["api_key_headers", "cookie_headers", "oauth_tokens"];
+  const combos = [
+    "all",
+    LOG_RULES_ALL,
+    ["auth_headers", "auth_headers_strict", ...owners],
+    ["auth_headers_extended", "auth_headers_strict", ...owners],
+  ];
+
+  // The reported scheme/anchor shapes: every auth header scheme delegates to
+  // the owning lane instead of overwriting the preserved anchor.
+  for (const rules of combos) {
+    for (const scheme of ["Bearer", "Token", "Basic", "DPoP"]) {
+      for (const [tail, expectedTail, anchor, secret] of [
+        ["x-api-key: secret123", "x-api-key: ***", "x-api-key: ***", "secret123"],
+        ["Cookie: sid=secret123", "Cookie: ***", "Cookie: ***", "sid=secret123"],
+      ]) {
+        const text = `Authorization: ${scheme} ${tail}`;
+        assertAnchoredMask(rules, text, `Authorization: ${scheme} ${expectedTail}`, {
+          anchors: [anchor],
+          secrets: [secret],
+        });
+      }
+    }
+
+    for (const scheme of AUTH_HEADER_SCHEMES) {
+      for (const [tail, expectedTail, anchor, secret] of [
+        ["x-api-key: secret123", "x-api-key: ***", "x-api-key: ***", "secret123"],
+        ["Cookie: sid=secret123", "Cookie: ***", "Cookie: ***", "sid=secret123"],
+      ]) {
+        const text = `Authorization: ${scheme} ${tail}`;
+        assertAnchoredMask(rules, text, `Authorization: ${scheme} ${expectedTail}`, {
+          anchors: [anchor],
+          secrets: [secret],
+        });
+      }
+    }
+
+    for (const name of ["Authorization", "Proxy-Authorization", "proxy_authorization"]) {
+      for (const [text, expected, anchor] of [
+        [
+          `${name}: Bearer x-api-key: secret123`,
+          `${name}: Bearer x-api-key: ***`,
+          "x-api-key: ***",
+        ],
+        [
+          `${name}=Bearer x-api-key: secret123&next=1`,
+          `${name}=Bearer x-api-key: ***&next=1`,
+          "x-api-key: ***&next=1",
+        ],
+      ]) {
+        assertAnchoredMask(rules, text, expected, {
+          anchors: [anchor],
+          secrets: ["secret123"],
+        });
+      }
+    }
+
+    for (const [text, expected, anchor, secret] of [
+      [
+        "Authorization: x-api-key : secret123",
+        "Authorization: x-api-key : ***",
+        "x-api-key : ***",
+        "secret123",
+      ],
+      [
+        "Authorization: access_token = secret123",
+        "Authorization: access_token = ***",
+        "access_token = ***",
+        "secret123",
+      ],
+      [
+        "Authorization: proxy_authorization : secret123",
+        "Authorization: proxy_authorization : ***",
+        "proxy_authorization : ***",
+        "secret123",
+      ],
+      [
+        "Authorization: Authorization: opaque_tok",
+        "Authorization: Authorization: ***",
+        "Authorization: Authorization: ***",
+        "opaque_tok",
+      ],
+      [
+        "Authorization: Bearer Authorization: opaque_tok",
+        "Authorization: Bearer Authorization: ***",
+        "Authorization: Bearer Authorization: ***",
+        "opaque_tok",
+      ],
+    ]) {
+      assertAnchoredMask(rules, text, expected, {
+        anchors: [anchor],
+        secrets: [secret],
+      });
+    }
+
+    for (const name of [
+      "x-goog-api-key",
+      "x_goog_api_key",
+      "x-api-key",
+      "x_api_key",
+      "api-key",
+      "api_key",
+    ]) {
+      for (const [text, expected] of [
+        [`Authorization: ${name}: secret123`, `Authorization: ${name}: ***`],
+        [`Authorization: ${name}=secret123`, `Authorization: ${name}=***`],
+        [
+          `Authorization: Bearer ${name}: secret123`,
+          `Authorization: Bearer ${name}: ***`,
+        ],
+      ]) {
+        assertAnchoredMask(rules, text, expected, {
+          anchors: [expected.replace(/^Authorization: (Bearer )?/, "")],
+          secrets: ["secret123"],
+        });
+      }
+    }
+
+    for (const name of [
+      "client_assertion",
+      "clientAssertion",
+      "refresh_token",
+      "client_secret",
+      "refreshToken",
+      "access_token",
+      "clientSecret",
+      "accessToken",
+      "id_token",
+      "idToken",
+    ]) {
+      for (const [text, expected] of [
+        [`Authorization: ${name}: secret123`, `Authorization: ${name}: ***`],
+        [`Authorization: ${name}=secret123`, `Authorization: ${name}=***`],
+        [
+          `Authorization: Bearer ${name}: secret123`,
+          `Authorization: Bearer ${name}: ***`,
+        ],
+      ]) {
+        assertAnchoredMask(rules, text, expected, {
+          anchors: [expected.replace(/^Authorization: (Bearer )?/, "")],
+          secrets: ["secret123"],
+        });
+      }
+    }
+  }
+
+  for (const text of [
+    "Authorization: Cookie: sid=secret123",
+    "Authorization: Bearer x-api-key: secret123",
+    "Authorization: access_token = secret123",
+  ]) {
+    const strictAlone = scrubLogText(text, ["auth_headers_strict"]);
+    assert.equal(strictAlone, text, "strict alone preserves owner-valid anchors");
+    assert.equal(
+      scrubLogText(text, ["auth_headers", "auth_headers_strict"]),
+      strictAlone,
+      "adding auth_headers without an owner keeps strict delegation",
+    );
+  }
+});
+
+test("standalone auth header lanes keep masking anchor-shaped values", () => {
+  for (const rules of [["auth_headers"], ["auth_headers_extended"]]) {
+    for (const [text, secret] of [
+      ["Authorization: Bearer Cookie:sid=secret123", "sid=secret123"],
+      ["Authorization: Bearer access_token:secret123", "secret123"],
+      ["Authorization: Bearer access_token=secret123", "secret123"],
+      ["Authorization: Bearer x-api-key:secret123", "secret123"],
+      ["Authorization: Bearer x-api-key=secret123", "secret123"],
+      ["Authorization: Bearer Authorization=opaque_tok", "opaque_tok"],
+    ]) {
+      assertAnchoredMask(rules, text, "Authorization: Bearer ***", { secrets: [secret] });
+    }
+  }
+  for (const [text, secret] of [
+    ["Authorization: DPoP Cookie:sid=secret123", "sid=secret123"],
+    ["Authorization: DPoP access_token:secret123", "secret123"],
+    ["Authorization: DPoP x-api-key:secret123", "secret123"],
+  ]) {
+    assertAnchoredMask(["auth_headers_extended"], text, "Authorization: DPoP ***", {
+      secrets: [secret],
+    });
+  }
+  for (const [text, secret] of [
+    ["Bearer Cookie:sid=secret123", "sid=secret123"],
+    ["Bearer access_token:secret123", "secret123"],
+    ["Bearer access_token=secret123", "secret123"],
+  ]) {
+    assertAnchoredMask(["auth_headers"], text, "Bearer ***", { secrets: [secret] });
+  }
+
+  // Adding the owning lane preserves only that lane's anchor and masks the secret.
+  for (const [rules, text, expected, anchor, secret] of [
+    [
+      ["auth_headers", "cookie_headers"],
+      "Authorization: Bearer Cookie:sid=secret123",
+      "Authorization: Bearer Cookie:***",
+      "Cookie:***",
+      "sid=secret123",
+    ],
+    [
+      ["auth_headers", "oauth_tokens"],
+      "Authorization: Bearer access_token:secret123",
+      "Authorization: Bearer access_token:***",
+      "access_token:***",
+      "secret123",
+    ],
+    [
+      ["auth_headers", "oauth_tokens"],
+      "Authorization: Bearer access_token=secret123",
+      "Authorization: Bearer access_token=***",
+      "access_token=***",
+      "secret123",
+    ],
+    [
+      ["auth_headers", "api_key_headers"],
+      "Authorization: Bearer x-api-key:secret123",
+      "Authorization: Bearer x-api-key:***",
+      "x-api-key:***",
+      "secret123",
+    ],
+    [
+      ["auth_headers", "api_key_headers"],
+      "Authorization: Bearer x-api-key=secret123",
+      "Authorization: Bearer x-api-key=***",
+      "x-api-key=***",
+      "secret123",
+    ],
+    [
+      ["auth_headers_extended", "cookie_headers"],
+      "Authorization: DPoP Cookie:sid=secret123",
+      "Authorization: DPoP Cookie:***",
+      "Cookie:***",
+      "sid=secret123",
+    ],
+    [
+      ["auth_headers_extended", "oauth_tokens"],
+      "Authorization: DPoP access_token:secret123",
+      "Authorization: DPoP access_token:***",
+      "access_token:***",
+      "secret123",
+    ],
+    [
+      ["auth_headers_extended", "api_key_headers"],
+      "Authorization: DPoP x-api-key:secret123",
+      "Authorization: DPoP x-api-key:***",
+      "x-api-key:***",
+      "secret123",
+    ],
+    [
+      ["auth_headers", "cookie_headers"],
+      "Bearer Cookie:sid=secret123",
+      "Bearer Cookie:***",
+      "Cookie:***",
+      "sid=secret123",
+    ],
+    [
+      ["auth_headers", "oauth_tokens"],
+      "Bearer access_token=secret123",
+      "Bearer access_token=***",
+      "access_token=***",
+      "secret123",
+    ],
+  ]) {
+    assertAnchoredMask(rules, text, expected, { anchors: [anchor], secrets: [secret] });
+  }
+});
+
+test("the default chain closes cookie, oauth, and mid-value PEM leaks without regressions", () => {
+  for (const [text, expected, anchors, secrets] of [
+    [
+      "Authorization: Bearer Cookie: sid=secret123",
+      "Authorization: Bearer Cookie: ***",
+      ["Cookie: ***"],
+      ["sid=secret123"],
+    ],
+    [
+      "Authorization: Bearer Set-Cookie: sid=secret123",
+      "Authorization: Bearer Set-Cookie: ***",
+      ["Set-Cookie: ***"],
+      ["sid=secret123"],
+    ],
+    [
+      "Authorization: Bearer access_token : secret123",
+      "Authorization: Bearer access_token : ***",
+      ["access_token : ***"],
+      ["secret123"],
+    ],
+    [
+      "Authorization: Bearer access_token = secret123",
+      "Authorization: Bearer access_token = ***",
+      ["access_token = ***"],
+      ["secret123"],
+    ],
+    [
+      'Authorization: "Bearer Cookie: sid=secret123"',
+      'Authorization: "Bearer Cookie: ***',
+      ["Cookie: ***"],
+      ["sid=secret123"],
+    ],
+    [
+      "Authorization: Bearer tok|Cookie: sid=secret123",
+      "Authorization: Bearer ***|Cookie: ***",
+      ["|Cookie: ***"],
+      ["tok", "sid=secret123"],
+    ],
+    [
+      "Authorization: Bearer x-api-key:secret123",
+      "Authorization: Bearer ***",
+      [],
+      ["secret123"],
+    ],
+    [
+      "Authorization: Bearer x-api-key=secret123",
+      "Authorization: Bearer ***",
+      [],
+      ["secret123"],
+    ],
+    [
+      "Authorization: Bearer Authorization=opaque_tok",
+      "Authorization: Bearer ***",
+      [],
+      ["opaque_tok"],
+    ],
+  ]) {
+    assertAnchoredMask(LOG_RULES_DEFAULT, text, expected, { anchors, secrets });
+  }
+
+  // One chain round keeps the PEM header and masks each segment; the returned
+  // fixed point removes the whole value.
+  const pem = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----";
+  assertAnchoredMask(
+    LOG_RULES_DEFAULT,
+    `Authorization: Bearer tok/${pem}`,
+    "Authorization: Bearer ***",
+    { secrets: ["tok", "BODY", "-----BEGIN PRIVATE KEY-----"] },
+  );
+});
+
+test("mid-value PEM headers and redacted prefixes stabilize in one round", () => {
+  const pem = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----";
+
+  for (const [rules, text, expected, anchors, secrets] of [
+    [
+      LOG_RULES_ALL,
+      "Authorization: Bearer tok1234567890|x-api-key: secret123",
+      "Authorization: Bearer ***|x-api-key: ***",
+      ["x-api-key: ***"],
+      ["tok1234567890", "secret123"],
+    ],
+    [
+      LOG_RULES_ALL,
+      "Authorization: Bearer Token tok1234567890|x-api-key: secret123",
+      "Authorization: Bearer ***|x-api-key: ***",
+      ["x-api-key: ***"],
+      ["tok1234567890", "secret123"],
+    ],
+    [
+      LOG_RULES_ALL,
+      "Authorization: Bearer x-api-key=secret123, secret456",
+      "Authorization: Bearer ***",
+      [],
+      ["secret123", "secret456"],
+    ],
+    [
+      LOG_RULES_ALL,
+      "Authorization: CustomScheme Bearer x-api-key=secret123, secret456",
+      "Authorization: *** x-api-key=***",
+      ["x-api-key=***"],
+      ["secret123", "secret456"],
+    ],
+    [
+      ["auth_headers_extended", "oauth_tokens"],
+      "Authorization: client_assertion = secret123",
+      "Authorization: client_assertion = ***",
+      ["client_assertion = ***"],
+      ["secret123"],
+    ],
+    [
+      LOG_RULES_ALL,
+      "Authorization: client_assertion = secret123",
+      "Authorization: client_assertion = ***",
+      ["client_assertion = ***"],
+      ["secret123"],
+    ],
+    [
+      LOG_RULES_ALL,
+      "Authorization: proxy_authorization : secret123",
+      "Authorization: proxy_authorization : ***",
+      ["proxy_authorization : ***"],
+      ["secret123"],
+    ],
+    [
+      ["auth_headers_extended", "auth_headers_strict"],
+      "Authorization: proxy_authorization : secret123",
+      "Authorization: proxy_authorization : ***",
+      ["proxy_authorization : ***"],
+      ["secret123"],
+    ],
+    [
+      LOG_RULES_ALL,
+      `Authorization: tok1234567890/${pem}`,
+      "Authorization: ***",
+      [],
+      ["tok1234567890", "BODY"],
+    ],
+    [
+      ["auth_headers_extended"],
+      `Authorization: abcdefghijklmnop1234/${pem}`,
+      `Authorization: ***/${pem}`,
+      ["-----BEGIN PRIVATE KEY-----"],
+      ["abcdefghijklmnop1234"],
+    ],
+    [
+      ["auth_headers_extended", "secret_tokens"],
+      `Authorization: tok1234567890/${pem}`,
+      "Authorization: tok1234567890/***",
+      ["tok1234567890"],
+      ["BODY", "-----BEGIN PRIVATE KEY-----"],
+    ],
+    [
+      ["auth_headers"],
+      `Authorization: Bearer tok1234567890/${pem}`,
+      `Authorization: Bearer ***/${pem}`,
+      ["-----BEGIN PRIVATE KEY-----"],
+      ["tok1234567890"],
+    ],
+    [
+      ["auth_headers_extended"],
+      `Authorization: Bearer tok1234567890/${pem}`,
+      `Authorization: Bearer ***/${pem}`,
+      ["-----BEGIN PRIVATE KEY-----"],
+      ["tok1234567890"],
+    ],
+    [
+      ["auth_headers", "secret_tokens"],
+      `Authorization: Bearer tok1234567890/${pem}`,
+      "Authorization: Bearer ***",
+      [],
+      ["tok1234567890", "BODY"],
+    ],
+    [
+      ["auth_headers_extended"],
+      `Authorization: Bearer tok/${pem}`,
+      `Authorization: Bearer ***/${pem}`,
+      ["-----BEGIN PRIVATE KEY-----"],
+      ["tok/"],
+    ],
+    [
+      ["bare_bearer"],
+      `Bearer abcdef123456/${pem}`,
+      `Bearer ***/${pem}`,
+      ["-----BEGIN PRIVATE KEY-----"],
+      ["abcdef123456"],
+    ],
+    [
+      ["bare_bearer_strict"],
+      `Bearer abcdef123456/${pem}`,
+      `Bearer ***/${pem}`,
+      ["-----BEGIN PRIVATE KEY-----"],
+      ["abcdef123456"],
+    ],
+    [
+      ["bare_bearer", "secret_tokens"],
+      `Bearer abcdef123456/${pem}`,
+      "Bearer ***/***",
+      [],
+      ["abcdef123456", "BODY"],
+    ],
+    [
+      ["bare_bearer_strict", "secret_tokens"],
+      `Bearer abcdef123456/${pem}`,
+      "Bearer ***/***",
+      [],
+      ["abcdef123456", "BODY"],
+    ],
+    [
+      LOG_RULES_ALL,
+      `Bearer abcdef123456/${pem}`,
+      "Bearer ***/***",
+      [],
+      ["abcdef123456", "BODY"],
+    ],
+    [
+      ["bare_bearer"],
+      `Bearer abcdef123456==/${pem}`,
+      `Bearer ***/${pem}`,
+      ["-----BEGIN PRIVATE KEY-----"],
+      ["abcdef123456=="],
+    ],
+    [
+      ["bare_bearer_strict"],
+      `Bearer abcdef123456==/${pem}`,
+      `Bearer ***/${pem}`,
+      ["-----BEGIN PRIVATE KEY-----"],
+      ["abcdef123456=="],
+    ],
+    [
+      ["bare_bearer", "secret_tokens"],
+      `Bearer abcdef123456==/${pem}`,
+      "Bearer ***/***",
+      [],
+      ["abcdef123456==", "BODY"],
+    ],
+    [
+      ["bare_bearer_strict", "secret_tokens"],
+      `Bearer abcdef123456==/${pem}`,
+      "Bearer ***/***",
+      [],
+      ["abcdef123456==", "BODY"],
+    ],
+    [
+      LOG_RULES_ALL,
+      `Bearer abcdef123456==/${pem}`,
+      "Bearer ***/***",
+      [],
+      ["abcdef123456==", "BODY"],
+    ],
+    [
+      ["bare_bearer", "secret_tokens"],
+      `Bearer abc/${pem}`,
+      "Bearer abc/***",
+      [],
+      ["BODY", "-----BEGIN PRIVATE KEY-----"],
+    ],
+  ]) {
+    assertAnchoredMask(rules, text, expected, { anchors, secrets });
+  }
+
+  for (const [rules, text, expected, anchor, secret] of [
+    [
+      LOG_RULES_ALL,
+      "Authorization: Bearer ***Cookie: sid=secret123",
+      "Authorization: Bearer ***Cookie: ***",
+      "***Cookie: ***",
+      "sid=secret123",
+    ],
+    [
+      LOG_RULES_DEFAULT,
+      "Authorization: Bearer ***Cookie: sid=secret123",
+      "Authorization: Bearer ***Cookie: ***",
+      "***Cookie: ***",
+      "sid=secret123",
+    ],
+    [
+      LOG_RULES_ALL,
+      "**Cookie: sid=secret123",
+      "**Cookie: ***",
+      "**Cookie: ***",
+      "sid=secret123",
+    ],
+    [
+      LOG_RULES_ALL,
+      "****Cookie: sid=secret123",
+      "****Cookie: ***",
+      "****Cookie: ***",
+      "sid=secret123",
+    ],
+    [
+      LOG_RULES_ALL,
+      "***x-api-key: secret123",
+      "***x-api-key: ***",
+      "***x-api-key: ***",
+      "secret123",
+    ],
+  ]) {
+    const out = assertAnchoredMask(rules, text, expected, {
+      anchors: [anchor],
+      secrets: [secret],
+    });
+    assert.doesNotMatch(out, /\*{5,}/, `star run grew in ${JSON.stringify(out)}`);
+  }
+});
+
+test("the legacy auth complement covers hyphen, Unicode, bare lanes, and outer closers", () => {
+  for (const [text, expected, anchor, secrets] of [
+    ["X-Authorization: Bearer abc", "X-Authorization: Bearer ***", "X-Authorization: Bearer", ["abc"]],
+    [
+      "X-Authorization: Bearer x-api-key: secret123",
+      "X-Authorization: Bearer x-api-key: ***",
+      "x-api-key: ***",
+      ["secret123"],
+    ],
+    ["Authorİzation: Bearer abc", "Authorİzation: Bearer ***", "Authorİzation: Bearer", ["abc"]],
+    ["Authorızation: Bearer abc", "Authorızation: Bearer ***", "Authorızation: Bearer", ["abc"]],
+    [
+      "proxy_authorızation: Bearer abc",
+      "proxy_authorızation: Bearer ***",
+      "proxy_authorızation: Bearer",
+      ["abc"],
+    ],
+    [
+      "Proxy-Authorization: Bearer x-api-key: secret123",
+      "Proxy-Authorization: Bearer x-api-key: ***",
+      "x-api-key: ***",
+      ["secret123"],
+    ],
+    [
+      "X-Authorization: Bearer abc|Authorization: Bearer opaque_tok",
+      "X-Authorization: Bearer ***|Authorization: Bearer ***",
+      "Authorization: Bearer ***",
+      ["abc", "opaque_tok"],
+    ],
+    [
+      "Bearer abcdefghijklmnop1|Authorization: Bearer opaque_tok",
+      "Bearer ***|Authorization: Bearer ***",
+      "Authorization: Bearer ***",
+      ["abcdefghijklmnop1", "opaque_tok"],
+    ],
+    [
+      "Bearer abcdefghijklmnop1|X-Authorization: Bearer opaque_tok",
+      "Bearer ***|X-Authorization: Bearer ***",
+      "X-Authorization: Bearer ***",
+      ["abcdefghijklmnop1", "opaque_tok"],
+    ],
+    [
+      "Bearer abcdefghijklmnop1|Authorİzation: Bearer opaque_tok",
+      "Bearer ***|Authorİzation: Bearer ***",
+      "Authorİzation: Bearer ***",
+      ["abcdefghijklmnop1", "opaque_tok"],
+    ],
+    [
+      "Authorization: Bearer *** Bearer 1234567890",
+      "Authorization: Bearer *** Bearer ***",
+      "Authorization: Bearer *** Bearer ***",
+      ["1234567890"],
+    ],
+    [
+      "Authorization: Bearer *** Token a123456789012345",
+      "Authorization: Bearer *** Token ***",
+      "Authorization: Bearer *** Token ***",
+      ["a123456789012345"],
+    ],
+    [
+      "bearer foo-bearer ab1234",
+      "bearer *** ***",
+      "bearer",
+      ["foo-bearer", "ab1234"],
+    ],
+    [
+      "(Authorization: Bearer abcdef123456)",
+      "(Authorization: Bearer ***)",
+      "(Authorization: Bearer ***)",
+      ["abcdef123456"],
+    ],
+    [
+      "(Authorization: Bearer abcdef1234567890)",
+      "(Authorization: Bearer ***)",
+      "(Authorization: Bearer ***)",
+      ["abcdef1234567890"],
+    ],
+    [
+      "Bearer abcdef1234567890éAuthorization: Bearer opaque_tok",
+      "Bearer ***éAuthorization: Bearer ***",
+      "éAuthorization: Bearer ***",
+      ["abcdef1234567890", "opaque_tok"],
+    ],
+    [
+      "X-Authorization: Bearer abcdef1234567890éAuthorization: Bearer opaque_tok",
+      "X-Authorization: Bearer ***éAuthorization: Bearer ***",
+      "éAuthorization: Bearer ***",
+      ["abcdef1234567890", "opaque_tok"],
+    ],
+    [
+      "Bearer abc1éAuthorization: Bearer opaque_tok",
+      "Bearer abc1éAuthorization: Bearer ***",
+      "Authorization: Bearer ***",
+      ["opaque_tok"],
+    ],
+    [
+      "Authorization: opaqueéCookie: sid=secret123",
+      "Authorization: ***éCookie: ***",
+      "éCookie: ***",
+      ["sid=secret123"],
+    ],
+  ]) {
+    assertAnchoredMask(LOG_RULES_ALL, text, expected, {
+      anchors: [anchor],
+      secrets,
+    });
+  }
+
+  for (const rules of ["all", LOG_RULES_ALL]) {
+    assertAnchoredMask(
+      rules,
+      "(Authorization: Bearer abcdef123456)",
+      "(Authorization: Bearer ***)",
+      { anchors: ["(Authorization: Bearer ***)"], secrets: ["abcdef123456"] },
+    );
+  }
+
+  for (const header of [
+    "X-Authorization",
+    "X-Forwarded-Authorization",
+    "Authorİzation",
+    "Authorızation",
+    "proxy_authorızation",
+  ]) {
+    const text = `Bearer abcdefghijklmnop1|${header}: Bearer opaque_tok`;
+    const expected = `Bearer ***|${header}: Bearer ***`;
+    assertAnchoredMask(["auth_headers", "auth_headers_strict"], text, expected, {
+      anchors: [`${header}: Bearer ***`],
+      secrets: ["abcdefghijklmnop1", "opaque_tok"],
+    });
   }
 });
 

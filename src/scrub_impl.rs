@@ -169,17 +169,27 @@
 //!   value is one field of a flattened `key=value` dump and stops at `&`;
 //!   quoted values keep an interior `&`, and the `:` frame runs to the end of
 //!   the line. Runs BEFORE
-//!   `jwt_tokens`, so `Authorization: Bearer <jwt>` keeps its frame.
+//!   `jwt_tokens`, so `Authorization: Bearer <jwt>` keeps its frame. Every
+//!   non-strict auth and bare-scheme scanner preserves active owner anchors and
+//!   valid PEM private-key headers by clamping a bare value at the first
+//!   anchor-introducing separator, so a composed pass never overwrites the
+//!   anchor and strands its trailing credential. An already-redacted `***`
+//!   glued to an anchor stays a one-round fixed point.
 //! * `bare_bearer` (opt-in): a token-shaped bare `Bearer` credential span
 //!   masks to `Bearer ***`, covering the short and digit-free credentials
 //!   `auth_headers`' conservative bare-scheme guard deliberately spares
-//!   (`Bearer status-secret`, `Bearer ab1234`). That guard is byte-for-byte
-//!   pinned and this rule is never a parameter of it: the wider shape is a
-//!   separate named rule, and when both `auth_headers` and `bare_bearer` are
+//!   (`Bearer status-secret`, `Bearer ab1234`). Standalone `auth_headers`
+//!   keeps its existing non-PEM masking contract, and this wider shape is a
+//!   separate named rule: when both `auth_headers` and `bare_bearer` are
 //!   selected both grammars scan the input and overlapping value spans are
 //!   unioned before splicing (keeping `auth_headers`' wider span on shared
 //!   matches while ensuring a framed header value never hides a following
-//!   bare-Bearer credential). The exact matching contract: the protocol
+//!   bare-Bearer credential). `bare_bearer` and `bare_bearer_strict` remain
+//!   independent lanes and both apply when selected together. A mid-token
+//!   valid PEM private-key header clamps the token before its separator and
+//!   the truncated prefix is revalidated through the shape guard, so
+//!   `Bearer <token>/-----BEGIN PRIVATE KEY-----` masks only `<token>`. The
+//!   exact matching contract: the protocol
 //!   rules' `[A-Za-z0-9_]` left boundary; an ASCII case-insensitive `Bearer`
 //!   scheme only (never `Token`/`Basic`); a horizontal-whitespace separator
 //!   only; and a value run of RFC 6750 §2.1 `b64token` bytes
@@ -267,14 +277,22 @@
 //!   bytes carrying an ASCII letter and a
 //!   credential tell. The quoted whole-value rule spares multi-word prose,
 //!   and the tells spare two-word PascalCase enum names
-//!   (`PermissionDenied`, `InvalidSignature`). The
-//!   lane shares the auth-header slot with `auth_headers` and
-//!   `bare_bearer` (independent scans, overlap union, one splice), and an
-//!   already-masked `***` value is left alone so the pass is a one-round
-//!   value fixed point. A bare `=`-delimited value stops at `&`, except
-//!   inside a quoted auth-param, so the next flattened field survives.
+//!   (`PermissionDenied`, `InvalidSignature`). Active owner anchors are
+//!   preserved in the single-token and opaque bare arms, and a valid
+//!   mid-value PEM private-key header clamps the candidate unconditionally.
+//!   When `auth_headers_strict` is selected it completely subsumes this lane;
+//!   otherwise the lane shares the auth-header slot with `auth_headers` and
+//!   the independent `bare_bearer`/`bare_bearer_strict` lanes (overlap union,
+//!   one splice), and an already-masked `***` value is left alone so the pass
+//!   is a one-round value fixed point. A bare
+//!   `=`-delimited value stops at `&`, except inside a quoted auth-param, so
+//!   the next flattened field survives.
 //! * `auth_headers_strict` (opt-in): the same names, framings, and
-//!   delimiter scan, with the scheme table as the only exemption. A value
+//!   delimiter scan, with the scheme table as the only exemption. It completely
+//!   subsumes `auth_headers_extended`, and when `auth_headers` is also selected
+//!   it pairs with an O(N) legacy complement outside strict-owned header frames
+//!   that still masks hyphen-prefixed `*Authorization:`, Unicode-folded header
+//!   names, and standalone `Bearer`/`Token`/`Basic` credentials. A value
 //!   whose first word is in [`AUTH_HEADER_SCHEMES`] keeps its scheme prefix,
 //!   reuses `auth_headers_extended`'s quoted-frame and `#auth-param` spans,
 //!   and resolves a bare non-parameter credential at the RFC 9110
@@ -343,14 +361,33 @@
 //!   Payloads that fail the owning lane's grammar (such as
 //!   `Authorization: Cookie: plainsecretvalue`,
 //!   `Authorization: -----BEGIN secret123`, and
-//!   `Authorization: access_token=, secret123`) fail closed to `***`. Because
-//!   each lane scans independently (required for `CompiledRedactor`), running
-//!   `auth_headers_strict`, `api_key_headers`, `auth_headers`,
-//!   `auth_headers_extended`, `bare_bearer`, or `bare_bearer_strict` without the
-//!   corresponding companion lane leaves owner-valid nested anchors verbatim;
-//!   callers needing end-to-end coverage across nested anchors must compose
-//!   the companion lanes (`cookie_headers`, `api_key_headers`, `oauth_tokens`,
-//!   `secret_tokens`/`pem_key_truncated`) or use `RuleSet::ALL`. A quoted
+//!   `Authorization: access_token=, secret123`) fail closed to `***`. Running
+//!   `auth_headers_strict` without a companion owning lane leaves owner-valid
+//!   nested anchors verbatim; callers needing end-to-end coverage across nested
+//!   anchors can compose the companion lanes (`cookie_headers`,
+//!   `api_key_headers`, `oauth_tokens`, `secret_tokens`/`pem_key_truncated`) or
+//!   use `RuleSet::ALL`. When an owning lane is active, whether from the
+//!   selected rule set or from another builtin compiled into the same
+//!   `CompiledRedactor`, the non-strict auth scanners preserve that owner's
+//!   valid anchors so the owning lane masks the following secret, and valid
+//!   mid-value PEM private-key headers are preserved unconditionally across the
+//!   auth and bare-Bearer lanes. A pre-existing `***` immediately before a
+//!   preserved anchor keeps its exact width in one round. Under
+//!   `LOG_RULES_DEFAULT` the default tuple includes `auth_headers`,
+//!   `cookie_headers`, `oauth_tokens`, and `secret_tokens`, so
+//!   `Authorization: Bearer Cookie: sid=secret123` becomes
+//!   `Authorization: Bearer Cookie: ***` and
+//!   `Authorization: Bearer access_token : secret123` becomes
+//!   `Authorization: Bearer access_token : ***`, while
+//!   `Authorization: Bearer x-api-key:secret123` and
+//!   `Authorization: Bearer x-api-key=secret123` remain
+//!   `Authorization: Bearer ***` because `api_key_headers` is opt-in. A
+//!   `CompiledRedactor` folds every compiled builtin's owned anchors at compile
+//!   time and threads that union into each builtin scan, so separately composed
+//!   same-stage or multi-stage builtins preserve each other's anchors while each
+//!   rule keeps its own name, label, stage, allowlist, priority, and
+//!   replacement; standalone compiled auth builtins keep the standalone
+//!   non-regression. A quoted
 //!   frame masks whole to its closer and fails closed to the line end when
 //!   unclosed (exempting only valid PEM private-key headers so multi-line key
 //!   bodies stay with `secret_tokens`/`pem_key_truncated`); an empty or
@@ -374,8 +411,8 @@
 //!   `Bearer abcdefghijklmnop` while sparing `Bearer ------` and
 //!   `Bearer ......`. A second `Bearer` is the inner token's scheme, so
 //!   `Bearer Bearer 1234567890` becomes `Bearer Bearer ***` (the rejected
-//!   outer candidate is non-consuming). `log:bare_bearer` alone is
-//!   byte-for-byte unchanged. Strictly O(N). The disclosed tradeoff: any
+//!   outer candidate is non-consuming). `log:bare_bearer` alone keeps its
+//!   existing non-PEM behavior. Strictly O(N). The disclosed tradeoff: any
 //!   plain word of six or more bytes after `Bearer` or `bearer` is masked as
 //!   a credential, so English prose such as `Bearer credentials missing`
 //!   becomes `Bearer *** missing` and `bearer authentication required`
@@ -566,10 +603,11 @@
 //! `uri_userinfo_full`; `uri_userinfo` and `uri_userinfo_passwordless` fused
 //! into one stage when both are selected), then `pg_detail_lines` (real
 //! pass, then escaped
-//! pass), then the protocol rules — `auth_headers` (combined with the opt-in
-//! `bare_bearer`, `bare_bearer_strict`, `auth_headers_extended`, and
-//! `auth_headers_strict` scans by overlap union when
-//! selected), `cookie_headers`, `api_key_headers` (its own pass),
+//! pass), then the protocol rules: the auth-header family, where
+//! `auth_headers_strict` subsumes `auth_headers_extended` and pairs with
+//! `auth_headers`' legacy complement outside strict-owned frames while
+//! `bare_bearer` and `bare_bearer_strict` stay independent overlap-union lanes
+//! then `cookie_headers`, `api_key_headers` (its own pass),
 //! `oauth_tokens`, `jwt_tokens`, `presigned_url_sigs` — then the conninfo
 //! credential pass (its anchor
 //! grammars and key sets under their four names), then the unified secret
@@ -1263,7 +1301,43 @@ impl RuleSet {
     /// the chain masks userinfo first, then deletes the whole remainder and
     /// answers `https://***`.
     pub(crate) fn spans(self, text: &str) -> Vec<(usize, usize)> {
-        self.spans_with_allowlist(text, None)
+        self.spans_with_allowlist(text, None, PreservedAnchors::default(), false)
+            .spans
+    }
+
+    /// Whether this selection owns the legacy or extended auth-header lane
+    /// without owning `auth_headers_strict`, so a same-stage strict builtin
+    /// must subsume it (and fall back to it when the strict candidate is
+    /// exempt).
+    pub(crate) fn is_strict_auth_companion(self) -> bool {
+        !self.auth_headers_strict() && (self.auth_headers() || self.auth_headers_extended())
+    }
+
+    /// The owner-valid anchor families whose owning lane is active in this
+    /// selection, so non-strict auth scanners preserve those anchors instead
+    /// of overwriting them and stranding the trailing credential.
+    pub(crate) fn owned_anchors(self) -> PreservedAnchors {
+        PreservedAnchors {
+            cookie: self.cookie_headers(),
+            oauth: self.oauth_tokens(),
+            api_key: self.api_key_headers(),
+            auth_strict: self.auth_headers_strict(),
+            auth_legacy: false,
+        }
+    }
+
+    /// Anchor frames whose active lanes own a header/key spelling. The folded
+    /// scan restores deleted source boundaries before these frames so a
+    /// separator fold-deleted between a value and a header cannot glue the
+    /// name to the preceding value. Auth headers include the basic and
+    /// extended lanes' canonical frames even though only strict auth advertises
+    /// them as cross-lane preserved anchors.
+    pub(crate) fn folded_scan_anchors(self) -> PreservedAnchors {
+        let mut anchors = self.owned_anchors();
+        if self.auth_headers() || self.auth_headers_extended() || self.auth_headers_strict() {
+            anchors.auth_strict = true;
+        }
+        anchors
     }
 
     /// Resolve this rule selection into the single fused lane plan shared by
@@ -1298,15 +1372,27 @@ impl RuleSet {
         if self.pem_key_truncated() {
             secret_rules |= crate::secret_impl::SecretRules::PEM_KEY_TRUNCATED;
         }
+        let headers = if self.auth_headers_strict() {
+            AuthHeaderLane::Strict {
+                with_legacy_complement: self.auth_headers(),
+            }
+        } else if self.auth_headers_extended() {
+            AuthHeaderLane::Extended {
+                with_auth_headers: self.auth_headers(),
+            }
+        } else if self.auth_headers() {
+            AuthHeaderLane::Basic
+        } else {
+            AuthHeaderLane::None
+        };
         FusedLanes {
             userinfo,
             pg_detail_lines: self.pg_detail_lines(),
             auth: AuthLanes {
-                auth_headers: self.auth_headers(),
-                auth_headers_extended: self.auth_headers_extended(),
-                auth_headers_strict: self.auth_headers_strict(),
+                headers,
                 bare_bearer: self.bare_bearer(),
                 bare_bearer_strict: self.bare_bearer_strict(),
+                anchors: self.owned_anchors(),
             },
             cookie_headers: self.cookie_headers(),
             api_key_headers: self.api_key_headers(),
@@ -1327,12 +1413,20 @@ impl RuleSet {
     /// an exact whole-list exemption and every atomic span stay whole.
     ///
     /// The exemption predicate is the only reason a lane records bare spans at
-    /// all, so `None` allocates nothing for them.
+    /// all, so `None` allocates nothing for them. `extra_anchors` carries the
+    /// anchor owners other compiled builtins contribute to the same redactor;
+    /// it is ORed with this selection's own owners before the auth lanes run.
+    /// `strict_companion` marks a legacy/extended companion in a stage with a
+    /// strict auth builtin, so it scans only outside the strict frames plus
+    /// fallback spans inside them for the redactor to subsume only when a
+    /// strict survivor remains after that rule's own filters.
     pub(crate) fn spans_with_allowlist(
         self,
         text: &str,
         mut allow: Option<&mut dyn FnMut(usize, usize) -> AllowMatch>,
-    ) -> Vec<(usize, usize)> {
+        extra_anchors: PreservedAnchors,
+        strict_companion: bool,
+    ) -> RuleSpans {
         let FusedLanes {
             userinfo,
             pg_detail_lines,
@@ -1396,26 +1490,36 @@ impl RuleSet {
             lanes.push(drop_detail_lines_edits(text));
             lanes.push(drop_detail_escaped_edits(text));
         }
-        if auth.auth_headers {
-            lanes.push(mask_auth_headers_edits(text));
+        let auth_scan =
+            scan_auth_lanes(text, auth, extra_anchors, strict_companion, allow.is_some());
+        let mut strict_auth_lanes = Vec::new();
+        if let Some(index) = auth_scan.strict_list
+            && !auth_scan.lists[index].is_empty()
+        {
+            strict_auth_lanes.push(auth_scan.lists[index].clone());
         }
-        if auth.bare_bearer {
-            lanes.push(mask_bare_bearer_edits(text));
+        if let Some(bare_lists) = &auth_scan.strict_bare_lists
+            && let Some(allow_fn) = allow.as_deref_mut()
+        {
+            let split = list_exempt_element_spans(text, bare_lists, allow_fn);
+            if !split.is_empty() {
+                strict_auth_lanes.push(split.clone());
+            }
+            lanes.push(split);
         }
-        if auth.bare_bearer_strict {
-            lanes.push(mask_bare_bearer_strict_edits(text));
-        }
-        if auth.auth_headers_extended {
-            lanes.push(mask_auth_headers_extended_edits(text));
-        }
-        if auth.auth_headers_strict {
-            if let Some(allow_fn) = allow.as_deref_mut() {
-                let mut bare_lists = BareListSpans::default();
-                let spans = mask_auth_headers_strict_edits_with_bare_lists(text, &mut bare_lists);
-                lanes.push(list_exempt_element_spans(text, &bare_lists, allow_fn));
-                lanes.push(spans);
-            } else {
-                lanes.push(mask_auth_headers_strict_edits(text));
+        // Provenance uses the same linear k-way merge and span order as the
+        // emitted lanes, so candidate classification needs no sorting or
+        // per-candidate lookup.
+        let strict_auth_spans = merge_lane_spans(strict_auth_lanes);
+        let companion_lists = &auth_scan.lists[..auth_scan.companion_list_count];
+        let auth_companion_spans = if companion_lists.iter().all(Vec::is_empty) {
+            Vec::new()
+        } else {
+            merge_lane_spans(companion_lists.to_vec())
+        };
+        for list in auth_scan.lists.into_iter().take(auth_scan.count) {
+            if !list.is_empty() {
+                lanes.push(list);
             }
         }
         if cookie_headers {
@@ -1460,8 +1564,23 @@ impl RuleSet {
                 lanes.push(secret_spans(text, secret_rules));
             }
         }
-        merge_lane_spans(lanes)
+        RuleSpans {
+            spans: merge_lane_spans(lanes),
+            strict_auth: strict_auth_spans,
+            auth_companion: auth_companion_spans,
+        }
     }
+}
+
+/// One fused selection's spans plus strict and basic/extended auth provenance.
+/// The redactor uses those subsets to subsume companion candidates only after
+/// each rule's own exemptions have run.
+pub(crate) struct RuleSpans {
+    pub(crate) spans: Vec<(usize, usize)>,
+    pub(crate) strict_auth: Vec<(usize, usize)>,
+    /// Basic/extended auth spans that a same-stage strict survivor may
+    /// subsume. Other lanes in the same builtin are deliberately excluded.
+    pub(crate) auth_companion: Vec<(usize, usize)>,
 }
 
 /// How an enclosing rule's allowlist judged one candidate span.
@@ -1528,29 +1647,104 @@ struct FusedLanes {
     secret_rules: crate::secret_impl::SecretRules,
 }
 
-/// The auth-header family's five lanes. Each scans the input independently
-/// and the chain unions their value spans before the single splice, so a
-/// selection naming several cannot mask twice or disagree about the same
-/// header.
+/// Owner-valid anchor families whose owning lane is active in the current
+/// `RuleSet` or `CompiledRedactor`, so non-strict auth scanners preserve those
+/// anchors instead of overwriting them and stranding the trailing credential.
+///
+/// Valid PEM private-key headers (`-----BEGIN PRIVATE KEY-----` /
+/// `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`) are preserved unconditionally
+/// (matching the existing value-start PEM guard) because the constant PEM
+/// header label is never credential material.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PreservedAnchors {
+    pub(crate) cookie: bool,
+    pub(crate) oauth: bool,
+    pub(crate) api_key: bool,
+    pub(crate) auth_strict: bool,
+    /// Legacy `auth_headers` header forms: hyphen-prefixed `*Authorization:`
+    /// suffixes and CPython-IGNORECASE Unicode-folded header names. The
+    /// strict lanes keep their canonical anchor table only; the strict
+    /// complement enables this so its legacy scan preserves those frames
+    /// instead of clobbering the name.
+    pub(crate) auth_legacy: bool,
+}
+
+impl PreservedAnchors {
+    pub(crate) const ALL: Self = Self {
+        cookie: true,
+        oauth: true,
+        api_key: true,
+        auth_strict: true,
+        auth_legacy: false,
+    };
+
+    pub(crate) fn any(self) -> bool {
+        self.cookie || self.oauth || self.api_key || self.auth_strict || self.auth_legacy
+    }
+}
+
+impl std::ops::BitOrAssign for PreservedAnchors {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.cookie |= rhs.cookie;
+        self.oauth |= rhs.oauth;
+        self.api_key |= rhs.api_key;
+        self.auth_strict |= rhs.auth_strict;
+        self.auth_legacy |= rhs.auth_legacy;
+    }
+}
+
+impl std::ops::BitOr for PreservedAnchors {
+    type Output = Self;
+
+    fn bitor(mut self, rhs: Self) -> Self {
+        self |= rhs;
+        self
+    }
+}
+
+/// How the auth-header family resolves its header lanes: `auth_headers_strict`
+/// completely subsumes `auth_headers_extended`, while `auth_headers` pairs with
+/// it as a legacy complement outside strict-owned header frames. `bare_bearer`
+/// and `bare_bearer_strict` remain independent lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthHeaderLane {
+    None,
+    /// `auth_headers` only.
+    Basic,
+    /// `auth_headers_extended`, optionally paired with `auth_headers`.
+    Extended {
+        with_auth_headers: bool,
+    },
+    /// `auth_headers_strict` (completely subsumes `auth_headers_extended`),
+    /// optionally paired with `auth_headers`' strict-complement scan for
+    /// standalone `Bearer`/`Token`/`Basic`, hyphen-prefixed `*Authorization:`
+    /// (`X-Authorization:`), and Unicode-folded header names (`Authorİzation:`)
+    /// outside strict-owned header frames.
+    Strict {
+        with_legacy_complement: bool,
+    },
+}
+
+/// The resolved auth-header lanes plus the active owners whose anchors every
+/// non-strict scanner preserves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AuthLanes {
-    auth_headers: bool,
-    auth_headers_extended: bool,
-    auth_headers_strict: bool,
+    headers: AuthHeaderLane,
     bare_bearer: bool,
     bare_bearer_strict: bool,
+    anchors: PreservedAnchors,
 }
 
 impl AuthLanes {
     /// Whether the family runs at all this round.
     fn any(self) -> bool {
-        self.auth_headers
-            || self.auth_headers_extended
-            || self.auth_headers_strict
-            || self.bare_bearer
-            || self.bare_bearer_strict
+        self.headers != AuthHeaderLane::None || self.bare_bearer || self.bare_bearer_strict
     }
 }
+
+/// The most span lists the auth family can contribute: strict values, legacy
+/// complement, `bare_bearer`, and `bare_bearer_strict`.
+const AUTH_LANE_CAPACITY: usize = 4;
 
 /// The `LOG_RULES_DEFAULT` tuple: the eleven high-precision rules, in
 /// canonical pass order (the extended query key set rides in the single
@@ -2697,6 +2891,7 @@ fn header_scheme_value(
     names: &[&str],
     delimiters: &[u8],
     boundary: HeaderBoundary,
+    anchors: PreservedAnchors,
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let name_end = names
@@ -2727,6 +2922,7 @@ fn header_scheme_value(
         return None;
     }
     let (start, end) = value_end(text, val_start, is_auth_value_byte)?;
+    let end = anchor_prefix_end(text, start, end, anchors)?;
     // A bare `=`-delimited credential is one field of a flattened `key=value`
     // dump, where `&` opens the next field; a quoted value keeps an interior
     // `&`, and the header's own `:` frame runs to the end of the line.
@@ -2748,13 +2944,14 @@ fn header_scheme_value(
 ///   `Authorization` behind `=`, each behind [`header_left_boundary_ok`] so a
 ///   name that is the tail of a longer one is never a frame. The historical
 ///   colon arm above remains the only `Authorization:` spelling.
-fn auth_header_value(text: &str, pos: usize) -> Option<(usize, usize)> {
+fn auth_header_value(text: &str, pos: usize, anchors: PreservedAnchors) -> Option<(usize, usize)> {
     header_scheme_value(
         text,
         pos,
         &["authorization"],
         b":",
         HeaderBoundary::WordByte,
+        anchors,
     )
     .or_else(|| {
         header_scheme_value(
@@ -2763,6 +2960,7 @@ fn auth_header_value(text: &str, pos: usize) -> Option<(usize, usize)> {
             &["proxy_authorization"],
             b":",
             HeaderBoundary::HeaderName,
+            anchors,
         )
     })
     .or_else(|| {
@@ -2772,6 +2970,7 @@ fn auth_header_value(text: &str, pos: usize) -> Option<(usize, usize)> {
             &AUTH_HEADER_NAMES,
             b"=",
             HeaderBoundary::HeaderName,
+            anchors,
         )
     })
 }
@@ -2781,7 +2980,7 @@ fn auth_header_value(text: &str, pos: usize) -> Option<(usize, usize)> {
 /// frame nothing distinguishes a credential from the prose word after a
 /// scheme ("bearer of bad news"), so the value must be at least
 /// [`BARE_AUTH_MIN_VALUE_BYTES`] long AND carry an ASCII digit.
-fn bare_scheme_value(text: &str, pos: usize) -> Option<(usize, usize)> {
+fn bare_scheme_value(text: &str, pos: usize, anchors: PreservedAnchors) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     if pos > 0 && is_ascii_word_byte(bytes[pos - 1]) {
         return None;
@@ -2793,6 +2992,7 @@ fn bare_scheme_value(text: &str, pos: usize) -> Option<(usize, usize)> {
         return None;
     }
     let (start, end) = value_end(text, skip_hspace(bytes, i), is_auth_value_byte)?;
+    let end = anchor_prefix_end(text, start, end, anchors)?;
     let guarded = end - start >= BARE_AUTH_MIN_VALUE_BYTES
         && bytes[start..end].iter().any(u8::is_ascii_digit);
     guarded.then_some((start, end))
@@ -2826,11 +3026,11 @@ fn value_spans(
 /// replaced, so `Authorization: Bearer <jwt>` becomes
 /// `Authorization: Bearer ***` (which is also why this rule must run
 /// BEFORE `jwt_tokens`).
-fn mask_auth_headers_edits(text: &str) -> Vec<(usize, usize)> {
+fn mask_auth_headers_edits(text: &str, anchors: PreservedAnchors) -> Vec<(usize, usize)> {
     except_correlation_tokens(
         text,
         value_spans(text, |pos| {
-            auth_header_value(text, pos).or_else(|| bare_scheme_value(text, pos))
+            auth_header_value(text, pos, anchors).or_else(|| bare_scheme_value(text, pos, anchors))
         }),
     )
 }
@@ -3086,7 +3286,17 @@ fn bare_bearer_shaped_value(
         return None;
     }
     let mut end = start;
+    let mut mid_token_pem_end: Option<usize> = None;
     while bytes.get(end).is_some_and(|b| is_b64token_byte(*b)) {
+        if mid_token_pem_end.is_none()
+            && bytes[end] == b'-'
+            && end > start
+            && !is_ascii_word_byte(bytes[end - 1])
+            && bytes[end - 1] != b'-'
+            && is_pem_private_key_header_at(bytes, end)
+        {
+            mid_token_pem_end = Some(end - 1);
+        }
         end += 1;
     }
     if end == start {
@@ -3097,6 +3307,14 @@ fn bare_bearer_shaped_value(
         end += 1;
     }
     let pad_len = end - pad_start;
+    // Padding ends the unpadded b64token walk before a PEM separator. Recognize
+    // that separator here as well, then validate the clamped credential below.
+    if mid_token_pem_end.is_none()
+        && matches!(bytes.get(end), Some(b'.' | b'~' | b'+' | b'/'))
+        && is_pem_private_key_header_at(bytes, end + 1)
+    {
+        mid_token_pem_end = Some(end);
+    }
     // The right boundary: a quote starting here is a candidate frame, checked
     // by the guards below; a direct `:` is a phrase terminator only when it
     // really closes the phrase and the run is not itself a `key:` anchor;
@@ -3107,7 +3325,11 @@ fn bare_bearer_shaped_value(
     let colon_ends_phrase = bytes.get(end) == Some(&b':')
         && is_bare_bearer_colon_terminator(text, end)
         && (pad_len > 0 || !is_bare_bearer_reserved_colon_key(&bytes[start..pad_start]));
-    if quote_at_end.is_none() && !colon_ends_phrase && !is_bare_bearer_right_boundary(text, end) {
+    if mid_token_pem_end.is_none()
+        && quote_at_end.is_none()
+        && !colon_ends_phrase
+        && !is_bare_bearer_right_boundary(text, end)
+    {
         return None;
     }
     // Guard 1: a spaced or quoted `=`/`:` after the run is a key/header frame
@@ -3177,9 +3399,15 @@ fn bare_bearer_shaped_value(
             }
         }
     }
+    let token_end = mid_token_pem_end.unwrap_or(end);
     shape
-        .admits(&bytes[start..end], bytes, end, bytes[pos] == b'B')
-        .then_some((start, end))
+        .admits(
+            &bytes[start..token_end],
+            bytes,
+            token_end,
+            bytes[pos] == b'B',
+        )
+        .then_some((start, token_end))
 }
 
 fn mask_bare_bearer_edits(text: &str) -> Vec<(usize, usize)> {
@@ -3747,37 +3975,62 @@ fn auth_extended_value(
     value_start: usize,
     frame: AuthValueFrame,
     _separators: Option<&mut Vec<(usize, usize)>>,
+    anchors: PreservedAnchors,
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     // The closed-table scheme plus horizontal whitespace is the cheapest
     // accept signal, so it is tested before any frame scan happens.
-    if let Some(scheme_end) = AUTH_HEADER_SCHEMES
-        .iter()
-        .find_map(|scheme| starts_with_ascii_ci(text, value_start, scheme.as_bytes()))
-        && matches!(bytes.get(scheme_end), Some(b' ' | b'\t'))
-    {
-        return known_scheme_credential(text, scheme_end, frame, KnownSchemeBareMode::SingleToken);
+    if let Some(scheme_end) = leading_known_scheme_end(text, value_start) {
+        return known_scheme_credential(
+            text,
+            scheme_end,
+            frame,
+            KnownSchemeBareMode::SingleToken(anchors),
+        );
     }
     // The opaque branch judges the token run and its credential tells, then
     // checks the right frame boundary in O(1), so a rejected candidate costs
     // only its own bytes and never scans the rest of the line.
     let token = opaque_auth_token(bytes, value_start)?;
     let end = token.1;
-    let whole_value = match frame {
-        AuthValueFrame::Bare { .. } => text[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !is_auth_ext_token_byte(c)),
+    let (token, whole_value) = match frame {
+        AuthValueFrame::Bare { .. } => {
+            let clamped_end = anchor_prefix_end(text, token.0, token.1, anchors)?;
+            if clamped_end < token.1 {
+                let clamped = &bytes[token.0..clamped_end];
+                if clamped.len() < OPAQUE_AUTH_MIN_BYTES || !is_opaque_auth_credential(clamped) {
+                    return None;
+                }
+                ((token.0, clamped_end), true)
+            } else {
+                let whole = text[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_auth_ext_token_byte(c));
+                (token, whole)
+            }
+        }
         AuthValueFrame::Quoted(_)
         | AuthValueFrame::EscapedQuoted(_)
         | AuthValueFrame::WrapperQuoted(_) => {
-            auth_frame_closes_at(bytes, skip_hspace(bytes, end), frame)
+            let whole = auth_frame_closes_at(bytes, skip_hspace(bytes, end), frame);
+            (token, whole)
         }
     };
     if !whole_value {
         return None;
     }
     checked_auth_span(text, token)
+}
+
+/// The byte end of a closed-table auth scheme at `value_start` followed by
+/// horizontal whitespace, or `None`.
+fn leading_known_scheme_end(text: &str, value_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    AUTH_HEADER_SCHEMES.iter().find_map(|scheme| {
+        let end = starts_with_ascii_ci(text, value_start, scheme.as_bytes())?;
+        matches!(bytes.get(end), Some(b' ' | b'\t')).then_some(end)
+    })
 }
 
 /// How a bare non-parameter credential after a known scheme is resolved:
@@ -3788,7 +4041,7 @@ fn auth_extended_value(
 /// quote-desynchronized values, and closer-led values fail closed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KnownSchemeBareMode {
-    SingleToken,
+    SingleToken(PreservedAnchors),
     Strict,
 }
 
@@ -3829,8 +4082,10 @@ fn known_scheme_credential(
                 (start, auth_bare_fail_closed_end(text, pos, query_field)),
             ),
             AuthParamStart::NotParam => match bare_mode {
-                KnownSchemeBareMode::SingleToken => {
-                    checked_auth_span(text, value_end(text, start, is_auth_ext_token_byte)?)
+                KnownSchemeBareMode::SingleToken(anchors) => {
+                    let (start, end) = value_end(text, start, is_auth_ext_token_byte)?;
+                    let end = anchor_prefix_end(text, start, end, anchors)?;
+                    checked_auth_span(text, (start, end))
                 }
                 KnownSchemeBareMode::Strict => {
                     strict_known_scheme_bare_value(text, start, query_field)
@@ -3993,13 +4248,29 @@ fn strict_known_scheme_bare_value(
 }
 
 /// Whether `i` is an ASCII non-word, non-`-` separator (other than quotes and
-/// backslashes, which have their own framing rules) immediately before a
-/// recognized header/key or PEM anchor.
-fn is_strict_anchor_separator_at(text: &str, i: usize) -> bool {
+/// backslashes, which have their own framing rules) or a non-ASCII scalar
+/// immediately before an anchor enabled in `anchors`. Non-ASCII scalars use
+/// the same left-boundary rule as [`header_left_boundary_ok`].
+fn is_anchor_separator_at(text: &str, i: usize, anchors: PreservedAnchors) -> bool {
     let bytes = text.as_bytes();
-    bytes.get(i).is_some_and(|&b| {
-        b < 0x80 && !is_ascii_word_byte(b) && !matches!(b, b'-' | b'"' | b'\'' | b'\\')
-    }) && is_strict_anchor_at(text, i + 1)
+    let Some(&b) = bytes.get(i) else {
+        return false;
+    };
+    if b < 0x80 {
+        return !is_ascii_word_byte(b)
+            && !matches!(b, b'-' | b'"' | b'\'' | b'\\')
+            && is_anchor_at(text, i + 1, anchors);
+    }
+    let Some(c) = text.get(i..).and_then(|tail| tail.chars().next()) else {
+        return false;
+    };
+    is_anchor_at(text, i + c.len_utf8(), anchors)
+}
+
+/// Whether `i` is a separator immediately before an anchor in the strict
+/// lanes' full anchor set.
+fn is_strict_anchor_separator_at(text: &str, i: usize) -> bool {
+    is_anchor_separator_at(text, i, PreservedAnchors::ALL)
 }
 
 /// The fail-closed end of a malformed non-quoted bare known-scheme value from
@@ -4482,9 +4753,18 @@ fn auth_bare_query_value_end(text: &str, start: usize, end: usize) -> usize {
 
 /// Mask `Authorization`, `Proxy-Authorization`, and `proxy_authorization`
 /// credentials under the closed [`AUTH_HEADER_SCHEMES`] table and the
-/// structural value grammar (see [`auth_extended_value`]).
-fn mask_auth_headers_extended_edits(text: &str) -> Vec<(usize, usize)> {
-    mask_header_lane_edits(text, &AUTH_HEADER_NAMES, auth_extended_value, None)
+/// structural value grammar (see [`auth_extended_value`]), preserving every
+/// anchor enabled in `anchors` and every valid PEM private-key header.
+fn mask_auth_headers_extended_edits(text: &str, anchors: PreservedAnchors) -> Vec<(usize, usize)> {
+    mask_header_lane_edits(
+        text,
+        &AUTH_HEADER_NAMES,
+        |text, value_start, frame, separators| {
+            auth_extended_value(text, value_start, frame, separators, anchors)
+        },
+        None,
+        None,
+    )
 }
 
 /// The header frame one delimiter opens: the value frame and the index of its
@@ -4533,10 +4813,12 @@ fn auth_value_frame_at(
 /// value stops before the next flattened field's unquoted `&`. When supplied,
 /// `bare_lists` records splittable bare-frame list spans and the exact
 /// separators their walk crossed for the allowlist exemption path; quoted
-/// frames stay atomic. Strictly linear: the delimiter walk is one monotonic
-/// cursor over `:` and `=`, a rejected candidate stops at its own frame or
-/// terminator boundary without scanning past it, and every accepted span
-/// advances `cursor` past the consumed value.
+/// frames stay atomic. When `strict_frames` is supplied, every validated frame
+/// records the header-owned region the legacy `auth_headers` complement must
+/// skip, monotonically and non-overlapping. Strictly linear: the delimiter
+/// walk is one monotonic cursor over `:` and `=`, a rejected candidate stops
+/// at its own frame or terminator boundary without scanning past it, and every
+/// accepted span advances `cursor` past the consumed value.
 fn mask_header_lane_edits(
     text: &str,
     names: &[&str],
@@ -4547,6 +4829,7 @@ fn mask_header_lane_edits(
         Option<&mut Vec<(usize, usize)>>,
     ) -> Option<(usize, usize)>,
     mut bare_lists: Option<&mut BareListSpans>,
+    mut strict_frames: Option<&mut Vec<(usize, usize)>>,
 ) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
@@ -4574,29 +4857,33 @@ fn mask_header_lane_edits(
         } else {
             None
         };
-        let Some((start, end)) = value_at(text, value_start, frame, separators) else {
+        let accepted = value_at(text, value_start, frame, separators).and_then(|(start, end)| {
+            // A `=`-delimited bare credential is one field of a flattened
+            // `key=value` dump, where an unquoted `&` opens the next field
+            // (while `&` inside a quoted `#auth-param` stays inside the
+            // value); the `:` frame runs to the end of the line. Every header
+            // lane runs through this cut so extended, strict, and api-key bare
+            // `=` spans enforce the same query boundary.
+            let end = match frame {
+                AuthValueFrame::Bare { query_field: true } => {
+                    auth_bare_query_value_end(text, start, end)
+                }
+                _ => end,
+            };
+            (end > start).then_some((start, end))
+        });
+        let Some((start, end)) = accepted else {
             if let Some(lists) = bare_lists.as_deref_mut() {
                 lists.separators.truncate(sep_start);
             }
-            continue;
-        };
-        // A `=`-delimited bare credential is one field of a flattened
-        // `key=value` dump, where an unquoted `&` opens the next field (while
-        // `&` inside a quoted `#auth-param` stays inside the value); the `:`
-        // frame runs to the end of the line. Every header lane runs through
-        // this cut so extended, strict, and api-key bare `=` spans enforce the
-        // same query boundary.
-        let end = match frame {
-            AuthValueFrame::Bare { query_field: true } => {
-                auth_bare_query_value_end(text, start, end)
-            }
-            _ => end,
-        };
-        if end <= start {
-            if let Some(lists) = bare_lists.as_deref_mut() {
-                lists.separators.truncate(sep_start);
+            if let Some(frames) = strict_frames.as_deref_mut() {
+                let frame_end = leading_known_scheme_end(text, value_start).unwrap_or(value_start);
+                record_strict_frame(frames, text, name_start, frame_end);
             }
             continue;
+        };
+        if let Some(frames) = strict_frames.as_deref_mut() {
+            record_strict_frame(frames, text, name_start, end);
         }
         if matches!(frame, AuthValueFrame::Bare { .. })
             && let Some(lists) = bare_lists.as_deref_mut()
@@ -4633,7 +4920,29 @@ fn mask_header_lane_edits(
 /// credential. See [`strict_auth_value`] and [`strict_opaque_value`] for the
 /// value grammar.
 fn mask_auth_headers_strict_edits(text: &str) -> Vec<(usize, usize)> {
-    mask_header_lane_edits(text, &AUTH_HEADER_NAMES, strict_auth_value, None)
+    mask_auth_headers_strict_edits_with(text, None, None)
+}
+
+/// Record one strict-owned header frame monotonically, asserting the sorted
+/// non-overlapping invariant the complement's monotonic cursor relies on.
+fn record_strict_frame(frames: &mut Vec<(usize, usize)>, text: &str, start: usize, end: usize) {
+    debug_assert!(start <= end && end <= text.len());
+    debug_assert!(frames.last().is_none_or(|&(_, prev_end)| prev_end <= start));
+    frames.push((start, end));
+}
+
+fn mask_auth_headers_strict_edits_with(
+    text: &str,
+    bare_lists: Option<&mut BareListSpans>,
+    strict_frames: Option<&mut Vec<(usize, usize)>>,
+) -> Vec<(usize, usize)> {
+    mask_header_lane_edits(
+        text,
+        &AUTH_HEADER_NAMES,
+        strict_auth_value,
+        bare_lists,
+        strict_frames,
+    )
 }
 
 /// The strict auth-header edits and the splittable bare-list spans whose walk
@@ -4642,12 +4951,26 @@ fn mask_auth_headers_strict_edits_with_bare_lists(
     text: &str,
     bare_lists: &mut BareListSpans,
 ) -> Vec<(usize, usize)> {
-    mask_header_lane_edits(
-        text,
-        &AUTH_HEADER_NAMES,
-        strict_auth_value,
-        Some(bare_lists),
-    )
+    mask_auth_headers_strict_edits_with(text, Some(bare_lists), None)
+}
+
+/// The strict auth-header edits plus the strict-owned header frames the
+/// legacy `auth_headers` complement must skip.
+fn mask_auth_headers_strict_edits_with_frames(
+    text: &str,
+    strict_frames: &mut Vec<(usize, usize)>,
+) -> Vec<(usize, usize)> {
+    mask_auth_headers_strict_edits_with(text, None, Some(strict_frames))
+}
+
+/// The strict auth-header edits, allowlist bare-list spans, and strict-owned
+/// header frames in one scan.
+fn mask_auth_headers_strict_edits_with_bare_lists_and_frames(
+    text: &str,
+    bare_lists: &mut BareListSpans,
+    strict_frames: &mut Vec<(usize, usize)>,
+) -> Vec<(usize, usize)> {
+    mask_auth_headers_strict_edits_with(text, Some(bare_lists), Some(strict_frames))
 }
 
 /// The credential span of a strict auth-header value: a known scheme delegates
@@ -4665,11 +4988,7 @@ fn strict_auth_value(
     separators: Option<&mut Vec<(usize, usize)>>,
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
-    if let Some(scheme_end) = AUTH_HEADER_SCHEMES
-        .iter()
-        .find_map(|scheme| starts_with_ascii_ci(text, value_start, scheme.as_bytes()))
-        && matches!(bytes.get(scheme_end), Some(b' ' | b'\t'))
-    {
+    if let Some(scheme_end) = leading_known_scheme_end(text, value_start) {
         return known_scheme_credential(text, scheme_end, frame, KnownSchemeBareMode::Strict);
     }
     if let AuthValueFrame::Bare { query_field } = frame
@@ -4799,7 +5118,7 @@ enum StrictCommaMode {
 /// [`strict_opaque_value`]'s scheme-less grammar with comma-OWS list
 /// continuation in bare frames.
 fn mask_api_key_headers_edits(text: &str) -> Vec<(usize, usize)> {
-    mask_header_lane_edits(text, &API_KEY_HEADER_NAMES, strict_opaque_value, None)
+    mask_header_lane_edits(text, &API_KEY_HEADER_NAMES, strict_opaque_value, None, None)
 }
 
 /// The API-key edits and the splittable bare-list spans whose walk crossed at
@@ -4813,6 +5132,7 @@ fn mask_api_key_headers_edits_with_bare_lists(
         &API_KEY_HEADER_NAMES,
         strict_opaque_value,
         Some(bare_lists),
+        None,
     )
 }
 
@@ -5392,15 +5712,20 @@ fn strict_value_end_scan(
                 }
             }
             b if b >= 0x80 => {
-                if let Some(c) = text[i..].chars().next()
-                    && is_python_space(c)
-                {
-                    let next = skip_python_non_eol_space(text, i + c.len_utf8());
-                    if is_strict_anchor_at(text, next) {
+                if let Some(c) = text[i..].chars().next() {
+                    // Every non-ASCII scalar is a header left boundary, not
+                    // only the Unicode whitespace that ends this value class.
+                    if is_strict_anchor_at(text, i + c.len_utf8()) {
                         break;
                     }
-                    i = next;
-                    continue;
+                    if is_python_space(c) {
+                        let next = skip_python_non_eol_space(text, i + c.len_utf8());
+                        if is_strict_anchor_at(text, next) {
+                            break;
+                        }
+                        i = next;
+                        continue;
+                    }
                 }
             }
             _ => {}
@@ -5571,11 +5896,19 @@ fn is_glued_eq_padding_before_hspace(text: &str, pos: usize) -> bool {
 /// return `false` so outer auth/API-key lanes fail closed instead of
 /// delegating to a lane that will decline the payload.
 fn is_pem_private_key_header_at(bytes: &[u8], pos: usize) -> bool {
+    pem_private_key_header_end(bytes, pos).is_some()
+}
+
+/// One past a syntactically valid PEM private-key header at `pos`, or `None`.
+/// The single bounds check shared by the anchor predicate and the anchor span
+/// scanner.
+fn pem_private_key_header_end(bytes: &[u8], pos: usize) -> Option<usize> {
     const PEM_BEGIN_HEAD: &[u8] = b"-----BEGIN ";
-    bytes
-        .get(pos..)
-        .is_some_and(|tail| tail.starts_with(PEM_BEGIN_HEAD))
-        && crate::pii_impl::pem_marker_end(bytes, pos + PEM_BEGIN_HEAD.len()).is_some()
+    let tail = bytes.get(pos..)?;
+    if !tail.starts_with(PEM_BEGIN_HEAD) {
+        return None;
+    }
+    crate::pii_impl::pem_marker_end(bytes, pos + PEM_BEGIN_HEAD.len()).map(|(_, end)| end)
 }
 
 /// The index of the `=` closing a non-empty RFC 6265 `<cookie-name>=` prefix
@@ -5657,16 +5990,20 @@ fn is_oauth_anchor_at(text: &str, delim: usize) -> bool {
 }
 
 /// Whether `pos` opens an owner-valid header/key anchor or PEM private-key
-/// block header, so a bare strict value stops before the preceding separator
-/// instead of overwriting the anchor and re-exposing its credential while
-/// still failing closed on payloads the owning lane would decline.
-fn is_strict_anchor_at(text: &str, pos: usize) -> bool {
+/// block header enabled by `anchors`, so a bare value stops before the
+/// preceding separator instead of overwriting the anchor and re-exposing its
+/// credential while still failing closed on payloads the owning lane would
+/// decline. PEM private-key headers are always preserved.
+fn is_anchor_at(text: &str, pos: usize, anchors: PreservedAnchors) -> bool {
     let bytes = text.as_bytes();
     if pos >= bytes.len() {
         return false;
     }
     if is_pem_private_key_header_at(bytes, pos) {
         return true;
+    }
+    if !anchors.any() {
+        return false;
     }
     let mut j = pos;
     match bytes.get(j) {
@@ -5682,18 +6019,320 @@ fn is_strict_anchor_at(text: &str, pos: usize) -> bool {
     }
     let name = &bytes[pos..j];
     let after = skip_hspace(bytes, j);
-    match bytes.get(after) {
+    let canonical = match bytes.get(after) {
         Some(b':') => {
-            is_strict_header_anchor(name)
-                || (is_cookie_header_name(name) && is_cookie_header_anchor_at(text, after))
-                || (is_oauth_key_name(name) && is_oauth_anchor_at(text, after))
+            (anchors.auth_strict && is_auth_header_name(name))
+                || (anchors.api_key && is_api_key_header_name(name))
+                || (anchors.cookie
+                    && is_cookie_header_name(name)
+                    && is_cookie_header_anchor_at(text, after))
+                || (anchors.oauth && is_oauth_key_name(name) && is_oauth_anchor_at(text, after))
         }
         Some(b'=') => {
-            is_strict_header_anchor(name)
-                || (is_oauth_key_name(name) && is_oauth_anchor_at(text, after))
+            (anchors.auth_strict && is_auth_header_name(name))
+                || (anchors.api_key && is_api_key_header_name(name))
+                || (anchors.oauth && is_oauth_key_name(name) && is_oauth_anchor_at(text, after))
         }
         _ => false,
+    };
+    canonical || (anchors.auth_legacy && is_legacy_auth_header_anchor_at(text, pos))
+}
+
+/// Whether `pos` opens a frame the legacy `auth_headers` grammar owns:
+/// `Authorization:` behind its historical word-byte boundary,
+/// `proxy_authorization:` behind the shared header-name boundary, any shared
+/// auth name behind `=`, or a hyphen-prefixed `*Authorization:` suffix such as
+/// `X-Authorization:`. The name match is CPython-IGNORECASE, so
+/// `Authorİzation:`, `Authorızation:`, and `proxy_authorızation:` count too.
+fn is_legacy_auth_header_anchor_at(text: &str, pos: usize) -> bool {
+    if legacy_header_frame_at(
+        text,
+        pos,
+        &["authorization"],
+        b":",
+        HeaderBoundary::WordByte,
+    ) || legacy_header_frame_at(
+        text,
+        pos,
+        &["proxy_authorization"],
+        b":",
+        HeaderBoundary::HeaderName,
+    ) || legacy_header_frame_at(
+        text,
+        pos,
+        &AUTH_HEADER_NAMES,
+        b"=",
+        HeaderBoundary::HeaderName,
+    ) {
+        return true;
     }
+    let bytes = text.as_bytes();
+    let end = (pos + MAX_STRICT_ANCHOR_LEN + 1).min(bytes.len());
+    let mut j = pos;
+    while j < end {
+        let b = bytes[j];
+        if b == b'-'
+            && j > pos
+            && legacy_header_frame_at(
+                text,
+                j + 1,
+                &["authorization"],
+                b":",
+                HeaderBoundary::WordByte,
+            )
+        {
+            return true;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) {
+            return false;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Whether `pos` opens one legacy auth-header frame spelling with the given
+/// name table, delimiter set, and left boundary, without requiring a scheme or
+/// non-empty value (anchor detection preserves the name for the owning lane).
+fn legacy_header_frame_at(
+    text: &str,
+    pos: usize,
+    names: &[&str],
+    delimiters: &[u8],
+    boundary: HeaderBoundary,
+) -> bool {
+    let bytes = text.as_bytes();
+    let Some(name_end) = names
+        .iter()
+        .find_map(|name| starts_with_re_ci(text, pos, name.as_bytes()))
+    else {
+        return false;
+    };
+    if !boundary.admits(bytes, pos) {
+        return false;
+    }
+    let i = skip_quote_frame(bytes, name_end);
+    let i = skip_hspace(bytes, i);
+    bytes.get(i).is_some_and(|b| delimiters.contains(b))
+}
+
+/// The strict lanes' full anchor set: every owner-valid header/key anchor and
+/// every valid PEM private-key header.
+fn is_strict_anchor_at(text: &str, pos: usize) -> bool {
+    is_anchor_at(text, pos, PreservedAnchors::ALL)
+}
+
+/// The byte index where the value frame after an anchor at `pos` begins, or
+/// `None` when `pos` does not spell a header frame (a PEM header's own marker
+/// end is its value boundary). Mirrors [`is_anchor_at`]'s name and delimiter
+/// grammar, so the two cannot disagree about where an anchor ends.
+fn anchor_frame_value_start(text: &str, pos: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if let Some(end) = pem_private_key_header_end(bytes, pos) {
+        return Some(end);
+    }
+    let mut j = pos;
+    bytes.get(j).filter(|b| b.is_ascii_alphanumeric())?;
+    j += 1;
+    while j < bytes.len()
+        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'.' | b'-'))
+    {
+        j += 1;
+    }
+    if j - pos > MAX_STRICT_ANCHOR_LEN {
+        return None;
+    }
+    let after = skip_hspace(bytes, j);
+    if !matches!(bytes.get(after), Some(b':' | b'=')) {
+        return None;
+    }
+    Some(skip_quote_frame(bytes, skip_hspace(bytes, after + 1)))
+}
+
+/// The start of the anchor `pos` protects: the separator immediately before
+/// the anchor name when one introduces it, mirroring [`anchor_prefix_end`].
+fn anchor_protect_start(text: &str, pos: usize, anchors: PreservedAnchors) -> usize {
+    if pos == 0 {
+        return 0;
+    }
+    let prev = text[..pos]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(index, _)| index);
+    if is_anchor_separator_at(text, prev, anchors) {
+        prev
+    } else {
+        pos
+    }
+}
+
+/// The value-frame start of a preserved anchor frame at `pos`, or `None` when
+/// `pos` is not an owner-valid anchor frame under `anchors`. Its left boundary
+/// is the caller's responsibility: [`preserved_anchor_spans`] requires a
+/// folded boundary, while folded-scan preparation pairs it with the original
+/// source boundary before a fold-deleted separator.
+pub(crate) fn preserved_anchor_frame_end(
+    text: &str,
+    pos: usize,
+    anchors: PreservedAnchors,
+) -> Option<usize> {
+    preserved_anchor_frame_end_with(text, pos, anchors, true)
+}
+
+fn preserved_anchor_frame_end_with(
+    text: &str,
+    pos: usize,
+    anchors: PreservedAnchors,
+    include_pem: bool,
+) -> Option<usize> {
+    if !include_pem && pem_private_key_header_end(text.as_bytes(), pos).is_some() {
+        return None;
+    }
+    if is_anchor_at(text, pos, anchors) {
+        anchor_frame_value_start(text, pos)
+    } else {
+        None
+    }
+}
+
+/// Owner-valid anchor frames recognized in `text` under `anchors`, in ascending
+/// non-overlapping order. Each span runs from the separator introducing the
+/// anchor (when present) through the start of its value frame, the region no
+/// non-owner scanner may replace. `include_pem` additionally protects every
+/// valid private-key header, which is unconditional rather than owner-gated.
+///
+/// One linear pass over name-shaped runs: a run is tested once with
+/// [`is_anchor_at`], bounded by [`MAX_STRICT_ANCHOR_LEN`], and accepted only at
+/// a header left boundary so prose tails and longer names cannot claim one.
+/// Overlapping frames (a nested header after a delimiter) merge.
+fn preserved_anchor_spans_with(
+    text: &str,
+    anchors: PreservedAnchors,
+    include_pem: bool,
+) -> Vec<(usize, usize)> {
+    if !include_pem && !anchors.any() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let name_byte = bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-');
+        if !name_byte {
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let run_start = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric()
+                || matches!(bytes[i - 1], b'_' | b'.' | b'-'));
+        if run_start
+            && header_left_boundary_ok(bytes, i)
+            && let Some(end) = preserved_anchor_frame_end_with(text, i, anchors, include_pem)
+        {
+            let start = anchor_protect_start(text, i, anchors);
+            match spans.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => spans.push((start, end)),
+            }
+            i = end.max(i + 1);
+            continue;
+        }
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-'))
+        {
+            i += 1;
+        }
+    }
+    spans
+}
+
+/// Every preserved anchor family enabled by `anchors`, plus unconditional PEM
+/// private-key headers.
+pub(crate) fn preserved_anchor_spans(text: &str, anchors: PreservedAnchors) -> Vec<(usize, usize)> {
+    preserved_anchor_spans_with(text, anchors, true)
+}
+
+/// Only the owner-gated anchor families enabled by `anchors`, excluding
+/// unconditional PEM headers (whose owning secret/PEM rule legitimately masks
+/// a whole private-key block in the folded lane).
+pub(crate) fn owner_anchor_spans(text: &str, anchors: PreservedAnchors) -> Vec<(usize, usize)> {
+    preserved_anchor_spans_with(text, anchors, false)
+}
+
+/// Clamp a bare candidate value `(start, end)` so it never overwrites a valid
+/// PEM private-key header or any anchor enabled in `anchors`.
+///
+/// Returns `None` when `start` opens such an anchor, when an already-redacted
+/// `***` prefix sits immediately before one (preventing `***Cookie:` from
+/// clamping at the third `*` into `**` and growing once to `****Cookie:`), or
+/// when an anchor-introducing separator sits at `start`.
+fn anchor_prefix_end(
+    text: &str,
+    start: usize,
+    end: usize,
+    anchors: PreservedAnchors,
+) -> Option<usize> {
+    if is_anchor_at(text, start, anchors) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    if bytes[start..end].starts_with(b"***") && is_anchor_at(text, start + 3, anchors) {
+        return None;
+    }
+    let mut i = start;
+    let mut legacy_name_start = None;
+    let mut legacy_name_separator = None;
+    while i < end {
+        let c = text[i..end].chars().next().map_or(1, char::len_utf8);
+        if anchors.auth_legacy {
+            // The legacy grammar accepts an arbitrarily long hyphen-prefixed
+            // `*Authorization:` name. Recognize its bounded suffix while this
+            // forward walk already crosses the prefix instead of scanning
+            // ahead at every byte (which would make long values quadratic).
+            if bytes[i] == b'-'
+                && let Some(name_start) = legacy_name_start
+                && name_start < i
+                && legacy_header_frame_at(
+                    text,
+                    i + 1,
+                    &["authorization"],
+                    b":",
+                    HeaderBoundary::WordByte,
+                )
+            {
+                if name_start == start + 3 && bytes[start..end].starts_with(b"***") {
+                    return None;
+                }
+                let anchor_start = legacy_name_separator.unwrap_or(name_start);
+                return (anchor_start > start).then_some(anchor_start);
+            }
+            if bytes[i].is_ascii_alphanumeric() {
+                if legacy_name_start.is_none() {
+                    legacy_name_start = Some(i);
+                }
+            } else if !matches!(bytes[i], b'_' | b'.' | b'-') {
+                legacy_name_start = None;
+                legacy_name_separator = Some(i);
+            }
+        }
+        if is_anchor_separator_at(text, i, anchors) {
+            return (i > start).then_some(i);
+        }
+        i += c;
+    }
+    Some(end)
+}
+
+fn is_auth_header_name(name: &[u8]) -> bool {
+    AUTH_HEADER_NAMES
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
+}
+
+fn is_api_key_header_name(name: &[u8]) -> bool {
+    API_KEY_HEADER_NAMES
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
 }
 
 /// Whether the horizontal-whitespace run at `i` opens a following boundary
@@ -5705,13 +6344,6 @@ fn is_strict_anchor_at(text: &str, pos: usize) -> bool {
 fn is_strict_field_start(text: &str, i: usize) -> bool {
     let name_start = skip_hspace(text.as_bytes(), i);
     is_strict_anchor_at(text, name_start) || is_strict_nonempty_eq_field_at(text, name_start)
-}
-
-fn is_strict_header_anchor(name: &[u8]) -> bool {
-    AUTH_HEADER_NAMES
-        .iter()
-        .chain(API_KEY_HEADER_NAMES.iter())
-        .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
 }
 
 fn is_cookie_header_name(name: &[u8]) -> bool {
@@ -5780,7 +6412,8 @@ fn merge_lane_spans(mut lanes: Vec<Vec<(usize, usize)>>) -> Vec<(usize, usize)> 
 /// Merge start-sorted, non-overlapping span lists in O(total spans), unioning
 /// strictly overlapping spans (`span.0 < last.1`) while keeping adjacent spans
 /// (`span.0 == last.1`) distinct. A k-way merge (k is the number of selected
-/// scanners, at most five) so a lane combination never folds pairwise.
+/// scanners, at most [`AUTH_LANE_CAPACITY`]) so a lane combination never folds
+/// pairwise.
 fn merge_overlapping_spans(lists: &[&[(usize, usize)]]) -> Vec<(usize, usize)> {
     for list in lists {
         debug_assert!(
@@ -5816,49 +6449,246 @@ fn merge_overlapping_spans(lists: &[&[(usize, usize)]]) -> Vec<(usize, usize)> {
     merged
 }
 
-/// The combined auth-header slot: every selected grammar of the family scans
-/// the input independently and the union of their value spans is spliced once.
-/// On overlapping matches the union keeps the widest selected span across the
-/// active lanes (for example, `auth_headers` over `bare_bearer`, or
-/// `auth_headers_strict` over `auth_headers_extended` on a header whose value
-/// the extended grammar spares), and a framed header value never hides a
-/// following bare-Bearer credential. At most five span lists exist, and a
-/// no-fire pass allocates nothing: each scanner reports an empty `Vec` without
-/// a heap allocation, and an empty merge returns immediately without
-/// allocating.
-fn mask_auth_lanes(text: &str, auth: AuthLanes) -> Cow<'_, str> {
-    let headers = auth.auth_headers.then(|| mask_auth_headers_edits(text));
-    let headers_extended = auth
-        .auth_headers_extended
-        .then(|| mask_auth_headers_extended_edits(text));
-    let headers_strict = auth
-        .auth_headers_strict
-        .then(|| mask_auth_headers_strict_edits(text));
-    let bearer = auth.bare_bearer.then(|| mask_bare_bearer_edits(text));
-    let bearer_strict = auth
-        .bare_bearer_strict
-        .then(|| mask_bare_bearer_strict_edits(text));
-    let mut lists: [&[(usize, usize)]; 5] = [&[], &[], &[], &[], &[]];
-    let mut selected = 0usize;
-    for spans in [
-        headers.as_deref(),
-        headers_extended.as_deref(),
-        headers_strict.as_deref(),
-        bearer.as_deref(),
-        bearer_strict.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        lists[selected] = spans;
-        selected += 1;
+/// The span lists one auth-lane scan contributes, plus the strict lane's
+/// splittable bare lists on the allowlist cold path.
+struct AuthLaneScan {
+    lists: [Vec<(usize, usize)>; AUTH_LANE_CAPACITY],
+    count: usize,
+    /// The leading lists contributed by a legacy/extended companion in a
+    /// strict-owned stage. Bare-Bearer and independent non-auth lanes are not
+    /// companion candidates.
+    companion_list_count: usize,
+    strict_bare_lists: Option<BareListSpans>,
+    /// Index in `lists` of the strict header lane's own spans, when selected.
+    strict_list: Option<usize>,
+}
+
+/// Collect every span list the selected auth lanes contribute. Shared by
+/// [`mask_auth_lanes`] and [`RuleSet::spans_with_allowlist`] so the chain and
+/// the span path cannot drift on strict subsumption or lane dispatch.
+/// `collect_strict_bare_lists` is supplied only on the allowlist cold path,
+/// where the strict lane records its splittable bare-list spans. When
+/// `auth_headers_strict` pairs with `auth_headers`, `strict_frames` is
+/// allocated for that scan alone.
+fn scan_auth_lanes(
+    text: &str,
+    auth: AuthLanes,
+    extra_anchors: PreservedAnchors,
+    strict_companion: bool,
+    collect_strict_bare_lists: bool,
+) -> AuthLaneScan {
+    let anchors = auth.anchors | extra_anchors;
+    let mut lists: [Vec<(usize, usize)>; AUTH_LANE_CAPACITY] = std::array::from_fn(|_| Vec::new());
+    let mut count = 0usize;
+    let mut strict_bare_lists = None;
+    let mut strict_list = None;
+    match auth.headers {
+        AuthHeaderLane::None => {}
+        AuthHeaderLane::Basic => {
+            if strict_companion {
+                // A same-stage strict builtin owns the strict header frames;
+                // this legacy lane scans only outside them and keeps fallback
+                // spans inside each frame for the redactor to retain only when
+                // the strict candidate itself is exempt or filtered out.
+                let mut strict_frames = Vec::new();
+                let _ = mask_auth_headers_strict_edits_with_frames(text, &mut strict_frames);
+                lists[count] =
+                    mask_auth_headers_strict_complement_edits(text, &strict_frames, anchors);
+                count += 1;
+                let fallback = restrict_spans_to_frames(
+                    mask_auth_headers_edits(text, anchors),
+                    &strict_frames,
+                );
+                if !fallback.is_empty() {
+                    lists[count] = fallback;
+                    count += 1;
+                }
+            } else {
+                lists[count] = mask_auth_headers_edits(text, anchors);
+                count += 1;
+            }
+        }
+        AuthHeaderLane::Extended { with_auth_headers } => {
+            if strict_companion {
+                let mut strict_frames = Vec::new();
+                let _ = mask_auth_headers_strict_edits_with_frames(text, &mut strict_frames);
+                if with_auth_headers {
+                    lists[count] =
+                        mask_auth_headers_strict_complement_edits(text, &strict_frames, anchors);
+                    count += 1;
+                }
+                let fallback = restrict_spans_to_frames(
+                    mask_auth_headers_extended_edits(text, anchors),
+                    &strict_frames,
+                );
+                if !fallback.is_empty() {
+                    lists[count] = fallback;
+                    count += 1;
+                }
+            } else {
+                if with_auth_headers {
+                    lists[count] = mask_auth_headers_edits(text, anchors);
+                    count += 1;
+                }
+                lists[count] = mask_auth_headers_extended_edits(text, anchors);
+                count += 1;
+            }
+        }
+        AuthHeaderLane::Strict {
+            with_legacy_complement,
+        } => {
+            if collect_strict_bare_lists {
+                let mut bare_lists = BareListSpans::default();
+                let spans = if with_legacy_complement {
+                    let mut strict_frames = Vec::new();
+                    let spans = mask_auth_headers_strict_edits_with_bare_lists_and_frames(
+                        text,
+                        &mut bare_lists,
+                        &mut strict_frames,
+                    );
+                    lists[count] =
+                        mask_auth_headers_strict_complement_edits(text, &strict_frames, anchors);
+                    count += 1;
+                    spans
+                } else {
+                    mask_auth_headers_strict_edits_with_bare_lists(text, &mut bare_lists)
+                };
+                strict_list = Some(count);
+                lists[count] = spans;
+                count += 1;
+                strict_bare_lists = Some(bare_lists);
+            } else if with_legacy_complement {
+                let mut strict_frames = Vec::new();
+                strict_list = Some(count);
+                lists[count] = mask_auth_headers_strict_edits_with_frames(text, &mut strict_frames);
+                count += 1;
+                lists[count] =
+                    mask_auth_headers_strict_complement_edits(text, &strict_frames, anchors);
+                count += 1;
+            } else {
+                strict_list = Some(count);
+                lists[count] = mask_auth_headers_strict_edits(text);
+                count += 1;
+            }
+        }
     }
-    match selected {
+    let companion_list_count = if strict_companion
+        && matches!(
+            auth.headers,
+            AuthHeaderLane::Basic | AuthHeaderLane::Extended { .. }
+        ) {
+        count
+    } else {
+        0
+    };
+    if auth.bare_bearer {
+        lists[count] = mask_bare_bearer_edits(text);
+        count += 1;
+    }
+    if auth.bare_bearer_strict {
+        lists[count] = mask_bare_bearer_strict_edits(text);
+        count += 1;
+    }
+    AuthLaneScan {
+        lists,
+        count,
+        companion_list_count,
+        strict_bare_lists,
+        strict_list,
+    }
+}
+
+/// Intersect sorted spans with the strict-owned header frames, keeping only
+/// the byte ranges inside a frame. This lets a companion lane fall back to its
+/// own scanner when a strict candidate is exempt without letting its wider
+/// legacy spelling escape the strict frame and swallow an outer closer.
+fn restrict_spans_to_frames(
+    spans: Vec<(usize, usize)>,
+    frames: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut frame_idx = 0usize;
+    for (start, end) in spans {
+        while frame_idx < frames.len() && frames[frame_idx].1 <= start {
+            frame_idx += 1;
+        }
+        let mut i = frame_idx;
+        while i < frames.len() && frames[i].0 < end {
+            let clipped = (start.max(frames[i].0), end.min(frames[i].1));
+            if clipped.0 < clipped.1 && out.last() != Some(&clipped) {
+                out.push(clipped);
+            }
+            if frames[i].1 >= end {
+                break;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Scan outside strict-owned header frames for the legacy `auth_headers`
+/// grammar: standalone `Bearer`/`Token`/`Basic`, hyphen-prefixed
+/// `*Authorization:` (`X-Authorization:`), and Unicode-folded header names.
+/// One linear pass over `text` with both `pos` and `frame_idx` strictly
+/// monotonic.
+fn mask_auth_headers_strict_complement_edits(
+    text: &str,
+    strict_frames: &[(usize, usize)],
+    anchors: PreservedAnchors,
+) -> Vec<(usize, usize)> {
+    let anchors = PreservedAnchors {
+        auth_legacy: true,
+        ..anchors
+    };
+    let mut spans = Vec::new();
+    let mut frame_idx = 0usize;
+    let mut pos = 0usize;
+    while pos < text.len() {
+        while frame_idx < strict_frames.len() && strict_frames[frame_idx].1 <= pos {
+            frame_idx += 1;
+        }
+        if let Some(&(start, end)) = strict_frames.get(frame_idx)
+            && pos >= start
+        {
+            pos = end;
+            continue;
+        }
+        if let Some((start, end)) =
+            auth_header_value(text, pos, anchors).or_else(|| bare_scheme_value(text, pos, anchors))
+        {
+            spans.push((start, end));
+            pos = end;
+        } else {
+            pos += 1;
+        }
+    }
+    except_correlation_tokens(text, spans)
+}
+
+/// The combined auth-header slot: the resolved lanes collect their value spans
+/// through [`scan_auth_lanes`] and the union is spliced once. On
+/// overlapping matches the union keeps the widest selected span, and a framed
+/// header value never hides a following bare-Bearer credential. At most
+/// [`AUTH_LANE_CAPACITY`] span lists exist, and a no-fire pass allocates
+/// nothing: each scanner reports an empty `Vec` without a heap allocation, and
+/// an empty merge returns immediately without allocating.
+fn mask_auth_lanes(text: &str, auth: AuthLanes) -> Cow<'_, str> {
+    let scan = scan_auth_lanes(text, auth, PreservedAnchors::default(), false, false);
+    let mut refs: [&[(usize, usize)]; AUTH_LANE_CAPACITY] = [&[]; AUTH_LANE_CAPACITY];
+    let mut non_empty = 0usize;
+    for list in scan.lists.iter().take(scan.count) {
+        if !list.is_empty() {
+            refs[non_empty] = list;
+            non_empty += 1;
+        }
+    }
+    match non_empty {
         0 => Cow::Borrowed(text),
         // One scanner's spans are already ordered and non-overlapping, so a
         // single lane needs no merge pass (and no second buffer).
-        1 => splice_edits(text, lists[0], "***"),
-        _ => splice_edits(text, &merge_overlapping_spans(&lists[..selected]), "***"),
+        1 => splice_edits(text, refs[0], "***"),
+        _ => splice_edits(text, &merge_overlapping_spans(&refs[..non_empty]), "***"),
     }
 }
 
@@ -5889,7 +6719,7 @@ fn has_odd_preceding_backslashes(bytes: &[u8], pos: usize) -> bool {
 /// `Set-Cookie:` from re-matching `Cookie:`), while recognizing repr/JSON-escaped
 /// line breaks and tabs (`\n`, `\r`, `\t` with odd backslash parity) as header
 /// boundaries in flattened HTTP dumps.
-fn header_left_boundary_ok(bytes: &[u8], name_start: usize) -> bool {
+pub(crate) fn header_left_boundary_ok(bytes: &[u8], name_start: usize) -> bool {
     if name_start == 0 {
         return true;
     }
@@ -6856,13 +7686,15 @@ fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize)
 /// selected, since it subsumes `uri_userinfo` and `uri_userinfo_passwordless`,
 /// or the fused `uri_userinfo` + `uri_userinfo_passwordless` union when both
 /// are selected), the DETAIL rule's two passes, then the protocol rules
-/// (`auth_headers`, `bare_bearer`, `bare_bearer_strict`,
-/// `auth_headers_extended`, and `auth_headers_strict` combined by overlap
-/// union before `cookie_headers`, `api_key_headers`, `oauth_tokens`, and
-/// `jwt_tokens`, so an `Authorization: Bearer <jwt>` keeps its header and
-/// scheme and masks whole, `Cookie: sid=1; x-api-key=secret` masks whole
-/// before `api_key_headers` runs, and `oauth_tokens` runs before the
-/// conninfo/signature passes whose anchors it would otherwise compete with),
+/// (the auth-header family, where `auth_headers_strict` subsumes
+/// `auth_headers_extended` and pairs with `auth_headers`' legacy complement
+/// outside strict-owned frames while `bare_bearer` and `bare_bearer_strict`
+/// stay independent overlap-union lanes, before `cookie_headers`,
+/// `api_key_headers`, `oauth_tokens`, and `jwt_tokens`, so an
+/// `Authorization: Bearer <jwt>` keeps its header and scheme and masks whole,
+/// `Cookie: sid=1; x-api-key=secret` masks whole before `api_key_headers`
+/// runs, and `oauth_tokens` runs before the conninfo/signature passes whose
+/// anchors it would otherwise compete with),
 /// the signature rule, the combined conninfo pass, and LAST the unified
 /// secret-token pass (the `secret_impl` high-precision grammars plus, when
 /// selected, the fused truncated-PEM lane in one scan over the union). Each
@@ -6909,11 +7741,10 @@ fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
         run_pass(&mut owned, text, drop_detail_lines);
         run_pass(&mut owned, text, drop_detail_escaped);
     }
-    // One auth-header pass: every selected grammar of the family
-    // (`auth_headers`, the opt-in `bare_bearer`, `bare_bearer_strict`,
-    // `auth_headers_extended`, and `auth_headers_strict`) scans the input
-    // independently and overlapping value spans are unioned before the single
-    // splice.
+    // One auth-header pass: the resolved header lane (strict subsuming
+    // extended, with the legacy complement when paired with `auth_headers`)
+    // and the independent bare-Bearer lanes union their value spans before the
+    // single splice.
     if auth.any() {
         let src: &str = owned.as_deref().unwrap_or(text);
         if let Cow::Owned(out) = mask_auth_lanes(src, auth) {
@@ -7048,6 +7879,20 @@ mod tests {
 
     fn scrub(text: &str, rules: RuleSet) -> String {
         scrub_log_text(text, rules).into_owned()
+    }
+
+    fn assert_fixed_point(text: &str, rules: RuleSet, want: &str) {
+        assert_eq!(scrub(text, rules), want, "{rules:?} on {text:?}");
+        assert_eq!(
+            scrub(want, rules),
+            want,
+            "two-call fixed point failed for {rules:?} on {text:?}"
+        );
+        assert_eq!(
+            scrub_log_text_once(want, rules).as_ref(),
+            want,
+            "one-round fixed point failed for {rules:?} on {text:?}"
+        );
     }
 
     #[test]
@@ -11939,12 +12784,12 @@ mod tests {
             (
                 "(Authorization: Bearer abcdef123456)",
                 "(Authorization: Bearer ***)",
-                "(Authorization: Bearer ***",
+                "(Authorization: Bearer ***)",
             ),
             (
                 "(Authorization: Bearer abcdef123456) db prose",
                 "(Authorization: Bearer ***) db prose",
-                "(Authorization: Bearer *** db prose",
+                "(Authorization: Bearer ***) db prose",
             ),
             (
                 "Authorization=Bearer abcdef123456&next=1",
@@ -12534,8 +13379,8 @@ mod tests {
     }
 
     #[test]
-    fn bare_bearer_strict_is_opt_in_and_leaves_bare_bearer_unchanged() {
-        // `log:bare_bearer` alone keeps its byte-for-byte contract: the strict
+    fn bare_bearer_strict_is_opt_in_and_preserves_basic_non_pem_behavior() {
+        // `log:bare_bearer` alone keeps its non-PEM contract: the strict
         // shape is a separate named rule, never a parameter of it.
         for text in [
             "Bearer 1234567890",
@@ -13617,5 +14462,500 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn strict_auth_subsumption_preserves_active_owner_anchors() {
+        let owners = RuleSet::API_KEY_HEADERS | RuleSet::COOKIE_HEADERS | RuleSet::OAUTH_TOKENS;
+        let combos = [
+            RuleSet::ALL,
+            RuleSet::AUTH_HEADERS | RuleSet::AUTH_HEADERS_STRICT | owners,
+            RuleSet::AUTH_HEADERS_EXTENDED | RuleSet::AUTH_HEADERS_STRICT | owners,
+        ];
+        for rules in combos {
+            for scheme in ["Bearer", "Token", "Basic", "DPoP"] {
+                for (anchor, secret, want_tail) in [
+                    ("x-api-key: ", "secret123", "x-api-key: ***"),
+                    ("Cookie: ", "sid=secret123", "Cookie: ***"),
+                ] {
+                    let text = format!("Authorization: {scheme} {anchor}{secret}");
+                    let want = format!("Authorization: {scheme} {want_tail}");
+                    let out = scrub(&text, rules);
+                    assert_fixed_point(&text, rules, &want);
+                    assert!(
+                        !out.contains(secret),
+                        "{rules:?} leaked {secret} in {text:?}"
+                    );
+                }
+            }
+            for scheme in AUTH_HEADER_SCHEMES {
+                for (anchor, secret, want_tail) in [
+                    ("x-api-key: ", "secret123", "x-api-key: ***"),
+                    ("Cookie: ", "sid=secret123", "Cookie: ***"),
+                ] {
+                    let text = format!("Authorization: {scheme} {anchor}{secret}");
+                    let want = format!("Authorization: {scheme} {want_tail}");
+                    assert_fixed_point(&text, rules, &want);
+                }
+            }
+            for name in AUTH_HEADER_NAMES {
+                assert_fixed_point(
+                    &format!("{name}: Bearer x-api-key: secret123"),
+                    rules,
+                    &format!("{name}: Bearer x-api-key: ***"),
+                );
+                assert_fixed_point(
+                    &format!("{name}=Bearer x-api-key: secret123&next=1"),
+                    rules,
+                    &format!("{name}=Bearer x-api-key: ***&next=1"),
+                );
+            }
+            for (text, want) in [
+                (
+                    "Authorization: x-api-key : secret123",
+                    "Authorization: x-api-key : ***",
+                ),
+                (
+                    "Authorization: access_token = secret123",
+                    "Authorization: access_token = ***",
+                ),
+                (
+                    "Authorization: proxy_authorization : secret123",
+                    "Authorization: proxy_authorization : ***",
+                ),
+                (
+                    "Authorization: Authorization: opaque_tok",
+                    "Authorization: Authorization: ***",
+                ),
+                (
+                    "Authorization: Bearer Authorization: opaque_tok",
+                    "Authorization: Bearer Authorization: ***",
+                ),
+            ] {
+                assert_fixed_point(text, rules, want);
+            }
+            for name in API_KEY_HEADER_NAMES {
+                assert_fixed_point(
+                    &format!("Authorization: {name}: secret123"),
+                    rules,
+                    &format!("Authorization: {name}: ***"),
+                );
+                assert_fixed_point(
+                    &format!("Authorization: {name}=secret123"),
+                    rules,
+                    &format!("Authorization: {name}=***"),
+                );
+                assert_fixed_point(
+                    &format!("Authorization: Bearer {name}: secret123"),
+                    rules,
+                    &format!("Authorization: Bearer {name}: ***"),
+                );
+            }
+            for name in OAUTH_KEY_NAMES {
+                assert_fixed_point(
+                    &format!("Authorization: {name}: secret123"),
+                    rules,
+                    &format!("Authorization: {name}: ***"),
+                );
+                assert_fixed_point(
+                    &format!("Authorization: {name}=secret123"),
+                    rules,
+                    &format!("Authorization: {name}=***"),
+                );
+                assert_fixed_point(
+                    &format!("Authorization: Bearer {name}: secret123"),
+                    rules,
+                    &format!("Authorization: Bearer {name}: ***"),
+                );
+            }
+        }
+        for text in [
+            "Authorization: Cookie: sid=secret123",
+            "Authorization: Bearer x-api-key: secret123",
+            "Authorization: access_token = secret123",
+        ] {
+            let strict_alone = scrub(text, RuleSet::AUTH_HEADERS_STRICT);
+            assert_eq!(
+                strict_alone, text,
+                "strict alone should preserve the anchor"
+            );
+            assert_eq!(
+                scrub(text, RuleSet::AUTH_HEADERS | RuleSet::AUTH_HEADERS_STRICT),
+                strict_alone
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_auth_lanes_keep_masking_anchor_shaped_values() {
+        for text in [
+            "Authorization: Bearer Cookie:sid=secret123",
+            "Authorization: Bearer access_token:secret123",
+            "Authorization: Bearer access_token=secret123",
+            "Authorization: Bearer x-api-key:secret123",
+            "Authorization: Bearer x-api-key=secret123",
+            "Authorization: Bearer Authorization=opaque_tok",
+        ] {
+            assert_fixed_point(text, RuleSet::AUTH_HEADERS, "Authorization: Bearer ***");
+            assert_fixed_point(
+                text,
+                RuleSet::AUTH_HEADERS_EXTENDED,
+                "Authorization: Bearer ***",
+            );
+        }
+        for text in [
+            "Authorization: DPoP Cookie:sid=secret123",
+            "Authorization: DPoP access_token:secret123",
+            "Authorization: DPoP x-api-key:secret123",
+        ] {
+            assert_fixed_point(
+                text,
+                RuleSet::AUTH_HEADERS_EXTENDED,
+                "Authorization: DPoP ***",
+            );
+        }
+        for text in [
+            "Bearer Cookie:sid=secret123",
+            "Bearer access_token:secret123",
+            "Bearer access_token=secret123",
+        ] {
+            assert_fixed_point(text, RuleSet::AUTH_HEADERS, "Bearer ***");
+        }
+        for (rules, text, want) in [
+            (
+                RuleSet::AUTH_HEADERS | RuleSet::COOKIE_HEADERS,
+                "Authorization: Bearer Cookie:sid=secret123",
+                "Authorization: Bearer Cookie:***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS | RuleSet::OAUTH_TOKENS,
+                "Authorization: Bearer access_token:secret123",
+                "Authorization: Bearer access_token:***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS | RuleSet::OAUTH_TOKENS,
+                "Authorization: Bearer access_token=secret123",
+                "Authorization: Bearer access_token=***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS | RuleSet::API_KEY_HEADERS,
+                "Authorization: Bearer x-api-key:secret123",
+                "Authorization: Bearer x-api-key:***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS | RuleSet::API_KEY_HEADERS,
+                "Authorization: Bearer x-api-key=secret123",
+                "Authorization: Bearer x-api-key=***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS_EXTENDED | RuleSet::COOKIE_HEADERS,
+                "Authorization: Bearer Cookie:sid=secret123",
+                "Authorization: Bearer Cookie:***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS_EXTENDED | RuleSet::OAUTH_TOKENS,
+                "Authorization: Bearer access_token:secret123",
+                "Authorization: Bearer access_token:***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS_EXTENDED | RuleSet::API_KEY_HEADERS,
+                "Authorization: Bearer x-api-key:secret123",
+                "Authorization: Bearer x-api-key:***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS_EXTENDED | RuleSet::COOKIE_HEADERS,
+                "Authorization: DPoP Cookie:sid=secret123",
+                "Authorization: DPoP Cookie:***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS_EXTENDED | RuleSet::OAUTH_TOKENS,
+                "Authorization: DPoP access_token:secret123",
+                "Authorization: DPoP access_token:***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS_EXTENDED | RuleSet::API_KEY_HEADERS,
+                "Authorization: DPoP x-api-key:secret123",
+                "Authorization: DPoP x-api-key:***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS | RuleSet::COOKIE_HEADERS,
+                "Bearer Cookie:sid=secret123",
+                "Bearer Cookie:***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS | RuleSet::OAUTH_TOKENS,
+                "Bearer access_token:secret123",
+                "Bearer access_token:***",
+            ),
+            (
+                RuleSet::AUTH_HEADERS | RuleSet::OAUTH_TOKENS,
+                "Bearer access_token=secret123",
+                "Bearer access_token=***",
+            ),
+        ] {
+            assert_fixed_point(text, rules, want);
+        }
+    }
+
+    #[test]
+    fn default_chain_preserves_cookie_oauth_and_mid_value_pem_anchors() {
+        for (text, want) in [
+            (
+                "Authorization: Bearer Cookie: sid=secret123",
+                "Authorization: Bearer Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer Set-Cookie: sid=secret123",
+                "Authorization: Bearer Set-Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer access_token : secret123",
+                "Authorization: Bearer access_token : ***",
+            ),
+            (
+                "Authorization: Bearer access_token = secret123",
+                "Authorization: Bearer access_token = ***",
+            ),
+            (
+                "Authorization: \"Bearer Cookie: sid=secret123\"",
+                "Authorization: \"Bearer Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer tok|Cookie: sid=secret123",
+                "Authorization: Bearer ***|Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer x-api-key:secret123",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer x-api-key=secret123",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Authorization=opaque_tok",
+                "Authorization: Bearer ***",
+            ),
+        ] {
+            let out = scrub(text, RuleSet::DEFAULT);
+            assert_eq!(out, want, "{text:?}");
+            assert_eq!(scrub(&out, RuleSet::DEFAULT), want, "2-call fixed point");
+            assert_eq!(
+                scrub_log_text_once(&out, RuleSet::DEFAULT).as_ref(),
+                want,
+                "1-round fixed point"
+            );
+        }
+        let pem = "Authorization: Bearer tok/-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----";
+        let once = scrub_log_text_once(pem, RuleSet::DEFAULT).into_owned();
+        assert_eq!(once, "Authorization: Bearer ***/***");
+        let out = scrub(pem, RuleSet::DEFAULT);
+        assert!(!out.contains("BODY"));
+        assert_eq!(scrub(&out, RuleSet::DEFAULT), out);
+        assert_eq!(scrub_log_text_once(&out, RuleSet::DEFAULT).as_ref(), out);
+    }
+
+    #[test]
+    fn mid_value_anchor_and_star_run_semantics_stay_fixed_points() {
+        for (text, rules, want) in [
+            (
+                "Authorization: Bearer tok1234567890|x-api-key: secret123",
+                RuleSet::ALL,
+                "Authorization: Bearer ***|x-api-key: ***",
+            ),
+            (
+                "Authorization: Bearer Token tok1234567890|x-api-key: secret123",
+                RuleSet::ALL,
+                "Authorization: Bearer ***|x-api-key: ***",
+            ),
+            (
+                "Authorization: Bearer x-api-key=secret123, secret456",
+                RuleSet::ALL,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: CustomScheme Bearer x-api-key=secret123, secret456",
+                RuleSet::ALL,
+                "Authorization: *** x-api-key=***",
+            ),
+            (
+                "Authorization: client_assertion = secret123",
+                RuleSet::AUTH_HEADERS_EXTENDED | RuleSet::OAUTH_TOKENS,
+                "Authorization: client_assertion = ***",
+            ),
+            (
+                "Authorization: proxy_authorization : secret123",
+                RuleSet::ALL,
+                "Authorization: proxy_authorization : ***",
+            ),
+            (
+                "Authorization: Bearer ***Cookie: sid=secret123",
+                RuleSet::ALL,
+                "Authorization: Bearer ***Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer ***Cookie: sid=secret123",
+                RuleSet::DEFAULT,
+                "Authorization: Bearer ***Cookie: ***",
+            ),
+            ("**Cookie: sid=secret123", RuleSet::ALL, "**Cookie: ***"),
+            ("****Cookie: sid=secret123", RuleSet::ALL, "****Cookie: ***"),
+            ("***x-api-key: secret123", RuleSet::ALL, "***x-api-key: ***"),
+        ] {
+            assert_fixed_point(text, rules, want);
+            assert!(!want.contains("secret123") && !want.contains("secret456"));
+            assert!(!want.contains("*****"), "star run grew in {want:?}");
+        }
+        for rules in [
+            RuleSet::BARE_BEARER | RuleSet::SECRET_TOKENS,
+            RuleSet::BARE_BEARER_STRICT | RuleSet::SECRET_TOKENS,
+            RuleSet::ALL,
+        ] {
+            assert_fixed_point(
+                "Bearer abcdef123456/-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
+                rules,
+                "Bearer ***/***",
+            );
+        }
+        assert_fixed_point(
+            "Bearer abc/-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
+            RuleSet::BARE_BEARER | RuleSet::SECRET_TOKENS,
+            "Bearer abc/***",
+        );
+    }
+
+    #[test]
+    fn legacy_complement_covers_hyphen_unicode_and_outer_closers() {
+        for (text, want) in [
+            ("X-Authorization: Bearer abc", "X-Authorization: Bearer ***"),
+            (
+                "X-Authorization: Bearer x-api-key: secret123",
+                "X-Authorization: Bearer x-api-key: ***",
+            ),
+            ("Authorİzation: Bearer abc", "Authorİzation: Bearer ***"),
+            ("Authorızation: Bearer abc", "Authorızation: Bearer ***"),
+            (
+                "proxy_authorızation: Bearer abc",
+                "proxy_authorızation: Bearer ***",
+            ),
+            (
+                "Proxy-Authorization: Bearer x-api-key: secret123",
+                "Proxy-Authorization: Bearer x-api-key: ***",
+            ),
+            (
+                "X-Authorization: Bearer abc|Authorization: Bearer opaque_tok",
+                "X-Authorization: Bearer ***|Authorization: Bearer ***",
+            ),
+            (
+                "Bearer abcdefghijklmnop1|Authorization: Bearer opaque_tok",
+                "Bearer ***|Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer *** Bearer 1234567890",
+                "Authorization: Bearer *** Bearer ***",
+            ),
+            (
+                "Authorization: Bearer *** Token a123456789012345",
+                "Authorization: Bearer *** Token ***",
+            ),
+            ("bearer foo-bearer ab1234", "bearer *** ***"),
+            (
+                "(Authorization: Bearer abcdef123456)",
+                "(Authorization: Bearer ***)",
+            ),
+            (
+                "(Authorization: Bearer abcdef1234567890)",
+                "(Authorization: Bearer ***)",
+            ),
+        ] {
+            assert_fixed_point(text, RuleSet::ALL, want);
+        }
+    }
+
+    #[test]
+    fn mid_value_pem_headers_are_preserved_across_auth_and_bare_bearer_lanes() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----";
+        let header = format!("Authorization: Bearer tok1234567890/{pem}");
+        for rules in [RuleSet::AUTH_HEADERS, RuleSet::AUTH_HEADERS_EXTENDED] {
+            let out = scrub(&header, rules);
+            assert_eq!(out, format!("Authorization: Bearer ***/{pem}"));
+            assert_eq!(scrub(&out, rules), out);
+            assert_eq!(scrub_log_text_once(&out, rules).as_ref(), out);
+        }
+        for rules in [
+            RuleSet::AUTH_HEADERS | RuleSet::SECRET_TOKENS,
+            RuleSet::AUTH_HEADERS_EXTENDED | RuleSet::SECRET_TOKENS,
+        ] {
+            let out = scrub(&header, rules);
+            assert!(
+                !out.contains("BODY"),
+                "{rules:?} leaked PEM body in {out:?}"
+            );
+            assert!(
+                !out.contains("tok1234567890"),
+                "{rules:?} leaked the prefix token in {out:?}"
+            );
+            assert_eq!(scrub(&out, rules), out);
+            assert_eq!(scrub_log_text_once(&out, rules).as_ref(), out);
+        }
+        for prefix in ["abcdef123456", "abcdef123456=="] {
+            let bare = format!("Bearer {prefix}/{pem}");
+            for rules in [RuleSet::BARE_BEARER, RuleSet::BARE_BEARER_STRICT] {
+                let out = scrub(&bare, rules);
+                assert_eq!(out, format!("Bearer ***/{pem}"));
+                assert_eq!(scrub(&out, rules), out);
+                assert_eq!(scrub_log_text_once(&out, rules).as_ref(), out);
+            }
+            for rules in [
+                RuleSet::BARE_BEARER | RuleSet::SECRET_TOKENS,
+                RuleSet::BARE_BEARER_STRICT | RuleSet::SECRET_TOKENS,
+            ] {
+                let out = scrub(&bare, rules);
+                assert!(
+                    !out.contains("BODY"),
+                    "{rules:?} leaked PEM body in {out:?}"
+                );
+                assert!(
+                    !out.contains(prefix),
+                    "{rules:?} leaked the prefix token in {out:?}"
+                );
+                assert_eq!(scrub(&out, rules), out);
+                assert_eq!(scrub_log_text_once(&out, rules).as_ref(), out);
+            }
+        }
+        let no_owner = format!("Authorization: Bearer tok/{pem}");
+        assert_eq!(
+            scrub(&no_owner, RuleSet::AUTH_HEADERS_EXTENDED),
+            format!("Authorization: Bearer ***/{pem}")
+        );
+    }
+
+    #[test]
+    fn legacy_complement_preserves_strict_frame_after_unicode_boundary() {
+        for (text, want) in [
+            (
+                "Bearer abcdef1234567890éAuthorization: Bearer opaque_tok",
+                "Bearer ***éAuthorization: Bearer ***",
+            ),
+            (
+                "X-Authorization: Bearer abcdef1234567890éAuthorization: Bearer opaque_tok",
+                "X-Authorization: Bearer ***éAuthorization: Bearer ***",
+            ),
+            (
+                "Bearer abc1éAuthorization: Bearer opaque_tok",
+                "Bearer abc1éAuthorization: Bearer ***",
+            ),
+        ] {
+            assert_fixed_point(text, RuleSet::ALL, want);
+        }
+    }
+
+    #[test]
+    fn strict_scheme_less_value_preserves_owner_anchor_after_unicode_boundary() {
+        assert_fixed_point(
+            "Authorization: opaqueéCookie: sid=secret123",
+            RuleSet::ALL,
+            "Authorization: ***éCookie: ***",
+        );
     }
 }
