@@ -581,6 +581,12 @@ uuid = { version = "1", features = ["v4"] }
 # the reader both office engines open packages with. Already locked at 9.9.0 via
 # `anydoc` and `office_oxide`, so this host-only dev edge adds zero new packages.
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Offline replay of the vendored WPT `base64.json`, `data-urls.json`, and
+# `mime-types.json` fixtures in the HTML `document_images` test lane. Already
+# locked as the optional `serde_json` dependency; this host-only dev edge lets
+# the `documents`-only test lane parse the fixtures without adding the crate to
+# the `documents` library graph. `--locked` resolves the same existing package.
+serde_json = "1.0.157"
 
 # The base benches drive modules the lean graphs leave out, so each base
 # target declares `required-features = ["full"]` and the document-engine

@@ -11,14 +11,6 @@
 //! walkers, the bounded `max_total_bytes` unique-source budget, and the
 //! request-scoped source cache that shares one decoded/inflated payload across
 //! repeated placements.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the remaining HTML placement walker consumes the HTML-origin branch of the shared classifier"
-    )
-)]
-
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
@@ -34,7 +26,7 @@ use crate::zip_audit::{
 
 use super::budget::{DEFAULT_STRUCTURE_FIELD_CHARS, MAX_UNREADABLE_PARTS, cap_field, cap_text};
 use super::docx_images;
-use super::html::normalize_html_text;
+use super::html::{extract_html_images, normalize_html_text};
 use super::opc;
 use super::pptx_images;
 use super::types::{
@@ -98,7 +90,7 @@ pub fn document_images(
         ImagesLane::Docx => extract_docx_bytes(bytes, &limits),
         ImagesLane::Pptx => extract_pptx_bytes(bytes, &limits),
         ImagesLane::Xlsx => extract_xlsx_bytes(bytes, &limits),
-        ImagesLane::Html => Err(planned_seam(lane)),
+        ImagesLane::Html => extract_html_images(bytes, &limits),
     }
 }
 
@@ -141,7 +133,10 @@ pub fn document_images_reader<R: std::io::Read + std::io::Seek>(
         ImagesLane::Docx => extract_docx_reader(reader, len, &limits),
         ImagesLane::Pptx => extract_pptx_reader(reader, len, &limits),
         ImagesLane::Xlsx => extract_xlsx_reader(reader, len, &limits),
-        ImagesLane::Html => Err(planned_seam(lane)),
+        ImagesLane::Html => {
+            let ceiling = options.max_bytes.unwrap_or(DEFAULT_HTML_PATH_MAX_BYTES);
+            extract_html_reader(reader, len, prefix, ceiling, &limits)
+        }
     }
 }
 
@@ -392,16 +387,35 @@ fn extract_xlsx_reader<R: Read + Seek>(
     })
 }
 
-fn planned_seam(lane: ImagesLane) -> DocumentError {
-    let format = match lane {
-        ImagesLane::Docx => "docx",
-        ImagesLane::Pptx => "pptx",
-        ImagesLane::Xlsx => "xlsx",
-        ImagesLane::Html => "html",
-    };
-    DocumentError::Convert(format!(
-        "document_images: {format} image extraction is not yet implemented"
-    ))
+fn extract_html_reader<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+    prefix: Vec<u8>,
+    ceiling: usize,
+    limits: &ImageLimits,
+) -> Result<DocumentImagesResult, DocumentError> {
+    reader
+        .seek(SeekFrom::Start(prefix.len() as u64))
+        .map_err(DocumentError::Io)?;
+    let remaining = len.saturating_sub(prefix.len() as u64);
+    let mut tail = reader.by_ref().take(remaining);
+    let (bytes, over) = read_bounded_into(&mut tail, prefix, ceiling).map_err(DocumentError::Io)?;
+    if over || bytes.len() > ceiling {
+        let size = usize::try_from(len).unwrap_or(usize::MAX);
+        return Err(ceiling_refusal(
+            "document_images",
+            "the HTML document exceeds the document_images input ceiling",
+            size,
+            ceiling,
+        ));
+    }
+    if bytes.len() as u64 != len {
+        return Err(DocumentError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "the input is shorter than the length it was opened with",
+        )));
+    }
+    extract_html_images(&bytes, limits)
 }
 
 fn ole_refusal(format: &str) -> DocumentError {

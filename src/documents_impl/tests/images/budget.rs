@@ -49,9 +49,11 @@ fn max_bytes_admits_the_exact_input_length_on_bytes_and_reader() {
         ),
     ] {
         match result {
-            Ok(_) => {}
-            Err(DocumentError::Convert(message)) if message.contains("not yet implemented") => {}
-            other => panic!("{label} rejected an exact-fit input: {other:?}"),
+            Ok(result) => {
+                assert_eq!(result.format, "html", "{label}");
+                assert!(result.images.is_empty(), "{label}");
+            }
+            Err(err) => panic!("{label} rejected an exact-fit input: {err:?}"),
         }
     }
 

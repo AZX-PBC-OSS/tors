@@ -1,10 +1,11 @@
 //! The HTML surfaces: the markdown conversion lane, the fused title plus
-//! markdown extraction, the zero-DOM streaming title scanner, and the zero-DOM
-//! streaming link extractor. Byte-boundary decoding lives in
+//! markdown extraction, and the zero-DOM streaming title, link, and inline-image
+//! extractors. Byte-boundary decoding lives in
 //! `crate::html_encoding`; `stream` owns the shared bounded feed window and
 //! `context` owns the shared HTML5 context tracking and text normalization.
 
 mod context;
+mod images;
 mod links;
 mod stream;
 
@@ -18,6 +19,7 @@ use crate::html_encoding::{HtmlDecoding, html_decoding, html_text, is_html_white
 
 pub(super) use self::context::normalize_html_text;
 use self::context::{HtmlContextStack, NoscriptMode, RawTextMode, classify_rawtext_tag};
+pub(super) use self::images::extract_html_images;
 pub use self::links::html_links;
 mod main_content;
 #[cfg(test)]

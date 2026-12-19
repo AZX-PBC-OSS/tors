@@ -37,7 +37,7 @@ pub(super) fn png_ihdr(width: u32, height: u32) -> Vec<u8> {
     ihdr
 }
 
-pub(super) fn png(width: u32, height: u32) -> Vec<u8> {
+pub(in crate::documents_impl::tests) fn png(width: u32, height: u32) -> Vec<u8> {
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     out.extend(png_chunk(b"IHDR", &png_ihdr(width, height)));
     out.extend(png_chunk(b"IDAT", b"corrupt entropy"));
@@ -90,7 +90,7 @@ pub(super) fn jpeg_sof_payload(width: u16, height: u16) -> Vec<u8> {
     payload
 }
 
-pub(super) fn jpeg(width: u16, height: u16) -> Vec<u8> {
+pub(in crate::documents_impl::tests) fn jpeg(width: u16, height: u16) -> Vec<u8> {
     let mut out = vec![0xFF, 0xD8];
     out.extend(jpeg_segment(0xC0, &jpeg_sof_payload(width, height)));
     out.extend_from_slice(&[0xFF, 0xD9]);
@@ -353,7 +353,7 @@ pub(super) fn minimal_xlsx_package() -> Vec<u8> {
 
 /// Assert `include_bytes=True` and `include_bytes=False` results agree on
 /// every field, flag, counter, and diagnostic, differing only in `data`.
-pub(super) fn assert_include_bytes_parity(
+pub(in crate::documents_impl::tests) fn assert_include_bytes_parity(
     with: &DocumentImagesResult,
     without: &DocumentImagesResult,
 ) {
