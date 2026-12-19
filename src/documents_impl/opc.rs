@@ -147,30 +147,33 @@ fn checked_error(err: CheckedPartError) -> DocumentError {
     }
 }
 
-/// The strict package directory index: canonical normalized member names plus
-/// their case-folded lookup map.
+/// The strict package directory index: canonical normalized member names
+/// aligned 1:1 with the archive's `ZipPart` slice (`None` for skipped
+/// directory-only items) plus their case-folded lookup map.
 pub(super) struct OpcIndex {
-    canonical: Vec<String>,
+    canonical: Vec<Option<String>>,
     by_key: HashMap<String, usize>,
 }
 
 impl OpcIndex {
     pub(super) fn build(parts: &[ZipPart<'_>]) -> Result<Self, DocumentError> {
-        let mut canonical = Vec::with_capacity(parts.len());
-        let mut by_key = HashMap::with_capacity(parts.len());
-        for part in parts {
-            let name = normalize_member_name(part.name)?;
+        let mut canonical: Vec<Option<String>> = Vec::with_capacity(parts.len());
+        let mut by_key: HashMap<String, usize> = HashMap::with_capacity(parts.len());
+        for (part_index, part) in parts.iter().enumerate() {
+            let Some(name) = normalize_member_name(part)? else {
+                canonical.push(None);
+                continue;
+            };
             let key = name.to_ascii_lowercase();
             if let Some(&existing) = by_key.get(&key) {
+                let existing_name = canonical[existing].as_deref().unwrap_or("");
                 return Err(DocumentError::Convert(format!(
                     "document_images: package contains an OPC part-name duplicate or collision: \
-                     '{}' and '{}'",
-                    canonical[existing], name
+                     '{existing_name}' and '{name}'"
                 )));
             }
-            let index = canonical.len();
-            by_key.insert(key, index);
-            canonical.push(name);
+            by_key.insert(key, part_index);
+            canonical.push(Some(name));
         }
         Ok(Self { canonical, by_key })
     }
@@ -182,12 +185,14 @@ impl OpcIndex {
     }
 
     pub(super) fn name(&self, index: usize) -> &str {
-        &self.canonical[index]
+        self.canonical[index]
+            .as_deref()
+            .expect("indexed OPC part has a canonical name")
     }
 }
 
-fn normalize_member_name(raw: &[u8]) -> Result<String, DocumentError> {
-    let text = std::str::from_utf8(raw).map_err(|_| {
+fn normalize_member_name(part: &ZipPart<'_>) -> Result<Option<String>, DocumentError> {
+    let text = std::str::from_utf8(part.name).map_err(|_| {
         DocumentError::Convert("document_images: package member name is not valid UTF-8".into())
     })?;
     let slash_normalized = if text.contains('\\') {
@@ -196,8 +201,20 @@ fn normalize_member_name(raw: &[u8]) -> Result<String, DocumentError> {
         text.to_string()
     };
     let trimmed = slash_normalized.trim_start_matches('/');
+    if let Some(dir) = trimmed.strip_suffix('/') {
+        // ZIP directory items (e.g. `_rels/`, `word/`, `word/media/`) emitted
+        // by standard archive tools are not OPC parts: validate the directory
+        // path and require a zero-length payload, then skip them.
+        validate_part_name_text(dir, "package member name")?;
+        if part.uncompressed_size != 0 {
+            return Err(DocumentError::Convert(format!(
+                "document_images: malformed package member name '{trimmed}'"
+            )));
+        }
+        return Ok(None);
+    }
     validate_part_name_text(trimmed, "package member name")?;
-    Ok(trimmed.to_string())
+    Ok(Some(trimmed.to_string()))
 }
 
 fn validate_part_name_text(name: &str, what: &str) -> Result<(), DocumentError> {

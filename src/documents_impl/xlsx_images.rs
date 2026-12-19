@@ -137,7 +137,7 @@ fn parse_workbook_sheets(xml: &[u8]) -> Result<Vec<SheetEntry>, DocumentError> {
                     }
                 }
                 match (ns, local) {
-                    (OoxmlNs::Spreadsheet, "sheets") if !empty => {
+                    (OoxmlNs::Spreadsheet, "sheets") if !empty && sheets_depth.is_none() => {
                         sheets_depth = Some(element_depth);
                     }
                     (OoxmlNs::Spreadsheet, "sheet") if sheets_depth == Some(element_depth - 1) => {
@@ -341,7 +341,7 @@ impl<'a, 'n, S: PartSource> DrawingWalker<'a, 'n, S> {
         }
         match (ns, local) {
             (OoxmlNs::SpreadsheetDrawing, "oneCellAnchor" | "twoCellAnchor" | "absoluteAnchor")
-                if !empty =>
+                if !empty && self.anchor.is_none() =>
             {
                 self.anchor = Some(AnchorState {
                     anchored: local != "absoluteAnchor",

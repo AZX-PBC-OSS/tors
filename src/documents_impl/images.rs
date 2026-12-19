@@ -95,8 +95,9 @@ pub fn document_images(
 }
 
 /// [`document_images`] over a seekable reader and its opened length: the
-/// payload's path-manifest entry point. Capability refusals and option
-/// validation run from a bounded prefix before any whole-file read.
+/// core reader entry point. Explicit `max_bytes` binds before reading the
+/// prefix, and capability refusals run from the bounded prefix before any
+/// whole-file read.
 #[doc(hidden)]
 pub fn document_images_reader<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
@@ -112,6 +113,105 @@ pub fn document_images_reader<R: std::io::Read + std::io::Seek>(
     let prefix = read_prefix(reader, len)?;
     let (kind, inspection, extension_only) =
         resolve_reader_kind(reader, &prefix, len, name_hint, format)?;
+    finish_reader_extraction(
+        reader,
+        len,
+        prefix,
+        kind,
+        inspection,
+        extension_only,
+        name_hint,
+        format,
+        options,
+        &limits,
+    )
+}
+
+/// Auto-detected path entry point for bindings: reads the bounded prefix (and,
+/// for a late ZIP, sniffs the outer directory) once, refuses unsupported
+/// formats ahead of `max_bytes`, then reuses the prefix and inspection for
+/// extraction without repeating probe I/O.
+#[doc(hidden)]
+pub fn document_images_reader_probed<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    len: u64,
+    name_hint: Option<&str>,
+    options: &DocumentImagesOptions,
+) -> Result<DocumentImagesResult, DocumentError> {
+    let limits = ImageLimits::from_options(options)?;
+    let prefix = read_prefix(reader, len)?;
+    let whole_in_prefix = prefix.len() as u64 == len;
+    let zip_prefix = prefix.starts_with(&ZIP_LOCAL_HEADER_SIG);
+    let inspection_result = if zip_prefix {
+        if whole_in_prefix {
+            inspect_seekable_zip(&mut Cursor::new(prefix.as_slice()), len)
+        } else {
+            inspect_seekable_zip(reader, len)
+        }
+    } else {
+        Ok(None)
+    };
+    let (resolved, deferred_zip_err) = match inspection_result {
+        Ok(inspection) => (
+            resolve_probed_reader_kind(&prefix, whole_in_prefix, zip_prefix, inspection, name_hint),
+            None,
+        ),
+        Err(err) => (None, Some(err)),
+    };
+    if let Some((kind, ref inspection, extension_only)) = resolved {
+        let _lane = images_engine_with_prefix(kind, &prefix, inspection.is_none())?;
+        let has_workbook_bin = inspection.as_ref().map_or_else(
+            || bytes_has_workbook_bin(&prefix),
+            |inspection| inspection.has_xlsb_workbook,
+        );
+        reject_excel_binary_variants(kind, name_hint, None, has_workbook_bin, extension_only)?;
+    } else if is_ole_container(&prefix) {
+        return Err(unknown_ole_refusal());
+    }
+    if let Some(limit) = options.max_bytes {
+        check_reader_ceiling(len, limit)?;
+    }
+    if let Some(err) = deferred_zip_err {
+        return Err(err);
+    }
+    let (kind, inspection, extension_only) = match resolved {
+        Some(resolved) => resolved,
+        None if zip_prefix => (resolve_images_name_hint(name_hint)?, None, true),
+        None => {
+            let (kind, authoritative) = resolve_images_with_authority(&prefix, name_hint, None)?;
+            (kind, None, !authoritative)
+        }
+    };
+    finish_reader_extraction(
+        reader,
+        len,
+        prefix,
+        kind,
+        inspection,
+        extension_only,
+        name_hint,
+        None,
+        options,
+        &limits,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared reader completion step between direct and probed entry points"
+)]
+fn finish_reader_extraction<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+    prefix: Vec<u8>,
+    kind: Kind,
+    inspection: Option<SeekableZipInspection>,
+    extension_only: bool,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    options: &DocumentImagesOptions,
+    limits: &ImageLimits,
+) -> Result<DocumentImagesResult, DocumentError> {
     let lane = images_engine_with_prefix(kind, &prefix, inspection.is_none())?;
     let has_workbook_bin = inspection.as_ref().map_or_else(
         || bytes_has_workbook_bin(&prefix),
@@ -129,13 +229,21 @@ pub fn document_images_reader<R: std::io::Read + std::io::Seek>(
     {
         check_reader_ceiling(len, limit)?;
     }
+    if prefix.len() as u64 == len {
+        return match lane {
+            ImagesLane::Docx => extract_docx_bytes(&prefix, limits),
+            ImagesLane::Pptx => extract_pptx_bytes(&prefix, limits),
+            ImagesLane::Xlsx => extract_xlsx_bytes(&prefix, limits),
+            ImagesLane::Html => extract_html_images(&prefix, limits),
+        };
+    }
     match lane {
-        ImagesLane::Docx => extract_docx_reader(reader, len, &limits),
-        ImagesLane::Pptx => extract_pptx_reader(reader, len, &limits),
-        ImagesLane::Xlsx => extract_xlsx_reader(reader, len, &limits),
+        ImagesLane::Docx => extract_docx_reader(reader, len, limits),
+        ImagesLane::Pptx => extract_pptx_reader(reader, len, limits),
+        ImagesLane::Xlsx => extract_xlsx_reader(reader, len, limits),
         ImagesLane::Html => {
             let ceiling = options.max_bytes.unwrap_or(DEFAULT_HTML_PATH_MAX_BYTES);
-            extract_html_reader(reader, len, prefix, ceiling, &limits)
+            extract_html_reader(reader, len, prefix, ceiling, limits)
         }
     }
 }
@@ -616,7 +724,11 @@ fn resolve_reader_kind<R: Read + Seek>(
     }
     let zip_prefix = prefix.starts_with(&ZIP_LOCAL_HEADER_SIG);
     let inspection = if zip_prefix {
-        inspect_seekable_zip(reader, len)?
+        if prefix.len() as u64 == len {
+            inspect_seekable_zip(&mut Cursor::new(prefix), len)?
+        } else {
+            inspect_seekable_zip(reader, len)?
+        }
     } else {
         None
     };
@@ -645,6 +757,29 @@ fn resolve_reader_kind<R: Read + Seek>(
             }
         }
     }
+}
+
+fn resolve_probed_reader_kind(
+    prefix: &[u8],
+    whole_in_prefix: bool,
+    zip_prefix: bool,
+    inspection: Option<SeekableZipInspection>,
+    name_hint: Option<&str>,
+) -> Option<(Kind, Option<SeekableZipInspection>, bool)> {
+    if zip_prefix {
+        if let Some(kind) = inspection.as_ref().and_then(|inspection| inspection.kind) {
+            return Some((kind, inspection, false));
+        }
+        if whole_in_prefix {
+            return resolve_images_name_hint(name_hint)
+                .ok()
+                .map(|kind| (kind, inspection, true));
+        }
+        return None;
+    }
+    resolve_images_with_authority(prefix, name_hint, None)
+        .ok()
+        .map(|(kind, authoritative)| (kind, None, !authoritative))
 }
 
 fn read_prefix<R: Read + Seek>(reader: &mut R, len: u64) -> Result<Vec<u8>, DocumentError> {
@@ -863,12 +998,30 @@ fn declaration_mismatches(origin: ImageOrigin<'_>, canonical_media_type: &str) -
         ImageOrigin::Html {
             declared_media_type,
         } => normalize_declared_image_type(declared_media_type)
-            .is_some_and(|declared| declared != canonical_media_type),
+            .is_some_and(|declared| canonical_image_media_type(&declared) != canonical_media_type),
         ImageOrigin::Ooxml {
             declared_media_type,
         } => declared_media_type.is_some_and(|declared| {
-            normalize_declared_image_type(declared).as_deref() != Some(canonical_media_type)
+            normalize_declared_image_type(declared)
+                .as_deref()
+                .map(canonical_image_media_type)
+                != Some(canonical_media_type)
         }),
+    }
+}
+
+/// Map common legacy and vendor `image/*` MIME aliases onto the canonical
+/// recognized media type used by [`Recognized::media_type`].
+fn canonical_image_media_type(essence: &str) -> &str {
+    match essence {
+        "image/x-emf" => "image/emf",
+        "image/x-wmf" => "image/wmf",
+        "image/jpg" | "image/pjpeg" => "image/jpeg",
+        "image/x-icon" | "image/ico" => "image/vnd.microsoft.icon",
+        "image/x-ms-bmp" | "image/x-bmp" => "image/bmp",
+        "image/x-png" => "image/png",
+        "image/x-tiff" | "image/tif" => "image/tiff",
+        other => other,
     }
 }
 

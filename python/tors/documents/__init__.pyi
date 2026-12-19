@@ -1890,8 +1890,10 @@ class DocumentImage:
         """Substrate-honest placement anchor."""
     @property
     def section(self) -> int:
-        """0-based logical provenance ordinal for the placement's section,
-        slide, or worksheet."""
+        """Logical provenance ordinal for the placement: on DOCX and HTML,
+        ``0`` before the first non-empty heading (preamble) and ``1..N`` for
+        non-empty headings (not a DOCX ``sectPr`` index); on PPTX and XLSX,
+        the 0-based slide or worksheet index (``0..N-1``)."""
     @property
     def section_label(self) -> str | None:
         """Structural container label (slide name or worksheet name)."""
@@ -1966,8 +1968,8 @@ def document_images(
     512 MiB); an explicit ``max_bytes`` binds before the authoritative read.
     Refused formats fail closed with ``ValueError`` before whole-file reads:
     PDF callers want ``page_images`` instead; XLSB, ODF, legacy
-    OLE2/encrypted CFB, MSG, RTF, EPUB, CSV/TSV, unknown, and interleaved OPC
-    ZIP all refuse. The call takes no ``password=``, fetches no external
+    OLE2/encrypted CFB, MSG, RTF, EPUB, CSV/TSV, VTT/SRT, unknown, and
+    interleaved OPC ZIP all refuse. The call takes no ``password=``, fetches no external
     relationships or URLs, and returns raw, unsanitized payload bytes (SVG
     payloads can carry active script)."""
 

@@ -360,7 +360,8 @@ When reporting, include:
   local paths. Its header-only image probing never decodes pixels or allocates
   from declared dimensions; PNG `pHYs`/JPEG APP0 `JFIF\0` DPI and raster
   dimensions come from bounded header scans (1 MiB cap) behind the BMP
-  signed-height and VP8 14-bit dimension guards. Returned bytes are raw,
+  signed-height, VP8 keyframe/chunk-length and 14-bit dimension, and ICO
+  directory-length guards. Returned bytes are raw,
   unsanitized document payloads: an `image/svg+xml` payload can carry active
   script/XSS vectors if rendered unsanitized in a browser or webview. All text
   metadata (`source_path`, `location`, `section_label`, `heading`, `alt_text`,

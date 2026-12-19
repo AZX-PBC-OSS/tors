@@ -53,7 +53,6 @@ pub(super) fn extract_docx_package<S: PartSource>(
         alternate_content: AlternateContentTracker::default(),
         paragraphs: Vec::new(),
         drawings: Vec::new(),
-        ppr_depth: None,
         text_depth: 0,
         section: 0,
         heading: None,
@@ -86,6 +85,8 @@ struct DeferredImage {
 #[derive(Default)]
 struct ParagraphState {
     id: usize,
+    depth: usize,
+    ppr_depth: Option<usize>,
     paragraph_path: Arc<[usize]>,
     heading_section: Option<usize>,
     is_heading: bool,
@@ -115,7 +116,6 @@ struct DocxExtractor<'p, 'n, S: PartSource> {
     alternate_content: AlternateContentTracker,
     paragraphs: Vec<ParagraphState>,
     drawings: Vec<DrawingAlt>,
-    ppr_depth: Option<usize>,
     text_depth: usize,
     section: usize,
     heading: Option<String>,
@@ -167,8 +167,10 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
                         match end.local() {
                             "t" => self.text_depth = self.text_depth.saturating_sub(1),
                             "pPr" => {
-                                if self.ppr_depth.is_some_and(|open| open == depth + 1) {
-                                    self.ppr_depth = None;
+                                if let Some(paragraph) = self.paragraphs.last_mut()
+                                    && paragraph.ppr_depth == Some(depth + 1)
+                                {
+                                    paragraph.ppr_depth = None;
                                 }
                             }
                             "p" => {
@@ -255,18 +257,25 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
             if matches!(local, "drawing" | "pict") {
                 self.alternate_content.note_shape();
             }
-            if local == "pPr" {
-                if !empty {
-                    self.ppr_depth = Some(depth);
-                }
-                return Ok(false);
-            }
             let parent_depth = if empty {
                 depth
             } else {
                 depth.saturating_sub(1)
             };
-            let direct_in_ppr = self.ppr_depth == Some(parent_depth);
+            if local == "pPr" {
+                if !empty
+                    && let Some(paragraph) = self.paragraphs.last_mut()
+                    && paragraph.depth == parent_depth
+                    && paragraph.ppr_depth.is_none()
+                {
+                    paragraph.ppr_depth = Some(depth);
+                }
+                return Ok(false);
+            }
+            let direct_in_ppr = self
+                .paragraphs
+                .last()
+                .is_some_and(|paragraph| paragraph.ppr_depth == Some(parent_depth));
             if direct_in_ppr && (local == "pStyle" || local == "outlineLvl") {
                 let attrs = attributes(element, &["val"])?;
                 if let Some(value) = attrs[0].as_deref()
@@ -293,8 +302,8 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
             }
             match local {
                 "tab" | "br" | "cr" => {
-                    if self.ppr_depth.is_none()
-                        && let Some(paragraph) = self.paragraphs.last_mut()
+                    if let Some(paragraph) = self.paragraphs.last_mut()
+                        && paragraph.ppr_depth.is_none()
                     {
                         paragraph.text.push(' ');
                     }
@@ -309,6 +318,7 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
                     path.push(id);
                     let paragraph = ParagraphState {
                         id,
+                        depth,
                         paragraph_path: Arc::from(path),
                         ..ParagraphState::default()
                     };

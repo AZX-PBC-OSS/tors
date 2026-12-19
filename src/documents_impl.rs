@@ -201,7 +201,8 @@ pub use self::html::{
     html_links, html_title,
 };
 pub use self::images::{
-    document_images, document_images_reader, probe_images_capability_with_container,
+    document_images, document_images_reader, document_images_reader_probed,
+    probe_images_capability_with_container,
 };
 pub use self::macros::{has_macros, has_macros_reader};
 pub use self::pages::{

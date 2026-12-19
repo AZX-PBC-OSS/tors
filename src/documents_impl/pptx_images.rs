@@ -116,7 +116,9 @@ fn parse_slide_id_list(xml: &[u8]) -> Result<Vec<String>, DocumentError> {
                     }
                 }
                 match (ns, local) {
-                    (OoxmlNs::Presentation, "sldIdLst") if !empty => {
+                    (OoxmlNs::Presentation, "sldIdLst")
+                        if !empty && sld_id_list_depth.is_none() =>
+                    {
                         sld_id_list_depth = Some(element_depth);
                     }
                     (OoxmlNs::Presentation, "sldId")
@@ -202,7 +204,7 @@ fn scan_slide_metadata(xml: &[u8]) -> Result<SlideMetadata, DocumentError> {
                             (name, name_cut) = normalize_text_value(value, false);
                         }
                     }
-                    (OoxmlNs::Presentation, "sp") if !empty => {
+                    (OoxmlNs::Presentation, "sp") if !empty && shape.is_none() => {
                         shape = Some(TitleShape {
                             depth: element_depth,
                             is_title: false,

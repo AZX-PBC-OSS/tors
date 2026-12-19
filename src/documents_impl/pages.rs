@@ -1187,8 +1187,9 @@ pub fn page_tables_cow(
 ///
 /// Images are PDF-only: an office row carries its declared geometry with
 /// `images: []` (the per-format capability statement, not a per-page
-/// content judgment — a DOCX's images are real and are not served; the
-/// entry's `format` field is the marker), with no refused-marker (the
+/// content judgment: embedded-image placements for XML OOXML packages come
+/// from [`super::document_images`]; the entry's `format` field is the marker),
+/// with no refused-marker (the
 /// engine exposes no drop counts). The no-geometry row: exactly one entry
 /// with `geometry: None` and no images. PDF failure semantics follow
 /// `pdf_impl::page_images`. `decode=` is the core's

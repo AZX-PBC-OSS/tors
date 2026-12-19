@@ -2139,8 +2139,10 @@ pub struct DocumentImage {
     pub source_path: Option<String>,
     /// Substrate-honest placement anchor.
     pub location: Option<String>,
-    /// 0-based logical provenance ordinal for the placement's section/slide/
-    /// sheet.
+    /// Logical provenance ordinal for the placement: on DOCX and HTML, `0`
+    /// before the first non-empty heading (preamble) and `1..=N` for non-empty
+    /// headings (not a DOCX `sectPr` index); on PPTX and XLSX, the 0-based
+    /// slide or worksheet index (`0..N-1`).
     pub section: usize,
     /// Structural container label (slide name or worksheet name), never an
     /// invented UI label.
