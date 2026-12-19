@@ -2421,9 +2421,9 @@ dependencies = [
 
 [[package]]
 name = "rphonetic"
-version = "4.0.3"
+version = "4.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "677cce946e5a13cf428a7db0abfd8ba4c4d359c32201327dbeba7bb6f7ff6bdc"
+checksum = "1bb1aa53d9d02e3efd5e52d029868a4dd7667b2ee19e101fd4111067b92cc2dd"
 dependencies = [
  "document-features",
  "either",
@@ -2588,9 +2588,9 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "similar"
-version = "3.2.1"
+version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
+checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
 dependencies = [
  "bstr",
 ]
