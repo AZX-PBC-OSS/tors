@@ -1849,7 +1849,10 @@ impl HtmlTextNormalizer {
 ///
 /// The text arrives entity-decoded exactly once: a second decode would turn
 /// the literal `&amp;amp;` into `&`.
-pub(super) fn normalize_html_text(text: &str, max_chars: Option<usize>) -> Option<String> {
+pub(in crate::documents_impl) fn normalize_html_text(
+    text: &str,
+    max_chars: Option<usize>,
+) -> Option<String> {
     let mut normalizer = HtmlTextNormalizer::new(max_chars);
     normalizer.push_str(text);
     normalizer.finish()

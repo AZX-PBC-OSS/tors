@@ -385,6 +385,21 @@ unicode-properties = { version = "0.1.5", default-features = false, features = [
 # `serde` in the `documents` graph). MIT OR Apache-2.0, inside `deny.toml`'s
 # allowlist unchanged.
 quick-xml = { version = "0.42", default-features = false, optional = true }
+# `document_images`'s WHATWG `data:` URL decoder (`src/documents_impl/html/images.rs`):
+# Servo's WPT-backed parser for Fetch Section 6 / Infra forgiving-base64. Zero
+# normal transitive dependencies, pure safe Rust (MSRV 1.51), MIT OR Apache-2.0.
+# `default-features = false` plus `std` requests only the standard library
+# surface (no extra crates); strictly private inside the HTML extractor so no
+# `data-url` type crosses the public API.
+data-url = { version = "0.3.2", default-features = false, optional = true, features = ["std"] }
+# `document_images`'s header-only raster dimension prober
+# (`src/documents_impl/images.rs`): seven raster features only (PNG, JPEG, GIF,
+# WebP, BMP, TIFF, ICO); `heif` and `jxl` stay off so encoded-vs-oriented
+# dimensions and HEIF/AVIF brand mapping remain honest. Zero normal transitive
+# dependencies, pure safe Rust, MIT. The BMP signed-`i32` height and VP8 14-bit
+# dimension guards live in this crate, since the upstream readers trust the
+# raw fields.
+imagesize = { version = "0.15", default-features = false, optional = true, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 
 [features]
 # The complete Python extension, unchanged for maturin/PyPI/wasm builds and
@@ -508,8 +523,15 @@ documents = [
     "dep:chardetng",
     "dep:simdutf8",
     # Speaker-name dedup identity over the full canonical decoded name (the
-    # stored field itself is capped): already locked via `full`/`redaction`.
+    # stored field itself is capped) and `document_images`'s per-source
+    # SHA-256 over verified bytes: already locked via `full`/`redaction`.
     "dep:sha2",
+    # `document_images`'s hex digest encoding and HTML `data:` URL decoder /
+    # header-only image prober: optional leaf crates gated behind `documents`
+    # so the base wheel and WASM graphs stay free of them.
+    "dep:const-hex",
+    "dep:data-url",
+    "dep:imagesize",
     "dep:jiff",
     "dep:unicode-properties",
     # The macro detector's metadata walk and the streaming ODF structure reader:

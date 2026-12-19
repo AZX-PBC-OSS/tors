@@ -21,6 +21,7 @@ mod geometry;
 mod html;
 mod html_links;
 mod html_main_content;
+mod images;
 mod macros;
 mod metering;
 mod msg;
