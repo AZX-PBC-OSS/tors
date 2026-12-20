@@ -19,7 +19,7 @@ use super::context::{
 };
 use super::html_markdown_from_str;
 use super::stream::run_streamed;
-use crate::html_encoding::{HtmlDecoding, is_html_whitespace};
+use crate::html_encoding::HtmlDecoding;
 
 pub(crate) const MAX_MAIN_CONTENT_ELEMENTS: usize = 200_000;
 pub(crate) const MAX_MAIN_CONTENT_DEPTH: usize = 256;
@@ -441,11 +441,7 @@ impl FilterState {
     }
 
     fn observe_text(&mut self, text: &str, rawtext: Option<RawTextSpec>) {
-        if rawtext.is_none()
-            && self.stack.current_is_html_colgroup()
-            && text.bytes().any(|byte| !is_html_whitespace(byte))
-            && let Some(depth) = self.stack.pop_current_colgroup()
-        {
+        if let Some(depth) = self.stack.pop_colgroup_for_text(text) {
             self.pop_frames_to(depth);
             self.debug_assert_mirror();
         }
@@ -895,10 +891,7 @@ impl PreflightState {
     }
 
     fn note_character_text(&mut self, text: &str) {
-        if self.stack.current_is_html_colgroup()
-            && text.bytes().any(|byte| !is_html_whitespace(byte))
-            && let Some(depth) = self.stack.pop_current_colgroup()
-        {
+        if let Some(depth) = self.stack.pop_colgroup_for_text(text) {
             self.drop_headings_deeper_than(depth);
         }
         let scalars = text.chars().count() as u64;
@@ -926,20 +919,22 @@ impl PreflightState {
         if self.error.is_some() {
             return TokenSinkResult::Continue;
         }
-        let foreign = self.context.is_foreign_token(&token);
         match token {
             Token::CharacterTokens(text) => {
                 self.note_character_text(&text);
                 TokenSinkResult::Continue
             }
             Token::NullCharacterToken => {
-                if !foreign && let Some(depth) = self.stack.pop_current_colgroup() {
+                if let Some(depth) = self.stack.pop_current_colgroup() {
                     self.drop_headings_deeper_than(depth);
                 }
                 self.note_scalars(1);
                 TokenSinkResult::Continue
             }
-            Token::TagToken(tag) => self.process_tag(&tag, foreign),
+            Token::TagToken(tag) => {
+                let foreign = self.context.is_foreign_tag(&tag);
+                self.process_tag(&tag, foreign)
+            }
             Token::CommentToken(_)
             | Token::DoctypeToken(_)
             | Token::EOFToken

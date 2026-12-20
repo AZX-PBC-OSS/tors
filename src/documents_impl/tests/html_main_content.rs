@@ -1978,6 +1978,22 @@ fn exclude_filter_closes_colgroup_at_html5_column_group_boundaries() {
             &["KEEP_COLGROUP_CELL", "TRAILING_MARKER"][..],
         ),
         (
+            "stray col end tag keeps current colgroup open",
+            format!(
+                "<table><colgroup></col><template>{over_metas}</template></colgroup>\
+                 <tr><th>Col</th><td>KEEP_COLGROUP_CELL</td></tr></table>"
+            ),
+            &["KEEP_COLGROUP_CELL", "TRAILING_MARKER"][..],
+        ),
+        (
+            "stray template end tag keeps current colgroup open",
+            format!(
+                "<table><colgroup></template><template>{over_metas}</template></colgroup>\
+                 <tr><th>Col</th><td>KEEP_COLGROUP_CELL</td></tr></table>"
+            ),
+            &["KEEP_COLGROUP_CELL", "TRAILING_MARKER"][..],
+        ),
+        (
             "non-col start tag implicitly closes colgroup before following text",
             format!(
                 "<table><colgroup><col><template>{over_metas}</template>\
@@ -2027,6 +2043,100 @@ fn exclude_filter_closes_colgroup_at_html5_column_group_boundaries() {
                 "{label}: expected marker {marker:?} missing from:\n{md}"
             );
         }
+    }
+}
+
+#[test]
+fn exclude_filter_keeps_frame_mirror_aligned_when_colgroup_pop_coincides_with_tombstone() {
+    let article = |middle: &str| {
+        format!(
+            "<html><body><article>\
+             <p>Lead paragraph with enough readable prose for article selection and context.</p>\
+             {middle}\
+             <p>TRAILING_MARKER paragraph with enough readable prose for article selection and context.</p>\
+             </article></body></html>"
+        )
+    };
+    let over_metas = "<meta>".repeat(MAX_MAIN_CONTENT_METAS + 1);
+
+    for (label, fragment, expected_markers) in [
+        (
+            "nested anchor start pops excluded colgroup and tombstones outer anchor",
+            format!(
+                "<a href=\"/outer\">OUTER_TEXT<table><colgroup><template>{over_metas}</template>\
+                 <a href=\"/inner\">INNER_TEXT</a>AFTER_INNER</table>"
+            ),
+            &["OUTER_TEXT", "INNER_TEXT", "AFTER_INNER", "TRAILING_MARKER"][..],
+        ),
+        (
+            "formatting end tag pops excluded colgroup and tombstones outer bold",
+            format!("<b><div><colgroup><template>{over_metas}</template></b>AFTER_END_B</div>"),
+            &["AFTER_END_B", "TRAILING_MARKER"][..],
+        ),
+        (
+            "form end tag pops excluded colgroup and tombstones outer form",
+            format!(
+                "<form><div><colgroup><template>{over_metas}</template></form></div>\
+                 <p>AFTER_END_FORM</p>"
+            ),
+            &["AFTER_END_FORM", "TRAILING_MARKER"][..],
+        ),
+    ] {
+        let page = article(&fragment);
+        let control_err = extract_main(&page)
+            .expect_err(&format!("{label}: unexcluded control must trip preflight"));
+        assert!(
+            control_err
+                .to_string()
+                .contains("meta count ceiling exceeded"),
+            "{label}: unexpected control error: {control_err}"
+        );
+
+        let md = extract_with(&["colgroup"], true, &page)
+            .unwrap_or_else(|err| panic!("{label}: excluded colgroup failed: {err}"))
+            .markdown;
+        for marker in expected_markers {
+            assert!(
+                md.contains(marker),
+                "{label}: expected marker {marker:?} missing from:\n{md}"
+            );
+        }
+    }
+
+    // Tokens immediately after a tombstoning `</form>` still inside its open
+    // `<div>` must no longer be treated as dropped by the popped `<colgroup>`.
+    let after_form_metas = article(&format!("<form><div><colgroup></form>{over_metas}</div>"));
+    let err = extract_with(&["colgroup"], true, &after_form_metas)
+        .expect_err("kept metas immediately after </form> must trip embedded preflight");
+    assert!(
+        err.to_string()
+            .contains("preflight refused: meta count ceiling exceeded"),
+        "unexpected error for kept metas after tombstoned form: {err}"
+    );
+
+    for (label, tag, fragment) in [
+        (
+            "excluded bold tombstoned on end tag after colgroup",
+            "b",
+            "<b><div>DROP_BEFORE<colgroup></b>LEAK_AFTER</div>",
+        ),
+        (
+            "excluded form tombstoned on end tag after colgroup",
+            "form",
+            "<form><div>DROP_BEFORE<colgroup></form>LEAK_AFTER</div>",
+        ),
+    ] {
+        let md = extract_with(&[tag], true, &article(fragment))
+            .unwrap_or_else(|err| panic!("{label}: excluded {tag} failed: {err}"))
+            .markdown;
+        assert!(
+            !md.contains("DROP_BEFORE") && !md.contains("LEAK_AFTER"),
+            "{label}: excluded descendant text leaked:\n{md}"
+        );
+        assert!(
+            md.contains("TRAILING_MARKER"),
+            "{label}: trailing content after excluded {tag} disappeared:\n{md}"
+        );
     }
 }
 

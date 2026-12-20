@@ -8,6 +8,8 @@ use html5ever::LocalName;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{Tag, TagKind, Token, TokenSinkResult};
 
+use crate::html_encoding::is_html_whitespace;
+
 /// How `<noscript>` is parsed in a given zero-DOM HTML pass.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoscriptMode {
@@ -264,7 +266,8 @@ pub(super) struct StartTagOutcome {
 pub(super) struct EndTagOutcome {
     /// Physical frame count after the end-tag operation, tombstones included.
     pub(super) depth: usize,
-    /// The matching frame's index before any stack mutation.
+    /// The matching frame's index, which stays valid across top pops and
+    /// in-place tombstones performed by [`ImplicitCloseStack::end`].
     pub(super) matched_index: Option<usize>,
     /// A formatting frame removed below a preserved special furthest block.
     pub(super) removed_index: Option<usize>,
@@ -423,7 +426,7 @@ impl ImplicitCloseStack {
     }
 
     /// Whether the current active node is an HTML `<colgroup>` element.
-    pub(super) fn current_is_html_colgroup(&self) -> bool {
+    fn current_is_html_colgroup(&self) -> bool {
         self.frames
             .last()
             .is_some_and(|frame| frame.active && frame.html && &*frame.name == "colgroup")
@@ -431,10 +434,22 @@ impl ImplicitCloseStack {
 
     /// Close the current HTML `<colgroup>` element (HTML5's "in column group"
     /// implicit close before reprocessing a non-`col`/non-`template`/non-whitespace
-    /// token in "in table" mode), returning the new physical depth when a frame
-    /// was popped.
+    /// token in "in table" mode), returning the post-pop physical depth when a
+    /// frame was popped.
     pub(super) fn pop_current_colgroup(&mut self) -> Option<usize> {
         if self.current_is_html_colgroup() {
+            self.pop_one();
+            Some(self.frames.len())
+        } else {
+            None
+        }
+    }
+
+    /// Close the current HTML `<colgroup>` element when `text` contains any
+    /// non-HTML-whitespace byte, returning the post-pop physical depth when a
+    /// frame was popped.
+    pub(super) fn pop_colgroup_for_text(&mut self, text: &str) -> Option<usize> {
+        if self.current_is_html_colgroup() && text.bytes().any(|byte| !is_html_whitespace(byte)) {
             self.pop_one();
             Some(self.frames.len())
         } else {

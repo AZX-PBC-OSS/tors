@@ -30,7 +30,7 @@ use super::context::{
     is_html_scope_barrier,
 };
 use super::stream::run_streamed;
-use crate::html_encoding::{HtmlDecoding, html_decoding, is_html_whitespace};
+use crate::html_encoding::{HtmlDecoding, html_decoding};
 
 /// Maximum simultaneously open element frames (active elements plus middle
 /// tombstones, across both `ImplicitCloseStack` and `HtmlContextStack`) that
@@ -362,11 +362,7 @@ impl LinkScanState {
         match token {
             Token::CharacterTokens(text) => {
                 if !foreign {
-                    if !self.context.in_template()
-                        && self.stack.current_is_html_colgroup()
-                        && text.bytes().any(|byte| !is_html_whitespace(byte))
-                        && let Some(depth) = self.stack.pop_current_colgroup()
-                    {
+                    if let Some(depth) = self.stack.pop_colgroup_for_text(&text) {
                         self.pop_frames_to(depth);
                     }
                     self.push_visible_text(&text);
@@ -375,9 +371,7 @@ impl LinkScanState {
             }
             Token::NullCharacterToken => {
                 if !foreign {
-                    if !self.context.in_template()
-                        && let Some(depth) = self.stack.pop_current_colgroup()
-                    {
+                    if let Some(depth) = self.stack.pop_current_colgroup() {
                         self.pop_frames_to(depth);
                     }
                     self.push_visible_text("\u{fffd}");
@@ -591,6 +585,7 @@ impl LinkScanState {
                 self.finalize_anchor(anchor);
             }
         }
+        debug_assert_eq!(self.frames.len(), self.stack.physical_depth());
     }
 
     fn remove_open_anchor(&mut self, index: usize) -> OpenAnchor {

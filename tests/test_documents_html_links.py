@@ -180,7 +180,7 @@ class TestExtraction:
             html_links(data=b"<div>" * 4_097)
 
         with pytest.raises(ValueError, match="open element stack"):
-            html_links(data=b"<a href=x><table>" * 2_049)
+            html_links(data=b"<a href=x><object>" * 2_049)
 
     @pytest.mark.parametrize(
         "page",

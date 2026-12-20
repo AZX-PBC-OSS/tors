@@ -718,17 +718,40 @@ fn table_end_tag_closes_omitted_cell_and_row_barriers_for_enclosing_anchor() {
     assert_eq!(result.links.len(), 1);
     assert_eq!(result.links[0].href, "/outer");
     assert_eq!(result.links[0].text, "onetwothreefour");
+}
 
-    // An anchor starting inside `<colgroup>` implicitly closes `<colgroup>`
-    // while keeping the frame mirror aligned with a tombstoned outer anchor.
-    let colgroup_anchor =
-        extract("<a href=\"/outer\">one<table><colgroup><a href=\"/inner\">two</a>three</table>");
-    let pairs: Vec<(&str, &str)> = colgroup_anchor
-        .links
-        .iter()
-        .map(|link| (link.href.as_str(), link.text.as_str()))
-        .collect();
-    assert_eq!(pairs, vec![("/outer", "onetwothree"), ("/inner", "two")]);
+#[test]
+fn colgroup_implicit_close_keeps_frame_mirror_aligned_across_tombstones() {
+    for (label, html, expected) in [
+        (
+            "nested anchor start pops colgroup and tombstones outer anchor",
+            "<a href=\"/outer\">one<table><colgroup><a href=\"/inner\">two</a>three</table>",
+            vec![("/outer", "onetwothree"), ("/inner", "two")],
+        ),
+        (
+            "anchor end tag pops colgroup and tombstones anchor above special block",
+            "<a href=\"/outer\">one<div><colgroup></a>two</div><a href=\"/after\">after</a>",
+            vec![("/outer", "one"), ("/after", "after")],
+        ),
+        (
+            "form end tag pops colgroup and tombstones form while keeping descendant anchor",
+            "<form><a href=\"/outer\">one<div><colgroup></form>two</a><a href=\"/after\">after</a>",
+            vec![("/outer", "onetwo"), ("/after", "after")],
+        ),
+        (
+            "formatting end tag pops colgroup and tombstones bold while keeping descendant anchor",
+            "<b><a href=\"/outer\">one<div><colgroup></b>two</a><a href=\"/after\">after</a>",
+            vec![("/outer", "onetwo"), ("/after", "after")],
+        ),
+    ] {
+        let result = extract(html);
+        let pairs: Vec<(&str, &str)> = result
+            .links
+            .iter()
+            .map(|link| (link.href.as_str(), link.text.as_str()))
+            .collect();
+        assert_eq!(pairs, expected, "{label}");
+    }
 }
 
 #[test]
