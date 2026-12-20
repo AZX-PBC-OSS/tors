@@ -914,15 +914,18 @@ marker and the CSV heuristic (SRT timing lines carry commas):
 
 - **WebVTT** requires the exact W3C §6.1 signature at offset 0 (after an
   optional BOM): uppercase ASCII `WEBVTT` followed by end of input, ASCII space,
-  tab, CR, or LF. Leading whitespace, case folding, `WEBVTT\0`, `WEBVTT2`, and
-  `WEBVTT_foo` are rejected. Once the signature and legal seventh character
+  tab, CR (including CRLF), or LF (both bare CR and CRLF line endings are
+  normalized to LF). Leading whitespace, case folding, `WEBVTT\0`, `WEBVTT2`,
+  and `WEBVTT_foo` are rejected. Once the signature and legal seventh character
   match, a later NUL byte in the 64 KiB sniff prefix does not veto VTT; full
   parsing replaces NUL with `U+FFFD`.
 - **SRT** requires at least one anchored, complete strong cue inside the 64 KiB
-  sniff prefix (or at true end of input): an ASCII-decimal index line, an
-  immediately following canonical `HH:MM:SS,mmm --> HH:MM:SS,mmm` timing line
-  with optional trailing settings, and at least one nonempty payload line,
-  ending at a blank line or true EOF. Leading blank lines are skipped. When the
+  sniff prefix (or at true end of input): an ASCII-decimal index line
+  (optional surrounding ASCII spaces/tabs), an immediately following canonical
+  `HH:MM:SS,mmm --> HH:MM:SS,mmm` timing line (no leading whitespace; ASCII
+  spaces/tabs around `-->` and before optional trailing settings), and at least
+  one nonempty payload line, ending at a blank line (empty or ASCII
+  spaces/tabs only) or true EOF. Leading blank lines are skipped. When the
   prefix ends inside Cue 1 it is not SRT. When another non-blank block starts
   within the prefix (Block 2), it must begin like a compatible SRT cue witness
   or be a clean prefix truncation of one; fully visible ordinary prose there

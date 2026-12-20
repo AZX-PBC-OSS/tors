@@ -184,8 +184,13 @@ def test_fuzz_loops_run_the_same_targets_and_supply_curated_seeds(
         return [line.split()[1:] for line in log.read_text(encoding="utf-8").splitlines()]
 
     make_calls = run(
-        "make",
+        "make-quick",
         [shutil.which("make") or "make", "--no-print-directory", "fuzz-quick"],
+        tmp_path,
+    )
+    make_full_calls = run(
+        "make-full",
+        [shutil.which("make") or "make", "--no-print-directory", "fuzz"],
         tmp_path,
     )
     ci_script = step_run(
@@ -209,30 +214,32 @@ def test_fuzz_loops_run_the_same_targets_and_supply_curated_seeds(
         tmp_path / "fuzz",
     )
 
-    target_sequences = [
-        [call[3] for call in calls] for calls in (make_calls, ci_calls, weekly_calls)
-    ]
-    assert target_sequences[0] == target_sequences[1] == target_sequences[2]
+    all_runs = (
+        ("make-quick", make_calls),
+        ("make-full", make_full_calls),
+        ("ci", ci_calls),
+        ("weekly", weekly_calls),
+    )
+    # Every fuzz loop must pass `-O` uniformly before the target name so
+    # fuzz/Cargo.toml's [profile.release] and [profile.release.package.office_oxide]
+    # control debug assertions and overflow checks per package in one shared build.
+    for label, calls in all_runs:
+        for call in calls:
+            assert call[:4] == ["+nightly", "fuzz", "run", "-O"], (
+                f"{label} fuzz call did not pass uniform -O before target: {call}"
+            )
+
+    target_sequences = [[call[4] for call in calls] for _, calls in all_runs]
+    assert target_sequences[0] == target_sequences[1] == target_sequences[2] == target_sequences[3]
     for target in seeded_targets:
         assert target in target_sequences[0], (
             f"{target} is missing from the shared fuzz target sequence"
         )
-    for label, calls in (
-        ("make", make_calls),
-        ("ci", ci_calls),
-        ("weekly", weekly_calls),
-    ):
+    for label, calls in all_runs:
         for target in seeded_targets:
-            call = next(call for call in calls if call[3] == target)
+            call = next(call for call in calls if call[4] == target)
             assert any(arg.endswith(f"seeds/{target}") for arg in call), (
                 f"{label} ran {target} without its curated seeds: {call}"
-            )
-        # documents_nonpdf must keep the `-O` workaround for office_oxide
-        # 0.1.17's unchecked depth decrement under cargo-fuzz's default
-        # debug-assertion build, and no other target should inherit it.
-        for call in calls:
-            assert ("-O" in call) == (call[3] == "documents_nonpdf"), (
-                f"{label} fuzz call misapplied -O: {call}"
             )
 
 

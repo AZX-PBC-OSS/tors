@@ -210,6 +210,45 @@ rows remain non-optional within the host-only test/bench dependency table.
   direct `#fragment` tokens, swallows JSON escape backslashes, accepts empty
   hosts and `http://[:::]` without scheme filtering, and added roughly 30 KB
   to the isolated WASM build. The full rationale lives in `src/url_scan_impl.rs`.
+- WebVTT/SRT transcript parser (`src/documents_impl/vtt.rs`): kept native in
+  pure safe Rust over the existing `memchr`, `sha2`, `html_impl`, and
+  `encoding_impl` modules rather than adopting a third-party subtitle crate.
+  Four crates.io candidates were verified against their published manifests and
+  upstream sources:
+  - `subtp 0.2.0` (`MIT OR Apache-2.0`, last published 2024-02-20; `peg`,
+    `thiserror`): covers both WebVTT (including `STYLE`/`REGION`/`NOTE` blocks)
+    and SRT, but takes `&str` only (no BOM or legacy-encoding decoding), leaves
+    cue text verbatim with no W3C WebVTT `<v>` voice/cue-markup/entity
+    tokenizer and no SRT tag/ASS stripping, caps hours to `u8` (with a
+    two-digit PEG rule rejecting 3+ hour digits), fails whole files on a single
+    malformed cue instead of skipping blocks with diagnostics, and enforces no
+    entry, text, or nesting ceilings.
+  - `aspasia 0.2.1` (`0BSD`, last published 2024-06-30; `nom`, `chardetng 0.1`,
+    `encoding_rs`, `encoding_rs_io`, `buildstructor`): parses WebVTT and SRT
+    (plus SSA/ASS) and recognizes `STYLE`/`REGION`/`NOTE` blocks, but drops
+    `NOTE` blocks in `parse_vtt`, leaves WebVTT cue text and `<v>` voices
+    untokenized, strips SRT formatting with naive `delimited('<', take_until(">"), '>')`
+    and `delimited('{', take_until("}"), '}')` parsers (not quote-aware and
+    strips unknown tags and non-ASS braces), pulls a duplicate `chardetng 0.1`
+    alongside this crate's `1.0.0`, and enforces no entry/text/nesting budgets.
+  - `rsubs-lib 0.4.0` (`MIT`, published 2026-10-07; `regex`, `serde`, `time`):
+    actively maintained and covers WebVTT and SRT, but takes `&str` only (UTF-8
+    BOM stripping only, no UTF-16/UTF-32/CP1252 decoding), stores timestamps in
+    `time::Time` (time-of-day, rejecting durations >= 24 hours), discards
+    `NOTE` blocks, leaves cue text raw during parsing (its conversion helpers
+    rely on ad-hoc `<v.*?>` and `<.*?>` regexes rather than W3C cue-markup
+    tokenization or quote-aware SRT tag stripping), panics via `.unwrap()` on
+    empty input, and enforces no resource ceilings.
+  - `webvtt-parser 1.5.0` (`MIT`, published 2026-12-16; `nom`, `nom_locate`):
+    actively maintained but WebVTT-only (no SRT), `&str`-only, does not parse
+    `REGION` or `STYLE` blocks (`style` stays `None`), leaves cue `<v>` voices,
+    markup, and entities raw, rejects inverted cues, and enforces no resource
+    ceilings. (`servo-webvtt 0.9.0`, published 2026-12-10, is also WebVTT-only
+    and licensed `MPL-2.0`, outside `deny.toml`'s permissive-only allowlist.)
+  Reusing the native parser gives one bounded, iterative, O(N) path with
+  shared BOM/legacy decoding, W3C WebVTT voice/entity tokenization, quote-aware
+  SRT compatibility stripping, and `StructureBudget` accounting without adding
+  any new dependency.
 
 ## Transitive closure
 

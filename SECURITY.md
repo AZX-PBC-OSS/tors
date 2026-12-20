@@ -23,8 +23,9 @@ extension and its Python bindings), the second wheel `tors-documents` (the
 `tors.documents` payload and its engines), the `@azx-pbc/tors` npm package (the
 WebAssembly build), and the `tors-core` crate on crates.io — plus their CI/CD
 pipeline. Vulnerabilities in third-party dependencies (PyO3,
-`unicode-normalization`, the document engines (`pdf_oxide`, `anydoc`, `office_oxide`,
-`html-to-markdown-rs`), or others in `Cargo.lock`/`uv.lock`) should be reported to
+`unicode-normalization`, the document engines and HTML/URL parsers
+(`pdf_oxide`, `anydoc`, `office_oxide`, `html-to-markdown-rs`, `legible`,
+`html5ever`, `url`), or others in `Cargo.lock`/`uv.lock`) should be reported to
 their respective maintainers; if you're unsure who owns a dependency, report it to us
 and we'll help route it.
 
@@ -366,16 +367,19 @@ When reporting, include:
   delegate to `unicode-segmentation` (pinned at 1.14.0), inheriting its upstream
   UAX #29 SB8 quadratic scan on pathological long `Close`/`Sp` runs after `.` /
   `ATerm`; bound untrusted input sizes before calling sentence segmentation.
-- **Native parsing of untrusted documents**: `tors.documents` hands four native
+- **Native parsing of untrusted documents**: `tors.documents` hands five native
   third-party engines (`pdf_oxide`, `anydoc`, `office_oxide`,
-  `html-to-markdown-rs`) document bytes a caller cannot trust, parses
+  `html-to-markdown-rs`, `legible`) document bytes a caller cannot trust, runs
+  zero-DOM `html5ever` and `url` passes for `html_title`, `html_links`, and the
+  `html_extract(..., main_content=True)` preflight/filter, parses
   Outlook `.msg` in its own MS-OXMSG engine (`src/msg_impl.rs`), parses ODF
   packages in its own bounded streaming `quick-xml` reader
   (`src/documents_impl/odf.rs`), and parses WebVTT/SRT transcripts in its own
   native transcript parser (`src/documents_impl/vtt.rs`), so parser-level
   memory safety, hangs, and crashes are in scope on every entry point
-  (`sniff`, `to_markdown`/`to_text`, `document_structure`, the PDF-only calls,
-  and `page_geometry`/`page_layout`/`page_tables`/`page_images`/
+  (`sniff`, `to_markdown`/`to_text`, `html_title`, `html_extract` (both default
+  and `main_content=True`), `html_links`, `document_structure`, the PDF-only
+  calls, and `page_geometry`/`page_layout`/`page_tables`/`page_images`/
   `page_text_chars`, by `path=` or `data=`). The resource-ceiling
   threat model is part of this surface: the explicit `max_bytes=` pre-read bound
   (every lane), the 32 MiB default post-read ceiling on the amplifying lanes
@@ -439,6 +443,30 @@ When reporting, include:
   Both the dedicated `documents_vtt` raw-byte target and the extended
   `documents_nonpdf` framed dispatch target run in the committed CI fuzz loops
   over their committed seed corpora.
+  The HTML extraction and link-scanning entry points (`html_extract` and
+  `html_links`) carry explicit pre-DOM and output ceilings enforced fail-closed
+  with `ValueError`: `html_extract` (both default and `main_content=True`)
+  shares the HTML lane's 32 MiB default input ceiling on `path=` and `data=`
+  (explicit `max_bytes=` binds pre-read on `path=` and pre-scan on `data=`).
+  Under `main_content=True`, a zero-DOM `html5ever` preflight (and, when
+  `exclude_tags=` matches a candidate tag, a bounded source-HTML subtree filter)
+  runs before `legible` allocates its DOM, enforcing 200,000 elements
+  (including parser-synthesized `</br>` and unmatched `</p>`), 256 HTML5
+  implicit-close depth, 256 `<h1>`/`<h2>` headings, 256 `<meta>` elements,
+  4,096 Unicode scalars per `<title>`, `<h1>`, or `<h2>`, 32 blockquote/list
+  prefix depth, 64 MiB of Markdown prefix amplification, and a 256 MiB
+  serialized filter output cap. `html_links` runs one zero-DOM `html5ever`
+  tokenizer walk and resolves retained links via `url`, allowing only `http`,
+  `https`, `mailto`, and `tel` in `resolved_href` (active schemes, malformed
+  URLs, and truncated or over-budget fields fail closed to `None`). Under
+  `max_bytes=None`, `html_links` applies the 32 MiB default read ceiling on
+  `path=` while scanning caller-held `data=` as supplied (explicit `max_bytes=`
+  binds pre-read on `path=` and pre-scan on `data=`), refuses nesting past
+  4,096 simultaneously open element frames, and bounds retained output through
+  `StructureBudget` (up to 200,000 entries, 32,768 Unicode scalars per metadata
+  field, and a 64 MiB cumulative text budget). Both `html_links` and
+  `html_main_content` run in the committed CI fuzz loops over their committed
+  seed corpora.
   The `.msg` lane carries its own bounds, all security findings under the same
   rule: CFB access is non-recursive and guarded before `cfb` materializes the
   container (the directory chain is walked from the FAT under a 50,000-entry
