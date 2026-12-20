@@ -222,12 +222,12 @@ fn nested_button_starts_close_the_previous_buttons_descendant_anchor() {
 }
 
 #[test]
-fn end_br_tags_close_an_open_paragraph_and_its_descendant_anchor() {
+fn end_br_tags_leave_an_open_paragraph_and_its_descendant_anchor_open() {
     let result = extract("<p><a href=\"/x\">one</br>two</a>");
 
     assert_eq!(result.links.len(), 1);
     assert_eq!(result.links[0].href, "/x");
-    assert_eq!(result.links[0].text, "one");
+    assert_eq!(result.links[0].text, "onetwo");
 }
 
 #[test]
@@ -280,11 +280,35 @@ fn open_element_stack_ceiling_fails_closed_at_exact_boundary() {
         .to_string();
     assert!(err.contains("open element stack"), "{err}");
 
-    // Barrier chains (`<a href=x><table>`) are bounded by the same ceiling.
-    let exact_barriers = "<a href=x><table>".repeat(MAX_HTML_LINKS_OPEN_FRAMES / 2);
+    // Barrier chains (`<a href=x><object>`) genuinely nest in HTML5 and are
+    // bounded by the same ceiling.
+    let exact_barriers = "<a href=x><object>".repeat(MAX_HTML_LINKS_OPEN_FRAMES / 2);
     assert!(html_links(exact_barriers.as_bytes(), &HtmlLinksOptions::default()).is_ok());
     let over_barriers = format!("{exact_barriers}<a href=x>");
     assert!(html_links(over_barriers.as_bytes(), &HtmlLinksOptions::default()).is_err());
+
+    // Flat `<table>` start tags close the preceding table in table scope and
+    // stay shallow, while tables nested inside cells still enforce the ceiling.
+    let flat_tables = "<table>".repeat(MAX_HTML_LINKS_OPEN_FRAMES + 4);
+    assert!(
+        html_links(flat_tables.as_bytes(), &HtmlLinksOptions::default()).is_ok(),
+        "flat <table> start tags must not trip the html_links frame ceiling"
+    );
+    let flat_closed_cell_tables =
+        "<table><tr><td>x</td></tr>".repeat(MAX_HTML_LINKS_OPEN_FRAMES + 4);
+    assert!(
+        html_links(
+            flat_closed_cell_tables.as_bytes(),
+            &HtmlLinksOptions::default()
+        )
+        .is_ok(),
+        "flat tables with closed cells and omitted </table> must not trip the frame ceiling"
+    );
+    let nested_cell_tables = "<table><td>".repeat(MAX_HTML_LINKS_OPEN_FRAMES / 2 + 1);
+    assert!(
+        html_links(nested_cell_tables.as_bytes(), &HtmlLinksOptions::default()).is_err(),
+        "tables genuinely nested inside cells must still trip the frame ceiling"
+    );
 
     // Foreign elements nested inside `<template>` only grow `HtmlContextStack`
     // and are bounded by the same ceiling.
@@ -484,7 +508,7 @@ fn queued_ready_slot_overflow_reports_exact_truncation_at_scale() {
     let mut page = String::with_capacity(2 * 1024 * 1024 + queued_slots * 14 + 2048);
     page.push_str("<a href=A0>");
     for index in 0..barriers {
-        page.push_str("<table><a href=B");
+        page.push_str("<object><a href=B");
         page.push_str(&index.to_string());
         page.push('>');
     }
@@ -493,7 +517,7 @@ fn queued_ready_slot_overflow_reports_exact_truncation_at_scale() {
         page.push_str("<a href></a>");
     }
     for _ in 1..barriers {
-        page.push_str("</table>");
+        page.push_str("</object>");
     }
     page.push('x');
 
@@ -685,6 +709,49 @@ fn table_end_tags_keep_their_specific_scope_rule_in_foreign_content() {
             .collect::<Vec<_>>(),
         vec!["/y"]
     );
+}
+
+#[test]
+fn table_end_tag_closes_omitted_cell_and_row_barriers_for_enclosing_anchor() {
+    let result = extract("<a href=\"/outer\">one<table><tr><td>two</a>three</table>four</a>five");
+
+    assert_eq!(result.links.len(), 1);
+    assert_eq!(result.links[0].href, "/outer");
+    assert_eq!(result.links[0].text, "onetwothreefour");
+}
+
+#[test]
+fn colgroup_implicit_close_keeps_frame_mirror_aligned_across_tombstones() {
+    for (label, html, expected) in [
+        (
+            "nested anchor start pops colgroup and tombstones outer anchor",
+            "<a href=\"/outer\">one<table><colgroup><a href=\"/inner\">two</a>three</table>",
+            vec![("/outer", "onetwothree"), ("/inner", "two")],
+        ),
+        (
+            "anchor end tag pops colgroup and tombstones anchor above special block",
+            "<a href=\"/outer\">one<div><colgroup></a>two</div><a href=\"/after\">after</a>",
+            vec![("/outer", "one"), ("/after", "after")],
+        ),
+        (
+            "form end tag pops colgroup and tombstones form while keeping descendant anchor",
+            "<form><a href=\"/outer\">one<div><colgroup></form>two</a><a href=\"/after\">after</a>",
+            vec![("/outer", "onetwo"), ("/after", "after")],
+        ),
+        (
+            "formatting end tag pops colgroup and tombstones bold while keeping descendant anchor",
+            "<b><a href=\"/outer\">one<div><colgroup></b>two</a><a href=\"/after\">after</a>",
+            vec![("/outer", "onetwo"), ("/after", "after")],
+        ),
+    ] {
+        let result = extract(html);
+        let pairs: Vec<(&str, &str)> = result
+            .links
+            .iter()
+            .map(|link| (link.href.as_str(), link.text.as_str()))
+            .collect();
+        assert_eq!(pairs, expected, "{label}");
+    }
 }
 
 #[test]

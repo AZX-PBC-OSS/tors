@@ -8,6 +8,8 @@ use html5ever::LocalName;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{Tag, TagKind, Token, TokenSinkResult};
 
+use crate::html_encoding::is_html_whitespace;
+
 /// How `<noscript>` is parsed in a given zero-DOM HTML pass.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoscriptMode {
@@ -264,7 +266,8 @@ pub(super) struct StartTagOutcome {
 pub(super) struct EndTagOutcome {
     /// Physical frame count after the end-tag operation, tombstones included.
     pub(super) depth: usize,
-    /// The matching frame's index before any stack mutation.
+    /// The matching frame's index, which stays valid across top pops and
+    /// in-place tombstones performed by [`ImplicitCloseStack::end`].
     pub(super) matched_index: Option<usize>,
     /// A formatting frame removed below a preserved special furthest block.
     pub(super) removed_index: Option<usize>,
@@ -278,9 +281,10 @@ pub(super) struct EndTagOutcome {
 /// nesting depth, the active `blockquote`/`ul`/`ol` Markdown prefix depth for
 /// the preflight amplification guard, scope barriers and anchor nesting, and
 /// the HTML5 implicit-close rules for omitted end tags (`p` on block starts,
-/// list items, definition items, ruby annotations, table rows/cells/sections,
-/// options/optgroups, headings, and nested anchors). Void and self-closing
-/// elements never push a frame.
+/// list items, definition items, ruby annotations, table elements including
+/// captions/colgroups/rows/cells/sections, templates, options/optgroups,
+/// headings, and nested anchors). Void and self-closing elements never push a
+/// frame.
 #[derive(Default)]
 pub(super) struct ImplicitCloseStack {
     frames: Vec<ImplicitCloseFrame>,
@@ -376,6 +380,14 @@ const LIST_ITEM_SCOPE_BARRIERS: &[&str] = &[
     "ol", "ul",
 ];
 
+/// HTML5's table-scope barriers.
+const TABLE_SCOPE_BARRIERS: &[&str] = &["html", "table", "template"];
+
+/// HTML5 barriers that put the parser inside a cell, caption, or nested
+/// template rather than table structure (`InTable`/`InTableBody`/`InRow`), so
+/// a following `<table>` start tag nests instead of closing the enclosing table.
+const TABLE_START_BARRIERS: &[&str] = &["html", "table", "template", "caption", "td", "th"];
+
 fn is_heading(name: &str) -> bool {
     matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
@@ -411,6 +423,38 @@ impl ImplicitCloseStack {
 
     pub(super) fn prefix_depth(&self) -> usize {
         self.prefix_depth
+    }
+
+    /// Whether the current active node is an HTML `<colgroup>` element.
+    fn current_is_html_colgroup(&self) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|frame| frame.active && frame.html && &*frame.name == "colgroup")
+    }
+
+    /// Close the current HTML `<colgroup>` element (HTML5's "in column group"
+    /// implicit close before reprocessing a non-`col`/non-`template`/non-whitespace
+    /// token in "in table" mode), returning the post-pop physical depth when a
+    /// frame was popped.
+    pub(super) fn pop_current_colgroup(&mut self) -> Option<usize> {
+        if self.current_is_html_colgroup() {
+            self.pop_one();
+            Some(self.frames.len())
+        } else {
+            None
+        }
+    }
+
+    /// Close the current HTML `<colgroup>` element when `text` contains any
+    /// non-HTML-whitespace byte, returning the post-pop physical depth when a
+    /// frame was popped.
+    pub(super) fn pop_colgroup_for_text(&mut self, text: &str) -> Option<usize> {
+        if self.current_is_html_colgroup() && text.bytes().any(|byte| !is_html_whitespace(byte)) {
+            self.pop_one();
+            Some(self.frames.len())
+        } else {
+            None
+        }
     }
 
     /// Pop `count` active foreign frames from the top of the stack after a
@@ -589,6 +633,11 @@ impl ImplicitCloseStack {
             .any(|barrier| barrier > index)
     }
 
+    fn has_html_barrier_after(&mut self, index: usize, boundaries: &[&str]) -> bool {
+        self.matching_any_frame_index(boundaries, true)
+            .is_some_and(|barrier| barrier > index)
+    }
+
     /// Pop through the nearest matching element that occurs before any of
     /// `boundaries`, using the lazy name index instead of rescanning the whole
     /// open-element stack for every block start or end tag.
@@ -600,6 +649,23 @@ impl ImplicitCloseStack {
         let found = self
             .matching_any_frame_index(matches_open, true)
             .filter(|index| !self.has_scope_barrier_after(*index, boundaries));
+        if let Some(index) = found {
+            self.pop_through_index(index);
+        }
+        found
+    }
+
+    /// Pop through the nearest matching HTML element that occurs before any
+    /// HTML-namespace barrier in `boundaries` (HTML5's table scope ignores
+    /// foreign scope tags).
+    fn close_nearest_before_html(
+        &mut self,
+        matches_open: &[&str],
+        boundaries: &[&str],
+    ) -> Option<usize> {
+        let found = self
+            .matching_any_frame_index(matches_open, true)
+            .filter(|index| !self.has_html_barrier_after(*index, boundaries));
         if let Some(index) = found {
             self.pop_through_index(index);
         }
@@ -718,14 +784,23 @@ impl ImplicitCloseStack {
                 self.pop_current_if(|open| open == "option");
                 self.pop_current_if(|open| open == "optgroup");
             }
+            "table" => {
+                self.close_nearest_before_html(&["table"], TABLE_START_BARRIERS);
+            }
+            "caption" | "colgroup" | "col" | "thead" | "tbody" | "tfoot" => {
+                self.close_nearest_before_html(&["caption"], TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(TABLE_SECTION_TAGS, TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(&["tr"], TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(&["td", "th"], TABLE_SCOPE_BARRIERS);
+            }
             "tr" => {
-                self.close_nearest_before(&["tr"], &["table", "template"]);
+                self.close_nearest_before_html(&["caption"], TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(&["tr"], TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(&["td", "th"], TABLE_SCOPE_BARRIERS);
             }
             "td" | "th" => {
-                self.close_nearest_before(&["td", "th"], &["tr", "table", "template"]);
-            }
-            "thead" | "tbody" | "tfoot" => {
-                self.close_nearest_before(TABLE_SECTION_TAGS, &["table", "template"]);
+                self.close_nearest_before_html(&["caption"], TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(&["td", "th"], TABLE_SCOPE_BARRIERS);
             }
             _ if is_heading(name) => self.pop_current_if(is_heading),
             _ => {}
@@ -740,6 +815,11 @@ impl ImplicitCloseStack {
         self_closing: bool,
         html_namespace: bool,
     ) -> StartTagOutcome {
+        // HTML5 "in column group" implicitly closes an open `<colgroup>`
+        // before reprocessing any start tag other than `<col>` or `<template>`.
+        if !(html_namespace && matches!(&**name, "col" | "template")) {
+            self.pop_current_colgroup();
+        }
         let removed_index = if html_namespace && matches!(&**name, "a" | "nobr") {
             self.close_adoption_agency(name, false).1
         } else {
@@ -796,13 +876,18 @@ impl ImplicitCloseStack {
     /// Adoption-agency end tags remove their formatting element below a
     /// special furthest block while leaving that block open.
     pub(super) fn end(&mut self, name: &LocalName, html_namespace: bool) -> EndTagOutcome {
+        // HTML5 "in column group" implicitly closes an open `<colgroup>`
+        // before reprocessing any end tag other than `</colgroup>`, `</col>`,
+        // or `</template>`.
+        if !(html_namespace && matches!(&**name, "colgroup" | "col" | "template")) {
+            self.pop_current_colgroup();
+        }
         if html_namespace && name == "br" {
-            // An end br tag is reprocessed as a start tag, which first closes
-            // an open paragraph in button scope.
-            let matched_index = self.close_nearest_before(&["p"], BUTTON_SCOPE_BARRIERS);
+            // HTML5 in-body rules reprocess `</br>` as a `<br>` start tag,
+            // which inserts a void break element without closing an open `<p>`.
             return EndTagOutcome {
                 depth: self.frames.len(),
-                matched_index,
+                matched_index: None,
                 removed_index: None,
             };
         }
@@ -874,6 +959,49 @@ impl ImplicitCloseStack {
             }
             let matched_index = current
                 .filter(|&index| self.frames[index].html && &*self.frames[index].name == name);
+            if let Some(index) = matched_index {
+                self.pop_through_index(index);
+            }
+            return EndTagOutcome {
+                depth: self.frames.len(),
+                matched_index,
+                removed_index: None,
+            };
+        }
+        if html_namespace && name == "template" {
+            let matched_index = if self.open_template_count > 0 {
+                let found = self.matching_frame_index(name, true);
+                if let Some(index) = found {
+                    self.pop_through_index(index);
+                }
+                found
+            } else {
+                None
+            };
+            return EndTagOutcome {
+                depth: self.frames.len(),
+                matched_index,
+                removed_index: None,
+            };
+        }
+        if html_namespace
+            && matches!(
+                &**name,
+                "table" | "caption" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th"
+            )
+        {
+            let matched_index =
+                self.close_nearest_before_html(&[name.as_ref()], TABLE_SCOPE_BARRIERS);
+            return EndTagOutcome {
+                depth: self.frames.len(),
+                matched_index,
+                removed_index: None,
+            };
+        }
+        if html_namespace && name == "colgroup" {
+            let matched_index = self.active_indices.last().copied().filter(|&index| {
+                self.frames[index].html && &*self.frames[index].name == "colgroup"
+            });
             if let Some(index) = matched_index {
                 self.pop_through_index(index);
             }
@@ -1028,7 +1156,22 @@ fn is_special_frame(frame: &ImplicitCloseFrame) -> bool {
 fn is_html_scope_end_tag(name: &str) -> bool {
     !is_generic_html_end_tag(name)
         && !is_adoption_agency_end_tag(name)
-        && !matches!(name, "p" | "button" | "li" | "br")
+        && !matches!(
+            name,
+            "p" | "button"
+                | "li"
+                | "br"
+                | "table"
+                | "template"
+                | "caption"
+                | "colgroup"
+                | "tbody"
+                | "thead"
+                | "tfoot"
+                | "tr"
+                | "td"
+                | "th"
+        )
 }
 
 /// Whether an end tag uses the generic in-body algorithm rather than one of
@@ -1096,6 +1239,15 @@ fn is_generic_html_end_tag(name: &str) -> bool {
             | "body"
             | "html"
             | "table"
+            | "template"
+            | "caption"
+            | "colgroup"
+            | "tbody"
+            | "thead"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
             | "frameset"
     )
 }
@@ -1489,7 +1641,20 @@ impl HtmlContextStack {
             return;
         }
         if &**name == "br" {
-            self.close_p_in_button_scope();
+            return;
+        }
+        if &**name == "table" {
+            if let Some(idx) = self.last_html_in_foreign(name)
+                && !self.template_indices.last().is_some_and(|&t| t > idx)
+            {
+                self.pop_to(idx);
+            }
+            return;
+        }
+        if matches!(
+            &**name,
+            "caption" | "colgroup" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th"
+        ) {
             return;
         }
         if matches!(&**name, "p" | "button") {
