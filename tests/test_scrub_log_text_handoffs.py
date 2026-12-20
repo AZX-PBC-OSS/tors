@@ -2352,9 +2352,9 @@ class TestCloserAndQuoteLedStrictFrames:
         self, text: str, rules: list[str] | tuple[str, ...], prefix: str, secret: str
     ) -> None:
         got = scrub_log_text(text, rules)
+        assert got == f"{prefix}***"
         assert got.startswith(prefix)
         assert secret not in got
-        assert "***" in got
         assert scrub_log_text(got, rules) == got
         assert reference_scrub_log_text(text, rules) == got
 
@@ -2490,3 +2490,247 @@ class TestCloserAndQuoteLedStrictFrames:
         assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
         redactor = CompiledRedactor([Rule.builtin("all", "log:all")])
         assert redactor.scrub(text) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "secret", "sibling", "rules"),
+        [
+            (
+                "Authorization: Bearer ,Bearer token=SECRETMARK99",
+                "SECRETMARK99",
+                None,
+                LOG_RULES_DEFAULT,
+            ),
+            (
+                "Authorization: Bearer abc,Bearer token=SECRETMARK99",
+                "SECRETMARK99",
+                None,
+                ["auth_headers"],
+            ),
+            (
+                "Authorization: Bearer ;Bearer token=SECRETMARK99",
+                "SECRETMARK99",
+                None,
+                LOG_RULES_DEFAULT,
+            ),
+            (
+                "Authorization: Bearer ,Bearer SESSION=SECRET",
+                "SECRET",
+                None,
+                LOG_RULES_DEFAULT,
+            ),
+            (
+                "Authorization: Bearer ,Bearer SECRET=200",
+                "SECRET",
+                None,
+                LOG_RULES_DEFAULT,
+            ),
+            (
+                "Authorization: Bearer ,Bearer token=SECRETMARK99 status=200",
+                "SECRETMARK99",
+                "status=200",
+                AUTH_STRICT,
+            ),
+            (
+                "Authorization: Bearer ,Bearer token=SECRETMARK99 status=200",
+                "SECRETMARK99",
+                "status=200",
+                LOG_RULES_ALL,
+            ),
+            (
+                "Authorization: Bearer )Bearer token=SECRETMARK99 status=200",
+                "SECRETMARK99",
+                "status=200",
+                LOG_RULES_DEFAULT,
+            ),
+            (
+                "Authorization: Bearer ,Baſic token=dXNlcjpwYXNz",
+                "dXNlcjpwYXNz",
+                None,
+                LOG_RULES_DEFAULT,
+            ),
+            (
+                "Authorization: Bearer ,Baſic token=dXNlcjpwYXNz",
+                "dXNlcjpwYXNz",
+                None,
+                AUTH_STRICT,
+            ),
+        ],
+    )
+    def test_punctuated_nested_scheme_credentials_do_not_leak(
+        self,
+        text: str,
+        secret: str,
+        sibling: str | None,
+        rules: list[str] | tuple[str, ...],
+    ) -> None:
+        got = scrub_log_text(text, rules)
+        assert secret not in got
+        assert "***" in got
+        assert scrub_log_text(got, rules) == got
+        assert reference_scrub_log_text(text, rules) == got
+        if sibling is not None:
+            assert sibling in got
+        if rules == LOG_RULES_ALL:
+            redactor = CompiledRedactor([Rule.builtin("all", "log:all")])
+            compiled = redactor.scrub(text)
+            assert secret not in compiled
+            assert redactor.scrub(compiled) == compiled
+            if sibling is not None:
+                assert sibling in compiled
+
+    @pytest.mark.parametrize(
+        "builtin",
+        ["log:default", "log:auth_headers_strict", "log:all"],
+    )
+    def test_punctuated_unicode_folded_nested_scheme_masks_in_one_pass(
+        self, builtin: str
+    ) -> None:
+        text = "Authorization: Bearer ,Baſic token=dXNlcjpwYXNz status=200"
+        redactor = CompiledRedactor([Rule.builtin("r", builtin)])
+
+        got = redactor.scrub(text)
+
+        assert got == "Authorization: Bearer *** status=200"
+        assert redactor.scrub(got) == got
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                "Authorization: Bearer Authorization: a Authorization: Bearer ",
+                AUTH_STRICT,
+                "Authorization: Bearer Authorization: ***",
+            ),
+            (
+                "Authorization: Bearer Authorization: a Authorization: Bearer ",
+                LOG_RULES_ALL,
+                "Authorization: Bearer Authorization: ***",
+            ),
+            (
+                "Authorization: Bearer )Authorization: a Authorization: Bearer ",
+                AUTH_STRICT,
+                "Authorization: Bearer )Authorization: ***",
+            ),
+            (
+                r'x-api-key: access_token=\"a\" bad, access_token=\"b\"',
+                [*API_KEY, *OAUTH],
+                r'x-api-key: ***, access_token=\"***\"',
+            ),
+        ],
+    )
+    def test_nested_anchors_do_not_inherit_outer_span_cache_verdict(
+        self, text: str, rules: list[str] | tuple[str, ...], expected: str
+    ) -> None:
+        got = scrub_log_text(text, rules)
+        assert got == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert scrub_log_text(got, rules) == got
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "secret"),
+        [
+            ('x-api-key: "abc"SECRETMARK99', API_KEY, "SECRETMARK99"),
+            ('x-api-key: "abc"SECRETMARK99', LOG_RULES_ALL, "SECRETMARK99"),
+            ('Authorization: "abc"SECRETMARK99', AUTH_STRICT, "SECRETMARK99"),
+            ('Authorization: "abc"SECRETMARK99', LOG_RULES_ALL, "SECRETMARK99"),
+            ('x-api-key: "Authorization: "Basic secret123', API_KEY, "secret123"),
+            (
+                'Authorization: "Bearer abc"SECRETMARK99',
+                AUTH_STRICT,
+                "SECRETMARK99",
+            ),
+            (
+                'Authorization: "Bearer abc"SECRETMARK99',
+                LOG_RULES_ALL,
+                "SECRETMARK99",
+            ),
+            (
+                'Authorization: "Bearer "SECRETMARK99',
+                AUTH_STRICT,
+                "SECRETMARK99",
+            ),
+            (
+                'Authorization: "Bearer "SECRETMARK99',
+                LOG_RULES_ALL,
+                "SECRETMARK99",
+            ),
+        ],
+    )
+    def test_non_empty_quoted_opaque_values_with_glued_suffix_fail_closed(
+        self, text: str, rules: list[str] | tuple[str, ...], secret: str
+    ) -> None:
+        got = scrub_log_text(text, rules)
+        assert secret not in got
+        assert "***" in got
+        assert scrub_log_text(got, rules) == got
+        assert reference_scrub_log_text(text, rules) == got
+
+    @pytest.mark.parametrize("rules", [LOG_RULES_DEFAULT, ["auth_headers"]])
+    @pytest.mark.parametrize(
+        ("text", "parser", "expected_next"),
+        [
+            (
+                '{"msg": "Authorization: Bearer \'secret\'", "next": "safe"}',
+                "json",
+                "safe",
+            ),
+            (
+                '{"msg": "Authorization: Bearer \'Authorization: Bearer \'", '
+                '"next": "safe"}',
+                "json",
+                "safe",
+            ),
+            (
+                '{"msg": "Authorization: Bearer \'\'", "next": "safe"}',
+                "json",
+                "safe",
+            ),
+            (
+                "{'msg': 'Authorization: Bearer \"secret\"', 'next': 'safe'}",
+                "repr",
+                "safe",
+            ),
+        ],
+    )
+    def test_legacy_fail_closed_preserves_json_and_repr_wrapper_quotes(
+        self,
+        rules: list[str] | tuple[str, ...],
+        text: str,
+        parser: str,
+        expected_next: str,
+    ) -> None:
+        got = scrub_log_text(text, rules)
+        assert reference_scrub_log_text(text, rules) == got
+        assert scrub_log_text(got, rules) == got
+        parsed = json.loads(got) if parser == "json" else ast.literal_eval(got)
+        assert parsed["next"] == expected_next
+        assert "secret" not in parsed["msg"]
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: '']Authorization=Bearer ",
+                "Authorization: ***Authorization=Bearer ",
+            ),
+            (
+                "Authorization: '']x-proxy_authorization: Bearer ",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization=Bearer ;Authorization=Bearer ",
+                "Authorization=Bearer ;Authorization=Bearer ",
+            ),
+            (
+                "'Authorization=Bearer 'Authorization=Bearer ",
+                "'Authorization=Bearer 'Authorization=Bearer ",
+            ),
+        ],
+    )
+    def test_legacy_empty_header_boundary_and_equals_frame_parity(
+        self, text: str, expected: str
+    ) -> None:
+        got = scrub_log_text(text)
+        assert got == expected
+        assert reference_scrub_log_text(text) == expected
+        assert scrub_log_text(got) == got

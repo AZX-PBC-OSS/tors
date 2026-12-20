@@ -86,8 +86,8 @@ test("scrubLogText returns the one-call fixed point", () => {
   for (const text of [
     // The param mask deletes the `/` that capped the userinfo password run.
     "x://u:p&pwd=a/b&x@h",
-    // The quoted conninfo alternative leaves a tail the unquoted one consumes: three
-    // value-changing rounds.
+    // The quoted conninfo value masks its glued tail and arms userinfo next round:
+    // two value-changing rounds.
     "x://u:p&pwd='a'/b&x@h",
   ]) {
     const once = scrubLogText(text);
@@ -816,6 +816,7 @@ test("known scheme credentials keep trailing log prose and stay fixed points", (
     ['{"Authorization": "", "next": "safe"}', '{"Authorization": "", "next": "safe"}'],
   ]) {
     assert.equal(scrubLogText(text, LOG_RULES_ALL), expected, text);
+    assert.equal(scrubLogText(expected, LOG_RULES_ALL), expected, `${text} is a fixed point`);
   }
 });
 
@@ -2212,7 +2213,7 @@ test("the legacy auth complement covers hyphen, Unicode, bare lanes, and outer c
   }
   assert.equal(
     scrubLogText('x-api-key: "Authorization: "Basic secret123', "all"),
-    'x-api-key: "***"Basic ***',
+    "x-api-key: ***",
   );
   assert.equal(
     scrubLogText('x-api-key: "Authorization: "Basic secret123', [

@@ -442,8 +442,8 @@ fn log_scrub_returns_the_one_call_fixed_point() {
     for text in [
         // The param mask deletes the `/` that capped the userinfo password run.
         "x://u:p&pwd=a/b&x@h",
-        // The quoted conninfo alternative leaves a tail the unquoted one
-        // consumes: three value-changing rounds.
+        // The quoted conninfo value masks its glued tail, arming userinfo on
+        // the next round: two value-changing rounds.
         "x://u:p&pwd='a'/b&x@h",
     ] {
         let once = core::scrub_log_text(text, None).expect("the default set");

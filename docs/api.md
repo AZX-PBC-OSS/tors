@@ -1457,10 +1457,11 @@ Twenty names, one closed set:
   quoted, list, glued, non-query `&`, and dirty-chain tails fail closed at the
   outer lane. Reserved anchors rejected by their owning lane shadow generic
   logfmt field preservation and are masked closed. Handoff validation is
-  iterative and keeps one stack-allocated per-lane memo
-  (partial-owner interval subsumption slots, an exact last-candidate cache,
-  and a cold-path failed-chain list allocated only for multi-hop failing
-  chains), so scans stay strictly linear and normal paths allocate nothing for
+  iterative and keeps one stack-allocated per-lane memo (one interval slot
+  restricted to stateless unquoted OAuth spans, an exact last-candidate cache
+  keyed by anchor context, and cold-path `BTreeMap`s for multi-anchor chain
+  verdicts and nested legacy empty-header chains), so scans stay strictly
+  linear or O(N log N) and ordinary single-anchor paths allocate nothing for
   the memo. A valid mid-value PEM
   private-key header is
   preserved unconditionally because the header label is never credential

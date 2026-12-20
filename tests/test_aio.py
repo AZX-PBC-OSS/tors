@@ -463,9 +463,9 @@ class TestAwaitCorrectness:
     def test_awaiting_the_scrub_returns_the_one_call_fixed_point(self) -> None:
         """The async facade inherits the scrub's bounded fixed point as-is:
         the awaited call returns the fully redacted convergence corner (the
-        input whose quoted conninfo tail and masked param arm the userinfo
-        rule over three value-changing rounds) on the FIRST await, and a
-        second await is value-equal. No caller-side iteration, and the
+        input whose quoted conninfo tail masks its glued suffix and then arms
+        the userinfo rule over two value-changing rounds) on the FIRST await,
+        and a second await is value-equal. No caller-side iteration, and the
         wrapper adds no round of its own."""
         corner = "x://u:p&pwd='a'/b&x@h"
 

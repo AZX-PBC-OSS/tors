@@ -2042,6 +2042,7 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
                 "opaque",
                 "unknown_scheme",
                 "chained",
+                "nested_anchors",
                 "pieces",
             ]
         )
@@ -2240,6 +2241,41 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
         )
         return f"{scheme} {body}"
 
+    if mode == "nested_anchors":
+        count = draw(st.integers(min_value=2, max_value=3))
+        pieces = []
+        for _ in range(count):
+            header = draw(
+                st.sampled_from(
+                    [
+                        "Authorization",
+                        "Proxy-Authorization",
+                        "x-api-key",
+                        "access_token",
+                        "Cookie",
+                    ]
+                )
+            )
+            delimiter = draw(st.sampled_from([": ", "="]))
+            scheme = draw(st.sampled_from(["Bearer ", "Token ", "Basic ", ""]))
+            value = draw(
+                st.sampled_from(
+                    [
+                        "a",
+                        "abc",
+                        "token=secret",
+                        '\"secret\"',
+                        '\"\"secret',
+                        "***",
+                    ]
+                )
+            )
+            pieces.append(f"{header}{delimiter}{scheme}{value}")
+        separator = draw(st.sampled_from([" ", ", ", "; ", " | ", ") "]))
+        tail = draw(
+            st.sampled_from(["", " status=200", " token=secret", " SECRETMARK42"])
+        )
+        return f"Authorization: Bearer {separator.join(pieces)}{tail}"
     if mode == "known_token":
         return wrap_header(draw_header(), draw_known_token())
     if mode == "param_list":

@@ -3574,6 +3574,86 @@
       ],
       "text": "{'payload': '{\"msg\": \"x-api-key: client_assertion:\\'SECRETMARK42\\' Cookie: sid=SECRETMARK43\", \"next\": \"safe\"}'}",
       "scrub": "{'payload': '{\"msg\": \"x-api-key: client_assertion:\\'***\\' Cookie: ***\", \"next\": \"safe\"}'}"
+    },
+    {
+      "name": "punctuated-nested-scheme-credential-default-closes",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer ,Bearer token=SECRETMARK42",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "punctuated-closer-preceded-nested-scheme-keeps-sibling",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer )Bearer token=SECRETMARK42 status=200",
+      "scrub": "Authorization: Bearer *** status=200"
+    },
+    {
+      "name": "punctuated-unicode-folded-nested-scheme-credential-default-closes",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer ,Baſic token=dXNlcjpwYXNz status=200",
+      "scrub": "Authorization: Bearer *** status=200"
+    },
+    {
+      "name": "nested-anchor-chain-does-not-inherit-outer-span-verdict",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer Authorization: a Authorization: Bearer abc SECRETMARK42",
+      "scrub": "Authorization: Bearer Authorization: ***"
+    },
+    {
+      "name": "non-empty-quoted-api-key-glued-suffix-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: \"abc\"SECRETMARK42",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "non-empty-quoted-strict-auth-glued-suffix-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: \"Bearer abc\"SECRETMARK42",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "quoted-conninfo-empty-value-glued-suffix-masks-one-pass",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "?password=\"\"SECRETMARK42&next=1",
+      "scrub": "?password=***&next=1"
+    },
+    {
+      "name": "legacy-fail-closed-preserves-json-wrapper-quote",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "{\"msg\": \"Authorization: Bearer 'SECRETMARK42'\", \"next\": \"safe\"}",
+      "scrub": "{\"msg\": \"Authorization: Bearer ***\", \"next\": \"safe\"}"
+    },
+    {
+      "name": "legacy-fail-closed-preserves-repr-wrapper-quotes",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "{'msg': 'Authorization: Bearer \"SECRETMARK42\"', 'next': 'safe'}",
+      "scrub": "{'msg': 'Authorization: Bearer ***', 'next': 'safe'}"
+    },
+    {
+      "name": "legacy-empty-header-chain-keeps-equals-delimited-frame",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: '']Authorization=Bearer ",
+      "scrub": "Authorization: ***Authorization=Bearer "
     }
   ],
   "refusals": [

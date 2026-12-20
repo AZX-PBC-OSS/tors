@@ -2119,9 +2119,9 @@ class TestBareBearer:
             ),
             (
                 "Authorization: Bearer (Bearer ab1234)",
-                "Authorization: Bearer *** ab1234)",
+                "Authorization: Bearer ***)",
                 "Authorization: Bearer (Bearer ***)",
-                "Authorization: Bearer *** ***)",
+                "Authorization: Bearer ***)",
                 "Authorization: Bearer *** ***)",
                 "ab1234",
             ),
@@ -5930,10 +5930,10 @@ class TestAuthAnchorPreservation:
                 assert scrub_log_text(out, rules) == out
 
         nested_api = 'x-api-key: "Authorization: "Basic secret123'
-        assert scrub_log_text(nested_api, LOG_RULES_ALL) == 'x-api-key: "***"Basic ***'
+        assert scrub_log_text(nested_api, LOG_RULES_ALL) == "x-api-key: ***"
         assert (
             reference.reference_scrub_log_text(nested_api, LOG_RULES_ALL)
-            == 'x-api-key: "***"Basic ***'
+            == "x-api-key: ***"
         )
         assert (
             scrub_log_text(nested_api, [*AUTH, *AUTH_STRICT])
@@ -8861,11 +8861,12 @@ class TestHypothesisInvariants:
         assert scrub_log_text(once) == once
         assert once == reference_scrub_log_text(text)
 
-    def test_a_three_value_changing_round_corner_converges_in_one_call(self) -> None:
-        # The quoted conninfo alternative leaves a tail the unquoted
-        # alternative consumes, and only then does the userinfo rule fire:
-        # three value-changing rounds before the fixed point. Pinned so a
-        # future two-round "optimization" cannot ship a partial redaction.
+    def test_a_two_value_changing_round_corner_converges_in_one_call(self) -> None:
+        # The quoted conninfo value masks its glued tail, deleting the `/`
+        # that capped the userinfo password run; the userinfo rule then fires
+        # on the next round. Two value-changing rounds before the fixed point,
+        # pinned so a future one-round "optimization" cannot ship a partial
+        # redaction.
         text = "x://u:p&pwd='a'/b&x@h"
         once = scrub_log_text(text)
         assert once == "x://u:***@h"
@@ -8873,9 +8874,8 @@ class TestHypothesisInvariants:
         assert once == reference_scrub_log_text(text)
 
     def test_a_single_rule_other_than_userinfo_still_converges_in_one_call(self) -> None:
-        # No blanket single-rule fast path: the conninfo quoted alternative
-        # masks the quoted span and leaves its tail, which a later round's
-        # unquoted alternative consumes.
+        # No blanket single-rule fast path: conninfo masks its glued quote
+        # suffix in one round, but the lane stays on the bounded loop.
         text = "?pwd='a b'c&x=1"
         assert scrub_log_text(text, URI_QUERY) == "?pwd=***&x=1"
         assert scrub_log_text(text, URI_QUERY) == reference_scrub_log_text(
@@ -8906,7 +8906,7 @@ class TestHypothesisInvariants:
     def test_the_oracle_fails_closed_when_its_round_budget_is_exhausted(
         self, monkeypatch
     ) -> None:
-        # The three-changing-round corner above still needs another round
+        # The two-changing-round corner above still needs another round
         # after a two-round budget, so the oracle must not return its partial
         # value or silently iterate beyond the cap.
         monkeypatch.setattr(reference, "MAX_SCRUB_ROUNDS", 2)

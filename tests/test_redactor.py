@@ -1769,7 +1769,7 @@ def test_frame_led_credentials_stay_atomic_under_a_matching_prefix_allowlist(
         (
             'Authorization: "public-a",secret-b',
             "public-",
-            'Authorization: "public-a",secret-b',
+            "Authorization: ***",
         ),
         (
             "Authorization: )public-a,secret-b",
@@ -2062,7 +2062,7 @@ def test_builtin_bare_bearer_masks_token_shaped_values_with_redactor_spans() -> 
             "Authorization: Token Bearer status-secret",
             "Authorization: Token *** ***",
         ),
-        ("Authorization: Bearer (Bearer ab1234)", "Authorization: Bearer *** ***)"),
+        ("Authorization: Bearer (Bearer ab1234)", "Authorization: Bearer ***)"),
     ):
         assert combined.scrub(doubled) == expected, doubled
         assert (
@@ -3161,7 +3161,7 @@ def test_compiled_redactor_handles_legacy_boundary_wrapper_closer_and_long_hyphe
 
     for text, expected in (
         ('"Authorization: "Basic secret123', '"Authorization: "Basic ***'),
-        ('x-api-key: "Authorization: "Basic secret123', 'x-api-key: "***"Basic ***'),
+        ('x-api-key: "Authorization: "Basic secret123', "x-api-key: ***"),
         ('"Proxy-Authorization: "Basic secret123', '"Proxy-Authorization: "Basic ***'),
         ('{"msg": "Authorization: "}', '{"msg": "Authorization: "}'),
         (
@@ -3863,8 +3863,8 @@ def test_folded_auth_preserves_a_pem_header_after_a_deleted_line_break() -> None
     assert redactor.scrub_folded(out, mode="ascii_printable") == expected
 
 
-def test_composite_log_builtins_single_pass_diverges_from_ordered_chain() -> None:
-    # Documented contract (`docs/api.md` "Single-pass execution (`log:*` rules)"):
+def test_log_all_single_pass_diverges_from_ordered_chain() -> None:
+    # Documented contract (`docs/api.md`, "Rounds" under `tors.CompiledRedactor`):
     # `CompiledRedactor` scans the original text independently per builtin and
     # splices adjacent spans in one pass, whereas `scrub_log_text` applies
     # canonical ordered passes over each pass's output.
@@ -3876,6 +3876,39 @@ def test_composite_log_builtins_single_pass_diverges_from_ordered_chain() -> Non
     assert chain_out == "https://***"
     assert log_redactor.scrub(redactor_out) == redactor_out
     assert tors.scrub_log_text(chain_out, "all") == chain_out
+
+
+def test_compiled_redactor_single_pass_masks_nested_anchor_tail() -> None:
+    nested_anchor = (
+        "Authorization: Bearer Authorization: a Authorization: Bearer abc SECRETMARK99"
+    )
+    for builtin in ("log:auth_headers_strict", "log:all"):
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("r", builtin)])
+        got = redactor.scrub(nested_anchor)
+        assert "SECRETMARK99" not in got
+        assert got == "Authorization: Bearer Authorization: ***"
+        assert redactor.scrub(got) == got
+
+
+@pytest.mark.parametrize(
+    ("text", "builtin", "expected"),
+    [
+        ('access_token=""SECRETMARK99', "log:all", "access_token=***"),
+        ('access_token="abc"SECRETMARK99', "log:all", "access_token=***"),
+        ('password=""SECRETMARK99', "log:default", "password=***"),
+        ('password="abc"SECRETMARK99', "log:default", "password=***"),
+        ("password=''SECRETMARK99", "log:default", "password=***"),
+        ('?password=""SECRETMARK99&next=1', "log:default", "?password=***&next=1"),
+    ],
+)
+def test_compiled_redactor_single_pass_masks_glued_conninfo_quote_suffix(
+    text: str, builtin: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("r", builtin)])
+    got = redactor.scrub(text)
+    assert "SECRETMARK99" not in got
+    assert got == expected
+    assert redactor.scrub(got) == got
 
 
 def test_a_staged_userinfo_then_contact_email_pipeline_redacts_a_log_fields_email() -> None:

@@ -4831,7 +4831,7 @@ test("strict auth subsumption keeps independent preset lanes and folded companio
         );
         assert.equal(
           redactor.scrub('x-api-key: "Authorization: "Basic secret123'),
-          'x-api-key: "***"Basic ***',
+          "x-api-key: ***",
         );
         assert.equal(
           redactor.scrubFolded(
