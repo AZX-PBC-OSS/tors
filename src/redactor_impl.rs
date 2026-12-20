@@ -10377,6 +10377,30 @@ mod tests {
     }
 
     #[test]
+    fn expanded_log_all_does_not_retain_companion_fallbacks_in_rejected_strict_frames() {
+        let preset = compile(vec![builtin_rule("family", "log:all")]);
+        let expanded = compile(
+            crate::scrub_impl::LOG_RULES_ALL_NAMES
+                .iter()
+                .map(|name| builtin_rule(name, &format!("log:{name}")))
+                .collect(),
+        );
+        for text in [
+            "'Authorization: Bearer 'Authorization: Bearer '",
+            "'Authorization: Bearer 'Authorization: Bearer 'ab1234",
+            "'Authorization: Bearer 'Authorization: Bearer 'Bearer ",
+        ] {
+            let preset_out = scrub(&preset, text);
+            assert_eq!(preset_out, scrub(&expanded, text), "{text:?}");
+            assert_eq!(
+                scrub(&expanded, &preset_out),
+                preset_out,
+                "{text:?} fixed point"
+            );
+        }
+    }
+
+    #[test]
     fn warden_fs_path_is_staged_after_uri_userinfo() {
         let redactor = compile(vec![
             rule(

@@ -1473,12 +1473,19 @@ Twenty names, one closed set:
   becomes `Authorization: Bearer ***`.
 
   Basic `auth_headers` keeps its single-token value grammar and does not parse
-  `#auth-param` values: standalone it masks
-  `Authorization: Bearer token="raw-secret"` to
-  `Authorization: Bearer ***"raw-secret"`. `LOG_RULES_DEFAULT` selects basic
-  `auth_headers` alongside the other default lanes, so the parameter value
-  remains visible under the default preset; compose `auth_headers_strict` or
-  `auth_headers_extended` when parameter-list credential framing is required.
+  `#auth-param` lists, but quoted values and malformed closer/quote-led tails
+  fail closed: `Authorization: Bearer token="raw-secret"` masks to
+  `Authorization: Bearer ***`, `Authorization: Bearer ),secret`,
+  `Authorization: Bearer ) "secret"`, and
+  `Authorization: Bearer }"secret` mask to `Authorization: Bearer ***`, and the
+  scheme-less `Authorization: ""secret` masks to `Authorization: ***`.
+  Ordinary single-token trailing prose (`Authorization: Bearer
+  super-secret-jwt db connection dropped` becomes
+  `Authorization: Bearer *** db connection dropped`) and genuine empty frames
+  (`Authorization: Bearer "" db prose`) stay intact. `LOG_RULES_DEFAULT`
+  selects basic `auth_headers` alongside the other default lanes; compose
+  `auth_headers_strict` or `auth_headers_extended` when full parameter-list
+  credential framing is required.
 
   Across the auth-header, API-key, cookie, and OAuth lanes, quote-aware frames
   scan backslash runs rather than consuming pairs. A plain unescaped outer

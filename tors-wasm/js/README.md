@@ -304,13 +304,15 @@ Trailing escaped backslashes before safe logfmt keep that logfmt
 after `\\"` such as `curl -H "Authorization: token=\\" https://x` fails closed
 through the end of the line.
 
-Two shapes remain out of scope and are not resolved by the active-owner
-handoff rules: basic `auth_headers` keeps its single-token value grammar and
-does not parse `#auth-param` lists (`LOG_RULES_DEFAULT` selects basic
-`auth_headers` alongside the other default lanes), so standalone
-`Authorization: Bearer token="raw-secret"` becomes
-`Authorization: Bearer ***"raw-secret"`; and the bare-Bearer lanes still
-exempt reserved `name=` and `name:` keys such as
+Basic `auth_headers` keeps its single-token value grammar and does not parse
+`#auth-param` lists (`LOG_RULES_DEFAULT` selects basic `auth_headers` alongside
+the other default lanes), but quoted values and malformed closer/quote-led
+tails fail closed: standalone `Authorization: Bearer token="raw-secret"`,
+`Authorization: Bearer ),secret`, `Authorization: Bearer ) "secret"`, and
+`Authorization: Bearer }"secret` become `Authorization: Bearer ***`, while the
+scheme-less `Authorization: ""secret` becomes `Authorization: ***`; ordinary
+single-token trailing prose and genuine empty frames stay intact. The
+bare-Bearer lanes still exempt reserved `name=` and `name:` keys such as
 `Bearer access_token: secret123` without consulting active owners.
 
 ```ts
@@ -344,7 +346,7 @@ scrubLogText("x_api_key=access_token=tok&secret2", "all");
 scrubLogText('{"hdr": "Authorization: foo\\\\", "next": "safe"}', ["auth_headers_strict"]);
 // '{"hdr": "Authorization: ***", "next": "safe"}'
 scrubLogText('Authorization: Bearer token="raw-secret"', ["auth_headers"]);
-// 'Authorization: Bearer ***"raw-secret"'
+// "Authorization: Bearer ***"
 scrubLogText("Bearer access_token: secret123", ["bare_bearer"]);
 // "Bearer access_token: secret123"
 ```

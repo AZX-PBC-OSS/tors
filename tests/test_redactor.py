@@ -2472,6 +2472,53 @@ def test_log_all_preset_matches_its_expanded_builtin_rules(
     ], text
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "'Authorization: Bearer 'Authorization: Bearer ",
+        "'Authorization: Bearer 'Authorization: Bearer Authorization: Bearer '",
+        "'Authorization: Bearer 'Bearer Authorization: Bearer ",
+        "'Authorization: Bearer 'Authorization: Bearer '",
+        "'Authorization: Bearer 'Authorization: Bearer 'ab1234",
+        "'Authorization: Bearer 'Authorization: Bearer 'Bearer ",
+        "Authorization: Bearer ,Authorization: Bearer ",
+        "Authorization: Bearer ***Authorization: Bearer ",
+    ],
+)
+def test_log_all_preset_matches_expanded_on_adjacent_quoted_empty_bearer_frames(
+    text: str,
+) -> None:
+    preset = tors.CompiledRedactor([tors.Rule.builtin("family", "log:all")])
+    expanded = tors.CompiledRedactor(
+        [tors.Rule.builtin(name, f"log:{name}") for name in tors.LOG_RULES_ALL]
+    )
+
+    assert [(s["start"], s["end"]) for s in preset.find_spans(text)] == [
+        (s["start"], s["end"]) for s in expanded.find_spans(text)
+    ]
+    assert preset.scrub(text) == expanded.scrub(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "'Authorization: Bearer 'Authorization: Bearer ",
+        "'Authorization: Bearer 'Authorization: Bearer '",
+        "'Authorization: Bearer 'Authorization: Bearer 'Authorization: Bearer ",
+        "Authorization: Bearer ,Authorization: Bearer ",
+        "Authorization: Bearer ***Authorization: Bearer ",
+    ],
+)
+def test_standalone_auth_headers_adjacent_empty_frames_are_fixed_points(
+    text: str,
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", "log:auth_headers")])
+
+    assert redactor.scrub(text) == text
+    assert redactor.scrub(redactor.scrub(text)) == text
+    assert tors.scrub_log_text(text, ["auth_headers"]) == text
+
+
 _PRIVATE_KEY_BLOCK = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----"
 
 
@@ -3819,28 +3866,16 @@ def test_folded_auth_preserves_a_pem_header_after_a_deleted_line_break() -> None
 def test_composite_log_builtins_single_pass_diverges_from_ordered_chain() -> None:
     # Documented contract (`docs/api.md` "Single-pass execution (`log:*` rules)"):
     # `CompiledRedactor` scans the original text independently per builtin and
-    # splices adjacent/non-overlapping spans in one pass, whereas `scrub_log_text`
-    # runs canonical ordered passes (`uri_userinfo_full` masks `u:p'q` whole, so
-    # `auth_headers` then consumes the whole `https://***@h` token).
-    composite_rules = ["uri_userinfo_full", "auth_headers", "bare_bearer"]
-    composite_redactor = tors.CompiledRedactor(
-        [
-            tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
-            tors.Rule.builtin("auth", "log:auth_headers"),
-            tors.Rule.builtin("bearer", "log:bare_bearer"),
-        ]
-    )
-    divergent = "Authorization: Bearer https://u:p'q@h"
-    redactor_out = composite_redactor.scrub(divergent)
-    chain_out = tors.scrub_log_text(divergent, composite_rules)
-    # Single pass: the userinfo span `u:p'q` and the auth value `https://u:p`
-    # overlap, so the union masks `https://u:p'q` and leaves `@h`.
-    assert redactor_out == "Authorization: Bearer ***@h"
-    assert chain_out == "Authorization: Bearer ***"
-    # Single-pass `CompiledRedactor` only collapses `***@h` on a second pass,
-    # whereas `scrub_log_text` reaches the fixed point in one call.
-    assert composite_redactor.scrub(redactor_out) == chain_out
-    assert tors.scrub_log_text(chain_out, composite_rules) == chain_out
+    # splices adjacent spans in one pass, whereas `scrub_log_text` applies
+    # canonical ordered passes over each pass's output.
+    log_redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    divergent = r"https://u:p@h\nDETAIL:secret"
+    redactor_out = log_redactor.scrub(divergent)
+    chain_out = tors.scrub_log_text(divergent, "all")
+    assert redactor_out == "https://******"
+    assert chain_out == "https://***"
+    assert log_redactor.scrub(redactor_out) == redactor_out
+    assert tors.scrub_log_text(chain_out, "all") == chain_out
 
 
 def test_a_staged_userinfo_then_contact_email_pipeline_redacts_a_log_fields_email() -> None:

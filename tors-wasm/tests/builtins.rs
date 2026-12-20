@@ -1092,6 +1092,13 @@ fn log_scrub_masks_an_api_key_header_comma_ows_list() {
         (r#"x-api-key: "k1", k2"#, r#"x-api-key: "***", k2"#),
         (r#"x-api-key: k1, "k2", k3"#, r#"x-api-key: ***, "k2", k3"#),
         ("x-api-key: k1, (k2), k3", "x-api-key: ***), k3"),
+        ("x-api-key: k1 )]sk-live-1", "x-api-key: ***"),
+        ("x-api-key: )]sk-live-1", "x-api-key: ***"),
+        (r#"x-api-key: ""secret"#, "x-api-key: ***"),
+        (r#"x-api-key: ""secret, k3"#, "x-api-key: ***"),
+        (r#"x-api-key: ""secret, next=1"#, "x-api-key: ***, next=1"),
+        (r#"x-api-key: """"#, "x-api-key: ***"),
+        ("x-api-key: , ) )SECRETMARK42", "x-api-key: ***"),
         ("x-api-key missing, retrying", "x-api-key missing, retrying"),
     ] {
         let rules = Some(r#"["api_key_headers"]"#);
@@ -1462,6 +1469,26 @@ fn known_scheme_malformed_values_still_fail_closed() {
         ),
         ("Authorization: Bearer )secret", "Authorization: Bearer ***"),
         (
+            "Authorization: Bearer }]abcdef123456",
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Bearer ) }abcdef123456",
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"Authorization: Bearer \", }secret"#,
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"Authorization: Bearer ) "secret""#,
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Bearer :&&SECRETMARK42",
+            "Authorization: Bearer ***",
+        ),
+        (
             "Authorization: Bearer Bearer 1234567890",
             "Authorization: Bearer ***",
         ),
@@ -1544,6 +1571,40 @@ fn known_scheme_malformed_values_still_fail_closed() {
                 "{text} in {lane} is stable on a second call"
             );
         }
+    }
+}
+
+#[test]
+fn strict_auth_closer_and_quote_led_frames_preserve_genuine_empty_frames() {
+    for (text, expected) in [
+        (
+            r#"Authorization: Bearer ), "next": 1"#,
+            r#"Authorization: Bearer ), "next": 1"#,
+        ),
+        (
+            "[(Authorization: Bearer ), (x-api-key: )]",
+            "[(Authorization: Bearer ), (x-api-key: )]",
+        ),
+        (
+            "[(Authorization: Bearer ), (Authorization: Bearer ), (Authorization: Bearer )]",
+            "[(Authorization: Bearer ), (Authorization: Bearer ), (Authorization: Bearer )]",
+        ),
+        (
+            "[(Authorization: Bearer ), (x-api-key: )] status=200",
+            "[(Authorization: Bearer ), (x-api-key: )] status=200",
+        ),
+        (
+            r#"{"Authorization": "", "next": "safe"}"#,
+            r#"{"Authorization": "", "next": "safe"}"#,
+        ),
+    ] {
+        let once = core::scrub_log_text(text, Some("all")).expect("the binding accepts the name");
+        assert_eq!(once, expected, "{text}");
+        assert_eq!(
+            core::scrub_log_text(&once, Some("all")).expect("the binding accepts the name"),
+            once,
+            "{text} is stable on a second call"
+        );
     }
 }
 

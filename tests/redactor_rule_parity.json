@@ -3332,6 +3332,248 @@
         {"start": 0, "end": 4, "rule": "password_kv", "label": "password_kv"},
         {"start": 5, "end": 12, "rule": "fold_only", "label": "fold_only"}
       ]
+    },
+    {
+      "name": "closer-led-bearer-credential-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer }]abcdef123456",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "spaced-closer-bearer-credential-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer ) }abcdef123456",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "unclosed-quote-punctuation-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer \", }secret",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "api-key-closer-led-credential-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: )]sk-live-1",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "api-key-empty-quote-glued-suffix-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: \"\"secret",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "api-key-double-escaped-unclosed-quote-content-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: \\\\\u0022 secret1234567890",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "api-key-empty-quote-glued-list-masks-whole-value",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: \"\"secret, k3",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "api-key-empty-quote-glued-field-tail-stays-visible",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: \"\"secret, next=1",
+      "scrub": "x-api-key: ***, next=1"
+    },
+    {
+      "name": "auth-strict-empty-quote-glued-suffix-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: \"\"secret",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "bearer-empty-outer-frame-and-sibling-stay-intact",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer ), \"next\": 1",
+      "scrub": "Authorization: Bearer ), \"next\": 1"
+    },
+    {
+      "name": "empty-outer-frame-chain-stays-intact",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "[(Authorization: Bearer ), (x-api-key: )] status=200",
+      "scrub": "[(Authorization: Bearer ), (x-api-key: )] status=200"
+    },
+    {
+      "name": "log-default-closer-comma-glued-credential-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer ),secret",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "log-default-spaced-closer-credential-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer ) }abcdef123456",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "log-default-closer-quote-glued-credential-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer }\"secret",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "log-default-scheme-less-empty-quote-glued-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: \"\"secret",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "log-default-unclosed-quote-punctuation-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer \", }secret",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "log-default-nested-scheme-closer-led-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer Token )]secret",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "log-default-malformed-quoted-param-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer token=\"raw-secret\"",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "log-default-quoted-credential-masks-whole",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer \"secret\"",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "log-default-preserves-single-token-trailing-prose",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer super-secret-jwt db connection dropped",
+      "scrub": "Authorization: Bearer *** db connection dropped"
+    },
+    {
+      "name": "log-default-preserves-empty-quote-frame",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer \"\" db prose",
+      "scrub": "Authorization: Bearer \"\" db prose"
+    },
+    {
+      "name": "log-default-preserves-scheme-less-empty-quote-frame",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: \"\"",
+      "scrub": "Authorization: \"\""
+    },
+    {
+      "name": "log-all-record-comma-multiple-closers-fail-closed",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer , ) )SECRETMARK42",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "log-all-colon-double-ampersand-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer :&&SECRETMARK42",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "auth-strict-record-comma-ampersand-closer-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: , & )SECRETMARK42",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "api-key-record-comma-multiple-closers-fail-closed",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: , ) )SECRETMARK42",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "log-default-record-semicolon-multiple-closers-fail-closed",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer ; ) )SECRETMARK42",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "log-default-clean-comma-trailing-prose-survives",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer abcdef123456, db prose",
+      "scrub": "Authorization: Bearer ***, db prose"
+    },
+    {
+      "name": "api-key-empty-list-and-field-survive",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: , request_id=abc",
+      "scrub": "x-api-key: , request_id=abc"
+    },
+    {
+      "name": "repr-escaped-oauth-cookie-chain-preserves-container",
+      "rules": [
+        { "kind": "builtin", "name": "cookies", "builtin": "log:cookie_headers" },
+        { "kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens" },
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "{'payload': '{\"msg\": \"x-api-key: client_assertion:\\'SECRETMARK42\\' Cookie: sid=SECRETMARK43\", \"next\": \"safe\"}'}",
+      "scrub": "{'payload': '{\"msg\": \"x-api-key: client_assertion:\\'***\\' Cookie: ***\", \"next\": \"safe\"}'}"
     }
   ],
   "refusals": [

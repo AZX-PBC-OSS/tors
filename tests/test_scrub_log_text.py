@@ -4893,7 +4893,7 @@ class TestAuthHeadersStrict:
                 AUTH_STRICT,
                 "Authorization: Bearer ***",
                 "Authorization: Bearer ***",
-                'Authorization: Bearer ***"Cookie: plainsecretvalue',
+                "Authorization: Bearer ***",
             ),
         ],
         ids=[

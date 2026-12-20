@@ -1229,6 +1229,155 @@ pub fn check_fixed_matrix() {
         "paired strict auth and api-key handoff",
     );
 
+    for (rules, text, expected, label) in [
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer }]SECRETMARK42",
+            "Authorization: Bearer ***",
+            "closer-led bearer credential fails closed",
+        ),
+        (
+            RuleSet::DEFAULT,
+            "Authorization: Bearer ),SECRETMARK42",
+            "Authorization: Bearer ***",
+            "default closer-comma credential fails closed",
+        ),
+        (
+            RuleSet::DEFAULT,
+            "Authorization: \"\"SECRETMARK42",
+            "Authorization: ***",
+            "default empty-quote glued credential fails closed",
+        ),
+        (
+            RuleSet::DEFAULT,
+            "Authorization: Bearer token=\"SECRETMARK42\"",
+            "Authorization: Bearer ***",
+            "default malformed quoted tail fails closed",
+        ),
+        (
+            RuleSet::DEFAULT,
+            "Authorization: Bearer SECRETMARK42 db prose",
+            "Authorization: Bearer *** db prose",
+            "default single-token trailing prose survives",
+        ),
+        (
+            RuleSet::DEFAULT,
+            "Authorization: Bearer , )SECRETMARK42",
+            "Authorization: Bearer ***",
+            "default record-comma closer-led credential fails closed",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer :&&SECRETMARK42",
+            "Authorization: Bearer ***",
+            "colon and double-ampersand credential fails closed",
+        ),
+        (
+            strict,
+            "Authorization: , & )SECRETMARK42",
+            "Authorization: ***",
+            "strict record-comma ampersand closer fails closed",
+        ),
+        (
+            api_key,
+            "x-api-key: , ) )SECRETMARK42",
+            "x-api-key: ***",
+            "api-key record-comma multiple closers fail closed",
+        ),
+        (
+            RuleSet::DEFAULT,
+            "Authorization: Bearer abcdef123456, db prose",
+            "Authorization: Bearer ***, db prose",
+            "default clean comma trailing prose survives",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer ) }SECRETMARK42",
+            "Authorization: Bearer ***",
+            "spaced closer-led bearer credential fails closed",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer \", }SECRETMARK42",
+            "Authorization: Bearer ***",
+            "unclosed-quote punctuation tail fails closed",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer ) \"SECRETMARK42\"",
+            "Authorization: Bearer ***",
+            "spaced closer-quoted credential fails closed",
+        ),
+        (
+            api_key,
+            "x-api-key: )]SECRETMARK42",
+            "x-api-key: ***",
+            "closer-led api-key credential fails closed",
+        ),
+        (
+            api_key,
+            "x-api-key: \"\"SECRETMARK42",
+            "x-api-key: ***",
+            "empty-quote glued api-key credential fails closed",
+        ),
+        (
+            api_key,
+            r#"x-api-key: \\" SECRETMARK42"#,
+            "x-api-key: ***",
+            "double-escaped unclosed-quote content fails closed",
+        ),
+        (
+            strict,
+            "Authorization: \"\"SECRETMARK42",
+            "Authorization: ***",
+            "empty-quote glued strict credential fails closed",
+        ),
+        (
+            api_key,
+            "x-api-key: \"\"SECRETMARK42, k3",
+            "x-api-key: ***",
+            "empty-quote glued api-key list tail masks whole",
+        ),
+        (
+            api_key,
+            "x-api-key: \"\"SECRETMARK42, next=1",
+            "x-api-key: ***, next=1",
+            "empty-quote glued api-key field tail survives",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer ), \"next\": 1",
+            "Authorization: Bearer ), \"next\": 1",
+            "empty bearer outer frame with sibling survives",
+        ),
+        (
+            RuleSet::ALL,
+            "[(Authorization: Bearer ), (x-api-key: )]",
+            "[(Authorization: Bearer ), (x-api-key: )]",
+            "empty outer frame chain survives",
+        ),
+        (
+            RuleSet::ALL,
+            "[(Authorization: Bearer ), (Authorization: Bearer ), (Authorization: Bearer )]",
+            "[(Authorization: Bearer ), (Authorization: Bearer ), (Authorization: Bearer )]",
+            "three-frame empty outer chain survives",
+        ),
+        (
+            RuleSet::ALL,
+            "[(Authorization: Bearer ), (x-api-key: )] status=200",
+            "[(Authorization: Bearer ), (x-api-key: )] status=200",
+            "empty outer frame chain keeps logfmt tail",
+        ),
+        (
+            RuleSet::ALL,
+            "[(Authorization: Bearer ), (x-api-key: )] SECRETMARK42",
+            "[(Authorization: Bearer ), (x-api-key: ***",
+            "empty outer frame chain fails closed on trailing credential",
+        ),
+    ] {
+        assert_exact(rules, text, expected, label);
+    }
+
     for family in [
         SerializerFamily::AuthCustom,
         SerializerFamily::AuthDigest,

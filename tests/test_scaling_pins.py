@@ -1436,6 +1436,38 @@ _STRICT_AUTH_LARGE_ELEMENTS = 4 * _STRICT_AUTH_SMALL_ELEMENTS
 
 class TestAuthHeadersStrictFloodScaling:
     @pytest.mark.timing
+    @pytest.mark.parametrize(
+        "rules",
+        [_STRICT_AUTH_RULES, ["auth_headers"]],
+        ids=["strict", "legacy-default"],
+    )
+    def test_a_clean_structural_tail_does_not_rescan_from_every_byte(
+        self, rules: list[str]
+    ) -> None:
+        _assert_exact_then_linear(
+            lambda count: "Authorization: Bearer abcdef123456" + "&:" * count,
+            lambda _count: "Authorization: Bearer ***",
+            rules,
+            small=2_000,
+            large=8_000,
+            label="the clean structural-tail rescan pin",
+        )
+
+    @pytest.mark.timing
+    def test_adjacent_empty_bearer_frames_do_not_rescan_each_suffix(self) -> None:
+        """2k -> 8k adjacent empty quoted Bearer frames stay unchanged in one
+        linear walk; re-detecting the suffix chain from every frame trips the
+        4x pair."""
+        _assert_exact_then_linear(
+            lambda count: "'Authorization: Bearer " * count,
+            lambda count: "'Authorization: Bearer " * count,
+            ["auth_headers"],
+            small=2_000,
+            large=8_000,
+            label="the adjacent-empty-header chain rescan pin",
+        )
+
+    @pytest.mark.timing
     def test_an_unknown_scheme_comma_ows_flood_stays_linear(self) -> None:
         """`Authorization: CustomScheme k1, k2, ...` over 40k -> 160k elements
         (4x). The unknown-scheme resolver crosses each comma once, so the pair
