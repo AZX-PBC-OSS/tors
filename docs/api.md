@@ -5786,11 +5786,20 @@ Detection spans both lanes because a fold is lossy, and a lossy fold can
 only destroy a match the raw bytes carried: dropping `\t`, `\n`, or a
 zero-width space, or expanding `™` to `TM`, can glue a secret to the scalar
 before it and break the word boundary the rule needs. So `scrub_folded` is
-**monotonic** over `scrub`: everything `scrub` redacts, `scrub_folded`
-redacts too, and the fold can only reveal more. Identity folds have no second
-lane to run — their bytes are the raw bytes.
+**monotonic** over `scrub` across all stages and rounds, not only within one
+stage: everything `scrub` redacts, `scrub_folded` redacts too, and the fold
+can only reveal more. When an earlier folded edit consumes a later anchor,
+boundary, or replacement-created trigger (including a control-dropped
+separator between a header and its value), the raw lane's obligation is
+projected fail closed over the surviving window, so the overlap collapses to
+the replacement instead of letting the remaining secret through. The
+collapsed output preserves only frames the earlier stage kept verbatim, so it
+can be more compact than `scrub`'s staged output. Identity folds have no
+second lane to run; their bytes are the raw bytes.
 
-For multiline prose where the whitespace boundaries matter, prefer
+Because a control-dropping mode folds `\n` away, an earlier stage can consume
+the following key and collapse the line as in the example below. For
+multiline prose where the whitespace boundaries matter, prefer
 `nfkc_default_ignorable`: it preserves `\t`, `\n`, and other non-DI controls
 while still folding the hidden format characters and compatibility lookalikes.
 Its trade-off is detection scope — non-DI scalars that `nfkc_renderless`
@@ -5848,6 +5857,28 @@ jwt_rules.scrub_folded("x\t" + jwt, mode="renderless")
 # 'x\t***'  (the fold drops the tab; the raw lane still sees the boundary)
 ```
 
+Cross-stage monotonicity when an earlier folded match crosses a deleted
+separator into the next line's key:
+
+```python
+import tors
+from tors import Rule
+
+staged = tors.CompiledRedactor([
+    Rule.builtin("oauth", "log:oauth_tokens", stage=0),
+    Rule.kv(
+        "password", ["password"], anchors=["header", "conninfo"],
+        allow_spaces=True, stage=1,
+    ),
+])
+text = "access_token: tok123\npassword: pwd123"
+staged.scrub(text)
+# 'access_token: ***\npassword: ***'
+staged.scrub_folded(text, mode="ascii_printable")
+# 'access_token: ***'  (the folded separator collapses the line, and the
+# later value is still masked)
+```
+
 ### `contains_folded`
 
 `contains_folded` takes `scrub_folded`'s arguments and answers its **fire
@@ -5896,14 +5927,18 @@ cennan.contains_folded("nothing \u200bhere", mode="ascii_printable")
 `resolve_overlaps`, and returns the spans that scan replaces as
 `find_spans`-shaped records in **codepoint** indices of `text`, so
 `text[span["start"]:span["end"]]` is the matched original substring. With
-the default `resolve_overlaps=True`, overlap resolution is per stage and the
-report is the same span set the staged splice uses, so cross-stage spans can
-overlap in input coordinates; `resolve_overlaps=False` is an input-only,
-no-splice diagnostic scan that reports surviving candidates from the raw and
-folded lanes separately (so it is not necessarily a superset of resolved mode).
-A fold that deletes scalars immediately before or after a match widens
-the reported span through that gap, so the deleted bytes cannot survive
-redaction.
+the default `resolve_overlaps=True`, overlap resolution is per stage across
+the staged splice and includes the fail-closed projected obligations from
+earlier stages and rounds, so the report is the same span set the staged
+splice uses and cross-stage spans can overlap in input coordinates. A
+later-stage span whose anchor was consumed earlier in the staged splice is
+still reported, covering the remaining secret window.
+`resolve_overlaps=False` is an input-only, no-splice diagnostic scan that
+reports surviving candidates from the raw and folded lanes separately and
+does not add projected obligations (so it is not necessarily a superset of
+resolved mode). A fold
+that deletes scalars immediately before or after a match widens the reported
+span through that gap, so the deleted bytes cannot survive redaction.
 
 ```python
 import tors

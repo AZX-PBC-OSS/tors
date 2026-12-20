@@ -6780,8 +6780,9 @@ fn same_resolved_splices(rules: &[CompiledRule], a: &[Resolved], b: &[Resolved])
 }
 
 /// Project each resolved raw edit's actual redaction window into the folded
-/// stage text and append a fail-closed obligation wherever the raw window
-/// still has verbatim folded bytes that no existing folded candidate covers.
+/// stage text and append a fail-closed obligation wherever any of that window
+/// remains verbatim in the folded text. Exact duplicates are canonicalized and
+/// overlap resolution merges covered obligations into the final folded edits.
 /// Obligations carry `cap = None` unless the raw match frame and capture both
 /// survive wholly verbatim and affinely, so an earlier folded edit that
 /// consumed a later anchor cannot leave the remaining secret bytes behind.

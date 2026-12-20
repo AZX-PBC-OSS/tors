@@ -1411,7 +1411,11 @@ class CompiledRedactor:
     ) -> str:
         """Scrub ``text`` with evasion folding: scans both raw and folded lanes,
         unfolds folded matches to source coordinates, and unions both so folding
-        never drops a match the raw scan would catch."""
+        never drops a match the raw scan would catch. Monotonic over ``scrub``
+        across all stages and rounds: when an earlier folded edit consumes a
+        later anchor, boundary, or replacement-created trigger, the raw
+        obligation is projected fail closed over the surviving window so the
+        overlap collapses to the replacement instead of exposing the tail."""
         ...
     def contains_folded(
         self,
@@ -1455,9 +1459,10 @@ class CompiledRedactor:
         """The spans ``scrub_folded`` replaces, in character indices of ``text``,
         so ``text[span["start"]:span["end"]]`` is the matched substring. With
         ``resolve_overlaps=True`` (the default), overlap resolution is per
-        stage across the staged splice, so cross-stage spans can overlap in
-        input coordinates; within a stage, overlapping candidates merge into a
-        fail-closed union except same-value ``context``
+        stage across the staged splice and includes the fail-closed projected
+        obligations from earlier stages and rounds, so cross-stage spans can
+        overlap in input coordinates; within a stage, overlapping candidates
+        merge into a fail-closed union except same-value ``context``
         (``redact_target="value"`` with non-empty values sharing a value start)
         or exact-value capture-targeting ``kv`` alternatives, where the ranked
         winner keeps its own geometry unless an incompatible candidate joins
@@ -1465,8 +1470,9 @@ class CompiledRedactor:
         coverage (except an exact same-span full-match override against a
         non-empty capture). ``resolve_overlaps=False`` runs an input-only,
         no-splice diagnostic scan over the raw and folded lanes separately (not
-        necessarily a superset of resolved mode). Deletion gaps immediately
-        before or after a match widen the span through the gap."""
+        necessarily a superset of resolved mode) and does not add projected
+        obligations. Deletion gaps immediately before or after a match widen
+        the span through the gap."""
         ...
 
 class CompiledKeyMatcher:

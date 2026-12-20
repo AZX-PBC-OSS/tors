@@ -7259,6 +7259,898 @@ def test_scrub_folded_empty_capture_after_nfkc_expansion_stays_well_formed() -> 
     assert redactor.scrub_folded(split) == "i\u200bd:\ufdfa***\u200b"
 
 
+# --- multi-stage and multi-round folded monotonicity ------------------------
+
+
+_CASE1_TEXTS = (
+    "access_token: tok123\npassword: pwd123",
+    "access_token: tok123\r\npassword: pwd123",
+    "access_token: tok123\tpassword: pwd123",
+    "access_token: tok123\npassword = pwd123",
+)
+
+
+def _staged_oauth_rules() -> list[dict[str, object]]:
+    return [
+        tors.Rule.builtin("oauth", "log:oauth_tokens", stage=0),
+        tors.Rule.kv(
+            "password_kv",
+            ["password"],
+            anchors=["header", "conninfo"],
+            allow_spaces=True,
+            stage=1,
+        ),
+    ]
+
+
+def _context_rule(
+    name: str,
+    phrase: str,
+    value_segments: list[dict[str, object]],
+    *,
+    stage: int = 1,
+    **options: Any,
+) -> dict[str, Any]:
+    return tors.Rule.context(
+        name,
+        [phrase],
+        value_segments,
+        sep_chars=":",
+        max_sep_bytes=1,
+        case_insensitive=False,
+        left_boundary="none",
+        right_boundary="none",
+        stage=stage,
+        **options,
+    )
+
+
+def _assert_folded_monotonic_contract(
+    redactor: tors.CompiledRedactor,
+    text: str,
+    mode: str,
+    expected: str,
+    secrets: tuple[str, ...],
+    *,
+    expected_rules: tuple[str, ...],
+) -> tuple[str, list[tors.RedactorSpan]]:
+    out = redactor.scrub_folded(text, mode=mode)
+    assert out == expected, (text, mode)
+    for secret in secrets:
+        assert secret not in out, (text, mode, secret)
+    assert redactor.scrub_folded(out, mode=mode) == out, (text, mode)
+    assert redactor.contains_folded(text, mode=mode) is True, (text, mode)
+
+    resolved = redactor.find_spans_folded(text, mode=mode)
+    assert resolved, (text, mode)
+    assert [span["start"] for span in resolved] == sorted(
+        span["start"] for span in resolved
+    ), (text, mode, resolved)
+    for span in resolved:
+        assert 0 <= span["start"] < span["end"] <= len(text), (text, mode, span)
+        assert text[span["start"] : span["end"]], (text, mode, span)
+    assert set(expected_rules) <= {span["rule"] for span in resolved}, (
+        text,
+        mode,
+        resolved,
+    )
+
+    unresolved = redactor.find_spans_folded(text, mode=mode, resolve_overlaps=False)
+    assert unresolved, (text, mode)
+    labels = redactor.matched_labels_folded(text, mode=mode)
+    assert labels == sorted({span["label"] for span in unresolved}), (text, mode)
+    assert bool(labels) is True, (text, mode)
+    return out, resolved
+
+
+def test_folded_multistage_empty_capture_projection_stays_well_formed() -> None:
+    empty_value = tors.Rule.segment(
+        "empty_value",
+        [
+            tors.Seg.literal("id:"),
+            tors.Seg.run("non_ws_delim", min=1),
+            tors.Seg.run("digits", min=0, capture=True),
+        ],
+        left_boundary="none",
+        right_boundary="none",
+        replace=tors.Replace.mask_capture(),
+        stage=0,
+    )
+    redactor = tors.CompiledRedactor(
+        [
+            empty_value,
+            tors.Rule.kv(
+                "password_kv",
+                ["password"],
+                anchors=["header", "conninfo"],
+                allow_spaces=True,
+                stage=1,
+            ),
+        ]
+    )
+    # The literal space bounds stage 0's non-whitespace run before the later
+    # password anchor, isolating the empty-capture provenance from overlap.
+    text = "i\u200bd:x\u200b \npassword: pwd123"
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+    resolved = redactor.find_spans_folded(text, mode="ascii_printable")
+    prefix = tors.CompiledRedactor([empty_value]).scrub_folded(
+        "i\u200bd:x\u200b ", mode="ascii_printable"
+    )
+    assert out == prefix + "\npassword: ***", (out, resolved)
+    assert "pwd123" not in out
+    assert {span["rule"] for span in resolved} == {"empty_value", "password_kv"}
+    for span in resolved:
+        assert 0 <= span["start"] < span["end"] <= len(text)
+
+
+@pytest.mark.parametrize(
+    "mode", ["nfkc_renderless", "renderless", "ascii_printable"]
+)
+@pytest.mark.parametrize(
+    "text", _CASE1_TEXTS, ids=["lf", "crlf", "tab", "spaced-equals"]
+)
+def test_folded_multistage_oauth_then_kv_fails_closed_on_deleted_separators(
+    mode: str, text: str
+) -> None:
+    redactor = tors.CompiledRedactor(_staged_oauth_rules())
+    assert redactor.scrub(text) == text.replace("tok123", "***").replace(
+        "pwd123", "***"
+    )
+
+    out, resolved = _assert_folded_monotonic_contract(
+        redactor,
+        text,
+        mode,
+        "access_token: ***",
+        ("pwd123",),
+        expected_rules=("oauth", "password_kv"),
+    )
+
+    assert out.startswith("access_token: ")
+    password_start = text.index("pwd123")
+    assert any(
+        span["start"] <= password_start
+        and password_start + len("pwd123") <= span["end"]
+        for span in resolved
+    )
+
+
+def test_folded_multistage_oauth_then_kv_preserves_frame_in_preserving_mode() -> None:
+    redactor = tors.CompiledRedactor(_staged_oauth_rules())
+    text = _CASE1_TEXTS[0]
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+    assert out == "access_token: ***\npassword: ***"
+    assert out == redactor.scrub(text)
+    assert redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable"
+    ) == redactor.find_spans(text)
+
+
+@pytest.mark.parametrize("mode", _FOLD_MODES)
+def test_folded_multistage_oauth_then_kv_contract_in_every_fold_mode(mode: str) -> None:
+    redactor = tors.CompiledRedactor(_staged_oauth_rules())
+    text = _CASE1_TEXTS[0]
+    preserves_line = mode in {
+        "minimal",
+        "default_ignorable",
+        "nfkc_invisible",
+        "nfkc_default_ignorable",
+    }
+    expected = (
+        "access_token: ***\npassword: ***"
+        if preserves_line
+        else "access_token: ***"
+    )
+    out = redactor.scrub_folded(text, mode=mode)
+    assert out == expected, mode
+    assert "pwd123" not in out, mode
+    assert redactor.scrub_folded(out, mode=mode) == out, mode
+    assert redactor.contains_folded(text, mode=mode) is True, mode
+
+
+def test_folded_multistage_resolved_and_unresolved_spans_differ_by_projection() -> None:
+    redactor = tors.CompiledRedactor(_staged_oauth_rules())
+    text = _CASE1_TEXTS[0]
+    assert redactor.find_spans_folded(text, mode="ascii_printable") == [
+        {"start": 14, "end": 30, "rule": "oauth", "label": "oauth"},
+        {"start": 14, "end": 37, "rule": "password_kv", "label": "password_kv"},
+    ]
+    assert redactor.find_spans_folded(
+        text, mode="ascii_printable", resolve_overlaps=False
+    ) == [
+        {"start": 14, "end": 30, "rule": "oauth", "label": "oauth"},
+        {"start": 14, "end": 20, "rule": "oauth", "label": "oauth"},
+        {"start": 21, "end": 37, "rule": "password_kv", "label": "password_kv"},
+    ]
+    assert redactor.matched_labels_folded(text, mode="ascii_printable") == [
+        "oauth",
+        "password_kv",
+    ]
+    assert redactor.contains_folded(text, mode="ascii_printable") is True
+
+
+@pytest.mark.parametrize(
+    ("preset", "text"),
+    [
+        ("log:auth_headers", "Authorization: Bearer tok123\npassword: pwd123"),
+        (
+            "log:auth_headers_extended",
+            "Authorization: Bearer tok123\npassword: pwd123",
+        ),
+        (
+            "log:auth_headers_strict",
+            "Authorization: Bearer tok123\npassword: pwd123",
+        ),
+        (
+            "log:auth_headers_strict",
+            "Authorization: Bearer tok123\npassword: key=pwd123",
+        ),
+    ],
+    ids=["auth", "extended", "strict", "strict-subkey"],
+)
+@pytest.mark.parametrize("mode", ["nfkc_renderless", "renderless", "ascii_printable"])
+def test_folded_multistage_auth_headers_then_kv_fails_closed(
+    preset: str, text: str, mode: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("auth", preset, stage=0),
+            tors.Rule.kv(
+                "password_kv",
+                ["password"],
+                anchors=["header", "conninfo"],
+                allow_spaces=True,
+                stage=1,
+            ),
+        ]
+    )
+    _assert_folded_monotonic_contract(
+        redactor,
+        text,
+        mode,
+        "Authorization: Bearer ***",
+        ("pwd123",),
+        expected_rules=("auth", "password_kv"),
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["token: tok123\npassword: pwd123", "token: tok123\npassword = pwd123"],
+    ids=["colon", "spaced-equals"],
+)
+@pytest.mark.parametrize("mode", ["nfkc_renderless", "renderless", "ascii_printable"])
+def test_folded_multistage_kv_then_kv_keeps_the_preserved_frame(
+    text: str, mode: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv("token_kv", ["token"], allow_spaces=True, stage=0),
+            tors.Rule.kv("password_kv", ["password"], allow_spaces=True, stage=1),
+        ]
+    )
+    out, _ = _assert_folded_monotonic_contract(
+        redactor,
+        text,
+        mode,
+        "token: ***",
+        ("pwd123",),
+        expected_rules=("token_kv", "password_kv"),
+    )
+    assert out.startswith("token: ")
+    assert " = " not in out
+
+
+@pytest.mark.parametrize("mode", ["nfkc_renderless", "renderless", "ascii_printable"])
+def test_folded_multistage_kv_then_context_fails_closed(mode: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv("token_kv", ["token"], allow_spaces=True, stage=0),
+            tors.Rule.context(
+                "secret_ctx",
+                ["secret"],
+                [tors.Seg.run("token", min=1)],
+                redact_target="value",
+                stage=1,
+            ),
+        ]
+    )
+    _assert_folded_monotonic_contract(
+        redactor,
+        "token: tok123\nsecret val999",
+        mode,
+        "token: ***",
+        ("val999",),
+        expected_rules=("token_kv", "secret_ctx"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("rules", "text", "expected", "secret", "expected_rules"),
+    [
+        (
+            [
+                tors.Rule.prefix("tok", ["tok-"], min_tail=3, max_tail=6, stage=0),
+                tors.Rule.prefix("sk", ["sk-"], min_tail=8, stage=1),
+            ],
+            "tok-123\nsk-secret9999",
+            "***",
+            "secret9999",
+            ("tok", "sk"),
+        ),
+        (
+            [
+                tors.Rule.builtin("uri", "log:uri_userinfo_full", stage=0),
+                tors.Rule.builtin("email", "pii:contact_email", stage=1),
+            ],
+            "url=https://example.test\nemail=ada@example.test",
+            "url=https://***",
+            "@example.test",
+            ("uri", "email"),
+        ),
+    ],
+    ids=["prefix-chain", "userinfo-email"],
+)
+@pytest.mark.parametrize("mode", ["nfkc_renderless", "renderless", "ascii_printable"])
+def test_folded_multistage_non_kv_earlier_rule_fails_closed(
+    rules: list[dict[str, object]],
+    text: str,
+    expected: str,
+    secret: str,
+    expected_rules: tuple[str, ...],
+    mode: str,
+) -> None:
+    redactor = tors.CompiledRedactor(rules)
+    _assert_folded_monotonic_contract(
+        redactor,
+        text,
+        mode,
+        expected,
+        (secret,),
+        expected_rules=expected_rules,
+    )
+
+
+def test_folded_multistage_deletion_gap_preserves_later_kv_frame() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "tok", ["tok-"], min_tail=3, max_tail=3, maximal=False, stage=0
+            ),
+            tors.Rule.kv(
+                "password_kv",
+                ["password"],
+                anchors=["header"],
+                allow_spaces=True,
+                stage=1,
+            ),
+        ]
+    )
+    text = "tok-123\npassword: pwd123"
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+    assert out == "***password: ***"
+    assert "pwd123" not in out
+    assert redactor.scrub_folded(out, mode="ascii_printable") == out
+    assert redactor.find_spans_folded(text, mode="ascii_printable") == [
+        {"start": 0, "end": 8, "rule": "tok", "label": "tok"},
+        {"start": 8, "end": 24, "rule": "password_kv", "label": "password_kv"},
+    ]
+    assert redactor.contains_folded(text, mode="ascii_printable") is True
+
+
+@pytest.mark.parametrize(
+    ("rules", "text", "expected", "expected_rules"),
+    [
+        (
+            [
+                tors.Rule.kv("token_kv", ["token"], allow_spaces=True, stage=0),
+                tors.Rule.kv(
+                    "password_kv", ["password"], allow_spaces=True, stage=1
+                ),
+            ],
+            "token: t\u200bok123\npassword: pwd123",
+            "token: ***",
+            ("token_kv", "password_kv"),
+        ),
+        (
+            [
+                tors.Rule.prefix("tok", ["tok-"], min_tail=3, stage=0),
+                tors.Rule.kv(
+                    "password_kv",
+                    ["password"],
+                    anchors=["header", "conninfo"],
+                    allow_spaces=True,
+                    stage=1,
+                ),
+            ],
+            "tok-\u200b123\npassword: pwd123",
+            "***",
+            ("tok", "password_kv"),
+        ),
+    ],
+    ids=["fold-only-kv", "fold-only-prefix"],
+)
+def test_folded_multistage_fold_only_earlier_match_fails_closed(
+    rules: list[dict[str, object]],
+    text: str,
+    expected: str,
+    expected_rules: tuple[str, ...],
+) -> None:
+    redactor = tors.CompiledRedactor(rules)
+    _assert_folded_monotonic_contract(
+        redactor,
+        text,
+        "ascii_printable",
+        expected,
+        ("pwd123",),
+        expected_rules=expected_rules,
+    )
+
+
+@pytest.mark.parametrize(
+    "mode", ["minimal", "nfkc_default_ignorable", "nfkc_renderless"]
+)
+def test_folded_multistage_non_separator_overlap_fails_closed(mode: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.literals(
+                "bad", ["foo_pass"], left_boundary="none", right_boundary="none", stage=0
+            ),
+            tors.Rule.kv(
+                "pw",
+                ["password"],
+                key_match="segment",
+                anchors=[],
+                allow_spaces=True,
+                stage=1,
+            ),
+        ]
+    )
+    text = "f\u200boo_password: pwd123"
+    _, resolved = _assert_folded_monotonic_contract(
+        redactor,
+        text,
+        mode,
+        "***",
+        ("pwd123",),
+        expected_rules=("bad", "pw"),
+    )
+    assert any(
+        span["rule"] == "pw" and (span["start"], span["end"]) == (0, 21)
+        for span in resolved
+    )
+
+
+@pytest.mark.parametrize("mode", ["ascii_printable", "nfkc_renderless"])
+def test_folded_multistage_replacement_created_anchor_fails_closed(mode: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix("wide", ["sk-"], min_tail=4, replace="***", stage=0),
+            tors.Rule.prefix("plant", ["sk-"], min_tail=1, replace="password:", stage=0),
+            tors.Rule.kv(
+                "password_kv",
+                ["password"],
+                anchors=["header", "conninfo"],
+                allow_spaces=True,
+                stage=1,
+            ),
+        ]
+    )
+    text = "sk-a\tpwd:secret"
+    assert redactor.scrub(text) == "password:\t***"
+    _, resolved = _assert_folded_monotonic_contract(
+        redactor,
+        text,
+        mode,
+        "***",
+        ("secret",),
+        expected_rules=("wide", "password_kv"),
+    )
+    assert any(span["rule"] == "password_kv" for span in resolved)
+    unresolved = redactor.find_spans_folded(text, mode=mode, resolve_overlaps=False)
+    assert all(span["rule"] != "password_kv" for span in unresolved)
+
+
+@pytest.mark.parametrize("mode", ["ascii_printable", "nfkc_renderless"])
+def test_folded_multiround_replacement_created_anchor_fails_closed(mode: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix("wide", ["sk-"], min_tail=4, replace="***", stage=0),
+            tors.Rule.prefix("plant", ["sk-"], min_tail=1, replace="password:", stage=0),
+            tors.Rule.kv(
+                "password_kv",
+                ["password"],
+                anchors=["header", "conninfo"],
+                allow_spaces=True,
+                stage=0,
+            ),
+        ],
+        max_rounds=2,
+    )
+    text = "sk-a\tpwd:secret"
+    assert redactor.scrub(text) == "password:\t***"
+    _, resolved = _assert_folded_monotonic_contract(
+        redactor,
+        text,
+        mode,
+        "***",
+        ("secret",),
+        expected_rules=("wide", "password_kv"),
+    )
+    assert any(span["rule"] == "password_kv" for span in resolved)
+
+
+@pytest.mark.parametrize(
+    ("stage_count", "text", "secrets"),
+    [
+        (3, "aa-111\nbb-222\ncc-333", ("111", "222", "333")),
+        (4, "aa-111\nbb-222\ncc-333\ndd-444", ("111", "222", "333", "444")),
+    ],
+    ids=["three-stages", "four-stages"],
+)
+@pytest.mark.parametrize("mode", ["renderless", "ascii_printable", "nfkc_renderless"])
+def test_folded_stage_chain_fails_closed(
+    stage_count: int, text: str, secrets: tuple[str, ...], mode: str
+) -> None:
+    prefixes = [("aa", "aa-"), ("bb", "bb-"), ("cc", "cc-"), ("dd", "dd-")]
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                name,
+                [prefix],
+                min_tail=3,
+                max_tail=6,
+                replace=tors.Replace.drop(),
+                stage=stage,
+            )
+            for stage, (name, prefix) in enumerate(prefixes[:stage_count])
+        ]
+    )
+    out = redactor.scrub_folded(text, mode=mode)
+    assert out == ""
+    for secret in secrets:
+        assert secret not in out
+    assert redactor.scrub_folded(out, mode=mode) == out
+    resolved = redactor.find_spans_folded(text, mode=mode)
+    assert {span["rule"] for span in resolved} == {
+        name for name, _ in prefixes[:stage_count]
+    }
+    assert [span["start"] for span in resolved] == sorted(
+        span["start"] for span in resolved
+    )
+    for span in resolved:
+        assert 0 <= span["start"] < span["end"] <= len(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "expected_spans"),
+    [
+        (
+            "\U0001f510access_token: tok123\npassword: pwd123",
+            "\U0001f510access_token: ***",
+            [
+                {"start": 15, "end": 31, "rule": "oauth", "label": "oauth"},
+                {
+                    "start": 15,
+                    "end": 38,
+                    "rule": "password_kv",
+                    "label": "password_kv",
+                },
+            ],
+        ),
+        (
+            "access_token: tok123\U0001f510\npassword: pwd123",
+            "access_token: ***",
+            [
+                {"start": 14, "end": 31, "rule": "oauth", "label": "oauth"},
+                {
+                    "start": 14,
+                    "end": 38,
+                    "rule": "password_kv",
+                    "label": "password_kv",
+                },
+            ],
+        ),
+    ],
+    ids=["astral-before", "astral-between"],
+)
+def test_folded_multistage_astral_spans_use_python_codepoint_offsets(
+    text: str, expected: str, expected_spans: list[dict[str, object]]
+) -> None:
+    redactor = tors.CompiledRedactor(_staged_oauth_rules())
+    assert "pwd123" not in redactor.scrub(text)
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+    assert out == expected
+    assert "pwd123" not in out
+    assert redactor.scrub_folded(out, mode="ascii_printable") == out
+    assert redactor.find_spans_folded(text, mode="ascii_printable") == expected_spans
+    for span in expected_spans:
+        start = span["start"]
+        end = span["end"]
+        assert isinstance(start, int) and isinstance(end, int)
+        assert text[start:end]
+
+
+def test_folded_multiround_shadow_stays_live_after_folded_only_change() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            _rewrite("seed", 0, "seed", "sk-a\tpwd:secret"),
+            tors.Rule.prefix("wide", ["sk-"], min_tail=4, replace="***", stage=0),
+            tors.Rule.prefix("plant", ["sk-"], min_tail=1, replace="password:", stage=0),
+            _rewrite("fold_only", 1, "foldme", "F"),
+            tors.Rule.kv(
+                "password_kv",
+                ["password"],
+                anchors=["header", "conninfo"],
+                allow_spaces=True,
+                stage=2,
+            ),
+        ],
+        max_rounds=2,
+    )
+    text = "seed fold\u200bme"
+    assert "secret" not in redactor.scrub(text)
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+    assert out == "*** F"
+    assert "secret" not in out
+    assert redactor.scrub_folded(out, mode="ascii_printable") == out
+    resolved = redactor.find_spans_folded(text, mode="ascii_printable")
+    assert any(span["rule"] == "password_kv" for span in resolved)
+
+
+def test_folded_multiround_refuses_when_the_raw_shadow_keeps_changing() -> None:
+    def build(**options: Any) -> tors.CompiledRedactor:
+        return tors.CompiledRedactor(
+            [
+                tors.Rule.literals("swallow", ["foldmeseed"]),
+                _rewrite("forward", 0, "x", "y"),
+                _rewrite("seed", 1, "seed", "x"),
+                _rewrite("back", 1, "y", "x"),
+            ],
+            max_rounds=2,
+            **options,
+        )
+
+    text = "fold\u200bme\nseed"
+    thrown = build()
+    _expect_round_refusal(lambda: thrown.scrub_folded(text, mode="ascii_printable"))
+    _expect_round_refusal(lambda: thrown.scrub(text))
+    redacted = build(on_limit_exceeded="redact", overflow_replacement="[overflow]")
+    assert redacted.scrub_folded(text, mode="ascii_printable") == "[overflow]"
+    assert redacted.scrub(text) == "[overflow]"
+    for redactor in (thrown, redacted):
+        _expect_report_refusals(redactor, text)
+
+
+def test_folded_multiround_drop_provenance_preserves_raw_coverage() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.literals("drop", ["aa"], replace=tors.Replace.drop(), stage=0),
+            tors.Rule.literals("plant", ["bb"], replace="aa", stage=1),
+        ],
+        max_rounds=2,
+    )
+
+    divergent = 0
+
+    def visit(text: str, remaining: int) -> None:
+        nonlocal divergent
+        raw = redactor.find_spans(text)
+        folded = redactor.find_spans_folded(text, mode="ascii_printable")
+        divergent += int(raw != folded)
+        for span in raw:
+            for position in range(span["start"], span["end"]):
+                assert any(
+                    projected["start"] <= position < projected["end"]
+                    for projected in folded
+                ), (text, span, folded)
+        if remaining:
+            for scalar in ("a", "b", "\u200b", "\n"):
+                visit(text + scalar, remaining - 1)
+
+    visit("", 4)
+    assert divergent > 0
+
+
+def test_folded_multistage_evasion_controls_stay_fail_closed() -> None:
+    sk = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix("sk", ["sk-"], min_tail=4, stage=0),
+            tors.Rule.literals(
+                "sub", ["abc"], left_boundary="none", right_boundary="none", stage=1
+            ),
+        ]
+    )
+    out = sk.scrub_folded("sk-1234\tabc5678", mode="renderless")
+    assert out == "***"
+    assert "5678" not in out
+
+    kv = tors.CompiledRedactor(
+        [
+            tors.Rule.kv("token_kv", ["token"], allow_spaces=True, stage=0),
+            tors.Rule.kv("password_kv", ["password"], allow_spaces=True, stage=1),
+        ]
+    )
+    text = "token: tok\t123\npassword: pwd123"
+    out = kv.scrub_folded(text, mode="nfkc_renderless")
+    assert out == "token: ***"
+    assert "123" not in out
+    assert "pwd123" not in out
+
+
+def test_folded_projection_blocks_fold_only_same_value_narrowing() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.literals("reveal", ["foldme"], stage=0),
+            _context_rule(
+                "short",
+                "key",
+                [tors.Seg.run("alpha", min=1, max=1, maximal=True)],
+                priority=10,
+            ),
+            _context_rule("long", "k\u200bey", [tors.Seg.run("token", min=1)]),
+        ]
+    )
+    text = "fold\u200bme k\u200bey:abcdef"
+    assert redactor.scrub(text) == "fold\u200bme k\u200bey:***"
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+    assert out == "*** ***"
+    assert "bcdef" not in out
+    assert redactor.scrub_folded(out, mode="ascii_printable") == out
+
+
+def test_folded_projection_blocks_fold_only_same_span_capture_override() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.literals("reveal", ["foldme"], stage=0),
+            _context_rule(
+                "full",
+                "s\u200becret",
+                [tors.Seg.run("token", min=1)],
+                redact_target="full",
+            ),
+            _context_rule("value", "secret", [tors.Seg.run("token", min=1)], priority=10),
+        ]
+    )
+    text = "fold\u200bme s\u200becret:value"
+    assert redactor.scrub(text) == "fold\u200bme ***"
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+    assert out == "*** ***"
+    assert "s\u200becret" not in out
+    assert redactor.scrub_folded(out, mode="ascii_printable") == out
+
+
+def test_folded_projection_preserves_raw_same_value_alternatives() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.literals("reveal", ["foldme"], stage=0),
+            _context_rule(
+                "short",
+                "key",
+                [tors.Seg.run("alpha", min=1, max=1, maximal=True)],
+                priority=10,
+            ),
+            _context_rule("long", "key", [tors.Seg.run("alpha", min=1)]),
+        ]
+    )
+    text = "fold\u200bme key:abcdef"
+    assert redactor.scrub(text) == "fold\u200bme key:***bcdef"
+    assert redactor.scrub_folded(text, mode="ascii_printable") == "*** key:***bcdef"
+
+
+@pytest.mark.parametrize(
+    ("rule_options", "text", "kept"),
+    [
+        ({"allow_exact": ["pwd123"]}, "access_token: tok123\npassword: pwd123", "pwd123"),
+        ({"validator": "has_digit"}, "access_token: tok123\npassword: pwdabc", "pwdabc"),
+    ],
+    ids=["allowlisted-value", "rejected-validator"],
+)
+def test_folded_multistage_keeps_allowlisted_and_validator_clear_values(
+    rule_options: dict[str, Any], text: str, kept: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("oauth", "log:oauth_tokens", stage=0),
+            tors.Rule.kv(
+                "password_kv",
+                ["password"],
+                anchors=["header", "conninfo"],
+                allow_spaces=True,
+                stage=1,
+                **rule_options,
+            ),
+        ]
+    )
+    raw = redactor.scrub(text)
+    assert kept in raw
+    assert "tok123" not in raw
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+    assert out == f"access_token: *** {kept}"
+    assert "tok123" not in out
+
+
+def test_folded_multistage_preserves_builtin_anchor_delegation() -> None:
+    cookie_and_key = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("cookie", "log:cookie_headers", stage=0),
+            tors.Rule.builtin("keys", "log:api_key_headers", stage=1),
+        ]
+    )
+    text = "Cookie: a=1 x-api-\u200bkey: sk-SECRET123"
+    for mode in ("ascii_printable", "nfkc_default_ignorable"):
+        out = cookie_and_key.scrub_folded(text, mode=mode)
+        assert out == "Cookie: *** x-api-\u200bkey: ***"
+        assert "SECRET123" not in out
+        assert cookie_and_key.scrub_folded(out, mode=mode) == out
+
+    four_stage = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("auth", "log:auth_headers", stage=0),
+            tors.Rule.builtin("ext", "log:auth_headers_extended", stage=1),
+            tors.Rule.builtin("strict", "log:auth_headers_strict", stage=2),
+            tors.Rule.builtin("cookie", "log:cookie_headers", stage=3),
+        ]
+    )
+    text = "Authorization: Bearer Cookie: sid=secret123"
+    for mode in ("ascii_printable", "nfkc_default_ignorable"):
+        out = four_stage.scrub_folded(text, mode=mode)
+        assert out == "Authorization: Bearer Cookie: ***"
+        assert "sid=secret123" not in out
+        assert four_stage.scrub_folded(out, mode=mode) == out
+
+
+def test_folded_multistage_budget_does_not_charge_raw_shadow_spans() -> None:
+    rules = [
+        tors.Rule.kv("token_kv", ["token"], allow_spaces=True, stage=0),
+        tors.Rule.kv("password_kv", ["password"], allow_spaces=True, stage=1),
+    ]
+    redactor = tors.CompiledRedactor(rules, max_spans=1)
+    text = "token: tok123\npassword=pwd123"
+    with pytest.raises(ValueError, match="max_spans") as refused:
+        redactor.scrub(text)
+    assert getattr(refused.value, "kind", None) == "span_limit_exceeded"
+    out = redactor.scrub_folded(text, mode="nfkc_renderless")
+    assert out == "token: ***"
+    assert "pwd123" not in out
+
+
+@pytest.mark.parametrize(
+    ("policy", "overflow_replacement", "expected"),
+    [("throw", None, None), ("redact", "[overflow]", "[overflow]")],
+    ids=["throw", "redact"],
+)
+def test_folded_multistage_span_limit_refuses_without_leaking(
+    policy: str, overflow_replacement: str | None, expected: str | None
+) -> None:
+    options: dict[str, Any] = {"max_spans": 1, "on_limit_exceeded": policy}
+    if overflow_replacement is not None:
+        options["overflow_replacement"] = overflow_replacement
+    redactor = tors.CompiledRedactor(_staged_oauth_rules(), **options)
+    text = _CASE1_TEXTS[0]
+    if expected is None:
+        with pytest.raises(ValueError, match="max_spans") as refused:
+            redactor.scrub_folded(text, mode="ascii_printable")
+        assert getattr(refused.value, "kind", None) == "span_limit_exceeded"
+        assert "pwd123" not in str(refused.value)
+    else:
+        out = redactor.scrub_folded(text, mode="ascii_printable")
+        assert out == expected
+        assert "pwd123" not in out
+
+
+def test_folded_multistage_unchanged_input_returns_the_original_object() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv("token_kv", ["token"], allow_spaces=True, stage=0),
+            tors.Rule.kv("password_kv", ["password"], allow_spaces=True, stage=1),
+        ]
+    )
+    text = "status=200"
+    assert redactor.scrub_folded(text, mode="ascii_printable") is text
+    assert redactor.scrub_folded(text, mode="nfkc_renderless") is text
+
+
 def test_max_spans_raises_instead_of_truncating() -> None:
     redactor = tors.CompiledRedactor(
         [{"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}],

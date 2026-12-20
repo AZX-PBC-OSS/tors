@@ -674,6 +674,55 @@ class TestFoldedRedaction:
         assert redactor.scrub_folded(kept, mode="renderless") == "*** \ufffd"
         assert redactor.scrub_folded(kept, mode="nfkc_renderless") == "*** \ufffd"
 
+    @pytest.mark.parametrize("mode", _MODES)
+    def test_multistage_surrogate_split_token_fails_closed_and_keeps_later_mask(
+        self, mode: str
+    ) -> None:
+        # The neutralized surrogate splits the stage-0 token and the fold drops
+        # it together with the newline, so stage 0 consumes the following
+        # password anchor. The raw-lane obligation must still mask pwd123, and
+        # the carried printability mask must stay aligned so stage 2 still
+        # folds the surrogate splitting its own AKIA token.
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.kv(
+                    "token_kv", ["token"], allow_spaces=True, stage=0
+                ),
+                tors.Rule.kv(
+                    "password_kv",
+                    ["password"],
+                    anchors=["header", "conninfo"],
+                    allow_spaces=True,
+                    stage=1,
+                ),
+                tors.Rule.prefix(
+                    "aws",
+                    ["AKIA"],
+                    min_tail=12,
+                    tail_charset="upper_alnum",
+                    stage=2,
+                ),
+            ]
+        )
+        text = "token: tok\ud800123\npassword: pwd123 AKIA\ud800IOSFODNN7EXAMPLE"
+        out = redactor.scrub_folded(text, mode=mode)
+        assert out == "token: *** ***"
+        assert "pwd123" not in out
+        assert "123" not in out
+        assert "IOSFODNN7EXAMPLE" not in out
+        assert redactor.scrub_folded(out, mode=mode) == out
+        assert redactor.contains_folded(text, mode=mode) is True
+        assert redactor.find_spans_folded(text, mode=mode) == [
+            {"start": 0, "end": 24, "rule": "token_kv", "label": "token_kv"},
+            {
+                "start": 0,
+                "end": 31,
+                "rule": "password_kv",
+                "label": "password_kv",
+            },
+            {"start": 32, "end": 53, "rule": "aws", "label": "aws"},
+        ]
+
 
 class TestKeyMatcher:
     """The compiled sensitive-key matcher's two query methods are total over

@@ -873,10 +873,14 @@ impl CompiledRedactor {
 
     /// `scrub_folded(text, *, mode="nfkc_invisible", fold_fullstop=None,
     /// max_chars=None)`: fold the text, detect over the folded text AND the
-    /// raw text, and splice the ORIGINAL text (so the fold can only reveal a
-    /// secret, never rewrite the output or hide one: whatever `contains`
-    /// finds, `contains_folded` finds too). Printability-sensitive modes treat
-    /// a lone surrogate as non-printable (see [`Self::scrub`]), in every stage.
+    /// raw text, and splice the ORIGINAL text. Monotonic over `scrub` across
+    /// every stage and round: whatever the raw scan redacts, the folded scan
+    /// redacts too, and a fold can only reveal more. When an earlier folded
+    /// edit consumes a later anchor, boundary, or replacement-created trigger,
+    /// the raw obligation is projected fail closed over the surviving window,
+    /// so the overlap collapses to the replacement instead of exposing the
+    /// tail. Printability-sensitive modes treat a lone surrogate as
+    /// non-printable (see [`Self::scrub`]), in every stage.
     #[pyo3(signature = (text, *, mode = "nfkc_invisible", fold_fullstop = None, max_chars = None))]
     fn scrub_folded(
         &self,
