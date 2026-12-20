@@ -2927,6 +2927,11 @@ struct Candidate {
     quoted_container: bool,
     /// Which detection lane produced this candidate.
     lane: Lane,
+    /// Whether a raw-shadow projection injected this candidate to cover a
+    /// later-stage or later-round obligation. Synthetic obligations poison
+    /// same-value narrowing and same-span capture overrides so a fold-only
+    /// candidate cannot narrow away a required raw redaction.
+    synthetic_obligation: bool,
 }
 
 /// Source Unicode scalar index for a folded start boundary `index`, or `None`
@@ -3017,6 +3022,7 @@ impl FoldedMapper {
             anchor_aware: candidate.anchor_aware,
             quoted_container: candidate.quoted_container,
             lane: candidate.lane,
+            synthetic_obligation: candidate.synthetic_obligation,
         }
     }
 
@@ -3877,6 +3883,47 @@ impl<'a> RoundCaps<'a> {
     }
 }
 
+/// One stage's folded-round result: the folded output when any stage
+/// spliced, and whether each lane changed bytes.
+struct FoldedRoundOutcome {
+    next: Option<(String, Vec<usize>)>,
+    fold_changed: bool,
+    raw_changed: bool,
+}
+
+/// One raw obligation candidate's deduplication key.
+type ObligationKey = (usize, usize, Option<(usize, usize)>, usize);
+
+/// One actual redaction window spliced into a text: the current-text byte
+/// range a rule replaced and the replacement's own byte length.
+#[derive(Clone, Copy, Debug)]
+struct WindowEdit {
+    start: usize,
+    end: usize,
+    rep_len: usize,
+}
+
+/// Lazy raw-pipeline shadow state for multi-stage and multi-round folded
+/// scans. A single-stage, single-round redactor never allocates one.
+enum RawShadow {
+    /// Single-stage, single-round scan: no later stage or round can consume a
+    /// raw obligation, so the shadow is permanently disabled.
+    Disabled,
+    /// The raw lane's output is byte-identical to the folded output.
+    Synchronized,
+    /// The raw and folded lanes diverged after a shared stage input `B`; both
+    /// maps anchor their current text back to `B`.
+    Diverged {
+        raw_text: String,
+        raw_map: OriginMap,
+        fold_map: OriginMap,
+        raw_ceiling: Option<GrowthCeiling>,
+    },
+    /// The raw lane reached its fixed point; its buffers are dropped and it is
+    /// not scanned again.
+    Converged,
+}
+
 /// The multi-round growth ceiling: `max(8N, 64 KiB, 2 * L0)` for `N` input
 /// bytes and `L0` bytes after the first round.
 ///
@@ -3885,6 +3932,7 @@ impl<'a> RoundCaps<'a> {
 /// inside this fixed budget BEFORE the bytes are copied. The 64 KiB floor
 /// leaves ordinary label expansions room; the proportional terms scale with
 /// the input and with what the first round already produced.
+#[derive(Clone)]
 struct GrowthCeiling {
     limit: usize,
     input_bytes: usize,
@@ -4046,6 +4094,10 @@ pub struct CompiledRedactor {
     /// subsumption without changing cross-stage rule isolation or letting an
     /// exempt strict candidate hide a companion's secret.
     strict_auth_stages: u8,
+    /// Bit `stage` is set when at least one compiled rule belongs to that
+    /// stage. Used to skip divergence tracking after the last populated
+    /// stage.
+    populated_stages: u8,
     max_spans: Option<usize>,
     max_input_chars: Option<usize>,
     limit_policy: LimitPolicy,
@@ -4108,8 +4160,10 @@ impl CompiledRedactor {
         let mut preserved_anchors = PreservedAnchors::default();
         let mut folded_scan_anchors = PreservedAnchors::default();
         let mut strict_auth_stages = 0u8;
+        let mut populated_stages = 0u8;
         for (index, spec) in specs.into_iter().enumerate() {
             let (rule, bytes) = compile_rule(spec, index)?;
+            populated_stages |= 1 << rule.stage;
             if let RuleKind::Builtin(builtin) = &rule.kind {
                 let owned = builtin.owned_anchors();
                 preserved_anchors |= owned;
@@ -4132,11 +4186,20 @@ impl CompiledRedactor {
             preserved_anchors,
             folded_scan_anchors,
             strict_auth_stages,
+            populated_stages,
             max_spans,
             max_input_chars,
             limit_policy,
             max_rounds,
         })
+    }
+
+    fn has_later_stage(&self, stage: u8) -> bool {
+        (self.populated_stages >> (stage + 1)) != 0
+    }
+
+    fn needs_raw_shadow(&self) -> bool {
+        self.populated_stages.count_ones() > 1 || self.max_rounds > 1
     }
 
     /// The rule count.
@@ -4466,7 +4529,8 @@ impl CompiledRedactor {
                 continue;
             }
             let resolved = resolve(candidates, &self.rules);
-            let Some(splice) = self.splice_stage(source, stage, &resolved, &[], caps, ledger)?
+            let Some(splice) =
+                self.splice_stage(source, stage, &resolved, &[], caps, ledger, None)?
             else {
                 continue;
             };
@@ -4508,8 +4572,12 @@ impl CompiledRedactor {
     /// evasion fold can reveal a secret but can never rewrite other bytes.
     ///
     /// Detection unions the folded lane with a direct scan of the same stage
-    /// input, so this is monotonic over [`Self::scrub`]: every match the raw
-    /// scan finds survives the fold, and a fold can only reveal more.
+    /// input, and a lazy raw shadow tracks the raw pipeline whenever more
+    /// stages or rounds can follow a divergence. Every match the raw scan
+    /// finds therefore survives the fold across all stages and rounds: an
+    /// earlier folded edit that consumes a later anchor yields a fail-closed
+    /// obligation over the remaining secret window, so a fold can only reveal
+    /// more and never uncovers a raw redaction.
     pub fn scrub_folded<'a>(
         &self,
         text: &'a str,
@@ -4735,49 +4803,114 @@ impl CompiledRedactor {
             fullstop: fold_fullstop,
             max_chars,
         };
-        let mut fold = self.detach_prepared_fold(text, fold_args.apply(text, mask)?);
+        let fold = self.detach_prepared_fold(text, fold_args.apply(text, mask)?);
         // A rule-free redactor cannot match, so no stage can splice: the fold
         // above is the whole scan, and it already enforced the fold arguments.
         if self.is_empty() {
             return Ok((Cow::Borrowed(text), Vec::new()));
         }
         let mut ledger = RoundLedger::new::<COLLECT>(text.len());
-        let Some((mut out, mut next_mask, round_changed)) =
-            self.folded_round(text, fold, mask, RoundCaps::Initial, fold_args, &mut ledger)?
-        else {
-            return Ok((Cow::Borrowed(text), ledger.into_spans()));
+        let mut shadow = if self.needs_raw_shadow() {
+            RawShadow::Synchronized
+        } else {
+            RawShadow::Disabled
         };
-        if self.max_rounds > 1 && round_changed {
-            let ceiling = GrowthCeiling::new(text.len(), out.len())?;
-            let caps = RoundCaps::Later(&ceiling);
-            let mut changed_rounds = 1usize;
-            loop {
-                // The next round folds the previous round's output with the
-                // mask that followed its splice; the confirmation pass reads
-                // that same fold, so no iteration pays for two folds.
-                fold = self.detach_prepared_fold(&out, fold_args.apply(&out, &next_mask)?);
-                if changed_rounds >= self.max_rounds {
-                    self.confirm_folded(&out, fold.as_ref(), self.max_rounds, &ceiling)?;
-                    break;
-                }
-                let Some((next, mask_next, _)) =
-                    self.folded_round(&out, fold, &next_mask, caps, fold_args, &mut ledger)?
-                else {
-                    break;
-                };
-                out = next;
-                next_mask = mask_next;
-                changed_rounds += 1;
+        let outcome = self.folded_round(
+            text,
+            fold,
+            mask,
+            RoundCaps::Initial,
+            fold_args,
+            &mut ledger,
+            &mut shadow,
+            self.max_rounds > 1,
+        )?;
+        let mut fold_changed = outcome.fold_changed;
+        let mut raw_changed = outcome.raw_changed;
+        if self.max_rounds == 1 || (!fold_changed && !raw_changed) {
+            let current = outcome
+                .next
+                .map_or(Cow::Borrowed(text), |(out, _)| Cow::Owned(out));
+            return Ok((current, ledger.into_spans()));
+        }
+        let mut current: Cow<'a, str>;
+        let mut next_mask: Vec<usize>;
+        match outcome.next {
+            Some((out, mask_out)) => {
+                current = Cow::Owned(out);
+                next_mask = mask_out;
+            }
+            None => {
+                current = Cow::Borrowed(text);
+                next_mask = mask.to_vec();
             }
         }
-        // The borrow is restored by `scrub_folded_masked`, the only caller that
-        // hands the text out, so this pipeline states ownership plainly.
-        Ok((Cow::Owned(out), ledger.into_spans()))
+        if !raw_changed && matches!(shadow, RawShadow::Diverged { .. }) {
+            shadow = RawShadow::Converged;
+        } else if let RawShadow::Diverged {
+            raw_text,
+            raw_ceiling,
+            ..
+        } = &mut shadow
+        {
+            *raw_ceiling = Some(GrowthCeiling::new(text.len(), raw_text.len())?);
+        }
+        if self.max_rounds > 1 && (fold_changed || raw_changed) {
+            let ceiling = GrowthCeiling::new(text.len(), current.len())?;
+            let caps = RoundCaps::Later(&ceiling);
+            let mut changed_rounds = 1usize;
+            let mut fold =
+                self.detach_prepared_fold(&current, fold_args.apply(&current, &next_mask)?);
+            loop {
+                if changed_rounds >= self.max_rounds {
+                    self.confirm_folded(
+                        &current,
+                        fold.as_ref(),
+                        self.max_rounds,
+                        &ceiling,
+                        &shadow,
+                    )?;
+                    break;
+                }
+                let outcome = self.folded_round(
+                    &current,
+                    fold,
+                    &next_mask,
+                    caps,
+                    fold_args,
+                    &mut ledger,
+                    &mut shadow,
+                    true,
+                )?;
+                fold_changed = outcome.fold_changed;
+                raw_changed = outcome.raw_changed;
+                if let Some((next, mask_next)) = outcome.next {
+                    current = Cow::Owned(next);
+                    next_mask = mask_next;
+                }
+                if !raw_changed && matches!(shadow, RawShadow::Diverged { .. }) {
+                    shadow = RawShadow::Converged;
+                }
+                if !fold_changed && !raw_changed {
+                    break;
+                }
+                changed_rounds += 1;
+                fold = self.detach_prepared_fold(&current, fold_args.apply(&current, &next_mask)?);
+            }
+        }
+        Ok((current, ledger.into_spans()))
     }
 
     /// One folded round: every stage spliced in order, refolding after each
-    /// splice so the next stage sees the text a single-pass scan would.
-    /// `None` means no stage spliced, so the round changed nothing.
+    /// splice so the next stage sees the text a single-pass scan would. The
+    /// raw shadow advances alongside once it diverges from the folded lane,
+    /// and its obligations are projected back onto the folded candidates before
+    /// each stage resolves. Returns the folded output when any stage spliced,
+    /// whether the folded lane changed bytes, and whether the raw lane did.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "round driver threads borrowed round state without allocating a wrapper"
+    )]
     fn folded_round(
         &self,
         text: &str,
@@ -4786,47 +4919,258 @@ impl CompiledRedactor {
         caps: RoundCaps<'_>,
         fold_args: FoldArgs,
         ledger: &mut RoundLedger,
-    ) -> Result<Option<(String, Vec<usize>, bool)>> {
+        shadow: &mut RawShadow,
+        has_later_round: bool,
+    ) -> Result<FoldedRoundOutcome> {
         let mut spliced: Option<String> = None;
         let mut carried: Vec<usize> = mask.to_vec();
-        let mut changed = false;
+        let mut fold_changed = false;
+        let mut raw_changed = false;
         let mut cache = FoldedCache::default();
         for stage in 0..=3u8 {
             let source = spliced.as_deref().unwrap_or(text);
-            let Some(splice) = self.folded_stage(
+            let divergence_possible = matches!(shadow, RawShadow::Synchronized)
+                && fold.is_some()
+                && (self.has_later_stage(stage) || has_later_round);
+            let (mut surviving, may_diverge) = self.stage_candidates_with_meta(
                 source,
                 stage,
                 fold.as_ref(),
+                divergence_possible,
                 &mut cache,
-                &carried,
-                caps,
-                ledger,
-            )?
-            else {
-                continue;
+            );
+
+            let mut raw_stage_resolved: Option<Vec<Resolved>> = None;
+            if let RawShadow::Diverged {
+                raw_text,
+                raw_map,
+                fold_map,
+                ..
+            } = &*shadow
+            {
+                let raw_cands = self.candidates(stage, raw_text);
+                if !raw_cands.is_empty() {
+                    let resolved_r = resolve(raw_cands, &self.rules);
+                    project_raw_obligations(
+                        &self.rules,
+                        &resolved_r,
+                        raw_map,
+                        fold_map,
+                        source,
+                        &mut surviving,
+                    )?;
+                    raw_stage_resolved = Some(resolved_r);
+                }
+            }
+
+            let resolved_f = if surviving.is_empty() {
+                Vec::new()
+            } else {
+                resolve(surviving, &self.rules)
             };
-            if splice.changed {
-                changed = true;
+
+            let mut just_diverged = false;
+            if divergence_possible && may_diverge {
+                let raw_cands = self.candidates(stage, source);
+                let resolved_r = if raw_cands.is_empty() {
+                    Vec::new()
+                } else {
+                    resolve(raw_cands, &self.rules)
+                };
+                if !same_resolved_splices(&self.rules, &resolved_f, &resolved_r) {
+                    // Stages before this divergence had identical raw and
+                    // folded splices, so their changes belong to the raw
+                    // round's convergence state too.
+                    raw_changed |= fold_changed;
+                    let raw_ceiling = caps.ceiling().cloned();
+                    let (raw_text, raw_map, changed) =
+                        self.init_diverged_raw(source, stage, &resolved_r, caps)?;
+                    raw_changed |= changed;
+                    *shadow = RawShadow::Diverged {
+                        raw_text,
+                        raw_map,
+                        fold_map: OriginMap::identity(source.len()),
+                        raw_ceiling,
+                    };
+                    just_diverged = true;
+                }
             }
-            // The last stage's output is folded by the next round's driver, so
-            // a single-round scan never folds a text no stage reads.
-            if stage < 3 {
-                fold = self.detach_prepared_fold(
-                    &splice.text,
-                    fold_args.apply(&splice.text, &splice.mask)?,
-                );
-                cache = FoldedCache::default();
+
+            if !resolved_f.is_empty() {
+                let need_windows = matches!(shadow, RawShadow::Diverged { .. });
+                let mut fold_windows = Vec::new();
+                if let Some(splice) = self.splice_stage(
+                    source,
+                    stage,
+                    &resolved_f,
+                    &carried,
+                    caps,
+                    ledger,
+                    need_windows.then_some(&mut fold_windows),
+                )? {
+                    if splice.changed {
+                        fold_changed = true;
+                    }
+                    if let RawShadow::Diverged { fold_map, .. } = shadow {
+                        *fold_map = fold_map.splice_windows(&fold_windows);
+                    }
+                    // The last stage's output is folded by the next round's
+                    // driver, so a single-round scan never folds a text no
+                    // stage reads.
+                    if stage < 3 {
+                        fold = self.detach_prepared_fold(
+                            &splice.text,
+                            fold_args.apply(&splice.text, &splice.mask)?,
+                        );
+                        cache = FoldedCache::default();
+                    }
+                    spliced = Some(splice.text);
+                    carried = splice.mask;
+                }
             }
-            spliced = Some(splice.text);
-            carried = splice.mask;
+
+            if !just_diverged
+                && let Some(resolved_r) = raw_stage_resolved
+                && let RawShadow::Diverged {
+                    raw_text,
+                    raw_map,
+                    raw_ceiling,
+                    ..
+                } = shadow
+            {
+                let raw_splice = self.splice_shadow_raw(
+                    raw_text,
+                    stage,
+                    &resolved_r,
+                    caps,
+                    raw_ceiling.as_ref(),
+                )?;
+                if let Some((next_raw, raw_windows, changed)) = raw_splice {
+                    *raw_text = next_raw;
+                    *raw_map = raw_map.splice_windows(&raw_windows);
+                    raw_changed |= changed;
+                }
+            }
         }
-        Ok(spliced.map(|out| (out, carried, changed)))
+        if matches!(shadow, RawShadow::Synchronized) {
+            raw_changed = fold_changed;
+        }
+        Ok(FoldedRoundOutcome {
+            next: spliced.map(|out| (out, carried)),
+            fold_changed,
+            raw_changed,
+        })
+    }
+
+    /// Initialize the diverged shadow from the shared stage input `source` and
+    /// advance its raw lane through this stage's raw edits. The stage that
+    /// caused divergence is not re-injected into itself.
+    fn init_diverged_raw(
+        &self,
+        source: &str,
+        stage: u8,
+        resolved_r: &[Resolved],
+        caps: RoundCaps<'_>,
+    ) -> Result<(String, OriginMap, bool)> {
+        let identity = OriginMap::identity(source.len());
+        let Some((text, windows, changed)) =
+            self.splice_shadow_raw(source, stage, resolved_r, caps, caps.ceiling())?
+        else {
+            return Ok((source.to_owned(), identity, false));
+        };
+        let raw_map = identity.splice_windows(&windows);
+        Ok((text, raw_map, changed))
+    }
+
+    /// Splice the raw shadow lane, mirroring `splice_stage` without charging
+    /// the span ledger or carrying a printability mask. Returns the new raw
+    /// text, its actual redaction windows, and whether any kept edit changed
+    /// bytes.
+    fn splice_shadow_raw(
+        &self,
+        text: &str,
+        stage: u8,
+        resolved: &[Resolved],
+        caps: RoundCaps<'_>,
+        raw_ceiling: Option<&GrowthCeiling>,
+    ) -> Result<Option<(String, Vec<WindowEdit>, bool)>> {
+        if resolved.is_empty() {
+            return Ok(None);
+        }
+        let record_all = caps.record_all();
+        let mut out = String::with_capacity(if record_all { text.len() } else { 0 });
+        let mut windows = Vec::with_capacity(resolved.len());
+        let mut scratch = String::new();
+        let mut kept = 0usize;
+        let mut changed = false;
+        let mut cursor = 0usize;
+        let mut last_rule: Option<&str> = None;
+        for span in resolved {
+            let rule = &self.rules[span.winner.rule];
+            let rule_name = rule.name.as_str();
+            if record_all {
+                push_stage_slice(&mut out, &text[cursor..span.start], None, rule_name, stage)?;
+                let rendered_start = out.len();
+                let window = self.render(span, text, &mut out);
+                changed |=
+                    out.as_bytes()[rendered_start..] != text.as_bytes()[span.start..span.end];
+                windows.push(WindowEdit {
+                    start: window.0,
+                    end: window.1,
+                    rep_len: rule.replacement_len,
+                });
+            } else {
+                let rendered_len = rendered_span_len(&self.rules, span);
+                let projected_len = out
+                    .len()
+                    .saturating_add(span.start - cursor)
+                    .saturating_add(rendered_len);
+                scratch.clear();
+                let window = self.render(span, text, &mut scratch);
+                if scratch.as_bytes() == &text.as_bytes()[span.start..span.end] {
+                    continue;
+                }
+                if let Some(ceiling) = raw_ceiling {
+                    ceiling.check(projected_len, rule_name, stage)?;
+                }
+                changed = true;
+                push_stage_slice(
+                    &mut out,
+                    &text[cursor..span.start],
+                    raw_ceiling,
+                    rule_name,
+                    stage,
+                )?;
+                push_stage_slice(&mut out, &scratch, raw_ceiling, rule_name, stage)?;
+                windows.push(WindowEdit {
+                    start: window.0,
+                    end: window.1,
+                    rep_len: rule.replacement_len,
+                });
+            }
+            last_rule = Some(rule_name);
+            kept += 1;
+            cursor = span.end;
+        }
+        if kept == 0 {
+            return Ok(None);
+        }
+        let tail_rule =
+            last_rule.unwrap_or_else(|| self.rules[resolved[0].winner.rule].name.as_str());
+        push_stage_slice(
+            &mut out,
+            &text[cursor..],
+            if record_all { None } else { raw_ceiling },
+            tail_rule,
+            stage,
+        )?;
+        Ok(Some((out, windows, changed)))
     }
 
     /// One non-recording confirmation pass over `text` under `fold`: does any
-    /// surviving candidate still change bytes? It records no span, charges no
-    /// budget, allocates no stage output, and stops at the first changing
-    /// resolved span.
+    /// surviving candidate still change bytes on either the folded lane or a
+    /// diverged raw lane? It records no span, charges no budget, allocates no
+    /// stage output, and stops at the first changing resolved span.
     ///
     /// As in `confirm_raw`, every stage reads the same `text` and the same
     /// fold, which is the text and fold a real round would hand it up to the
@@ -4837,48 +5181,47 @@ impl CompiledRedactor {
         fold: Option<&MutatedFold>,
         rounds: usize,
         ceiling: &GrowthCeiling,
+        shadow: &RawShadow,
     ) -> Result<()> {
         let mut cache = FoldedCache::default();
         for stage in 0..=3u8 {
-            let surviving = self.stage_candidates(text, stage, fold, &mut cache);
-            if surviving.is_empty() {
-                continue;
+            let (mut surviving, _) =
+                self.stage_candidates_with_meta(text, stage, fold, false, &mut cache);
+            if let RawShadow::Diverged {
+                raw_text,
+                raw_map,
+                fold_map,
+                raw_ceiling,
+            } = shadow
+            {
+                let raw_cands = self.candidates(stage, raw_text);
+                if !raw_cands.is_empty() {
+                    let resolved_r = resolve(raw_cands, &self.rules);
+                    project_raw_obligations(
+                        &self.rules,
+                        &resolved_r,
+                        raw_map,
+                        fold_map,
+                        text,
+                        &mut surviving,
+                    )?;
+                    let raw_limit = raw_ceiling.as_ref().unwrap_or(ceiling);
+                    self.confirm_unchanged(raw_text, &resolved_r, stage, rounds, raw_limit)?;
+                }
             }
-            let resolved = resolve(surviving, &self.rules);
-            self.confirm_unchanged(text, &resolved, stage, rounds, ceiling)?;
+            if !surviving.is_empty() {
+                let resolved_f = resolve(surviving, &self.rules);
+                self.confirm_unchanged(text, &resolved_f, stage, rounds, ceiling)?;
+            }
         }
         Ok(())
     }
 
-    /// One folded stage: detect over the folded and raw lanes, resolve, then
-    /// splice. `None` means no resolved span survived or, on a later round,
-    /// none changed bytes, so the caller keeps its current text and mask;
-    /// `Some` is the stage's one splice, with
-    /// the [`PrintabilityMask`] that follows it into the next stage.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "stage driver threads borrowed round state without allocating a wrapper"
-    )]
-    fn folded_stage(
-        &self,
-        text: &str,
-        stage: u8,
-        folded: Option<&MutatedFold>,
-        cache: &mut FoldedCache,
-        mask: PrintabilityMask<'_>,
-        caps: RoundCaps<'_>,
-        ledger: &mut RoundLedger,
-    ) -> Result<Option<StageSplice>> {
-        let surviving = self.stage_candidates(text, stage, folded, cache);
-        if surviving.is_empty() {
-            return Ok(None);
-        }
-        let resolved = resolve(surviving, &self.rules);
-        self.splice_stage(text, stage, &resolved, mask, caps, ledger)
-    }
-
     /// One stage's surviving candidates, in ORIGINAL `text` byte coordinates:
-    /// the union of the folded lane and the raw lane.
+    /// the union of the folded lane and the raw lane, plus whether a folded
+    /// lane survivor or exemption could make this stage's resolution differ
+    /// from the raw pipeline. `track_divergence` is false when no transition
+    /// is possible, avoiding an extra survivor scan on the disabled fast path.
     ///
     /// A mutated fold is lossy — it drops whitespace, controls, and invisible
     /// scalars and expands NFKC sequences — so it can destroy the token
@@ -4888,13 +5231,14 @@ impl CompiledRedactor {
     /// match `scrub` finds; running both lanes is what makes the folded scans
     /// monotonic over the raw ones. An identity fold runs one lane only: its
     /// own bytes are the raw bytes.
-    fn stage_candidates(
+    fn stage_candidates_with_meta(
         &self,
         text: &str,
         stage: u8,
         folded: Option<&MutatedFold>,
+        track_divergence: bool,
         cache: &mut FoldedCache,
-    ) -> Vec<Candidate> {
+    ) -> (Vec<Candidate>, bool) {
         // Each lane validates against its own bytes. Projection and anchor
         // state live in `cache` and are built lazily only when needed, then
         // reused across unchanged stages of the same round.
@@ -4940,7 +5284,13 @@ impl CompiledRedactor {
         }
         self.retain_cross_lane_exempt_candidates(&mut surviving, cache);
         self.suppress_strict_subsumed_auth(&mut surviving);
-        surviving
+        let may_diverge = track_divergence
+            && (surviving
+                .iter()
+                .any(|candidate| candidate.lane == Lane::Folded)
+                || reconcile_active
+                || !cache.exempt_regions.is_empty());
+        (surviving, may_diverge)
     }
 
     /// Reconcile every builtin candidate in `candidates` against its lane's
@@ -5214,6 +5564,7 @@ impl CompiledRedactor {
                             anchor_aware: false,
                             quoted_container: false,
                             lane: Lane::Raw,
+                            synthetic_obligation: false,
                         });
                         rule.allowlist.match_kind(&text[mapped.start..mapped.end])
                     };
@@ -6074,6 +6425,10 @@ impl CompiledRedactor {
     /// actually replaced. A frame-preserving replacement (`kv` value-only,
     /// `context` target, `mask_capture`) makes the two differ, and mixing them
     /// corrupts every offset after it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stage driver threads borrowed round state without allocating a wrapper"
+    )]
     fn splice_stage(
         &self,
         text: &str,
@@ -6082,6 +6437,7 @@ impl CompiledRedactor {
         mask: PrintabilityMask<'_>,
         caps: RoundCaps<'_>,
         ledger: &mut RoundLedger,
+        mut windows: Option<&mut Vec<WindowEdit>>,
     ) -> Result<Option<StageSplice>> {
         let collect = ledger.collects_trail();
         let record_all = caps.record_all();
@@ -6172,6 +6528,13 @@ impl CompiledRedactor {
                 )?;
                 rendered_start = out.len();
                 push_stage_slice(&mut out, &scratch, ceiling, rule_name, stage)?;
+            }
+            if let Some(windows) = windows.as_deref_mut() {
+                windows.push(WindowEdit {
+                    start: window.0,
+                    end: window.1,
+                    rep_len: self.rules[span.winner.rule].replacement_len,
+                });
             }
             if !mask.is_empty() {
                 replaced_windows.push(window);
@@ -6403,6 +6766,142 @@ fn render_window(rule: &CompiledRule, span: &Resolved) -> (usize, usize) {
     }
 }
 
+/// Whether two resolved stage outputs would splice the same bytes: same
+/// geometry, rule, and actual redaction window for every span.
+fn same_resolved_splices(rules: &[CompiledRule], a: &[Resolved], b: &[Resolved]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(left, right)| {
+            left.start == right.start
+                && left.end == right.end
+                && left.winner.rule == right.winner.rule
+                && render_window(&rules[left.winner.rule], left)
+                    == render_window(&rules[right.winner.rule], right)
+        })
+}
+
+/// Project each resolved raw edit's actual redaction window into the folded
+/// stage text and append a fail-closed obligation wherever the raw window
+/// still has verbatim folded bytes that no existing folded candidate covers.
+/// Obligations carry `cap = None` unless the raw match frame and capture both
+/// survive wholly verbatim and affinely, so an earlier folded edit that
+/// consumed a later anchor cannot leave the remaining secret bytes behind.
+fn project_raw_obligations(
+    rules: &[CompiledRule],
+    resolved_r: &[Resolved],
+    raw_map: &OriginMap,
+    fold_map: &OriginMap,
+    fold_text: &str,
+    surviving: &mut Vec<Candidate>,
+) -> Result<()> {
+    let mut raw_window_cursor = 0usize;
+    let mut raw_span_cursor = 0usize;
+    let mut fold_window_cursor = OrigToCurCursor::new(fold_map);
+    let mut fold_span_cursor = OrigToCurCursor::new(fold_map);
+    let mut existing: Option<HashMap<ObligationKey, usize>> = None;
+    for span_r in resolved_r {
+        let rule = &rules[span_r.winner.rule];
+        let (window_start, window_end) = render_window(rule, span_r);
+        if window_start >= window_end {
+            continue;
+        }
+        let (orig_window_start, orig_window_end, _) =
+            raw_map.map_span_with_verbatim(&mut raw_window_cursor, window_start, window_end);
+        if orig_window_start >= orig_window_end
+            || !fold_window_cursor.has_verbatim_in(orig_window_start, orig_window_end)
+        {
+            continue;
+        }
+        let (orig_start, orig_end, raw_all_verbatim) =
+            raw_map.map_span_with_verbatim(&mut raw_span_cursor, span_r.start, span_r.end);
+        let (fold_start, fold_end, fold_all_verbatim) =
+            fold_span_cursor.project_span(orig_start, orig_end);
+        if fold_start > fold_end
+            || fold_end > fold_text.len()
+            || !fold_text.is_char_boundary(fold_start)
+            || !fold_text.is_char_boundary(fold_end)
+        {
+            return Err(RedactorError::new(format!(
+                "folded provenance projection produced an invalid span {fold_start}..{fold_end}"
+            )));
+        }
+        let expanded = span_r.start != span_r.winner.start || span_r.end != span_r.winner.end;
+        let raw_targeted_capture = !expanded
+            && span_r.capture_covers_cluster
+            && rule_targets_capture(rule)
+            && span_r.winner.cap.is_some();
+        let cap = if raw_all_verbatim
+            && fold_all_verbatim
+            && raw_targeted_capture
+            && orig_window_start < orig_window_end
+        {
+            Some((
+                fold_start + (orig_window_start - orig_start),
+                fold_start + (orig_window_end - orig_start),
+            ))
+        } else {
+            None
+        };
+        if let Some((cap_start, cap_end)) = cap
+            && (cap_start > cap_end
+                || cap_end > fold_text.len()
+                || !fold_text.is_char_boundary(cap_start)
+                || !fold_text.is_char_boundary(cap_end))
+        {
+            return Err(RedactorError::new(format!(
+                "folded provenance projection produced an invalid capture {cap_start}..{cap_end}"
+            )));
+        }
+        let seen = existing.get_or_insert_with(|| {
+            // An exact raw twin makes a folded candidate an ordinary raw
+            // alternative, not a fold-only candidate that may narrow a raw
+            // obligation. Canonicalize those duplicates before resolution.
+            let mut indices: HashMap<ObligationKey, usize> =
+                HashMap::with_capacity(surviving.len());
+            let mut canonical: Vec<Candidate> = Vec::with_capacity(surviving.len());
+            for candidate in surviving.drain(..) {
+                let key = (
+                    candidate.start,
+                    candidate.end,
+                    candidate.cap,
+                    candidate.rule,
+                );
+                if let Some(&index) = indices.get(&key) {
+                    if candidate.lane == Lane::Raw {
+                        canonical[index].lane = Lane::Raw;
+                    }
+                    canonical[index].synthetic_obligation |= candidate.synthetic_obligation;
+                } else {
+                    indices.insert(key, canonical.len());
+                    canonical.push(candidate);
+                }
+            }
+            *surviving = canonical;
+            indices
+        });
+        let key = (fold_start, fold_end, cap, span_r.winner.rule);
+        if let Some(&index) = seen.get(&key) {
+            // Deduplication must not strip the obligation's poisoning: this
+            // exact candidate still has to resist a fold-only alternative.
+            surviving[index].synthetic_obligation = true;
+        } else {
+            seen.insert(key, surviving.len());
+            surviving.push(Candidate {
+                start: fold_start,
+                end: fold_end,
+                cap,
+                rule: span_r.winner.rule,
+                strict_auth: false,
+                auth_companion: false,
+                anchor_aware: false,
+                quoted_container: false,
+                lane: Lane::Raw,
+                synthetic_obligation: true,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Exact rendered bytes for `span`, including any preserved frame but without
 /// allocating the replacement. Template expansion was measured at compile
 /// time, so this is arithmetic over the rule and the render window.
@@ -6573,6 +7072,13 @@ fn order_by_key(keys: &[usize]) -> Vec<usize> {
 ///   suffixes or folded leading-invisible alignments with identical unquoted
 ///   value and closing framing, zero tail-drop risk).
 fn same_value_alternative(a: &Candidate, b: &Candidate, rules: &[CompiledRule]) -> bool {
+    // The raw shadow already ranked raw alternatives. Only a fold-only
+    // alternative may not narrow an injected or deduplicated raw obligation.
+    if (a.synthetic_obligation && b.lane == Lane::Folded)
+        || (b.synthetic_obligation && a.lane == Lane::Folded)
+    {
+        return false;
+    }
     let rule_a = &rules[a.rule];
     let rule_b = &rules[b.rule];
     match (&rule_a.kind, &rule_b.kind) {
@@ -6613,6 +7119,7 @@ fn cluster_capture_covers(
         let c_rule = &rules[c.rule];
         let covered = candidate_window_covered(c_rule, &c, (cap_start, cap_end))
             || (!rule_targets_capture(c_rule)
+                && !c.synthetic_obligation
                 && c.start == winner.start
                 && c.end == winner.end
                 && cap_start < cap_end);
@@ -6848,6 +7355,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     anchor_aware,
                     quoted_container,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 };
                 if matches!(keep(&candidate), Verdict::Stop) {
                     break;
@@ -6919,6 +7427,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 };
                 if matches!(keep(&candidate), Verdict::Stop) {
                     break;
@@ -6950,6 +7459,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                         anchor_aware: false,
                         quoted_container: false,
                         lane: Lane::Raw,
+                        synthetic_obligation: false,
                     };
                     // A contained survivor is redundant and the caller
                     // suppresses it, but a later match can extend beyond this
@@ -7031,6 +7541,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 };
                 if matches!(keep(&candidate), Verdict::Stop) {
                     break;
@@ -7063,6 +7574,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 };
                 match keep(&candidate) {
                     Verdict::Stop => std::ops::ControlFlow::Break(()),
@@ -7132,6 +7644,7 @@ fn literal_candidates_with_pending_hook<F: FnMut(&Candidate) -> Verdict>(
                 anchor_aware: false,
                 quoted_container: false,
                 lane: Lane::Raw,
+                synthetic_obligation: false,
             };
             if matches!(keep(&candidate), Verdict::Stop) {
                 return;
@@ -7189,6 +7702,7 @@ fn drain_literal_start<F: FnMut(&Candidate) -> Verdict>(
             anchor_aware: false,
             quoted_container: false,
             lane: Lane::Raw,
+            synthetic_obligation: false,
         };
         if matches!(keep(&candidate), Verdict::Stop) {
             return true;
@@ -7348,6 +7862,7 @@ fn kv_candidates(
             anchor_aware: false,
             quoted_container: false,
             lane: Lane::Raw,
+            synthetic_obligation: false,
         };
         // An allowlisted pair is the operator declaring the region safe and
         // spends its value. Every other verdict leaves later delimiters
@@ -7890,6 +8405,120 @@ struct OriginMap {
     len: usize,
 }
 
+/// Append a piece to a window-exact map, coalescing it with the previous
+/// non-verbatim piece only when their source ranges overlap or both are
+/// zero-width insertions at the same source position.
+fn push_coalesced(pieces: &mut Vec<Piece>, piece: Piece) {
+    if let Some(last) = pieces.last_mut()
+        && !last.verbatim
+        && !piece.verbatim
+        && (last.orig_end > piece.orig_start
+            || (last.orig_start == last.orig_end
+                && piece.orig_start == piece.orig_end
+                && last.orig_start == piece.orig_start))
+    {
+        debug_assert_eq!(last.cur_end, piece.cur_start);
+        last.cur_end = piece.cur_end;
+        last.orig_start = last.orig_start.min(piece.orig_start);
+        last.orig_end = last.orig_end.max(piece.orig_end);
+        return;
+    }
+    pieces.push(piece);
+}
+
+/// A forward-only cursor projecting nondecreasing original-coordinate spans
+/// into a current text through an [`OriginMap`], with a one-entry memo so a
+/// dense sequence of matches inside one replaced stretch stays linear.
+struct OrigToCurCursor<'a> {
+    pieces: &'a [Piece],
+    idx: usize,
+    last_verbatim: Option<(usize, usize, bool)>,
+    last_projection: Option<(usize, usize, (usize, usize, bool))>,
+}
+
+impl<'a> OrigToCurCursor<'a> {
+    fn new(map: &'a OriginMap) -> Self {
+        Self {
+            pieces: &map.pieces,
+            idx: 0,
+            last_verbatim: None,
+            last_projection: None,
+        }
+    }
+
+    /// True iff a verbatim piece intersects `[orig_start, orig_end)`.
+    fn has_verbatim_in(&mut self, orig_start: usize, orig_end: usize) -> bool {
+        if orig_start >= orig_end || self.pieces.is_empty() {
+            return false;
+        }
+        if let Some((last_start, last_end, result)) = self.last_verbatim
+            && last_start == orig_start
+            && last_end == orig_end
+        {
+            return result;
+        }
+        while self.idx + 1 < self.pieces.len() && self.pieces[self.idx].orig_end <= orig_start {
+            self.idx += 1;
+        }
+        let mut probe = self.idx;
+        let mut found = false;
+        while probe < self.pieces.len() {
+            let piece = self.pieces[probe];
+            if piece.orig_start >= orig_end {
+                break;
+            }
+            if piece.verbatim && piece.orig_end > orig_start && piece.orig_start < orig_end {
+                found = true;
+                break;
+            }
+            probe += 1;
+        }
+        self.last_verbatim = Some((orig_start, orig_end, found));
+        found
+    }
+
+    /// Project `[orig_start, orig_end)` into `(cur_start, cur_end,
+    /// all_verbatim)`. The start skips leading zero-width insertions, the end
+    /// stops before trailing ones, and any interior non-verbatim piece clears
+    /// `all_verbatim`.
+    fn project_span(&mut self, orig_start: usize, orig_end: usize) -> (usize, usize, bool) {
+        if let Some((last_start, last_end, result)) = self.last_projection
+            && last_start == orig_start
+            && last_end == orig_end
+        {
+            return result;
+        }
+        if self.pieces.is_empty() {
+            return (0, 0, false);
+        }
+        while self.idx + 1 < self.pieces.len() && self.pieces[self.idx].orig_end <= orig_start {
+            self.idx += 1;
+        }
+        let first = self.pieces[self.idx];
+        let cur_start = if first.verbatim {
+            first.cur_start + (orig_start - first.orig_start)
+        } else {
+            first.cur_start
+        };
+        let mut last = self.idx;
+        let mut all_verbatim = first.verbatim;
+        while last + 1 < self.pieces.len() && self.pieces[last + 1].orig_start < orig_end {
+            last += 1;
+            all_verbatim &= self.pieces[last].verbatim;
+        }
+        let tail = self.pieces[last];
+        let cur_end = if tail.verbatim {
+            tail.cur_start + (orig_end - tail.orig_start)
+        } else {
+            tail.cur_end
+        };
+        all_verbatim &= cur_end.saturating_sub(cur_start) == orig_end.saturating_sub(orig_start);
+        let result = (cur_start, cur_end, all_verbatim);
+        self.last_projection = Some((orig_start, orig_end, result));
+        result
+    }
+}
+
 impl OriginMap {
     fn identity(len: usize) -> Self {
         Self {
@@ -8010,6 +8639,90 @@ impl OriginMap {
         } else {
             piece.orig_end
         }
+    }
+
+    /// Splice actual redaction windows, disjoint and start-ordered in current
+    /// coordinates, into a window-exact coalesced map. Preserved frames
+    /// outside each window stay verbatim. Empty captures and drops are legal
+    /// and leave every piece non-inverting.
+    fn splice_windows(&self, edits: &[WindowEdit]) -> Self {
+        let mut raw_pieces = Vec::with_capacity(self.pieces.len() + edits.len() * 2 + 1);
+        let mut pieces = Vec::with_capacity(self.pieces.len() + edits.len() * 2 + 1);
+        let mut new_len = 0usize;
+        let mut map_cursor = 0usize;
+        let mut copy_cursor = 0usize;
+        let mut cursor = 0usize;
+        for edit in edits {
+            let (orig_start, orig_end) = if edit.start == edit.end {
+                let origin = self.map_pos(&mut map_cursor, edit.start);
+                (origin, origin)
+            } else {
+                let start = self.map_pos(&mut map_cursor, edit.start);
+                let end = self.map_end_pos(&mut map_cursor, edit.end);
+                (start, end)
+            };
+            raw_pieces.clear();
+            self.copy(
+                &mut copy_cursor,
+                cursor,
+                edit.start,
+                &mut raw_pieces,
+                &mut new_len,
+            );
+            for piece in raw_pieces.drain(..) {
+                push_coalesced(&mut pieces, piece);
+            }
+            push_coalesced(
+                &mut pieces,
+                Piece {
+                    cur_start: new_len,
+                    cur_end: new_len + edit.rep_len,
+                    orig_start,
+                    orig_end,
+                    verbatim: false,
+                },
+            );
+            new_len += edit.rep_len;
+            cursor = edit.end;
+        }
+        raw_pieces.clear();
+        self.copy(
+            &mut copy_cursor,
+            cursor,
+            self.len,
+            &mut raw_pieces,
+            &mut new_len,
+        );
+        for piece in raw_pieces.drain(..) {
+            push_coalesced(&mut pieces, piece);
+        }
+        let orig_len = self.pieces.last().map_or(0, |piece| piece.orig_end);
+        debug_assert!(pieces.len() <= 2 * orig_len + 1);
+        Self {
+            pieces,
+            len: new_len,
+        }
+    }
+
+    /// Map a non-empty current-text range `[start, end)` to its original
+    /// range and whether every piece it touches is verbatim.
+    fn map_span_with_verbatim(
+        &self,
+        cursor: &mut usize,
+        start: usize,
+        end: usize,
+    ) -> (usize, usize, bool) {
+        let orig_start = self.map_pos(cursor, start);
+        let start_piece = *cursor;
+        let orig_end = self.map_end_pos(cursor, end);
+        let end_piece = *cursor;
+        let all_verbatim = start_piece <= end_piece
+            && !self.pieces.is_empty()
+            && self.pieces[start_piece..=end_piece]
+                .iter()
+                .all(|piece| piece.verbatim)
+            && orig_end.saturating_sub(orig_start) == end.saturating_sub(start);
+        (orig_start, orig_end, all_verbatim)
     }
 
     /// Append the map of the current-text range `[from, to)` as pieces,
@@ -9305,6 +10018,7 @@ mod tests {
                 anchor_aware: false,
                 quoted_container: false,
                 lane: Lane::Raw,
+                synthetic_obligation: false,
             };
             let trimmed = cursor
                 .trim(candidate)
@@ -18524,6 +19238,7 @@ mod tests {
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 },
                 capture_covers_cluster: true,
             },
@@ -18540,6 +19255,7 @@ mod tests {
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 },
                 capture_covers_cluster: true,
             },
@@ -18568,6 +19284,7 @@ mod tests {
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 },
                 capture_covers_cluster: true,
             },
@@ -18584,6 +19301,7 @@ mod tests {
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 },
                 capture_covers_cluster: true,
             },
@@ -18823,6 +19541,7 @@ mod tests {
             anchor_aware,
             quoted_container: false,
             lane,
+            synthetic_obligation: false,
         };
         let mut candidates = vec![
             candidate(20, 100, 0, false, Lane::Raw),
@@ -19233,5 +19952,1389 @@ mod tests {
                 .expect("folded labels run"),
             vec!["auth", "cookie"]
         );
+    }
+
+    fn folded_dropping_modes() -> Vec<fold_impl::Mode> {
+        #[cfg(feature = "fold")]
+        {
+            vec![
+                fold_impl::Mode::AsciiPrintable,
+                fold_impl::Mode::NfkcRenderless,
+            ]
+        }
+        #[cfg(not(feature = "fold"))]
+        {
+            vec![fold_impl::Mode::AsciiPrintable]
+        }
+    }
+
+    fn staged_kv(
+        name: &str,
+        keys: &[&str],
+        stage: u8,
+        anchors: &[Anchor],
+        allow_spaces: bool,
+    ) -> RuleSpec {
+        let mut spec = rule(
+            name,
+            RuleSpecKind::Kv {
+                keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+                key_match: KeyMatch::Exact,
+                separators: "._-".to_owned(),
+                anchors: anchors.to_vec(),
+                allow_spaces,
+                quote_modes: vec![QuoteMode::Unquoted],
+                case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
+                preserve_key: true,
+            },
+        );
+        spec.stage = stage;
+        spec
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_multistage_projection_keeps_later_kv_secret_redacted() {
+        let mut oauth = builtin_spec("oauth", "log:oauth_tokens");
+        oauth.stage = 0;
+        let redactor = compile(vec![
+            oauth,
+            staged_kv(
+                "password_kv",
+                &["password"],
+                1,
+                &[Anchor::Header, Anchor::Conninfo],
+                true,
+            ),
+        ]);
+        for text in [
+            "access_token: tok123\npassword: pwd123",
+            "access_token: tok123\r\npassword: pwd123",
+            "access_token: tok123\tpassword: pwd123",
+            "access_token: tok123\npassword = pwd123",
+        ] {
+            let raw_expected = text.replace("tok123", "***").replace("pwd123", "***");
+            assert_eq!(
+                scrub(&redactor, text),
+                raw_expected,
+                "raw scrub on {text:?}"
+            );
+            for mode in [
+                fold_impl::Mode::NfkcRenderless,
+                fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+                fold_impl::Mode::AsciiPrintable,
+            ] {
+                let out = redactor
+                    .scrub_folded(text, mode, false, None)
+                    .expect("folded scrub runs");
+                assert!(
+                    !out.contains("pwd123"),
+                    "leaked pwd123 for {text:?} in {mode:?}: {out:?}"
+                );
+                assert_eq!(out, "access_token: ***", "{text:?} in {mode:?}");
+                assert_eq!(
+                    redactor
+                        .scrub_folded(&out, mode, false, None)
+                        .expect("rescan runs"),
+                    out,
+                    "not a fixed point for {text:?} in {mode:?}"
+                );
+                assert!(
+                    redactor
+                        .contains_folded(text, mode, false, None)
+                        .expect("fire runs")
+                );
+                assert_eq!(
+                    redactor
+                        .matched_labels_folded(text, mode, false, None)
+                        .expect("labels run"),
+                    vec!["oauth", "password_kv"]
+                );
+            }
+            let preserved = redactor
+                .scrub_folded(text, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+                .expect("folded scrub runs");
+            assert_eq!(
+                preserved,
+                scrub(&redactor, text),
+                "preserving mode on {text:?}"
+            );
+        }
+        let text = "access_token: tok123\npassword: pwd123";
+        let resolved = redactor
+            .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+            .expect("resolved spans run");
+        assert_eq!(
+            resolved
+                .iter()
+                .map(|span| (span.start, span.end, span.rule.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(14, 30, "oauth"), (14, 37, "password_kv")]
+        );
+        let unresolved = redactor
+            .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, false)
+            .expect("unresolved spans run");
+        assert_eq!(
+            unresolved
+                .iter()
+                .map(|span| (span.start, span.end, span.rule.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (14, 30, "oauth"),
+                (14, 20, "oauth"),
+                (21, 37, "password_kv")
+            ]
+        );
+    }
+
+    #[test]
+    fn folded_multistage_projection_preserves_safe_frames_in_every_fold_mode() {
+        let mut oauth = builtin_rule("oauth", "log:oauth_tokens");
+        oauth.stage = 0;
+        let redactor = compile(vec![
+            oauth,
+            staged_kv(
+                "password_kv",
+                &["password"],
+                1,
+                &[Anchor::Header, Anchor::Conninfo],
+                true,
+            ),
+        ]);
+        let text = "access_token: tok123\npassword: pwd123";
+        for mode in fold_modes() {
+            let out = redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("folded scrub runs");
+            assert!(!out.contains("pwd123"), "leaked in {mode:?}: {out:?}");
+            assert_eq!(
+                redactor
+                    .scrub_folded(&out, mode, false, None)
+                    .expect("rescan runs"),
+                out,
+                "not a fixed point in {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn folded_multistage_projection_keeps_later_non_builtin_kv_secret_redacted() {
+        let redactor = compile(vec![
+            staged_kv(
+                "token_kv",
+                &["token"],
+                0,
+                &[Anchor::Query, Anchor::Conninfo],
+                true,
+            ),
+            staged_kv(
+                "password_kv",
+                &["password"],
+                1,
+                &[Anchor::Query, Anchor::Conninfo],
+                true,
+            ),
+        ]);
+        for text in [
+            "token: tok123\npassword: pwd123",
+            "token: tok123\npassword = pwd123",
+        ] {
+            let raw_expected = text.replace("tok123", "***").replace("pwd123", "***");
+            assert_eq!(scrub(&redactor, text), raw_expected);
+            let out = redactor
+                .scrub_folded(
+                    text,
+                    fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+                    false,
+                    None,
+                )
+                .expect("folded scrub runs");
+            assert!(!out.contains("pwd123"), "{out:?}");
+            assert_eq!(out, "token: ***", "{text:?}");
+            assert_eq!(
+                redactor
+                    .scrub_folded(
+                        &out,
+                        fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+                        false,
+                        None,
+                    )
+                    .expect("rescan runs"),
+                out
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_multistage_projection_keeps_folded_prefix_and_url_secrets_redacted() {
+        let mut tok = prefix("tok", &["tok-"], 3);
+        tok.stage = 0;
+        let mut sk = prefix("sk", &["sk-"], 8);
+        sk.stage = 1;
+        let redactor = compile(vec![tok, sk]);
+        let text = "tok-123\nsk-secret9999";
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("runs");
+        assert!(!out.contains("secret9999"));
+        assert_eq!(out, "***");
+
+        let mut uri = builtin_spec("uri", "log:uri_userinfo_full");
+        uri.stage = 0;
+        let mut email = builtin_spec("email", "pii:contact_email");
+        email.stage = 1;
+        let redactor = compile(vec![uri, email]);
+        let text = "url=https://example.test\nemail=ada@example.test";
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("runs");
+        assert!(!out.contains("@example.test"));
+        assert_eq!(out, "url=https://***");
+    }
+
+    #[test]
+    fn folded_partial_frame_projection_supports_every_replacement_kind() {
+        let replacements = [
+            (Replace::Literal("***".to_owned()), "***".to_owned()),
+            (
+                Replace::Template("<{label}>".to_owned()),
+                "<password_kv>".to_owned(),
+            ),
+            (
+                Replace::Token(None),
+                format!(
+                    "~{}",
+                    pii_impl::token_digest(REDACTOR_DEFAULT_SALT, "*** pwd123")
+                ),
+            ),
+            (Replace::Drop, String::new()),
+            (
+                Replace::MaskCapture("[masked]".to_owned()),
+                "[masked]".to_owned(),
+            ),
+        ];
+        for (replace, rendered) in replacements {
+            let mut oauth = builtin_rule("oauth", "log:oauth_tokens");
+            oauth.stage = 0;
+            let mut password = staged_kv(
+                "password_kv",
+                &["password"],
+                1,
+                &[Anchor::Header, Anchor::Conninfo],
+                true,
+            );
+            password.replace = Some(replace);
+            let redactor = compile(vec![oauth, password]);
+            let text = "access_token: tok123\npassword: pwd123";
+            assert!(!scrub(&redactor, text).contains("pwd123"));
+            let out = redactor
+                .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("folded scrub runs");
+            assert_eq!(out, format!("access_token: {rendered}"));
+            assert!(!out.contains("pwd123"));
+        }
+    }
+
+    #[test]
+    fn folded_multistage_projection_covers_segment_and_url_rules() {
+        let mut early = prefix("tok", &["tok-"], 3);
+        early.stage = 0;
+        let mut segment = rule(
+            "segment",
+            literal_segments(&["https://secret.example/path"]),
+        );
+        segment.stage = 1;
+        let redactor = compile(vec![early, segment]);
+        let text = "tok-123\nhttps://secret.example/path";
+        assert!(!scrub(&redactor, text).contains("secret.example"));
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+        assert!(!out.contains("secret.example"), "{out:?}");
+        assert!(
+            redactor
+                .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+                .expect("resolved spans run")
+                .iter()
+                .any(|span| span.rule == "segment")
+        );
+
+        let mut early = prefix("tok", &["tok-"], 3);
+        early.stage = 0;
+        let mut url = url_rule("url", &["https"], &[]);
+        url.stage = 1;
+        let redactor = compile(vec![early, url]);
+        let text = "tok-123\nhttps://user:secret@example.test/path";
+        assert!(!scrub(&redactor, text).contains("user:secret"));
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+        assert!(!out.contains("user:secret"), "{out:?}");
+        assert_eq!(out, "***");
+        assert_eq!(
+            redactor
+                .scrub_folded(&out, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("rescan runs"),
+            out
+        );
+        assert!(
+            redactor
+                .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+                .expect("resolved spans run")
+                .iter()
+                .any(|span| span.rule == "url")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_multistage_deletion_boundary_preserves_later_kv_frame() {
+        let mut fixed = prefix("tok", &["tok-"], 3);
+        fixed.stage = 0;
+        if let RuleSpecKind::Prefix {
+            maximal, max_tail, ..
+        } = &mut fixed.kind
+        {
+            *maximal = false;
+            *max_tail = Some(3);
+        }
+        let mut kv = staged_kv("password_kv", &["password"], 1, &[Anchor::Header], true);
+        kv.stage = 1;
+        let redactor = compile(vec![fixed, kv]);
+        let text = "tok-123\npassword: pwd123";
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("runs");
+        assert!(!out.contains("pwd123"));
+        assert_eq!(out, "***password: ***");
+        assert_eq!(
+            geometry(
+                &redactor
+                    .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+                    .expect("spans run")
+            ),
+            vec![(0, 8), (8, 24)]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_multistage_fold_only_earlier_match_keeps_later_kv_secret_redacted() {
+        let redactor = compile(vec![
+            staged_kv(
+                "token_kv",
+                &["token"],
+                0,
+                &[Anchor::Query, Anchor::Conninfo],
+                true,
+            ),
+            staged_kv(
+                "password_kv",
+                &["password"],
+                1,
+                &[Anchor::Query, Anchor::Conninfo],
+                true,
+            ),
+        ]);
+        let text = "token: t\u{200b}ok123\npassword: pwd123";
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("runs");
+        assert!(!out.contains("pwd123"), "{out:?}");
+        assert_eq!(out, "token: ***");
+        assert_eq!(
+            redactor
+                .scrub_folded(&out, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("rescan runs"),
+            out
+        );
+
+        let mut tok = prefix("tok", &["tok-"], 3);
+        tok.stage = 0;
+        let mut kv = staged_kv(
+            "password_kv",
+            &["password"],
+            1,
+            &[Anchor::Header, Anchor::Conninfo],
+            true,
+        );
+        kv.stage = 1;
+        let redactor = compile(vec![tok, kv]);
+        let text = "tok-\u{200b}123\npassword: pwd123";
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("runs");
+        assert!(!out.contains("pwd123"), "{out:?}");
+        assert_eq!(out, "***");
+    }
+
+    #[test]
+    fn folded_multistage_non_separator_overlap_keeps_later_kv_secret_redacted() {
+        let mut bad = literals("bad", &["foo_pass"]);
+        bad.stage = 0;
+        let mut pw = staged_kv("pw", &["password"], 1, &[], true);
+        if let RuleSpecKind::Kv { key_match, .. } = &mut pw.kind {
+            *key_match = KeyMatch::Segment;
+        }
+        let redactor = compile(vec![bad, pw]);
+        let text = "f\u{200b}oo_password: pwd123";
+        let modes = [
+            fold_impl::Mode::Strip(fold_impl::StripMode::Minimal),
+            fold_impl::Mode::Strip(fold_impl::StripMode::DefaultIgnorable),
+            fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+        ];
+        for mode in modes {
+            let out = redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("runs");
+            assert!(!out.contains("pwd123"), "{mode:?} -> {out:?}");
+            assert_eq!(out, "***", "{mode:?}");
+            let spans = redactor
+                .find_spans_folded(text, mode, false, None, true)
+                .expect("resolved spans run");
+            assert!(
+                spans
+                    .iter()
+                    .any(|span| span.rule == "pw" && (span.start, span.end) == (0, 21)),
+                "{mode:?} spans: {spans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn folded_multistage_replacement_created_anchor_keeps_kv_secret_redacted() {
+        let mut wide = prefix("wide", &["sk-"], 4);
+        wide.stage = 0;
+        wide.replace = Some(Replace::Literal("***".to_owned()));
+        let mut plant = prefix("plant", &["sk-"], 1);
+        plant.stage = 0;
+        plant.replace = Some(Replace::Literal("password:".to_owned()));
+        let mut kv = staged_kv(
+            "password_kv",
+            &["password"],
+            1,
+            &[Anchor::Header, Anchor::Conninfo],
+            true,
+        );
+        kv.stage = 1;
+        let redactor = compile(vec![wide, plant, kv]);
+        let text = "sk-a\tpwd:secret";
+        for mode in folded_dropping_modes() {
+            let out = redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("runs");
+            assert!(!out.contains("secret"), "{mode:?}: {out:?}");
+            assert_eq!(out, "***", "{mode:?}");
+            assert_eq!(
+                redactor
+                    .scrub_folded(&out, mode, false, None)
+                    .expect("rescan runs"),
+                out
+            );
+            let resolved = redactor
+                .find_spans_folded(text, mode, false, None, true)
+                .expect("resolved spans run");
+            assert!(
+                resolved.iter().any(|span| span.rule == "password_kv"),
+                "{mode:?} resolved spans: {resolved:?}"
+            );
+            let unresolved = redactor
+                .find_spans_folded(text, mode, false, None, false)
+                .expect("unresolved spans run");
+            assert!(
+                unresolved.iter().all(|span| span.rule != "password_kv"),
+                "{mode:?} unresolved spans: {unresolved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn folded_multiround_single_stage_replacement_anchor_keeps_kv_secret_redacted() {
+        let mut wide = prefix("wide", &["sk-"], 4);
+        wide.replace = Some(Replace::Literal("***".to_owned()));
+        let mut plant = prefix("plant", &["sk-"], 1);
+        plant.replace = Some(Replace::Literal("password:".to_owned()));
+        let mut kv = staged_kv(
+            "password_kv",
+            &["password"],
+            0,
+            &[Anchor::Header, Anchor::Conninfo],
+            true,
+        );
+        kv.stage = 0;
+        let redactor =
+            CompiledRedactor::compile_with_options(vec![wide, plant, kv], round_options(2))
+                .expect("specs compile");
+        let text = "sk-a\tpwd:secret";
+        for mode in folded_dropping_modes() {
+            let out = redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("runs");
+            assert!(!out.contains("secret"), "{mode:?}: {out:?}");
+            assert_eq!(out, "***", "{mode:?}");
+            assert_eq!(
+                redactor
+                    .scrub_folded(&out, mode, false, None)
+                    .expect("rescan runs"),
+                out
+            );
+        }
+    }
+
+    #[test]
+    fn folded_multiround_shadow_stays_live_after_pre_divergence_changes() {
+        let seed = rewrite("seed", 0, "seed", "sk-a\tpwd:secret");
+        let mut wide = prefix("wide", &["sk-"], 4);
+        wide.replace = Some(Replace::Literal("***".to_owned()));
+        let mut plant = prefix("plant", &["sk-"], 1);
+        plant.replace = Some(Replace::Literal("password:".to_owned()));
+        let fold_only = rewrite("fold_only", 1, "foldme", "F");
+        let password = staged_kv(
+            "password_kv",
+            &["password"],
+            2,
+            &[Anchor::Header, Anchor::Conninfo],
+            true,
+        );
+        let redactor = with_rounds(vec![seed, wide, plant, fold_only, password], 2);
+        let text = "seed fold\u{200b}me";
+        let raw = scrub(&redactor, text);
+        assert!(
+            raw.contains("password:"),
+            "raw cascade did not run: {raw:?}"
+        );
+        assert!(!raw.contains("secret"), "raw pipeline leaked: {raw:?}");
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+        assert!(!out.contains("secret"), "folded pipeline leaked: {out:?}");
+        assert!(
+            redactor
+                .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+                .expect("resolved spans run")
+                .iter()
+                .any(|span| span.rule == "password_kv")
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(&out, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("rescan runs"),
+            out
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_multistage_auth_header_presets_mask_later_kv_secret() {
+        for preset in [
+            "log:auth_headers",
+            "log:auth_headers_extended",
+            "log:auth_headers_strict",
+        ] {
+            let mut auth = builtin_spec("auth", preset);
+            auth.stage = 0;
+            let redactor = compile(vec![
+                auth,
+                staged_kv(
+                    "password_kv",
+                    &["password"],
+                    1,
+                    &[Anchor::Header, Anchor::Conninfo],
+                    true,
+                ),
+            ]);
+            for text in [
+                "Authorization: Bearer tok123\npassword: pwd123",
+                "Authorization: Bearer tok123\npassword: key=pwd123",
+            ] {
+                for mode in [
+                    fold_impl::Mode::AsciiPrintable,
+                    fold_impl::Mode::NfkcRenderless,
+                ] {
+                    let out = redactor
+                        .scrub_folded(text, mode, false, None)
+                        .expect("folded scrub runs");
+                    assert!(
+                        !out.contains("pwd123"),
+                        "{preset} {mode:?} leaked pwd123 on {text:?}: {out:?}"
+                    );
+                    assert_eq!(
+                        out, "Authorization: Bearer ***",
+                        "{preset} {mode:?} {text:?}"
+                    );
+                    assert_eq!(
+                        redactor
+                            .scrub_folded(&out, mode, false, None)
+                            .expect("rescan runs"),
+                        out,
+                        "not a fixed point for {preset} {mode:?} {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn folded_multistage_context_rule_secret_redacted() {
+        let mut ctx = context(
+            "secret_ctx",
+            &["secret"],
+            vec![run(Charset::Token, 1, None)],
+        );
+        ctx.stage = 1;
+        let redactor = compile(vec![
+            staged_kv(
+                "token_kv",
+                &["token"],
+                0,
+                &[Anchor::Query, Anchor::Conninfo],
+                true,
+            ),
+            ctx,
+        ]);
+        let text = "token: tok123\nsecret val999";
+        assert!(!scrub(&redactor, text).contains("val999"));
+        for mode in [
+            fold_impl::Mode::AsciiPrintable,
+            fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+        ] {
+            let out = redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("folded scrub runs");
+            assert!(!out.contains("val999"), "{mode:?}: {out:?}");
+            assert_eq!(out, "token: ***", "{mode:?}");
+            assert_eq!(
+                redactor
+                    .scrub_folded(&out, mode, false, None)
+                    .expect("rescan runs"),
+                out
+            );
+        }
+    }
+
+    #[test]
+    fn folded_four_stage_chain_keeps_every_later_secret_redacted() {
+        let mut stage_rules = Vec::new();
+        let prefixes = [("aa", "aa-"), ("bb", "bb-"), ("cc", "cc-"), ("dd", "dd-")];
+        for (stage, (name, prefix_text)) in prefixes.iter().enumerate() {
+            let mut spec = prefix(name, &[*prefix_text], 3);
+            spec.stage = stage as u8;
+            stage_rules.push(spec);
+        }
+        let redactor = compile(stage_rules);
+        let text = "aa-111\nbb-222\ncc-333\ndd-444";
+        for mode in [
+            fold_impl::Mode::AsciiPrintable,
+            fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+        ] {
+            let out = redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("folded scrub runs");
+            for secret in ["111", "222", "333", "444"] {
+                assert!(!out.contains(secret), "{mode:?} leaked {secret}: {out:?}");
+            }
+            assert_eq!(out, "***", "{mode:?}");
+            assert_eq!(
+                redactor
+                    .scrub_folded(&out, mode, false, None)
+                    .expect("rescan runs"),
+                out,
+                "not a fixed point in {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn folded_multiround_confirm_refuses_when_raw_shadow_still_changes() {
+        let specs = || {
+            vec![
+                literals("swallow", &["foldmeseed"]),
+                rewrite("forward", 0, "x", "y"),
+                rewrite("seed", 1, "seed", "x"),
+                rewrite("back", 1, "y", "x"),
+            ]
+        };
+        let text = "fold\u{200b}me\nseed";
+        let folded = compile(specs());
+        assert_eq!(
+            folded
+                .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("the folded lane is fixed"),
+            "***"
+        );
+        let redactor = with_rounds(specs(), 2);
+        let error = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect_err("the diverged raw lane keeps changing");
+        assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
+        assert!(error.is_limit_exceeded());
+    }
+
+    #[test]
+    fn folded_multiround_folded_growth_refuses_fail_closed() {
+        let secret = "sk-live-SUPERSECRET987654";
+        let folded_secret = "sk-live-\u{200b}SUPERSECRET987654";
+        let specs = || {
+            vec![
+                rewrite("seed_stage", 2, secret, "TRIGGER"),
+                rewrite("burst_expand", 1, "TRIGGER", &"Z".repeat(35_000)),
+            ]
+        };
+        let redactor = with_rounds(specs(), 2);
+        let input = format!("{secret} {folded_secret}");
+        let error = redactor
+            .scrub_folded(&input, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect_err("folded growth refuses");
+        assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
+        assert!(
+            !error.message().contains("SUPERSECRET") && !error.message().contains("TRIGGER"),
+            "{}",
+            error.message()
+        );
+        let redacted = CompiledRedactor::compile_with_options(
+            specs(),
+            CompiledRedactorOptions {
+                max_rounds: 2,
+                limit_policy: LimitPolicy::Redact("[overflow]".to_owned()),
+                ..CompiledRedactorOptions::default()
+            },
+        )
+        .expect("specs compile");
+        let out = redacted
+            .scrub_folded(&input, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("policy answers");
+        assert_eq!(out, "[overflow]");
+        assert!(!out.contains("SUPERSECRET"));
+    }
+
+    #[test]
+    fn folded_multiround_raw_shadow_growth_refuses_fail_closed() {
+        let specs = || {
+            vec![
+                literals("swallow", &["foldmeseedseed"]),
+                rewrite("expand", 0, "TRIGGER", &"Z".repeat(35_000)),
+                rewrite("seed", 1, "seed", "TRIGGER"),
+            ]
+        };
+        let text = "fold\u{200b}me\nseed\nseed";
+        let folded = compile(specs());
+        assert_eq!(
+            folded
+                .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("the folded lane is fixed"),
+            "***"
+        );
+        let redactor = with_rounds(specs(), 2);
+        let error = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect_err("raw shadow growth exceeds its own ceiling");
+        assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
+        assert!(error.is_limit_exceeded());
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_multistage_budget_does_not_charge_raw_shadow_spans() {
+        let redactor = CompiledRedactor::compile(
+            vec![
+                staged_kv(
+                    "token_kv",
+                    &["token"],
+                    0,
+                    &[Anchor::Query, Anchor::Conninfo],
+                    true,
+                ),
+                staged_kv(
+                    "password_kv",
+                    &["password"],
+                    1,
+                    &[Anchor::Query, Anchor::Conninfo],
+                    true,
+                ),
+            ],
+            None,
+            Some(1),
+        )
+        .expect("specs compile");
+        let text = "token: tok123\npassword=pwd123";
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::NfkcRenderless, false, None)
+            .expect("one merged folded span fits the budget");
+        assert!(!out.contains("pwd123"), "{out:?}");
+        assert_eq!(out, "token: ***");
+    }
+
+    #[test]
+    fn folded_multistage_span_limit_refuses_case1_without_leaking() {
+        let specs = || {
+            let mut oauth = builtin_rule("oauth", "log:oauth_tokens");
+            oauth.stage = 0;
+            vec![
+                oauth,
+                staged_kv(
+                    "password_kv",
+                    &["password"],
+                    1,
+                    &[Anchor::Header, Anchor::Conninfo],
+                    true,
+                ),
+            ]
+        };
+        let text = "access_token: tok123\npassword: pwd123";
+        let thrown = CompiledRedactor::compile_with_options(
+            specs(),
+            CompiledRedactorOptions {
+                max_spans: Some(1),
+                ..CompiledRedactorOptions::default()
+            },
+        )
+        .expect("specs compile");
+        let error = thrown
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect_err("the projected edit exceeds one span");
+        assert_eq!(error.kind(), RedactorErrorKind::SpanLimitExceeded);
+        let redacted = CompiledRedactor::compile_with_options(
+            specs(),
+            CompiledRedactorOptions {
+                max_spans: Some(1),
+                limit_policy: LimitPolicy::Redact("[overflow]".to_owned()),
+                ..CompiledRedactorOptions::default()
+            },
+        )
+        .expect("specs compile");
+        let out = redacted
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("policy answers");
+        assert_eq!(out, "[overflow]");
+        assert!(!out.contains("pwd123"));
+    }
+
+    #[test]
+    fn folded_multistage_allowlist_and_validator_filters_survive_projection() {
+        let mut allowed = staged_kv(
+            "allowed_kv",
+            &["password"],
+            1,
+            &[Anchor::Header, Anchor::Conninfo],
+            true,
+        );
+        allowed.allow_exact = vec!["pwd123".to_owned()];
+        let mut oauth = builtin_rule("oauth", "log:oauth_tokens");
+        oauth.stage = 0;
+        let redactor = compile(vec![oauth, allowed]);
+        let text = "access_token: tok123\npassword: pwd123";
+        assert!(scrub(&redactor, text).contains("pwd123"));
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+        assert!(
+            out.contains("pwd123"),
+            "allowlisted value must stay clear: {out:?}"
+        );
+        assert!(!out.contains("tok123"));
+
+        let mut validated = staged_kv(
+            "validated_kv",
+            &["password"],
+            1,
+            &[Anchor::Header, Anchor::Conninfo],
+            true,
+        );
+        validated.validator = Some(Validator::HasDigit);
+        let mut oauth = builtin_rule("oauth", "log:oauth_tokens");
+        oauth.stage = 0;
+        let redactor = compile(vec![oauth, validated]);
+        let text = "access_token: tok123\npassword: pwdabc";
+        assert!(scrub(&redactor, text).contains("pwdabc"));
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+        assert!(
+            out.contains("pwdabc"),
+            "failing validator must stay clear: {out:?}"
+        );
+        assert!(!out.contains("tok123"));
+    }
+
+    #[test]
+    fn folded_multistage_evasion_controls_stay_fail_closed() {
+        let mut sk = prefix("sk", &["sk-"], 4);
+        sk.stage = 0;
+        let mut sub = literals("sub", &["abc"]);
+        sub.stage = 1;
+        let redactor = compile(vec![sk, sub]);
+        let out = redactor
+            .scrub_folded(
+                "sk-1234\tabc5678",
+                fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+                false,
+                None,
+            )
+            .expect("folded scrub runs");
+        assert!(!out.contains("5678"), "{out:?}");
+        assert_eq!(out, "***");
+
+        let redactor = compile(vec![
+            staged_kv(
+                "token_kv",
+                &["token"],
+                0,
+                &[Anchor::Query, Anchor::Conninfo],
+                true,
+            ),
+            staged_kv(
+                "password_kv",
+                &["password"],
+                1,
+                &[Anchor::Query, Anchor::Conninfo],
+                true,
+            ),
+        ]);
+        let text = "token: tok\t123\npassword: pwd123";
+        for mode in [
+            fold_impl::Mode::AsciiPrintable,
+            fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+        ] {
+            let out = redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("folded scrub runs");
+            assert!(!out.contains("123"), "{mode:?}: {out:?}");
+            assert!(!out.contains("pwd123"), "{mode:?}: {out:?}");
+            assert_eq!(out, "token: ***", "{mode:?}");
+        }
+        #[cfg(feature = "fold")]
+        {
+            let out = redactor
+                .scrub_folded(text, fold_impl::Mode::NfkcRenderless, false, None)
+                .expect("folded scrub runs");
+            assert!(!out.contains("123"), "{out:?}");
+            assert!(!out.contains("pwd123"), "{out:?}");
+            assert_eq!(out, "token: ***");
+        }
+    }
+
+    #[test]
+    fn folded_projection_blocks_fold_only_same_value_narrowing() {
+        let mut reveal = literals("reveal", &["foldme"]);
+        reveal.stage = 0;
+        let mut short = context_value(
+            "short",
+            "key",
+            ":",
+            vec![Seg::Run {
+                charset: Charset::Alpha,
+                min: 1,
+                max: Some(1),
+                maximal: true,
+                capture: false,
+            }],
+        );
+        short.stage = 1;
+        short.priority = 10;
+        let mut long = context_value(
+            "long",
+            "k\u{200b}ey",
+            ":",
+            vec![run(Charset::Alpha, 1, None)],
+        );
+        long.stage = 1;
+        let redactor = compile(vec![reveal, short, long]);
+        let text = "fold\u{200b}me k\u{200b}ey:abcdef";
+        assert!(!scrub(&redactor, text).contains("bcdef"));
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+        assert_eq!(out, "*** ***");
+        assert!(!out.contains("bcdef"), "{out:?}");
+    }
+
+    #[test]
+    fn folded_projection_blocks_fold_only_same_span_capture_override() {
+        let mut reveal = literals("reveal", &["foldme"]);
+        reveal.stage = 0;
+        let mut full = context_value(
+            "full",
+            "s\u{200b}ecret",
+            ":",
+            vec![run(Charset::Token, 1, None)],
+        );
+        full.stage = 1;
+        if let RuleSpecKind::Context { target, .. } = &mut full.kind {
+            *target = RedactTarget::Full;
+        }
+        let mut value = context_value("value", "secret", ":", vec![run(Charset::Token, 1, None)]);
+        value.stage = 1;
+        value.priority = 10;
+        let redactor = compile(vec![reveal, full, value]);
+        let text = "fold\u{200b}me s\u{200b}ecret:value";
+        assert_eq!(scrub(&redactor, text), "fold\u{200b}me ***");
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+        assert_eq!(out, "*** ***");
+        assert!(!out.contains("s\u{200b}ecret"), "{out:?}");
+    }
+
+    #[test]
+    fn folded_projection_preserves_raw_same_value_alternatives() {
+        let mut reveal = literals("reveal", &["foldme"]);
+        reveal.stage = 0;
+        let mut short = context_value(
+            "short",
+            "key",
+            ":",
+            vec![Seg::Run {
+                charset: Charset::Alpha,
+                min: 1,
+                max: Some(1),
+                maximal: true,
+                capture: false,
+            }],
+        );
+        short.stage = 1;
+        short.priority = 10;
+        let mut long = context_value("long", "key", ":", vec![run(Charset::Alpha, 1, None)]);
+        long.stage = 1;
+        let redactor = compile(vec![reveal, short, long]);
+        let text = "fold\u{200b}me key:abcdef";
+        let raw = scrub(&redactor, text);
+        assert_eq!(raw, "fold\u{200b}me key:***bcdef");
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+        assert_eq!(out, "*** key:***bcdef");
+    }
+
+    #[test]
+    fn folded_multistage_unchanged_input_borrows_original() {
+        let redactor = compile(vec![
+            staged_kv(
+                "token_kv",
+                &["token"],
+                0,
+                &[Anchor::Query, Anchor::Conninfo],
+                true,
+            ),
+            staged_kv(
+                "password_kv",
+                &["password"],
+                1,
+                &[Anchor::Query, Anchor::Conninfo],
+                true,
+            ),
+        ]);
+        let text = "status=200";
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+        assert!(matches!(out, Cow::Borrowed(value) if value == text));
+    }
+
+    #[test]
+    fn folded_multistage_astral_spans_stay_exact() {
+        let mut oauth = builtin_rule("oauth", "log:oauth_tokens");
+        oauth.stage = 0;
+        let redactor = compile(vec![
+            oauth,
+            staged_kv(
+                "password_kv",
+                &["password"],
+                1,
+                &[Anchor::Header, Anchor::Conninfo],
+                true,
+            ),
+        ]);
+        let text = "\u{1f510}access_token: tok123\npassword: pwd123";
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+        assert!(!out.contains("pwd123"), "{out:?}");
+        assert!(out.starts_with('\u{1f510}'));
+        let spans = redactor
+            .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+            .expect("resolved spans run");
+        let char_count = text.chars().count();
+        assert!(spans.windows(2).all(|pair| pair[0].start <= pair[1].start));
+        for span in &spans {
+            assert!(span.start < span.end, "empty span: {span:?}");
+            assert!(span.end <= char_count, "out of bounds: {span:?}");
+        }
+        assert_eq!(geometry(&spans), vec![(15, 31), (15, 38)]);
+    }
+
+    #[test]
+    fn window_splice_preserves_verbatim_frames_and_replacement_mapping() {
+        let map = OriginMap::identity(10).splice_windows(&[WindowEdit {
+            start: 3,
+            end: 7,
+            rep_len: 2,
+        }]);
+        assert_eq!(map.len, 8);
+        assert_eq!(
+            map.pieces
+                .iter()
+                .map(|piece| {
+                    (
+                        piece.cur_start,
+                        piece.cur_end,
+                        piece.orig_start,
+                        piece.orig_end,
+                        piece.verbatim,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![(0, 3, 0, 3, true), (3, 5, 3, 7, false), (5, 8, 7, 10, true),]
+        );
+        let mut cursor = 0usize;
+        assert_eq!(map.map_span_with_verbatim(&mut cursor, 0, 3), (0, 3, true));
+        assert_eq!(map.map_span_with_verbatim(&mut cursor, 3, 5), (3, 7, false));
+        assert_eq!(map.map_span_with_verbatim(&mut cursor, 5, 8), (7, 10, true));
+
+        let dropped = OriginMap::identity(6).splice_windows(&[
+            WindowEdit {
+                start: 0,
+                end: 2,
+                rep_len: 0,
+            },
+            WindowEdit {
+                start: 3,
+                end: 4,
+                rep_len: 0,
+            },
+            WindowEdit {
+                start: 5,
+                end: 6,
+                rep_len: 0,
+            },
+        ]);
+        assert_eq!(dropped.len, 2);
+        assert_eq!(
+            dropped
+                .pieces
+                .iter()
+                .map(|piece| (
+                    piece.cur_start,
+                    piece.cur_end,
+                    piece.orig_start,
+                    piece.orig_end,
+                    piece.verbatim,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 0, 0, 2, false),
+                (0, 1, 2, 3, true),
+                (1, 1, 3, 4, false),
+                (1, 2, 4, 5, true),
+                (2, 2, 5, 6, false),
+            ]
+        );
+        let mut cursor = 0usize;
+        assert_eq!(
+            dropped.map_span_with_verbatim(&mut cursor, 0, 1),
+            (2, 3, true)
+        );
+        assert_eq!(
+            dropped.map_span_with_verbatim(&mut cursor, 1, 2),
+            (4, 5, true)
+        );
+    }
+
+    #[test]
+    fn window_splice_empty_captures_adjacent_to_drops_stay_non_inverting() {
+        let map = OriginMap::identity(5).splice_windows(&[
+            WindowEdit {
+                start: 1,
+                end: 2,
+                rep_len: 0,
+            },
+            WindowEdit {
+                start: 2,
+                end: 2,
+                rep_len: 3,
+            },
+            WindowEdit {
+                start: 2,
+                end: 4,
+                rep_len: 0,
+            },
+        ]);
+        assert_eq!(map.len, 5);
+        let mut cur = 0usize;
+        let mut previous_orig = 0usize;
+        for piece in &map.pieces {
+            assert_eq!(piece.cur_start, cur);
+            assert!(piece.cur_end >= piece.cur_start);
+            assert!(piece.orig_start <= piece.orig_end);
+            assert!(piece.orig_start >= previous_orig);
+            if piece.verbatim {
+                assert_eq!(
+                    piece.cur_end - piece.cur_start,
+                    piece.orig_end - piece.orig_start
+                );
+            }
+            cur = piece.cur_end;
+            previous_orig = piece.orig_start;
+        }
+        assert_eq!(cur, map.len);
+        assert!(map.pieces.len() <= 2 * 5 + 1);
+        let mut cursor = OrigToCurCursor::new(&map);
+        let mut last = (0usize, 0usize, true);
+        for (start, end) in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)] {
+            let projected = cursor.project_span(start, end);
+            assert!(projected.0 <= projected.1, "{projected:?}");
+            assert!(projected.0 >= last.0);
+            last = projected;
+        }
+        let spliced = map.splice_windows(&[WindowEdit {
+            start: 2,
+            end: 2,
+            rep_len: 1,
+        }]);
+        assert_eq!(spliced.len, map.len + 1);
+        assert!(spliced.pieces.len() <= 2 * 5 + 1);
+    }
+
+    #[test]
+    fn window_splice_resplicing_inside_a_replacement_coalesces_but_keeps_disjoint_ranges_separate()
+    {
+        let first = OriginMap::identity(12).splice_windows(&[WindowEdit {
+            start: 2,
+            end: 8,
+            rep_len: 4,
+        }]);
+        let second = first.splice_windows(&[WindowEdit {
+            start: 3,
+            end: 4,
+            rep_len: 2,
+        }]);
+        assert_eq!(second.len, 11);
+        assert_eq!(
+            second
+                .pieces
+                .iter()
+                .map(|piece| (
+                    piece.cur_start,
+                    piece.cur_end,
+                    piece.orig_start,
+                    piece.orig_end,
+                    piece.verbatim,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 2, 0, 2, true),
+                (2, 7, 2, 8, false),
+                (7, 11, 8, 12, true),
+            ]
+        );
+        let adjacent = OriginMap::identity(6).splice_windows(&[
+            WindowEdit {
+                start: 2,
+                end: 4,
+                rep_len: 1,
+            },
+            WindowEdit {
+                start: 4,
+                end: 6,
+                rep_len: 1,
+            },
+        ]);
+        let non_verbatim: Vec<_> = adjacent
+            .pieces
+            .iter()
+            .filter(|piece| !piece.verbatim)
+            .map(|piece| {
+                (
+                    piece.orig_start,
+                    piece.orig_end,
+                    piece.cur_start,
+                    piece.cur_end,
+                )
+            })
+            .collect();
+        assert_eq!(non_verbatim, vec![(2, 4, 2, 3), (4, 6, 3, 4)]);
+    }
+
+    #[test]
+    fn origin_to_current_cursor_projects_dense_and_repeated_spans() {
+        let map = OriginMap::identity(20).splice_windows(&[WindowEdit {
+            start: 0,
+            end: 20,
+            rep_len: 10,
+        }]);
+        let mut cursor = OrigToCurCursor::new(&map);
+        for index in 0..20 {
+            assert_eq!(cursor.project_span(index, index + 1), (0, 10, false));
+            assert!(!cursor.has_verbatim_in(index, index + 1));
+        }
+
+        let map = OriginMap::identity(10).splice_windows(&[WindowEdit {
+            start: 2,
+            end: 4,
+            rep_len: 0,
+        }]);
+        let mut cursor = OrigToCurCursor::new(&map);
+        let first = cursor.project_span(4, 6);
+        assert_eq!(first, (2, 4, true));
+        cursor.idx = 0;
+        assert_eq!(cursor.project_span(4, 6), first);
+    }
+
+    #[test]
+    fn whole_span_projection_preserves_raw_coverage() {
+        fn check(redactor: &CompiledRedactor, text: &str, early: &str, later: &str) {
+            let raw = redactor.find_spans(text, true).expect("raw spans run");
+            let folded = redactor
+                .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+                .expect("folded spans run");
+            for span in raw {
+                for position in span.start..span.end {
+                    assert!(
+                        folded
+                            .iter()
+                            .any(|f| f.start <= position && position < f.end),
+                        "raw span {span:?} is uncovered at {position} in {text:?} \
+                         for {early:?} then {later:?}; folded spans: {folded:?}"
+                    );
+                }
+            }
+        }
+
+        fn visit(
+            redactor: &CompiledRedactor,
+            text: &mut String,
+            remaining: usize,
+            early: &str,
+            later: &str,
+        ) {
+            check(redactor, text, early, later);
+            if remaining == 0 {
+                return;
+            }
+            for scalar in ['a', 'b', '\u{200b}', '\n', '\t'] {
+                text.push(scalar);
+                visit(redactor, text, remaining - 1, early, later);
+                text.pop();
+            }
+        }
+
+        for (early, later) in [
+            ("aa", "bb"),
+            ("aab", "bb"),
+            ("aa", "abab"),
+            ("aba", "bab"),
+            ("aaaa", "aab"),
+            ("ab", "ba"),
+        ] {
+            let mut first = literals("early", &[early]);
+            first.stage = 0;
+            let mut second = literals("later", &[later]);
+            second.stage = 1;
+            let redactor = compile(vec![first, second]);
+            visit(&redactor, &mut String::new(), 5, early, later);
+        }
     }
 }

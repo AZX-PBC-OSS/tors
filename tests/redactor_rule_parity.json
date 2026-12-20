@@ -2667,6 +2667,105 @@
       ],
       "text": "{'payload': '{\"msg\": \"failed Authorization: CustomScheme token=\\\\\"raw-secret\\\\\"\", \"next\": \"safe\"}'}",
       "scrub": "{'payload': '{\"msg\": \"failed Authorization: ***\", \"next\": \"safe\"}'}"
+    },
+    {
+      "name": "folded-monotonic-multistage-oauth-then-kv",
+      "rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "access_token: tok123\npassword: pwd123",
+      "fold_mode": "ascii_printable",
+      "scrub": "access_token: ***\npassword: ***",
+      "scrub_folded": "access_token: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 14, "end": 30, "rule": "oauth", "label": "oauth"},
+        {"start": 14, "end": 37, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-multistage-kv-then-kv",
+      "rules": [
+        {"kind": "kv", "name": "token_kv", "keys": ["token"], "allow_spaces": true, "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "token: tok123\npassword: pwd123",
+      "fold_mode": "ascii_printable",
+      "scrub": "token: ***\npassword: ***",
+      "scrub_folded": "token: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 23, "rule": "token_kv", "label": "token_kv"},
+        {"start": 0, "end": 30, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-deletion-boundary-preserves-kv-frame",
+      "rules": [
+        {"kind": "prefix", "name": "tok", "prefixes": ["tok-"], "min_tail": 3, "max_tail": 3, "maximal": false, "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "tok-123\npassword: pwd123",
+      "fold_mode": "ascii_printable",
+      "scrub": "***\npassword: ***",
+      "scrub_folded": "***password: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 8, "rule": "tok", "label": "tok"},
+        {"start": 8, "end": 24, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-non-separator-overlap",
+      "rules": [
+        {"kind": "literals", "name": "bad", "literals": ["foo_pass"], "left_boundary": "none", "right_boundary": "none", "stage": 0},
+        {"kind": "kv", "name": "pw", "keys": ["password"], "key_match": "segment", "anchors": [], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "f\u200boo_password: pwd123",
+      "fold_mode": "minimal",
+      "scrub": "f\u200boo_password: ***",
+      "scrub_folded": "***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 9, "rule": "bad", "label": "bad"},
+        {"start": 0, "end": 21, "rule": "pw", "label": "pw"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-replacement-created-anchor-multistage",
+      "rules": [
+        {"kind": "prefix", "name": "wide", "prefixes": ["sk-"], "min_tail": 4, "replace": "***", "stage": 0},
+        {"kind": "prefix", "name": "plant", "prefixes": ["sk-"], "min_tail": 1, "replace": "password:", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "sk-a\tpwd:secret",
+      "fold_mode": "ascii_printable",
+      "scrub": "password:\t***",
+      "scrub_folded": "***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 8, "rule": "wide", "label": "wide"},
+        {"start": 0, "end": 15, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-replacement-created-anchor-multiround",
+      "max_rounds": 2,
+      "rules": [
+        {"kind": "prefix", "name": "wide", "prefixes": ["sk-"], "min_tail": 4, "replace": "***", "stage": 0},
+        {"kind": "prefix", "name": "plant", "prefixes": ["sk-"], "min_tail": 1, "replace": "password:", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 0}
+      ],
+      "text": "sk-a\tpwd:secret",
+      "fold_mode": "ascii_printable",
+      "scrub": "password:\t***",
+      "scrub_folded": "***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 8, "rule": "wide", "label": "wide"},
+        {"start": 0, "end": 15, "rule": "password_kv", "label": "password_kv"}
+      ]
     }
   ],
   "refusals": [
