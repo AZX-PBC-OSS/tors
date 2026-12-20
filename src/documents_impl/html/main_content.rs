@@ -222,6 +222,7 @@ impl ExcludedTags {
                 continue;
             }
             let mut lowered = [0u8; 64];
+            debug_assert!(len <= lowered.len());
             for (slot, byte) in lowered.iter_mut().zip(&remaining[..len]) {
                 *slot = byte.to_ascii_lowercase();
             }
@@ -588,16 +589,10 @@ impl FilterState {
                 self.pop_frames_to(outcome.depth);
             }
             self.debug_assert_mirror();
-            let keep_token = if html && &*tag.name == "br" {
-                // `</br>` is reprocessed as a `<br>` start tag; `matched_index`
-                // points at any implicitly closed `<p>`, not a `<br>` frame.
-                !dropped_before
-            } else {
-                match matched_state {
-                    Some(FrameState::Kept) => true,
-                    Some(FrameState::Dropped | FrameState::Tombstone) => false,
-                    None => !dropped_before,
-                }
+            let keep_token = match matched_state {
+                Some(FrameState::Kept) => true,
+                Some(FrameState::Dropped | FrameState::Tombstone) => false,
+                None => !dropped_before,
             };
             if keep_token {
                 self.serialize_end_tag(&tag.name);

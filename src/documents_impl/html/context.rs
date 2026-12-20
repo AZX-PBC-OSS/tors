@@ -376,6 +376,9 @@ const LIST_ITEM_SCOPE_BARRIERS: &[&str] = &[
     "ol", "ul",
 ];
 
+/// HTML5's table-scope barriers.
+const TABLE_SCOPE_BARRIERS: &[&str] = &["html", "table", "template"];
+
 fn is_heading(name: &str) -> bool {
     matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
@@ -589,6 +592,11 @@ impl ImplicitCloseStack {
             .any(|barrier| barrier > index)
     }
 
+    fn has_html_barrier_after(&mut self, index: usize, boundaries: &[&str]) -> bool {
+        self.matching_any_frame_index(boundaries, true)
+            .is_some_and(|barrier| barrier > index)
+    }
+
     /// Pop through the nearest matching element that occurs before any of
     /// `boundaries`, using the lazy name index instead of rescanning the whole
     /// open-element stack for every block start or end tag.
@@ -600,6 +608,23 @@ impl ImplicitCloseStack {
         let found = self
             .matching_any_frame_index(matches_open, true)
             .filter(|index| !self.has_scope_barrier_after(*index, boundaries));
+        if let Some(index) = found {
+            self.pop_through_index(index);
+        }
+        found
+    }
+
+    /// Pop through the nearest matching HTML element that occurs before any
+    /// HTML-namespace barrier in `boundaries` (HTML5's table scope ignores
+    /// foreign scope tags).
+    fn close_nearest_before_html(
+        &mut self,
+        matches_open: &[&str],
+        boundaries: &[&str],
+    ) -> Option<usize> {
+        let found = self
+            .matching_any_frame_index(matches_open, true)
+            .filter(|index| !self.has_html_barrier_after(*index, boundaries));
         if let Some(index) = found {
             self.pop_through_index(index);
         }
@@ -718,14 +743,26 @@ impl ImplicitCloseStack {
                 self.pop_current_if(|open| open == "option");
                 self.pop_current_if(|open| open == "optgroup");
             }
+            "caption" | "colgroup" | "thead" | "tbody" | "tfoot" => {
+                self.close_nearest_before_html(&["caption", "colgroup"], TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(TABLE_SECTION_TAGS, TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(&["tr"], TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(&["td", "th"], TABLE_SCOPE_BARRIERS);
+            }
+            "col" => {
+                self.close_nearest_before_html(&["caption"], TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(TABLE_SECTION_TAGS, TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(&["tr"], TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(&["td", "th"], TABLE_SCOPE_BARRIERS);
+            }
             "tr" => {
-                self.close_nearest_before(&["tr"], &["table", "template"]);
+                self.close_nearest_before_html(&["caption", "colgroup"], TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(&["tr"], TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(&["td", "th"], TABLE_SCOPE_BARRIERS);
             }
             "td" | "th" => {
-                self.close_nearest_before(&["td", "th"], &["tr", "table", "template"]);
-            }
-            "thead" | "tbody" | "tfoot" => {
-                self.close_nearest_before(TABLE_SECTION_TAGS, &["table", "template"]);
+                self.close_nearest_before_html(&["caption", "colgroup"], TABLE_SCOPE_BARRIERS);
+                self.close_nearest_before_html(&["td", "th"], &["tr", "html", "table", "template"]);
             }
             _ if is_heading(name) => self.pop_current_if(is_heading),
             _ => {}
@@ -797,12 +834,11 @@ impl ImplicitCloseStack {
     /// special furthest block while leaving that block open.
     pub(super) fn end(&mut self, name: &LocalName, html_namespace: bool) -> EndTagOutcome {
         if html_namespace && name == "br" {
-            // An end br tag is reprocessed as a start tag, which first closes
-            // an open paragraph in button scope.
-            let matched_index = self.close_nearest_before(&["p"], BUTTON_SCOPE_BARRIERS);
+            // HTML5 in-body rules reprocess `</br>` as a `<br>` start tag,
+            // which inserts a void break element without closing an open `<p>`.
             return EndTagOutcome {
                 depth: self.frames.len(),
-                matched_index,
+                matched_index: None,
                 removed_index: None,
             };
         }
@@ -874,6 +910,49 @@ impl ImplicitCloseStack {
             }
             let matched_index = current
                 .filter(|&index| self.frames[index].html && &*self.frames[index].name == name);
+            if let Some(index) = matched_index {
+                self.pop_through_index(index);
+            }
+            return EndTagOutcome {
+                depth: self.frames.len(),
+                matched_index,
+                removed_index: None,
+            };
+        }
+        if html_namespace && name == "template" {
+            let matched_index = if self.open_template_count > 0 {
+                let found = self.matching_frame_index(name, true);
+                if let Some(index) = found {
+                    self.pop_through_index(index);
+                }
+                found
+            } else {
+                None
+            };
+            return EndTagOutcome {
+                depth: self.frames.len(),
+                matched_index,
+                removed_index: None,
+            };
+        }
+        if html_namespace
+            && matches!(
+                &**name,
+                "table" | "caption" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th"
+            )
+        {
+            let matched_index =
+                self.close_nearest_before_html(&[name.as_ref()], TABLE_SCOPE_BARRIERS);
+            return EndTagOutcome {
+                depth: self.frames.len(),
+                matched_index,
+                removed_index: None,
+            };
+        }
+        if html_namespace && name == "colgroup" {
+            let matched_index = self.active_indices.last().copied().filter(|&index| {
+                self.frames[index].html && &*self.frames[index].name == "colgroup"
+            });
             if let Some(index) = matched_index {
                 self.pop_through_index(index);
             }
@@ -1028,7 +1107,22 @@ fn is_special_frame(frame: &ImplicitCloseFrame) -> bool {
 fn is_html_scope_end_tag(name: &str) -> bool {
     !is_generic_html_end_tag(name)
         && !is_adoption_agency_end_tag(name)
-        && !matches!(name, "p" | "button" | "li" | "br")
+        && !matches!(
+            name,
+            "p" | "button"
+                | "li"
+                | "br"
+                | "table"
+                | "template"
+                | "caption"
+                | "colgroup"
+                | "tbody"
+                | "thead"
+                | "tfoot"
+                | "tr"
+                | "td"
+                | "th"
+        )
 }
 
 /// Whether an end tag uses the generic in-body algorithm rather than one of
@@ -1096,6 +1190,15 @@ fn is_generic_html_end_tag(name: &str) -> bool {
             | "body"
             | "html"
             | "table"
+            | "template"
+            | "caption"
+            | "colgroup"
+            | "tbody"
+            | "thead"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
             | "frameset"
     )
 }
@@ -1489,7 +1592,20 @@ impl HtmlContextStack {
             return;
         }
         if &**name == "br" {
-            self.close_p_in_button_scope();
+            return;
+        }
+        if &**name == "table" {
+            if let Some(idx) = self.last_html_in_foreign(name)
+                && !self.template_indices.last().is_some_and(|&t| t > idx)
+            {
+                self.pop_to(idx);
+            }
+            return;
+        }
+        if matches!(
+            &**name,
+            "caption" | "colgroup" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th"
+        ) {
             return;
         }
         if matches!(&**name, "p" | "button") {

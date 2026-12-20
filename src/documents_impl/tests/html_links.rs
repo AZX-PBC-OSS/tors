@@ -222,12 +222,12 @@ fn nested_button_starts_close_the_previous_buttons_descendant_anchor() {
 }
 
 #[test]
-fn end_br_tags_close_an_open_paragraph_and_its_descendant_anchor() {
+fn end_br_tags_leave_an_open_paragraph_and_its_descendant_anchor_open() {
     let result = extract("<p><a href=\"/x\">one</br>two</a>");
 
     assert_eq!(result.links.len(), 1);
     assert_eq!(result.links[0].href, "/x");
-    assert_eq!(result.links[0].text, "one");
+    assert_eq!(result.links[0].text, "onetwo");
 }
 
 #[test]
@@ -685,6 +685,15 @@ fn table_end_tags_keep_their_specific_scope_rule_in_foreign_content() {
             .collect::<Vec<_>>(),
         vec!["/y"]
     );
+}
+
+#[test]
+fn table_end_tag_closes_omitted_cell_and_row_barriers_for_enclosing_anchor() {
+    let result = extract("<a href=\"/outer\">one<table><tr><td>two</a>three</table>four</a>five");
+
+    assert_eq!(result.links.len(), 1);
+    assert_eq!(result.links[0].href, "/outer");
+    assert_eq!(result.links[0].text, "onetwothreefour");
 }
 
 #[test]

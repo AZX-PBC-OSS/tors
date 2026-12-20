@@ -897,6 +897,7 @@ fn preflight_pins_the_depth_ceiling_and_flat_omitted_end_tags() {
         "<p>one".repeat(400),
         format!("<ul>{}</ul>", "<li>item".repeat(400)),
         format!("<table>{}</table>", "<tr><td>cell".repeat(400)),
+        "<table><tr><td>x</table>".repeat(300),
         format!("<select>{}</select>", "<option>value".repeat(400)),
     ] {
         assert!(
@@ -1371,7 +1372,7 @@ fn exclude_filter_refuses_synthesized_end_p_and_end_br_floods() {
             .expect_err("synthesized end-tag flood with exclude_tags must fail before DOM build");
         let msg = err.to_string();
         assert!(
-            msg.contains("exclude filter refused") || msg.contains("preflight refused"),
+            msg.contains("exclude filter refused"),
             "exclude_tags path missed synthesized {tag} flood before legible: {msg}"
         );
 
@@ -1635,38 +1636,294 @@ fn excluded_end_br_does_not_emit_into_the_filtered_document() {
         "an end br inside an excluded subtree changed the kept document"
     );
 
-    // Without a button-scope barrier the end br closes the open kept paragraph
-    // and its dropped descendant frame; the suppressed tag must still stay out
-    // of the serialized document compared with an equivalent closed paragraph.
+    // HTML5 reprocesses `</br>` as a void `<br>` start tag without closing
+    // the open `<p>` or its excluded descendant, so the tail after `</br>`
+    // stays dropped just like a literal `<br>` while trailing siblings remain.
     let inline = |span: &str| {
         format!(
             "<html><body><article>\
-             <p>lead paragraph with enough readable prose for article selection.</p>\
+             <div>lead paragraph with enough readable prose for article selection.</div>\
              <p>KEPT_TEXT<span>{span}</span>AFTER_SPAN</p>\
-             <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+             <div>AFTER_PARAGRAPH retained trailing paragraph with enough readable prose for article selection.</div>\
              </article></body></html>"
         )
     };
-    let control = extract_with(
-        &["span", "aside"],
-        true,
-        &inline("DROP_IN_SPAN<aside></aside>LEAK_AFTER_SPAN"),
-    )
-    .unwrap()
-    .markdown;
-    let inline_br = extract_with(
-        &["span", "aside"],
-        true,
-        &inline("DROP_IN_SPAN</br>LEAK_AFTER_SPAN"),
-    )
-    .unwrap()
-    .markdown;
+    let span_control = extract_with(&["span"], true, &inline("DROP_IN_SPAN<br>LEAK_AFTER_SPAN"))
+        .unwrap()
+        .markdown;
+    let span_end_br = extract_with(&["span"], true, &inline("DROP_IN_SPAN</br>LEAK_AFTER_SPAN"))
+        .unwrap()
+        .markdown;
     assert!(
-        !inline_br.contains("DROP_IN_SPAN"),
-        "excluded span text before the end br leaked:\n{inline_br}"
+        !span_end_br.contains("DROP_IN_SPAN") && !span_end_br.contains("LEAK_AFTER_SPAN"),
+        "excluded span tail after end br leaked:\n{span_end_br}"
+    );
+    assert!(
+        span_end_br.contains("KEPT_TEXT") && span_end_br.contains("AFTER_SPAN"),
+        "kept text around excluded span disappeared:\n{span_end_br}"
     );
     assert_eq!(
-        control, inline_br,
-        "an end br inside a dropped paragraph subtree leaked into the kept document"
+        span_control, span_end_br,
+        "an end br inside an excluded span diverged from a literal <br>"
     );
+
+    let p_control = extract_with(&["p"], true, &inline("DROP_IN_SPAN<br>LEAK_AFTER_SPAN"))
+        .unwrap()
+        .markdown;
+    let p_end_br = extract_with(&["p"], true, &inline("DROP_IN_SPAN</br>LEAK_AFTER_SPAN"))
+        .unwrap()
+        .markdown;
+    assert!(
+        !p_end_br.contains("DROP_IN_SPAN")
+            && !p_end_br.contains("LEAK_AFTER_SPAN")
+            && !p_end_br.contains("AFTER_SPAN"),
+        "excluded paragraph tail after end br leaked:\n{p_end_br}"
+    );
+    assert!(
+        p_end_br.contains("AFTER_PARAGRAPH"),
+        "trailing content after excluded paragraph disappeared:\n{p_end_br}"
+    );
+    assert_eq!(
+        p_control, p_end_br,
+        "an end br inside an excluded paragraph diverged from a literal <br>"
+    );
+}
+
+#[test]
+fn preflight_charges_end_br_inside_paragraph_as_two_elements() {
+    let exact = "<p>x</br></p>".repeat(MAX_MAIN_CONTENT_ELEMENTS / 2);
+    assert!(
+        preflight_html(&exact).is_ok(),
+        "exact element ceiling for <p>x</br></p> (2 real DOM elements each) must pass preflight"
+    );
+
+    let over = format!("{exact}<p>x</br></p>");
+    let err = preflight_html(&over)
+        .expect_err("one <p>x</br></p> past the element ceiling must fail preflight");
+    assert!(
+        err.to_string().contains("element ceiling exceeded"),
+        "unexpected preflight error: {err}"
+    );
+}
+
+#[test]
+fn exclude_filter_closes_table_and_template_elements_with_omitted_inner_ends() {
+    let article = |middle: &str| {
+        format!(
+            "<html><body><article>\
+             <p>Lead paragraph with enough readable prose for article selection and context.</p>\
+             {middle}\
+             <p>TRAILING_MARKER paragraph with enough readable prose for article selection and context.</p>\
+             </article></body></html>"
+        )
+    };
+
+    // `</table>` closes omitted `</td>` and `</tr>` for both excluded `table` and `td`.
+    let omitted_table = article("<table><tr><td>CELL_MARK</table>");
+    for tag in ["table", "td"] {
+        let md = extract_with(&[tag], true, &omitted_table).unwrap().markdown;
+        assert!(
+            !md.contains("CELL_MARK"),
+            "excluded {tag} leaked cell text:\n{md}"
+        );
+        assert!(
+            md.contains("TRAILING_MARKER"),
+            "excluded {tag} with omitted cell/row closes truncated trailing content:\n{md}"
+        );
+    }
+
+    // `</template>` closes open special descendants without a scope barrier.
+    let template_page = article("<template><tr><td>TEMPLATE_BODY</template>");
+    let template_md = extract_with(&["template"], true, &template_page)
+        .unwrap()
+        .markdown;
+    assert!(
+        !template_md.contains("TEMPLATE_BODY"),
+        "excluded template body leaked:\n{template_md}"
+    );
+    assert!(
+        template_md.contains("TRAILING_MARKER"),
+        "excluded template truncated trailing content:\n{template_md}"
+    );
+
+    // Explicit `</caption>` closes open descendants, and omitted `</caption>`
+    // is closed implicitly by the following `<tr>`.
+    for (label, table) in [
+        (
+            "explicit caption end with nested div",
+            "<table><caption><div>CAPTION_BODY</caption><tr><th>Header</th><td>CELL_MARK</td></tr></table>",
+        ),
+        (
+            "omitted caption end before tr",
+            "<table><caption>CAPTION_BODY<tr><th>Header</th><td>CELL_MARK</td></tr></table>",
+        ),
+    ] {
+        let md = extract_with(&["caption"], true, &article(table))
+            .unwrap()
+            .markdown;
+        assert!(
+            !md.contains("CAPTION_BODY"),
+            "{label}: excluded caption leaked:\n{md}"
+        );
+        assert!(
+            md.contains("CELL_MARK"),
+            "{label}: table cell after excluded caption disappeared:\n{md}"
+        );
+        assert!(
+            md.contains("TRAILING_MARKER"),
+            "{label}: trailing content after excluded caption disappeared:\n{md}"
+        );
+    }
+
+    // Table rows, sections, and colgroups with omitted inner closes release
+    // their excluded frames cleanly and preserve trailing content.
+    for (label, tag, table, dropped, kept) in [
+        (
+            "tr with omitted td",
+            "tr",
+            "<table><tr><td>DROP_TR</table>",
+            "DROP_TR",
+            None,
+        ),
+        (
+            "tr explicit end with omitted td",
+            "tr",
+            "<table><tr><td>DROP_TR</tr></table>",
+            "DROP_TR",
+            None,
+        ),
+        (
+            "thead with omitted th/tr",
+            "thead",
+            "<table><thead><tr><th>DROP_THEAD<tbody><tr><th>Col</th><td>KEEP_BODY</td></tr></tbody></table>",
+            "DROP_THEAD",
+            Some("KEEP_BODY"),
+        ),
+        (
+            "thead explicit end with omitted th/tr",
+            "thead",
+            "<table><thead><tr><th>DROP_THEAD</thead><tbody><tr><th>Col</th><td>KEEP_BODY</td></tr></tbody></table>",
+            "DROP_THEAD",
+            Some("KEEP_BODY"),
+        ),
+        (
+            "tbody with omitted td/tr",
+            "tbody",
+            "<table><tbody><tr><td>DROP_TBODY<tfoot><tr><th>Foot</th><td>KEEP_FOOT</td></tr></tfoot></table>",
+            "DROP_TBODY",
+            Some("KEEP_FOOT"),
+        ),
+        (
+            "tbody explicit end with omitted td/tr",
+            "tbody",
+            "<table><tbody><tr><td>DROP_TBODY</tbody><tfoot><tr><th>Foot</th><td>KEEP_FOOT</td></tr></tfoot></table>",
+            "DROP_TBODY",
+            Some("KEEP_FOOT"),
+        ),
+        (
+            "tfoot with omitted td/tr",
+            "tfoot",
+            "<table><tfoot><tr><td>DROP_TFOOT</table>",
+            "DROP_TFOOT",
+            None,
+        ),
+        (
+            "tfoot explicit end with omitted td/tr",
+            "tfoot",
+            "<table><tfoot><tr><td>DROP_TFOOT</tfoot></table>",
+            "DROP_TFOOT",
+            None,
+        ),
+        (
+            "colgroup explicit end",
+            "colgroup",
+            "<table><colgroup><col></colgroup><tr><th>Col</th><td>KEEP_COLGROUP_CELL</td></tr></table>",
+            "NEVER_PRESENT",
+            Some("KEEP_COLGROUP_CELL"),
+        ),
+        (
+            "colgroup omitted end before tr",
+            "colgroup",
+            "<table><colgroup><col><tr><th>Col</th><td>KEEP_COLGROUP_CELL</td></tr></table>",
+            "NEVER_PRESENT",
+            Some("KEEP_COLGROUP_CELL"),
+        ),
+    ] {
+        let md = extract_with(&[tag], true, &article(table))
+            .unwrap()
+            .markdown;
+        assert!(
+            !md.contains(dropped),
+            "{label}: excluded {tag} leaked:\n{md}"
+        );
+        if let Some(expected_cell) = kept {
+            assert!(
+                md.contains(expected_cell),
+                "{label}: kept sibling cell after excluded {tag} disappeared:\n{md}"
+            );
+        }
+        assert!(
+            md.contains("TRAILING_MARKER"),
+            "{label}: trailing content after excluded {tag} disappeared:\n{md}"
+        );
+    }
+}
+
+#[test]
+fn exclude_filter_respects_table_and_template_scope_barriers() {
+    let article = |middle: &str| {
+        format!(
+            "<html><body><article>\
+             <p>Lead paragraph with enough readable prose for article selection and context.</p>\
+             {middle}\
+             <p>TRAILING_MARKER paragraph with enough readable prose for article selection and context.</p>\
+             </article></body></html>"
+        )
+    };
+
+    // `</td>` inside a nested table must not close an outer excluded `<td>`.
+    let nested_table_td = article(
+        "<table><tr><td>DROP_OUTER<table></td>STILL_OUTER</table>DROP_AFTER_INNER</td>\
+         <th>KEEP_HEADER_CELL</th></tr></table>",
+    );
+    let md = extract_with(&["td"], true, &nested_table_td)
+        .unwrap()
+        .markdown;
+    assert!(
+        !md.contains("DROP_OUTER")
+            && !md.contains("STILL_OUTER")
+            && !md.contains("DROP_AFTER_INNER"),
+        "nested-table </td> closed outer excluded <td>:\n{md}"
+    );
+    assert!(md.contains("KEEP_HEADER_CELL"), "{md}");
+    assert!(md.contains("TRAILING_MARKER"), "{md}");
+
+    // `</td>` inside `<template>` must not close an outer excluded `<td>`.
+    let template_td = article(
+        "<table><tr><td>DROP_OUTER<template></td>STILL_OUTER</template>DROP_AFTER_TEMPLATE</td>\
+         <th>KEEP_HEADER_CELL</th></tr></table>",
+    );
+    let md = extract_with(&["td"], true, &template_td).unwrap().markdown;
+    assert!(
+        !md.contains("DROP_OUTER")
+            && !md.contains("STILL_OUTER")
+            && !md.contains("DROP_AFTER_TEMPLATE"),
+        "template </td> closed outer excluded <td>:\n{md}"
+    );
+    assert!(md.contains("KEEP_HEADER_CELL"), "{md}");
+    assert!(md.contains("TRAILING_MARKER"), "{md}");
+
+    // Inner `</table>` closes only the nested table and keeps outer excluded
+    // `<table>` text dropped until the outer `</table>`.
+    let nested_table = article(
+        "<table><tr><td>DROP_OUTER<table><tr><td>DROP_INNER</table>STILL_OUTER</td></tr></table>",
+    );
+    let md = extract_with(&["table"], true, &nested_table)
+        .unwrap()
+        .markdown;
+    assert!(
+        !md.contains("DROP_OUTER") && !md.contains("DROP_INNER") && !md.contains("STILL_OUTER"),
+        "inner </table> prematurely closed outer excluded <table>:\n{md}"
+    );
+    assert!(md.contains("TRAILING_MARKER"), "{md}");
 }

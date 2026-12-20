@@ -672,14 +672,15 @@ fn html_title_end_tags_respect_html_template_barriers_and_foreign_names() {
         title_of("<svg><foreignObject><div><svg><rect></div><title>Real</title>"),
         Some("Real".to_string())
     );
-    // A `</br>` end tag closes an open `<p>` inside an integration point so
-    // the enclosing `</foreignObject>` still matches as foreign.
+    // A `</br>` end tag is reprocessed as a void `<br>` start tag and leaves
+    // `<p>` open; the open `<p>` blocks `</foreignObject>`, so `<title>Foreign</title>`
+    // parses in the HTML namespace as the document's first title.
     assert_eq!(
         title_of(
             "<svg><foreignObject><p>x</br></foreignObject>\
              <title>Foreign</title></svg><title>Real</title>"
         ),
-        Some("Real".to_string())
+        Some("Foreign".to_string())
     );
 }
 
