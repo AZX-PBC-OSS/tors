@@ -676,6 +676,43 @@ first: the scrub splices the original, the predicate only answers whether any
 rule fires. Both take the same seven fold modes and `foldFullstop` as
 `foldWithOffsets`.
 
+`scrubFolded` is monotonic over `scrub` across every stage and round, not only
+within one stage: when an earlier folded edit consumes a later rule's anchor,
+boundary, or replacement-created trigger (including a `\n` or `\t` separator
+removed by a control-dropping fold), the raw lane's obligation is projected
+fail closed over the surviving window and the overlap collapses to the
+replacement. The collapsed output keeps only frames the earlier stage left
+verbatim, so it can be more compact than `scrub`'s staged output. Because
+`"ascii_printable"` (the default) and the renderless modes delete `\n` and
+`\t`, use `"nfkc_default_ignorable"` when multiline boundaries must stay
+intact.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const staged = CompiledRedactor.fromRules([
+  Rule.builtin("oauth", "log:oauth_tokens", { stage: 0 }),
+  Rule.kv("password_kv", ["password"], {
+    anchors: ["header", "conninfo"],
+    allowSpaces: true,
+    stage: 1,
+  }),
+]);
+try {
+  const text = "access_token: tok123\npassword: pwd123";
+  staged.scrub(text); // "access_token: ***\npassword: ***"
+  staged.scrubFolded(text); // "access_token: ***" (default "ascii_printable")
+  staged.scrubFolded(text, "nfkc_default_ignorable");
+  // "access_token: ***\npassword: ***"
+  staged.findSpansFolded(text);
+  // [{ rule: "oauth", label: "oauth", start: 14, end: 30 },
+  //  { rule: "password_kv", label: "password_kv", start: 14, end: 37 }]
+} finally {
+  staged.free();
+}
+```
+
 `Rule.literals` compiles a runtime set of literal strings into one automaton,
 so a set of known secrets or hostnames is one rule rather than one rule per
 spelling. Each entry must be non-empty, the set is charged against the 64 KiB
@@ -878,11 +915,15 @@ try {
 
 `findSpansFolded(text, options?)` returns the spans a folded scan replaces in
 the caller's UTF-16 coordinates. `options.mode` defaults to
-`"ascii_printable"`; with `options.resolveOverlaps` true (the default),
-overlap resolution is per stage across the staged splice (so cross-stage spans
-can overlap in input coordinates), while `false` runs an input-only, no-splice
-diagnostic scan over the raw and folded lanes separately (not necessarily a
-superset of resolved mode).
+`"ascii_printable"` (which drops `\n` and `\t`; prefer
+`"nfkc_default_ignorable"` when multiline boundaries must stay intact); with
+`options.resolveOverlaps` true (the default), overlap resolution is per stage
+across the staged splice and the report includes fail-closed obligations
+projected from an earlier stage's raw lane when its anchor was consumed (so
+cross-stage spans can overlap in input coordinates), while `false` runs an
+input-only, no-splice diagnostic scan over the raw and folded lanes separately
+and does not add those projected obligations (not necessarily a superset of
+resolved mode).
 
 Within a stage, overlapping candidates are grouped by their provisional match
 union and ranked by highest `priority`, longest original span, earliest start,

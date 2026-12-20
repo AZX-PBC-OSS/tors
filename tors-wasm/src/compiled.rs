@@ -868,9 +868,14 @@ impl Redactor {
     /// `mode`, `fold_fullstop` and `max_chars` mean what they mean in
     /// [`Self::scrub_folded`]; `resolve_overlaps` selects between the resolved
     /// spans and every lane's surviving candidates. Resolved spans follow the
-    /// same fail-closed overlap rules as [`Self::find_spans_json`]. A limit
-    /// overflow always refuses, whatever the compiled policy: a report can
-    /// never be fabricated from a text the engine did not scan.
+    /// same fail-closed overlap rules as [`Self::find_spans_json`] across every
+    /// stage and round, including fail-closed obligations projected from an
+    /// earlier stage's raw lane when its anchor was consumed. With
+    /// `resolve_overlaps == false` the scan is input-only and does not add
+    /// those projected obligations, so it is not necessarily a superset of the
+    /// resolved report. A limit overflow always refuses, whatever the compiled
+    /// policy: a report can never be fabricated from a text the engine did not
+    /// scan.
     pub fn find_spans_folded_json(
         &self,
         text: &str,
@@ -903,11 +908,19 @@ impl Redactor {
 
     /// Fold the text under `mode`, redact what the folded text reveals, and
     /// splice the ORIGINAL text, so the fold can only reveal a secret, never
-    /// rewrite unrelated bytes or hide one: detection also scans the raw text,
-    /// so anything `scrub` redacts this redacts too.
+    /// rewrite unrelated bytes or hide one: detection also scans the raw text
+    /// across every stage and round, so anything `scrub` redacts this redacts
+    /// too. When an earlier folded edit consumes a later rule's anchor,
+    /// boundary, or replacement-created trigger (including a control-dropped
+    /// separator), the raw lane's obligation is projected fail closed over the
+    /// surviving window; the collapsed output keeps only frames the earlier
+    /// stage left verbatim, so it can be more compact than `scrub`'s staged
+    /// output. Prefer `mode = Some("nfkc_default_ignorable")` when multiline
+    /// boundaries must stay intact.
     ///
-    /// `mode` is one of the seven fold modes; absent means `"ascii_printable"`.
-    /// `fold_fullstop` turns `U+3002` into `.` and defaults per mode (`true` for
+    /// `mode` is one of the seven fold modes; absent means `"ascii_printable"`,
+    /// which drops `\t`, `\n`, and `\r` along with other non-printable
+    /// scalars. `fold_fullstop` turns `U+3002` into `.` and defaults per mode (`true` for
     /// the NFKC modes, `false` for the table modes); an explicit `true` with a
     /// table mode is refused. `max_chars` caps the folded output: a valid cap
     /// exceeded is `char_limit_exceeded`. `mask` marks the scalar positions of

@@ -4012,3 +4012,598 @@ fn folded_anchor_reconciliation_preserves_monotonic_redaction() {
         );
     }
 }
+
+// --- multi-stage folded monotonicity --------------------------------------
+
+/// Assert one folded scrub masks every named secret, lands on its exact
+/// expected bytes, fires the predicate, and is its own one-call fixed point.
+fn assert_folded_masks(
+    redactor: &Redactor,
+    text: &str,
+    mode: Option<&str>,
+    expected: &str,
+    secrets: &[&str],
+) {
+    let out = redactor
+        .scrub_folded(text, mode, None, None, &[])
+        .unwrap_or_else(|error| {
+            panic!(
+                "the folded scrub failed on {text:?} in {mode:?}: {}",
+                error.to_json()
+            )
+        });
+    assert_eq!(out, expected, "{text:?} in {mode:?}");
+    for secret in secrets {
+        assert!(
+            !out.contains(secret),
+            "{secret:?} leaked on {text:?} in {mode:?}: {out:?}"
+        );
+    }
+    assert_eq!(
+        redactor
+            .scrub_folded(&out, mode, None, None, &[])
+            .expect("the fixed-point scan runs"),
+        out,
+        "{text:?} in {mode:?} is not a one-call fixed point"
+    );
+    assert!(
+        redactor
+            .contains_folded(text, mode, None, None, &[])
+            .expect("the fire predicate runs"),
+        "{text:?} in {mode:?} did not fire"
+    );
+}
+
+fn oauth_password_kv_spec() -> Value {
+    json!({"rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"],
+         "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+    ]})
+}
+
+fn kv_then_kv_spec() -> Value {
+    json!({"rules": [
+        {"kind": "kv", "name": "token_kv", "keys": ["token"],
+         "anchors": ["query", "conninfo"], "allow_spaces": true, "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"],
+         "anchors": ["query", "conninfo"], "allow_spaces": true, "stage": 1}
+    ]})
+}
+
+#[test]
+fn folded_multistage_redacts_later_stage_secrets_across_fold_modes() {
+    let case1 = compiled(oauth_password_kv_spec());
+    let case1_text = "access_token: tok123\npassword: pwd123";
+    for text in [
+        case1_text,
+        "access_token: tok123\r\npassword: pwd123",
+        "access_token: tok123\tpassword: pwd123",
+        "access_token: tok123\npassword = pwd123",
+    ] {
+        for mode in [
+            None,
+            Some("nfkc_renderless"),
+            Some("renderless"),
+            Some("ascii_printable"),
+        ] {
+            assert_folded_masks(
+                &case1,
+                text,
+                mode,
+                "access_token: ***",
+                &["tok123", "pwd123"],
+            );
+        }
+        let preserved = case1
+            .scrub_folded(text, Some("nfkc_default_ignorable"), None, None, &[])
+            .expect("the preserving scan runs");
+        assert_eq!(
+            preserved,
+            case1.scrub(text).expect("the raw scan runs"),
+            "{text:?}"
+        );
+    }
+    for mode in [
+        "nfkc_invisible",
+        "nfkc_default_ignorable",
+        "nfkc_renderless",
+        "renderless",
+        "default_ignorable",
+        "minimal",
+        "ascii_printable",
+    ] {
+        let out = case1
+            .scrub_folded(case1_text, Some(mode), None, None, &[])
+            .expect("the full-mode sweep runs");
+        assert!(
+            !out.contains("tok123") && !out.contains("pwd123"),
+            "{mode}: {out:?}"
+        );
+        assert_eq!(
+            case1
+                .scrub_folded(&out, Some(mode), None, None, &[])
+                .expect("the rescan runs"),
+            out,
+            "{mode} is not a fixed point"
+        );
+    }
+    let resolved = spans(&parse_json(
+        &case1
+            .find_spans_folded_json(case1_text, None, None, None, true, &[])
+            .expect("the resolved folded spans run"),
+    ));
+    assert_eq!(
+        resolved,
+        vec![
+            (14, 30, "oauth".to_owned()),
+            (14, 37, "password_kv".to_owned())
+        ]
+    );
+    let unresolved = spans(&parse_json(
+        &case1
+            .find_spans_folded_json(case1_text, None, None, None, false, &[])
+            .expect("the unresolved folded spans run"),
+    ));
+    assert_eq!(
+        unresolved,
+        vec![
+            (14, 30, "oauth".to_owned()),
+            (14, 20, "oauth".to_owned()),
+            (21, 37, "password_kv".to_owned())
+        ]
+    );
+    assert_eq!(
+        parse_json(
+            &case1
+                .matched_labels_folded_json(case1_text, None, None, None, &[])
+                .expect("the folded labels run")
+        ),
+        json!(["oauth", "password_kv"])
+    );
+
+    for preset in [
+        "log:auth_headers",
+        "log:auth_headers_extended",
+        "log:auth_headers_strict",
+    ] {
+        let auth = compiled(json!({"rules": [
+            {"kind": "builtin", "name": "auth", "builtin": preset, "stage": 0},
+            {"kind": "kv", "name": "password_kv", "keys": ["password"],
+             "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+        ]}));
+        for text in [
+            "Authorization: Bearer tok123\npassword: pwd123",
+            "Authorization: Bearer tok123\npassword: key=pwd123",
+        ] {
+            for mode in [None, Some("nfkc_renderless")] {
+                assert_folded_masks(&auth, text, mode, "Authorization: Bearer ***", &["pwd123"]);
+            }
+        }
+    }
+
+    let kv = compiled(kv_then_kv_spec());
+    for text in [
+        "token: tok123\npassword: pwd123",
+        "token: tok123\npassword = pwd123",
+    ] {
+        for mode in [None, Some("renderless")] {
+            assert_folded_masks(&kv, text, mode, "token: ***", &["tok123", "pwd123"]);
+        }
+    }
+
+    let context = compiled(json!({"rules": [
+        {"kind": "kv", "name": "token_kv", "keys": ["token"],
+         "anchors": ["query", "conninfo"], "allow_spaces": true, "stage": 0},
+        {"kind": "context", "name": "secret_ctx", "phrases": ["secret"],
+         "value_segments": [{"kind": "run", "charset": "token", "min": 1}], "stage": 1}
+    ]}));
+    for mode in [None, Some("renderless")] {
+        assert_folded_masks(
+            &context,
+            "token: tok123\nsecret val999",
+            mode,
+            "token: ***",
+            &["val999"],
+        );
+    }
+
+    let prefixes = compiled(json!({"rules": [
+        {"kind": "prefix", "name": "tok", "prefixes": ["tok-"], "min_tail": 3,
+         "max_tail": 6, "stage": 0},
+        {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 8, "stage": 1}
+    ]}));
+    assert_folded_masks(
+        &prefixes,
+        "tok-123\nsk-secret9999",
+        None,
+        "***",
+        &["secret9999"],
+    );
+
+    let urls = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "uri", "builtin": "log:uri_userinfo_full", "stage": 0},
+        {"kind": "builtin", "name": "email", "builtin": "pii:contact_email", "stage": 1}
+    ]}));
+    assert_folded_masks(
+        &urls,
+        "url=https://example.test\nemail=ada@example.test",
+        None,
+        "url=https://***",
+        &["@example.test"],
+    );
+}
+
+#[test]
+fn folded_multistage_boundary_handoffs_replacement_anchors_and_overlaps() {
+    let boundary = compiled(json!({"rules": [
+        {"kind": "prefix", "name": "tok", "prefixes": ["tok-"], "min_tail": 3,
+         "max_tail": 3, "maximal": false, "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"],
+         "anchors": ["header"], "allow_spaces": true, "stage": 1}
+    ]}));
+    let text = "tok-123\npassword: pwd123";
+    assert_folded_masks(&boundary, text, None, "***password: ***", &["pwd123"]);
+    assert_eq!(
+        spans(&parse_json(
+            &boundary
+                .find_spans_folded_json(text, None, None, None, true, &[])
+                .expect("the resolved spans run")
+        )),
+        vec![(0, 8, "tok".to_owned()), (8, 24, "password_kv".to_owned())]
+    );
+
+    let kv = compiled(kv_then_kv_spec());
+    assert_folded_masks(
+        &kv,
+        "token: t\u{200b}ok123\npassword: pwd123",
+        None,
+        "token: ***",
+        &["pwd123"],
+    );
+    let fold_only_prefix = compiled(json!({"rules": [
+        {"kind": "prefix", "name": "tok", "prefixes": ["tok-"], "min_tail": 3, "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"],
+         "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+    ]}));
+    assert_folded_masks(
+        &fold_only_prefix,
+        "tok-\u{200b}123\npassword: pwd123",
+        None,
+        "***",
+        &["pwd123"],
+    );
+
+    let overlap = compiled(json!({"rules": [
+        {"kind": "literals", "name": "bad", "literals": ["foo_pass"],
+         "left_boundary": "none", "right_boundary": "none", "stage": 0},
+        {"kind": "kv", "name": "pw", "keys": ["password"], "key_match": "segment",
+         "anchors": [], "allow_spaces": true, "stage": 1}
+    ]}));
+    let overlap_text = "f\u{200b}oo_password: pwd123";
+    for mode in [
+        Some("minimal"),
+        Some("nfkc_default_ignorable"),
+        Some("nfkc_renderless"),
+    ] {
+        assert_folded_masks(&overlap, overlap_text, mode, "***", &["pwd123"]);
+        let resolved = spans(&parse_json(
+            &overlap
+                .find_spans_folded_json(overlap_text, mode, None, None, true, &[])
+                .expect("the resolved spans run"),
+        ));
+        assert!(
+            resolved.contains(&(0, 21, "pw".to_owned())),
+            "{mode:?}: {resolved:?}"
+        );
+    }
+
+    for (stage, max_rounds) in [(1, None), (0, Some(2))] {
+        let mut spec = json!({"rules": [
+            {"kind": "prefix", "name": "wide", "prefixes": ["sk-"], "min_tail": 4,
+             "replace": "***", "stage": 0},
+            {"kind": "prefix", "name": "plant", "prefixes": ["sk-"], "min_tail": 1,
+             "replace": "password:", "stage": 0},
+            {"kind": "kv", "name": "password_kv", "keys": ["password"],
+             "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": stage}
+        ]});
+        if let Some(rounds) = max_rounds {
+            spec["max_rounds"] = json!(rounds);
+        }
+        let redactor = compiled(spec);
+        let anchor_text = "sk-a\tpwd:secret";
+        for mode in [None, Some("nfkc_renderless")] {
+            assert_folded_masks(&redactor, anchor_text, mode, "***", &["secret"]);
+            let resolved = spans(&parse_json(
+                &redactor
+                    .find_spans_folded_json(anchor_text, mode, None, None, true, &[])
+                    .expect("the resolved spans run"),
+            ));
+            assert!(
+                resolved.iter().any(|(_, _, rule)| rule == "password_kv"),
+                "{stage}/{max_rounds:?}/{mode:?}: {resolved:?}"
+            );
+            let unresolved = spans(&parse_json(
+                &redactor
+                    .find_spans_folded_json(anchor_text, mode, None, None, false, &[])
+                    .expect("the unresolved spans run"),
+            ));
+            assert!(
+                unresolved.iter().all(|(_, _, rule)| rule != "password_kv"),
+                "{stage}/{max_rounds:?}/{mode:?}: {unresolved:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn folded_multistage_drop_chains_mask_every_stage_and_stay_fixed() {
+    let prefixes = [("aa", "aa-"), ("bb", "bb-"), ("cc", "cc-"), ("dd", "dd-")];
+    for (text, stage_count, secrets) in [
+        ("aa-111\nbb-222\ncc-333", 3, vec!["111", "222", "333"]),
+        (
+            "aa-111\nbb-222\ncc-333\ndd-444",
+            4,
+            vec!["111", "222", "333", "444"],
+        ),
+    ] {
+        let rules = prefixes
+            .iter()
+            .take(stage_count)
+            .enumerate()
+            .map(|(stage, (name, prefix))| {
+                json!({"kind": "prefix", "name": name, "prefixes": [prefix],
+                 "min_tail": 3, "max_tail": 6, "replace": {"mode": "drop"},
+                 "stage": stage})
+            })
+            .collect::<Vec<_>>();
+        let redactor = compiled(json!({"rules": rules}));
+        for mode in [None, Some("renderless"), Some("nfkc_renderless")] {
+            assert_folded_masks(&redactor, text, mode, "", &secrets);
+            let resolved = spans(&parse_json(
+                &redactor
+                    .find_spans_folded_json(text, mode, None, None, true, &[])
+                    .expect("the resolved drop-chain spans run"),
+            ));
+            assert_eq!(
+                resolved
+                    .iter()
+                    .map(|(_, _, rule)| rule.as_str())
+                    .collect::<std::collections::BTreeSet<_>>(),
+                prefixes
+                    .iter()
+                    .take(stage_count)
+                    .map(|(name, _)| *name)
+                    .collect::<std::collections::BTreeSet<_>>()
+            );
+            assert!(
+                resolved
+                    .iter()
+                    .all(|(start, end, _)| start < end && *end <= text.len())
+            );
+        }
+    }
+}
+
+#[test]
+fn folded_multistage_spans_track_utf16_astral_and_lone_surrogate_offsets() {
+    let case1 = compiled(oauth_password_kv_spec());
+    let astral = "\u{1F510}access_token: tok123\npassword: pwd123";
+    assert_folded_masks(
+        &case1,
+        astral,
+        None,
+        "\u{1F510}access_token: ***",
+        &["tok123", "pwd123"],
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &case1
+                .find_spans_folded_json(astral, None, None, None, true, &[])
+                .expect("the resolved spans run")
+        )),
+        vec![
+            (16, 32, "oauth".to_owned()),
+            (16, 39, "password_kv".to_owned())
+        ]
+    );
+    assert_eq!(js_slice(astral, 16, 32), "tok123\npassword:");
+    assert_eq!(
+        spans(&parse_json(
+            &case1
+                .find_spans_folded_json(astral, None, None, None, false, &[])
+                .expect("the unresolved spans run")
+        )),
+        vec![
+            (16, 32, "oauth".to_owned()),
+            (16, 22, "oauth".to_owned()),
+            (23, 39, "password_kv".to_owned())
+        ]
+    );
+
+    let between = "access_token: tok123\u{1F510}\npassword: pwd123";
+    assert_folded_masks(
+        &case1,
+        between,
+        None,
+        "access_token: ***",
+        &["tok123", "pwd123"],
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &case1
+                .find_spans_folded_json(between, None, None, None, true, &[])
+                .expect("the resolved astral-between spans run")
+        )),
+        vec![
+            (14, 32, "oauth".to_owned()),
+            (14, 39, "password_kv".to_owned())
+        ]
+    );
+    assert_eq!(js_slice(between, 14, 32), "tok123\u{1F510}\npassword:");
+    assert_eq!(js_slice(between, 14, 22), "tok123\u{1F510}");
+    assert_eq!(
+        spans(&parse_json(
+            &case1
+                .find_spans_folded_json(between, None, None, None, false, &[])
+                .expect("the unresolved astral-between spans run")
+        )),
+        vec![
+            (14, 32, "oauth".to_owned()),
+            (14, 22, "oauth".to_owned()),
+            (23, 39, "password_kv".to_owned())
+        ]
+    );
+
+    let split = "access_token: tok\u{FFFD}123\npassword: pwd123";
+    for mode in [None, Some("renderless"), Some("nfkc_renderless")] {
+        let out = case1
+            .scrub_folded(split, mode, None, None, &[17])
+            .expect("the masked folded scrub runs");
+        assert_eq!(out, "access_token: ***", "{mode:?}");
+        assert!(!out.contains("pwd123"), "{mode:?}: {out:?}");
+        assert_eq!(
+            case1
+                .scrub_folded(&out, mode, None, None, &[])
+                .expect("the rescan runs"),
+            out,
+            "{mode:?}"
+        );
+        assert!(
+            case1
+                .contains_folded(split, mode, None, None, &[17])
+                .expect("the fire predicate runs"),
+            "{mode:?}"
+        );
+    }
+    assert_eq!(
+        spans(&parse_json(
+            &case1
+                .find_spans_folded_json(split, Some("renderless"), None, None, true, &[17])
+                .expect("the masked spans run")
+        )),
+        vec![
+            (14, 31, "oauth".to_owned()),
+            (14, 38, "password_kv".to_owned())
+        ]
+    );
+
+    let kv = compiled(kv_then_kv_spec());
+    let split_kv = "token: t\u{FFFD}ok123\npassword: pwd123";
+    let out = kv
+        .scrub_folded(split_kv, Some("renderless"), None, None, &[8])
+        .expect("the masked kv scrub runs");
+    assert_eq!(out, "token: ***");
+    assert_eq!(
+        kv.scrub_folded(&out, Some("renderless"), None, None, &[])
+            .expect("the rescan runs"),
+        out
+    );
+}
+
+#[test]
+fn folded_multistage_negative_controls_and_budgets_fail_closed() {
+    let evasion_prefix = compiled(json!({"rules": [
+        {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4, "stage": 0},
+        {"kind": "literals", "name": "sub", "literals": ["abc"],
+         "left_boundary": "none", "right_boundary": "none", "stage": 1}
+    ]}));
+    assert_folded_masks(
+        &evasion_prefix,
+        "sk-1234\tabc5678",
+        Some("renderless"),
+        "***",
+        &["5678"],
+    );
+    let kv = compiled(kv_then_kv_spec());
+    assert_folded_masks(
+        &kv,
+        "token: tok\t123\npassword: pwd123",
+        Some("nfkc_renderless"),
+        "token: ***",
+        &["123", "pwd123"],
+    );
+
+    let allowlisted = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "kv", "name": "allowed_kv", "keys": ["password"],
+         "anchors": ["header", "conninfo"], "allow_spaces": true,
+         "allow_exact": ["pwd123"], "stage": 1}
+    ]}));
+    assert_folded_masks(
+        &allowlisted,
+        "access_token: tok123\npassword: pwd123",
+        None,
+        "access_token: *** pwd123",
+        &["tok123"],
+    );
+    assert_eq!(
+        allowlisted
+            .scrub("access_token: tok123\npassword: pwd123")
+            .expect("the raw scrub runs"),
+        "access_token: ***\npassword: pwd123"
+    );
+
+    let validated = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "kv", "name": "validated_kv", "keys": ["password"],
+         "anchors": ["header", "conninfo"], "allow_spaces": true,
+         "validator": "has_digit", "stage": 1}
+    ]}));
+    assert_folded_masks(
+        &validated,
+        "access_token: tok123\npassword: pwdabc",
+        None,
+        "access_token: *** pwdabc",
+        &["tok123"],
+    );
+
+    let merged_budget = compiled(json!({
+        "rules": [
+            {"kind": "kv", "name": "token_kv", "keys": ["token"],
+             "anchors": ["query", "conninfo"], "allow_spaces": true, "stage": 0},
+            {"kind": "kv", "name": "password_kv", "keys": ["password"],
+             "anchors": ["query", "conninfo"], "allow_spaces": true, "stage": 1}
+        ],
+        "max_spans": 1
+    }));
+    let merged_text = "token: tok123\npassword=pwd123";
+    let out = merged_budget
+        .scrub_folded(merged_text, Some("nfkc_renderless"), None, None, &[])
+        .expect("the one merged folded span fits the budget");
+    assert_eq!(out, "token: ***");
+    assert!(!out.contains("pwd123"));
+    assert_eq!(
+        merged_budget
+            .scrub_folded(&out, Some("nfkc_renderless"), None, None, &[])
+            .expect("the rescan runs"),
+        out
+    );
+
+    let case_text = "access_token: tok123\npassword: pwd123";
+    let throwing = compiled({
+        let mut spec = oauth_password_kv_spec();
+        spec["max_spans"] = json!(1);
+        spec
+    });
+    assert_err(
+        throwing.scrub_folded(case_text, None, None, None, &[]),
+        ErrorCode::SpanLimitExceeded,
+    );
+    assert_err(
+        throwing.find_spans_folded_json(case_text, None, None, None, true, &[]),
+        ErrorCode::SpanLimitExceeded,
+    );
+    let redacting = compiled({
+        let mut spec = oauth_password_kv_spec();
+        spec["max_spans"] = json!(1);
+        spec["on_limit_exceeded"] = json!("redact");
+        spec["overflow_replacement"] = json!("[overflow]");
+        spec
+    });
+    let out = redacting
+        .scrub_folded(case_text, None, None, None, &[])
+        .expect("the redact policy answers");
+    assert_eq!(out, "[overflow]");
+    assert!(!out.contains("pwd123"));
+}

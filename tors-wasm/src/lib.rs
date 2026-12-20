@@ -87,7 +87,7 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
-/// Forward to [`core::auth_header_schemes_json`].
+/// Forward to `core::auth_header_schemes_json`.
 ///
 /// Internal parity hook, not part of the package's typed surface: the JavaScript
 /// suite reaches it through the compiled module directly and compares it against
@@ -97,7 +97,7 @@ pub fn auth_header_schemes_json() -> Result<String, String> {
     js(core::auth_header_schemes_json())
 }
 
-/// Forward to [`core::log_rules_all_json`].
+/// Forward to `core::log_rules_all_json`.
 ///
 /// Internal parity hook, not part of the package's typed surface: the JavaScript
 /// suite reaches it through the compiled module directly and compares it against
