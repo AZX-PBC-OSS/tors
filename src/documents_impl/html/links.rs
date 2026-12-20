@@ -30,13 +30,13 @@ use super::context::{
     is_html_scope_barrier,
 };
 use super::stream::run_streamed;
-use crate::html_encoding::{HtmlDecoding, html_decoding};
+use crate::html_encoding::{HtmlDecoding, html_decoding, is_html_whitespace};
 
 /// Maximum simultaneously open element frames (active elements plus middle
 /// tombstones, across both `ImplicitCloseStack` and `HtmlContextStack`) that
 /// `html_links` tracks before failing closed. Flat and properly closed pages
 /// of any size stay near constant depth, while pathological unclosed-tag
-/// floods (`<div>` or `<a href=x><table>` chains) refuse in small bounded
+/// floods (`<div>` or `<a href=x><object>` chains) refuse in small bounded
 /// memory instead of amplifying the stack into hundreds of MiB.
 pub(crate) const MAX_HTML_LINKS_OPEN_FRAMES: usize = 4_096;
 
@@ -362,12 +362,24 @@ impl LinkScanState {
         match token {
             Token::CharacterTokens(text) => {
                 if !foreign {
+                    if !self.context.in_template()
+                        && self.stack.current_is_html_colgroup()
+                        && text.bytes().any(|byte| !is_html_whitespace(byte))
+                        && let Some(depth) = self.stack.pop_current_colgroup()
+                    {
+                        self.pop_frames_to(depth);
+                    }
                     self.push_visible_text(&text);
                 }
                 TokenSinkResult::Continue
             }
             Token::NullCharacterToken => {
                 if !foreign {
+                    if !self.context.in_template()
+                        && let Some(depth) = self.stack.pop_current_colgroup()
+                    {
+                        self.pop_frames_to(depth);
+                    }
                     self.push_visible_text("\u{fffd}");
                 }
                 TokenSinkResult::Continue
@@ -509,6 +521,7 @@ impl LinkScanState {
         html: bool,
     ) -> StartTagOutcome {
         let outcome = self.stack.start(name, self_closing, html);
+        self.pop_frames_to(outcome.depth_before_push);
         if let Some(removed_index) = outcome.removed_index {
             let (removed_id, removed_anchor, removed_barrier) = self.tombstone_frame(removed_index);
             if removed_barrier {
@@ -535,8 +548,6 @@ impl LinkScanState {
                     }
                 }
             }
-        } else {
-            self.pop_frames_to(outcome.depth_before_push);
         }
         debug_assert_eq!(self.frames.len(), outcome.depth_before_push);
         if outcome.pushed {
@@ -569,6 +580,7 @@ impl LinkScanState {
     /// Keep the mirrored frame/anchor bookkeeping in step with one end tag.
     fn end_element(&mut self, name: &LocalName, html: bool) {
         let outcome = self.stack.end(name, html);
+        self.pop_frames_to(outcome.depth);
         if let Some(removed_index) = outcome.removed_index {
             let (removed_id, removed_anchor, removed_barrier) = self.tombstone_frame(removed_index);
             if removed_barrier {
@@ -578,9 +590,7 @@ impl LinkScanState {
                 let anchor = self.remove_open_anchor(anchor_index);
                 self.finalize_anchor(anchor);
             }
-            return;
         }
-        self.pop_frames_to(outcome.depth);
     }
 
     fn remove_open_anchor(&mut self, index: usize) -> OpenAnchor {

@@ -897,6 +897,10 @@ fn preflight_pins_the_depth_ceiling_and_flat_omitted_end_tags() {
         "<p>one".repeat(400),
         format!("<ul>{}</ul>", "<li>item".repeat(400)),
         format!("<table>{}</table>", "<tr><td>cell".repeat(400)),
+        format!("<table><tr>{}</tr></table>", "<td>cell".repeat(400)),
+        "<table>".repeat(300),
+        "<table><tr><td>x</td></tr>".repeat(300),
+        "<table><tr><td>x</td>".repeat(300),
         "<table><tr><td>x</table>".repeat(300),
         format!("<select>{}</select>", "<option>value".repeat(400)),
     ] {
@@ -905,6 +909,25 @@ fn preflight_pins_the_depth_ceiling_and_flat_omitted_end_tags() {
             "flat omitted-end HTML was refused"
         );
     }
+
+    // Tables inside a cell genuinely nest under HTML5's "in cell" mode and
+    // still enforce the depth ceiling.
+    let nested_in_cells = "<table><tr><td>".repeat(MAX_MAIN_CONTENT_DEPTH / 3 + 1);
+    assert!(
+        preflight_html(&nested_in_cells).is_err(),
+        "nested tables inside cells must still trip the depth ceiling"
+    );
+
+    // Public main-content extraction admits flat repeated `<table>` starts.
+    let flat_tables_page = format!(
+        "<html><body><article><p>{}</p>{}<p>tail paragraph with plenty of prose.</p></article></body></html>",
+        "readable prose for article selection ".repeat(10),
+        "<table>".repeat(255)
+    );
+    assert!(
+        extract_main(&flat_tables_page).is_ok(),
+        "255 flat <table> start tags must not trip the main-content depth ceiling"
+    );
 }
 
 #[test]
@@ -1775,8 +1798,8 @@ fn exclude_filter_closes_table_and_template_elements_with_omitted_inner_ends() {
         );
     }
 
-    // Table rows, sections, and colgroups with omitted inner closes release
-    // their excluded frames cleanly and preserve trailing content.
+    // Table rows, sections, cells, and captions with omitted inner closes
+    // release their excluded frames cleanly and preserve sibling and trailing content.
     for (label, tag, table, dropped, kept) in [
         (
             "tr with omitted td",
@@ -1791,6 +1814,62 @@ fn exclude_filter_closes_table_and_template_elements_with_omitted_inner_ends() {
             "<table><tr><td>DROP_TR</tr></table>",
             "DROP_TR",
             None,
+        ),
+        (
+            "th omitted end before sibling td",
+            "th",
+            "<table><tr><th>DROP_TH<td>KEEP_TD</td></tr></table>",
+            "DROP_TH",
+            Some("KEEP_TD"),
+        ),
+        (
+            "td omitted end before sibling th",
+            "td",
+            "<table><tr><td>DROP_TD<th>KEEP_TH</th></tr></table>",
+            "DROP_TD",
+            Some("KEEP_TH"),
+        ),
+        (
+            "caption omitted end before td",
+            "caption",
+            "<table><caption>DROP_CAPTION<td>KEEP_TD</td><th>Header</th></tr></table>",
+            "DROP_CAPTION",
+            Some("KEEP_TD"),
+        ),
+        (
+            "caption omitted end before th",
+            "caption",
+            "<table><caption>DROP_CAPTION<th>KEEP_TH</th><td>Cell</td></tr></table>",
+            "DROP_CAPTION",
+            Some("KEEP_TH"),
+        ),
+        (
+            "caption omitted end before col",
+            "caption",
+            "<table><caption>DROP_CAPTION<col>AFTER_COL<tr><th>Header</th><td>Cell</td></tr></table>",
+            "DROP_CAPTION",
+            Some("AFTER_COL"),
+        ),
+        (
+            "td omitted end before col",
+            "td",
+            "<table><tbody><tr><td>DROP_TD<col>AFTER_COL</table>",
+            "DROP_TD",
+            Some("AFTER_COL"),
+        ),
+        (
+            "tr omitted end before col",
+            "tr",
+            "<table><tbody><tr><td>DROP_TR<col>AFTER_COL</table>",
+            "DROP_TR",
+            Some("AFTER_COL"),
+        ),
+        (
+            "tbody omitted end before col",
+            "tbody",
+            "<table><tbody><tr><td>DROP_TBODY<col>AFTER_COL</table>",
+            "DROP_TBODY",
+            Some("AFTER_COL"),
         ),
         (
             "thead with omitted th/tr",
@@ -1834,20 +1913,6 @@ fn exclude_filter_closes_table_and_template_elements_with_omitted_inner_ends() {
             "DROP_TFOOT",
             None,
         ),
-        (
-            "colgroup explicit end",
-            "colgroup",
-            "<table><colgroup><col></colgroup><tr><th>Col</th><td>KEEP_COLGROUP_CELL</td></tr></table>",
-            "NEVER_PRESENT",
-            Some("KEEP_COLGROUP_CELL"),
-        ),
-        (
-            "colgroup omitted end before tr",
-            "colgroup",
-            "<table><colgroup><col><tr><th>Col</th><td>KEEP_COLGROUP_CELL</td></tr></table>",
-            "NEVER_PRESENT",
-            Some("KEEP_COLGROUP_CELL"),
-        ),
     ] {
         let md = extract_with(&[tag], true, &article(table))
             .unwrap()
@@ -1866,6 +1931,102 @@ fn exclude_filter_closes_table_and_template_elements_with_omitted_inner_ends() {
             md.contains("TRAILING_MARKER"),
             "{label}: trailing content after excluded {tag} disappeared:\n{md}"
         );
+    }
+}
+
+#[test]
+fn exclude_filter_closes_colgroup_at_html5_column_group_boundaries() {
+    let article = |middle: &str| {
+        format!(
+            "<html><body><article>\
+             <p>Lead paragraph with enough readable prose for article selection and context.</p>\
+             {middle}\
+             <p>TRAILING_MARKER paragraph with enough readable prose for article selection and context.</p>\
+             </article></body></html>"
+        )
+    };
+    // HTML5 "in column group" allows only `<col>`, `<template>`, whitespace,
+    // and comments inside `<colgroup>`. Exceeding the meta ceiling inside a
+    // `<template>` child makes exclusion observable through the public entry:
+    // unexcluded extraction fails preflight, while excluded `<colgroup>` drops
+    // the `<template>` subtree and succeeds.
+    let over_metas = "<meta>".repeat(MAX_MAIN_CONTENT_METAS + 1);
+
+    for (label, table, expected_markers) in [
+        (
+            "explicit colgroup end with whitespace, col, and template",
+            format!(
+                "<table><colgroup> \n\t <col><template>{over_metas}</template> </colgroup>\
+                 <tr><th>Col</th><td>KEEP_COLGROUP_CELL</td></tr></table>"
+            ),
+            &["KEEP_COLGROUP_CELL", "TRAILING_MARKER"][..],
+        ),
+        (
+            "omitted colgroup end before tr",
+            format!(
+                "<table><colgroup><col><template>{over_metas}</template>\
+                 <tr><th>Col</th><td>KEEP_COLGROUP_CELL</td></tr></table>"
+            ),
+            &["KEEP_COLGROUP_CELL", "TRAILING_MARKER"][..],
+        ),
+        (
+            "non-current-node colgroup end inside template stays dropped",
+            format!(
+                "<table><colgroup><template></colgroup>{over_metas}</template></colgroup>\
+                 <tr><th>Col</th><td>KEEP_COLGROUP_CELL</td></tr></table>"
+            ),
+            &["KEEP_COLGROUP_CELL", "TRAILING_MARKER"][..],
+        ),
+        (
+            "non-col start tag implicitly closes colgroup before following text",
+            format!(
+                "<table><colgroup><col><template>{over_metas}</template>\
+                 <span>AFTER_START</colgroup>BETWEEN_MARKER_WORDS\
+                 <tr><th>Col</th><td>KEPT_CELL</td></tr></table>"
+            ),
+            &[
+                "AFTER_START",
+                "BETWEEN_MARKER_WORDS",
+                "KEPT_CELL",
+                "TRAILING_MARKER",
+            ][..],
+        ),
+        (
+            "non-whitespace text implicitly closes colgroup",
+            format!(
+                "<table><colgroup><template>{over_metas}</template>TEXT_CLOSES_COLGROUP</colgroup>\
+                 <tr><th>Col</th><td>KEPT_CELL</td></tr></table>"
+            ),
+            &["TEXT_CLOSES_COLGROUP", "KEPT_CELL", "TRAILING_MARKER"][..],
+        ),
+        (
+            "stray non-colgroup end tag implicitly closes colgroup",
+            format!(
+                "<table><colgroup><template>{over_metas}</template></span>AFTER_STRAY_END</colgroup>\
+                 <tr><th>Col</th><td>KEPT_CELL</td></tr></table>"
+            ),
+            &["AFTER_STRAY_END", "KEPT_CELL", "TRAILING_MARKER"][..],
+        ),
+    ] {
+        let page = article(&table);
+        let control_err = extract_main(&page)
+            .expect_err(&format!("{label}: unexcluded control must trip preflight"));
+        assert!(
+            control_err
+                .to_string()
+                .contains("meta count ceiling exceeded"),
+            "{label}: unexpected control error: {control_err}"
+        );
+
+        let md = extract_with(&["colgroup"], true, &page)
+            .unwrap_or_else(|err| panic!("{label}: excluded colgroup failed: {err}"))
+            .markdown;
+        for marker in expected_markers {
+            assert!(
+                md.contains(marker),
+                "{label}: expected marker {marker:?} missing from:\n{md}"
+            );
+        }
     }
 }
 
@@ -1924,6 +2085,40 @@ fn exclude_filter_respects_table_and_template_scope_barriers() {
     assert!(
         !md.contains("DROP_OUTER") && !md.contains("DROP_INNER") && !md.contains("STILL_OUTER"),
         "inner </table> prematurely closed outer excluded <table>:\n{md}"
+    );
+    assert!(md.contains("TRAILING_MARKER"), "{md}");
+
+    // A nested `<table>` inside `<caption>` stays nested and does not close the
+    // enclosing excluded `<caption>`.
+    let table_in_caption = article(
+        "<table><caption>DROP_CAPTION<table><tr><td>DROP_INNER</table>STILL_CAPTION</caption>\
+         <tr><th>Header</th><td>KEEP_CELL</td></tr></table>",
+    );
+    let md = extract_with(&["caption"], true, &table_in_caption)
+        .unwrap()
+        .markdown;
+    assert!(
+        !md.contains("DROP_CAPTION") && !md.contains("DROP_INNER") && !md.contains("STILL_CAPTION"),
+        "table inside caption prematurely closed outer excluded <caption>:\n{md}"
+    );
+    assert!(md.contains("KEEP_CELL"), "{md}");
+    assert!(md.contains("TRAILING_MARKER"), "{md}");
+
+    // HTML5 table scope checks only HTML `html`/`table`/`template` barriers and
+    // ignores foreign integration points, so `</table>` closes an excluded
+    // table across an open `<svg><foreignObject>` and preserves following content.
+    let foreign_in_table =
+        article("<table><tr><td>DROP_IN_CELL<svg><foreignObject></table>AFTER_MARK");
+    let md = extract_with(&["table"], true, &foreign_in_table)
+        .unwrap()
+        .markdown;
+    assert!(
+        !md.contains("DROP_IN_CELL"),
+        "excluded table content before foreignObject leaked:\n{md}"
+    );
+    assert!(
+        md.contains("AFTER_MARK"),
+        "foreignObject blocked </table> from closing an excluded table:\n{md}"
     );
     assert!(md.contains("TRAILING_MARKER"), "{md}");
 }

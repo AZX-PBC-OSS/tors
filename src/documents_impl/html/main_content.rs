@@ -19,7 +19,7 @@ use super::context::{
 };
 use super::html_markdown_from_str;
 use super::stream::run_streamed;
-use crate::html_encoding::HtmlDecoding;
+use crate::html_encoding::{HtmlDecoding, is_html_whitespace};
 
 pub(crate) const MAX_MAIN_CONTENT_ELEMENTS: usize = 200_000;
 pub(crate) const MAX_MAIN_CONTENT_DEPTH: usize = 256;
@@ -441,6 +441,14 @@ impl FilterState {
     }
 
     fn observe_text(&mut self, text: &str, rawtext: Option<RawTextSpec>) {
+        if rawtext.is_none()
+            && self.stack.current_is_html_colgroup()
+            && text.bytes().any(|byte| !is_html_whitespace(byte))
+            && let Some(depth) = self.stack.pop_current_colgroup()
+        {
+            self.pop_frames_to(depth);
+            self.debug_assert_mirror();
+        }
         let has_non_whitespace = text.chars().any(|ch| !ch.is_whitespace());
         if rawtext.is_none() && has_non_whitespace && !self.context.in_template() {
             self.in_body = true;
@@ -572,7 +580,6 @@ impl FilterState {
             if html {
                 self.context.process_html_end_tag(&tag.name);
             }
-            let dropped_before = self.is_dropped();
             self.rawtext = None;
             let outcome = self.stack.end(&tag.name, html);
             let matched_state = outcome.matched_index.map(|index| self.frames[index]);
@@ -583,16 +590,15 @@ impl FilterState {
                     return TokenSinkResult::Continue;
                 }
             }
+            self.pop_frames_to(outcome.depth);
             if let Some(removed_index) = outcome.removed_index {
                 self.tombstone_frame(removed_index);
-            } else {
-                self.pop_frames_to(outcome.depth);
             }
             self.debug_assert_mirror();
             let keep_token = match matched_state {
                 Some(FrameState::Kept) => true,
                 Some(FrameState::Dropped | FrameState::Tombstone) => false,
-                None => !dropped_before,
+                None => !self.is_dropped(),
             };
             if keep_token {
                 self.serialize_end_tag(&tag.name);
@@ -650,10 +656,9 @@ impl FilterState {
         let stack_html = html && !entered_foreign;
         let self_closing = tag.self_closing && !stack_html;
         let outcome = self.stack.start(&name, self_closing, stack_html);
+        self.pop_frames_to(outcome.depth_before_push);
         if let Some(removed_index) = outcome.removed_index {
             self.tombstone_frame(removed_index);
-        } else {
-            self.pop_frames_to(outcome.depth_before_push);
         }
         let dropped = self.is_dropped() || excluded;
         if outcome.pushed {
@@ -890,6 +895,12 @@ impl PreflightState {
     }
 
     fn note_character_text(&mut self, text: &str) {
+        if self.stack.current_is_html_colgroup()
+            && text.bytes().any(|byte| !is_html_whitespace(byte))
+            && let Some(depth) = self.stack.pop_current_colgroup()
+        {
+            self.drop_headings_deeper_than(depth);
+        }
         let scalars = text.chars().count() as u64;
         self.note_scalars(scalars);
         let prefix_depth = self.stack.prefix_depth() as u64;
@@ -922,6 +933,9 @@ impl PreflightState {
                 TokenSinkResult::Continue
             }
             Token::NullCharacterToken => {
+                if !foreign && let Some(depth) = self.stack.pop_current_colgroup() {
+                    self.drop_headings_deeper_than(depth);
+                }
                 self.note_scalars(1);
                 TokenSinkResult::Continue
             }
@@ -970,9 +984,7 @@ impl PreflightState {
                 }
                 self.note_prefix_element();
             }
-            if outcome.removed_index.is_none() {
-                self.drop_headings_deeper_than(outcome.depth);
-            }
+            self.drop_headings_deeper_than(outcome.depth);
             return TokenSinkResult::Continue;
         }
 
