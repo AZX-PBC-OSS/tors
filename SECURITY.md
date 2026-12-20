@@ -161,7 +161,8 @@ while `&` in an `=`-delimited query field ends the field unconditionally;
 `x-api-key: access_token=tok&secret2` becomes `x-api-key: ***` while
 `x_api_key=access_token=tok&secret2` becomes
 `x_api_key=access_token=***&secret2`. Handoff validation is iterative and
-keeps one stack-allocated memo per lane scan (one interval slot restricted to
+keeps one stack-allocated memo per lane scan (two interval slots, one per
+query-field context, restricted to
 stateless unquoted OAuth spans, an exact last-candidate cache keyed by anchor
 context, and cold-path `BTreeMap`s for multi-anchor chain verdicts and nested
 legacy empty-header chains), so scans stay strictly linear or O(N log N) and

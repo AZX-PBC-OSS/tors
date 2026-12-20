@@ -1458,8 +1458,9 @@ Twenty names, one closed set:
   quoted, list, glued, non-query `&`, and dirty-chain tails fail closed at the
   outer lane. Reserved anchors rejected by their owning lane shadow generic
   logfmt field preservation and are masked closed. Handoff validation is
-  iterative and keeps one stack-allocated per-lane memo (one interval slot
-  restricted to stateless unquoted OAuth spans, an exact last-candidate cache
+  iterative and keeps one stack-allocated per-lane memo (two interval slots,
+  one per query-field context, restricted to stateless unquoted OAuth spans,
+  an exact last-candidate cache
   keyed by anchor context, and cold-path `BTreeMap`s for multi-anchor chain
   verdicts and nested legacy empty-header chains), so scans stay strictly
   linear or O(N log N) and ordinary single-anchor paths allocate nothing for
@@ -4770,8 +4771,10 @@ class CompiledRedactor:
 ```
 
 A declarative redaction spec compiled once, scanned with input-linear
-automaton walks; the builtin log rules' anchor-handoff memo adds an O(N log N)
-log factor only on multi-anchor chains and nested legacy empty-header chains.
+automaton walks; the O(N log N) log factor appears only on the builtin log
+rules' memoized multi-anchor and nested legacy empty-header chains, and on
+compiled strict-auth candidate-frame canonicalization and suppression in
+same-stage strict/companion compositions or allowlisted fused strict presets.
 This is the surface for the redaction *a consumer writes
 themselves*: an application-specific token format, a path allowlist, a
 structured field with a checksum, a metadata key path, where the built-in
@@ -4784,8 +4787,11 @@ The engine is a **closed declarative vocabulary, not a pattern
 language**: seven rule kinds backed by linear-time `aho-corasick` + `memchr`
 walkers and a dedicated `memmem("://")` URL scanner, with no user regex, no
 callbacks, and no backtracking. Every compiled spec scans in linear time in
-the input on its non-memo paths (O(N log N) only where the builtin log rules'
-anchor-handoff memo populates its `BTreeMap`s), so an adversarial near-miss
+the input on its non-memo paths: O(N log N) appears only where the builtin log
+rules' anchor-handoff memo populates its `BTreeMap`s (multi-anchor and nested
+legacy empty-header chains) and where a compiled same-stage strict-auth
+composition or allowlisted fused strict preset canonicalizes and suppresses
+strict candidate frames, so an adversarial near-miss
 flood cannot make a rule quadratic.
 Nine closed pure-Rust validators replace predicate callbacks; a shape
 the vocabulary cannot express is a new rule kind with its own pinned
@@ -5150,9 +5156,11 @@ tors.CompiledRedactor([
 When a stage contains both a strict auth builtin (`log:auth_headers_strict` or
 `log:all`) and a builtin that selects basic or extended auth without owning
 strict (`log:auth_headers`, `log:auth_headers_extended`, or `log:default`),
-surviving strict candidates subsume overlapping companion candidates only after
-each rule's own allowlist and validator filters, so an exempt strict rule
-cannot hide an independent companion's match.
+a companion candidate is suppressed only after each rule's own allowlist and
+validator filters, and only when it lies in a strict-owned header frame with a
+surviving strict candidate or is completely covered by a surviving strict
+candidate; an uncovered companion prefix or suffix survives, so an exempt
+strict rule cannot hide an independent companion's match.
 
 **Kind `prefix`** — a marker set plus a charset-bounded tail:
 `prefixes` (non-empty), `min_tail` (>= 1, builder default 8),

@@ -3654,6 +3654,47 @@
       ],
       "text": "Authorization: '']Authorization=Bearer ",
       "scrub": "Authorization: ***Authorization=Bearer "
+    },
+    {
+      "name": "strict-handoff-closer-quote-amp-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: x-api-key:SECRETMARK42)\"&' status=200",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "log-all-handoff-closer-quote-amp-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: x-api-key:SECRETMARK42}\"&' status=200",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "strict-handoff-closer-quote-slash-tail-keeps-trailing-prose",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: x-api-key:SECRETMARK42)\" /health",
+      "scrub": "Authorization: ***\" /health"
+    },
+    {
+      "name": "strict-handoff-closer-quote-slash-secret-tail-keeps-trailing-prose",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: x-api-key:SECRETMARK42)\" /SECRETMARK42",
+      "scrub": "Authorization: ***\" /SECRETMARK42"
+    },
+    {
+      "name": "escaped-oauth-rejects-incomplete-bare-cookie-owner-tail",
+      "rules": [
+        { "kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens" },
+        { "kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers" }
+      ],
+      "text": "access_token=\\\"tok\\\" Cookie: sid=\"abc\",SECRETMARK99",
+      "scrub": "access_token=\\\"***"
     }
   ],
   "refusals": [

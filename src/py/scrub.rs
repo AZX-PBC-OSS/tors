@@ -128,7 +128,8 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// active in the selected rules or in another builtin compiled into the same
 /// `CompiledRedactor`, non-strict auth scanners preserve that owner's valid
 /// anchors so it masks the following credential. Anchor handoff validation is
-/// iterative and memoized per lane scan (one interval slot restricted to
+/// iterative and memoized per lane scan (two interval slots, one per
+/// query-field context, restricted to
 /// stateless unquoted OAuth spans, an exact last-candidate cache keyed by
 /// anchor context, and cold-path `BTreeMap`s for multi-anchor chains and nested
 /// legacy empty-header chains), keeping scans strictly linear or O(N log N)
@@ -205,8 +206,9 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `log:auth_headers`/`log:auth_headers_extended` keep the standalone
 /// non-regression. Strict and API-key lanes never delegate legacy auth
 /// headers and gate nested `Authorization` strictly on `auth_headers_strict`.
-/// Each lane scan keeps one stack-allocated per-lane memo with one interval
-/// slot restricted to stateless unquoted OAuth spans, an exact last-candidate
+/// Each lane scan keeps one stack-allocated per-lane memo with two interval
+/// slots (one per query-field context) restricted to stateless unquoted OAuth
+/// spans, an exact last-candidate
 /// cache keyed by anchor context, and cold-path `BTreeMap`s for multi-anchor
 /// chain verdicts and nested legacy empty-header chains, keeping the scans
 /// strictly linear or O(N log N) with no heap allocation on ordinary

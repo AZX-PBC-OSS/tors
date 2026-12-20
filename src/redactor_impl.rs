@@ -3235,6 +3235,15 @@ impl FoldedCache {
         if frames.is_empty() {
             return;
         }
+        if frames.windows(2).all(|pair| pair[0].1 <= pair[1].0)
+            && self
+                .strict_candidate_frames
+                .last()
+                .is_none_or(|&(_, end)| end <= frames[0].0)
+        {
+            self.strict_candidate_frames.extend(frames);
+            return;
+        }
         self.strict_candidate_frames.extend(frames);
         self.strict_candidate_frames.sort_unstable();
         self.strict_candidate_frames.dedup();
@@ -3257,15 +3266,15 @@ impl FoldedCache {
         self.strict_candidate_frames = merged;
     }
 
-    fn strict_candidate_frame(&self, candidate: &Candidate) -> Option<(usize, usize)> {
+    fn strict_candidate_frame_index(&self, candidate: &Candidate) -> Option<usize> {
         let index = self
             .strict_candidate_frames
             .partition_point(|&(start, _)| start <= candidate.start)
             .checked_sub(1)?;
         self.strict_candidate_frames
             .get(index)
-            .copied()
-            .filter(|&(start, end)| start <= candidate.start && candidate.end <= end)
+            .is_some_and(|&(start, end)| start <= candidate.start && candidate.end <= end)
+            .then_some(index)
     }
 
     fn record_exempt_regions(&mut self, rule: usize, regions: Vec<(usize, usize)>) {
@@ -5464,9 +5473,10 @@ impl CompiledRedactor {
             }
             if let Some(covering) = covered
                 // A fused companion fallback may contain the strict
-                // credential whose survival decides whether that fallback is
-                // needed. Keep both until post-filter suppression.
-                && !(candidate.strict_auth && covering.auth_companion)
+                // credential or an independent candidate whose survival
+                // decides whether that fallback is needed. Keep both until
+                // post-filter suppression.
+                && !(covering.auth_companion && !candidate.auth_companion)
                 && self.contained_by_covered(&self.rules[candidate.rule], candidate, covering)
             {
                 continue;
@@ -5550,6 +5560,17 @@ impl CompiledRedactor {
         }
         let mut suppressed = vec![false; candidates.len()];
         for stage in 0..4 {
+            if companions[stage].is_empty() || strict[stage].is_empty() {
+                continue;
+            }
+            let mut active_frames = vec![false; cache.strict_candidate_frames.len()];
+            for &strict_index in &strict[stage] {
+                if let Some(frame_index) =
+                    cache.strict_candidate_frame_index(&candidates[strict_index])
+                {
+                    active_frames[frame_index] = true;
+                }
+            }
             let strict_order = order_by_key(
                 &strict[stage]
                     .iter()
@@ -5563,31 +5584,23 @@ impl CompiledRedactor {
                     .collect::<Vec<_>>(),
             );
             let mut strict_cursor = 0usize;
+            let mut max_strict_end = 0usize;
             for companion_position in companion_order {
                 let companion_index = companions[stage][companion_position];
                 let companion = candidates[companion_index];
-                let companion_frame = cache.strict_candidate_frame(&companion);
                 while strict_cursor < strict_order.len() {
                     let strict_index = strict[stage][strict_order[strict_cursor]];
                     let strict = candidates[strict_index];
-                    let strict_frame = cache.strict_candidate_frame(&strict);
-                    let same_frame = strict_frame.is_some() && strict_frame == companion_frame;
-                    if same_frame || strict.end > companion.start {
+                    if strict.start > companion.start {
                         break;
                     }
+                    max_strict_end = max_strict_end.max(strict.end);
                     strict_cursor += 1;
                 }
-                if strict_cursor < strict_order.len() {
-                    let strict_index = strict[stage][strict_order[strict_cursor]];
-                    let strict = candidates[strict_index];
-                    suppressed[companion_index] =
-                        match (cache.strict_candidate_frame(&strict), companion_frame) {
-                            (Some(strict_frame), Some(companion_frame)) => {
-                                strict_frame == companion_frame
-                            }
-                            _ => strict.start < companion.end,
-                        };
-                }
+                let active_frame_owner = cache
+                    .strict_candidate_frame_index(&companion)
+                    .is_some_and(|frame_index| active_frames[frame_index]);
+                suppressed[companion_index] = active_frame_owner || max_strict_end >= companion.end;
             }
         }
         let mut index = 0usize;
@@ -5681,7 +5694,9 @@ impl CompiledRedactor {
             };
             cache.record_exempt_regions(index, mapped);
         }
-        if !builtin_spans.strict_candidate_frames.is_empty() {
+        if self.has_strict_subsumed_auth_composition()
+            && !builtin_spans.strict_candidate_frames.is_empty()
+        {
             let frames = {
                 let mut map = lane_mapper(lane, text, folded, &mut cache.mapper);
                 builtin_spans
@@ -5758,9 +5773,10 @@ impl CompiledRedactor {
                 };
                 if let Some(covering) = covered
                     // A fused companion fallback may contain the strict
-                    // credential whose survival decides whether that fallback
-                    // is needed. Keep both until post-filter suppression.
-                    && !(mapped.strict_auth && covering.auth_companion)
+                    // credential or an independent candidate whose survival
+                    // decides whether that fallback is needed. Keep both until
+                    // post-filter suppression.
+                    && !(covering.auth_companion && !mapped.auth_companion)
                     && self.contained_by_covered(rule, mapped, covering)
                 {
                     return Verdict::Drop;

@@ -1434,6 +1434,24 @@ pub fn check_fixed_matrix() {
             "[(Authorization: Bearer ), (x-api-key: ***",
             "empty outer frame chain fails closed on trailing credential",
         ),
+        (
+            strict,
+            "Authorization: x-api-key:SECRETMARK42)\"&' SECRETMARK43",
+            "Authorization: ***",
+            "closer-quote glued ampersand tail fails closed",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: x-api-key:SECRETMARK42}\"&' SECRETMARK43",
+            "Authorization: ***",
+            "all-preset closer-quote glued ampersand tail fails closed",
+        ),
+        (
+            strict,
+            "Authorization: x-api-key:SECRETMARK42)\" /health",
+            "Authorization: ***\" /health",
+            "closer-quote slash tail keeps clean trailing prose",
+        ),
     ] {
         assert_exact(rules, text, expected, label);
     }

@@ -2099,7 +2099,7 @@ test("the legacy auth complement covers hyphen, Unicode, bare lanes, and outer c
     ],
     [
       "Bearer abc1éAuthorization: Bearer opaque_tok",
-      "Bearer abc1éAuthorization: Bearer ***",
+      "Bearer ***éAuthorization: Bearer ***",
       "Authorization: Bearer ***",
       ["opaque_tok"],
     ],

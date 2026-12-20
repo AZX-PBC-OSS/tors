@@ -5727,7 +5727,7 @@ class TestAuthAnchorPreservation:
             ),
             (
                 "Bearer abc1éAuthorization: Bearer opaque_tok",
-                "Bearer abc1éAuthorization: Bearer ***",
+                "Bearer ***éAuthorization: Bearer ***",
                 "Authorization: Bearer ***",
                 ("opaque_tok",),
             ),
@@ -6280,6 +6280,7 @@ class TestApiKeyHeaders:
             # OWS-local semicolons, closers, quotes, and escapes.
             ("x-api-key: k1,;b", "x-api-key: ***"),
             ("x-api-key: k1,;", "x-api-key: ***;"),
+            ('x-goog-api-key: k1,k1; "k2","k2"', 'x-goog-api-key: ***,"k2"'),
             ("x-api-key: k1, ;next=1", "x-api-key: ***, ;next=1"),
             ("x-api-key: k1,)", "x-api-key: ***)"),
             ("x-api-key: k1, )", "x-api-key: ***, )"),

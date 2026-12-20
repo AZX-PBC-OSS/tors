@@ -461,7 +461,7 @@ fn bench_scrub_log_text(c: &mut Criterion) {
     );
     // The adversarial convergence corner: the quoted conninfo value masks
     // its glued tail, deleting the `/` that capped the userinfo password run,
-    // and the userinfo rule fires on the next round — two value-changing
+    // and the userinfo rule fires on the next round: two value-changing
     // rounds plus the confirming round, so this leg pays three whole chains
     // per unit where the corpus above pays two.
     // The dedicated leg exists so a round-count regression shows up as a

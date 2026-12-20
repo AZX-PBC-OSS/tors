@@ -593,7 +593,8 @@ def scrub_secrets_report(
 # log:auth_headers/log:auth_headers_extended keep the standalone
 # non-regression. Strict and API-key lanes never delegate legacy auth headers
 # and gate nested Authorization strictly on auth_headers_strict. Each lane scan
-# keeps one stack-allocated per-lane memo with one interval slot restricted to
+# keeps one stack-allocated per-lane memo with two interval slots (one per
+# query-field context) restricted to
 # stateless unquoted OAuth spans, an exact last-candidate cache keyed by anchor
 # context, and cold-path BTreeMaps for multi-anchor chain verdicts and nested
 # legacy empty-header chains, keeping scans strictly linear or O(N log N) with
@@ -1300,9 +1301,11 @@ class CompiledRegex:
 
 class CompiledRedactor:
     """A declarative redaction spec compiled once: zero regex, input-linear
-    automaton walks (the builtin log rules' anchor-handoff memo adds an
-    ``O(N log N)`` log factor only on multi-anchor chains and nested legacy
-    empty-header chains), immutable and shareable across threads. The rules are
+    automaton walks (the ``O(N log N)`` log factor appears only on the builtin
+    log rules' memoized multi-anchor and nested legacy empty-header chains and
+    on compiled strict-auth candidate-frame canonicalization and suppression in
+    same-stage strict/companion compositions or allowlisted fused strict
+    presets), immutable and shareable across threads. The rules are
     the direct mapping schema (``Rule``/``Seg``/``Replace`` are typed
     builders for it), and every scan method releases the GIL.
 
@@ -1338,8 +1341,11 @@ class CompiledRedactor:
     (``log:auth_headers_strict`` or ``log:all`` paired with
     ``log:auth_headers``, ``log:auth_headers_extended``, or ``log:default`` in
     the same stage),
-    surviving strict candidates subsume overlapping companion candidates only
-    after each rule's own allowlist and validator filters. When staging rules across passes, place
+    a companion candidate is suppressed only after each rule's own allowlist
+    and validator filters, and only when it lies in a strict-owned header frame
+    with a surviving strict candidate or is completely covered by a surviving
+    strict candidate; an uncovered companion prefix or suffix survives. When staging
+    rules across passes, place
     credential rules (``log:bare_bearer``, ``log:bare_bearer_strict``,
     ``log:auth_headers``, ``log:auth_headers_extended``,
     ``log:auth_headers_strict``, ``log:api_key_headers``, and ``secret:*``

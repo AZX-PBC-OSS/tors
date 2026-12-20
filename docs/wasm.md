@@ -271,8 +271,10 @@ other's anchors just like `log:all`, while standalone compiled auth builtins
 keep the same non-regression as the scrub functions. In a same-stage
 strict-auth composition (`log:auth_headers_strict` or `log:all` alongside
 `log:auth_headers`, `log:auth_headers_extended`, or `log:default` in the same
-stage), surviving strict candidates subsume overlapping companion candidates
-only after each rule's own allowlist and validator filters. In a folded scan, an
+stage), a companion candidate is suppressed only after each rule's own
+allowlist and validator filters, and only when it lies in a strict-owned header
+frame with a surviving strict candidate or is completely covered by a surviving
+strict candidate; an uncovered companion prefix or suffix survives. In a folded scan, an
 anchor whose spelling the fold repaired (for example an invisible scalar
 inside `x-api-key:`) keeps its original spelling while the owning lane masks
 the following secret. A separator the fold deletes between a value and an
@@ -996,9 +998,10 @@ and (unless a rule declares an allowlist or URL host exemptions, the redactor
 has a same-stage strict-auth composition, or a builtin rule reconciles or
 restores folded owner or PEM anchors) the offset tables. Outside a
 same-stage strict-auth composition it stops at the first survivor; in that
-composition, surviving strict candidates subsume overlapping companion
-candidates only after each rule's own allowlist and validator filters, so both
-lanes collect candidates before suppression. An
+composition, a companion candidate is suppressed only after each rule's own
+allowlist and validator filters, and only when it lies in a strict-owned header
+frame with a surviving strict candidate or is completely covered by a surviving
+strict candidate, so both lanes collect candidates before suppression. An
 identity fold runs only the raw scan, and outside a same-stage strict-auth
 composition a raw match answers before the
 folded lane runs, though a clean input the fold does mutate pays both scans.

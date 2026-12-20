@@ -1040,8 +1040,7 @@ def _assert_exact_then_linear(
     ``build`` and ``expected`` take the flood's growth parameter: an element
     count for a list flood, a byte count for a single-token flood. The
     exact-output pins run before the timing check, so a regression that
-    changes the mask fails on the expected text. Identity-output cells instead
-    rely on the ratio gate to catch a no-op regression."""
+    changes the mask fails on the expected text."""
     small_text = build(small)
     large_text = build(large)
     assert tors.scrub_log_text(small_text, rules) == expected(small)
@@ -1441,8 +1440,8 @@ class TestAuthHeadersStrictFloodScaling:
             lambda count: "Authorization: Bearer abcdef123456" + "&:" * count,
             lambda _count: "Authorization: Bearer ***",
             _STRICT_AUTH_RULES,
-            small=2_000,
-            large=8_000,
+            small=10_000,
+            large=40_000,
             label="the strict clean structural-tail rescan pin",
         )
 
@@ -1454,8 +1453,8 @@ class TestAuthHeadersStrictFloodScaling:
             lambda count: "Authorization: Bearer abcdef123456" + "&:" * count,
             lambda _count: "Authorization: Bearer ***",
             ["auth_headers"],
-            small=2_000,
-            large=8_000,
+            small=10_000,
+            large=40_000,
             label="the legacy-default clean structural-tail rescan pin",
         )
 
@@ -1527,19 +1526,21 @@ class TestAuthHeadersStrictFloodScaling:
             lambda count: prefix + unit * count,
             lambda _count: expected,
             rules,
-            small=2_000,
-            large=8_000,
+            small=10_000,
+            large=40_000,
             label=f"the clean-tail/unknown-scheme separator flood pin ({unit!r})",
         )
 
     @pytest.mark.timing
     def test_adjacent_empty_bearer_frames_do_not_rescan_each_suffix(self) -> None:
-        """8k -> 32k adjacent empty quoted Bearer frames stay unchanged in one
-        linear walk; quadratic memo insertion or per-frame suffix rescans trip
-        the 4x pair."""
+        """8k -> 32k adjacent empty quoted Bearer frames after one masked
+        credential stay linear; quadratic memo insertion or per-frame suffix
+        rescans trip the 4x pair."""
         _assert_exact_then_linear(
-            lambda count: "'Authorization: Bearer " * count,
-            lambda count: "'Authorization: Bearer " * count,
+            lambda count: "Authorization: Bearer secret123456 "
+            + "'Authorization: Bearer " * count,
+            lambda count: "Authorization: Bearer *** "
+            + "'Authorization: Bearer " * count,
             ["auth_headers"],
             small=8_000,
             large=32_000,
@@ -1653,8 +1654,24 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             lambda count: "Authorization: Bearer ***," * count
             + "Authorization: Bearer *** tail",
             ["auth_headers_strict"],
-            small=1_000,
+            small=10_000,
             label="the following Authorization-header boundary flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_redacted_legacy_owner_chains_stay_linear(self) -> None:
+        """Already-redacted legacy owners must use their fixed-point proof
+        directly rather than rescanning the remaining header chain per hop."""
+        _assert_exact_then_linear_steps(
+            lambda count: 'access_token=\\"tok\\" '
+            + "Authorization: Bearer ***," * count
+            + "refresh_token=tail",
+            lambda count: 'access_token=\\"***\\" '
+            + "Authorization: Bearer ***," * count
+            + "refresh_token=***",
+            ["oauth_tokens", "auth_headers"],
+            small=200,
+            label="the redacted legacy-owner chain flood pin",
         )
 
     @pytest.mark.timing

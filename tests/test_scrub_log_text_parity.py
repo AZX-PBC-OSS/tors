@@ -2269,7 +2269,21 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
                 )
             )
             pieces.append(f"{header}{delimiter}{scheme}{value}")
-        separator = draw(st.sampled_from([" ", ", ", "; ", " | ", ") "]))
+        separator = draw(
+            st.sampled_from(
+                [
+                    " ",
+                    ", ",
+                    "; ",
+                    " | ",
+                    ") ",
+                    ')"&\' ',
+                    '}"&\' ',
+                    ']"&\' ',
+                    ')" /',
+                ]
+            )
+        )
         tail = draw(
             st.sampled_from(["", " status=200", " token=secret", " SECRETMARK42"])
         )
@@ -2549,6 +2563,7 @@ class TestHypothesisDifferential:
     @example(
         text="x-goog-api-key: k1,k1,Authorization: Bearer tok, ,id=1"
     )
+    @example(text='x-goog-api-key: k1,k1; "k2","k2"')
     @given(_api_key_list_texts())
     @settings(max_examples=250, deadline=None)
     def test_api_key_comma_ows_list_piece_composite_alphabet(self, text: str) -> None:
@@ -2866,8 +2881,10 @@ class TestHypothesisDifferential:
     def test_renderless_glued_suffix_matches_the_oracle(self, suffix: str) -> None:
         text = f'Authorization: "abc"{suffix}'
         rules = ["auth_headers_strict"]
+        expected = f'Authorization: "***"{suffix}'
 
-        assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+        assert tors.scrub_log_text(text, rules) == expected
+        assert reference_scrub_log_text(text, rules) == expected
 
 
 # --- active-owner anchor handoff structured property space ---------------------------
