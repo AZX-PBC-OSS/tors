@@ -3286,7 +3286,7 @@ fn lane_mapper<'a>(
 ) -> LaneMapper<'a> {
     match lane {
         Lane::Raw => LaneMapper::Raw,
-        Lane::Folded => {
+        Lane::Folded | Lane::FoldedRawValue => {
             let folded = folded.expect("folded lane requires a mutated fold");
             LaneMapper::Folded {
                 original,
@@ -3328,7 +3328,7 @@ fn anchor_spans_for_lane(anchors: &PreparedFoldedAnchors, lane: Lane) -> &[Ancho
         PreparedFoldedAnchors::Shared(spans) => spans,
         PreparedFoldedAnchors::Split { raw, folded } => match lane {
             Lane::Raw => raw,
-            Lane::Folded => folded,
+            Lane::Folded | Lane::FoldedRawValue => folded,
         },
     }
 }
@@ -3816,6 +3816,10 @@ enum Lane {
     Raw,
     /// A mutated fold's bytes, projected back onto the input for allowlists.
     Folded,
+    /// A folded candidate with a raw same-value alternative. Resolution uses
+    /// this provenance to preserve ordinary alternatives without treating a
+    /// different match frame as an exact raw twin for capture overrides.
+    FoldedRawValue,
 }
 
 /// Everything [`CompiledRedactor::compile_with_options`] needs.
@@ -4528,7 +4532,7 @@ impl CompiledRedactor {
             if candidates.is_empty() {
                 continue;
             }
-            let resolved = resolve(candidates, &self.rules);
+            let resolved = resolve_raw(candidates, &self.rules);
             let Some(splice) =
                 self.splice_stage(source, stage, &resolved, &[], caps, ledger, None)?
             else {
@@ -4559,7 +4563,7 @@ impl CompiledRedactor {
             if candidates.is_empty() {
                 continue;
             }
-            let resolved = resolve(candidates, &self.rules);
+            let resolved = resolve_raw(candidates, &self.rules);
             self.confirm_unchanged(text, &resolved, stage, rounds, ceiling)?;
         }
         Ok(())
@@ -4950,7 +4954,7 @@ impl CompiledRedactor {
             {
                 let raw_cands = self.candidates(stage, raw_text);
                 if !raw_cands.is_empty() {
-                    let resolved_r = resolve(raw_cands.clone(), &self.rules);
+                    let resolved_r = resolve_raw(raw_cands.clone(), &self.rules);
                     project_raw_obligations(
                         &self.rules,
                         &resolved_r,
@@ -4976,7 +4980,7 @@ impl CompiledRedactor {
                 let resolved_r = if raw_cands.is_empty() {
                     Vec::new()
                 } else {
-                    resolve(raw_cands, &self.rules)
+                    resolve_raw(raw_cands, &self.rules)
                 };
                 if !same_resolved_splices(&self.rules, &resolved_f, &resolved_r) {
                     // Stages before this divergence had identical raw and
@@ -5197,7 +5201,7 @@ impl CompiledRedactor {
             {
                 let raw_cands = self.candidates(stage, raw_text);
                 if !raw_cands.is_empty() {
-                    let resolved_r = resolve(raw_cands.clone(), &self.rules);
+                    let resolved_r = resolve_raw(raw_cands.clone(), &self.rules);
                     project_raw_obligations(
                         &self.rules,
                         &resolved_r,
@@ -6251,7 +6255,7 @@ impl CompiledRedactor {
         for lane in [Lane::Raw, Lane::Folded] {
             let scan = match lane {
                 Lane::Raw => &mut raw_scan,
-                Lane::Folded => {
+                Lane::Folded | Lane::FoldedRawValue => {
                     let Some(scan) = folded_scan.as_mut() else {
                         return;
                     };
@@ -6284,7 +6288,7 @@ impl CompiledRedactor {
         for lane in [Lane::Raw, Lane::Folded] {
             let scan = match lane {
                 Lane::Raw => &mut raw_scan,
-                Lane::Folded => {
+                Lane::Folded | Lane::FoldedRawValue => {
                     let Some(scan) = folded_scan.as_mut() else {
                         break;
                     };
@@ -6828,6 +6832,84 @@ fn candidate_keys_in_origin(candidates: &[Candidate], map: &OriginMap) -> Vec<Ob
         .collect()
 }
 
+/// Deduplicate exact candidate twins across detection lanes. A folded candidate
+/// with a raw twin is an ordinary raw alternative; one without it is fold-only
+/// and must not narrow a raw candidate's redaction window. Context and KV raw
+/// twins use their value geometry because a fold-deleted leading scalar can
+/// legitimately widen the match frame without changing the alternative value.
+fn canonicalize_candidates(
+    candidates: &mut Vec<Candidate>,
+    rules: &[CompiledRule],
+) -> HashMap<ObligationKey, usize> {
+    let mut raw_context_values: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut raw_kv_values: HashMap<(usize, usize, usize), usize> = HashMap::new();
+    for candidate in candidates.iter().filter(|c| c.lane != Lane::Folded) {
+        let rule = &rules[candidate.rule];
+        let Some((cap_start, cap_end)) = candidate.cap else {
+            continue;
+        };
+        match &rule.kind {
+            RuleKind::Context { .. } if rule.replace_capture => {
+                raw_context_values
+                    .entry((candidate.rule, cap_start))
+                    .and_modify(|end| *end = (*end).min(cap_end))
+                    .or_insert(cap_end);
+            }
+            RuleKind::Kv(_) if rule_targets_capture(rule) => {
+                raw_kv_values
+                    .entry((candidate.rule, cap_start, candidate.end))
+                    .and_modify(|end| *end = (*end).min(cap_end))
+                    .or_insert(cap_end);
+            }
+            _ => {}
+        }
+    }
+    let mut indices: HashMap<ObligationKey, usize> = HashMap::with_capacity(candidates.len());
+    let mut canonical: Vec<Candidate> = Vec::with_capacity(candidates.len());
+    for mut candidate in candidates.drain(..) {
+        if candidate.lane == Lane::Folded {
+            let rule = &rules[candidate.rule];
+            let has_raw_value_twin = match (&rule.kind, candidate.cap) {
+                (RuleKind::Context { .. }, Some((cap_start, cap_end))) if rule.replace_capture => {
+                    raw_context_values
+                        .get(&(candidate.rule, cap_start))
+                        .is_some_and(|raw_end| cap_end >= *raw_end)
+                }
+                (RuleKind::Kv(_), Some((cap_start, cap_end))) if rule_targets_capture(rule) => {
+                    raw_kv_values
+                        .get(&(candidate.rule, cap_start, candidate.end))
+                        .is_some_and(|raw_end| cap_end >= *raw_end)
+                }
+                _ => false,
+            };
+            if has_raw_value_twin {
+                candidate.lane = Lane::FoldedRawValue;
+            }
+        }
+        let key = (
+            candidate.start,
+            candidate.end,
+            candidate.cap,
+            candidate.rule,
+        );
+        if let Some(&index) = indices.get(&key) {
+            if candidate.lane == Lane::Raw {
+                canonical[index].lane = Lane::Raw;
+            } else if candidate.lane == Lane::FoldedRawValue
+                && canonical[index].lane == Lane::Folded
+            {
+                canonical[index].lane = Lane::FoldedRawValue;
+            }
+            canonical[index].synthetic_obligation |= candidate.synthetic_obligation;
+        } else {
+            indices.insert(key, canonical.len());
+            canonical.push(candidate);
+        }
+    }
+    *candidates = canonical;
+    indices
+}
+
 /// Project each resolved raw edit's actual redaction window into the folded
 /// stage text and append a fail-closed obligation wherever any of that window
 /// remains verbatim in the folded text. Exact duplicates are canonicalized and
@@ -6921,28 +7003,7 @@ fn project_raw_obligations(
             // An exact raw twin makes a folded candidate an ordinary raw
             // alternative, not a fold-only candidate that may narrow a raw
             // obligation. Canonicalize those duplicates before resolution.
-            let mut indices: HashMap<ObligationKey, usize> =
-                HashMap::with_capacity(surviving.len());
-            let mut canonical: Vec<Candidate> = Vec::with_capacity(surviving.len());
-            for candidate in surviving.drain(..) {
-                let key = (
-                    candidate.start,
-                    candidate.end,
-                    candidate.cap,
-                    candidate.rule,
-                );
-                if let Some(&index) = indices.get(&key) {
-                    if candidate.lane == Lane::Raw {
-                        canonical[index].lane = Lane::Raw;
-                    }
-                    canonical[index].synthetic_obligation |= candidate.synthetic_obligation;
-                } else {
-                    indices.insert(key, canonical.len());
-                    canonical.push(candidate);
-                }
-            }
-            *surviving = canonical;
-            indices
+            canonicalize_candidates(surviving, rules)
         });
         let key = (fold_start, fold_end, cap, span_r.winner.rule);
         if let Some(&index) = seen.get(&key) {
@@ -7138,16 +7199,19 @@ fn order_by_key(keys: &[usize]) -> Vec<usize> {
 ///   suffixes or folded leading-invisible alignments with identical unquoted
 ///   value and closing framing, zero tail-drop risk).
 fn same_value_alternative(a: &Candidate, b: &Candidate, rules: &[CompiledRule]) -> bool {
-    // The raw shadow already ranked raw alternatives. Only a fold-only
-    // alternative may not narrow an injected or deduplicated raw obligation.
-    if (a.synthetic_obligation && b.lane == Lane::Folded)
+    // Exact raw twins and raw same-value alternatives are canonicalized before
+    // resolution. Only a candidate with no raw provenance may not narrow a raw
+    // candidate, whether that candidate came from the stage scan or a shadow.
+    if (a.lane == Lane::Folded && b.lane != Lane::Folded)
+        || (b.lane == Lane::Folded && a.lane != Lane::Folded)
+        || (a.synthetic_obligation && b.lane == Lane::Folded)
         || (b.synthetic_obligation && a.lane == Lane::Folded)
     {
         return false;
     }
     let rule_a = &rules[a.rule];
     let rule_b = &rules[b.rule];
-    match (&rule_a.kind, &rule_b.kind) {
+    let compatible = match (&rule_a.kind, &rule_b.kind) {
         (RuleKind::Context { .. }, RuleKind::Context { .. })
             if rule_a.replace_capture && rule_b.replace_capture =>
         {
@@ -7159,7 +7223,39 @@ fn same_value_alternative(a: &Candidate, b: &Candidate, rules: &[CompiledRule]) 
             matches!(a.cap, Some((s, e)) if s < e) && a.cap == b.cap && a.end == b.end
         }
         _ => false,
+    };
+    if !compatible {
+        return false;
     }
+    let capture_covers = |winner: &Candidate, loser: &Candidate| match (winner.cap, loser.cap) {
+        (Some((ws, we)), Some((ls, le))) => ws <= ls && we >= le,
+        _ => false,
+    };
+    if a.synthetic_obligation || b.synthetic_obligation {
+        let (synthetic, other) = if a.synthetic_obligation {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        // The shadow already resolved the raw alternatives. Its winner keeps
+        // that authority; any candidate displacing it must cover the obligation.
+        return beats(synthetic, other, rules) || capture_covers(other, synthetic);
+    }
+    let a_folded_value = a.lane == Lane::FoldedRawValue;
+    let b_folded_value = b.lane == Lane::FoldedRawValue;
+    if !a_folded_value && !b_folded_value {
+        return true;
+    }
+    if rule_a.priority != rule_b.priority {
+        // Priority outranks geometry, so folding cannot change this relative
+        // ranking or the raw pipeline's chosen alternative.
+        return true;
+    }
+    // Equal-priority alternatives use span geometry before rule order. A fold
+    // can widen that geometry and elect a narrower capture than the raw scan;
+    // permit the changed ranking only when it preserves the loser's coverage.
+    let (winner, loser) = if beats(a, b, rules) { (a, b) } else { (b, a) };
+    capture_covers(winner, loser)
 }
 
 /// For an unexpanded non-alternative cluster with a frame-preserving winner,
@@ -7186,6 +7282,7 @@ fn cluster_capture_covers(
         let covered = candidate_window_covered(c_rule, &c, (cap_start, cap_end))
             || (!rule_targets_capture(c_rule)
                 && !c.synthetic_obligation
+                && c.lane == winner.lane
                 && c.start == winner.start
                 && c.end == winner.end
                 && cap_start < cap_end);
@@ -7248,7 +7345,30 @@ fn emit_cluster(
 /// alternative, the ranked winner's own match geometry is emitted; otherwise
 /// the provisional match union is emitted with capture coverage verified before
 /// any frame-preserving render.
+fn resolve_raw(candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolved> {
+    resolve_impl(candidates, rules, false)
+}
+
 fn resolve(candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolved> {
+    resolve_impl(candidates, rules, true)
+}
+
+fn resolve_impl(
+    mut candidates: Vec<Candidate>,
+    rules: &[CompiledRule],
+    canonicalize_lanes: bool,
+) -> Vec<Resolved> {
+    if canonicalize_lanes {
+        let has_raw = candidates.iter().any(|c| c.lane != Lane::Folded);
+        let has_folded_capture = candidates
+            .iter()
+            .any(|c| c.lane == Lane::Folded && rule_targets_capture(&rules[c.rule]));
+        // Shadow projection has already deduplicated and classified its candidates.
+        let already_canonical = candidates.iter().any(|c| c.synthetic_obligation);
+        if has_raw && has_folded_capture && !already_canonical {
+            canonicalize_candidates(&mut candidates, rules);
+        }
+    }
     // Start order only: the cluster below merges every equal-start and
     // overlapping candidate, and `beats` breaks ties fail-closed down to
     // capture width (`order_by_key` is also a stable sort, so identical-rank
@@ -8526,10 +8646,10 @@ impl<'a> OrigToCurCursor<'a> {
         while self.idx + 1 < self.pieces.len() && self.pieces[self.idx].orig_end <= orig_start {
             self.idx += 1;
         }
-        let mut probe = self.idx;
+        let mut piece_index = self.idx;
         let mut found = false;
-        while probe < self.pieces.len() {
-            let piece = self.pieces[probe];
+        while piece_index < self.pieces.len() {
+            let piece = self.pieces[piece_index];
             if piece.orig_start >= orig_end {
                 break;
             }
@@ -8537,7 +8657,7 @@ impl<'a> OrigToCurCursor<'a> {
                 found = true;
                 break;
             }
-            probe += 1;
+            piece_index += 1;
         }
         self.last_verbatim = Some((orig_start, orig_end, found));
         found
@@ -20981,6 +21101,180 @@ mod tests {
             assert!(!out.contains("pwd123"), "{out:?}");
             assert_eq!(out, "token: ***");
         }
+    }
+
+    #[test]
+    fn folded_same_stage_fold_only_alternative_preserves_raw_value_coverage() {
+        let mut short = context_value(
+            "short",
+            "key",
+            ":",
+            vec![Seg::Run {
+                charset: Charset::Alpha,
+                min: 1,
+                max: Some(1),
+                maximal: true,
+                capture: false,
+            }],
+        );
+        short.priority = 10;
+        let long = context_value(
+            "long",
+            "k\u{200b}ey",
+            ":",
+            vec![run(Charset::Alpha, 1, None)],
+        );
+        let redactor = compile(vec![short, long]);
+        let text = "k\u{200b}ey:abcdef";
+        assert_eq!(scrub(&redactor, text), "k\u{200b}ey:***");
+
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+
+        assert!(!out.contains("bcdef"), "{out:?}");
+        assert_eq!(
+            redactor
+                .scrub_folded(&out, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("rescan runs"),
+            out
+        );
+    }
+
+    #[test]
+    fn folded_same_stage_fold_only_capture_preserves_raw_full_coverage() {
+        let mut full = context_value(
+            "full",
+            "s\u{200b}ecret",
+            ":",
+            vec![run(Charset::Token, 1, None)],
+        );
+        if let RuleSpecKind::Context { target, .. } = &mut full.kind {
+            *target = RedactTarget::Full;
+        }
+        let mut value = context_value("value", "secret", ":", vec![run(Charset::Token, 1, None)]);
+        value.priority = 10;
+        let redactor = compile(vec![full, value]);
+        let text = "s\u{200b}ecret:value";
+        assert_eq!(scrub(&redactor, text), "***");
+
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+
+        assert!(!out.contains("s\u{200b}ecret"), "{out:?}");
+        assert_eq!(
+            redactor
+                .scrub_folded(&out, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("rescan runs"),
+            out
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_same_stage_fold_widening_cannot_narrow_a_longer_raw_value() {
+        let short = context_value(
+            "short",
+            "key",
+            ":",
+            vec![Seg::Run {
+                charset: Charset::NonWsDelim,
+                min: 1,
+                max: Some(1),
+                maximal: true,
+                capture: false,
+            }],
+        );
+        let long = context_value(
+            "long",
+            "key",
+            ":",
+            vec![
+                Seg::Run {
+                    charset: Charset::NonWsDelim,
+                    min: 1,
+                    max: Some(1),
+                    maximal: true,
+                    capture: false,
+                },
+                Seg::Literal {
+                    value: "①".to_owned(),
+                    case_insensitive: false,
+                    capture: false,
+                },
+            ],
+        );
+        let redactor = compile(vec![short, long]);
+        let text = format!("{}key:a①", "\u{200b}".repeat(8));
+        assert!(!scrub(&redactor, &text).contains('①'));
+
+        let out = redactor
+            .scrub_folded(&text, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+            .expect("folded scrub runs");
+
+        assert!(!out.contains('①'), "{out:?}");
+        assert_eq!(
+            redactor
+                .scrub_folded(&out, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+                .expect("rescan runs"),
+            out
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_projection_fold_widening_cannot_narrow_a_longer_raw_value() {
+        let mut reveal = literals("reveal", &["foldme"]);
+        reveal.stage = 0;
+        let mut short = context_value(
+            "short",
+            "key",
+            ":",
+            vec![Seg::Run {
+                charset: Charset::NonWsDelim,
+                min: 1,
+                max: Some(1),
+                maximal: true,
+                capture: false,
+            }],
+        );
+        short.stage = 1;
+        let mut long = context_value(
+            "long",
+            "key",
+            ":",
+            vec![
+                Seg::Run {
+                    charset: Charset::NonWsDelim,
+                    min: 1,
+                    max: Some(1),
+                    maximal: true,
+                    capture: false,
+                },
+                Seg::Literal {
+                    value: "①".to_owned(),
+                    case_insensitive: false,
+                    capture: false,
+                },
+            ],
+        );
+        long.stage = 1;
+        let redactor = compile(vec![reveal, short, long]);
+        let text = format!("fold{}me {}key:a①", "\u{200b}", "\u{200b}".repeat(8));
+        assert!(!scrub(&redactor, &text).contains('①'));
+
+        let out = redactor
+            .scrub_folded(&text, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+            .expect("folded scrub runs");
+
+        assert!(!out.contains('①'), "{out:?}");
+        assert_eq!(
+            redactor
+                .scrub_folded(&out, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+                .expect("rescan runs"),
+            out
+        );
     }
 
     #[test]

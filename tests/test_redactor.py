@@ -7978,6 +7978,124 @@ def test_folded_multistage_evasion_controls_stay_fail_closed() -> None:
     assert "pwd123" not in out
 
 
+def test_folded_same_stage_fold_only_alternative_preserves_raw_value_coverage() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            _context_rule(
+                "short",
+                "key",
+                [tors.Seg.run("alpha", min=1, max=1, maximal=True)],
+                stage=0,
+                priority=10,
+            ),
+            _context_rule(
+                "long",
+                "k\u200bey",
+                [tors.Seg.run("alpha", min=1)],
+                stage=0,
+            ),
+        ]
+    )
+    text = "k\u200bey:abcdef"
+    assert redactor.scrub(text) == "k\u200bey:***"
+
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+
+    assert out == "***"
+    assert "bcdef" not in out
+    assert redactor.scrub_folded(out, mode="ascii_printable") == out
+    assert redactor.find_spans_folded(text, mode="ascii_printable") == [
+        {"start": 0, "end": 11, "rule": "short", "label": "short"}
+    ]
+
+
+def test_folded_same_stage_raw_alternative_ranking_preserves_value_coverage() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            _context_rule(
+                "long",
+                "x\u200bkey",
+                [tors.Seg.run("alpha", min=1)],
+                stage=0,
+            ),
+            _context_rule(
+                "short",
+                "key",
+                [tors.Seg.run("alpha", min=1, max=1, maximal=True)],
+                stage=0,
+            ),
+        ]
+    )
+    text = "x\u200bkey:abcdef\u200b"
+    assert redactor.scrub(text) == "x\u200bkey:***\u200b"
+
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+
+    assert out == "x\u200bkey:***\u200b"
+    assert "bcdef" not in out
+    assert redactor.scrub_folded(out, mode="ascii_printable") == out
+    assert redactor.find_spans_folded(text, mode="ascii_printable") == [
+        {"start": 0, "end": 12, "rule": "long", "label": "long"}
+    ]
+
+
+def test_folded_same_stage_fold_widening_cannot_narrow_a_longer_raw_value() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            _context_rule(
+                "short",
+                "key",
+                [tors.Seg.run("non_ws_delim", min=1, max=1, maximal=True)],
+                stage=0,
+            ),
+            _context_rule(
+                "long",
+                "key",
+                [
+                    tors.Seg.run("non_ws_delim", min=1, max=1, maximal=True),
+                    tors.Seg.literal("①"),
+                ],
+                stage=0,
+            ),
+        ]
+    )
+    text = "\u200b" * 8 + "key:a①"
+    assert redactor.scrub(text) == text.replace("a①", "***")
+
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert "①" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == out
+
+
+def test_folded_projection_fold_widening_cannot_narrow_a_longer_raw_value() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.literals("reveal", ["foldme"], stage=0),
+            _context_rule(
+                "short",
+                "key",
+                [tors.Seg.run("non_ws_delim", min=1, max=1, maximal=True)],
+            ),
+            _context_rule(
+                "long",
+                "key",
+                [
+                    tors.Seg.run("non_ws_delim", min=1, max=1, maximal=True),
+                    tors.Seg.literal("①"),
+                ],
+            ),
+        ]
+    )
+    text = "fold\u200bme " + "\u200b" * 8 + "key:a①"
+    assert "①" not in redactor.scrub(text)
+
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert "①" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == out
+
+
 def test_folded_projection_blocks_fold_only_same_value_narrowing() -> None:
     redactor = tors.CompiledRedactor(
         [
@@ -8034,6 +8152,40 @@ def test_folded_projection_blocks_fold_created_boundary_narrowing() -> None:
     assert redactor.find_spans_folded(text, mode="ascii_printable") == [
         {"start": 0, "end": 7, "rule": "reveal", "label": "reveal"},
         {"start": 7, "end": 17, "rule": "short", "label": "short"},
+    ]
+
+
+def test_folded_same_stage_fold_only_capture_preserves_raw_full_coverage() -> None:
+    rules = [
+        _context_rule(
+            "full",
+            "s\u200becret",
+            [tors.Seg.run("token", min=1)],
+            stage=0,
+            redact_target="full",
+        ),
+        _context_rule(
+            "value",
+            "secret",
+            [tors.Seg.run("token", min=1)],
+            stage=0,
+            priority=10,
+        ),
+    ]
+    redactor = tors.CompiledRedactor(rules)
+    text = "s\u200becret:value"
+    assert redactor.scrub(text) == "***"
+    assert {span["rule"] for span in redactor.find_spans(text, resolve_overlaps=False)} == {
+        "full"
+    }
+
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+
+    assert "s\u200becret" not in out
+    assert out == "***"
+    assert redactor.scrub_folded(out, mode="ascii_printable") == out
+    assert redactor.find_spans_folded(text, mode="ascii_printable") == [
+        {"start": 0, "end": 13, "rule": "value", "label": "value"}
     ]
 
 
