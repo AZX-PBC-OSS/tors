@@ -56,7 +56,8 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 }
 
 /// `tors.scrub_log_text`: the exception-text scrub grammar as the
-/// linear scans + splice under one `py.detach`: drop PostgreSQL DETAIL
+/// input-linear scans with memoized anchor handoffs and splice under one
+/// `py.detach`: drop PostgreSQL DETAIL
 /// lines (real-newline, ExceptionGroup gutters included, and
 /// repr()-flattened, fail-closed), mask `scheme://user:password@host`
 /// userinfo passwords (or, under the opt-in `uri_userinfo_full`, the whole

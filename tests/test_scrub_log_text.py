@@ -2122,7 +2122,7 @@ class TestBareBearer:
                 "Authorization: Bearer ***)",
                 "Authorization: Bearer (Bearer ***)",
                 "Authorization: Bearer ***)",
-                "Authorization: Bearer *** ***)",
+                "Authorization: Bearer ***)",
                 "ab1234",
             ),
             (
@@ -6906,6 +6906,89 @@ class TestOauthTokens:
     def test_backslash_escaped_values_mask_whole(self, text: str, expected: str) -> None:
         assert scrub_log_text(text, OAUTH) == expected, text
         assert reference_scrub_log_text(text, OAUTH) == expected, text
+
+    @pytest.mark.parametrize(
+        "following",
+        [
+            "Cookie: sid=SECRETMARK43",
+            "x-api-key: SECRETMARK43",
+            "Authorization: Bearer SECRETMARK43",
+        ],
+        ids=["cookie", "api-key", "authorization"],
+    )
+    def test_standalone_escaped_value_fails_closed_over_a_foreign_anchor(
+        self, following: str
+    ) -> None:
+        text = rf'access_token=\"SECRETMARK42\" {following}'
+
+        got = scrub_log_text(text, OAUTH)
+
+        assert got == r'access_token=\"***'
+        assert "SECRETMARK42" not in got
+        assert "SECRETMARK43" not in got
+        assert reference_scrub_log_text(text, OAUTH) == got
+        assert scrub_log_text(got, OAUTH) == got
+        redactor = CompiledRedactor([Rule.builtin("oauth", "log:oauth_tokens")])
+        assert redactor.scrub(text) == got
+        assert redactor.scrub(got) == got
+
+    @pytest.mark.parametrize(
+        ("following", "rules"),
+        [
+            ("Cookie: sid=SECRETMARK43", [*OAUTH, *API_KEY]),
+            ("x-api-key: SECRETMARK43", [*OAUTH, *COOKIE]),
+        ],
+        ids=["cookie-without-cookie-owner", "api-key-without-api-key-owner"],
+    )
+    def test_escaped_value_does_not_delegate_to_an_inactive_foreign_owner(
+        self, following: str, rules: list[str]
+    ) -> None:
+        text = rf'access_token=\"SECRETMARK42\" {following}'
+
+        got = scrub_log_text(text, rules)
+
+        assert got == r'access_token=\"***'
+        assert "SECRETMARK42" not in got
+        assert "SECRETMARK43" not in got
+        assert reference_scrub_log_text(text, rules) == got
+        assert scrub_log_text(got, rules) == got
+        redactor = CompiledRedactor(
+            [Rule.builtin(name, f"log:{name}") for name in rules]
+        )
+        assert redactor.scrub(text) == got
+        assert redactor.scrub(got) == got
+
+    @pytest.mark.parametrize(
+        "auth_rule",
+        ["auth_headers", "auth_headers_extended", "auth_headers_strict"],
+        ids=["basic", "extended", "strict"],
+    )
+    def test_escaped_value_delegates_to_each_active_auth_header_lane(
+        self, auth_rule: str
+    ) -> None:
+        text = r'access_token=\"SECRETMARK42\" Authorization: Bearer SECRETMARK43'
+        rules = [*OAUTH, auth_rule]
+        expected = r'access_token=\"***\" Authorization: Bearer ***'
+
+        got = scrub_log_text(text, rules)
+
+        assert got == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert scrub_log_text(got, rules) == got
+        redactor = CompiledRedactor(
+            [Rule.builtin(name, f"log:{name}") for name in rules]
+        )
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(expected) == expected
+        for oauth_stage, auth_stage in ((0, 1), (1, 0)):
+            staged = CompiledRedactor(
+                [
+                    Rule.builtin("oauth", "log:oauth_tokens", stage=oauth_stage),
+                    Rule.builtin("auth", f"log:{auth_rule}", stage=auth_stage),
+                ]
+            )
+            assert staged.scrub(text) == expected
+            assert staged.scrub(expected) == expected
 
     def test_default_chain_uses_the_new_names_and_escape_scanner(self) -> None:
         text = (

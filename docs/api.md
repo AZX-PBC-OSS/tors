@@ -1168,8 +1168,9 @@ tors.LOG_RULES_ALL: tuple[LogRuleName, ...]
 tors.AUTH_HEADER_SCHEMES: tuple[str, ...]
 ```
 
-Named-rule log and exception-text scrubbing, linear scans + splice
-under one `py.detach`: the scrub a worker applies to
+Named-rule log and exception-text scrubbing, input-linear scans with
+O(N log N) memoized anchor handoffs, and splice under one `py.detach`: the
+scrub a worker applies to
 `str(exc)`/`repr(exc)`/rendered tracebacks before any of it reaches a log
 line, a span, or an exported attribute, byte-identical to the bounded fixed
 point of the reference grammar — pinned by a
@@ -2185,9 +2186,10 @@ single detached transform — no binding-side loop, no caller-side loop. The cor
 call, and scrubbing that result again returns it unchanged. The round count
 is capped (32 whole chains); a value still changing at the cap fails closed
 to `"***"` rather than returning an unstable, partly redacted string.
-Callers never reapply the scrub. Cost stays linear in input size for a fixed
-round count: a clean input keeps the one-round zero-copy path, while a
-firing input can cost several complete chains.
+Callers never reapply the scrub. Cost is linear in input size for a fixed
+round count on non-memo paths (O(N log N) where the per-lane anchor-handoff
+memo populates its `BTreeMap`s): a clean input keeps the one-round zero-copy
+path, while a firing input can cost several complete chains.
 
 ```python
 tors.scrub_log_text(
@@ -4768,7 +4770,9 @@ class CompiledRedactor:
 ```
 
 A declarative redaction spec compiled once, scanned with input-linear
-automaton walks. This is the surface for the redaction *a consumer writes
+automaton walks; the builtin log rules' anchor-handoff memo adds an O(N log N)
+log factor only on multi-anchor chains and nested legacy empty-header chains.
+This is the surface for the redaction *a consumer writes
 themselves*: an application-specific token format, a path allowlist, a
 structured field with a checksum, a metadata key path, where the built-in
 rule families (`scrub_log_text`, `scrub_secrets`, `scrub_pii`) do not cover the shape.
@@ -4780,7 +4784,9 @@ The engine is a **closed declarative vocabulary, not a pattern
 language**: seven rule kinds backed by linear-time `aho-corasick` + `memchr`
 walkers and a dedicated `memmem("://")` URL scanner, with no user regex, no
 callbacks, and no backtracking. Every compiled spec scans in linear time in
-the input, so an adversarial near-miss flood cannot make a rule quadratic.
+the input on its non-memo paths (O(N log N) only where the builtin log rules'
+anchor-handoff memo populates its `BTreeMap`s), so an adversarial near-miss
+flood cannot make a rule quadratic.
 Nine closed pure-Rust validators replace predicate callbacks; a shape
 the vocabulary cannot express is a new rule kind with its own pinned
 contract, not a new syntax (see [Design and scope](design.md)). Why a

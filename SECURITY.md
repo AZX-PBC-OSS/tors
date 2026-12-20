@@ -161,10 +161,11 @@ while `&` in an `=`-delimited query field ends the field unconditionally;
 `x-api-key: access_token=tok&secret2` becomes `x-api-key: ***` while
 `x_api_key=access_token=tok&secret2` becomes
 `x_api_key=access_token=***&secret2`. Handoff validation is iterative and
-keeps one stack-allocated memo per lane scan (partial-owner interval
-subsumption slots, an exact last-candidate cache, and a cold-path
-failed-chain list allocated only for multi-hop failing chains), keeping the
-scan strictly linear with no memo heap allocation on normal paths. Valid
+keeps one stack-allocated memo per lane scan (one interval slot restricted to
+stateless unquoted OAuth spans, an exact last-candidate cache keyed by anchor
+context, and cold-path `BTreeMap`s for multi-anchor chain verdicts and nested
+legacy empty-header chains), so scans stay strictly linear or O(N log N) and
+ordinary single-anchor paths allocate nothing for the memo. Valid
 mid-value PEM private-key headers are preserved
 unconditionally across the auth and bare-Bearer lanes because the header text
 is never credential material; the PEM key block is left to `secret_tokens` or
@@ -347,13 +348,11 @@ logfmt (`"Authorization: foo\\" status=200`), while ambiguous unframed
 shell text after `\\"` such as
 `curl -H "Authorization: token=\\" https://x` fails closed through the end of
 the line. Basic `auth_headers` keeps its single-token grammar and does not
-parse `#auth-param` lists, so standalone
-`Authorization: Bearer token="raw-secret"` becomes
-`Authorization: Bearer ***"raw-secret"`; `LOG_RULES_DEFAULT` selects basic
-`auth_headers` alongside the other default lanes, so the parameter value remains
-visible under the default preset; compose `auth_headers_strict` or
-`auth_headers_extended` for parameter-list credential framing. These are
-documented grammar boundaries; under-redaction outside them is in scope.
+parse `#auth-param` lists, but quoted values and malformed closer/quote-led
+tails fail closed: standalone `Authorization: Bearer token="raw-secret"`
+becomes `Authorization: Bearer ***` under basic `auth_headers`,
+`LOG_RULES_DEFAULT`, and `LOG_RULES_ALL`. These are documented grammar
+boundaries; under-redaction outside them is in scope.
 
 When reporting, include:
 

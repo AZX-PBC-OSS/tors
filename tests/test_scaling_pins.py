@@ -1039,9 +1039,9 @@ def _assert_exact_then_linear(
 
     ``build`` and ``expected`` take the flood's growth parameter: an element
     count for a list flood, a byte count for a single-token flood. The
-    exact-output pins run before the timing check, so a regression that stops
-    masking the flood fails on the expected text instead of passing the ratio
-    gate vacuously by doing no work."""
+    exact-output pins run before the timing check, so a regression that
+    changes the mask fails on the expected text. Identity-output cells instead
+    rely on the ratio gate to catch a no-op regression."""
     small_text = build(small)
     large_text = build(large)
     assert tors.scrub_log_text(small_text, rules) == expected(small)

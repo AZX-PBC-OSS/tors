@@ -39,8 +39,9 @@ the scan cannot sweep linearly, a `mask_capture` on a rule that has no
 capture — so an invalid spec fails once, at build time, instead of on
 every call. Second, the compiled form is what makes the strict per-stage
 pipeline (candidates, allowlist/validator filter, overlap resolution, one
-splice) a fixed, input-linear operation for a compiled spec: each stage knows
-its automaton and its run bounds up front. A heavily nested literal set adds
+splice) a fixed, input-linear operation for declarative rules, with the
+builtin log rules' memoized anchor handoffs adding an O(N log N) cold path:
+each stage knows its automaton and its run bounds up front. A heavily nested literal set adds
 per-candidate work at one position, but its horizon scanner bounds buffered
 starts. A `url` rule scans in one forward `memmem("://")` walk whose failed
 authority intervals stay disjoint, keeping URL detection linear with no regex

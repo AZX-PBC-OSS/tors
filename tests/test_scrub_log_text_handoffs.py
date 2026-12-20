@@ -11,6 +11,7 @@ from scrub_container_helpers import assert_serializer_sibling, serialize_contain
 import reference
 from reference import reference_scrub_log_text
 from tors import (
+    AUTH_HEADER_SCHEMES,
     LOG_RULES_ALL,
     LOG_RULES_DEFAULT,
     CompiledRedactor,
@@ -1630,6 +1631,11 @@ class TestActiveOwnerAnchorHandoffs:
         assert got == expected
         assert reference_scrub_log_text(text, rules) == expected
         assert scrub_log_text(got, rules) == got
+        redactor = CompiledRedactor(
+            [Rule.builtin(name, f"log:{name}") for name in rules]
+        )
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(expected) == expected
         if shape == "json":
             assert json.loads(got)["next"] == "safe"
         elif shape == "repr":
@@ -2579,6 +2585,220 @@ class TestCloserAndQuoteLedStrictFrames:
                 assert sibling in compiled
 
     @pytest.mark.parametrize(
+        ("text", "expected", "secret"),
+        [
+            (
+                "Authorization: Bearer /Token token=SECRETMARK42",
+                "Authorization: Bearer ***",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer /Token token=SECRETMARK42 status=200",
+                "Authorization: Bearer *** status=200",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer /Bearer SECRETMARK42",
+                "Authorization: Bearer ***",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer (Ba\u017fic token=SECRETMARK42",
+                "Authorization: Bearer ***",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer |Bearer SECRETMARK42",
+                "Authorization: Bearer ***",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer ,Token token=SECRETMARK42",
+                "Authorization: Bearer ***",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer foo/Token token=SECRETMARK42",
+                "Authorization: Bearer ***",
+                "SECRETMARK42",
+            ),
+            (
+                'Authorization: Bearer abc"/Token token=SECRETMARK42',
+                "Authorization: Bearer ***",
+                "SECRETMARK42",
+            ),
+            (
+                r"Authorization: Bearer abc\/Token token=SECRETMARK42",
+                "Authorization: Bearer ***",
+                "SECRETMARK42",
+            ),
+            (
+                'Authorization: Bearer "Token token=SECRETMARK42',
+                "Authorization: Bearer ***",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer ;Token token=SECRETMARK42",
+                "Authorization: Bearer ***",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer )Token token=SECRETMARK42",
+                "Authorization: Bearer ***",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer ,,Token token=SECRETMARK42",
+                "Authorization: Bearer ***",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer abc,Token token=SECRETMARK42 status=200",
+                "Authorization: Bearer *** status=200",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer abc)Token token=SECRETMARK42 status=200",
+                "Authorization: Bearer *** status=200",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer foo;Token token=SECRETMARK42 status=200",
+                "Authorization: Bearer *** status=200",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer abc,def,Token token=SECRETMARK42 status=200",
+                "Authorization: Bearer *** status=200",
+                "SECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer (Bearer ab1234)",
+                "Authorization: Bearer ***)",
+                "ab1234",
+            ),
+            (
+                "Authorization=Bearer /Token token=SECRETMARK42&next=1",
+                "Authorization=Bearer ***&next=1",
+                "SECRETMARK42",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "rules",
+        [AUTH_STRICT, AUTH_EXTENDED, LOG_RULES_ALL],
+        ids=["strict", "extended", "all"],
+    )
+    def test_punctuated_nested_scheme_strict_extended_and_all_exact_outputs(
+        self,
+        text: str,
+        expected: str,
+        secret: str,
+        rules: list[str] | tuple[str, ...],
+    ) -> None:
+        got = scrub_log_text(text, rules)
+        assert got == expected
+        assert secret not in got
+        assert scrub_log_text(got, rules) == got
+        assert reference_scrub_log_text(text, rules) == got
+        if rules == LOG_RULES_ALL:
+            redactor = CompiledRedactor([Rule.builtin("all", "log:all")])
+            compiled = redactor.scrub(text)
+            assert compiled == expected
+            assert secret not in compiled
+            assert redactor.scrub(compiled) == compiled
+
+    @pytest.mark.parametrize("inner_scheme", AUTH_HEADER_SCHEMES)
+    @pytest.mark.parametrize("prefix", ["/", ","], ids=["token-separator", "stop-punctuation"])
+    @pytest.mark.parametrize(
+        "rules",
+        [AUTH_STRICT, AUTH_EXTENDED, LOG_RULES_ALL],
+        ids=["strict", "extended", "all"],
+    )
+    def test_every_known_scheme_masks_after_token_and_stop_punctuation(
+        self,
+        inner_scheme: str,
+        prefix: str,
+        rules: list[str] | tuple[str, ...],
+    ) -> None:
+        text = (
+            f"Authorization: Bearer {prefix}{inner_scheme} "
+            "token=SECRETMARK42 status=200"
+        )
+        expected = "Authorization: Bearer *** status=200"
+
+        got = scrub_log_text(text, rules)
+
+        assert got == expected
+        assert reference_scrub_log_text(text, rules) == got
+        assert scrub_log_text(got, rules) == got
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("Authorization: Bearer , )", "Authorization: Bearer , )"),
+            (
+                'Authorization: Bearer "secret"',
+                'Authorization: Bearer "secret"',
+            ),
+            (
+                "Authorization: Bearer abc, next",
+                "Authorization: Bearer ***, next",
+            ),
+            ("Authorization: Bearer abc, )", "Authorization: Bearer ***, )"),
+            (
+                "Authorization: Bearer abc) status=200",
+                "Authorization: Bearer ***) status=200",
+            ),
+            (
+                "Authorization: Bearer ,notascheme value",
+                "Authorization: Bearer ,notascheme value",
+            ),
+        ],
+    )
+    def test_extended_single_token_punctuation_boundaries_stay_intact(
+        self, text: str, expected: str
+    ) -> None:
+        got = scrub_log_text(text, AUTH_EXTENDED)
+        assert got == expected
+        assert scrub_log_text(got, AUTH_EXTENDED) == got
+        assert reference_scrub_log_text(text, AUTH_EXTENDED) == got
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                "Authorization: Bearer /Token Cookie: sid=SECRETMARK42",
+                ["auth_headers_extended", "cookie_headers"],
+                "Authorization: Bearer *** Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer /Token Cookie: sid=SECRETMARK42",
+                ["auth_headers_strict", "cookie_headers"],
+                "Authorization: Bearer *** Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer /Token access_token=SECRETMARK42",
+                ["auth_headers_strict", "oauth_tokens"],
+                "Authorization: Bearer *** access_token=***",
+            ),
+            (
+                "Authorization: Bearer /Token Cookie: sid=SECRETMARK42",
+                LOG_RULES_ALL,
+                "Authorization: Bearer *** Cookie: ***",
+            ),
+        ],
+    )
+    def test_punctuated_nested_scheme_respects_active_anchor_handoffs(
+        self, text: str, rules: list[str] | tuple[str, ...], expected: str
+    ) -> None:
+        got = scrub_log_text(text, rules)
+        assert got == expected
+        assert "SECRETMARK42" not in got
+        assert scrub_log_text(got, rules) == got
+        assert reference_scrub_log_text(text, rules) == got
+
+    @pytest.mark.parametrize(
         "builtin",
         ["log:default", "log:auth_headers_strict", "log:all"],
     )
@@ -2625,6 +2845,35 @@ class TestCloserAndQuoteLedStrictFrames:
         assert got == expected
         assert reference_scrub_log_text(text, rules) == expected
         assert scrub_log_text(got, rules) == got
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                (
+                    "Authorization: Bearer Authorization: Bearer Token "
+                    'Cookie: sid=SECRETMARK42 "dirty'
+                ),
+                "Authorization: Bearer ***",
+            ),
+            (
+                (
+                    "Authorization: Bearer Authorization: Bearer Token "
+                    "Cookie: sid=SECRETMARK42 status=200"
+                ),
+                "Authorization: Bearer Authorization: Bearer *** Cookie: ***",
+            ),
+        ],
+        ids=["dirty-tail", "clean-logfmt-tail"],
+    )
+    def test_nested_owner_reserved_anchor_tail_boundaries(
+        self, text: str, expected: str
+    ) -> None:
+        got = scrub_log_text(text, LOG_RULES_ALL)
+        assert got == expected
+        assert "SECRETMARK42" not in got
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == got
+        assert scrub_log_text(got, LOG_RULES_ALL) == got
 
     @pytest.mark.parametrize(
         ("text", "rules", "secret"),

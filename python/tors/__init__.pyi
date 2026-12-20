@@ -1300,7 +1300,9 @@ class CompiledRegex:
 
 class CompiledRedactor:
     """A declarative redaction spec compiled once: zero regex, input-linear
-    automaton walks, immutable and shareable across threads. The rules are
+    automaton walks (the builtin log rules' anchor-handoff memo adds an
+    ``O(N log N)`` log factor only on multi-anchor chains and nested legacy
+    empty-header chains), immutable and shareable across threads. The rules are
     the direct mapping schema (``Rule``/``Seg``/``Replace`` are typed
     builders for it), and every scan method releases the GIL.
 
