@@ -1418,6 +1418,84 @@ test("repr-escaped frames mask across sibling lanes and preserve siblings", () =
       String.raw`{"hdr": "access_token=\"***\"", "next": "safe"}`,
       ["raw-secret"],
     ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", true, 3, SECRET2", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***", "next": "safe"}`,
+      ["SECRET2"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", true, status=200, c=\"raw-secret\"", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\"", "next": "safe"}`,
+      ["raw-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", true&c=\"raw-secret\"", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\"", "next": "safe"}`,
+      ["raw-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", true&next=1", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\", true&next=1", "next": "safe"}`,
+      [],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", true& c=\"raw-secret\"", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\"", "next": "safe"}`,
+      ["raw-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", true& next=1", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\", true& next=1", "next": "safe"}`,
+      [],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", true}&c=\"raw-secret\"", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\"", "next": "safe"}`,
+      ["raw-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", true, status=200&c=\"raw-secret\"", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\"", "next": "safe"}`,
+      ["raw-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", true, status=200& c=\"raw-secret\"", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\"", "next": "safe"}`,
+      ["raw-secret"],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", true, status=200", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\", true, status=200", "next": "safe"}`,
+      [],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", {\"next\": \"safe\"}, [\"nested\"]", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\", {\"next\": \"safe\"}, [\"nested\"]", "next": "safe"}`,
+      [],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", \"safe\", true", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\", \"safe\", true", "next": "safe"}`,
+      [],
+    ],
+    [
+      ["oauth_tokens"],
+      String.raw`{"hdr": "access_token=\"a\", [\"nested\"], true", "next": "safe"}`,
+      String.raw`{"hdr": "access_token=\"***\", [\"nested\"], true", "next": "safe"}`,
+      [],
+    ],
     ...["}", "]", ")"].map((closer) => [
       ["oauth_tokens"],
       String.raw`{"hdr": "access_token=\"a\"${closer}raw-secret", "next": "safe"}`,
@@ -1624,7 +1702,7 @@ test("the default chain closes cookie, oauth, and mid-value PEM leaks without re
     ],
     [
       'Authorization: "Bearer Cookie: sid=secret123"',
-      'Authorization: "Bearer Cookie: ***',
+      'Authorization: "Bearer Cookie: ***"',
       ["Cookie: ***"],
       ["sid=secret123"],
     ],
@@ -3463,5 +3541,132 @@ test("the JS pre-copy cap stays in lockstep with the raw WASM module", () => {
       rawCode(() => raw("throw")),
       `${name} wrapper matches raw throw error code`,
     );
+  }
+});
+
+test("anchor handoffs and repr containers fail closed at the JS boundary", () => {
+  const cases = [
+    [
+      "x-api-key: Authorization: Bearer abc sk_live_S3CRETMARK",
+      LOG_RULES_ALL,
+      "x-api-key: ***",
+    ],
+    [
+      "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
+      LOG_RULES_ALL,
+      "x-api-key: ***",
+    ],
+    [
+      '{"hdr": "Cookie:\\"sid=secret123\\""}',
+      ["cookie_headers"],
+      '{"hdr": "Cookie:***"}',
+    ],
+    [
+      '["access_token=\\"ZK9SECRET\\"", {"next": "safe"}]',
+      LOG_RULES_ALL,
+      '["access_token=\\"***\\"", {"next": "safe"}]',
+    ],
+    [
+      '["x-api-key: Authorization: Bearer tok1", 3]',
+      ["api_key_headers", "auth_headers_strict"],
+      '["x-api-key: Authorization: Bearer ***", 3]',
+    ],
+    [
+      '["Authorization: foo\\\\", {"": null}]',
+      ["auth_headers_strict"],
+      '["Authorization: ***", {"": null}]',
+    ],
+    [
+      '["Authorization: foo\\\\", {":": null}]',
+      ["auth_headers_strict"],
+      '["Authorization: ***", {":": null}]',
+    ],
+    [
+      '["Authorization: foo\\\\", {"": {"\\\\": null}}]',
+      ["auth_headers_strict"],
+      '["Authorization: ***", {"": {"\\\\": null}}]',
+    ],
+    [
+      '["x-api-key: access_token=\\"tok1\\"",3]',
+      LOG_RULES_ALL,
+      '["x-api-key: access_token=\\"***\\"",3]',
+    ],
+    [
+      '["Authorization: x-api-key: tok1","safe"]',
+      LOG_RULES_ALL,
+      '["Authorization: x-api-key: ***","safe"]',
+    ],
+    [
+      '["x-api-key: Authorization: Bearer tok1",{"next":["safe",{"a":1}]}]',
+      ["api_key_headers", "auth_headers_strict"],
+      '["x-api-key: Authorization: Bearer ***",{"next":["safe",{"a":1}]}]',
+    ],
+    [
+      String.raw`x-api-key: access_token="tok1\", 3}SECRET2`,
+      LOG_RULES_ALL,
+      'x-api-key: access_token="***',
+    ],
+    [
+      String.raw`x-api-key: access_token="tok1\", true]',SECRET2`,
+      LOG_RULES_ALL,
+      'x-api-key: access_token="***',
+    ],
+    [
+      'access_token=\\"a\\", "\u0001SECRET2"',
+      ["oauth_tokens"],
+      'access_token=\\"***"',
+    ],
+    [
+      'access_token=\\"a\\", "bad\tSECRET2": true',
+      ["oauth_tokens"],
+      'access_token=\\"***',
+    ],
+    [
+      'access_token=\\"a\\", "bad\\qSECRET2"',
+      ["oauth_tokens"],
+      'access_token=\\"***"',
+    ],
+    [
+      String.raw`x-api-key: access_token=\"tok1\", refresh_token=tok2`,
+      ["api_key_headers", "oauth_tokens"],
+      String.raw`x-api-key: access_token=\"***\", refresh_token=***`,
+    ],
+    [
+      String.raw`access_token=\\"tok1\\"|refresh_token=tok2`,
+      ["oauth_tokens"],
+      'access_token=***|refresh_token=***',
+    ],
+    [
+      'x-api-key: access_token=tok status=200, c="raw-secret"',
+      LOG_RULES_ALL,
+      "x-api-key: ***",
+    ],
+    [
+      'x-api-key: Authorization: Bearer tok, status=200, c="raw-secret"',
+      LOG_RULES_ALL,
+      "x-api-key: ***",
+    ],
+    [
+      'Authorization: access_token=tok status=200, c="raw-secret"',
+      LOG_RULES_ALL,
+      "Authorization: ***",
+    ],
+    [
+      "x-api-key: access_token=tok, status=200, next=1 refresh_token=tok2",
+      ["api_key_headers", "oauth_tokens"],
+      "x-api-key: access_token=***, status=200, next=1 refresh_token=***",
+    ],
+  ];
+  for (const [text, rules, expected] of cases) {
+    const out = scrubLogText(text, rules);
+    assert.equal(out, expected, text);
+    assert.equal(scrubLogText(out, rules), out, `${text} fixed point`);
+    assert.equal(out.includes("S3CRETMARK"), false);
+    assert.equal(out.includes("secret123"), false);
+    assert.equal(out.includes("ZK9SECRET"), false);
+    assert.equal(out.includes("tok1"), false);
+    assert.equal(out.includes("foo"), false);
+    assert.equal(out.includes("SECRET2"), false);
+    assert.equal(out.includes("raw-secret"), false);
   }
 });

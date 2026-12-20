@@ -541,6 +541,22 @@ fn composed_builtins_gate_handoffs_and_preserve_repr_frames() {
             "x-api-key: Authorization: Bearer secret123",
             "x-api-key: Authorization: Bearer ***",
         ),
+        (
+            "x-api-key: access_token=tok status=200, c=\"raw-secret\"",
+            "x-api-key: ***",
+        ),
+        (
+            "x-api-key: Authorization: Bearer tok, status=200, c=\"raw-secret\"",
+            "x-api-key: ***",
+        ),
+        (
+            "Authorization: access_token=tok status=200, c=\"raw-secret\"",
+            "Authorization: ***",
+        ),
+        (
+            "x-api-key: access_token=tok, status=200, next=1 refresh_token=tok2",
+            "x-api-key: access_token=***, status=200, next=1 refresh_token=***",
+        ),
     ] {
         assert_eq!(paired.scrub(text).expect("a scan"), expected, "{text:?}");
         assert_eq!(
@@ -3838,4 +3854,161 @@ fn rule_allowlists_apply_and_refuse_an_explicit_null() {
         ),
         ErrorCode::InvalidSpec,
     );
+}
+
+#[test]
+fn folded_prefix_exemption_survives_cross_lane_nested_matches() {
+    let redactor = compiled(json!({"rules": [{
+        "kind": "builtin",
+        "name": "all",
+        "builtin": "log:all",
+        "allow_prefixes": ["access_token=tok1"]
+    }]}));
+    let mode = Some("nfkc_default_ignorable");
+    for text in [
+        "\u{200b}x-api-key: access_token=tok1, k2",
+        "x-api-\u{200b}key: access_token=tok1, k2",
+    ] {
+        let start = text.find("k2").expect("the list tail is present");
+        let utf16_start = text[..start].encode_utf16().count();
+        let expected = format!("{}***", &text[..start]);
+        let out = redactor
+            .scrub_folded(text, mode, None, None, &[])
+            .expect("the folded scrub runs");
+        assert_eq!(out, expected);
+        assert_eq!(
+            redactor
+                .scrub_folded(&out, mode, None, None, &[])
+                .expect("the fixed-point scrub runs"),
+            expected
+        );
+        assert_eq!(
+            spans(&parse_json(
+                &redactor
+                    .find_spans_folded_json(text, mode, None, None, false, &[])
+                    .expect("the unresolved folded spans run")
+            )),
+            vec![(utf16_start, utf16_start + 2, "all".to_owned())]
+        );
+        assert!(
+            redactor
+                .contains_folded(text, mode, None, None, &[])
+                .expect("the folded predicate runs")
+        );
+        assert_eq!(
+            parse_json(
+                &redactor
+                    .matched_labels_folded_json(text, mode, None, None, &[])
+                    .expect("the folded labels run")
+            ),
+            json!(["all"])
+        );
+    }
+}
+
+#[test]
+fn folded_short_match_does_not_prove_anchor_value_coverage() {
+    let redactor = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"},
+        {
+            "kind": "builtin",
+            "name": "keys",
+            "builtin": "log:api_key_headers",
+            "allow_exact": ["sk-SECRET123"]
+        },
+        {"kind": "literals", "name": "prefix", "literals": ["sk-"]}
+    ]}));
+    let text = "Cookie: a=1 x-api-\u{200b}key: sk-SECRET123";
+    let mode = Some("nfkc_default_ignorable");
+
+    assert_eq!(
+        redactor.scrub(text).expect("the raw scrub runs"),
+        "Cookie: ***"
+    );
+    let out = redactor
+        .scrub_folded(text, mode, None, None, &[])
+        .expect("the folded scrub runs");
+    assert_eq!(out, "Cookie: ***");
+    assert!(!out.contains("SECRET123"));
+    assert_eq!(
+        redactor
+            .scrub_folded(&out, mode, None, None, &[])
+            .expect("the fixed-point scrub runs"),
+        out
+    );
+    assert_eq!(
+        redactor
+            .find_spans_folded_json(text, mode, None, None, true, &[])
+            .expect("the resolved folded spans run"),
+        redactor
+            .find_spans_json(text, true)
+            .expect("the raw spans run")
+    );
+    assert_eq!(
+        redactor
+            .find_spans_folded_json(text, mode, None, None, false, &[])
+            .expect("the unresolved folded spans run"),
+        redactor
+            .find_spans_json(text, false)
+            .expect("the unresolved raw spans run")
+    );
+    assert!(
+        redactor
+            .contains_folded(text, mode, None, None, &[])
+            .expect("the folded predicate runs")
+    );
+    let folded_labels = parse_json(
+        &redactor
+            .matched_labels_folded_json(text, mode, None, None, &[])
+            .expect("the folded labels run"),
+    );
+    let raw_labels = parse_json(
+        &redactor
+            .matched_labels_json(text)
+            .expect("the raw labels run"),
+    );
+    assert_eq!(folded_labels, raw_labels);
+}
+
+#[test]
+fn folded_anchor_reconciliation_preserves_monotonic_redaction() {
+    let redactor = compiled(json!({
+        "rules": [{"kind": "builtin", "name": "all", "builtin": "log:all"}]
+    }));
+    let mode = Some("nfkc_default_ignorable");
+    for (text, expected) in [
+        ("Cookie: a=1 Cookie: sid=secret\u{200b}", "Cookie: ***"),
+        (
+            "Authorization: \"a=1 x-api-key: secret\u{200b}\"",
+            "Authorization: \"***\"",
+        ),
+        ("x-api-key: Cookie: \"sid=tok1\"\u{200b}", "x-api-key: ***"),
+        (
+            r#"["access_token=\"ZK9SECRET\"", {"next": "safe"}]"#,
+            r#"["access_token=\"***\"", {"next": "safe"}]"#,
+        ),
+    ] {
+        let raw = redactor.scrub(text).expect("the raw scrub runs");
+        let folded = redactor
+            .scrub_folded(text, mode, None, None, &[])
+            .expect("the folded scrub runs");
+        assert_eq!(raw, expected, "{text:?}");
+        assert_eq!(folded, expected, "{text:?} folded");
+        assert_eq!(
+            redactor
+                .scrub_folded(&folded, mode, None, None, &[])
+                .expect("the fixed-point folded scrub runs"),
+            expected,
+            "{text:?} folded fixed point"
+        );
+        assert_eq!(
+            redactor
+                .find_spans_folded_json(text, mode, None, None, true, &[])
+                .expect("the folded spans run"),
+            redactor
+                .find_spans_json(text, true)
+                .expect("the raw spans run"),
+            "{text:?} spans"
+        );
+    }
 }

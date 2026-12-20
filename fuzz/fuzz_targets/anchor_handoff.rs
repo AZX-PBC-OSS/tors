@@ -227,6 +227,7 @@ struct BuiltAnchorCase {
     builtins: Vec<&'static str>,
     text: String,
     wrapper: WrapperShape,
+    sibling_selector: u8,
     anchor_prefix: String,
     expect_anchor_present: Option<bool>,
     query_sibling_expected: bool,
@@ -346,6 +347,7 @@ impl AnchorCase {
                 .owner_bit()
                 .is_some_and(|bit| effective_mask & bit != 0);
             let partial = self.family == AnchorFamily::OAuth
+                || matches!(self.family, AnchorFamily::AuthStrict | AnchorFamily::ApiKey)
                 || (self.family == AnchorFamily::Cookie && style != ValueStyle::Plain);
             (body, prefix, recognized, owner_active, partial, true)
         };
@@ -356,13 +358,17 @@ impl AnchorCase {
             (separator.text(), self.tail.text())
         };
         let payload = format!("{outer_header}{outer_sep}{body}{separator_text}{tail_text}");
-        let text = encode_wrapper(&payload, self.wrapper);
+        let text = encode_wrapper(&payload, self.wrapper, self.seed);
 
         let direct_tail = !matches!(self.tail, TailKind::Eof | TailKind::QuerySibling)
             && !(outer_delimiter == Delimiter::Equals && separator == Separator::Ampersand);
         let expect_anchor_present = if self.family == AnchorFamily::Pem {
             Some(true)
         } else if !recognized || !owner_active {
+            Some(false)
+        } else if self.tail == TailKind::QuerySibling && style == ValueStyle::Escaped {
+            // An escaped deferred closer followed by a non-logfmt `&` tail is
+            // ambiguous and fails closed; the query sibling itself survives.
             Some(false)
         } else if !partial_owner
             || matches!(self.tail, TailKind::Eof | TailKind::QuerySibling)
@@ -371,6 +377,17 @@ impl AnchorCase {
             Some(true)
         } else {
             match self.tail {
+                // Strict/API-key owners can fail closed over a dirty suffix
+                // themselves, so the tail does not determine whether their
+                // anchor survives. Marker absence is their independent guard.
+                TailKind::CleanChain
+                | TailKind::DirtyChain
+                | TailKind::MultiWordSecret
+                | TailKind::PostQuoteSecret
+                    if matches!(self.family, AnchorFamily::AuthStrict | AnchorFamily::ApiKey) =>
+                {
+                    None
+                }
                 TailKind::CleanChain => Some(effective_mask & OAUTH_BIT != 0),
                 TailKind::DirtyChain | TailKind::MultiWordSecret | TailKind::PostQuoteSecret => {
                     // An escaped frame's value scan swallows a pipe-separated
@@ -392,6 +409,7 @@ impl AnchorCase {
             builtins,
             text,
             wrapper: self.wrapper,
+            sibling_selector: self.seed,
             anchor_prefix,
             expect_anchor_present,
             query_sibling_expected: self.tail == TailKind::QuerySibling
@@ -471,6 +489,7 @@ pub struct SerializerCase {
 struct BuiltSerializerCase {
     text: String,
     shape: WrapperShape,
+    sibling_selector: u8,
     lane: &'static str,
     lane_rules: RuleSet,
 }
@@ -520,8 +539,9 @@ impl SerializerCase {
         };
         let (lane, lane_rules) = self.family.lane();
         BuiltSerializerCase {
-            text: encode_wrapper(&header, shape),
+            text: encode_wrapper(&header, shape, self.punctuation),
             shape,
+            sibling_selector: self.punctuation,
             lane,
             lane_rules,
         }
@@ -529,7 +549,7 @@ impl SerializerCase {
 }
 
 fn serializer_header_text(family: SerializerFamily, shape: WrapperShape, inner: &str) -> String {
-    encode_wrapper(&family.header(inner, ""), shape)
+    encode_wrapper(&family.header(inner, ""), shape, 0)
 }
 
 fn python_repr_string(text: &str) -> String {
@@ -550,7 +570,21 @@ fn json_string(text: &str) -> String {
     serde_json::to_string(text).expect("the generated header is a JSON string")
 }
 
-fn encode_wrapper(payload: &str, shape: WrapperShape) -> String {
+const RAW_ARRAY_SIBLINGS: [&str; 7] = [
+    "3",
+    "\"safe\"",
+    "true",
+    "null",
+    "[]",
+    "{}",
+    "[[\"nested\"]]",
+];
+
+fn raw_array_sibling(selector: u8) -> &'static str {
+    RAW_ARRAY_SIBLINGS[usize::from(selector) % RAW_ARRAY_SIBLINGS.len()]
+}
+
+fn encode_wrapper(payload: &str, shape: WrapperShape, sibling_selector: u8) -> String {
     match shape {
         WrapperShape::Plain => payload.to_owned(),
         WrapperShape::JsonObject => {
@@ -560,17 +594,18 @@ fn encode_wrapper(payload: &str, shape: WrapperShape) -> String {
             )
         }
         WrapperShape::ReprPayload => {
-            let json = encode_wrapper(payload, WrapperShape::JsonObject);
+            let json = encode_wrapper(payload, WrapperShape::JsonObject, sibling_selector);
             format!("{{'payload': {}}}", python_repr_string(&json))
         }
         WrapperShape::ReprSolo => {
-            let json = encode_wrapper(payload, WrapperShape::JsonObject);
+            let json = encode_wrapper(payload, WrapperShape::JsonObject, sibling_selector);
             python_repr_string(&json)
         }
         WrapperShape::RawArray => {
             format!(
-                "[{{\"hdr\": {}}}, {{\"{SIBLING_KEY}\": \"{SIBLING_VALUE}\"}}]",
-                json_string(payload)
+                "[{{\"hdr\": {}}}, {}]",
+                json_string(payload),
+                raw_array_sibling(sibling_selector)
             )
         }
     }
@@ -618,7 +653,11 @@ fn decode_json_object(text: &str) -> Result<DecodedWrapper, String> {
     Ok(DecodedWrapper { hdr, sibling_ok })
 }
 
-fn decode_wrapper(output: &str, shape: WrapperShape) -> Result<DecodedWrapper, String> {
+fn decode_wrapper(
+    output: &str,
+    shape: WrapperShape,
+    sibling_selector: u8,
+) -> Result<DecodedWrapper, String> {
     match shape {
         WrapperShape::Plain => Ok(DecodedWrapper {
             hdr: output.to_owned(),
@@ -653,11 +692,9 @@ fn decode_wrapper(output: &str, shape: WrapperShape) -> Result<DecodedWrapper, S
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("missing string hdr in {output:?}"))?
                 .to_owned();
-            let sibling_ok = items
-                .get(1)
-                .and_then(|item| item.get(SIBLING_KEY))
-                .and_then(Value::as_str)
-                .is_some_and(|value| value == SIBLING_VALUE);
+            let expected_sibling: Value = serde_json::from_str(raw_array_sibling(sibling_selector))
+                .map_err(|error| format!("invalid expected sibling: {error}"))?;
+            let sibling_ok = items.len() == 2 && items.get(1) == Some(&expected_sibling);
             Ok(DecodedWrapper { hdr, sibling_ok })
         }
     }
@@ -782,9 +819,10 @@ fn check_anchor_built(built: &BuiltAnchorCase, label: &str) {
             built.text
         );
     }
-    let decoded = decode_wrapper(&out, built.wrapper).unwrap_or_else(|error| {
-        panic!("the outer container frame did not survive: {label} {error}")
-    });
+    let decoded =
+        decode_wrapper(&out, built.wrapper, built.sibling_selector).unwrap_or_else(|error| {
+            panic!("the outer container frame did not survive: {label} {error}")
+        });
     assert!(
         decoded.sibling_ok,
         "the sibling field did not survive: {label} text={:?} out={out:?}",
@@ -840,9 +878,10 @@ pub fn check_serializer_case(case: &SerializerCase) {
         "the planted credential marker survived: {label} text={:?} out={all:?}",
         built.text
     );
-    let decoded = decode_wrapper(&all, built.shape).unwrap_or_else(|error| {
-        panic!("the outer container frame did not survive: {label} {error}")
-    });
+    let decoded =
+        decode_wrapper(&all, built.shape, built.sibling_selector).unwrap_or_else(|error| {
+            panic!("the outer container frame did not survive: {label} {error}")
+        });
     assert!(
         decoded.sibling_ok,
         "the sibling field did not survive: {label} text={:?} out={all:?}",
@@ -1064,6 +1103,45 @@ pub fn check_fixed_matrix() {
         "unknown scheme with a clean oauth anchor",
     );
 
+    let nested_strict_dirty_tail = AnchorCase {
+        outer: OuterLane::AuthStrict,
+        outer_delimiter: Delimiter::Equals,
+        family: AnchorFamily::AuthStrict,
+        owner_mask: COOKIE_BIT | API_KEY_BIT | AUTH_STRICT_BIT,
+        delimiter: Delimiter::Equals,
+        separator: Separator::Semicolon,
+        tail: TailKind::MultiWordSecret,
+        value_style: ValueStyle::Plain,
+        wrapper: WrapperShape::Plain,
+        seed: 0,
+    };
+    check_anchor_case(&nested_strict_dirty_tail);
+
+    for (text, label) in [
+        (
+            "x-api-key: Authorization: Bearer SECRETMARK42 SECRETMARK43",
+            "known-scheme bare dirty tail",
+        ),
+        (
+            "x-api-key: Authorization: Bearer token=\"SECRETMARK42\" SECRETMARK43",
+            "auth-param dirty tail",
+        ),
+        (
+            "x-api-key: Authorization: \"SECRETMARK42\" SECRETMARK43",
+            "quoted dirty tail",
+        ),
+        (
+            "x-api-key: Authorization: \"\" SECRETMARK43",
+            "empty quoted dirty tail",
+        ),
+        (
+            "x-api-key: x_api_key=SECRETMARK42&SECRETMARK43",
+            "inner-equals query dirty tail",
+        ),
+    ] {
+        assert_exact(strict | api_key, text, "x-api-key: ***", label);
+    }
+
     assert_exact(
         api_key | oauth,
         "x-api-key: access_token=SECRETMARK42&secret2",
@@ -1081,6 +1159,12 @@ pub fn check_fixed_matrix() {
         "x-api-key: access_token=SECRETMARK42&status=200",
         "x-api-key: access_token=***&status=200",
         "non-query ampersand logfmt sibling",
+    );
+    assert_exact(
+        strict | oauth,
+        "Authorization=access_token=\\\"SECRETMARK42\\\"&secret2",
+        "Authorization=***&secret2",
+        "escaped non-logfmt query tail fails closed",
     );
     assert_exact(
         api_key | oauth,
@@ -1177,7 +1261,7 @@ pub fn check_fixed_matrix() {
                     !out.contains("raw-secret"),
                     "the fixed serializer case leaked its marker: {label} text={text:?} out={out:?}"
                 );
-                let decoded = decode_wrapper(&out, shape).unwrap_or_else(|error| {
+                let decoded = decode_wrapper(&out, shape, 0).unwrap_or_else(|error| {
                     panic!("the fixed serializer frame broke: {label} {error}")
                 });
                 assert!(

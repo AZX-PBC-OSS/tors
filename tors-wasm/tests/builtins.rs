@@ -2741,6 +2741,84 @@ fn repr_escaped_frames_mask_across_sibling_lanes_and_preserve_siblings() {
         ),
         (
             r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", true, 3, SECRET2", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***", "next": "safe"}"#,
+            &["SECRET2"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", true, status=200, c=\"raw-secret\"", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\"", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", true&c=\"raw-secret\"", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\"", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", true&next=1", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\", true&next=1", "next": "safe"}"#,
+            &[],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", true& c=\"raw-secret\"", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\"", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", true& next=1", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\", true& next=1", "next": "safe"}"#,
+            &[],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", true}&c=\"raw-secret\"", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\"", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", true, status=200&c=\"raw-secret\"", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\"", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", true, status=200& c=\"raw-secret\"", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\"", "next": "safe"}"#,
+            &["raw-secret"],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", true, status=200", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\", true, status=200", "next": "safe"}"#,
+            &[],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", {\"next\": \"safe\"}, [\"nested\"]", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\", {\"next\": \"safe\"}, [\"nested\"]", "next": "safe"}"#,
+            &[],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", \"safe\", true", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\", \"safe\", true", "next": "safe"}"#,
+            &[],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
+            r#"{"hdr": "access_token=\"a\", [\"nested\"], true", "next": "safe"}"#,
+            r#"{"hdr": "access_token=\"***\", [\"nested\"], true", "next": "safe"}"#,
+            &[],
+        ),
+        (
+            r#"["oauth_tokens"]"#,
             r#"{"hdr": "access_token=\"a\"}raw-secret", "next": "safe"}"#,
             r#"{"hdr": "access_token=\"***", "next": "safe"}"#,
             &["raw-secret"],
@@ -2963,7 +3041,7 @@ fn default_chain_mid_value_pem_and_redacted_prefixes_stay_fixed_points() {
         ),
         (
             r#"Authorization: "Bearer Cookie: sid=secret123""#,
-            r#"Authorization: "Bearer Cookie: ***"#,
+            r#"Authorization: "Bearer Cookie: ***""#,
             vec!["Cookie: ***"],
             vec!["sid=secret123"],
         ),
@@ -4619,4 +4697,140 @@ fn max_input_chars_rejects_an_unusable_number() {
         core::validate_max_input_chars(None).expect("an absent cap"),
         None
     );
+}
+
+#[test]
+fn log_scrub_anchor_handoffs_and_repr_containers_fail_closed() {
+    for (text, rules, expected) in [
+        (
+            "x-api-key: Authorization: Bearer abc sk_live_S3CRETMARK",
+            Some("all"),
+            "x-api-key: ***",
+        ),
+        (
+            "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
+            Some("all"),
+            "x-api-key: ***",
+        ),
+        (
+            "x-api-key: x_api_key=abc&sk_live_S3CRETMARK",
+            Some("all"),
+            "x-api-key: ***",
+        ),
+        (
+            r#"{"hdr": "Cookie:\"sid=secret123\""}"#,
+            Some(r#"["cookie_headers"]"#),
+            r#"{"hdr": "Cookie:***"}"#,
+        ),
+        (
+            r#"["access_token=\"ZK9SECRET\"", {"next": "safe"}]"#,
+            Some("all"),
+            r#"["access_token=\"***\"", {"next": "safe"}]"#,
+        ),
+        (
+            r#"["x-api-key: Authorization: Bearer tok1", 3]"#,
+            Some(r#"["api_key_headers","auth_headers_strict"]"#),
+            r#"["x-api-key: Authorization: Bearer ***", 3]"#,
+        ),
+        (
+            r#"["Authorization: foo\\", {"": null}]"#,
+            Some(r#"["auth_headers_strict"]"#),
+            r#"["Authorization: ***", {"": null}]"#,
+        ),
+        (
+            r#"["Authorization: foo\\", {":": null}]"#,
+            Some(r#"["auth_headers_strict"]"#),
+            r#"["Authorization: ***", {":": null}]"#,
+        ),
+        (
+            r#"["Authorization: foo\\", {"": {"\\": null}}]"#,
+            Some(r#"["auth_headers_strict"]"#),
+            r#"["Authorization: ***", {"": {"\\": null}}]"#,
+        ),
+        (
+            r#"["x-api-key: access_token=\"tok1\"",3]"#,
+            Some("all"),
+            r#"["x-api-key: access_token=\"***\"",3]"#,
+        ),
+        (
+            r#"["Authorization: x-api-key: tok1","safe"]"#,
+            Some("all"),
+            r#"["Authorization: x-api-key: ***","safe"]"#,
+        ),
+        (
+            r#"["x-api-key: Authorization: Bearer tok1",{"next":["safe",{"a":1}]}]"#,
+            Some(r#"["api_key_headers","auth_headers_strict"]"#),
+            r#"["x-api-key: Authorization: Bearer ***",{"next":["safe",{"a":1}]}]"#,
+        ),
+        (
+            r#"x-api-key: access_token="tok1\", 3}SECRET2"#,
+            Some("all"),
+            r#"x-api-key: access_token="***"#,
+        ),
+        (
+            r#"x-api-key: access_token="tok1\", true]',SECRET2"#,
+            Some("all"),
+            r#"x-api-key: access_token="***"#,
+        ),
+        (
+            "access_token=\\\"a\\\", \"\u{1}SECRET2\"",
+            Some(r#"["oauth_tokens"]"#),
+            "access_token=\\\"***\"",
+        ),
+        (
+            "access_token=\\\"a\\\", \"bad\u{9}SECRET2\": true",
+            Some(r#"["oauth_tokens"]"#),
+            "access_token=\\\"***",
+        ),
+        (
+            "access_token=\\\"a\\\", \"bad\\qSECRET2\"",
+            Some(r#"["oauth_tokens"]"#),
+            "access_token=\\\"***\"",
+        ),
+        (
+            r#"x-api-key: access_token=\"tok1\", refresh_token=tok2"#,
+            Some(r#"["api_key_headers","oauth_tokens"]"#),
+            r#"x-api-key: access_token=\"***\", refresh_token=***"#,
+        ),
+        (
+            r#"access_token=\\"tok1\\"|refresh_token=tok2"#,
+            Some(r#"["oauth_tokens"]"#),
+            r#"access_token=***|refresh_token=***"#,
+        ),
+        (
+            "x-api-key: access_token=tok status=200, c=\"raw-secret\"",
+            Some("all"),
+            "x-api-key: ***",
+        ),
+        (
+            "x-api-key: Authorization: Bearer tok, status=200, c=\"raw-secret\"",
+            Some("all"),
+            "x-api-key: ***",
+        ),
+        (
+            "Authorization: access_token=tok status=200, c=\"raw-secret\"",
+            Some("all"),
+            "Authorization: ***",
+        ),
+        (
+            "x-api-key: access_token=tok, status=200, next=1 refresh_token=tok2",
+            Some(r#"["api_key_headers","oauth_tokens"]"#),
+            "x-api-key: access_token=***, status=200, next=1 refresh_token=***",
+        ),
+    ] {
+        let out = core::scrub_log_text(text, rules).expect("the scrub runs");
+        assert_eq!(out, expected, "{text:?}");
+        assert_eq!(
+            core::scrub_log_text(&out, rules).expect("the fixed-point scrub runs"),
+            out,
+            "{text:?} is a one-call fixed point"
+        );
+        assert!(!out.contains("S3CRETMARK"));
+        assert!(!out.contains("secret123"));
+        assert!(!out.contains("ZK9SECRET"));
+        assert!(!out.contains("tok1"));
+        assert!(!out.contains("foo"));
+        assert!(!out.contains("SECRET2"));
+        assert!(!out.contains("raw-secret"));
+    }
 }

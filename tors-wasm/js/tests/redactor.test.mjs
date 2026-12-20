@@ -4292,6 +4292,26 @@ test("composed builtins gate anchor handoffs and preserve repr-escaped siblings"
           "x-api-key: access_token=***",
           ["secret123"],
         ],
+        [
+          'x-api-key: access_token=tok status=200, c="raw-secret"',
+          "x-api-key: ***",
+          ["raw-secret"],
+        ],
+        [
+          'x-api-key: Authorization: Bearer tok, status=200, c="raw-secret"',
+          "x-api-key: ***",
+          ["raw-secret"],
+        ],
+        [
+          'Authorization: access_token=tok status=200, c="raw-secret"',
+          "Authorization: ***",
+          ["raw-secret"],
+        ],
+        [
+          "x-api-key: access_token=tok, status=200, next=1 refresh_token=tok2",
+          "x-api-key: access_token=***, status=200, next=1 refresh_token=***",
+          [],
+        ],
       ]) {
         const out = redactor.scrub(text);
         assert.equal(out, expected, text);
@@ -4588,6 +4608,33 @@ test("folded anchor reconciliation honours an allowlisted secret", () => {
       assert.deepEqual(redactor.matchedLabelsFolded(text), []);
     },
   );
+});
+
+test("folded prefix exemptions survive cross-lane nested matches", () => {
+  const mode = "nfkc_default_ignorable";
+  for (const text of [
+    "\u200bx-api-key: access_token=tok1, k2",
+    "x-api-\u200bkey: access_token=tok1, k2",
+  ]) {
+    const expected = `${text.slice(0, text.indexOf("k2"))}***`;
+    withHandle(
+      CompiledRedactor.fromRules([
+        Rule.builtin("all", "log:all", { allowPrefixes: ["access_token=tok1"] }),
+      ]),
+      (redactor) => {
+        const out = redactor.scrubFolded(text, mode);
+        assert.equal(out, expected);
+        assert.equal(redactor.scrubFolded(out, mode), expected);
+        const unresolved = redactor.findSpansFolded(text, { mode, resolveOverlaps: false });
+        assert.deepEqual(
+          unresolved.map((span) => [text.slice(span.start, span.end), span.label]),
+          [["k2", "all"]],
+        );
+        assert.equal(redactor.containsFolded(text, mode), true);
+        assert.deepEqual(redactor.matchedLabelsFolded(text, { mode }), ["all"]);
+      },
+    );
+  }
 });
 
 test("an exempt strict builtin does not suppress an independent auth companion", () => {
@@ -4947,4 +4994,62 @@ test("a compiled key matcher releases its handle once, and every later call refu
   for (const call of [() => matcher.isSensitive("x.token"), () => matcher.matchingKey("x.token")]) {
     refused("handle_disposed", call);
   }
+});
+
+test("folded short matches do not prove anchor value coverage", () => {
+  const text = "Cookie: a=1 x-api-\u200bkey: sk-SECRET123";
+  const mode = "nfkc_default_ignorable";
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("cookie", "log:cookie_headers"),
+      Rule.builtin("keys", "log:api_key_headers", { allowExact: ["sk-SECRET123"] }),
+      Rule.literals("prefix", ["sk-"]),
+    ]),
+    (redactor) => {
+      assert.equal(redactor.scrub(text), "Cookie: ***");
+      const out = redactor.scrubFolded(text, mode);
+      assert.equal(out, "Cookie: ***");
+      assert.equal(out.includes("SECRET123"), false);
+      assert.equal(redactor.scrubFolded(out, mode), out);
+      assert.deepEqual(redactor.findSpansFolded(text, { mode }), redactor.findSpans(text));
+      assert.deepEqual(
+        redactor.findSpansFolded(text, { mode, resolveOverlaps: false }),
+        redactor.findSpans(text, false),
+      );
+      assert.equal(redactor.containsFolded(text, mode), true);
+      assert.deepEqual(
+        new Set(redactor.matchedLabelsFolded(text, { mode })),
+        new Set(redactor.matchedLabels(text)),
+      );
+    },
+  );
+});
+
+test("folded redaction reconciles anchors monotonically across rules and containers", () => {
+  const cases = [
+    ["Cookie: a=1 Cookie: sid=secret\u200b", "Cookie: ***"],
+    ['Authorization: "a=1 x-api-key: secret\u200b"', 'Authorization: "***"'],
+    ['x-api-key: Cookie: "sid=tok1"\u200b', "x-api-key: ***"],
+    [
+      '["access_token=\\"ZK9SECRET\\"", {"next": "safe"}]',
+      '["access_token=\\"***\\"", {"next": "safe"}]',
+    ],
+  ];
+  withHandle(CompiledRedactor.fromRules([Rule.builtin("all", "log:all")]), (redactor) => {
+    for (const [text, expected] of cases) {
+      assert.equal(redactor.scrub(text), expected, text);
+      const folded = redactor.scrubFolded(text, "nfkc_default_ignorable");
+      assert.equal(folded, expected, `${text} folded`);
+      assert.equal(
+        redactor.scrubFolded(folded, "nfkc_default_ignorable"),
+        expected,
+        `${text} fixed point`,
+      );
+      assert.deepEqual(
+        redactor.findSpansFolded(text, { mode: "nfkc_default_ignorable" }),
+        redactor.findSpans(text),
+        `${text} spans`,
+      );
+    }
+  });
 });

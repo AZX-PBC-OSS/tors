@@ -1475,7 +1475,9 @@ Twenty names, one closed set:
   Basic `auth_headers` keeps its single-token value grammar and does not parse
   `#auth-param` values: standalone it masks
   `Authorization: Bearer token="raw-secret"` to
-  `Authorization: Bearer ***"raw-secret"`. Compose `auth_headers_strict` or
+  `Authorization: Bearer ***"raw-secret"`. `LOG_RULES_DEFAULT` selects basic
+  `auth_headers` alongside the other default lanes, so the parameter value
+  remains visible under the default preset; compose `auth_headers_strict` or
   `auth_headers_extended` when parameter-list credential framing is required.
 
   Across the auth-header, API-key, cookie, and OAuth lanes, quote-aware frames
@@ -1651,10 +1653,11 @@ Twenty names, one closed set:
   way as `auth_headers_strict`'s anchor delegation below, so a selected
   companion owner masks the following credential instead of this lane
   overwriting its anchor. Active-owner gating applies to every anchor
-  handoff: only anchors whose owning lane is active in the selection or in a
-  companion compiled builtin are preserved, and owner-declined anchors fail
-  closed. Standalone `auth_headers_extended` with no companion owning lane
-  keeps its existing behavior on non-PEM anchor-shaped values.
+  handoff in recognized-scheme value frames: only anchors whose owning lane is
+  active in the selection or in a companion compiled builtin are preserved,
+  and owner-declined anchors fail closed. Standalone `auth_headers_extended`
+  with no companion owning lane keeps its existing behavior on non-PEM
+  anchor-shaped values outside those frames.
   Part of `LOG_RULES_ALL`, never the default.
 - `auth_headers_strict` — the opt-in fail-closed auth-header lane.
   It frames the same `Authorization`, `Proxy-Authorization`, and
@@ -1772,7 +1775,10 @@ Twenty names, one closed set:
   6265 `<cookie-name>=` delegates to `cookie_headers`, an OAuth parameter key
   with a non-empty value delegates to `oauth_tokens`, an API-key header
   delegates to `api_key_headers`, and a nested auth header delegates to
-  `auth_headers_strict`. Payloads that fail the owning lane's grammar (for
+  `auth_headers_strict`. The `auth_headers_strict` and `api_key_headers`
+  checks also prove complete coverage through a safe tail boundary before
+  delegating; an empty frame is delegable only at that same safe boundary.
+  Payloads that fail the owning lane's grammar (for
   example `Authorization: Cookie: plainsecretvalue`,
   `Authorization: -----BEGIN secret123`, and
   `Authorization: access_token=, secret123`) fail closed to `***`.

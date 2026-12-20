@@ -1073,7 +1073,9 @@ def _assert_exact_then_linear_steps(
     sizes = (small, 2 * small, 4 * small)
     texts = [build(count) for count in sizes]
     for count, text in zip(sizes, texts, strict=True):
-        assert tors.scrub_log_text(text, rules) == expected(count)
+        out = tors.scrub_log_text(text, rules)
+        assert out == expected(count)
+        assert tors.scrub_log_text(out, rules) == out
 
     def measure() -> list[float]:
         walls: list[float] = []
@@ -1557,6 +1559,19 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
         )
 
     @pytest.mark.timing
+    def test_nested_total_owner_handoffs_stay_linear(self) -> None:
+        """Nested API-key anchors ending in one credential must be evaluated
+        once, not rescanned as a complete successful chain from every header.
+        """
+        _assert_exact_then_linear_steps(
+            lambda count: "x-api-key: " * count + "tok",
+            lambda count: "x-api-key: " * count + "***",
+            ["api_key_headers"],
+            small=2_000,
+            label="the nested total-owner handoff flood pin",
+        )
+
+    @pytest.mark.timing
     def test_a_multi_hop_failing_chain_flood_stays_linear(self) -> None:
         """N semicolon-separated clean OAuth hops followed by a credential
         tail (N -> 2N -> 4N): the chain fails closed at the tail and records
@@ -1635,6 +1650,58 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             ["oauth_tokens"],
             small=100_000,
             label="the structural-closer lookahead flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_repr_key_closer_retries_stay_linear(self) -> None:
+        """Repeated noncanonical key closers must not each rescan the remaining
+        unclosed array value. The complete sibling parser either accepts one
+        closer or rejects the sequence after bounded forward work."""
+        _assert_exact_then_linear_steps(
+            lambda count: 'x-api-key: access_token="tok1\\\\", "'
+            + '\\\\": [' * count
+            + "0",
+            lambda _count: "x-api-key: ***",
+            ["api_key_headers", "oauth_tokens"],
+            small=5_000,
+            label="the repr key-closer retry flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_folded_dense_anchor_candidates_stay_linear(self) -> None:
+        """N -> 2N fields of one folded dense log (every field produces a
+        surviving candidate in both lanes): folded anchor reconciliation must
+        order the candidate streams in linear time rather than sorting the
+        input-sized candidate set three times."""
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+
+        def build(fields: int) -> str:
+            return "x-api-key: secret123 \u200b" * fields
+
+        def expected(fields: int) -> str:
+            return ("x-api-key: *** \u200b" * (fields - 1)) + "x-api-key: ***"
+
+        small_fields = 8_000
+        large_fields = 2 * small_fields
+        small_text = build(small_fields)
+        large_text = build(large_fields)
+        assert (
+            redactor.scrub_folded(small_text, mode="nfkc_default_ignorable")
+            == expected(small_fields)
+        )
+        assert (
+            redactor.scrub_folded(large_text, mode="nfkc_default_ignorable")
+            == expected(large_fields)
+        )
+        _assert_linear_pair(
+            lambda: redactor.scrub_folded(
+                small_text, mode="nfkc_default_ignorable"
+            ),
+            lambda: redactor.scrub_folded(
+                large_text, mode="nfkc_default_ignorable"
+            ),
+            factor=large_fields // small_fields,
+            label="the folded dense anchor reconciliation pin",
         )
 
 

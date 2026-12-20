@@ -131,7 +131,10 @@ is active and the anchor satisfies that owner's complete-coverage grammar:
 `Cookie:`/`Set-Cookie:` with an RFC 6265 `<cookie-name>=` for `cookie_headers`,
 an OAuth parameter key with a non-empty value for `oauth_tokens`, an API-key
 header for `api_key_headers`, and a nested auth header for
-`auth_headers_strict`. Partial owners (`oauth_tokens` and
+`auth_headers_strict`. The `auth_headers_strict` and `api_key_headers` owner
+checks also prove complete coverage through a safe tail boundary before
+delegating; an empty frame is delegable only at that same safe boundary.
+Partial owners (`oauth_tokens` and
 quoted/escaped-quoted `cookie_headers`) require a complete value at a safe
 boundary (EOF or EOL, an outer closer, a trailing non-anchor logfmt field, or
 a clean iterative anchor chain); multi-word, quoted, list, glued, non-query
@@ -346,7 +349,9 @@ shell text after `\\"` such as
 the line. Basic `auth_headers` keeps its single-token grammar and does not
 parse `#auth-param` lists, so standalone
 `Authorization: Bearer token="raw-secret"` becomes
-`Authorization: Bearer ***"raw-secret"`; compose `auth_headers_strict` or
+`Authorization: Bearer ***"raw-secret"`; `LOG_RULES_DEFAULT` selects basic
+`auth_headers` alongside the other default lanes, so the parameter value remains
+visible under the default preset; compose `auth_headers_strict` or
 `auth_headers_extended` for parameter-list credential framing. These are
 documented grammar boundaries; under-redaction outside them is in scope.
 

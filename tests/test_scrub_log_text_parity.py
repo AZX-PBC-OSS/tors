@@ -147,9 +147,10 @@ import time
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from scrub_container_helpers import assert_serializer_sibling as _assert_serializer_sibling
+from scrub_container_helpers import serialize_container as _serialize_container
 
 import tors
-from loop_harness import first_clean_ratio, min_wall_pair_ms
 from reference import (
     _CRED_PARAM_NAMES,
     _CRED_PARAM_NAMES_EXTENDED,
@@ -2450,6 +2451,12 @@ class TestHypothesisDifferential:
     @example(text="x-api-key: k1,\u00a0k2")
     @example(text="x-api-key: k1, YWJjZGVm== request_id=abc")
     @example(text='x-api-key: k1, status = 200')
+    @example(
+        text='x-goog-api-key=k1,Authorization: Bearer tok ", "status": 401}'
+    )
+    @example(
+        text="x-goog-api-key: k1,k1,Authorization: Bearer tok, ,id=1"
+    )
     @given(_api_key_list_texts())
     @settings(max_examples=250, deadline=None)
     def test_api_key_comma_ows_list_piece_composite_alphabet(self, text: str) -> None:
@@ -2899,7 +2906,10 @@ class TestActiveOwnerAnchorHandoffProperties:
             )
         assert tors.scrub_log_text(got, rules) == got
         _assert_one_round_parity(text, rules)
-        if tail == "&next=1" and shape == "raw":
+        # The legacy `auth_headers` lane's `:` frame owns a non-query `&`
+        # through EOL by contract (`Authorization: Bearer abc&def`), while the
+        # other lanes preserve the following `&next=1` field.
+        if tail == "&next=1" and shape == "raw" and "auth_headers" not in rules:
             assert "&next=1" in got, (
                 f"rules={rules} text={_preview_text(text)!r} got={_preview_text(got)!r}"
             )
@@ -2948,46 +2958,6 @@ _SERIALIZER_FAMILIES: tuple[tuple[str, str, object], ...] = (
     ("cookie", "cookie_headers", lambda inner, tail: f'Cookie: sid="{inner}"{tail}'),
     ("oauth", "oauth_tokens", lambda inner, tail: f'access_token="{inner}"{tail}'),
 )
-
-
-def _serialize_container(value: str, shape: str) -> str:
-    if shape == "raw":
-        return json.dumps({"hdr": value, "next": "safe"})
-    if shape == "repr":
-        return repr({"payload": json.dumps({"hdr": value, "next": "safe"})})
-    if shape == "repr_solo":
-        return repr(json.dumps({"hdr": value, "next": "safe"}))
-    if shape == "nested":
-        return json.dumps({"payload": json.dumps({"hdr": value, "next": "safe"})})
-    return json.dumps([{"hdr": value}, {"next": "safe"}])
-
-
-def _assert_serializer_sibling(
-    masked: str, shape: str, *, require_mask: bool = True
-) -> None:
-    if shape == "raw":
-        parsed = json.loads(masked)
-        assert parsed["next"] == "safe"
-        assert not require_mask or "***" in parsed["hdr"]
-    elif shape == "raw_array":
-        parsed = json.loads(masked)
-        assert parsed[1]["next"] == "safe"
-        assert not require_mask or "***" in parsed[0]["hdr"]
-    elif shape == "repr":
-        outer = ast.literal_eval(masked)
-        assert isinstance(outer, dict)
-        inner = json.loads(outer["payload"])
-        assert inner["next"] == "safe"
-        assert not require_mask or "***" in inner["hdr"]
-    elif shape == "nested":
-        outer = json.loads(masked)
-        inner = json.loads(outer["payload"])
-        assert inner["next"] == "safe"
-        assert not require_mask or "***" in inner["hdr"]
-    else:
-        inner = json.loads(ast.literal_eval(masked))
-        assert inner["next"] == "safe"
-        assert not require_mask or "***" in inner["hdr"]
 
 
 def _serializer_structured_texts() -> list[tuple[str, str, str]]:
@@ -3135,6 +3105,228 @@ class TestSerializerWrappedContainers:
         _assert_serializer_sibling(got, shape)
         _assert_one_round_parity(text, [lane])
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                json.dumps({"hdr": 'Cookie:"sid=secret123"'}),
+                json.dumps({"hdr": "Cookie:***"}),
+            ),
+            (
+                json.dumps(
+                    {"hdr": 'Cookie: "sid=secret123" extra=leak', "next": "safe"}
+                ),
+                json.dumps({"hdr": "Cookie: ***", "next": "safe"}),
+            ),
+            (
+                repr(
+                    {
+                        "payload": json.dumps(
+                            {"hdr": 'Cookie: "sid=secret123"', "next": "safe"}
+                        )
+                    }
+                ),
+                repr(
+                    {"payload": json.dumps({"hdr": "Cookie: ***", "next": "safe"})}
+                ),
+            ),
+        ],
+    )
+    def test_plain_wrapped_and_repr_escaped_cookie_values_match_oracle_and_mask_whole(
+        self, text: str, expected: str
+    ) -> None:
+        got = tors.scrub_log_text(text, ["cookie_headers"])
+        want = reference_scrub_log_text(text, ["cookie_headers"])
+        assert got == expected
+        assert want == expected
+        assert "secret123" not in got
+        assert "extra=leak" not in got
+        assert tors.scrub_log_text(got, ["cookie_headers"]) == got
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected", "secret"),
+        [
+            (
+                r'[{"hdr": "access_token=\"ZK9SECRET\""}, 3]',
+                LOG_RULES_ALL,
+                r'[{"hdr": "access_token=\"***\""}, 3]',
+                "ZK9SECRET",
+            ),
+            (
+                r'["access_token=\"ZK9SECRET\"", "safe"]',
+                LOG_RULES_ALL,
+                r'["access_token=\"***\"", "safe"]',
+                "ZK9SECRET",
+            ),
+            (
+                r'["access_token=\"ZK9SECRET\"", {"next": "safe"}]',
+                LOG_RULES_ALL,
+                r'["access_token=\"***\"", {"next": "safe"}]',
+                "ZK9SECRET",
+            ),
+            (
+                r'[{"hdr": "Authorization: foo\\"}, true]',
+                ["auth_headers_strict"],
+                r'[{"hdr": "Authorization: ***"}, true]',
+                "foo",
+            ),
+            (
+                r'[{"hdr": "Authorization: foo\\"}, null]',
+                ["auth_headers_strict"],
+                r'[{"hdr": "Authorization: ***"}, null]',
+                "foo",
+            ),
+            (
+                r'[{"hdr": "Authorization: foo\\"}, []]',
+                ["auth_headers_strict"],
+                r'[{"hdr": "Authorization: ***"}, []]',
+                "foo",
+            ),
+            (
+                r'[{"hdr": "Authorization: foo\\"}, {}]',
+                ["auth_headers_strict"],
+                r'[{"hdr": "Authorization: ***"}, {}]',
+                "foo",
+            ),
+            (
+                r'["Authorization: foo\\", {"": null}]',
+                ["auth_headers_strict"],
+                r'["Authorization: ***", {"": null}]',
+                "foo",
+            ),
+            (
+                r'["Authorization: foo\\", {":": null}]',
+                ["auth_headers_strict"],
+                r'["Authorization: ***", {":": null}]',
+                "foo",
+            ),
+            (
+                repr({"payload": json.dumps(["Authorization: foo\\", {'"': None}])}),
+                ["auth_headers_strict"],
+                repr({"payload": json.dumps(["Authorization: ***", {'"': None}])}),
+                "foo",
+            ),
+            (
+                repr({"payload": json.dumps(["Authorization: foo\\", {'":': None}])}),
+                ["auth_headers_strict"],
+                repr({"payload": json.dumps(["Authorization: ***", {'":': None}])}),
+                "foo",
+            ),
+            (
+                repr(
+                    {
+                        "payload": json.dumps(
+                            ["Authorization: foo\\", {"": '",', ",": None}]
+                        )
+                    }
+                ),
+                ["auth_headers_strict"],
+                repr(
+                    {
+                        "payload": json.dumps(
+                            ["Authorization: ***", {"": '",', ",": None}]
+                        )
+                    }
+                ),
+                "foo",
+            ),
+            (
+                r'[{"hdr": "Authorization: foo\\"}, [["nested"]]]',
+                ["auth_headers_strict"],
+                r'[{"hdr": "Authorization: ***"}, [["nested"]]]',
+                "foo",
+            ),
+            (
+                r'["Authorization: foo\\", "safe"]',
+                ["auth_headers_strict"],
+                r'["Authorization: ***", "safe"]',
+                "foo",
+            ),
+            (
+                json.dumps({"payload": json.dumps(["Authorization: foo\\", "\\"])}),
+                ["auth_headers_strict"],
+                json.dumps({"payload": json.dumps(["Authorization: ***", "\\"])}),
+                "foo",
+            ),
+            (
+                r'["x-api-key: foo\\", "safe"]',
+                ["api_key_headers"],
+                r'["x-api-key: ***", "safe"]',
+                "foo",
+            ),
+            (
+                r'["Cookie: sid=foo\\", "safe"]',
+                ["cookie_headers"],
+                r'["Cookie: ***", "safe"]',
+                "foo",
+            ),
+            (
+                r'access_token="ZK9SECRET\\", "next"',
+                ["oauth_tokens"],
+                r'access_token="***", "next"',
+                "ZK9SECRET",
+            ),
+        ],
+    )
+    def test_json_array_siblings_survive_across_quote_aware_lanes(
+        self, text: str, rules: list[str] | tuple[str, ...], expected: str, secret: str
+    ) -> None:
+        got = tors.scrub_log_text(text, rules)
+        want = reference_scrub_log_text(text, rules)
+        assert got == expected
+        assert want == expected
+        assert secret not in got
+        if text.startswith("["):
+            assert json.loads(got) == json.loads(expected)
+        assert tors.scrub_log_text(got, rules) == got
+
+    @pytest.mark.parametrize("shape", ["raw", "nested", "repr"])
+    @given(
+        sibling=st.recursive(
+            st.none()
+            | st.booleans()
+            | st.integers(min_value=-1_000_000, max_value=1_000_000)
+            | st.floats(allow_nan=False, allow_infinity=False)
+            | st.text(alphabet="ab\\\"',=:&;|{}[]()<>/ ", max_size=8),
+            lambda children: st.lists(children, max_size=3)
+            | st.dictionaries(
+                st.text(alphabet="ab\\\"',=:&;|{}[]()<>/ ", max_size=5),
+                children,
+                max_size=3,
+            ),
+            max_leaves=8,
+        )
+    )
+    @settings(max_examples=250, deadline=None)
+    def test_valid_json_array_siblings_survive_nested_container_property(
+        self, sibling: object, shape: str
+    ) -> None:
+        def encode(header: str) -> str:
+            array = json.dumps([header, sibling])
+            if shape == "raw":
+                return array
+            if shape == "nested":
+                return json.dumps({"payload": array})
+            return repr({"payload": array})
+
+        text = encode("Authorization: SECRETMARK42\\")
+        rules = ["auth_headers_strict"]
+
+        got = tors.scrub_log_text(text, rules)
+
+        expected = encode("Authorization: ***")
+        assert got == expected
+        assert got == reference_scrub_log_text(text, rules)
+        assert "SECRETMARK42" not in got
+        if shape == "raw":
+            parsed = json.loads(got)
+        elif shape == "nested":
+            parsed = json.loads(json.loads(got)["payload"])
+        else:
+            parsed = json.loads(ast.literal_eval(got)["payload"])
+        assert parsed[0] == "Authorization: ***"
+        assert parsed[1] == sibling
+        assert tors.scrub_log_text(got, rules) == got
 
 def _shape_of(text: str) -> str:
     if text.startswith("["):
@@ -3443,9 +3635,9 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
                 "oauth_tokens",
             ],
             "Authorization: Bearer ",
-            None,
+            "Authorization: Bearer ***",
         ),
-        (LOG_RULES_ALL, "Authorization: Bearer ", None),
+        (LOG_RULES_ALL, "Authorization: Bearer ", "Authorization: Bearer ***"),
         (
             LOG_RULES_DEFAULT,
             "Authorization: Bearer Cookie: sid=secret123\n",
@@ -3482,136 +3674,9 @@ def test_auth_anchor_preservation_flood_stays_within_wall_ceiling(
     assert _min_wall_ms(lambda: tors.scrub_log_text(large, rules)) < 60.0, rules
 
 
-def _single_hop_handoff_flood(count: int) -> str:
-    return "x-api-key: " + "access_token=a|" * count + " secret"
-
-
-def _nested_delimiter_handoff_flood(count: int) -> str:
-    return "x-api-key:access_token=" * count + "tok"
-
-
-def _multi_hop_chain_flood(count: int) -> str:
-    return "x-api-key: " + "access_token=t;" * count + " secret"
-
-
-def _quoted_cookie_chain_flood(count: int) -> str:
-    return "x-api-key: " + 'Cookie: "sid=a" ' * count + "secret"
-
-
-def _backslash_quote_lookahead_flood(count: int) -> str:
-    return '{"hdr": "Authorization: ' + r'\\" ' * count + 'a"}'
-
-
-def _backslash_whitespace_lookahead_flood(count: int) -> str:
-    return (
-        '{"hdr": "Authorization: '
-        + "\\" * count
-        + '" '
-        + " " * count
-        + 'a"}'
-    )
-
-
-def _assert_flood_grows_linearly(
-    build,
-    expected: str,
-    rules: str | list[str],
-    *,
-    small: int,
-    label: str,
-) -> None:
-    sizes = (small, 2 * small, 4 * small)
-    texts = [build(count) for count in sizes]
-    for text in texts:
-        out = tors.scrub_log_text(text, rules)
-        assert out == expected, label
-        assert tors.scrub_log_text(out, rules) == out, label
-
-    def measure() -> list[float]:
-        walls: list[float] = []
-        for index in range(len(texts) - 1):
-            small_ms, large_ms = min_wall_pair_ms(
-                lambda text=texts[index]: tors.scrub_log_text(text, rules),
-                lambda text=texts[index + 1]: tors.scrub_log_text(text, rules),
-            )
-            walls.extend([small_ms, large_ms])
-        return walls
-
-    def check(pair) -> None:
-        small_ms, large_ms = pair
-        # A linear path measures about 2.0-2.3x per doubling on a quiet box;
-        # a quadratic step measures about 4x.
-        assert large_ms < 3.0 * small_ms, (
-            f"{label} grew {small_ms:.2f}ms -> {large_ms:.2f}ms for a 2x input"
-        )
-
-    first_clean_ratio(measure, check, samples=3, label=label)
-
-
-@pytest.mark.timing
-@pytest.mark.parametrize(
-    ("build", "expected", "rules", "small", "label"),
-    [
-        (
-            _single_hop_handoff_flood,
-            "x-api-key: ***",
-            ["api_key_headers", "oauth_tokens"],
-            20_000,
-            "the single-hop interval-subsumption flood",
-        ),
-        (
-            _nested_delimiter_handoff_flood,
-            "x-api-key:access_token=***",
-            ["api_key_headers", "oauth_tokens"],
-            10_000,
-            "the nested delimiter interval-subsumption flood",
-        ),
-        (
-            _multi_hop_chain_flood,
-            "x-api-key: ***",
-            ["api_key_headers", "oauth_tokens"],
-            10_000,
-            "the multi-hop failing chain flood",
-        ),
-        (
-            _quoted_cookie_chain_flood,
-            "x-api-key: ***",
-            ["api_key_headers", "cookie_headers"],
-            10_000,
-            "the quoted Cookie multi-hop failing chain flood",
-        ),
-        (
-            _backslash_quote_lookahead_flood,
-            '{"hdr": "Authorization: ***"}',
-            ["auth_headers_strict"],
-            200_000,
-            "the backslash-quote lookahead flood",
-        ),
-        (
-            _backslash_whitespace_lookahead_flood,
-            '{"hdr": "Authorization: ***"}',
-            ["auth_headers_strict"],
-            1_000_000,
-            "the backslash and whitespace lookahead flood",
-        ),
-    ],
-    ids=[
-        "single-hop-handoff",
-        "nested-delimiter-handoff",
-        "multi-hop-chain",
-        "quoted-cookie-chain",
-        "backslash-quote-lookahead",
-        "backslash-whitespace-lookahead",
-    ],
-)
-def test_anchor_handoff_and_quote_lookahead_floods_stay_linear(
-    build, expected: str, rules: str | list[str], small: int, label: str
-) -> None:
-    """The interval-subsumption memo, failing-chain hop recording, and
-    backslash/whitespace lookahead must all stay linear across N, 2N, and
-    4N: exact scrubbed output and one-call fixed point at every size, then
-    both adjacent doublings inside one shared-wall measurement."""
-    _assert_flood_grows_linearly(build, expected, rules, small=small, label=label)
+# The anchor-handoff and quote-lookahead scaling floods live in
+# `tests/test_scaling_pins.py::TestAnchorHandoffAndQuoteLookaheadScaling`, which
+# pins the same exact outputs plus the one-call fixed point on every size.
 
 
 @pytest.mark.timing

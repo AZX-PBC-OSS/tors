@@ -215,7 +215,10 @@ is active and the anchor satisfies that lane's complete-coverage grammar:
 `Cookie:`/`Set-Cookie:` with an RFC 6265 `<cookie-name>=` delegates to
 `cookie_headers`, an OAuth parameter key with a non-empty value delegates to
 `oauth_tokens`, an API-key header delegates to `api_key_headers`, and a nested
-auth header delegates to `auth_headers_strict`.
+auth header delegates to `auth_headers_strict`. The `auth_headers_strict` and
+`api_key_headers` checks also prove complete coverage through a safe tail
+boundary before delegating; an empty frame is delegable only at that same safe
+boundary.
 Partial owners (`oauth_tokens` and quoted or escaped-quoted `cookie_headers`)
 require a complete value at a safe boundary (EOF or EOL, an outer closer, a
 trailing non-anchor logfmt field, or a clean iterative anchor chain);
@@ -306,7 +309,8 @@ through the end of the line.
 
 Two shapes remain out of scope and are not resolved by the active-owner
 handoff rules: basic `auth_headers` keeps its single-token value grammar and
-does not parse `#auth-param` lists, so standalone
+does not parse `#auth-param` lists (`LOG_RULES_DEFAULT` selects basic
+`auth_headers` alongside the other default lanes), so standalone
 `Authorization: Bearer token="raw-secret"` becomes
 `Authorization: Bearer ***"raw-secret"`; and the bare-Bearer lanes still
 exempt reserved `name=` and `name:` keys such as
