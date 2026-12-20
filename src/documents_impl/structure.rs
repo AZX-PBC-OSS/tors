@@ -16,6 +16,7 @@ use super::html::html_prepared;
 use super::odf::structure_odf;
 use super::pages::probe_resolved_kind;
 use super::pptx::structure_pptx;
+use super::vtt::TranscriptDialect;
 use super::xlsx::structure_xlsx;
 use super::zip::audit_oxide_container;
 use super::{
@@ -38,7 +39,7 @@ pub(super) enum StructureLane {
     Odt,
     Ods,
     Odp,
-    Vtt,
+    Vtt(TranscriptDialect),
 }
 
 /// The structure surface's format-level refusal template: "document_structure
@@ -192,7 +193,8 @@ pub(super) fn structure_engine(
         }),
         // Transcripts are this crate's own parser: `auto` serves them;
         // forcing a third-party engine is a capability refusal.
-        (Kind::Vtt | Kind::Srt, Backend::Auto) => Ok(StructureLane::Vtt),
+        (Kind::Vtt, Backend::Auto) => Ok(StructureLane::Vtt(TranscriptDialect::Vtt)),
+        (Kind::Srt, Backend::Auto) => Ok(StructureLane::Vtt(TranscriptDialect::Srt)),
         (Kind::Vtt | Kind::Srt, _) => Err(DocumentError::UnsupportedBackend {
             format: format_name,
             backend: backend_name(backend),
@@ -465,12 +467,16 @@ pub fn document_structure_cow(
             }
             structure_odf(&bytes, kind, options.max_cell_chars)?
         }
-        StructureLane::Vtt => {
+        StructureLane::Vtt(dialect) => {
             let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
             if bytes.len() > limit {
-                return Err(input_ceiling_refusal(Engine::Vtt, bytes.len(), limit));
+                return Err(input_ceiling_refusal(
+                    Engine::Vtt(dialect),
+                    bytes.len(),
+                    limit,
+                ));
             }
-            StructurePayload::Vtt(super::vtt::parse_structure(&bytes, kind)?)
+            StructurePayload::Vtt(super::vtt::parse_structure(&bytes, dialect)?)
         }
     };
     Ok(StructureReport {

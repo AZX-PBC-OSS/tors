@@ -18,7 +18,7 @@ use super::SNIFF_PREFIX_BYTES;
 use super::budget::{
     Admission, DEFAULT_STRUCTURE_FIELD_CHARS, MAX_UNREADABLE_PARTS, StructureBudget, cap_field,
 };
-use super::types::{DocumentError, Kind, VttCue, VttStructure};
+use super::types::{DocumentError, VttCue, VttStructure};
 
 const MAX_NESTING_DEPTH: usize = 64;
 
@@ -274,7 +274,7 @@ pub(super) fn looks_like_srt(bytes: &[u8], truncated: bool) -> bool {
         return false;
     };
     if !matches!(
-        scan_timing_line(timing_line.content, Dialect::Srt, false),
+        scan_timing_line(timing_line.content, TranscriptDialect::Srt, false),
         LineTiming::Complete { .. }
     ) {
         return false;
@@ -306,7 +306,7 @@ pub(super) fn looks_like_srt(bytes: &[u8], truncated: bool) -> bool {
         return true;
     };
     if matches!(
-        scan_timing_line(block2.content, Dialect::Srt, false),
+        scan_timing_line(block2.content, TranscriptDialect::Srt, false),
         LineTiming::Complete { .. }
     ) {
         return true;
@@ -317,7 +317,7 @@ pub(super) fn looks_like_srt(bytes: &[u8], truncated: bool) -> bool {
         }
         return is_index_prefix(block2.content)
             || matches!(
-                scan_timing_line(block2.content, Dialect::Srt, true),
+                scan_timing_line(block2.content, TranscriptDialect::Srt, true),
                 LineTiming::Complete { .. } | LineTiming::Incomplete
             );
     }
@@ -328,7 +328,7 @@ pub(super) fn looks_like_srt(bytes: &[u8], truncated: bool) -> bool {
         None => truncated,
         Some(second) => {
             if matches!(
-                scan_timing_line(second.content, Dialect::Srt, false),
+                scan_timing_line(second.content, TranscriptDialect::Srt, false),
                 LineTiming::Complete { .. }
             ) {
                 return true;
@@ -336,7 +336,7 @@ pub(super) fn looks_like_srt(bytes: &[u8], truncated: bool) -> bool {
             truncated
                 && !second.terminated
                 && matches!(
-                    scan_timing_line(second.content, Dialect::Srt, true),
+                    scan_timing_line(second.content, TranscriptDialect::Srt, true),
                     LineTiming::Complete { .. } | LineTiming::Incomplete
                 )
         }
@@ -345,8 +345,11 @@ pub(super) fn looks_like_srt(bytes: &[u8], truncated: bool) -> bool {
 
 // --- timestamps and line timing ---------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Dialect {
+/// Transcript wire dialect handled by the native parser. Converted once at
+/// the routing boundary from `Kind::Vtt`/`Kind::Srt` so internal parsing stays
+/// exhaustive over the two supported dialects without a runtime catch-all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TranscriptDialect {
     Vtt,
     Srt,
 }
@@ -412,7 +415,7 @@ fn scan_exact_digits(
 fn scan_timestamp(
     bytes: &[u8],
     start: usize,
-    dialect: Dialect,
+    dialect: TranscriptDialect,
     allow_partial: bool,
 ) -> TimestampScan {
     let len = bytes.len();
@@ -448,7 +451,7 @@ fn scan_timestamp(
         return TimestampScan::Invalid;
     }
     match dialect {
-        Dialect::Vtt => {
+        TranscriptDialect::Vtt => {
             if p2 >= len {
                 return if allow_partial {
                     TimestampScan::NeedMore
@@ -505,7 +508,7 @@ fn scan_timestamp(
                 ms: total,
             })
         }
-        Dialect::Srt => {
+        TranscriptDialect::Srt => {
             if p2 >= len {
                 return if allow_partial {
                     TimestampScan::NeedMore
@@ -556,7 +559,7 @@ fn scan_timestamp(
     }
 }
 
-fn scan_timing_line(bytes: &[u8], dialect: Dialect, allow_partial: bool) -> LineTiming {
+fn scan_timing_line(bytes: &[u8], dialect: TranscriptDialect, allow_partial: bool) -> LineTiming {
     let len = bytes.len();
     let start = match scan_timestamp(bytes, 0, dialect, allow_partial) {
         TimestampScan::Done(ts) => ts,
@@ -1725,7 +1728,7 @@ fn tokenize_srt_payload(lines: &mut TextLines<'_>, text_cap: Option<usize>) -> S
 // --- the transcript parser --------------------------------------------
 
 struct Parser {
-    kind: Kind,
+    dialect: TranscriptDialect,
     budget: Option<StructureBudget>,
     cues: Vec<VttCue>,
     header: Option<String>,
@@ -1736,9 +1739,9 @@ struct Parser {
 }
 
 impl Parser {
-    fn new(kind: Kind, budget: Option<StructureBudget>) -> Self {
+    fn new(dialect: TranscriptDialect, budget: Option<StructureBudget>) -> Self {
         Self {
-            kind,
+            dialect,
             budget,
             cues: Vec::new(),
             header: None,
@@ -1866,7 +1869,7 @@ impl Parser {
         &mut self,
         first_line: TextLine<'a>,
         lines: &mut TextLines<'a>,
-        dialect: Dialect,
+        dialect: TranscriptDialect,
     ) -> Option<(Option<&'a str>, usize, u64, u64)> {
         match scan_timing_line(first_line.content.as_bytes(), dialect, false) {
             LineTiming::Complete {
@@ -1892,7 +1895,7 @@ impl Parser {
                                 start_ms: Some(start_ms),
                                 end_ms: Some(end_ms),
                             } => {
-                                if dialect == Dialect::Srt
+                                if dialect == TranscriptDialect::Srt
                                     && !is_index_line(first_line.content.as_bytes())
                                 {
                                     self.record_diagnostic(first_line.line_no, "stray block");
@@ -1929,14 +1932,9 @@ impl Parser {
     }
 
     fn parse(mut self, text: &str) -> Result<VttStructure, DocumentError> {
-        match self.kind {
-            Kind::Vtt => self.parse_vtt(text)?,
-            Kind::Srt => self.parse_srt(text)?,
-            _ => {
-                return Err(DocumentError::Convert(
-                    "transcript parser: unsupported kind".into(),
-                ));
-            }
+        match self.dialect {
+            TranscriptDialect::Vtt => self.parse_vtt(text)?,
+            TranscriptDialect::Srt => self.parse_srt(text)?,
         }
         let (entries_truncated, text_truncated) = match self.budget.as_ref() {
             Some(budget) => (budget.entries_truncated(), budget.text_truncated()),
@@ -2016,7 +2014,7 @@ impl Parser {
                 continue;
             }
             let Some((cue_id_line, timing_line_no, start_ms, end_ms)) =
-                self.parse_timing_block(first_line, &mut lines, Dialect::Vtt)
+                self.parse_timing_block(first_line, &mut lines, TranscriptDialect::Vtt)
             else {
                 if self.halted {
                     break;
@@ -2163,7 +2161,7 @@ impl Parser {
         let mut lines = TextLines::new(text);
         while let Some(first_line) = next_nonblank(&mut lines) {
             let Some((cue_id_line, _timing_line_no, start_ms, end_ms)) =
-                self.parse_timing_block(first_line, &mut lines, Dialect::Srt)
+                self.parse_timing_block(first_line, &mut lines, TranscriptDialect::Srt)
             else {
                 if self.halted {
                     break;
@@ -2219,23 +2217,29 @@ impl Parser {
 
 // --- entry points and rendering ---------------------------------------
 
-pub(super) fn parse_cues(bytes: &[u8], kind: Kind) -> Result<Vec<VttCue>, DocumentError> {
+pub(super) fn parse_cues(
+    bytes: &[u8],
+    dialect: TranscriptDialect,
+) -> Result<Vec<VttCue>, DocumentError> {
     let text = decode_transcript(bytes);
-    let structure = Parser::new(kind, None).parse(&text)?;
+    let structure = Parser::new(dialect, None).parse(&text)?;
     Ok(structure.cues)
 }
 
-pub(super) fn parse_structure(bytes: &[u8], kind: Kind) -> Result<VttStructure, DocumentError> {
+pub(super) fn parse_structure(
+    bytes: &[u8],
+    dialect: TranscriptDialect,
+) -> Result<VttStructure, DocumentError> {
     let text = decode_transcript(bytes);
-    structure_from_text(&text, kind, Some(StructureBudget::new()))
+    structure_from_text(&text, dialect, Some(StructureBudget::new()))
 }
 
 pub(super) fn structure_from_text(
     text: &str,
-    kind: Kind,
+    dialect: TranscriptDialect,
     budget: Option<StructureBudget>,
 ) -> Result<VttStructure, DocumentError> {
-    Parser::new(kind, budget).parse(text)
+    Parser::new(dialect, budget).parse(text)
 }
 
 fn render(cues: &[VttCue], markdown: bool) -> String {

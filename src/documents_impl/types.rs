@@ -20,7 +20,12 @@ use crate::pdf_impl;
 /// Outlook `.msg` (the crate's own MS-OXMSG engine), and the native WebVTT/SRT
 /// transcript formats. The names are the `format=`/`Format::from_extension`
 /// vocabulary and the spelling the resolved format is reported back as.
+///
+/// `#[non_exhaustive]` keeps matches inside this crate exhaustive while
+/// downstream crates match with a wildcard, making future format additions
+/// SemVer-additive downstream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     Pdf,
     Html,

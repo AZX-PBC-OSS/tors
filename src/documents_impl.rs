@@ -47,9 +47,9 @@
 //!   engine: guarded container open, codepage/UTF-16LE property decoding,
 //!   and the bounded LZFu/MELA RTF decompressor. Forced `backend="oxide"`/
 //!   `"anydoc"` is a capability refusal there, never a silent fallback.
-//! - **WebVTT/SRT transcripts → this crate's own [`vtt`] parser.** No
-//!   third-party subtitle crate fits the bounded, pure-safe-Rust,
-//!   zero-new-dependency contract; the native parser sniffs the wire-true
+//! - **WebVTT/SRT transcripts → this crate's own [`vtt`] parser.** Chosen
+//!   over third-party subtitle crates for bounded, pure-safe-Rust parsing
+//!   (see `docs/dependencies.md`); the native parser sniffs the wire-true
 //!   signatures, extracts unified cues under `StructureBudget`, and renders
 //!   conversion directly without the markdown strip pass.
 //!
@@ -173,7 +173,7 @@ use crate::zip_audit::{ZIP_LOCAL_HEADER_SIG, is_ole_container};
 
 use self::html::{html_markdown, html_markdown_from_str};
 use self::types::DocumentError::{Convert, Io};
-use self::vtt::{looks_like_srt, looks_like_vtt};
+use self::vtt::{TranscriptDialect, looks_like_srt, looks_like_vtt};
 use self::xlsx::{compact_sparse_xlsx_columns, xlsx_has_sparse_empty_columns};
 use self::zip::{
     audit_anydoc_container, audit_oxide_container, sniff_zip_bounded, sniff_zip_parts,
@@ -253,7 +253,7 @@ fn engine_name(engine: Engine) -> &'static str {
         Engine::Anydoc => "anydoc",
         Engine::Html2Md => "html-to-markdown-rs",
         Engine::Msg => "msg",
-        Engine::Vtt => "vtt",
+        Engine::Vtt(_) => "vtt",
     }
 }
 
@@ -278,7 +278,7 @@ enum Engine {
     Anydoc,
     Html2Md,
     Msg,
-    Vtt,
+    Vtt(TranscriptDialect),
 }
 
 fn engine_for(kind: Kind, backend: Backend) -> Result<Engine, DocumentError> {
@@ -302,7 +302,8 @@ fn engine_for(kind: Kind, backend: Backend) -> Result<Engine, DocumentError> {
                 backend: backend_name(backend),
             })
         }
-        (Kind::Vtt | Kind::Srt, Backend::Auto) => Ok(Engine::Vtt),
+        (Kind::Vtt, Backend::Auto) => Ok(Engine::Vtt(TranscriptDialect::Vtt)),
+        (Kind::Srt, Backend::Auto) => Ok(Engine::Vtt(TranscriptDialect::Srt)),
         (Kind::Vtt | Kind::Srt, Backend::Oxide | Backend::Anydoc) => {
             Err(DocumentError::UnsupportedBackend {
                 format: kind.name(),
@@ -578,19 +579,7 @@ pub fn sniff_reader<R: std::io::Read + std::io::Seek>(
     if is_ole_container(&prefix) {
         return sniff_ole_reader(reader, len);
     }
-    if let Some(format) = Format::from_bytes(&prefix) {
-        return Ok(Some(Kind::from_anydoc(format).name()));
-    }
-    if looks_like_vtt(&prefix) {
-        return Ok(Some(Kind::Vtt.name()));
-    }
-    if looks_like_srt(&prefix, len > prefix.len() as u64) {
-        return Ok(Some(Kind::Srt.name()));
-    }
-    if looks_like_html(&prefix) {
-        return Ok(Some(Kind::Html.name()));
-    }
-    Ok(looks_like_csv(&prefix, len > prefix.len() as u64).then_some(Kind::Csv.name()))
+    Ok(sniff_non_container(&prefix, len > prefix.len() as u64).map(Kind::name))
 }
 
 /// [`sniff_reader`]'s ZIP lane: the bounded seekable directory walk, classified
@@ -749,7 +738,7 @@ fn join_message_text(header: String, body: String) -> String {
 fn input_ceiling_refusal(engine: Engine, size: usize, limit: usize) -> DocumentError {
     let why = match engine {
         Engine::Msg => "the msg engine reads the whole container into resident memory",
-        Engine::Vtt => {
+        Engine::Vtt(_) => {
             "the vtt engine holds decoded text, buffered cues, and rendered output \
              in resident memory"
         }
@@ -903,7 +892,7 @@ fn route(
     // lane), and msg's RTF decompressor has its own 16 MiB output cap.
     if matches!(
         engine,
-        Engine::Anydoc | Engine::OfficeOxide | Engine::Html2Md | Engine::Msg | Engine::Vtt
+        Engine::Anydoc | Engine::OfficeOxide | Engine::Html2Md | Engine::Msg | Engine::Vtt(_)
     ) {
         let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
         if bytes.len() > limit {
@@ -990,7 +979,7 @@ fn render(
             })
         }
         Engine::Msg => message_markdown(&bytes),
-        Engine::Vtt => vtt::parse_cues(&bytes, kind).map(Rendered::Transcript),
+        Engine::Vtt(dialect) => vtt::parse_cues(&bytes, dialect).map(Rendered::Transcript),
     }
 }
 
@@ -1161,9 +1150,11 @@ pub fn provisional_read_ceiling(
         let engine = engine_for(kind, backend).ok()?;
         Some(match engine {
             Engine::PdfOxide => ProvisionalLane::Unmetered,
-            Engine::OfficeOxide | Engine::Anydoc | Engine::Html2Md | Engine::Msg | Engine::Vtt => {
-                ProvisionalLane::Metered
-            }
+            Engine::OfficeOxide
+            | Engine::Anydoc
+            | Engine::Html2Md
+            | Engine::Msg
+            | Engine::Vtt(_) => ProvisionalLane::Metered,
         })
     })
 }
@@ -1220,42 +1211,62 @@ fn resolve(
     resolve_with_authority(bytes, name_hint, format).map(|(kind, _)| kind)
 }
 
-/// The content-marker sniffer: binary signatures first (with ZIP packages
-/// inspected through a bounded metadata-only preflight so sniffing can never
-/// materialize unbounded archive entries or inflate large payloads), then the
-/// WebVTT/SRT transcript signatures, the HTML document marker, and the CSV
-/// delimiter heuristic.
-fn sniff_kind(bytes: &[u8]) -> Option<Kind> {
-    if bytes.starts_with(&ZIP_LOCAL_HEADER_SIG) {
-        return sniff_zip_bounded(bytes);
+/// Sniff non-ZIP, non-OLE bytes in fixed precedence order: exact byte-0 binary
+/// headers (`%PDF-`, `{\rtf`), then prefix-anchored WebVTT and SRT transcript
+/// probes, then `anydoc`'s bounded 1 KiB preamble-prefixed `%PDF-` window,
+/// then HTML and CSV heuristics. Running VTT and SRT before the 1 KiB `%PDF-`
+/// scan prevents valid transcripts mentioning `%PDF-` near the start from
+/// routing to the PDF engine while preserving byte-0 and preamble-prefixed PDF
+/// detection.
+fn sniff_non_container(bytes: &[u8], truncated: bool) -> Option<Kind> {
+    if bytes.starts_with(b"%PDF-") {
+        return Some(Kind::Pdf);
     }
-    // anydoc's Office detector opens OLE directories with plain
-    // `CompoundFile::open`, which materializes every entry. Apply the msg
-    // engine's pre-open cap before that call as well as before its own open.
-    if is_ole_container(bytes) && msg_impl::check_ole_directory(bytes).is_err() {
-        return None;
-    }
-    if let Some(format) = Format::from_bytes(bytes) {
-        return Some(Kind::from_anydoc(format));
-    }
-    // An OLE container anydoc could not name: the .msg shape is the one
-    // OLE document with a MAPI property table. The check opens the
-    // container behind the directory guard, so a `.doc`/`.xls`/`.ppt`/
-    // `EncryptedPackage` file (which anydoc already named, or which has no
-    // property table) never reaches this row.
-    if is_ole_container(bytes) && msg_impl::is_msg_ole(bytes) {
-        return Some(Kind::Msg);
+    if bytes.starts_with(b"{\\rtf") {
+        return Some(Kind::Rtf);
     }
     if looks_like_vtt(bytes) {
         return Some(Kind::Vtt);
     }
-    if looks_like_srt(bytes, bytes.len() > SNIFF_PREFIX_BYTES) {
+    if looks_like_srt(bytes, truncated) {
         return Some(Kind::Srt);
+    }
+    if let Some(format) = Format::from_bytes(bytes) {
+        return Some(Kind::from_anydoc(format));
     }
     if looks_like_html(bytes) {
         return Some(Kind::Html);
     }
-    looks_like_csv(bytes, bytes.len() > SNIFF_PREFIX_BYTES).then_some(Kind::Csv)
+    looks_like_csv(bytes, truncated).then_some(Kind::Csv)
+}
+
+/// The content-marker sniffer: binary container signatures first (ZIP packages
+/// through a bounded metadata-only preflight and OLE containers through the
+/// pre-open directory guard), then exact byte-0 PDF/RTF headers, prefix-anchored
+/// WebVTT/SRT transcript signatures, the bounded 1 KiB preamble-prefixed PDF
+/// scan, the HTML document marker, and the CSV delimiter heuristic.
+fn sniff_kind(bytes: &[u8]) -> Option<Kind> {
+    if bytes.starts_with(&ZIP_LOCAL_HEADER_SIG) {
+        return sniff_zip_bounded(bytes);
+    }
+    if is_ole_container(bytes) {
+        // anydoc's Office detector opens OLE directories with plain
+        // `CompoundFile::open`, which materializes every entry. Apply the msg
+        // engine's pre-open cap before that call as well as before its own open.
+        if msg_impl::check_ole_directory(bytes).is_err() {
+            return None;
+        }
+        if let Some(format) = Format::from_bytes(bytes) {
+            return Some(Kind::from_anydoc(format));
+        }
+        // An OLE container anydoc could not name: the .msg shape is the one
+        // OLE document with a MAPI property table. The check opens the
+        // container behind the directory guard, so a `.doc`/`.xls`/`.ppt`/
+        // `EncryptedPackage` file (which anydoc already named, or which has no
+        // property table) never reaches this row.
+        return msg_impl::is_msg_ole(bytes).then_some(Kind::Msg);
+    }
+    sniff_non_container(bytes, bytes.len() > SNIFF_PREFIX_BYTES)
 }
 
 /// Skip leading UTF-8 whitespace without allocating or scanning past the first
