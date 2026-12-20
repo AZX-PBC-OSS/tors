@@ -121,23 +121,26 @@ impl NonPdfFormat {
             Self::Srt => Kind::Srt,
         }
     }
-}
 
-/// Exhaustive over `Kind` so any new document format added to `documents_impl`
-/// forces an explicit structure-capability decision here.
-const fn kind_supports_structure(kind: Kind) -> bool {
-    match kind {
-        Kind::Html
-        | Kind::Docx
-        | Kind::Excel
-        | Kind::Pptx
-        | Kind::Msg
-        | Kind::Odt
-        | Kind::Ods
-        | Kind::Odp
-        | Kind::Vtt
-        | Kind::Srt => true,
-        Kind::Pdf | Kind::Doc | Kind::Ppt | Kind::Rtf | Kind::Epub | Kind::Csv => false,
+    /// Exhaustive over `NonPdfFormat` so any new non-PDF fuzz format forces an
+    /// explicit structure-capability decision here while `Kind` stays
+    /// `#[non_exhaustive]` downstream.
+    const fn supports_structure(self) -> bool {
+        match self {
+            Self::Html
+            | Self::Xhtml
+            | Self::Docx
+            | Self::Xlsx
+            | Self::Xls
+            | Self::Pptx
+            | Self::Msg
+            | Self::Odt
+            | Self::Ods
+            | Self::Odp
+            | Self::Vtt
+            | Self::Srt => true,
+            Self::Doc | Self::Ppt | Self::Rtf | Self::Epub | Self::Csv | Self::Tsv => false,
+        }
     }
 }
 
@@ -314,7 +317,7 @@ fn fuzz_one(input: Input<'_>) {
             "probe_structure_capability disagreed with explicit format {fmt_name:?}"
         );
     }
-    if kind_supports_structure(expected_kind) {
+    if input.format.supports_structure() {
         let opts = StructureOptions::default();
         if let Ok(report) =
             document_structure(data.to_vec(), None, Some(fmt_name), Backend::Auto, &opts)

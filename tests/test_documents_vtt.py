@@ -796,6 +796,39 @@ def test_sniff_parity_around_the_64k_boundary(tmp_path: Path) -> None:
             _sniff_data_and_path(tmp_path, sample[:length])
 
 
+def test_sniff_prefers_vtt_and_srt_over_offset_pdf_marker(tmp_path: Path) -> None:
+    vtt_cases = (
+        b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nSee %PDF-1.7 header\n",
+        b"\xef\xbb\xbfWEBVTT\n\n00:00:01.000 --> 00:00:02.000\nSee %PDF- header\n",
+    )
+    for sample in vtt_cases:
+        assert _sniff_data_and_path(tmp_path, sample) is Format.VTT
+        _assert_source_parity(tmp_path, "lecture.vtt", sample)
+
+    srt_cases = (
+        b"1\n00:00:01,000 --> 00:00:02,000\nSee %PDF-1.7 header\n",
+        b"\xef\xbb\xbf1\r\n00:00:01,000 --> 00:00:02,000\r\nSee %PDF- header\r\n",
+    )
+    for sample in srt_cases:
+        assert _sniff_data_and_path(tmp_path, sample) is Format.SRT
+        _assert_source_parity(tmp_path, "lecture.srt", sample)
+
+    # Negative controls: byte-0 %PDF- and preamble-prefixed %PDF- within the
+    # first 1 KiB (without a valid VTT/SRT prefix) continue to sniff as PDF.
+    pdf_controls = (
+        b"%PDF-1.7\n%binary\n",
+        b"%PDF-1.7\nWEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhi\n",
+        b"leading preamble\n%PDF-1.7\n",
+        b"WEBVTT2\n%PDF-1.7\n",
+        b"1\nnot-a-timestamp\n%PDF-1.7\n",
+    )
+    for sample in pdf_controls:
+        assert _sniff_data_and_path(tmp_path, sample) is Format.PDF
+
+    rtf_control = b"{\\rtf1\\ansi See %PDF-1.7 header}"
+    assert _sniff_data_and_path(tmp_path, rtf_control) is Format.RTF
+
+
 # --- explicit format authority and empty-document outcomes -------------------
 
 

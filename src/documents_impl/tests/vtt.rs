@@ -5,7 +5,7 @@ use std::io::Cursor;
 
 use super::budget::{MAX_UNREADABLE_PARTS, StructureBudget};
 use super::*;
-use crate::documents_impl::vtt::structure_from_text;
+use crate::documents_impl::vtt::{TranscriptDialect, structure_from_text};
 
 fn vtt_structure(input: &[u8]) -> VttStructure {
     let report = document_structure(
@@ -24,11 +24,11 @@ fn vtt_structure(input: &[u8]) -> VttStructure {
 }
 
 fn vtt_structure_with_text(text: &str, budget: StructureBudget) -> VttStructure {
-    structure_from_text(text, Kind::Vtt, Some(budget)).expect("vtt structure")
+    structure_from_text(text, TranscriptDialect::Vtt, Some(budget)).expect("vtt structure")
 }
 
 fn srt_structure_with_text(text: &str, budget: StructureBudget) -> VttStructure {
-    structure_from_text(text, Kind::Srt, Some(budget)).expect("srt structure")
+    structure_from_text(text, TranscriptDialect::Srt, Some(budget)).expect("srt structure")
 }
 
 // --- sniffing ---------------------------------------------------------
@@ -233,6 +233,86 @@ fn srt_sniffing_does_not_treat_a_truncated_whitespace_line_as_a_blank_boundary()
     assert_eq!(sniff_reader(&mut reader, input.len() as u64).unwrap(), None);
 }
 
+#[test]
+fn transcript_sniffing_beats_offset_pdf_marker_while_preserving_pdf_controls() {
+    let vtt_cases: &[&[u8]] = &[
+        b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nSee %PDF-1.7 header\n",
+        b"\xEF\xBB\xBFWEBVTT\n\n00:00:01.000 --> 00:00:02.000\nSee %PDF- header\n",
+    ];
+    for bytes in vtt_cases {
+        assert_eq!(sniff(bytes), Some("vtt"), "{bytes:?}");
+        let mut reader = Cursor::new(*bytes);
+        assert_eq!(
+            sniff_reader(&mut reader, bytes.len() as u64).unwrap(),
+            Some("vtt"),
+            "{bytes:?}"
+        );
+        let converted = to_markdown(
+            bytes.to_vec(),
+            Some("lecture.vtt"),
+            None,
+            Backend::Auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(converted.format, "vtt");
+        assert!(converted.output.contains("%PDF-"));
+    }
+
+    let srt_cases: &[&[u8]] = &[
+        b"1\n00:00:01,000 --> 00:00:02,000\nSee %PDF-1.7 header\n",
+        b"\xEF\xBB\xBF1\r\n00:00:01,000 --> 00:00:02,000\r\nSee %PDF- header\r\n",
+    ];
+    for bytes in srt_cases {
+        assert_eq!(sniff(bytes), Some("srt"), "{bytes:?}");
+        let mut reader = Cursor::new(*bytes);
+        assert_eq!(
+            sniff_reader(&mut reader, bytes.len() as u64).unwrap(),
+            Some("srt"),
+            "{bytes:?}"
+        );
+        let converted = to_text(
+            bytes.to_vec(),
+            Some("lecture.srt"),
+            None,
+            Backend::Auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(converted.format, "srt");
+        assert!(converted.output.contains("%PDF-"));
+    }
+
+    // Negative controls: exact byte-0 %PDF- and preamble-prefixed %PDF-
+    // within the first 1 KiB (without a valid transcript prefix) still sniff
+    // as PDF on both byte-slice and seekable-reader paths.
+    let pdf_controls: &[&[u8]] = &[
+        b"%PDF-1.7\n%binary\n",
+        b"%PDF-1.7\nWEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhi\n",
+        b"preamble bytes before header\n%PDF-1.7\n",
+        b"WEBVTT2\n%PDF-1.7\n",
+        b"1\nnot-a-timestamp\n%PDF-1.7\n",
+    ];
+    for bytes in pdf_controls {
+        assert_eq!(sniff(bytes), Some("pdf"), "{bytes:?}");
+        let mut reader = Cursor::new(*bytes);
+        assert_eq!(
+            sniff_reader(&mut reader, bytes.len() as u64).unwrap(),
+            Some("pdf"),
+            "{bytes:?}"
+        );
+    }
+
+    // Exact byte-0 RTF containing %PDF- remains RTF on both paths.
+    let rtf_control = b"{\\rtf1\\ansi See %PDF-1.7 header}";
+    assert_eq!(sniff(rtf_control), Some("rtf"));
+    let mut reader = Cursor::new(rtf_control.as_slice());
+    assert_eq!(
+        sniff_reader(&mut reader, rtf_control.len() as u64).unwrap(),
+        Some("rtf")
+    );
+}
+
 // --- routing, format authority, geometry, capabilities ---------------
 
 #[test]
@@ -257,8 +337,14 @@ fn transcript_names_and_routing_resolve_wire_true_formats() {
             ));
         }
     }
-    for kind in [Kind::Vtt, Kind::Srt] {
-        assert_eq!(engine_for(kind, Backend::Auto).ok(), Some(Engine::Vtt));
+    for (kind, dialect) in [
+        (Kind::Vtt, TranscriptDialect::Vtt),
+        (Kind::Srt, TranscriptDialect::Srt),
+    ] {
+        assert_eq!(
+            engine_for(kind, Backend::Auto).ok(),
+            Some(Engine::Vtt(dialect))
+        );
         assert_eq!(geometry_engine(kind, Backend::Auto, b"").ok(), Some(None));
         assert_eq!(geometry_engine(kind, Backend::Oxide, b"").ok(), Some(None));
         assert_eq!(geometry_engine(kind, Backend::Anydoc, b"").ok(), Some(None));
@@ -552,7 +638,7 @@ fn vtt_wpt_timing_negative_and_garbage_anchors_hold() {
     // ALL malformed timings still succeed as zero-cue VTT.
     let all_bad = structure_from_text(
         "WEBVTT\n\n00:00:01.000 --> nope\nx\n",
-        Kind::Vtt,
+        TranscriptDialect::Vtt,
         Some(StructureBudget::new()),
     )
     .unwrap();
@@ -608,7 +694,11 @@ fn srt_explicit_format_requires_canonical_comma_timestamps() {
         "1\n00:60:01,000 --> 00:00:02,000\nbad seconds\n",
     ] {
         assert!(matches!(
-            structure_from_text(invalid, Kind::Srt, Some(StructureBudget::new())),
+            structure_from_text(
+                invalid,
+                TranscriptDialect::Srt,
+                Some(StructureBudget::new())
+            ),
             Err(DocumentError::Convert(_))
         ));
     }
@@ -985,7 +1075,11 @@ garbage block\n\n\
 fn srt_nonnumeric_counter_lines_are_stray_blocks_not_cue_ids() {
     let malformed = "not-an-index\n00:00:01,000 --> 00:00:02,000\nwrong\n";
     assert!(matches!(
-        structure_from_text(malformed, Kind::Srt, Some(StructureBudget::new())),
+        structure_from_text(
+            malformed,
+            TranscriptDialect::Srt,
+            Some(StructureBudget::new())
+        ),
         Err(DocumentError::Convert(_))
     ));
 
