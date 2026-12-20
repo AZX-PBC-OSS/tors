@@ -88,20 +88,35 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `Authorization: CustomScheme k1, k2` both become `Authorization: ***`,
 /// while `Authorization: ,,` stays unchanged, trailing logfmt fields survive,
 /// `abc=` and `abc==` stay credential material, and a `'` or `&` never joins
-/// an unknown scheme name; value-start and mid-value anchors, including
-/// post-quote and post-escape anchors, are preserved only when they satisfy
-/// their owning lane's grammar: a valid PEM private-key header
-/// `-----BEGIN PRIVATE KEY-----` or
-/// `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----` for
-/// `secret_tokens`/`pem_key_truncated`, `Cookie:`/`Set-Cookie:` with an RFC
-/// 6265 `<cookie-name>=` pair for `cookie_headers`, an OAuth parameter key
-/// with a non-empty value for `oauth_tokens`, an API-key header for
-/// `api_key_headers`, and a nested auth header for `auth_headers_strict`,
-/// while payloads that fail the owning lane's grammar such as
-/// `Authorization: Cookie: plainsecretvalue`,
+/// an unknown scheme name; a valid PEM private-key header
+/// `-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`
+/// is preserved unconditionally. Every other value-start and mid-value anchor,
+/// including post-quote and post-escape anchors, is preserved only when its
+/// owning lane is active and the anchor satisfies that owner's
+/// complete-coverage grammar: `Cookie:`/`Set-Cookie:` with an RFC 6265
+/// `<cookie-name>=` pair for `cookie_headers`, an OAuth parameter key with a
+/// non-empty value for `oauth_tokens`, an API-key header for
+/// `api_key_headers`, and a nested auth header for `auth_headers_strict`.
+/// Partial owners (`oauth_tokens` and quoted/escaped-quoted `cookie_headers`)
+/// require a complete value at a safe boundary (EOF or EOL, an outer closer,
+/// a trailing non-anchor logfmt field, or a clean iterative anchor chain);
+/// multi-word, quoted, list, glued, non-query `&`, and dirty-chain tails fail
+/// closed at the outer lane. Reserved anchors rejected by their owning lane
+/// shadow generic logfmt field preservation. Payloads that fail the owning
+/// lane's grammar such as `Authorization: Cookie: plainsecretvalue`,
 /// `Authorization: -----BEGIN secret123`, and
-/// `Authorization: access_token=, secret123` fail closed to `***`; when
-/// `auth_headers_strict` is selected it completely subsumes
+/// `Authorization: access_token=, secret123` fail closed to `***`, and
+/// running `auth_headers_strict` or `api_key_headers` without its owning
+/// companion lane fails closed over foreign anchors
+/// (`Authorization: Cookie: sid=secret123` and
+/// `Authorization: access_token=prefix secret123` become
+/// `Authorization: ***`, `Authorization: Bearer x-api-key: secret123` becomes
+/// `Authorization: Bearer ***`, and `x-api-key: Cookie: sid=secret123` becomes
+/// `x-api-key: ***`); strict and API-key lanes gate nested
+/// `Authorization`/`Proxy-Authorization`/`proxy_authorization` strictly on
+/// `auth_headers_strict` being active, never on the legacy `auth_headers`
+/// lane, and never delegate legacy hyphen-prefixed or Unicode-folded auth
+/// headers. When `auth_headers_strict` is selected it completely subsumes
 /// `auth_headers_extended`, and paired with `auth_headers` it runs that lane
 /// only as a legacy complement outside strict-owned header frames, preserving
 /// hyphen-prefixed `*Authorization:` suffixes, CPython `re.IGNORECASE`
@@ -111,7 +126,13 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// independent lanes and both apply when selected; when an owning lane is
 /// active in the selected rules or in another builtin compiled into the same
 /// `CompiledRedactor`, non-strict auth scanners preserve that owner's valid
-/// anchors so it masks the following credential, and valid mid-value PEM
+/// anchors so it masks the following credential. Anchor handoff validation is
+/// iterative and memoized per lane scan (interval subsumption slots, an exact
+/// last-candidate cache, and a cold-path failed-chain list), keeping scans
+/// strictly linear with no heap allocation for the memo on normal paths; the
+/// `bare_bearer` and `bare_bearer_strict` reserved key guards stay
+/// unconditional rather than active-owner gated, a documented deferred
+/// boundary. Valid mid-value PEM
 /// private-key headers are preserved unconditionally across the auth and
 /// bare-Bearer lanes because the header text is never credential material; a
 /// pre-existing `***` immediately before a preserved anchor keeps its exact
@@ -120,12 +141,24 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `Cookie`/`Set-Cookie`
 /// header values, the opt-in `api_key_headers` values in their own pass
 /// (bare list elements across RFC 9110 comma-OWS separators until a
-/// terminator, while trailing logfmt fields, owner-valid header, OAuth, and
-/// PEM private-key anchors, query fields,
-/// outer closers, and bare elements after a quoted or closer-bearing item
-/// stay readable, and owner-declined payloads fail closed to `***`),
+/// terminator, while trailing non-anchor logfmt fields, active-owner anchors
+/// with complete coverage, query fields, outer closers, and bare elements
+/// after a quoted or closer-bearing item stay readable; inactive or
+/// owner-declined reserved anchors fail closed to `***`, including the
+/// standalone `x-api-key: Cookie: sid=secret123` and
+/// `x-api-key: access_token=prefix secret123` shapes),
 /// OAuth token parameters, bare JWTs and presigned-URL
-/// signatures, mask credential parameters in both spellings (URI query
+/// signatures (quote-aware frames across the auth-header, API-key, cookie,
+/// and OAuth lanes scan maximal backslash runs by escape depth: `1 mod 4` and
+/// `2 mod 8` closer runs preserve repr-escaped JSON outer quotes and sibling
+/// fields, `3 mod 4` and `6 mod 8` are inner escaped quotes, double-escaped
+/// OAuth values mask whole from their opening `\\"`, and quoted OAuth
+/// subframes in escaped outer JSON preserve `3 mod 8` delimiter quotes and the
+/// outer `1 mod 4` closer; literal `\uXXXX` escapes
+/// are never decoded, a trailing escaped backslash before safe logfmt keeps
+/// that field, and ambiguous unframed shell text after `\\"` fails closed
+/// through end of line; basic `auth_headers` keeps its single-token grammar
+/// and does not parse `#auth-param` values), mask credential parameters in both spellings (URI query
 /// string and libpq/env `=`-delimited keyword/value conninfo,
 /// case-insensitively, `[ \t]*` allowed around the `=`, quoted and unquoted
 /// values), and mask secret-token material (the `secret_impl` high-precision
@@ -165,7 +198,15 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `CompiledRedactor` preserve each other's valid anchors just like
 /// `LOG_RULES_ALL`, while standalone compiled
 /// `log:auth_headers`/`log:auth_headers_extended` keep the standalone
-/// non-regression.
+/// non-regression. Strict and API-key lanes never delegate legacy auth
+/// headers and gate nested `Authorization` strictly on `auth_headers_strict`.
+/// Each lane scan keeps one stack-allocated per-lane memo with interval subsumption
+/// slots for partial owners, an exact last-candidate cache, and a cold-path
+/// failed-chain list that allocates only for two-or-more-hop failing chains,
+/// keeping the scans strictly linear. In a colon-framed value `&` ends the
+/// value only before a complete active handoff, a non-anchor logfmt field, or
+/// an empty record tail; in an `=`-delimited query field it ends the field
+/// unconditionally.
 ///
 /// One-call contract: the chain repeats over its own output until the value
 /// stops changing (capped at the core's round budget; a value still

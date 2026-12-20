@@ -4239,6 +4239,156 @@ test("expanded all builtins match log:all on auth composition cases", () => {
   }
 });
 
+test("composed builtins gate anchor handoffs and preserve repr-escaped siblings", () => {
+  withHandle(CompiledRedactor.fromRules([Rule.builtin("keys", "log:api_key_headers")]), (redactor) => {
+    for (const [text, expected] of [
+      ["x-api-key: Cookie: sid=secret123", "x-api-key: ***"],
+      ["x-api-key: access_token=prefix secret123", "x-api-key: ***"],
+      ["x-api-key: access_token=secret123", "x-api-key: ***"],
+    ]) {
+      assert.equal(redactor.scrub(text), expected, text);
+      assert.equal(redactor.scrub(expected), expected, `${expected} is a fixed point`);
+    }
+  });
+
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("keys", "log:api_key_headers"),
+      Rule.builtin("auth", "log:auth_headers"),
+    ]),
+    (redactor) => {
+      const text = "x-api-key: Authorization: Bearer secret123";
+      assert.equal(redactor.scrub(text), "x-api-key: ***");
+      assert.equal(redactor.scrub("x-api-key: ***"), "x-api-key: ***");
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("keys", "log:api_key_headers"),
+      Rule.builtin("oauth", "log:oauth_tokens"),
+      Rule.builtin("cookies", "log:cookie_headers"),
+      Rule.builtin("strict", "log:auth_headers_strict"),
+    ]),
+    (redactor) => {
+      for (const [text, expected, secrets] of [
+        [
+          "x-api-key: access_token=prefix secret123",
+          "x-api-key: ***",
+          ["secret123"],
+        ],
+        [
+          'x-api-key: Cookie: "sid=tok1" secret2',
+          "x-api-key: ***",
+          ["tok1", "secret2"],
+        ],
+        [
+          "x-api-key: Authorization: Bearer secret123",
+          "x-api-key: Authorization: Bearer ***",
+          ["secret123"],
+        ],
+        [
+          "x-api-key: access_token=secret123",
+          "x-api-key: access_token=***",
+          ["secret123"],
+        ],
+        [
+          'x-api-key: access_token=tok status=200, c="raw-secret"',
+          "x-api-key: ***",
+          ["raw-secret"],
+        ],
+        [
+          'x-api-key: Authorization: Bearer tok, status=200, c="raw-secret"',
+          "x-api-key: ***",
+          ["raw-secret"],
+        ],
+        [
+          'Authorization: access_token=tok status=200, c="raw-secret"',
+          "Authorization: ***",
+          ["raw-secret"],
+        ],
+        [
+          "x-api-key: access_token=tok, status=200, next=1 refresh_token=tok2",
+          "x-api-key: access_token=***, status=200, next=1 refresh_token=***",
+          [],
+        ],
+      ]) {
+        const out = redactor.scrub(text);
+        assert.equal(out, expected, text);
+        assert.equal(redactor.scrub(expected), expected, `${expected} is a fixed point`);
+        for (const secret of secrets) {
+          assert.equal(out.includes(secret), false, `${text} leaked ${secret}`);
+        }
+      }
+    },
+  );
+
+  const forward = CompiledRedactor.fromRules([
+    Rule.builtin("keys", "log:api_key_headers", { stage: 0 }),
+    Rule.builtin("oauth", "log:oauth_tokens", { stage: 1 }),
+    Rule.builtin("cookies", "log:cookie_headers", { stage: 1 }),
+    Rule.builtin("strict", "log:auth_headers_strict", { stage: 1 }),
+  ]);
+  const reverse = CompiledRedactor.fromRules([
+    Rule.builtin("oauth", "log:oauth_tokens", { stage: 0 }),
+    Rule.builtin("cookies", "log:cookie_headers", { stage: 0 }),
+    Rule.builtin("strict", "log:auth_headers_strict", { stage: 0 }),
+    Rule.builtin("keys", "log:api_key_headers", { stage: 1 }),
+  ]);
+  try {
+    for (const text of [
+      "x-api-key: access_token=prefix secret123\nx-api-key: Cookie: \"sid=tok1\" secret2\nx-api-key: Authorization: Custom secret789",
+      "x-api-key: access_token=secret123\nx-api-key: Cookie: \"sid=tok1\"\nx-api-key: Authorization: Bearer secret789",
+    ]) {
+      const forwardOut = forward.scrub(text);
+      const reverseOut = reverse.scrub(text);
+      assert.equal(forwardOut, reverseOut, `${text} is stage-order independent`);
+      for (const secret of ["secret123", "secret2", "secret789", "tok1"]) {
+        assert.equal(forwardOut.includes(secret), false, `${text} leaked ${secret}`);
+      }
+      assert.equal(forward.scrub(forwardOut), forwardOut, `${text} is a fixed point`);
+    }
+  } finally {
+    forward.free();
+    reverse.free();
+  }
+
+  for (const [spec, text, expected] of [
+    [
+      "log:auth_headers_strict",
+      String.raw`{'payload': '{"hdr": "Authorization: CustomScheme token=\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"hdr": "Authorization: ***", "next": "safe"}'}`,
+    ],
+    [
+      "log:auth_headers_extended",
+      String.raw`{'payload': '{"hdr": "Authorization: Digest username=\\"alice\\", response=\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"hdr": "Authorization: Digest ***", "next": "safe"}'}`,
+    ],
+    [
+      "log:api_key_headers",
+      String.raw`{'payload': '{"hdr": "x-api-key: token=\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"hdr": "x-api-key: ***", "next": "safe"}'}`,
+    ],
+    [
+      "log:cookie_headers",
+      String.raw`{'payload': '{"hdr": "Cookie: sid=\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"hdr": "Cookie: ***", "next": "safe"}'}`,
+    ],
+    [
+      "log:oauth_tokens",
+      String.raw`{'payload': '{"hdr": "access_token=\\"raw-secret\\"", "next": "safe"}'}`,
+      String.raw`{'payload': '{"hdr": "access_token=***", "next": "safe"}'}`,
+    ],
+  ]) {
+    withHandle(CompiledRedactor.fromRules([Rule.builtin("lane", spec)]), (redactor) => {
+      assert.equal(redactor.scrub(text), expected, spec);
+      assert.equal(redactor.scrub(expected), expected, `${spec} fixed point`);
+      assert.equal(redactor.contains(text), true, spec);
+      assert.deepEqual(redactor.matchedLabels(text), ["lane"], spec);
+    });
+  }
+});
+
 test("composed auth builtins preserve owner anchors across same-stage and multi-stage surfaces", () => {
   for (const [rules, text, expected, spans, ruleName, anchor, secrets] of [
     [
@@ -4460,6 +4610,33 @@ test("folded anchor reconciliation honours an allowlisted secret", () => {
   );
 });
 
+test("folded prefix exemptions survive cross-lane nested matches", () => {
+  const mode = "nfkc_default_ignorable";
+  for (const text of [
+    "\u200bx-api-key: access_token=tok1, k2",
+    "x-api-\u200bkey: access_token=tok1, k2",
+  ]) {
+    const expected = `${text.slice(0, text.indexOf("k2"))}***`;
+    withHandle(
+      CompiledRedactor.fromRules([
+        Rule.builtin("all", "log:all", { allowPrefixes: ["access_token=tok1"] }),
+      ]),
+      (redactor) => {
+        const out = redactor.scrubFolded(text, mode);
+        assert.equal(out, expected);
+        assert.equal(redactor.scrubFolded(out, mode), expected);
+        const unresolved = redactor.findSpansFolded(text, { mode, resolveOverlaps: false });
+        assert.deepEqual(
+          unresolved.map((span) => [text.slice(span.start, span.end), span.label]),
+          [["k2", "all"]],
+        );
+        assert.equal(redactor.containsFolded(text, mode), true);
+        assert.deepEqual(redactor.matchedLabelsFolded(text, { mode }), ["all"]);
+      },
+    );
+  }
+});
+
 test("an exempt strict builtin does not suppress an independent auth companion", () => {
   for (const companionSpec of ["log:auth_headers", "log:auth_headers_extended"]) {
     const text = "Authorization: Bearer abcdef123456";
@@ -4556,14 +4733,15 @@ test("strict auth subsumption keeps independent preset lanes and folded companio
   }
   for (const preset of ["log:default", "log:all", "log:auth_headers"]) {
     withHandle(CompiledRedactor.fromRules([Rule.builtin("auth", preset)]), (redactor) => {
+      const legacyNested = preset === "log:all" ? "Authorization: Bearer ***" : null;
       for (const [text, expected] of [
         [
           "Authorization: Bearer X-Authorization: Basic secret123",
-          "Authorization: Bearer X-Authorization: Basic ***",
+          legacyNested ?? "Authorization: Bearer X-Authorization: Basic ***",
         ],
         [
           "Authorization: Bearer Author\u0130zation: Basic secret123",
-          "Authorization: Bearer Author\u0130zation: Basic ***",
+          legacyNested ?? "Authorization: Bearer Author\u0130zation: Basic ***",
         ],
         [
           "Authorization: Bearer Authorization: Basic secret123",
@@ -4602,14 +4780,17 @@ test("strict auth subsumption keeps independent preset lanes and folded companio
         `${preset} deleted newline Unicode Authorization`,
       );
       if (preset !== "log:auth_headers") {
+        const longLegacy = preset === "log:all" ? "Authorization: Bearer ***" : null;
         for (const [longText, longWant] of [
           [
             "Authorization: Bearer X-Very-Long-Custom-Prefix-Authori\u200bzation: Basic secret123",
-            "Authorization: Bearer X-Very-Long-Custom-Prefix-Authori\u200bzation: Basic ***",
+            longLegacy ??
+              "Authorization: Bearer X-Very-Long-Custom-Prefix-Authori\u200bzation: Basic ***",
           ],
           [
             "Authorization: Bearer tok|X-Very-Long-Custom-Prefix-Authori\u200bzation: Basic secret123",
-            "Authorization: Bearer ***|X-Very-Long-Custom-Prefix-Authori\u200bzation: Basic ***",
+            longLegacy ??
+              "Authorization: Bearer ***|X-Very-Long-Custom-Prefix-Authori\u200bzation: Basic ***",
           ],
         ]) {
           assert.equal(
@@ -4813,4 +4994,62 @@ test("a compiled key matcher releases its handle once, and every later call refu
   for (const call of [() => matcher.isSensitive("x.token"), () => matcher.matchingKey("x.token")]) {
     refused("handle_disposed", call);
   }
+});
+
+test("folded short matches do not prove anchor value coverage", () => {
+  const text = "Cookie: a=1 x-api-\u200bkey: sk-SECRET123";
+  const mode = "nfkc_default_ignorable";
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("cookie", "log:cookie_headers"),
+      Rule.builtin("keys", "log:api_key_headers", { allowExact: ["sk-SECRET123"] }),
+      Rule.literals("prefix", ["sk-"]),
+    ]),
+    (redactor) => {
+      assert.equal(redactor.scrub(text), "Cookie: ***");
+      const out = redactor.scrubFolded(text, mode);
+      assert.equal(out, "Cookie: ***");
+      assert.equal(out.includes("SECRET123"), false);
+      assert.equal(redactor.scrubFolded(out, mode), out);
+      assert.deepEqual(redactor.findSpansFolded(text, { mode }), redactor.findSpans(text));
+      assert.deepEqual(
+        redactor.findSpansFolded(text, { mode, resolveOverlaps: false }),
+        redactor.findSpans(text, false),
+      );
+      assert.equal(redactor.containsFolded(text, mode), true);
+      assert.deepEqual(
+        new Set(redactor.matchedLabelsFolded(text, { mode })),
+        new Set(redactor.matchedLabels(text)),
+      );
+    },
+  );
+});
+
+test("folded redaction reconciles anchors monotonically across rules and containers", () => {
+  const cases = [
+    ["Cookie: a=1 Cookie: sid=secret\u200b", "Cookie: ***"],
+    ['Authorization: "a=1 x-api-key: secret\u200b"', 'Authorization: "***"'],
+    ['x-api-key: Cookie: "sid=tok1"\u200b', "x-api-key: ***"],
+    [
+      '["access_token=\\"ZK9SECRET\\"", {"next": "safe"}]',
+      '["access_token=\\"***\\"", {"next": "safe"}]',
+    ],
+  ];
+  withHandle(CompiledRedactor.fromRules([Rule.builtin("all", "log:all")]), (redactor) => {
+    for (const [text, expected] of cases) {
+      assert.equal(redactor.scrub(text), expected, text);
+      const folded = redactor.scrubFolded(text, "nfkc_default_ignorable");
+      assert.equal(folded, expected, `${text} folded`);
+      assert.equal(
+        redactor.scrubFolded(folded, "nfkc_default_ignorable"),
+        expected,
+        `${text} fixed point`,
+      );
+      assert.deepEqual(
+        redactor.findSpansFolded(text, { mode: "nfkc_default_ignorable" }),
+        redactor.findSpans(text),
+        `${text} spans`,
+      );
+    }
+  });
 });

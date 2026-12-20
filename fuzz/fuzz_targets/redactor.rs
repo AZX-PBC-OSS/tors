@@ -46,7 +46,7 @@
 //!   resolves specifically to a spelling in `exact_keys` (exact-key
 //!   precedence).
 //!
-//! Fixed cells run each iteration as well: the **assembled preset pipeline**
+//! Fixed cells run during each fuzzing process: the **assembled preset pipeline**
 //! (one literal rule beside all seven namespace presets in one redactor), the
 //! **multi-round convergence** lane (a fuzzed budget in `1..=4`: every scan
 //! either converges inside the growth ceiling or refuses `RoundLimitExceeded`,
@@ -70,7 +70,13 @@
 //! fixed point), and the **input-cap** lane (the exact scalar
 //! count accepts, one fewer refuses under both policies,
 //! `LimitPolicy::Redact` answers only the bounded-work limits, and every span
-//! report refuses). The idempotence lane is
+//! report refuses). The structured anchor-handoff and serializer-wrapped
+//! container matrix shared with the `scrub_log_text` target checks the full
+//! anchor-family x owner-mask x delimiter x separator x tail space, nested
+//! `Authorization` subsets, query `&` non-credential siblings, and
+//! `json.dumps`/`repr()` containers with backslash runs for secret absence,
+//! frame and sibling survival, one-call fixed points, UTF-8 span boundaries,
+//! and `CompiledRedactor` agreement. The idempotence lane is
 //! deliberately scoped: a built-in rule replacing with `***` and a literal
 //! placeholder that cannot contain its own marker are fixed points, while an
 //! arbitrary custom `Literal` replacement is not — `a -> aa` is a legal rule
@@ -78,6 +84,9 @@
 //! behaves the same way), so a global assertion would be a false invariant.
 
 #![no_main]
+
+#[path = "anchor_handoff.rs"]
+mod anchor_handoff;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -2540,11 +2549,11 @@ struct Case {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // The fixed cells run unconditionally, before the case decode. A bounded
-    // smoke run from an empty corpus feeds libFuzzer's short length ramp, and
-    // a generated `Case` needs a much larger input to decode, so a rejected
-    // decode must never silently skip the invariants the target exists to
-    // assert.
+    // The established fixed cells run unconditionally, before the case decode.
+    // A bounded smoke run from an empty corpus feeds libFuzzer's short length
+    // ramp, and a generated `Case` needs a much larger input to decode, so a
+    // rejected decode must never silently skip the invariants the target exists
+    // to assert. The input-independent anchor matrix runs once per process.
     check_max_spans();
     check_same_value_overlap_resolution();
     check_round_span_budget();
@@ -2555,6 +2564,14 @@ fuzz_target!(|data: &[u8]| {
     check_auth_header_list_boundaries();
     check_anchor_delegation(&planted_secret(data));
     check_combined_presets();
+    static FIXED_MATRIX: std::sync::Once = std::sync::Once::new();
+    FIXED_MATRIX.call_once(anchor_handoff::check_fixed_matrix);
+    if let Ok(case) = anchor_handoff::AnchorCase::arbitrary(&mut Unstructured::new(data)) {
+        anchor_handoff::check_anchor_case(&case);
+    }
+    if let Ok(case) = anchor_handoff::SerializerCase::arbitrary(&mut Unstructured::new(data)) {
+        anchor_handoff::check_serializer_case(&case);
+    }
 
     let Ok(case) = Case::arbitrary_take_rest(Unstructured::new(data)) else {
         return;

@@ -476,23 +476,39 @@ def scrub_secrets_report(
 # whole too, including an unrecognized scheme word (authorization: granted
 # -> authorization: ***) and a bare first token's following non-anchor field
 # (opaque_tok status=500 -> ***, where earlier releases returned
-# *** status=500; a recognized credential-key anchor still ends the mask,
-# opaque_tok access_token=secret -> *** access_token=secret), while a single
+# *** status=500; a recognized active credential-key anchor still ends the
+# mask, opaque_tok access_token=secret -> *** access_token=*** when
+# oauth_tokens is active and *** when it is not), while a single
 # unquoted name=value first element preserves trailing logfmt fields
 # (CustomScheme token=secret status=200 -> *** status=200), a comma-only
 # value stays unchanged (,,), a padded token68 credential (abc= or abc==)
-# masks class-wide, and ' and & never join an unknown scheme name; value-start
-# and mid-value (including post-quote and post-escape) anchors are preserved
-# only when they satisfy their owning lane's grammar (a valid PEM private-key
-# header `-----BEGIN PRIVATE KEY-----` or
-# `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----` for
-# secret_tokens/pem_key_truncated, Cookie:/Set-Cookie: with RFC 6265
-# `<cookie-name>=` for cookie_headers, an OAuth parameter key with a non-empty
-# value for oauth_tokens, an API-key header for api_key_headers, and a nested
-# auth header for auth_headers_strict), while payloads that fail the owning
-# lane's grammar (e.g. `Authorization: Cookie: plainsecretvalue`,
-# `Authorization: -----BEGIN secret123`, `Authorization: access_token=, secret123`)
-# fail closed to `***`; when auth_headers_strict is selected it completely
+# masks class-wide, and ' and & never join an unknown scheme name; a valid PEM
+# private-key header `-----BEGIN PRIVATE KEY-----` or
+# `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----` is preserved unconditionally.
+# Every other value-start and mid-value anchor (including post-quote and
+# post-escape) is preserved only when its owning lane is active and the anchor
+# satisfies that owner's complete-coverage grammar: Cookie:/Set-Cookie: with
+# RFC 6265 `<cookie-name>=` for cookie_headers, an OAuth parameter key with a
+# non-empty value for oauth_tokens, an API-key header for api_key_headers, and
+# a nested auth header for auth_headers_strict. Partial owners (oauth_tokens and
+# quoted/escaped-quoted cookie_headers) require a complete value at a safe
+# boundary (EOF or EOL, an outer closer, a trailing non-anchor logfmt field,
+# or a clean iterative anchor chain); multi-word, quoted, list, glued,
+# non-query `&`, and dirty-chain tails fail closed at the outer lane.
+# Reserved anchors rejected by their owning lane shadow generic logfmt field
+# preservation. Payloads that fail the owning lane's grammar (e.g.
+# `Authorization: Cookie: plainsecretvalue`, `Authorization: -----BEGIN secret123`,
+# `Authorization: access_token=, secret123`) fail closed to `***`, and running
+# auth_headers_strict or api_key_headers without its owning companion lane
+# fails closed over foreign anchors (`Authorization: Cookie: sid=secret123` and
+# `Authorization: access_token=prefix secret123` become `Authorization: ***`,
+# `Authorization: Bearer x-api-key: secret123` becomes
+# `Authorization: Bearer ***`, and `x-api-key: Cookie: sid=secret123` becomes
+# `x-api-key: ***`); strict and API-key lanes gate nested
+# Authorization/Proxy-Authorization/proxy_authorization strictly on
+# auth_headers_strict being active, never on the legacy auth_headers lane,
+# and never delegate legacy hyphen-prefixed or Unicode-folded auth headers.
+# When auth_headers_strict is selected it completely
 # subsumes auth_headers_extended, and paired with auth_headers it runs that
 # lane only as a legacy complement outside strict-owned header frames,
 # preserving hyphen-prefixed *Authorization: suffixes, CPython IGNORECASE
@@ -505,9 +521,7 @@ def scrub_secrets_report(
 # bare-Bearer lanes; a pre-existing `***` immediately before a preserved anchor
 # keeps its exact width in one round; standalone auth_headers and
 # auth_headers_extended with no companion owning lane keep their existing
-# non-PEM behavior, so compose the companion lanes (cookie_headers,
-# api_key_headers, oauth_tokens, secret_tokens/pem_key_truncated) or use
-# LOG_RULES_ALL for end-to-end coverage),
+# non-PEM behavior),
 # and the opt-in
 # bare_bearer_strict rule (the same boundaries and guards as bare_bearer, with
 # a six-byte floor plus one alphanumeric instead of the two shape guards;
@@ -517,17 +531,34 @@ def scrub_secrets_report(
 # selected span across the active lanes on overlapping matches while ensuring
 # a framed header value never hides a following bare-Bearer credential;
 # bare_bearer and bare_bearer_strict remain independent lanes and both apply
-# when selected together. The opt-in
+# when selected together.
+# Quote-aware frames across the auth-header, api_key_headers, cookie_headers,
+# and oauth_tokens lanes scan maximal backslash runs by escape depth: 1 mod 4
+# and 2 mod 8 closer runs preserve repr-escaped JSON outer quotes and sibling
+# fields, 3 mod 4 and 6 mod 8 are inner escaped quotes, double-escaped OAuth
+# parameter values mask whole from their opening \\" including nested quotes,
+# and quoted OAuth subframes in escaped outer JSON preserve 3 mod 8 delimiter
+# quotes and the outer 1 mod 4 closer. Literal \uXXXX escapes are never decoded, a trailing escaped
+# backslash before safe logfmt keeps that field, and ambiguous unframed shell
+# text after \\" fails closed through end of line. Basic auth_headers keeps
+# its single-token grammar and does not parse #auth-param values.
+# The opt-in
 # api_key_headers rule is its OWN pass, immediately after cookie_headers and
 # before oauth_tokens: it masks the six x-goog-api-key / x_goog_api_key /
 # x-api-key / x_api_key / api-key / api_key header values up to the strict
-# bare or quoted record boundary (preserving trailing logfmt fields and
-# following header anchors), and a bare value masks bare list elements across
+# bare or quoted record boundary (preserving trailing non-anchor logfmt fields
+# and active-owner anchors with complete coverage; inactive or owner-declined
+# reserved anchors fail closed and shadow logfmt preservation), and a bare
+# value masks bare list elements across
 # RFC 9110 comma-OWS list separators until a terminator (a quoted or
 # closer-bearing element at the start or in the middle ends masking and leaves
 # later bare elements readable). Empty elements inside a non-empty list mask
 # with the list, while comma-only values and preserved *** or
-# correlation-token prefixes stay unchanged in one round.
+# correlation-token prefixes stay unchanged in one round. With owning lanes
+# paired, clean anchors delegate (`x-api-key: access_token=secret123` ->
+# `x-api-key: access_token=***`, `x-api-key: Cookie: "sid=tok1"` ->
+# `x-api-key: Cookie: "***"`), while partial tails fail closed
+# (`x-api-key: access_token=prefix secret123` -> `x-api-key: ***`).
 # The opt-in
 # uri_query_creds_bare rule widens the same conninfo pass's query anchor to
 # byte 0, so an index-0 key=/token=/auth=/pw=/secret= masks too. "all" and
@@ -558,7 +589,17 @@ def scrub_secrets_report(
 # multi-stage builtins in a CompiledRedactor preserve each other's valid
 # anchors just like LOG_RULES_ALL, while standalone compiled
 # log:auth_headers/log:auth_headers_extended keep the standalone
-# non-regression.
+# non-regression. Strict and API-key lanes never delegate legacy auth headers
+# and gate nested Authorization strictly on auth_headers_strict. Each lane scan
+# keeps one stack-allocated per-lane memo with interval subsumption slots for partial
+# owners, an exact last-candidate cache, and a cold-path failed-chain list that
+# allocates only for multi-hop failing chains, keeping scans strictly linear.
+# The bare_bearer and bare_bearer_strict reserved key guards stay
+# unconditional rather than active-owner gated, a documented deferred
+# boundary outside the active-owner anchor contract. In a colon-framed value
+# `&` ends the value only before a complete active
+# handoff, a non-anchor logfmt field, or an empty record tail; in an
+# `=`-delimited query field it ends the field unconditionally.
 #
 # One call returns the stable, fully redacted value: the chain repeats
 # over its own output until the value stops changing (capped at 32 whole

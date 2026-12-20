@@ -3055,7 +3055,7 @@ def test_folded_fire_predicates_project_strict_auth_companions_without_allowlist
 )
 def test_compiled_redactor_preserves_nested_legacy_auth_anchors(preset: str) -> None:
     redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", preset)])
-    for text, expected in (
+    for text, legacy_expected in (
         (
             "Authorization: Bearer X-Authorization: Basic secret123",
             "Authorization: Bearer X-Authorization: Basic ***",
@@ -3064,11 +3064,10 @@ def test_compiled_redactor_preserves_nested_legacy_auth_anchors(preset: str) -> 
             "Authorization: Bearer Author\u0130zation: Basic secret123",
             "Authorization: Bearer Author\u0130zation: Basic ***",
         ),
-        (
-            "Authorization: Bearer Authorization: Basic secret123",
-            "Authorization: Bearer Authorization: Basic ***",
-        ),
     ):
+        expected = (
+            "Authorization: Bearer ***" if preset == "log:all" else legacy_expected
+        )
         raw = redactor.scrub(text)
         assert raw == expected
         assert "secret123" not in raw
@@ -3076,6 +3075,15 @@ def test_compiled_redactor_preserves_nested_legacy_auth_anchors(preset: str) -> 
         folded = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
         assert folded == expected
         assert redactor.scrub_folded(folded, mode="nfkc_default_ignorable") == folded
+    text = "Authorization: Bearer Authorization: Basic secret123"
+    expected = "Authorization: Bearer Authorization: Basic ***"
+    raw = redactor.scrub(text)
+    assert raw == expected
+    assert "secret123" not in raw
+    assert redactor.scrub(raw) == raw
+    folded = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+    assert folded == expected
+    assert redactor.scrub_folded(folded, mode="nfkc_default_ignorable") == folded
 
     deleted_nl_x = "Authorization: Bearer\nX-Authorization: Basic secret123"
     want_nl_x = (
@@ -3141,16 +3149,29 @@ def test_compiled_redactor_handles_legacy_boundary_wrapper_closer_and_long_hyphe
     )
 
     long_folded_hdr = "X-Very-Long-Custom-Prefix-Authori\u200bzation"
-    for redactor in (default_redactor, all_redactor):
-        for text, expected in (
+    for redactor, long_expected in (
+        (
+            default_redactor,
             (
-                f"Authorization: Bearer {long_folded_hdr}: Basic secret123",
                 f"Authorization: Bearer {long_folded_hdr}: Basic ***",
-            ),
-            (
-                f"Authorization: Bearer tok|{long_folded_hdr}: Basic secret123",
                 f"Authorization: Bearer ***|{long_folded_hdr}: Basic ***",
             ),
+        ),
+        (
+            all_redactor,
+            (
+                "Authorization: Bearer ***",
+                "Authorization: Bearer ***",
+            ),
+        ),
+    ):
+        for text, expected in zip(
+            (
+                f"Authorization: Bearer {long_folded_hdr}: Basic secret123",
+                f"Authorization: Bearer tok|{long_folded_hdr}: Basic secret123",
+            ),
+            long_expected,
+            strict=True,
         ):
             out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
             assert out == expected
@@ -3338,15 +3359,15 @@ def test_composed_auth_and_secret_builtins_converge_across_rounds() -> None:
     [
         (
             'Authorization: Bearer Cookie: "sid=secret123"\u200b',
-            'Authorization: Bearer Cookie: "***"\u200b',
+            "Authorization: Bearer ***",
         ),
         (
             'Authorization: Bearer access_token: "secret123"\u200b',
-            'Authorization: Bearer access_token: "***"\u200b',
+            "Authorization: Bearer ***",
         ),
         (
             'Authorization: Bearer x-api-key: "secret123"\u200b',
-            'Authorization: Bearer x-api-key: "***"\u200b',
+            "Authorization: Bearer ***",
         ),
     ],
     ids=["cookie", "oauth", "api-key"],
@@ -3365,6 +3386,375 @@ def test_folded_owner_anchors_keep_quoted_value_redaction_geometry(
     assert redactor.find_spans_folded(
         text, mode="nfkc_default_ignorable"
     ) == redactor.find_spans(text)
+
+
+def test_folded_legacy_auth_anchor_reconciliation_survives_api_key_companion() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("auth", "log:auth_headers"),
+            tors.Rule.builtin("keys", "log:api_key_headers"),
+        ]
+    )
+    text = (
+        "Authorization: Bearer X-Authori\u200bzation: Basic secret123\n"
+        "x-api-key: X-Authori\u200bzation: Basic secret456"
+    )
+    expected = (
+        "Authorization: Bearer X-Authori\u200bzation: Basic ***\n"
+        "x-api-key: ***"
+    )
+
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "secret123" not in out
+    assert "secret456" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == expected
+    spans = redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable", resolve_overlaps=False
+    )
+    assert {span["rule"] for span in spans} == {"auth", "keys"}
+
+
+def test_failed_structural_anchor_handoff_fails_closed_across_redactor_scans() -> None:
+    text = '\u200bx-api-key: access_token="a"} secret'
+    expected = "\u200bx-api-key: ***"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("keys", "log:api_key_headers"),
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+        ]
+    )
+    expected_spans = [
+        {"start": 12, "end": len(text), "rule": "keys", "label": "keys"}
+    ]
+
+    assert redactor.scrub(text) == expected
+    assert redactor.scrub(expected) is expected
+    assert redactor.scrub_report(text)["text"] == expected
+    assert redactor.find_spans(text) == expected_spans
+    assert redactor.scrub_folded(text, mode="nfkc_default_ignorable") == expected
+    assert redactor.scrub_folded(expected, mode="nfkc_default_ignorable") == expected
+    assert (
+        redactor.find_spans_folded(text, mode="nfkc_default_ignorable")
+        == expected_spans
+    )
+    assert redactor.contains_folded(text, mode="nfkc_default_ignorable") is True
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "secret"),
+    [
+        ("Cookie: a=1 Cookie: sid=secret\u200b", "Cookie: ***", "secret"),
+        ("Cookie: a=1 Coo\u200bkie: sid=secret", "Cookie: ***", "secret"),
+        ('Cookie: "a=1 Cookie: sid=secret\u200b"', 'Cookie: "***"', "secret"),
+        (
+            'Authorization: "a=1 x-api-key: secret\u200b"',
+            'Authorization: "***"',
+            "secret",
+        ),
+        (
+            'x-api-key: "a=1 Coo\u200bkie: sid=secret"',
+            'x-api-key: "***"',
+            "secret",
+        ),
+    ],
+)
+def test_folded_same_line_cookie_and_quoted_containers_preserve_monotonicity(
+    text: str, expected: str, secret: str
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    raw = redactor.scrub(text)
+    folded = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert raw == expected
+    assert folded == expected
+    assert secret not in folded
+    assert redactor.scrub_folded(folded, mode="nfkc_default_ignorable") == expected
+    assert redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable"
+    ) == redactor.find_spans(text)
+    assert redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable", resolve_overlaps=False
+    ) == redactor.find_spans(text, resolve_overlaps=False)
+    assert redactor.contains_folded(text, mode="nfkc_default_ignorable") is True
+    assert redactor.matched_labels_folded(text, mode="nfkc_default_ignorable") == ["all"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "matches_raw_spans"),
+    [
+        ("Cookie: a=1\nCookie: sid=secret", "Cookie: ***\nCookie: ***", True),
+        (
+            "Cookie: a=1\nCoo\u200bkie: sid=secret",
+            "Cookie: ***\nCoo\u200bkie: ***",
+            False,
+        ),
+    ],
+    ids=["canonical-repeated-header", "fold-repaired-header"],
+)
+def test_folded_deleted_record_separator_preserves_cookie_monotonicity(
+    text: str, expected: str, matches_raw_spans: bool
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+
+    folded = redactor.scrub_folded(text, mode="ascii_printable")
+
+    assert folded == expected
+    assert "secret" not in folded
+    assert redactor.scrub_folded(folded, mode="ascii_printable") == expected
+    if matches_raw_spans:
+        assert redactor.find_spans_folded(
+            text, mode="ascii_printable"
+        ) == redactor.find_spans(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "secret"),
+    [
+        ('x-api-key: Cookie: "sid=tok1"\u200b', "x-api-key: ***", "tok1"),
+        ('x-api-key: access_token="tok1"\u200b', "x-api-key: ***", "tok1"),
+    ],
+)
+def test_folded_merged_anchor_spans_validate_every_member_anchor(
+    text: str, expected: str, secret: str
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    raw = redactor.scrub(text)
+    folded = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert raw == expected
+    assert folded == expected
+    assert secret not in folded
+    assert redactor.scrub_folded(folded, mode="nfkc_default_ignorable") == expected
+    assert redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable"
+    ) == redactor.find_spans(text)
+
+
+@pytest.mark.parametrize(
+    ("rules", "text", "expected"),
+    [
+        (
+            [
+                ("cookie", "log:cookie_headers", 0),
+                ("keys", "log:api_key_headers", 0),
+            ],
+            "Cookie: a=1 x-api-\u200bkey: sk-SECRET123",
+            "Cookie: *** x-api-\u200bkey: ***",
+        ),
+        (
+            [("all", "log:all", 0)],
+            "Cookie: a=1 x-api-\u200bkey: sk-SECRET123",
+            "Cookie: *** x-api-\u200bkey: ***",
+        ),
+        (
+            [
+                ("cookie", "log:cookie_headers", 0),
+                ("oauth", "log:oauth_tokens", 0),
+            ],
+            "Cookie: a=1 access_\u200btoken: secret123",
+            "Cookie: *** access_\u200btoken: ***",
+        ),
+        (
+            [("all", "log:all", 0)],
+            "Cookie: a=1 access_\u200btoken: secret123",
+            "Cookie: *** access_\u200btoken: ***",
+        ),
+        (
+            [
+                ("cookie", "log:cookie_headers", 0),
+                ("keys", "log:api_key_headers", 1),
+            ],
+            "Cookie: a=1 x-api-\u200bkey: sk-SECRET123",
+            "Cookie: *** x-api-\u200bkey: ***",
+        ),
+        (
+            [
+                ("cookie", "log:cookie_headers", 0),
+                ("keys", "log:api_key_headers", 1),
+            ],
+            "Cookie: a=1 Coo\u200bkie: sid=secret",
+            "Cookie: ***",
+        ),
+        (
+            [("all", "log:all", 0)],
+            "Cookie: a=1 Coo\u200bkie: sid=secret1 x-api-\u200bkey: secret2",
+            "Cookie: *** x-api-\u200bkey: ***",
+        ),
+    ],
+)
+def test_folded_cross_rule_non_auth_anchors_survive_reconciliation(
+    rules: list[tuple[str, str, int]], text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin(name, builtin, stage=stage) for name, builtin, stage in rules]
+    )
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+    assert out == expected
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == expected
+
+
+def test_folded_short_unrelated_match_does_not_prove_anchor_value_coverage() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("cookie", "log:cookie_headers"),
+            tors.Rule.builtin(
+                "keys", "log:api_key_headers", allow_exact=["sk-SECRET123"]
+            ),
+            tors.Rule.literals("prefix", ["sk-"]),
+        ]
+    )
+    text = "Cookie: a=1 x-api-\u200bkey: sk-SECRET123"
+    expected = redactor.scrub(text)
+
+    assert expected == "Cookie: ***"
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "SECRET123" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == expected
+    assert redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable"
+    ) == redactor.find_spans(text)
+    assert redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable", resolve_overlaps=False
+    ) == redactor.find_spans(text, resolve_overlaps=False)
+    assert redactor.contains_folded(text, mode="nfkc_default_ignorable") is True
+    assert set(
+        redactor.matched_labels_folded(text, mode="nfkc_default_ignorable")
+    ) == set(redactor.matched_labels(text))
+
+
+def test_folded_later_anchor_owner_allowlist_does_not_uncover_value() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("cookie", "log:cookie_headers", stage=0),
+            tors.Rule.builtin(
+                "keys",
+                "log:api_key_headers",
+                stage=1,
+                allow_exact=["sk-SECRET123"],
+            ),
+        ]
+    )
+    text = "Cookie: a=1 x-api-\u200bkey: sk-SECRET123"
+    expected = redactor.scrub(text)
+
+    assert expected == "Cookie: ***"
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "sk-SECRET123" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"hdr": "Cookie: a=1 x-api-\u200bkey: sk-SECRET123"}',
+        '{"hdr": "Cookie: \\"a=1 x-api-\u200bkey: sk-SECRET123\\""}',
+        repr('{"hdr": "Cookie: \\\\"a=1 x-api-\u200bkey: sk-SECRET123\\\\""}'),
+        '{"hdr": "Authorization: \\"Bearer secr\u200bet123\\""}',
+        '{"hdr": "Cookie: \\"sid=secr\u200bet123\\""}',
+    ],
+)
+def test_folded_wrapper_quoted_containers_match_raw_scrub_and_spans(
+    text: str,
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    raw = redactor.scrub(text)
+    folded = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+    assert folded == raw
+    assert redactor.scrub_folded(folded, mode="nfkc_default_ignorable") == raw
+    assert redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable"
+    ) == redactor.find_spans(text)
+    assert redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable", resolve_overlaps=False
+    ) == redactor.find_spans(text)
+
+
+def test_folded_redacted_anchor_chain_is_a_fixed_point() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    text = (
+        "Authorization: Bearer x-api-\u200bkey: secret123\n"
+        "Cookie: sid=secret456\n"
+        "access_\u200btoken: secret789"
+    )
+    expected = (
+        "Authorization: Bearer x-api-\u200bkey: ***\n"
+        "Cookie: ***\n"
+        "access_\u200btoken: ***"
+    )
+
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+
+    assert out == expected
+    assert redactor.scrub_folded(out, mode="ascii_printable") == expected, (
+        redactor.find_spans_folded(
+            out, mode="ascii_printable", resolve_overlaps=False
+        )
+    )
+
+
+def test_folded_handoff_allowlist_exempts_the_original_credential() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("all", "log:all", allow_exact=["tok1"])]
+    )
+    text = "x-api-\u200bkey: access_token=tok1"
+
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == text
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") is out
+    assert redactor.find_spans_folded(text, mode="nfkc_default_ignorable") == []
+    assert redactor.contains_folded(text, mode="nfkc_default_ignorable") is False
+    assert redactor.matched_labels_folded(text, mode="nfkc_default_ignorable") == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "\u200bx-api-key: access_token=tok1, k2",
+            "\u200bx-api-key: access_token=tok1, ***",
+        ),
+        (
+            "x-api-\u200bkey: access_token=tok1, k2",
+            "x-api-\u200bkey: access_token=tok1, ***",
+        ),
+    ],
+    ids=["leading-fold", "folded-header-name"],
+)
+def test_folded_failed_handoff_prefix_exemption_still_masks_list_tail(
+    text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "all", "log:all", allow_prefixes=["access_token=tok1"]
+            )
+        ]
+    )
+    canonical = "x-api-key: access_token=tok1, k2"
+    assert redactor.scrub(canonical) == "x-api-key: access_token=tok1, ***"
+
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected, redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable", resolve_overlaps=False
+    )
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == expected
+    assert "k2" not in out
+    unresolved = redactor.find_spans_folded(
+        text, mode="nfkc_default_ignorable", resolve_overlaps=False
+    )
+    assert [
+        (text[span["start"] : span["end"]], span["label"]) for span in unresolved
+    ] == [("k2", "all")]
+    assert redactor.contains_folded(text, mode="nfkc_default_ignorable") is True
+    assert redactor.matched_labels_folded(text, mode="nfkc_default_ignorable") == ["all"]
 
 
 @pytest.mark.parametrize(

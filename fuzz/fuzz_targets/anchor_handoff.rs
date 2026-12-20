@@ -1,0 +1,1275 @@
+//! Shared model-free invariants for active-owner anchor handoffs and
+//! serializer-wrapped credential containers.
+//!
+//! Both `scrub_log_text` and `redactor` pull this module in with `#[path]`, so
+//! the two entry points assert the same generated matrix:
+//!
+//! * anchor family x active-owner mask x delimiter x outer delimiter x
+//!   separator x tail kind x value frame x container shape;
+//! * the bare known-scheme OAuth shapes (`Bearer access_token=...`) and the
+//!   nested `Authorization` / `x-api-key` ownership subsets;
+//! * `json.dumps` / `repr()` container shapes over the punctuation alphabet,
+//!   backslash runs `0..=18`, empty escaped quotes, unterminated escaped
+//!   quotes, and literal Unicode escape spellings.
+//!
+//! Every generated case checks the observable contract without consulting a
+//! reference model: planted credential markers are absent, non-credential
+//! query siblings survive, the enclosing JSON/repr frame and its sibling field
+//! survive, the output is a one-call fixed point, compiled spans stay inside
+//! valid UTF-8 boundaries, and `scrub_log_text` agrees with `CompiledRedactor`.
+
+use std::sync::OnceLock;
+
+use arbitrary::Arbitrary;
+use serde_json::Value;
+use tors::redactor_impl::{BuiltinRule, CompiledRedactor, RuleSpec, RuleSpecKind, SpanInfo};
+use tors::scrub_impl::{RuleSet, scrub_log_text};
+
+pub const CREDENTIAL_MARKER: &str = "SECRETMARK42";
+pub const TAIL_MARKER: &str = "SECRETMARK43";
+pub const QUERY_SIBLING: &str = "secret2";
+const SIBLING_KEY: &str = "next";
+const SIBLING_VALUE: &str = "safe";
+
+const API_KEY_NAMES: [&str; 6] = [
+    "x-api-key",
+    "x_api_key",
+    "api-key",
+    "api_key",
+    "x-goog-api-key",
+    "x_goog_api_key",
+];
+const OAUTH_NAMES: [&str; 10] = [
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "client_assertion",
+    "id_token",
+    "accessToken",
+    "refreshToken",
+    "clientSecret",
+    "clientAssertion",
+    "idToken",
+];
+const COOKIE_NAMES: [&str; 2] = ["Cookie", "Set-Cookie"];
+const AUTH_NAMES: [&str; 3] = [
+    "Authorization",
+    "Proxy-Authorization",
+    "proxy_authorization",
+];
+const PUNCTUATION: [&str; 16] = [
+    ")", "]", "}", ">", "&", ";", "'", "\"", "\\", "{", "[", ",", "=", ":", "|", " ",
+];
+const SPECIAL_INNERS: [&str; 10] = [
+    "",
+    "\\u00e9raw-secret",
+    "\\\\u00e9raw-secret",
+    "\\\\u0022raw-secret",
+    "\\\"raw-secret",
+    "a\\\\\\\"raw-secret",
+    "raw-secret\\\"\\\"",
+    "raw-secret\\\\\"",
+    "raw-secret\\\"",
+    "éraw-secret",
+];
+
+const COOKIE_BIT: u8 = 1 << 0;
+const OAUTH_BIT: u8 = 1 << 1;
+const API_KEY_BIT: u8 = 1 << 2;
+const AUTH_STRICT_BIT: u8 = 1 << 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum OuterLane {
+    ApiKey,
+    AuthStrict,
+}
+
+impl OuterLane {
+    fn header(self) -> &'static str {
+        match self {
+            Self::ApiKey => "x-api-key",
+            Self::AuthStrict => "Authorization",
+        }
+    }
+
+    fn owner_bit(self) -> u8 {
+        match self {
+            Self::ApiKey => API_KEY_BIT,
+            Self::AuthStrict => AUTH_STRICT_BIT,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum AnchorFamily {
+    ApiKey,
+    OAuth,
+    Cookie,
+    AuthStrict,
+    Pem,
+}
+
+impl AnchorFamily {
+    fn owner_bit(self) -> Option<u8> {
+        match self {
+            Self::ApiKey => Some(API_KEY_BIT),
+            Self::OAuth => Some(OAUTH_BIT),
+            Self::Cookie => Some(COOKIE_BIT),
+            Self::AuthStrict => Some(AUTH_STRICT_BIT),
+            Self::Pem => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum Delimiter {
+    Colon,
+    Equals,
+}
+
+impl Delimiter {
+    fn char(self) -> char {
+        match self {
+            Self::Colon => ':',
+            Self::Equals => '=',
+        }
+    }
+
+    fn outer_separator(self) -> &'static str {
+        match self {
+            Self::Colon => ": ",
+            Self::Equals => "=",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum Separator {
+    Space,
+    CommaOws,
+    CompactComma,
+    Semicolon,
+    Pipe,
+    Ampersand,
+}
+
+impl Separator {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Space => " ",
+            Self::CommaOws => ", ",
+            Self::CompactComma => ",",
+            Self::Semicolon => ";",
+            Self::Pipe => "|",
+            Self::Ampersand => "&",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum TailKind {
+    Eof,
+    Logfmt,
+    CleanChain,
+    DirtyChain,
+    MultiWordSecret,
+    PostQuoteSecret,
+    QuerySibling,
+}
+
+impl TailKind {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Eof => "",
+            Self::Logfmt => "status=200",
+            Self::CleanChain => "refresh_token=SECRETMARK43",
+            Self::DirtyChain => "access_token=prefix SECRETMARK43",
+            Self::MultiWordSecret => "prefix SECRETMARK43",
+            Self::PostQuoteSecret => TAIL_MARKER,
+            Self::QuerySibling => QUERY_SIBLING,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum ValueStyle {
+    Plain,
+    Quoted,
+    Escaped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum WrapperShape {
+    Plain,
+    JsonObject,
+    ReprPayload,
+    ReprSolo,
+    RawArray,
+}
+
+/// One structured anchor-handoff case drawn from the fuzzer bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub struct AnchorCase {
+    pub outer: OuterLane,
+    pub outer_delimiter: Delimiter,
+    pub family: AnchorFamily,
+    pub owner_mask: u8,
+    pub delimiter: Delimiter,
+    pub separator: Separator,
+    pub tail: TailKind,
+    pub value_style: ValueStyle,
+    pub wrapper: WrapperShape,
+    pub seed: u8,
+}
+
+struct BuiltAnchorCase {
+    rules: RuleSet,
+    builtins: Vec<&'static str>,
+    text: String,
+    wrapper: WrapperShape,
+    sibling_selector: u8,
+    anchor_prefix: String,
+    expect_anchor_present: Option<bool>,
+    query_sibling_expected: bool,
+    marker_planted: bool,
+    tail_marker_planted: bool,
+}
+
+impl AnchorCase {
+    fn fixed(outer: OuterLane, family: AnchorFamily, owner_mask: u8) -> Self {
+        Self {
+            outer,
+            outer_delimiter: Delimiter::Colon,
+            family,
+            owner_mask,
+            delimiter: Delimiter::Colon,
+            separator: Separator::Space,
+            tail: TailKind::Eof,
+            value_style: ValueStyle::Plain,
+            wrapper: WrapperShape::Plain,
+            seed: 0,
+        }
+    }
+
+    fn build(&self) -> BuiltAnchorCase {
+        let outer_delimiter = if self.tail == TailKind::QuerySibling {
+            Delimiter::Equals
+        } else {
+            self.outer_delimiter
+        };
+        let separator = if self.tail == TailKind::QuerySibling {
+            Separator::Ampersand
+        } else {
+            self.separator
+        };
+        let effective_mask = (self.owner_mask & 0x0f) | self.outer.owner_bit();
+        let mut rules = RuleSet::EMPTY;
+        let mut builtins = Vec::new();
+        if effective_mask & COOKIE_BIT != 0 {
+            rules |= RuleSet::COOKIE_HEADERS;
+            builtins.push("log:cookie_headers");
+        }
+        if effective_mask & OAUTH_BIT != 0 {
+            rules |= RuleSet::OAUTH_TOKENS;
+            builtins.push("log:oauth_tokens");
+        }
+        if effective_mask & AUTH_STRICT_BIT != 0 {
+            rules |= RuleSet::AUTH_HEADERS_STRICT;
+            builtins.push("log:auth_headers_strict");
+        }
+        if effective_mask & API_KEY_BIT != 0 {
+            rules |= RuleSet::API_KEY_HEADERS;
+            builtins.push("log:api_key_headers");
+        }
+
+        let outer_header = self.outer.header();
+        let outer_sep = outer_delimiter.outer_separator();
+        let mut style = self.value_style;
+        if self.tail == TailKind::PostQuoteSecret && style == ValueStyle::Plain {
+            style = ValueStyle::Quoted;
+        }
+        let known_scheme = matches!(self.outer, OuterLane::AuthStrict)
+            && self.family == AnchorFamily::OAuth
+            && outer_delimiter == Delimiter::Colon
+            && style == ValueStyle::Plain
+            && self.seed.is_multiple_of(2);
+
+        let (body, anchor_prefix, recognized, owner_active, partial_owner, marker_planted) = if self
+            .family
+            == AnchorFamily::Pem
+        {
+            let header = "-----BEGIN PRIVATE KEY-----";
+            (
+                header.to_owned(),
+                format!("{outer_header}{outer_sep}{header}"),
+                true,
+                true,
+                false,
+                false,
+            )
+        } else {
+            let name = match self.family {
+                AnchorFamily::ApiKey => API_KEY_NAMES[usize::from(self.seed) % API_KEY_NAMES.len()],
+                AnchorFamily::OAuth => OAUTH_NAMES[usize::from(self.seed) % OAUTH_NAMES.len()],
+                AnchorFamily::Cookie => COOKIE_NAMES[usize::from(self.seed) % COOKIE_NAMES.len()],
+                AnchorFamily::AuthStrict => AUTH_NAMES[usize::from(self.seed) % AUTH_NAMES.len()],
+                AnchorFamily::Pem => unreachable!("Pem is handled above"),
+            };
+            let value = match self.family {
+                AnchorFamily::ApiKey | AnchorFamily::OAuth => match style {
+                    ValueStyle::Plain => CREDENTIAL_MARKER.to_owned(),
+                    ValueStyle::Quoted => format!("\"{CREDENTIAL_MARKER}\""),
+                    ValueStyle::Escaped => format!("\\\"{CREDENTIAL_MARKER}\\\""),
+                },
+                AnchorFamily::Cookie => match style {
+                    ValueStyle::Plain => format!("sid={CREDENTIAL_MARKER}"),
+                    ValueStyle::Quoted => format!("\"sid={CREDENTIAL_MARKER}\""),
+                    ValueStyle::Escaped => format!("\\\"sid={CREDENTIAL_MARKER}\\\""),
+                },
+                AnchorFamily::AuthStrict => match style {
+                    ValueStyle::Plain if self.seed.is_multiple_of(2) => {
+                        format!("Bearer {CREDENTIAL_MARKER}")
+                    }
+                    ValueStyle::Plain => format!("Custom {CREDENTIAL_MARKER}"),
+                    ValueStyle::Quoted => format!("\"{CREDENTIAL_MARKER}\""),
+                    ValueStyle::Escaped => format!("\\\"{CREDENTIAL_MARKER}\\\""),
+                },
+                AnchorFamily::Pem => unreachable!("Pem is handled above"),
+            };
+            let inner_delimiter = self.delimiter.char();
+            let known_prefix = if known_scheme { "Bearer " } else { "" };
+            let body = format!("{known_prefix}{name}{inner_delimiter}{value}");
+            let prefix = format!("{outer_header}{outer_sep}{known_prefix}{name}{inner_delimiter}");
+            let recognized =
+                self.family != AnchorFamily::Cookie || self.delimiter == Delimiter::Colon;
+            let owner_active = self
+                .family
+                .owner_bit()
+                .is_some_and(|bit| effective_mask & bit != 0);
+            let partial = self.family == AnchorFamily::OAuth
+                || matches!(self.family, AnchorFamily::AuthStrict | AnchorFamily::ApiKey)
+                || (self.family == AnchorFamily::Cookie && style != ValueStyle::Plain);
+            (body, prefix, recognized, owner_active, partial, true)
+        };
+
+        let (separator_text, tail_text) = if self.tail == TailKind::Eof {
+            ("", "")
+        } else {
+            (separator.text(), self.tail.text())
+        };
+        let payload = format!("{outer_header}{outer_sep}{body}{separator_text}{tail_text}");
+        let text = encode_wrapper(&payload, self.wrapper, self.seed);
+
+        let direct_tail = !matches!(self.tail, TailKind::Eof | TailKind::QuerySibling)
+            && !(outer_delimiter == Delimiter::Equals && separator == Separator::Ampersand);
+        let expect_anchor_present = if self.family == AnchorFamily::Pem {
+            Some(true)
+        } else if !recognized || !owner_active {
+            Some(false)
+        } else if self.tail == TailKind::QuerySibling && style == ValueStyle::Escaped {
+            // An escaped deferred closer followed by a non-logfmt `&` tail is
+            // ambiguous and fails closed; the query sibling itself survives.
+            Some(false)
+        } else if !partial_owner
+            || matches!(self.tail, TailKind::Eof | TailKind::QuerySibling)
+            || !direct_tail
+        {
+            Some(true)
+        } else {
+            match self.tail {
+                // Strict/API-key owners can fail closed over a dirty suffix
+                // themselves, so the tail does not determine whether their
+                // anchor survives. Marker absence is their independent guard.
+                TailKind::CleanChain
+                | TailKind::DirtyChain
+                | TailKind::MultiWordSecret
+                | TailKind::PostQuoteSecret
+                    if matches!(self.family, AnchorFamily::AuthStrict | AnchorFamily::ApiKey) =>
+                {
+                    None
+                }
+                TailKind::CleanChain => Some(effective_mask & OAUTH_BIT != 0),
+                TailKind::DirtyChain | TailKind::MultiWordSecret | TailKind::PostQuoteSecret => {
+                    // An escaped frame's value scan swallows a pipe-separated
+                    // remainder as complete masked content, so the anchor is
+                    // legitimately preserved there without an uncovered suffix.
+                    if style == ValueStyle::Escaped && separator == Separator::Pipe {
+                        None
+                    } else {
+                        Some(false)
+                    }
+                }
+                TailKind::Logfmt => None,
+                TailKind::Eof | TailKind::QuerySibling => Some(true),
+            }
+        };
+
+        BuiltAnchorCase {
+            rules,
+            builtins,
+            text,
+            wrapper: self.wrapper,
+            sibling_selector: self.seed,
+            anchor_prefix,
+            expect_anchor_present,
+            query_sibling_expected: self.tail == TailKind::QuerySibling
+                && self.family == AnchorFamily::OAuth,
+            marker_planted,
+            tail_marker_planted: partial_owner
+                && direct_tail
+                && matches!(
+                    self.tail,
+                    TailKind::CleanChain
+                        | TailKind::DirtyChain
+                        | TailKind::MultiWordSecret
+                        | TailKind::PostQuoteSecret
+                ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum SerializerFamily {
+    AuthCustom,
+    AuthDigest,
+    ApiKey,
+    Cookie,
+    OAuth,
+}
+
+impl SerializerFamily {
+    fn header(self, inner: &str, tail: &str) -> String {
+        match self {
+            Self::AuthCustom => {
+                format!("Authorization: CustomScheme token=\"{inner}\"{tail}")
+            }
+            Self::AuthDigest => {
+                format!("Authorization: Digest username=\"alice\", response=\"{inner}\"{tail}")
+            }
+            Self::ApiKey => format!("x-api-key: \"{inner}\"{tail}"),
+            Self::Cookie => format!("Cookie: sid=\"{inner}\"{tail}"),
+            Self::OAuth => format!("access_token=\"{inner}\"{tail}"),
+        }
+    }
+
+    fn unterminated_header(self, inner: &str) -> String {
+        match self {
+            Self::AuthCustom => format!("Authorization: CustomScheme token=\"{inner}"),
+            Self::AuthDigest => {
+                format!("Authorization: Digest username=\"alice\", response=\"{inner}")
+            }
+            Self::ApiKey => format!("x-api-key: \"{inner}"),
+            Self::Cookie => format!("Cookie: sid=\"{inner}"),
+            Self::OAuth => format!("access_token=\"{inner}"),
+        }
+    }
+
+    fn lane(self) -> (&'static str, RuleSet) {
+        match self {
+            Self::AuthCustom | Self::AuthDigest => {
+                ("auth_headers_strict", RuleSet::AUTH_HEADERS_STRICT)
+            }
+            Self::ApiKey => ("api_key_headers", RuleSet::API_KEY_HEADERS),
+            Self::Cookie => ("cookie_headers", RuleSet::COOKIE_HEADERS),
+            Self::OAuth => ("oauth_tokens", RuleSet::OAUTH_TOKENS),
+        }
+    }
+}
+
+/// One structured serializer-wrapped container case drawn from fuzzer bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub struct SerializerCase {
+    pub family: SerializerFamily,
+    pub shape: WrapperShape,
+    pub variant: u8,
+    pub run: u8,
+    pub punctuation: u8,
+}
+
+struct BuiltSerializerCase {
+    text: String,
+    shape: WrapperShape,
+    sibling_selector: u8,
+    lane: &'static str,
+    lane_rules: RuleSet,
+}
+
+impl SerializerCase {
+    fn build(&self) -> BuiltSerializerCase {
+        let shape = if self.shape == WrapperShape::Plain {
+            WrapperShape::JsonObject
+        } else {
+            self.shape
+        };
+        let run = usize::from(self.run % 19);
+        let punct = PUNCTUATION[usize::from(self.punctuation) % PUNCTUATION.len()];
+        let header = match self.variant % 6 {
+            0 => {
+                let inner = format!("raw-secret{}", "\\".repeat(run));
+                self.family.header(&inner, "")
+            }
+            1 => {
+                let inner = format!("raw-secret{punct}{punct}");
+                self.family.header(&inner, punct)
+            }
+            2 => {
+                let inner = format!(
+                    "{}{}",
+                    SPECIAL_INNERS[usize::from(self.punctuation) % SPECIAL_INNERS.len()],
+                    "\\".repeat(run)
+                );
+                self.family.header(&inner, "")
+            }
+            3 => {
+                let inner = if self.punctuation.is_multiple_of(2) {
+                    "raw-secret".to_owned()
+                } else {
+                    "raw-secret\\\"".to_owned()
+                };
+                self.family.unterminated_header(&inner)
+            }
+            4 => {
+                let inner = format!("raw-secret\"\"{}", "\\".repeat(run));
+                self.family.header(&inner, "")
+            }
+            _ => {
+                let inner = format!("raw-secret\\\"\\\"{}", "\\".repeat(run));
+                self.family.header(&inner, "")
+            }
+        };
+        let (lane, lane_rules) = self.family.lane();
+        BuiltSerializerCase {
+            text: encode_wrapper(&header, shape, self.punctuation),
+            shape,
+            sibling_selector: self.punctuation,
+            lane,
+            lane_rules,
+        }
+    }
+}
+
+fn serializer_header_text(family: SerializerFamily, shape: WrapperShape, inner: &str) -> String {
+    encode_wrapper(&family.header(inner, ""), shape, 0)
+}
+
+fn python_repr_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).expect("the generated header is a JSON string")
+}
+
+const RAW_ARRAY_SIBLINGS: [&str; 7] = [
+    "3",
+    "\"safe\"",
+    "true",
+    "null",
+    "[]",
+    "{}",
+    "[[\"nested\"]]",
+];
+
+fn raw_array_sibling(selector: u8) -> &'static str {
+    RAW_ARRAY_SIBLINGS[usize::from(selector) % RAW_ARRAY_SIBLINGS.len()]
+}
+
+fn encode_wrapper(payload: &str, shape: WrapperShape, sibling_selector: u8) -> String {
+    match shape {
+        WrapperShape::Plain => payload.to_owned(),
+        WrapperShape::JsonObject => {
+            format!(
+                "{{\"hdr\": {}, \"{SIBLING_KEY}\": \"{SIBLING_VALUE}\"}}",
+                json_string(payload)
+            )
+        }
+        WrapperShape::ReprPayload => {
+            let json = encode_wrapper(payload, WrapperShape::JsonObject, sibling_selector);
+            format!("{{'payload': {}}}", python_repr_string(&json))
+        }
+        WrapperShape::ReprSolo => {
+            let json = encode_wrapper(payload, WrapperShape::JsonObject, sibling_selector);
+            python_repr_string(&json)
+        }
+        WrapperShape::RawArray => {
+            format!(
+                "[{{\"hdr\": {}}}, {}]",
+                json_string(payload),
+                raw_array_sibling(sibling_selector)
+            )
+        }
+    }
+}
+
+struct DecodedWrapper {
+    hdr: String,
+    sibling_ok: bool,
+}
+
+fn decode_python_repr_string(text: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('\'') => out.push('\''),
+            Some(other) => {
+                return Err(format!(
+                    "unexpected Python repr escape \\{other} in {text:?}"
+                ));
+            }
+            None => return Err(format!("trailing backslash in Python repr {text:?}")),
+        }
+    }
+    Ok(out)
+}
+
+fn decode_json_object(text: &str) -> Result<DecodedWrapper, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|error| format!("invalid JSON {text:?}: {error}"))?;
+    let hdr = value
+        .get("hdr")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing string hdr in {text:?}"))?
+        .to_owned();
+    let sibling_ok = value
+        .get(SIBLING_KEY)
+        .and_then(Value::as_str)
+        .is_some_and(|value| value == SIBLING_VALUE);
+    Ok(DecodedWrapper { hdr, sibling_ok })
+}
+
+fn decode_wrapper(
+    output: &str,
+    shape: WrapperShape,
+    sibling_selector: u8,
+) -> Result<DecodedWrapper, String> {
+    match shape {
+        WrapperShape::Plain => Ok(DecodedWrapper {
+            hdr: output.to_owned(),
+            sibling_ok: true,
+        }),
+        WrapperShape::JsonObject => decode_json_object(output),
+        WrapperShape::ReprPayload => {
+            let inner = output
+                .strip_prefix("{'payload': '")
+                .and_then(|rest| rest.strip_suffix("'}"))
+                .ok_or_else(|| format!("the repr payload frame did not survive: {output:?}"))?;
+            let decoded = decode_python_repr_string(inner)?;
+            decode_json_object(&decoded)
+        }
+        WrapperShape::ReprSolo => {
+            let inner = output
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+                .ok_or_else(|| format!("the repr string frame did not survive: {output:?}"))?;
+            let decoded = decode_python_repr_string(inner)?;
+            decode_json_object(&decoded)
+        }
+        WrapperShape::RawArray => {
+            let value: Value = serde_json::from_str(output)
+                .map_err(|error| format!("invalid JSON array {output:?}: {error}"))?;
+            let items = value
+                .as_array()
+                .ok_or_else(|| format!("expected a JSON array in {output:?}"))?;
+            let hdr = items
+                .first()
+                .and_then(|item| item.get("hdr"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("missing string hdr in {output:?}"))?
+                .to_owned();
+            let expected_sibling: Value = serde_json::from_str(raw_array_sibling(sibling_selector))
+                .map_err(|error| format!("invalid expected sibling: {error}"))?;
+            let sibling_ok = items.len() == 2 && items.get(1) == Some(&expected_sibling);
+            Ok(DecodedWrapper { hdr, sibling_ok })
+        }
+    }
+}
+
+fn compile_builtins(builtins: &[&str]) -> CompiledRedactor {
+    let specs: Vec<RuleSpec> = builtins
+        .iter()
+        .map(|spec| RuleSpec {
+            name: (*spec).to_owned(),
+            label: None,
+            priority: 0,
+            stage: 0,
+            validator: None,
+            allow_prefixes: Vec::new(),
+            allow_exact: Vec::new(),
+            allow_case_insensitive: false,
+            replace: None,
+            kind: RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse(spec).expect("the generated case names a builtin"),
+            },
+        })
+        .collect();
+    CompiledRedactor::compile(specs, None, None).expect("the generated builtins compile")
+}
+
+fn compiled_log_all() -> &'static CompiledRedactor {
+    static LOG_ALL: OnceLock<CompiledRedactor> = OnceLock::new();
+    LOG_ALL.get_or_init(|| compile_builtins(&["log:all"]))
+}
+
+fn scrub_log(text: &str, rules: RuleSet) -> String {
+    scrub_log_text(text, rules).into_owned()
+}
+
+fn check_spans_codepoint_aligned(text: &str, spans: &[SpanInfo], label: &str) {
+    let mut offsets: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    offsets.push(text.len());
+    let chars = offsets.len() - 1;
+    let mut previous_end = 0usize;
+    for span in spans {
+        assert!(
+            span.start < span.end,
+            "an empty span was reported: {label} span={span:?} text={text:?}"
+        );
+        assert!(
+            span.end <= chars,
+            "a span ran past the text: {label} span={span:?} chars={chars} text={text:?}"
+        );
+        assert!(
+            span.start >= previous_end,
+            "spans are not ordered and disjoint: {label} span={span:?} previous_end={previous_end} text={text:?}"
+        );
+        let start = offsets[span.start];
+        let end = offsets[span.end];
+        assert!(
+            !text[start..end].is_empty(),
+            "a span sliced to an empty slice: {label} span={span:?} text={text:?}"
+        );
+        previous_end = span.end;
+    }
+}
+
+fn check_compiled(redactor: &CompiledRedactor, text: &str, expected: &str, label: &str) {
+    let compiled = redactor
+        .scrub(text)
+        .unwrap_or_else(|error| {
+            panic!("the compiled scrub failed: {label} {error:?} text={text:?}")
+        })
+        .into_owned();
+    assert_eq!(
+        compiled, expected,
+        "scrub_log_text and CompiledRedactor disagree: {label} text={text:?}"
+    );
+    let compiled_again = redactor.scrub(expected).unwrap_or_else(|error| {
+        panic!("the compiled fixed-point scrub failed: {label} {error:?} text={expected:?}")
+    });
+    assert_eq!(
+        compiled_again, expected,
+        "the compiled output is not a one-call fixed point: {label} text={expected:?}"
+    );
+    let spans = redactor
+        .find_spans(text, true)
+        .unwrap_or_else(|error| panic!("find_spans failed: {label} {error:?} text={text:?}"));
+    check_spans_codepoint_aligned(text, &spans, label);
+    let report = redactor
+        .scrub_report(text)
+        .unwrap_or_else(|error| panic!("scrub_report failed: {label} {error:?} text={text:?}"));
+    assert_eq!(
+        report.text, expected,
+        "the compiled report text disagrees with scrub: {label} text={text:?}"
+    );
+    assert_eq!(
+        report.spans, spans,
+        "the compiled report spans disagree with find_spans: {label} text={text:?}"
+    );
+}
+
+fn assert_fixed_point(text: &str, rules: RuleSet, out: &str, label: &str) {
+    let again = scrub_log(out, rules);
+    assert_eq!(
+        again, out,
+        "the scrubbed output is not a one-call fixed point: {label} rules={rules:?} text={text:?} out={out:?} again={again:?}"
+    );
+}
+
+fn check_anchor_built(built: &BuiltAnchorCase, label: &str) {
+    let out = scrub_log(&built.text, built.rules);
+    if built.marker_planted {
+        assert!(
+            !out.contains(CREDENTIAL_MARKER),
+            "the planted credential marker survived: {label} rules={:?} text={:?} out={out:?}",
+            built.rules,
+            built.text
+        );
+    }
+    if built.tail_marker_planted {
+        assert!(
+            !out.contains(TAIL_MARKER),
+            "the planted credential tail survived: {label} rules={:?} text={:?} out={out:?}",
+            built.rules,
+            built.text
+        );
+    }
+    let decoded =
+        decode_wrapper(&out, built.wrapper, built.sibling_selector).unwrap_or_else(|error| {
+            panic!("the outer container frame did not survive: {label} {error}")
+        });
+    assert!(
+        decoded.sibling_ok,
+        "the sibling field did not survive: {label} text={:?} out={out:?}",
+        built.text
+    );
+    // Wrapped container escaping changes the effective quote and backslash
+    // grammar, so the anchor verdict and the query sibling contract are
+    // asserted on the unwrapped header payload; wrapped shapes still prove
+    // the outer frame, sibling field, marker absence, fixed point, and
+    // compiled agreement.
+    if built.wrapper == WrapperShape::Plain {
+        if let Some(expected) = built.expect_anchor_present {
+            let present = decoded.hdr.contains(&built.anchor_prefix);
+            assert_eq!(
+                present, expected,
+                "the anchor preservation verdict changed: {label} anchor={:?} expect={expected} present={present} text={:?} out={out:?}",
+                built.anchor_prefix, built.text
+            );
+        }
+        if built.query_sibling_expected {
+            assert!(
+                decoded.hdr.contains(&format!("&{QUERY_SIBLING}")),
+                "the non-credential query sibling was consumed: {label} text={:?} out={out:?}",
+                built.text
+            );
+        }
+    }
+    assert_fixed_point(&built.text, built.rules, &out, label);
+    let redactor = compile_builtins(&built.builtins);
+    check_compiled(&redactor, &built.text, &out, label);
+}
+
+/// Check one generated anchor-handoff case.
+pub fn check_anchor_case(case: &AnchorCase) {
+    let built = case.build();
+    check_anchor_built(&built, &format!("{case:?}"));
+}
+
+/// Check one generated serializer-wrapped container case.
+pub fn check_serializer_case(case: &SerializerCase) {
+    let built = case.build();
+    let label = format!("{case:?}");
+    let all = scrub_log(&built.text, RuleSet::ALL);
+    if built.text.contains("raw-secret") {
+        assert_ne!(
+            all, built.text,
+            "the credential shape was not masked: {label} text={:?}",
+            built.text
+        );
+    }
+    assert!(
+        !all.contains("raw-secret"),
+        "the planted credential marker survived: {label} text={:?} out={all:?}",
+        built.text
+    );
+    let decoded =
+        decode_wrapper(&all, built.shape, built.sibling_selector).unwrap_or_else(|error| {
+            panic!("the outer container frame did not survive: {label} {error}")
+        });
+    assert!(
+        decoded.sibling_ok,
+        "the sibling field did not survive: {label} text={:?} out={all:?}",
+        built.text
+    );
+    assert_fixed_point(&built.text, RuleSet::ALL, &all, &label);
+    check_compiled(compiled_log_all(), &built.text, &all, &label);
+
+    let lane_out = scrub_log(&built.text, built.lane_rules);
+    if built.text.contains("raw-secret") {
+        assert_ne!(
+            lane_out, built.text,
+            "the single-lane scrub did not mask the credential shape: {label} lane={} text={:?}",
+            built.lane, built.text
+        );
+    }
+    assert!(
+        !lane_out.contains("raw-secret"),
+        "the single-lane scrub leaked the planted marker: {label} lane={} text={:?} out={lane_out:?}",
+        built.lane,
+        built.text
+    );
+    assert_fixed_point(&built.text, built.lane_rules, &lane_out, &label);
+    let lane_spec = format!("log:{}", built.lane);
+    let lane_redactor = compile_builtins(&[lane_spec.as_str()]);
+    check_compiled(&lane_redactor, &built.text, &lane_out, &label);
+}
+
+fn assert_exact(rules: RuleSet, text: &str, expected: &str, label: &str) {
+    let out = scrub_log(text, rules);
+    assert_eq!(
+        out, expected,
+        "the exact scrubbed output changed: {label} rules={rules:?} text={text:?}"
+    );
+    assert!(
+        !out.contains(CREDENTIAL_MARKER),
+        "credential marker survived: {label}"
+    );
+    assert_fixed_point(text, rules, &out, label);
+}
+
+fn assert_compiled_exact(
+    builtins: &[&'static str],
+    rules: RuleSet,
+    text: &str,
+    expected: &str,
+    label: &str,
+) {
+    assert_exact(rules, text, expected, label);
+    let redactor = compile_builtins(builtins);
+    check_compiled(&redactor, text, expected, label);
+}
+
+/// Deterministic cells: every owner mask and anchor family, every nested
+/// `Authorization` subset, known-scheme OAuth, the query/non-query `&`
+/// contract, and fixed serializer-wrapped escape shapes.
+pub fn check_fixed_matrix() {
+    for outer in [OuterLane::ApiKey, OuterLane::AuthStrict] {
+        let pem = AnchorCase::fixed(outer, AnchorFamily::Pem, 0);
+        let pem_built = pem.build();
+        let pem_out = scrub_log(&pem_built.text, pem_built.rules);
+        assert_eq!(
+            pem_out, pem_built.text,
+            "the pem header was not preserved unconditionally: {pem:?}"
+        );
+        assert_fixed_point(
+            &pem_built.text,
+            pem_built.rules,
+            &pem_out,
+            &format!("{pem:?}"),
+        );
+        for owner_mask in 0u8..16 {
+            for family in [
+                AnchorFamily::ApiKey,
+                AnchorFamily::OAuth,
+                AnchorFamily::Cookie,
+                AnchorFamily::AuthStrict,
+            ] {
+                let case = AnchorCase::fixed(outer, family, owner_mask);
+                let built = case.build();
+                let label = format!("{case:?}");
+                let out = scrub_log(&built.text, built.rules);
+                assert!(
+                    !out.contains(CREDENTIAL_MARKER),
+                    "the paired owner mask leaked the marker: {label} out={out:?}"
+                );
+                let expected = built.expect_anchor_present.unwrap_or(false);
+                assert_eq!(
+                    out.contains(&built.anchor_prefix),
+                    expected,
+                    "the paired or unowned anchor verdict changed: {label} out={out:?}"
+                );
+                assert_fixed_point(&built.text, built.rules, &out, &label);
+            }
+        }
+    }
+
+    for subset in 0u8..8 {
+        let has_auth_headers = subset & 1 != 0;
+        let has_auth_extended = subset & 2 != 0;
+        let has_strict = subset & 4 != 0;
+        let has_legacy = has_auth_headers || has_auth_extended;
+        let mut auth = RuleSet::EMPTY;
+        if has_auth_headers {
+            auth |= RuleSet::AUTH_HEADERS;
+        }
+        if has_auth_extended {
+            auth |= RuleSet::AUTH_HEADERS_EXTENDED;
+        }
+        if has_strict {
+            auth |= RuleSet::AUTH_HEADERS_STRICT;
+        }
+        for has_api_key in [false, true] {
+            let rules = if has_api_key {
+                auth | RuleSet::API_KEY_HEADERS
+            } else {
+                auth
+            };
+            if rules == RuleSet::EMPTY {
+                continue;
+            }
+            let label = format!("subset={subset} api_key={has_api_key}");
+
+            let bearer = "x-api-key: Authorization: Bearer SECRETMARK42";
+            let expected_bearer = match (has_api_key, has_strict, has_legacy) {
+                (true, true, _) => "x-api-key: Authorization: Bearer ***",
+                (true, false, _) => "x-api-key: ***",
+                (false, _, true) => "x-api-key: Authorization: Bearer ***",
+                (false, true, false) => "x-api-key: Authorization: Bearer ***",
+                (false, false, false) => bearer,
+            };
+            assert_eq!(
+                scrub_log(bearer, rules),
+                expected_bearer,
+                "nested bearer: {label}"
+            );
+
+            let nested_xapi = "Authorization: x-api-key: SECRETMARK42";
+            let expected_xapi = match (has_strict, has_api_key) {
+                (true, false) => "Authorization: ***",
+                (_, true) => "Authorization: x-api-key: ***",
+                (false, false) => nested_xapi,
+            };
+            assert_eq!(
+                scrub_log(nested_xapi, rules),
+                expected_xapi,
+                "nested api key: {label}"
+            );
+
+            let custom = "x-api-key: Authorization: Custom SECRETMARK42";
+            if has_api_key && !has_strict {
+                assert_eq!(
+                    scrub_log(custom, rules),
+                    "x-api-key: ***",
+                    "strict-gated nested custom scheme: {label}"
+                );
+            } else if has_strict {
+                assert_eq!(
+                    scrub_log(custom, rules),
+                    "x-api-key: Authorization: ***",
+                    "strict nested custom scheme: {label}"
+                );
+            }
+
+            let oauth_nested = "x-api-key: Authorization: access_token=SECRETMARK42";
+            if has_api_key && !has_strict {
+                assert_eq!(
+                    scrub_log(oauth_nested, rules),
+                    "x-api-key: ***",
+                    "legacy lanes never own nested strict Authorization: {label}"
+                );
+            } else if has_strict {
+                assert_eq!(
+                    scrub_log(oauth_nested, rules),
+                    "x-api-key: Authorization: ***",
+                    "strict fail-closed nested oauth anchor: {label}"
+                );
+            }
+        }
+    }
+
+    let strict = RuleSet::AUTH_HEADERS_STRICT;
+    let oauth = RuleSet::OAUTH_TOKENS;
+    let api_key = RuleSet::API_KEY_HEADERS;
+    assert_exact(
+        strict | oauth,
+        "Authorization: Bearer access_token=prefix SECRETMARK42",
+        "Authorization: Bearer ***",
+        "known scheme with a dirty oauth chain",
+    );
+    assert_exact(
+        strict,
+        "Authorization: Bearer access_token=prefix SECRETMARK42",
+        "Authorization: Bearer ***",
+        "known scheme without the oauth owner",
+    );
+    assert_exact(
+        strict | oauth,
+        "Authorization: Bearer access_token=SECRETMARK42",
+        "Authorization: Bearer access_token=***",
+        "known scheme with a clean oauth anchor",
+    );
+    assert_exact(
+        strict,
+        "Authorization: Bearer access_token=SECRETMARK42",
+        "Authorization: Bearer ***",
+        "known scheme with an unowned oauth anchor",
+    );
+    assert_exact(
+        strict | oauth,
+        "Authorization: CustomScheme access_token=prefix SECRETMARK42",
+        "Authorization: ***",
+        "unknown scheme with a dirty oauth chain",
+    );
+    assert_exact(
+        strict | oauth,
+        "Authorization: CustomScheme access_token=SECRETMARK42",
+        "Authorization: *** access_token=***",
+        "unknown scheme with a clean oauth anchor",
+    );
+
+    let nested_strict_dirty_tail = AnchorCase {
+        outer: OuterLane::AuthStrict,
+        outer_delimiter: Delimiter::Equals,
+        family: AnchorFamily::AuthStrict,
+        owner_mask: COOKIE_BIT | API_KEY_BIT | AUTH_STRICT_BIT,
+        delimiter: Delimiter::Equals,
+        separator: Separator::Semicolon,
+        tail: TailKind::MultiWordSecret,
+        value_style: ValueStyle::Plain,
+        wrapper: WrapperShape::Plain,
+        seed: 0,
+    };
+    check_anchor_case(&nested_strict_dirty_tail);
+
+    for (text, label) in [
+        (
+            "x-api-key: Authorization: Bearer SECRETMARK42 SECRETMARK43",
+            "known-scheme bare dirty tail",
+        ),
+        (
+            "x-api-key: Authorization: Bearer token=\"SECRETMARK42\" SECRETMARK43",
+            "auth-param dirty tail",
+        ),
+        (
+            "x-api-key: Authorization: \"SECRETMARK42\" SECRETMARK43",
+            "quoted dirty tail",
+        ),
+        (
+            "x-api-key: Authorization: \"\" SECRETMARK43",
+            "empty quoted dirty tail",
+        ),
+        (
+            "x-api-key: x_api_key=SECRETMARK42&SECRETMARK43",
+            "inner-equals query dirty tail",
+        ),
+    ] {
+        assert_exact(strict | api_key, text, "x-api-key: ***", label);
+    }
+
+    assert_exact(
+        api_key | oauth,
+        "x-api-key: access_token=SECRETMARK42&secret2",
+        "x-api-key: ***",
+        "non-query ampersand credential tail",
+    );
+    assert_exact(
+        api_key | oauth,
+        "x_api_key=access_token=SECRETMARK42&secret2",
+        "x_api_key=access_token=***&secret2",
+        "query ampersand non-credential sibling",
+    );
+    assert_exact(
+        api_key | oauth,
+        "x-api-key: access_token=SECRETMARK42&status=200",
+        "x-api-key: access_token=***&status=200",
+        "non-query ampersand logfmt sibling",
+    );
+    assert_exact(
+        strict | oauth,
+        "Authorization=access_token=\\\"SECRETMARK42\\\"&secret2",
+        "Authorization=***&secret2",
+        "escaped non-logfmt query tail fails closed",
+    );
+    assert_exact(
+        api_key | oauth,
+        "x_api_key=access_token=SECRETMARK42&next=1",
+        "x_api_key=access_token=***&next=1",
+        "query ampersand logfmt sibling",
+    );
+    assert_exact(
+        strict,
+        "Authorization: opaque_tok&next=1",
+        "Authorization: ***&next=1",
+        "strict ampersand logfmt sibling",
+    );
+    assert_exact(
+        strict,
+        "Authorization: CustomScheme abc&",
+        "Authorization: ***&",
+        "strict empty record tail after ampersand",
+    );
+
+    let api_key_builtins = ["log:oauth_tokens", "log:api_key_headers"];
+    assert_compiled_exact(
+        &api_key_builtins,
+        api_key | oauth,
+        "x-api-key: access_token=SECRETMARK42",
+        "x-api-key: access_token=***",
+        "paired api-key and oauth handoff",
+    );
+    assert_compiled_exact(
+        &["log:api_key_headers"],
+        api_key,
+        "x-api-key: access_token=SECRETMARK42",
+        "x-api-key: ***",
+        "unowned oauth anchor fails closed",
+    );
+    assert_compiled_exact(
+        &api_key_builtins,
+        api_key | oauth,
+        "x-api-key: access_token=prefix SECRETMARK42",
+        "x-api-key: ***",
+        "partial oauth owner fails closed on a dirty tail",
+    );
+    assert_compiled_exact(
+        &["log:cookie_headers", "log:api_key_headers"],
+        api_key | RuleSet::COOKIE_HEADERS,
+        "x-api-key: Cookie: sid=SECRETMARK42",
+        "x-api-key: Cookie: ***",
+        "paired api-key and cookie handoff",
+    );
+    assert_compiled_exact(
+        &["log:api_key_headers"],
+        api_key,
+        "x-api-key: Cookie: sid=SECRETMARK42",
+        "x-api-key: ***",
+        "unowned cookie anchor fails closed",
+    );
+    assert_compiled_exact(
+        &["log:auth_headers_strict", "log:api_key_headers"],
+        strict | api_key,
+        "Authorization: x-api-key: SECRETMARK42",
+        "Authorization: x-api-key: ***",
+        "paired strict auth and api-key handoff",
+    );
+
+    for family in [
+        SerializerFamily::AuthCustom,
+        SerializerFamily::AuthDigest,
+        SerializerFamily::ApiKey,
+        SerializerFamily::Cookie,
+        SerializerFamily::OAuth,
+    ] {
+        for shape in [
+            WrapperShape::JsonObject,
+            WrapperShape::ReprPayload,
+            WrapperShape::ReprSolo,
+            WrapperShape::RawArray,
+        ] {
+            for inner in [
+                "",
+                "a\\\\\\\"raw-secret",
+                "raw-secret\\\"\\\"",
+                "raw-secret",
+            ] {
+                let text = serializer_header_text(family, shape, inner);
+                let out = scrub_log(&text, RuleSet::ALL);
+                let label = format!("{family:?} {shape:?} {inner:?}");
+                if !inner.is_empty() {
+                    assert_ne!(
+                        out, text,
+                        "the fixed serializer case did not mask its credential: {label}"
+                    );
+                }
+                assert!(
+                    !out.contains("raw-secret"),
+                    "the fixed serializer case leaked its marker: {label} text={text:?} out={out:?}"
+                );
+                let decoded = decode_wrapper(&out, shape, 0).unwrap_or_else(|error| {
+                    panic!("the fixed serializer frame broke: {label} {error}")
+                });
+                assert!(
+                    decoded.sibling_ok,
+                    "the fixed serializer sibling did not survive: {label} out={out:?}"
+                );
+                assert_fixed_point(&text, RuleSet::ALL, &out, &label);
+            }
+        }
+    }
+}

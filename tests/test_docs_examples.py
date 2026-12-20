@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import binascii
+import json
 import subprocess
 import sys
 import time
@@ -338,6 +339,63 @@ class TestApiReferenceExamples:
             == "x-api-key: ***"
         )
 
+    def test_scrub_log_text_repr_escaped_container_examples(self) -> None:
+        # docs/api.md's repr-escaped container and nested escape examples.
+        assert (
+            tors.scrub_log_text(
+                'Authorization: Bearer token="raw-secret"', ["auth_headers"]
+            )
+            == 'Authorization: Bearer ***"raw-secret"'
+        )
+        for rules in (["auth_headers_strict"], "all"):
+            assert (
+                tors.scrub_log_text(
+                    'Authorization: Bearer token="raw-secret"', rules
+                )
+                == "Authorization: Bearer ***"
+            )
+        assert (
+            tors.scrub_log_text(
+                '{"hdr": "Authorization: foo\\\\", "next": "safe"}', "all"
+            )
+            == '{"hdr": "Authorization: ***", "next": "safe"}'
+        )
+        assert (
+            tors.scrub_log_text('"Authorization: foo\\\\" status=200', "all")
+            == '"Authorization: ***" status=200'
+        )
+        assert (
+            tors.scrub_log_text('curl -H "Authorization: token=\\\\" https://x', "all")
+            == 'curl -H "Authorization: ***'
+        )
+        cookie = repr(
+            {
+                "payload": json.dumps(
+                    {
+                        "msg": 'hdr Cookie: sid="a", b="raw-secret"',
+                        "next": "safe",
+                    }
+                )
+            }
+        )
+        cookie_expected = repr(
+            {"payload": json.dumps({"msg": "hdr Cookie: ***", "next": "safe"})}
+        )
+        assert tors.scrub_log_text(cookie) == cookie_expected
+        assert (
+            tors.scrub_log_text(
+                '{"msg":"hdr Cookie: sid=abc\\\\","level":"INFO"}',
+                ["cookie_headers"],
+            )
+            == '{"msg":"hdr Cookie: ***","level":"INFO"}'
+        )
+        assert (
+            tors.scrub_log_text(
+                'access_token=\\\\"raw-secret\\\\"', ["oauth_tokens"]
+            )
+            == "access_token=***"
+        )
+
     def test_scrub_log_text_api_key_comma_ows_list_examples(self) -> None:
         # docs/api.md's `api_key_headers` bullet: a bare RFC 9110 comma-OWS list
         # masks bare elements until a terminator while trailing fields, anchors,
@@ -355,7 +413,7 @@ class TestApiReferenceExamples:
                 "x-api-key: ***, , github~0123456789ab",
                 "x-api-key: ***, , github~0123456789ab",
             ),
-            ("x-api-key: k1, Cookie: sid=1", "x-api-key: ***, Cookie: sid=1"),
+            ("x-api-key: k1, Cookie: sid=1", "x-api-key: ***"),
             ("x-api-key: k1, k2=pad", "x-api-key: ***, k2=pad"),
             ('x-api-key: "k1", k2', 'x-api-key: "***", k2'),
             ('x-api-key: k1, "k2"', 'x-api-key: ***, "k2"'),
@@ -518,7 +576,7 @@ class TestApiReferenceExamples:
             ),
             (
                 "Authorization: opaque_tok access_token=secret",
-                "Authorization: *** access_token=secret",
+                "Authorization: ***",
             ),
             ("Authorization: opaque_tok, next=1", "Authorization: ***, next=1"),
             ("Authorization: ,,", "Authorization: ,,"),
@@ -535,6 +593,17 @@ class TestApiReferenceExamples:
                 "Authorization=foo&bar token=secret",
                 "Authorization=***&bar token=secret",
             ),
+            ("Authorization: opaque_tok&next=1", "Authorization: ***&next=1"),
+            ("Authorization: CustomScheme abc&", "Authorization: ***&"),
+            ("Authorization: Cookie: sid=secret123", "Authorization: ***"),
+            (
+                "Authorization: Bearer x-api-key: secret123",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: access_token=prefix secret123",
+                "Authorization: ***",
+            ),
         ):
             assert tors.scrub_log_text(text, ["auth_headers_strict"]) == expected, text
             assert (
@@ -545,6 +614,51 @@ class TestApiReferenceExamples:
         # token68 disclosure).
         for text in ("x-api-key: prefix abc=", "x-api-key: prefix abc=="):
             assert tors.scrub_log_text(text, ["api_key_headers"]) == "x-api-key: ***"
+        # Active-owner paired examples from docs/api.md.
+        for text, rules, expected in (
+            (
+                "Authorization: Cookie: sid=secret123",
+                ["auth_headers_strict", "cookie_headers"],
+                "Authorization: Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer access_token=prefix",
+                ["auth_headers_strict", "oauth_tokens"],
+                "Authorization: Bearer access_token=***",
+            ),
+            (
+                "Authorization: CustomScheme access_token=secret",
+                "all",
+                "Authorization: *** access_token=***",
+            ),
+            (
+                "x-api-key: Cookie: "
+                + '\"sid=secret123\"',
+                ["api_key_headers"],
+                "x-api-key: ***",
+            ),
+            (
+                'x-api-key: Cookie: "sid=secret123"',
+                ["api_key_headers", "cookie_headers"],
+                'x-api-key: Cookie: "***"',
+            ),
+            (
+                "x-api-key: access_token=secret123",
+                ["api_key_headers", "oauth_tokens"],
+                "x-api-key: access_token=***",
+            ),
+            (
+                "x-api-key: access_token=prefix secret123",
+                ["api_key_headers", "oauth_tokens"],
+                "x-api-key: ***",
+            ),
+            (
+                "x-api-key: Authorization: Bearer secret123",
+                ["api_key_headers", "auth_headers_strict"],
+                "x-api-key: Authorization: Bearer ***",
+            ),
+        ):
+            assert tors.scrub_log_text(text, rules) == expected, text
 
     def test_scrub_log_text_auth_header_strict_allow_prefixes_examples(self) -> None:
         # docs/api.md's allowlist section: allow_prefixes splits bare comma-OWS

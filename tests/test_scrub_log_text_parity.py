@@ -113,9 +113,8 @@ is already the redacted form; a value holding a token AND other material
 (userinfo with a username, a multi-pair cookie) is never exempt. Both sides
 implement the one rule: the Python side filters the lane span lists
 (``_except_correlation_tokens``) and gives the regex-driven lanes a
-replacement function (``_mask_cred_value``, ``_mask_oauth_value``,
-``_mask_presigned_value``) because a substitution cannot leave a value
-unwritten.
+replacement function (``_mask_cred_value``, ``_mask_presigned_value``)
+because a substitution cannot leave a value unwritten.
 
 Why the failure mode needs this file: silent under-redaction. A port bug
 that leaves a row value or a password in the output crashes nothing and
@@ -127,16 +126,19 @@ over four alphabets) and nightly lanes (the exhaustive short-string sweeps
 over the param-rule alphabet — 67,200 cells — the conninfo quoted-value
 grammar — 635 cells — and the OAuth escape value class — 29,524 cells — the
 ``sweep`` lane, json_repair's precedent — and the ``timing`` wall-ceiling
-cells). Lane counts are reported per lane, never as one combined headline
+and growth-ratio cells). Lane counts are reported per lane, never as one combined headline
 presented as the per-PR gate: per-PR is the default selection
 (``-m "not timing and not sweep"``); sweep + timing run once on the 3.12 leg.
 """
 
 from __future__ import annotations
 
+import ast
 import functools
 import itertools
+import json
 import pathlib
+import random
 import re
 import subprocess
 import sys
@@ -145,6 +147,8 @@ import time
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from scrub_container_helpers import assert_serializer_sibling as _assert_serializer_sibling
+from scrub_container_helpers import serialize_container as _serialize_container
 
 import tors
 from reference import (
@@ -2447,6 +2451,12 @@ class TestHypothesisDifferential:
     @example(text="x-api-key: k1,\u00a0k2")
     @example(text="x-api-key: k1, YWJjZGVm== request_id=abc")
     @example(text='x-api-key: k1, status = 200')
+    @example(
+        text='x-goog-api-key=k1,Authorization: Bearer tok ", "status": 401}'
+    )
+    @example(
+        text="x-goog-api-key: k1,k1,Authorization: Bearer tok, ,id=1"
+    )
     @given(_api_key_list_texts())
     @settings(max_examples=250, deadline=None)
     def test_api_key_comma_ows_list_piece_composite_alphabet(self, text: str) -> None:
@@ -2732,6 +2742,602 @@ class TestHypothesisDifferential:
             assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
             _assert_one_round_parity(text, rules)
         assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
+
+
+# --- active-owner anchor handoff structured property space ---------------------------
+
+_ANCHOR_API_KEY_NAMES = (
+    "x-goog-api-key",
+    "x_goog_api_key",
+    "x-api-key",
+    "x_api_key",
+    "api-key",
+    "api_key",
+)
+_ANCHOR_OAUTH_NAMES = (
+    "client_assertion",
+    "clientAssertion",
+    "refresh_token",
+    "client_secret",
+    "refreshToken",
+    "access_token",
+    "clientSecret",
+    "accessToken",
+    "id_token",
+    "idToken",
+)
+_ANCHOR_AUTH_NAMES = (
+    "proxy-authorization",
+    "proxy_authorization",
+    "authorization",
+)
+_ANCHOR_TAILS = (
+    "",
+    " status=200",
+    ", status=200",
+    ", SECRETMARK43",
+    ";SECRETMARK43",
+    "; SECRETMARK43",
+    "|SECRETMARK43",
+    "&next=1",
+    " SECRETMARK43",
+    " refresh_token=SECRETMARK43",
+    " Cookie: sid=SECRETMARK43",
+    " access_token=SECRETMARK43",
+)
+
+
+@st.composite
+def _anchor_handoff_case(draw: st.DrawFn) -> tuple[list[str], str, str, str, str, bool]:
+    outer = draw(st.sampled_from(["api_key", "auth_strict"]))
+    cookie_on, oauth_on, api_key_on, strict_on, auth_on = draw(
+        st.tuples(*(st.booleans() for _ in range(5)))
+    )
+    rules: list[str] = []
+    if cookie_on:
+        rules.append("cookie_headers")
+    if oauth_on:
+        rules.append("oauth_tokens")
+    if auth_on:
+        rules.append("auth_headers")
+    if strict_on:
+        rules.append("auth_headers_strict")
+    if api_key_on:
+        rules.append("api_key_headers")
+    if outer == "api_key" and "api_key_headers" not in rules:
+        rules.append("api_key_headers")
+    if outer == "auth_strict" and "auth_headers_strict" not in rules:
+        rules.append("auth_headers_strict")
+
+    family = draw(st.sampled_from(["api_key", "oauth", "cookie", "auth_strict"]))
+    delimiter = ":" if family == "cookie" else draw(st.sampled_from([":", "="]))
+    if family == "api_key":
+        name = draw(st.sampled_from(_ANCHOR_API_KEY_NAMES))
+        value = draw(
+            st.sampled_from(
+                [
+                    "SECRETMARK42",
+                    '"SECRETMARK42"',
+                    "'SECRETMARK42'",
+                    '\\"SECRETMARK42\\"',
+                ]
+            )
+        )
+    elif family == "oauth":
+        name = draw(st.sampled_from(_ANCHOR_OAUTH_NAMES))
+        value = draw(
+            st.sampled_from(
+                [
+                    "SECRETMARK42",
+                    '"SECRETMARK42"',
+                    "'SECRETMARK42'",
+                    '\\"SECRETMARK42\\"',
+                ]
+            )
+        )
+    elif family == "cookie":
+        name = draw(st.sampled_from(["Cookie", "Set-Cookie"]))
+        value = draw(
+            st.sampled_from(
+                [
+                    "sid=SECRETMARK42",
+                    '"sid=SECRETMARK42"',
+                    "'sid=SECRETMARK42'",
+                    '\\"sid=SECRETMARK42\\"',
+                ]
+            )
+        )
+    else:
+        name = draw(st.sampled_from(_ANCHOR_AUTH_NAMES))
+        value = draw(
+            st.sampled_from(
+                [
+                    "SECRETMARK42",
+                    "CustomScheme SECRETMARK42",
+                    "Bearer SECRETMARK42",
+                    '"SECRETMARK42"',
+                    '\\"SECRETMARK42\\"',
+                ]
+            )
+        )
+    # A bare Cookie value owns the remainder of the record through EOL, so
+    # `&next=1` is part of its value rather than a non-credential sibling.
+    avoid_amp_tail = family == "cookie" and value.startswith("sid=")
+    tails = tuple(tail for tail in _ANCHOR_TAILS if not (avoid_amp_tail and tail == "&next=1"))
+    tail = draw(st.sampled_from(tails))
+    inner = f"{name}{delimiter}{value}{tail}"
+    outer_delimiter = draw(st.sampled_from([":", "="]))
+    separator = ": " if outer_delimiter == ":" else "="
+    outer_header = "x-api-key" if outer == "api_key" else "Authorization"
+    outer_text = f"{outer_header}{separator}{inner}"
+    shape = draw(st.sampled_from(["raw", "json", "repr"]))
+    if shape == "raw":
+        text = outer_text
+    elif shape == "json":
+        text = json.dumps({"msg": outer_text, "next": "safe"})
+    else:
+        text = repr({"payload": json.dumps({"msg": outer_text, "next": "safe"})})
+    # A total owner's quoted value or known-scheme token ends at its own
+    # boundary, so prose after that boundary is not credential material.
+    quoted_value = value.startswith(('"', "'", "\\")) or value.startswith("Bearer ")
+    preserves_tail = family in ("api_key", "auth_strict") and quoted_value
+    return rules, outer_text, text, shape, tail, not preserves_tail
+
+
+class TestActiveOwnerAnchorHandoffProperties:
+    @given(case=_anchor_handoff_case())
+    @settings(max_examples=250, deadline=None)
+    def test_anchor_handoff_property_keeps_secrets_absent_and_frames_intact(
+        self, case: tuple[list[str], str, str, str, str, bool]
+    ) -> None:
+        rules, _outer_text, text, shape, tail, tail_expect_absent = case
+        got = tors.scrub_log_text(text, rules)
+        assert got == reference_scrub_log_text(text, rules), (
+            f"rules={rules} shape={shape} text={_preview_text(text)!r}"
+        )
+        assert "SECRETMARK42" not in got, (
+            f"rules={rules} shape={shape} text={_preview_text(text)!r} "
+            f"got={_preview_text(got)!r}"
+        )
+        if tail_expect_absent:
+            assert "SECRETMARK43" not in got, (
+                f"rules={rules} shape={shape} text={_preview_text(text)!r} "
+                f"got={_preview_text(got)!r}"
+            )
+        assert tors.scrub_log_text(got, rules) == got
+        _assert_one_round_parity(text, rules)
+        # The legacy `auth_headers` lane's `:` frame owns a non-query `&`
+        # through EOL by contract (`Authorization: Bearer abc&def`), while the
+        # other lanes preserve the following `&next=1` field.
+        if tail == "&next=1" and shape == "raw" and "auth_headers" not in rules:
+            assert "&next=1" in got, (
+                f"rules={rules} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+            )
+        if shape == "json":
+            parsed = json.loads(got)
+            assert parsed["next"] == "safe"
+        elif shape == "repr":
+            outer = ast.literal_eval(got)
+            parsed = json.loads(outer["payload"])
+            assert parsed["next"] == "safe"
+
+
+# --- serializer-wrapped container sweep ----------------------------------------------
+
+_SERIALIZER_SHAPES = ("raw", "repr", "repr_solo", "raw_array", "nested")
+_SERIALIZER_PUNCTUATION = (
+    ")",
+    "]",
+    "}",
+    ">",
+    "&",
+    ";",
+    "'",
+    '"',
+    "\\",
+    "{",
+    "[",
+    ",",
+    "=",
+    ":",
+    "|",
+    " ",
+)
+_SERIALIZER_FAMILIES: tuple[tuple[str, str, object], ...] = (
+    (
+        "auth_custom",
+        "auth_headers_strict",
+        lambda inner, tail: f'Authorization: CustomScheme token="{inner}"{tail}',
+    ),
+    (
+        "auth_digest",
+        "auth_headers_strict",
+        lambda inner, tail: f'Authorization: Digest username="alice", response="{inner}"{tail}',
+    ),
+    ("api_key", "api_key_headers", lambda inner, tail: f'x-api-key: "{inner}"{tail}'),
+    ("cookie", "cookie_headers", lambda inner, tail: f'Cookie: sid="{inner}"{tail}'),
+    ("oauth", "oauth_tokens", lambda inner, tail: f'access_token="{inner}"{tail}'),
+)
+
+
+def _serializer_structured_texts() -> list[tuple[str, str, str]]:
+    cases: list[tuple[str, str, str]] = []
+    for family_name, lane, build in _SERIALIZER_FAMILIES:
+        for run in range(0, 19):
+            value = build("raw-secret" + "\\" * run, "")
+            for shape in _SERIALIZER_SHAPES:
+                cases.append((family_name, lane, _serialize_container(value, shape)))
+        for punct in _SERIALIZER_PUNCTUATION:
+            value = build("raw-secret" + punct * 2, punct)
+            for shape in _SERIALIZER_SHAPES:
+                cases.append((family_name, lane, _serialize_container(value, shape)))
+        for inner in (
+            "",
+            "\\u00e9raw-secret",
+            "\\\\u00e9raw-secret",
+            "\\\\u0022raw-secret",
+            "\\\"raw-secret",
+            "a\\\\\\\"raw-secret",
+        ):
+            value = build(inner, "")
+            for shape in _SERIALIZER_SHAPES:
+                cases.append((family_name, lane, _serialize_container(value, shape)))
+    for family_name, lane, value in (
+        (
+            "auth_custom",
+            "auth_headers_strict",
+            'Authorization: CustomScheme token="raw-secret',
+        ),
+        (
+            "auth_digest",
+            "auth_headers_strict",
+            'Authorization: Digest username="alice", response="raw-secret',
+        ),
+        ("api_key", "api_key_headers", 'x-api-key: token="raw-secret'),
+        ("cookie", "cookie_headers", 'Cookie: sid="raw-secret'),
+        ("oauth", "oauth_tokens", 'access_token="raw-secret'),
+    ):
+        for shape in _SERIALIZER_SHAPES:
+            cases.append((family_name, lane, _serialize_container(value, shape)))
+    return cases
+
+
+def _serializer_random_texts(seed: int = 1907, count: int = 96) -> list[tuple[str, str, str]]:
+    rng = random.Random(seed)
+    alphabet = _SERIALIZER_PUNCTUATION + ("a", "b", "x", "1")
+    cases: list[tuple[str, str, str]] = []
+    for _ in range(count):
+        family_name, lane, build = _SERIALIZER_FAMILIES[rng.randrange(len(_SERIALIZER_FAMILIES))]
+        body = "".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 7)))
+        run = rng.randrange(0, 19)
+        inner = "raw-secret" + body + "\\" * run
+        tail = "".join(rng.choice(_SERIALIZER_PUNCTUATION) for _ in range(rng.randrange(0, 3)))
+        shape = _SERIALIZER_SHAPES[rng.randrange(len(_SERIALIZER_SHAPES))]
+        cases.append((family_name, lane, _serialize_container(build(inner, tail), shape)))
+    return cases
+
+
+class TestSerializerWrappedContainers:
+    def test_structured_serializer_sweep_keeps_frames_and_siblings(self) -> None:
+        executed = 0
+        for family_name, lane, text in _serializer_structured_texts():
+            got = tors.scrub_log_text(text, LOG_RULES_ALL)
+            want = reference_scrub_log_text(text, LOG_RULES_ALL)
+            assert got == want, (
+                f"family={family_name} lane={lane} len={len(text)} "
+                f"text={_preview_text(text)!r}"
+            )
+            assert "raw-secret" not in got, (
+                f"lane={lane} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+            )
+            assert tors.scrub_log_text(got, LOG_RULES_ALL) == got
+            _assert_serializer_sibling(
+                got, _shape_of(text), require_mask="raw-secret" in text
+            )
+            _assert_one_round_parity(text, [lane])
+            executed += 1
+        assert executed > 0
+
+    def test_deep_sibling_key_lookup_stays_bounded_and_preserves_siblings(
+        self,
+    ) -> None:
+        payload = {"hdr": "Authorization: CustomScheme raw-secret\\"}
+        for index in range(1200):
+            payload[f"k{index}"] = "v\\"
+        payload["next"] = "safe"
+        text = repr({"payload": json.dumps(payload)})
+        got = tors.scrub_log_text(text, LOG_RULES_ALL)
+        assert got == reference_scrub_log_text(text, LOG_RULES_ALL)
+        assert "raw-secret" not in got
+        assert tors.scrub_log_text(got, LOG_RULES_ALL) == got
+        parsed = json.loads(ast.literal_eval(got)["payload"])
+        assert parsed["next"] == "safe"
+        assert parsed["hdr"] == "Authorization: ***"
+
+    def test_seeded_random_serializer_sweep_is_stable_and_sibling_preserving(
+        self,
+    ) -> None:
+        for _, lane, text in _serializer_random_texts():
+            got = tors.scrub_log_text(text, LOG_RULES_ALL)
+            want = reference_scrub_log_text(text, LOG_RULES_ALL)
+            assert got == want, (
+                f"lane={lane} len={len(text)} text={_preview_text(text)!r}"
+            )
+            assert "raw-secret" not in got, (
+                f"lane={lane} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+            )
+            assert tors.scrub_log_text(got, LOG_RULES_ALL) == got
+            _assert_serializer_sibling(got, _shape_of(text))
+            _assert_one_round_parity(text, [lane])
+
+    @given(
+        family=st.sampled_from(_SERIALIZER_FAMILIES),
+        run=st.integers(min_value=0, max_value=18),
+        punct=st.sampled_from(_SERIALIZER_PUNCTUATION),
+        shape=st.sampled_from(_SERIALIZER_SHAPES),
+        inner=st.text(
+            alphabet="ab\\\"',=:&;|{}[]()<>/ ", max_size=6
+        ),
+    )
+    @settings(max_examples=200, deadline=None)
+    def test_serializer_wrapped_property_keeps_siblings_and_fixed_points(
+        self,
+        family: tuple[str, str, object],
+        run: int,
+        punct: str,
+        shape: str,
+        inner: str,
+    ) -> None:
+        family_name, lane, build = family
+        value = build("raw-secret" + inner + "\\" * run, punct)
+        text = _serialize_container(value, shape)
+        got = tors.scrub_log_text(text, LOG_RULES_ALL)
+        want = reference_scrub_log_text(text, LOG_RULES_ALL)
+        assert got == want, (
+            f"family={family_name} shape={shape} len={len(text)} "
+            f"text={_preview_text(text)!r}"
+        )
+        assert "raw-secret" not in got, (
+            f"family={family_name} shape={shape} text={_preview_text(text)!r} "
+            f"got={_preview_text(got)!r}"
+        )
+        assert tors.scrub_log_text(got, LOG_RULES_ALL) == got
+        _assert_serializer_sibling(got, shape)
+        _assert_one_round_parity(text, [lane])
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                json.dumps({"hdr": 'Cookie:"sid=secret123"'}),
+                json.dumps({"hdr": "Cookie:***"}),
+            ),
+            (
+                json.dumps(
+                    {"hdr": 'Cookie: "sid=secret123" extra=leak', "next": "safe"}
+                ),
+                json.dumps({"hdr": "Cookie: ***", "next": "safe"}),
+            ),
+            (
+                repr(
+                    {
+                        "payload": json.dumps(
+                            {"hdr": 'Cookie: "sid=secret123"', "next": "safe"}
+                        )
+                    }
+                ),
+                repr(
+                    {"payload": json.dumps({"hdr": "Cookie: ***", "next": "safe"})}
+                ),
+            ),
+        ],
+    )
+    def test_plain_wrapped_and_repr_escaped_cookie_values_match_oracle_and_mask_whole(
+        self, text: str, expected: str
+    ) -> None:
+        got = tors.scrub_log_text(text, ["cookie_headers"])
+        want = reference_scrub_log_text(text, ["cookie_headers"])
+        assert got == expected
+        assert want == expected
+        assert "secret123" not in got
+        assert "extra=leak" not in got
+        assert tors.scrub_log_text(got, ["cookie_headers"]) == got
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected", "secret"),
+        [
+            (
+                r'[{"hdr": "access_token=\"ZK9SECRET\""}, 3]',
+                LOG_RULES_ALL,
+                r'[{"hdr": "access_token=\"***\""}, 3]',
+                "ZK9SECRET",
+            ),
+            (
+                r'["access_token=\"ZK9SECRET\"", "safe"]',
+                LOG_RULES_ALL,
+                r'["access_token=\"***\"", "safe"]',
+                "ZK9SECRET",
+            ),
+            (
+                r'["access_token=\"ZK9SECRET\"", {"next": "safe"}]',
+                LOG_RULES_ALL,
+                r'["access_token=\"***\"", {"next": "safe"}]',
+                "ZK9SECRET",
+            ),
+            (
+                r'[{"hdr": "Authorization: foo\\"}, true]',
+                ["auth_headers_strict"],
+                r'[{"hdr": "Authorization: ***"}, true]',
+                "foo",
+            ),
+            (
+                r'[{"hdr": "Authorization: foo\\"}, null]',
+                ["auth_headers_strict"],
+                r'[{"hdr": "Authorization: ***"}, null]',
+                "foo",
+            ),
+            (
+                r'[{"hdr": "Authorization: foo\\"}, []]',
+                ["auth_headers_strict"],
+                r'[{"hdr": "Authorization: ***"}, []]',
+                "foo",
+            ),
+            (
+                r'[{"hdr": "Authorization: foo\\"}, {}]',
+                ["auth_headers_strict"],
+                r'[{"hdr": "Authorization: ***"}, {}]',
+                "foo",
+            ),
+            (
+                r'["Authorization: foo\\", {"": null}]',
+                ["auth_headers_strict"],
+                r'["Authorization: ***", {"": null}]',
+                "foo",
+            ),
+            (
+                r'["Authorization: foo\\", {":": null}]',
+                ["auth_headers_strict"],
+                r'["Authorization: ***", {":": null}]',
+                "foo",
+            ),
+            (
+                repr({"payload": json.dumps(["Authorization: foo\\", {'"': None}])}),
+                ["auth_headers_strict"],
+                repr({"payload": json.dumps(["Authorization: ***", {'"': None}])}),
+                "foo",
+            ),
+            (
+                repr({"payload": json.dumps(["Authorization: foo\\", {'":': None}])}),
+                ["auth_headers_strict"],
+                repr({"payload": json.dumps(["Authorization: ***", {'":': None}])}),
+                "foo",
+            ),
+            (
+                repr(
+                    {
+                        "payload": json.dumps(
+                            ["Authorization: foo\\", {"": '",', ",": None}]
+                        )
+                    }
+                ),
+                ["auth_headers_strict"],
+                repr(
+                    {
+                        "payload": json.dumps(
+                            ["Authorization: ***", {"": '",', ",": None}]
+                        )
+                    }
+                ),
+                "foo",
+            ),
+            (
+                r'[{"hdr": "Authorization: foo\\"}, [["nested"]]]',
+                ["auth_headers_strict"],
+                r'[{"hdr": "Authorization: ***"}, [["nested"]]]',
+                "foo",
+            ),
+            (
+                r'["Authorization: foo\\", "safe"]',
+                ["auth_headers_strict"],
+                r'["Authorization: ***", "safe"]',
+                "foo",
+            ),
+            (
+                json.dumps({"payload": json.dumps(["Authorization: foo\\", "\\"])}),
+                ["auth_headers_strict"],
+                json.dumps({"payload": json.dumps(["Authorization: ***", "\\"])}),
+                "foo",
+            ),
+            (
+                r'["x-api-key: foo\\", "safe"]',
+                ["api_key_headers"],
+                r'["x-api-key: ***", "safe"]',
+                "foo",
+            ),
+            (
+                r'["Cookie: sid=foo\\", "safe"]',
+                ["cookie_headers"],
+                r'["Cookie: ***", "safe"]',
+                "foo",
+            ),
+            (
+                r'access_token="ZK9SECRET\\", "next"',
+                ["oauth_tokens"],
+                r'access_token="***", "next"',
+                "ZK9SECRET",
+            ),
+        ],
+    )
+    def test_json_array_siblings_survive_across_quote_aware_lanes(
+        self, text: str, rules: list[str] | tuple[str, ...], expected: str, secret: str
+    ) -> None:
+        got = tors.scrub_log_text(text, rules)
+        want = reference_scrub_log_text(text, rules)
+        assert got == expected
+        assert want == expected
+        assert secret not in got
+        if text.startswith("["):
+            assert json.loads(got) == json.loads(expected)
+        assert tors.scrub_log_text(got, rules) == got
+
+    @pytest.mark.parametrize("shape", ["raw", "nested", "repr"])
+    @given(
+        sibling=st.recursive(
+            st.none()
+            | st.booleans()
+            | st.integers(min_value=-1_000_000, max_value=1_000_000)
+            | st.floats(allow_nan=False, allow_infinity=False)
+            | st.text(alphabet="ab\\\"',=:&;|{}[]()<>/ ", max_size=8),
+            lambda children: st.lists(children, max_size=3)
+            | st.dictionaries(
+                st.text(alphabet="ab\\\"',=:&;|{}[]()<>/ ", max_size=5),
+                children,
+                max_size=3,
+            ),
+            max_leaves=8,
+        )
+    )
+    @settings(max_examples=250, deadline=None)
+    def test_valid_json_array_siblings_survive_nested_container_property(
+        self, sibling: object, shape: str
+    ) -> None:
+        def encode(header: str) -> str:
+            array = json.dumps([header, sibling])
+            if shape == "raw":
+                return array
+            if shape == "nested":
+                return json.dumps({"payload": array})
+            return repr({"payload": array})
+
+        text = encode("Authorization: SECRETMARK42\\")
+        rules = ["auth_headers_strict"]
+
+        got = tors.scrub_log_text(text, rules)
+
+        expected = encode("Authorization: ***")
+        assert got == expected
+        assert got == reference_scrub_log_text(text, rules)
+        assert "SECRETMARK42" not in got
+        if shape == "raw":
+            parsed = json.loads(got)
+        elif shape == "nested":
+            parsed = json.loads(json.loads(got)["payload"])
+        else:
+            parsed = json.loads(ast.literal_eval(got)["payload"])
+        assert parsed[0] == "Authorization: ***"
+        assert parsed[1] == sibling
+        assert tors.scrub_log_text(got, rules) == got
+
+def _shape_of(text: str) -> str:
+    if text.startswith("["):
+        return "raw_array"
+    if text.startswith("{'payload':"):
+        return "repr"
+    if text.startswith("'{"):
+        return "repr_solo"
+    if text.startswith('{"payload":'):
+        return "nested"
+    return "raw"
 
 
 # --- the exhaustive sweep: the param-rule alphabet ------------------------------------
@@ -3029,9 +3635,9 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
                 "oauth_tokens",
             ],
             "Authorization: Bearer ",
-            None,
+            "Authorization: Bearer ***",
         ),
-        (LOG_RULES_ALL, "Authorization: Bearer ", None),
+        (LOG_RULES_ALL, "Authorization: Bearer ", "Authorization: Bearer ***"),
         (
             LOG_RULES_DEFAULT,
             "Authorization: Bearer Cookie: sid=secret123\n",
@@ -3040,7 +3646,7 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
         (
             LOG_RULES_ALL,
             "Authorization: Bearer X-Authorization: Basic secret123\n",
-            "X-Authorization: Basic ***",
+            "Authorization: Bearer ***",
         ),
     ],
     ids=[
@@ -3066,6 +3672,11 @@ def test_auth_anchor_preservation_flood_stays_within_wall_ceiling(
     assert _min_wall_ms(lambda: tors.scrub_log_text(text, rules)) < 60.0, rules
     large = text + text
     assert _min_wall_ms(lambda: tors.scrub_log_text(large, rules)) < 60.0, rules
+
+
+# The anchor-handoff and quote-lookahead scaling floods live in
+# `tests/test_scaling_pins.py::TestAnchorHandoffAndQuoteLookaheadScaling`, which
+# pins the same exact outputs plus the one-call fixed point on every size.
 
 
 @pytest.mark.timing
@@ -3096,11 +3707,12 @@ def test_cookie_headers_stays_within_wall_ceiling_on_accepted_shapes(unit: str) 
 
 def test_reference_oracle_handles_string_preset_names_explicitly() -> None:
     sample = "Authorization: Bearer X-Authorization: Basic secret123"
-    for preset in ("default", "all"):
+    for preset, expected in (
+        ("default", "Authorization: Bearer X-Authorization: Basic ***"),
+        ("all", "Authorization: Bearer ***"),
+    ):
         assert reference_scrub_log_text(sample, preset) == tors.scrub_log_text(sample, preset)
-        assert reference_scrub_log_text(sample, preset) == (
-            "Authorization: Bearer X-Authorization: Basic ***"
-        )
+        assert reference_scrub_log_text(sample, preset) == expected
     truncated_pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIB"
     assert reference_scrub_log_text(truncated_pem, "default") == truncated_pem
     assert tors.scrub_log_text(truncated_pem, "default") == truncated_pem
