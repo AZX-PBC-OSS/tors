@@ -76,9 +76,15 @@
 //! `Authorization` subsets, query `&` non-credential siblings, and
 //! `json.dumps`/`repr()` containers with backslash runs for secret absence,
 //! frame and sibling survival, one-call fixed points, UTF-8 span boundaries,
-//! and `CompiledRedactor` agreement. The idempotence lane is
-//! deliberately scoped: a built-in rule replacing with `***` and a literal
-//! placeholder that cannot contain its own marker are fixed points, while an
+//! and `CompiledRedactor` agreement. The **folded monotonicity** fixed cells
+//! cover the five multi-stage leak mechanisms (deleted-separator overrun,
+//! deletion-gap boundary erasure, fold-only earlier fire, non-separator fold
+//! overlap, and replacement-created anchors across stages and rounds), and the
+//! generated whole-span literal/drop oracle asserts every raw resolved source
+//! interval is covered by folded resolved intervals in every fold mode. The
+//! idempotence lane is deliberately scoped: a built-in rule replacing with
+//! `***` and a literal placeholder that cannot contain its own marker are
+//! fixed points, while an
 //! arbitrary custom `Literal` replacement is not — `a -> aa` is a legal rule
 //! whose output legitimately matches again (the reference Python `re.sub`
 //! behaves the same way), so a global assertion would be a false invariant.
@@ -1178,6 +1184,638 @@ fn check_folded_round_lane_independence() {
         vec![spec]
     };
     check_multi_round("a\u{200b}b", specs, 2);
+}
+
+// --- multi-stage folded monotonicity cells and oracle ----------------------
+
+/// One kv rule in a staged pipeline, with the replacement defaults shared by
+/// the folded monotonicity cells.
+fn staged_kv(
+    name: &str,
+    keys: &[&str],
+    stage: u8,
+    anchors: &[Anchor],
+    allow_spaces: bool,
+) -> RuleSpec {
+    let mut spec = rule(
+        name,
+        RuleSpecKind::Kv {
+            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            key_match: KeyMatch::Exact,
+            separators: "._-".to_owned(),
+            anchors: anchors.to_vec(),
+            allow_spaces,
+            quote_modes: vec![QuoteMode::Unquoted],
+            case_insensitive: true,
+            split_camel_case: false,
+            separator_equivalence: false,
+            case_fold: KeyCaseFold::Ascii,
+            preserve_key: true,
+        },
+    );
+    spec.stage = stage;
+    spec
+}
+
+/// One builtin rule in a staged pipeline.
+fn staged_builtin(name: &str, builtin: &str, stage: u8) -> RuleSpec {
+    let mut spec = rule(
+        name,
+        RuleSpecKind::Builtin {
+            builtin: BuiltinRule::parse(builtin).expect("a known builtin"),
+        },
+    );
+    spec.stage = stage;
+    spec
+}
+
+/// One maximal token-tail prefix rule in a staged pipeline.
+fn staged_prefix(name: &str, prefix: &str, min_tail: usize, stage: u8) -> RuleSpec {
+    let mut spec = rule(
+        name,
+        RuleSpecKind::Prefix {
+            prefixes: vec![prefix.to_owned()],
+            min_tail,
+            max_tail: None,
+            maximal: true,
+            tail_charset: Charset::Token,
+            case_insensitive: false,
+            left: Boundary::Token,
+            right: Boundary::None,
+            escape_carveouts: false,
+        },
+    );
+    spec.stage = stage;
+    spec
+}
+
+/// One literal rule in a staged pipeline.
+fn staged_literals(name: &str, literals: &[&str], stage: u8) -> RuleSpec {
+    let mut spec = rule(
+        name,
+        RuleSpecKind::Literals {
+            literals: literals.iter().map(|value| (*value).to_owned()).collect(),
+            case_insensitive: false,
+            left: Boundary::None,
+            right: Boundary::None,
+        },
+    );
+    spec.stage = stage;
+    spec
+}
+
+/// One folded monotonicity cell: every named secret must stay out of the
+/// folded output, the output must equal its safe expected text, it must be a
+/// one-call fixed point, and the fire predicate must agree.
+fn assert_folded_cell(
+    redactor: &CompiledRedactor,
+    label: &str,
+    text: &str,
+    mode: tors::fold_impl::Mode,
+    expected: &str,
+    secrets: &[&str],
+) {
+    let fullstop = mode.folds_fullstop();
+    let out = redactor
+        .scrub_folded(text, mode, fullstop, None)
+        .expect("no budget set");
+    for secret in secrets {
+        assert!(
+            !out.contains(secret),
+            "{label} leaked {secret:?} in {mode:?}: text={text:?} out={out:?}"
+        );
+    }
+    assert_eq!(out.as_ref(), expected, "{label} in {mode:?} on {text:?}");
+    assert_eq!(
+        redactor
+            .scrub_folded(&out, mode, fullstop, None)
+            .expect("no budget set"),
+        out,
+        "{label} was not a one-call fixed point in {mode:?}: out={out:?}"
+    );
+    assert!(
+        redactor
+            .contains_folded(text, mode, fullstop, None)
+            .expect("no budget set"),
+        "{label} did not fire the folded predicate in {mode:?}: text={text:?}"
+    );
+}
+
+/// Fixed regression cells for the five multi-stage folded monotonicity
+/// mechanisms: fold-glued overrun across deleted separators, deletion-gap
+/// boundary erasure, fold-only earlier-stage fire, non-separator fold overlap,
+/// and replacement-created anchors (including single-stage multi-round).
+fn check_folded_monotonicity_cells() {
+    use tors::fold_impl::{Mode, StripMode};
+
+    // Fold-glued overrun across deleted separators: the earlier folded match
+    // consumes the later stage's anchor and must keep its secret out.
+    let oauth_kv = || {
+        vec![
+            staged_builtin("oauth", "log:oauth_tokens", 0),
+            staged_kv(
+                "password_kv",
+                &["password"],
+                1,
+                &[Anchor::Header, Anchor::Conninfo],
+                true,
+            ),
+        ]
+    };
+    let redactor = CompiledRedactor::compile(oauth_kv(), None, None).expect("compiles");
+    for text in [
+        "access_token: tok123\npassword: pwd123",
+        "access_token: tok123\r\npassword: pwd123",
+        "access_token: tok123\tpassword: pwd123",
+        "access_token: tok123\npassword = pwd123",
+    ] {
+        for mode in [
+            Mode::NfkcRenderless,
+            Mode::Strip(StripMode::Renderless),
+            Mode::AsciiPrintable,
+        ] {
+            assert_folded_cell(
+                &redactor,
+                "oauth-then-password",
+                text,
+                mode,
+                "access_token: ***",
+                &["tok123", "pwd123"],
+            );
+        }
+        assert_eq!(
+            redactor
+                .scrub_folded(text, Mode::NfkcDefaultIgnorable, true, None)
+                .expect("no budget set"),
+            redactor.scrub(text).expect("no budget set"),
+            "the preserving mode must match the raw scrub on {text:?}"
+        );
+    }
+
+    for preset in [
+        "log:auth_headers",
+        "log:auth_headers_extended",
+        "log:auth_headers_strict",
+    ] {
+        let redactor = CompiledRedactor::compile(
+            vec![
+                staged_builtin("auth", preset, 0),
+                staged_kv(
+                    "password_kv",
+                    &["password"],
+                    1,
+                    &[Anchor::Header, Anchor::Conninfo],
+                    true,
+                ),
+            ],
+            None,
+            None,
+        )
+        .expect("compiles");
+        for text in [
+            "Authorization: Bearer tok123\npassword: pwd123",
+            "Authorization: Bearer tok123\npassword: key=pwd123",
+        ] {
+            for mode in [Mode::NfkcRenderless, Mode::AsciiPrintable] {
+                assert_folded_cell(
+                    &redactor,
+                    preset,
+                    text,
+                    mode,
+                    "Authorization: Bearer ***",
+                    &["tok123", "pwd123"],
+                );
+            }
+        }
+    }
+
+    let kv_pair = || {
+        vec![
+            staged_kv("token_kv", &["token"], 0, &[], true),
+            staged_kv("password_kv", &["password"], 1, &[], true),
+        ]
+    };
+    let redactor = CompiledRedactor::compile(kv_pair(), None, None).expect("compiles");
+    for text in [
+        "token: tok123\npassword: pwd123",
+        "token: tok123\npassword = pwd123",
+    ] {
+        for mode in [
+            Mode::NfkcRenderless,
+            Mode::Strip(StripMode::Renderless),
+            Mode::AsciiPrintable,
+        ] {
+            assert_folded_cell(
+                &redactor,
+                "kv-then-kv",
+                text,
+                mode,
+                "token: ***",
+                &["tok123", "pwd123"],
+            );
+        }
+    }
+
+    let mut secret_context = rule(
+        "secret_ctx",
+        RuleSpecKind::Context {
+            phrases: vec!["secret".to_owned()],
+            value_segments: vec![Seg::Run {
+                charset: Charset::Token,
+                min: 1,
+                max: None,
+                maximal: true,
+                capture: false,
+            }],
+            sep_chars: " \t:#-.".to_owned(),
+            max_sep_bytes: 8,
+            case_insensitive: true,
+            left: Boundary::Word,
+            right: Boundary::Word,
+            target: RedactTarget::Value,
+        },
+    );
+    secret_context.stage = 1;
+    let redactor = CompiledRedactor::compile(
+        vec![
+            staged_kv("token_kv", &["token"], 0, &[], true),
+            secret_context,
+        ],
+        None,
+        None,
+    )
+    .expect("compiles");
+    for mode in [
+        Mode::NfkcRenderless,
+        Mode::Strip(StripMode::Renderless),
+        Mode::AsciiPrintable,
+    ] {
+        assert_folded_cell(
+            &redactor,
+            "kv-then-context",
+            "token: tok123\nsecret val999",
+            mode,
+            "token: ***",
+            &["tok123", "val999"],
+        );
+    }
+
+    let mut tok = staged_prefix("tok", "tok-", 3, 0);
+    if let RuleSpecKind::Prefix { max_tail, .. } = &mut tok.kind {
+        *max_tail = Some(6);
+    }
+    let redactor =
+        CompiledRedactor::compile(vec![tok, staged_prefix("sk", "sk-", 8, 1)], None, None)
+            .expect("compiles");
+    for mode in [Mode::NfkcRenderless, Mode::AsciiPrintable] {
+        assert_folded_cell(
+            &redactor,
+            "prefix-then-prefix",
+            "tok-123\nsk-secret9999",
+            mode,
+            "***",
+            &["123", "secret9999"],
+        );
+    }
+
+    let redactor = CompiledRedactor::compile(
+        vec![
+            staged_builtin("uri", "log:uri_userinfo_full", 0),
+            staged_builtin("email", "pii:contact_email", 1),
+        ],
+        None,
+        None,
+    )
+    .expect("compiles");
+    for mode in [Mode::NfkcRenderless, Mode::AsciiPrintable] {
+        assert_folded_cell(
+            &redactor,
+            "userinfo-then-email",
+            "url=https://example.test\nemail=ada@example.test",
+            mode,
+            "url=https://***",
+            &["example.test"],
+        );
+    }
+
+    // Deletion-gap boundary erasure: the earlier fixed-width drop removes the
+    // newline and boundary, and the later kv frame must survive around the
+    // masked value.
+    let mut fixed = staged_prefix("tok", "tok-", 3, 0);
+    if let RuleSpecKind::Prefix {
+        maximal, max_tail, ..
+    } = &mut fixed.kind
+    {
+        *maximal = false;
+        *max_tail = Some(3);
+    }
+    let redactor = CompiledRedactor::compile(
+        vec![
+            fixed,
+            staged_kv("password_kv", &["password"], 1, &[Anchor::Header], true),
+        ],
+        None,
+        None,
+    )
+    .expect("compiles");
+    for mode in [Mode::NfkcRenderless, Mode::AsciiPrintable] {
+        assert_folded_cell(
+            &redactor,
+            "deletion-gap-boundary",
+            "tok-123\npassword: pwd123",
+            mode,
+            "***password: ***",
+            &["123", "pwd123"],
+        );
+    }
+
+    // Fold-only earlier-stage fire: an invisible split makes the earlier rule
+    // match only after folding.
+    let redactor = CompiledRedactor::compile(kv_pair(), None, None).expect("compiles");
+    for mode in [Mode::NfkcRenderless, Mode::AsciiPrintable] {
+        assert_folded_cell(
+            &redactor,
+            "fold-only-kv",
+            "token: t\u{200b}ok123\npassword: pwd123",
+            mode,
+            "token: ***",
+            &["tok123", "pwd123"],
+        );
+    }
+    let redactor = CompiledRedactor::compile(
+        vec![
+            staged_prefix("tok", "tok-", 3, 0),
+            staged_kv(
+                "password_kv",
+                &["password"],
+                1,
+                &[Anchor::Header, Anchor::Conninfo],
+                true,
+            ),
+        ],
+        None,
+        None,
+    )
+    .expect("compiles");
+    for mode in [Mode::NfkcRenderless, Mode::AsciiPrintable] {
+        assert_folded_cell(
+            &redactor,
+            "fold-only-prefix",
+            "tok-\u{200b}123\npassword: pwd123",
+            mode,
+            "***",
+            &["123", "pwd123"],
+        );
+    }
+
+    // Non-separator fold overlap: an invisible inside a literal lets the
+    // earlier stage consume part of the later kv key.
+    let mut pw = staged_kv("pw", &["password"], 1, &[], true);
+    if let RuleSpecKind::Kv { key_match, .. } = &mut pw.kind {
+        *key_match = KeyMatch::Segment;
+    }
+    let redactor = CompiledRedactor::compile(
+        vec![staged_literals("bad", &["foo_pass"], 0), pw],
+        None,
+        None,
+    )
+    .expect("compiles");
+    for mode in [
+        Mode::Strip(StripMode::Minimal),
+        Mode::NfkcDefaultIgnorable,
+        Mode::NfkcRenderless,
+    ] {
+        assert_folded_cell(
+            &redactor,
+            "non-separator-overlap",
+            "f\u{200b}oo_password: pwd123",
+            mode,
+            "***",
+            &["pwd123"],
+        );
+    }
+
+    // Replacement-created anchor across stages, and within one stage across
+    // rounds.
+    let anchor_specs = |kv_stage: u8| {
+        let mut wide = staged_prefix("wide", "sk-", 4, 0);
+        wide.replace = Some(Replace::Literal("***".to_owned()));
+        let mut plant = staged_prefix("plant", "sk-", 1, 0);
+        plant.replace = Some(Replace::Literal("password:".to_owned()));
+        vec![
+            wide,
+            plant,
+            staged_kv(
+                "password_kv",
+                &["password"],
+                kv_stage,
+                &[Anchor::Header, Anchor::Conninfo],
+                true,
+            ),
+        ]
+    };
+    let redactor = CompiledRedactor::compile(anchor_specs(1), None, None).expect("compiles");
+    for mode in [Mode::NfkcRenderless, Mode::AsciiPrintable] {
+        assert_folded_cell(
+            &redactor,
+            "replacement-anchor-multistage",
+            "sk-a\tpwd:secret",
+            mode,
+            "***",
+            &["secret"],
+        );
+    }
+    let mut options = CompiledRedactorOptions::default();
+    options.max_rounds = 2;
+    let redactor =
+        CompiledRedactor::compile_with_options(anchor_specs(0), options).expect("compiles");
+    for mode in [Mode::NfkcRenderless, Mode::AsciiPrintable] {
+        assert_folded_cell(
+            &redactor,
+            "replacement-anchor-multiround",
+            "sk-a\tpwd:secret",
+            mode,
+            "***",
+            &["secret"],
+        );
+    }
+}
+
+/// The general folded oracle must still run when libFuzzer supplies fewer
+/// bytes than the structured case's fields would otherwise require.
+fn check_fold_monotonicity_short_input() {
+    let case = FoldMonotonicCase::arbitrary(&mut Unstructured::new(&[]))
+        .expect("an exhausted input still produces a folded monotonicity case");
+    check_fold_monotonic_case(&case);
+}
+
+/// One generated literal rule for the multi-stage monotonicity oracle.
+#[derive(Debug, Arbitrary)]
+struct FoldRuleCase {
+    stage: u8,
+    case_insensitive: bool,
+    literal_seed: String,
+}
+
+impl FoldRuleCase {
+    fn literal(&self, index: usize) -> String {
+        let cleaned: String = self
+            .literal_seed
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(4)
+            .collect();
+        if cleaned.is_empty() {
+            ["ab", "cd", "ef", "gh"][index % 4].to_owned()
+        } else {
+            cleaned
+        }
+    }
+}
+
+/// A generated multi-stage whole-span literal/drop case.
+#[derive(Debug, Arbitrary)]
+struct FoldMonotonicCase {
+    rules: [FoldRuleCase; 3],
+    text_seed: String,
+}
+
+fn between_chars(literal: &str, separator: char) -> String {
+    let mut out = String::new();
+    for (index, ch) in literal.chars().enumerate() {
+        if index > 0 {
+            out.push(separator);
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn fullwidth(literal: &str) -> String {
+    literal
+        .chars()
+        .map(|c| char::from_u32(c as u32 + 0xFEE0).unwrap_or(c))
+        .collect()
+}
+
+/// The generated text over the literals' own alphabet plus fold-sensitive
+/// separators: sanitized filler characters and each rule literal in plain,
+/// uppercase, zero-width-split, tab-split, newline-split, and fullwidth
+/// spellings.
+fn fold_monotonic_text(case: &FoldMonotonicCase, literals: &[String]) -> String {
+    let mut text = String::new();
+    let filler: String = case
+        .text_seed
+        .chars()
+        .filter(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, ' ' | '\t' | '\n' | '\r' | '.' | '_' | '-' | ':' | '=')
+                || *c == '\u{200b}'
+                || *c == '\u{ad}'
+        })
+        .map(|c| c.to_ascii_lowercase())
+        .take(32)
+        .collect();
+    text.push_str(&filler);
+    let separators = ["", " ", "\n", "\t", "\u{200b}", "\r\n"];
+    for (index, literal) in literals.iter().enumerate() {
+        let variants = [
+            literal.clone(),
+            literal.to_ascii_uppercase(),
+            between_chars(literal, '\u{200b}'),
+            between_chars(literal, '\t'),
+            between_chars(literal, '\n'),
+            fullwidth(literal),
+        ];
+        for variant in variants {
+            let separator = separators[(index + text.len()) % separators.len()];
+            text.push_str(separator);
+            text.push_str(&variant);
+        }
+    }
+    text
+}
+
+/// General multi-stage folded monotonicity oracle on unambiguous whole-span
+/// literal/drop specs: every raw resolved source interval must be covered by
+/// the union of folded resolved intervals in every fold mode. Whole-span drops
+/// keep provenance unambiguous (no custom echoing replacement or
+/// frame-preserving capture can legitimately leave bytes in place).
+fn check_fold_monotonic_case(case: &FoldMonotonicCase) {
+    let mut specs: Vec<RuleSpec> = case
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(index, rule_case)| {
+            let mut spec = rule(
+                &format!("oracle{index}"),
+                RuleSpecKind::Literals {
+                    literals: vec![rule_case.literal(index)],
+                    case_insensitive: rule_case.case_insensitive,
+                    left: Boundary::None,
+                    right: Boundary::None,
+                },
+            );
+            spec.stage = rule_case.stage % 4;
+            spec.replace = Some(Replace::Drop);
+            spec
+        })
+        .collect();
+    if specs.iter().all(|spec| spec.stage == specs[0].stage) {
+        specs.last_mut().expect("three rules").stage = (specs[0].stage + 1) % 4;
+    }
+    let literals: Vec<String> = case
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(index, rule_case)| rule_case.literal(index))
+        .collect();
+    let text = fold_monotonic_text(case, &literals);
+    let redactor = CompiledRedactor::compile(specs, None, None)
+        .expect("generated whole-span literal/drop specs compile");
+    let raw_spans = redactor.find_spans(&text, true).expect("no budget set");
+    assert!(
+        !raw_spans.is_empty(),
+        "generated text must exercise the raw literal pipeline: {text:?}"
+    );
+    let raw_bytes = check_spans(&text, &raw_spans, false);
+    let raw_out = redactor.scrub(&text).expect("no budget set");
+    for name in tors::fold_impl::MODE_NAMES {
+        let mode = tors::fold_impl::Mode::from_name(name).expect("a listed mode parses");
+        let fullstop = mode.folds_fullstop();
+        let folded = redactor
+            .scrub_folded(&text, mode, fullstop, None)
+            .expect("no budget set");
+        assert!(
+            folded.len() <= raw_out.len(),
+            "a whole-span drop folded scrub grew past the raw scrub in {name}: \
+             text={text:?} raw={raw_out:?} folded={folded:?}"
+        );
+        let folded_spans = redactor
+            .find_spans_folded(&text, mode, fullstop, None, true)
+            .expect("no budget set");
+        let folded_bytes = check_spans(&text, &folded_spans, false);
+        let mut intervals = folded_bytes;
+        intervals.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in intervals {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        for (raw_start, raw_end) in &raw_bytes {
+            let covered = merged
+                .iter()
+                .any(|&(start, end)| start <= *raw_start && end >= *raw_end);
+            assert!(
+                covered,
+                "a raw resolved span was not covered by folded resolved spans in \
+                 {name}: raw=({raw_start},{raw_end}) raw_all={raw_bytes:?} \
+                 folded={merged:?} text={text:?}"
+            );
+        }
+    }
 }
 
 /// The checked `max_spans` budget: the exact redaction count succeeds and one
@@ -2554,6 +3192,11 @@ fuzz_target!(|data: &[u8]| {
     // ramp, and a generated `Case` needs a much larger input to decode, so a
     // rejected decode must never silently skip the invariants the target exists
     // to assert. The input-independent anchor matrix runs once per process.
+    static FOLDED_CELLS: std::sync::Once = std::sync::Once::new();
+    FOLDED_CELLS.call_once(|| {
+        check_folded_monotonicity_cells();
+        check_fold_monotonicity_short_input();
+    });
     check_max_spans();
     check_same_value_overlap_resolution();
     check_round_span_budget();
@@ -2571,6 +3214,9 @@ fuzz_target!(|data: &[u8]| {
     }
     if let Ok(case) = anchor_handoff::SerializerCase::arbitrary(&mut Unstructured::new(data)) {
         anchor_handoff::check_serializer_case(&case);
+    }
+    if let Ok(case) = FoldMonotonicCase::arbitrary(&mut Unstructured::new(data)) {
+        check_fold_monotonic_case(&case);
     }
 
     let Ok(case) = Case::arbitrary_take_rest(Unstructured::new(data)) else {
