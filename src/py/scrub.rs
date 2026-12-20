@@ -56,7 +56,8 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 }
 
 /// `tors.scrub_log_text`: the exception-text scrub grammar as the
-/// linear scans + splice under one `py.detach`: drop PostgreSQL DETAIL
+/// input-linear scans with memoized anchor handoffs and splice under one
+/// `py.detach`: drop PostgreSQL DETAIL
 /// lines (real-newline, ExceptionGroup gutters included, and
 /// repr()-flattened, fail-closed), mask `scheme://user:password@host`
 /// userinfo passwords (or, under the opt-in `uri_userinfo_full`, the whole
@@ -127,9 +128,12 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// active in the selected rules or in another builtin compiled into the same
 /// `CompiledRedactor`, non-strict auth scanners preserve that owner's valid
 /// anchors so it masks the following credential. Anchor handoff validation is
-/// iterative and memoized per lane scan (interval subsumption slots, an exact
-/// last-candidate cache, and a cold-path failed-chain list), keeping scans
-/// strictly linear with no heap allocation for the memo on normal paths; the
+/// iterative and memoized per lane scan (two interval slots, one per
+/// query-field context, restricted to
+/// stateless unquoted OAuth spans, an exact last-candidate cache keyed by
+/// anchor context, and cold-path `BTreeMap`s for multi-anchor chains and nested
+/// legacy empty-header chains), keeping scans strictly linear or O(N log N)
+/// with no heap allocation for the memo on ordinary single-anchor paths; the
 /// `bare_bearer` and `bare_bearer_strict` reserved key guards stay
 /// unconditional rather than active-owner gated, a documented deferred
 /// boundary. Valid mid-value PEM
@@ -158,7 +162,9 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// are never decoded, a trailing escaped backslash before safe logfmt keeps
 /// that field, and ambiguous unframed shell text after `\\"` fails closed
 /// through end of line; basic `auth_headers` keeps its single-token grammar
-/// and does not parse `#auth-param` values), mask credential parameters in both spellings (URI query
+/// and does not parse `#auth-param` values, but quoted values and malformed
+/// closer/quote-led tails fail closed while genuine empty frames and ordinary
+/// trailing prose stay intact), mask credential parameters in both spellings (URI query
 /// string and libpq/env `=`-delimited keyword/value conninfo,
 /// case-insensitively, `[ \t]*` allowed around the `=`, quoted and unquoted
 /// values), and mask secret-token material (the `secret_impl` high-precision
@@ -200,10 +206,13 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `log:auth_headers`/`log:auth_headers_extended` keep the standalone
 /// non-regression. Strict and API-key lanes never delegate legacy auth
 /// headers and gate nested `Authorization` strictly on `auth_headers_strict`.
-/// Each lane scan keeps one stack-allocated per-lane memo with interval subsumption
-/// slots for partial owners, an exact last-candidate cache, and a cold-path
-/// failed-chain list that allocates only for two-or-more-hop failing chains,
-/// keeping the scans strictly linear. In a colon-framed value `&` ends the
+/// Each lane scan keeps one stack-allocated per-lane memo with two interval
+/// slots (one per query-field context) restricted to stateless unquoted OAuth
+/// spans, an exact last-candidate
+/// cache keyed by anchor context, and cold-path `BTreeMap`s for multi-anchor
+/// chain verdicts and nested legacy empty-header chains, keeping the scans
+/// strictly linear or O(N log N) with no heap allocation on ordinary
+/// single-anchor paths. In a colon-framed value `&` ends the
 /// value only before a complete active handoff, a non-anchor logfmt field, or
 /// an empty record tail; in an `=`-delimited query field it ends the field
 /// unconditionally.

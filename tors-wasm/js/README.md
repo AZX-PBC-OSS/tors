@@ -268,8 +268,10 @@ other's anchors just like `log:all`, while standalone compiled auth builtins
 keep the same non-regression as the scrub functions. In a same-stage
 strict-auth composition (`log:auth_headers_strict` or `log:all` alongside
 `log:auth_headers`, `log:auth_headers_extended`, or `log:default` in the same
-stage), surviving strict candidates subsume overlapping companion candidates
-only after each rule's own allowlist and validator filters. In a folded scan, an
+stage), a companion candidate is suppressed only after each rule's own
+allowlist and validator filters, and only when it lies in a strict-owned header
+frame with a surviving strict candidate or is completely covered by a surviving
+strict candidate; an uncovered companion prefix or suffix survives. In a folded scan, an
 anchor whose spelling the fold repaired (for example an invisible scalar
 inside `x-api-key:`) keeps its original spelling while the owning lane masks
 the following secret. A separator the fold deletes between a value and an
@@ -304,13 +306,15 @@ Trailing escaped backslashes before safe logfmt keep that logfmt
 after `\\"` such as `curl -H "Authorization: token=\\" https://x` fails closed
 through the end of the line.
 
-Two shapes remain out of scope and are not resolved by the active-owner
-handoff rules: basic `auth_headers` keeps its single-token value grammar and
-does not parse `#auth-param` lists (`LOG_RULES_DEFAULT` selects basic
-`auth_headers` alongside the other default lanes), so standalone
-`Authorization: Bearer token="raw-secret"` becomes
-`Authorization: Bearer ***"raw-secret"`; and the bare-Bearer lanes still
-exempt reserved `name=` and `name:` keys such as
+Basic `auth_headers` keeps its single-token value grammar and does not parse
+`#auth-param` lists (`LOG_RULES_DEFAULT` selects basic `auth_headers` alongside
+the other default lanes), but quoted values and malformed closer/quote-led
+tails fail closed: standalone `Authorization: Bearer token="raw-secret"`,
+`Authorization: Bearer ),secret`, `Authorization: Bearer ) "secret"`, and
+`Authorization: Bearer }"secret` become `Authorization: Bearer ***`, while the
+scheme-less `Authorization: ""secret` becomes `Authorization: ***`; ordinary
+single-token trailing prose and genuine empty frames stay intact. The
+bare-Bearer lanes still exempt reserved `name=` and `name:` keys such as
 `Bearer access_token: secret123` without consulting active owners.
 
 ```ts
@@ -344,7 +348,7 @@ scrubLogText("x_api_key=access_token=tok&secret2", "all");
 scrubLogText('{"hdr": "Authorization: foo\\\\", "next": "safe"}', ["auth_headers_strict"]);
 // '{"hdr": "Authorization: ***", "next": "safe"}'
 scrubLogText('Authorization: Bearer token="raw-secret"', ["auth_headers"]);
-// 'Authorization: Bearer ***"raw-secret"'
+// "Authorization: Bearer ***"
 scrubLogText("Bearer access_token: secret123", ["bare_bearer"]);
 // "Bearer access_token: secret123"
 ```

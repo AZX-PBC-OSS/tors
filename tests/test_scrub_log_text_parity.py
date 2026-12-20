@@ -1035,10 +1035,8 @@ _CORPUS: list[str] = [
     "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmN",
     "https://u:pw@h/p?access_token=a1&X-Amz-Signature=s1&password=p1",
     # Cross-rule round interactions, i.e. inputs the public call's bounded
-    # fixed-point loop exists for: a param mask deletes the `/` capping the
-    # userinfo password run (two value-changing rounds), and the conninfo
-    # quoted alternative leaves a tail the unquoted alternative consumes
-    # (three).
+    # fixed-point loop exists for: a param mask deletes the `/` or glued
+    # suffix capping the userinfo password run (two value-changing rounds).
     "x://u:p&pwd=a/b&x@h",
     "x://u:p&pwd='a'/b&x@h",
     # A `?` before any `:` is a hard authority terminator, so the same param
@@ -2042,6 +2040,7 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
                 "opaque",
                 "unknown_scheme",
                 "chained",
+                "nested_anchors",
                 "pieces",
             ]
         )
@@ -2240,6 +2239,55 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
         )
         return f"{scheme} {body}"
 
+    if mode == "nested_anchors":
+        count = draw(st.integers(min_value=2, max_value=3))
+        pieces = []
+        for _ in range(count):
+            header = draw(
+                st.sampled_from(
+                    [
+                        "Authorization",
+                        "Proxy-Authorization",
+                        "x-api-key",
+                        "access_token",
+                        "Cookie",
+                    ]
+                )
+            )
+            delimiter = draw(st.sampled_from([": ", "="]))
+            scheme = draw(st.sampled_from(["Bearer ", "Token ", "Basic ", ""]))
+            value = draw(
+                st.sampled_from(
+                    [
+                        "a",
+                        "abc",
+                        "token=secret",
+                        '\"secret\"',
+                        '\"\"secret',
+                        "***",
+                    ]
+                )
+            )
+            pieces.append(f"{header}{delimiter}{scheme}{value}")
+        separator = draw(
+            st.sampled_from(
+                [
+                    " ",
+                    ", ",
+                    "; ",
+                    " | ",
+                    ") ",
+                    ')"&\' ',
+                    '}"&\' ',
+                    ']"&\' ',
+                    ')" /',
+                ]
+            )
+        )
+        tail = draw(
+            st.sampled_from(["", " status=200", " token=secret", " SECRETMARK42"])
+        )
+        return f"Authorization: Bearer {separator.join(pieces)}{tail}"
     if mode == "known_token":
         return wrap_header(draw_header(), draw_known_token())
     if mode == "param_list":
@@ -2364,6 +2412,64 @@ def _api_key_list_texts(draw: st.DrawFn) -> str:
     return f"{lead}{header}: {value}{tail}"
 
 
+_NESTED_SCHEME_MARKER = "SECRETMARK44"
+
+
+@st.composite
+def _nested_scheme_credential_texts(draw: st.DrawFn) -> str:
+    """Valid-owner nested headers and punctuated nested known schemes with a
+    marker confined to unambiguous credential positions."""
+    mode = draw(st.sampled_from(["nested_owner", "punctuated_scheme"]))
+    if mode == "nested_owner":
+        owner = draw(
+            st.sampled_from(
+                [
+                    f"Cookie: sid={_NESTED_SCHEME_MARKER}",
+                    f"access_token={_NESTED_SCHEME_MARKER}",
+                    f"x-api-key: {_NESTED_SCHEME_MARKER}",
+                ]
+            )
+        )
+        scheme = draw(st.sampled_from(["Bearer", "Token", "Basic"]))
+        return f"Authorization: {scheme} {owner}"
+    header = draw(
+        st.sampled_from(
+            ["Authorization", "Proxy-Authorization", "proxy_authorization"]
+        )
+    )
+    delimiter = draw(st.sampled_from([": ", "="]))
+    outer_scheme = draw(st.sampled_from(["Bearer", "Token", "Basic"]))
+    prefix = draw(
+        st.sampled_from(
+            [
+                ",",
+                ";",
+                ")",
+                "/",
+                "|",
+                "(",
+                ",,",
+                "abc,",
+                "abc)",
+                "foo;",
+                "foo/",
+                "abc,def,",
+            ]
+        )
+    )
+    inner_scheme = draw(
+        st.sampled_from(["Bearer", "Token", "Basic", "Ba\u017fic", "Digest", "ApiKey"])
+    )
+    credential = draw(
+        st.sampled_from([f"token={_NESTED_SCHEME_MARKER}", _NESTED_SCHEME_MARKER])
+    )
+    tail = draw(st.sampled_from(["", " status=200"]))
+    return (
+        f"{header}{delimiter}{outer_scheme} {prefix}{inner_scheme} "
+        f"{credential}{tail}"
+    )
+
+
 class TestHypothesisDifferential:
     @given(_ASCII_ALPHABET)
     @settings(max_examples=250, deadline=None)
@@ -2457,6 +2563,7 @@ class TestHypothesisDifferential:
     @example(
         text="x-goog-api-key: k1,k1,Authorization: Bearer tok, ,id=1"
     )
+    @example(text='x-goog-api-key: k1,k1; "k2","k2"')
     @given(_api_key_list_texts())
     @settings(max_examples=250, deadline=None)
     def test_api_key_comma_ows_list_piece_composite_alphabet(self, text: str) -> None:
@@ -2739,9 +2846,45 @@ class TestHypothesisDifferential:
             ],
             LOG_RULES_ALL,
         ):
-            assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+            got = tors.scrub_log_text(text, rules)
+            assert got == reference_scrub_log_text(text, rules)
+            assert tors.scrub_log_text(got, rules) == got, (
+                f"rules={rules} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+            )
             _assert_one_round_parity(text, rules)
-        assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
+        default_got = tors.scrub_log_text(text)
+        assert default_got == reference_scrub_log_text(text)
+        assert tors.scrub_log_text(default_got) == default_got, (
+            f"default text={_preview_text(text)!r} got={_preview_text(default_got)!r}"
+        )
+
+    @given(text=_nested_scheme_credential_texts())
+    @settings(max_examples=200, deadline=None)
+    def test_nested_scheme_credentials_mask_and_stay_a_fixed_point(
+        self, text: str
+    ) -> None:
+        rules = list(LOG_RULES_ALL)
+        got = tors.scrub_log_text(text, rules)
+        assert got == reference_scrub_log_text(text, rules), (
+            f"text={_preview_text(text)!r} got={_preview_text(got)!r}"
+        )
+        assert _NESTED_SCHEME_MARKER not in got, (
+            f"text={_preview_text(text)!r} got={_preview_text(got)!r}"
+        )
+        assert tors.scrub_log_text(got, rules) == got, (
+            f"text={_preview_text(text)!r} got={_preview_text(got)!r}"
+        )
+
+    @pytest.mark.parametrize(
+        "suffix", ["\u034f", "\u2800"], ids=["default-ignorable", "blank-filler"]
+    )
+    def test_renderless_glued_suffix_matches_the_oracle(self, suffix: str) -> None:
+        text = f'Authorization: "abc"{suffix}'
+        rules = ["auth_headers_strict"]
+        expected = f'Authorization: "***"{suffix}'
+
+        assert tors.scrub_log_text(text, rules) == expected
+        assert reference_scrub_log_text(text, rules) == expected
 
 
 # --- active-owner anchor handoff structured property space ---------------------------

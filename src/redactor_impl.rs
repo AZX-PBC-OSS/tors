@@ -59,10 +59,11 @@
 //! walked a bounded number of times and a chain of parts is walked a bounded
 //! number of times for the whole scan, whatever order candidates ask in, and a
 //! scan that only probes a few positions pays no O(n) table at all.
-//! A rule scan is therefore O(n) and a stage O(n · rules) for a fixed
-//! compiled spec. A `literals` rule also does work per reported candidate, so
-//! heavily nested spellings increase per-position work even though the horizon
-//! bounds buffered starts.
+//! A rule scan without the builtin log rules' memo-backed anchor handoffs is
+//! therefore O(n), and a stage is O(n · rules) for a fixed compiled spec;
+//! those cold memo-backed handoff chains are O(n log n). A `literals` rule
+//! also does work per reported candidate, so heavily nested spellings increase
+//! per-position work even though the horizon bounds buffered starts.
 //!
 //! No host callback, no regex engine, no new dependency: `aho-corasick`
 //! and `memchr` are already direct dependencies of the redaction family,
@@ -2145,6 +2146,18 @@ impl BuiltinRule {
         }
     }
 
+    /// Whether one fused selection owns strict auth and its basic/extended
+    /// companion. With an allowlist, that selection emits fallback spans which
+    /// need the same post-filter suppression as separately expanded rules.
+    fn has_internal_strict_auth_companion(self) -> bool {
+        let rules = match self {
+            Self::Log(rule) => RuleSet::from_rule(rule),
+            Self::LogPreset(rules) => rules,
+            Self::Secret(_) | Self::Pii(_) => return false,
+        };
+        rules.has_internal_strict_auth_companion()
+    }
+
     /// The spans this rule alone redacts, in input byte coordinates. `allow`
     /// receives a candidate's span and decides whether its substitution
     /// applies; callers map that span onto the original lane before answering.
@@ -2163,6 +2176,7 @@ impl BuiltinRule {
         let from_rule = |spans: crate::scrub_impl::RuleSpans| BuiltinSpans {
             spans: spans.spans,
             strict_auth: spans.strict_auth,
+            strict_candidate_frames: spans.strict_candidate_frames,
             auth_companion: spans.auth_companion,
             anchor_aware_all: spans.anchor_aware_all,
             anchor_aware: spans.anchor_aware,
@@ -2193,6 +2207,7 @@ impl BuiltinRule {
                         .map(|span| (span.start, span.end))
                         .collect(),
                     strict_auth: Vec::new(),
+                    strict_candidate_frames: Vec::new(),
                     auth_companion: Vec::new(),
                     anchor_aware_all: false,
                     anchor_aware: Vec::new(),
@@ -2218,6 +2233,7 @@ impl BuiltinRule {
                         .map(|span| (span.start, span.end))
                         .collect(),
                     strict_auth: Vec::new(),
+                    strict_candidate_frames: Vec::new(),
                     auth_companion: Vec::new(),
                     anchor_aware_all: false,
                     anchor_aware: Vec::new(),
@@ -2237,6 +2253,10 @@ impl BuiltinRule {
 struct BuiltinSpans {
     spans: Vec<(usize, usize)>,
     strict_auth: Vec<(usize, usize)>,
+    /// Strict-owned frames with a strict credential candidate, in the scanned
+    /// lane's coordinates. Used to suppress companion fallback by frame after
+    /// each rule's own filters have run.
+    strict_candidate_frames: Vec<(usize, usize)>,
     /// The basic/extended auth subset eligible for strict subsumption. This
     /// is span-level provenance because a preset also emits independent lanes.
     auth_companion: Vec<(usize, usize)>,
@@ -2763,6 +2783,10 @@ impl CompiledRule {
         matches!(&self.kind, RuleKind::Builtin(builtin) if builtin.is_strict_auth_companion())
     }
 
+    fn has_internal_strict_auth_companion(&self) -> bool {
+        matches!(&self.kind, RuleKind::Builtin(builtin) if builtin.has_internal_strict_auth_companion())
+    }
+
     /// The text `allow_exact`/`allow_prefixes` are matched against: a `kv`
     /// candidate's unquoted value (the same target as its validator), the
     /// full match for every other kind. An exempt `kv` match still spends
@@ -3197,6 +3221,9 @@ struct FoldedCache {
     mapper: Option<FoldedMapper>,
     anchors: Option<PreparedFoldedAnchors>,
     anchors_without_legacy: Option<PreparedFoldedAnchors>,
+    /// Strict candidate frames in original stage coordinates, collected from
+    /// the same builtin scans that produced the candidates being suppressed.
+    strict_candidate_frames: Vec<(usize, usize)>,
     /// Per-rule original-coordinate intervals preserved by a prefix-exempt
     /// list split in either lane. Empty unless an allowlisted builtin produced
     /// a splittable list exemption on a mutated fold.
@@ -3204,6 +3231,52 @@ struct FoldedCache {
 }
 
 impl FoldedCache {
+    fn record_strict_candidate_frames(&mut self, frames: Vec<(usize, usize)>) {
+        if frames.is_empty() {
+            return;
+        }
+        if frames.windows(2).all(|pair| pair[0].1 <= pair[1].0)
+            && self
+                .strict_candidate_frames
+                .last()
+                .is_none_or(|&(_, end)| end <= frames[0].0)
+        {
+            self.strict_candidate_frames.extend(frames);
+            return;
+        }
+        self.strict_candidate_frames.extend(frames);
+        self.strict_candidate_frames.sort_unstable();
+        self.strict_candidate_frames.dedup();
+        // Raw and folded projections of one logical header can have different
+        // start offsets after a deleted separator. Nested strict frames also
+        // overlap by construction. Canonicalize those overlapping projections
+        // to their shared owner so exact frame comparisons remain meaningful;
+        // adjacent headers stay distinct.
+        let mut merged: Vec<(usize, usize)> =
+            Vec::with_capacity(self.strict_candidate_frames.len());
+        for (start, end) in self.strict_candidate_frames.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && start < last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        self.strict_candidate_frames = merged;
+    }
+
+    fn strict_candidate_frame_index(&self, candidate: &Candidate) -> Option<usize> {
+        let index = self
+            .strict_candidate_frames
+            .partition_point(|&(start, _)| start <= candidate.start)
+            .checked_sub(1)?;
+        self.strict_candidate_frames
+            .get(index)
+            .is_some_and(|&(start, end)| start <= candidate.start && candidate.end <= end)
+            .then_some(index)
+    }
+
     fn record_exempt_regions(&mut self, rule: usize, regions: Vec<(usize, usize)>) {
         if regions.is_empty() {
             return;
@@ -4114,8 +4187,8 @@ pub struct CompiledRedactor {
     /// Bit `stage` is set when a compiled builtin in that same stage selects
     /// `auth_headers_strict`: same-stage legacy/extended companions scan
     /// outside strict frames and keep fallback spans inside them; after each
-    /// rule's own filters, surviving strict candidates subsume overlapping
-    /// companion candidates. This matches the fused preset's strict
+    /// rule's own filters, surviving strict candidates subsume companions in
+    /// the same strict frame. This matches the fused preset's strict
     /// subsumption without changing cross-stage rule isolation or letting an
     /// exempt strict candidate hide a companion's secret.
     strict_auth_stages: u8,
@@ -4399,7 +4472,7 @@ impl CompiledRedactor {
                         &mut SurvivorSink::Candidates(&mut candidates),
                     );
                 }
-                self.suppress_strict_subsumed_auth(&mut candidates);
+                self.suppress_strict_subsumed_auth(&mut candidates, &cache);
                 for candidate in candidates {
                     report.keep(candidate);
                     if report.overflow.is_some() {
@@ -4760,7 +4833,7 @@ impl CompiledRedactor {
                 self.contain_stage_candidates(&mut candidates);
             }
             self.retain_cross_lane_exempt_candidates(&mut candidates, &cache);
-            self.suppress_strict_subsumed_auth(&mut candidates);
+            self.suppress_strict_subsumed_auth(&mut candidates, &cache);
             for candidate in candidates {
                 report.keep(candidate);
                 if report.overflow.is_some() {
@@ -5281,7 +5354,7 @@ impl CompiledRedactor {
             self.contain_stage_candidates(&mut surviving);
         }
         self.retain_cross_lane_exempt_candidates(&mut surviving, cache);
-        self.suppress_strict_subsumed_auth(&mut surviving);
+        self.suppress_strict_subsumed_auth(&mut surviving, cache);
         let may_diverge = track_divergence
             && (surviving
                 .iter()
@@ -5384,7 +5457,7 @@ impl CompiledRedactor {
 
     /// Per-rule, per-lane contained-candidate suppression, run after anchor
     /// reconciliation so contained spans collapse identically to the single-lane
-    /// raw scan.
+    /// raw scan, except for nested strict/fallback pairs retained for ownership.
     fn contain_stage_candidates(&self, candidates: &mut Vec<Candidate>) {
         if candidates.is_empty() {
             return;
@@ -5399,6 +5472,11 @@ impl CompiledRedactor {
                 covered = None;
             }
             if let Some(covering) = covered
+                // A fused companion fallback may contain the strict
+                // credential or an independent candidate whose survival
+                // decides whether that fallback is needed. Keep both until
+                // post-filter suppression.
+                && !(covering.auth_companion && !candidate.auth_companion)
                 && self.contained_by_covered(&self.rules[candidate.rule], candidate, covering)
             {
                 continue;
@@ -5444,21 +5522,27 @@ impl CompiledRedactor {
 
     /// Whether this redactor has a same-stage strict auth builtin paired with
     /// a legacy/extended auth companion, so candidate collection needs the
-    /// post-filter strict-subsumption pass.
+    /// post-filter strict-subsumption pass. A fused strict preset needs it only
+    /// with an allowlist, the sole path that emits its internal fallback spans.
     fn has_strict_subsumed_auth_composition(&self) -> bool {
         self.strict_auth_stages != 0
             && self.rules.iter().any(|rule| {
-                self.strict_auth_stages & (1 << rule.stage) != 0 && rule.is_strict_auth_companion()
+                self.strict_auth_stages & (1 << rule.stage) != 0
+                    && (rule.is_strict_auth_companion()
+                        || (rule.has_allowlist() && rule.has_internal_strict_auth_companion()))
             })
     }
 
-    /// Drop companion legacy/extended auth candidates that overlap a surviving
-    /// strict-auth candidate from the same stage. This runs AFTER every rule's
-    /// allowlist and validator filters, so an exempt strict candidate cannot
-    /// suppress an independent companion candidate. Ordered two-pointer walks
-    /// keep suppression linear; only the mark pass reorders indices, leaving
-    /// the candidate vector's resolution and reporting order unchanged.
-    fn suppress_strict_subsumed_auth(&self, candidates: &mut Vec<Candidate>) {
+    /// Drop companion legacy/extended auth candidates whose strict-owned
+    /// frame still has a surviving strict candidate. This runs AFTER every
+    /// rule's allowlist and validator filters, so an exempt strict candidate
+    /// leaves its companion fallback available. Frame-aware suppression also
+    /// covers a companion span disjoint from the strict value span; overlap
+    /// alone cannot represent that ownership. Ordered candidate walks and
+    /// indexed frame lookups keep suppression O(N log N); only the mark pass
+    /// reorders indices, leaving the candidate vector's resolution and
+    /// reporting order unchanged.
+    fn suppress_strict_subsumed_auth(&self, candidates: &mut Vec<Candidate>, cache: &FoldedCache) {
         if !self.has_strict_subsumed_auth_composition()
             || !candidates.iter().any(|candidate| candidate.strict_auth)
         {
@@ -5468,14 +5552,25 @@ impl CompiledRedactor {
         let mut companions = std::array::from_fn::<_, 4, _>(|_| Vec::new());
         for (index, candidate) in candidates.iter().enumerate() {
             let stage = usize::from(self.rules[candidate.rule].stage);
-            if candidate.strict_auth {
-                strict[stage].push(index);
-            } else if candidate.auth_companion {
+            if candidate.auth_companion {
                 companions[stage].push(index);
+            } else if candidate.strict_auth {
+                strict[stage].push(index);
             }
         }
         let mut suppressed = vec![false; candidates.len()];
         for stage in 0..4 {
+            if companions[stage].is_empty() || strict[stage].is_empty() {
+                continue;
+            }
+            let mut active_frames = vec![false; cache.strict_candidate_frames.len()];
+            for &strict_index in &strict[stage] {
+                if let Some(frame_index) =
+                    cache.strict_candidate_frame_index(&candidates[strict_index])
+                {
+                    active_frames[frame_index] = true;
+                }
+            }
             let strict_order = order_by_key(
                 &strict[stage]
                     .iter()
@@ -5489,20 +5584,23 @@ impl CompiledRedactor {
                     .collect::<Vec<_>>(),
             );
             let mut strict_cursor = 0usize;
+            let mut max_strict_end = 0usize;
             for companion_position in companion_order {
                 let companion_index = companions[stage][companion_position];
                 let companion = candidates[companion_index];
                 while strict_cursor < strict_order.len() {
                     let strict_index = strict[stage][strict_order[strict_cursor]];
-                    if candidates[strict_index].end > companion.start {
+                    let strict = candidates[strict_index];
+                    if strict.start > companion.start {
                         break;
                     }
+                    max_strict_end = max_strict_end.max(strict.end);
                     strict_cursor += 1;
                 }
-                if strict_cursor < strict_order.len() {
-                    let strict_index = strict[stage][strict_order[strict_cursor]];
-                    suppressed[companion_index] = candidates[strict_index].start < companion.end;
-                }
+                let active_frame_owner = cache
+                    .strict_candidate_frame_index(&companion)
+                    .is_some_and(|frame_index| active_frames[frame_index]);
+                suppressed[companion_index] = active_frame_owner || max_strict_end >= companion.end;
             }
         }
         let mut index = 0usize;
@@ -5596,6 +5694,19 @@ impl CompiledRedactor {
             };
             cache.record_exempt_regions(index, mapped);
         }
+        if self.has_strict_subsumed_auth_composition()
+            && !builtin_spans.strict_candidate_frames.is_empty()
+        {
+            let frames = {
+                let mut map = lane_mapper(lane, text, folded, &mut cache.mapper);
+                builtin_spans
+                    .strict_candidate_frames
+                    .iter()
+                    .map(|&(start, end)| map.map_span(start, end))
+                    .collect()
+            };
+            cache.record_strict_candidate_frames(frames);
+        }
         let anchor_spans: &[AnchorFrame] = if is_builtin
             && !builtin_spans.spans.is_empty()
             && self.needs_folded_anchor_reconciliation()
@@ -5661,6 +5772,11 @@ impl CompiledRedactor {
                     mapped
                 };
                 if let Some(covering) = covered
+                    // A fused companion fallback may contain the strict
+                    // credential or an independent candidate whose survival
+                    // decides whether that fallback is needed. Keep both until
+                    // post-filter suppression.
+                    && !(covering.auth_companion && !mapped.auth_companion)
                     && self.contained_by_covered(rule, mapped, covering)
                 {
                     return Verdict::Drop;
@@ -6164,7 +6280,7 @@ impl CompiledRedactor {
                 &mut SurvivorSink::Candidates(&mut out),
             );
         }
-        self.suppress_strict_subsumed_auth(&mut out);
+        self.suppress_strict_subsumed_auth(&mut out, &cache);
         out
     }
 
@@ -6305,7 +6421,7 @@ impl CompiledRedactor {
             self.contain_stage_candidates(&mut candidates);
         }
         self.retain_cross_lane_exempt_candidates(&mut candidates, &cache);
-        self.suppress_strict_subsumed_auth(&mut candidates);
+        self.suppress_strict_subsumed_auth(&mut candidates, &cache);
         for candidate in candidates {
             fired.insert(self.rules[candidate.rule].label_id.into());
             if fired.is_complete() {
@@ -7526,13 +7642,22 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
             let mut quoted_index = 0usize;
             for &span in &builtin_spans.spans {
                 let (start, end) = span;
-                let strict_auth = builtin_spans.strict_auth.get(strict_index).is_some_and(
-                    |&(strict_start, strict_end)| start <= strict_start && strict_end <= end,
-                );
-                strict_index += usize::from(strict_auth);
-                let auth_companion =
+                let strict_span = builtin_spans.strict_auth.get(strict_index);
+                let strict_auth = strict_span.is_some_and(|&(strict_start, strict_end)| {
+                    start <= strict_start && strict_end <= end
+                });
+                let strict_exact = strict_span == Some(&span);
+                // A wider fallback can contain a strict span which is also
+                // emitted next. Advance only past the strict span itself so
+                // the nested candidate retains its ownership for suppression.
+                strict_index += usize::from(strict_exact);
+                let companion_span =
                     builtin_spans.auth_companion.get(companion_index) == Some(&span);
-                companion_index += usize::from(auth_companion);
+                companion_index += usize::from(companion_span);
+                // An exact strict/fallback duplicate is the strict survivor,
+                // not a companion that may suppress itself. Only a wider
+                // fallback remains companion-eligible.
+                let auth_companion = companion_span && !strict_exact;
                 let anchor_aware_span = !builtin_spans.anchor_aware_all
                     && builtin_spans.anchor_aware.get(anchor_index) == Some(&span);
                 let anchor_aware = builtin_spans.anchor_aware_all || anchor_aware_span;
@@ -10372,6 +10497,30 @@ mod tests {
                 strict_wins.matched_labels(framed).expect("labels run"),
                 vec!["strict"],
                 "{spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_log_all_does_not_retain_companion_fallbacks_in_rejected_strict_frames() {
+        let preset = compile(vec![builtin_rule("family", "log:all")]);
+        let expanded = compile(
+            crate::scrub_impl::LOG_RULES_ALL_NAMES
+                .iter()
+                .map(|name| builtin_rule(name, &format!("log:{name}")))
+                .collect(),
+        );
+        for text in [
+            "'Authorization: Bearer 'Authorization: Bearer '",
+            "'Authorization: Bearer 'Authorization: Bearer 'ab1234",
+            "'Authorization: Bearer 'Authorization: Bearer 'Bearer ",
+        ] {
+            let preset_out = scrub(&preset, text);
+            assert_eq!(preset_out, scrub(&expanded, text), "{text:?}");
+            assert_eq!(
+                scrub(&expanded, &preset_out),
+                preset_out,
+                "{text:?} fixed point"
             );
         }
     }

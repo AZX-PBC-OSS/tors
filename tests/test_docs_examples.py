@@ -345,7 +345,7 @@ class TestApiReferenceExamples:
             tors.scrub_log_text(
                 'Authorization: Bearer token="raw-secret"', ["auth_headers"]
             )
-            == 'Authorization: Bearer ***"raw-secret"'
+            == "Authorization: Bearer ***"
         )
         for rules in (["auth_headers_strict"], "all"):
             assert (

@@ -573,6 +573,13 @@ test("the published module is the build output and is inside its size budget", (
     BUDGET.baselineBytes <= BUDGET.budgetBytes,
     "the budget is a ceiling above the measured baseline, not below it",
   );
+  const headroom = BUDGET.budgetBytes - BUDGET.baselineBytes;
+  assert.ok(BUDGET.budgetBytes % 1024 === 0, "the budget is a whole-KiB ceiling");
+  assert.ok(
+    headroom >= 1024 && headroom <= 2047,
+    "the budget is next-whole-KiB plus one KiB of headroom above the measured baseline, " +
+      `not ${headroom} bytes ahead of it`,
+  );
 });
 
 test("npm pack ships the compiled pair and only the declared package surface", () => {

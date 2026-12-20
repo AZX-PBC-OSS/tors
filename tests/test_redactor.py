@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Literal, get_type_hints
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 import tors
@@ -1769,7 +1769,7 @@ def test_frame_led_credentials_stay_atomic_under_a_matching_prefix_allowlist(
         (
             'Authorization: "public-a",secret-b',
             "public-",
-            'Authorization: "public-a",secret-b',
+            "Authorization: ***",
         ),
         (
             "Authorization: )public-a,secret-b",
@@ -2062,7 +2062,7 @@ def test_builtin_bare_bearer_masks_token_shaped_values_with_redactor_spans() -> 
             "Authorization: Token Bearer status-secret",
             "Authorization: Token *** ***",
         ),
-        ("Authorization: Bearer (Bearer ab1234)", "Authorization: Bearer *** ***)"),
+        ("Authorization: Bearer (Bearer ab1234)", "Authorization: Bearer ***)"),
     ):
         assert combined.scrub(doubled) == expected, doubled
         assert (
@@ -2470,6 +2470,54 @@ def test_log_all_preset_matches_its_expanded_builtin_rules(
     assert [(s["start"], s["end"]) for s in preset_spans] == [
         (s["start"], s["end"]) for s in expanded_spans
     ], text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "'Authorization: Bearer 'Authorization: Bearer ",
+        "'Authorization: Bearer 'Authorization: Bearer Authorization: Bearer '",
+        "'Authorization: Bearer 'Bearer Authorization: Bearer ",
+        "'Authorization: Bearer 'Authorization: Bearer '",
+        "'Authorization: Bearer 'Authorization: Bearer 'ab1234",
+        "'Authorization: Bearer 'Authorization: Bearer 'Bearer ",
+        "Authorization: Bearer ,Authorization: Bearer ",
+        "Authorization: Bearer ***Authorization: Bearer ",
+        'Authorization: Bearer éAuthorization: Bearer Authorization: Bearer " next" next',
+    ],
+)
+def test_log_all_preset_matches_expanded_on_adjacent_quoted_empty_bearer_frames(
+    text: str,
+) -> None:
+    preset = tors.CompiledRedactor([tors.Rule.builtin("family", "log:all")])
+    expanded = tors.CompiledRedactor(
+        [tors.Rule.builtin(name, f"log:{name}") for name in tors.LOG_RULES_ALL]
+    )
+
+    assert [(s["start"], s["end"]) for s in preset.find_spans(text)] == [
+        (s["start"], s["end"]) for s in expanded.find_spans(text)
+    ]
+    assert preset.scrub(text) == expanded.scrub(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "'Authorization: Bearer 'Authorization: Bearer ",
+        "'Authorization: Bearer 'Authorization: Bearer '",
+        "'Authorization: Bearer 'Authorization: Bearer 'Authorization: Bearer ",
+        "Authorization: Bearer ,Authorization: Bearer ",
+        "Authorization: Bearer ***Authorization: Bearer ",
+    ],
+)
+def test_standalone_auth_headers_adjacent_empty_frames_are_fixed_points(
+    text: str,
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", "log:auth_headers")])
+
+    assert redactor.scrub(text) == text
+    assert redactor.scrub(redactor.scrub(text)) == text
+    assert tors.scrub_log_text(text, ["auth_headers"]) == text
 
 
 _PRIVATE_KEY_BLOCK = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----"
@@ -2982,6 +3030,136 @@ def test_an_exempt_strict_builtin_does_not_suppress_an_independent_auth_builtin(
     assert redactor.scrub(out) == out
 
 
+@pytest.mark.parametrize(
+    "companion_spec",
+    ["log:auth_headers", "log:auth_headers_extended"],
+    ids=["basic", "extended"],
+)
+def test_an_exempt_strict_builtin_does_not_hide_a_nested_companion_secret(
+    companion_spec: str,
+) -> None:
+    text = "Authorization: Bearer abc,Authorization: secret-token-123456"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "strict", "log:auth_headers_strict", allow_exact=["secret-token-123456"]
+            ),
+            tors.Rule.builtin("companion", companion_spec),
+        ]
+    )
+
+    out = redactor.scrub(text)
+    folded = redactor.scrub_folded(
+        text.replace("Bearer", "Bear\u200ber"), mode="nfkc_default_ignorable"
+    )
+
+    assert "secret-token-123456" not in out
+    assert "secret-token-123456" not in folded
+
+
+def test_an_exempt_log_all_preset_does_not_hide_a_nested_companion_secret() -> None:
+    text = "Authorization: Bearer abc,Authorization: secret-token-123456"
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("all", "log:all", allow_exact=["secret-token-123456"])]
+    )
+
+    out = redactor.scrub(text)
+    folded = redactor.scrub_folded(
+        text.replace("Bearer", "Bear\u200ber"), mode="nfkc_default_ignorable"
+    )
+
+    assert "secret-token-123456" not in out
+    assert "secret-token-123456" not in folded
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Bearer ret-token-123456,Authorization:6", "Bearer ***,Authorization:***"),
+        ("Bearer \u200bproxy_authorization=6", "Bearer \u200bproxy_authorization=***"),
+    ],
+    ids=["nested-header", "folded-header"],
+)
+def test_expanded_log_all_matches_fused_on_strict_frame_fallback_boundaries(
+    text: str, expected: str
+) -> None:
+    preset = tors.CompiledRedactor([tors.Rule.builtin("family", "log:all")])
+    expanded = tors.CompiledRedactor(
+        [tors.Rule.builtin(name, f"log:{name}") for name in tors.LOG_RULES_ALL]
+    )
+
+    assert preset.scrub(text) == expanded.scrub(text) == expected
+    assert [(s["start"], s["end"]) for s in preset.find_spans(text)] == [
+        (s["start"], s["end"]) for s in expanded.find_spans(text)
+    ]
+    folded = preset.scrub_folded(text, mode="nfkc_default_ignorable")
+    assert folded == expanded.scrub_folded(text, mode="nfkc_default_ignorable") == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "Proxy-Authorization:Bearer proxy_authorization=Bearer "
+            "secret-token-123456,Authorization=",
+            "Proxy-Authorization:Bearer *** secret-token-123456,Authorization=",
+        ),
+        ("Bearer \u200bAuthorization:56", "Bearer \u200bAuthorization:***"),
+    ],
+    ids=["extended-fallback", "folded-strict-survivor"],
+)
+def test_allowlisted_log_all_matches_expanded_extended_fallback(
+    text: str, expected: str
+) -> None:
+    allow_exact = ["secret-token-123456"]
+    preset = tors.CompiledRedactor(
+        [tors.Rule.builtin("family", "log:all", allow_exact=allow_exact)]
+    )
+    expanded = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(name, f"log:{name}", allow_exact=allow_exact)
+            for name in tors.LOG_RULES_ALL
+        ]
+    )
+
+    assert preset.scrub(text) == expanded.scrub(text) == expected
+    assert preset.scrub_folded(text, mode="nfkc_default_ignorable") == expanded.scrub_folded(
+        text, mode="nfkc_default_ignorable"
+    ) == expected
+    assert [(s["start"], s["end"]) for s in preset.find_spans(text)] == [
+        (s["start"], s["end"]) for s in expanded.find_spans(text)
+    ]
+
+
+def test_log_all_allowlist_preserves_expanded_nested_auth_resolution() -> None:
+    text = "Authorization: Bearer abc,Authorization: secret-token-123456"
+    allow_exact = ["not-present"]
+    preset = tors.CompiledRedactor(
+        [tors.Rule.builtin("all", "log:all", allow_exact=allow_exact)]
+    )
+    expanded = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(name, f"log:{name}", allow_exact=allow_exact)
+            for name in tors.LOG_RULES_ALL
+        ]
+    )
+
+    expected_spans = [(22, 25), (41, 60)]
+    expected = "Authorization: Bearer ***,Authorization: ***"
+    assert [(s["start"], s["end"]) for s in preset.find_spans(text)] == [
+        (s["start"], s["end"]) for s in expanded.find_spans(text)
+    ] == expected_spans
+    assert preset.scrub(text) == expanded.scrub(text) == expected
+
+    folded = text.replace("Bearer", "Bear\u200ber")
+    folded_expected = "Authorization: ***,Authorization: ***"
+    folded_spans = [(15, 26), (42, 61)]
+    assert preset.scrub_folded(folded) == expanded.scrub_folded(folded) == folded_expected
+    assert [(s["start"], s["end"]) for s in preset.find_spans_folded(folded)] == [
+        (s["start"], s["end"]) for s in expanded.find_spans_folded(folded)
+    ] == folded_spans
+
+
 def test_strict_auth_subsumption_preserves_independent_preset_lanes() -> None:
     text = "Authorization: Bearer Cookie: sid=secret123"
     redactor = tors.CompiledRedactor(
@@ -3114,7 +3292,7 @@ def test_compiled_redactor_handles_legacy_boundary_wrapper_closer_and_long_hyphe
 
     for text, expected in (
         ('"Authorization: "Basic secret123', '"Authorization: "Basic ***'),
-        ('x-api-key: "Authorization: "Basic secret123', 'x-api-key: "***"Basic ***'),
+        ('x-api-key: "Authorization: "Basic secret123', "x-api-key: ***"),
         ('"Proxy-Authorization: "Basic secret123', '"Proxy-Authorization: "Basic ***'),
         ('{"msg": "Authorization: "}', '{"msg": "Authorization: "}'),
         (
@@ -3816,31 +3994,52 @@ def test_folded_auth_preserves_a_pem_header_after_a_deleted_line_break() -> None
     assert redactor.scrub_folded(out, mode="ascii_printable") == expected
 
 
-def test_composite_log_builtins_single_pass_diverges_from_ordered_chain() -> None:
-    # Documented contract (`docs/api.md` "Single-pass execution (`log:*` rules)"):
+def test_log_all_single_pass_diverges_from_ordered_chain() -> None:
+    # Documented contract (`docs/api.md`, "Rounds" under `tors.CompiledRedactor`):
     # `CompiledRedactor` scans the original text independently per builtin and
-    # splices adjacent/non-overlapping spans in one pass, whereas `scrub_log_text`
-    # runs canonical ordered passes (`uri_userinfo_full` masks `u:p'q` whole, so
-    # `auth_headers` then consumes the whole `https://***@h` token).
-    composite_rules = ["uri_userinfo_full", "auth_headers", "bare_bearer"]
-    composite_redactor = tors.CompiledRedactor(
-        [
-            tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
-            tors.Rule.builtin("auth", "log:auth_headers"),
-            tors.Rule.builtin("bearer", "log:bare_bearer"),
-        ]
+    # splices adjacent spans in one pass, whereas `scrub_log_text` applies
+    # canonical ordered passes over each pass's output.
+    log_redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    divergent = r"https://u:p@h\nDETAIL:secret"
+    redactor_out = log_redactor.scrub(divergent)
+    chain_out = tors.scrub_log_text(divergent, "all")
+    assert redactor_out == "https://******"
+    assert chain_out == "https://***"
+    assert log_redactor.scrub(redactor_out) == redactor_out
+    assert tors.scrub_log_text(chain_out, "all") == chain_out
+
+
+def test_compiled_redactor_single_pass_masks_nested_anchor_tail() -> None:
+    nested_anchor = (
+        "Authorization: Bearer Authorization: a Authorization: Bearer abc SECRETMARK99"
     )
-    divergent = "Authorization: Bearer https://u:p'q@h"
-    redactor_out = composite_redactor.scrub(divergent)
-    chain_out = tors.scrub_log_text(divergent, composite_rules)
-    # Single pass: the userinfo span `u:p'q` and the auth value `https://u:p`
-    # overlap, so the union masks `https://u:p'q` and leaves `@h`.
-    assert redactor_out == "Authorization: Bearer ***@h"
-    assert chain_out == "Authorization: Bearer ***"
-    # Single-pass `CompiledRedactor` only collapses `***@h` on a second pass,
-    # whereas `scrub_log_text` reaches the fixed point in one call.
-    assert composite_redactor.scrub(redactor_out) == chain_out
-    assert tors.scrub_log_text(chain_out, composite_rules) == chain_out
+    for builtin in ("log:auth_headers_strict", "log:all"):
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("r", builtin)])
+        got = redactor.scrub(nested_anchor)
+        assert "SECRETMARK99" not in got
+        assert got == "Authorization: Bearer Authorization: ***"
+        assert redactor.scrub(got) == got
+
+
+@pytest.mark.parametrize(
+    ("text", "builtin", "expected"),
+    [
+        ('access_token=""SECRETMARK99', "log:all", "access_token=***"),
+        ('access_token="abc"SECRETMARK99', "log:all", "access_token=***"),
+        ('password=""SECRETMARK99', "log:default", "password=***"),
+        ('password="abc"SECRETMARK99', "log:default", "password=***"),
+        ("password=''SECRETMARK99", "log:default", "password=***"),
+        ('?password=""SECRETMARK99&next=1', "log:default", "?password=***&next=1"),
+    ],
+)
+def test_compiled_redactor_single_pass_masks_glued_conninfo_quote_suffix(
+    text: str, builtin: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("r", builtin)])
+    got = redactor.scrub(text)
+    assert "SECRETMARK99" not in got
+    assert got == expected
+    assert redactor.scrub(got) == got
 
 
 def test_a_staged_userinfo_then_contact_email_pipeline_redacts_a_log_fields_email() -> None:
@@ -10899,3 +11098,184 @@ def test_builtin_secret_and_pii_rules_enforce_hyphen_left_boundary_spans() -> No
     ]:
         assert secret_redactor.find_spans(untouched) == []
         assert pii_redactor.find_spans(untouched) == []
+
+
+@pytest.mark.parametrize("scheme", ["Bearer", "Token", "Basic"])
+def test_strict_subsumption_preserves_bare_scheme_credentials_outside_strict_frames(
+    scheme: str,
+) -> None:
+    """Post-filter strict subsumption must not drop an uncovered bare-scheme
+    companion span when a strict candidate only covers a later header frame."""
+    secret = "sk-live-ABCDEF123456"
+    text = f'{scheme} {secret}&Authorization:"Authorization:'
+    folded_text = f'{scheme} {secret}&Auth\u200borization:"Authorization:'
+
+    fused_plain = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    fused_allow = tors.CompiledRedactor(
+        [tors.Rule.builtin("all", "log:all", allow_exact=["not-present"])]
+    )
+    strict_legacy = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("strict", "log:auth_headers_strict"),
+            tors.Rule.builtin("legacy", "log:auth_headers"),
+        ]
+    )
+    strict_default = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("strict", "log:auth_headers_strict"),
+            tors.Rule.builtin("default", "log:default"),
+        ]
+    )
+    strict_legacy_extended = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("strict", "log:auth_headers_strict"),
+            tors.Rule.builtin("legacy", "log:auth_headers"),
+            tors.Rule.builtin("extended", "log:auth_headers_extended"),
+        ]
+    )
+    expanded = tors.CompiledRedactor(
+        [tors.Rule.builtin(name, f"log:{name}") for name in tors.LOG_RULES_ALL]
+    )
+
+    for redactor in (
+        fused_plain,
+        fused_allow,
+        strict_legacy,
+        strict_default,
+        strict_legacy_extended,
+        expanded,
+    ):
+        out = redactor.scrub(text)
+        assert secret not in out, (scheme, out)
+        assert redactor.scrub(out) == out
+        spans = redactor.find_spans(text)
+        secret_start = text.index(secret)
+        secret_end = secret_start + len(secret)
+        assert any(s["start"] <= secret_start and s["end"] >= secret_end for s in spans), (
+            scheme,
+            spans,
+        )
+
+    assert fused_allow.scrub(text) == fused_plain.scrub(text)
+
+    for sample in (text, folded_text):
+        folded_out = fused_allow.scrub_folded(sample)
+        assert secret not in folded_out, (scheme, sample, folded_out)
+        assert fused_allow.scrub_folded(folded_out) == folded_out
+
+
+@pytest.mark.parametrize("scheme", ["Bearer", "Token", "Basic"])
+@pytest.mark.parametrize(
+    ("text_template", "expected_template"),
+    [
+        (
+            "Authorization: Bearer tok {scheme} {secret}",
+            "Authorization: Bearer *** {scheme} ***",
+        ),
+        (
+            "{scheme} {secret}&Authorization: Bearer tok {scheme} {secret2}",
+            "{scheme} ***&Authorization: Bearer *** {scheme} ***",
+        ),
+    ],
+    ids=["companion-after-strict-frame", "interleaved-before-and-after-strict-frame"],
+)
+def test_strict_subsumption_keeps_uncovered_companions_around_strict_frames(
+    scheme: str, text_template: str, expected_template: str
+) -> None:
+    """A companion span outside a surviving strict frame's coverage must
+    survive on either side of the frame."""
+    secret = "sk-live-ABCDEF123456"
+    second = "SECRETMARK99-ABCDEF12"
+    text = text_template.format(scheme=scheme, secret=secret, secret2=second)
+    expected = expected_template.format(scheme=scheme)
+
+    for redactor in (
+        tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("strict", "log:auth_headers_strict"),
+                tors.Rule.builtin("legacy", "log:auth_headers"),
+            ]
+        ),
+        tors.CompiledRedactor(
+            [tors.Rule.builtin("all", "log:all", allow_exact=["not-present"])]
+        ),
+        tors.CompiledRedactor(
+            [tors.Rule.builtin(name, f"log:{name}") for name in tors.LOG_RULES_ALL]
+        ),
+    ):
+        out = redactor.scrub(text)
+        assert out == expected, (scheme, out)
+        assert redactor.scrub(out) == out
+        assert secret not in out
+        assert second not in out
+
+
+@given(
+    scheme=st.sampled_from(["Bearer", "Token", "Basic"]),
+    header=st.sampled_from(
+        [
+            "Authorization: Bearer tok",
+            'Authorization: Bearer "tok"',
+            'Authorization:"Authorization:',
+            "Proxy-Authorization=opaque_tok",
+            "Authorization: Bearer ***",
+            "Authorization:",
+        ]
+    ),
+    before=st.sampled_from(["", " ", "&", "|", ","]),
+    after=st.sampled_from([" ", "&", "|", ","]),
+)
+@settings(max_examples=150, deadline=None)
+def test_strict_subsumption_covers_bare_credentials_on_both_sides_of_frames(
+    scheme: str, header: str, before: str, after: str
+) -> None:
+    """Strict/companion compositions cover guarded bare credentials on either
+    side of every frame shape, including companions extending past a frame."""
+    first = "sk-live-ABCDEF123456"
+    second = "SECRETMARK99-ABCDEF12"
+    text = f"{scheme} {first}{before}{header}{after}{scheme} {second}"
+    legacy = tors.CompiledRedactor([tors.Rule.builtin("legacy", "log:auth_headers")])
+    baseline = legacy.scrub(text)
+    assume(first not in baseline and second not in baseline)
+    redactors = (
+        tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("strict", "log:auth_headers_strict"),
+                tors.Rule.builtin("legacy", "log:auth_headers"),
+            ]
+        ),
+        tors.CompiledRedactor(
+            [tors.Rule.builtin("all", "log:all", allow_exact=["not-present"])]
+        ),
+        tors.CompiledRedactor(
+            [tors.Rule.builtin(name, f"log:{name}") for name in tors.LOG_RULES_ALL]
+        ),
+    )
+
+    folded_text = text.replace("Authorization", "Auth\u200borization")
+    for redactor in redactors:
+        out = redactor.scrub(text)
+        assert first not in out, (text, out)
+        assert second not in out, (text, out)
+        assert redactor.scrub(out) == out
+        spans = redactor.find_spans(text)
+        for secret in (first, second):
+            start = text.index(secret)
+            end = start + len(secret)
+            assert any(s["start"] <= start and s["end"] >= end for s in spans), (
+                text,
+                secret,
+                spans,
+            )
+
+        folded_out = redactor.scrub_folded(folded_text)
+        assert first not in folded_out, (folded_text, folded_out)
+        assert second not in folded_out, (folded_text, folded_out)
+        assert redactor.scrub_folded(folded_out) == folded_out
+        folded_spans = redactor.find_spans_folded(folded_text)
+        for secret in (first, second):
+            start = folded_text.index(secret)
+            end = start + len(secret)
+            assert any(
+                s["start"] <= start and s["end"] >= end for s in folded_spans
+            ), (folded_text, secret, folded_spans)

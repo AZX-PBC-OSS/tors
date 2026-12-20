@@ -1039,9 +1039,8 @@ def _assert_exact_then_linear(
 
     ``build`` and ``expected`` take the flood's growth parameter: an element
     count for a list flood, a byte count for a single-token flood. The
-    exact-output pins run before the timing check, so a regression that stops
-    masking the flood fails on the expected text instead of passing the ratio
-    gate vacuously by doing no work."""
+    exact-output pins run before the timing check, so a regression that
+    changes the mask fails on the expected text."""
     small_text = build(small)
     large_text = build(large)
     assert tors.scrub_log_text(small_text, rules) == expected(small)
@@ -1436,6 +1435,119 @@ _STRICT_AUTH_LARGE_ELEMENTS = 4 * _STRICT_AUTH_SMALL_ELEMENTS
 
 class TestAuthHeadersStrictFloodScaling:
     @pytest.mark.timing
+    def test_strict_clean_structural_tail_does_not_rescan_from_every_byte(self) -> None:
+        _assert_exact_then_linear(
+            lambda count: "Authorization: Bearer abcdef123456" + "&:" * count,
+            lambda _count: "Authorization: Bearer ***",
+            _STRICT_AUTH_RULES,
+            small=10_000,
+            large=40_000,
+            label="the strict clean structural-tail rescan pin",
+        )
+
+    @pytest.mark.timing
+    def test_legacy_default_clean_structural_tail_does_not_rescan_from_every_byte(
+        self,
+    ) -> None:
+        _assert_exact_then_linear(
+            lambda count: "Authorization: Bearer abcdef123456" + "&:" * count,
+            lambda _count: "Authorization: Bearer ***",
+            ["auth_headers"],
+            small=10_000,
+            large=40_000,
+            label="the legacy-default clean structural-tail rescan pin",
+        )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("prefix", "unit", "expected", "rules"),
+        [
+            (
+                "Authorization: Bearer abc",
+                "&;",
+                "Authorization: Bearer ***;",
+                _STRICT_AUTH_RULES,
+            ),
+            (
+                "Authorization: Bearer abc",
+                "&;",
+                "Authorization: Bearer ***;",
+                "all",
+            ),
+            (
+                "Authorization: abc",
+                " ;",
+                "Authorization: ***;",
+                _STRICT_AUTH_RULES,
+            ),
+            (
+                "Authorization: abc",
+                " :",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+            ),
+            (
+                "x-api-key: abc",
+                ' "a"',
+                "x-api-key: ***",
+                ["api_key_headers"],
+            ),
+            (
+                "x-api-key: abc",
+                ' ""',
+                "x-api-key: ***",
+                ["api_key_headers"],
+            ),
+            (
+                "Authorization: CustomScheme abc",
+                "&:",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+            ),
+        ],
+        ids=[
+            "strict-amp-semi",
+            "all-amp-semi",
+            "strict-space-semi",
+            "strict-space-colon",
+            "api-key-space-quoted",
+            "api-key-space-empty-quoted",
+            "unknown-scheme-amp-colon",
+        ],
+    )
+    def test_clean_tail_and_unknown_scheme_separator_floods_stay_linear(
+        self,
+        prefix: str,
+        unit: str,
+        expected: str,
+        rules: str | list[str],
+    ) -> None:
+        _assert_exact_then_linear(
+            lambda count: prefix + unit * count,
+            lambda _count: expected,
+            rules,
+            small=10_000,
+            large=40_000,
+            label=f"the clean-tail/unknown-scheme separator flood pin ({unit!r})",
+        )
+
+    @pytest.mark.timing
+    def test_adjacent_empty_bearer_frames_do_not_rescan_each_suffix(self) -> None:
+        """8k -> 32k adjacent empty quoted Bearer frames after one masked
+        credential stay linear; quadratic memo insertion or per-frame suffix
+        rescans trip the 4x pair."""
+        _assert_exact_then_linear(
+            lambda count: "Authorization: Bearer secret123456 "
+            + "'Authorization: Bearer " * count,
+            lambda count: "Authorization: Bearer *** "
+            + "'Authorization: Bearer " * count,
+            ["auth_headers"],
+            small=8_000,
+            large=32_000,
+            label="the adjacent-empty-header chain rescan pin",
+        )
+
+    @pytest.mark.timing
     def test_an_unknown_scheme_comma_ows_flood_stays_linear(self) -> None:
         """`Authorization: CustomScheme k1, k2, ...` over 40k -> 160k elements
         (4x). The unknown-scheme resolver crosses each comma once, so the pair
@@ -1531,6 +1643,37 @@ class TestAuthHeadersStrictFloodScaling:
 
 
 class TestAnchorHandoffAndQuoteLookaheadScaling:
+    @pytest.mark.timing
+    def test_following_auth_header_boundaries_stay_linear(self) -> None:
+        """Each comma-separated Authorization header owns only its token, not
+        the remaining header chain. Proving that boundary must stop at the
+        next canonical anchor rather than rescanning the suffix per header."""
+        _assert_exact_then_linear_steps(
+            lambda count: "Authorization: Bearer abc," * count
+            + 'Authorization: Bearer "abc" tail',
+            lambda count: "Authorization: Bearer ***," * count
+            + "Authorization: Bearer *** tail",
+            ["auth_headers_strict"],
+            small=10_000,
+            label="the following Authorization-header boundary flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_redacted_legacy_owner_chains_stay_linear(self) -> None:
+        """Already-redacted legacy owners must use their fixed-point proof
+        directly rather than rescanning the remaining header chain per hop."""
+        _assert_exact_then_linear_steps(
+            lambda count: 'access_token=\\"tok\\" '
+            + "Authorization: Bearer ***," * count
+            + "refresh_token=tail",
+            lambda count: 'access_token=\\"***\\" '
+            + "Authorization: Bearer ***," * count
+            + "refresh_token=***",
+            ["oauth_tokens", "auth_headers"],
+            small=200,
+            label="the redacted legacy-owner chain flood pin",
+        )
+
     @pytest.mark.timing
     def test_a_single_hop_interval_subsumption_flood_stays_linear(self) -> None:
         """`x-api-key: ` followed by N pipe-separated dirty OAuth anchors and a

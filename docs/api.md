@@ -1168,8 +1168,9 @@ tors.LOG_RULES_ALL: tuple[LogRuleName, ...]
 tors.AUTH_HEADER_SCHEMES: tuple[str, ...]
 ```
 
-Named-rule log and exception-text scrubbing, linear scans + splice
-under one `py.detach`: the scrub a worker applies to
+Named-rule log and exception-text scrubbing, input-linear scans with
+O(N log N) memoized anchor handoffs, and splice under one `py.detach`: the
+scrub a worker applies to
 `str(exc)`/`repr(exc)`/rendered tracebacks before any of it reaches a log
 line, a span, or an exported attribute, byte-identical to the bounded fixed
 point of the reference grammar — pinned by a
@@ -1457,10 +1458,12 @@ Twenty names, one closed set:
   quoted, list, glued, non-query `&`, and dirty-chain tails fail closed at the
   outer lane. Reserved anchors rejected by their owning lane shadow generic
   logfmt field preservation and are masked closed. Handoff validation is
-  iterative and keeps one stack-allocated per-lane memo
-  (partial-owner interval subsumption slots, an exact last-candidate cache,
-  and a cold-path failed-chain list allocated only for multi-hop failing
-  chains), so scans stay strictly linear and normal paths allocate nothing for
+  iterative and keeps one stack-allocated per-lane memo (two interval slots,
+  one per query-field context, restricted to stateless unquoted OAuth spans,
+  an exact last-candidate cache
+  keyed by anchor context, and cold-path `BTreeMap`s for multi-anchor chain
+  verdicts and nested legacy empty-header chains), so scans stay strictly
+  linear or O(N log N) and ordinary single-anchor paths allocate nothing for
   the memo. A valid mid-value PEM
   private-key header is
   preserved unconditionally because the header label is never credential
@@ -1473,12 +1476,19 @@ Twenty names, one closed set:
   becomes `Authorization: Bearer ***`.
 
   Basic `auth_headers` keeps its single-token value grammar and does not parse
-  `#auth-param` values: standalone it masks
-  `Authorization: Bearer token="raw-secret"` to
-  `Authorization: Bearer ***"raw-secret"`. `LOG_RULES_DEFAULT` selects basic
-  `auth_headers` alongside the other default lanes, so the parameter value
-  remains visible under the default preset; compose `auth_headers_strict` or
-  `auth_headers_extended` when parameter-list credential framing is required.
+  `#auth-param` lists, but quoted values and malformed closer/quote-led tails
+  fail closed: `Authorization: Bearer token="raw-secret"` masks to
+  `Authorization: Bearer ***`, `Authorization: Bearer ),secret`,
+  `Authorization: Bearer ) "secret"`, and
+  `Authorization: Bearer }"secret` mask to `Authorization: Bearer ***`, and the
+  scheme-less `Authorization: ""secret` masks to `Authorization: ***`.
+  Ordinary single-token trailing prose (`Authorization: Bearer
+  super-secret-jwt db connection dropped` becomes
+  `Authorization: Bearer *** db connection dropped`) and genuine empty frames
+  (`Authorization: Bearer "" db prose`) stay intact. `LOG_RULES_DEFAULT`
+  selects basic `auth_headers` alongside the other default lanes; compose
+  `auth_headers_strict` or `auth_headers_extended` when full parameter-list
+  credential framing is required.
 
   Across the auth-header, API-key, cookie, and OAuth lanes, quote-aware frames
   scan backslash runs rather than consuming pairs. A plain unescaped outer
@@ -2177,9 +2187,10 @@ single detached transform — no binding-side loop, no caller-side loop. The cor
 call, and scrubbing that result again returns it unchanged. The round count
 is capped (32 whole chains); a value still changing at the cap fails closed
 to `"***"` rather than returning an unstable, partly redacted string.
-Callers never reapply the scrub. Cost stays linear in input size for a fixed
-round count: a clean input keeps the one-round zero-copy path, while a
-firing input can cost several complete chains.
+Callers never reapply the scrub. Cost is linear in input size for a fixed
+round count on non-memo paths (O(N log N) where the per-lane anchor-handoff
+memo populates its `BTreeMap`s): a clean input keeps the one-round zero-copy
+path, while a firing input can cost several complete chains.
 
 ```python
 tors.scrub_log_text(
@@ -4760,7 +4771,11 @@ class CompiledRedactor:
 ```
 
 A declarative redaction spec compiled once, scanned with input-linear
-automaton walks. This is the surface for the redaction *a consumer writes
+automaton walks; the O(N log N) log factor appears only on the builtin log
+rules' memoized multi-anchor and nested legacy empty-header chains, and on
+compiled strict-auth candidate-frame canonicalization and suppression in
+same-stage strict/companion compositions or allowlisted fused strict presets.
+This is the surface for the redaction *a consumer writes
 themselves*: an application-specific token format, a path allowlist, a
 structured field with a checksum, a metadata key path, where the built-in
 rule families (`scrub_log_text`, `scrub_secrets`, `scrub_pii`) do not cover the shape.
@@ -4772,7 +4787,12 @@ The engine is a **closed declarative vocabulary, not a pattern
 language**: seven rule kinds backed by linear-time `aho-corasick` + `memchr`
 walkers and a dedicated `memmem("://")` URL scanner, with no user regex, no
 callbacks, and no backtracking. Every compiled spec scans in linear time in
-the input, so an adversarial near-miss flood cannot make a rule quadratic.
+the input on its non-memo paths: O(N log N) appears only where the builtin log
+rules' anchor-handoff memo populates its `BTreeMap`s (multi-anchor and nested
+legacy empty-header chains) and where a compiled same-stage strict-auth
+composition or allowlisted fused strict preset canonicalizes and suppresses
+strict candidate frames, so an adversarial near-miss
+flood cannot make a rule quadratic.
 Nine closed pure-Rust validators replace predicate callbacks; a shape
 the vocabulary cannot express is a new rule kind with its own pinned
 contract, not a new syntax (see [Design and scope](design.md)). Why a
@@ -5136,9 +5156,11 @@ tors.CompiledRedactor([
 When a stage contains both a strict auth builtin (`log:auth_headers_strict` or
 `log:all`) and a builtin that selects basic or extended auth without owning
 strict (`log:auth_headers`, `log:auth_headers_extended`, or `log:default`),
-surviving strict candidates subsume overlapping companion candidates only after
-each rule's own allowlist and validator filters, so an exempt strict rule
-cannot hide an independent companion's match.
+a companion candidate is suppressed only after each rule's own allowlist and
+validator filters, and only when it lies in a strict-owned header frame with a
+surviving strict candidate or is completely covered by a surviving strict
+candidate; an uncovered companion prefix or suffix survives, so an exempt
+strict rule cannot hide an independent companion's match.
 
 **Kind `prefix`** — a marker set plus a charset-bounded tail:
 `prefixes` (non-empty), `min_tail` (>= 1, builder default 8),

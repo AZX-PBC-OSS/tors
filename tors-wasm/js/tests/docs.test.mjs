@@ -530,7 +530,7 @@ test("docs active-owner handoff, repr-escape, and deferral examples match runtim
   );
   assert.equal(
     scrubLogText('Authorization: Bearer token="raw-secret"', ["auth_headers"]),
-    'Authorization: Bearer ***"raw-secret"',
+    "Authorization: Bearer ***",
   );
   assert.equal(
     scrubLogText("Bearer access_token: secret123", ["bare_bearer"]),

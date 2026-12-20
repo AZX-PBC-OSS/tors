@@ -459,11 +459,11 @@ fn bench_scrub_log_text(c: &mut Criterion) {
         &dense,
         |b, text| b.iter(|| scrub_impl::scrub_log_text(black_box(text), black_box(RuleSet::ALL))),
     );
-    // The adversarial convergence corner: the quoted conninfo alternative
-    // masks the quoted span and leaves its tail, the next round's unquoted
-    // alternative consumes the tail, and only then does the userinfo rule
-    // fire — three value-changing rounds plus the confirming round, so this
-    // leg pays four whole chains per unit where the corpus above pays two.
+    // The adversarial convergence corner: the quoted conninfo value masks
+    // its glued tail, deleting the `/` that capped the userinfo password run,
+    // and the userinfo rule fires on the next round: two value-changing
+    // rounds plus the confirming round, so this leg pays three whole chains
+    // per unit where the corpus above pays two.
     // The dedicated leg exists so a round-count regression shows up as a
     // wall movement here rather than as a hidden multiplier everywhere.
     let adversarial = "x://u:p&pwd='a'/b&x@h\n".repeat(1024);

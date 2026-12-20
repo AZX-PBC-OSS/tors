@@ -541,7 +541,9 @@ def scrub_secrets_report(
 # quotes and the outer 1 mod 4 closer. Literal \uXXXX escapes are never decoded, a trailing escaped
 # backslash before safe logfmt keeps that field, and ambiguous unframed shell
 # text after \\" fails closed through end of line. Basic auth_headers keeps
-# its single-token grammar and does not parse #auth-param values.
+# its single-token grammar and does not parse #auth-param values, but quoted
+# values and malformed closer/quote-led tails fail closed while genuine empty
+# frames and ordinary trailing prose stay intact.
 # The opt-in
 # api_key_headers rule is its OWN pass, immediately after cookie_headers and
 # before oauth_tokens: it masks the six x-goog-api-key / x_goog_api_key /
@@ -591,9 +593,12 @@ def scrub_secrets_report(
 # log:auth_headers/log:auth_headers_extended keep the standalone
 # non-regression. Strict and API-key lanes never delegate legacy auth headers
 # and gate nested Authorization strictly on auth_headers_strict. Each lane scan
-# keeps one stack-allocated per-lane memo with interval subsumption slots for partial
-# owners, an exact last-candidate cache, and a cold-path failed-chain list that
-# allocates only for multi-hop failing chains, keeping scans strictly linear.
+# keeps one stack-allocated per-lane memo with two interval slots (one per
+# query-field context) restricted to
+# stateless unquoted OAuth spans, an exact last-candidate cache keyed by anchor
+# context, and cold-path BTreeMaps for multi-anchor chain verdicts and nested
+# legacy empty-header chains, keeping scans strictly linear or O(N log N) with
+# no heap allocation on ordinary single-anchor paths.
 # The bare_bearer and bare_bearer_strict reserved key guards stay
 # unconditional rather than active-owner gated, a documented deferred
 # boundary outside the active-owner anchor contract. In a colon-framed value
@@ -1296,7 +1301,11 @@ class CompiledRegex:
 
 class CompiledRedactor:
     """A declarative redaction spec compiled once: zero regex, input-linear
-    automaton walks, immutable and shareable across threads. The rules are
+    automaton walks (the ``O(N log N)`` log factor appears only on the builtin
+    log rules' memoized multi-anchor and nested legacy empty-header chains and
+    on compiled strict-auth candidate-frame canonicalization and suppression in
+    same-stage strict/companion compositions or allowlisted fused strict
+    presets), immutable and shareable across threads. The rules are
     the direct mapping schema (``Rule``/``Seg``/``Replace`` are typed
     builders for it), and every scan method releases the GIL.
 
@@ -1332,8 +1341,11 @@ class CompiledRedactor:
     (``log:auth_headers_strict`` or ``log:all`` paired with
     ``log:auth_headers``, ``log:auth_headers_extended``, or ``log:default`` in
     the same stage),
-    surviving strict candidates subsume overlapping companion candidates only
-    after each rule's own allowlist and validator filters. When staging rules across passes, place
+    a companion candidate is suppressed only after each rule's own allowlist
+    and validator filters, and only when it lies in a strict-owned header frame
+    with a surviving strict candidate or is completely covered by a surviving
+    strict candidate; an uncovered companion prefix or suffix survives. When staging
+    rules across passes, place
     credential rules (``log:bare_bearer``, ``log:bare_bearer_strict``,
     ``log:auth_headers``, ``log:auth_headers_extended``,
     ``log:auth_headers_strict``, ``log:api_key_headers``, and ``secret:*``

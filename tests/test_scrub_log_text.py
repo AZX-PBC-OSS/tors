@@ -2119,10 +2119,10 @@ class TestBareBearer:
             ),
             (
                 "Authorization: Bearer (Bearer ab1234)",
-                "Authorization: Bearer *** ab1234)",
+                "Authorization: Bearer ***)",
                 "Authorization: Bearer (Bearer ***)",
-                "Authorization: Bearer *** ***)",
-                "Authorization: Bearer *** ***)",
+                "Authorization: Bearer ***)",
+                "Authorization: Bearer ***)",
                 "ab1234",
             ),
             (
@@ -4893,7 +4893,7 @@ class TestAuthHeadersStrict:
                 AUTH_STRICT,
                 "Authorization: Bearer ***",
                 "Authorization: Bearer ***",
-                'Authorization: Bearer ***"Cookie: plainsecretvalue',
+                "Authorization: Bearer ***",
             ),
         ],
         ids=[
@@ -5727,7 +5727,7 @@ class TestAuthAnchorPreservation:
             ),
             (
                 "Bearer abc1éAuthorization: Bearer opaque_tok",
-                "Bearer abc1éAuthorization: Bearer ***",
+                "Bearer ***éAuthorization: Bearer ***",
                 "Authorization: Bearer ***",
                 ("opaque_tok",),
             ),
@@ -5930,10 +5930,10 @@ class TestAuthAnchorPreservation:
                 assert scrub_log_text(out, rules) == out
 
         nested_api = 'x-api-key: "Authorization: "Basic secret123'
-        assert scrub_log_text(nested_api, LOG_RULES_ALL) == 'x-api-key: "***"Basic ***'
+        assert scrub_log_text(nested_api, LOG_RULES_ALL) == "x-api-key: ***"
         assert (
             reference.reference_scrub_log_text(nested_api, LOG_RULES_ALL)
-            == 'x-api-key: "***"Basic ***'
+            == "x-api-key: ***"
         )
         assert (
             scrub_log_text(nested_api, [*AUTH, *AUTH_STRICT])
@@ -6280,6 +6280,7 @@ class TestApiKeyHeaders:
             # OWS-local semicolons, closers, quotes, and escapes.
             ("x-api-key: k1,;b", "x-api-key: ***"),
             ("x-api-key: k1,;", "x-api-key: ***;"),
+            ('x-goog-api-key: k1,k1; "k2","k2"', 'x-goog-api-key: ***,"k2"'),
             ("x-api-key: k1, ;next=1", "x-api-key: ***, ;next=1"),
             ("x-api-key: k1,)", "x-api-key: ***)"),
             ("x-api-key: k1, )", "x-api-key: ***, )"),
@@ -6906,6 +6907,89 @@ class TestOauthTokens:
     def test_backslash_escaped_values_mask_whole(self, text: str, expected: str) -> None:
         assert scrub_log_text(text, OAUTH) == expected, text
         assert reference_scrub_log_text(text, OAUTH) == expected, text
+
+    @pytest.mark.parametrize(
+        "following",
+        [
+            "Cookie: sid=SECRETMARK43",
+            "x-api-key: SECRETMARK43",
+            "Authorization: Bearer SECRETMARK43",
+        ],
+        ids=["cookie", "api-key", "authorization"],
+    )
+    def test_standalone_escaped_value_fails_closed_over_a_foreign_anchor(
+        self, following: str
+    ) -> None:
+        text = rf'access_token=\"SECRETMARK42\" {following}'
+
+        got = scrub_log_text(text, OAUTH)
+
+        assert got == r'access_token=\"***'
+        assert "SECRETMARK42" not in got
+        assert "SECRETMARK43" not in got
+        assert reference_scrub_log_text(text, OAUTH) == got
+        assert scrub_log_text(got, OAUTH) == got
+        redactor = CompiledRedactor([Rule.builtin("oauth", "log:oauth_tokens")])
+        assert redactor.scrub(text) == got
+        assert redactor.scrub(got) == got
+
+    @pytest.mark.parametrize(
+        ("following", "rules"),
+        [
+            ("Cookie: sid=SECRETMARK43", [*OAUTH, *API_KEY]),
+            ("x-api-key: SECRETMARK43", [*OAUTH, *COOKIE]),
+        ],
+        ids=["cookie-without-cookie-owner", "api-key-without-api-key-owner"],
+    )
+    def test_escaped_value_does_not_delegate_to_an_inactive_foreign_owner(
+        self, following: str, rules: list[str]
+    ) -> None:
+        text = rf'access_token=\"SECRETMARK42\" {following}'
+
+        got = scrub_log_text(text, rules)
+
+        assert got == r'access_token=\"***'
+        assert "SECRETMARK42" not in got
+        assert "SECRETMARK43" not in got
+        assert reference_scrub_log_text(text, rules) == got
+        assert scrub_log_text(got, rules) == got
+        redactor = CompiledRedactor(
+            [Rule.builtin(name, f"log:{name}") for name in rules]
+        )
+        assert redactor.scrub(text) == got
+        assert redactor.scrub(got) == got
+
+    @pytest.mark.parametrize(
+        "auth_rule",
+        ["auth_headers", "auth_headers_extended", "auth_headers_strict"],
+        ids=["basic", "extended", "strict"],
+    )
+    def test_escaped_value_delegates_to_each_active_auth_header_lane(
+        self, auth_rule: str
+    ) -> None:
+        text = r'access_token=\"SECRETMARK42\" Authorization: Bearer SECRETMARK43'
+        rules = [*OAUTH, auth_rule]
+        expected = r'access_token=\"***\" Authorization: Bearer ***'
+
+        got = scrub_log_text(text, rules)
+
+        assert got == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert scrub_log_text(got, rules) == got
+        redactor = CompiledRedactor(
+            [Rule.builtin(name, f"log:{name}") for name in rules]
+        )
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(expected) == expected
+        for oauth_stage, auth_stage in ((0, 1), (1, 0)):
+            staged = CompiledRedactor(
+                [
+                    Rule.builtin("oauth", "log:oauth_tokens", stage=oauth_stage),
+                    Rule.builtin("auth", f"log:{auth_rule}", stage=auth_stage),
+                ]
+            )
+            assert staged.scrub(text) == expected
+            assert staged.scrub(expected) == expected
 
     def test_default_chain_uses_the_new_names_and_escape_scanner(self) -> None:
         text = (
@@ -8861,11 +8945,12 @@ class TestHypothesisInvariants:
         assert scrub_log_text(once) == once
         assert once == reference_scrub_log_text(text)
 
-    def test_a_three_value_changing_round_corner_converges_in_one_call(self) -> None:
-        # The quoted conninfo alternative leaves a tail the unquoted
-        # alternative consumes, and only then does the userinfo rule fire:
-        # three value-changing rounds before the fixed point. Pinned so a
-        # future two-round "optimization" cannot ship a partial redaction.
+    def test_a_two_value_changing_round_corner_converges_in_one_call(self) -> None:
+        # The quoted conninfo value masks its glued tail, deleting the `/`
+        # that capped the userinfo password run; the userinfo rule then fires
+        # on the next round. Two value-changing rounds before the fixed point,
+        # pinned so a future one-round "optimization" cannot ship a partial
+        # redaction.
         text = "x://u:p&pwd='a'/b&x@h"
         once = scrub_log_text(text)
         assert once == "x://u:***@h"
@@ -8873,9 +8958,8 @@ class TestHypothesisInvariants:
         assert once == reference_scrub_log_text(text)
 
     def test_a_single_rule_other_than_userinfo_still_converges_in_one_call(self) -> None:
-        # No blanket single-rule fast path: the conninfo quoted alternative
-        # masks the quoted span and leaves its tail, which a later round's
-        # unquoted alternative consumes.
+        # No blanket single-rule fast path: conninfo masks its glued quote
+        # suffix in one round, but the lane stays on the bounded loop.
         text = "?pwd='a b'c&x=1"
         assert scrub_log_text(text, URI_QUERY) == "?pwd=***&x=1"
         assert scrub_log_text(text, URI_QUERY) == reference_scrub_log_text(
@@ -8906,7 +8990,7 @@ class TestHypothesisInvariants:
     def test_the_oracle_fails_closed_when_its_round_budget_is_exhausted(
         self, monkeypatch
     ) -> None:
-        # The three-changing-round corner above still needs another round
+        # The two-changing-round corner above still needs another round
         # after a two-round budget, so the oracle must not return its partial
         # value or silently iterate beyond the cap.
         monkeypatch.setattr(reference, "MAX_SCRUB_ROUNDS", 2)
