@@ -870,7 +870,16 @@ impl Redactor {
     /// spans and every lane's surviving candidates. Resolved spans follow the
     /// same fail-closed overlap rules as [`Self::find_spans_json`] across every
     /// stage and round, including fail-closed obligations projected from an
-    /// earlier stage's raw lane when its anchor was consumed. With
+    /// earlier stage's raw lane when its anchor was consumed. Folded provenance
+    /// adds one exception to those rules: a fold-only candidate never forms a
+    /// same-value alternative with a raw-lane or projected obligation, so mixed
+    /// clusters fall back to the fail-closed union; a projected raw-shadow
+    /// obligation keeps its authority when it outranks a competing candidate
+    /// and a candidate that displaces it must cover the obligation's capture,
+    /// while an equal-priority fold-widened alternative may replace the raw
+    /// winner only when its capture covers the losing capture. The exact
+    /// same-span full-match override applies only within one lane and never
+    /// against a projected obligation. With
     /// `resolve_overlaps == false` the scan is input-only and does not add
     /// those projected obligations, so it is not necessarily a superset of the
     /// resolved report. A limit overflow always refuses, whatever the compiled

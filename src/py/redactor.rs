@@ -978,17 +978,28 @@ impl CompiledRedactor {
     /// `find_spans_folded(text, *, mode="nfkc_invisible", fold_fullstop=None,
     /// max_chars=None, resolve_overlaps=True)`: the spans `scrub_folded`
     /// replaces, as `find_spans`-shaped dicts in argument character indices.
-    /// With `resolve_overlaps=False` every lane's surviving candidates are
-    /// reported instead of the resolved spans. Resolved spans follow the same
-    /// fail-closed overlap rules as `find_spans`: same-value `context`
-    /// alternatives (`redact_target="value"` with non-empty values sharing a
-    /// value start) and exact-value capture-targeting `kv` alternatives
-    /// (shared non-empty capture and closing boundary) keep the ranked
-    /// winner's own geometry, any incompatible candidate in the cluster
+    /// With `resolve_overlaps=True` (the default), overlap resolution is per
+    /// stage across the staged splice and includes fail-closed obligations
+    /// projected from earlier stages and rounds. With `resolve_overlaps=False`
+    /// every lane's surviving candidates are reported from an input-only,
+    /// no-splice scan that omits those projected obligations. Resolved spans
+    /// follow the same fail-closed overlap rules as `find_spans`: same-value
+    /// `context` alternatives (`redact_target="value"` with non-empty values
+    /// sharing a value start) and exact-value capture-targeting `kv`
+    /// alternatives (shared non-empty capture and closing boundary) keep the
+    /// ranked winner's own geometry, any incompatible candidate in the cluster
     /// reverts it to the whole union, and a frame-preserving winner in a
     /// non-alternative cluster falls back to the whole union when expanded or
     /// when a non-empty loser window lies outside its capture (except an exact
-    /// same-span full-match override against a non-empty capture).
+    /// same-span full-match override against a non-empty capture, which applies
+    /// only within one lane and never to a projected obligation). A fold-only
+    /// candidate never forms a same-value alternative with a raw-lane or
+    /// projected obligation, so mixed clusters fall back to the fail-closed
+    /// union; a projected raw-shadow obligation keeps its authority when it
+    /// outranks a competing candidate and a candidate that displaces it must
+    /// cover the obligation's capture, while an equal-priority fold-widened
+    /// alternative may replace the raw winner only when its capture covers the
+    /// losing capture.
     #[pyo3(signature = (text, *, mode = "nfkc_invisible", fold_fullstop = None, max_chars = None, resolve_overlaps = true))]
     fn find_spans_folded(
         &self,

@@ -2801,6 +2801,18 @@ const RULE_PARITY_MATRIX = JSON.parse(
   ),
 );
 
+function ruleParityCase(name) {
+  const entry = RULE_PARITY_MATRIX.cases.find((candidate) => candidate.name === name);
+  if (!entry) {
+    throw new Error(`unknown parity case ${name}`);
+  }
+  return entry;
+}
+
+function ruleParityRules(name) {
+  return ruleParityCase(name).rules;
+}
+
 /** The portable spec key to this package's option spelling. */
 const PARITY_OPTION_FIELDS = {
   max_rounds: "maxRounds",
@@ -5082,316 +5094,8 @@ function assertFoldedMasks(redactor, text, mode, expected, secrets) {
   return out;
 }
 
-test("multi-stage folded redaction masks later stage secrets in every dropping mode", () => {
-  const case1 = [
-    Rule.builtin("oauth", "log:oauth_tokens", { stage: 0 }),
-    Rule.kv("password_kv", ["password"], {
-      anchors: ["header", "conninfo"],
-      allowSpaces: true,
-      stage: 1,
-    }),
-  ];
-  withHandle(CompiledRedactor.fromRules(case1), (redactor) => {
-    const caseText = "access_token: tok123\npassword: pwd123";
-    for (const text of [
-      caseText,
-      "access_token: tok123\r\npassword: pwd123",
-      "access_token: tok123\tpassword: pwd123",
-      "access_token: tok123\npassword = pwd123",
-    ]) {
-      for (const mode of [undefined, "nfkc_renderless", "renderless", "ascii_printable"]) {
-        assertFoldedMasks(redactor, text, mode, "access_token: ***", ["tok123", "pwd123"]);
-      }
-      assert.equal(
-        redactor.scrubFolded(text, "nfkc_default_ignorable"),
-        redactor.scrub(text),
-        `${JSON.stringify(text)} preserving mode`,
-      );
-    }
-    for (const mode of [
-      "nfkc_invisible",
-      "nfkc_default_ignorable",
-      "nfkc_renderless",
-      "renderless",
-      "default_ignorable",
-      "minimal",
-      "ascii_printable",
-    ]) {
-      const out = redactor.scrubFolded(caseText, mode);
-      assert.equal(out.includes("tok123") || out.includes("pwd123"), false, mode);
-      assert.equal(redactor.scrubFolded(out, mode), out, `${mode} fixed point`);
-    }
-    assert.deepEqual(redactor.findSpansFolded(caseText), [
-      { rule: "oauth", label: "oauth", start: 14, end: 30 },
-      { rule: "password_kv", label: "password_kv", start: 14, end: 37 },
-    ]);
-    assert.deepEqual(redactor.findSpansFolded(caseText, { resolveOverlaps: false }), [
-      { rule: "oauth", label: "oauth", start: 14, end: 30 },
-      { rule: "oauth", label: "oauth", start: 14, end: 20 },
-      { rule: "password_kv", label: "password_kv", start: 21, end: 37 },
-    ]);
-    assert.deepEqual(redactor.matchedLabelsFolded(caseText), ["oauth", "password_kv"]);
-  });
-
-  for (const preset of ["log:auth_headers", "log:auth_headers_extended", "log:auth_headers_strict"]) {
-    const authRules = [
-      Rule.builtin("auth", preset, { stage: 0 }),
-      Rule.kv("password_kv", ["password"], {
-        anchors: ["header", "conninfo"],
-        allowSpaces: true,
-        stage: 1,
-      }),
-    ];
-    withHandle(CompiledRedactor.fromRules(authRules), (redactor) => {
-      for (const text of [
-        "Authorization: Bearer tok123\npassword: pwd123",
-        "Authorization: Bearer tok123\npassword: key=pwd123",
-      ]) {
-        for (const mode of [undefined, "nfkc_renderless"]) {
-          assertFoldedMasks(redactor, text, mode, "Authorization: Bearer ***", ["pwd123"]);
-        }
-      }
-    });
-  }
-
-  const kvRules = [
-    Rule.kv("token_kv", ["token"], {
-      anchors: ["query", "conninfo"],
-      allowSpaces: true,
-      stage: 0,
-    }),
-    Rule.kv("password_kv", ["password"], {
-      anchors: ["query", "conninfo"],
-      allowSpaces: true,
-      stage: 1,
-    }),
-  ];
-  withHandle(CompiledRedactor.fromRules(kvRules), (redactor) => {
-    for (const text of ["token: tok123\npassword: pwd123", "token: tok123\npassword = pwd123"]) {
-      for (const mode of [undefined, "renderless"]) {
-        assertFoldedMasks(redactor, text, mode, "token: ***", ["tok123", "pwd123"]);
-      }
-    }
-  });
-
-  withHandle(
-    CompiledRedactor.fromRules([
-      Rule.kv("token_kv", ["token"], {
-        anchors: ["query", "conninfo"],
-        allowSpaces: true,
-        stage: 0,
-      }),
-      Rule.context("secret_ctx", ["secret"], [Seg.run("token", { min: 1 })], { stage: 1 }),
-    ]),
-    (redactor) => {
-      for (const mode of [undefined, "renderless"]) {
-        assertFoldedMasks(redactor, "token: tok123\nsecret val999", mode, "token: ***", ["val999"]);
-      }
-    },
-  );
-
-  withHandle(
-    CompiledRedactor.fromRules([
-      Rule.prefix("tok", ["tok-"], { minTail: 3, maxTail: 6, stage: 0 }),
-      Rule.prefix("sk", ["sk-"], { minTail: 8, stage: 1 }),
-    ]),
-    (redactor) => {
-      assertFoldedMasks(redactor, "tok-123\nsk-secret9999", undefined, "***", ["secret9999"]);
-    },
-  );
-
-  withHandle(
-    CompiledRedactor.fromRules([
-      Rule.builtin("uri", "log:uri_userinfo_full", { stage: 0 }),
-      Rule.builtin("email", "pii:contact_email", { stage: 1 }),
-    ]),
-    (redactor) => {
-      assertFoldedMasks(
-        redactor,
-        "url=https://example.test\nemail=ada@example.test",
-        undefined,
-        "url=https://***",
-        ["@example.test"],
-      );
-    },
-  );
-});
-
-test("multi-stage boundary handoffs, fold-only matches, and overlaps preserve frames", () => {
-  withHandle(
-    CompiledRedactor.fromRules([
-      Rule.prefix("tok", ["tok-"], { minTail: 3, maxTail: 3, maximal: false, stage: 0 }),
-      Rule.kv("password_kv", ["password"], {
-        anchors: ["header"],
-        allowSpaces: true,
-        stage: 1,
-      }),
-    ]),
-    (redactor) => {
-      const text = "tok-123\npassword: pwd123";
-      assertFoldedMasks(redactor, text, undefined, "***password: ***", ["pwd123"]);
-      assert.deepEqual(redactor.findSpansFolded(text), [
-        { rule: "tok", label: "tok", start: 0, end: 8 },
-        { rule: "password_kv", label: "password_kv", start: 8, end: 24 },
-      ]);
-    },
-  );
-
-  withHandle(
-    CompiledRedactor.fromRules([
-      Rule.kv("token_kv", ["token"], {
-        anchors: ["query", "conninfo"],
-        allowSpaces: true,
-        stage: 0,
-      }),
-      Rule.kv("password_kv", ["password"], {
-        anchors: ["query", "conninfo"],
-        allowSpaces: true,
-        stage: 1,
-      }),
-    ]),
-    (redactor) => {
-      assertFoldedMasks(
-        redactor,
-        "token: t\u200bok123\npassword: pwd123",
-        undefined,
-        "token: ***",
-        ["pwd123"],
-      );
-    },
-  );
-
-  withHandle(
-    CompiledRedactor.fromRules([
-      Rule.prefix("tok", ["tok-"], { minTail: 3, stage: 0 }),
-      Rule.kv("password_kv", ["password"], {
-        anchors: ["header", "conninfo"],
-        allowSpaces: true,
-        stage: 1,
-      }),
-    ]),
-    (redactor) => {
-      assertFoldedMasks(
-        redactor,
-        "tok-\u200b123\npassword: pwd123",
-        undefined,
-        "***",
-        ["pwd123"],
-      );
-    },
-  );
-
-  withHandle(
-    CompiledRedactor.fromRules([
-      Rule.literals("bad", ["foo_pass"], {
-        leftBoundary: "none",
-        rightBoundary: "none",
-        stage: 0,
-      }),
-      Rule.kv("pw", ["password"], {
-        keyMatch: "segment",
-        anchors: [],
-        allowSpaces: true,
-        stage: 1,
-      }),
-    ]),
-    (redactor) => {
-      const text = "f\u200boo_password: pwd123";
-      for (const mode of ["minimal", "nfkc_default_ignorable", "nfkc_renderless"]) {
-        assertFoldedMasks(redactor, text, mode, "***", ["pwd123"]);
-        const resolved = redactor.findSpansFolded(text, { mode });
-        assert.ok(
-          resolved.some((span) => span.rule === "pw" && span.start === 0 && span.end === 21),
-          `${mode}: ${JSON.stringify(resolved)}`,
-        );
-      }
-    },
-  );
-});
-
-test("replacement-created anchors mask the later secret across stages and rounds", () => {
-  const rules = (stage) => [
-    Rule.prefix("wide", ["sk-"], { minTail: 4, replace: "***", stage: 0 }),
-    Rule.prefix("plant", ["sk-"], { minTail: 1, replace: "password:", stage: 0 }),
-    Rule.kv("password_kv", ["password"], {
-      anchors: ["header", "conninfo"],
-      allowSpaces: true,
-      stage,
-    }),
-  ];
-  const text = "sk-a\tpwd:secret";
-  withHandle(CompiledRedactor.fromRules(rules(1)), (redactor) => {
-    for (const mode of [undefined, "nfkc_renderless"]) {
-      assertFoldedMasks(redactor, text, mode, "***", ["secret"]);
-      const options = mode === undefined ? {} : { mode };
-      const resolved = redactor.findSpansFolded(text, options);
-      assert.ok(
-        resolved.some((span) => span.rule === "password_kv"),
-        `${String(mode)}: ${JSON.stringify(resolved)}`,
-      );
-      const unresolved = redactor.findSpansFolded(text, {
-        ...options,
-        resolveOverlaps: false,
-      });
-      assert.equal(
-        unresolved.some((span) => span.rule === "password_kv"),
-        false,
-        `${String(mode)}: ${JSON.stringify(unresolved)}`,
-      );
-    }
-  });
-  withHandle(CompiledRedactor.fromRules(rules(0), { maxRounds: 2 }), (redactor) => {
-    for (const mode of [undefined, "nfkc_renderless"]) {
-      assertFoldedMasks(redactor, text, mode, "***", ["secret"]);
-    }
-  });
-});
-
-test("multi-stage folded drop chains mask every stage and remain fixed points", () => {
-  const prefixes = [
-    ["aa", "aa-"],
-    ["bb", "bb-"],
-    ["cc", "cc-"],
-    ["dd", "dd-"],
-  ];
-  for (const [text, stageCount, secrets] of [
-    ["aa-111\nbb-222\ncc-333", 3, ["111", "222", "333"]],
-    ["aa-111\nbb-222\ncc-333\ndd-444", 4, ["111", "222", "333", "444"]],
-  ]) {
-    const rules = prefixes.slice(0, stageCount).map(([name, prefix], stage) =>
-      Rule.prefix(name, [prefix], {
-        minTail: 3,
-        maxTail: 6,
-        replace: Replace.drop(),
-        stage,
-      }),
-    );
-    withHandle(CompiledRedactor.fromRules(rules), (redactor) => {
-      for (const mode of [undefined, "renderless", "nfkc_renderless"]) {
-        assertFoldedMasks(redactor, text, mode, "", secrets);
-        const options = mode === undefined ? {} : { mode };
-        const resolved = redactor.findSpansFolded(text, options);
-        assert.deepEqual(
-          new Set(resolved.map((span) => span.rule)),
-          new Set(prefixes.slice(0, stageCount).map(([name]) => name)),
-        );
-        for (const span of resolved) {
-          assert.ok(span.start >= 0 && span.start < span.end && span.end <= text.length);
-        }
-      }
-    });
-  }
-});
-
 test("multi-stage folded spans track UTF-16 offsets around astral characters and lone surrogates", () => {
-  const case1 = [
-    Rule.builtin("oauth", "log:oauth_tokens", { stage: 0 }),
-    Rule.kv("password_kv", ["password"], {
-      anchors: ["header", "conninfo"],
-      allowSpaces: true,
-      stage: 1,
-    }),
-  ];
+  const case1 = ruleParityRules("folded-monotonic-multistage-oauth-then-kv");
   withHandle(CompiledRedactor.fromRules(case1), (redactor) => {
     const astral = "\u{1F510}access_token: tok123\npassword: pwd123";
     assertFoldedMasks(redactor, astral, undefined, "\u{1F510}access_token: ***", [
@@ -5434,18 +5138,7 @@ test("multi-stage folded spans track UTF-16 offsets around astral characters and
   });
 
   withHandle(
-    CompiledRedactor.fromRules([
-      Rule.kv("token_kv", ["token"], {
-        anchors: ["query", "conninfo"],
-        allowSpaces: true,
-        stage: 0,
-      }),
-      Rule.kv("password_kv", ["password"], {
-        anchors: ["query", "conninfo"],
-        allowSpaces: true,
-        stage: 1,
-      }),
-    ]),
+    CompiledRedactor.fromRules(ruleParityRules("folded-monotonic-multistage-kv-then-kv")),
     (redactor) => {
       const split = "token: t\ud800ok123\npassword: pwd123";
       for (const mode of [undefined, "renderless"]) {
@@ -5459,106 +5152,37 @@ test("multi-stage folded spans track UTF-16 offsets around astral characters and
   );
 });
 
-test("multi-stage folded negative controls keep exemptions and budgets honest", () => {
-  withHandle(
-    CompiledRedactor.fromRules([
-      Rule.prefix("sk", ["sk-"], { minTail: 4, stage: 0 }),
-      Rule.literals("sub", ["abc"], { leftBoundary: "none", rightBoundary: "none", stage: 1 }),
-    ]),
-    (redactor) => {
-      assertFoldedMasks(redactor, "sk-1234\tabc5678", "renderless", "***", ["5678"]);
-    },
-  );
-
-  const kvRules = [
-    Rule.kv("token_kv", ["token"], {
-      anchors: ["query", "conninfo"],
-      allowSpaces: true,
-      stage: 0,
-    }),
-    Rule.kv("password_kv", ["password"], {
-      anchors: ["query", "conninfo"],
-      allowSpaces: true,
-      stage: 1,
-    }),
-  ];
-  withHandle(CompiledRedactor.fromRules(kvRules), (redactor) => {
-    assertFoldedMasks(
-      redactor,
-      "token: tok\t123\npassword: pwd123",
-      "nfkc_renderless",
-      "token: ***",
-      ["123", "pwd123"],
-    );
-  });
-
-  const oauth = Rule.builtin("oauth", "log:oauth_tokens", { stage: 0 });
-  withHandle(
-    CompiledRedactor.fromRules([
-      oauth,
-      Rule.kv("allowed_kv", ["password"], {
-        anchors: ["header", "conninfo"],
-        allowSpaces: true,
-        allowExact: ["pwd123"],
-        stage: 1,
-      }),
-    ]),
-    (redactor) => {
-      const text = "access_token: tok123\npassword: pwd123";
-      assertFoldedMasks(redactor, text, undefined, "access_token: *** pwd123", ["tok123"]);
-      assert.equal(redactor.scrub(text), "access_token: ***\npassword: pwd123");
-    },
-  );
-  withHandle(
-    CompiledRedactor.fromRules([
-      oauth,
-      Rule.kv("validated_kv", ["password"], {
-        anchors: ["header", "conninfo"],
-        allowSpaces: true,
-        validator: "has_digit",
-        stage: 1,
-      }),
-    ]),
-    (redactor) => {
-      assertFoldedMasks(
-        redactor,
-        "access_token: tok123\npassword: pwdabc",
-        undefined,
-        "access_token: *** pwdabc",
-        ["tok123"],
-      );
-    },
-  );
-
-  withHandle(CompiledRedactor.fromRules(kvRules, { maxSpans: 1 }), (redactor) => {
+test("multi-stage folded budget does not charge raw shadow spans", () => {
+  const rules = ruleParityRules("folded-monotonic-multistage-kv-then-kv");
+  withHandle(CompiledRedactor.fromRules(rules, { maxSpans: 1 }), (redactor) => {
     const text = "token: tok123\npassword=pwd123";
     const out = assertFoldedMasks(redactor, text, "nfkc_renderless", "token: ***", ["pwd123"]);
     assert.equal(redactor.scrubFolded(out, "nfkc_renderless"), out);
   });
+});
 
-  const case1 = [
-    Rule.builtin("oauth", "log:oauth_tokens", { stage: 0 }),
-    Rule.kv("password_kv", ["password"], {
-      anchors: ["header", "conninfo"],
-      allowSpaces: true,
-      stage: 1,
-    }),
-  ];
-  const caseText = "access_token: tok123\npassword: pwd123";
-  withHandle(CompiledRedactor.fromRules(case1, { maxSpans: 1 }), (redactor) => {
-    refused("span_limit_exceeded", () => redactor.scrubFolded(caseText));
-    refused("span_limit_exceeded", () => redactor.findSpansFolded(caseText));
+test("multi-stage folded unresolved spans keep projected obligation geometry", () => {
+  const oauth = ruleParityCase("folded-monotonic-multistage-oauth-then-kv");
+  withHandle(CompiledRedactor.fromRules(oauth.rules), (redactor) => {
+    assert.deepEqual(
+      redactor.findSpansFolded(oauth.text, {
+        mode: oauth.fold_mode,
+        resolveOverlaps: false,
+      }),
+      [
+        { rule: "oauth", label: "oauth", start: 14, end: 30 },
+        { rule: "oauth", label: "oauth", start: 14, end: 20 },
+        { rule: "password_kv", label: "password_kv", start: 21, end: 37 },
+      ],
+    );
   });
-  withHandle(
-    CompiledRedactor.fromRules(case1, {
-      maxSpans: 1,
-      onLimitExceeded: "redact",
-      overflowReplacement: "[overflow]",
-    }),
-    (redactor) => {
-      assert.equal(redactor.scrubFolded(caseText), "[overflow]");
-      assert.equal(redactor.containsFolded(caseText), true);
-      refused("span_limit_exceeded", () => redactor.findSpansFolded(caseText));
-    },
-  );
+
+  const anchor = ruleParityCase("folded-monotonic-replacement-created-anchor-multistage");
+  withHandle(CompiledRedactor.fromRules(anchor.rules), (redactor) => {
+    const unresolved = redactor.findSpansFolded(anchor.text, {
+      mode: anchor.fold_mode,
+      resolveOverlaps: false,
+    });
+    assert.equal(unresolved.some((span) => span.rule === "password_kv"), false);
+  });
 });

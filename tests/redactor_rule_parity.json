@@ -2685,6 +2685,24 @@
       ]
     },
     {
+      "name": "folded-byte-identical-replacement-preserves-later-raw-coverage",
+      "rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "literals", "name": "identity", "literals": ["pwd123"], "left_boundary": "none", "right_boundary": "none", "replace": "pwd123", "stage": 1},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 2}
+      ],
+      "text": "access_token: tok123\npassword: pwd123",
+      "fold_mode": "ascii_printable",
+      "scrub": "access_token: ***\npassword: ***",
+      "scrub_folded": "access_token: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 14, "end": 30, "rule": "oauth", "label": "oauth"},
+        {"start": 14, "end": 37, "rule": "password_kv", "label": "password_kv"},
+        {"start": 31, "end": 37, "rule": "identity", "label": "identity"}
+      ]
+    },
+    {
       "name": "folded-monotonic-multistage-kv-then-kv",
       "rules": [
         {"kind": "kv", "name": "token_kv", "keys": ["token"], "allow_spaces": true, "stage": 0},
@@ -2827,6 +2845,492 @@
       "spans_folded": [
         {"start": 0, "end": 8, "rule": "wide", "label": "wide"},
         {"start": 0, "end": 15, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-same-stage-raw-alternative-ranking-preserves-value-coverage",
+      "rules": [
+        {"kind": "context", "name": "long", "phrases": ["x\u200bkey"], "value_segments": [{"kind": "run", "charset": "alpha", "min": 1}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value", "stage": 0},
+        {"kind": "context", "name": "short", "phrases": ["key"], "value_segments": [{"kind": "run", "charset": "alpha", "min": 1, "max": 1, "maximal": true}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value", "stage": 0}
+      ],
+      "text": "x\u200bkey:abcdef\u200b",
+      "fold_mode": "ascii_printable",
+      "scrub": "x\u200bkey:***\u200b",
+      "scrub_folded": "x\u200bkey:***\u200b",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 12, "rule": "long", "label": "long"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-multistage-auth-headers-then-kv",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "Authorization: Bearer tok123\npassword: pwd123",
+      "fold_mode": "ascii_printable",
+      "scrub": "Authorization: Bearer ***\npassword: ***",
+      "scrub_folded": "Authorization: Bearer ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 22, "end": 38, "rule": "auth", "label": "auth"},
+        {"start": 22, "end": 45, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-multistage-auth-headers-strict-then-kv",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "Authorization: Bearer tok123\npassword: pwd123",
+      "fold_mode": "ascii_printable",
+      "scrub": "Authorization: Bearer ***\npassword: ***",
+      "scrub_folded": "Authorization: Bearer ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 22, "end": 38, "rule": "auth", "label": "auth"},
+        {"start": 22, "end": 45, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-multistage-kv-then-context",
+      "rules": [
+        {"kind": "kv", "name": "token_kv", "keys": ["token"], "allow_spaces": true, "stage": 0},
+        {"kind": "context", "name": "secret_ctx", "phrases": ["secret"], "value_segments": [{"kind": "run", "charset": "token", "min": 1}], "sep_chars": " \t:#-.", "max_sep_bytes": 8, "case_insensitive": true, "left_boundary": "word", "right_boundary": "word", "redact_target": "value", "stage": 1}
+      ],
+      "text": "token: tok123\nsecret val999",
+      "fold_mode": "ascii_printable",
+      "scrub": "token: ***\nsecret ***",
+      "scrub_folded": "token: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 20, "rule": "token_kv", "label": "token_kv"},
+        {"start": 0, "end": 27, "rule": "secret_ctx", "label": "secret_ctx"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-fold-only-earlier-match",
+      "rules": [
+        {"kind": "kv", "name": "token_kv", "keys": ["token"], "anchors": ["query", "conninfo"], "allow_spaces": true, "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["query", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "token: t\u200bok123\npassword: pwd123",
+      "fold_mode": "ascii_printable",
+      "scrub": "token: ***\npassword: ***",
+      "scrub_folded": "token: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 24, "rule": "token_kv", "label": "token_kv"},
+        {"start": 0, "end": 31, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-evasion-controls-stay-fail-closed",
+      "rules": [
+        {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4, "stage": 0},
+        {"kind": "literals", "name": "sub", "literals": ["abc"], "left_boundary": "none", "right_boundary": "none", "stage": 1}
+      ],
+      "text": "sk-1234\tabc5678",
+      "fold_mode": "renderless",
+      "scrub": "***\t***5678",
+      "scrub_folded": "***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 15, "rule": "sk", "label": "sk"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-prefix-chain-stays-fail-closed",
+      "rules": [
+        {"kind": "prefix", "name": "tok", "prefixes": ["tok-"], "min_tail": 3, "stage": 0},
+        {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 8, "stage": 1}
+      ],
+      "text": "tok-123\nsk-secret9999",
+      "fold_mode": "ascii_printable",
+      "scrub": "***\n***",
+      "scrub_folded": "***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 21, "rule": "tok", "label": "tok"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-uri-then-email-stays-fail-closed",
+      "rules": [
+        {"kind": "builtin", "name": "uri", "builtin": "log:uri_userinfo_full", "stage": 0},
+        {"kind": "builtin", "name": "email", "builtin": "pii:contact_email", "stage": 1}
+      ],
+      "text": "url=https://example.test\nemail=ada@example.test",
+      "fold_mode": "ascii_printable",
+      "scrub": "url=https://example.test\nemail=***",
+      "scrub_folded": "url=https://***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 12, "end": 34, "rule": "uri", "label": "uri"},
+        {"start": 12, "end": 47, "rule": "email", "label": "email"}
+      ]
+    },
+    {
+      "name": "folded-projection-blocks-fold-only-same-value-narrowing",
+      "rules": [
+        {"kind": "literals", "name": "reveal", "literals": ["foldme"], "stage": 0},
+        {"kind": "context", "name": "short", "priority": 10, "phrases": ["key"], "value_segments": [{"kind": "run", "charset": "alpha", "min": 1, "max": 1, "maximal": true}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value", "stage": 1},
+        {"kind": "context", "name": "long", "phrases": ["k\u200bey"], "value_segments": [{"kind": "run", "charset": "token", "min": 1}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value", "stage": 1}
+      ],
+      "text": "fold\u200bme k\u200bey:abcdef",
+      "fold_mode": "ascii_printable",
+      "scrub": "fold\u200bme k\u200bey:***",
+      "scrub_folded": "*** ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 7, "rule": "reveal", "label": "reveal"},
+        {"start": 8, "end": 19, "rule": "short", "label": "short"}
+      ]
+    },
+    {
+      "name": "folded-projection-blocks-fold-only-same-span-capture-override",
+      "rules": [
+        {"kind": "literals", "name": "reveal", "literals": ["foldme"], "stage": 0},
+        {"kind": "context", "name": "full", "phrases": ["s\u200becret"], "value_segments": [{"kind": "run", "charset": "token", "min": 1}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "full", "stage": 1},
+        {"kind": "context", "name": "value", "priority": 10, "phrases": ["secret"], "value_segments": [{"kind": "run", "charset": "token", "min": 1}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value", "stage": 1}
+      ],
+      "text": "fold\u200bme s\u200becret:value",
+      "fold_mode": "ascii_printable",
+      "scrub": "fold\u200bme ***",
+      "scrub_folded": "*** ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 7, "rule": "reveal", "label": "reveal"},
+        {"start": 8, "end": 21, "rule": "value", "label": "value"}
+      ]
+    },
+    {
+      "name": "folded-projection-preserves-raw-same-value-alternatives",
+      "rules": [
+        {"kind": "literals", "name": "reveal", "literals": ["foldme"], "stage": 0},
+        {"kind": "context", "name": "short", "priority": 10, "phrases": ["key"], "value_segments": [{"kind": "run", "charset": "alpha", "min": 1, "max": 1, "maximal": true}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value", "stage": 1},
+        {"kind": "context", "name": "long", "phrases": ["key"], "value_segments": [{"kind": "run", "charset": "alpha", "min": 1}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value", "stage": 1}
+      ],
+      "text": "fold\u200bme key:abcdef",
+      "fold_mode": "ascii_printable",
+      "scrub": "fold\u200bme key:***bcdef",
+      "scrub_folded": "*** key:***bcdef",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 7, "rule": "reveal", "label": "reveal"},
+        {"start": 8, "end": 13, "rule": "short", "label": "short"}
+      ]
+    },
+    {
+      "name": "folded-multistage-allowlist-filter-preserves-clear-value",
+      "rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "allow_exact": ["pwd123"], "stage": 1}
+      ],
+      "text": "access_token: tok123\npassword: pwd123",
+      "fold_mode": "ascii_printable",
+      "scrub": "access_token: ***\npassword: pwd123",
+      "scrub_folded": "access_token: *** pwd123",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 14, "end": 30, "rule": "oauth", "label": "oauth"}
+      ]
+    },
+    {
+      "name": "folded-multistage-validator-filter-preserves-clear-value",
+      "rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "validator": "has_digit", "stage": 1}
+      ],
+      "text": "access_token: tok123\npassword: pwdabc",
+      "fold_mode": "ascii_printable",
+      "scrub": "access_token: ***\npassword: pwdabc",
+      "scrub_folded": "access_token: *** pwdabc",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 14, "end": 30, "rule": "oauth", "label": "oauth"}
+      ]
+    },
+    {
+      "name": "folded-multistage-span-limit-throws",
+      "max_spans": 1,
+      "rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "access_token: tok123\npassword: pwd123",
+      "fold_mode": "ascii_printable",
+      "runtime_error": "span_limit_exceeded"
+    },
+    {
+      "name": "folded-multistage-span-limit-redacts",
+      "max_spans": 1,
+      "on_limit_exceeded": "redact",
+      "overflow_replacement": "[overflow]",
+      "rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "access_token: tok123\npassword: pwd123",
+      "fold_mode": "ascii_printable",
+      "scrub": "[overflow]",
+      "scrub_folded": "[overflow]",
+      "report_error": "span_limit_exceeded"
+    },
+    {
+      "name": "folded-monotonic-multistage-oauth-then-kv-renderless",
+      "rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "access_token: tok123\npassword: pwd123",
+      "fold_mode": "renderless",
+      "scrub": "access_token: ***\npassword: ***",
+      "scrub_folded": "access_token: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 14, "end": 30, "rule": "oauth", "label": "oauth"},
+        {"start": 14, "end": 37, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-multistage-oauth-then-kv-nfkc-renderless",
+      "rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "access_token: tok123\npassword: pwd123",
+      "fold_mode": "nfkc_renderless",
+      "scrub": "access_token: ***\npassword: ***",
+      "scrub_folded": "access_token: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 14, "end": 30, "rule": "oauth", "label": "oauth"},
+        {"start": 14, "end": 37, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-multistage-oauth-then-kv-preserving",
+      "rules": [
+        {"kind": "builtin", "name": "oauth", "builtin": "log:oauth_tokens", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "access_token: tok123\npassword: pwd123",
+      "fold_mode": "nfkc_default_ignorable",
+      "scrub": "access_token: ***\npassword: ***",
+      "scrub_folded": "access_token: ***\npassword: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 14, "end": 20, "rule": "oauth", "label": "oauth"},
+        {"start": 21, "end": 37, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-multistage-auth-headers-extended-then-kv",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers_extended", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "Authorization: Bearer tok123\npassword: pwd123",
+      "fold_mode": "renderless",
+      "scrub": "Authorization: Bearer ***\npassword: ***",
+      "scrub_folded": "Authorization: Bearer ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 22, "end": 38, "rule": "auth", "label": "auth"},
+        {"start": 22, "end": 45, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-multistage-auth-headers-strict-subkey",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict", "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "Authorization: Bearer tok123\npassword: key=pwd123",
+      "fold_mode": "ascii_printable",
+      "scrub": "Authorization: Bearer ***\npassword: ***",
+      "scrub_folded": "Authorization: Bearer ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 22, "end": 38, "rule": "auth", "label": "auth"},
+        {"start": 22, "end": 49, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-multistage-kv-then-kv-spaced-equals",
+      "rules": [
+        {"kind": "kv", "name": "token_kv", "keys": ["token"], "anchors": ["query", "conninfo"], "allow_spaces": true, "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["query", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "token: tok123\npassword = pwd123",
+      "fold_mode": "renderless",
+      "scrub": "token: ***\npassword = ***",
+      "scrub_folded": "token: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 22, "rule": "token_kv", "label": "token_kv"},
+        {"start": 0, "end": 31, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-fold-only-prefix-earlier-match",
+      "rules": [
+        {"kind": "prefix", "name": "tok", "prefixes": ["tok-"], "min_tail": 3, "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "tok-\u200b123\npassword: pwd123",
+      "fold_mode": "ascii_printable",
+      "scrub": "tok-\u200b123\npassword: ***",
+      "scrub_folded": "***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 17, "rule": "tok", "label": "tok"},
+        {"start": 0, "end": 25, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-monotonic-evasion-controls-kv-tab",
+      "rules": [
+        {"kind": "kv", "name": "token_kv", "keys": ["token"], "anchors": ["query", "conninfo"], "allow_spaces": true, "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["query", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "token: tok\t123\npassword: pwd123",
+      "fold_mode": "nfkc_renderless",
+      "scrub": "token: ***\t123\npassword: ***",
+      "scrub_folded": "token: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 24, "rule": "token_kv", "label": "token_kv"},
+        {"start": 0, "end": 31, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-projection-fold-widening-preserves-longer-raw-value",
+      "rules": [
+        {"kind": "literals", "name": "reveal", "literals": ["foldme"], "stage": 0},
+        {"kind": "context", "name": "short", "phrases": ["key"], "value_segments": [{"kind": "run", "charset": "non_ws_delim", "min": 1, "max": 1, "maximal": true}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value", "stage": 1},
+        {"kind": "context", "name": "long", "phrases": ["key"], "value_segments": [{"kind": "run", "charset": "non_ws_delim", "min": 1, "max": 1, "maximal": true}, {"kind": "literal", "value": "\u2460"}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value", "stage": 1}
+      ],
+      "text": "fold\u200bme \u200b\u200b\u200b\u200b\u200b\u200b\u200b\u200bkey:a\u2460",
+      "fold_mode": "nfkc_default_ignorable",
+      "scrub": "fold\u200bme \u200b\u200b\u200b\u200b\u200b\u200b\u200b\u200bkey:***",
+      "scrub_folded": "*** ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 7, "rule": "reveal", "label": "reveal"},
+        {"start": 8, "end": 22, "rule": "short", "label": "short"}
+      ]
+    },
+    {
+      "name": "folded-multistage-empty-capture-projection",
+      "rules": [
+        {"kind": "segment", "name": "empty_value", "segments": [{"kind": "literal", "value": "id:"}, {"kind": "run", "charset": "non_ws_delim", "min": 1}, {"kind": "run", "charset": "digits", "min": 0, "capture": true}], "left_boundary": "none", "right_boundary": "none", "replace": {"mode": "mask_capture"}, "stage": 0},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 1}
+      ],
+      "text": "i\u200bd:x\u200b \npassword: pwd123",
+      "fold_mode": "ascii_printable",
+      "scrub": "i\u200bd:x\u200b \npassword: ***",
+      "scrub_folded": "i\u200bd:x\u200b*** \npassword: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 6, "rule": "empty_value", "label": "empty_value"},
+        {"start": 7, "end": 24, "rule": "password_kv", "label": "password_kv"}
+      ]
+    },
+    {
+      "name": "folded-multistage-drop-chain-three-stage",
+      "rules": [
+        {"kind": "prefix", "name": "aa", "prefixes": ["aa-"], "min_tail": 3, "max_tail": 6, "replace": {"mode": "drop"}, "stage": 0},
+        {"kind": "prefix", "name": "bb", "prefixes": ["bb-"], "min_tail": 3, "max_tail": 6, "replace": {"mode": "drop"}, "stage": 1},
+        {"kind": "prefix", "name": "cc", "prefixes": ["cc-"], "min_tail": 3, "max_tail": 6, "replace": {"mode": "drop"}, "stage": 2}
+      ],
+      "text": "aa-111\nbb-222\ncc-333",
+      "fold_mode": "renderless",
+      "scrub": "\n\n",
+      "scrub_folded": "",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 10, "rule": "aa", "label": "aa"},
+        {"start": 10, "end": 13, "rule": "bb", "label": "bb"},
+        {"start": 13, "end": 20, "rule": "cc", "label": "cc"}
+      ]
+    },
+    {
+      "name": "folded-multistage-drop-chain-four-stage",
+      "rules": [
+        {"kind": "prefix", "name": "aa", "prefixes": ["aa-"], "min_tail": 3, "max_tail": 6, "replace": {"mode": "drop"}, "stage": 0},
+        {"kind": "prefix", "name": "bb", "prefixes": ["bb-"], "min_tail": 3, "max_tail": 6, "replace": {"mode": "drop"}, "stage": 1},
+        {"kind": "prefix", "name": "cc", "prefixes": ["cc-"], "min_tail": 3, "max_tail": 6, "replace": {"mode": "drop"}, "stage": 2},
+        {"kind": "prefix", "name": "dd", "prefixes": ["dd-"], "min_tail": 3, "max_tail": 6, "replace": {"mode": "drop"}, "stage": 3}
+      ],
+      "text": "aa-111\nbb-222\ncc-333\ndd-444",
+      "fold_mode": "ascii_printable",
+      "scrub": "\n\n\n",
+      "scrub_folded": "",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 10, "rule": "aa", "label": "aa"},
+        {"start": 10, "end": 13, "rule": "bb", "label": "bb"},
+        {"start": 13, "end": 24, "rule": "cc", "label": "cc"},
+        {"start": 24, "end": 27, "rule": "dd", "label": "dd"}
+      ]
+    },
+    {
+      "name": "folded-multistage-cookie-and-api-key-delegation",
+      "rules": [
+        {"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers", "stage": 0},
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers", "stage": 1}
+      ],
+      "text": "Cookie: a=1 x-api-\u200bkey: sk-SECRET123",
+      "fold_mode": "ascii_printable",
+      "scrub": "Cookie: ***",
+      "scrub_folded": "Cookie: *** x-api-\u200bkey: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 8, "end": 11, "rule": "cookie", "label": "cookie"},
+        {"start": 24, "end": 36, "rule": "keys", "label": "keys"}
+      ]
+    },
+    {
+      "name": "folded-multistage-auth-and-cookie-delegation",
+      "rules": [
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers", "stage": 0},
+        {"kind": "builtin", "name": "ext", "builtin": "log:auth_headers_extended", "stage": 1},
+        {"kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict", "stage": 2},
+        {"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers", "stage": 3}
+      ],
+      "text": "Authorization: Bearer Cookie: sid=secret123",
+      "fold_mode": "ascii_printable",
+      "scrub": "Authorization: Bearer Cookie: ***",
+      "scrub_folded": "Authorization: Bearer Cookie: ***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 30, "end": 43, "rule": "cookie", "label": "cookie"}
+      ]
+    },
+    {
+      "name": "folded-multiround-shadow-live-after-folded-only-change",
+      "max_rounds": 2,
+      "rules": [
+        {"kind": "literals", "name": "seed", "literals": ["seed"], "left_boundary": "none", "right_boundary": "none", "replace": "sk-a\tpwd:secret", "stage": 0},
+        {"kind": "prefix", "name": "wide", "prefixes": ["sk-"], "min_tail": 4, "replace": "***", "stage": 0},
+        {"kind": "prefix", "name": "plant", "prefixes": ["sk-"], "min_tail": 1, "replace": "password:", "stage": 0},
+        {"kind": "literals", "name": "fold_only", "literals": ["foldme"], "left_boundary": "none", "right_boundary": "none", "replace": "F", "stage": 1},
+        {"kind": "kv", "name": "password_kv", "keys": ["password"], "anchors": ["header", "conninfo"], "allow_spaces": true, "stage": 2}
+      ],
+      "text": "seed fold\u200bme",
+      "fold_mode": "ascii_printable",
+      "scrub": "password:\t*** fold\u200bme",
+      "scrub_folded": "*** F",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 4, "rule": "seed", "label": "seed"},
+        {"start": 0, "end": 4, "rule": "wide", "label": "wide"},
+        {"start": 0, "end": 4, "rule": "password_kv", "label": "password_kv"},
+        {"start": 5, "end": 12, "rule": "fold_only", "label": "fold_only"}
       ]
     }
   ],

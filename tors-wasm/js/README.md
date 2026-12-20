@@ -683,8 +683,8 @@ removed by a control-dropping fold), the raw lane's obligation is projected
 fail closed over the surviving window and the overlap collapses to the
 replacement. The collapsed output keeps only frames the earlier stage left
 verbatim, so it can be more compact than `scrub`'s staged output. Because
-`"ascii_printable"` (the default) and the renderless modes delete `\n` and
-`\t`, use `"nfkc_default_ignorable"` when multiline boundaries must stay
+`"ascii_printable"` (the default) and the renderless modes delete `\n`, `\t`,
+and `\r`, use `"nfkc_default_ignorable"` when multiline boundaries must stay
 intact.
 
 ```ts
@@ -915,7 +915,7 @@ try {
 
 `findSpansFolded(text, options?)` returns the spans a folded scan replaces in
 the caller's UTF-16 coordinates. `options.mode` defaults to
-`"ascii_printable"` (which drops `\n` and `\t`; prefer
+`"ascii_printable"` (which drops `\n`, `\t`, and `\r`; prefer
 `"nfkc_default_ignorable"` when multiline boundaries must stay intact); with
 `options.resolveOverlaps` true (the default), overlap resolution is per stage
 across the staged splice and the report includes fail-closed obligations
@@ -936,11 +936,20 @@ boundary, in which case the ranked winner preserves its frame and value extent.
 For same-value `context` alternatives, equal-priority rules sharing an anchor
 pick the longer match, while a higher-priority shorter alternative
 intentionally leaves any loser-only tail outside the edit. Any incompatible
-candidate joining the cluster reverts it to whole-union redaction. In a
-non-alternative cluster, a frame-preserving winner also falls back to
-whole-union redaction if the union expands past it or any non-empty losing
-candidate's redaction window lies outside its capture, except for an exact
-same-span full-match priority override against a non-empty capture.
+candidate joining the cluster reverts it to whole-union redaction. A folded scan
+adds provenance to these rules. A fold-only candidate (no raw provenance) never
+forms a same-value alternative with a raw-lane or projected obligation, so any
+such mixed cluster falls back to the fail-closed union. A projected raw-shadow
+obligation keeps its authority when it outranks a competing candidate; a
+candidate that displaces it must cover the obligation's capture. At equal
+priority, a fold-widened alternative whose geometry changed under folding may
+replace the raw winner only when its capture covers the losing capture; higher
+priority still outranks geometry. In a non-alternative cluster, a
+frame-preserving winner also falls back to whole-union redaction if the union
+expands past it or any non-empty losing candidate's redaction window lies
+outside its capture, except for an exact same-span full-match priority override
+against a non-empty capture; that override applies only to a candidate from the
+same lane and never to a projected obligation.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";

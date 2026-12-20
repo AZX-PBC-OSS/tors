@@ -1110,7 +1110,10 @@ A spec can bound each scan's input and choose what a scan past a limit does.
 `maxInputChars` caps the Unicode scalar values one scan accepts — a valid
 surrogate pair counts one, a lone surrogate one — and is measured on the
 caller's own string before any copy into the module. It bounds input size
-independently of `maxSpans` and any replacement expansion. `onLimitExceeded`
+independently of `maxSpans` and any replacement expansion. `maxSpans` counts
+applied edits on the scan's output (for a folded scan, the folded lane's
+edits), while the multi-round growth ceiling bounds later-round expansion on
+both lanes. `onLimitExceeded`
 defaults to `"throw"`; under it, `scrub`, `scrubFolded`, `contains`, and
 `containsFolded` throw `input_limit_exceeded` when the input is past that cap.
 `"redact"` answers fail-closed, so `scrub` and
@@ -1258,23 +1261,34 @@ provisional union, so any incompatible candidate overlapping even a losing
 alternative's tail joins the cluster and reverts the whole cluster to the
 fail-closed union.
 
+A folded scan adds provenance to these rules. A fold-only candidate (no raw
+provenance) never forms a same-value alternative with a raw-lane or projected
+obligation, so any such mixed cluster falls back to the fail-closed union. A
+projected raw-shadow obligation keeps its authority when it outranks a
+competing candidate; a candidate that displaces it must cover the obligation's
+capture. At equal priority, a fold-widened alternative whose geometry changed
+under folding may replace the raw winner only when its capture covers the
+losing capture; higher priority still outranks geometry.
+
 Every other overlap uses the fail-closed match union `[min(start), max(end))`.
 In a non-alternative cluster, a frame-preserving winner keeps its capture
 window only when the union did not expand past the winner's own bounds and
 every non-empty losing candidate's redaction window lies inside the winner's
 capture (or matches the winner's exact full span as an exact same-span
-full-match override against a non-empty capture). Otherwise the whole union is
-redacted. See [the pipeline](api.md#the-pipeline) for the full stage-by-stage
-specification.
+full-match override against a non-empty capture; that override applies only to
+a candidate from the same lane and never to a projected obligation). Otherwise
+the whole union is redacted. See [the pipeline](api.md#the-pipeline) for the
+full stage-by-stage specification.
 
 ### Folded spans
 
 `findSpansFolded(text, options?)` reports the spans `scrubFolded` replaces, in
 UTF-16 code units, so `text.slice(span.start, span.end)` is the matched
 original substring. `options.mode` defaults to `"ascii_printable"` (which drops
-`\n` and `\t`; prefer `"nfkc_default_ignorable"` when multiline boundaries must
-stay intact), and `options.maxChars` and `options.foldFullstop` mean what they
-mean in `scrubFolded`. With the default `options.resolveOverlaps = true`,
+`\n`, `\t`, and `\r`; prefer `"nfkc_default_ignorable"` when multiline
+boundaries must stay intact), and `options.maxChars` and
+`options.foldFullstop` mean what they mean in `scrubFolded`. With the default
+`options.resolveOverlaps = true`,
 overlap resolution is per stage across the staged splice and the report includes
 fail-closed obligations projected from an earlier stage's raw lane when its
 anchor was consumed, so cross-stage spans can overlap in input coordinates;

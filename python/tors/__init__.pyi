@@ -1468,8 +1468,16 @@ class CompiledRedactor:
         winner keeps its own geometry unless an incompatible candidate joins
         the cluster or a non-alternative frame-preserving winner fails capture
         coverage (except an exact same-span full-match override against a
-        non-empty capture). ``resolve_overlaps=False`` runs an input-only,
-        no-splice diagnostic scan over the raw and folded lanes separately (not
+        non-empty capture, which applies only within one lane and never to a
+        projected obligation). A fold-only candidate never forms a same-value
+        alternative with a raw-lane or projected obligation, so mixed clusters
+        fall back to the fail-closed union; a projected raw-shadow obligation
+        keeps its authority when it outranks a competing candidate and a
+        candidate that displaces it must cover the obligation's capture, while
+        an equal-priority fold-widened alternative may replace the raw winner
+        only when its capture covers the losing capture.
+        ``resolve_overlaps=False`` runs an input-only, no-splice diagnostic
+        scan over the raw and folded lanes separately (not
         necessarily a superset of resolved mode) and does not add projected
         obligations. Deletion gaps immediately before or after a match widen
         the span through the gap."""

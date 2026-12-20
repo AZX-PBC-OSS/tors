@@ -5372,12 +5372,22 @@ reverts the entire cluster to the ordinary fail-closed union. For same-value
 higher-priority shorter alternative intentionally leaves any loser-only tail
 outside the edit).
 
+A folded scan adds provenance to these rules. A fold-only candidate (no raw
+provenance) never forms a same-value alternative with a raw-lane or projected
+obligation, so any such mixed cluster falls back to the fail-closed union. A
+projected raw-shadow obligation keeps its authority when it outranks a
+competing candidate; a candidate that displaces it must cover the obligation's
+capture. At equal priority, a fold-widened alternative whose geometry changed
+under folding may replace the raw winner only when its capture covers the
+losing capture; higher priority still outranks geometry.
+
 Every other overlap uses the fail-closed match union `[min(start)..max(end)]`.
 A frame-preserving winner keeps its capture window only when the union did not
 expand past the winner's own bounds and every non-empty losing candidate's
 redaction window lies inside the winner's capture (or matches the winner's
 exact full span as an exact same-span full-match override against a non-empty
-capture). Otherwise the
+capture; that override applies only to a candidate from the same lane and
+never to a projected obligation). Otherwise the
 entire union is redacted whole: a `Token` replacement digests the whole merged
 slice, and `mask_capture` masks the whole union rather than preserving an
 incomplete frame.
@@ -5460,7 +5470,10 @@ str-sequence argument is extracted with the bounded walk (a bare `str`
 is refused: it is structurally a sequence, and splitting it into
 characters is never what the caller meant). Runtime enforces
 `max_spans`, `max_input_chars`, each folded call's `max_chars`, and the
-multi-round round budget and growth ceiling (the Rounds paragraph above). Invalid
+multi-round round budget and growth ceiling (the Rounds paragraph above).
+`max_spans` counts applied edits on the scan's output: for a folded scan, the
+folded lane's edits, while `max_input_chars` caps the input's scalar count and
+the growth ceiling bounds later-round expansion on both lanes. Invalid
 arguments raise `ValueError`/`TypeError`; an exceeded budget follows
 `on_limit_exceeded`, and no scan silently truncates.
 Every `ValueError` raised by `CompiledRedactor` carries a machine-readable
@@ -5491,7 +5504,10 @@ tors.CompiledRedactor(
 
 `max_input_chars` bounds each scan's input in Unicode scalar values
 (independent of `max_spans` and replacement expansion), and
-`on_limit_exceeded` chooses between refusing and answering fail-closed. Because
+`max_spans` counts applied edits on the output (for a folded scan, the folded
+lane's edits); raw-shadow work is bounded by `max_input_chars` and the
+multi-round growth ceiling instead. `on_limit_exceeded` chooses between
+refusing and answering fail-closed. Because
 the default `overflow_replacement` `"***"` is also the default rule
 replacement, configure a distinct marker (such as `"[too long]"`) if callers
 need to distinguish overflow from a normal redaction. A
