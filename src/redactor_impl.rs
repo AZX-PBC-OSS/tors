@@ -3222,11 +3222,13 @@ impl FoldedCache {
     }
 
     fn is_exempt(&self, candidate: &Candidate) -> bool {
+        self.is_exempt_span(candidate.rule, candidate.start, candidate.end)
+    }
+
+    fn is_exempt_span(&self, rule: usize, start: usize, end: usize) -> bool {
         self.exempt_regions
-            .get(candidate.rule)
-            .is_some_and(|regions| {
-                is_inside_exempt_region((candidate.start, candidate.end), regions)
-            })
+            .get(rule)
+            .is_some_and(|regions| is_inside_exempt_region((start, end), regions))
     }
 }
 
@@ -3896,10 +3898,20 @@ impl<'a> RoundCaps<'a> {
     }
 }
 
-/// One stage's folded-round result: the folded output when any stage
-/// spliced, and whether each lane changed bytes.
+/// Fold state returned by [`CompiledRedactor::folded_round`] so the multi-round
+/// driver reuses an already-valid fold on raw-only rounds or quiet trailing
+/// stages and refolds only when the last populated stage spliced.
+enum RoundFold {
+    Ready(Option<MutatedFold>),
+    NeedsRefold,
+}
+
+/// One folded round's result: the folded output when any stage spliced,
+/// whether the fold still matches that output, and whether each lane changed
+/// bytes.
 struct FoldedRoundOutcome {
     next: Option<(String, Vec<usize>)>,
+    fold: RoundFold,
     fold_changed: bool,
     raw_changed: bool,
 }
@@ -4205,6 +4217,10 @@ impl CompiledRedactor {
             limit_policy,
             max_rounds,
         })
+    }
+
+    fn has_stage(&self, stage: u8) -> bool {
+        (self.populated_stages & (1 << stage)) != 0
     }
 
     fn has_later_stage(&self, stage: u8) -> bool {
@@ -4865,6 +4881,7 @@ impl CompiledRedactor {
                 next_mask = mask.to_vec();
             }
         }
+        let mut next_fold = outcome.fold;
         if !raw_changed && matches!(shadow, RawShadow::Diverged { .. }) {
             shadow = RawShadow::Converged;
         } else if let RawShadow::Diverged {
@@ -4879,9 +4896,13 @@ impl CompiledRedactor {
             let ceiling = GrowthCeiling::new(text.len(), current.len())?;
             let caps = RoundCaps::Later(&ceiling);
             let mut changed_rounds = 1usize;
-            let mut fold =
-                self.detach_prepared_fold(&current, fold_args.apply(&current, &next_mask)?);
             loop {
+                let fold = match next_fold {
+                    RoundFold::Ready(prepared) => prepared,
+                    RoundFold::NeedsRefold => {
+                        self.detach_prepared_fold(&current, fold_args.apply(&current, &next_mask)?)
+                    }
+                };
                 if changed_rounds >= self.max_rounds {
                     self.confirm_folded(
                         &current,
@@ -4904,6 +4925,7 @@ impl CompiledRedactor {
                 )?;
                 fold_changed = outcome.fold_changed;
                 raw_changed = outcome.raw_changed;
+                next_fold = outcome.fold;
                 if let Some((next, mask_next)) = outcome.next {
                     current = Cow::Owned(next);
                     next_mask = mask_next;
@@ -4915,7 +4937,6 @@ impl CompiledRedactor {
                     break;
                 }
                 changed_rounds += 1;
-                fold = self.detach_prepared_fold(&current, fold_args.apply(&current, &next_mask)?);
             }
         }
         Ok((current, ledger.into_spans()))
@@ -4946,8 +4967,12 @@ impl CompiledRedactor {
         let mut carried: Vec<usize> = mask.to_vec();
         let mut fold_changed = false;
         let mut raw_changed = false;
+        let mut fold_ready = true;
         let mut cache = FoldedCache::default();
         for stage in 0..=3u8 {
+            if !self.has_stage(stage) {
+                continue;
+            }
             let source = spliced.as_deref().unwrap_or(text);
             let divergence_possible = matches!(shadow, RawShadow::Synchronized)
                 && fold.is_some()
@@ -4961,7 +4986,7 @@ impl CompiledRedactor {
             );
 
             let raw_stage_resolved =
-                self.diverged_raw_stage(stage, source, shadow, &mut surviving)?;
+                self.diverged_raw_stage(stage, source, shadow, &cache, &mut surviving)?;
 
             let resolved_f = if surviving.is_empty() {
                 Vec::new()
@@ -5014,16 +5039,19 @@ impl CompiledRedactor {
                     if let RawShadow::Diverged { fold_map, .. } = shadow {
                         *fold_map = fold_map.splice_windows(&fold_windows);
                     }
-                    // The last stage's output is folded by the next round's
-                    // driver, so a single-round scan never folds a text no
-                    // stage reads.
-                    if stage < 3 {
+                    // The last populated stage's output is folded by the next
+                    // round's driver when needed, so a single-round scan never
+                    // folds a text no later stage reads.
+                    if self.has_later_stage(stage) {
                         fold = self.detach_prepared_fold(
                             &splice.text,
                             fold_args.apply(&splice.text, &splice.mask)?,
                         );
-                        cache = FoldedCache::default();
+                    } else {
+                        fold = None;
+                        fold_ready = false;
                     }
+                    cache = FoldedCache::default();
                     spliced = Some(splice.text);
                     carried = splice.mask;
                 }
@@ -5056,12 +5084,21 @@ impl CompiledRedactor {
                     raw_changed |= splice.changed;
                 }
             }
+
+            if !self.has_later_stage(stage) {
+                break;
+            }
         }
         if matches!(shadow, RawShadow::Synchronized) {
             raw_changed = fold_changed;
         }
         Ok(FoldedRoundOutcome {
             next: spliced.map(|out| (out, carried)),
+            fold: if fold_ready {
+                RoundFold::Ready(fold)
+            } else {
+                RoundFold::NeedsRefold
+            },
             fold_changed,
             raw_changed,
         })
@@ -5103,6 +5140,7 @@ impl CompiledRedactor {
         stage: u8,
         fold_text: &str,
         shadow: &RawShadow,
+        cache: &FoldedCache,
         surviving: &mut Vec<Candidate>,
     ) -> Result<Option<Vec<Resolved>>> {
         let RawShadow::Diverged {
@@ -5126,6 +5164,7 @@ impl CompiledRedactor {
             raw_map,
             fold_map,
             fold_text,
+            cache,
             surviving,
         )?;
         Ok(Some(resolved_r))
@@ -5149,10 +5188,13 @@ impl CompiledRedactor {
     ) -> Result<()> {
         let mut cache = FoldedCache::default();
         for stage in 0..=3u8 {
+            if !self.has_stage(stage) {
+                continue;
+            }
             let (mut surviving, _) =
                 self.stage_candidates_with_meta(text, stage, fold, false, &mut cache);
             if let Some(resolved_r) =
-                self.diverged_raw_stage(stage, text, shadow, &mut surviving)?
+                self.diverged_raw_stage(stage, text, shadow, &cache, &mut surviving)?
             {
                 let RawShadow::Diverged {
                     raw_text,
@@ -6883,6 +6925,10 @@ fn canonicalize_candidates(
 /// Obligations carry `cap = None` unless the raw match frame and capture both
 /// survive wholly verbatim and affinely, so an earlier folded edit that
 /// consumed a later anchor cannot leave the remaining secret bytes behind.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards borrowed raw-shadow maps and stage FoldedCache without allocating a wrapper"
+)]
 fn project_raw_obligations(
     rules: &[CompiledRule],
     resolved_r: &[Resolved],
@@ -6890,6 +6936,7 @@ fn project_raw_obligations(
     raw_map: &OriginMap,
     fold_map: &OriginMap,
     fold_text: &str,
+    cache: &FoldedCache,
     surviving: &mut Vec<Candidate>,
 ) -> Result<()> {
     let mut raw_window_cursor = 0usize;
@@ -6922,6 +6969,11 @@ fn project_raw_obligations(
             return Err(RedactorError::new(format!(
                 "folded provenance projection produced an invalid span {fold_start}..{fold_end}"
             )));
+        }
+        // Respect cross-lane allowlist exemptions established by the folded
+        // stage before initializing the dedup table or injecting an obligation.
+        if cache.is_exempt_span(span_r.winner.rule, fold_start, fold_end) {
+            continue;
         }
         let expanded = span_r.start != span_r.winner.start || span_r.end != span_r.winner.end;
         let raw_targeted_capture = !expanded
@@ -18011,11 +18063,13 @@ mod tests {
     #[test]
     fn a_growing_stage_splice_past_max_chars_refuses_the_resolved_report() {
         // The stage-0 replacement is longer than the input, so the next
-        // stage's fold runs past `max_chars`. The unresolved report folds the
-        // input ONCE and replays no splice, so its budget still fits.
+        // populated stage's fold runs past `max_chars`. The unresolved report
+        // folds the input ONCE and replays no splice, so its budget still fits.
         let mut zz = prefix("zz", &["zz-"], 4);
         zz.replace = Some(Replace::Literal("XXXXXXXXXXXXXXXX".to_owned()));
-        let redactor = compile(vec![zz]);
+        let mut later = prefix("yy", &["yy-"], 4);
+        later.stage = 1;
+        let redactor = compile(vec![zz, later]);
         let over = redactor
             .find_spans_folded(
                 "zz-abcd",

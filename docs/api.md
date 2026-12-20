@@ -5471,9 +5471,11 @@ is refused: it is structurally a sequence, and splitting it into
 characters is never what the caller meant). Runtime enforces
 `max_spans`, `max_input_chars`, each folded call's `max_chars`, and the
 multi-round round budget and growth ceiling (the Rounds paragraph above).
-`max_spans` counts applied edits on the scan's output: for a folded scan, the
-folded lane's edits, while `max_input_chars` caps the input's scalar count and
-the growth ceiling bounds later-round expansion on both lanes. Invalid
+`max_spans` counts edits applied to the scan's output (including raw-lane
+detections and projected obligations applied to a folded scan's output; the
+raw shadow's own splices are not charged), while `max_input_chars` caps the
+input's scalar count and the growth ceiling bounds later-round expansion on
+both lanes. Invalid
 arguments raise `ValueError`/`TypeError`; an exceeded budget follows
 `on_limit_exceeded`, and no scan silently truncates.
 Every `ValueError` raised by `CompiledRedactor` carries a machine-readable
@@ -5504,9 +5506,10 @@ tors.CompiledRedactor(
 
 `max_input_chars` bounds each scan's input in Unicode scalar values
 (independent of `max_spans` and replacement expansion), and
-`max_spans` counts applied edits on the output (for a folded scan, the folded
-lane's edits); raw-shadow work is bounded by `max_input_chars` and the
-multi-round growth ceiling instead. `on_limit_exceeded` chooses between
+`max_spans` counts edits applied to the scan's output (on a folded scan, every
+applied edit including raw-lane detections and projected obligations, while
+the raw shadow's own splices are not charged); raw-shadow work is bounded by
+`max_input_chars` and the multi-round growth ceiling instead. `on_limit_exceeded` chooses between
 refusing and answering fail-closed. Because
 the default `overflow_replacement` `"***"` is also the default rule
 replacement, configure a distinct marker (such as `"[too long]"`) if callers

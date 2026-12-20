@@ -1760,3 +1760,231 @@ fn diverged_raw_shadow_growth_refusal_matches_the_raw_lane() {
     assert_eq!(raw.kind(), RedactorErrorKind::RoundLimitExceeded);
     assert_eq!(folded.message(), raw.message());
 }
+
+#[test]
+fn diverged_shadow_projection_preserves_cross_lane_allowlist_exemption() {
+    let jwt = "eyJabcdefghij.eyJabcdefghij.abcdefghij";
+    let jwt2 = "eyJklmnopqrst.eyJklmnopqrst.klmnopqrst";
+    // The zero-width space hides "Authorization:" from the raw lane; folding
+    // removes it so the folded lane sees the header and exempts the list
+    // element whose `CustomScheme ` prefix is allowlisted.
+    let text = format!("sk-a\tbcde\nAuthori\u{200b}zation: CustomScheme {jwt}, secret-b");
+    let expected = format!("***\nAuthori\u{200b}zation: CustomScheme {jwt}, ***");
+
+    let make_log = |stage: u8| {
+        let mut log_all = builtin_rule("all", "log:all");
+        log_all.stage = stage;
+        log_all.allow_prefixes = vec!["CustomScheme ".to_owned()];
+        log_all
+    };
+
+    // Baseline without stage-0 divergence preserves the allowlisted JWT.
+    let single = compile(vec![make_log(0)]);
+    let single_out = single
+        .scrub_folded(&text, fold_impl::Mode::AsciiPrintable, false, None)
+        .expect("single-stage scan runs");
+    assert_eq!(
+        single_out,
+        format!("sk-a\tbcde\nAuthori\u{200b}zation: CustomScheme {jwt}, ***")
+    );
+
+    // Same-stage and diverged multi-stage scans must agree on the allowlisted
+    // element across both single-round and multi-round execution.
+    let same_stage = compile(vec![prefix("sk", &["sk-"], 4), make_log(0)]);
+    let same_stage_out = same_stage
+        .scrub_folded(&text, fold_impl::Mode::AsciiPrintable, false, None)
+        .expect("same-stage scan runs");
+    assert_eq!(same_stage_out, expected);
+
+    for max_rounds in [1, 2] {
+        let staged = with_rounds(vec![prefix("sk", &["sk-"], 4), make_log(1)], max_rounds);
+        let staged_out = staged
+            .scrub_folded(&text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("staged scan runs");
+        assert_eq!(
+            staged_out, expected,
+            "diverged projection must preserve the allowlisted element (max_rounds={max_rounds})"
+        );
+
+        // A non-exempt sibling JWT in the same header must still be redacted.
+        let sibling_text = format!("sk-a\tbcde\nAuthori\u{200b}zation: CustomScheme {jwt}, {jwt2}");
+        let sibling_out = staged
+            .scrub_folded(&sibling_text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("sibling scan runs");
+        assert!(
+            sibling_out.contains(jwt),
+            "exempt jwt lost: {sibling_out:?}"
+        );
+        assert!(
+            !sibling_out.contains(jwt2),
+            "non-exempt sibling jwt leaked: {sibling_out:?}"
+        );
+        assert_eq!(sibling_out, expected);
+    }
+}
+
+#[test]
+fn folded_max_chars_does_not_refold_after_last_populated_stage() {
+    let expanded = "X".repeat(63);
+    let make_expanding = |stage: u8| {
+        let mut spec = prefix("sk", &["sk-"], 4);
+        spec.stage = stage;
+        spec.replace = Some(Replace::Literal(expanded.clone()));
+        spec
+    };
+
+    // Single-rule redactors at every stage index behave identically because
+    // no later stage needs a refold of the final output.
+    for stage in 0..=3u8 {
+        let redactor = compile(vec![make_expanding(stage)]);
+        let out = redactor
+            .scrub_folded("sk-aaaa", fold_impl::Mode::AsciiPrintable, false, Some(31))
+            .expect("last populated stage must not refold into max_chars");
+        assert_eq!(out, expanded, "stage {stage} output mismatch");
+    }
+
+    // Two-stage redactors with the final expanding rule at stage 1 vs stage 3
+    // must likewise agree.
+    for final_stage in [1u8, 3u8] {
+        let mut earlier = prefix("tok", &["tok-"], 4);
+        earlier.stage = 0;
+        let redactor = compile(vec![earlier, make_expanding(final_stage)]);
+        let out = redactor
+            .scrub_folded("sk-aaaa", fold_impl::Mode::AsciiPrintable, false, Some(31))
+            .expect("final populated stage must not refold into max_chars");
+        assert_eq!(out, expanded, "final stage {final_stage} output mismatch");
+    }
+
+    // Adding a later populated stage requires refolding the intermediate text,
+    // so max_chars must still refuse.
+    let mut later = prefix("tok", &["tok-"], 4);
+    later.stage = 2;
+    let with_later = compile(vec![make_expanding(1), later]);
+    let err = with_later
+        .scrub_folded("sk-aaaa", fold_impl::Mode::AsciiPrintable, false, Some(31))
+        .expect_err("later populated stage must refold and enforce max_chars");
+    assert_eq!(err.kind(), RedactorErrorKind::CharLimitExceeded);
+
+    // Multi-round scans must refold for the next round regardless of whether
+    // the last populated rule is in stage 1 or stage 3.
+    for final_stage in [1u8, 3u8] {
+        let multi_round = with_rounds(vec![make_expanding(final_stage)], 2);
+        let err = multi_round
+            .scrub_folded("sk-aaaa", fold_impl::Mode::AsciiPrintable, false, Some(31))
+            .expect_err("multi-round scan must refold for round 2");
+        assert_eq!(err.kind(), RedactorErrorKind::CharLimitExceeded);
+    }
+}
+
+#[test]
+fn folded_round_reuses_fold_on_raw_only_round_and_defers_last_stage_refold() {
+    // Stage 0 diverges on `sk-a\t1234` (folded matches `sk-a1234`, raw does
+    // not). On round 1, raw rewrites `seed1` -> `seed2` while the folded text
+    // is unchanged; on round 2, raw rewrites `seed2` -> `***` and projects
+    // nothing new because `sk-a1234` already replaced the whole input, OR on
+    // a separate line projects the final edit.
+    let mut fold_hit = prefix("sk", &["sk-"], 4);
+    fold_hit.stage = 0;
+    let redactor = with_rounds(
+        vec![
+            fold_hit,
+            rewrite("step1", 1, "sk-a\t1234", "raw-mid"),
+            rewrite("step2", 1, "raw-mid", "raw-done"),
+        ],
+        3,
+    );
+    let text = "sk-a\t1234";
+    let fold_args = FoldArgs {
+        mode: fold_impl::Mode::AsciiPrintable,
+        fullstop: false,
+        max_chars: None,
+    };
+    let initial_fold = redactor.detach_prepared_fold(
+        text,
+        fold_args.apply(text, &[]).expect("initial fold succeeds"),
+    );
+    let mut ledger = RoundLedger::new::<false>(text.len());
+    let mut shadow = RawShadow::Synchronized;
+
+    // Round 0: stage 0 splices `sk-a\t1234` -> `***` and refolds for stage 1;
+    // stage 1 does not splice the folded text (`***`), so the stage-0 refold
+    // remains valid for round 1.
+    let round0 = redactor
+        .folded_round(
+            text,
+            initial_fold,
+            &[],
+            RoundCaps::Initial,
+            fold_args,
+            &mut ledger,
+            &mut shadow,
+            true,
+        )
+        .expect("round 0 succeeds");
+    assert!(round0.fold_changed);
+    assert!(round0.raw_changed);
+    let (current, mask) = round0.next.expect("round 0 splices");
+    assert_eq!(current, "***");
+    let RoundFold::Ready(fold_for_round1) = round0.fold else {
+        panic!("quiet trailing stage must hand back its already-prepared fold");
+    };
+    if let RawShadow::Diverged {
+        raw_text,
+        raw_ceiling,
+        ..
+    } = &mut shadow
+    {
+        *raw_ceiling = Some(GrowthCeiling::new(text.len(), raw_text.len()).expect("raw ceiling"));
+    }
+
+    // Round 1: folded output `***` is unchanged, while raw advances
+    // `raw-mid` -> `raw-done`. `folded_round` must hand back `RoundFold::Ready`
+    // so the driver does not refold unchanged bytes.
+    let ceiling = GrowthCeiling::new(text.len(), current.len()).expect("ceiling");
+    let round1 = redactor
+        .folded_round(
+            &current,
+            fold_for_round1,
+            &mask,
+            RoundCaps::Later(&ceiling),
+            fold_args,
+            &mut ledger,
+            &mut shadow,
+            true,
+        )
+        .expect("round 1 succeeds");
+    assert!(round1.next.is_none());
+    assert!(!round1.fold_changed);
+    assert!(round1.raw_changed);
+    assert!(matches!(round1.fold, RoundFold::Ready(_)));
+
+    // Contrast with a splice in the last populated stage: `folded_round` must
+    // defer refolding and return `RoundFold::NeedsRefold`.
+    let last_stage_only = compile(vec![prefix("sk", &["sk-"], 4)]);
+    let fold0 = last_stage_only.detach_prepared_fold(
+        text,
+        fold_args.apply(text, &[]).expect("initial fold succeeds"),
+    );
+    let mut single_ledger = RoundLedger::new::<false>(text.len());
+    let mut disabled = RawShadow::Disabled;
+    let single_outcome = last_stage_only
+        .folded_round(
+            text,
+            fold0,
+            &[],
+            RoundCaps::Initial,
+            fold_args,
+            &mut single_ledger,
+            &mut disabled,
+            false,
+        )
+        .expect("single-stage round succeeds");
+    assert!(matches!(single_outcome.fold, RoundFold::NeedsRefold));
+
+    assert_eq!(
+        redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("multi-round scrub converges"),
+        "***"
+    );
+}

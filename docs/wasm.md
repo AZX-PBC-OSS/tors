@@ -1111,9 +1111,10 @@ A spec can bound each scan's input and choose what a scan past a limit does.
 surrogate pair counts one, a lone surrogate one — and is measured on the
 caller's own string before any copy into the module. It bounds input size
 independently of `maxSpans` and any replacement expansion. `maxSpans` counts
-applied edits on the scan's output (for a folded scan, the folded lane's
-edits), while the multi-round growth ceiling bounds later-round expansion on
-both lanes. `onLimitExceeded`
+edits applied to the scan's output (on a folded scan, every applied edit
+including raw-lane detections and projected obligations, while the raw shadow's
+own splices are not charged), while the multi-round growth ceiling bounds
+later-round expansion on both lanes. `onLimitExceeded`
 defaults to `"throw"`; under it, `scrub`, `scrubFolded`, `contains`, and
 `containsFolded` throw `input_limit_exceeded` when the input is past that cap.
 `"redact"` answers fail-closed, so `scrub` and
