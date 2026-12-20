@@ -915,6 +915,32 @@ test("docs limits, overflow, and folded-span examples match runtime behavior", (
   );
 });
 
+test("docs multi-stage folded redaction examples match runtime behavior", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("oauth", "log:oauth_tokens", { stage: 0 }),
+      Rule.kv("password_kv", ["password"], {
+        anchors: ["header", "conninfo"],
+        allowSpaces: true,
+        stage: 1,
+      }),
+    ]),
+    (staged) => {
+      const text = "access_token: tok123\npassword: pwd123";
+      assert.equal(staged.scrub(text), "access_token: ***\npassword: ***");
+      assert.equal(staged.scrubFolded(text), "access_token: ***");
+      assert.equal(
+        staged.scrubFolded(text, "nfkc_default_ignorable"),
+        "access_token: ***\npassword: ***",
+      );
+      assert.deepEqual(staged.findSpansFolded(text), [
+        { rule: "oauth", label: "oauth", start: 14, end: 30 },
+        { rule: "password_kv", label: "password_kv", start: 14, end: 37 },
+      ]);
+    },
+  );
+});
+
 test("docs url-rule examples match runtime behavior", () => {
   withHandle(CompiledRedactor.fromRules([Rule.url("link")]), (redactor) => {
     assert.equal(

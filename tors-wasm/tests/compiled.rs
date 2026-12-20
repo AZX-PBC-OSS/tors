@@ -13,6 +13,26 @@ use common::{assert_err, js_slice, json as parse_json};
 /// `@azx-pbc/tors` suites so all three real entry points answer the same.
 const PORTABLE_SPEC: &str = include_str!("../../tests/fixtures/redactor-portable-spec.json");
 
+/// The shared cross-surface rule parity matrix, consumed unchanged here and
+/// reused by the boundary tests below so surface-neutral scenarios live in one
+/// place.
+const RULE_PARITY_JSON: &str = include_str!("../../tests/redactor_rule_parity.json");
+
+fn parity_case(name: &str) -> Value {
+    let matrix: Value = serde_json::from_str(RULE_PARITY_JSON).expect("the matrix parses");
+    matrix["cases"]
+        .as_array()
+        .expect("the cases array")
+        .iter()
+        .find(|case| case["name"] == name)
+        .unwrap_or_else(|| panic!("unknown parity case {name}"))
+        .clone()
+}
+
+fn parity_rules(name: &str) -> Value {
+    json!({"rules": parity_case(name)["rules"]})
+}
+
 fn compiled(spec: Value) -> Redactor {
     Redactor::from_json(&spec.to_string()).expect("a valid spec")
 }
@@ -3614,6 +3634,8 @@ fn parity_error_code(name: &str) -> ErrorCode {
     match name {
         "invalid_spec" => ErrorCode::InvalidSpec,
         "invalid_rule" => ErrorCode::InvalidRule,
+        "span_limit_exceeded" => ErrorCode::SpanLimitExceeded,
+        "input_limit_exceeded" => ErrorCode::InputLimitExceeded,
         "round_limit_exceeded" => ErrorCode::RoundLimitExceeded,
         other => panic!("parity case names an unknown error code {other:?}"),
     }
@@ -3629,8 +3651,7 @@ fn parity_error_code(name: &str) -> ErrorCode {
 /// package's JS tests.
 #[test]
 fn rules_match_the_cross_surface_parity_matrix() {
-    let matrix: Value = serde_json::from_str(include_str!("../../tests/redactor_rule_parity.json"))
-        .expect("the matrix parses");
+    let matrix: Value = serde_json::from_str(RULE_PARITY_JSON).expect("the matrix parses");
     for case in matrix["cases"].as_array().expect("match cases") {
         let name = case["name"].as_str().expect("a case name");
         let redactor = Redactor::from_json(&parity_document(case))
@@ -4011,4 +4032,215 @@ fn folded_anchor_reconciliation_preserves_monotonic_redaction() {
             "{text:?} spans"
         );
     }
+}
+
+// --- multi-stage folded monotonicity --------------------------------------
+
+/// Assert one folded scrub masks every named secret, lands on its exact
+/// expected bytes, fires the predicate, and is its own one-call fixed point.
+fn assert_folded_masks(
+    redactor: &Redactor,
+    text: &str,
+    mode: Option<&str>,
+    expected: &str,
+    secrets: &[&str],
+) {
+    let out = redactor
+        .scrub_folded(text, mode, None, None, &[])
+        .unwrap_or_else(|error| {
+            panic!(
+                "the folded scrub failed on {text:?} in {mode:?}: {}",
+                error.to_json()
+            )
+        });
+    assert_eq!(out, expected, "{text:?} in {mode:?}");
+    for secret in secrets {
+        assert!(
+            !out.contains(secret),
+            "{secret:?} leaked on {text:?} in {mode:?}: {out:?}"
+        );
+    }
+    assert_eq!(
+        redactor
+            .scrub_folded(&out, mode, None, None, &[])
+            .expect("the fixed-point scan runs"),
+        out,
+        "{text:?} in {mode:?} is not a one-call fixed point"
+    );
+    assert!(
+        redactor
+            .contains_folded(text, mode, None, None, &[])
+            .expect("the fire predicate runs"),
+        "{text:?} in {mode:?} did not fire"
+    );
+}
+
+#[test]
+fn folded_multistage_spans_track_utf16_astral_and_lone_surrogate_offsets() {
+    let case1 = compiled(parity_rules("folded-monotonic-multistage-oauth-then-kv"));
+    let astral = "\u{1F510}access_token: tok123\npassword: pwd123";
+    assert_folded_masks(
+        &case1,
+        astral,
+        None,
+        "\u{1F510}access_token: ***",
+        &["tok123", "pwd123"],
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &case1
+                .find_spans_folded_json(astral, None, None, None, true, &[])
+                .expect("the resolved spans run")
+        )),
+        vec![
+            (16, 32, "oauth".to_owned()),
+            (16, 39, "password_kv".to_owned())
+        ]
+    );
+    assert_eq!(js_slice(astral, 16, 32), "tok123\npassword:");
+    assert_eq!(
+        spans(&parse_json(
+            &case1
+                .find_spans_folded_json(astral, None, None, None, false, &[])
+                .expect("the unresolved spans run")
+        )),
+        vec![
+            (16, 32, "oauth".to_owned()),
+            (16, 22, "oauth".to_owned()),
+            (23, 39, "password_kv".to_owned())
+        ]
+    );
+
+    let between = "access_token: tok123\u{1F510}\npassword: pwd123";
+    assert_folded_masks(
+        &case1,
+        between,
+        None,
+        "access_token: ***",
+        &["tok123", "pwd123"],
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &case1
+                .find_spans_folded_json(between, None, None, None, true, &[])
+                .expect("the resolved astral-between spans run")
+        )),
+        vec![
+            (14, 32, "oauth".to_owned()),
+            (14, 39, "password_kv".to_owned())
+        ]
+    );
+    assert_eq!(js_slice(between, 14, 32), "tok123\u{1F510}\npassword:");
+    assert_eq!(js_slice(between, 14, 22), "tok123\u{1F510}");
+    assert_eq!(
+        spans(&parse_json(
+            &case1
+                .find_spans_folded_json(between, None, None, None, false, &[])
+                .expect("the unresolved astral-between spans run")
+        )),
+        vec![
+            (14, 32, "oauth".to_owned()),
+            (14, 22, "oauth".to_owned()),
+            (23, 39, "password_kv".to_owned())
+        ]
+    );
+
+    let split = "access_token: tok\u{FFFD}123\npassword: pwd123";
+    for mode in [None, Some("renderless"), Some("nfkc_renderless")] {
+        let out = case1
+            .scrub_folded(split, mode, None, None, &[17])
+            .expect("the masked folded scrub runs");
+        assert_eq!(out, "access_token: ***", "{mode:?}");
+        assert!(!out.contains("pwd123"), "{mode:?}: {out:?}");
+        assert_eq!(
+            case1
+                .scrub_folded(&out, mode, None, None, &[])
+                .expect("the rescan runs"),
+            out,
+            "{mode:?}"
+        );
+        assert!(
+            case1
+                .contains_folded(split, mode, None, None, &[17])
+                .expect("the fire predicate runs"),
+            "{mode:?}"
+        );
+    }
+    assert_eq!(
+        spans(&parse_json(
+            &case1
+                .find_spans_folded_json(split, Some("renderless"), None, None, true, &[17])
+                .expect("the masked spans run")
+        )),
+        vec![
+            (14, 31, "oauth".to_owned()),
+            (14, 38, "password_kv".to_owned())
+        ]
+    );
+
+    let kv = compiled(parity_rules("folded-monotonic-multistage-kv-then-kv"));
+    let split_kv = "token: t\u{FFFD}ok123\npassword: pwd123";
+    let out = kv
+        .scrub_folded(split_kv, Some("renderless"), None, None, &[8])
+        .expect("the masked kv scrub runs");
+    assert_eq!(out, "token: ***");
+    assert_eq!(
+        kv.scrub_folded(&out, Some("renderless"), None, None, &[])
+            .expect("the rescan runs"),
+        out
+    );
+}
+
+#[test]
+fn folded_multistage_budget_does_not_charge_raw_shadow_spans() {
+    let mut spec = parity_rules("folded-monotonic-multistage-kv-then-kv");
+    spec["max_spans"] = json!(1);
+    let merged_budget = compiled(spec);
+    let merged_text = "token: tok123\npassword=pwd123";
+    let out = merged_budget
+        .scrub_folded(merged_text, Some("nfkc_renderless"), None, None, &[])
+        .expect("the one merged folded span fits the budget");
+    assert_eq!(out, "token: ***");
+    assert!(!out.contains("pwd123"));
+    assert_eq!(
+        merged_budget
+            .scrub_folded(&out, Some("nfkc_renderless"), None, None, &[])
+            .expect("the rescan runs"),
+        out
+    );
+}
+
+#[test]
+fn folded_multistage_unresolved_spans_keep_projected_obligation_geometry() {
+    let oauth_case = parity_case("folded-monotonic-multistage-oauth-then-kv");
+    let oauth = compiled(json!({"rules": oauth_case["rules"]}));
+    let oauth_text = oauth_case["text"].as_str().expect("a text");
+    let oauth_mode = oauth_case["fold_mode"].as_str();
+    let unresolved = spans(&parse_json(
+        &oauth
+            .find_spans_folded_json(oauth_text, oauth_mode, None, None, false, &[])
+            .expect("the unresolved folded spans run"),
+    ));
+    assert_eq!(
+        unresolved,
+        vec![
+            (14, 30, "oauth".to_owned()),
+            (14, 20, "oauth".to_owned()),
+            (21, 37, "password_kv".to_owned())
+        ]
+    );
+
+    let anchor_case = parity_case("folded-monotonic-replacement-created-anchor-multistage");
+    let anchor = compiled(json!({"rules": anchor_case["rules"]}));
+    let anchor_text = anchor_case["text"].as_str().expect("a text");
+    let anchor_mode = anchor_case["fold_mode"].as_str();
+    let unresolved = spans(&parse_json(
+        &anchor
+            .find_spans_folded_json(anchor_text, anchor_mode, None, None, false, &[])
+            .expect("the unresolved folded spans run"),
+    ));
+    assert!(
+        unresolved.iter().all(|(_, _, rule)| rule != "password_kv"),
+        "{unresolved:?}"
+    );
 }

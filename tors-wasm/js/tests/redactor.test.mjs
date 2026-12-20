@@ -2801,6 +2801,18 @@ const RULE_PARITY_MATRIX = JSON.parse(
   ),
 );
 
+function ruleParityCase(name) {
+  const entry = RULE_PARITY_MATRIX.cases.find((candidate) => candidate.name === name);
+  if (!entry) {
+    throw new Error(`unknown parity case ${name}`);
+  }
+  return entry;
+}
+
+function ruleParityRules(name) {
+  return ruleParityCase(name).rules;
+}
+
 /** The portable spec key to this package's option spelling. */
 const PARITY_OPTION_FIELDS = {
   max_rounds: "maxRounds",
@@ -5051,5 +5063,126 @@ test("folded redaction reconciles anchors monotonically across rules and contain
         `${text} spans`,
       );
     }
+  });
+});
+
+// --- multi-stage folded monotonicity --------------------------------------
+
+/**
+ * Assert one folded scrub masks every named secret, lands on its exact expected
+ * bytes, fires the predicate, and is its own one-call fixed point. `mode`
+ * undefined deliberately omits the mode argument so the default is exercised.
+ */
+function assertFoldedMasks(redactor, text, mode, expected, secrets) {
+  const scan = (input) =>
+    mode === undefined ? redactor.scrubFolded(input) : redactor.scrubFolded(input, mode);
+  const out = scan(text);
+  assert.equal(out, expected, `${JSON.stringify(text)} in ${String(mode)}`);
+  for (const secret of secrets) {
+    assert.equal(
+      out.includes(secret),
+      false,
+      `${JSON.stringify(secret)} leaked in ${JSON.stringify(out)}`,
+    );
+  }
+  assert.equal(scan(out), out, `${JSON.stringify(text)} in ${String(mode)} fixed point`);
+  assert.equal(
+    mode === undefined ? redactor.containsFolded(text) : redactor.containsFolded(text, mode),
+    true,
+    `${JSON.stringify(text)} in ${String(mode)} did not fire`,
+  );
+  return out;
+}
+
+test("multi-stage folded spans track UTF-16 offsets around astral characters and lone surrogates", () => {
+  const case1 = ruleParityRules("folded-monotonic-multistage-oauth-then-kv");
+  withHandle(CompiledRedactor.fromRules(case1), (redactor) => {
+    const astral = "\u{1F510}access_token: tok123\npassword: pwd123";
+    assertFoldedMasks(redactor, astral, undefined, "\u{1F510}access_token: ***", [
+      "tok123",
+      "pwd123",
+    ]);
+    assert.deepEqual(redactor.findSpansFolded(astral), [
+      { rule: "oauth", label: "oauth", start: 16, end: 32 },
+      { rule: "password_kv", label: "password_kv", start: 16, end: 39 },
+    ]);
+    assert.equal(astral.slice(16, 32), "tok123\npassword:");
+    assert.deepEqual(redactor.findSpansFolded(astral, { resolveOverlaps: false }), [
+      { rule: "oauth", label: "oauth", start: 16, end: 32 },
+      { rule: "oauth", label: "oauth", start: 16, end: 22 },
+      { rule: "password_kv", label: "password_kv", start: 23, end: 39 },
+    ]);
+
+    const between = "access_token: tok123\u{1F510}\npassword: pwd123";
+    assertFoldedMasks(redactor, between, undefined, "access_token: ***", ["tok123", "pwd123"]);
+    assert.deepEqual(redactor.findSpansFolded(between), [
+      { rule: "oauth", label: "oauth", start: 14, end: 32 },
+      { rule: "password_kv", label: "password_kv", start: 14, end: 39 },
+    ]);
+    assert.equal(between.slice(14, 32), "tok123\u{1F510}\npassword:");
+    assert.equal(between.slice(14, 22), "tok123\u{1F510}");
+    assert.deepEqual(redactor.findSpansFolded(between, { resolveOverlaps: false }), [
+      { rule: "oauth", label: "oauth", start: 14, end: 32 },
+      { rule: "oauth", label: "oauth", start: 14, end: 22 },
+      { rule: "password_kv", label: "password_kv", start: 23, end: 39 },
+    ]);
+
+    const split = "access_token: tok\ud800123\npassword: pwd123";
+    for (const mode of [undefined, "renderless", "nfkc_renderless"]) {
+      assertFoldedMasks(redactor, split, mode, "access_token: ***", ["tok123", "pwd123"]);
+    }
+    assert.deepEqual(redactor.findSpansFolded(split), [
+      { rule: "oauth", label: "oauth", start: 14, end: 31 },
+      { rule: "password_kv", label: "password_kv", start: 14, end: 38 },
+    ]);
+  });
+
+  withHandle(
+    CompiledRedactor.fromRules(ruleParityRules("folded-monotonic-multistage-kv-then-kv")),
+    (redactor) => {
+      const split = "token: t\ud800ok123\npassword: pwd123";
+      for (const mode of [undefined, "renderless"]) {
+        assertFoldedMasks(redactor, split, mode, "token: ***", ["tok123", "pwd123"]);
+      }
+      assert.deepEqual(redactor.findSpansFolded(split), [
+        { rule: "token_kv", label: "token_kv", start: 0, end: 24 },
+        { rule: "password_kv", label: "password_kv", start: 0, end: 31 },
+      ]);
+    },
+  );
+});
+
+test("multi-stage folded budget does not charge raw shadow spans", () => {
+  const rules = ruleParityRules("folded-monotonic-multistage-kv-then-kv");
+  withHandle(CompiledRedactor.fromRules(rules, { maxSpans: 1 }), (redactor) => {
+    const text = "token: tok123\npassword=pwd123";
+    const out = assertFoldedMasks(redactor, text, "nfkc_renderless", "token: ***", ["pwd123"]);
+    assert.equal(redactor.scrubFolded(out, "nfkc_renderless"), out);
+  });
+});
+
+test("multi-stage folded unresolved spans keep projected obligation geometry", () => {
+  const oauth = ruleParityCase("folded-monotonic-multistage-oauth-then-kv");
+  withHandle(CompiledRedactor.fromRules(oauth.rules), (redactor) => {
+    assert.deepEqual(
+      redactor.findSpansFolded(oauth.text, {
+        mode: oauth.fold_mode,
+        resolveOverlaps: false,
+      }),
+      [
+        { rule: "oauth", label: "oauth", start: 14, end: 30 },
+        { rule: "oauth", label: "oauth", start: 14, end: 20 },
+        { rule: "password_kv", label: "password_kv", start: 21, end: 37 },
+      ],
+    );
+  });
+
+  const anchor = ruleParityCase("folded-monotonic-replacement-created-anchor-multistage");
+  withHandle(CompiledRedactor.fromRules(anchor.rules), (redactor) => {
+    const unresolved = redactor.findSpansFolded(anchor.text, {
+      mode: anchor.fold_mode,
+      resolveOverlaps: false,
+    });
+    assert.equal(unresolved.some((span) => span.rule === "password_kv"), false);
   });
 });

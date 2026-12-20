@@ -116,11 +116,20 @@
 //! Membership still uses the provisional union while scanning, so any
 //! incompatible candidate that overlaps even a losing alternative's tail
 //! joins the cluster and forces the ordinary fail-closed union for the whole
-//! cluster. In every non-alternative cluster, the union `[min(start)..max(end)]`
+//! cluster. Folded provenance narrows those cases: a fold-only candidate (no
+//! raw provenance) never forms a same-value alternative with a raw-lane or
+//! projected obligation, so mixed clusters fall back to the fail-closed union;
+//! a projected raw-shadow obligation keeps its authority when it outranks a
+//! competing candidate, and a candidate that displaces it must cover the
+//! obligation's capture; at equal priority a fold-widened alternative whose geometry changed
+//! under folding may replace the raw winner only when its capture covers the
+//! losing capture (higher priority still outranks geometry). In every
+//! non-alternative cluster, the union `[min(start)..max(end)]`
 //! is redacted whole whenever the union expanded past the winning candidate,
 //! or whenever any losing candidate's redaction window falls outside the
 //! winner's capture (except an exact same-span full-match override against a
-//! non-empty capture). A `token` replacement digests the rendered window, and
+//! non-empty capture, which applies only to a candidate from the same lane and
+//! never to a projected obligation). A `token` replacement digests the rendered window, and
 //! a `mask_capture` replacement whose union expanded or failed capture
 //! coverage masks the whole union rather than trusting a frame that no longer
 //! covers every secret in the cluster.
@@ -2927,6 +2936,11 @@ struct Candidate {
     quoted_container: bool,
     /// Which detection lane produced this candidate.
     lane: Lane,
+    /// Whether a raw-shadow projection injected this candidate to cover a
+    /// later-stage or later-round obligation. Synthetic obligations poison
+    /// same-value narrowing and same-span capture overrides so a fold-only
+    /// candidate cannot narrow away a required raw redaction.
+    synthetic_obligation: bool,
 }
 
 /// Source Unicode scalar index for a folded start boundary `index`, or `None`
@@ -3017,6 +3031,7 @@ impl FoldedMapper {
             anchor_aware: candidate.anchor_aware,
             quoted_container: candidate.quoted_container,
             lane: candidate.lane,
+            synthetic_obligation: candidate.synthetic_obligation,
         }
     }
 
@@ -3207,11 +3222,13 @@ impl FoldedCache {
     }
 
     fn is_exempt(&self, candidate: &Candidate) -> bool {
+        self.is_exempt_span(candidate.rule, candidate.start, candidate.end)
+    }
+
+    fn is_exempt_span(&self, rule: usize, start: usize, end: usize) -> bool {
         self.exempt_regions
-            .get(candidate.rule)
-            .is_some_and(|regions| {
-                is_inside_exempt_region((candidate.start, candidate.end), regions)
-            })
+            .get(rule)
+            .is_some_and(|regions| is_inside_exempt_region((start, end), regions))
     }
 }
 
@@ -3280,7 +3297,7 @@ fn lane_mapper<'a>(
 ) -> LaneMapper<'a> {
     match lane {
         Lane::Raw => LaneMapper::Raw,
-        Lane::Folded => {
+        Lane::Folded | Lane::FoldedRawValue => {
             let folded = folded.expect("folded lane requires a mutated fold");
             LaneMapper::Folded {
                 original,
@@ -3322,7 +3339,7 @@ fn anchor_spans_for_lane(anchors: &PreparedFoldedAnchors, lane: Lane) -> &[Ancho
         PreparedFoldedAnchors::Shared(spans) => spans,
         PreparedFoldedAnchors::Split { raw, folded } => match lane {
             Lane::Raw => raw,
-            Lane::Folded => folded,
+            Lane::Folded | Lane::FoldedRawValue => folded,
         },
     }
 }
@@ -3810,6 +3827,10 @@ enum Lane {
     Raw,
     /// A mutated fold's bytes, projected back onto the input for allowlists.
     Folded,
+    /// A folded candidate with a raw same-value alternative. Resolution uses
+    /// this provenance to preserve ordinary alternatives without treating a
+    /// different match frame as an exact raw twin for capture overrides.
+    FoldedRawValue,
 }
 
 /// Everything [`CompiledRedactor::compile_with_options`] needs.
@@ -3877,6 +3898,57 @@ impl<'a> RoundCaps<'a> {
     }
 }
 
+/// Fold state returned by [`CompiledRedactor::folded_round`] so the multi-round
+/// driver reuses an already-valid fold on raw-only rounds or quiet trailing
+/// stages and refolds only when the last populated stage spliced.
+enum RoundFold {
+    Ready(Option<MutatedFold>),
+    NeedsRefold,
+}
+
+/// One folded round's result: the folded output when any stage spliced,
+/// whether the fold still matches that output, and whether each lane changed
+/// bytes.
+struct FoldedRoundOutcome {
+    next: Option<(String, Vec<usize>)>,
+    fold: RoundFold,
+    fold_changed: bool,
+    raw_changed: bool,
+}
+
+/// One raw obligation candidate's deduplication key.
+type ObligationKey = (usize, usize, Option<(usize, usize)>, usize);
+
+/// One actual redaction window spliced into a text: the current-text byte
+/// range a rule replaced and the replacement's own byte length.
+#[derive(Clone, Copy, Debug)]
+struct WindowEdit {
+    start: usize,
+    end: usize,
+    rep_len: usize,
+}
+
+/// Lazy raw-pipeline shadow state for multi-stage and multi-round folded
+/// scans. A single-stage, single-round redactor never allocates one.
+enum RawShadow {
+    /// Single-stage, single-round scan: no later stage or round can consume a
+    /// raw obligation, so the shadow is permanently disabled.
+    Disabled,
+    /// The raw lane's output is byte-identical to the folded output.
+    Synchronized,
+    /// The raw and folded lanes diverged after a shared stage input `B`; both
+    /// maps anchor their current text back to `B`.
+    Diverged {
+        raw_text: String,
+        raw_map: OriginMap,
+        fold_map: OriginMap,
+        raw_ceiling: Option<GrowthCeiling>,
+    },
+    /// The raw lane reached its fixed point; its buffers are dropped and it is
+    /// not scanned again.
+    Converged,
+}
+
 /// The multi-round growth ceiling: `max(8N, 64 KiB, 2 * L0)` for `N` input
 /// bytes and `L0` bytes after the first round.
 ///
@@ -3885,6 +3957,7 @@ impl<'a> RoundCaps<'a> {
 /// inside this fixed budget BEFORE the bytes are copied. The 64 KiB floor
 /// leaves ordinary label expansions room; the proportional terms scale with
 /// the input and with what the first round already produced.
+#[derive(Clone)]
 struct GrowthCeiling {
     limit: usize,
     input_bytes: usize,
@@ -4046,6 +4119,10 @@ pub struct CompiledRedactor {
     /// subsumption without changing cross-stage rule isolation or letting an
     /// exempt strict candidate hide a companion's secret.
     strict_auth_stages: u8,
+    /// Bit `stage` is set when at least one compiled rule belongs to that
+    /// stage. Used to skip divergence tracking after the last populated
+    /// stage.
+    populated_stages: u8,
     max_spans: Option<usize>,
     max_input_chars: Option<usize>,
     limit_policy: LimitPolicy,
@@ -4108,8 +4185,10 @@ impl CompiledRedactor {
         let mut preserved_anchors = PreservedAnchors::default();
         let mut folded_scan_anchors = PreservedAnchors::default();
         let mut strict_auth_stages = 0u8;
+        let mut populated_stages = 0u8;
         for (index, spec) in specs.into_iter().enumerate() {
             let (rule, bytes) = compile_rule(spec, index)?;
+            populated_stages |= 1 << rule.stage;
             if let RuleKind::Builtin(builtin) = &rule.kind {
                 let owned = builtin.owned_anchors();
                 preserved_anchors |= owned;
@@ -4132,11 +4211,24 @@ impl CompiledRedactor {
             preserved_anchors,
             folded_scan_anchors,
             strict_auth_stages,
+            populated_stages,
             max_spans,
             max_input_chars,
             limit_policy,
             max_rounds,
         })
+    }
+
+    fn has_stage(&self, stage: u8) -> bool {
+        (self.populated_stages & (1 << stage)) != 0
+    }
+
+    fn has_later_stage(&self, stage: u8) -> bool {
+        (self.populated_stages >> (stage + 1)) != 0
+    }
+
+    fn needs_raw_shadow(&self) -> bool {
+        self.populated_stages.count_ones() > 1 || self.max_rounds > 1
     }
 
     /// The rule count.
@@ -4465,8 +4557,16 @@ impl CompiledRedactor {
             if candidates.is_empty() {
                 continue;
             }
-            let resolved = resolve(candidates, &self.rules);
-            let Some(splice) = self.splice_stage(source, stage, &resolved, &[], caps, ledger)?
+            let resolved = resolve_raw(&candidates, &self.rules);
+            let Some(splice) = self.splice_stage(
+                source,
+                stage,
+                &resolved,
+                &[],
+                caps,
+                Some(&mut *ledger),
+                None,
+            )?
             else {
                 continue;
             };
@@ -4495,7 +4595,7 @@ impl CompiledRedactor {
             if candidates.is_empty() {
                 continue;
             }
-            let resolved = resolve(candidates, &self.rules);
+            let resolved = resolve_raw(&candidates, &self.rules);
             self.confirm_unchanged(text, &resolved, stage, rounds, ceiling)?;
         }
         Ok(())
@@ -4508,8 +4608,12 @@ impl CompiledRedactor {
     /// evasion fold can reveal a secret but can never rewrite other bytes.
     ///
     /// Detection unions the folded lane with a direct scan of the same stage
-    /// input, so this is monotonic over [`Self::scrub`]: every match the raw
-    /// scan finds survives the fold, and a fold can only reveal more.
+    /// input, and a lazy raw shadow tracks the raw pipeline whenever more
+    /// stages or rounds can follow a divergence. Every match the raw scan
+    /// finds therefore survives the fold across all stages and rounds: an
+    /// earlier folded edit that consumes a later anchor yields a fail-closed
+    /// obligation over the remaining secret window, so a fold can only reveal
+    /// more and never uncovers a raw redaction.
     pub fn scrub_folded<'a>(
         &self,
         text: &'a str,
@@ -4735,49 +4839,119 @@ impl CompiledRedactor {
             fullstop: fold_fullstop,
             max_chars,
         };
-        let mut fold = self.detach_prepared_fold(text, fold_args.apply(text, mask)?);
+        let fold = self.detach_prepared_fold(text, fold_args.apply(text, mask)?);
         // A rule-free redactor cannot match, so no stage can splice: the fold
         // above is the whole scan, and it already enforced the fold arguments.
         if self.is_empty() {
             return Ok((Cow::Borrowed(text), Vec::new()));
         }
         let mut ledger = RoundLedger::new::<COLLECT>(text.len());
-        let Some((mut out, mut next_mask, round_changed)) =
-            self.folded_round(text, fold, mask, RoundCaps::Initial, fold_args, &mut ledger)?
-        else {
-            return Ok((Cow::Borrowed(text), ledger.into_spans()));
+        let mut shadow = if self.needs_raw_shadow() {
+            RawShadow::Synchronized
+        } else {
+            RawShadow::Disabled
         };
-        if self.max_rounds > 1 && round_changed {
-            let ceiling = GrowthCeiling::new(text.len(), out.len())?;
+        let outcome = self.folded_round(
+            text,
+            fold,
+            mask,
+            RoundCaps::Initial,
+            fold_args,
+            &mut ledger,
+            &mut shadow,
+            self.max_rounds > 1,
+        )?;
+        let mut fold_changed = outcome.fold_changed;
+        let mut raw_changed = outcome.raw_changed;
+        if self.max_rounds == 1 || (!fold_changed && !raw_changed) {
+            let current = outcome
+                .next
+                .map_or(Cow::Borrowed(text), |(out, _)| Cow::Owned(out));
+            return Ok((current, ledger.into_spans()));
+        }
+        let mut current: Cow<'a, str>;
+        let mut next_mask: Vec<usize>;
+        match outcome.next {
+            Some((out, mask_out)) => {
+                current = Cow::Owned(out);
+                next_mask = mask_out;
+            }
+            None => {
+                current = Cow::Borrowed(text);
+                next_mask = mask.to_vec();
+            }
+        }
+        let mut next_fold = outcome.fold;
+        if !raw_changed && matches!(shadow, RawShadow::Diverged { .. }) {
+            shadow = RawShadow::Converged;
+        } else if let RawShadow::Diverged {
+            raw_text,
+            raw_ceiling,
+            ..
+        } = &mut shadow
+        {
+            *raw_ceiling = Some(GrowthCeiling::new(text.len(), raw_text.len())?);
+        }
+        if self.max_rounds > 1 && (fold_changed || raw_changed) {
+            let ceiling = GrowthCeiling::new(text.len(), current.len())?;
             let caps = RoundCaps::Later(&ceiling);
             let mut changed_rounds = 1usize;
             loop {
-                // The next round folds the previous round's output with the
-                // mask that followed its splice; the confirmation pass reads
-                // that same fold, so no iteration pays for two folds.
-                fold = self.detach_prepared_fold(&out, fold_args.apply(&out, &next_mask)?);
+                let fold = match next_fold {
+                    RoundFold::Ready(prepared) => prepared,
+                    RoundFold::NeedsRefold => {
+                        self.detach_prepared_fold(&current, fold_args.apply(&current, &next_mask)?)
+                    }
+                };
                 if changed_rounds >= self.max_rounds {
-                    self.confirm_folded(&out, fold.as_ref(), self.max_rounds, &ceiling)?;
+                    self.confirm_folded(
+                        &current,
+                        fold.as_ref(),
+                        self.max_rounds,
+                        &ceiling,
+                        &shadow,
+                    )?;
                     break;
                 }
-                let Some((next, mask_next, _)) =
-                    self.folded_round(&out, fold, &next_mask, caps, fold_args, &mut ledger)?
-                else {
+                let outcome = self.folded_round(
+                    &current,
+                    fold,
+                    &next_mask,
+                    caps,
+                    fold_args,
+                    &mut ledger,
+                    &mut shadow,
+                    true,
+                )?;
+                fold_changed = outcome.fold_changed;
+                raw_changed = outcome.raw_changed;
+                next_fold = outcome.fold;
+                if let Some((next, mask_next)) = outcome.next {
+                    current = Cow::Owned(next);
+                    next_mask = mask_next;
+                }
+                if !raw_changed && matches!(shadow, RawShadow::Diverged { .. }) {
+                    shadow = RawShadow::Converged;
+                }
+                if !fold_changed && !raw_changed {
                     break;
-                };
-                out = next;
-                next_mask = mask_next;
+                }
                 changed_rounds += 1;
             }
         }
-        // The borrow is restored by `scrub_folded_masked`, the only caller that
-        // hands the text out, so this pipeline states ownership plainly.
-        Ok((Cow::Owned(out), ledger.into_spans()))
+        Ok((current, ledger.into_spans()))
     }
 
     /// One folded round: every stage spliced in order, refolding after each
-    /// splice so the next stage sees the text a single-pass scan would.
-    /// `None` means no stage spliced, so the round changed nothing.
+    /// splice so the next stage sees the text a single-pass scan would. The
+    /// raw shadow advances alongside once it diverges from the folded lane,
+    /// and its obligations are projected back onto the folded candidates before
+    /// each stage resolves. Returns the folded output when any stage spliced,
+    /// whether the folded lane changed bytes, and whether the raw lane did.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "round driver threads borrowed round state without allocating a wrapper"
+    )]
     fn folded_round(
         &self,
         text: &str,
@@ -4786,47 +4960,220 @@ impl CompiledRedactor {
         caps: RoundCaps<'_>,
         fold_args: FoldArgs,
         ledger: &mut RoundLedger,
-    ) -> Result<Option<(String, Vec<usize>, bool)>> {
+        shadow: &mut RawShadow,
+        has_later_round: bool,
+    ) -> Result<FoldedRoundOutcome> {
         let mut spliced: Option<String> = None;
         let mut carried: Vec<usize> = mask.to_vec();
-        let mut changed = false;
+        let mut fold_changed = false;
+        let mut raw_changed = false;
+        let mut fold_ready = true;
         let mut cache = FoldedCache::default();
         for stage in 0..=3u8 {
+            if !self.has_stage(stage) {
+                continue;
+            }
             let source = spliced.as_deref().unwrap_or(text);
-            let Some(splice) = self.folded_stage(
+            let divergence_possible = matches!(shadow, RawShadow::Synchronized)
+                && fold.is_some()
+                && (self.has_later_stage(stage) || has_later_round);
+            let (mut surviving, may_diverge) = self.stage_candidates_with_meta(
                 source,
                 stage,
                 fold.as_ref(),
+                divergence_possible,
                 &mut cache,
-                &carried,
-                caps,
-                ledger,
-            )?
-            else {
-                continue;
+            );
+
+            let raw_stage_resolved =
+                self.diverged_raw_stage(stage, source, shadow, &cache, &mut surviving)?;
+
+            let resolved_f = if surviving.is_empty() {
+                Vec::new()
+            } else {
+                resolve(surviving, &self.rules)
             };
-            if splice.changed {
-                changed = true;
+
+            let mut just_diverged = false;
+            if divergence_possible && may_diverge {
+                let raw_cands = self.candidates(stage, source);
+                let resolved_r = if raw_cands.is_empty() {
+                    Vec::new()
+                } else {
+                    resolve_raw(&raw_cands, &self.rules)
+                };
+                if !same_resolved_splices(&self.rules, &resolved_f, &resolved_r) {
+                    // Stages before this divergence had identical raw and
+                    // folded splices, so their changes belong to the raw
+                    // round's convergence state too.
+                    raw_changed |= fold_changed;
+                    let raw_ceiling = caps.ceiling().cloned();
+                    let (raw_text, raw_map, changed) =
+                        self.init_diverged_raw(source, stage, &resolved_r, caps)?;
+                    raw_changed |= changed;
+                    *shadow = RawShadow::Diverged {
+                        raw_text,
+                        raw_map,
+                        fold_map: OriginMap::identity(source.len()),
+                        raw_ceiling,
+                    };
+                    just_diverged = true;
+                }
             }
-            // The last stage's output is folded by the next round's driver, so
-            // a single-round scan never folds a text no stage reads.
-            if stage < 3 {
-                fold = self.detach_prepared_fold(
-                    &splice.text,
-                    fold_args.apply(&splice.text, &splice.mask)?,
-                );
-                cache = FoldedCache::default();
+
+            if !resolved_f.is_empty() {
+                let need_windows = matches!(shadow, RawShadow::Diverged { .. });
+                let mut fold_windows = Vec::new();
+                if let Some(splice) = self.splice_stage(
+                    source,
+                    stage,
+                    &resolved_f,
+                    &carried,
+                    caps,
+                    Some(&mut *ledger),
+                    need_windows.then_some(&mut fold_windows),
+                )? {
+                    if splice.changed {
+                        fold_changed = true;
+                    }
+                    if let RawShadow::Diverged { fold_map, .. } = shadow {
+                        *fold_map = fold_map.splice_windows(&fold_windows);
+                    }
+                    // The last populated stage's output is folded by the next
+                    // round's driver when needed, so a single-round scan never
+                    // folds a text no later stage reads.
+                    if self.has_later_stage(stage) {
+                        fold = self.detach_prepared_fold(
+                            &splice.text,
+                            fold_args.apply(&splice.text, &splice.mask)?,
+                        );
+                    } else {
+                        fold = None;
+                        fold_ready = false;
+                    }
+                    cache = FoldedCache::default();
+                    spliced = Some(splice.text);
+                    carried = splice.mask;
+                }
             }
-            spliced = Some(splice.text);
-            carried = splice.mask;
+
+            if !just_diverged
+                && let Some(resolved_r) = raw_stage_resolved
+                && let RawShadow::Diverged {
+                    raw_text,
+                    raw_map,
+                    raw_ceiling,
+                    ..
+                } = shadow
+            {
+                debug_assert_eq!(caps.record_all(), raw_ceiling.is_none());
+                let raw_caps = raw_ceiling.as_ref().map_or(caps, RoundCaps::Later);
+                let mut raw_windows = Vec::new();
+                let raw_splice = self.splice_stage(
+                    raw_text,
+                    stage,
+                    &resolved_r,
+                    &[],
+                    raw_caps,
+                    None,
+                    Some(&mut raw_windows),
+                )?;
+                if let Some(splice) = raw_splice {
+                    *raw_text = splice.text;
+                    *raw_map = raw_map.splice_windows(&raw_windows);
+                    raw_changed |= splice.changed;
+                }
+            }
+
+            if !self.has_later_stage(stage) {
+                break;
+            }
         }
-        Ok(spliced.map(|out| (out, carried, changed)))
+        if matches!(shadow, RawShadow::Synchronized) {
+            raw_changed = fold_changed;
+        }
+        Ok(FoldedRoundOutcome {
+            next: spliced.map(|out| (out, carried)),
+            fold: if fold_ready {
+                RoundFold::Ready(fold)
+            } else {
+                RoundFold::NeedsRefold
+            },
+            fold_changed,
+            raw_changed,
+        })
+    }
+
+    /// Initialize the diverged shadow from the shared stage input `source` and
+    /// advance its raw lane through this stage's raw edits. The stage that
+    /// caused divergence is not re-injected into itself.
+    fn init_diverged_raw(
+        &self,
+        source: &str,
+        stage: u8,
+        resolved_r: &[Resolved],
+        caps: RoundCaps<'_>,
+    ) -> Result<(String, OriginMap, bool)> {
+        let identity = OriginMap::identity(source.len());
+        let mut windows = Vec::new();
+        let Some(splice) = self.splice_stage(
+            source,
+            stage,
+            resolved_r,
+            &[],
+            caps,
+            None,
+            Some(&mut windows),
+        )?
+        else {
+            return Ok((source.to_owned(), identity, false));
+        };
+        let raw_map = identity.splice_windows(&windows);
+        Ok((splice.text, raw_map, splice.changed))
+    }
+
+    /// Scan the diverged raw shadow's copy of the stage input and project its
+    /// raw edits onto the folded candidates. Returns the resolved raw edits
+    /// when the shadow has any for this stage.
+    fn diverged_raw_stage(
+        &self,
+        stage: u8,
+        fold_text: &str,
+        shadow: &RawShadow,
+        cache: &FoldedCache,
+        surviving: &mut Vec<Candidate>,
+    ) -> Result<Option<Vec<Resolved>>> {
+        let RawShadow::Diverged {
+            raw_text,
+            raw_map,
+            fold_map,
+            ..
+        } = shadow
+        else {
+            return Ok(None);
+        };
+        let raw_cands = self.candidates(stage, raw_text);
+        if raw_cands.is_empty() {
+            return Ok(None);
+        }
+        let resolved_r = resolve_raw(&raw_cands, &self.rules);
+        project_raw_obligations(
+            &self.rules,
+            &resolved_r,
+            &raw_cands,
+            raw_map,
+            fold_map,
+            fold_text,
+            cache,
+            surviving,
+        )?;
+        Ok(Some(resolved_r))
     }
 
     /// One non-recording confirmation pass over `text` under `fold`: does any
-    /// surviving candidate still change bytes? It records no span, charges no
-    /// budget, allocates no stage output, and stops at the first changing
-    /// resolved span.
+    /// surviving candidate still change bytes on either the folded lane or a
+    /// diverged raw lane? It records no span, charges no budget, allocates no
+    /// stage output, and stops at the first changing resolved span.
     ///
     /// As in `confirm_raw`, every stage reads the same `text` and the same
     /// fold, which is the text and fold a real round would hand it up to the
@@ -4837,48 +5184,42 @@ impl CompiledRedactor {
         fold: Option<&MutatedFold>,
         rounds: usize,
         ceiling: &GrowthCeiling,
+        shadow: &RawShadow,
     ) -> Result<()> {
         let mut cache = FoldedCache::default();
         for stage in 0..=3u8 {
-            let surviving = self.stage_candidates(text, stage, fold, &mut cache);
-            if surviving.is_empty() {
+            if !self.has_stage(stage) {
                 continue;
             }
-            let resolved = resolve(surviving, &self.rules);
-            self.confirm_unchanged(text, &resolved, stage, rounds, ceiling)?;
+            let (mut surviving, _) =
+                self.stage_candidates_with_meta(text, stage, fold, false, &mut cache);
+            if let Some(resolved_r) =
+                self.diverged_raw_stage(stage, text, shadow, &cache, &mut surviving)?
+            {
+                let RawShadow::Diverged {
+                    raw_text,
+                    raw_ceiling,
+                    ..
+                } = shadow
+                else {
+                    unreachable!("diverged_raw_stage returns Some only for a diverged shadow");
+                };
+                let raw_limit = raw_ceiling.as_ref().unwrap_or(ceiling);
+                self.confirm_unchanged(raw_text, &resolved_r, stage, rounds, raw_limit)?;
+            }
+            if !surviving.is_empty() {
+                let resolved_f = resolve(surviving, &self.rules);
+                self.confirm_unchanged(text, &resolved_f, stage, rounds, ceiling)?;
+            }
         }
         Ok(())
     }
 
-    /// One folded stage: detect over the folded and raw lanes, resolve, then
-    /// splice. `None` means no resolved span survived or, on a later round,
-    /// none changed bytes, so the caller keeps its current text and mask;
-    /// `Some` is the stage's one splice, with
-    /// the [`PrintabilityMask`] that follows it into the next stage.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "stage driver threads borrowed round state without allocating a wrapper"
-    )]
-    fn folded_stage(
-        &self,
-        text: &str,
-        stage: u8,
-        folded: Option<&MutatedFold>,
-        cache: &mut FoldedCache,
-        mask: PrintabilityMask<'_>,
-        caps: RoundCaps<'_>,
-        ledger: &mut RoundLedger,
-    ) -> Result<Option<StageSplice>> {
-        let surviving = self.stage_candidates(text, stage, folded, cache);
-        if surviving.is_empty() {
-            return Ok(None);
-        }
-        let resolved = resolve(surviving, &self.rules);
-        self.splice_stage(text, stage, &resolved, mask, caps, ledger)
-    }
-
     /// One stage's surviving candidates, in ORIGINAL `text` byte coordinates:
-    /// the union of the folded lane and the raw lane.
+    /// the union of the folded lane and the raw lane, plus whether a folded
+    /// lane survivor or exemption could make this stage's resolution differ
+    /// from the raw pipeline. `track_divergence` is false when no transition
+    /// is possible, avoiding an extra survivor scan on the disabled fast path.
     ///
     /// A mutated fold is lossy — it drops whitespace, controls, and invisible
     /// scalars and expands NFKC sequences — so it can destroy the token
@@ -4888,13 +5229,14 @@ impl CompiledRedactor {
     /// match `scrub` finds; running both lanes is what makes the folded scans
     /// monotonic over the raw ones. An identity fold runs one lane only: its
     /// own bytes are the raw bytes.
-    fn stage_candidates(
+    fn stage_candidates_with_meta(
         &self,
         text: &str,
         stage: u8,
         folded: Option<&MutatedFold>,
+        track_divergence: bool,
         cache: &mut FoldedCache,
-    ) -> Vec<Candidate> {
+    ) -> (Vec<Candidate>, bool) {
         // Each lane validates against its own bytes. Projection and anchor
         // state live in `cache` and are built lazily only when needed, then
         // reused across unchanged stages of the same round.
@@ -4940,7 +5282,13 @@ impl CompiledRedactor {
         }
         self.retain_cross_lane_exempt_candidates(&mut surviving, cache);
         self.suppress_strict_subsumed_auth(&mut surviving);
-        surviving
+        let may_diverge = track_divergence
+            && (surviving
+                .iter()
+                .any(|candidate| candidate.lane == Lane::Folded)
+                || reconcile_active
+                || !cache.exempt_regions.is_empty());
+        (surviving, may_diverge)
     }
 
     /// Reconcile every builtin candidate in `candidates` against its lane's
@@ -5214,6 +5562,7 @@ impl CompiledRedactor {
                             anchor_aware: false,
                             quoted_container: false,
                             lane: Lane::Raw,
+                            synthetic_obligation: false,
                         });
                         rule.allowlist.match_kind(&text[mapped.start..mapped.end])
                     };
@@ -5898,7 +6247,7 @@ impl CompiledRedactor {
         for lane in [Lane::Raw, Lane::Folded] {
             let scan = match lane {
                 Lane::Raw => &mut raw_scan,
-                Lane::Folded => {
+                Lane::Folded | Lane::FoldedRawValue => {
                     let Some(scan) = folded_scan.as_mut() else {
                         return;
                     };
@@ -5931,7 +6280,7 @@ impl CompiledRedactor {
         for lane in [Lane::Raw, Lane::Folded] {
             let scan = match lane {
                 Lane::Raw => &mut raw_scan,
-                Lane::Folded => {
+                Lane::Folded | Lane::FoldedRawValue => {
                     let Some(scan) = folded_scan.as_mut() else {
                         break;
                     };
@@ -6074,6 +6423,10 @@ impl CompiledRedactor {
     /// actually replaced. A frame-preserving replacement (`kv` value-only,
     /// `context` target, `mask_capture`) makes the two differ, and mixing them
     /// corrupts every offset after it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stage driver threads borrowed round state without allocating a wrapper"
+    )]
     fn splice_stage(
         &self,
         text: &str,
@@ -6081,16 +6434,22 @@ impl CompiledRedactor {
         resolved: &[Resolved],
         mask: PrintabilityMask<'_>,
         caps: RoundCaps<'_>,
-        ledger: &mut RoundLedger,
+        mut ledger: Option<&mut RoundLedger>,
+        mut windows: Option<&mut Vec<WindowEdit>>,
     ) -> Result<Option<StageSplice>> {
-        let collect = ledger.collects_trail();
+        if resolved.is_empty() {
+            return Ok(None);
+        }
+        let collect = ledger.as_deref().is_some_and(RoundLedger::collects_trail);
         let record_all = caps.record_all();
         let ceiling = caps.ceiling();
         if record_all {
             // The first round keeps every resolved span, so its whole stage
             // charge is known before the output allocation, as it was in the
             // single-pass engine.
-            ledger.charge(self, resolved.len())?;
+            if let Some(ledger) = ledger.as_mut() {
+                ledger.charge(self, resolved.len())?;
+            }
         }
         let mut out = String::with_capacity(if record_all { text.len() } else { 0 });
         let mut edits: Vec<Resolved> = Vec::new();
@@ -6111,6 +6470,7 @@ impl CompiledRedactor {
             let rule_name = self.rules[span.winner.rule].name.as_str();
             let rendered_start;
             let window;
+            let edit_changed;
             if record_all && self.max_rounds == 1 {
                 // Keep the single-pass path's direct render and allocation
                 // shape. Multi-round scans render through scratch below so
@@ -6124,6 +6484,9 @@ impl CompiledRedactor {
                 )?;
                 rendered_start = out.len();
                 window = self.render(span, text, &mut out);
+                edit_changed =
+                    out.as_bytes()[rendered_start..] != text.as_bytes()[span.start..span.end];
+                changed |= edit_changed;
             } else {
                 let source_len = span.end - span.start;
                 let rendered_len = rendered_span_len(&self.rules, span);
@@ -6131,13 +6494,15 @@ impl CompiledRedactor {
                     .len()
                     .saturating_add(span.start - cursor)
                     .saturating_add(rendered_len);
-                let mut charged = false;
+                let mut checked = false;
                 if !record_all && rendered_len != source_len {
                     // Different lengths prove a changing edit, so preserve the
                     // span budget's precedence before checking growth. The
                     // length check itself allocates nothing.
-                    ledger.charge(self, 1)?;
-                    charged = true;
+                    if let Some(ledger) = ledger.as_mut() {
+                        ledger.charge(self, 1)?;
+                    }
+                    checked = true;
                     if let Some(ceiling) = ceiling {
                         ceiling.check(projected_len, rule_name, stage)?;
                     }
@@ -6149,17 +6514,20 @@ impl CompiledRedactor {
                     if !differs {
                         continue;
                     }
-                    if !charged {
+                    if !checked {
                         // Equal-length replacements are bounded by the source
                         // span, so rendering cannot run away. Charge and check
                         // only now that the bytes prove a real edit.
-                        ledger.charge(self, 1)?;
+                        if let Some(ledger) = ledger.as_mut() {
+                            ledger.charge(self, 1)?;
+                        }
                         if let Some(ceiling) = ceiling {
                             ceiling.check(projected_len, rule_name, stage)?;
                         }
                     }
                 }
                 changed |= differs;
+                edit_changed = differs;
                 if rendered_len > source_len {
                     growth_rule = Some(rule_name);
                 }
@@ -6172,6 +6540,13 @@ impl CompiledRedactor {
                 )?;
                 rendered_start = out.len();
                 push_stage_slice(&mut out, &scratch, ceiling, rule_name, stage)?;
+            }
+            if edit_changed && let Some(windows) = windows.as_deref_mut() {
+                windows.push(WindowEdit {
+                    start: window.0,
+                    end: window.1,
+                    rep_len: self.rules[span.winner.rule].replacement_len,
+                });
             }
             if !mask.is_empty() {
                 replaced_windows.push(window);
@@ -6205,7 +6580,9 @@ impl CompiledRedactor {
         } else {
             carried_mask(text, &replaced_windows, &replacement_chars, mask)
         };
-        ledger.record_stage(kept, if record_all { resolved } else { &edits }, &lengths);
+        if let Some(ledger) = ledger.as_mut() {
+            ledger.record_stage(kept, if record_all { resolved } else { &edits }, &lengths);
+        }
         Ok(Some(StageSplice {
             text: out,
             mask: carried,
@@ -6403,6 +6780,273 @@ fn render_window(rule: &CompiledRule, span: &Resolved) -> (usize, usize) {
     }
 }
 
+/// Whether two resolved stage outputs would splice the same bytes: same
+/// geometry, rule, and actual redaction window for every span.
+fn same_resolved_splices(rules: &[CompiledRule], a: &[Resolved], b: &[Resolved]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(left, right)| {
+            left.start == right.start
+                && left.end == right.end
+                && left.winner.rule == right.winner.rule
+                && render_window(&rules[left.winner.rule], left)
+                    == render_window(&rules[right.winner.rule], right)
+        })
+}
+
+/// Map candidate geometry into the shared pre-divergence coordinates. Starts
+/// and ends are ordered independently, so overlapping candidates still cost
+/// one linear boundary walk rather than a search per candidate.
+fn candidate_keys_in_origin(candidates: &[Candidate], map: &OriginMap) -> Vec<ObligationKey> {
+    fn boundaries(
+        candidates: &[Candidate],
+        map: &OriginMap,
+        captures: bool,
+    ) -> Vec<(usize, usize)> {
+        let window = |candidate: &Candidate| {
+            if captures {
+                candidate.cap.unwrap_or((candidate.start, candidate.end))
+            } else {
+                (candidate.start, candidate.end)
+            }
+        };
+        let starts: Vec<usize> = candidates.iter().map(|c| window(c).0).collect();
+        let ends: Vec<usize> = candidates.iter().map(|c| window(c).1).collect();
+        let mut mapped_starts = vec![0usize; candidates.len()];
+        let mut mapped_ends = vec![0usize; candidates.len()];
+        let mut start_cursor = 0usize;
+        for index in order_by_key(&starts) {
+            mapped_starts[index] = map.map_pos(&mut start_cursor, starts[index]);
+        }
+        let mut end_cursor = 0usize;
+        for index in order_by_key(&ends) {
+            mapped_ends[index] = map.map_end_pos(&mut end_cursor, ends[index]);
+        }
+        mapped_starts.into_iter().zip(mapped_ends).collect()
+    }
+
+    let spans = boundaries(candidates, map, false);
+    let captures = boundaries(candidates, map, true);
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            (
+                spans[index].0,
+                spans[index].1,
+                candidate.cap.map(|_| captures[index]),
+                candidate.rule,
+            )
+        })
+        .collect()
+}
+
+/// Deduplicate exact candidate twins across detection lanes. A folded candidate
+/// with a raw twin is an ordinary raw alternative; one without it is fold-only
+/// and must not narrow a raw candidate's redaction window. Context and KV raw
+/// twins use their value geometry because a fold-deleted leading scalar can
+/// legitimately widen the match frame without changing the alternative value.
+fn canonicalize_candidates(
+    candidates: &mut Vec<Candidate>,
+    rules: &[CompiledRule],
+) -> HashMap<ObligationKey, usize> {
+    let mut raw_context_values: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut raw_kv_values: HashMap<(usize, usize, usize), usize> = HashMap::new();
+    for candidate in candidates.iter().filter(|c| c.lane != Lane::Folded) {
+        let rule = &rules[candidate.rule];
+        let Some((cap_start, cap_end)) = candidate.cap else {
+            continue;
+        };
+        match &rule.kind {
+            RuleKind::Context { .. } if rule.replace_capture => {
+                raw_context_values
+                    .entry((candidate.rule, cap_start))
+                    .and_modify(|end| *end = (*end).min(cap_end))
+                    .or_insert(cap_end);
+            }
+            RuleKind::Kv(_) if rule_targets_capture(rule) => {
+                raw_kv_values
+                    .entry((candidate.rule, cap_start, candidate.end))
+                    .and_modify(|end| *end = (*end).min(cap_end))
+                    .or_insert(cap_end);
+            }
+            _ => {}
+        }
+    }
+    let mut indices: HashMap<ObligationKey, usize> = HashMap::with_capacity(candidates.len());
+    let mut canonical: Vec<Candidate> = Vec::with_capacity(candidates.len());
+    for mut candidate in candidates.drain(..) {
+        if candidate.lane == Lane::Folded {
+            let rule = &rules[candidate.rule];
+            let has_raw_value_twin = match (&rule.kind, candidate.cap) {
+                (RuleKind::Context { .. }, Some((cap_start, cap_end))) if rule.replace_capture => {
+                    raw_context_values
+                        .get(&(candidate.rule, cap_start))
+                        .is_some_and(|raw_end| cap_end >= *raw_end)
+                }
+                (RuleKind::Kv(_), Some((cap_start, cap_end))) if rule_targets_capture(rule) => {
+                    raw_kv_values
+                        .get(&(candidate.rule, cap_start, candidate.end))
+                        .is_some_and(|raw_end| cap_end >= *raw_end)
+                }
+                _ => false,
+            };
+            if has_raw_value_twin {
+                candidate.lane = Lane::FoldedRawValue;
+            }
+        }
+        let key = (
+            candidate.start,
+            candidate.end,
+            candidate.cap,
+            candidate.rule,
+        );
+        if let Some(&index) = indices.get(&key) {
+            if candidate.lane == Lane::Raw {
+                canonical[index].lane = Lane::Raw;
+            } else if candidate.lane == Lane::FoldedRawValue
+                && canonical[index].lane == Lane::Folded
+            {
+                canonical[index].lane = Lane::FoldedRawValue;
+            }
+            canonical[index].synthetic_obligation |= candidate.synthetic_obligation;
+        } else {
+            indices.insert(key, canonical.len());
+            canonical.push(candidate);
+        }
+    }
+    *candidates = canonical;
+    indices
+}
+
+/// Project each resolved raw edit's actual redaction window into the folded
+/// stage text and append a fail-closed obligation wherever any of that window
+/// remains verbatim in the folded text. Exact duplicates are canonicalized and
+/// overlap resolution merges covered obligations into the final folded edits.
+/// Obligations carry `cap = None` unless the raw match frame and capture both
+/// survive wholly verbatim and affinely, so an earlier folded edit that
+/// consumed a later anchor cannot leave the remaining secret bytes behind.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards borrowed raw-shadow maps and stage FoldedCache without allocating a wrapper"
+)]
+fn project_raw_obligations(
+    rules: &[CompiledRule],
+    resolved_r: &[Resolved],
+    raw_candidates: &[Candidate],
+    raw_map: &OriginMap,
+    fold_map: &OriginMap,
+    fold_text: &str,
+    cache: &FoldedCache,
+    surviving: &mut Vec<Candidate>,
+) -> Result<()> {
+    let mut raw_window_cursor = 0usize;
+    let mut raw_span_cursor = 0usize;
+    let mut fold_window_cursor = OrigToCurCursor::new(fold_map);
+    let mut fold_span_cursor = OrigToCurCursor::new(fold_map);
+    let mut existing: Option<HashMap<ObligationKey, usize>> = None;
+    for span_r in resolved_r {
+        let rule = &rules[span_r.winner.rule];
+        let (window_start, window_end) = render_window(rule, span_r);
+        if window_start >= window_end {
+            continue;
+        }
+        let (orig_window_start, orig_window_end, _) =
+            raw_map.map_span_with_verbatim(&mut raw_window_cursor, window_start, window_end);
+        if orig_window_start >= orig_window_end
+            || !fold_window_cursor.has_verbatim_in(orig_window_start, orig_window_end)
+        {
+            continue;
+        }
+        let (orig_start, orig_end, raw_all_verbatim) =
+            raw_map.map_span_with_verbatim(&mut raw_span_cursor, span_r.start, span_r.end);
+        let (fold_start, fold_end, fold_all_verbatim) =
+            fold_span_cursor.project_span(orig_start, orig_end);
+        if fold_start > fold_end
+            || fold_end > fold_text.len()
+            || !fold_text.is_char_boundary(fold_start)
+            || !fold_text.is_char_boundary(fold_end)
+        {
+            return Err(RedactorError::new(format!(
+                "folded provenance projection produced an invalid span {fold_start}..{fold_end}"
+            )));
+        }
+        // Respect cross-lane allowlist exemptions established by the folded
+        // stage before initializing the dedup table or injecting an obligation.
+        if cache.is_exempt_span(span_r.winner.rule, fold_start, fold_end) {
+            continue;
+        }
+        let expanded = span_r.start != span_r.winner.start || span_r.end != span_r.winner.end;
+        let raw_targeted_capture = !expanded
+            && span_r.capture_covers_cluster
+            && rule_targets_capture(rule)
+            && span_r.winner.cap.is_some();
+        let cap = if raw_all_verbatim
+            && fold_all_verbatim
+            && raw_targeted_capture
+            && orig_window_start < orig_window_end
+        {
+            Some((
+                fold_start + (orig_window_start - orig_start),
+                fold_start + (orig_window_end - orig_start),
+            ))
+        } else {
+            None
+        };
+        if let Some((cap_start, cap_end)) = cap
+            && (cap_start > cap_end
+                || cap_end > fold_text.len()
+                || !fold_text.is_char_boundary(cap_start)
+                || !fold_text.is_char_boundary(cap_end))
+        {
+            return Err(RedactorError::new(format!(
+                "folded provenance projection produced an invalid capture {cap_start}..{cap_end}"
+            )));
+        }
+        let seen = existing.get_or_insert_with(|| {
+            // A raw scan of the diverged folded text is not necessarily a
+            // candidate the raw shadow saw: an earlier folded edit may have
+            // created its boundary or anchor. Preserve same-value narrowing
+            // only for exact original-geometry candidates present in the raw
+            // shadow; every other candidate is fold-only for poisoning.
+            let raw_keys: HashSet<ObligationKey> =
+                candidate_keys_in_origin(raw_candidates, raw_map)
+                    .into_iter()
+                    .collect();
+            let folded_keys = candidate_keys_in_origin(surviving, fold_map);
+            for (candidate, key) in surviving.iter_mut().zip(folded_keys) {
+                if candidate.lane == Lane::Raw && !raw_keys.contains(&key) {
+                    candidate.lane = Lane::Folded;
+                }
+            }
+            // An exact raw twin makes a folded candidate an ordinary raw
+            // alternative, not a fold-only candidate that may narrow a raw
+            // obligation. Canonicalize those duplicates before resolution.
+            canonicalize_candidates(surviving, rules)
+        });
+        let key = (fold_start, fold_end, cap, span_r.winner.rule);
+        if let Some(&index) = seen.get(&key) {
+            // Deduplication must not strip the obligation's poisoning: this
+            // exact candidate still has to resist a fold-only alternative.
+            surviving[index].synthetic_obligation = true;
+        } else {
+            seen.insert(key, surviving.len());
+            surviving.push(Candidate {
+                start: fold_start,
+                end: fold_end,
+                cap,
+                rule: span_r.winner.rule,
+                strict_auth: false,
+                auth_companion: false,
+                anchor_aware: false,
+                quoted_container: false,
+                lane: Lane::Raw,
+                synthetic_obligation: true,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Exact rendered bytes for `span`, including any preserved frame but without
 /// allocating the replacement. Template expansion was measured at compile
 /// time, so this is arithmetic over the rule and the render window.
@@ -6573,9 +7217,19 @@ fn order_by_key(keys: &[usize]) -> Vec<usize> {
 ///   suffixes or folded leading-invisible alignments with identical unquoted
 ///   value and closing framing, zero tail-drop risk).
 fn same_value_alternative(a: &Candidate, b: &Candidate, rules: &[CompiledRule]) -> bool {
+    // Exact raw twins and raw same-value alternatives are canonicalized before
+    // resolution. Only a candidate with no raw provenance may not narrow a raw
+    // candidate, whether that candidate came from the stage scan or a shadow.
+    if (a.lane == Lane::Folded && b.lane != Lane::Folded)
+        || (b.lane == Lane::Folded && a.lane != Lane::Folded)
+        || (a.synthetic_obligation && b.lane == Lane::Folded)
+        || (b.synthetic_obligation && a.lane == Lane::Folded)
+    {
+        return false;
+    }
     let rule_a = &rules[a.rule];
     let rule_b = &rules[b.rule];
-    match (&rule_a.kind, &rule_b.kind) {
+    let compatible = match (&rule_a.kind, &rule_b.kind) {
         (RuleKind::Context { .. }, RuleKind::Context { .. })
             if rule_a.replace_capture && rule_b.replace_capture =>
         {
@@ -6587,7 +7241,39 @@ fn same_value_alternative(a: &Candidate, b: &Candidate, rules: &[CompiledRule]) 
             matches!(a.cap, Some((s, e)) if s < e) && a.cap == b.cap && a.end == b.end
         }
         _ => false,
+    };
+    if !compatible {
+        return false;
     }
+    let capture_covers = |winner: &Candidate, loser: &Candidate| match (winner.cap, loser.cap) {
+        (Some((ws, we)), Some((ls, le))) => ws <= ls && we >= le,
+        _ => false,
+    };
+    if a.synthetic_obligation || b.synthetic_obligation {
+        let (synthetic, other) = if a.synthetic_obligation {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        // The shadow already resolved the raw alternatives. Its winner keeps
+        // that authority; any candidate displacing it must cover the obligation.
+        return beats(synthetic, other, rules) || capture_covers(other, synthetic);
+    }
+    let a_folded_value = a.lane == Lane::FoldedRawValue;
+    let b_folded_value = b.lane == Lane::FoldedRawValue;
+    if !a_folded_value && !b_folded_value {
+        return true;
+    }
+    if rule_a.priority != rule_b.priority {
+        // Priority outranks geometry, so folding cannot change this relative
+        // ranking or the raw pipeline's chosen alternative.
+        return true;
+    }
+    // Equal-priority alternatives use span geometry before rule order. A fold
+    // can widen that geometry and elect a narrower capture than the raw scan;
+    // permit the changed ranking only when it preserves the loser's coverage.
+    let (winner, loser) = if beats(a, b, rules) { (a, b) } else { (b, a) };
+    capture_covers(winner, loser)
 }
 
 /// For an unexpanded non-alternative cluster with a frame-preserving winner,
@@ -6613,6 +7299,8 @@ fn cluster_capture_covers(
         let c_rule = &rules[c.rule];
         let covered = candidate_window_covered(c_rule, &c, (cap_start, cap_end))
             || (!rule_targets_capture(c_rule)
+                && !c.synthetic_obligation
+                && c.lane == winner.lane
                 && c.start == winner.start
                 && c.end == winner.end
                 && cap_start < cap_end);
@@ -6675,7 +7363,7 @@ fn emit_cluster(
 /// alternative, the ranked winner's own match geometry is emitted; otherwise
 /// the provisional match union is emitted with capture coverage verified before
 /// any frame-preserving render.
-fn resolve(candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolved> {
+fn resolve_raw(candidates: &[Candidate], rules: &[CompiledRule]) -> Vec<Resolved> {
     // Start order only: the cluster below merges every equal-start and
     // overlapping candidate, and `beats` breaks ties fail-closed down to
     // capture width (`order_by_key` is also a stable sort, so identical-rank
@@ -6700,7 +7388,7 @@ fn resolve(candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolved> 
             }
             _ => {
                 if let Some(finished) = cluster.take() {
-                    out.push(emit_cluster(finished, pos, &candidates, &order, rules));
+                    out.push(emit_cluster(finished, pos, candidates, &order, rules));
                 }
                 cluster = Some(ActiveCluster {
                     union_start: candidate.start,
@@ -6716,12 +7404,26 @@ fn resolve(candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolved> 
         out.push(emit_cluster(
             finished,
             order.len(),
-            &candidates,
+            candidates,
             &order,
             rules,
         ));
     }
     out
+}
+
+/// Canonicalize mixed-lane candidates, then resolve them.
+fn resolve(mut candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolved> {
+    let has_raw = candidates.iter().any(|c| c.lane != Lane::Folded);
+    let has_folded_capture = candidates
+        .iter()
+        .any(|c| c.lane == Lane::Folded && rule_targets_capture(&rules[c.rule]));
+    // Shadow projection has already deduplicated and classified its candidates.
+    let already_canonical = candidates.iter().any(|c| c.synthetic_obligation);
+    if has_raw && has_folded_capture && !already_canonical {
+        canonicalize_candidates(&mut candidates, rules);
+    }
+    resolve_raw(&candidates, rules)
 }
 
 /// The winning candidate's ranking: priority desc, original span length
@@ -6848,6 +7550,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     anchor_aware,
                     quoted_container,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 };
                 if matches!(keep(&candidate), Verdict::Stop) {
                     break;
@@ -6919,6 +7622,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 };
                 if matches!(keep(&candidate), Verdict::Stop) {
                     break;
@@ -6950,6 +7654,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                         anchor_aware: false,
                         quoted_container: false,
                         lane: Lane::Raw,
+                        synthetic_obligation: false,
                     };
                     // A contained survivor is redundant and the caller
                     // suppresses it, but a later match can extend beyond this
@@ -7031,6 +7736,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 };
                 if matches!(keep(&candidate), Verdict::Stop) {
                     break;
@@ -7063,6 +7769,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 };
                 match keep(&candidate) {
                     Verdict::Stop => std::ops::ControlFlow::Break(()),
@@ -7132,6 +7839,7 @@ fn literal_candidates_with_pending_hook<F: FnMut(&Candidate) -> Verdict>(
                 anchor_aware: false,
                 quoted_container: false,
                 lane: Lane::Raw,
+                synthetic_obligation: false,
             };
             if matches!(keep(&candidate), Verdict::Stop) {
                 return;
@@ -7189,6 +7897,7 @@ fn drain_literal_start<F: FnMut(&Candidate) -> Verdict>(
             anchor_aware: false,
             quoted_container: false,
             lane: Lane::Raw,
+            synthetic_obligation: false,
         };
         if matches!(keep(&candidate), Verdict::Stop) {
             return true;
@@ -7348,6 +8057,7 @@ fn kv_candidates(
             anchor_aware: false,
             quoted_container: false,
             lane: Lane::Raw,
+            synthetic_obligation: false,
         };
         // An allowlisted pair is the operator declaring the region safe and
         // spends its value. Every other verdict leaves later delimiters
@@ -7890,6 +8600,120 @@ struct OriginMap {
     len: usize,
 }
 
+/// Append a piece to a window-exact map, coalescing it with the previous
+/// non-verbatim piece only when their source ranges overlap or both are
+/// zero-width insertions at the same source position.
+fn push_coalesced(pieces: &mut Vec<Piece>, piece: Piece) {
+    if let Some(last) = pieces.last_mut()
+        && !last.verbatim
+        && !piece.verbatim
+        && (last.orig_end > piece.orig_start
+            || (last.orig_start == last.orig_end
+                && piece.orig_start == piece.orig_end
+                && last.orig_start == piece.orig_start))
+    {
+        debug_assert_eq!(last.cur_end, piece.cur_start);
+        last.cur_end = piece.cur_end;
+        last.orig_start = last.orig_start.min(piece.orig_start);
+        last.orig_end = last.orig_end.max(piece.orig_end);
+        return;
+    }
+    pieces.push(piece);
+}
+
+/// A forward-only cursor projecting nondecreasing original-coordinate spans
+/// into a current text through an [`OriginMap`], with a one-entry memo so a
+/// dense sequence of matches inside one replaced stretch stays linear.
+struct OrigToCurCursor<'a> {
+    pieces: &'a [Piece],
+    idx: usize,
+    last_verbatim: Option<(usize, usize, bool)>,
+    last_projection: Option<(usize, usize, (usize, usize, bool))>,
+}
+
+impl<'a> OrigToCurCursor<'a> {
+    fn new(map: &'a OriginMap) -> Self {
+        Self {
+            pieces: &map.pieces,
+            idx: 0,
+            last_verbatim: None,
+            last_projection: None,
+        }
+    }
+
+    /// True iff a verbatim piece intersects `[orig_start, orig_end)`.
+    fn has_verbatim_in(&mut self, orig_start: usize, orig_end: usize) -> bool {
+        if orig_start >= orig_end || self.pieces.is_empty() {
+            return false;
+        }
+        if let Some((last_start, last_end, result)) = self.last_verbatim
+            && last_start == orig_start
+            && last_end == orig_end
+        {
+            return result;
+        }
+        while self.idx + 1 < self.pieces.len() && self.pieces[self.idx].orig_end <= orig_start {
+            self.idx += 1;
+        }
+        let mut piece_index = self.idx;
+        let mut found = false;
+        while piece_index < self.pieces.len() {
+            let piece = self.pieces[piece_index];
+            if piece.orig_start >= orig_end {
+                break;
+            }
+            if piece.verbatim && piece.orig_end > orig_start && piece.orig_start < orig_end {
+                found = true;
+                break;
+            }
+            piece_index += 1;
+        }
+        self.last_verbatim = Some((orig_start, orig_end, found));
+        found
+    }
+
+    /// Project `[orig_start, orig_end)` into `(cur_start, cur_end,
+    /// all_verbatim)`. The start skips leading zero-width insertions, the end
+    /// stops before trailing ones, and any interior non-verbatim piece clears
+    /// `all_verbatim`.
+    fn project_span(&mut self, orig_start: usize, orig_end: usize) -> (usize, usize, bool) {
+        if let Some((last_start, last_end, result)) = self.last_projection
+            && last_start == orig_start
+            && last_end == orig_end
+        {
+            return result;
+        }
+        if self.pieces.is_empty() {
+            return (0, 0, false);
+        }
+        while self.idx + 1 < self.pieces.len() && self.pieces[self.idx].orig_end <= orig_start {
+            self.idx += 1;
+        }
+        let first = self.pieces[self.idx];
+        let cur_start = if first.verbatim {
+            first.cur_start + (orig_start - first.orig_start)
+        } else {
+            first.cur_start
+        };
+        let mut last = self.idx;
+        let mut all_verbatim = first.verbatim;
+        while last + 1 < self.pieces.len() && self.pieces[last + 1].orig_start < orig_end {
+            last += 1;
+            all_verbatim &= self.pieces[last].verbatim;
+        }
+        let tail = self.pieces[last];
+        let cur_end = if tail.verbatim {
+            tail.cur_start + (orig_end - tail.orig_start)
+        } else {
+            tail.cur_end
+        };
+        all_verbatim &= cur_end.saturating_sub(cur_start) == orig_end.saturating_sub(orig_start);
+        let result = (cur_start, cur_end, all_verbatim);
+        self.last_projection = Some((orig_start, orig_end, result));
+        result
+    }
+}
+
 impl OriginMap {
     fn identity(len: usize) -> Self {
         Self {
@@ -7931,6 +8755,7 @@ impl OriginMap {
                 span.start,
                 &mut pieces,
                 &mut new_len,
+                false,
             );
             pieces.push(Piece {
                 cur_start: new_len,
@@ -7948,6 +8773,7 @@ impl OriginMap {
             self.len,
             &mut pieces,
             &mut new_len,
+            false,
         );
         (
             mapped,
@@ -7981,6 +8807,7 @@ impl OriginMap {
                 while index > 0 && self.pieces[index].cur_start == self.pieces[index].cur_end {
                     index -= 1;
                 }
+                *cursor = index;
                 return self.pieces[index].orig_end;
             }
             return self.pieces.last().map_or(pos, |piece| piece.orig_end);
@@ -8012,6 +8839,83 @@ impl OriginMap {
         }
     }
 
+    /// Splice actual redaction windows, disjoint and start-ordered in current
+    /// coordinates, into a window-exact coalesced map. Preserved frames
+    /// outside each window stay verbatim. Empty captures and drops are legal
+    /// and leave every piece non-inverting.
+    fn splice_windows(&self, edits: &[WindowEdit]) -> Self {
+        let mut pieces = Vec::with_capacity(self.pieces.len() + edits.len() * 2 + 1);
+        let mut new_len = 0usize;
+        let mut map_cursor = 0usize;
+        let mut copy_cursor = 0usize;
+        let mut cursor = 0usize;
+        for edit in edits {
+            let (orig_start, orig_end) = if edit.start == edit.end {
+                let origin = self.map_pos(&mut map_cursor, edit.start);
+                (origin, origin)
+            } else {
+                let start = self.map_pos(&mut map_cursor, edit.start);
+                let end = self.map_end_pos(&mut map_cursor, edit.end);
+                (start, end)
+            };
+            self.copy(
+                &mut copy_cursor,
+                cursor,
+                edit.start,
+                &mut pieces,
+                &mut new_len,
+                true,
+            );
+            push_coalesced(
+                &mut pieces,
+                Piece {
+                    cur_start: new_len,
+                    cur_end: new_len + edit.rep_len,
+                    orig_start,
+                    orig_end,
+                    verbatim: false,
+                },
+            );
+            new_len += edit.rep_len;
+            cursor = edit.end;
+        }
+        self.copy(
+            &mut copy_cursor,
+            cursor,
+            self.len,
+            &mut pieces,
+            &mut new_len,
+            true,
+        );
+        let orig_len = self.pieces.last().map_or(0, |piece| piece.orig_end);
+        debug_assert!(pieces.len() <= 2 * orig_len + 1);
+        Self {
+            pieces,
+            len: new_len,
+        }
+    }
+
+    /// Map a non-empty current-text range `[start, end)` to its original
+    /// range and whether every piece it touches is verbatim.
+    fn map_span_with_verbatim(
+        &self,
+        cursor: &mut usize,
+        start: usize,
+        end: usize,
+    ) -> (usize, usize, bool) {
+        let orig_start = self.map_pos(cursor, start);
+        let start_piece = *cursor;
+        let orig_end = self.map_end_pos(cursor, end);
+        let end_piece = *cursor;
+        let all_verbatim = start_piece <= end_piece
+            && !self.pieces.is_empty()
+            && self.pieces[start_piece..=end_piece]
+                .iter()
+                .all(|piece| piece.verbatim)
+            && orig_end.saturating_sub(orig_start) == end.saturating_sub(start);
+        (orig_start, orig_end, all_verbatim)
+    }
+
     /// Append the map of the current-text range `[from, to)` as pieces,
     /// advancing `cursor` forward (callers pass non-decreasing ranges).
     /// Zero-width pieces at either boundary are retained: a later span END at
@@ -8023,6 +8927,7 @@ impl OriginMap {
         to: usize,
         out: &mut Vec<Piece>,
         new_len: &mut usize,
+        coalesce: bool,
     ) {
         while *cursor < self.pieces.len() {
             let piece = &self.pieces[*cursor];
@@ -8050,13 +8955,18 @@ impl OriginMap {
             } else {
                 (piece.orig_start, piece.orig_end)
             };
-            out.push(Piece {
+            let copied = Piece {
                 cur_start: *new_len,
                 cur_end: *new_len + (end - start),
                 orig_start,
                 orig_end,
                 verbatim: piece.verbatim,
-            });
+            };
+            if coalesce {
+                push_coalesced(out, copied);
+            } else {
+                out.push(copied);
+            }
             *new_len += end - start;
             if end < piece.cur_end {
                 // The range ends inside this piece: a later range resumes
@@ -8122,10 +9032,13 @@ fn report_spans(rules: &[CompiledRule], text: &str, spans: &[InputSpan]) -> Vec<
 }
 
 #[cfg(test)]
+mod folded_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn rule(name: &str, kind: RuleSpecKind) -> RuleSpec {
+    pub(super) fn rule(name: &str, kind: RuleSpecKind) -> RuleSpec {
         RuleSpec {
             name: name.to_owned(),
             label: None,
@@ -8140,15 +9053,15 @@ mod tests {
         }
     }
 
-    fn compile(specs: Vec<RuleSpec>) -> CompiledRedactor {
+    pub(super) fn compile(specs: Vec<RuleSpec>) -> CompiledRedactor {
         CompiledRedactor::compile(specs, None, None).expect("specs compile")
     }
 
-    fn scrub(redactor: &CompiledRedactor, text: &str) -> String {
+    pub(super) fn scrub(redactor: &CompiledRedactor, text: &str) -> String {
         redactor.scrub(text).expect("scan runs").into_owned()
     }
 
-    fn prefix(name: &str, prefixes: &[&str], min_tail: usize) -> RuleSpec {
+    pub(super) fn prefix(name: &str, prefixes: &[&str], min_tail: usize) -> RuleSpec {
         rule(
             name,
             RuleSpecKind::Prefix {
@@ -8165,7 +9078,7 @@ mod tests {
         )
     }
 
-    fn literal_segments(literals: &[&str]) -> RuleSpecKind {
+    pub(super) fn literal_segments(literals: &[&str]) -> RuleSpecKind {
         RuleSpecKind::Segment {
             segments: literals
                 .iter()
@@ -8181,7 +9094,7 @@ mod tests {
         }
     }
 
-    fn context(name: &str, phrases: &[&str], value: Vec<Seg>) -> RuleSpec {
+    pub(super) fn context(name: &str, phrases: &[&str], value: Vec<Seg>) -> RuleSpec {
         rule(
             name,
             RuleSpecKind::Context {
@@ -8197,7 +9110,7 @@ mod tests {
         )
     }
 
-    fn run(charset: Charset, min: usize, max: Option<usize>) -> Seg {
+    pub(super) fn run(charset: Charset, min: usize, max: Option<usize>) -> Seg {
         Seg::Run {
             charset,
             min,
@@ -8255,7 +9168,7 @@ mod tests {
         )
     }
 
-    fn literals(name: &str, literals: &[&str]) -> RuleSpec {
+    pub(super) fn literals(name: &str, literals: &[&str]) -> RuleSpec {
         rule(
             name,
             RuleSpecKind::Literals {
@@ -8841,7 +9754,7 @@ mod tests {
         }
     }
 
-    fn builtin_rule(name: &str, spec: &str) -> RuleSpec {
+    pub(super) fn builtin_rule(name: &str, spec: &str) -> RuleSpec {
         rule(
             name,
             RuleSpecKind::Builtin {
@@ -9305,6 +10218,7 @@ mod tests {
                 anchor_aware: false,
                 quoted_container: false,
                 lane: Lane::Raw,
+                synthetic_obligation: false,
             };
             let trimmed = cursor
                 .trim(candidate)
@@ -11083,7 +11997,7 @@ mod tests {
 
     // --- url rules ----------------------------------------------------------
 
-    fn url_rule(name: &str, schemes: &[&str], allow_hosts: &[&str]) -> RuleSpec {
+    pub(super) fn url_rule(name: &str, schemes: &[&str], allow_hosts: &[&str]) -> RuleSpec {
         rule(
             name,
             RuleSpecKind::Url {
@@ -12425,7 +13339,7 @@ mod tests {
 
     /// A `context` rule for `phrase<sep><value>` with the value segments
     /// supplied, left and right boundaries open and the value target selected.
-    fn context_value(name: &str, phrase: &str, sep: &str, value: Vec<Seg>) -> RuleSpec {
+    pub(super) fn context_value(name: &str, phrase: &str, sep: &str, value: Vec<Seg>) -> RuleSpec {
         rule(
             name,
             RuleSpecKind::Context {
@@ -13994,21 +14908,21 @@ mod tests {
     // --- bounded max_rounds ------------------------------------------------
 
     /// A literal rule at `stage` that rewrites `from` to `to`.
-    fn rewrite(name: &str, stage: u8, from: &str, to: &str) -> RuleSpec {
+    pub(super) fn rewrite(name: &str, stage: u8, from: &str, to: &str) -> RuleSpec {
         let mut spec = literals(name, &[from]);
         spec.stage = stage;
         spec.replace = Some(Replace::Literal(to.to_owned()));
         spec
     }
 
-    fn round_options(max_rounds: usize) -> CompiledRedactorOptions {
+    pub(super) fn round_options(max_rounds: usize) -> CompiledRedactorOptions {
         CompiledRedactorOptions {
             max_rounds,
             ..CompiledRedactorOptions::default()
         }
     }
 
-    fn with_rounds(specs: Vec<RuleSpec>, max_rounds: usize) -> CompiledRedactor {
+    pub(super) fn with_rounds(specs: Vec<RuleSpec>, max_rounds: usize) -> CompiledRedactor {
         CompiledRedactor::compile_with_options(specs, round_options(max_rounds))
             .expect("specs compile")
     }
@@ -14272,7 +15186,10 @@ mod tests {
         );
     }
 
-    fn assert_template_growth_refusal_before_render(redactor: &CompiledRedactor, text: &str) {
+    pub(super) fn assert_template_growth_refusal_before_render(
+        redactor: &CompiledRedactor,
+        text: &str,
+    ) {
         for folded in [false, true] {
             TEMPLATE_RENDERED_BYTES.with(|bytes| bytes.set(0));
             let error = if folded {
@@ -14301,6 +15218,62 @@ mod tests {
         let redactor = with_rounds(vec![rewrite("grow", 1, "G", "XY"), expand], 2);
 
         assert_template_growth_refusal_before_render(&redactor, "G");
+    }
+
+    #[test]
+    fn diverged_raw_shadow_checks_growth_before_template_expansion() {
+        let name = "r".repeat(128);
+        let mut expand = rewrite(&name, 0, "XY", "");
+        expand.replace = Some(Replace::Template("{rule}".repeat(600)));
+        let redactor = with_rounds(
+            vec![
+                prefix("tok", &["tok-"], 3),
+                rewrite("plant_grow", 1, "P", "XY"),
+                expand,
+            ],
+            2,
+        );
+
+        assert_template_growth_refusal_before_render(&redactor, "tok-123\tP");
+    }
+
+    #[test]
+    fn diverged_raw_shadow_attributes_tail_growth_refusal_to_growing_rule() {
+        let expand_name = format!("expand_{}", "x".repeat(121));
+        let mut expand = rewrite(&expand_name, 0, "XY", "");
+        expand.replace = Some(Replace::Template("{rule}".repeat(511)));
+        let redactor = with_rounds(
+            vec![
+                prefix("tok", &["tok-"], 3),
+                expand,
+                rewrite("shrink", 0, "SSSS", "x"),
+                rewrite("plant_grow", 1, "P", "XY"),
+                rewrite("plant_shrink", 1, "Q", "SSSS"),
+            ],
+            2,
+        );
+        let text = format!("tok-123\tP Q {}", "a".repeat(200));
+
+        let raw_err = redactor
+            .scrub(&text)
+            .expect_err("raw pipeline crosses the growth ceiling on the trailing slice");
+        let folded_err = redactor
+            .scrub_folded(&text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect_err("diverged raw shadow crosses the growth ceiling on the trailing slice");
+
+        assert_eq!(raw_err.kind(), RedactorErrorKind::RoundLimitExceeded);
+        assert_eq!(folded_err.kind(), RedactorErrorKind::RoundLimitExceeded);
+        let expected_rule = format!("(rule {expand_name:?} in stage 0)");
+        assert!(
+            raw_err.message().contains(&expected_rule),
+            "unexpected raw error: {}",
+            raw_err.message()
+        );
+        assert_eq!(
+            folded_err.message(),
+            raw_err.message(),
+            "diverged raw shadow must attribute trailing-slice growth refusal to the growing rule, matching scrub()"
+        );
     }
 
     #[test]
@@ -15281,7 +16254,7 @@ mod tests {
     }
 
     /// Every fold mode this build accepts.
-    fn fold_modes() -> Vec<fold_impl::Mode> {
+    pub(super) fn fold_modes() -> Vec<fold_impl::Mode> {
         #[cfg(feature = "fold")]
         const NFKC: &[fold_impl::Mode] = &[
             fold_impl::Mode::NfkcInvisible,
@@ -16582,7 +17555,7 @@ mod tests {
     }
 
     /// A report's codepoint geometry, as `(start, end)` pairs.
-    fn geometry(spans: &[SpanInfo]) -> Vec<(usize, usize)> {
+    pub(super) fn geometry(spans: &[SpanInfo]) -> Vec<(usize, usize)> {
         spans.iter().map(|span| (span.start, span.end)).collect()
     }
 
@@ -17090,11 +18063,13 @@ mod tests {
     #[test]
     fn a_growing_stage_splice_past_max_chars_refuses_the_resolved_report() {
         // The stage-0 replacement is longer than the input, so the next
-        // stage's fold runs past `max_chars`. The unresolved report folds the
-        // input ONCE and replays no splice, so its budget still fits.
+        // populated stage's fold runs past `max_chars`. The unresolved report
+        // folds the input ONCE and replays no splice, so its budget still fits.
         let mut zz = prefix("zz", &["zz-"], 4);
         zz.replace = Some(Replace::Literal("XXXXXXXXXXXXXXXX".to_owned()));
-        let redactor = compile(vec![zz]);
+        let mut later = prefix("yy", &["yy-"], 4);
+        later.stage = 1;
+        let redactor = compile(vec![zz, later]);
         let over = redactor
             .find_spans_folded(
                 "zz-abcd",
@@ -18524,6 +19499,7 @@ mod tests {
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 },
                 capture_covers_cluster: true,
             },
@@ -18540,6 +19516,7 @@ mod tests {
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 },
                 capture_covers_cluster: true,
             },
@@ -18568,6 +19545,7 @@ mod tests {
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 },
                 capture_covers_cluster: true,
             },
@@ -18584,6 +19562,7 @@ mod tests {
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
+                    synthetic_obligation: false,
                 },
                 capture_covers_cluster: true,
             },
@@ -18612,7 +19591,7 @@ mod tests {
     }
 
     #[cfg(feature = "fold")]
-    fn builtin_spec(name: &str, spec: &str) -> RuleSpec {
+    pub(super) fn builtin_spec(name: &str, spec: &str) -> RuleSpec {
         rule(
             name,
             RuleSpecKind::Builtin {
@@ -18823,6 +19802,7 @@ mod tests {
             anchor_aware,
             quoted_container: false,
             lane,
+            synthetic_obligation: false,
         };
         let mut candidates = vec![
             candidate(20, 100, 0, false, Lane::Raw),

@@ -970,8 +970,17 @@ redactor.containsFolded("sk-\u200babc12345"); // true — the fold sees past the
 `scrubFolded(text, mode?, maxChars?, foldFullstop?)` folds the text, detects
 over the folded *and* the raw text, and splices the *original*, so a fold can
 only reveal a match, never rewrite unrelated bytes or hide one: it is
-monotonic over `scrub`, redacting everything `scrub` redacts and whatever else
-the fold reveals. Each lane validates the bytes it scanned, so a rule behind a
+monotonic over `scrub` across every stage and round, redacting everything
+`scrub` redacts and whatever else the fold reveals. When an earlier folded edit
+consumes a later rule's anchor, boundary, or replacement-created trigger
+(including a `\n` or `\t` separator removed by a control-dropping fold), the
+raw lane's obligation is projected fail closed over the surviving window and
+the overlap collapses to the replacement. The collapsed output keeps only
+frames the earlier stage left verbatim, so it can be more compact than
+`scrub`'s staged output. Because `"ascii_printable"` (the default) and the
+renderless modes delete `\n` and `\t`, an earlier stage can consume the next
+line's key; use `"nfkc_default_ignorable"` when multiline boundaries must stay
+intact. Each lane validates the bytes it scanned, so a rule behind a
 checksum fires on the rejoined folded capture, while an allowlist is still
 judged on the original span. The folded allowlist exemption is per lane: for
 `segment` and `kv` rules an exempt region skips what is nested inside it within
@@ -998,6 +1007,32 @@ advertises, not `compact_alnum`; absent means `"ascii_printable"` (note that
 JS folded scans default to `"ascii_printable"`, whereas Python's folded scans
 default to `"nfkc_invisible"`, so pass `mode` explicitly when porting code
 between surfaces).
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const staged = CompiledRedactor.fromRules([
+  Rule.builtin("oauth", "log:oauth_tokens", { stage: 0 }),
+  Rule.kv("password_kv", ["password"], {
+    anchors: ["header", "conninfo"],
+    allowSpaces: true,
+    stage: 1,
+  }),
+]);
+try {
+  const text = "access_token: tok123\npassword: pwd123";
+  staged.scrub(text); // "access_token: ***\npassword: ***"
+  staged.scrubFolded(text); // "access_token: ***" (default "ascii_printable")
+  staged.scrubFolded(text, "nfkc_default_ignorable");
+  // "access_token: ***\npassword: ***"
+  staged.findSpansFolded(text);
+  // [{ rule: "oauth", label: "oauth", start: 14, end: 30 },
+  //  { rule: "password_kv", label: "password_kv", start: 14, end: 37 }]
+} finally {
+  staged.free();
+}
+```
 
 `Rule.url` redacts each whole RFC 3986 ASCII URL token, scheme through path,
 query, and fragment, as one span. The scanner is a linear `memmem("://")`
@@ -1075,7 +1110,11 @@ A spec can bound each scan's input and choose what a scan past a limit does.
 `maxInputChars` caps the Unicode scalar values one scan accepts — a valid
 surrogate pair counts one, a lone surrogate one — and is measured on the
 caller's own string before any copy into the module. It bounds input size
-independently of `maxSpans` and any replacement expansion. `onLimitExceeded`
+independently of `maxSpans` and any replacement expansion. `maxSpans` counts
+edits applied to the scan's output (on a folded scan, every applied edit
+including raw-lane detections and projected obligations, while the raw shadow's
+own splices are not charged), while the multi-round growth ceiling bounds
+later-round expansion on both lanes. `onLimitExceeded`
 defaults to `"throw"`; under it, `scrub`, `scrubFolded`, `contains`, and
 `containsFolded` throw `input_limit_exceeded` when the input is past that cap.
 `"redact"` answers fail-closed, so `scrub` and
@@ -1223,26 +1262,40 @@ provisional union, so any incompatible candidate overlapping even a losing
 alternative's tail joins the cluster and reverts the whole cluster to the
 fail-closed union.
 
+A folded scan adds provenance to these rules. A fold-only candidate (no raw
+provenance) never forms a same-value alternative with a raw-lane or projected
+obligation, so any such mixed cluster falls back to the fail-closed union. A
+projected raw-shadow obligation keeps its authority when it outranks a
+competing candidate; a candidate that displaces it must cover the obligation's
+capture. At equal priority, a fold-widened alternative whose geometry changed
+under folding may replace the raw winner only when its capture covers the
+losing capture; higher priority still outranks geometry.
+
 Every other overlap uses the fail-closed match union `[min(start), max(end))`.
 In a non-alternative cluster, a frame-preserving winner keeps its capture
 window only when the union did not expand past the winner's own bounds and
 every non-empty losing candidate's redaction window lies inside the winner's
 capture (or matches the winner's exact full span as an exact same-span
-full-match override against a non-empty capture). Otherwise the whole union is
-redacted. See [the pipeline](api.md#the-pipeline) for the full stage-by-stage
-specification.
+full-match override against a non-empty capture; that override applies only to
+a candidate from the same lane and never to a projected obligation). Otherwise
+the whole union is redacted. See [the pipeline](api.md#the-pipeline) for the
+full stage-by-stage specification.
 
 ### Folded spans
 
 `findSpansFolded(text, options?)` reports the spans `scrubFolded` replaces, in
 UTF-16 code units, so `text.slice(span.start, span.end)` is the matched
-original substring. `options.mode` defaults to `"ascii_printable"`, and
-`options.maxChars` and `options.foldFullstop` mean what they mean in
-`scrubFolded`. With the default `options.resolveOverlaps = true`, overlap
-resolution is per stage across the staged splice, so cross-stage spans can
-overlap in input coordinates; `resolveOverlaps: false` runs an input-only,
-no-splice diagnostic scan over the raw and folded lanes separately (not
-necessarily a superset of resolved mode). A fold that deletes scalars
+original substring. `options.mode` defaults to `"ascii_printable"` (which drops
+`\n`, `\t`, and `\r`; prefer `"nfkc_default_ignorable"` when multiline
+boundaries must stay intact), and `options.maxChars` and
+`options.foldFullstop` mean what they mean in `scrubFolded`. With the default
+`options.resolveOverlaps = true`,
+overlap resolution is per stage across the staged splice and the report includes
+fail-closed obligations projected from an earlier stage's raw lane when its
+anchor was consumed, so cross-stage spans can overlap in input coordinates;
+`resolveOverlaps: false` runs an input-only, no-splice diagnostic scan over the
+raw and folded lanes separately and does not add those projected obligations
+(not necessarily a superset of resolved mode). A fold that deletes scalars
 immediately before or after a match widens the reported span through that gap
 so deleted bytes cannot survive redaction. The compiled `onLimitExceeded`
 policy does not apply: every limit overflow throws.

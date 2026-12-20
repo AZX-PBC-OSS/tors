@@ -378,6 +378,35 @@ fn bench_scrub_lanes(c: &mut Criterion) {
     group.finish();
 }
 
+fn diverging_folded_specs() -> Vec<RuleSpec> {
+    vec![
+        spec(
+            "oauth",
+            0,
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("log:oauth_tokens").expect("a built-in log rule"),
+            },
+        ),
+        spec(
+            "password_kv",
+            1,
+            RuleSpecKind::Kv {
+                keys: vec!["password".to_owned()],
+                key_match: KeyMatch::Exact,
+                separators: "._-".to_owned(),
+                anchors: vec![Anchor::Header, Anchor::Conninfo],
+                allow_spaces: true,
+                quote_modes: vec![QuoteMode::Unquoted],
+                case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
+                preserve_key: true,
+            },
+        ),
+    ]
+}
+
 fn bench_scrub_folded(c: &mut Criterion) {
     let redactor = compile();
     // The fold-then-detect lane over text whose marker carries a zero-width
@@ -394,6 +423,37 @@ fn bench_scrub_folded(c: &mut Criterion) {
             bench.iter(|| {
                 redactor
                     .scrub_folded(black_box(text), Mode::AsciiPrintable, false, None)
+                    .expect("no cap")
+            })
+        },
+    );
+
+    // A multi-stage pipeline whose folded stage-0 edits consume stage-1
+    // kv anchors throughout the corpus, forcing the diverged raw shadow and
+    // its projected obligations through the full folded scan.
+    let diverging =
+        CompiledRedactor::compile(diverging_folded_specs(), None, None).expect("compiles");
+    let unit = "access_token: tok123\npassword: pwd123\n";
+    let count = (1024 * 1024 / unit.len()).max(1);
+    let diverging_text = unit.repeat(count);
+    let sample = diverging
+        .scrub_folded(&diverging_text, Mode::NfkcRenderless, false, None)
+        .expect("no cap");
+    assert!(
+        !sample.contains("tok123") && !sample.contains("pwd123"),
+        "the diverging multi-stage benchmark must mask both staged secrets"
+    );
+    group.throughput(Throughput::Bytes(diverging_text.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new(
+            "diverging_multistage_nfkc_renderless",
+            format!("{}B", diverging_text.len()),
+        ),
+        &diverging_text,
+        |bench, text| {
+            bench.iter(|| {
+                diverging
+                    .scrub_folded(black_box(text), Mode::NfkcRenderless, false, None)
                     .expect("no cap")
             })
         },

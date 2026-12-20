@@ -3045,6 +3045,58 @@ class TestCompiledRedactorScaling:
             sizes=(0.25, 0.5, 1, 2),
         )
 
+    @pytest.mark.timing
+    def test_diverging_multistage_folded_scan_stays_linear(self) -> None:
+        """Dense alternating staged credentials at N -> 2N -> 4N under the
+        dropping `nfkc_renderless` fold mode: folded stage-0 oauth matches
+        consume stage-1 password anchors throughout the corpus, so the
+        diverged raw shadow, coalesced offset maps, and projected obligations
+        run over the whole input. Linear provenance projection doubles near 2x per
+        doubling; a per-obligation map rescan or rebuilding the raw buffer
+        would blow through the 3.0x-per-doubling gate."""
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("oauth", "log:oauth_tokens", stage=0),
+                tors.Rule.kv(
+                    "password_kv",
+                    ["password"],
+                    anchors=("header", "conninfo"),
+                    allow_spaces=True,
+                    stage=1,
+                ),
+            ]
+        )
+        unit = "access_token: tok123\npassword: pwd123\n"
+        counts = (1_000, 2_000, 4_000)
+        texts = [unit * count for count in counts]
+        for text in texts:
+            out = redactor.scrub_folded(text, mode="nfkc_renderless")
+            assert "tok123" not in out
+            assert "pwd123" not in out
+            assert "access_token: ***" in out
+
+        def scan(text: str) -> str:
+            return redactor.scrub_folded(text, mode="nfkc_renderless")
+
+        _assert_process_cpu_growth(
+            lambda: scan(texts[0]),
+            lambda: scan(texts[1]),
+            factor=2,
+            label="the diverging multi-stage folded N to 2N pin",
+        )
+        _assert_process_cpu_growth(
+            lambda: scan(texts[1]),
+            lambda: scan(texts[2]),
+            factor=2,
+            label="the diverging multi-stage folded 2N to 4N pin",
+        )
+        _assert_linear_pair(
+            lambda: scan(texts[0]),
+            lambda: scan(texts[2]),
+            factor=4,
+            label="the diverging multi-stage folded sweep pin",
+        )
+
 
 class TestCompiledRedactorUrlScaling:
     """The zero-regex URL rule over the adversarial shapes its scanner's

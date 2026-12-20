@@ -1815,6 +1815,29 @@ class TestCompiledRedactorExamples:
         assert jwt_rules.scrub("x\t" + jwt) == "x\t***"
         assert jwt_rules.scrub_folded("x\t" + jwt, mode="renderless") == "x\t***"
 
+    def test_staged_monotonic_folded_example(self) -> None:
+        # docs/api.md's cross-stage scrub_folded example, both literals pinned:
+        # the control-dropping fold collapses the line while still masking the
+        # later value.
+        staged = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("oauth", "log:oauth_tokens", stage=0),
+                tors.Rule.kv(
+                    "password",
+                    ["password"],
+                    anchors=["header", "conninfo"],
+                    allow_spaces=True,
+                    stage=1,
+                ),
+            ]
+        )
+        text = "access_token: tok123\npassword: pwd123"
+        assert staged.scrub(text) == "access_token: ***\npassword: ***"
+        assert (
+            staged.scrub_folded(text, mode="ascii_printable")
+            == "access_token: ***"
+        )
+
     def test_matched_labels_examples(self) -> None:
         # docs/api.md's classification examples, both literals pinned.
         classifier = tors.CompiledRedactor(
