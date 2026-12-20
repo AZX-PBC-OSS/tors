@@ -27,7 +27,7 @@ pub(super) use self::links::{MAX_HTML_LINKS_OPEN_FRAMES, html_links_with_budget}
 pub(super) use self::main_content::{
     MAX_MAIN_CONTENT_DEPTH, MAX_MAIN_CONTENT_ELEMENTS, MAX_MAIN_CONTENT_HEADING_CHARS,
     MAX_MAIN_CONTENT_HEADINGS, MAX_MAIN_CONTENT_METAS, MAX_MAIN_CONTENT_PREFIX_AMPLIFICATION_BYTES,
-    MAX_MAIN_CONTENT_PREFIX_DEPTH, preflight_html,
+    MAX_MAIN_CONTENT_PREFIX_DEPTH, may_contain_excluded_tag, preflight_html,
 };
 #[cfg(test)]
 pub(super) use self::stream::FEED_CHUNK;

@@ -376,7 +376,18 @@ fn exclude_filter_enforces_its_depth_ceiling() {
         "<div>".repeat(MAX_MAIN_CONTENT_DEPTH + 1),
         "</div>".repeat(MAX_MAIN_CONTENT_DEPTH + 1)
     );
-    let err = extract_with(&["span"], true, &over)
+    // Without an excluded-tag candidate the pre-check bypasses the filter and
+    // the standalone preflight enforces the same depth ceiling.
+    let bypass_err = extract_with(&["span"], true, &over)
+        .expect_err("depth over the preflight ceiling must refuse");
+    assert!(
+        bypass_err.to_string().contains("preflight refused"),
+        "{bypass_err}"
+    );
+
+    // With a candidate present the active filter enforces its own ceiling.
+    let with_candidate = format!("<span></span>{over}");
+    let err = extract_with(&["span"], true, &with_candidate)
         .expect_err("depth over the filter ceiling must refuse");
     assert!(err.to_string().contains("exclude filter"), "{err}");
 }
@@ -423,6 +434,27 @@ fn exclude_filter_respects_comments_raw_text_and_malformed_markup() {
     assert!(!md.contains("drop one"));
     assert!(!md.contains("drop two"));
     assert!(md.contains("keep sibling"));
+}
+
+#[test]
+fn excluded_foreign_breakout_does_not_reinterpret_html_raw_text_as_markup() {
+    let page = "<html><body><article>\
+        <p>lead paragraph with enough readable prose for article selection.</p>\
+        <svg><div>DROP_DIV</div><script>SCRIPT_BEFORE<h1>PHANTOM_HEADING</h1>SCRIPT_AFTER</script>\
+        <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+        </article></body></html>";
+
+    let md = extract_with(&["div"], true, page).unwrap().markdown;
+
+    assert!(!md.contains("DROP_DIV"), "excluded div leaked: {md}");
+    assert!(
+        !md.contains("SCRIPT_BEFORE")
+            && !md.contains("PHANTOM_HEADING")
+            && !md.contains("SCRIPT_AFTER"),
+        "HTML script text was reparsed as markup inside the retained SVG: {md}"
+    );
+    assert!(md.contains("lead paragraph"), "{md}");
+    assert!(md.contains("retained trailing paragraph"), "{md}");
 }
 
 #[test]
@@ -1202,5 +1234,439 @@ fn excluding_media_only_bodies_triggers_the_empty_body_carve_out() {
             "<html><body><script>var x = 1;</script></body></html>",
         )
         .is_err()
+    );
+}
+
+#[test]
+fn exclude_filter_keeps_tombstoned_form_descendants_dropped() {
+    let page = "<html><body><article><h1>Title</h1>\
+        <p>lead paragraph with enough readable prose for article selection</p>\
+        <form><div>DROP_BEFORE</form>LEAKED_AFTER</div>\
+        <p>retained trailing paragraph with enough readable prose for article selection</p>\
+        </article></body></html>";
+    let md = extract_with(&["form"], true, page).unwrap().markdown;
+    assert!(!md.contains("DROP_BEFORE"), "form text leaked:\n{md}");
+    assert!(
+        !md.contains("LEAKED_AFTER"),
+        "descendant text after tombstoned </form> leaked:\n{md}"
+    );
+    assert!(md.contains("lead paragraph"), "{md}");
+    assert!(md.contains("retained trailing paragraph"), "{md}");
+
+    let nested = "<html><body><article>\
+        <p>lead paragraph with enough readable prose for article selection.</p>\
+        <blockquote><p>KEPT_BEFORE</p><form><blockquote>DROP_IN_FORM</form>LEAK_IN_FORM</blockquote><p>AFTER_FORM</p></blockquote>\
+        <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+        </article></body></html>";
+    let nested_md = extract_with(&["form"], true, nested).unwrap().markdown;
+    assert!(
+        !nested_md.contains("DROP_IN_FORM") && !nested_md.contains("LEAK_IN_FORM"),
+        "excluded form descendant text leaked:\n{nested_md}"
+    );
+    assert!(
+        nested_md.contains("> AFTER_FORM"),
+        "suppressed form descendant end tag closed the kept outer blockquote:\n{nested_md}"
+    );
+}
+
+#[test]
+fn exclude_filter_keeps_adoption_agency_descendants_dropped_and_preserves_kept_containers() {
+    let inline_page = "<html><body><article>\
+        <p>lead paragraph with enough readable prose for article selection.</p>\
+        <blockquote>KEPT_INSIDE<b><blockquote>DROP_IN_B</b>LEAK_INNER</blockquote>AFTER_INNER</blockquote>\
+        <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+        </article></body></html>";
+    let inline_md = extract_with(&["b"], true, inline_page).unwrap().markdown;
+    assert!(
+        !inline_md.contains("DROP_IN_B") && !inline_md.contains("LEAK_INNER"),
+        "text inside adoption-agency excluded descendant leaked:\n{inline_md}"
+    );
+    assert!(
+        inline_md
+            .lines()
+            .any(|line| line.starts_with("> ") && line.contains("AFTER_INNER")),
+        "suppressed descendant end tag closed the kept outer blockquote:\n{inline_md}"
+    );
+
+    let block_page = "<html><body><article>\
+        <p>lead paragraph with enough readable prose for article selection.</p>\
+        <blockquote><p>KEPT_INSIDE</p><b><blockquote>DROP_IN_B</b>LEAK_INNER</blockquote><p>AFTER_INNER</p></blockquote>\
+        <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+        </article></body></html>";
+    let block_md = extract_with(&["b"], true, block_page).unwrap().markdown;
+    assert!(
+        !block_md.contains("DROP_IN_B") && !block_md.contains("LEAK_INNER"),
+        "text inside adoption-agency excluded descendant leaked:\n{block_md}"
+    );
+    assert!(
+        block_md.contains("> AFTER_INNER"),
+        "suppressed descendant end tag closed the kept outer blockquote:\n{block_md}"
+    );
+
+    let anchor_page = "<html><body><article>\
+        <p>lead paragraph with enough readable prose for article selection.</p>\
+        <a href=\"https://example.com/a\"><div>DROP_BEFORE<a href=\"https://example.com/b\">DROP_INNER</a>LEAK_AFTER_ANCHOR</div>\
+        <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+        </article></body></html>";
+    let anchor_md = extract_with(&["a"], true, anchor_page).unwrap().markdown;
+    assert!(
+        !anchor_md.contains("DROP_BEFORE")
+            && !anchor_md.contains("DROP_INNER")
+            && !anchor_md.contains("LEAK_AFTER_ANCHOR"),
+        "descendant text after nested-anchor tombstone leaked:\n{anchor_md}"
+    );
+
+    let nobr_page = "<html><body><article>\
+        <p>lead paragraph with enough readable prose for article selection.</p>\
+        <nobr><div>DROP_BEFORE<nobr>DROP_INNER</nobr>LEAK_AFTER_NOBR</div>\
+        <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+        </article></body></html>";
+    let nobr_md = extract_with(&["nobr"], true, nobr_page).unwrap().markdown;
+    assert!(
+        !nobr_md.contains("DROP_BEFORE")
+            && !nobr_md.contains("DROP_INNER")
+            && !nobr_md.contains("LEAK_AFTER_NOBR"),
+        "descendant text after nested-nobr tombstone leaked:\n{nobr_md}"
+    );
+    assert!(nobr_md.contains("retained trailing paragraph"), "{nobr_md}");
+}
+
+#[test]
+fn preflight_refuses_synthesized_end_p_and_end_br_floods() {
+    for tag in ["</p>", "</br>"] {
+        let exact = tag.repeat(MAX_MAIN_CONTENT_ELEMENTS);
+        assert!(
+            preflight_html(&exact).is_ok(),
+            "{tag} at exact element ceiling should pass preflight"
+        );
+        let over = format!("{exact}{tag}");
+        let err = preflight_html(&over)
+            .expect_err("synthesized end-tag flood past ceiling must fail preflight");
+        assert!(
+            err.to_string().contains("preflight refused"),
+            "preflight missed synthesized {tag} flood: {err}"
+        );
+
+        let page = format!(
+            "<html><body>{}</body></html>",
+            tag.repeat(MAX_MAIN_CONTENT_ELEMENTS + 10)
+        );
+        let err = extract_main(&page)
+            .expect_err("synthesized end-tag flood must fail before legible builds a DOM");
+        assert!(
+            err.to_string().contains("preflight refused"),
+            "main-content preflight missed synthesized {tag} flood before DOM build: {err}"
+        );
+    }
+}
+
+#[test]
+fn exclude_filter_refuses_synthesized_end_p_and_end_br_floods() {
+    for tag in ["</p>", "</br>"] {
+        let kept_flood = format!(
+            "<html><body><nav></nav>{}</body></html>",
+            tag.repeat(MAX_MAIN_CONTENT_ELEMENTS + 10)
+        );
+        let err = extract_with(&["nav"], true, &kept_flood)
+            .expect_err("synthesized end-tag flood with exclude_tags must fail before DOM build");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("exclude filter refused") || msg.contains("preflight refused"),
+            "exclude_tags path missed synthesized {tag} flood before legible: {msg}"
+        );
+
+        let dropped_flood = format!(
+            "<html><body><nav>{}</nav><article><p>enough prose for selection</p></article></body></html>",
+            tag.repeat(MAX_MAIN_CONTENT_ELEMENTS + 10)
+        );
+        let err = extract_with(&["nav"], true, &dropped_flood).expect_err(
+            "synthesized end-tag flood inside excluded subtree must trip filter ceiling",
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("exclude filter refused"),
+            "exclude filter did not charge synthesized {tag} inside dropped subtree: {msg}"
+        );
+    }
+}
+
+#[test]
+fn excluded_tag_precheck_matches_html5_start_tag_spellings() {
+    let tags =
+        |list: &[&str]| -> Vec<String> { list.iter().map(|tag| (*tag).to_string()).collect() };
+    for (html, excluded, expected) in [
+        ("<nav>", &["nav"][..], true),
+        ("<NAV>", &["nav"][..], true),
+        ("<Nav>", &["nAv"][..], true),
+        ("<nav class=x>", &["nav"][..], true),
+        ("<nav\t>", &["nav"][..], true),
+        ("<nav\n>", &["nav"][..], true),
+        ("<nav\r>", &["nav"][..], true),
+        ("<nav\x0c>", &["nav"][..], true),
+        ("<nav/>", &["nav"][..], true),
+        ("<nav", &["nav"][..], true),
+        ("<navigation>", &["nav"][..], false),
+        ("<nav-item>", &["nav"][..], false),
+        ("<nav2>", &["nav"][..], false),
+        ("</nav>", &["nav"][..], false),
+        ("<<nav>", &["nav"][..], true),
+        ("<na<nav>", &["nav"][..], true),
+        ("<div><nav></div>", &["nav"][..], true),
+        ("<div>nav</div>", &["nav"][..], false),
+        ("", &["nav"][..], false),
+        ("<nav>", &[][..], false),
+        ("<span>&lt;nav&gt;</span>", &["nav"][..], false),
+        ("<na\u{00e9}v>", &["na\u{00e9}"][..], true),
+    ] {
+        assert_eq!(
+            may_contain_excluded_tag(html, &tags(excluded)),
+            expected,
+            "html={html:?} excluded={excluded:?}"
+        );
+    }
+
+    let long_name = format!("x-{}", "a".repeat(69));
+    let long_page = format!(
+        "<html><body><article>\
+         <p>lead paragraph with enough readable prose for article selection.</p>\
+         <{long_name}><p>DROP_LONG_CUSTOM_ELEMENT</p></{long_name}>\
+         <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+         </article></body></html>"
+    );
+    assert!(may_contain_excluded_tag(
+        &long_page,
+        &tags(&[long_name.as_str()])
+    ));
+    let md = extract_with(&[long_name.as_str()], true, &long_page)
+        .unwrap()
+        .markdown;
+    assert!(!md.contains("DROP_LONG_CUSTOM_ELEMENT"), "{md}");
+    assert!(md.contains("retained trailing paragraph"), "{md}");
+}
+
+#[test]
+fn absent_excluded_tags_leave_main_content_extraction_unchanged() {
+    let html = "<html><head><title>Literal markup</title></head><body><article>\
+        <h1>Literal markup</h1>\
+        <p>Lead paragraph with &lt;div&gt; and enough readable prose for article selection.</p>\
+        <div><p>Retained malformed sibling with enough readable prose for article selection.</p></div>\
+        </article></body></html>";
+
+    let without_exclusions = extract_main(html).unwrap();
+    let with_absent_exclusion = extract_with(&["nav"], true, html).unwrap();
+
+    assert_eq!(with_absent_exclusion.title, without_exclusions.title);
+    assert_eq!(with_absent_exclusion.markdown, without_exclusions.markdown);
+}
+
+#[test]
+fn embedded_preflight_enforces_the_same_ceilings_as_standalone_preflight() {
+    let open = "<blockquote>".repeat(MAX_MAIN_CONTENT_PREFIX_DEPTH);
+    let close = "</blockquote>".repeat(MAX_MAIN_CONTENT_PREFIX_DEPTH);
+    let bytes_per_newline = (MAX_MAIN_CONTENT_PREFIX_DEPTH * 2) as u64;
+    let over_newlines =
+        "\n".repeat((MAX_MAIN_CONTENT_PREFIX_AMPLIFICATION_BYTES / bytes_per_newline + 1) as usize);
+    for (label, html, expected) in [
+        (
+            "heading count",
+            format!(
+                "<nav></nav>{}",
+                "<h1>h</h1>".repeat(MAX_MAIN_CONTENT_HEADINGS + 1)
+            ),
+            "heading count ceiling exceeded",
+        ),
+        (
+            "meta count",
+            format!("<nav></nav>{}", "<meta>".repeat(MAX_MAIN_CONTENT_METAS + 1)),
+            "meta count ceiling exceeded",
+        ),
+        (
+            "heading chars",
+            format!(
+                "<nav></nav><h1>{}</h1>",
+                "a".repeat(MAX_MAIN_CONTENT_HEADING_CHARS + 1)
+            ),
+            "heading or title character ceiling exceeded",
+        ),
+        (
+            "title chars",
+            format!(
+                "<nav></nav><title>{}</title>",
+                "a".repeat(MAX_MAIN_CONTENT_HEADING_CHARS + 1)
+            ),
+            "heading or title character ceiling exceeded",
+        ),
+        (
+            "prefix depth",
+            format!(
+                "<nav></nav>{}{}",
+                "<blockquote>".repeat(MAX_MAIN_CONTENT_PREFIX_DEPTH + 1),
+                "</blockquote>".repeat(MAX_MAIN_CONTENT_PREFIX_DEPTH + 1)
+            ),
+            "Markdown prefix nesting ceiling exceeded",
+        ),
+        (
+            "prefix amplification",
+            format!("<nav></nav>{open}{over_newlines}{close}"),
+            "prefix amplification ceiling exceeded",
+        ),
+    ] {
+        let standalone =
+            preflight_html(&html).expect_err(&format!("{label}: standalone preflight must refuse"));
+        assert!(
+            standalone.to_string().contains(expected),
+            "{label}: unexpected standalone message: {standalone}"
+        );
+        let filtered = extract_with(&["nav"], true, &html)
+            .expect_err(&format!("{label}: filtered preflight must refuse"));
+        let message = filtered.to_string();
+        assert!(
+            message.contains("preflight refused") && message.contains(expected),
+            "{label}: embedded preflight diverged from standalone: {message}"
+        );
+    }
+}
+
+#[test]
+fn excluded_heading_end_does_not_hide_an_open_kept_heading_from_preflight() {
+    let half = "a".repeat(MAX_MAIN_CONTENT_HEADING_CHARS / 2);
+    let page = |tail: &str| {
+        format!(
+            "<html><body><article>\
+             <p>lead paragraph with enough readable prose for article selection.</p>\
+             <h1>{half}<h2>DROP_HEADING</h2>{half}{tail}</h1>\
+             <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+             </article></body></html>"
+        )
+    };
+    let exact = extract_with(&["h2"], true, &page(""))
+        .expect("exact kept heading chars with an excluded h2 must extract");
+    assert!(
+        !exact.markdown.contains("DROP_HEADING"),
+        "excluded heading leaked:\n{}",
+        exact.markdown
+    );
+
+    let err = extract_with(&["h2"], true, &page("b"))
+        .expect_err("kept heading chars over the ceiling must refuse preflight");
+    assert!(
+        err.to_string()
+            .contains("preflight refused: heading or title character ceiling exceeded"),
+        "{err}"
+    );
+}
+
+#[test]
+fn excluded_subtree_text_and_headings_do_not_trip_preflight() {
+    let huge = "a".repeat(MAX_MAIN_CONTENT_HEADING_CHARS + 1);
+    let page = format!(
+        "<html><body><article>\
+         <p>lead paragraph with enough readable prose for article selection.</p>\
+         <h1>Short heading<nav>{huge}</nav></h1>\
+         <nav>{}</nav>\
+         <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+         </article></body></html>",
+        "<h2>h</h2>".repeat(MAX_MAIN_CONTENT_HEADINGS + 1)
+    );
+    let md = extract_with(&["nav"], true, &page).unwrap().markdown;
+    assert!(md.contains("Short heading"), "{md}");
+    assert!(!md.contains(&huge), "excluded subtree text leaked: {md}");
+}
+
+#[test]
+fn preflight_failure_precedes_the_empty_body_carve_out() {
+    let page = |metas: usize| {
+        format!(
+            "<html><head>{}<title>Photo</title></head><body><p>only prose</p></body></html>",
+            "<meta>".repeat(metas)
+        )
+    };
+    let exact = extract_with(&["p"], true, &page(MAX_MAIN_CONTENT_METAS))
+        .expect("exact ceilings with an excluded body paragraph keep the empty-body carve-out");
+    assert_eq!(exact.markdown, "");
+
+    let err = extract_with(&["p"], true, &page(MAX_MAIN_CONTENT_METAS + 1))
+        .expect_err("preflight ceiling violation must precede the empty-body carve-out");
+    assert!(
+        err.to_string()
+            .contains("preflight refused: meta count ceiling exceeded"),
+        "{err}"
+    );
+}
+
+#[test]
+fn exclude_filter_closes_a_kept_formatting_tag_tombstoned_inside_a_dropped_subtree() {
+    let page = "<html><body><article>\
+        <p>lead paragraph with enough readable prose for article selection.</p>\
+        <b>KEPT_BOLD<blockquote><i>DROP_IN_I</b>LEAK_IN_I</i>AFTER_I</blockquote>\
+        <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+        </article></body></html>";
+    let md = extract_with(&["i"], true, page).unwrap().markdown;
+    assert!(
+        !md.contains("DROP_IN_I") && !md.contains("LEAK_IN_I"),
+        "excluded formatting descendant text leaked:\n{md}"
+    );
+    assert!(
+        md.contains("**KEPT_BOLD**") && md.contains("> AFTER_I"),
+        "kept bold was not closed before the blockquote continuation:\n{md}"
+    );
+}
+
+#[test]
+fn excluded_end_br_does_not_emit_into_the_filtered_document() {
+    let page = |aside: &str| {
+        format!(
+            "<html><body><article>\
+             <p>lead paragraph with enough readable prose for article selection.</p>\
+             <p>KEPT_TEXT<button><aside>{aside}</aside></button>AFTER_BUTTON</p>\
+             <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+             </article></body></html>"
+        )
+    };
+    let without = extract_with(&["aside"], true, &page("DROP_IN_ASIDE"))
+        .unwrap()
+        .markdown;
+    let with_br = extract_with(&["aside"], true, &page("DROP_IN_ASIDE</br>LEAK_IN_ASIDE"))
+        .unwrap()
+        .markdown;
+    assert!(!with_br.contains("DROP_IN_ASIDE") && !with_br.contains("LEAK_IN_ASIDE"));
+    assert_eq!(
+        without, with_br,
+        "an end br inside an excluded subtree changed the kept document"
+    );
+
+    // Without a button-scope barrier the end br closes the open kept paragraph
+    // and its dropped descendant frame; the suppressed tag must still stay out
+    // of the serialized document compared with an equivalent closed paragraph.
+    let inline = |span: &str| {
+        format!(
+            "<html><body><article>\
+             <p>lead paragraph with enough readable prose for article selection.</p>\
+             <p>KEPT_TEXT<span>{span}</span>AFTER_SPAN</p>\
+             <p>retained trailing paragraph with enough readable prose for article selection.</p>\
+             </article></body></html>"
+        )
+    };
+    let control = extract_with(
+        &["span", "aside"],
+        true,
+        &inline("DROP_IN_SPAN<aside></aside>LEAK_AFTER_SPAN"),
+    )
+    .unwrap()
+    .markdown;
+    let inline_br = extract_with(
+        &["span", "aside"],
+        true,
+        &inline("DROP_IN_SPAN</br>LEAK_AFTER_SPAN"),
+    )
+    .unwrap()
+    .markdown;
+    assert!(
+        !inline_br.contains("DROP_IN_SPAN"),
+        "excluded span text before the end br leaked:\n{inline_br}"
+    );
+    assert_eq!(
+        control, inline_br,
+        "an end br inside a dropped paragraph subtree leaked into the kept document"
     );
 }

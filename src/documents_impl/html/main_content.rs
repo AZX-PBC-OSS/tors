@@ -7,10 +7,10 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 
 use html5ever::LocalName;
 use html5ever::tokenizer::{Doctype, Tag, TagKind, Token, TokenSink, TokenSinkResult};
+use memchr::memchr_iter;
 
 use super::super::{Convert, DocumentError};
 use super::context::{
@@ -42,23 +42,31 @@ fn preflight_error(what: &str) -> DocumentError {
     Convert(format!("html main-content preflight refused: {what}"))
 }
 
+/// HTML5 end tags that parser rules turn into newly synthesized DOM elements:
+/// `</br>` is reprocessed as a `<br>` start tag, and `</p>` with no paragraph
+/// open in button scope creates and closes a paragraph.
+fn is_synthesized_end_tag(html: bool, name: &LocalName, matched_index: Option<usize>) -> bool {
+    html && (&**name == "br" || (&**name == "p" && matched_index.is_none()))
+}
+
 /// Extract main-content GFM markdown from already-decoded HTML. `exclude_tags`
-/// was validated by the caller; an empty list skips the source-HTML filter.
+/// was validated by the caller; a document with no candidate excluded start
+/// tag skips the source-HTML filter and its serialization buffer entirely.
 pub(super) fn extract_markdown(
     html: &str,
     exclude_tags: &[String],
 ) -> Result<String, DocumentError> {
-    if exclude_tags.is_empty() {
+    let exclusions = ExcludedTags::from_slice(exclude_tags);
+    if !exclusions.may_contain(html) {
         preflight_html(html)?;
         return extract_with_legible(html);
     }
-    let filtered = filter_html(html, exclude_tags)?;
+    let filtered = filter_html(html, exclusions)?;
     let empty_body =
         filtered.removed_content && !filtered.kept_visible_text && !filtered.kept_media_or_script;
     if empty_body {
         return Ok(String::new());
     }
-    preflight_html(&filtered.html)?;
     extract_with_legible(&filtered.html)
 }
 
@@ -98,22 +106,150 @@ fn map_legible_error(error: legible::Error) -> DocumentError {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DropScope {
-    None,
-    /// The drop root is open at this 1-based stack depth.
-    Element {
-        depth: usize,
-    },
-    /// A dropped raw-text element: its body runs to the raw-text end tag.
-    RawText,
+enum FrameState {
+    Kept,
+    Dropped,
+    Tombstone,
+}
+
+/// The caller's normalized `exclude_tags` set plus the conservative
+/// start-tag pre-check that lets a document with no excluded-tag candidate
+/// skip the source-HTML filter and its serialization buffer entirely.
+struct ExcludedTags {
+    /// ASCII-lowercased, sorted, deduplicated candidate tag names.
+    tags: Vec<String>,
+    /// Bitmask over `b'a'..=b'z'` of candidate names whose first byte is ASCII
+    /// alphabetic (HTML5 enters the tag-name state only on an ASCII letter).
+    first_letter_mask: u32,
+    min_len: usize,
+    max_len: usize,
+    has_non_ascii: bool,
+}
+
+impl ExcludedTags {
+    fn from_slice(exclude_tags: &[String]) -> Self {
+        let mut tags: Vec<String> = exclude_tags
+            .iter()
+            .filter(|tag| !tag.is_empty())
+            .map(|tag| tag.to_ascii_lowercase())
+            .collect();
+        tags.sort_unstable();
+        tags.dedup();
+        let mut first_letter_mask = 0u32;
+        let mut min_len = usize::MAX;
+        let mut max_len = 0usize;
+        let mut has_non_ascii = false;
+        for tag in &tags {
+            let bytes = tag.as_bytes();
+            let Some(&first) = bytes.first() else {
+                continue;
+            };
+            if !first.is_ascii_alphabetic() {
+                continue;
+            }
+            first_letter_mask |= 1u32 << (first.to_ascii_lowercase() - b'a');
+            min_len = min_len.min(bytes.len());
+            max_len = max_len.max(bytes.len());
+            if !tag.is_ascii() {
+                has_non_ascii = true;
+            }
+        }
+        Self {
+            tags,
+            first_letter_mask,
+            min_len: if min_len == usize::MAX { 0 } else { min_len },
+            max_len,
+            has_non_ascii,
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.contains_bytes(name.as_bytes())
+    }
+
+    fn contains_bytes(&self, candidate: &[u8]) -> bool {
+        self.tags
+            .binary_search_by(|tag| tag.as_bytes().cmp(candidate))
+            .is_ok()
+    }
+
+    /// Conservative zero-false-negative pre-check: whether `html` has a `<`
+    /// that can open an HTML5 start tag whose name matches an excluded tag. A
+    /// false positive merely runs the filter; a false negative would skip an
+    /// exclusion.
+    fn may_contain(&self, html: &str) -> bool {
+        if self.tags.is_empty() {
+            return false;
+        }
+        if self.has_non_ascii {
+            return true;
+        }
+        let bytes = html.as_bytes();
+        for lt in memchr_iter(b'<', bytes) {
+            let start = lt + 1;
+            let Some(&first) = bytes.get(start) else {
+                continue;
+            };
+            if !first.is_ascii_alphabetic() {
+                continue;
+            }
+            if self.first_letter_mask & (1u32 << (first.to_ascii_lowercase() - b'a')) == 0 {
+                continue;
+            }
+            // WHATWG tag-name state: the name runs to a whitespace, `/`, `>`,
+            // or EOF terminator; a run longer than `max_len` cannot match.
+            // Conservatively run the filter for longer candidates so one probe
+            // stays bounded and never allocates, even for a huge Rust-side
+            // exclusion name.
+            let remaining = &bytes[start..];
+            let mut len = 0usize;
+            let mut terminated = false;
+            while len <= self.max_len {
+                match remaining.get(len) {
+                    Some(&byte) if is_html_tag_name_terminator(byte) => {
+                        terminated = true;
+                        break;
+                    }
+                    Some(_) if len == 64 && self.max_len > 64 => return true,
+                    Some(_) => len += 1,
+                    None => {
+                        terminated = true;
+                        break;
+                    }
+                }
+            }
+            if !terminated || len < self.min_len || len > self.max_len {
+                continue;
+            }
+            let mut lowered = [0u8; 64];
+            for (slot, byte) in lowered.iter_mut().zip(&remaining[..len]) {
+                *slot = byte.to_ascii_lowercase();
+            }
+            if self.contains_bytes(&lowered[..len]) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn is_html_tag_name_terminator(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/' | b'>')
+}
+
+#[cfg(test)]
+pub(crate) fn may_contain_excluded_tag(html: &str, exclude_tags: &[String]) -> bool {
+    ExcludedTags::from_slice(exclude_tags).may_contain(html)
 }
 
 struct FilterState {
-    exclusions: HashSet<String>,
+    exclusions: ExcludedTags,
     context: HtmlContextStack,
     stack: ImplicitCloseStack,
+    frames: Vec<FrameState>,
+    active_dropped: usize,
     rawtext: Option<RawTextSpec>,
-    drop_scope: DropScope,
+    preflight: PreflightState,
     elements: usize,
     output: String,
     scratch: String,
@@ -129,6 +265,7 @@ struct FilterState {
 struct RawTextSpec {
     mode: RawTextMode,
     visible: bool,
+    escape_text: bool,
 }
 
 fn filter_rawtext_spec(name: &str) -> Option<RawTextSpec> {
@@ -136,7 +273,11 @@ fn filter_rawtext_spec(name: &str) -> Option<RawTextSpec> {
     // are markup rather than raw text in both main-content passes.
     let mode = classify_rawtext_tag(name, NoscriptMode::Markup)?;
     let visible = !matches!(name, "script" | "style" | "title");
-    Some(RawTextSpec { mode, visible })
+    Some(RawTextSpec {
+        mode,
+        visible,
+        escape_text: mode.needs_text_escape(),
+    })
 }
 
 fn is_content_media_tag(name: &str) -> bool {
@@ -167,13 +308,15 @@ struct FilteredHtml<'a> {
 }
 
 impl FilterState {
-    fn new(exclusions: HashSet<String>, input_len: usize) -> Self {
+    fn new(exclusions: ExcludedTags, input_len: usize) -> Self {
         Self {
             exclusions,
             context: HtmlContextStack::default(),
             stack: ImplicitCloseStack::new(),
+            frames: Vec::new(),
+            active_dropped: 0,
             rawtext: None,
-            drop_scope: DropScope::None,
+            preflight: PreflightState::new(),
             elements: 0,
             output: String::with_capacity(input_len.min(1024 * 1024)),
             scratch: String::new(),
@@ -305,33 +448,33 @@ impl FilterState {
             && self.in_body
             && !self.context.in_template()
             && has_non_whitespace;
-        match self.drop_scope {
-            DropScope::None => {
-                if visible {
-                    self.kept_visible_text = true;
-                }
-                let escape = rawtext.is_none_or(|spec| spec.mode.needs_text_escape());
-                let bound = if escape {
-                    text.len().saturating_mul(5)
-                } else {
-                    text.len()
-                };
-                if !self.scratch_fits(bound) {
-                    return;
-                }
-                self.scratch.clear();
-                if escape {
-                    escape_html_text_into(&mut self.scratch, text);
-                } else {
-                    self.scratch.push_str(text);
-                }
-                self.append_scratch();
+        if self.is_dropped() {
+            if visible {
+                self.removed_content = true;
             }
-            DropScope::Element { .. } | DropScope::RawText => {
-                if visible {
-                    self.removed_content = true;
-                }
-            }
+            return;
+        }
+        if visible {
+            self.kept_visible_text = true;
+        }
+        let escape = rawtext.is_none_or(|spec| spec.escape_text);
+        let bound = if escape {
+            text.len().saturating_mul(5)
+        } else {
+            text.len()
+        };
+        if !self.scratch_fits(bound) {
+            return;
+        }
+        self.scratch.clear();
+        if escape {
+            escape_html_text_into(&mut self.scratch, text);
+        } else {
+            self.scratch.push_str(text);
+        }
+        self.append_scratch();
+        if self.error.is_none() {
+            self.preflight.note_character_text(text);
         }
     }
 
@@ -342,11 +485,37 @@ impl FilterState {
     }
 
     fn is_dropped(&self) -> bool {
-        !matches!(self.drop_scope, DropScope::None)
+        self.active_dropped > 0
+    }
+
+    fn tombstone_frame(&mut self, index: usize) {
+        if self.frames[index] == FrameState::Dropped {
+            self.active_dropped -= 1;
+        }
+        self.frames[index] = FrameState::Tombstone;
+    }
+
+    fn pop_frames_to(&mut self, target_depth: usize) {
+        while self.frames.len() > target_depth {
+            if self.frames.pop() == Some(FrameState::Dropped) {
+                self.active_dropped -= 1;
+            }
+        }
+    }
+
+    fn debug_assert_mirror(&self) {
+        debug_assert_eq!(self.frames.len(), self.stack.physical_depth());
+        debug_assert_eq!(
+            self.active_dropped,
+            self.frames
+                .iter()
+                .filter(|&&frame| frame == FrameState::Dropped)
+                .count()
+        );
     }
 
     fn process_token(&mut self, token: Token) -> TokenSinkResult<()> {
-        if self.error.is_some() {
+        if self.error.is_some() || self.preflight.error.is_some() {
             return TokenSinkResult::Continue;
         }
         if let Some(rawtext) = self.rawtext {
@@ -394,41 +563,47 @@ impl FilterState {
         };
         if popped_foreign > 0 {
             let depth = self.stack.pop_foreign_breakout(popped_foreign);
-            if let DropScope::Element { depth: drop_depth } = self.drop_scope
-                && depth < drop_depth
-            {
-                self.drop_scope = DropScope::None;
-            }
+            self.pop_frames_to(depth);
+            self.debug_assert_mirror();
         }
 
         if tag.kind == TagKind::EndTag {
             if html {
                 self.context.process_html_end_tag(&tag.name);
             }
-            let scope_before = self.drop_scope;
-            let rawtext_ended = self.rawtext.take().is_some();
+            let dropped_before = self.is_dropped();
+            self.rawtext = None;
             let outcome = self.stack.end(&tag.name, html);
-            let matched_index = outcome.matched_index;
-            let removed_index = outcome.removed_index;
-            if let DropScope::Element { depth } = scope_before
-                && (matched_index.is_some_and(|index| index + 1 == depth)
-                    || (removed_index.is_none()
-                        && matched_index.is_some_and(|index| index + 1 < depth)))
-            {
-                self.drop_scope = DropScope::None;
+            let matched_state = outcome.matched_index.map(|index| self.frames[index]);
+            if is_synthesized_end_tag(html, &tag.name, outcome.matched_index) {
+                self.elements += 1;
+                if self.elements > MAX_MAIN_CONTENT_ELEMENTS {
+                    self.fail("element ceiling exceeded");
+                    return TokenSinkResult::Continue;
+                }
             }
-            if rawtext_ended && matches!(scope_before, DropScope::RawText) {
-                self.drop_scope = DropScope::None;
+            if let Some(removed_index) = outcome.removed_index {
+                self.tombstone_frame(removed_index);
+            } else {
+                self.pop_frames_to(outcome.depth);
             }
-            let keep_token = match scope_before {
-                DropScope::None => true,
-                DropScope::RawText => false,
-                DropScope::Element { depth } => {
-                    matched_index.is_some_and(|index| index + 1 < depth)
+            self.debug_assert_mirror();
+            let keep_token = if html && &*tag.name == "br" {
+                // `</br>` is reprocessed as a `<br>` start tag; `matched_index`
+                // points at any implicitly closed `<p>`, not a `<br>` frame.
+                !dropped_before
+            } else {
+                match matched_state {
+                    Some(FrameState::Kept) => true,
+                    Some(FrameState::Dropped | FrameState::Tombstone) => false,
+                    None => !dropped_before,
                 }
             };
             if keep_token {
                 self.serialize_end_tag(&tag.name);
+                if self.error.is_none() {
+                    let _ = self.preflight.process_kept_tag(&tag);
+                }
             }
             return TokenSinkResult::Continue;
         }
@@ -480,35 +655,33 @@ impl FilterState {
         let stack_html = html && !entered_foreign;
         let self_closing = tag.self_closing && !stack_html;
         let outcome = self.stack.start(&name, self_closing, stack_html);
-        let open_depth_before_push = outcome.depth_before_push;
+        if let Some(removed_index) = outcome.removed_index {
+            self.tombstone_frame(removed_index);
+        } else {
+            self.pop_frames_to(outcome.depth_before_push);
+        }
+        let dropped = self.is_dropped() || excluded;
+        if outcome.pushed {
+            if dropped {
+                self.active_dropped += 1;
+            }
+            self.frames.push(if dropped {
+                FrameState::Dropped
+            } else {
+                FrameState::Kept
+            });
+        }
+        self.debug_assert_mirror();
         if self.stack.depth() > MAX_MAIN_CONTENT_DEPTH {
             self.fail("element depth ceiling exceeded");
             return TokenSinkResult::Continue;
         }
-        if let DropScope::Element { depth } = self.drop_scope
-            && (outcome.removed_index == Some(depth - 1) || open_depth_before_push < depth)
-        {
-            self.drop_scope = DropScope::None;
-        }
 
-        let already_dropped = self.is_dropped();
-        if already_dropped || excluded {
+        if dropped {
             self.removed_any = true;
             if html && self.in_body && !self.context.in_template() && is_content_media_tag(name_str)
             {
                 self.removed_content = true;
-            }
-            if !already_dropped {
-                match (rawtext, outcome.pushed) {
-                    (Some(_), true) => self.drop_scope = DropScope::RawText,
-                    (Some(_), false) => {}
-                    (None, true) => {
-                        self.drop_scope = DropScope::Element {
-                            depth: self.stack.physical_depth(),
-                        };
-                    }
-                    (None, false) => {}
-                }
             }
             if let Some(spec) = rawtext {
                 if outcome.pushed {
@@ -521,10 +694,21 @@ impl FilterState {
         }
 
         self.serialize_start_tag(&tag);
+        let output_tokenizer = if self.error.is_none() {
+            self.preflight.process_kept_tag(&tag)
+        } else {
+            TokenSinkResult::Continue
+        };
         if html {
             self.mark_media_or_script(name_str);
         }
-        if let Some(spec) = rawtext {
+        if let Some(mut spec) = rawtext {
+            if matches!(output_tokenizer, TokenSinkResult::Continue) {
+                // An omitted foreign-content breakout can leave this kept
+                // HTML raw-text element inside foreign content in the output.
+                // Escape its body so reparsing cannot turn raw text into tags.
+                spec.escape_text = true;
+            }
             self.rawtext = Some(spec);
             return spec.mode.to_sink_result();
         }
@@ -573,7 +757,7 @@ impl TokenSink for FilterSink {
         }
         let mut state = self.state.borrow_mut();
         let result = state.process_token(token);
-        if state.error.is_some() {
+        if state.error.is_some() || state.preflight.error.is_some() {
             self.done.set(true);
             return TokenSinkResult::Continue;
         }
@@ -583,12 +767,8 @@ impl TokenSink for FilterSink {
 
 fn filter_html<'a>(
     html: &'a str,
-    exclude_tags: &[String],
+    exclusions: ExcludedTags,
 ) -> Result<FilteredHtml<'a>, DocumentError> {
-    let exclusions: HashSet<String> = exclude_tags
-        .iter()
-        .map(|tag| tag.to_ascii_lowercase())
-        .collect();
     let state = FilterState::new(exclusions, html.len());
     let sink = run_streamed(
         FilterSink {
@@ -598,18 +778,19 @@ fn filter_html<'a>(
         HtmlDecoding::Borrowed(html),
         |sink| sink.done.get(),
     );
-    let state = sink.state.into_inner();
-    if let Some(error) = state.error {
-        return Err(error);
-    }
     let FilterState {
         output,
         removed_any,
         removed_content,
         kept_visible_text,
         kept_media_or_script,
+        error,
+        preflight,
         ..
-    } = state;
+    } = sink.state.into_inner();
+    if let Some(error) = error.or(preflight.error) {
+        return Err(error);
+    }
     Ok(FilteredHtml {
         html: if removed_any {
             Cow::Owned(output)
@@ -749,7 +930,7 @@ impl PreflightState {
                 self.note_scalars(1);
                 TokenSinkResult::Continue
             }
-            Token::TagToken(tag) => self.process_tag(tag, foreign),
+            Token::TagToken(tag) => self.process_tag(&tag, foreign),
             Token::CommentToken(_)
             | Token::DoctypeToken(_)
             | Token::EOFToken
@@ -757,9 +938,19 @@ impl PreflightState {
         }
     }
 
-    fn process_tag(&mut self, tag: Tag, foreign: bool) -> TokenSinkResult<()> {
+    /// Process one tag from the kept-token stream of [`FilterState`], so this
+    /// preflight observes exactly the post-filter DOM `legible` will parse.
+    fn process_kept_tag(&mut self, tag: &Tag) -> TokenSinkResult<()> {
+        if self.error.is_some() {
+            return TokenSinkResult::Continue;
+        }
+        let foreign = self.context.is_foreign_tag(tag);
+        self.process_tag(tag, foreign)
+    }
+
+    fn process_tag(&mut self, tag: &Tag, foreign: bool) -> TokenSinkResult<()> {
         let (html, popped_foreign) = if foreign {
-            match self.context.process_foreign_tag_ref(&tag) {
+            match self.context.process_foreign_tag_ref(tag) {
                 ForeignTagAction::Consumed => (false, 0),
                 ForeignTagAction::Breakout { popped_foreign } => (true, popped_foreign),
                 ForeignTagAction::ReprocessInHtml => (true, 0),
@@ -776,11 +967,12 @@ impl PreflightState {
                 self.context.process_html_end_tag(&tag.name);
             }
             let outcome = self.stack.end(&tag.name, html);
-            if html
-                && (&*tag.name == "br" || (&*tag.name == "p" && outcome.matched_index.is_none()))
-            {
-                // HTML5 turns `</br>` into a start tag and creates a paragraph
-                // for `</p>` when no paragraph is open in button scope.
+            if is_synthesized_end_tag(html, &tag.name, outcome.matched_index) {
+                self.elements += 1;
+                if self.elements > MAX_MAIN_CONTENT_ELEMENTS {
+                    self.fail("element ceiling exceeded");
+                    return TokenSinkResult::Continue;
+                }
                 self.note_prefix_element();
             }
             if outcome.removed_index.is_none() {
