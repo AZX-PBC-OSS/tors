@@ -2733,6 +2733,23 @@
       ]
     },
     {
+      "name": "folded-monotonic-fold-created-boundary-preserves-value-union",
+      "rules": [
+        {"kind": "literals", "name": "reveal", "literals": ["foldme"], "left_boundary": "none", "right_boundary": "none", "replace": {"mode": "drop"}, "stage": 0},
+        {"kind": "context", "name": "short", "priority": 10, "phrases": ["key"], "value_segments": [{"kind": "run", "charset": "alpha", "min": 1, "max": 1, "maximal": true}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "word", "right_boundary": "none", "redact_target": "value", "stage": 1},
+        {"kind": "context", "name": "long", "phrases": ["key"], "value_segments": [{"kind": "run", "charset": "token", "min": 1}], "sep_chars": ":", "max_sep_bytes": 1, "case_insensitive": false, "left_boundary": "none", "right_boundary": "none", "redact_target": "value", "stage": 1}
+      ],
+      "text": "fold\u200bmekey:abcdef",
+      "fold_mode": "ascii_printable",
+      "scrub": "fold\u200bmekey:***",
+      "scrub_folded": "***",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 7, "rule": "reveal", "label": "reveal"},
+        {"start": 7, "end": 17, "rule": "short", "label": "short"}
+      ]
+    },
+    {
       "name": "folded-monotonic-replacement-created-anchor-multistage",
       "rules": [
         {"kind": "prefix", "name": "wide", "prefixes": ["sk-"], "min_tail": 4, "replace": "***", "stage": 0},

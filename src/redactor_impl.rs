@@ -4950,10 +4950,11 @@ impl CompiledRedactor {
             {
                 let raw_cands = self.candidates(stage, raw_text);
                 if !raw_cands.is_empty() {
-                    let resolved_r = resolve(raw_cands, &self.rules);
+                    let resolved_r = resolve(raw_cands.clone(), &self.rules);
                     project_raw_obligations(
                         &self.rules,
                         &resolved_r,
+                        &raw_cands,
                         raw_map,
                         fold_map,
                         source,
@@ -5196,10 +5197,11 @@ impl CompiledRedactor {
             {
                 let raw_cands = self.candidates(stage, raw_text);
                 if !raw_cands.is_empty() {
-                    let resolved_r = resolve(raw_cands, &self.rules);
+                    let resolved_r = resolve(raw_cands.clone(), &self.rules);
                     project_raw_obligations(
                         &self.rules,
                         &resolved_r,
+                        &raw_cands,
                         raw_map,
                         fold_map,
                         text,
@@ -6779,6 +6781,53 @@ fn same_resolved_splices(rules: &[CompiledRule], a: &[Resolved], b: &[Resolved])
         })
 }
 
+/// Map candidate geometry into the shared pre-divergence coordinates. Starts
+/// and ends are ordered independently, so overlapping candidates still cost
+/// one linear boundary walk rather than a search per candidate.
+fn candidate_keys_in_origin(candidates: &[Candidate], map: &OriginMap) -> Vec<ObligationKey> {
+    fn boundaries(
+        candidates: &[Candidate],
+        map: &OriginMap,
+        captures: bool,
+    ) -> Vec<(usize, usize)> {
+        let window = |candidate: &Candidate| {
+            if captures {
+                candidate.cap.unwrap_or((candidate.start, candidate.end))
+            } else {
+                (candidate.start, candidate.end)
+            }
+        };
+        let starts: Vec<usize> = candidates.iter().map(|c| window(c).0).collect();
+        let ends: Vec<usize> = candidates.iter().map(|c| window(c).1).collect();
+        let mut mapped_starts = vec![0usize; candidates.len()];
+        let mut mapped_ends = vec![0usize; candidates.len()];
+        let mut start_cursor = 0usize;
+        for index in order_by_key(&starts) {
+            mapped_starts[index] = map.map_pos(&mut start_cursor, starts[index]);
+        }
+        let mut end_cursor = 0usize;
+        for index in order_by_key(&ends) {
+            mapped_ends[index] = map.map_end_pos(&mut end_cursor, ends[index]);
+        }
+        mapped_starts.into_iter().zip(mapped_ends).collect()
+    }
+
+    let spans = boundaries(candidates, map, false);
+    let captures = boundaries(candidates, map, true);
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            (
+                spans[index].0,
+                spans[index].1,
+                candidate.cap.map(|_| captures[index]),
+                candidate.rule,
+            )
+        })
+        .collect()
+}
+
 /// Project each resolved raw edit's actual redaction window into the folded
 /// stage text and append a fail-closed obligation wherever any of that window
 /// remains verbatim in the folded text. Exact duplicates are canonicalized and
@@ -6789,6 +6838,7 @@ fn same_resolved_splices(rules: &[CompiledRule], a: &[Resolved], b: &[Resolved])
 fn project_raw_obligations(
     rules: &[CompiledRule],
     resolved_r: &[Resolved],
+    raw_candidates: &[Candidate],
     raw_map: &OriginMap,
     fold_map: &OriginMap,
     fold_text: &str,
@@ -6853,6 +6903,21 @@ fn project_raw_obligations(
             )));
         }
         let seen = existing.get_or_insert_with(|| {
+            // A raw scan of the diverged folded text is not necessarily a
+            // candidate the raw shadow saw: an earlier folded edit may have
+            // created its boundary or anchor. Preserve same-value narrowing
+            // only for exact original-geometry candidates present in the raw
+            // shadow; every other candidate is fold-only for poisoning.
+            let raw_keys: HashSet<ObligationKey> =
+                candidate_keys_in_origin(raw_candidates, raw_map)
+                    .into_iter()
+                    .collect();
+            let folded_keys = candidate_keys_in_origin(surviving, fold_map);
+            for (candidate, key) in surviving.iter_mut().zip(folded_keys) {
+                if candidate.lane == Lane::Raw && !raw_keys.contains(&key) {
+                    candidate.lane = Lane::Folded;
+                }
+            }
             // An exact raw twin makes a folded candidate an ordinary raw
             // alternative, not a fold-only candidate that may narrow a raw
             // obligation. Canonicalize those duplicates before resolution.
@@ -20954,6 +21019,46 @@ mod tests {
     }
 
     #[test]
+    fn folded_projection_blocks_fold_created_boundary_narrowing() {
+        let mut reveal = literals("reveal", &["foldme"]);
+        reveal.stage = 0;
+        reveal.replace = Some(Replace::Drop);
+        let mut short = context_value(
+            "short",
+            "key",
+            ":",
+            vec![Seg::Run {
+                charset: Charset::Alpha,
+                min: 1,
+                max: Some(1),
+                maximal: true,
+                capture: false,
+            }],
+        );
+        short.stage = 1;
+        short.priority = 10;
+        if let RuleSpecKind::Context { left, .. } = &mut short.kind {
+            *left = Boundary::Word;
+        }
+        let mut long = context_value("long", "key", ":", vec![run(Charset::Token, 1, None)]);
+        long.stage = 1;
+        let redactor = compile(vec![reveal, short, long]);
+        let text = "fold\u{200b}mekey:abcdef";
+        assert_eq!(scrub(&redactor, text), "fold\u{200b}mekey:***");
+        let out = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("folded scrub runs");
+        assert_eq!(out, "***");
+        assert!(!out.contains("bcdef"));
+        assert_eq!(
+            redactor
+                .scrub_folded(&out, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("rescan runs"),
+            out
+        );
+    }
+
+    #[test]
     fn folded_projection_blocks_fold_only_same_span_capture_override() {
         let mut reveal = literals("reveal", &["foldme"]);
         reveal.stage = 0;
@@ -21337,5 +21442,64 @@ mod tests {
             let redactor = compile(vec![first, second]);
             visit(&redactor, &mut String::new(), 5, early, later);
         }
+    }
+
+    #[test]
+    fn whole_span_projection_preserves_raw_coverage_across_rounds() {
+        fn check(redactor: &CompiledRedactor, text: &str) -> bool {
+            let raw = redactor
+                .find_spans(text, true)
+                .unwrap_or_else(|error| panic!("raw spans failed on {text:?}: {error:?}"));
+            let folded = redactor
+                .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+                .unwrap_or_else(|error| panic!("folded spans failed on {text:?}: {error:?}"));
+            let divergent = raw != folded;
+            for span in raw {
+                for position in span.start..span.end {
+                    assert!(
+                        folded
+                            .iter()
+                            .any(|f| f.start <= position && position < f.end),
+                        "raw span {span:?} is uncovered at {position} in {text:?}; \
+                         folded spans: {folded:?}"
+                    );
+                }
+            }
+            divergent
+        }
+
+        fn visit(redactor: &CompiledRedactor, text: &mut String, remaining: usize) -> usize {
+            let mut divergent = usize::from(check(redactor, text));
+            if remaining == 0 {
+                return divergent;
+            }
+            for scalar in ['a', 'b', 'c', '\u{200b}', '\n'] {
+                text.push(scalar);
+                divergent += visit(redactor, text, remaining - 1);
+                text.pop();
+            }
+            divergent
+        }
+
+        let mut consume = literals("consume", &["bb"]);
+        consume.stage = 0;
+        consume.replace = Some(Replace::Drop);
+        let mut plant = literals("plant", &["aa"]);
+        plant.stage = 1;
+        plant.replace = Some(Replace::Literal("bb".to_owned()));
+        let redactor = with_rounds(vec![consume, plant], 3);
+        assert!(visit(&redactor, &mut String::new(), 4) > 0);
+
+        let mut consume = literals("consume", &["cc"]);
+        consume.stage = 0;
+        consume.replace = Some(Replace::Drop);
+        let mut middle = literals("middle", &["bb"]);
+        middle.stage = 1;
+        middle.replace = Some(Replace::Literal("cc".to_owned()));
+        let mut seed = literals("seed", &["aa"]);
+        seed.stage = 2;
+        seed.replace = Some(Replace::Literal("bb".to_owned()));
+        let redactor = with_rounds(vec![consume, middle, seed], 4);
+        assert!(visit(&redactor, &mut String::new(), 4) > 0);
     }
 }

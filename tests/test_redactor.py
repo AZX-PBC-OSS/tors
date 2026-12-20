@@ -7999,6 +7999,44 @@ def test_folded_projection_blocks_fold_only_same_value_narrowing() -> None:
     assert redactor.scrub_folded(out, mode="ascii_printable") == out
 
 
+def test_folded_projection_blocks_fold_created_boundary_narrowing() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.literals(
+                "reveal",
+                ["foldme"],
+                left_boundary="none",
+                right_boundary="none",
+                replace=tors.Replace.drop(),
+                stage=0,
+            ),
+            tors.Rule.context(
+                "short",
+                ["key"],
+                [tors.Seg.run("alpha", min=1, max=1, maximal=True)],
+                sep_chars=":",
+                max_sep_bytes=1,
+                case_insensitive=False,
+                left_boundary="word",
+                right_boundary="none",
+                priority=10,
+                stage=1,
+            ),
+            _context_rule("long", "key", [tors.Seg.run("token", min=1)]),
+        ]
+    )
+    text = "fold\u200bmekey:abcdef"
+    assert redactor.scrub(text) == "fold\u200bmekey:***"
+    out = redactor.scrub_folded(text, mode="ascii_printable")
+    assert out == "***"
+    assert "bcdef" not in out
+    assert redactor.scrub_folded(out, mode="ascii_printable") == out
+    assert redactor.find_spans_folded(text, mode="ascii_printable") == [
+        {"start": 0, "end": 7, "rule": "reveal", "label": "reveal"},
+        {"start": 7, "end": 17, "rule": "short", "label": "short"},
+    ]
+
+
 def test_folded_projection_blocks_fold_only_same_span_capture_override() -> None:
     redactor = tors.CompiledRedactor(
         [
