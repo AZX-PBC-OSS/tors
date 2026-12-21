@@ -252,9 +252,11 @@ while an orphan or excess leading closer fails closed
 re-arms only an opener of kind `(`, `[`, or `{` that just closed an item.
 Known-scheme leading commas mask across all nineteen schemes
 (`Authorization: Bearer , TOPSECRET123` becomes `Authorization: Bearer ***`),
-and an empty initial semicolon no longer fabricates a mask (`Authorization: ;;`,
-`x-api-key: ;;`, and `Authorization: ;, status=200` stay unchanged) while the
-pinned `x-api-key: ;&next=1` still becomes `x-api-key: ***&next=1` and a glued
+and an empty initial semicolon no longer fabricates a mask (`Authorization: ;;`
+and `Authorization: ;, status=200` stay unchanged). `api_key_headers` shares
+the same punctuation, container, and empty-quote grammar: `x-api-key: ;;`
+stays unchanged while its pinned `x-api-key: ;&next=1` still becomes
+`x-api-key: ***&next=1`. A glued
 `; &<field>=<value>` or orphan `; ] <field>` tail fails closed (a spaced
 `; & <field>` stays prose). An immediately empty wrapper quote whose
 close glues credential content masks through the bare grammar (`{"msg":

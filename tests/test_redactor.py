@@ -1723,8 +1723,49 @@ def test_a_strict_auth_allowlist_judges_and_counts_each_list_element(spec: str) 
             "x-api-key: )public-a, secret-b",
             ")public-",
         ),
+        (
+            "log:api_key_headers",
+            "x-api-key: ;public-a, secret-b",
+            ";public-",
+        ),
+        (
+            "log:auth_headers_strict",
+            "Authorization: ;public-a, secret-b",
+            ";public-",
+        ),
+        (
+            "log:auth_headers_strict",
+            "Authorization: CustomScheme ;public-a, secret-b",
+            "CustomScheme ;public-",
+        ),
+        (
+            "log:api_key_headers",
+            "x-api-key: *** ;public-a, secret-b",
+            ";public-",
+        ),
+        (
+            "log:auth_headers_strict",
+            "Authorization: *** ;public-a, secret-b",
+            ";public-",
+        ),
+        (
+            "log:api_key_headers",
+            "x-api-key: ***;public-a, secret-b",
+            "public-",
+        ),
     ],
-    ids=["quoted-value", "quote-led-value", "closer-led-auth-value", "closer-led-api-key"],
+    ids=[
+        "quoted-value",
+        "quote-led-value",
+        "closer-led-auth-value",
+        "closer-led-api-key",
+        "semicolon-led-api-key",
+        "semicolon-led-auth-value",
+        "semicolon-led-scheme-value",
+        "preserved-prefix-semicolon-led-api-key",
+        "preserved-prefix-semicolon-led-auth-value",
+        "preserved-prefix-glued-semicolon-led-api-key",
+    ],
 )
 def test_frame_led_credentials_stay_atomic_under_a_matching_prefix_allowlist(
     spec: str, text: str, allow_prefix: str
@@ -1736,6 +1777,39 @@ def test_frame_led_credentials_stay_atomic_under_a_matching_prefix_allowlist(
     assert redactor.scrub(text) == text
     assert redactor.contains(text) is False
     assert redactor.find_spans(text) == []
+
+
+@pytest.mark.parametrize(
+    ("spec", "text", "allow_prefix", "expected"),
+    [
+        (
+            "log:api_key_headers",
+            "x-api-key: public-a, secret-b",
+            "public-",
+            "x-api-key: public-a, ***",
+        ),
+        (
+            "log:auth_headers_strict",
+            "Authorization: public-a, secret-b",
+            "public-",
+            "Authorization: public-a, ***",
+        ),
+    ],
+    ids=["api-key", "auth-value"],
+)
+def test_non_frame_led_lists_still_split_under_a_matching_prefix_allowlist(
+    spec: str, text: str, allow_prefix: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("credential", spec, allow_prefixes=[allow_prefix])]
+    )
+
+    assert redactor.scrub(text) == expected
+    assert redactor.scrub(expected) == expected
+    secret_start = text.index("secret-b")
+    assert [
+        (span["start"], span["end"]) for span in redactor.find_spans(text)
+    ] == [(secret_start, secret_start + len("secret-b"))]
 
 
 @pytest.mark.parametrize(
@@ -3006,8 +3080,30 @@ def test_empty_quote_builtins_agree_across_compiled_scan_surfaces(
             'x-api-key: ) ""public-a, secret-b',
             ') ""public-',
         ),
+        (
+            "log:api_key_headers",
+            "x-api-key: *** ;public-a, secret-b",
+            ";public-",
+        ),
+        (
+            "log:auth_headers_strict",
+            "Authorization: *** ;public-a, secret-b",
+            ";public-",
+        ),
+        (
+            "log:api_key_headers",
+            "x-api-key: ***;public-a, secret-b",
+            "public-",
+        ),
     ],
-    ids=["unknown-scheme", "preserved-prefix", "closer-and-empty-quote"],
+    ids=[
+        "unknown-scheme",
+        "preserved-prefix",
+        "closer-and-empty-quote",
+        "preserved-prefix-semicolon-led-api-key",
+        "preserved-prefix-semicolon-led-auth-value",
+        "preserved-prefix-glued-semicolon-led-api-key",
+    ],
 )
 def test_empty_frame_led_credentials_stay_atomic_under_prefix_allowlists(
     spec: str, text: str, allow_prefix: str

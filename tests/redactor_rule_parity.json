@@ -4175,6 +4175,54 @@
       ],
       "text": "Authorization: ;;",
       "scrub": "Authorization: ;;"
+    },
+    {
+      "name": "strict-wrapped-quoted-credential-keeps-curl-frame",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "curl -H 'Authorization: \"Zq9Mark9\"' -X GET",
+      "scrub": "curl -H 'Authorization: \"***\"' -X GET"
+    },
+    {
+      "name": "strict-wrapped-empty-quote-stays-intact",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "curl -H 'Authorization: \"\"' -X GET",
+      "scrub": "curl -H 'Authorization: \"\"' -X GET"
+    },
+    {
+      "name": "strict-wrapped-glued-empty-quote-keeps-curl-frame",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "curl -H 'Authorization:\"\"&t=1;' -X GET",
+      "scrub": "curl -H 'Authorization:***' -X GET"
+    },
+    {
+      "name": "strict-wrapped-plain-credential-semicolon-keeps-curl-frame",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "curl -H \"Authorization: \"TOPSECRET123;\" --next",
+      "scrub": "curl -H \"Authorization: ***\" --next"
+    },
+    {
+      "name": "api-key-wrapped-quoted-credential-keeps-curl-frame",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "curl -H 'x-api-key: \"Zq9Mark9\"' -X GET",
+      "scrub": "curl -H 'x-api-key: \"***\"' -X GET"
+    },
+    {
+      "name": "strict-escaped-json-wrapped-credential-keeps-sibling",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"hdr\": \"curl -H \\\"Authorization: \\\"TOPSECRET123;\\\"\", \"next\": \"safe\"}",
+      "scrub": "{\"hdr\": \"curl -H \\\"Authorization: ***\\\"\", \"next\": \"safe\"}"
     }
   ],
   "refusals": [

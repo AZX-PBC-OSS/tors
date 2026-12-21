@@ -320,6 +320,18 @@ fn flood_shapes_keep_bounded_linear_allocation_growth() {
             | RuleSet::AUTH_HEADERS_EXTENDED
             | RuleSet::AUTH_HEADERS_STRICT,
     );
+    assert_linear_allocation_growth(
+        "strict empty-quote ampersand tail flood",
+        |count| "Authorization: ".to_owned() + &"\"\"&".repeat(count) + "Z",
+        |_| "Authorization: ***".to_owned(),
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
+        "strict empty-quote semicolon tail flood",
+        |count| "Authorization: tok".to_owned() + &"; \"\"".repeat(count) + "Z",
+        |_| "Authorization: ***".to_owned(),
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
 }
 
 #[test]

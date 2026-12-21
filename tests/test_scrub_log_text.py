@@ -199,7 +199,7 @@ import traceback
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from scrub_container_helpers import serialize_container
+from scrub_container_helpers import assert_serializer_sibling, serialize_container
 
 import reference
 from reference import reference_scrub_log_text
@@ -317,7 +317,9 @@ def _assert_anchor_fixed_point(
     secrets: collections.abc.Sequence[str] = (),
 ) -> str:
     """Assert exact masking, model-free secret absence, anchor preservation,
-    and 1-round / 2-call fixed-point stability; return the scrubbed output."""
+    two-call idempotency of the public call, and one-round stability of the
+    output via `reference_scrub_log_text_once(expected, rules)`; return the
+    scrubbed output."""
     out = scrub_log_text(text, rules)
     assert out == expected, (text, rules)
     assert scrub_log_text(expected, rules) == expected, (text, rules)
@@ -7242,6 +7244,446 @@ class TestPunctuationLedStrictValues:
             _assert_anchor_fixed_point(
                 text, rules, expected, secrets=("Zq9SecretMarker",)
             )
+
+    def test_unclosed_quote_state_reset_preserves_following_field_geometry(
+        self,
+    ) -> None:
+        text = 'Authorization: tok& ",status=200'
+        expected = "Authorization: ***"
+        _assert_anchor_fixed_point(text, AUTH_STRICT, expected)
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_deep_semicolon_empty_quote_chain_runs_iteratively_without_recursion_error(
+        self,
+    ) -> None:
+        for suffix in ("Z", ""):
+            text = "Authorization: tok" + '; ""' * 300 + suffix
+            expected = "Authorization: ***"
+            assert scrub_log_text(text, AUTH_STRICT) == expected
+            assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+
+    def test_enclosing_wrappers_stay_intact_across_wrapped_empty_pairs_and_glued_tails(
+        self,
+    ) -> None:
+        curl_cases = [
+            (
+                "curl -H 'Authorization:\"\"&t=1;' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization:***' -X GET",
+                ("t=1",),
+            ),
+            (
+                "curl -H 'Authorization: \"Zq9Mark9\"'' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: ***' -X GET",
+                ("Zq9Mark9",),
+            ),
+            (
+                "curl -H 'Authorization: \"Zq9Mark9\"' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: \"***\"' -X GET",
+                ("Zq9Mark9",),
+            ),
+            (
+                'curl -H "Authorization: \'Zq9Mark9\'" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: \'***\'" -X GET',
+                ("Zq9Mark9",),
+            ),
+            (
+                "curl -H 'Authorization: \"\"' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: \"\"' -X GET",
+                (),
+            ),
+            (
+                'curl -H "Authorization: \'\'" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: \'\'" -X GET',
+                (),
+            ),
+            (
+                "curl -H 'x-api-key:\"\"&t=1;' -X GET",
+                API_KEY,
+                "curl -H 'x-api-key:***' -X GET",
+                ("t=1",),
+            ),
+            (
+                "curl -H 'x-api-key: \"Zq9Mark9\"'' -X GET",
+                API_KEY,
+                "curl -H 'x-api-key: ***' -X GET",
+                ("Zq9Mark9",),
+            ),
+            (
+                "curl -H 'x-api-key: \"Zq9Mark9\"' -X GET",
+                API_KEY,
+                "curl -H 'x-api-key: \"***\"' -X GET",
+                ("Zq9Mark9",),
+            ),
+            (
+                'curl -H "x-api-key: \'Zq9Mark9\'" -X GET',
+                API_KEY,
+                'curl -H "x-api-key: \'***\'" -X GET',
+                ("Zq9Mark9",),
+            ),
+            (
+                "curl -H 'x-api-key: \"\"' -X GET",
+                API_KEY,
+                "curl -H 'x-api-key: \"\"' -X GET",
+                (),
+            ),
+            (
+                'curl -H "Authorization: "TOPSECRET123;" --next',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***" --next',
+                ("TOPSECRET123",),
+            ),
+            (
+                "curl -H 'Authorization: 'TOPSECRET123;' --next",
+                AUTH_STRICT,
+                "curl -H 'Authorization: ***' --next",
+                ("TOPSECRET123",),
+            ),
+            (
+                'curl -H "Authorization: Bearer "TOPSECRET123;" --next',
+                AUTH_STRICT,
+                'curl -H "Authorization: Bearer ***" --next',
+                ("TOPSECRET123",),
+            ),
+            (
+                'curl -H "x-api-key: "TOPSECRET123;" --next',
+                API_KEY,
+                'curl -H "x-api-key: ***" --next',
+                ("TOPSECRET123",),
+            ),
+            (
+                "curl -H 'Authorization: CustomScheme \"\"Zq9SecretMarker;' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: ***' -X GET",
+                ("Zq9SecretMarker",),
+            ),
+        ]
+        for text, rules, expected, secrets in curl_cases:
+            out = _assert_anchor_fixed_point(text, rules, expected, secrets=secrets)
+            assert reference_scrub_log_text(text, rules) == expected
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+            if out == text:
+                assert out is text
+
+        json_cases = [
+            (
+                r'{"hdr": "curl -H \"Authorization: CustomScheme \"\"Zq9SecretMarker\"",'
+                r' "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: ***\"", "next": "safe"}',
+                ("Zq9SecretMarker",),
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: CustomScheme \'\'Zq9SecretMarker\"",'
+                r' "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: ***\"", "next": "safe"}',
+                ("Zq9SecretMarker",),
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: \"TOPSECRET123;\"", "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: ***\"", "next": "safe"}',
+                ("TOPSECRET123",),
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: \"\"Zq9SecretMarker\"", "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: ***\"", "next": "safe"}',
+                ("Zq9SecretMarker",),
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: Bearer \"\"Zq9SecretMarker\"", "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: Bearer ***\"", "next": "safe"}',
+                ("Zq9SecretMarker",),
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: Bearer \"TOPSECRET123;\"", "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: Bearer ***\"", "next": "safe"}',
+                ("TOPSECRET123",),
+            ),
+            (
+                r'{"hdr": "curl -H \"x-api-key: \"\"Zq9SecretMarker\"", "next": "safe"}',
+                API_KEY,
+                r'{"hdr": "curl -H \"x-api-key: ***\"", "next": "safe"}',
+                ("Zq9SecretMarker",),
+            ),
+        ]
+        for text, rules, expected, secrets in json_cases:
+            out = _assert_anchor_fixed_point(text, rules, expected, secrets=secrets)
+            parsed = json.loads(out)
+            assert parsed["next"] == "safe"
+            assert reference_scrub_log_text(text, rules) == expected
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+    def test_enclosing_wrappers_clamp_repeated_empty_quote_runs(self) -> None:
+        cases = [
+            (
+                "curl -H 'Authorization:\"\"&\"\"&t=1;' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization:***' -X GET",
+            ),
+            (
+                "curl -H 'Authorization: Bearer \"\"&\"\"&t=1;' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: Bearer ***' -X GET",
+            ),
+            (
+                "curl -H 'x-api-key:\"\"&\"\"&t=1;' -X GET",
+                API_KEY,
+                "curl -H 'x-api-key:***' -X GET",
+            ),
+            (
+                'Authorization: ""&',
+                AUTH_STRICT,
+                'Authorization: ""&',
+            ),
+            (
+                'Authorization: ""&""&',
+                AUTH_STRICT,
+                'Authorization: ""&""&',
+            ),
+            (
+                "curl -H 'Authorization:\"\"&' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization:\"\"&' -X GET",
+            ),
+            (
+                "curl -H 'Authorization:\"\"&\"\"&' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization:\"\"&\"\"&' -X GET",
+            ),
+            (
+                'curl -H "Authorization: ""&" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: ""&" -X GET',
+            ),
+            (
+                'curl -H "Authorization: ""&""&" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: ""&""&" -X GET',
+            ),
+            (
+                'curl -H "Authorization: ""&""Zq9SecretMarker" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***" -X GET',
+            ),
+            (
+                'curl -H "Authorization: Bearer ""&" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: Bearer ""&" -X GET',
+            ),
+            (
+                'curl -H "x-api-key: ""&" -X GET',
+                API_KEY,
+                'curl -H "x-api-key: ""&" -X GET',
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: \"\"&\"", "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: \"\"&\"", "next": "safe"}',
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: CustomScheme \"\"&\"\"Zq9SecretMarker\"",'
+                r' "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: ***\"", "next": "safe"}',
+            ),
+        ]
+        for text, rules, expected in cases:
+            out = _assert_anchor_fixed_point(
+                text, rules, expected, secrets=("t=1", "Zq9SecretMarker")
+            )
+            assert reference_scrub_log_text(text, rules) == expected
+            one_shot = (
+                _STRICT_ONE_SHOT
+                if rules == AUTH_STRICT
+                else CompiledRedactor([Rule.builtin("api_key", "log:api_key_headers")])
+            )
+            assert one_shot.scrub(text) == expected
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+            if text.startswith("{"):
+                assert json.loads(out)["next"] == "safe"
+            if out == text:
+                assert out is text
+
+    def test_repeated_empty_pairs_preserve_clean_fields_and_wrapper_boundaries(self) -> None:
+        for text, rules, expected in [
+            (
+                'Authorization: Bearer tok&""&""&status=200',
+                AUTH_STRICT,
+                "Authorization: Bearer ***&status=200",
+            ),
+            (
+                'Authorization: Bearer tok&""&""& status=200',
+                AUTH_STRICT,
+                "Authorization: Bearer ***& status=200",
+            ),
+            (
+                'Authorization: CustomScheme tok&""&""&status=200',
+                AUTH_STRICT,
+                "Authorization: ***&status=200",
+            ),
+            (
+                'x-api-key: tok&""&""&status=200',
+                API_KEY,
+                "x-api-key: ***&status=200",
+            ),
+            (
+                '(Authorization: ) ""& status=200',
+                AUTH_STRICT,
+                '(Authorization: ) ""& status=200',
+            ),
+            (
+                '(Authorization: ) ""&""&',
+                AUTH_STRICT,
+                '(Authorization: ) ""&""&',
+            ),
+            (
+                '(Authorization: ) ""&""& status=200',
+                AUTH_STRICT,
+                '(Authorization: ***',
+            ),
+        ]:
+            _assert_anchor_fixed_point(text, rules, expected)
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            for header, rules in (
+                ("Authorization: ", AUTH_STRICT),
+                ("Authorization: Bearer ", AUTH_STRICT),
+                ("Authorization: CustomScheme ", AUTH_STRICT),
+                ("x-api-key: ", API_KEY),
+            ):
+                for separator in ("&", "; ", ")"):
+                    payload = f'{header}tok{separator}""{separator}""{separator}Zq9SecretMarker'
+                    text = serialize_container(payload, shape)
+                    out = scrub_log_text(text, rules)
+                    assert "Zq9SecretMarker" not in out, (shape, payload, out)
+                    assert reference_scrub_log_text(text, rules) == out
+                    assert scrub_log_text(out, rules) == out
+                    assert_serializer_sibling(out, shape)
+
+    def test_reclassified_wrapper_quoted_credentials_stay_clamped(self) -> None:
+        for punctuation in ("&", ")", ",", ";"):
+            text = (
+                f'curl -H \'Authorization: "Bearer {punctuation}"Zq9SecretMarker"\' -X GET'
+            )
+            expected = "curl -H 'Authorization: ***' -X GET"
+            _assert_anchor_fixed_point(
+                text, AUTH_STRICT, expected, secrets=("Zq9SecretMarker",)
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+        text = json.dumps(
+            {
+                "hdr": 'curl -H \'Authorization: "Bearer &"Zq9SecretMarker"\' -X GET',
+                "next": "safe",
+            }
+        )
+        expected = json.dumps(
+            {"hdr": "curl -H 'Authorization: ***' -X GET", "next": "safe"}
+        )
+        assert json.loads(text)["next"] == "safe"
+        out = _assert_anchor_fixed_point(
+            text, AUTH_STRICT, expected, secrets=("Zq9SecretMarker",)
+        )
+        assert json.loads(out)["next"] == "safe"
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+        for header, rules in (
+            ("Bearer", AUTH_STRICT),
+            ("CustomScheme", AUTH_STRICT),
+        ):
+            for punctuation in ("&", ")", ",", ";"):
+                payload = (
+                    f'curl -H "Authorization: "{header}{punctuation}'
+                    '"Zq9SecretMarker"" -X GET'
+                )
+                text = json.dumps({"hdr": payload, "next": "safe"})
+                out = scrub_log_text(text, rules)
+                assert "Zq9SecretMarker" not in out, (payload, out)
+                assert json.loads(out)["next"] == "safe", (payload, out)
+                assert "-X GET" in json.loads(out)["hdr"], (payload, out)
+                assert reference_scrub_log_text(text, rules) == out
+                assert reference.reference_scrub_log_text_once(text, rules) == out
+                assert scrub_log_text(out, rules) == out
+
+    def test_unclosed_inner_quotes_stop_at_enclosing_wrappers(self) -> None:
+        for text, rules, expected in [
+            (
+                "curl -H 'Authorization: \"Zq9Mark9' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: \"***' -X GET",
+            ),
+            (
+                'curl -H "Authorization: \'Zq9Mark9" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: \'***" -X GET',
+            ),
+            (
+                "curl -H 'Authorization: Bearer \"Zq9Mark9' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: Bearer ***' -X GET",
+            ),
+            (
+                "curl -H 'x-api-key: \"Zq9Mark9' -X GET",
+                API_KEY,
+                "curl -H 'x-api-key: \"***' -X GET",
+            ),
+            (
+                "curl -H 'Authorization: Bearer \"Zq9Mark9' -X GET",
+                AUTH_EXTENDED,
+                "curl -H 'Authorization: Bearer ***' -X GET",
+            ),
+            (
+                'curl -H "Authorization: "Bearer &\'Zq9Mark9" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: "Bearer ***" -X GET',
+            ),
+            (
+                "curl -H 'Authorization: \"Bearer &Zq9Mark9' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: \"Bearer ***' -X GET",
+            ),
+        ]:
+            _assert_anchor_fixed_point(text, rules, expected, secrets=("Zq9Mark9",))
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+        payload = "curl -H 'Authorization: \"Zq9Mark9' -X GET"
+        text = json.dumps({"hdr": payload, "next": "safe"})
+        expected = json.dumps(
+            {"hdr": "curl -H 'Authorization: \"***' -X GET", "next": "safe"}
+        )
+        out = _assert_anchor_fixed_point(
+            text, AUTH_STRICT, expected, secrets=("Zq9Mark9",)
+        )
+        assert json.loads(out)["next"] == "safe"
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+        for payload, masked in (
+            ("curl -H 'Authorization: \"Zq9Mark9' -X GET", "curl -H 'Authorization: ***' -X GET"),
+            ('curl -H "Authorization: \'Zq9Mark9" -X GET', 'curl -H "Authorization: \'***" -X GET'),
+        ):
+            text = json.dumps({"hdr": payload, "next": "safe"})
+            expected = json.dumps({"hdr": masked, "next": "safe"})
+            for _ in range(3):
+                text = json.dumps(text)
+                expected = json.dumps(expected)
+                out = _assert_anchor_fixed_point(
+                    text, AUTH_STRICT, expected, secrets=("Zq9Mark9",)
+                )
+                assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+            for _ in range(4):
+                out = json.loads(out)
+            assert out["next"] == "safe"
 
 
 class TestBareBearerStrict:

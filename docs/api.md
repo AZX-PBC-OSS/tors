@@ -1874,7 +1874,8 @@ Twenty names, one closed set:
   `Authorization: ""& status=200` are unchanged). A mid-value glued field
   still ends the value only before a clean query field
   (`Authorization: opaque_tok&next=1` becomes `Authorization: ***&next=1`;
-  `x-api-key: k1,&status=200` becomes `x-api-key: ***,&status=200`).
+  under `api_key_headers`, `x-api-key: k1,&status=200` becomes
+  `x-api-key: ***,&status=200`).
 
   Container brackets are matched structurally against the line rather than
   treated as isolated punctuation. A clean matched opener around an empty
@@ -1887,9 +1888,9 @@ Twenty names, one closed set:
   `Proxy-Authorization: ] status=200` become `Proxy-Authorization: ***`,
   `Proxy-Authorization: ] mac=TOPSECRET123 status=200` becomes
   `Proxy-Authorization: *** status=200`, `Authorization: ) mac=TOPSECRET123`
-  becomes `Authorization: ***`, `x-api-key: ] mac=TOPSECRET123` becomes
-  `x-api-key: ***`, and `Authorization: Bearer ] mac=TOPSECRET123` becomes
-  `Authorization: Bearer ***`. The same line context applies to surrounding
+  becomes `Authorization: ***`, and `Authorization: Bearer ] mac=TOPSECRET123` becomes
+  `Authorization: Bearer ***` (the `x-api-key: ] mac=TOPSECRET123` spelling
+  belongs to `api_key_headers` and becomes `x-api-key: ***`). The same line context applies to surrounding
   prose: `[2026-12-18] Proxy-Authorization: ] mac=TOPSECRET123`,
   `error="expected [" Proxy-Authorization: ] mac=TOPSECRET123`,
   `{"note": "["} Authorization: ] mac=TOPSECRET123`,
@@ -1921,36 +1922,42 @@ Twenty names, one closed set:
   `Authorization: Bearer , )`, `Authorization: Bearer , next=1`, and
   `Authorization: Bearer Token , TOPSECRET123` (which becomes
   `Authorization: Bearer ***, TOPSECRET123`) keep their comma boundaries. An empty initial semicolon no longer fabricates a
-  mask: `Authorization: ;;`, `x-api-key: ;;`, `Authorization: ; status=200`,
-  `Authorization: ;, status=200`, and `x-api-key: , "k2"` are unchanged. The
-  immediate query-field guard keeps the pinned `x-api-key: ;&next=1` behavior
-  (`x-api-key: ***&next=1`), while a glued `; &<field>=<value>` or orphan
+  mask: `Authorization: ;;`, `Authorization: ; status=200`, and
+  `Authorization: ;, status=200` are unchanged. `api_key_headers` shares the
+  same punctuation, container, and empty-quote grammar: `x-api-key: ;;` and
+  `x-api-key: , "k2"` stay unchanged, and its immediate query-field guard
+  keeps the pinned `x-api-key: ;&next=1` behavior (`x-api-key: ***&next=1`).
+  A glued `; &<field>=<value>` or orphan
   `; ] <field>` tail fails closed (`Authorization: ; &mac=TOPSECRET123` and
   `Authorization: ; ] mac=TOPSECRET123` become `Authorization: ***`; a spaced
   `; & <field>` stays prose). The
   `;&<k>=<v>` shape remains a syntactic boundary:
   `Authorization: ;&mac=TOPSECRET123` becomes
-  `Authorization: ***&mac=TOPSECRET123`, with the same residual for
-  `x-api-key` and `Bearer`, because the scanner cannot distinguish the glued
+  `Authorization: ***&mac=TOPSECRET123`, with the same residual for the
+  `api_key_headers` (`x-api-key`) and `Bearer` spellings, because the scanner
+  cannot distinguish the glued
   query field from the pinned safe case. An immediately empty wrapper quote
   whose close glues credential content reclassifies into the bare value
   grammar: `{"msg": "Authorization: ""Zq9SecretMarker"}` becomes `{"msg":
   "Authorization: ***"}`, `curl -H "Authorization: ""Zq9SecretMarker"`
   becomes `curl -H "Authorization: ***"`, `curl -H 'Authorization:
-  ''Zq9SecretMarker'` becomes `curl -H 'Authorization: ***'`, `{"msg":
-  "x-api-key: ""Zq9SecretMarker"}` becomes `{"msg": "x-api-key: ***"}`, and
+  ''Zq9SecretMarker'` becomes `curl -H 'Authorization: ***'`, and
   `{"msg": "Authorization: Bearer ""Zq9SecretMarker"}` becomes `{"msg":
-  "Authorization: Bearer ***"}`; an empty wrapper with a clean tail stays
+  "Authorization: Bearer ***"}` (`{"msg": "x-api-key:
+  ""Zq9SecretMarker"}` belongs to `api_key_headers` and becomes `{"msg":
+  "x-api-key: ***"}`); an empty wrapper with a clean tail stays
   unchanged (`{"msg": "Authorization: "}` and `{"msg": "Authorization:
   Bearer "}`). Closer-led empty-quote tails fail closed: `Authorization: ) ""
-  TOPSECRET123`, `x-api-key: ) "" TOPSECRET123`, `Authorization: Bearer ) ""
-  TOPSECRET123`, and their `status=200` and `mac=TOPSECRET123` siblings become
-  `...: ***`, while a matched frame (`(Authorization: ) "" status=200`), an
+  TOPSECRET123`, `Authorization: Bearer ) "" TOPSECRET123`, and their
+  `status=200` and `mac=TOPSECRET123` siblings become `...: ***` (the
+  `x-api-key: ) "" ...` spellings belong to `api_key_headers` and mask the
+  same way), while a matched frame (`(Authorization: ) "" status=200`), an
   EOF frame (`Authorization: ) ""`), and preserved empty-Bearer prose
   (`Authorization: Bearer "" db prose`) stay unchanged. A preserved `***`
   prefix still walks the empty-quote tail (`Authorization: *** ""
-  TOPSECRET123` becomes `Authorization: *** ***` and `x-api-key: *** ""
-  TOPSECRET123` becomes `x-api-key: *** ***`), an unknown-scheme value masks
+  TOPSECRET123` becomes `Authorization: *** ***`; the `x-api-key: *** ""
+  TOPSECRET123` spelling belongs to `api_key_headers` and becomes
+  `x-api-key: *** ***`), an unknown-scheme value masks
   in one round (`Authorization: CustomScheme "" TOPSECRET123` becomes
   `Authorization: ***`), and a bare quoted empty value stays unchanged
   (`Authorization: "" TOPSECRET123`). These new punctuation, container, and
@@ -2305,8 +2312,9 @@ round count on non-memo paths (O(N log N) where the per-lane anchor-handoff
 memo populates its `BTreeMap`s): a clean input keeps the one-round zero-copy
 path, while a firing input can cost several complete chains. The punctuation,
 container-bracket, and empty-quote strict grammar work is linear in the input,
-and its line-scoped lazy persistent-snapshot container index is built only when
-an initial leading closer needs it and is bounded by the queried line length; the pre-existing cold
+and its line-scoped lazy persistent-snapshot container index is built lazily
+when an initial frame-punctuation run encounters a bracket closer and is
+bounded by the queried line length; the pre-existing cold
 multi-anchor handoff bound remains O(N log N).
 
 ```python

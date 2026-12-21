@@ -783,7 +783,7 @@
 //! allocate nothing for the memo. The strict lanes' punctuation, container,
 //! and empty-quote grammar work is linear in the input with a line-scoped lazy
 //! persistent-snapshot container index bounded by the queried line length, and does not
-//! lower the cold multi-anchor bound. The escaped DETAIL pass upholds its linear contract by
+//! change the cold multi-anchor bound. The escaped DETAIL pass upholds its linear contract by
 //! memoizing its per-line scan state across the needle run; that pass's doc
 //! carries the war story of why the naive per-needle recomputation was not.
 
@@ -5894,7 +5894,7 @@ struct BracketCursor {
 /// the stack top immediately before byte `i` of the active line, with one
 /// trailing slot at the line end (`tops.len() == line_len + 1`); `nodes` is
 /// append-only with `nodes[0]` the empty sentinel. Construction happens once
-/// per queried line and only when an initial leading bracket closer needs it,
+/// per queried line and only when an initial frame-punctuation run encounters a bracket closer,
 /// so ordinary paths allocate nothing and a short line in a multi-megabyte log
 /// allocates only for that line. Buffers are reused across line rebuilds, and
 /// a line at or above `u32::MAX` bytes falls back to an allocation-free bounded
@@ -6470,6 +6470,13 @@ struct HeaderValueSite {
     frame: AuthValueFrame,
     query_field: bool,
     reclassified_wrapper: Option<QuoteFrame>,
+    enclosing_wrapper: Option<QuoteFrame>,
+}
+
+impl HeaderValueSite {
+    fn clamp_wrapper(&self) -> Option<QuoteFrame> {
+        self.reclassified_wrapper.or(self.enclosing_wrapper)
+    }
 }
 
 /// Shared read-only scan state threaded through the strict value walkers and
@@ -6481,6 +6488,7 @@ struct StrictScanContext {
     frame_start: usize,
     role: StrictValueRole,
     reclassified_wrapper: Option<QuoteFrame>,
+    enclosing_wrapper: Option<QuoteFrame>,
 }
 
 impl StrictScanContext {
@@ -6496,6 +6504,7 @@ impl StrictScanContext {
             frame_start,
             role,
             reclassified_wrapper: None,
+            enclosing_wrapper: None,
         }
     }
 
@@ -6506,6 +6515,12 @@ impl StrictScanContext {
             0,
             StrictValueRole::AfterResolvedPrefix,
         )
+    }
+
+    /// The wrapper quote that bounds scans of this value, whether it came from
+    /// a reclassified empty-wrapper closer or an enclosing serializer quote.
+    fn clamp_wrapper(&self) -> Option<QuoteFrame> {
+        self.reclassified_wrapper.or(self.enclosing_wrapper)
     }
 }
 
@@ -6524,9 +6539,11 @@ struct UnquotedOAuthSpanMemo {
 /// context) restricted to stateless unquoted OAuth spans, an exact
 /// last-candidate cache keyed by anchor
 /// context, a cold-path exact-position verdict map for multi-anchor chains,
-/// and a nested legacy empty-header-chain map. The `BTreeMap`s allocate only
-/// for multi-hop chains and nested legacy chains, so ordinary single-anchor
-/// inputs allocate nothing.
+/// and a nested legacy empty-header-chain map. It also carries
+/// `LineBracketTracker`'s line-scoped retained heap buffers, allocated lazily
+/// when an initial frame-punctuation run encounters a bracket closer. The
+/// `BTreeMap`s allocate only for multi-hop chains and nested legacy chains,
+/// so ordinary single-anchor inputs allocate nothing for the memo.
 #[derive(Default)]
 pub(crate) struct AnchorScanMemo {
     quote_closer: QuoteCloserMemo,
@@ -7046,6 +7063,9 @@ fn known_scheme_credential(
         ..
     } = site;
     let bytes = text.as_bytes();
+    let anchors = match bare_mode {
+        KnownSchemeBareMode::SingleToken(anchors) | KnownSchemeBareMode::Strict(anchors) => anchors,
+    };
     let start = skip_hspace(bytes, scheme_end);
     if start >= bytes.len()
         || matches!(bytes[start], b'\r' | b'\n')
@@ -7112,6 +7132,7 @@ fn known_scheme_credential(
                         query_field,
                         anchors,
                         memo,
+                        site.clamp_wrapper(),
                     ),
                 },
             }
@@ -7136,6 +7157,7 @@ fn known_scheme_credential(
                     && !is_clean_wrapper_empty_closer_tail(
                         text,
                         start + auth_frame_closer_len(frame),
+                        frame_start,
                         frame,
                         delimiter_query_field,
                         anchors,
@@ -7161,28 +7183,34 @@ fn known_scheme_credential(
                         ) {
                             return Some(span);
                         }
-                        let (marker_end, escaped) =
-                            match immediate_empty_quote_pair_at(bytes, start) {
-                                Some((_, _, closer_end))
-                                    if matches!(frame, AuthValueFrame::EscapedQuoted(_)) =>
-                                {
-                                    (closer_end, true)
-                                }
-                                Some(_) => {
-                                    return strict_known_scheme_bare_value(
-                                        text,
-                                        start,
-                                        frame_start,
-                                        delimiter_query_field,
-                                        anchors,
-                                        memo,
-                                    );
-                                }
-                                None => (
-                                    start + auth_frame_closer_len(frame),
-                                    matches!(frame, AuthValueFrame::EscapedQuoted(_)),
-                                ),
-                            };
+                        let pair = immediate_empty_quote_pair_at(bytes, start);
+                        if let Some((_, _, closer_end)) = pair
+                            && matches!(frame, AuthValueFrame::WrapperQuoted(_))
+                        {
+                            let (span_start, end) = strict_known_scheme_bare_value(
+                                text,
+                                start,
+                                frame_start,
+                                delimiter_query_field,
+                                anchors,
+                                memo,
+                                site.clamp_wrapper(),
+                            )?;
+                            let end = clamp_wrapper_quote_end(
+                                text,
+                                closer_end,
+                                end,
+                                wrapper,
+                                delimiter_query_field,
+                                anchors,
+                                memo,
+                            );
+                            return checked_auth_span(text, (span_start, end));
+                        }
+                        let marker_end = pair.map_or(
+                            start + auth_frame_closer_len(frame),
+                            |(_, _, closer_end)| closer_end,
+                        );
                         let mut end = strict_known_scheme_bare_fail_closed_end(
                             text,
                             marker_end,
@@ -7190,17 +7218,15 @@ fn known_scheme_credential(
                             anchors,
                             memo,
                         );
-                        if escaped && let Some(quote) = auth_frame_quote(frame) {
-                            end = clamp_reclassified_escaped_wrapper_end(
-                                text,
-                                marker_end,
-                                end,
-                                quote,
-                                delimiter_query_field,
-                                anchors,
-                                memo,
-                            );
-                        }
+                        end = clamp_wrapper_quote_end(
+                            text,
+                            marker_end,
+                            end,
+                            wrapper,
+                            delimiter_query_field,
+                            anchors,
+                            memo,
+                        );
                         return checked_auth_span(text, (start, end));
                     }
                     return strict_known_scheme_bare_value(
@@ -7210,6 +7236,7 @@ fn known_scheme_credential(
                         delimiter_query_field,
                         anchors,
                         memo,
+                        site.clamp_wrapper(),
                     );
                 }
                 if let Some(span) =
@@ -7232,7 +7259,7 @@ fn known_scheme_credential(
                 },
             };
             let frame_end =
-                clamp_enclosing_escaped_wrapper_end(text, start, frame_start, frame, frame_end);
+                clamp_enclosing_wrapper_end(text, site, start, frame_end, anchors, memo);
             if start >= frame_end {
                 return None;
             }
@@ -7259,9 +7286,7 @@ fn single_token_known_scheme_bare_value(
         text,
         start,
         start,
-        frame_start,
-        query_field,
-        anchors,
+        StrictScanContext::new(query_field, anchors, frame_start, StrictValueRole::Initial),
         memo,
     ) {
         return resolved;
@@ -7358,20 +7383,25 @@ fn known_scheme_quoted_frame_credential(
     text: &str,
     start: usize,
     cur: usize,
-    frame_start: usize,
-    query_field: bool,
-    anchors: PreservedAnchors,
+    scan: StrictScanContext,
     memo: &mut AnchorScanMemo,
 ) -> Option<Option<(usize, usize)>> {
     let (frame, open_len) = auth_param_quote_frame(text.as_bytes(), cur)?;
     let site = HeaderValueSite {
         value_start: cur + open_len,
-        frame_start,
+        frame_start: scan.frame_start,
         frame,
-        query_field,
+        query_field: scan.query_field,
         reclassified_wrapper: None,
+        enclosing_wrapper: scan.clamp_wrapper(),
     };
-    Some(strict_known_scheme_quoted(text, start, site, anchors, memo))
+    Some(strict_known_scheme_quoted(
+        text,
+        start,
+        site,
+        scan.anchors,
+        memo,
+    ))
 }
 
 /// The bare non-parameter credential after a known scheme, resolved at the
@@ -7398,6 +7428,7 @@ fn strict_known_scheme_bare_value(
     query_field: bool,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
+    wrapper: Option<QuoteFrame>,
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let initial_cur = skip_python_non_eol_space(text, start);
@@ -7495,9 +7526,14 @@ fn strict_known_scheme_bare_value(
         text,
         start,
         cur,
-        frame_start,
-        query_field,
-        anchors,
+        StrictScanContext {
+            query_field,
+            anchors,
+            frame_start,
+            role: StrictValueRole::Initial,
+            reclassified_wrapper: None,
+            enclosing_wrapper: wrapper,
+        },
         memo,
     ) {
         return resolved;
@@ -7529,7 +7565,8 @@ fn strict_known_scheme_bare_value(
             );
             let outer_end = match outcome {
                 AuthQuoteCloser::Closed(pos)
-                    if is_json_outer_quote_closer(text, pos + 1, &mut memo.quote_closer) =>
+                    if is_json_outer_quote_closer(text, pos + 1, &mut memo.quote_closer)
+                        || is_json_outer_quote_closer(text, pos + 2, &mut memo.quote_closer) =>
                 {
                     Some(pos)
                 }
@@ -7568,6 +7605,7 @@ fn strict_known_scheme_bare_value(
                 frame,
                 query_field,
                 reclassified_wrapper: None,
+                enclosing_wrapper: wrapper,
             };
             return strict_known_scheme_quoted(text, start, site, anchors, memo);
         }
@@ -7670,6 +7708,7 @@ fn strict_known_scheme_bare_value(
                         frame,
                         query_field,
                         reclassified_wrapper: None,
+                        enclosing_wrapper: wrapper,
                     };
                     return strict_known_scheme_quoted(text, start, site, anchors, memo);
                 }
@@ -7762,16 +7801,14 @@ fn auth_fail_closed_end(
     memo: &mut AnchorScanMemo,
 ) -> usize {
     let bytes = text.as_bytes();
-    let scan = StrictScanContext::plain(query_field, anchors);
-    let mut end = strict_value_end_scan(
+    let mut tail = StrictValueTailScan {
         text,
-        scan_from,
-        StrictCommaMode::RecordTail,
-        None,
-        None,
-        scan,
-        memo,
-    );
+        comma_mode: StrictCommaMode::RecordTail,
+        initial_frame_start: None,
+        scan: StrictScanContext::plain(query_field, anchors),
+        clean_tail_until: 0,
+    };
+    let mut end = tail.run(scan_from, None, memo);
     while let Some(&byte) = bytes.get(end) {
         if byte == b'&' {
             if query_field
@@ -7780,45 +7817,21 @@ fn auth_fail_closed_end(
             {
                 break;
             }
-            end = strict_value_end_scan(
-                text,
-                end + 1,
-                StrictCommaMode::RecordTail,
-                None,
-                None,
-                scan,
-                memo,
-            );
+            end = tail.run(end + 1, None, memo);
             continue;
         }
         if matches!(byte, b'"' | b'\'') {
             if is_strict_outer_quote_closer(text, end + 1, query_field, memo, anchors) {
                 break;
             }
-            end = strict_value_end_scan(
-                text,
-                end + 1,
-                StrictCommaMode::RecordTail,
-                None,
-                None,
-                scan,
-                memo,
-            );
+            end = tail.run(end + 1, None, memo);
             continue;
         }
         if matches!(byte, b')' | b']' | b'}' | b'>')
             && let Some(content) =
                 strict_frame_run_glued_content_start(text, end, query_field, anchors, memo)
         {
-            end = strict_value_end_scan(
-                text,
-                content,
-                StrictCommaMode::RecordTail,
-                None,
-                None,
-                scan,
-                memo,
-            );
+            end = tail.run(content, None, memo);
             continue;
         }
         break;
@@ -7837,80 +7850,81 @@ fn strict_known_scheme_bare_fail_closed_end(
     auth_fail_closed_end(text, scan_from, query_field, anchors, memo)
 }
 
-/// End of the clean tail after a resolved token when the tail is ordinary
-/// prose or a content-free structural run. A structural opener must be
-/// validated by the shared outer-frame classifier rather than accepted as an
-/// empty frame; the returned endpoint lets a caller watermark the whole
-/// scanned suffix.
-fn clean_auth_structural_tail_end(
+/// Where a record or whitespace tail landing ends: at a clean endpoint, or on
+/// structural punctuation that must be rescanned as a plain frame run.
+#[derive(Clone, Copy)]
+enum TailLanding {
+    Clean(usize),
+    ContinuePlain(usize),
+    Reject,
+}
+
+/// Whether `bytes[next]` opens a structural run that must be rescanned by the
+/// plain frame walk rather than accepted as an ordinary prose tail.
+fn is_structural_run_start(bytes: &[u8], next: usize) -> bool {
+    matches!(
+        bytes.get(next),
+        Some(b',' | b';' | b':' | b'&' | b')' | b']' | b'}' | b'>' | b'"' | b'\'' | b'\\')
+    )
+}
+
+/// Rescan a structural tail as a plain frame run and return its clean
+/// endpoint, or `None` when the run carries credential content.
+fn clean_structural_tail_from(
     text: &str,
-    start: usize,
-    next: usize,
+    from: usize,
     query_field: bool,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> Option<usize> {
-    if matches!(
-        text.as_bytes().get(next),
-        Some(b',' | b';' | b':' | b'&' | b')' | b']' | b'}' | b'>' | b'"' | b'\'' | b'\\')
+    match frame_run_scan(
+        text,
+        from,
+        true,
+        StrictScanContext::plain(query_field, anchors),
+        memo,
+        None,
     ) {
-        return match frame_run_scan(
-            text,
-            start,
-            true,
-            StrictScanContext::plain(query_field, anchors),
-            memo,
-            None,
-        ) {
-            FrameRunStop::Content(_) => None,
-            FrameRunStop::Clean(end) => Some(end.max(next)),
-        };
+        FrameRunStop::Clean(end) => Some(end),
+        FrameRunStop::Content(_) => None,
     }
-    Some(next)
 }
 
-/// Whether `,`/`;` at `i` is a clean record tail. Ordinary following prose
-/// remains outside a single-token credential, but a structural run must be
-/// content-free: `token, )` is clean while `token, )secret` is not.
-fn clean_auth_record_tail_end(
+/// Non-recursive leaf classifier for the tail after a `,`/`;` separator: a
+/// clean ordinary-prose landing, structural punctuation to rescan as a plain
+/// frame run, or not a record tail at all.
+fn record_tail_landing(
     text: &str,
     i: usize,
     query_field: bool,
-    anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
-) -> Option<usize> {
+) -> TailLanding {
     if !is_strict_record_tail(text, i + 1) {
-        return None;
+        return TailLanding::Reject;
     }
+    let bytes = text.as_bytes();
     let next = skip_python_non_eol_space(text, i + 1);
-    if auth_param_quote_frame(text.as_bytes(), next).is_some()
+    if auth_param_quote_frame(bytes, next).is_some()
         && is_strict_json_sibling_prefix(text, next, query_field, false, &mut memo.quote_closer)
     {
-        return Some(next);
+        return TailLanding::Clean(next);
     }
-    clean_auth_structural_tail_end(text, i, next, query_field, anchors, memo)
+    if is_structural_run_start(bytes, next) {
+        TailLanding::ContinuePlain(i)
+    } else {
+        TailLanding::Clean(next)
+    }
 }
 
-fn is_clean_auth_record_tail(
-    text: &str,
-    i: usize,
-    query_field: bool,
-    anchors: PreservedAnchors,
-    memo: &mut AnchorScanMemo,
-) -> bool {
-    clean_auth_record_tail_end(text, i, query_field, anchors, memo).is_some()
-}
-
-/// End of the clean whitespace tail after a resolved token. Complete closed
-/// quotes join the walk iteratively; an unclosed quote or an empty quote with
-/// glued content is not a clean tail.
-fn clean_auth_whitespace_tail_end(
+/// Non-recursive leaf classifier for the whitespace tail after a resolved
+/// token: complete closed quotes join the walk iteratively, while an unclosed
+/// quote or an empty quote with glued content stops on structural punctuation.
+fn whitespace_tail_landing(
     text: &str,
     mut i: usize,
     query_field: bool,
-    anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
-) -> Option<usize> {
+) -> TailLanding {
     loop {
         let next = skip_python_non_eol_space(text, i);
         if let Some((frame, open_len)) = auth_param_quote_frame(text.as_bytes(), next)
@@ -7936,7 +7950,59 @@ fn clean_auth_whitespace_tail_end(
                 continue;
             }
         }
-        return clean_auth_structural_tail_end(text, i, next, query_field, anchors, memo);
+        return if is_structural_run_start(text.as_bytes(), next) {
+            TailLanding::ContinuePlain(i)
+        } else {
+            TailLanding::Clean(next)
+        };
+    }
+}
+
+/// Whether `,`/`;` at `i` is a clean record tail. Ordinary following prose
+/// remains outside a single-token credential, but a structural run must be
+/// content-free: `token, )` is clean while `token, )secret` is not.
+fn clean_auth_record_tail_end(
+    text: &str,
+    i: usize,
+    query_field: bool,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> Option<usize> {
+    match record_tail_landing(text, i, query_field, memo) {
+        TailLanding::Clean(end) => Some(end),
+        TailLanding::ContinuePlain(from) => {
+            clean_structural_tail_from(text, from, query_field, anchors, memo)
+        }
+        TailLanding::Reject => None,
+    }
+}
+
+fn is_clean_auth_record_tail(
+    text: &str,
+    i: usize,
+    query_field: bool,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> bool {
+    clean_auth_record_tail_end(text, i, query_field, anchors, memo).is_some()
+}
+
+/// End of the clean whitespace tail after a resolved token. Complete closed
+/// quotes join the walk iteratively; an unclosed quote or an empty quote with
+/// glued content is not a clean tail.
+fn clean_auth_whitespace_tail_end(
+    text: &str,
+    i: usize,
+    query_field: bool,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> Option<usize> {
+    match whitespace_tail_landing(text, i, query_field, memo) {
+        TailLanding::Clean(end) => Some(end),
+        TailLanding::ContinuePlain(from) => {
+            clean_structural_tail_from(text, from, query_field, anchors, memo)
+        }
+        TailLanding::Reject => None,
     }
 }
 
@@ -8088,30 +8154,20 @@ fn strict_known_scheme_quoted(
         }
     };
     let stop_at_query_amp = closed_end.is_some() && query_field;
-    let value_scan = StrictScanContext::plain(query_field, anchors);
-    let mut end = strict_value_end_scan(
+    let mut tail = StrictValueTailScan {
         text,
-        scan_from,
-        StrictCommaMode::RecordTail,
-        None,
-        None,
-        value_scan,
-        memo,
-    );
+        comma_mode: StrictCommaMode::RecordTail,
+        initial_frame_start: None,
+        scan: StrictScanContext::plain(query_field, anchors),
+        clean_tail_until: 0,
+    };
+    let mut end = tail.run(scan_from, None, memo);
     while let Some(&byte) = bytes.get(end) {
         if byte == b'&' {
             if stop_at_query_amp || is_anchor_at(text, end + 1, anchors, stop_at_query_amp, memo) {
                 break;
             }
-            end = strict_value_end_scan(
-                text,
-                end + 1,
-                StrictCommaMode::RecordTail,
-                None,
-                None,
-                value_scan,
-                memo,
-            );
+            end = tail.run(end + 1, None, memo);
             continue;
         }
         if matches!(byte, b'"' | b'\'') {
@@ -8121,34 +8177,19 @@ fn strict_known_scheme_quoted(
             {
                 break;
             }
-            end = strict_value_end_scan(
-                text,
-                end + 1,
-                StrictCommaMode::RecordTail,
-                None,
-                None,
-                value_scan,
-                memo,
-            );
+            end = tail.run(end + 1, None, memo);
             continue;
         }
         if matches!(byte, b')' | b']' | b'}' | b'>')
             && let Some(content) =
                 strict_frame_run_glued_content_start(text, end, stop_at_query_amp, anchors, memo)
         {
-            end = strict_value_end_scan(
-                text,
-                content,
-                StrictCommaMode::RecordTail,
-                None,
-                None,
-                value_scan,
-                memo,
-            );
+            end = tail.run(content, None, memo);
             continue;
         }
         break;
     }
+    let end = clamp_enclosing_wrapper_end(text, site, scan_from, end, anchors, memo);
     checked_auth_span(text, (start, end))
 }
 
@@ -8517,6 +8558,158 @@ fn frame_run_scan(
     frame_run_scan_with_state(text, i, cross_whitespace, scan, memo, context, &mut state)
 }
 
+enum FrameQuoteStep {
+    Stop(FrameRunStop),
+    SkipImmediatePair {
+        closer_end: usize,
+        next: usize,
+    },
+    SwitchInitialFromPair {
+        pair_quote: usize,
+        closer_end: usize,
+    },
+    ResetPlain(usize),
+}
+
+/// Classify one quote frame encounter during a frame-run walk without
+/// recursing into the frame-run scanner.
+fn frame_run_quote_step(
+    text: &str,
+    i: usize,
+    frame: AuthValueFrame,
+    initial_mode: bool,
+    query_field: bool,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> FrameQuoteStep {
+    let open_len = match frame {
+        AuthValueFrame::EscapedQuoted(_) => 2,
+        AuthValueFrame::DoubleEscapedQuoted(_) => 3,
+        AuthValueFrame::Quoted(_)
+        | AuthValueFrame::WrapperQuoted(_)
+        | AuthValueFrame::Bare { .. } => 1,
+    };
+    let value = i + open_len;
+    if let Some((pair_frame, pair_len, closer_end)) =
+        immediate_empty_quote_pair_at(text.as_bytes(), i)
+    {
+        if initial_mode {
+            if is_frame_json_outer_quote_closer(
+                text,
+                closer_end,
+                pair_frame,
+                &mut memo.quote_closer,
+            ) {
+                return FrameQuoteStep::Stop(FrameRunStop::Clean(closer_end));
+            }
+            return FrameQuoteStep::SkipImmediatePair {
+                closer_end,
+                next: i + pair_len,
+            };
+        }
+        return match classify_empty_quote_tail_step(
+            text,
+            closer_end,
+            pair_frame,
+            query_field,
+            anchors,
+            memo,
+        ) {
+            EmptyQuoteTailStep::Clean(end) => FrameQuoteStep::Stop(FrameRunStop::Clean(end)),
+            EmptyQuoteTailStep::Content(pos) => FrameQuoteStep::Stop(FrameRunStop::Content(pos)),
+            EmptyQuoteTailStep::ContinueInitial(closer_end) => {
+                FrameQuoteStep::SwitchInitialFromPair {
+                    pair_quote: i,
+                    closer_end,
+                }
+            }
+            EmptyQuoteTailStep::ContinuePlain(from) => FrameQuoteStep::ResetPlain(from),
+        };
+    }
+    match classify_non_immediate_quote_step(text, value, frame, query_field, anchors, memo) {
+        NonImmediateQuoteStep::Clean => FrameQuoteStep::Stop(FrameRunStop::Clean(i)),
+        NonImmediateQuoteStep::Dirty => FrameQuoteStep::Stop(FrameRunStop::Content(i)),
+        NonImmediateQuoteStep::ContinuePlain(from) => FrameQuoteStep::ResetPlain(from),
+    }
+}
+
+/// Mutable per-call frame-run state, shared so both the plain-quote and
+/// escaped-quote arms apply a classified step through one implementation.
+struct FrameRunLoopState {
+    initial: Option<StrictFrameContext>,
+    frame_start: usize,
+    after_comma: bool,
+    separated: bool,
+    ows_after_last: bool,
+    switched_from_plain: bool,
+    last_empty_quote: Option<(usize, usize)>,
+}
+
+impl FrameRunLoopState {
+    /// Apply one classified quote step: `Some(stop)` ends the scan, `None`
+    /// leaves the loop to continue from the updated cursor.
+    fn apply_quote_step(
+        &mut self,
+        step: FrameQuoteStep,
+        i: &mut usize,
+        state: &mut FrameRunScanState,
+    ) -> Option<FrameRunStop> {
+        match step {
+            FrameQuoteStep::Stop(stop) => Some(stop),
+            FrameQuoteStep::SkipImmediatePair { closer_end, next } => {
+                if self.switched_from_plain {
+                    self.last_empty_quote = Some((*i, closer_end));
+                }
+                *i = next;
+                self.ows_after_last = false;
+                None
+            }
+            FrameQuoteStep::SwitchInitialFromPair {
+                pair_quote,
+                closer_end,
+            } => {
+                self.initial = Some(StrictFrameContext::initial(
+                    self.frame_start,
+                    StrictCommaMode::RecordTail,
+                ));
+                *state = FrameRunScanState::default();
+                self.after_comma = false;
+                self.separated = false;
+                self.ows_after_last = false;
+                self.switched_from_plain = true;
+                self.last_empty_quote = Some((pair_quote, closer_end));
+                *i = closer_end;
+                None
+            }
+            FrameQuoteStep::ResetPlain(from) => {
+                // Equivalent to a fresh plain frame-run scan from `from`.
+                self.initial = None;
+                self.frame_start = from;
+                *state = FrameRunScanState::default();
+                self.after_comma = false;
+                self.separated = false;
+                self.ows_after_last = false;
+                self.switched_from_plain = false;
+                self.last_empty_quote = None;
+                *i = from;
+                None
+            }
+        }
+    }
+
+    /// Position to report when an Initial-role scan that entered from a plain
+    /// region stops at credential content: keep the final empty quote pair as
+    /// the resume point so the caller advances over it once, preserving
+    /// resolved-prefix `&<field>` geometry in O(N).
+    fn content_pos(&self, i: usize) -> usize {
+        if self.switched_from_plain {
+            self.last_empty_quote.map_or(i, |(quote, _)| quote)
+        } else {
+            i
+        }
+    }
+}
+
 fn frame_run_scan_with_state(
     text: &str,
     mut i: usize,
@@ -8530,10 +8723,15 @@ fn frame_run_scan_with_state(
     let anchors = scan.anchors;
     let bytes = text.as_bytes();
     let initial = context.filter(|ctx| ctx.role == StrictValueRole::Initial);
-    let frame_start = initial.map_or(i, |ctx| ctx.frame_start);
-    let mut after_comma = false;
-    let mut separated = false;
-    let mut ows_after_last = false;
+    let mut loop_state = FrameRunLoopState {
+        initial,
+        frame_start: initial.map_or(i, |ctx| ctx.frame_start),
+        after_comma: false,
+        separated: false,
+        ows_after_last: false,
+        switched_from_plain: false,
+        last_empty_quote: None,
+    };
     loop {
         let &b = match bytes.get(i) {
             Some(b) => b,
@@ -8551,9 +8749,9 @@ fn frame_run_scan_with_state(
                     return FrameRunStop::Clean(i);
                 }
                 i = skip_python_non_eol_space(text, i + c.len_utf8());
-                separated = true;
-                if initial.is_some() {
-                    ows_after_last = true;
+                loop_state.separated = true;
+                if loop_state.initial.is_some() {
+                    loop_state.ows_after_last = true;
                 }
                 continue;
             }
@@ -8564,9 +8762,9 @@ fn frame_run_scan_with_state(
                 if is_anchor_at(text, i + c.len_utf8(), anchors, query_field, memo) {
                     return FrameRunStop::Clean(i);
                 }
-                if let Some(ctx) = initial {
+                if let Some(ctx) = loop_state.initial {
                     if is_strict_field_or_delegable_anchor_at(text, i, anchors, query_field, memo) {
-                        if ows_after_last
+                        if loop_state.ows_after_last
                             && state.all_closers_matched
                             && state.amp_count <= 1
                             && !(ctx.comma_blocks_eq
@@ -8575,11 +8773,11 @@ fn frame_run_scan_with_state(
                         {
                             return FrameRunStop::Clean(i);
                         }
-                        return FrameRunStop::Content(i);
+                        return FrameRunStop::Content(loop_state.content_pos(i));
                     }
                     return FrameRunStop::Content(i);
                 }
-                if separated
+                if loop_state.separated
                     && is_strict_field_or_delegable_anchor_at(text, i, anchors, query_field, memo)
                 {
                     return FrameRunStop::Clean(i);
@@ -8593,9 +8791,9 @@ fn frame_run_scan_with_state(
                 return FrameRunStop::Clean(i);
             }
             i = skip_python_non_eol_space(text, i + 1);
-            separated = true;
-            if initial.is_some() {
-                ows_after_last = true;
+            loop_state.separated = true;
+            if loop_state.initial.is_some() {
+                loop_state.ows_after_last = true;
             }
             continue;
         }
@@ -8603,19 +8801,19 @@ fn frame_run_scan_with_state(
             if b == b'&' && query_field {
                 return FrameRunStop::Clean(i);
             }
-            if let Some(ctx) = initial {
+            if let Some(ctx) = loop_state.initial {
                 match b {
                     b'&' => {
                         state.amp_count += 1;
-                        ows_after_last = false;
+                        loop_state.ows_after_last = false;
                     }
                     b',' => {
-                        after_comma = true;
+                        loop_state.after_comma = true;
                         state.saw_comma = true;
-                        ows_after_last = false;
+                        loop_state.ows_after_last = false;
                     }
                     b';' | b':' => {
-                        ows_after_last = false;
+                        loop_state.ows_after_last = false;
                     }
                     b')' | b']' | b'}' | b'>' => {
                         let mut cursor = match state.bracket_cursor {
@@ -8631,16 +8829,16 @@ fn frame_run_scan_with_state(
                         } else {
                             state.all_closers_matched = false;
                         }
-                        ows_after_last = false;
+                        loop_state.ows_after_last = false;
                     }
                     _ => {}
                 }
             } else {
                 if b == b',' {
-                    after_comma = true;
+                    loop_state.after_comma = true;
                 }
                 if b == b'&' {
-                    separated = true;
+                    loop_state.separated = true;
                 }
             }
             i += 1;
@@ -8653,7 +8851,7 @@ fn frame_run_scan_with_state(
                     _ => AuthValueFrame::Quoted(b'\''),
                 };
                 let value = i + 1;
-                if after_comma
+                if loop_state.after_comma
                     && is_complete_following_quoted_key(
                         text,
                         value,
@@ -8663,39 +8861,26 @@ fn frame_run_scan_with_state(
                 {
                     return FrameRunStop::Clean(i);
                 }
-                if initial.is_some()
-                    && let Some((frame, pair_len, closer_end)) =
-                        immediate_empty_quote_pair_at(bytes, i)
-                    && !is_frame_json_outer_quote_closer(
-                        text,
-                        closer_end,
-                        frame,
-                        &mut memo.quote_closer,
-                    )
-                {
-                    i += pair_len;
-                    ows_after_last = false;
-                    continue;
-                }
-                if is_strict_known_scheme_quote_empty(
+                let step = frame_run_quote_step(
                     text,
-                    value,
+                    i,
                     frame,
-                    frame_start,
+                    loop_state.initial.is_some(),
                     query_field,
                     anchors,
                     memo,
-                ) {
-                    return FrameRunStop::Clean(i);
+                );
+                if let Some(stop) = loop_state.apply_quote_step(step, &mut i, state) {
+                    return stop;
                 }
-                return FrameRunStop::Content(i);
+                continue;
             }
             i += 1;
             continue;
         }
         if b == b'\\' {
             if cross_whitespace
-                && initial.is_some()
+                && loop_state.initial.is_some()
                 && let Some((frame, pair_len, closer_end)) = immediate_empty_quote_pair_at(bytes, i)
                 && !is_frame_json_outer_quote_closer(
                     text,
@@ -8704,13 +8889,16 @@ fn frame_run_scan_with_state(
                     &mut memo.quote_closer,
                 )
             {
+                if loop_state.switched_from_plain {
+                    loop_state.last_empty_quote = Some((i, closer_end));
+                }
                 i += pair_len;
-                ows_after_last = false;
+                loop_state.ows_after_last = false;
                 continue;
             }
             if cross_whitespace && let Some((frame, open_len)) = auth_param_quote_frame(bytes, i) {
                 let value = i + open_len;
-                if after_comma
+                if loop_state.after_comma
                     && is_complete_following_quoted_key(
                         text,
                         value,
@@ -8720,18 +8908,19 @@ fn frame_run_scan_with_state(
                 {
                     return FrameRunStop::Clean(i);
                 }
-                if is_strict_known_scheme_quote_empty(
+                let step = frame_run_quote_step(
                     text,
-                    value,
+                    i,
                     frame,
-                    frame_start,
+                    loop_state.initial.is_some(),
                     query_field,
                     anchors,
                     memo,
-                ) {
-                    return FrameRunStop::Clean(i);
+                );
+                if let Some(stop) = loop_state.apply_quote_step(step, &mut i, state) {
+                    return stop;
                 }
-                return FrameRunStop::Content(i);
+                continue;
             }
             match bytes.get(i + 1) {
                 None | Some(b'n' | b'r') => return FrameRunStop::Clean(i),
@@ -8758,20 +8947,21 @@ fn frame_run_scan_with_state(
         if is_anchor_at(text, i, anchors, query_field, memo) {
             return FrameRunStop::Clean(i);
         }
-        if let Some(ctx) = initial {
+        if let Some(ctx) = loop_state.initial {
             if is_strict_field_or_delegable_anchor_at(text, i, anchors, query_field, memo) {
-                if ows_after_last
+                if loop_state.ows_after_last
                     && state.all_closers_matched
                     && state.amp_count <= 1
                     && !(ctx.comma_blocks_eq && state.saw_comma && !state.saw_matched_closer)
                 {
                     return FrameRunStop::Clean(i);
                 }
-                return FrameRunStop::Content(i);
+                return FrameRunStop::Content(loop_state.content_pos(i));
             }
             return FrameRunStop::Content(i);
         }
-        if separated && is_strict_field_or_delegable_anchor_at(text, i, anchors, query_field, memo)
+        if loop_state.separated
+            && is_strict_field_or_delegable_anchor_at(text, i, anchors, query_field, memo)
         {
             return FrameRunStop::Clean(i);
         }
@@ -8875,28 +9065,148 @@ fn immediate_empty_quote_pair_at(
     Some((frame, 2 * marker_len, closer_end))
 }
 
-/// Whether an immediate empty-quote tail opening with `&` is clean in the
-/// initial frame context.
-fn strict_empty_quote_amp_tail_is_clean(
+/// How the tail after an immediate empty-quote pair classifies without
+/// recursing into the frame-run scanner.
+#[derive(Clone, Copy)]
+enum EmptyQuoteTailStep {
+    Clean(usize),
+    Content(usize),
+    ContinueInitial(usize),
+    ContinuePlain(usize),
+}
+
+fn classify_empty_quote_tail_step(
     text: &str,
     closer_end: usize,
-    frame_start: usize,
+    frame: AuthValueFrame,
     query_field: bool,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
-) -> bool {
-    let context = StrictFrameContext::initial(frame_start, StrictCommaMode::RecordTail);
-    matches!(
-        frame_run_scan(
-            text,
-            closer_end,
-            true,
-            StrictScanContext::new(query_field, anchors, frame_start, StrictValueRole::Initial),
-            memo,
-            Some(context),
-        ),
-        FrameRunStop::Clean(_)
-    )
+) -> EmptyQuoteTailStep {
+    let bytes = text.as_bytes();
+    if !query_field && bytes.get(closer_end) == Some(&b'&') {
+        return EmptyQuoteTailStep::ContinueInitial(closer_end);
+    }
+    match bytes.get(closer_end) {
+        None => EmptyQuoteTailStep::Clean(closer_end),
+        Some(b',') | Some(b';') => match record_tail_landing(text, closer_end, query_field, memo) {
+            TailLanding::Clean(end) => EmptyQuoteTailStep::Clean(end),
+            TailLanding::ContinuePlain(from) => EmptyQuoteTailStep::ContinuePlain(from),
+            TailLanding::Reject => {
+                if is_anchor_at(text, closer_end + 1, anchors, query_field, memo) {
+                    EmptyQuoteTailStep::Clean(closer_end)
+                } else {
+                    EmptyQuoteTailStep::Content(closer_end)
+                }
+            }
+        },
+        Some(b'&') => EmptyQuoteTailStep::Clean(closer_end),
+        Some(b')' | b']' | b'}' | b'>') => {
+            match strict_frame_run_glued_content_start(text, closer_end, query_field, anchors, memo)
+            {
+                Some(content) => EmptyQuoteTailStep::Content(content),
+                None => EmptyQuoteTailStep::Clean(closer_end),
+            }
+        }
+        Some(b'"' | b'\'') => {
+            if is_frame_json_outer_quote_closer(text, closer_end, frame, &mut memo.quote_closer) {
+                EmptyQuoteTailStep::Clean(closer_end)
+            } else {
+                EmptyQuoteTailStep::Content(closer_end)
+            }
+        }
+        Some(b'\\') => match bytes.get(closer_end + 1) {
+            None | Some(b'\r' | b'\n' | b'n' | b'r') => EmptyQuoteTailStep::Clean(closer_end),
+            Some(b't') if is_anchor_at(text, closer_end + 2, anchors, query_field, memo) => {
+                EmptyQuoteTailStep::Clean(closer_end)
+            }
+            Some(_) => EmptyQuoteTailStep::Content(closer_end),
+        },
+        Some(_) => {
+            if text[closer_end..]
+                .chars()
+                .next()
+                .is_some_and(is_python_space)
+            {
+                match whitespace_tail_landing(text, closer_end, query_field, memo) {
+                    TailLanding::Clean(end) => EmptyQuoteTailStep::Clean(end),
+                    TailLanding::ContinuePlain(from) => EmptyQuoteTailStep::ContinuePlain(from),
+                    TailLanding::Reject => EmptyQuoteTailStep::Content(closer_end),
+                }
+            } else if is_anchor_at(text, closer_end, anchors, query_field, memo)
+                || is_anchor_separator_at(text, closer_end, anchors, query_field, memo)
+            {
+                EmptyQuoteTailStep::Clean(closer_end)
+            } else {
+                EmptyQuoteTailStep::Content(closer_end)
+            }
+        }
+    }
+}
+
+/// How a non-immediate quoted value classifies without recursing into the
+/// frame-run scanner.
+#[derive(Clone, Copy)]
+enum NonImmediateQuoteStep {
+    Clean,
+    Dirty,
+    ContinuePlain(usize),
+}
+
+fn classify_non_immediate_quote_step(
+    text: &str,
+    value: usize,
+    frame: AuthValueFrame,
+    query_field: bool,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> NonImmediateQuoteStep {
+    let Some(quote) = auth_frame_quote(frame) else {
+        return NonImmediateQuoteStep::Dirty;
+    };
+    let bytes = text.as_bytes();
+    let escaped = matches!(frame, AuthValueFrame::EscapedQuoted(_));
+    let double_escaped = matches!(frame, AuthValueFrame::DoubleEscapedQuoted(_));
+    let desynced = (escaped || double_escaped) && bytes.get(value) == Some(&quote);
+    if desynced {
+        return NonImmediateQuoteStep::Dirty;
+    }
+    if let Some(closer) =
+        find_auth_quote_closer(text, value, frame, query_field, &mut memo.quote_closer)
+    {
+        // The quote can open a following key in an outer flattened record only
+        // when everything before it is record punctuation or whitespace.
+        // Credential content before the same shape is a desynchronized value.
+        let content_free = text[value..closer].chars().all(|c| {
+            is_python_space(c) || matches!(c, ',' | ';' | ':' | '&' | ')' | ']' | '}' | '>')
+        });
+        let closer_end = closer + auth_frame_closer_len(frame);
+        return if content_free
+            && is_complete_following_quoted_key(
+                text,
+                closer_end,
+                query_field,
+                Some(&mut memo.quote_closer),
+            ) {
+            NonImmediateQuoteStep::Clean
+        } else {
+            NonImmediateQuoteStep::Dirty
+        };
+    }
+    if strict_frame_run_glued_content_start(text, value, query_field, anchors, memo).is_some() {
+        return NonImmediateQuoteStep::Dirty;
+    }
+    let end = skip_python_non_eol_space(text, value);
+    if matches!(bytes.get(end), None | Some(b'\r' | b'\n')) {
+        return NonImmediateQuoteStep::Clean;
+    }
+    if matches!(
+        bytes.get(value),
+        Some(b',' | b';' | b':' | b'&' | b')' | b']' | b'}' | b'>')
+    ) {
+        return NonImmediateQuoteStep::ContinuePlain(value);
+    }
+    NonImmediateQuoteStep::Dirty
 }
 
 /// Whether an immediate empty-quote pair leaves a clean known-scheme tail.
@@ -8911,18 +9221,32 @@ fn is_strict_empty_quote_tail_clean(
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> bool {
-    if !query_field && text.as_bytes().get(closer_end) == Some(&b'&') {
-        return strict_empty_quote_amp_tail_is_clean(
-            text,
-            closer_end,
-            frame_start,
-            query_field,
-            anchors,
-            memo,
-        );
+    match classify_empty_quote_tail_step(text, closer_end, frame, query_field, anchors, memo) {
+        EmptyQuoteTailStep::Clean(_) => true,
+        EmptyQuoteTailStep::Content(_) => false,
+        EmptyQuoteTailStep::ContinueInitial(closer_end) => {
+            let context = StrictFrameContext::initial(frame_start, StrictCommaMode::RecordTail);
+            matches!(
+                frame_run_scan(
+                    text,
+                    closer_end,
+                    true,
+                    StrictScanContext::new(
+                        query_field,
+                        anchors,
+                        frame_start,
+                        StrictValueRole::Initial,
+                    ),
+                    memo,
+                    Some(context),
+                ),
+                FrameRunStop::Clean(_)
+            )
+        }
+        EmptyQuoteTailStep::ContinuePlain(from) => {
+            clean_structural_tail_from(text, from, query_field, anchors, memo).is_some()
+        }
     }
-    is_strict_known_scheme_quoted_tail_boundary(text, closer_end, query_field, anchors, memo)
-        || is_frame_json_outer_quote_closer(text, closer_end, frame, &mut memo.quote_closer)
 }
 
 /// Whether a quoted credential is empty. Escaped frames recognize their
@@ -8970,7 +9294,6 @@ fn is_strict_known_scheme_quote_empty(
     let bytes = text.as_bytes();
     let escaped = matches!(frame, AuthValueFrame::EscapedQuoted(_));
     let double_escaped = matches!(frame, AuthValueFrame::DoubleEscapedQuoted(_));
-    let desynced = (escaped || double_escaped) && bytes.get(value) == Some(&quote);
     let nested_empty =
         (escaped && bytes.get(value) == Some(&b'\\') && bytes.get(value + 1) == Some(&quote))
             || (double_escaped
@@ -8989,41 +9312,14 @@ fn is_strict_known_scheme_quote_empty(
             memo,
         );
     }
-    if desynced {
-        return false;
+    match classify_non_immediate_quote_step(text, value, frame, query_field, anchors, memo) {
+        NonImmediateQuoteStep::Clean => true,
+        NonImmediateQuoteStep::Dirty => false,
+        NonImmediateQuoteStep::ContinuePlain(value) => {
+            strict_outer_frame_content_start(text, value, query_field, anchors, memo, None)
+                .is_none()
+        }
     }
-    let closer = find_auth_quote_closer(text, value, frame, query_field, &mut memo.quote_closer);
-    if let Some(closer) = closer {
-        // The quote can open a following key in an outer flattened record only
-        // when everything before it is record punctuation or whitespace.
-        // Credential content before the same shape is a desynchronized value.
-        let content_free = text[value..closer].chars().all(|c| {
-            is_python_space(c) || matches!(c, ',' | ';' | ':' | '&' | ')' | ']' | '}' | '>')
-        });
-        let closer_end = closer + auth_frame_closer_len(frame);
-        return content_free
-            && is_complete_following_quoted_key(
-                text,
-                closer_end,
-                query_field,
-                Some(&mut memo.quote_closer),
-            );
-    }
-    if strict_frame_run_glued_content_start(text, value, query_field, anchors, memo).is_some() {
-        return false;
-    }
-    let end = skip_python_non_eol_space(text, value);
-    if matches!(bytes.get(end), None | Some(b'\r' | b'\n')) {
-        return true;
-    }
-    if matches!(
-        bytes.get(value),
-        Some(b',' | b';' | b':' | b'&' | b')' | b']' | b'}' | b'>')
-    ) {
-        return strict_outer_frame_content_start(text, value, query_field, anchors, memo, None)
-            .is_none();
-    }
-    false
 }
 
 /// Whether the value byte at `pos` closes an enclosing frame or flattened
@@ -9238,12 +9534,22 @@ fn mask_auth_headers_extended_edits(text: &str, anchors: PreservedAnchors) -> Ve
 /// `{"msg": "Authorization: "}`). Shared by every delimiter-driven header lane,
 /// so the extended, strict, and api-key grammars cannot disagree about which
 /// frame a header value sits in.
+/// The header value frame plus the enclosing serializer wrapper quote (when
+/// one exists) that bounds scans of the value.
+#[derive(Clone, Copy)]
+struct AuthValueFrameAt {
+    frame: AuthValueFrame,
+    value_start: usize,
+    empty_wrapper_closer: bool,
+    enclosing_wrapper: Option<QuoteFrame>,
+}
+
 fn auth_value_frame_at(
     text: &str,
     name_start: usize,
     delimiter: usize,
     key_had_closing_quote: bool,
-) -> (AuthValueFrame, usize, bool) {
+) -> AuthValueFrameAt {
     let bytes = text.as_bytes();
     let after = skip_hspace(bytes, delimiter + 1);
     let wrapper = wrapper_quote_frame(bytes, name_start, key_had_closing_quote);
@@ -9256,21 +9562,37 @@ fn auth_value_frame_at(
                 QuoteFrame::Plain(quote) => AuthValueFrame::WrapperQuoted(quote),
                 QuoteFrame::Escaped(quote) => AuthValueFrame::EscapedQuoted(quote),
             };
-            (frame, after, true)
+            AuthValueFrameAt {
+                frame,
+                value_start: after,
+                empty_wrapper_closer: true,
+                enclosing_wrapper: None,
+            }
         }
         Some((QuoteFrame::Escaped(quote), _)) if matches!(wrapper, Some(QuoteFrame::Plain(w)) if w == quote) =>
         {
             // A plain-quoted wrapper is an enclosing JSON string; an escaped
             // quote right after the separator is credential content, not a
             // new frame. Let the wrapper container scanner own the value.
-            (AuthValueFrame::WrapperQuoted(quote), after, false)
+            AuthValueFrameAt {
+                frame: AuthValueFrame::WrapperQuoted(quote),
+                value_start: after,
+                empty_wrapper_closer: false,
+                enclosing_wrapper: wrapper,
+            }
         }
-        Some((QuoteFrame::Plain(quote), len)) => {
-            (AuthValueFrame::Quoted(quote), after + len, false)
-        }
-        Some((QuoteFrame::Escaped(quote), len)) => {
-            (AuthValueFrame::EscapedQuoted(quote), after + len, false)
-        }
+        Some((QuoteFrame::Plain(quote), len)) => AuthValueFrameAt {
+            frame: AuthValueFrame::Quoted(quote),
+            value_start: after + len,
+            empty_wrapper_closer: false,
+            enclosing_wrapper: wrapper,
+        },
+        Some((QuoteFrame::Escaped(quote), len)) => AuthValueFrameAt {
+            frame: AuthValueFrame::EscapedQuoted(quote),
+            value_start: after + len,
+            empty_wrapper_closer: false,
+            enclosing_wrapper: wrapper,
+        },
         None => {
             let frame = match wrapper {
                 Some(QuoteFrame::Plain(quote)) => AuthValueFrame::WrapperQuoted(quote),
@@ -9279,7 +9601,12 @@ fn auth_value_frame_at(
                     query_field: bytes[delimiter] == b'=',
                 },
             };
-            (frame, after, false)
+            AuthValueFrameAt {
+                frame,
+                value_start: after,
+                empty_wrapper_closer: false,
+                enclosing_wrapper: wrapper,
+            }
         }
     }
 }
@@ -9300,8 +9627,10 @@ fn is_empty_auth_anchor_value(text: &str, candidate: AnchorCandidate) -> bool {
     let Some(delim) = candidate.delimiter else {
         return false;
     };
-    let (frame, val_start, empty_wrapper_closer) =
-        auth_value_frame_at(text, candidate.start, delim, false);
+    let value = auth_value_frame_at(text, candidate.start, delim, false);
+    let frame = value.frame;
+    let val_start = value.value_start;
+    let empty_wrapper_closer = value.empty_wrapper_closer;
     if empty_wrapper_closer {
         return true;
     }
@@ -9343,6 +9672,7 @@ fn is_empty_auth_anchor_value(text: &str, candidate: AnchorCandidate) -> bool {
 fn is_clean_wrapper_empty_closer_tail(
     text: &str,
     after_close: usize,
+    frame_start: usize,
     frame: AuthValueFrame,
     query_field: bool,
     anchors: PreservedAnchors,
@@ -9390,11 +9720,28 @@ fn is_clean_wrapper_empty_closer_tail(
         | AuthValueFrame::DoubleEscapedQuoted(_)
         | AuthValueFrame::Bare { .. } => false,
     };
+    if doubled_matches && bytes.get(doubled_end) == Some(&b'&') {
+        let wrapper = match frame {
+            AuthValueFrame::WrapperQuoted(quote) => QuoteFrame::Plain(quote),
+            AuthValueFrame::EscapedQuoted(quote) => QuoteFrame::Escaped(quote),
+            AuthValueFrame::Quoted(_)
+            | AuthValueFrame::DoubleEscapedQuoted(_)
+            | AuthValueFrame::Bare { .. } => return false,
+        };
+        return is_clean_immediate_empty_amp_tail(
+            text,
+            doubled_end,
+            frame_start,
+            Some(wrapper),
+            query_field,
+            anchors,
+            memo,
+        );
+    }
     doubled_matches
         && (doubled_end >= bytes.len()
             || matches!(bytes[doubled_end], b'\r' | b'\n')
-            || (bytes.get(doubled_end) != Some(&b'&')
-                && is_strict_outer_quote_closer(text, doubled_end, query_field, memo, anchors)))
+            || is_strict_outer_quote_closer(text, doubled_end, query_field, memo, anchors))
 }
 
 /// Reclassify an immediately empty wrapper quote whose close glues credential
@@ -9403,13 +9750,22 @@ fn is_clean_wrapper_empty_closer_tail(
 fn reclassify_glued_empty_wrapper_frame(
     text: &str,
     value_start: usize,
+    frame_start: usize,
     frame: AuthValueFrame,
     query_field: bool,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> (AuthValueFrame, usize, bool, Option<QuoteFrame>) {
     let after_close = value_start + auth_frame_closer_len(frame);
-    if is_clean_wrapper_empty_closer_tail(text, after_close, frame, query_field, anchors, memo) {
+    if is_clean_wrapper_empty_closer_tail(
+        text,
+        after_close,
+        frame_start,
+        frame,
+        query_field,
+        anchors,
+        memo,
+    ) {
         (frame, value_start, true, None)
     } else {
         let wrapper = match frame {
@@ -9428,33 +9784,48 @@ fn reclassify_glued_empty_wrapper_frame(
     }
 }
 
-/// Clamp a value scanned from a reclassified `EscapedQuoted` wrapper against
-/// its enclosing escaped quote closer so the wrapper's own `\"`/`\'` close is
-/// never swallowed as credential content.
-fn clamp_reclassified_escaped_wrapper_end(
+/// Clamp a value scanned inside a plain or escaped wrapper against its
+/// enclosing wrapper quote closer so the wrapper's own quote is never
+/// swallowed as credential content.
+fn clamp_wrapper_quote_end(
     text: &str,
     scan_from: usize,
     end: usize,
-    quote: u8,
+    wrapper: QuoteFrame,
     query_field: bool,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> usize {
-    let frame = AuthValueFrame::EscapedQuoted(quote);
+    let (frame, closer_len, outer_quote_offset) = match wrapper {
+        QuoteFrame::Plain(quote) => (AuthValueFrame::WrapperQuoted(quote), 1usize, 0usize),
+        QuoteFrame::Escaped(quote) => (AuthValueFrame::EscapedQuoted(quote), 2usize, 2usize),
+    };
     let mut cursor = scan_from;
     while cursor < end {
         match scan_auth_quote_closer(text, cursor, frame, query_field, &mut memo.quote_closer) {
             AuthQuoteCloser::Closed(pos) if pos < end => {
-                if is_strict_outer_quote_closer(text, pos + 2, query_field, memo, anchors)
-                    || is_json_outer_quote_closer(text, pos + 1, &mut memo.quote_closer)
+                let after = pos + closer_len;
+                if is_strict_outer_quote_closer(text, after, query_field, memo, anchors)
+                    || (matches!(wrapper, QuoteFrame::Escaped(_))
+                        && is_json_outer_quote_closer(text, pos + 1, &mut memo.quote_closer))
+                    || is_json_outer_quote_closer(
+                        text,
+                        pos + outer_quote_offset,
+                        &mut memo.quote_closer,
+                    )
                 {
                     return pos;
                 }
-                let next = pos + 2;
-                if next <= cursor {
+                if let Some(run_end) =
+                    wrapper_rejected_run_end(text, after, query_field, anchors, memo)
+                {
+                    cursor = run_end.max(cursor + 1);
+                    continue;
+                }
+                if after <= cursor {
                     break;
                 }
-                cursor = next;
+                cursor = after;
             }
             AuthQuoteCloser::MalformedAt(pos) if pos < end => {
                 if is_json_outer_quote_closer(text, pos, &mut memo.quote_closer) {
@@ -9474,11 +9845,108 @@ fn clamp_reclassified_escaped_wrapper_end(
     end
 }
 
-/// Clamp a wrapper-derived escaped frame at its enclosing serializer quote.
-/// Nested JSON encoding grows the wrapper's backslash run beyond the built-in
-/// escaped-frame arities. The exact enclosing run closes the wrapper just as a
-/// single-backslash run does in `scan_auth_quote_closer`; treating it as an
-/// inner quote would consume later siblings and their enclosing frames.
+/// When a rejected wrapper closer at `after` starts a structural tail that a
+/// plain frame run classifies dirty, return the content position that run
+/// reached so the clamp walk jumps there instead of rescanning the same run
+/// for every quote pair inside it.
+fn wrapper_rejected_run_end(
+    text: &str,
+    after: usize,
+    query_field: bool,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let landing = match bytes.get(after) {
+        Some(b',' | b';' | b'&') => record_tail_landing(text, after, query_field, memo),
+        Some(_) if text[after..].chars().next().is_some_and(is_python_space) => {
+            whitespace_tail_landing(text, after, query_field, memo)
+        }
+        _ => return None,
+    };
+    match landing {
+        TailLanding::ContinuePlain(from) => match frame_run_scan(
+            text,
+            from,
+            true,
+            StrictScanContext::plain(query_field, anchors),
+            memo,
+            None,
+        ) {
+            FrameRunStop::Content(pos) => Some(pos),
+            FrameRunStop::Clean(end) => Some(end),
+        },
+        TailLanding::Clean(_) | TailLanding::Reject => None,
+    }
+}
+
+/// Whether `closer_end` opens a clean enclosing wrapper closer: a plain
+/// wrapper quote with a clean outer/JSON closer after it, or an escaped
+/// wrapper quote with one after its two-byte marker.
+fn is_clean_enclosing_wrapper_closer(
+    text: &str,
+    closer_end: usize,
+    wrapper: QuoteFrame,
+    query_field: bool,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> bool {
+    let bytes = text.as_bytes();
+    match wrapper {
+        QuoteFrame::Plain(quote) => {
+            bytes.get(closer_end) == Some(&quote)
+                && (is_strict_outer_quote_closer(text, closer_end + 1, query_field, memo, anchors)
+                    || is_json_outer_quote_closer(text, closer_end, &mut memo.quote_closer))
+        }
+        QuoteFrame::Escaped(quote) => {
+            bytes.get(closer_end) == Some(&b'\\')
+                && bytes.get(closer_end + 1) == Some(&quote)
+                && (is_strict_outer_quote_closer(text, closer_end + 2, query_field, memo, anchors)
+                    || is_json_outer_quote_closer(text, closer_end + 1, &mut memo.quote_closer)
+                    || is_json_outer_quote_closer(text, closer_end + 2, &mut memo.quote_closer))
+        }
+    }
+}
+
+/// Clamp a value at its enclosing serializer wrapper. Nested JSON encoding
+/// grows the wrapper's backslash run beyond the built-in escaped-frame
+/// arities, so apply the exact-depth escaped-run clamp before the plain or
+/// single-backslash wrapper clamp; treating the wrapper as an inner quote
+/// would consume later siblings and their enclosing frames.
+fn clamp_enclosing_wrapper_end(
+    text: &str,
+    site: HeaderValueSite,
+    value_start: usize,
+    end: usize,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> usize {
+    let end =
+        clamp_enclosing_escaped_wrapper_end(text, value_start, site.frame_start, site.frame, end);
+    let end = match site.clamp_wrapper() {
+        Some(QuoteFrame::Escaped(quote)) => clamp_enclosing_escaped_wrapper_end(
+            text,
+            value_start,
+            site.frame_start,
+            AuthValueFrame::EscapedQuoted(quote),
+            end,
+        ),
+        _ => end,
+    };
+    match site.clamp_wrapper() {
+        Some(wrapper) => clamp_wrapper_quote_end(
+            text,
+            value_start,
+            end,
+            wrapper,
+            site.query_field,
+            anchors,
+            memo,
+        ),
+        None => end,
+    }
+}
+
 fn clamp_enclosing_escaped_wrapper_end(
     text: &str,
     value_start: usize,
@@ -9623,8 +10091,12 @@ fn mask_header_lane_edits(
         } else {
             name_start
         };
-        let (mut frame, value_start, mut empty_wrapper_closer) =
+        let value_at_start =
             auth_value_frame_at(text, name_start, delimiter, key_had_closing_quote);
+        let mut frame = value_at_start.frame;
+        let value_start = value_at_start.value_start;
+        let enclosing_wrapper = value_at_start.enclosing_wrapper;
+        let mut empty_wrapper_closer = value_at_start.empty_wrapper_closer;
         let query_field = bytes[delimiter] == b'=';
         let mut reclassified_wrapper = None;
         if empty_wrapper_closer && mode == HeaderLaneMode::Strict {
@@ -9632,6 +10104,7 @@ fn mask_header_lane_edits(
                 reclassify_glued_empty_wrapper_frame(
                     text,
                     value_start,
+                    frame_start,
                     frame,
                     query_field,
                     anchors,
@@ -9656,6 +10129,7 @@ fn mask_header_lane_edits(
             frame,
             query_field,
             reclassified_wrapper,
+            enclosing_wrapper,
         };
         let accepted = value_at(text, site, separators, &mut memo).and_then(|(start, end)| {
             // A `=`-delimited bare credential is one field of a flattened
@@ -9837,6 +10311,7 @@ fn strict_auth_value(
         frame,
         query_field: delimiter_query_field,
         reclassified_wrapper,
+        enclosing_wrapper,
     } = site;
     let bytes = text.as_bytes();
     let wrapper_scheme_start = if matches!(frame, AuthValueFrame::Bare { .. })
@@ -9877,6 +10352,13 @@ fn strict_auth_value(
         )
         && immediate_empty_quote_pair_at(bytes, credential_start).is_some()
     {
+        let frame_wrapper = match frame {
+            AuthValueFrame::WrapperQuoted(quote) => Some(QuoteFrame::Plain(quote)),
+            AuthValueFrame::EscapedQuoted(quote) => Some(QuoteFrame::Escaped(quote)),
+            AuthValueFrame::Quoted(_)
+            | AuthValueFrame::DoubleEscapedQuoted(_)
+            | AuthValueFrame::Bare { .. } => None,
+        };
         let end = strict_bare_content_end_with_mode(
             text,
             credential_start,
@@ -9888,6 +10370,7 @@ fn strict_auth_value(
                 frame_start,
                 role: StrictValueRole::Initial,
                 reclassified_wrapper,
+                enclosing_wrapper: enclosing_wrapper.or(frame_wrapper),
             },
             memo,
         );
@@ -9968,6 +10451,7 @@ fn strict_auth_value(
                                 frame_start,
                                 role: StrictValueRole::Initial,
                                 reclassified_wrapper,
+                                enclosing_wrapper,
                             },
                             memo,
                         );
@@ -10017,6 +10501,7 @@ fn strict_auth_value(
                 frame_start,
                 role,
                 reclassified_wrapper,
+                enclosing_wrapper,
             },
             memo,
         );
@@ -10053,6 +10538,33 @@ fn value_derived_frame_open_len(
     matches_opener.then_some(open_len)
 }
 
+/// Whether the `&` tail after an immediate empty-quote pair is clean, including
+/// when the frame run stops at the enclosing wrapper's own clean closer.
+fn is_clean_immediate_empty_amp_tail(
+    text: &str,
+    closer_end: usize,
+    frame_start: usize,
+    enclosing_wrapper: Option<QuoteFrame>,
+    query_field: bool,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> bool {
+    let context = StrictFrameContext::initial(frame_start, StrictCommaMode::RecordTail);
+    match frame_run_scan(
+        text,
+        closer_end,
+        true,
+        StrictScanContext::new(query_field, anchors, frame_start, StrictValueRole::Initial),
+        memo,
+        Some(context),
+    ) {
+        FrameRunStop::Clean(_) => true,
+        FrameRunStop::Content(content) => enclosing_wrapper.is_some_and(|wrapper| {
+            is_clean_enclosing_wrapper_closer(text, content, wrapper, query_field, anchors, memo)
+        }),
+    }
+}
+
 /// Fail closed over a value-derived quoted frame's unbound glued tail.
 ///
 /// A closed quoted frame whose opener matches the frame's own quote kind is
@@ -10072,6 +10584,7 @@ fn strict_value_derived_glued_tail_span(
         frame_start,
         frame,
         query_field,
+        enclosing_wrapper,
         ..
     } = site;
     let AuthQuoteCloser::Closed(closer) = outcome else {
@@ -10082,10 +10595,11 @@ fn strict_value_derived_glued_tail_span(
     let closer_end = closer + auth_frame_closer_len(frame);
     let clean_tail =
         if closer == frame_content_start && !query_field && bytes.get(closer_end) == Some(&b'&') {
-            strict_empty_quote_amp_tail_is_clean(
+            is_clean_immediate_empty_amp_tail(
                 text,
                 closer_end,
                 frame_start,
+                enclosing_wrapper,
                 query_field,
                 anchors,
                 memo,
@@ -10093,17 +10607,28 @@ fn strict_value_derived_glued_tail_span(
         } else {
             is_strict_outer_quote_closer(text, closer_end, query_field, memo, anchors)
                 || is_frame_json_outer_quote_closer(text, closer_end, frame, &mut memo.quote_closer)
+                || enclosing_wrapper.is_some_and(|wrapper| {
+                    is_clean_enclosing_wrapper_closer(
+                        text,
+                        closer_end,
+                        wrapper,
+                        query_field,
+                        anchors,
+                        memo,
+                    )
+                })
         };
     if clean_tail {
         return None;
     }
     let frame_start_offset = frame_content_start - open_len;
-    let scan = StrictScanContext::new(
+    let mut scan = StrictScanContext::new(
         query_field,
         anchors,
         frame_start,
         StrictValueRole::AfterResolvedPrefix,
     );
+    scan.enclosing_wrapper = enclosing_wrapper;
     let mut tail_end = strict_bare_content_end_with_mode(
         text,
         closer_end,
@@ -10112,8 +10637,12 @@ fn strict_value_derived_glued_tail_span(
         scan,
         memo,
     );
-    if tail_end == closer_end && closer_end < bytes.len() {
-        let next = closer_end + text[closer_end..].chars().next().map_or(1, char::len_utf8);
+    let resume_after_amp = closer == frame_content_start
+        && !query_field
+        && tail_end > closer_end
+        && bytes.get(tail_end) == Some(&b'&');
+    if (tail_end == closer_end || resume_after_amp) && tail_end < bytes.len() {
+        let next = tail_end + text[tail_end..].chars().next().map_or(1, char::len_utf8);
         tail_end = strict_value_end_scan(
             text,
             next,
@@ -10121,6 +10650,17 @@ fn strict_value_derived_glued_tail_span(
             None,
             None,
             scan,
+            memo,
+        );
+    }
+    if let Some(wrapper) = enclosing_wrapper {
+        tail_end = clamp_wrapper_quote_end(
+            text,
+            closer_end,
+            tail_end,
+            wrapper,
+            query_field,
+            anchors,
             memo,
         );
     }
@@ -10204,13 +10744,7 @@ fn strict_opaque_value(
                     .next()
                     .map_or(bytes.len(), |offset| pos + offset),
             };
-            let end = clamp_enclosing_escaped_wrapper_end(
-                text,
-                value_start,
-                site.frame_start,
-                frame,
-                end,
-            );
+            let end = clamp_enclosing_wrapper_end(text, site, value_start, end, anchors, memo);
             if text[value_start..end].chars().all(is_python_space) {
                 return None;
             }
@@ -10492,6 +11026,7 @@ fn strict_comma_ows_list_value(
         frame_start,
         query_field,
         reclassified_wrapper,
+        enclosing_wrapper,
         ..
     } = site;
     let bytes = text.as_bytes();
@@ -10530,6 +11065,7 @@ fn strict_comma_ows_list_value(
                 frame_start,
                 role: StrictValueRole::Initial,
                 reclassified_wrapper,
+                enclosing_wrapper,
             };
             let end = strict_value_end_scan(
                 text,
@@ -10564,6 +11100,7 @@ fn strict_comma_ows_list_value(
                         frame_start,
                         role: StrictValueRole::AfterResolvedPrefix,
                         reclassified_wrapper,
+                        enclosing_wrapper,
                     },
                     memo,
                 )
@@ -10585,6 +11122,7 @@ fn strict_comma_ows_list_value(
                         frame_start,
                         role: StrictValueRole::Initial,
                         reclassified_wrapper,
+                        enclosing_wrapper,
                     },
                     memo,
                 )
@@ -10602,6 +11140,7 @@ fn strict_comma_ows_list_value(
                 frame_start,
                 role: StrictValueRole::Initial,
                 reclassified_wrapper,
+                enclosing_wrapper,
             },
             memo,
         )
@@ -10696,6 +11235,15 @@ fn strict_bare_content_end_with_mode(
     let role = scan.role;
     let bytes = text.as_bytes();
     let context = StrictFrameContext::for_mode(frame_start, role, comma_mode);
+    let wrapper = scan.clamp_wrapper();
+    let clamp_tail = |end: usize, from: usize, memo: &mut AnchorScanMemo| -> usize {
+        match wrapper {
+            Some(wrapper) => {
+                clamp_wrapper_quote_end(text, from, end, wrapper, query_field, anchors, memo)
+            }
+            None => end,
+        }
+    };
     if let Some((frame, _, closer_end)) = immediate_empty_quote_pair_at(bytes, start) {
         match strict_structural_empty_quote_content_start(
             text,
@@ -10718,20 +11266,9 @@ fn strict_bare_content_end_with_mode(
                 };
             }
             Some(content_start) => {
-                let mut end =
+                let end =
                     strict_value_end_scan(text, content_start, comma_mode, None, None, scan, memo);
-                if let Some(QuoteFrame::Escaped(quote)) = scan.reclassified_wrapper {
-                    end = clamp_reclassified_escaped_wrapper_end(
-                        text,
-                        closer_end,
-                        end,
-                        quote,
-                        query_field,
-                        anchors,
-                        memo,
-                    );
-                }
-                return end;
+                return clamp_tail(end, closer_end, memo);
             }
         }
     }
@@ -10741,19 +11278,8 @@ fn strict_bare_content_end_with_mode(
         && found == wrapper
     {
         let scan_start = start + closer_len;
-        let mut end = strict_value_end_scan(text, scan_start, comma_mode, None, None, scan, memo);
-        if let QuoteFrame::Escaped(quote) = wrapper {
-            end = clamp_reclassified_escaped_wrapper_end(
-                text,
-                scan_start,
-                end,
-                quote,
-                query_field,
-                anchors,
-                memo,
-            );
-        }
-        return end;
+        let end = strict_value_end_scan(text, scan_start, comma_mode, None, None, scan, memo);
+        return clamp_tail(end, scan_start, memo);
     }
     if let Some((frame, open_len)) = auth_param_quote_frame(bytes, start) {
         let content = start + open_len;
@@ -10790,7 +11316,11 @@ fn strict_bare_content_end_with_mode(
                 )
                 .unwrap_or(content),
             };
-        return strict_value_end_scan(text, scan_from, comma_mode, None, None, scan, memo);
+        return clamp_tail(
+            strict_value_end_scan(text, scan_from, comma_mode, None, None, scan, memo),
+            scan_from,
+            memo,
+        );
     }
     match bytes.get(start) {
         None | Some(b'\r' | b'\n') => start,
@@ -10815,7 +11345,7 @@ fn strict_bare_content_end_with_mode(
                     memo,
                 );
             if immediate_query_field {
-                strict_value_end_scan(
+                let end = strict_value_end_scan(
                     text,
                     start,
                     comma_mode,
@@ -10823,20 +11353,24 @@ fn strict_bare_content_end_with_mode(
                     separators,
                     scan,
                     memo,
-                )
+                );
+                clamp_tail(end, start, memo)
             } else {
                 resume_strict_frame_tail_scan(text, start, comma_mode, scan, memo, context)
             }
         }
-        Some(_) => strict_value_end_scan(
-            text,
-            start,
-            comma_mode,
-            (role == StrictValueRole::Initial).then_some(frame_start),
-            separators,
-            scan,
-            memo,
-        ),
+        Some(_) => {
+            let end = strict_value_end_scan(
+                text,
+                start,
+                comma_mode,
+                (role == StrictValueRole::Initial).then_some(frame_start),
+                separators,
+                scan,
+                memo,
+            );
+            clamp_tail(end, start, memo)
+        }
     }
 }
 
@@ -10866,16 +11400,8 @@ fn resume_strict_frame_tail_scan(
             resume: scan_from, ..
         } => strict_value_end_scan(text, scan_from, comma_mode, None, None, scan, memo),
     };
-    if let Some(QuoteFrame::Escaped(quote)) = scan.reclassified_wrapper {
-        return clamp_reclassified_escaped_wrapper_end(
-            text,
-            start,
-            end,
-            quote,
-            query_field,
-            anchors,
-            memo,
-        );
+    if let Some(wrapper) = scan.clamp_wrapper() {
+        return clamp_wrapper_quote_end(text, start, end, wrapper, query_field, anchors, memo);
     }
     end
 }
@@ -11026,163 +11552,400 @@ fn skip_python_non_eol_space(text: &str, mut i: usize) -> usize {
 /// boundary. When `separators` is supplied (the allowlist cold path), every
 /// crossed list separator `(comma_pos, next_elem_start)` is recorded in order.
 /// Each comma is classified once and the cursor only moves forward.
-fn strict_value_end_scan(
-    text: &str,
-    start: usize,
+/// One reusable strict value-tail walk carrying its monotonic clean-tail
+/// watermark across repeated resumes of the same value.
+struct StrictValueTailScan<'a> {
+    text: &'a str,
     comma_mode: StrictCommaMode,
     initial_frame_start: Option<usize>,
-    mut separators: Option<&mut Vec<(usize, usize)>>,
     scan: StrictScanContext,
-    memo: &mut AnchorScanMemo,
-) -> usize {
-    let query_field = scan.query_field;
-    let anchors = scan.anchors;
-    let preserve_legacy_empty_headers = matches!(comma_mode, StrictCommaMode::LegacyCommaOwsList);
-    let bytes = text.as_bytes();
-    // While probing one partial owner's own value span, a canonical anchor at
-    // the value start is a stopping boundary rather than declined reserved
-    // content: the iterative multi-anchor chain owns its verdict, and the
-    // probe must not fail closed across the remaining headers.
-    let start_reserved = !memo.anchor_probe_stop && is_reserved_anchor_shape_at(text, start);
-    if !memo.anchor_probe_stop && is_anchor_at(text, start, anchors, query_field, memo) {
-        return start;
-    }
-    // A reserved anchor at the value start that its owner declines is
-    // credential content for the outer lane: fail closed across its own
-    // `name=value` tail instead of stopping at a generic logfmt field.
-    let mut fail_closed_anchor_start = start_reserved;
-    if bytes[start..].starts_with(b"***")
-        && is_anchor_at(text, start + 3, anchors, query_field, memo)
-    {
-        return start + 3;
-    }
-    let limit = bytes.len();
-    let mut i = start;
-    let mut open_quote: Option<u8> = None;
-    let mut clean_tail_until = 0usize;
-    while i < limit {
-        if preserve_legacy_empty_headers && legacy_empty_known_scheme_header_at(text, i, memo) {
-            break;
+    clean_tail_until: usize,
+}
+
+impl StrictValueTailScan<'_> {
+    fn run(
+        &mut self,
+        start: usize,
+        mut separators: Option<&mut Vec<(usize, usize)>>,
+        memo: &mut AnchorScanMemo,
+    ) -> usize {
+        let text = self.text;
+        let comma_mode = self.comma_mode;
+        let initial_frame_start = self.initial_frame_start;
+        let scan = self.scan;
+        let query_field = scan.query_field;
+        let anchors = scan.anchors;
+        let preserve_legacy_empty_headers =
+            matches!(comma_mode, StrictCommaMode::LegacyCommaOwsList);
+        let bytes = text.as_bytes();
+        let mut clean_tail_until = self.clean_tail_until;
+        // While probing one partial owner's own value span, a canonical anchor at
+        // the value start is a stopping boundary rather than declined reserved
+        // content: the iterative multi-anchor chain owns its verdict, and the
+        // probe must not fail closed across the remaining headers.
+        let start_reserved = !memo.anchor_probe_stop && is_reserved_anchor_shape_at(text, start);
+        if !memo.anchor_probe_stop && is_anchor_at(text, start, anchors, query_field, memo) {
+            return start;
         }
-        if fail_closed_anchor_start && matches!(bytes[i], b')' | b']' | b'}' | b'>') {
-            match handoff_tail_transition(text, i, query_field, memo) {
-                TailDecision::Accept => break,
-                TailDecision::Reject => {
-                    i += 1;
-                    continue;
-                }
-                TailDecision::Continue(next) => {
-                    i = next;
-                    continue;
-                }
+        // A reserved anchor at the value start that its owner declines is
+        // credential content for the outer lane: fail closed across its own
+        // `name=value` tail instead of stopping at a generic logfmt field.
+        let mut fail_closed_anchor_start = start_reserved;
+        if bytes[start..].starts_with(b"***")
+            && is_anchor_at(text, start + 3, anchors, query_field, memo)
+        {
+            return start + 3;
+        }
+        let limit = bytes.len();
+        let mut i = start;
+        let mut open_quote: Option<u8> = None;
+        while i < limit {
+            if preserve_legacy_empty_headers && legacy_empty_known_scheme_header_at(text, i, memo) {
+                break;
             }
-        }
-        match bytes[i] {
-            b'\r' | b'\n' => break,
-            b'&' => {
-                if query_field
-                    || is_clean_auth_record_tail(text, i, query_field, anchors, memo)
-                    || is_strict_field_or_delegable_anchor_at(
-                        text,
-                        i + 1,
-                        anchors,
-                        query_field,
-                        memo,
-                    )
-                {
-                    break;
-                }
-                if is_reserved_anchor_shape_at(text, i + 1) {
-                    fail_closed_anchor_start = true;
-                }
-                if i >= clean_tail_until {
-                    if let Some(next) =
-                        strict_frame_tail_scan_start(text, i, query_field, anchors, memo, None)
-                            .consume(i, &mut clean_tail_until)
-                    {
+            if fail_closed_anchor_start && matches!(bytes[i], b')' | b']' | b'}' | b'>') {
+                match handoff_tail_transition(text, i, query_field, memo) {
+                    TailDecision::Accept => break,
+                    TailDecision::Reject => {
+                        i += 1;
+                        continue;
+                    }
+                    TailDecision::Continue(next) => {
                         i = next;
                         continue;
                     }
-                    if matches!(comma_mode, StrictCommaMode::UnknownSchemeOwsList)
-                        && let Some(content) = strict_frame_run_glued_content_start(
+                }
+            }
+            match bytes[i] {
+                b'\r' | b'\n' => break,
+                b'&' => {
+                    if query_field
+                        || is_clean_auth_record_tail(text, i, query_field, anchors, memo)
+                        || is_strict_field_or_delegable_anchor_at(
                             text,
-                            i,
-                            query_field,
+                            i + 1,
                             anchors,
+                            query_field,
                             memo,
                         )
-                    {
-                        i = content;
-                        continue;
-                    }
-                }
-                i += 1;
-                continue;
-            }
-            b')' | b']' | b'}' | b'>' => {
-                if let Some(content) =
-                    strict_frame_run_glued_content_start(text, i, query_field, anchors, memo)
-                {
-                    i = content;
-                    continue;
-                }
-                break;
-            }
-            quote @ (b'"' | b'\'') => {
-                match comma_mode {
-                    StrictCommaMode::CommaOwsList | StrictCommaMode::LegacyCommaOwsList => {
-                        if open_quote == Some(quote) {
-                            open_quote = None;
-                            i += 1;
-                            if is_anchor_at(text, i, anchors, query_field, memo) {
-                                break;
-                            }
-                            if is_reserved_anchor_shape_at(text, i) {
-                                fail_closed_anchor_start = true;
-                            }
-                            continue;
-                        }
-                        if !is_strict_outer_quote_closer(text, i + 1, query_field, memo, anchors) {
-                            if open_quote.is_none() {
-                                open_quote = Some(quote);
-                            }
-                            i += 1;
-                            if is_anchor_at(text, i, anchors, query_field, memo) {
-                                break;
-                            }
-                            if is_reserved_anchor_shape_at(text, i) {
-                                fail_closed_anchor_start = true;
-                            }
-                            continue;
-                        }
-                    }
-                    StrictCommaMode::UnknownSchemeOwsList => {
-                        if !is_strict_outer_quote_closer(text, i + 1, query_field, memo, anchors) {
-                            i += 1;
-                            if is_anchor_at(text, i, anchors, query_field, memo) {
-                                break;
-                            }
-                            if is_reserved_anchor_shape_at(text, i) {
-                                fail_closed_anchor_start = true;
-                            }
-                            continue;
-                        }
-                    }
-                    StrictCommaMode::RecordTail => {}
-                }
-                break;
-            }
-            b',' => match comma_mode {
-                StrictCommaMode::RecordTail => {
-                    if is_clean_auth_record_tail(text, i, query_field, anchors, memo)
-                        || is_anchor_at(text, i + 1, anchors, query_field, memo)
                     {
                         break;
                     }
                     if is_reserved_anchor_shape_at(text, i + 1) {
                         fail_closed_anchor_start = true;
                     }
-                    if i >= clean_tail_until
+                    if i >= clean_tail_until {
+                        if let Some(next) =
+                            strict_frame_tail_scan_start(text, i, query_field, anchors, memo, None)
+                                .consume(i, &mut clean_tail_until)
+                        {
+                            i = next;
+                            continue;
+                        }
+                        if matches!(comma_mode, StrictCommaMode::UnknownSchemeOwsList)
+                            && let Some(content) = strict_frame_run_glued_content_start(
+                                text,
+                                i,
+                                query_field,
+                                anchors,
+                                memo,
+                            )
+                        {
+                            i = content;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                b')' | b']' | b'}' | b'>' => {
+                    if let Some(content) =
+                        strict_frame_run_glued_content_start(text, i, query_field, anchors, memo)
+                    {
+                        i = content;
+                        continue;
+                    }
+                    break;
+                }
+                quote @ (b'"' | b'\'') => {
+                    match comma_mode {
+                        StrictCommaMode::CommaOwsList | StrictCommaMode::LegacyCommaOwsList => {
+                            if open_quote == Some(quote) {
+                                open_quote = None;
+                                i += 1;
+                                if is_anchor_at(text, i, anchors, query_field, memo) {
+                                    break;
+                                }
+                                if is_reserved_anchor_shape_at(text, i) {
+                                    fail_closed_anchor_start = true;
+                                }
+                                continue;
+                            }
+                            if !is_strict_outer_quote_closer(
+                                text,
+                                i + 1,
+                                query_field,
+                                memo,
+                                anchors,
+                            ) {
+                                if open_quote.is_none() {
+                                    open_quote = Some(quote);
+                                }
+                                i += 1;
+                                if is_anchor_at(text, i, anchors, query_field, memo) {
+                                    break;
+                                }
+                                if is_reserved_anchor_shape_at(text, i) {
+                                    fail_closed_anchor_start = true;
+                                }
+                                continue;
+                            }
+                        }
+                        StrictCommaMode::UnknownSchemeOwsList => {
+                            if !is_strict_outer_quote_closer(
+                                text,
+                                i + 1,
+                                query_field,
+                                memo,
+                                anchors,
+                            ) {
+                                i += 1;
+                                if is_anchor_at(text, i, anchors, query_field, memo) {
+                                    break;
+                                }
+                                if is_reserved_anchor_shape_at(text, i) {
+                                    fail_closed_anchor_start = true;
+                                }
+                                continue;
+                            }
+                        }
+                        StrictCommaMode::RecordTail => {}
+                    }
+                    break;
+                }
+                b',' => match comma_mode {
+                    StrictCommaMode::RecordTail => {
+                        if is_clean_auth_record_tail(text, i, query_field, anchors, memo)
+                            || is_anchor_at(text, i + 1, anchors, query_field, memo)
+                        {
+                            break;
+                        }
+                        if is_reserved_anchor_shape_at(text, i + 1) {
+                            fail_closed_anchor_start = true;
+                        }
+                        if i >= clean_tail_until
+                            && let Some(next) = strict_frame_tail_scan_start(
+                                text,
+                                i,
+                                query_field,
+                                anchors,
+                                memo,
+                                None,
+                            )
+                            .consume(i, &mut clean_tail_until)
+                        {
+                            i = next;
+                            continue;
+                        }
+                    }
+                    StrictCommaMode::CommaOwsList
+                    | StrictCommaMode::LegacyCommaOwsList
+                    | StrictCommaMode::UnknownSchemeOwsList => {
+                        match comma_ows_list_continuation(
+                            text,
+                            i,
+                            comma_mode,
+                            fail_closed_anchor_start,
+                            if i == start {
+                                initial_frame_start
+                            } else {
+                                None
+                            },
+                            scan,
+                            memo,
+                        ) {
+                            Some(next) => {
+                                // Reset per-element quote tracking across list
+                                // separators so allowlist-exempted and masked
+                                // elements always enter the next element with
+                                // identical state.
+                                open_quote = None;
+                                if is_reserved_anchor_shape_at(text, next) {
+                                    fail_closed_anchor_start = true;
+                                }
+                                if let Some(seps) = separators.as_deref_mut() {
+                                    seps.push((i, next));
+                                }
+                                match comma_mode {
+                                    StrictCommaMode::UnknownSchemeOwsList => {
+                                        if !is_glued_eq_padding_before_hspace(text, next) {
+                                            // A comma-introduced `#auth-param` belongs to
+                                            // the unknown scheme's credential, so the
+                                            // parameter-list parser owns the rest of the
+                                            // list: masking its end keeps a later logfmt
+                                            // field while a secret parameter never leaks.
+                                            match classify_auth_param_start(text, next) {
+                                                AuthParamStart::Valid => {
+                                                    // Resume at the parsed end: a non-field
+                                                    // suffix is credential material too.
+                                                    i = auth_param_list_end_detailed(
+                                                        text,
+                                                        next,
+                                                        query_field,
+                                                        &mut memo.quote_closer,
+                                                        separators.as_deref_mut(),
+                                                    )
+                                                    .0;
+                                                    continue;
+                                                }
+                                                AuthParamStart::Malformed(pos) => {
+                                                    self.clean_tail_until = clean_tail_until;
+                                                    return auth_bare_fail_closed_end(
+                                                        text,
+                                                        pos,
+                                                        query_field,
+                                                    );
+                                                }
+                                                AuthParamStart::NotParam => {}
+                                            }
+                                        }
+                                    }
+                                    StrictCommaMode::RecordTail
+                                    | StrictCommaMode::CommaOwsList
+                                    | StrictCommaMode::LegacyCommaOwsList => {}
+                                }
+                                i = next;
+                                continue;
+                            }
+                            // Not a list separator: the comma is record punctuation,
+                            // so the span ends here without rewinding the OWS before
+                            // it, which keeps the original span geometry.
+                            None => break,
+                        }
+                    }
+                },
+                b';' => {
+                    let next = skip_hspace(bytes, i + 1);
+                    let had_ows = next > i + 1;
+                    if matches!(bytes.get(next), None | Some(b'\r' | b'\n'))
+                        || is_anchor_at(text, next, anchors, query_field, memo)
+                        || (had_ows
+                            && is_strict_field_or_delegable_anchor_at(
+                                text,
+                                next,
+                                anchors,
+                                query_field,
+                                memo,
+                            ))
+                    {
+                        break;
+                    }
+                    if is_reserved_anchor_shape_at(text, next) {
+                        fail_closed_anchor_start = true;
+                    }
+                    if i >= clean_tail_until {
+                        if let Some(clean_end) =
+                            clean_auth_record_tail_end(text, i, query_field, anchors, memo)
+                        {
+                            clean_tail_until = clean_tail_until.max(clean_end);
+                        } else if let Some(next) =
+                            strict_frame_tail_scan_start(text, i, query_field, anchors, memo, None)
+                                .consume(i, &mut clean_tail_until)
+                        {
+                            i = next;
+                            continue;
+                        }
+                    }
+                }
+                b' ' | b'\t' => {
+                    let name_start = skip_hspace(bytes, i);
+                    if auth_header_scheme_suffix_start(text, start, i).is_some()
+                        && !is_anchor_at(text, name_start, anchors, query_field, memo)
+                    {
+                        match classify_auth_param_start(text, name_start) {
+                            AuthParamStart::Valid => {
+                                i = auth_param_list_end_detailed(
+                                    text,
+                                    name_start,
+                                    query_field,
+                                    &mut memo.quote_closer,
+                                    separators.as_deref_mut(),
+                                )
+                                .0;
+                                continue;
+                            }
+                            AuthParamStart::Malformed(_) => {
+                                i = name_start;
+                                continue;
+                            }
+                            AuthParamStart::NotParam => {}
+                        }
+                    }
+                    if !fail_closed_anchor_start {
+                        if is_strict_field_start(text, i, anchors, query_field, memo) {
+                            break;
+                        }
+                        if is_reserved_anchor_shape_at(text, name_start) {
+                            fail_closed_anchor_start = true;
+                        }
+                    }
+                    if i >= clean_tail_until && !matches!(bytes.get(name_start), Some(b',' | b';'))
+                    {
+                        if let Some(clean_end) =
+                            clean_auth_whitespace_tail_end(text, i, query_field, anchors, memo)
+                        {
+                            clean_tail_until = clean_tail_until.max(clean_end);
+                        } else if let Some(next) =
+                            strict_frame_tail_scan_start(text, i, query_field, anchors, memo, None)
+                                .consume(i, &mut clean_tail_until)
+                        {
+                            i = next;
+                            continue;
+                        }
+                    }
+                    i = name_start;
+                    continue;
+                }
+                b'\\' => match bytes.get(i + 1) {
+                    // (1) A literal `\n`/`\r` separator ends the record.
+                    Some(b'n' | b'r') => break,
+                    // A literal `\t` before a recognized header/PEM anchor also
+                    // ends the value so the following header survives.
+                    Some(b't') if is_anchor_at(text, i + 2, anchors, query_field, memo) => break,
+                    // An escaped byte is value content, never a closer.
+                    Some(&next) if next != b'\r' && next != b'\n' => {
+                        i += 1 + text[i + 1..].chars().next().map_or(1, char::len_utf8);
+                        if is_anchor_at(text, i, anchors, query_field, memo) {
+                            break;
+                        }
+                        if is_reserved_anchor_shape_at(text, i) {
+                            fail_closed_anchor_start = true;
+                        }
+                        continue;
+                    }
+                    _ => break,
+                },
+                // Other ASCII Python whitespace (VT, FF, FS..US) jumps the whole
+                // non-EOL run in one step so repeated whitespace stays O(N) while
+                // still stopping before a recognized header or PEM anchor.
+                b'\x0b' | b'\x0c' | 0x1c..=0x1f => {
+                    let next = skip_python_non_eol_space(text, i + 1);
+                    if is_anchor_at(text, next, anchors, query_field, memo) {
+                        break;
+                    }
+                    if is_reserved_anchor_shape_at(text, next) {
+                        fail_closed_anchor_start = true;
+                    }
+                    i = next;
+                    continue;
+                }
+                // Any other ASCII non-word, non-`-` separator (`|`, `=`, `(`, `[`,
+                // `{`, `<`, `/`, `:`, ...) is a valid header left boundary
+                // (`header_left_boundary_ok`), so stop before it whenever a
+                // recognized header or PEM anchor immediately follows.
+                b if b < 0x80 && !is_ascii_word_byte(b) && b != b'-' => {
+                    if b == b':'
+                        && i >= clean_tail_until
                         && let Some(next) =
                             strict_frame_tail_scan_start(text, i, query_field, anchors, memo, None)
                                 .consume(i, &mut clean_tail_until)
@@ -11190,249 +11953,66 @@ fn strict_value_end_scan(
                         i = next;
                         continue;
                     }
-                }
-                StrictCommaMode::CommaOwsList
-                | StrictCommaMode::LegacyCommaOwsList
-                | StrictCommaMode::UnknownSchemeOwsList => {
-                    match comma_ows_list_continuation(
-                        text,
-                        i,
-                        comma_mode,
-                        fail_closed_anchor_start,
-                        if i == start {
-                            initial_frame_start
-                        } else {
-                            None
-                        },
-                        scan,
-                        memo,
-                    ) {
-                        Some(next) => {
-                            // Reset per-element quote tracking across list
-                            // separators so allowlist-exempted and masked
-                            // elements always enter the next element with
-                            // identical state.
-                            open_quote = None;
-                            if is_reserved_anchor_shape_at(text, next) {
-                                fail_closed_anchor_start = true;
-                            }
-                            if let Some(seps) = separators.as_deref_mut() {
-                                seps.push((i, next));
-                            }
-                            match comma_mode {
-                                StrictCommaMode::UnknownSchemeOwsList => {
-                                    if !is_glued_eq_padding_before_hspace(text, next) {
-                                        // A comma-introduced `#auth-param` belongs to
-                                        // the unknown scheme's credential, so the
-                                        // parameter-list parser owns the rest of the
-                                        // list: masking its end keeps a later logfmt
-                                        // field while a secret parameter never leaks.
-                                        match classify_auth_param_start(text, next) {
-                                            AuthParamStart::Valid => {
-                                                // Resume at the parsed end: a non-field
-                                                // suffix is credential material too.
-                                                i = auth_param_list_end_detailed(
-                                                    text,
-                                                    next,
-                                                    query_field,
-                                                    &mut memo.quote_closer,
-                                                    separators.as_deref_mut(),
-                                                )
-                                                .0;
-                                                continue;
-                                            }
-                                            AuthParamStart::Malformed(pos) => {
-                                                return auth_bare_fail_closed_end(
-                                                    text,
-                                                    pos,
-                                                    query_field,
-                                                );
-                                            }
-                                            AuthParamStart::NotParam => {}
-                                        }
-                                    }
-                                }
-                                StrictCommaMode::RecordTail
-                                | StrictCommaMode::CommaOwsList
-                                | StrictCommaMode::LegacyCommaOwsList => {}
-                            }
-                            i = next;
-                            continue;
-                        }
-                        // Not a list separator: the comma is record punctuation,
-                        // so the span ends here without rewinding the OWS before
-                        // it, which keeps the original span geometry.
-                        None => break,
-                    }
-                }
-            },
-            b';' => {
-                let next = skip_hspace(bytes, i + 1);
-                let had_ows = next > i + 1;
-                if matches!(bytes.get(next), None | Some(b'\r' | b'\n'))
-                    || is_anchor_at(text, next, anchors, query_field, memo)
-                    || (had_ows
-                        && is_strict_field_or_delegable_anchor_at(
-                            text,
-                            next,
-                            anchors,
-                            query_field,
-                            memo,
-                        ))
-                {
-                    break;
-                }
-                if is_reserved_anchor_shape_at(text, next) {
-                    fail_closed_anchor_start = true;
-                }
-                if i >= clean_tail_until {
-                    if let Some(clean_end) =
-                        clean_auth_record_tail_end(text, i, query_field, anchors, memo)
-                    {
-                        clean_tail_until = clean_tail_until.max(clean_end);
-                    } else if let Some(next) =
-                        strict_frame_tail_scan_start(text, i, query_field, anchors, memo, None)
-                            .consume(i, &mut clean_tail_until)
-                    {
-                        i = next;
-                        continue;
-                    }
-                }
-            }
-            b' ' | b'\t' => {
-                let name_start = skip_hspace(bytes, i);
-                if auth_header_scheme_suffix_start(text, start, i).is_some()
-                    && !is_anchor_at(text, name_start, anchors, query_field, memo)
-                {
-                    match classify_auth_param_start(text, name_start) {
-                        AuthParamStart::Valid => {
-                            i = auth_param_list_end_detailed(
-                                text,
-                                name_start,
-                                query_field,
-                                &mut memo.quote_closer,
-                                separators.as_deref_mut(),
-                            )
-                            .0;
-                            continue;
-                        }
-                        AuthParamStart::Malformed(_) => {
-                            i = name_start;
-                            continue;
-                        }
-                        AuthParamStart::NotParam => {}
-                    }
-                }
-                if !fail_closed_anchor_start {
-                    if is_strict_field_start(text, i, anchors, query_field, memo) {
+                    if is_anchor_at(text, i + 1, anchors, query_field, memo) {
                         break;
                     }
-                    if is_reserved_anchor_shape_at(text, name_start) {
+                    if is_reserved_anchor_shape_at(text, i + 1) {
                         fail_closed_anchor_start = true;
                     }
                 }
-                if i >= clean_tail_until && !matches!(bytes.get(name_start), Some(b',' | b';')) {
-                    if let Some(clean_end) =
-                        clean_auth_whitespace_tail_end(text, i, query_field, anchors, memo)
-                    {
-                        clean_tail_until = clean_tail_until.max(clean_end);
-                    } else if let Some(next) =
-                        strict_frame_tail_scan_start(text, i, query_field, anchors, memo, None)
-                            .consume(i, &mut clean_tail_until)
-                    {
-                        i = next;
-                        continue;
-                    }
-                }
-                i = name_start;
-                continue;
-            }
-            b'\\' => match bytes.get(i + 1) {
-                // (1) A literal `\n`/`\r` separator ends the record.
-                Some(b'n' | b'r') => break,
-                // A literal `\t` before a recognized header/PEM anchor also
-                // ends the value so the following header survives.
-                Some(b't') if is_anchor_at(text, i + 2, anchors, query_field, memo) => break,
-                // An escaped byte is value content, never a closer.
-                Some(&next) if next != b'\r' && next != b'\n' => {
-                    i += 1 + text[i + 1..].chars().next().map_or(1, char::len_utf8);
-                    if is_anchor_at(text, i, anchors, query_field, memo) {
-                        break;
-                    }
-                    if is_reserved_anchor_shape_at(text, i) {
-                        fail_closed_anchor_start = true;
-                    }
-                    continue;
-                }
-                _ => break,
-            },
-            // Other ASCII Python whitespace (VT, FF, FS..US) jumps the whole
-            // non-EOL run in one step so repeated whitespace stays O(N) while
-            // still stopping before a recognized header or PEM anchor.
-            b'\x0b' | b'\x0c' | 0x1c..=0x1f => {
-                let next = skip_python_non_eol_space(text, i + 1);
-                if is_anchor_at(text, next, anchors, query_field, memo) {
-                    break;
-                }
-                if is_reserved_anchor_shape_at(text, next) {
-                    fail_closed_anchor_start = true;
-                }
-                i = next;
-                continue;
-            }
-            // Any other ASCII non-word, non-`-` separator (`|`, `=`, `(`, `[`,
-            // `{`, `<`, `/`, `:`, ...) is a valid header left boundary
-            // (`header_left_boundary_ok`), so stop before it whenever a
-            // recognized header or PEM anchor immediately follows.
-            b if b < 0x80 && !is_ascii_word_byte(b) && b != b'-' => {
-                if b == b':'
-                    && i >= clean_tail_until
-                    && let Some(next) =
-                        strict_frame_tail_scan_start(text, i, query_field, anchors, memo, None)
-                            .consume(i, &mut clean_tail_until)
-                {
-                    i = next;
-                    continue;
-                }
-                if is_anchor_at(text, i + 1, anchors, query_field, memo) {
-                    break;
-                }
-                if is_reserved_anchor_shape_at(text, i + 1) {
-                    fail_closed_anchor_start = true;
-                }
-            }
-            b if b >= 0x80 => {
-                if let Some(c) = text[i..].chars().next() {
-                    // Every non-ASCII scalar is a header left boundary, not
-                    // only the Unicode whitespace that ends this value class.
-                    let next = i + c.len_utf8();
-                    if is_anchor_at(text, next, anchors, query_field, memo) {
-                        if memo.anchor_probe_stop {
-                            i = next;
-                        }
-                        break;
-                    }
-                    if is_reserved_anchor_shape_at(text, next) {
-                        fail_closed_anchor_start = true;
-                    }
-                    if is_python_space(c) {
-                        let next = skip_python_non_eol_space(text, next);
+                b if b >= 0x80 => {
+                    if let Some(c) = text[i..].chars().next() {
+                        // Every non-ASCII scalar is a header left boundary, not
+                        // only the Unicode whitespace that ends this value class.
+                        let next = i + c.len_utf8();
                         if is_anchor_at(text, next, anchors, query_field, memo) {
+                            if memo.anchor_probe_stop {
+                                i = next;
+                            }
                             break;
                         }
                         if is_reserved_anchor_shape_at(text, next) {
                             fail_closed_anchor_start = true;
                         }
-                        i = next;
-                        continue;
+                        if is_python_space(c) {
+                            let next = skip_python_non_eol_space(text, next);
+                            if is_anchor_at(text, next, anchors, query_field, memo) {
+                                break;
+                            }
+                            if is_reserved_anchor_shape_at(text, next) {
+                                fail_closed_anchor_start = true;
+                            }
+                            i = next;
+                            continue;
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
         }
-        i += text[i..].chars().next().map_or(1, char::len_utf8);
+        self.clean_tail_until = clean_tail_until;
+        i
     }
-    i
+}
+
+fn strict_value_end_scan(
+    text: &str,
+    start: usize,
+    comma_mode: StrictCommaMode,
+    initial_frame_start: Option<usize>,
+    separators: Option<&mut Vec<(usize, usize)>>,
+    scan: StrictScanContext,
+    memo: &mut AnchorScanMemo,
+) -> usize {
+    let mut tail = StrictValueTailScan {
+        text,
+        comma_mode,
+        initial_frame_start,
+        scan,
+        clean_tail_until: 0,
+    };
+    tail.run(start, separators, memo)
 }
 
 /// The first byte of the list element after the comma at `comma_pos` when
@@ -12465,14 +13045,18 @@ fn evaluate_partial_anchor(
                 };
             }
             let inner_query_field = bytes.get(delim) == Some(&b'=');
-            let (mut frame, val_start, mut empty_wrapper_closer) =
-                auth_value_frame_at(text, candidate.start, delim, false);
+            let frame_at = auth_value_frame_at(text, candidate.start, delim, false);
+            let mut frame = frame_at.frame;
+            let val_start = frame_at.value_start;
+            let enclosing_wrapper = frame_at.enclosing_wrapper;
+            let mut empty_wrapper_closer = frame_at.empty_wrapper_closer;
             let mut reclassified_wrapper = None;
             if empty_wrapper_closer {
                 (frame, _, empty_wrapper_closer, reclassified_wrapper) =
                     reclassify_glued_empty_wrapper_frame(
                         text,
                         val_start,
+                        candidate.start,
                         frame,
                         inner_query_field,
                         anchors,
@@ -12595,6 +13179,7 @@ fn evaluate_partial_anchor(
                 frame,
                 query_field: inner_query_field,
                 reclassified_wrapper,
+                enclosing_wrapper,
             };
             let span = if is_api_key {
                 strict_opaque_value(text, site, None, disabled, &mut owner_memo)
@@ -12823,14 +13408,18 @@ fn is_following_header_anchor_boundary_at(
         return false;
     };
     let inner_query_field = text.as_bytes().get(delim) == Some(&b'=');
-    let (mut frame, val_start, mut empty_wrapper_closer) =
-        auth_value_frame_at(text, candidate.start, delim, false);
+    let frame_at = auth_value_frame_at(text, candidate.start, delim, false);
+    let mut frame = frame_at.frame;
+    let val_start = frame_at.value_start;
+    let enclosing_wrapper = frame_at.enclosing_wrapper;
+    let mut empty_wrapper_closer = frame_at.empty_wrapper_closer;
     let mut reclassified_wrapper = None;
     if empty_wrapper_closer {
         (frame, _, empty_wrapper_closer, reclassified_wrapper) =
             reclassify_glued_empty_wrapper_frame(
                 text,
                 val_start,
+                candidate.start,
                 frame,
                 inner_query_field,
                 anchors,
@@ -12890,6 +13479,7 @@ fn is_following_header_anchor_boundary_at(
         frame,
         query_field: inner_query_field,
         reclassified_wrapper,
+        enclosing_wrapper,
     };
     let span = if is_api_key {
         strict_opaque_value(text, site, None, disabled, &mut owner_memo)
@@ -13083,7 +13673,7 @@ fn anchor_frame_value_start(text: &str, pos: usize) -> Option<usize> {
     if is_oauth_key_name(name) {
         Some(oauth_value_frame_after(bytes, after).1)
     } else {
-        Some(auth_value_frame_at(text, pos, after, false).1)
+        Some(auth_value_frame_at(text, pos, after, false).value_start)
     }
 }
 
@@ -14265,8 +14855,11 @@ fn legacy_extended_auth_anchor_final_end(
     let before = skip_hspace_back(bytes, delim, 0);
     let name_end = skip_quote_frame_back(bytes, before, 0);
     let key_had_closing_quote = name_end != before;
-    let (frame, value_start, empty_wrapper_closer) =
-        auth_value_frame_at(text, candidate.start, delim, key_had_closing_quote);
+    let frame_at = auth_value_frame_at(text, candidate.start, delim, key_had_closing_quote);
+    let frame = frame_at.frame;
+    let value_start = frame_at.value_start;
+    let empty_wrapper_closer = frame_at.empty_wrapper_closer;
+    let enclosing_wrapper = frame_at.enclosing_wrapper;
     if empty_wrapper_closer {
         return None;
     }
@@ -14328,6 +14921,7 @@ fn legacy_extended_auth_anchor_final_end(
         frame,
         query_field: inner_query_field,
         reclassified_wrapper: None,
+        enclosing_wrapper,
     };
     if value_span.is_none()
         && anchors.auth_extended

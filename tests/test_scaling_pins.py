@@ -1709,6 +1709,203 @@ class TestAuthHeadersStrictFloodScaling:
             label="the quote barrier prefix flood pin",
         )
 
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("prefix", "unit", "suffix", "expected", "rules", "small"),
+        [
+            (
+                "Authorization: ",
+                '""&',
+                "Z",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: ",
+                '"")',
+                "Z",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: tok",
+                '&""',
+                "Z",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: tok",
+                '&""',
+                "",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: tok",
+                '&""',
+                "&status=200",
+                "Authorization: ***&status=200",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: tok",
+                '&""',
+                "& status=200",
+                "Authorization: ***& status=200",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: *** ",
+                '""&',
+                "Z",
+                "Authorization: *** ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "curl -H 'Authorization: ",
+                '""&',
+                "Z' -X GET",
+                "curl -H 'Authorization: ***' -X GET",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                'curl -H "Authorization: ',
+                '""&',
+                'Z" -X GET',
+                'curl -H "Authorization: ***" -X GET',
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: ",
+                r'\"\"&',
+                "Z",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "x-api-key: ",
+                '""&',
+                "Z",
+                "x-api-key: ***",
+                ["api_key_headers"],
+                1_000,
+            ),
+            (
+                "Authorization: Bearer tok",
+                '&""',
+                "Z",
+                "Authorization: Bearer ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: tok",
+                '& ""',
+                "Z",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: tok",
+                '; ""',
+                "Z",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                500,
+            ),
+            (
+                "Authorization: tok",
+                '; ""',
+                "",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                500,
+            ),
+        ],
+        ids=[
+            "empty-amp-dirty",
+            "empty-paren-dirty",
+            "tok-amp-empty-dirty",
+            "tok-amp-empty-clean-eof",
+            "tok-amp-empty-field-suffix",
+            "tok-amp-empty-space-field-suffix",
+            "masked-prefix-empty-amp-dirty",
+            "wrapped-empty-amp-dirty",
+            "same-quote-wrapped-empty-amp-dirty",
+            "escaped-empty-amp-dirty",
+            "api-key-empty-amp-dirty",
+            "bearer-tok-amp-empty-dirty",
+            "tok-amp-space-empty-dirty",
+            "tok-semi-space-empty-dirty",
+            "tok-semi-space-empty-clean-eof",
+        ],
+    )
+    def test_empty_quote_tail_floods_stay_linear(
+        self,
+        prefix: str,
+        unit: str,
+        suffix: str,
+        expected: str,
+        rules: list[str],
+        small: int,
+    ) -> None:
+        """Repeated empty-quote structural tails grow N -> 2N -> 4N without
+        rescanning the remaining suffix or recursing per empty quote pair."""
+        _assert_exact_then_linear_steps(
+            lambda count: prefix + unit * count + suffix,
+            lambda _count: expected,
+            rules,
+            small=small,
+            label=f"the empty-quote tail flood pin ({unit!r})",
+        )
+
+    @pytest.mark.timing
+    def test_compiled_redactor_empty_quote_tail_flood_stays_linear(self) -> None:
+        """Single-pass CompiledRedactor strict-auth scans stay linear over
+        repeated empty-quote ampersand tails."""
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("strict", "log:auth_headers_strict")]
+        )
+        small = 1_000
+        sizes = (small, 2 * small, 4 * small)
+        texts = ["Authorization: " + '""&' * count + "Z" for count in sizes]
+        for text in texts:
+            out = redactor.scrub(text)
+            assert out == "Authorization: ***"
+            assert redactor.scrub(out) == out
+
+        def measure() -> list[float]:
+            walls: list[float] = []
+            for index in range(len(texts) - 1):
+                small_ms, large_ms = min_wall_pair_ms(
+                    lambda text=texts[index]: redactor.scrub(text),
+                    lambda text=texts[index + 1]: redactor.scrub(text),
+                )
+                walls.extend([small_ms, large_ms])
+            return walls
+
+        def check(pair: Sequence[float]) -> None:
+            _assert_linear_per_doubling(pair[0], pair[1], 2, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label="the compiled-redactor empty-quote tail flood pin",
+        )
+
 
 # --- scrub_log_text: anchor-handoff and quote-lookahead floods ---------------------
 #

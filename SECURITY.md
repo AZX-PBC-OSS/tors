@@ -125,9 +125,10 @@ closed (`Proxy-Authorization: ] mac=TOPSECRET123` becomes
 `{` that just closed an item. Known-scheme leading commas mask across all
 nineteen schemes (`Authorization: Bearer , TOPSECRET123` becomes
 `Authorization: Bearer ***`), and an empty initial semicolon no longer
-fabricates a mask (`Authorization: ;;`, `x-api-key: ;;`, and
-`Authorization: ;, status=200` stay unchanged) while the pinned
-`x-api-key: ;&next=1` still becomes `x-api-key: ***&next=1` and a glued
+fabricates a mask (`Authorization: ;;` and `Authorization: ;, status=200` stay
+unchanged). `api_key_headers` shares the same punctuation, container, and
+empty-quote grammar: `x-api-key: ;;` stays unchanged while its pinned
+`x-api-key: ;&next=1` still becomes `x-api-key: ***&next=1`. A glued
 `; &<field>=<value>` or orphan `; ] <field>` tail fails closed (a spaced
 `; & <field>` stays prose). An immediately empty wrapper quote whose close
 glues credential content masks through the bare grammar, closer-led
@@ -140,7 +141,7 @@ persistent-snapshot container index bounded by the queried line length. The `;&<
 `Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
 (`Authorization: Bearer Token &mac=TOPSECRET123` becomes
 `Authorization: Bearer *** &mac=TOPSECRET123`) are disclosed syntactic
-boundaries, not fixed leaks. The residual class is disclosed in `docs/api.md`: a second word after a resolved credential
+boundaries, not accidental leaks. The residual class is disclosed in `docs/api.md`: a second word after a resolved credential
 (`Authorization: Bearer secret1 secret2`), an already-masked or correlation
 token suffix (`Authorization: Bearer *** secretmaterial`,
 `Authorization: Bearer *** "secret"`,
@@ -197,7 +198,7 @@ context, and cold-path `BTreeMap`s for multi-anchor chain verdicts and nested
 legacy empty-header chains), so scans stay strictly linear or O(N log N) and
 ordinary single-anchor paths allocate nothing for the memo; the punctuation,
 container-bracket, and empty-quote grammar work is linear in the input and
-does not lower the cold multi-anchor O(N log N) bound. Valid
+does not change the cold multi-anchor O(N log N) bound. Valid
 mid-value PEM private-key headers are preserved
 unconditionally across the auth and bare-Bearer lanes because the header text
 is never credential material; the PEM key block is left to `secret_tokens` or
