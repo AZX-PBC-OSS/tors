@@ -3385,6 +3385,27 @@ class TestBracketGrammarMatrix:
                 _assert_serializer_sibling(got, _BRACKET_WRAPPER_SHAPES[wrapper])
             _assert_compiled_bracket_lane("auth_headers_strict", text, got)
 
+    def test_nonempty_unknown_scheme_quoted_list_elements_fail_closed(self) -> None:
+        for template in (
+            'Authorization: CustomScheme k1, "k2" {marker}',
+            'authorization=CustomScheme k1, "k2" {marker}&status=500',
+            'Authorization: CustomScheme k1, "{marker}" extra',
+            'Authorization: CustomScheme k1, "" {marker}',
+        ):
+            payload = template.format(marker=_BRACKET_MARKER)
+            for wrapper in _BRACKET_WRAPPERS:
+                text = _encode_bracket_wrapper(payload, wrapper)
+                rules = ["auth_headers_strict"]
+                got = tors.scrub_log_text(text, rules)
+                label = (payload, wrapper)
+                assert got == reference_scrub_log_text(text, rules), label
+                assert _BRACKET_MARKER not in got, (label, text, got)
+                assert tors.scrub_log_text(got, rules) == got, label
+                _assert_one_round_parity(text, rules)
+                if wrapper != "plain":
+                    _assert_serializer_sibling(got, _BRACKET_WRAPPER_SHAPES[wrapper])
+                _assert_compiled_bracket_lane("auth_headers_strict", text, got)
+
     @given(case=_bracket_matrix_case())
     @settings(max_examples=300, deadline=None)
     def test_bracket_matrix_property_keeps_secrets_absent_and_frames_intact(

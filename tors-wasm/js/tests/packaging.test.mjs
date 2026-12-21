@@ -574,11 +574,17 @@ test("the published module is the build output and is inside its size budget", (
     "the budget is a ceiling above the measured baseline, not below it",
   );
   const headroom = BUDGET.budgetBytes - BUDGET.baselineBytes;
+  const measuredHeadroom = BUDGET.budgetBytes - published.length;
   assert.ok(BUDGET.budgetBytes % 1024 === 0, "the budget is a whole-KiB ceiling");
   assert.ok(
     headroom >= 1024 && headroom <= 2047,
     "the budget is next-whole-KiB plus one KiB of headroom above the measured baseline, " +
       `not ${headroom} bytes ahead of it`,
+  );
+  assert.ok(
+    measuredHeadroom >= 1024,
+    `${BUDGET.artifact} leaves only ${measuredHeadroom} bytes of real headroom under ` +
+      `its ${BUDGET.budgetBytes}-byte budget; rebaseline the budget deliberately`,
   );
 });
 

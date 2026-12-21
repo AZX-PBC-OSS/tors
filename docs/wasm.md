@@ -226,7 +226,8 @@ glues credential content masks through the bare grammar
 `Authorization: Bearer "" db prose`, a clean empty wrapper frame, and a
 matched frame (`(Authorization: ) "" status=200`) stay unchanged. The new
 work is linear in the input with a line-scoped lazy persistent-snapshot container
-index bounded by the queried line length; cold multi-anchor chains retain the O(N log N)
+index bounded by the furthest queried offset on the active line; cold
+multi-anchor chains retain the O(N log N)
 bound.
 The `;&<k>=<v>` shape (`Authorization: ;&mac=TOPSECRET123` returns
 `Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
@@ -239,9 +240,12 @@ repr-style outer quotes and query-`&` boundaries keep working
 and `Authorization: & status=200` stays unchanged), and a padded `token68`
 credential with one or more trailing `=` bytes (`abc=` or `abc==`, as in
 `Authorization: Bearer abc==`) masks like any other. On bare-led unknown-scheme
-or scheme-less lists, a quoted or closer-led element after `, ` ends masking
-just like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
-`Authorization: ***, "value"`), whereas a leading `#auth-param` list
+or scheme-less lists, a standalone quoted element at a record boundary ends
+masking just like `api_key_headers` (`Authorization: CustomScheme k1, "value"`
+becomes `Authorization: ***, "value"`), while a quoted element with trailing
+credential material or a glued tail fails closed over the rest of the value
+(`Authorization: CustomScheme k1, "k2" extra_secret` becomes
+`Authorization: ***`), whereas a leading `#auth-param` list
 (`Authorization: CustomScheme id=1, "value"`) fails closed to
 `Authorization: ***`. A valid PEM private-key header
 (`-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`)

@@ -788,6 +788,21 @@ class TestScrubLogTextExtendedRulesScaling:
             )
 
     @pytest.mark.timing
+    def test_single_line_prefix_header_with_trailing_prose_stays_linear(self) -> None:
+        """An auth header near offset 0 with 1 MiB -> 4 MiB of trailing prose
+        on the same line is charged only its queried prefix."""
+        prefix = "(Authorization: ) status=200 "
+        small_text = prefix + "a" * (1 << 20)
+        large_text = prefix + "a" * (4 << 20)
+        assert tors.scrub_log_text(small_text, ["auth_headers_strict"]) == small_text
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(small_text, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(large_text, ["auth_headers_strict"]),
+            factor=4,
+            label="the single-line prefix-bracket trailing-prose pin",
+        )
+
+    @pytest.mark.timing
     def test_a_rejected_api_key_name_stays_linear(self) -> None:
         """A name rejected by the left boundary (`my_api_key:`) is the cheap
         path: each candidate must cost its own bytes, never a rescan of the
@@ -1371,6 +1386,34 @@ class TestAuthHeadersStrictListScaling:
             small=16_000,
             large=64_000,
             label="the strict-auth mixed-quote escaped-key flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_rejected_nested_sibling_lookahead_stays_linear(self) -> None:
+        """Plausible numeric siblings before one malformed member must not
+        make each nested wrapper quote rescan the entire remaining object."""
+
+        def build(count: int) -> str:
+            raw = 'curl -H "Authorization: "Zq9SecretMarker""'
+            members = ", ".join(f'"k{index}": 200' for index in range(count))
+            text = '{"hdr": ' + json.dumps(raw) + ", " + members + ", extra_secret}"
+            for _ in range(2):
+                text = json.dumps({"hdr": text, "safe": "visible"})
+            return text
+
+        small_text = build(250)
+        large_text = build(1_000)
+        for text in (small_text, large_text):
+            out = tors.scrub_log_text(text, ["auth_headers_strict"])
+            assert "Zq9SecretMarker" not in out
+            assert "extra_secret" not in out
+            assert json.loads(out)["safe"] == "visible"
+
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(small_text, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(large_text, ["auth_headers_strict"]),
+            factor=4,
+            label="the rejected nested sibling lookahead pin",
         )
 
     @pytest.mark.timing

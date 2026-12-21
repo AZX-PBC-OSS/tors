@@ -791,6 +791,21 @@ class TestApiReferenceExamples:
                 "Authorization: ***",
             ),
             (
+                'Authorization: CustomScheme k1, "value"',
+                strict,
+                'Authorization: ***, "value"',
+            ),
+            (
+                'Authorization: CustomScheme k1, "k2" extra_secret',
+                strict,
+                "Authorization: ***",
+            ),
+            (
+                'authorization=CustomScheme k1, "k2" extra_secret&status=500',
+                strict,
+                "authorization=***&status=500",
+            ),
+            (
                 "Authorization: Bearer Token &mac=TOPSECRET123",
                 strict,
                 "Authorization: Bearer *** &mac=TOPSECRET123",

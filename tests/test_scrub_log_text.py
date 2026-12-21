@@ -7685,6 +7685,431 @@ class TestPunctuationLedStrictValues:
                 out = json.loads(out)
             assert out["next"] == "safe"
 
+    def test_nested_escaped_and_plain_wrappers_mask_quote_led_and_nested_header_values(
+        self,
+    ) -> None:
+        # Nested JSON-in-JSON record carrying a quote-led curl Authorization
+        # header: the enclosing-wrapper clamp must skip the value's own opener
+        # at arbitrary backslash depth instead of collapsing the span to empty.
+        nested_payload = (
+            r'{"payload": "{\"hdr\": \"curl -H \\\"Authorization: '
+            r'\\\"Zq9SecretMarker\\\"\", \"next\": \"safe\"}"}'
+        )
+        for rules in (AUTH_STRICT, LOG_RULES_ALL):
+            out = scrub_log_text(nested_payload, rules)
+            assert "Zq9SecretMarker" not in out, (rules, out)
+            parsed_outer = json.loads(out)
+            assert json.loads(parsed_outer["payload"])["next"] == "safe", (rules, out)
+            assert scrub_log_text(out, rules) == out, (rules, out)
+
+        # Repeated JSON serialization depths 1..3 for quote-led curl headers
+        # (opaque and known-scheme) must mask the marker while keeping outer
+        # JSON valid and siblings intact.
+        for raw in (
+            'curl -H "Authorization: "Zq9SecretMarker""',
+            'curl -H "Authorization: Bearer "Zq9SecretMarker""',
+        ):
+            serialized = raw
+            for depth in range(1, 4):
+                serialized = json.dumps({"hdr": serialized, "next": "safe"})
+                for rules in (AUTH_STRICT, LOG_RULES_ALL):
+                    out = scrub_log_text(serialized, rules)
+                    assert "Zq9SecretMarker" not in out, (raw, depth, rules, out)
+                    parsed = json.loads(out)
+                    assert parsed["next"] == "safe", (raw, depth, rules, out)
+                    assert scrub_log_text(out, rules) == out, (raw, depth, rules, out)
+
+        # Direct 3- and 5-backslash quote-led spellings across auth and API-key lanes.
+        for text, rules, forbidden in (
+            (
+                r'\\\"Authorization: \\\"Zq9SecretMarker\\\"',
+                AUTH_STRICT,
+                ("Zq9SecretMarker",),
+            ),
+            (
+                r'\\\\\"Authorization: \\\\\"Zq9SecretMarker\\\\\"',
+                AUTH_STRICT,
+                ("Zq9SecretMarker",),
+            ),
+            (
+                r'\\\"Authorization: \\\"Zq9SecretMarker\\\" extra\\\"',
+                AUTH_STRICT,
+                ("Zq9SecretMarker", "extra"),
+            ),
+            (
+                r'\\\"x-api-key: \\\"Zq9SecretMarker\\\"',
+                API_KEY,
+                ("Zq9SecretMarker",),
+            ),
+        ):
+            out = scrub_log_text(text, rules)
+            for marker in forbidden:
+                assert marker not in out, (text, rules, out)
+            assert scrub_log_text(out, rules) == out, (text, rules, out)
+
+        # Plain wrapped nested-header curl shape must not truncate mid-credential.
+        plain_nested = (
+            'curl -H "Authorization: Authorization: Bearer , "Zq9SecretMarker" extra"'
+        )
+        for rules in (AUTH_STRICT, LOG_RULES_ALL):
+            out = scrub_log_text(plain_nested, rules)
+            assert "Zq9SecretMarker" not in out, (rules, out)
+            assert "extra" not in out, (rules, out)
+            assert out.startswith('curl -H "Authorization: '), (rules, out)
+            assert out.endswith('"'), (rules, out)
+            assert scrub_log_text(out, rules) == out, (rules, out)
+
+    def test_nested_wrapper_closers_preserve_json_siblings(self) -> None:
+        raw = 'curl -H "Authorization: "Zq9SecretMarker""'
+        masked = 'curl -H "Authorization: ***"'
+        for sibling in (
+            200,
+            True,
+            None,
+            [],
+            {},
+            ["safe"],
+            {"safe": [1, False], "other": None},
+            'safe"quoted',
+            r"safe\path",
+            "safe\\",
+            r"unicode\u00e9",
+            "line\nbreak",
+        ):
+            text = json.dumps({"hdr": raw, "next": sibling, "tail": "safe"})
+            expected = json.dumps({"hdr": masked, "next": sibling, "tail": "safe"})
+            for depth in range(1, 5):
+                out = scrub_log_text(text, AUTH_STRICT)
+                assert out == expected, (sibling, depth, text, out)
+                assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+                assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+                assert _STRICT_ONE_SHOT.scrub(text) == expected
+                assert json.loads(out)["next"] == sibling
+                assert json.loads(out)["tail"] == "safe"
+                assert scrub_log_text(out, AUTH_STRICT) == out
+                text = json.dumps({"hdr": text, "next": sibling, "tail": "safe"})
+                expected = json.dumps({"hdr": expected, "next": sibling, "tail": "safe"})
+
+    def test_nested_wrapper_malformed_sibling_tail_fails_closed(self) -> None:
+        raw = 'curl -H "Authorization: "Zq9SecretMarker""'
+        valid = json.dumps({"hdr": raw, "next": 200})
+        valid_string = json.dumps({"hdr": raw, "next": "safe"})
+        malformed_string = valid_string.replace('"safe"', r'"\qextra_secret"')
+        malformed_key = valid_string.replace('"next"', r'"\qextra_secret"')
+        for malformed in (
+            valid[:-1] + ",extra_secret}",
+            valid + "extra_secret",
+            valid[:-1] + '], "tail": "extra_secret"}',
+            malformed_string,
+            malformed_key,
+        ):
+            text = malformed
+            for _ in range(2):
+                text = json.dumps({"hdr": text, "safe": "visible"})
+
+            out = scrub_log_text(text, AUTH_STRICT)
+
+            assert "Zq9SecretMarker" not in out, out
+            assert "extra_secret" not in out, out
+            assert json.loads(out)["safe"] == "visible"
+            assert reference_scrub_log_text(text, AUTH_STRICT) == out
+            assert _STRICT_ONE_SHOT.scrub(text) == out
+            assert scrub_log_text(out, AUTH_STRICT) == out
+
+    def test_wrapped_inner_closer_shapes_mask_whole_and_stay_fixed_points(self) -> None:
+        cases = (
+            (
+                'curl -H "Authorization: foo "Zq9Secret" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                'curl -H "Authorization: Bearer foo "Zq9Secret" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: Bearer ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                'curl -H "Authorization: CustomScheme k1, "k2" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***"',
+                ("k1", "k2", "extra"),
+            ),
+            (
+                'curl -H "Authorization: Bearer ""Zq9Secret" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: Bearer ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                'curl -H "Authorization: CustomScheme ""Zq9Secret" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                'curl -H "Authorization: "x-api-key: "Zq9Secret" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                'curl -H "Authorization: "Authorization: "Zq9Secret" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: "Authorization: ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                'curl -H "x-api-key: foo "Zq9Secret" extra"',
+                API_KEY,
+                'curl -H "x-api-key: ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                r'\"Authorization: CustomScheme k1, \"k2\" Zq9Secret\"',
+                AUTH_STRICT,
+                r'\"Authorization: ***\"',
+                ("k1", "k2", "Zq9Secret"),
+            ),
+            (
+                r'\\\"Authorization: \\\"Zq9SecretMarker\\\" extra\\\"',
+                AUTH_STRICT,
+                r'\\\"Authorization: ***\\\"',
+                ("Zq9SecretMarker", "extra"),
+            ),
+        )
+        for text, rules, expected, secrets in cases:
+            out = scrub_log_text(text, rules)
+            assert out == expected, (text, rules, out)
+            for secret in secrets:
+                assert secret not in out, (text, rules, secret, out)
+            assert scrub_log_text(out, rules) == out, (text, rules, out)
+            redactor = (
+                _STRICT_ONE_SHOT
+                if rules == AUTH_STRICT
+                else CompiledRedactor(
+                    [Rule.builtin("api_key", "log:api_key_headers")]
+                )
+            )
+            assert redactor.scrub(text) == expected, (text, rules)
+
+    def test_unknown_scheme_quoted_comma_list_fails_closed_over_trailing_credentials(
+        self,
+    ) -> None:
+        cases = (
+            (
+                'Authorization: CustomScheme k1, "k2" extra_secret',
+                "Authorization: ***",
+                ("k1", "k2", "extra_secret"),
+            ),
+            (
+                'authorization=CustomScheme k1, "k2" extra_secret&status=500',
+                "authorization=***&status=500",
+                ("k1", "k2", "extra_secret"),
+            ),
+            (
+                r'{"d": "Authorization: CustomScheme k1, \"k2\" extra_secret"}',
+                '{"d": "Authorization: ***"}',
+                ("k1", "k2", "extra_secret"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "value"&status=200',
+                "Authorization: ***&status=200",
+                ("k1", "value"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "" Zq9Secret',
+                "Authorization: ***",
+                ("k1", "Zq9Secret"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "value"',
+                'Authorization: ***, "value"',
+                ("k1",),
+            ),
+        )
+        for text, expected, secrets in cases:
+            for rules in (AUTH_STRICT, LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules, out)
+                for secret in secrets:
+                    assert secret not in out, (text, rules, secret, out)
+                assert scrub_log_text(out, rules) == out, (text, rules, out)
+
+        escaped_wrapper = r'\"Authorization: CustomScheme k1, \"k2\" extra_secret\"'
+        for rules in (AUTH_STRICT, LOG_RULES_ALL):
+            out = scrub_log_text(escaped_wrapper, rules)
+            for secret in ("k1", "k2", "extra_secret"):
+                assert secret not in out, (escaped_wrapper, rules, secret, out)
+            assert scrub_log_text(out, rules) == out, (escaped_wrapper, rules, out)
+
+    def test_unknown_scheme_quoted_list_elements_mask_embedded_punctuation(self) -> None:
+        cases = (
+            (
+                'Authorization: CustomScheme k1, "k2,still" extra_secret',
+                "Authorization: ***",
+                ("k1", "k2,still", "extra_secret"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "k2;still" extra_secret',
+                "Authorization: ***",
+                ("k1", "k2;still", "extra_secret"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "k2 status=200" extra_secret',
+                "Authorization: ***",
+                ("k1", "k2 status=200", "extra_secret"),
+            ),
+            (
+                'authorization=CustomScheme k1, "k2&extra_secret"&status=500',
+                "authorization=***&status=500",
+                ("k1", "k2&extra_secret"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, \"k2,still\" extra_secret',
+                "Authorization: ***",
+                ("k1", "k2,still", "extra_secret"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, "k2\",still" extra_secret',
+                "Authorization: ***",
+                ("k1", 'k2\",still', "extra_secret"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, "k2\nstill" extra_secret',
+                "Authorization: ***",
+                ("k1", r"k2\nstill", "extra_secret"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, "k2\rstill" extra_secret',
+                "Authorization: ***",
+                ("k1", r"k2\rstill", "extra_secret"),
+            ),
+            (
+                r'authorization=CustomScheme k1, "k2\nstill" extra_secret&status=500',
+                "authorization=***&status=500",
+                ("k1", r"k2\nstill", "extra_secret"),
+            ),
+        )
+        for text, expected, secrets in cases:
+            for rules in (AUTH_STRICT, LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules, out)
+                for secret in secrets:
+                    assert secret not in out, (text, rules, secret, out)
+                assert reference_scrub_log_text(text, rules) == expected
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+                assert scrub_log_text(out, rules) == out
+
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            text = serialize_container(
+                'Authorization: CustomScheme k1, "k2,still" extra_secret', shape
+            )
+            expected = serialize_container("Authorization: ***", shape)
+            out = scrub_log_text(text, AUTH_STRICT)
+            assert out == expected, (shape, text, out)
+            assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+            assert _STRICT_ONE_SHOT.scrub(text) == expected
+            assert scrub_log_text(out, AUTH_STRICT) == out
+
+    def test_api_key_quoted_list_elements_mask_literal_newline_escapes(self) -> None:
+        cases = (
+            (
+                r'x-api-key: k1, "k2\nstill" extra_secret',
+                "x-api-key: ***",
+            ),
+            (
+                r'x-api-key=CustomScheme k1, "k2\rstill" extra_secret&status=500',
+                "x-api-key=***&status=500",
+            ),
+            (
+                r'x-api-key: k1, "k2\tAuthorization: still" extra_secret',
+                "x-api-key: ***",
+            ),
+        )
+        for text, expected in cases:
+            for rules in (API_KEY, LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules, out)
+                assert "extra_secret" not in out, (text, rules, out)
+                assert reference_scrub_log_text(text, rules) == expected
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+                assert scrub_log_text(out, rules) == out
+
+    def test_following_quoted_value_angle_closer_preserves_clean_structural_tail(
+        self,
+    ) -> None:
+        text = 'Authorization: Bearer tok; , ;, "k":"v"> status=200'
+        expected = 'Authorization: Bearer ***; , ;, "k":"v"> status=200'
+
+        out = scrub_log_text(text, AUTH_STRICT)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+        assert scrub_log_text(out, AUTH_STRICT) == out
+
+    def test_deep_following_quoted_key_tail_chains_do_not_overflow_stack(
+        self,
+    ) -> None:
+        # Execute in disposable child processes so stack exhaustion fails as a
+        # clean assertion error instead of terminating the pytest runner.
+        cases = (
+            (
+                "default_semicolon_quoted_key",
+                "Authorization: Bearer tok; " + '";"k":"v", ' * 6000,
+                None,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "strict_semicolon_quoted_key",
+                "Authorization: tok; " + '";"k":"v", ' * 6000,
+                ["auth_headers_strict"],
+                "Authorization: ***",
+            ),
+            (
+                "api_key_semicolon_quoted_key",
+                "x-api-key: tok; " + '";"k":"v", ' * 6000,
+                ["api_key_headers"],
+                "x-api-key: ***",
+            ),
+            (
+                "all_semicolon_quoted_key",
+                "Authorization: Bearer tok; " + '";"k":"v", ' * 6000,
+                "all",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "default_escaped_after_comma_quoted_key",
+                "Authorization: Bearer tok; " + r', ;, \"k\":\"v\"' * 6000,
+                None,
+                "Authorization: Bearer ***",
+            ),
+        )
+        child_code = (
+            "import json, sys, tors\n"
+            "rules = json.loads(sys.argv[1])\n"
+            "text = sys.stdin.read()\n"
+            "out = tors.scrub_log_text(text, rules=rules)\n"
+            "sys.stdout.write(out)\n"
+        )
+        for label, payload, rules, expected_prefix in cases:
+            proc = subprocess.run(
+                [sys.executable, "-c", child_code, json.dumps(rules)],
+                input=payload,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            assert proc.returncode == 0, (
+                f"{label} crashed with returncode={proc.returncode}, "
+                f"stderr={proc.stderr!r}"
+            )
+            assert proc.stdout.startswith(expected_prefix), (label, proc.stdout[:80])
+            assert "tok" not in proc.stdout, label
+
 
 class TestBareBearerStrict:
     @pytest.mark.parametrize(

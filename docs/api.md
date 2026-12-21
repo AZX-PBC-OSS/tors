@@ -1743,9 +1743,14 @@ Twenty names, one closed set:
   `Authorization: *** status=200`), and logfmt following a resolved list
   survives (`Authorization: CustomScheme k1, k2 request_id=abc` becomes
   `Authorization: *** request_id=abc`). On bare-led unknown-scheme or
-  scheme-less lists, a quoted or closer-led element after `, ` ends masking
-  just like `api_key_headers` (`Authorization: CustomScheme k1, "value"`
-  becomes `Authorization: ***, "value"`), whereas a leading `#auth-param` list
+  scheme-less lists, a standalone quoted element at a record boundary ends
+  masking just like `api_key_headers` (`Authorization: CustomScheme k1,
+  "value"` becomes `Authorization: ***, "value"`), while a quoted element
+  with trailing credential material or a glued tail fails closed over the rest
+  of the value (`Authorization: CustomScheme k1, "k2" extra_secret` becomes
+  `Authorization: ***`, and
+  `authorization=CustomScheme k1, "k2" extra_secret&status=500` becomes
+  `authorization=***&status=500`), whereas a leading `#auth-param` list
   (`Authorization: CustomScheme id=1, "value"`) fails closed to
   `Authorization: ***`. A bare first token that is itself no
   `name=value` parameter masks a following non-anchor field too, so
@@ -1962,7 +1967,8 @@ Twenty names, one closed set:
   `Authorization: ***`), and a bare quoted empty value stays unchanged
   (`Authorization: "" TOPSECRET123`). These new punctuation, container, and
   empty-quote passes are linear in the input, and the line-scoped lazy
-  persistent-snapshot container index is bounded by the queried line length; cold multi-anchor handoff chains retain
+  persistent-snapshot container index is bounded by the furthest queried
+  offset on the active line; cold multi-anchor handoff chains retain
   the O(N log N) bound noted under `scrub_log_text`. A resolved-prefix
   `&<k>=<v>` shape is also an explicit syntactic boundary:
   `Authorization: Bearer Token &next=1` becomes `Authorization: Bearer ***
@@ -2314,7 +2320,7 @@ path, while a firing input can cost several complete chains. The punctuation,
 container-bracket, and empty-quote strict grammar work is linear in the input,
 and its line-scoped lazy persistent-snapshot container index is built lazily
 when an initial frame-punctuation run encounters a bracket closer and is
-bounded by the queried line length; the pre-existing cold
+bounded by the furthest queried offset on the active line; the pre-existing cold
 multi-anchor handoff bound remains O(N log N).
 
 ```python

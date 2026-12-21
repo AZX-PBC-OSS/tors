@@ -497,6 +497,32 @@ class TestScrubLogTextBracketIndexPeakBounded:
             "bracket index allocates beyond its compact per-line representation"
         )
 
+    def test_single_line_header_near_start_peak_ignores_trailing_prose(self) -> None:
+        setup = (
+            "text = '(Authorization: ) status=200 ' + 'a' * (8 * 1024 * 1024)\n"
+        )
+        base_kind, base_msg, base_peak_kib, base_source, base_done = _run_child(
+            "output = len(text)", setup=setup, timeout=60.0
+        )
+        _assert_alive(base_kind, base_msg, base_done)
+        assert base_kind == "OK", base_msg
+
+        kind, message, peak_kib, source, done = _run_child(
+            "output = tors.scrub_log_text(text, ['auth_headers_strict'])",
+            setup=setup,
+            timeout=60.0,
+        )
+        _assert_alive(kind, message, done)
+        assert kind == "OK", f"prefix header scrub must succeed, got {kind}: {message}"
+        peak_rss.skip_unmeasurable_peak(base_source)
+        peak_rss.skip_unmeasurable_peak(source)
+        ceiling_kib = base_peak_kib + 16 * 1024
+        assert peak_kib < ceiling_kib, (
+            f"peak {peak_kib / 1024:.0f} MiB exceeds baseline + 16 MiB "
+            f"({ceiling_kib / 1024:.0f} MiB): a leading bracket query must index "
+            "only the queried prefix, not 4x the trailing prose"
+        )
+
 
 # --- CompiledRedactor: pre-borrow max_input_chars guard -----------------------------
 #

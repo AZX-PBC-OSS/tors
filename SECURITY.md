@@ -92,9 +92,14 @@ credential or list survives (`Authorization: opaque_tok, next=1` becomes
 `Authorization: ***, next=1`, and
 `Authorization: CustomScheme k1, k2 request_id=abc` becomes
 `Authorization: *** request_id=abc`). On bare-led unknown-scheme or scheme-less
-lists, a quoted or closer-led element after `, ` ends masking just like
-`api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
-`Authorization: ***, "value"`), whereas a leading `#auth-param` list
+lists, a standalone quoted element at a record boundary ends masking just
+like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
+`Authorization: ***, "value"`), while a quoted element with trailing
+credential material or a glued tail fails closed over the rest of the value
+(`Authorization: CustomScheme k1, "k2" extra_secret` becomes
+`Authorization: ***`, and
+`authorization=CustomScheme k1, "k2" extra_secret&status=500` becomes
+`authorization=***&status=500`), whereas a leading `#auth-param` list
 (`Authorization: CustomScheme id=1, "value"`) fails closed to
 `Authorization: ***`. A `'` and an
 `&` never join an unknown scheme name, so repr-style outer quotes and
@@ -136,7 +141,8 @@ empty-quote tails fail closed (`Authorization: ) "" status=200` becomes
 `Authorization: ***`), and `Authorization: Bearer "" db prose`, a clean empty
 wrapper frame, and a matched frame (`(Authorization: ) "" status=200`) stay
 unchanged. The new work is linear in the input with a line-scoped lazy
-persistent-snapshot container index bounded by the queried line length. The `;&<k>=<v>` shape
+persistent-snapshot container index bounded by the furthest queried offset on
+the active line. The `;&<k>=<v>` shape
 (`Authorization: ;&mac=TOPSECRET123` becomes
 `Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
 (`Authorization: Bearer Token &mac=TOPSECRET123` becomes

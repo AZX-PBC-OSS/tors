@@ -372,3 +372,40 @@ fn multiline_single_leading_closer_allocates_bounded_to_line_not_whole_input() {
         stats.calls,
     );
 }
+
+#[test]
+fn single_line_leading_closer_near_start_allocates_bounded_to_prefix_not_trailing_prose() {
+    let trailing_prose = "a".repeat(1_048_576);
+
+    // Matched no-edit header near offset 0 with 1 MiB of trailing prose on the
+    // same line must index only through the queried prefix offset, never the
+    // trailing megabyte.
+    let no_edit_text = format!("(Authorization: ) status=200 {trailing_prose}");
+    let (out, stats) =
+        measure_allocations(|| scrub_log_text(&no_edit_text, RuleSet::AUTH_HEADERS_STRICT));
+    assert!(
+        matches!(out, Cow::Borrowed(_)),
+        "clean matched-container single-line input should remain borrowed"
+    );
+    assert_eq!(out.as_ref(), no_edit_text);
+    assert!(
+        stats.bytes <= 16 * 1024,
+        "expected prefix-bounded bracket index (<= 16 KiB) on ~1 MiB trailing prose, got {} bytes across {} calls",
+        stats.bytes,
+        stats.calls,
+    );
+
+    // Unmatched header near offset 0 emitting an 18-byte masked value must not
+    // add a 4x eager whole-line bracket index on top of the output buffer.
+    let edit_text = format!("Authorization: ) {trailing_prose}");
+    let (out, stats) =
+        measure_allocations(|| scrub_log_text(&edit_text, RuleSet::AUTH_HEADERS_STRICT));
+    assert_eq!(out.as_ref(), "Authorization: ***");
+    assert!(
+        stats.bytes <= edit_text.len() + 64 * 1024,
+        "expected prefix-bounded bracket index on edit path (<= input + 64 KiB), got {} bytes across {} calls for {} input bytes",
+        stats.bytes,
+        stats.calls,
+        edit_text.len(),
+    );
+}

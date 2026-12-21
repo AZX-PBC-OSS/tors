@@ -626,8 +626,9 @@ def scrub_secrets_report(
 # legacy empty-header chains, keeping scans strictly linear or O(N log N) with
 # no heap allocation on ordinary single-anchor paths; the punctuation,
 # container-bracket, and empty-quote grammar work is linear in the input with a
-# line-scoped lazy persistent-snapshot container index bounded by the queried
-# line length, while cold multi-anchor chains retain the O(N log N) bound.
+# line-scoped lazy persistent-snapshot container index bounded by the furthest
+# queried offset on the active line, while cold multi-anchor chains retain the
+# O(N log N) bound.
 # The bare_bearer and bare_bearer_strict reserved key guards stay
 # unconditional rather than active-owner gated, a documented deferred
 # boundary outside the active-owner anchor contract. In a colon-framed value

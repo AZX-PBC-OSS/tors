@@ -162,7 +162,8 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// with no heap allocation for the memo on ordinary single-anchor paths; the
 /// punctuation, container-bracket, and empty-quote grammar work is linear in
 /// the input with a line-scoped lazy persistent-snapshot container index
-/// bounded by the queried line length, while cold multi-anchor chains retain the O(N log N)
+/// bounded by the furthest queried offset on the active line, while cold
+/// multi-anchor chains retain the O(N log N)
 /// bound; the
 /// `bare_bearer` and `bare_bearer_strict` reserved key guards stay
 /// unconditional rather than active-owner gated, a documented deferred
@@ -244,7 +245,8 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// strictly linear or O(N log N) with no heap allocation on ordinary
 /// single-anchor paths; the punctuation, container-bracket, and empty-quote
 /// grammar work is linear in the input with a line-scoped lazy persistent-snapshot
-/// container index bounded by the queried line length, and does not change the cold multi-anchor
+/// container index bounded by the furthest queried offset on the active line,
+/// and does not change the cold multi-anchor
 /// bound. In a colon-framed value `&` ends the
 /// value only before a complete active handoff, a non-anchor logfmt field, or
 /// an empty record tail; in an `=`-delimited query field it ends the field

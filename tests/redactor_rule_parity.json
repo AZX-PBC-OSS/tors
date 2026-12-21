@@ -4223,6 +4223,110 @@
       ],
       "text": "{\"hdr\": \"curl -H \\\"Authorization: \\\"TOPSECRET123;\\\"\", \"next\": \"safe\"}",
       "scrub": "{\"hdr\": \"curl -H \\\"Authorization: ***\\\"\", \"next\": \"safe\"}"
+    },
+    {
+      "name": "strict-unknown-scheme-quoted-list-trailing-credential-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: CustomScheme k1, \"k2\" extra_secret",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "strict-unknown-scheme-quoted-list-trailing-credential-stops-at-query-boundary",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "authorization=CustomScheme k1, \"k2\" extra_secret&status=500",
+      "scrub": "authorization=***&status=500"
+    },
+    {
+      "name": "strict-unknown-scheme-standalone-quoted-list-element-survives-at-record-boundary",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: CustomScheme k1, \"value\"",
+      "scrub": "Authorization: ***, \"value\""
+    },
+    {
+      "name": "strict-wrapped-inner-closer-credential-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "curl -H \"Authorization: foo \"Zq9Secret\" extra\"",
+      "scrub": "curl -H \"Authorization: ***\""
+    },
+    {
+      "name": "strict-reclassified-empty-wrapper-anchor-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "curl -H \"Authorization: \"x-api-key: \"Zq9Secret\" extra\"",
+      "scrub": "curl -H \"Authorization: ***\""
+    },
+    {
+      "name": "strict-escaped-wrapper-unknown-scheme-quoted-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "\\\"Authorization: CustomScheme k1, \\\"k2\\\" Zq9Secret\\\"",
+      "scrub": "\\\"Authorization: ***\\\""
+    },
+    {
+      "name": "strict-unknown-scheme-quoted-list-embedded-comma-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: CustomScheme k1, \"k2,still\" extra_secret",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "strict-unknown-scheme-quoted-list-embedded-amp-stays-inside-element",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "authorization=CustomScheme k1, \"k2&extra_secret\"&status=500",
+      "scrub": "authorization=***&status=500"
+    },
+    {
+      "name": "strict-unknown-scheme-quoted-list-escaped-newline-stays-inside-element",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: CustomScheme k1, \"k2\\nstill\" extra_secret",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "strict-unknown-scheme-quoted-list-escaped-newline-stops-at-query-boundary",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "authorization=CustomScheme k1, \"k2\\nstill\" extra_secret&status=500",
+      "scrub": "authorization=***&status=500"
+    },
+    {
+      "name": "api-key-quoted-list-escaped-newline-stays-inside-element",
+      "rules": [
+        { "kind": "builtin", "name": "api-key", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: k1, \"k2\\nstill\" extra_secret",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "api-key-quoted-list-escaped-tab-stays-inside-element",
+      "rules": [
+        { "kind": "builtin", "name": "api-key", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: k1, \"k2\\tAuthorization: still\" extra_secret",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "strict-nested-wrapper-preserves-trailing-backslash-string-sibling",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"hdr\": \"{\\\"hdr\\\": \\\"{\\\\\\\"hdr\\\\\\\": \\\\\\\"curl -H \\\\\\\\\\\\\\\"Authorization: \\\\\\\\\\\\\\\"Zq9SecretMarker\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\"\\\\\\\", \\\\\\\"next\\\\\\\": \\\\\\\"safe\\\\\\\\\\\\\\\\\\\\\\\", \\\\\\\"tail\\\\\\\": \\\\\\\"safe\\\\\\\"}\\\", \\\"next\\\": \\\"safe\\\\\\\\\\\", \\\"tail\\\": \\\"safe\\\"}\", \"next\": \"safe\\\\\", \"tail\": \"safe\"}",
+      "scrub": "{\"hdr\": \"{\\\"hdr\\\": \\\"{\\\\\\\"hdr\\\\\\\": \\\\\\\"curl -H \\\\\\\\\\\\\\\"Authorization: ***\\\\\\\\\\\\\\\"\\\\\\\", \\\\\\\"next\\\\\\\": \\\\\\\"safe\\\\\\\\\\\\\\\\\\\\\\\", \\\\\\\"tail\\\\\\\": \\\\\\\"safe\\\\\\\"}\\\", \\\"next\\\": \\\"safe\\\\\\\\\\\", \\\"tail\\\": \\\"safe\\\"}\", \"next\": \"safe\\\\\", \"tail\": \"safe\"}"
     }
   ],
   "refusals": [

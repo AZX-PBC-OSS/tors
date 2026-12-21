@@ -1368,6 +1368,42 @@ pub fn check_fixed_matrix() {
         "Authorization: ***&",
         "strict empty record tail after ampersand",
     );
+    assert_exact(
+        strict,
+        "Authorization: CustomScheme k1, \"SECRETMARK42\" extra",
+        "Authorization: ***",
+        "unknown-scheme quoted list element with trailing credential",
+    );
+    assert_exact(
+        strict,
+        "authorization=CustomScheme k1, \"SECRETMARK42\" extra&status=500",
+        "authorization=***&status=500",
+        "unknown-scheme quoted list element fails closed to query boundary",
+    );
+    assert_exact(
+        strict,
+        r#"Authorization: CustomScheme k1, "k2\nstill" SECRETMARK42"#,
+        "Authorization: ***",
+        "unknown-scheme quoted list element keeps escaped newlines inside",
+    );
+    assert_exact(
+        api_key,
+        r#"x-api-key: k1, "k2\nstill" SECRETMARK42"#,
+        "x-api-key: ***",
+        "api-key quoted list element keeps escaped newlines inside",
+    );
+    assert_exact(
+        strict,
+        "curl -H \"Authorization: foo \"SECRETMARK42\" extra\"",
+        "curl -H \"Authorization: ***\"",
+        "wrapped inner-closer credential tail fails closed",
+    );
+    assert_exact(
+        strict,
+        "curl -H \"Authorization: \"x-api-key: \"SECRETMARK42\" extra\"",
+        "curl -H \"Authorization: ***\"",
+        "reclassified empty wrapper anchor tail fails closed",
+    );
 
     let api_key_builtins = ["log:oauth_tokens", "log:api_key_headers"];
     assert_compiled_exact(

@@ -199,9 +199,12 @@ and a padded `token68` credential with one or more trailing `=` bytes (`abc=`
 or `abc==`, as in `Authorization: Bearer abc==`) masks like any other. This is
 a breaking change from earlier releases that masked the
 whole suffix after a known-scheme single token. On bare-led unknown-scheme or
-scheme-less lists, a quoted or closer-led element after `, ` ends masking just
-like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
-`Authorization: ***, "value"`), whereas a leading `#auth-param` list
+scheme-less lists, a standalone quoted element at a record boundary ends
+masking just like `api_key_headers` (`Authorization: CustomScheme k1, "value"`
+becomes `Authorization: ***, "value"`), while a quoted element with trailing
+credential material or a glued tail fails closed over the rest of the value
+(`Authorization: CustomScheme k1, "k2" extra_secret` becomes
+`Authorization: ***`), whereas a leading `#auth-param` list
 (`Authorization: CustomScheme id=1, "value"`) fails closed to
 `Authorization: ***`. A valid PEM private-key header
 (`-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`)
@@ -266,7 +269,8 @@ close glues credential content masks through the bare grammar (`{"msg":
 status=200` becomes `Authorization: ***`) while `Authorization: Bearer "" db
 prose`, a clean empty wrapper frame, and a matched frame (`(Authorization: ) ""
 status=200`) stay unchanged. The new work is linear in the input with a line-scoped
-lazy persistent-snapshot container index bounded by the queried line length; cold
+lazy persistent-snapshot container index bounded by the furthest queried
+offset on the active line; cold
 multi-anchor chains retain the O(N log N) bound. The `;&<k>=<v>` shape (`Authorization:
 ;&mac=TOPSECRET123` becomes `Authorization: ***&mac=TOPSECRET123`) and a
 resolved-prefix `&<k>=<v>` shape (`Authorization: Bearer Token
