@@ -312,7 +312,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tors-core"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "aho-corasick",
  "anstyle-parse",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "tors-wasm"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "serde",
  "serde_json",

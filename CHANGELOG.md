@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.29.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.28.0...v0.29.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* **scrub:** close nested-scheme, owner-handoff, and strict-subsumption redaction leaks ([#551](https://github.com/AZX-PBC-OSS/tors/issues/551))
+* **documents:** prioritize transcript sniffing over offset PDF scan and mark Kind non_exhaustive ([#550](https://github.com/AZX-PBC-OSS/tors/issues/550))
+* **documents:** `tors::documents_impl::Kind` is marked `#[non_exhaustive]`, so downstream Rust matches on `Kind` must include a wildcard arm alongside handling the new `Vtt` and `Srt` variants.
+* **scrub:** api_key_headers and auth_headers_strict no longer delegate nested Authorization/Proxy-Authorization anchors through the legacy auth_headers lane; nested auth headers are masked only when auth_headers_strict itself is active. Unowned or partial-owner reserved anchors fail closed to *** instead of being preserved.
+* **scrub:** auth_headers_strict, api_key_headers, and the all log preset now preserve owner-valid header and parameter anchors at value start and preserve PEM private-key headers inside credential values for their owning lanes, while standalone auth_headers and auth_headers_extended keep masking non-anchor values; separately composed builtins in CompiledRedactor now share ownership instead of overwriting each other's anchors.
+* **redactor:** Same-stage overlap resolution in CompiledRedactor now preserves the ranked winner's frame and value extent when every overlapping candidate is a non-empty same-value Rule.context (redact_target="value") or exact-value capture-targeting Rule.kv alternative (so a higher-priority shorter context value rule leaves a lower-priority longer alternative's tail outside the edit), while non-alternative overlaps whose losing redaction window falls outside the winner's capture (including empty-capture winners) and two-ended containment leaks now fail closed to whole-union redaction.
+* **documents:** Adds Kind::Vtt, Kind::Srt, Engine::Vtt, and StructurePayload::Vtt(VttStructure) variants in tors-core (documents feature), plus Format.VTT, Format.SRT, VttStructure, and VttCue in tors.documents / tors_documents. Exhaustive matches on those enums or structure payload unions must handle the new transcript variants.
+
+### Features
+
+* **documents:** add cross-page running furniture detection detect_page_furniture ([#524](https://github.com/AZX-PBC-OSS/tors/issues/524)) ([e82e4b4](https://github.com/AZX-PBC-OSS/tors/commit/e82e4b473e9e4ee9b24d648770e38759f119b89f))
+* **documents:** add main_content article extraction and zero-DOM html_links ([#537](https://github.com/AZX-PBC-OSS/tors/issues/537)) ([3e7b066](https://github.com/AZX-PBC-OSS/tors/commit/3e7b06607ecf504ac000d53487ad9de9dbdba517))
+* **documents:** add native WebVTT and SRT transcript parsing ([#535](https://github.com/AZX-PBC-OSS/tors/issues/535)) ([a1b68a0](https://github.com/AZX-PBC-OSS/tors/commit/a1b68a04b7f44e1155acd1fa1bb3cca02f52a147))
+* **documents:** add pdf_outlines and pdf_form_fields AcroForm extraction ([#527](https://github.com/AZX-PBC-OSS/tors/issues/527)) ([8e84ec8](https://github.com/AZX-PBC-OSS/tors/commit/8e84ec869e3b90d7a6a42f37494ea6e5ffe2030a))
+
+
+### Bug Fixes
+
+* **documents:** prioritize transcript sniffing over offset PDF scan and mark Kind non_exhaustive ([#550](https://github.com/AZX-PBC-OSS/tors/issues/550)) ([50415bc](https://github.com/AZX-PBC-OSS/tors/commit/50415bc621296a562a4efc5233cc6d234ab24c4e))
+* **fuzz:** keep tors-core debug assertions under -O and update security and dependency docs ([#552](https://github.com/AZX-PBC-OSS/tors/issues/552)) ([b59bd3b](https://github.com/AZX-PBC-OSS/tors/commit/b59bd3bfce20c4831259836d4668b145dc9bbab0))
+* **html:** harden excluded-tag framing, synthesized element ceilings, and HTML5 end-tag recovery ([#548](https://github.com/AZX-PBC-OSS/tors/issues/548)) ([69791c8](https://github.com/AZX-PBC-OSS/tors/commit/69791c802ad3f0b1681630ae92e8cb122e2ca793))
+* **redactor:** preserve raw-shadow obligations across multi-stage folded scans ([#549](https://github.com/AZX-PBC-OSS/tors/issues/549)) ([e1dbbc2](https://github.com/AZX-PBC-OSS/tors/commit/e1dbbc20e209bee48765fa3c8e97ed4f1edcde72))
+* **redactor:** preserve value-targeted frames for same-value overlaps ([#538](https://github.com/AZX-PBC-OSS/tors/issues/538)) ([8751e13](https://github.com/AZX-PBC-OSS/tors/commit/8751e136c888058dcbe5a0c23612644be4fae466))
+* **scrub:** close nested-scheme, owner-handoff, and strict-subsumption redaction leaks ([#551](https://github.com/AZX-PBC-OSS/tors/issues/551)) ([c8c5e6d](https://github.com/AZX-PBC-OSS/tors/commit/c8c5e6dd660eeeb95baf61f7ca960a80582cd693))
+* **scrub:** enforce complete owner coverage at anchor handoffs and fail closed on malformed tails ([#546](https://github.com/AZX-PBC-OSS/tors/issues/546)) ([552c90f](https://github.com/AZX-PBC-OSS/tors/commit/552c90f8c1543f741cb5b6346925f32e02b88b18))
+* **scrub:** preserve active-owner anchors and enforce strict auth-header subsumption ([#539](https://github.com/AZX-PBC-OSS/tors/issues/539)) ([1e3093d](https://github.com/AZX-PBC-OSS/tors/commit/1e3093d0bea7531ed1525de90ad3cf3efb4e46e1))
+
 ## [0.28.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.27.0...v0.28.0) (2026-12-18)
 
 
