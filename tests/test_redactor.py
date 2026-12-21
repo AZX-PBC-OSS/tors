@@ -2497,7 +2497,10 @@ def test_log_all_preset_matches_expanded_on_adjacent_quoted_empty_bearer_frames(
     assert [(s["start"], s["end"]) for s in preset.find_spans(text)] == [
         (s["start"], s["end"]) for s in expanded.find_spans(text)
     ]
-    assert preset.scrub(text) == expanded.scrub(text)
+    preset_out = preset.scrub(text)
+    assert preset_out == expanded.scrub(text)
+    assert preset.scrub(preset_out) == preset_out
+    assert expanded.scrub(preset_out) == preset_out
 
 
 @pytest.mark.parametrize(

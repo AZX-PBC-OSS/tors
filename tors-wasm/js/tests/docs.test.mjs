@@ -411,6 +411,62 @@ test("docs auth_headers_strict unknown-scheme fail-closed examples match runtime
   );
 });
 
+test("docs strict punctuation and empty-quote examples match runtime behavior", () => {
+  const strict = ["auth_headers_strict"];
+  const cases = [
+    ["Authorization: &mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["Authorization: &mac=TOPSECRET123", "all", "Authorization: ***"],
+    ["Authorization: & status=200", strict, "Authorization: & status=200"],
+    [
+      "Authorization: &mac=TOPSECRET123&next=1",
+      strict,
+      "Authorization: ***&next=1",
+    ],
+    ["Authorization: Bearer , TOPSECRET123", strict, "Authorization: Bearer ***"],
+    ["Authorization: ) \"\" status=200", strict, "Authorization: ***"],
+    ["Authorization: ;;", strict, "Authorization: ;;"],
+    ["x-api-key: ;&next=1", ["api_key_headers"], "x-api-key: ***&next=1"],
+    ["Authorization: ;&mac=TOPSECRET123", strict, "Authorization: ***&mac=TOPSECRET123"],
+    ["Proxy-Authorization: ] mac=TOPSECRET123", strict, "Proxy-Authorization: ***"],
+    ["(Authorization: )) status=200", strict, "(Authorization: ***"],
+    [
+      "[(Authorization: Bearer ), (x-api-key: )] status=200",
+      LOG_RULES_ALL,
+      "[(Authorization: Bearer ), (x-api-key: )] status=200",
+    ],
+    [
+      "[(Authorization: Bearer secret), (x-api-key: )] status=200",
+      LOG_RULES_ALL,
+      "[(Authorization: Bearer ***), (x-api-key: )] status=200",
+    ],
+    [
+      '{"msg": "Authorization: ""Zq9SecretMarker"}',
+      strict,
+      '{"msg": "Authorization: ***"}',
+    ],
+    [
+      'curl -H "Authorization: ""Zq9SecretMarker"',
+      strict,
+      'curl -H "Authorization: ***"',
+    ],
+    ["(Authorization: ) \"\" status=200", strict, "(Authorization: ) \"\" status=200"],
+    ["Authorization: Bearer \"\" db prose", strict, "Authorization: Bearer \"\" db prose"],
+    [
+      "Authorization: Bearer Token &mac=TOPSECRET123",
+      strict,
+      "Authorization: Bearer *** &mac=TOPSECRET123",
+    ],
+  ];
+  for (const [text, rules, expected] of cases) {
+    const out = scrubLogText(text, rules);
+    assert.equal(out, expected, `${text} under ${JSON.stringify(rules)}`);
+    assert.equal(scrubLogText(out, rules), out, `${text} fixed point`);
+    if (text.includes("Zq9SecretMarker")) {
+      assert.equal(out.includes("Zq9SecretMarker"), false);
+    }
+  }
+});
+
 test("docs auth lane interaction and anchor preservation examples match runtime behavior", () => {
   const cases = [
     ["Authorization: Bearer x-api-key: secret123", "all", "Authorization: Bearer x-api-key: ***"],

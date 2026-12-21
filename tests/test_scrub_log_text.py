@@ -6697,6 +6697,21 @@ class TestPunctuationLedStrictValues:
         ]:
             self._assert_no_edit(text, rules)
 
+    def test_unknown_scheme_empty_quote_preserves_a_clean_field_boundary(self) -> None:
+        for text, expected in [
+            ('Authorization: CustomScheme ""', "Authorization: ***"),
+            (
+                'Authorization: CustomScheme "" status=200',
+                "Authorization: *** status=200",
+            ),
+            (
+                'Authorization: CustomScheme "" mac=TOPSECRET123',
+                "Authorization: *** mac=TOPSECRET123",
+            ),
+        ]:
+            _assert_anchor_fixed_point(text, AUTH_STRICT, expected)
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
     def test_nested_escaped_empty_quote_bare_tail_fails_closed(self) -> None:
         empty_quote = "\\" * 6 + '"'
         for prefix, masked in (("Bearer ) ", "Bearer ***"), ("CustomScheme ", "***")):

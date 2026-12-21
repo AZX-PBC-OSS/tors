@@ -196,7 +196,41 @@ default `maxRounds: 1` applies each stage once, so
 `Authorization: Bearer *** status=500` there while `scrubLogText` with
 `auth_headers_strict` alone returns `Authorization: Bearer ***`. Callers that
 relied on the earlier whole-suffix masking after a known-scheme single token
-have a breaking change. The unknown-scheme fail-closed boundary tightens
+have a breaking change. Frame punctuation is read syntactically. A
+colon-glued or repeated `&` run at an initial value boundary masks
+(`scrubLogText("Authorization: &mac=TOPSECRET123", "all")` returns
+`Authorization: ***`; `Authorization: &mac=TOPSECRET123&next=1` returns
+`Authorization: ***&next=1`),
+while query `=` fields and spaced `& <field>` stay unchanged
+(`authorization=&next=1`, `Authorization: & status=200`). Container brackets
+are matched structurally on the line, so clean matched frames stay intact
+(`(Authorization: ) status=200`, `[(Authorization: Bearer ), (x-api-key: )]
+status=200` under `LOG_RULES_ALL`) while orphan or excess leading closers fail
+closed (`Proxy-Authorization: ] mac=TOPSECRET123` returns
+`Proxy-Authorization: ***`; `(Authorization: )) status=200` returns
+`(Authorization: ***`); a comma re-arms only an opener of kind `(`, `[`, or
+`{` that just closed an item. Known-scheme leading commas mask across all
+nineteen schemes (`Authorization: Bearer , TOPSECRET123` returns
+`Authorization: Bearer ***`), and an empty initial semicolon no longer
+fabricates a mask (`Authorization: ;;`, `x-api-key: ;;`, and
+`Authorization: ;, status=200` stay unchanged) while the pinned
+`x-api-key: ;&next=1` still returns `x-api-key: ***&next=1` and spaced `; &`
+or `; ]` tails fail closed. An immediately empty wrapper quote whose close
+glues credential content masks through the bare grammar
+(`{"msg": "Authorization: ""Zq9SecretMarker"}` returns `{"msg":
+"Authorization: ***"}`; `curl -H "Authorization: ""Zq9SecretMarker"` returns
+`curl -H "Authorization: ***"`), and closer-led empty-quote tails fail closed
+(`Authorization: ) "" status=200` returns `Authorization: ***`) while
+`Authorization: Bearer "" db prose`, a clean empty wrapper frame, and a
+matched frame (`(Authorization: ) "" status=200`) stay unchanged. The new
+work is linear in the input with a lazily built persistent-snapshot container
+index in bounded linear memory; cold multi-anchor chains retain the O(N log N)
+bound.
+The `;&<k>=<v>` shape (`Authorization: ;&mac=TOPSECRET123` returns
+`Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
+(`Authorization: Bearer Token &mac=TOPSECRET123` returns
+`Authorization: Bearer *** &mac=TOPSECRET123`) are explicit syntactic
+boundaries. The unknown-scheme fail-closed boundary tightens
 alongside it: a `'` and an `&` never join an unknown scheme name, so
 repr-style outer quotes and query-`&` boundaries keep working
 (`Error('failed Authorization: opaque_tok' status=200)` masks only the token,
@@ -435,6 +469,14 @@ scrubLogText("Authorization: opaque_tok, next=1", ["auth_headers_strict"]);
 scrubLogText("Authorization: Bearer abc==", ["auth_headers_strict"]);
 // "Authorization: Bearer ***"
 scrubLogText("Authorization: CustomScheme abc=", ["auth_headers_strict"]);
+// "Authorization: ***"
+scrubLogText("Authorization: &mac=TOPSECRET123", ["auth_headers_strict"]);
+// "Authorization: ***"
+scrubLogText("Authorization: & status=200", ["auth_headers_strict"]);
+// "Authorization: & status=200" (unchanged)
+scrubLogText("Authorization: Bearer , TOPSECRET123", ["auth_headers_strict"]);
+// "Authorization: Bearer ***"
+scrubLogText("Authorization: ) \"\" status=200", ["auth_headers_strict"]);
 // "Authorization: ***"
 scrubLogText("x-api-key: prefix abc=", ["api_key_headers"]);
 // "x-api-key: ***"

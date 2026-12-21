@@ -413,12 +413,54 @@
 //!   last-candidate cache keyed by anchor
 //!   context, and cold-path `BTreeMap`s for multi-anchor chain verdicts and
 //!   nested legacy empty-header chains, keeping the scan strictly linear or
-//!   O(N log N) with zero heap allocation on ordinary single-anchor paths. In a
-//!   colon-framed value `&` ends the value only before a complete active
+//!   O(N log N) with zero heap allocation on ordinary single-anchor paths. The
+//!   punctuation, container-bracket, and empty-quote grammar work is linear
+//!   in the input, and its lazy persistent-snapshot container index uses
+//!   bounded linear memory; cold multi-anchor chains retain the O(N log N)
+//!   `BTreeMap` bound. In a colon-framed value `&` ends the value only before a complete active
 //!   handoff, a non-anchor logfmt field, or an empty record tail; in an
 //!   `=`-delimited query field it ends the field unconditionally. A
 //!   pre-existing `***` immediately before a
-//!   preserved anchor keeps its exact width in one round. Under
+//!   preserved anchor keeps its exact width in one round.
+//!
+//!   Frame punctuation is read syntactically. An initial colon-glued or
+//!   repeated `&` run is credential material (`Authorization:
+//!   &mac=TOPSECRET123`, `Authorization: &next=1`, `Authorization:
+//!   &&mac=TOPSECRET123`, `Authorization: &;mac=TOPSECRET123`, and
+//!   `Authorization: ; &mac=TOPSECRET123` all become `Authorization: ***`),
+//!   while a clean trailing logfmt field after one glued `&` survives
+//!   (`Authorization: &mac=TOPSECRET123&next=1` -> `Authorization:
+//!   ***&next=1`). An `=`-delimited query field (`authorization=&next=1`) and
+//!   a spaced `& <field>` (`Authorization: & status=200`, `Authorization:
+//!   ""& status=200`) stay unchanged. Container brackets are matched
+//!   structurally against the line: clean matched openers flatten to the same
+//!   value (`(Authorization: ) status=200`, `[Proxy-Authorization: ]
+//!   status=200`, and `[(Authorization: Bearer ), (x-api-key: )] status=200`
+//!   under `LOG_RULES_ALL`), while orphan or excess leading closers fail closed
+//!   (`Proxy-Authorization: ] mac=TOPSECRET123` -> `Proxy-Authorization: ***`,
+//!   `(Authorization: )) status=200` -> `(Authorization: ***`, and
+//!   `Error(failed Authorization: ) status=200` -> `Error(failed
+//!   Authorization: ***`). A comma re-arms only an opener of kind `(`, `[`, or
+//!   `{` that just closed an item; `;`, `<`, and dirty or unclosed openers do
+//!   not. Known-scheme leading commas route through the strict value walk
+//!   (`Authorization: Bearer , TOPSECRET123` -> `Authorization: Bearer ***`
+//!   across all schemes), and an empty initial semicolon no longer fabricates
+//!   a mask (`Authorization: ;;`, `x-api-key: ;;`, and `Authorization: ;,
+//!   status=200` stay unchanged). The immediate `;&<field>` guard keeps the
+//!   pinned `x-api-key: ;&next=1` -> `x-api-key: ***&next=1` behavior, while
+//!   `Authorization: ; &mac=TOPSECRET123` and `Authorization: ; ]
+//!   mac=TOPSECRET123` fail closed. An immediately empty wrapper quote whose
+//!   close glues credential content masks through the bare grammar (for
+//!   example `{"msg": "Authorization: ""Zq9SecretMarker"}` -> `{"msg":
+//!   "Authorization: ***"}`, and `{"msg": "x-api-key:
+//!   ""Zq9SecretMarker"}` -> `{"msg": "x-api-key: ***"}`); closer-led
+//!   empty-quote tails fail closed (`Authorization: ) "" status=200` ->
+//!   `Authorization: ***`) while `Authorization: Bearer "" db prose` and a
+//!   clean empty wrapper frame stay unchanged. The `;&<k>=<v>` shape
+//!   (`Authorization: ;&mac=TOPSECRET123` -> `Authorization:
+//!   ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
+//!   (`Authorization: Bearer Token &mac=TOPSECRET123` -> `Authorization:
+//!   Bearer *** &mac=TOPSECRET123`) are explicit syntactic boundaries. Under
 //!   `LOG_RULES_DEFAULT` the default tuple includes `auth_headers`,
 //!   `cookie_headers`, `oauth_tokens`, and `secret_tokens`, so
 //!   `Authorization: Bearer Cookie: sid=secret123` becomes
@@ -738,7 +780,10 @@
 //! legacy empty-header chains; compiled same-stage strict-auth compositions
 //! and allowlisted fused strict presets add an `O(N log N)` frame
 //! canonicalization/suppression path, and ordinary single-anchor paths
-//! allocate nothing for the memo. The escaped DETAIL pass upholds its linear contract by
+//! allocate nothing for the memo. The strict lanes' punctuation, container,
+//! and empty-quote grammar work is linear in the input with a lazily built
+//! persistent-snapshot container index in bounded linear memory, and does not
+//! lower the cold multi-anchor bound. The escaped DETAIL pass upholds its linear contract by
 //! memoizing its per-line scan state across the needle run; that pass's doc
 //! carries the war story of why the naive per-needle recomputation was not.
 
@@ -8454,6 +8499,35 @@ fn immediate_empty_quote_pair_at(
     Some((frame, 2 * marker_len, closer_end))
 }
 
+/// Whether an immediate empty-quote tail opening with `&` is clean in the
+/// initial frame context.
+fn strict_empty_quote_amp_tail_is_clean(
+    text: &str,
+    closer_end: usize,
+    frame_start: usize,
+    query_field: bool,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> bool {
+    let context = StrictFrameContext {
+        frame_start,
+        role: StrictValueRole::Initial,
+        comma_blocks_eq: false,
+    };
+    matches!(
+        frame_run_scan(
+            text,
+            closer_end,
+            true,
+            query_field,
+            anchors,
+            memo,
+            Some(context),
+        ),
+        FrameRunStop::Clean(_)
+    )
+}
+
 /// Whether an immediate empty-quote pair leaves a clean known-scheme tail.
 /// The frame start supplies the initial bracket context when a following
 /// ampersand must be distinguished from a clean query-field boundary.
@@ -8467,22 +8541,13 @@ fn is_strict_empty_quote_tail_clean(
     memo: &mut AnchorScanMemo,
 ) -> bool {
     if !query_field && text.as_bytes().get(closer_end) == Some(&b'&') {
-        let context = StrictFrameContext {
+        return strict_empty_quote_amp_tail_is_clean(
+            text,
+            closer_end,
             frame_start,
-            role: StrictValueRole::Initial,
-            comma_blocks_eq: false,
-        };
-        return matches!(
-            frame_run_scan(
-                text,
-                closer_end,
-                true,
-                query_field,
-                anchors,
-                memo,
-                Some(context),
-            ),
-            FrameRunStop::Clean(_)
+            query_field,
+            anchors,
+            memo,
         );
     }
     is_strict_known_scheme_quoted_tail_boundary(text, closer_end, query_field, anchors, memo)
@@ -9566,22 +9631,13 @@ fn strict_value_derived_glued_tail_span(
     let closer_end = closer + auth_frame_closer_len(frame);
     let clean_tail =
         if closer == frame_content_start && !query_field && bytes.get(closer_end) == Some(&b'&') {
-            let context = StrictFrameContext {
+            strict_empty_quote_amp_tail_is_clean(
+                text,
+                closer_end,
                 frame_start,
-                role: StrictValueRole::Initial,
-                comma_blocks_eq: false,
-            };
-            matches!(
-                frame_run_scan(
-                    text,
-                    closer_end,
-                    true,
-                    query_field,
-                    anchors,
-                    memo,
-                    Some(context),
-                ),
-                FrameRunStop::Clean(_)
+                query_field,
+                anchors,
+                memo,
             )
         } else {
             is_strict_outer_quote_closer(text, closer_end, query_field, memo, anchors)
@@ -10212,7 +10268,17 @@ fn strict_bare_content_end_with_mode(
             memo,
             context,
         ) {
-            None => return start,
+            None => {
+                // An unknown scheme owns its immediate empty pair even when a
+                // following field is clean; other roles leave the empty frame.
+                return if role == StrictValueRole::Initial
+                    && matches!(comma_mode, StrictCommaMode::UnknownSchemeOwsList)
+                {
+                    closer_end
+                } else {
+                    start
+                };
+            }
             Some(content_start) => {
                 return strict_value_end_scan(
                     text,
@@ -10277,57 +10343,28 @@ fn strict_bare_content_end_with_mode(
         None | Some(b'\r' | b'\n') => start,
         Some(b'&') => {
             if query_field {
-                return start;
-            }
-            match strict_frame_tail_scan_start(
-                text,
-                start,
-                query_field,
-                anchors,
-                memo,
-                Some(context),
-            ) {
-                StrictFrameTailScan::CleanFromStart(_) => start,
-                StrictFrameTailScan::Content(scan_from)
-                | StrictFrameTailScan::CleanAfterQuote {
-                    resume: scan_from, ..
-                } => strict_value_end_scan(
+                start
+            } else {
+                resume_strict_frame_tail_scan(
                     text,
-                    scan_from,
-                    comma_mode,
+                    start,
                     query_field,
-                    None,
+                    comma_mode,
                     anchors,
                     memo,
-                    None,
-                ),
+                    context,
+                )
             }
         }
-        Some(b')' | b']' | b'}' | b'>') => {
-            match strict_frame_tail_scan_start(
-                text,
-                start,
-                query_field,
-                anchors,
-                memo,
-                Some(context),
-            ) {
-                StrictFrameTailScan::CleanFromStart(_) => start,
-                StrictFrameTailScan::Content(scan_from)
-                | StrictFrameTailScan::CleanAfterQuote {
-                    resume: scan_from, ..
-                } => strict_value_end_scan(
-                    text,
-                    scan_from,
-                    comma_mode,
-                    query_field,
-                    None,
-                    anchors,
-                    memo,
-                    None,
-                ),
-            }
-        }
+        Some(b')' | b']' | b'}' | b'>') => resume_strict_frame_tail_scan(
+            text,
+            start,
+            query_field,
+            comma_mode,
+            anchors,
+            memo,
+            context,
+        ),
         Some(b';') if role == StrictValueRole::Initial => {
             let immediate_query_field = !query_field
                 && bytes.get(start + 1) == Some(&b'&')
@@ -10339,7 +10376,7 @@ fn strict_bare_content_end_with_mode(
                     memo,
                 );
             if immediate_query_field {
-                return strict_value_end_scan(
+                strict_value_end_scan(
                     text,
                     start,
                     comma_mode,
@@ -10348,30 +10385,17 @@ fn strict_bare_content_end_with_mode(
                     anchors,
                     memo,
                     Some(frame_start),
-                );
-            }
-            match strict_frame_tail_scan_start(
-                text,
-                start,
-                query_field,
-                anchors,
-                memo,
-                Some(context),
-            ) {
-                StrictFrameTailScan::CleanFromStart(_) => start,
-                StrictFrameTailScan::Content(scan_from)
-                | StrictFrameTailScan::CleanAfterQuote {
-                    resume: scan_from, ..
-                } => strict_value_end_scan(
+                )
+            } else {
+                resume_strict_frame_tail_scan(
                     text,
-                    scan_from,
-                    comma_mode,
+                    start,
                     query_field,
-                    None,
+                    comma_mode,
                     anchors,
                     memo,
-                    None,
-                ),
+                    context,
+                )
             }
         }
         Some(_) => strict_value_end_scan(
@@ -10383,6 +10407,35 @@ fn strict_bare_content_end_with_mode(
             anchors,
             memo,
             (role == StrictValueRole::Initial).then_some(frame_start),
+        ),
+    }
+}
+
+/// Resume the general strict value walk after a leading frame-punctuation run,
+/// returning the start unchanged when the run ends at a clean boundary.
+fn resume_strict_frame_tail_scan(
+    text: &str,
+    start: usize,
+    query_field: bool,
+    comma_mode: StrictCommaMode,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+    context: StrictFrameContext,
+) -> usize {
+    match strict_frame_tail_scan_start(text, start, query_field, anchors, memo, Some(context)) {
+        StrictFrameTailScan::CleanFromStart(_) => start,
+        StrictFrameTailScan::Content(scan_from)
+        | StrictFrameTailScan::CleanAfterQuote {
+            resume: scan_from, ..
+        } => strict_value_end_scan(
+            text,
+            scan_from,
+            comma_mode,
+            query_field,
+            None,
+            anchors,
+            memo,
+            None,
         ),
     }
 }
@@ -13747,6 +13800,12 @@ fn redacted_auth_value_final_end(
 ) -> Option<usize> {
     let bytes = text.as_bytes();
     let after = cred_start + 3;
+    // An exact marker at the record boundary is complete even when the
+    // original wrapper was unclosed; requiring a closer here manufactures an
+    // outer credential edit on the next pass instead of preserving the fixed point.
+    if matches!(bytes.get(after), None | Some(b'\r' | b'\n')) {
+        return Some(after);
+    }
     let end = match frame {
         AuthValueFrame::Bare { .. } => {
             strict_preserved_prefix_end(text, cred_start, anchors, query_field, memo)
@@ -23579,6 +23638,21 @@ mod tests {
                 r#"Authorization: CustomScheme "" TOPSECRET123"#,
                 RuleSet::AUTH_HEADERS_STRICT,
                 "Authorization: ***",
+            ),
+            (
+                r#"Authorization: CustomScheme """#,
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                r#"Authorization: CustomScheme "" status=200"#,
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: *** status=200",
+            ),
+            (
+                r#"Authorization: CustomScheme "" mac=TOPSECRET123"#,
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: *** mac=TOPSECRET123",
             ),
         ] {
             assert_fixed_point(text, rules, want);

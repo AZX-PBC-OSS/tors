@@ -91,7 +91,31 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `abc=` and `abc==` stay credential material, and a `'` or `&` never joins
 /// an unknown scheme name; a valid PEM private-key header
 /// `-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`
-/// is preserved unconditionally. Every other value-start and mid-value anchor,
+/// is preserved unconditionally. Frame punctuation is read syntactically: an
+/// initial colon-glued or repeated `&` run masks (`Authorization:
+/// &mac=TOPSECRET123` -> `Authorization: ***`), while `=`-delimited query
+/// fields and spaced `& <field>` stay unchanged (`authorization=&next=1`,
+/// `Authorization: & status=200`). Container brackets are matched
+/// structurally on the line, so clean matched frames stay intact while orphan
+/// or excess leading closers fail closed (`Proxy-Authorization: ]
+/// mac=TOPSECRET123` -> `Proxy-Authorization: ***`; `(Authorization: ))
+/// status=200` -> `(Authorization: ***`); only a comma re-arms an opener of
+/// kind `(`, `[`, or `{` that just closed an item. Known-scheme leading
+/// commas mask across all schemes (`Authorization: Bearer , TOPSECRET123` ->
+/// `Authorization: Bearer ***`), and an empty initial semicolon no longer
+/// fabricates a mask (`Authorization: ;;` and `x-api-key: ;;` stay unchanged)
+/// while the pinned `x-api-key: ;&next=1` still masks to
+/// `x-api-key: ***&next=1` and spaced `; &` or `; ]` tails fail closed. An
+/// immediately empty wrapper quote whose close glues credential content masks
+/// through the bare grammar (`{"msg": "Authorization: ""Zq9SecretMarker"}` ->
+/// `{"msg": "Authorization: ***"}`), closer-led empty-quote tails fail
+/// closed (`Authorization: ) "" status=200` -> `Authorization: ***`), and
+/// `Authorization: Bearer "" db prose` stays unchanged. The `;&<k>=<v>`
+/// shape (`Authorization: ;&mac=TOPSECRET123` -> `Authorization:
+/// ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
+/// (`Authorization: Bearer Token &mac=TOPSECRET123` -> `Authorization:
+/// Bearer *** &mac=TOPSECRET123`) are explicit syntactic boundaries. Every
+/// other value-start and mid-value anchor,
 /// including post-quote and post-escape anchors, is preserved only when its
 /// owning lane is active and the anchor satisfies that owner's
 /// complete-coverage grammar: `Cookie:`/`Set-Cookie:` with an RFC 6265
@@ -134,6 +158,10 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// anchor context, and cold-path `BTreeMap`s for multi-anchor chains and nested
 /// legacy empty-header chains), keeping scans strictly linear or O(N log N)
 /// with no heap allocation for the memo on ordinary single-anchor paths; the
+/// punctuation, container-bracket, and empty-quote grammar work is linear in
+/// the input with a lazily built persistent-snapshot container index in
+/// bounded linear memory, while cold multi-anchor chains retain the O(N log N)
+/// bound; the
 /// `bare_bearer` and `bare_bearer_strict` reserved key guards stay
 /// unconditional rather than active-owner gated, a documented deferred
 /// boundary. Valid mid-value PEM
@@ -212,7 +240,10 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// cache keyed by anchor context, and cold-path `BTreeMap`s for multi-anchor
 /// chain verdicts and nested legacy empty-header chains, keeping the scans
 /// strictly linear or O(N log N) with no heap allocation on ordinary
-/// single-anchor paths. In a colon-framed value `&` ends the
+/// single-anchor paths; the punctuation, container-bracket, and empty-quote
+/// grammar work is linear in the input with a lazily built persistent-snapshot
+/// container index in bounded linear memory, and does not lower the cold multi-anchor
+/// bound. In a colon-framed value `&` ends the
 /// value only before a complete active handoff, a non-anchor logfmt field, or
 /// an empty record tail; in an `=`-delimited query field it ends the field
 /// unconditionally.

@@ -7012,6 +7012,13 @@ def _strict_bare_content_end_with_mode(
             context,
         )
         if content_start is None:
+            # An unknown scheme owns its immediate empty pair even when a
+            # following field is clean; other roles leave the empty frame.
+            if (
+                role == _ROLE_INITIAL
+                and comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST
+            ):
+                return closer_end
             return start
         return _strict_value_end_scan(
             text, content_start, comma_mode, query_field, anchors, memo, None
