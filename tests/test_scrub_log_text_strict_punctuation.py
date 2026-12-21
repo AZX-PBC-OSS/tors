@@ -1,0 +1,2395 @@
+"""Strict auth and API-key punctuation-led, container-bracket, wrapper-empty,
+and quoted-list behavioral tests for ``tors.scrub_log_text``.
+"""
+
+from __future__ import annotations
+
+import collections.abc
+import json
+import subprocess
+import sys
+
+import pytest
+from scrub_container_helpers import assert_serializer_sibling, serialize_container
+
+import reference
+from loop_harness import min_wall_pair_ms
+from reference import reference_scrub_log_text
+from tors import (
+    AUTH_HEADER_SCHEMES,
+    LOG_RULES_ALL,
+    LOG_RULES_DEFAULT,
+    CompiledRedactor,
+    Rule,
+    scrub_log_text,
+)
+
+AUTH_EXTENDED = ["auth_headers_extended"]
+AUTH_STRICT = ["auth_headers_strict"]
+API_KEY = ["api_key_headers"]
+_STRICT_ONE_SHOT = CompiledRedactor([Rule.builtin("strict", "log:auth_headers_strict")])
+
+
+def _assert_anchor_fixed_point(
+    text: str,
+    rules: collections.abc.Sequence[str],
+    expected: str,
+    *,
+    anchor: str | None = None,
+    secrets: collections.abc.Sequence[str] = (),
+) -> str:
+    """Assert exact masking, model-free secret absence, anchor preservation,
+    two-call idempotency, and one-round stability of the output."""
+    out = scrub_log_text(text, rules)
+    assert out == expected, (text, rules)
+    assert scrub_log_text(expected, rules) == expected, (text, rules)
+    assert reference.reference_scrub_log_text_once(expected, rules) == expected, (
+        text,
+        rules,
+    )
+    if anchor is not None:
+        assert anchor in out, (text, rules, anchor)
+    for secret in secrets:
+        assert secret not in out, (text, rules, secret)
+    return out
+
+
+class TestPunctuationLedStrictValues:
+    @staticmethod
+    def _assert_no_edit(
+        text: str, rules: collections.abc.Sequence[str]
+    ) -> None:
+        assert scrub_log_text(text, rules) == text, (text, rules)
+        assert reference_scrub_log_text(text, rules) == text, (text, rules)
+        assert reference.reference_scrub_log_text_once(text, rules) == text, (
+            text,
+            rules,
+        )
+
+    def test_colon_glued_and_repeated_ampersand_prefixes_fail_closed(self) -> None:
+        changed = [
+            ("Authorization: &mac=TOPSECRET123", AUTH_STRICT, "Authorization: ***"),
+            ("Authorization: &mac=TOPSECRET123", LOG_RULES_ALL, "Authorization: ***"),
+            ("Authorization: &next=1", AUTH_STRICT, "Authorization: ***"),
+            ("Authorization: &status=200", LOG_RULES_ALL, "Authorization: ***"),
+            (
+                "Authorization: &mac=TOPSECRET123&next=1",
+                AUTH_STRICT,
+                "Authorization: ***&next=1",
+            ),
+            (
+                "Authorization: &mac=TOPSECRET123 status=200",
+                LOG_RULES_ALL,
+                "Authorization: *** status=200",
+            ),
+            (
+                "Authorization: Bearer &mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer &mac=TOPSECRET123",
+                LOG_RULES_ALL,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer &mac=TOPSECRET123",
+                LOG_RULES_DEFAULT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer \u00a0&mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: CustomScheme &mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme &mac=TOPSECRET123",
+                LOG_RULES_ALL,
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme , "safe" mac=TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                r'Authorization: CustomScheme , \"safe\" mac=TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            ("Authorization: &&mac=TOPSECRET123", AUTH_STRICT, "Authorization: ***"),
+            ("Authorization: &;mac=TOPSECRET123", LOG_RULES_ALL, "Authorization: ***"),
+            ("Authorization: )&mac=TOPSECRET123", AUTH_STRICT, "Authorization: ***"),
+            ("Authorization: ,&mac=TOPSECRET123", AUTH_STRICT, "Authorization: ***"),
+            ("Authorization: , &mac=TOPSECRET123", LOG_RULES_ALL, "Authorization: ***"),
+            (
+                "Authorization: ; &mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "authorization=; TOPSECRET123",
+                AUTH_STRICT,
+                "authorization=***",
+            ),
+            (
+                "authorization=; TOPSECRET123",
+                LOG_RULES_ALL,
+                "authorization=***",
+            ),
+            ("Authorization: && status=200", AUTH_STRICT, "Authorization: ***"),
+            (
+                "Authorization: Bearer ,&mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: opaque_tok&next=1",
+                AUTH_STRICT,
+                "Authorization: ***&next=1",
+            ),
+            ("x-api-key: &mac=TOPSECRET123", API_KEY, "x-api-key: ***"),
+            ("x-api-key: &mac=TOPSECRET123", LOG_RULES_ALL, "x-api-key: ***"),
+            (
+                "x-api-key: , &mac=TOPSECRET123",
+                API_KEY,
+                "x-api-key: ***",
+            ),
+            (
+                "x-api-key: k1,&status=200",
+                API_KEY,
+                "x-api-key: ***,&status=200",
+            ),
+        ]
+        for text, rules, expected in changed:
+            _assert_anchor_fixed_point(
+                text, rules, expected, secrets=("TOPSECRET123",)
+            )
+        # Resolved-prefix controls keep the trailing query field syntactically
+        # outside the credential by design.
+        for text, rules, expected in [
+            (
+                "Authorization: Bearer Token &next=1",
+                AUTH_STRICT,
+                "Authorization: Bearer *** &next=1",
+            ),
+            (
+                "Authorization: Bearer Token &mac=TOPSECRET123",
+                LOG_RULES_ALL,
+                "Authorization: Bearer *** &mac=TOPSECRET123",
+            ),
+        ]:
+            _assert_anchor_fixed_point(text, rules, expected)
+        for text, rules in [
+            ("Authorization: & status=200", AUTH_STRICT),
+            ("Authorization: & next=1", LOG_RULES_ALL),
+            ('Authorization: ""& status=200', AUTH_STRICT),
+            ("Authorization: *** &mac=TOPSECRET123", AUTH_STRICT),
+            ("authorization=&next=1", LOG_RULES_ALL),
+            ("authorization=&mac=TOPSECRET123", LOG_RULES_ALL),
+            ("authorization=&verbose", LOG_RULES_ALL),
+            ('Authorization=""&next=1', LOG_RULES_ALL),
+        ]:
+            self._assert_no_edit(text, rules)
+
+    def test_semicolon_query_field_residual_is_characterized(self) -> None:
+        for text, rules, expected in [
+            ("x-api-key: ;&next=1", API_KEY, "x-api-key: ***&next=1"),
+            (
+                "Authorization: ;&mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***&mac=TOPSECRET123",
+            ),
+            (
+                "x-api-key: ;&mac=TOPSECRET123",
+                API_KEY,
+                "x-api-key: ***&mac=TOPSECRET123",
+            ),
+            (
+                "Authorization: Bearer ;&mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***&mac=TOPSECRET123",
+            ),
+        ]:
+            assert scrub_log_text(text, rules) == expected
+            assert reference_scrub_log_text(text, rules) == expected
+            assert scrub_log_text(expected, rules) == expected
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+    def test_container_brackets_distinguish_matched_openers_from_orphans(self) -> None:
+        changed = [
+            (
+                "Proxy-Authorization: ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Proxy-Authorization: ***",
+            ),
+            (
+                "Proxy-Authorization: ] status=200",
+                LOG_RULES_ALL,
+                "Proxy-Authorization: ***",
+            ),
+            (
+                "Proxy-Authorization: ] mac=TOPSECRET123 status=200",
+                AUTH_STRICT,
+                "Proxy-Authorization: *** status=200",
+            ),
+            ("Authorization: ) mac=TOPSECRET123", AUTH_STRICT, "Authorization: ***"),
+            ("x-api-key: ] mac=TOPSECRET123", API_KEY, "x-api-key: ***"),
+            ("x-api-key: ] status=200", API_KEY, "x-api-key: ***"),
+            (
+                "Authorization: Bearer ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: CustomScheme ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            ("Authorization: , ] mac=TOPSECRET123", AUTH_STRICT, "Authorization: ***"),
+            ("Authorization: ; ] mac=TOPSECRET123", LOG_RULES_ALL, "Authorization: ***"),
+            (
+                "Authorization: Bearer ; ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "[2026-12-18] Proxy-Authorization: ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "[2026-12-18] Proxy-Authorization: ***",
+            ),
+            (
+                'error="expected [" Proxy-Authorization: ] mac=TOPSECRET123',
+                AUTH_STRICT,
+                'error="expected [" Proxy-Authorization: ***',
+            ),
+            (
+                '{"note": "["} Authorization: ] mac=TOPSECRET123',
+                AUTH_STRICT,
+                '{"note": "["} Authorization: ***',
+            ),
+            (
+                '{"msg": "error=\\"expected [\\" Proxy-Authorization: ] mac=TOPSECRET123"}',
+                AUTH_STRICT,
+                '{"msg": "error=\\"expected [\\" Proxy-Authorization: ***"}',
+            ),
+            (
+                "path=/api/v1/[bad Proxy-Authorization: ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "path=/api/v1/[bad Proxy-Authorization: ***",
+            ),
+            (
+                "if a < b then Authorization: > mac=TOPSECRET123",
+                AUTH_STRICT,
+                "if a < b then Authorization: ***",
+            ),
+            (
+                "if a < b, Proxy-Authorization: > mac=TOPSECRET123",
+                AUTH_STRICT,
+                "if a < b, Proxy-Authorization: ***",
+            ),
+            (
+                "note=(unclosed prose, Authorization: ) mac=TOPSECRET123",
+                AUTH_STRICT,
+                "note=(unclosed prose, Authorization: ***",
+            ),
+            (
+                "log=[warn; Proxy-Authorization: ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "log=[warn; Proxy-Authorization: ***",
+            ),
+            (
+                "log=[(ok); Proxy-Authorization: ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "log=[(ok); Proxy-Authorization: ***",
+            ),
+            ("(Authorization: )) status=200", AUTH_STRICT, "(Authorization: ***"),
+            ("(Authorization: )) mac=TOPSECRET123", LOG_RULES_ALL, "(Authorization: ***"),
+            (
+                '(Authorization: ) "safe" ) mac=TOPSECRET123',
+                AUTH_STRICT,
+                "(Authorization: ***",
+            ),
+            (
+                'Authorization: ) "safe" mac=TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: && "safe" mac=TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Error(failed Authorization: ) status=200",
+                AUTH_STRICT,
+                "Error(failed Authorization: ***",
+            ),
+            (
+                '[(Authorization: ), "safe" ] status=200',
+                AUTH_STRICT,
+                "[(Authorization: ***] status=200",
+            ),
+            (
+                "[(Authorization: Bearer secret), (x-api-key: )] status=200",
+                LOG_RULES_ALL,
+                "[(Authorization: Bearer ***), (x-api-key: )] status=200",
+            ),
+            (
+                "Authorization: Bearer Token ] status=200",
+                AUTH_STRICT,
+                "Authorization: Bearer *** ] status=200",
+            ),
+            (
+                "(Authorization: ) Cookie: sid=1",
+                AUTH_STRICT,
+                "(Authorization: ***",
+            ),
+            (
+                "(Authorization: ) Cookie: sid=1",
+                LOG_RULES_ALL,
+                "(Authorization: ) Cookie: ***",
+            ),
+        ]
+        for text, rules, expected in changed:
+            secrets = ("TOPSECRET123", "secret")
+            _assert_anchor_fixed_point(text, rules, expected, secrets=secrets)
+        for text, rules in [
+            ("(Authorization: ) status=200", AUTH_STRICT),
+            ("[Proxy-Authorization: ] status=200", AUTH_STRICT),
+            ("[Proxy-Authorization: ] mac=TOPSECRET123", LOG_RULES_ALL),
+            ("{Authorization: } status=200", AUTH_STRICT),
+            ("<Authorization: > status=200", AUTH_STRICT),
+            ("headers={Authorization: } status=200", AUTH_STRICT),
+            ("((x-api-key: )) status=200", API_KEY),
+            ("[(Authorization: )] status=200", AUTH_STRICT),
+            ("can't (Authorization: ) status=200", AUTH_STRICT),
+            ('{"msg": "(Authorization: ) status=200"}', AUTH_STRICT),
+            (
+                "[(Authorization: Bearer ), (x-api-key: )] status=200",
+                LOG_RULES_ALL,
+            ),
+            ("(Authorization: ))", AUTH_STRICT),
+            ("Proxy-Authorization: ]", AUTH_STRICT),
+            ("Error(failed Authorization: )", AUTH_STRICT),
+        ]:
+            self._assert_no_edit(text, rules)
+
+    def test_container_bracket_state_is_independent_across_log_lines(self) -> None:
+        lines = [
+            "(Authorization: ) status=200",
+            "Authorization: ) status=200",
+            'error="expected [" Proxy-Authorization: ] status=200',
+            "[Proxy-Authorization: ] status=200",
+            "note=(unclosed prose, Authorization: ) status=200",
+            "((x-api-key: )) status=200",
+        ]
+        expected = [
+            "(Authorization: ) status=200",
+            "Authorization: ***",
+            'error="expected [" Proxy-Authorization: ***',
+            "[Proxy-Authorization: ] status=200",
+            "note=(unclosed prose, Authorization: ***",
+            "((x-api-key: )) status=200",
+        ]
+        for newline in ("\n", "\r\n", "\r"):
+            text = newline.join(lines)
+            want = newline.join(expected)
+            _assert_anchor_fixed_point(text, LOG_RULES_ALL, want)
+            assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == want
+
+    def test_known_scheme_leading_comma_and_empty_semicolon_routes(self) -> None:
+        for scheme in AUTH_HEADER_SCHEMES:
+            text = f"Authorization: {scheme} , TOPSECRET123"
+            expected = f"Authorization: {scheme} ***"
+            for rules in (AUTH_STRICT, LOG_RULES_ALL):
+                _assert_anchor_fixed_point(
+                    text, rules, expected, secrets=("TOPSECRET123",)
+                )
+        changed = [
+            (
+                "Authorization: Bearer , TOPSECRET123 status=200",
+                AUTH_STRICT,
+                "Authorization: Bearer *** status=200",
+            ),
+            (
+                "Authorization: Bearer , TOPSECRET123 status=200",
+                LOG_RULES_ALL,
+                "Authorization: Bearer *** status=200",
+            ),
+            (
+                "Authorization: Bearer , TOPSECRET123",
+                LOG_RULES_DEFAULT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer \u00a0, TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
+                LOG_RULES_ALL,
+                "x-api-key: Authorization: Bearer ***",
+            ),
+            (
+                "x-api-key: Authorization: Bearer abc, sk_live_S3CRETMARK",
+                LOG_RULES_ALL,
+                "x-api-key: ***",
+            ),
+            (
+                "Authorization: ; &mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: ; TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: ; TOPSECRET123",
+                LOG_RULES_ALL,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: ; ] mac=TOPSECRET123",
+                LOG_RULES_ALL,
+                "Authorization: ***",
+            ),
+            (
+                "x-api-key: ; ) )SECRETMARK42",
+                API_KEY,
+                "x-api-key: ***",
+            ),
+        ]
+        for text, rules, expected in changed:
+            _assert_anchor_fixed_point(
+                text,
+                rules,
+                expected,
+                secrets=("TOPSECRET123", "S3CRETMARK", "SECRETMARK42"),
+            )
+        _assert_anchor_fixed_point(
+            "Authorization: abc ; ; ;",
+            AUTH_STRICT,
+            "Authorization: ***;",
+        )
+        _assert_anchor_fixed_point(
+            "Authorization: Bearer Token , TOPSECRET123",
+            AUTH_STRICT,
+            "Authorization: Bearer ***, TOPSECRET123",
+        )
+        for text, rules in [
+            ("Authorization: Bearer ,", AUTH_STRICT),
+            ("Authorization: Bearer , )", LOG_RULES_ALL),
+            ("Authorization: Bearer , next=1", AUTH_STRICT),
+            ("Authorization: ; status=200", AUTH_STRICT),
+            ('x-api-key: , "k2"', API_KEY),
+            ("Authorization: ;;", AUTH_STRICT),
+            ("Authorization: ;;", LOG_RULES_ALL),
+            ("x-api-key: ;;", API_KEY),
+            ("x-api-key: ;;", LOG_RULES_ALL),
+            ("Authorization: ;, status=200", LOG_RULES_ALL),
+        ]:
+            self._assert_no_edit(text, rules)
+
+    def test_empty_wrapper_quotes_and_empty_quote_tails_fail_closed(self) -> None:
+        changed = [
+            (
+                '{"msg": "Authorization: ""Zq9SecretMarker"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***"}',
+            ),
+            (
+                '{"msg": "Authorization: ""Zq9SecretMarker"}',
+                LOG_RULES_ALL,
+                '{"msg": "Authorization: ***"}',
+            ),
+            (
+                '{"msg": "Authorization: ""Zq9SecretMarker", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                'curl -H "Authorization: ""Zq9SecretMarker"',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***"',
+            ),
+            (
+                "curl -H 'Authorization: ''Zq9SecretMarker'",
+                AUTH_STRICT,
+                "curl -H 'Authorization: ***'",
+            ),
+            (
+                '{"msg": "x-api-key: ""Zq9SecretMarker"}',
+                API_KEY,
+                '{"msg": "x-api-key: ***"}',
+            ),
+            (
+                '{"msg": "x-api-key: ""Zq9SecretMarker"}',
+                LOG_RULES_ALL,
+                '{"msg": "x-api-key: ***"}',
+            ),
+            (
+                '{"msg": "Authorization: ""&mac=TOPSECRET123"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***"}',
+            ),
+            (
+                '{"msg": "Authorization: Bearer ""Zq9SecretMarker"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: Bearer ***"}',
+            ),
+            (
+                '{"msg": "Authorization: Bearer ""Zq9SecretMarker"}',
+                LOG_RULES_ALL,
+                '{"msg": "Authorization: Bearer ***"}',
+            ),
+            (
+                '{"msg": "Authorization: Bearer ""Zq9SecretMarker"}',
+                LOG_RULES_DEFAULT,
+                '{"msg": "Authorization: Bearer ***"}',
+            ),
+            (
+                '{"msg": "Authorization: Bearer ""&mac=TOPSECRET123"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: Bearer ***"}',
+            ),
+            (
+                'Authorization: ""&mac=TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                'x-api-key: ""&mac=TOPSECRET123',
+                API_KEY,
+                "x-api-key: ***",
+            ),
+            (
+                'Authorization: Bearer ""&mac=TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: ) "" TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                'x-api-key: ) "" TOPSECRET123',
+                API_KEY,
+                "x-api-key: ***",
+            ),
+            (
+                'Authorization: Bearer ) "" TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: ) "" status=200',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: ) "" mac=TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                'x-api-key: ) "" status=200',
+                API_KEY,
+                "x-api-key: ***",
+            ),
+            (
+                'x-api-key: ) "" mac=TOPSECRET123',
+                API_KEY,
+                "x-api-key: ***",
+            ),
+            (
+                'Authorization: *** "" TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: *** ***",
+            ),
+            (
+                'x-api-key: *** "" TOPSECRET123',
+                API_KEY,
+                "x-api-key: *** ***",
+            ),
+            (
+                'Authorization: CustomScheme "" TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: ) '' TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "x-api-key: ] '' status=200",
+                API_KEY,
+                "x-api-key: ***",
+            ),
+            (
+                'Authorization: Bearer ) \\"\\" TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: CustomScheme \\"\\" TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: *** '' TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: *** ***",
+            ),
+        ]
+        for text, rules, expected in changed:
+            _assert_anchor_fixed_point(
+                text, rules, expected, secrets=("Zq9SecretMarker", "TOPSECRET123")
+            )
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+        for text, rules in [
+            ('{"msg": "Authorization: "}', AUTH_STRICT),
+            ('{"msg": "Authorization: ", "next": "safe"}', AUTH_STRICT),
+            ('{"msg": "Authorization: ""}', AUTH_STRICT),
+            ('{"msg": "Authorization: Bearer "}', AUTH_STRICT),
+            ('(Authorization: ) "" status=200', AUTH_STRICT),
+            ('Authorization: ) ""', AUTH_STRICT),
+            ('Authorization: *** "" status=200', AUTH_STRICT),
+            ('Authorization: "" TOPSECRET123', AUTH_STRICT),
+            ('Authorization: Bearer "" db prose', AUTH_STRICT),
+            ("Authorization: Bearer '' db prose", AUTH_STRICT),
+            ('Authorization: ""& status=200', AUTH_STRICT),
+            ("(Authorization: ) '' status=200", AUTH_STRICT),
+        ]:
+            self._assert_no_edit(text, rules)
+
+    def test_unknown_scheme_empty_quote_preserves_a_clean_field_boundary(self) -> None:
+        for text, expected in [
+            ('Authorization: CustomScheme ""', "Authorization: ***"),
+            (
+                'Authorization: CustomScheme "" status=200',
+                "Authorization: *** status=200",
+            ),
+            (
+                'Authorization: CustomScheme "" mac=TOPSECRET123',
+                "Authorization: *** mac=TOPSECRET123",
+            ),
+        ]:
+            _assert_anchor_fixed_point(text, AUTH_STRICT, expected)
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_empty_wrapper_glued_credentials_fail_closed_across_serializer_depths(self) -> None:
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            for header, rules, masked in (
+                ("Authorization: ", AUTH_STRICT, "Authorization: ***"),
+                ("Authorization: Bearer ", AUTH_STRICT, "Authorization: Bearer ***"),
+                ("x-api-key: ", API_KEY, "x-api-key: ***"),
+            ):
+                text = serialize_container(f'{header}""Zq9SecretMarker', shape)
+                expected = serialize_container(masked, shape)
+
+                _assert_anchor_fixed_point(
+                    text, rules, expected, secrets=("Zq9SecretMarker",)
+                )
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+    def test_nested_escaped_empty_quote_bare_tail_fails_closed(self) -> None:
+        empty_quote = "\\" * 6 + '"'
+        for prefix, masked in (("Bearer ) ", "Bearer ***"), ("CustomScheme ", "***")):
+            text = serialize_container(
+                f"(Authorization: {prefix}{empty_quote}{empty_quote} TOPSECRET123",
+                "repr",
+            )
+            expected = serialize_container(f"(Authorization: {masked}", "repr")
+
+            _assert_anchor_fixed_point(
+                text, AUTH_STRICT, expected, secrets=("TOPSECRET123",)
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_serialized_empty_quote_known_scheme_prose_fails_closed(self) -> None:
+        empty_quote = '\\"'
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            text = serialize_container(
+                f"(Authorization: Bearer {empty_quote}{empty_quote} db prose",
+                shape,
+            )
+            expected = serialize_container("(Authorization: Bearer ***", shape)
+
+            _assert_anchor_fixed_point(text, AUTH_STRICT, expected)
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_serialized_empty_quote_known_scheme_glued_tail_fails_closed(self) -> None:
+        empty_quote = '\\"'
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            text = serialize_container(
+                f"(Authorization: Bearer {empty_quote}{empty_quote}TOPSECRET123",
+                shape,
+            )
+            expected = serialize_container("(Authorization: Bearer ***", shape)
+
+            _assert_anchor_fixed_point(
+                text, AUTH_STRICT, expected, secrets=("TOPSECRET123",)
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_unwrapped_deep_backslash_quote_credential_fails_closed(self) -> None:
+        for slash_count in (3, 4, 6, 7):
+            empty_quote = "\\" * slash_count + '"'
+            text = f"Authorization: Bearer {empty_quote}{empty_quote} TOPSECRET123"
+
+            _assert_anchor_fixed_point(
+                text,
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+                secrets=("TOPSECRET123",),
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == (
+                "Authorization: Bearer ***"
+            )
+
+        empty_quote = "\\" * 3 + '"'
+        text = (
+            f"Authorization: Bearer {empty_quote}{empty_quote} "
+            'TOPSECRET123", "next": "safe"'
+        )
+        expected = 'Authorization: Bearer ***", "next": "safe"'
+        _assert_anchor_fixed_point(
+            text, AUTH_STRICT, expected, secrets=("TOPSECRET123",)
+        )
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_empty_wrapper_known_scheme_tail_masks_in_standalone_strict_lane(self) -> None:
+        for text, expected in [
+            ('"Authorization: "Basic secret123', '"Authorization: "Basic ***'),
+            ("'Authorization: 'Basic secret123", "'Authorization: 'Basic ***"),
+            (
+                '\\"Authorization: \\"Basic secret123',
+                '\\"Authorization: \\"Basic ***',
+            ),
+        ]:
+            _assert_anchor_fixed_point(
+                text, AUTH_STRICT, expected, secrets=("secret123",)
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_empty_wrapper_does_not_delegate_to_an_inactive_anchor_owner(self) -> None:
+        for text, rules, expected in [
+            (
+                '{"msg": "Authorization: "Cookie: sid=secret123"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***"}',
+            ),
+            (
+                "{'msg': 'Authorization: 'Cookie: sid=secret123'}",
+                AUTH_STRICT,
+                "{'msg': 'Authorization: ***'}",
+            ),
+            (
+                '\\{"msg\\": \\"Authorization: \\"Cookie: sid=secret123\\"}',
+                AUTH_STRICT,
+                '\\{"msg\\": \\"Authorization: ***\\"}',
+            ),
+            (
+                '{"msg": "x-api-key: "Cookie: sid=secret123"}',
+                API_KEY,
+                '{"msg": "x-api-key: ***"}',
+            ),
+        ]:
+            out = _assert_anchor_fixed_point(
+                text, rules, expected, secrets=("secret123",)
+            )
+            assert reference.reference_scrub_log_text_once(text, rules) == out
+
+        text = '{"msg": "Authorization: "Cookie: sid=secret123"}'
+        _assert_anchor_fixed_point(
+            text,
+            LOG_RULES_ALL,
+            '{"msg": "Authorization: "Cookie: ***"}',
+            secrets=("secret123",),
+        )
+
+    def test_empty_wrapper_requires_complete_active_anchor_coverage(self) -> None:
+        for prefix, expected in (
+            ("Authorization: ", '{"msg": "Authorization: ***"}'),
+            ("Authorization: Bearer ", '{"msg": "Authorization: Bearer ***"}'),
+        ):
+            text = (
+                f'{{"msg": "{prefix}"'
+                'access_token=secret123,TOPSECRET456"}'
+            )
+            out = _assert_anchor_fixed_point(
+                text,
+                LOG_RULES_ALL,
+                expected,
+                secrets=("secret123", "TOPSECRET456"),
+            )
+            assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == out
+
+        text = (
+            '{"msg": "Authorization: "Authorization: "'
+            'access_token=secret123,TOPSECRET456"}'
+        )
+        out = _assert_anchor_fixed_point(
+            text,
+            LOG_RULES_ALL,
+            '{"msg": "Authorization: "Authorization: ***"}',
+            secrets=("secret123", "TOPSECRET456"),
+        )
+        assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == out
+
+    def test_unclosed_empty_wrapper_nested_anchor_eof_and_eol_fixed_point(self) -> None:
+        for text, expected in (
+            (
+                '"Authorization: "Authorization: Bearer SECRET123',
+                '"Authorization: "Authorization: Bearer ***',
+            ),
+            (
+                '"Authorization: "Authorization: Bearer SECRET123\nnext=1',
+                '"Authorization: "Authorization: Bearer ***\nnext=1',
+            ),
+        ):
+            for rules in (AUTH_STRICT, LOG_RULES_ALL):
+                out = _assert_anchor_fixed_point(
+                    text,
+                    rules,
+                    expected,
+                    secrets=("SECRET123",),
+                )
+                assert reference.reference_scrub_log_text_once(text, rules) == out
+                assert reference.reference_scrub_log_text(text, rules) == out
+                assert reference.reference_scrub_log_text(out, rules) == out
+
+    def test_undoubled_empty_wrapper_and_tail_parity_with_reference(self) -> None:
+        cases = [
+            (
+                '{"msg": "Authorization: "Basic secret123", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: "Basic ***", "next": "safe"}',
+            ),
+            (
+                '{"msg": "Authorization: "Zq9SecretMarker", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                '{"msg": "Authorization: "Zq9SecretMarker", "next": "safe"}',
+                LOG_RULES_ALL,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                '{"msg": "x-api-key: "Zq9SecretMarker", "next": "safe"}',
+                API_KEY,
+                '{"msg": "x-api-key: ***", "next": "safe"}',
+            ),
+            (
+                '{"msg": "Authorization: Bearer "Zq9SecretMarker tail"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: Bearer ***"}',
+            ),
+            (
+                '{"msg": "Authorization: Bearer "Zq9SecretMarker tail", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: Bearer ***", "next": "safe"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: \\"'
+                'Zq9SecretMarker\\", \\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: ***\\", '
+                '\\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: \\"\\"'
+                'Zq9SecretMarker\\", \\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: ***\\", '
+                '\\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: Bearer \\"'
+                'Zq9SecretMarker tail\\", \\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: Bearer ***\\", '
+                '\\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                '{"msg": "Authorization: "CustomScheme &mac=TOPSECRET123", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: \\"CustomScheme &mac=TOPSECRET123\\", '
+                '\\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: ***\\", \\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                '{"msg": "Authorization: "CustomScheme ] mac=TOPSECRET123", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: \\"CustomScheme ] mac=TOPSECRET123\\", '
+                '\\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: ***\\", \\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                '{"msg": "Authorization: "CustomScheme ; &mac=TOPSECRET123", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: \\"CustomScheme ; &mac=TOPSECRET123\\", '
+                '\\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: ***\\", \\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                '{"msg": "Authorization: "CustomScheme "" TOPSECRET123", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: \\"CustomScheme \"\" TOPSECRET123\\", '
+                '\\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: ***\\", \\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                "{'msg': \\'Authorization: \\'Zq9SecretMarker\\', \\'next\\': \\'safe\\'}",
+                AUTH_STRICT,
+                "{'msg': \\'Authorization: ***\\', \\'next\\': \\'safe\\'}",
+            ),
+            (
+                "{'msg': \\'Authorization: Bearer \\'Zq9SecretMarker tail\\', "
+                "\\'next\\': \\'safe\\'}",
+                AUTH_STRICT,
+                "{'msg': \\'Authorization: Bearer ***\\', \\'next\\': \\'safe\\'}",
+            ),
+        ]
+        for text, rules, expected in cases:
+            out = _assert_anchor_fixed_point(
+                text, rules, expected, secrets=("Zq9SecretMarker",)
+            )
+            assert reference.reference_scrub_log_text_once(text, rules) == out
+            assert reference.reference_scrub_log_text(text, rules) == out
+
+    def test_undoubled_empty_wrapper_glued_credentials_across_serializer_depths(self) -> None:
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            for header, rules, masked in (
+                ("Authorization: ", AUTH_STRICT, "Authorization: ***"),
+                ("Authorization: Bearer ", AUTH_STRICT, "Authorization: Bearer ***"),
+                ("x-api-key: ", API_KEY, "x-api-key: ***"),
+            ):
+                text = serialize_container(f'{header}"Zq9SecretMarker', shape)
+                expected = serialize_container(masked, shape)
+
+                _assert_anchor_fixed_point(
+                    text, rules, expected, secrets=("Zq9SecretMarker",)
+                )
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            text = serialize_container(
+                'Authorization: Bearer "Zq9SecretMarker tail', shape
+            )
+            expected = serialize_container("Authorization: Bearer ***", shape)
+            _assert_anchor_fixed_point(
+                text, AUTH_STRICT, expected, secrets=("Zq9SecretMarker",)
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_undoubled_empty_wrapper_glued_credentials_survive_deep_json_nesting(self) -> None:
+        for header, rules, masked, tail in (
+            ("Authorization: ", AUTH_STRICT, "Authorization: ***", ""),
+            ("Authorization: Bearer ", AUTH_STRICT, "Authorization: Bearer ***", ""),
+            ("x-api-key: ", API_KEY, "x-api-key: ***", ""),
+            (
+                "Authorization: Bearer ",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+                " tail",
+            ),
+        ):
+            text = json.dumps(
+                {"hdr": f'{header}"Zq9SecretMarker{tail}', "next": "safe"}
+            )
+            expected = json.dumps({"hdr": masked, "next": "safe"})
+            for _ in range(3):
+                text = json.dumps(text)
+                expected = json.dumps(expected)
+                _assert_anchor_fixed_point(
+                    text, rules, expected, secrets=("Zq9SecretMarker",)
+                )
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+    def test_deep_serializer_variants_preserve_siblings(self) -> None:
+        secret = 'Zq9"Secret\\Marker'
+        cases = [
+            (f'Authorization: "{secret}', AUTH_STRICT, "Authorization: ***", (secret,)),
+            (
+                'Authorization: Bearer Token "Zq9SecretMarker',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+                ("Zq9SecretMarker",),
+            ),
+            (
+                'Authorization: Bearer Token "Zq9SecretMarker tail',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+                ("Zq9SecretMarker",),
+            ),
+            (
+                'Authorization: Bearer ) "" TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+                ("TOPSECRET123",),
+            ),
+            (
+                'Authorization: ) "" TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+                ("TOPSECRET123",),
+            ),
+            (
+                'x-api-key: ) "" TOPSECRET123',
+                API_KEY,
+                "x-api-key: ***",
+                ("TOPSECRET123",),
+            ),
+            *[
+                (
+                    f'Authorization: "CustomScheme {tail}',
+                    AUTH_STRICT,
+                    "Authorization: ***",
+                    ("TOPSECRET123",),
+                )
+                for tail in (
+                    "&mac=TOPSECRET123",
+                    "] mac=TOPSECRET123",
+                    "; &mac=TOPSECRET123",
+                    '"" TOPSECRET123',
+                )
+            ],
+            (
+                'Authorization: "Cookie: sid=secret123',
+                AUTH_STRICT,
+                "Authorization: ***",
+                ("secret123",),
+            ),
+            (
+                'x-api-key: "Cookie: sid=secret123',
+                API_KEY,
+                "x-api-key: ***",
+                ("secret123",),
+            ),
+            (
+                'Authorization: "Cookie: sid=secret123,TOPSECRET456',
+                AUTH_STRICT,
+                "Authorization: ***",
+                ("secret123", "TOPSECRET456"),
+            ),
+            (
+                'Authorization: "access_token=secret123,TOPSECRET456',
+                LOG_RULES_ALL,
+                "Authorization: ***",
+                ("secret123", "TOPSECRET456"),
+            ),
+        ]
+        for payload, rules, masked, secrets in cases:
+            text = json.dumps({"hdr": payload, "next": "safe"})
+            expected = json.dumps({"hdr": masked, "next": "safe"})
+            for _ in range(5):
+                text = json.dumps(text)
+                expected = json.dumps(expected)
+                _assert_anchor_fixed_point(text, rules, expected, secrets=secrets)
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+    def test_undoubled_single_quote_wrapper_preserves_curl_frame(self) -> None:
+        for header, masked in (
+            ("Authorization: ", "Authorization: ***"),
+            ("Authorization: Bearer ", "Authorization: Bearer ***"),
+        ):
+            text = f"curl -H '{header}'Zq9SecretMarker' --next"
+            expected = f"curl -H '{masked}' --next"
+            _assert_anchor_fixed_point(
+                text, AUTH_STRICT, expected, secrets=("Zq9SecretMarker",)
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_standalone_closer_pair_pins_mask_without_all_preset(self) -> None:
+        for text, rules, expected in [
+            (
+                "Authorization: Digest &&Zq9SecretMarker",
+                AUTH_STRICT,
+                "Authorization: Digest ***",
+            ),
+            (
+                "Authorization: Hawk &:Zq9SecretMarker",
+                AUTH_STRICT,
+                "Authorization: Hawk ***",
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256 &;Zq9SecretMarker",
+                AUTH_STRICT,
+                "Authorization: AWS4-HMAC-SHA256 ***",
+            ),
+            (
+                "Authorization: Digest ))Zq9SecretMarker",
+                AUTH_STRICT,
+                "Authorization: Digest ***",
+            ),
+            (
+                "Authorization: CustomScheme &&Zq9SecretMarker",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: &&Zq9SecretMarker",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "x-api-key: &&Zq9SecretMarker",
+                API_KEY,
+                "x-api-key: ***",
+            ),
+            (
+                "x-api-key: ))Zq9SecretMarker",
+                API_KEY,
+                "x-api-key: ***",
+            ),
+        ]:
+            _assert_anchor_fixed_point(
+                text, rules, expected, secrets=("Zq9SecretMarker",)
+            )
+
+    def test_unclosed_quote_state_reset_preserves_following_field_geometry(
+        self,
+    ) -> None:
+        text = 'Authorization: tok& ",status=200'
+        expected = "Authorization: ***"
+        _assert_anchor_fixed_point(text, AUTH_STRICT, expected)
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_deep_semicolon_empty_quote_chain_runs_iteratively_without_recursion_error(
+        self,
+    ) -> None:
+        for suffix in ("Z", ""):
+            text = "Authorization: tok" + '; ""' * 300 + suffix
+            expected = "Authorization: ***"
+            assert scrub_log_text(text, AUTH_STRICT) == expected
+            assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+
+    def test_enclosing_wrappers_stay_intact_across_wrapped_empty_pairs_and_glued_tails(
+        self,
+    ) -> None:
+        curl_cases = [
+            (
+                "curl -H 'Authorization:\"\"&t=1;' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization:***' -X GET",
+                ("t=1",),
+            ),
+            (
+                "curl -H 'Authorization: \"Zq9Mark9\"'' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: ***' -X GET",
+                ("Zq9Mark9",),
+            ),
+            (
+                "curl -H 'Authorization: \"Zq9Mark9\"' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: \"***\"' -X GET",
+                ("Zq9Mark9",),
+            ),
+            (
+                'curl -H "Authorization: \'Zq9Mark9\'" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: \'***\'" -X GET',
+                ("Zq9Mark9",),
+            ),
+            (
+                "curl -H 'Authorization: \"\"' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: \"\"' -X GET",
+                (),
+            ),
+            (
+                'curl -H "Authorization: \'\'" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: \'\'" -X GET',
+                (),
+            ),
+            (
+                "curl -H 'x-api-key:\"\"&t=1;' -X GET",
+                API_KEY,
+                "curl -H 'x-api-key:***' -X GET",
+                ("t=1",),
+            ),
+            (
+                "curl -H 'x-api-key: \"Zq9Mark9\"'' -X GET",
+                API_KEY,
+                "curl -H 'x-api-key: ***' -X GET",
+                ("Zq9Mark9",),
+            ),
+            (
+                "curl -H 'x-api-key: \"Zq9Mark9\"' -X GET",
+                API_KEY,
+                "curl -H 'x-api-key: \"***\"' -X GET",
+                ("Zq9Mark9",),
+            ),
+            (
+                'curl -H "x-api-key: \'Zq9Mark9\'" -X GET',
+                API_KEY,
+                'curl -H "x-api-key: \'***\'" -X GET',
+                ("Zq9Mark9",),
+            ),
+            (
+                "curl -H 'x-api-key: \"\"' -X GET",
+                API_KEY,
+                "curl -H 'x-api-key: \"\"' -X GET",
+                (),
+            ),
+            (
+                'curl -H "Authorization: "TOPSECRET123;" --next',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***" --next',
+                ("TOPSECRET123",),
+            ),
+            (
+                "curl -H 'Authorization: 'TOPSECRET123;' --next",
+                AUTH_STRICT,
+                "curl -H 'Authorization: ***' --next",
+                ("TOPSECRET123",),
+            ),
+            (
+                'curl -H "Authorization: Bearer "TOPSECRET123;" --next',
+                AUTH_STRICT,
+                'curl -H "Authorization: Bearer ***" --next',
+                ("TOPSECRET123",),
+            ),
+            (
+                'curl -H "x-api-key: "TOPSECRET123;" --next',
+                API_KEY,
+                'curl -H "x-api-key: ***" --next',
+                ("TOPSECRET123",),
+            ),
+            (
+                "curl -H 'Authorization: CustomScheme \"\"Zq9SecretMarker;' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: ***' -X GET",
+                ("Zq9SecretMarker",),
+            ),
+        ]
+        for text, rules, expected, secrets in curl_cases:
+            out = _assert_anchor_fixed_point(text, rules, expected, secrets=secrets)
+            assert reference_scrub_log_text(text, rules) == expected
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+            if out == text:
+                assert out is text
+
+        json_cases = [
+            (
+                r'{"hdr": "curl -H \"Authorization: CustomScheme \"\"Zq9SecretMarker\"",'
+                r' "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: ***\"", "next": "safe"}',
+                ("Zq9SecretMarker",),
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: CustomScheme \'\'Zq9SecretMarker\"",'
+                r' "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: ***\"", "next": "safe"}',
+                ("Zq9SecretMarker",),
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: \"TOPSECRET123;\"", "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: ***\"", "next": "safe"}',
+                ("TOPSECRET123",),
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: \"\"Zq9SecretMarker\"", "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: ***\"", "next": "safe"}',
+                ("Zq9SecretMarker",),
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: Bearer \"\"Zq9SecretMarker\"", "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: Bearer ***\"", "next": "safe"}',
+                ("Zq9SecretMarker",),
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: Bearer \"TOPSECRET123;\"", "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: Bearer ***\"", "next": "safe"}',
+                ("TOPSECRET123",),
+            ),
+            (
+                r'{"hdr": "curl -H \"x-api-key: \"\"Zq9SecretMarker\"", "next": "safe"}',
+                API_KEY,
+                r'{"hdr": "curl -H \"x-api-key: ***\"", "next": "safe"}',
+                ("Zq9SecretMarker",),
+            ),
+        ]
+        for text, rules, expected, secrets in json_cases:
+            out = _assert_anchor_fixed_point(text, rules, expected, secrets=secrets)
+            parsed = json.loads(out)
+            assert parsed["next"] == "safe"
+            assert reference_scrub_log_text(text, rules) == expected
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+    def test_enclosing_wrappers_clamp_repeated_empty_quote_runs(self) -> None:
+        cases = [
+            (
+                "curl -H 'Authorization:\"\"&\"\"&t=1;' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization:***' -X GET",
+            ),
+            (
+                "curl -H 'Authorization: Bearer \"\"&\"\"&t=1;' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: Bearer ***' -X GET",
+            ),
+            (
+                "curl -H 'x-api-key:\"\"&\"\"&t=1;' -X GET",
+                API_KEY,
+                "curl -H 'x-api-key:***' -X GET",
+            ),
+            (
+                'Authorization: ""&',
+                AUTH_STRICT,
+                'Authorization: ""&',
+            ),
+            (
+                'Authorization: ""&""&',
+                AUTH_STRICT,
+                'Authorization: ""&""&',
+            ),
+            (
+                "curl -H 'Authorization:\"\"&' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization:\"\"&' -X GET",
+            ),
+            (
+                "curl -H 'Authorization:\"\"&\"\"&' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization:\"\"&\"\"&' -X GET",
+            ),
+            (
+                'curl -H "Authorization: ""&" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: ""&" -X GET',
+            ),
+            (
+                'curl -H "Authorization: ""&""&" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: ""&""&" -X GET',
+            ),
+            (
+                'curl -H "Authorization: ""&""Zq9SecretMarker" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***" -X GET',
+            ),
+            (
+                'curl -H "Authorization: Bearer ""&" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: Bearer ""&" -X GET',
+            ),
+            (
+                'curl -H "x-api-key: ""&" -X GET',
+                API_KEY,
+                'curl -H "x-api-key: ""&" -X GET',
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: \"\"&\"", "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: \"\"&\"", "next": "safe"}',
+            ),
+            (
+                r'{"hdr": "curl -H \"Authorization: CustomScheme \"\"&\"\"Zq9SecretMarker\"",'
+                r' "next": "safe"}',
+                AUTH_STRICT,
+                r'{"hdr": "curl -H \"Authorization: ***\"", "next": "safe"}',
+            ),
+        ]
+        for text, rules, expected in cases:
+            out = _assert_anchor_fixed_point(
+                text, rules, expected, secrets=("t=1", "Zq9SecretMarker")
+            )
+            assert reference_scrub_log_text(text, rules) == expected
+            one_shot = (
+                _STRICT_ONE_SHOT
+                if rules == AUTH_STRICT
+                else CompiledRedactor([Rule.builtin("api_key", "log:api_key_headers")])
+            )
+            assert one_shot.scrub(text) == expected
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+            if text.startswith("{"):
+                assert json.loads(out)["next"] == "safe"
+            if out == text:
+                assert out is text
+
+    def test_repeated_empty_pairs_preserve_clean_fields_and_wrapper_boundaries(self) -> None:
+        for text, rules, expected in [
+            (
+                'Authorization: Bearer tok&""&""&status=200',
+                AUTH_STRICT,
+                "Authorization: Bearer ***&status=200",
+            ),
+            (
+                'Authorization: Bearer tok&""&""& status=200',
+                AUTH_STRICT,
+                "Authorization: Bearer ***& status=200",
+            ),
+            (
+                'Authorization: CustomScheme tok&""&""&status=200',
+                AUTH_STRICT,
+                "Authorization: ***&status=200",
+            ),
+            (
+                'x-api-key: tok&""&""&status=200',
+                API_KEY,
+                "x-api-key: ***&status=200",
+            ),
+            (
+                '(Authorization: ) ""& status=200',
+                AUTH_STRICT,
+                '(Authorization: ) ""& status=200',
+            ),
+            (
+                '(Authorization: ) ""&""&',
+                AUTH_STRICT,
+                '(Authorization: ) ""&""&',
+            ),
+            (
+                '(Authorization: ) ""&""& status=200',
+                AUTH_STRICT,
+                '(Authorization: ***',
+            ),
+        ]:
+            _assert_anchor_fixed_point(text, rules, expected)
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            for header, rules in (
+                ("Authorization: ", AUTH_STRICT),
+                ("Authorization: Bearer ", AUTH_STRICT),
+                ("Authorization: CustomScheme ", AUTH_STRICT),
+                ("x-api-key: ", API_KEY),
+            ):
+                for separator in ("&", "; ", ")"):
+                    payload = f'{header}tok{separator}""{separator}""{separator}Zq9SecretMarker'
+                    text = serialize_container(payload, shape)
+                    out = scrub_log_text(text, rules)
+                    assert "Zq9SecretMarker" not in out, (shape, payload, out)
+                    assert reference_scrub_log_text(text, rules) == out
+                    assert scrub_log_text(out, rules) == out
+                    assert_serializer_sibling(out, shape)
+
+    def test_reclassified_wrapper_quoted_credentials_stay_clamped(self) -> None:
+        for punctuation in ("&", ")", ",", ";"):
+            text = (
+                f'curl -H \'Authorization: "Bearer {punctuation}"Zq9SecretMarker"\' -X GET'
+            )
+            expected = "curl -H 'Authorization: ***' -X GET"
+            _assert_anchor_fixed_point(
+                text, AUTH_STRICT, expected, secrets=("Zq9SecretMarker",)
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+        text = json.dumps(
+            {
+                "hdr": 'curl -H \'Authorization: "Bearer &"Zq9SecretMarker"\' -X GET',
+                "next": "safe",
+            }
+        )
+        expected = json.dumps(
+            {"hdr": "curl -H 'Authorization: ***' -X GET", "next": "safe"}
+        )
+        assert json.loads(text)["next"] == "safe"
+        out = _assert_anchor_fixed_point(
+            text, AUTH_STRICT, expected, secrets=("Zq9SecretMarker",)
+        )
+        assert json.loads(out)["next"] == "safe"
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+        for header, rules in (
+            ("Bearer", AUTH_STRICT),
+            ("CustomScheme", AUTH_STRICT),
+        ):
+            for punctuation in ("&", ")", ",", ";"):
+                payload = (
+                    f'curl -H "Authorization: "{header}{punctuation}'
+                    '"Zq9SecretMarker"" -X GET'
+                )
+                text = json.dumps({"hdr": payload, "next": "safe"})
+                out = scrub_log_text(text, rules)
+                assert "Zq9SecretMarker" not in out, (payload, out)
+                assert json.loads(out)["next"] == "safe", (payload, out)
+                assert "-X GET" in json.loads(out)["hdr"], (payload, out)
+                assert reference_scrub_log_text(text, rules) == out
+                assert reference.reference_scrub_log_text_once(text, rules) == out
+                assert scrub_log_text(out, rules) == out
+
+    def test_unclosed_inner_quotes_stop_at_enclosing_wrappers(self) -> None:
+        for text, rules, expected in [
+            (
+                "curl -H 'Authorization: \"Zq9Mark9' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: \"***' -X GET",
+            ),
+            (
+                'curl -H "Authorization: \'Zq9Mark9" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: \'***" -X GET',
+            ),
+            (
+                "curl -H 'Authorization: Bearer \"Zq9Mark9' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: Bearer ***' -X GET",
+            ),
+            (
+                "curl -H 'x-api-key: \"Zq9Mark9' -X GET",
+                API_KEY,
+                "curl -H 'x-api-key: \"***' -X GET",
+            ),
+            (
+                "curl -H 'Authorization: Bearer \"Zq9Mark9' -X GET",
+                AUTH_EXTENDED,
+                "curl -H 'Authorization: Bearer ***' -X GET",
+            ),
+            (
+                'curl -H "Authorization: "Bearer &\'Zq9Mark9" -X GET',
+                AUTH_STRICT,
+                'curl -H "Authorization: "Bearer ***" -X GET',
+            ),
+            (
+                "curl -H 'Authorization: \"Bearer &Zq9Mark9' -X GET",
+                AUTH_STRICT,
+                "curl -H 'Authorization: \"Bearer ***' -X GET",
+            ),
+        ]:
+            _assert_anchor_fixed_point(text, rules, expected, secrets=("Zq9Mark9",))
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+        payload = "curl -H 'Authorization: \"Zq9Mark9' -X GET"
+        text = json.dumps({"hdr": payload, "next": "safe"})
+        expected = json.dumps(
+            {"hdr": "curl -H 'Authorization: \"***' -X GET", "next": "safe"}
+        )
+        out = _assert_anchor_fixed_point(
+            text, AUTH_STRICT, expected, secrets=("Zq9Mark9",)
+        )
+        assert json.loads(out)["next"] == "safe"
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+        for payload, masked in (
+            ("curl -H 'Authorization: \"Zq9Mark9' -X GET", "curl -H 'Authorization: ***' -X GET"),
+            ('curl -H "Authorization: \'Zq9Mark9" -X GET', 'curl -H "Authorization: \'***" -X GET'),
+        ):
+            text = json.dumps({"hdr": payload, "next": "safe"})
+            expected = json.dumps({"hdr": masked, "next": "safe"})
+            for _ in range(3):
+                text = json.dumps(text)
+                expected = json.dumps(expected)
+                out = _assert_anchor_fixed_point(
+                    text, AUTH_STRICT, expected, secrets=("Zq9Mark9",)
+                )
+                assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+            for _ in range(4):
+                out = json.loads(out)
+            assert out["next"] == "safe"
+
+    def test_nested_escaped_and_plain_wrappers_mask_quote_led_and_nested_header_values(
+        self,
+    ) -> None:
+        # Nested JSON-in-JSON record carrying a quote-led curl Authorization
+        # header: the enclosing-wrapper clamp must skip the value's own opener
+        # at arbitrary backslash depth instead of collapsing the span to empty.
+        nested_payload = (
+            r'{"payload": "{\"hdr\": \"curl -H \\\"Authorization: '
+            r'\\\"Zq9SecretMarker\\\"\", \"next\": \"safe\"}"}'
+        )
+        for rules in (AUTH_STRICT, LOG_RULES_ALL):
+            out = scrub_log_text(nested_payload, rules)
+            assert "Zq9SecretMarker" not in out, (rules, out)
+            parsed_outer = json.loads(out)
+            assert json.loads(parsed_outer["payload"])["next"] == "safe", (rules, out)
+            assert scrub_log_text(out, rules) == out, (rules, out)
+
+        # Repeated JSON serialization depths 1..3 for quote-led curl headers
+        # (opaque and known-scheme) must mask the marker while keeping outer
+        # JSON valid and siblings intact.
+        for raw in (
+            'curl -H "Authorization: "Zq9SecretMarker""',
+            'curl -H "Authorization: Bearer "Zq9SecretMarker""',
+        ):
+            serialized = raw
+            for depth in range(1, 4):
+                serialized = json.dumps({"hdr": serialized, "next": "safe"})
+                for rules in (AUTH_STRICT, LOG_RULES_ALL):
+                    out = scrub_log_text(serialized, rules)
+                    assert "Zq9SecretMarker" not in out, (raw, depth, rules, out)
+                    parsed = json.loads(out)
+                    assert parsed["next"] == "safe", (raw, depth, rules, out)
+                    assert scrub_log_text(out, rules) == out, (raw, depth, rules, out)
+
+        # Direct 3- and 5-backslash quote-led spellings across auth and API-key lanes.
+        for text, rules, forbidden in (
+            (
+                r'\\\"Authorization: \\\"Zq9SecretMarker\\\"',
+                AUTH_STRICT,
+                ("Zq9SecretMarker",),
+            ),
+            (
+                r'\\\\\"Authorization: \\\\\"Zq9SecretMarker\\\\\"',
+                AUTH_STRICT,
+                ("Zq9SecretMarker",),
+            ),
+            (
+                r'\\\"Authorization: \\\"Zq9SecretMarker\\\" extra\\\"',
+                AUTH_STRICT,
+                ("Zq9SecretMarker", "extra"),
+            ),
+            (
+                r'\\\"x-api-key: \\\"Zq9SecretMarker\\\"',
+                API_KEY,
+                ("Zq9SecretMarker",),
+            ),
+        ):
+            out = scrub_log_text(text, rules)
+            for marker in forbidden:
+                assert marker not in out, (text, rules, out)
+            assert scrub_log_text(out, rules) == out, (text, rules, out)
+
+        # Plain wrapped nested-header curl shape must not truncate mid-credential.
+        plain_nested = (
+            'curl -H "Authorization: Authorization: Bearer , "Zq9SecretMarker" extra"'
+        )
+        for rules in (AUTH_STRICT, LOG_RULES_ALL):
+            out = scrub_log_text(plain_nested, rules)
+            assert "Zq9SecretMarker" not in out, (rules, out)
+            assert "extra" not in out, (rules, out)
+            assert out.startswith('curl -H "Authorization: '), (rules, out)
+            assert out.endswith('"'), (rules, out)
+            assert scrub_log_text(out, rules) == out, (rules, out)
+
+    def test_nested_wrapper_closers_preserve_json_siblings(self) -> None:
+        raw = 'curl -H "Authorization: "Zq9SecretMarker""'
+        masked = 'curl -H "Authorization: ***"'
+        for sibling in (
+            200,
+            True,
+            None,
+            [],
+            {},
+            ["safe"],
+            {"safe": [1, False], "other": None},
+            'safe"quoted',
+            r"safe\path",
+            "safe\\",
+            r"unicode\u00e9",
+            "line\nbreak",
+        ):
+            text = json.dumps({"hdr": raw, "next": sibling, "tail": "safe"})
+            expected = json.dumps({"hdr": masked, "next": sibling, "tail": "safe"})
+            for depth in range(1, 5):
+                out = scrub_log_text(text, AUTH_STRICT)
+                assert out == expected, (sibling, depth, text, out)
+                assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+                assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+                assert _STRICT_ONE_SHOT.scrub(text) == expected
+                assert json.loads(out)["next"] == sibling
+                assert json.loads(out)["tail"] == "safe"
+                assert scrub_log_text(out, AUTH_STRICT) == out
+                text = json.dumps({"hdr": text, "next": sibling, "tail": "safe"})
+                expected = json.dumps({"hdr": expected, "next": sibling, "tail": "safe"})
+
+    def test_nested_wrapper_malformed_sibling_tail_fails_closed(self) -> None:
+        raw = 'curl -H "Authorization: "Zq9SecretMarker""'
+        valid = json.dumps({"hdr": raw, "next": 200})
+        valid_string = json.dumps({"hdr": raw, "next": "safe"})
+        malformed_string = valid_string.replace('"safe"', r'"\qextra_secret"')
+        malformed_key = valid_string.replace('"next"', r'"\qextra_secret"')
+        for malformed in (
+            valid[:-1] + ",extra_secret}",
+            valid + "extra_secret",
+            valid[:-1] + '], "tail": "extra_secret"}',
+            malformed_string,
+            malformed_key,
+        ):
+            text = malformed
+            for _ in range(2):
+                text = json.dumps({"hdr": text, "safe": "visible"})
+
+            out = scrub_log_text(text, AUTH_STRICT)
+
+            assert "Zq9SecretMarker" not in out, out
+            assert "extra_secret" not in out, out
+            assert json.loads(out)["safe"] == "visible"
+            assert reference_scrub_log_text(text, AUTH_STRICT) == out
+            assert _STRICT_ONE_SHOT.scrub(text) == out
+            assert scrub_log_text(out, AUTH_STRICT) == out
+
+    def test_wrapped_inner_closer_shapes_mask_whole_and_stay_fixed_points(self) -> None:
+        cases = (
+            (
+                'curl -H "Authorization: foo "Zq9Secret" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                'curl -H "Authorization: Bearer foo "Zq9Secret" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: Bearer ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                'curl -H "Authorization: CustomScheme k1, "k2" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***"',
+                ("k1", "k2", "extra"),
+            ),
+            (
+                'curl -H "Authorization: Bearer ""Zq9Secret" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: Bearer ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                'curl -H "Authorization: CustomScheme ""Zq9Secret" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                'curl -H "Authorization: "x-api-key: "Zq9Secret" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                'curl -H "Authorization: "Authorization: "Zq9Secret" extra"',
+                AUTH_STRICT,
+                'curl -H "Authorization: "Authorization: ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                'curl -H "x-api-key: foo "Zq9Secret" extra"',
+                API_KEY,
+                'curl -H "x-api-key: ***"',
+                ("Zq9Secret", "extra"),
+            ),
+            (
+                r'\"Authorization: CustomScheme k1, \"k2\" Zq9Secret\"',
+                AUTH_STRICT,
+                r'\"Authorization: ***\"',
+                ("k1", "k2", "Zq9Secret"),
+            ),
+            (
+                r'\\\"Authorization: \\\"Zq9SecretMarker\\\" extra\\\"',
+                AUTH_STRICT,
+                r'\\\"Authorization: ***\\\"',
+                ("Zq9SecretMarker", "extra"),
+            ),
+        )
+        for text, rules, expected, secrets in cases:
+            out = scrub_log_text(text, rules)
+            assert out == expected, (text, rules, out)
+            for secret in secrets:
+                assert secret not in out, (text, rules, secret, out)
+            assert scrub_log_text(out, rules) == out, (text, rules, out)
+            redactor = (
+                _STRICT_ONE_SHOT
+                if rules == AUTH_STRICT
+                else CompiledRedactor(
+                    [Rule.builtin("api_key", "log:api_key_headers")]
+                )
+            )
+            assert redactor.scrub(text) == expected, (text, rules)
+
+    def test_unknown_scheme_quoted_comma_list_fails_closed_over_trailing_credentials(
+        self,
+    ) -> None:
+        cases = (
+            (
+                'Authorization: CustomScheme k1, "k2" extra_secret',
+                "Authorization: ***",
+                ("k1", "k2", "extra_secret"),
+            ),
+            (
+                'authorization=CustomScheme k1, "k2" extra_secret&status=500',
+                "authorization=***&status=500",
+                ("k1", "k2", "extra_secret"),
+            ),
+            (
+                r'{"d": "Authorization: CustomScheme k1, \"k2\" extra_secret"}',
+                '{"d": "Authorization: ***"}',
+                ("k1", "k2", "extra_secret"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "value"&status=200',
+                "Authorization: ***&status=200",
+                ("k1", "value"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "" Zq9Secret',
+                "Authorization: ***",
+                ("k1", "Zq9Secret"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "value"',
+                'Authorization: ***, "value"',
+                ("k1",),
+            ),
+        )
+        for text, expected, secrets in cases:
+            for rules in (AUTH_STRICT, LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules, out)
+                for secret in secrets:
+                    assert secret not in out, (text, rules, secret, out)
+                assert scrub_log_text(out, rules) == out, (text, rules, out)
+
+        escaped_wrapper = r'\"Authorization: CustomScheme k1, \"k2\" extra_secret\"'
+        for rules in (AUTH_STRICT, LOG_RULES_ALL):
+            out = scrub_log_text(escaped_wrapper, rules)
+            for secret in ("k1", "k2", "extra_secret"):
+                assert secret not in out, (escaped_wrapper, rules, secret, out)
+            assert scrub_log_text(out, rules) == out, (escaped_wrapper, rules, out)
+
+    def test_unknown_scheme_quoted_list_elements_mask_embedded_punctuation(self) -> None:
+        cases = (
+            (
+                'Authorization: CustomScheme k1, "k2,still" extra_secret',
+                "Authorization: ***",
+                ("k1", "k2,still", "extra_secret"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "k2;still" extra_secret',
+                "Authorization: ***",
+                ("k1", "k2;still", "extra_secret"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "k2 status=200" extra_secret',
+                "Authorization: ***",
+                ("k1", "k2 status=200", "extra_secret"),
+            ),
+            (
+                'authorization=CustomScheme k1, "k2&extra_secret"&status=500',
+                "authorization=***&status=500",
+                ("k1", "k2&extra_secret"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, \"k2,still\" extra_secret',
+                "Authorization: ***",
+                ("k1", "k2,still", "extra_secret"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, "k2\",still" extra_secret',
+                "Authorization: ***",
+                ("k1", 'k2\",still', "extra_secret"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, "k2\nstill" extra_secret',
+                "Authorization: ***",
+                ("k1", r"k2\nstill", "extra_secret"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, "k2\rstill" extra_secret',
+                "Authorization: ***",
+                ("k1", r"k2\rstill", "extra_secret"),
+            ),
+            (
+                r'authorization=CustomScheme k1, "k2\nstill" extra_secret&status=500',
+                "authorization=***&status=500",
+                ("k1", r"k2\nstill", "extra_secret"),
+            ),
+        )
+        for text, expected, secrets in cases:
+            for rules in (AUTH_STRICT, LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules, out)
+                for secret in secrets:
+                    assert secret not in out, (text, rules, secret, out)
+                assert reference_scrub_log_text(text, rules) == expected
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+                assert scrub_log_text(out, rules) == out
+
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            text = serialize_container(
+                'Authorization: CustomScheme k1, "k2,still" extra_secret', shape
+            )
+            expected = serialize_container("Authorization: ***", shape)
+            out = scrub_log_text(text, AUTH_STRICT)
+            assert out == expected, (shape, text, out)
+            assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+            assert _STRICT_ONE_SHOT.scrub(text) == expected
+            assert scrub_log_text(out, AUTH_STRICT) == out
+
+    def test_api_key_quoted_list_elements_mask_literal_newline_escapes(self) -> None:
+        cases = (
+            (
+                r'x-api-key: k1, "k2\nstill" extra_secret',
+                "x-api-key: ***",
+            ),
+            (
+                r'x-api-key=CustomScheme k1, "k2\rstill" extra_secret&status=500',
+                "x-api-key=***&status=500",
+            ),
+            (
+                r'x-api-key: k1, "k2\tAuthorization: still" extra_secret',
+                "x-api-key: ***",
+            ),
+        )
+        for text, expected in cases:
+            for rules in (API_KEY, LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules, out)
+                assert "extra_secret" not in out, (text, rules, out)
+                assert reference_scrub_log_text(text, rules) == expected
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+                assert scrub_log_text(out, rules) == out
+
+    def test_following_quoted_value_angle_closer_preserves_clean_structural_tail(
+        self,
+    ) -> None:
+        text = 'Authorization: Bearer tok; , ;, "k":"v"> status=200'
+        expected = 'Authorization: Bearer ***; , ;, "k":"v"> status=200'
+
+        out = scrub_log_text(text, AUTH_STRICT)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+        assert scrub_log_text(out, AUTH_STRICT) == out
+
+    def test_deep_following_quoted_key_tail_chains_do_not_overflow_stack(
+        self,
+    ) -> None:
+        # Execute in disposable child processes so stack exhaustion fails as a
+        # clean assertion error instead of terminating the pytest runner.
+        cases = (
+            (
+                "default_semicolon_quoted_key",
+                "Authorization: Bearer tok; " + '";"k":"v", ' * 6000,
+                None,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "strict_semicolon_quoted_key",
+                "Authorization: tok; " + '";"k":"v", ' * 6000,
+                ["auth_headers_strict"],
+                "Authorization: ***",
+            ),
+            (
+                "api_key_semicolon_quoted_key",
+                "x-api-key: tok; " + '";"k":"v", ' * 6000,
+                ["api_key_headers"],
+                "x-api-key: ***",
+            ),
+            (
+                "all_semicolon_quoted_key",
+                "Authorization: Bearer tok; " + '";"k":"v", ' * 6000,
+                "all",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "default_escaped_after_comma_quoted_key",
+                "Authorization: Bearer tok; " + r', ;, \"k\":\"v\"' * 6000,
+                None,
+                "Authorization: Bearer ***",
+            ),
+        )
+        child_code = (
+            "import json, sys, tors\n"
+            "rules = json.loads(sys.argv[1])\n"
+            "text = sys.stdin.read()\n"
+            "out = tors.scrub_log_text(text, rules=rules)\n"
+            "sys.stdout.write(out)\n"
+        )
+        for label, payload, rules, expected_prefix in cases:
+            proc = subprocess.run(
+                [sys.executable, "-c", child_code, json.dumps(rules)],
+                input=payload,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            assert proc.returncode == 0, (
+                f"{label} crashed with returncode={proc.returncode}, "
+                f"stderr={proc.stderr!r}"
+            )
+            assert proc.stdout.startswith(expected_prefix), (label, proc.stdout[:80])
+            assert "tok" not in proc.stdout, label
+
+    def test_unknown_scheme_mid_element_and_trailing_comma_quoted_lists_fail_closed(
+        self,
+    ) -> None:
+        cases = (
+            (
+                'Authorization: CustomScheme k1, x "k2" TOPSECRET',
+                "Authorization: ***",
+                ("k1", "k2", "TOPSECRET"),
+            ),
+            (
+                'Authorization: CustomScheme k1, x "k2" y TOPSECRET&status=200',
+                "Authorization: ***&status=200",
+                ("k1", "k2", "TOPSECRET"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, \\"k2\\" TOPSECRET',
+                "Authorization: ***",
+                ("k1", "k2", "TOPSECRET"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, \\\\"k2\\\\" TOPSECRET',
+                "Authorization: ***",
+                ("k1", "k2", "TOPSECRET"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "k2", SECRET',
+                "Authorization: ***",
+                ("k1", "k2", "SECRET"),
+            ),
+            (
+                'Authorization: CustomScheme k1,"k2", SECRET',
+                "Authorization: ***",
+                ("k1", "k2", "SECRET"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, \"k2\", SECRET',
+                "Authorization: ***",
+                ("k1", "k2", "SECRET"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, \"\" TOPSECRET',
+                "Authorization: ***",
+                ("k1", "TOPSECRET"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "k2", token=SECRET',
+                "Authorization: ***",
+                ("k1", "k2", "SECRET"),
+            ),
+            (
+                'authorization=CustomScheme k1, "k2", SECRET&status=200',
+                "authorization=***&status=200",
+                ("k1", "k2", "SECRET"),
+            ),
+            (
+                'authorization=CustomScheme k1, x "k2" TOPSECRET&status=200',
+                "authorization=***&status=200",
+                ("k1", "k2", "TOPSECRET"),
+            ),
+            (
+                'Authorization: CustomScheme k1, x "k2" status=200',
+                "Authorization: *** status=200",
+                ("k1", "k2"),
+            ),
+            (
+                'Authorization: CustomScheme k1, x "k2"&status=200',
+                "Authorization: ***&status=200",
+                ("k1", "k2"),
+            ),
+            (
+                'Authorization: CustomScheme k1, x "k2"',
+                "Authorization: ***",
+                ("k1", "k2"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "value"',
+                'Authorization: ***, "value"',
+                ("k1",),
+            ),
+            (
+                r'Authorization: CustomScheme k1, \"value\"',
+                r'Authorization: ***, \"value\"',
+                ("k1",),
+            ),
+            (
+                'Authorization: CustomScheme k1, "next": "safe"}',
+                'Authorization: ***, "next": "safe"}',
+                ("k1",),
+            ),
+        )
+        for text, expected, secrets in cases:
+            for rules in (AUTH_STRICT, LOG_RULES_ALL):
+                out = _assert_anchor_fixed_point(
+                    text, rules, expected, secrets=secrets
+                )
+                assert reference_scrub_log_text(text, rules) == expected
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+                assert out == expected
+            assert _STRICT_ONE_SHOT.scrub(text) == expected
+
+        wrapped_payloads = (
+            (
+                'Authorization: CustomScheme k1, x "k2" TOPSECRET',
+                "Authorization: ***",
+                ("k1", "k2", "TOPSECRET"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "k2", SECRET',
+                "Authorization: ***",
+                ("k1", "k2", "SECRET"),
+            ),
+            (
+                r'Authorization: CustomScheme k1, \\"k2\\" TOPSECRET',
+                "Authorization: ***",
+                ("k1", "k2", "TOPSECRET"),
+            ),
+        )
+        for payload, expected_payload, secrets in wrapped_payloads:
+            for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+                text = serialize_container(payload, shape)
+                expected = serialize_container(expected_payload, shape)
+                out = scrub_log_text(text, AUTH_STRICT)
+                assert out == expected, (shape, text, out)
+                for secret in secrets:
+                    assert secret not in out, (shape, secret, out)
+                assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+                assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+                assert _STRICT_ONE_SHOT.scrub(text) == expected
+                assert scrub_log_text(out, AUTH_STRICT) == out
+                assert_serializer_sibling(out, shape)
+
+        allowlisted = CompiledRedactor(
+            [
+                Rule.builtin(
+                    "auth",
+                    "log:auth_headers_strict",
+                    allow_prefixes=["CustomScheme public-"],
+                )
+            ]
+        )
+        for text in (
+            r'Authorization: CustomScheme public-a, \"SECRET\" extra',
+            'Authorization: CustomScheme public-a, "SECRET" extra',
+            'Authorization: CustomScheme public-a, "SECRET", tail',
+        ):
+            out = allowlisted.scrub(text)
+            assert "SECRET" not in out, (text, out)
+            assert out.startswith("Authorization: CustomScheme public-a, ***"), (
+                text,
+                out,
+            )
+            assert allowlisted.scrub(out) == out
+
+    def test_glued_quoted_headers_are_stack_safe_on_a_small_thread_stack(self) -> None:
+        child = (
+            "import json, sys, threading, tors\n"
+            "spec = json.loads(sys.argv[1])\n"
+            "text = spec['unit'] * spec['n']\n"
+            "threading.stack_size(1 << 20)\n"
+            "result = {}\n"
+            "def work():\n"
+            "    try:\n"
+            "        if spec['compiled']:\n"
+            "            r = tors.CompiledRedactor([tors.Rule.builtin('s', spec['rule'])])\n"
+            "            result['out'] = r.scrub(text)\n"
+            "        else:\n"
+            "            result['out'] = tors.scrub_log_text(text, spec['rules'])\n"
+            "    except BaseException as exc:\n"
+            "        result['exc'] = f'{type(exc).__name__}: {exc}'\n"
+            "thread = threading.Thread(target=work)\n"
+            "thread.start()\n"
+            "thread.join()\n"
+            "assert result.get('out') == spec['expected'], result\n"
+        )
+        cases = (
+            {
+                "label": "strict_empty_quotes",
+                "unit": 'Authorization: ""',
+                "n": 1_000,
+                "compiled": False,
+                "rules": ["auth_headers_strict"],
+                "expected": "Authorization: ***",
+            },
+            {
+                "label": "all_empty_quotes",
+                "unit": 'Authorization: ""',
+                "n": 1_000,
+                "compiled": False,
+                "rules": list(LOG_RULES_ALL),
+                "expected": "Authorization: ***",
+            },
+            {
+                "label": "compiled_empty_quotes",
+                "unit": 'Authorization: ""',
+                "n": 1_000,
+                "compiled": True,
+                "rule": "log:auth_headers_strict",
+                "expected": "Authorization: ***",
+            },
+            {
+                "label": "escaped_empty_quotes",
+                "unit": r'Authorization: \"\"',
+                "n": 1_000,
+                "compiled": False,
+                "rules": ["auth_headers_strict"],
+                "expected": "Authorization: ***",
+            },
+            {
+                "label": "api_key_empty_quotes",
+                "unit": 'x-api-key: ""',
+                "n": 1_000,
+                "compiled": False,
+                "rules": ["api_key_headers"],
+                "expected": "x-api-key: ***",
+            },
+            {
+                "label": "strict_nonempty_quotes",
+                "unit": 'Authorization: "x"',
+                "n": 1_000,
+                "compiled": False,
+                "rules": ["auth_headers_strict"],
+                "expected": 'Authorization: "***"Authorization: ***"',
+            },
+        )
+        for spec in cases:
+            proc = subprocess.run(
+                [sys.executable, "-c", child, json.dumps(spec)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert proc.returncode == 0, (
+                f"{spec['label']} overflowed or failed: "
+                f"rc={proc.returncode} stderr={proc.stderr[-300:]!r}"
+            )
+
+    @pytest.mark.timing
+    def test_glued_quoted_headers_scale_linearly(self) -> None:
+        cases = (
+            ("strict_empty_quotes", 'Authorization: ""', AUTH_STRICT, "Authorization: ***"),
+            ("escaped_empty_quotes", r'Authorization: \"\"', AUTH_STRICT, "Authorization: ***"),
+            ("api_key_empty_quotes", 'x-api-key: ""', API_KEY, "x-api-key: ***"),
+            (
+                "strict_nonempty_quotes",
+                'Authorization: "x"',
+                AUTH_STRICT,
+                'Authorization: "***"Authorization: ***"',
+            ),
+        )
+        for label, unit, rules, expected in cases:
+            small_text = unit * 2_000
+            large_text = unit * 8_000
+            assert scrub_log_text(small_text, rules) == expected, label
+            assert scrub_log_text(large_text, rules) == expected, label
+            small_ms, large_ms = min_wall_pair_ms(
+                lambda text=small_text, r=rules: scrub_log_text(text, r),
+                lambda text=large_text, r=rules: scrub_log_text(text, r),
+            )
+            ratio = large_ms / small_ms
+            assert ratio <= 9.0, (
+                f"{label} grew {ratio:.2f}x on 4x input "
+                f"({small_ms:.3f} ms -> {large_ms:.3f} ms; quadratic is ~16x)"
+            )
+
+    def test_punctuation_led_strict_grammar_matches_the_cache_free_oracle(self) -> None:
+        strict = AUTH_STRICT
+        api_key = API_KEY
+        all_rules = list(LOG_RULES_ALL)
+        cases = [
+            ("Authorization: &mac=TOPSECRET123", strict),
+            ("Authorization: Bearer &mac=TOPSECRET123", all_rules),
+            ("Authorization: && status=200", strict),
+            ("Authorization: , &mac=TOPSECRET123", all_rules),
+            ("Authorization: ; &mac=TOPSECRET123", strict),
+            ("Authorization: ; TOPSECRET123", strict),
+            ("Authorization: ; TOPSECRET123", all_rules),
+            ("authorization=; TOPSECRET123", strict),
+            ("authorization=; TOPSECRET123", all_rules),
+            ("x-api-key: , &mac=TOPSECRET123", api_key),
+            ("x-api-key: ;&next=1", api_key),
+            ("Authorization: ;&mac=TOPSECRET123", strict),
+            ("Proxy-Authorization: ] mac=TOPSECRET123", all_rules),
+            ("Authorization: ) mac=TOPSECRET123", strict),
+            ("Authorization: Bearer ] mac=TOPSECRET123", strict),
+            ("[2026-12-18] Proxy-Authorization: ] mac=TOPSECRET123", strict),
+            ('[{"note": "["} Authorization: ] mac=TOPSECRET123', all_rules),
+            (
+                '{"msg": "error=\\"expected [\\" Proxy-Authorization: ] mac=TOPSECRET123"}',
+                strict,
+            ),
+            ("path=/api/v1/[bad Proxy-Authorization: ] mac=TOPSECRET123", strict),
+            ("if a < b, Proxy-Authorization: > mac=TOPSECRET123", strict),
+            ("log=[(ok); Proxy-Authorization: ] mac=TOPSECRET123", all_rules),
+            ("(Authorization: )) status=200", strict),
+            ('(Authorization: ) "safe" ) mac=TOPSECRET123', strict),
+            ('Authorization: ) "safe" mac=TOPSECRET123', strict),
+            ('Authorization: && "safe" mac=TOPSECRET123', strict),
+            ('Authorization: CustomScheme , "safe" mac=TOPSECRET123', strict),
+            (r'Authorization: CustomScheme , \"safe\" mac=TOPSECRET123', strict),
+            ("Authorization: Bearer \u00a0&mac=TOPSECRET123", strict),
+            ("Authorization: Bearer \u00a0, TOPSECRET123", strict),
+            ('[(Authorization: ), "safe" ] status=200', strict),
+            ("Error(failed Authorization: ) status=200", strict),
+            ("[(Authorization: Bearer ), (x-api-key: )] status=200", all_rules),
+            ("[(Authorization: Bearer secret), (x-api-key: )] status=200", all_rules),
+            ("Authorization: Bearer , TOPSECRET123", strict),
+            ("Authorization: Bearer , TOPSECRET123", all_rules),
+            ("x-api-key: Authorization: Bearer , sk_live_S3CRETMARK", all_rules),
+            ("Authorization: ;;", strict),
+            ("Authorization: ;, status=200", all_rules),
+            ("x-api-key: ;;", api_key),
+            ('{"msg": "Authorization: ""Zq9SecretMarker"}', strict),
+            ('{"msg": "Authorization: ""Zq9SecretMarker"}', all_rules),
+            ('{"msg": "Authorization: ""Zq9SecretMarker", "next": "safe"}', strict),
+            ('curl -H "Authorization: ""Zq9SecretMarker"', strict),
+            ("curl -H 'Authorization: ''Zq9SecretMarker'", strict),
+            ('{"msg": "x-api-key: ""Zq9SecretMarker"}', api_key),
+            ('{"msg": "x-api-key: ""Zq9SecretMarker"}', all_rules),
+            ('{"msg": "Authorization: Bearer ""Zq9SecretMarker"}', strict),
+            ('{"msg": "Authorization: Bearer ""Zq9SecretMarker"}', all_rules),
+            ('{"msg": "Authorization: Bearer ""&mac=TOPSECRET123"}', strict),
+            ('Authorization: ""&mac=TOPSECRET123', strict),
+            ('x-api-key: ""&mac=TOPSECRET123', api_key),
+            ('Authorization: Bearer ""&mac=TOPSECRET123', strict),
+            ('Authorization: ) "" TOPSECRET123', strict),
+            ('x-api-key: ) "" TOPSECRET123', api_key),
+            ('Authorization: Bearer ) "" TOPSECRET123', strict),
+            ('Authorization: ) "" status=200', strict),
+            ('Authorization: ) "" mac=TOPSECRET123', strict),
+            ('x-api-key: ) "" status=200', api_key),
+            ('x-api-key: ) "" mac=TOPSECRET123', api_key),
+            ('Authorization: *** "" TOPSECRET123', strict),
+            ('x-api-key: *** "" TOPSECRET123', api_key),
+            ('Authorization: CustomScheme "" TOPSECRET123', strict),
+            ('{"msg": "Authorization: ""&mac=TOPSECRET123"}', strict),
+            ("Authorization: Digest &&Zq9SecretMarker", strict),
+            ("Authorization: Hawk &:Zq9SecretMarker", strict),
+            ("Authorization: AWS4-HMAC-SHA256 &;Zq9SecretMarker", strict),
+            ("Authorization: Digest ))Zq9SecretMarker", strict),
+            ("Authorization: CustomScheme &&Zq9SecretMarker", strict),
+            ("Authorization: &&Zq9SecretMarker", strict),
+            ("x-api-key: &&Zq9SecretMarker", api_key),
+            ("x-api-key: ))Zq9SecretMarker", api_key),
+        ]
+        for text, rules in cases:
+            got = scrub_log_text(text, rules)
+            assert got == reference_scrub_log_text(text, rules), (text, rules)
+            assert reference.reference_scrub_log_text_once(text, rules) == got, (
+                text,
+                rules,
+            )
+            assert scrub_log_text(got, rules) == got, (text, rules)

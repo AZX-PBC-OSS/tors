@@ -316,7 +316,9 @@ def _assert_anchor_fixed_point(
     secrets: collections.abc.Sequence[str] = (),
 ) -> str:
     """Assert exact masking, model-free secret absence, anchor preservation,
-    and 1-round / 2-call fixed-point stability; return the scrubbed output."""
+    two-call idempotency of the public call, and one-round stability of the
+    output via `reference_scrub_log_text_once(expected, rules)`; return the
+    scrubbed output."""
     out = scrub_log_text(text, rules)
     assert out == expected, (text, rules)
     assert scrub_log_text(expected, rules) == expected, (text, rules)
@@ -6081,6 +6083,10 @@ class TestAuthAnchorPreservation:
             ),
             (
                 "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
+                "x-api-key: Authorization: Bearer ***",
+            ),
+            (
+                "x-api-key: Authorization: Bearer abc, sk_live_S3CRETMARK",
                 "x-api-key: ***",
             ),
             (

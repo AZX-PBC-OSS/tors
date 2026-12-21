@@ -1151,6 +1151,196 @@ fn log_scrub_api_key_comma_ows_masking_stays_opt_in_and_the_strict_lane_keeps_it
 }
 
 #[test]
+fn log_scrub_masks_punctuation_led_and_empty_quote_strict_tails() {
+    let strict = Some(r#"["auth_headers_strict"]"#);
+    let keys = Some(r#"["api_key_headers"]"#);
+    for (rules, text, expected) in [
+        (
+            strict,
+            "Authorization: &mac=TOPSECRET123",
+            "Authorization: ***",
+        ),
+        (
+            strict,
+            "Authorization: Bearer &mac=TOPSECRET123",
+            "Authorization: Bearer ***",
+        ),
+        (
+            strict,
+            "Authorization: &mac=TOPSECRET123&next=1",
+            "Authorization: ***&next=1",
+        ),
+        (
+            strict,
+            "Authorization: &&mac=TOPSECRET123",
+            "Authorization: ***",
+        ),
+        (
+            strict,
+            "Authorization: ; &mac=TOPSECRET123",
+            "Authorization: ***",
+        ),
+        (
+            strict,
+            "Authorization: ; TOPSECRET123",
+            "Authorization: ***",
+        ),
+        (
+            Some("all"),
+            "Authorization: ; TOPSECRET123",
+            "Authorization: ***",
+        ),
+        (strict, "authorization=; TOPSECRET123", "authorization=***"),
+        (
+            Some("all"),
+            "authorization=; TOPSECRET123",
+            "authorization=***",
+        ),
+        (keys, "x-api-key: &mac=TOPSECRET123", "x-api-key: ***"),
+        (
+            strict,
+            "Proxy-Authorization: ] mac=TOPSECRET123",
+            "Proxy-Authorization: ***",
+        ),
+        (
+            strict,
+            "(Authorization: )) status=200",
+            "(Authorization: ***",
+        ),
+        (
+            strict,
+            "Authorization: Bearer , TOPSECRET123 status=200",
+            "Authorization: Bearer *** status=200",
+        ),
+        (strict, "Authorization: ;;", "Authorization: ;;"),
+        (
+            strict,
+            r#"{"msg": "Authorization: ""Zq9SecretMarker"}"#,
+            r#"{"msg": "Authorization: ***"}"#,
+        ),
+        (
+            strict,
+            r#"curl -H "Authorization: ""Zq9SecretMarker""#,
+            r#"curl -H "Authorization: ***""#,
+        ),
+        (
+            keys,
+            r#"{"msg": "x-api-key: ""Zq9SecretMarker"}"#,
+            r#"{"msg": "x-api-key: ***"}"#,
+        ),
+        (
+            strict,
+            r#"{"msg": "Authorization: ""&mac=TOPSECRET123"}"#,
+            r#"{"msg": "Authorization: ***"}"#,
+        ),
+        (
+            strict,
+            r#"{"msg": "Authorization: Bearer ""Zq9SecretMarker"}"#,
+            r#"{"msg": "Authorization: Bearer ***"}"#,
+        ),
+        (
+            strict,
+            r#"{"msg": "Authorization: Bearer ""&mac=TOPSECRET123"}"#,
+            r#"{"msg": "Authorization: Bearer ***"}"#,
+        ),
+        (
+            strict,
+            "Authorization: \"\"&mac=TOPSECRET123",
+            "Authorization: ***",
+        ),
+        (keys, "x-api-key: \"\"&mac=TOPSECRET123", "x-api-key: ***"),
+        (
+            strict,
+            "Authorization: Bearer \"\"&mac=TOPSECRET123",
+            "Authorization: Bearer ***",
+        ),
+        (
+            strict,
+            "Authorization: ) \"\" TOPSECRET123",
+            "Authorization: ***",
+        ),
+        (keys, "x-api-key: ) \"\" TOPSECRET123", "x-api-key: ***"),
+        (
+            strict,
+            "Authorization: Bearer ) \"\" TOPSECRET123",
+            "Authorization: Bearer ***",
+        ),
+        (
+            strict,
+            "Authorization: ) \"\" status=200",
+            "Authorization: ***",
+        ),
+        (keys, "x-api-key: ) \"\" status=200", "x-api-key: ***"),
+        (
+            strict,
+            "Authorization: *** \"\" TOPSECRET123",
+            "Authorization: *** ***",
+        ),
+        (
+            keys,
+            "x-api-key: *** \"\" TOPSECRET123",
+            "x-api-key: *** ***",
+        ),
+        (
+            strict,
+            "Authorization: CustomScheme \"\" TOPSECRET123",
+            "Authorization: ***",
+        ),
+        (
+            strict,
+            "(Authorization: ) \"\" status=200",
+            "(Authorization: ) \"\" status=200",
+        ),
+        (strict, "Authorization: ) \"\"", "Authorization: ) \"\""),
+        (
+            strict,
+            "Authorization: Bearer \"\" db prose",
+            "Authorization: Bearer \"\" db prose",
+        ),
+        (
+            strict,
+            "Authorization: Digest &&Zq9SecretMarker",
+            "Authorization: Digest ***",
+        ),
+        (
+            strict,
+            "Authorization: Hawk &:Zq9SecretMarker",
+            "Authorization: Hawk ***",
+        ),
+        (
+            strict,
+            "Authorization: AWS4-HMAC-SHA256 &;Zq9SecretMarker",
+            "Authorization: AWS4-HMAC-SHA256 ***",
+        ),
+        (
+            strict,
+            "Authorization: Digest ))Zq9SecretMarker",
+            "Authorization: Digest ***",
+        ),
+        (
+            strict,
+            "Authorization: CustomScheme &&Zq9SecretMarker",
+            "Authorization: ***",
+        ),
+        (
+            strict,
+            "Authorization: &&Zq9SecretMarker",
+            "Authorization: ***",
+        ),
+        (keys, "x-api-key: &&Zq9SecretMarker", "x-api-key: ***"),
+        (keys, "x-api-key: ))Zq9SecretMarker", "x-api-key: ***"),
+    ] {
+        let out = core::scrub_log_text(text, rules).expect("the binding accepts the rule");
+        assert_eq!(out, expected, "{text:?} under {rules:?}");
+        assert_eq!(
+            core::scrub_log_text(&out, rules).expect("the binding accepts the rule"),
+            out,
+            "{text:?} is a fixed point"
+        );
+    }
+}
+
+#[test]
 fn every_log_rule_name_selects_the_canonical_rule() {
     let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FKW3YtV9";
     let cases = [
@@ -4770,6 +4960,11 @@ fn log_scrub_anchor_handoffs_and_repr_containers_fail_closed() {
         ),
         (
             "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
+            Some("all"),
+            "x-api-key: Authorization: Bearer ***",
+        ),
+        (
+            "x-api-key: Authorization: Bearer abc, sk_live_S3CRETMARK",
             Some("all"),
             "x-api-key: ***",
         ),

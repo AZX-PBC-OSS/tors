@@ -10,7 +10,10 @@
 //!   nested `Authorization` / `x-api-key` ownership subsets;
 //! * `json.dumps` / `repr()` container shapes over the punctuation alphabet,
 //!   backslash runs `0..=18`, empty escaped quotes, unterminated escaped
-//!   quotes, and literal Unicode escape spellings.
+//!   quotes, and literal Unicode escape spellings;
+//! * the bracket-prefix x role x ampersand-count x empty-quote x separator x
+//!   wrapper matrix over punctuation-led strict and API-key values, with the
+//!   documented semicolon-ampersand residual characterized separately.
 //!
 //! Every generated case checks the observable contract without consulting a
 //! reference model: planted credential markers are absent, non-credential
@@ -548,6 +551,140 @@ impl SerializerCase {
     }
 }
 
+const BRACKET_PREFIXES: [&str; 11] = [
+    "(",
+    "[",
+    "[(a), (",
+    "[(Authorization: Bearer secret), (",
+    "[tag] ",
+    "err=\"[\" ",
+    "{\"msg\": \"err=\\\"[\\\" ",
+    "path=/a/[b ",
+    "if a < b, ",
+    "note=(prose, ",
+    "log=[warn; ",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum BracketRole {
+    AuthBare,
+    ProxyBare,
+    ApiKeyBare,
+    KnownBearer,
+    UnknownScheme,
+}
+
+impl BracketRole {
+    fn header_prefix(self) -> &'static str {
+        match self {
+            Self::AuthBare => "Authorization: ",
+            Self::ProxyBare => "Proxy-Authorization: ",
+            Self::ApiKeyBare => "x-api-key: ",
+            Self::KnownBearer => "Authorization: Bearer ",
+            Self::UnknownScheme => "Authorization: CustomScheme ",
+        }
+    }
+
+    fn rules(self) -> RuleSet {
+        match self {
+            Self::ApiKeyBare => RuleSet::API_KEY_HEADERS,
+            Self::AuthBare | Self::ProxyBare | Self::KnownBearer | Self::UnknownScheme => {
+                RuleSet::AUTH_HEADERS_STRICT
+            }
+        }
+    }
+
+    fn builtin(self) -> &'static str {
+        match self {
+            Self::ApiKeyBare => "log:api_key_headers",
+            Self::AuthBare | Self::ProxyBare | Self::KnownBearer | Self::UnknownScheme => {
+                "log:auth_headers_strict"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum PunctuationSeam {
+    Comma,
+    Semicolon,
+}
+
+impl PunctuationSeam {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Comma => ",",
+            Self::Semicolon => ";",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum EmptyQuoteFrame {
+    None,
+    Double,
+    Single,
+    EscapedDouble,
+    EscapedSingle,
+}
+
+impl EmptyQuoteFrame {
+    fn text(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Double => "\"\"",
+            Self::Single => "''",
+            Self::EscapedDouble => "\\\"\\\"",
+            Self::EscapedSingle => "\\'\\'",
+        }
+    }
+}
+
+/// One structured punctuation-led bracket-matrix case drawn from fuzzer bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub struct BracketMatrixCase {
+    pub prefix: u8,
+    pub role: BracketRole,
+    pub amp_count: u8,
+    pub empty_quote: EmptyQuoteFrame,
+    pub seam: PunctuationSeam,
+    pub wrapper: WrapperShape,
+}
+
+struct BuiltBracketCase {
+    text: String,
+    rules: RuleSet,
+    builtin: &'static str,
+    wrapper: WrapperShape,
+    semicolon_ampersand_residual: bool,
+}
+
+impl BracketMatrixCase {
+    fn build(self) -> BuiltBracketCase {
+        let prefix = BRACKET_PREFIXES[usize::from(self.prefix) % BRACKET_PREFIXES.len()];
+        let amp_count = usize::from(self.amp_count % 4);
+        let payload = format!(
+            "{}{}{}{}{}mac={CREDENTIAL_MARKER}",
+            prefix,
+            self.role.header_prefix(),
+            self.seam.text(),
+            "&".repeat(amp_count),
+            self.empty_quote.text()
+        );
+        let text = encode_wrapper(&payload, self.wrapper, 0);
+        let semicolon_ampersand_residual = self.seam == PunctuationSeam::Semicolon
+            && amp_count == 1
+            && self.empty_quote == EmptyQuoteFrame::None;
+        BuiltBracketCase {
+            text,
+            rules: self.role.rules(),
+            builtin: self.role.builtin(),
+            wrapper: self.wrapper,
+            semicolon_ampersand_residual,
+        }
+    }
+}
+
 fn serializer_header_text(family: SerializerFamily, shape: WrapperShape, inner: &str) -> String {
     encode_wrapper(&family.header(inner, ""), shape, 0)
 }
@@ -859,6 +996,53 @@ fn check_anchor_built(built: &BuiltAnchorCase, label: &str) {
 pub fn check_anchor_case(case: &AnchorCase) {
     let built = case.build();
     check_anchor_built(&built, &format!("{case:?}"));
+}
+
+/// Check one generated punctuation-led bracket-matrix case.
+pub fn check_bracket_matrix_case(case: &BracketMatrixCase) {
+    let built = case.build();
+    let label = format!("{case:?}");
+    let out = scrub_log(&built.text, built.rules);
+    let decoded = decode_wrapper(&out, built.wrapper, 0).unwrap_or_else(|error| {
+        panic!("the outer container frame did not survive: {label} {error}")
+    });
+    assert!(
+        decoded.sibling_ok,
+        "the sibling field did not survive: {label} text={:?} out={out:?}",
+        built.text
+    );
+    assert!(
+        decoded.hdr.contains("***"),
+        "the bracketed value was not masked: {label} text={:?} out={:?}",
+        built.text,
+        decoded.hdr
+    );
+    if built.semicolon_ampersand_residual {
+        let residual = format!("***&mac={CREDENTIAL_MARKER}");
+        assert!(
+            decoded.hdr.ends_with(&residual),
+            "the documented semicolon-ampersand residual changed: {label} text={:?} out={:?}",
+            built.text,
+            decoded.hdr
+        );
+        assert_eq!(
+            decoded.hdr.matches(CREDENTIAL_MARKER).count(),
+            1,
+            "the residual case duplicated the planted marker: {label} text={:?} out={:?}",
+            built.text,
+            decoded.hdr
+        );
+    } else {
+        assert!(
+            !decoded.hdr.contains(CREDENTIAL_MARKER),
+            "the planted credential marker survived: {label} text={:?} out={:?}",
+            built.text,
+            decoded.hdr
+        );
+    }
+    assert_fixed_point(&built.text, built.rules, &out, &label);
+    let redactor = compile_builtins(&[built.builtin]);
+    check_compiled(&redactor, &built.text, &out, &label);
 }
 
 /// Check one generated serializer-wrapped container case.
@@ -1184,6 +1368,72 @@ pub fn check_fixed_matrix() {
         "Authorization: ***&",
         "strict empty record tail after ampersand",
     );
+    assert_exact(
+        strict,
+        "Authorization: CustomScheme k1, \"SECRETMARK42\" extra",
+        "Authorization: ***",
+        "unknown-scheme quoted list element with trailing credential",
+    );
+    assert_exact(
+        strict,
+        "authorization=CustomScheme k1, \"SECRETMARK42\" extra&status=500",
+        "authorization=***&status=500",
+        "unknown-scheme quoted list element fails closed to query boundary",
+    );
+    assert_exact(
+        strict,
+        r#"Authorization: CustomScheme k1, "k2\nstill" SECRETMARK42"#,
+        "Authorization: ***",
+        "unknown-scheme quoted list element keeps escaped newlines inside",
+    );
+    assert_exact(
+        strict,
+        r#"Authorization: CustomScheme k1, x "k2" SECRETMARK42"#,
+        "Authorization: ***",
+        "unknown-scheme mid-element quote fails closed over trailing secret",
+    );
+    assert_exact(
+        strict,
+        r#"Authorization: CustomScheme k1, x "k2" y SECRETMARK42&status=200"#,
+        "Authorization: ***&status=200",
+        "unknown-scheme mid-element quote fails closed to query boundary",
+    );
+    assert_exact(
+        strict,
+        r#"Authorization: CustomScheme k1, \\"k2\\" SECRETMARK42"#,
+        "Authorization: ***",
+        "unknown-scheme even-backslash quote fails closed over trailing secret",
+    );
+    assert_exact(
+        strict,
+        r#"Authorization: CustomScheme k1, "k2", SECRETMARK42"#,
+        "Authorization: ***",
+        "unknown-scheme trailing comma after quoted element fails closed",
+    );
+    assert_exact(
+        strict,
+        r#"Authorization: CustomScheme k1, \"k2\", SECRETMARK42"#,
+        "Authorization: ***",
+        "unknown-scheme escaped trailing comma after quoted element fails closed",
+    );
+    assert_exact(
+        api_key,
+        r#"x-api-key: k1, "k2\nstill" SECRETMARK42"#,
+        "x-api-key: ***",
+        "api-key quoted list element keeps escaped newlines inside",
+    );
+    assert_exact(
+        strict,
+        "curl -H \"Authorization: foo \"SECRETMARK42\" extra\"",
+        "curl -H \"Authorization: ***\"",
+        "wrapped inner-closer credential tail fails closed",
+    );
+    assert_exact(
+        strict,
+        "curl -H \"Authorization: \"x-api-key: \"SECRETMARK42\" extra\"",
+        "curl -H \"Authorization: ***\"",
+        "reclassified empty wrapper anchor tail fails closed",
+    );
 
     let api_key_builtins = ["log:oauth_tokens", "log:api_key_headers"];
     assert_compiled_exact(
@@ -1455,6 +1705,46 @@ pub fn check_fixed_matrix() {
     ] {
         assert_exact(rules, text, expected, label);
     }
+
+    for prefix in 0..BRACKET_PREFIXES.len() as u8 {
+        let case = BracketMatrixCase {
+            prefix,
+            role: match prefix % 5 {
+                0 => BracketRole::AuthBare,
+                1 => BracketRole::ProxyBare,
+                2 => BracketRole::ApiKeyBare,
+                3 => BracketRole::KnownBearer,
+                _ => BracketRole::UnknownScheme,
+            },
+            amp_count: prefix % 4,
+            empty_quote: if prefix.is_multiple_of(2) {
+                EmptyQuoteFrame::None
+            } else {
+                EmptyQuoteFrame::Double
+            },
+            seam: if prefix % 3 == 0 {
+                PunctuationSeam::Semicolon
+            } else {
+                PunctuationSeam::Comma
+            },
+            wrapper: match prefix % 5 {
+                0 => WrapperShape::Plain,
+                1 => WrapperShape::JsonObject,
+                2 => WrapperShape::ReprPayload,
+                3 => WrapperShape::ReprSolo,
+                _ => WrapperShape::RawArray,
+            },
+        };
+        check_bracket_matrix_case(&case);
+    }
+    check_bracket_matrix_case(&BracketMatrixCase {
+        prefix: 0,
+        role: BracketRole::AuthBare,
+        amp_count: 1,
+        empty_quote: EmptyQuoteFrame::None,
+        seam: PunctuationSeam::Semicolon,
+        wrapper: WrapperShape::Plain,
+    });
 
     for family in [
         SerializerFamily::AuthCustom,

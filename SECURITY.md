@@ -54,7 +54,7 @@ are disclosed in `docs/api.md` rather than guessed at: ordinary prose after an
 explicit header separator and a `, ` separator masks as credential material, a
 nonempty generic `name=value` element after comma-OWS is preserved as a
 trailing field, whitespace that is not RFC 9110 OWS ends the list, and a
-quoted or closer-bearing element anywhere in the list (at the start or in the
+quoted or matched closer-bearing element anywhere in the list (at the start or in the
 middle) ends masking and leaves later bare elements readable.
 `auth_headers_strict` has its own comma rules (its single-credential boundary
 and its breaking unknown-scheme changes are disclosed below), and
@@ -92,9 +92,14 @@ credential or list survives (`Authorization: opaque_tok, next=1` becomes
 `Authorization: ***, next=1`, and
 `Authorization: CustomScheme k1, k2 request_id=abc` becomes
 `Authorization: *** request_id=abc`). On bare-led unknown-scheme or scheme-less
-lists, a quoted or closer-led element after `, ` ends masking just like
-`api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
-`Authorization: ***, "value"`), whereas a leading `#auth-param` list
+lists, a standalone quoted element at a record boundary ends masking just
+like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
+`Authorization: ***, "value"`), while a quoted element with trailing
+credential material or a glued tail fails closed over the rest of the value
+(`Authorization: CustomScheme k1, "k2" extra_secret` becomes
+`Authorization: ***`, and
+`authorization=CustomScheme k1, "k2" extra_secret&status=500` becomes
+`authorization=***&status=500`), whereas a leading `#auth-param` list
 (`Authorization: CustomScheme id=1, "value"`) fails closed to
 `Authorization: ***`. A `'` and an
 `&` never join an unknown scheme name, so repr-style outer quotes and
@@ -111,8 +116,39 @@ is judged separately (including mixed lists such as
 values, and leading `#auth-param` lists such as
 `CustomScheme public-a=1, secret-b=2` stay one atomic candidate, exempting
 whole when matched (including via a quote-containing prefix like
-`CustomScheme "public-`) and masking whole otherwise. The residual
-class is disclosed in `docs/api.md`: a second word after a resolved credential
+`CustomScheme "public-`) and masking whole otherwise. Frame punctuation is
+read syntactically: an initial colon-glued or repeated `&` run masks
+(`Authorization: &mac=TOPSECRET123` becomes `Authorization: ***`), while an
+`=`-delimited query field and spaced `& <field>` stay unchanged
+(`authorization=&next=1`, `Authorization: & status=200`). Container brackets
+are matched structurally on the line, so clean matched frames stay intact
+(`(Authorization: ) status=200` and `[(Authorization: Bearer ), (x-api-key: )]
+status=200` under `LOG_RULES_ALL`) while orphan or excess leading closers fail
+closed (`Proxy-Authorization: ] mac=TOPSECRET123` becomes
+`Proxy-Authorization: ***`; `(Authorization: )) status=200` becomes
+`(Authorization: ***`); only a comma re-arms an opener of kind `(`, `[`, or
+`{` that just closed an item. Known-scheme leading commas mask across all
+nineteen schemes (`Authorization: Bearer , TOPSECRET123` becomes
+`Authorization: Bearer ***`), and an empty initial semicolon no longer
+fabricates a mask (`Authorization: ;;` and `Authorization: ;, status=200` stay
+unchanged). `api_key_headers` shares the same punctuation, container, and
+empty-quote grammar: `x-api-key: ;;` stays unchanged while its pinned
+`x-api-key: ;&next=1` still becomes `x-api-key: ***&next=1`. A glued
+`; &<field>=<value>` or orphan `; ] <field>` tail fails closed (a spaced
+`; & <field>` stays prose). An immediately empty wrapper quote whose close
+glues credential content masks through the bare grammar, closer-led
+empty-quote tails fail closed (`Authorization: ) "" status=200` becomes
+`Authorization: ***`), and `Authorization: Bearer "" db prose`, a clean empty
+wrapper frame, and a matched frame (`(Authorization: ) "" status=200`) stay
+unchanged. Punctuation, container-bracket, and empty-quote handling is linear
+in the input, with container-frame work on an active line bounded by the
+furthest queried offset on that line; cold multi-anchor handoff chains remain
+O(N log N). The `;&<k>=<v>` shape
+(`Authorization: ;&mac=TOPSECRET123` becomes
+`Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
+(`Authorization: Bearer Token &mac=TOPSECRET123` becomes
+`Authorization: Bearer *** &mac=TOPSECRET123`) are disclosed syntactic
+boundaries, not accidental leaks. The residual class is disclosed in `docs/api.md`: a second word after a resolved credential
 (`Authorization: Bearer secret1 secret2`), an already-masked or correlation
 token suffix (`Authorization: Bearer *** secretmaterial`,
 `Authorization: Bearer *** "secret"`,
@@ -167,7 +203,9 @@ query-field context, restricted to
 stateless unquoted OAuth spans, an exact last-candidate cache keyed by anchor
 context, and cold-path `BTreeMap`s for multi-anchor chain verdicts and nested
 legacy empty-header chains), so scans stay strictly linear or O(N log N) and
-ordinary single-anchor paths allocate nothing for the memo. Valid
+ordinary single-anchor paths allocate nothing for the memo; the punctuation,
+container-bracket, and empty-quote grammar work is linear in the input and
+does not change the cold multi-anchor O(N log N) bound. Valid
 mid-value PEM private-key headers are preserved
 unconditionally across the auth and bare-Bearer lanes because the header text
 is never credential material; the PEM key block is left to `secret_tokens` or

@@ -65,6 +65,14 @@ scrubLogText("Authorization: CustomScheme k1, k2", ["auth_headers_strict"]);
 // "Authorization: ***" (a bare unknown-scheme comma list masks whole)
 scrubLogText("Authorization: CustomScheme abc=", ["auth_headers_strict"]);
 // "Authorization: ***" (single `=` padding stays credential material)
+scrubLogText("Authorization: &mac=TOPSECRET123", ["auth_headers_strict"]);
+// "Authorization: ***"
+scrubLogText("Authorization: & status=200", ["auth_headers_strict"]);
+// "Authorization: & status=200" (unchanged)
+scrubLogText("Authorization: Bearer , TOPSECRET123", ["auth_headers_strict"]);
+// "Authorization: Bearer ***"
+scrubLogText("Authorization: ) \"\" status=200", ["auth_headers_strict"]);
+// "Authorization: ***"
 scrubLogText("Bearer 1234567890", ["bare_bearer_strict"]);
 // "Bearer ***"
 scrubLogText("retry with Bearer abc123secret: token expired", ["bare_bearer"]);
@@ -164,7 +172,7 @@ disclosed residuals: after an explicit header separator, ordinary prose followin
 is credential material (`x-api-key: missing, retrying` becomes `x-api-key: ***`),
 and a nonempty generic `name=value` element after comma-OWS counts as a
 trailing field (`x-api-key: k1, k2=pad` becomes `x-api-key: ***, k2=pad`),
-whitespace that is not RFC 9110 OWS ends the list, and a quoted or
+whitespace that is not RFC 9110 OWS ends the list, and a quoted or matched
 closer-bearing element anywhere in the list (at the start or in the middle)
 ends masking and leaves later bare elements readable (`x-api-key: "k1", k2`
 becomes `x-api-key: "***", k2`, `x-api-key: k1, "k2"` becomes
@@ -191,9 +199,12 @@ and a padded `token68` credential with one or more trailing `=` bytes (`abc=`
 or `abc==`, as in `Authorization: Bearer abc==`) masks like any other. This is
 a breaking change from earlier releases that masked the
 whole suffix after a known-scheme single token. On bare-led unknown-scheme or
-scheme-less lists, a quoted or closer-led element after `, ` ends masking just
-like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
-`Authorization: ***, "value"`), whereas a leading `#auth-param` list
+scheme-less lists, a standalone quoted element at a record boundary ends
+masking just like `api_key_headers` (`Authorization: CustomScheme k1, "value"`
+becomes `Authorization: ***, "value"`), while a quoted element with trailing
+credential material or a glued tail fails closed over the rest of the value
+(`Authorization: CustomScheme k1, "k2" extra_secret` becomes
+`Authorization: ***`), whereas a leading `#auth-param` list
 (`Authorization: CustomScheme id=1, "value"`) fails closed to
 `Authorization: ***`. A valid PEM private-key header
 (`-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`)
@@ -229,6 +240,42 @@ Payloads that fail the owning lane's grammar (for example
 `Authorization: Cookie: plainsecretvalue`,
 `Authorization: -----BEGIN secret123`, and
 `Authorization: access_token=, secret123`) fail closed to `***`.
+
+Frame punctuation is read syntactically. A colon-glued or repeated `&` run at
+an initial value boundary masks (`Authorization: &mac=TOPSECRET123` becomes
+`Authorization: ***`; `Authorization: &mac=TOPSECRET123&next=1` becomes
+`Authorization: ***&next=1`), while query `=` fields and spaced `& <field>`
+stay unchanged (`authorization=&next=1`, `Authorization: & status=200`).
+Container brackets are matched structurally on the line, so a clean matched
+frame stays intact (`(Authorization: ) status=200`,
+`[(Authorization: Bearer ), (x-api-key: )] status=200` under `LOG_RULES_ALL`)
+while an orphan or excess leading closer fails closed
+(`Proxy-Authorization: ] mac=TOPSECRET123` becomes `Proxy-Authorization: ***`;
+`(Authorization: )) status=200` becomes `(Authorization: ***`); a comma
+re-arms only an opener of kind `(`, `[`, or `{` that just closed an item.
+Known-scheme leading commas mask across all nineteen schemes
+(`Authorization: Bearer , TOPSECRET123` becomes `Authorization: Bearer ***`),
+and an empty initial semicolon no longer fabricates a mask (`Authorization: ;;`
+and `Authorization: ;, status=200` stay unchanged). `api_key_headers` shares
+the same punctuation, container, and empty-quote grammar: `x-api-key: ;;`
+stays unchanged while its pinned `x-api-key: ;&next=1` still becomes
+`x-api-key: ***&next=1`. A glued
+`; &<field>=<value>` or orphan `; ] <field>` tail fails closed (a spaced
+`; & <field>` stays prose). An immediately empty wrapper quote whose
+close glues credential content masks through the bare grammar (`{"msg":
+"Authorization: ""Zq9SecretMarker"}` becomes `{"msg": "Authorization: ***"}`;
+`curl -H "Authorization: ""Zq9SecretMarker"` becomes `curl -H "Authorization:
+***"`), and closer-led empty-quote tails fail closed (`Authorization: ) ""
+status=200` becomes `Authorization: ***`) while `Authorization: Bearer "" db
+prose`, a clean empty wrapper frame, and a matched frame (`(Authorization: ) ""
+status=200`) stay unchanged. Punctuation, container-bracket, and empty-quote
+handling is linear in the input, with container-frame work on an active line
+bounded by the furthest queried offset on that line; cold multi-anchor handoff
+chains remain O(N log N). The `;&<k>=<v>` shape (`Authorization:
+;&mac=TOPSECRET123` becomes `Authorization: ***&mac=TOPSECRET123`) and a
+resolved-prefix `&<k>=<v>` shape (`Authorization: Bearer Token
+&mac=TOPSECRET123` becomes `Authorization: Bearer *** &mac=TOPSECRET123`) are
+explicit syntactic boundaries.
 
 When selected with `auth_headers_extended`, `auth_headers_strict` completely
 subsumes the extended lane. Paired with `auth_headers`, it runs that legacy scan
@@ -375,6 +422,15 @@ credential that the lane cannot distinguish from diagnostic prose):
 - non-ASCII homoglyph key:
   `Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2` becomes
   `Proxy-Authorization: Digest *** api_\u212aey=hunter2`
+- glued semicolon query field:
+  `Authorization: ;&mac=TOPSECRET123` becomes
+  `Authorization: ***&mac=TOPSECRET123` (the identical `x-api-key` and
+  `Bearer` spellings keep the same shape; the pinned `x-api-key: ;&next=1`
+  becomes `x-api-key: ***&next=1`)
+- resolved-prefix ampersand field:
+  `Authorization: Bearer Token &mac=TOPSECRET123` becomes
+  `Authorization: Bearer *** &mac=TOPSECRET123`, and
+  `Authorization: *** &mac=TOPSECRET123` stays unchanged
 
 Staged vs. fixed-point passes also differ: with the default `maxRounds: 1`, a
 staged `CompiledRedactor` running `log:auth_headers_extended` before

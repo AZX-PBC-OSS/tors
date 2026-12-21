@@ -788,6 +788,22 @@ class TestScrubLogTextExtendedRulesScaling:
             )
 
     @pytest.mark.timing
+    def test_single_line_prefix_header_with_trailing_prose_stays_linear(self) -> None:
+        """An auth header near offset 0 with 1 MiB -> 4 MiB of trailing prose
+        on the same line scales linearly without quadratic index rebuilds (the
+        prefix-bounded allocation proof lives in tests/redaction_alloc_scaling.rs)."""
+        prefix = "(Authorization: ) status=200 "
+        small_text = prefix + "a" * (1 << 20)
+        large_text = prefix + "a" * (4 << 20)
+        assert tors.scrub_log_text(small_text, ["auth_headers_strict"]) == small_text
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(small_text, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(large_text, ["auth_headers_strict"]),
+            factor=4,
+            label="the single-line prefix-bracket trailing-prose pin",
+        )
+
+    @pytest.mark.timing
     def test_a_rejected_api_key_name_stays_linear(self) -> None:
         """A name rejected by the left boundary (`my_api_key:`) is the cheap
         path: each candidate must cost its own bytes, never a rescan of the
@@ -1374,6 +1390,34 @@ class TestAuthHeadersStrictListScaling:
         )
 
     @pytest.mark.timing
+    def test_rejected_nested_sibling_lookahead_stays_linear(self) -> None:
+        """Plausible numeric siblings before one malformed member must not
+        make each nested wrapper quote rescan the entire remaining object."""
+
+        def build(count: int) -> str:
+            raw = 'curl -H "Authorization: "Zq9SecretMarker""'
+            members = ", ".join(f'"k{index}": 200' for index in range(count))
+            text = '{"hdr": ' + json.dumps(raw) + ", " + members + ", extra_secret}"
+            for _ in range(2):
+                text = json.dumps({"hdr": text, "safe": "visible"})
+            return text
+
+        small_text = build(250)
+        large_text = build(1_000)
+        for text in (small_text, large_text):
+            out = tors.scrub_log_text(text, ["auth_headers_strict"])
+            assert "Zq9SecretMarker" not in out
+            assert "extra_secret" not in out
+            assert json.loads(out)["safe"] == "visible"
+
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(small_text, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(large_text, ["auth_headers_strict"]),
+            factor=4,
+            label="the rejected nested sibling lookahead pin",
+        )
+
+    @pytest.mark.timing
     def test_an_owner_declined_cookie_anchor_flood_stays_linear(self) -> None:
         """10k -> 40k owner-declined `Cookie: plainsecret ` units (4x).
 
@@ -1633,6 +1677,279 @@ class TestAuthHeadersStrictFloodScaling:
             label="the strict-auth preserved-prefix empty-comma flood pin",
         )
 
+    @pytest.mark.timing
+    def test_deep_matched_container_nesting_stays_linear(self) -> None:
+        """N matched openers before one strict auth header and N matched
+        closers as its value grow N -> 2N -> 4N. The bracket index builds once
+        per scan and each closer query is O(1), so the pair grows with the
+        nesting depth."""
+        _assert_exact_then_linear_steps(
+            lambda count: "(" * count + "Authorization: " + ")" * count + " status=200",
+            lambda count: "(" * count
+            + "Authorization: "
+            + ")" * count
+            + " status=200",
+            _STRICT_AUTH_RULES,
+            small=10_000,
+            label="the deep matched container nesting pin",
+        )
+
+    @pytest.mark.timing
+    def test_prefix_closer_mismatch_flood_stays_linear(self) -> None:
+        """N openers followed by N mismatched closers and an orphan-closer
+        auth value grow N -> 2N -> 4N. Mismatch handling reads only the stack
+        top, so an O(1) check per closer keeps the pair linear."""
+        _assert_exact_then_linear_steps(
+            lambda count: "(" * count
+            + "]" * count
+            + " Authorization: ) mac=TOPSECRET123",
+            lambda count: "(" * count
+            + "]" * count
+            + " Authorization: ***",
+            _STRICT_AUTH_RULES,
+            small=10_000,
+            label="the prefix closer mismatch flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_leading_ampersand_run_stays_linear(self) -> None:
+        """One strict auth header whose leading ampersand run grows
+        N -> 2N -> 4N before a credential parameter. The separator grammar
+        consumes each ampersand once and fails closed without a per-prefix
+        rescan."""
+        _assert_exact_then_linear_steps(
+            lambda count: "Authorization: " + "&" * count + "mac=TOPSECRET123",
+            lambda _count: "Authorization: ***",
+            _STRICT_AUTH_RULES,
+            small=20_000,
+            label="the leading ampersand run pin",
+        )
+
+    @pytest.mark.timing
+    def test_known_scheme_comma_run_stays_linear(self) -> None:
+        """A known-scheme value whose leading comma-OWS run grows
+        N -> 2N -> 4N before a credential token. The value scan crosses each
+        separator once."""
+        _assert_exact_then_linear_steps(
+            lambda count: "Authorization: Bearer " + ", " * count + "TOPSECRET123",
+            lambda _count: "Authorization: Bearer ***",
+            _STRICT_AUTH_RULES,
+            small=20_000,
+            label="the known-scheme comma run pin",
+        )
+
+    @pytest.mark.timing
+    def test_quote_barrier_prefix_flood_stays_linear(self) -> None:
+        """Repeated quoted opener-looking prose before an orphan-closer auth
+        header grows N -> 2N -> 4N. Quote barriers advance one byte at a time
+        rather than rescanning the line."""
+        _assert_exact_then_linear_steps(
+            lambda count: 'error="expected [" ' * count
+            + "Proxy-Authorization: ] mac=TOPSECRET123",
+            lambda count: 'error="expected [" ' * count
+            + "Proxy-Authorization: ***",
+            _STRICT_AUTH_RULES,
+            small=5_000,
+            label="the quote barrier prefix flood pin",
+        )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("prefix", "unit", "suffix", "expected", "rules", "small"),
+        [
+            (
+                "Authorization: ",
+                '""&',
+                "Z",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: ",
+                '"")',
+                "Z",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: tok",
+                '&""',
+                "Z",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: tok",
+                '&""',
+                "",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: tok",
+                '&""',
+                "&status=200",
+                "Authorization: ***&status=200",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: tok",
+                '&""',
+                "& status=200",
+                "Authorization: ***& status=200",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: *** ",
+                '""&',
+                "Z",
+                "Authorization: *** ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "curl -H 'Authorization: ",
+                '""&',
+                "Z' -X GET",
+                "curl -H 'Authorization: ***' -X GET",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                'curl -H "Authorization: ',
+                '""&',
+                'Z" -X GET',
+                'curl -H "Authorization: ***" -X GET',
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: ",
+                r'\"\"&',
+                "Z",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "x-api-key: ",
+                '""&',
+                "Z",
+                "x-api-key: ***",
+                ["api_key_headers"],
+                1_000,
+            ),
+            (
+                "Authorization: Bearer tok",
+                '&""',
+                "Z",
+                "Authorization: Bearer ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: tok",
+                '& ""',
+                "Z",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                1_000,
+            ),
+            (
+                "Authorization: tok",
+                '; ""',
+                "Z",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                500,
+            ),
+            (
+                "Authorization: tok",
+                '; ""',
+                "",
+                "Authorization: ***",
+                _STRICT_AUTH_RULES,
+                500,
+            ),
+        ],
+        ids=[
+            "empty-amp-dirty",
+            "empty-paren-dirty",
+            "tok-amp-empty-dirty",
+            "tok-amp-empty-clean-eof",
+            "tok-amp-empty-field-suffix",
+            "tok-amp-empty-space-field-suffix",
+            "masked-prefix-empty-amp-dirty",
+            "wrapped-empty-amp-dirty",
+            "same-quote-wrapped-empty-amp-dirty",
+            "escaped-empty-amp-dirty",
+            "api-key-empty-amp-dirty",
+            "bearer-tok-amp-empty-dirty",
+            "tok-amp-space-empty-dirty",
+            "tok-semi-space-empty-dirty",
+            "tok-semi-space-empty-clean-eof",
+        ],
+    )
+    def test_empty_quote_tail_floods_stay_linear(
+        self,
+        prefix: str,
+        unit: str,
+        suffix: str,
+        expected: str,
+        rules: list[str],
+        small: int,
+    ) -> None:
+        """Repeated empty-quote structural tails grow N -> 2N -> 4N without
+        rescanning the remaining suffix or recursing per empty quote pair."""
+        _assert_exact_then_linear_steps(
+            lambda count: prefix + unit * count + suffix,
+            lambda _count: expected,
+            rules,
+            small=small,
+            label=f"the empty-quote tail flood pin ({unit!r})",
+        )
+
+    @pytest.mark.timing
+    def test_compiled_redactor_empty_quote_tail_flood_stays_linear(self) -> None:
+        """Single-pass CompiledRedactor strict-auth scans stay linear over
+        repeated empty-quote ampersand tails."""
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("strict", "log:auth_headers_strict")]
+        )
+        small = 1_000
+        sizes = (small, 2 * small, 4 * small)
+        texts = ["Authorization: " + '""&' * count + "Z" for count in sizes]
+        for text in texts:
+            out = redactor.scrub(text)
+            assert out == "Authorization: ***"
+            assert redactor.scrub(out) == out
+
+        def measure() -> list[float]:
+            walls: list[float] = []
+            for index in range(len(texts) - 1):
+                small_ms, large_ms = min_wall_pair_ms(
+                    lambda text=texts[index]: redactor.scrub(text),
+                    lambda text=texts[index + 1]: redactor.scrub(text),
+                )
+                walls.extend([small_ms, large_ms])
+            return walls
+
+        def check(pair: Sequence[float]) -> None:
+            _assert_linear_per_doubling(pair[0], pair[1], 2, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label="the compiled-redactor empty-quote tail flood pin",
+        )
+
 
 # --- scrub_log_text: anchor-handoff and quote-lookahead floods ---------------------
 #
@@ -1808,6 +2125,59 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             ["api_key_headers", "oauth_tokens"],
             small=5_000,
             label="the repr key-closer retry flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_list_wrapped_empty_frame_chain_stays_linear(self) -> None:
+        """A bracketed list holding N matched empty bearer frames and a final
+        empty api-key frame grows N -> 2N -> 4N. The lane scan shares one
+        bracket snapshot across owner scans, so the empty chain stays
+        unchanged in linear time."""
+        _assert_exact_then_linear_steps(
+            lambda count: "["
+            + "(Authorization: Bearer ), " * count
+            + "(x-api-key: )] status=200",
+            lambda count: "["
+            + "(Authorization: Bearer ), " * count
+            + "(x-api-key: )] status=200",
+            "all",
+            small=4_000,
+            label="the list-wrapped empty frame chain pin",
+        )
+
+    @pytest.mark.timing
+    def test_excess_closer_list_wrapped_chain_stays_linear(self) -> None:
+        """A bracketed list holding N excess-closer bearer frames and a final
+        api-key frame grows N -> 2N -> 4N. Excess closers mark the shared
+        bracket state dirty once, and the final frame still fails closed."""
+        _assert_exact_then_linear_steps(
+            lambda count: "["
+            + "(Authorization: Bearer )), " * count
+            + "(x-api-key: )] status=200",
+            lambda count: "["
+            + "(Authorization: Bearer )), " * count
+            + "(x-api-key: ***",
+            "all",
+            small=4_000,
+            label="the excess closer list-wrapped chain pin",
+        )
+
+    @pytest.mark.timing
+    def test_out_of_order_multi_anchor_boundary_flood_stays_linear(self) -> None:
+        """Repeated single-line multi-anchor boundaries with out-of-order anchor
+        positions grow N -> 2N -> 4N. Persistent bracket snapshots answer each
+        boundary query in O(1) regardless of lookup order."""
+        _assert_exact_then_linear_steps(
+            lambda count: (
+                "Authorization: Bearer tok (Authorization: ) (Authorization: ) trailing status=200 "
+                * count
+            ),
+            lambda _count: (
+                "Authorization: Bearer *** (Authorization: ***(Authorization: *** status=200 "
+            ),
+            _STRICT_AUTH_RULES,
+            small=2_000,
+            label="the out-of-order multi-anchor boundary flood pin",
         )
 
     @pytest.mark.timing

@@ -196,16 +196,55 @@ default `maxRounds: 1` applies each stage once, so
 `Authorization: Bearer *** status=500` there while `scrubLogText` with
 `auth_headers_strict` alone returns `Authorization: Bearer ***`. Callers that
 relied on the earlier whole-suffix masking after a known-scheme single token
-have a breaking change. The unknown-scheme fail-closed boundary tightens
+have a breaking change. Frame punctuation is read syntactically. A
+colon-glued or repeated `&` run at an initial value boundary masks
+(`scrubLogText("Authorization: &mac=TOPSECRET123", "all")` returns
+`Authorization: ***`; `Authorization: &mac=TOPSECRET123&next=1` returns
+`Authorization: ***&next=1`),
+while query `=` fields and spaced `& <field>` stay unchanged
+(`authorization=&next=1`, `Authorization: & status=200`). Container brackets
+are matched structurally on the line, so clean matched frames stay intact
+(`(Authorization: ) status=200`, `[(Authorization: Bearer ), (x-api-key: )]
+status=200` under `LOG_RULES_ALL`) while orphan or excess leading closers fail
+closed (`Proxy-Authorization: ] mac=TOPSECRET123` returns
+`Proxy-Authorization: ***`; `(Authorization: )) status=200` returns
+`(Authorization: ***`); a comma re-arms only an opener of kind `(`, `[`, or
+`{` that just closed an item. Known-scheme leading commas mask across all
+nineteen schemes (`Authorization: Bearer , TOPSECRET123` returns
+`Authorization: Bearer ***`), and an empty initial semicolon no longer
+fabricates a mask (`Authorization: ;;` and `Authorization: ;, status=200`
+stay unchanged). `api_key_headers` shares the same punctuation, container, and
+empty-quote grammar: `x-api-key: ;;` stays unchanged while its pinned
+`x-api-key: ;&next=1` still returns `x-api-key: ***&next=1`. A glued
+`; &<field>=<value>` or orphan `; ] <field>` tail fails closed (a spaced
+`; & <field>` stays prose). An immediately empty wrapper quote whose close
+glues credential content masks through the bare grammar
+(`{"msg": "Authorization: ""Zq9SecretMarker"}` returns `{"msg":
+"Authorization: ***"}`; `curl -H "Authorization: ""Zq9SecretMarker"` returns
+`curl -H "Authorization: ***"`), and closer-led empty-quote tails fail closed
+(`Authorization: ) "" status=200` returns `Authorization: ***`) while
+`Authorization: Bearer "" db prose`, a clean empty wrapper frame, and a
+matched frame (`(Authorization: ) "" status=200`) stay unchanged. Punctuation,
+container-bracket, and empty-quote handling is linear in the input, with
+container-frame work on an active line bounded by the furthest queried offset
+on that line; cold multi-anchor handoff chains remain O(N log N).
+The `;&<k>=<v>` shape (`Authorization: ;&mac=TOPSECRET123` returns
+`Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
+(`Authorization: Bearer Token &mac=TOPSECRET123` returns
+`Authorization: Bearer *** &mac=TOPSECRET123`) are explicit syntactic
+boundaries. The unknown-scheme fail-closed boundary tightens
 alongside it: a `'` and an `&` never join an unknown scheme name, so
 repr-style outer quotes and query-`&` boundaries keep working
 (`Error('failed Authorization: opaque_tok' status=200)` masks only the token,
 and `Authorization: & status=200` stays unchanged), and a padded `token68`
 credential with one or more trailing `=` bytes (`abc=` or `abc==`, as in
 `Authorization: Bearer abc==`) masks like any other. On bare-led unknown-scheme
-or scheme-less lists, a quoted or closer-led element after `, ` ends masking
-just like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
-`Authorization: ***, "value"`), whereas a leading `#auth-param` list
+or scheme-less lists, a standalone quoted element at a record boundary ends
+masking just like `api_key_headers` (`Authorization: CustomScheme k1, "value"`
+becomes `Authorization: ***, "value"`), while a quoted element with trailing
+credential material or a glued tail fails closed over the rest of the value
+(`Authorization: CustomScheme k1, "k2" extra_secret` becomes
+`Authorization: ***`), whereas a leading `#auth-param` list
 (`Authorization: CustomScheme id=1, "value"`) fails closed to
 `Authorization: ***`. A valid PEM private-key header
 (`-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`)
@@ -406,7 +445,7 @@ scrubLogText("Bearer access_token: secret123", ["bare_bearer"]);
 > A nonempty generic `name=value` element after comma-OWS counts as a trailing
 > field and is preserved (`x-api-key: k1, k2=pad` becomes
 > `x-api-key: ***, k2=pad`), whitespace that is not RFC 9110 OWS (a
-> non-breaking space, for example) ends the list, and a quoted or
+> non-breaking space, for example) ends the list, and a quoted or matched
 > closer-bearing element anywhere in the list (at the start or in the middle)
 > ends masking and leaves later bare elements readable (`x-api-key: "k1", k2`
 > becomes `x-api-key: "***", k2`, `x-api-key: k1, "k2"` becomes
@@ -435,6 +474,14 @@ scrubLogText("Authorization: opaque_tok, next=1", ["auth_headers_strict"]);
 scrubLogText("Authorization: Bearer abc==", ["auth_headers_strict"]);
 // "Authorization: Bearer ***"
 scrubLogText("Authorization: CustomScheme abc=", ["auth_headers_strict"]);
+// "Authorization: ***"
+scrubLogText("Authorization: &mac=TOPSECRET123", ["auth_headers_strict"]);
+// "Authorization: ***"
+scrubLogText("Authorization: & status=200", ["auth_headers_strict"]);
+// "Authorization: & status=200" (unchanged)
+scrubLogText("Authorization: Bearer , TOPSECRET123", ["auth_headers_strict"]);
+// "Authorization: Bearer ***"
+scrubLogText("Authorization: ) \"\" status=200", ["auth_headers_strict"]);
 // "Authorization: ***"
 scrubLogText("x-api-key: prefix abc=", ["api_key_headers"]);
 // "x-api-key: ***"

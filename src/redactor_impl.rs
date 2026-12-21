@@ -10518,9 +10518,14 @@ mod tests {
             let preset_out = scrub(&preset, text);
             assert_eq!(preset_out, scrub(&expanded, text), "{text:?}");
             assert_eq!(
+                scrub(&preset, &preset_out),
+                preset_out,
+                "{text:?} fused fixed point"
+            );
+            assert_eq!(
                 scrub(&expanded, &preset_out),
                 preset_out,
-                "{text:?} fixed point"
+                "{text:?} expanded fixed point"
             );
         }
     }

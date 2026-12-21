@@ -3582,6 +3582,11 @@ test("anchor handoffs and repr containers fail closed at the JS boundary", () =>
     [
       "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
       LOG_RULES_ALL,
+      "x-api-key: Authorization: Bearer ***",
+    ],
+    [
+      "x-api-key: Authorization: Bearer abc, sk_live_S3CRETMARK",
+      LOG_RULES_ALL,
       "x-api-key: ***",
     ],
     [
@@ -3696,5 +3701,207 @@ test("anchor handoffs and repr containers fail closed at the JS boundary", () =>
     assert.equal(out.includes("foo"), false);
     assert.equal(out.includes("SECRET2"), false);
     assert.equal(out.includes("raw-secret"), false);
+  }
+
+  const adjacent = "'Authorization: Bearer 'Authorization: Bearer 'ab1234";
+  withHandle(CompiledRedactor.fromRules([Rule.builtin("family", "log:all")]), (preset) => {
+    withHandle(
+      CompiledRedactor.fromRules(LOG_RULES_ALL.map((name) => Rule.builtin(name, `log:${name}`))),
+      (expanded) => {
+        const out = preset.scrub(adjacent);
+        assert.equal(out, expanded.scrub(adjacent));
+        assert.equal(out.includes("ab1234"), false);
+        assert.equal(preset.scrub(out), out, "the fused preset reaches a fixed point");
+        assert.equal(expanded.scrub(out), out, "the expanded builtins reach a fixed point");
+      },
+    );
+  });
+});
+
+test("strict auth punctuation, container brackets, and empty quotes fail closed at the JS boundary", () => {
+  const strict = ["auth_headers_strict"];
+  const keys = ["api_key_headers"];
+  const cases = [
+    // Colon-glued ampersands, query equals fields, and spaced fields.
+    ["Authorization: &mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["Authorization: &next=1", strict, "Authorization: ***"],
+    ["Authorization: Bearer &mac=TOPSECRET123", strict, "Authorization: Bearer ***"],
+    ["Authorization: CustomScheme &mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["x-api-key: &mac=TOPSECRET123", keys, "x-api-key: ***"],
+    ["Authorization: &mac=TOPSECRET123&next=1", strict, "Authorization: ***&next=1"],
+    ["Authorization: &mac=TOPSECRET123 status=200", strict, "Authorization: *** status=200"],
+    ["Authorization: &&mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["Authorization: &;mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["Authorization: )&mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["Authorization: ,&mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["Authorization: , &mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["Authorization: ; &mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["Authorization: ; TOPSECRET123", strict, "Authorization: ***"],
+    ["authorization=; TOPSECRET123", strict, "authorization=***"],
+    ["x-api-key: , &mac=TOPSECRET123", keys, "x-api-key: ***"],
+    ["Authorization: Bearer ,&mac=TOPSECRET123", strict, "Authorization: Bearer ***"],
+    ["Authorization: && status=200", strict, "Authorization: ***"],
+    ["Authorization: \"\"&mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["x-api-key: \"\"&mac=TOPSECRET123", keys, "x-api-key: ***"],
+    ["Authorization: Bearer \"\"&mac=TOPSECRET123", strict, "Authorization: Bearer ***"],
+    ["Authorization: & status=200", strict, "Authorization: & status=200"],
+    ["Authorization: & next=1", strict, "Authorization: & next=1"],
+    ["Authorization: \"\"& status=200", strict, "Authorization: \"\"& status=200"],
+    ["authorization=&next=1", strict, "authorization=&next=1"],
+    ["authorization=&mac=TOPSECRET123", strict, "authorization=&mac=TOPSECRET123"],
+    ["authorization=&verbose", strict, "authorization=&verbose"],
+    ["Authorization=\"\"&next=1", strict, "Authorization=\"\"&next=1"],
+    ["Authorization: opaque_tok&next=1", strict, "Authorization: ***&next=1"],
+    ["x-api-key: k1,&status=200", keys, "x-api-key: ***,&status=200"],
+    ["Authorization: Bearer Token &next=1", strict, "Authorization: Bearer *** &next=1"],
+    ["Authorization: Bearer Token &mac=TOPSECRET123", strict, "Authorization: Bearer *** &mac=TOPSECRET123"],
+    ["Authorization: *** &mac=TOPSECRET123", strict, "Authorization: *** &mac=TOPSECRET123"],
+    ["x-api-key: ;&next=1", keys, "x-api-key: ***&next=1"],
+    ["x-api-key: :&next=1", keys, "x-api-key: ***&next=1"],
+    ["Authorization: Bearer :&next=1", strict, "Authorization: Bearer ***&next=1"],
+    ["Authorization: ;&mac=TOPSECRET123", strict, "Authorization: ***&mac=TOPSECRET123"],
+    ["x-api-key: ;&mac=TOPSECRET123", keys, "x-api-key: ***&mac=TOPSECRET123"],
+    ["Authorization: Bearer ;&mac=TOPSECRET123", strict, "Authorization: Bearer ***&mac=TOPSECRET123"],
+
+    // Structural container matching, orphan closers, and excess closers.
+    ["Proxy-Authorization: ] mac=TOPSECRET123", strict, "Proxy-Authorization: ***"],
+    ["Proxy-Authorization: ] status=200", strict, "Proxy-Authorization: ***"],
+    ["Proxy-Authorization: ] mac=TOPSECRET123 status=200", strict, "Proxy-Authorization: *** status=200"],
+    ["Authorization: ) mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["x-api-key: ] mac=TOPSECRET123", keys, "x-api-key: ***"],
+    ["Authorization: Bearer ] mac=TOPSECRET123", strict, "Authorization: Bearer ***"],
+    ["Authorization: CustomScheme ] mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["Authorization: , ] mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["Authorization: ; ] mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["Authorization: Bearer ; ] mac=TOPSECRET123", strict, "Authorization: Bearer ***"],
+    ["[2026-12-18] Proxy-Authorization: ] mac=TOPSECRET123", strict, "[2026-12-18] Proxy-Authorization: ***"],
+    ["error=\"expected [\" Proxy-Authorization: ] mac=TOPSECRET123", strict, "error=\"expected [\" Proxy-Authorization: ***"],
+    ["{\"note\": \"[\"} Authorization: ] mac=TOPSECRET123", strict, "{\"note\": \"[\"} Authorization: ***"],
+    ["{\"msg\": \"error=\\\"expected [\\\" Proxy-Authorization: ] mac=TOPSECRET123\"}", strict, "{\"msg\": \"error=\\\"expected [\\\" Proxy-Authorization: ***\"}"],
+    ["path=/api/v1/[bad Proxy-Authorization: ] mac=TOPSECRET123", strict, "path=/api/v1/[bad Proxy-Authorization: ***"],
+    ["if a < b then Authorization: > mac=TOPSECRET123", strict, "if a < b then Authorization: ***"],
+    ["if a < b, Proxy-Authorization: > mac=TOPSECRET123", strict, "if a < b, Proxy-Authorization: ***"],
+    ["note=(unclosed prose, Authorization: ) mac=TOPSECRET123", strict, "note=(unclosed prose, Authorization: ***"],
+    ["log=[warn; Proxy-Authorization: ] mac=TOPSECRET123", strict, "log=[warn; Proxy-Authorization: ***"],
+    ["log=[(ok); Proxy-Authorization: ] mac=TOPSECRET123", strict, "log=[(ok); Proxy-Authorization: ***"],
+    ["(Authorization: )) status=200", strict, "(Authorization: ***"],
+    ["(Authorization: )) mac=TOPSECRET123", strict, "(Authorization: ***"],
+    ["Error(failed Authorization: ) status=200", strict, "Error(failed Authorization: ***"],
+    ["(Authorization: ) status=200", strict, "(Authorization: ) status=200"],
+    ["[Proxy-Authorization: ] status=200", strict, "[Proxy-Authorization: ] status=200"],
+    ["[Proxy-Authorization: ] mac=TOPSECRET123", strict, "[Proxy-Authorization: ] mac=TOPSECRET123"],
+    ["{Authorization: } status=200", strict, "{Authorization: } status=200"],
+    ["<Authorization: > status=200", strict, "<Authorization: > status=200"],
+    ["headers={Authorization: } status=200", strict, "headers={Authorization: } status=200"],
+    ["((x-api-key: )) status=200", keys, "((x-api-key: )) status=200"],
+    ["[(Authorization: )] status=200", strict, "[(Authorization: )] status=200"],
+    ["can't (Authorization: ) status=200", strict, "can't (Authorization: ) status=200"],
+    ['{"msg": "(Authorization: ) status=200"}', strict, '{"msg": "(Authorization: ) status=200"}'],
+    ["[(Authorization: Bearer ), (x-api-key: )] status=200", LOG_RULES_ALL, "[(Authorization: Bearer ), (x-api-key: )] status=200"],
+    ["[(Authorization: Bearer secret), (x-api-key: )] status=200", LOG_RULES_ALL, "[(Authorization: Bearer ***), (x-api-key: )] status=200"],
+    ["[(Authorization: Bearer ), (x-api-key: )] trailing", LOG_RULES_ALL, "[(Authorization: Bearer ), (x-api-key: ***"],
+    ["(Authorization: ))", strict, "(Authorization: ))"],
+    ["Proxy-Authorization: ]", strict, "Proxy-Authorization: ]"],
+    ["Error(failed Authorization: )", strict, "Error(failed Authorization: )"],
+    ["Authorization: Bearer Token ] status=200", strict, "Authorization: Bearer *** ] status=200"],
+    ["(Authorization: ) Cookie: sid=1", strict, "(Authorization: ***"],
+    ["(Authorization: ) Cookie: sid=1", LOG_RULES_ALL, "(Authorization: ) Cookie: ***"],
+
+    // Known-scheme leading commas and initial semicolons.
+    ["Authorization: Bearer , TOPSECRET123", strict, "Authorization: Bearer ***"],
+    ["Authorization: Bearer , TOPSECRET123 status=200", strict, "Authorization: Bearer *** status=200"],
+    ["Authorization: Bearer ,", strict, "Authorization: Bearer ,"],
+    ["Authorization: Bearer , )", strict, "Authorization: Bearer , )"],
+    ["Authorization: Bearer , next=1", strict, "Authorization: Bearer , next=1"],
+    ["Authorization: Bearer Token , TOPSECRET123", strict, "Authorization: Bearer ***, TOPSECRET123"],
+    ["Authorization: ; status=200", strict, "Authorization: ; status=200"],
+    ['x-api-key: , "k2"', keys, 'x-api-key: , "k2"'],
+    ['x-api-key: , \\"k2\\"', keys, 'x-api-key: , \\"k2\\"'],
+    ["Authorization: Bearer Token ; TOPSECRET123", strict, "Authorization: Bearer ***"],
+    ["Authorization: *** ; TOPSECRET123", strict, "Authorization: *** ***"],
+    ["Authorization: Bearer , &SECRETMARK42", strict, "Authorization: Bearer ***"],
+    ["Authorization: ;;", strict, "Authorization: ;;"],
+    ["x-api-key: ;;", keys, "x-api-key: ;;"],
+    ["Authorization: ;, status=200", strict, "Authorization: ;, status=200"],
+    ["Authorization: ; ] mac=TOPSECRET123", strict, "Authorization: ***"],
+
+    // Wrapper-quoted empty quotes and closer-led empty-quote tails.
+    ['{"msg": "Authorization: ""Zq9SecretMarker"}', strict, '{"msg": "Authorization: ***"}'],
+    ['{"msg": "Authorization: ""Zq9SecretMarker", "next": "safe"}', strict, '{"msg": "Authorization: ***", "next": "safe"}'],
+    ['curl -H "Authorization: ""Zq9SecretMarker"', strict, 'curl -H "Authorization: ***"'],
+    ["curl -H 'Authorization: ''Zq9SecretMarker'", strict, "curl -H 'Authorization: ***'"],
+    ['{"msg": "x-api-key: ""Zq9SecretMarker"}', keys, '{"msg": "x-api-key: ***"}'],
+    ['{"msg": "Authorization: ""&mac=TOPSECRET123"}', strict, '{"msg": "Authorization: ***"}'],
+    ['{"msg": "Authorization: Bearer ""Zq9SecretMarker"}', strict, '{"msg": "Authorization: Bearer ***"}'],
+    ['{"msg": "Authorization: Bearer ""&mac=TOPSECRET123"}', strict, '{"msg": "Authorization: Bearer ***"}'],
+    ['{"msg": "Authorization: "}', strict, '{"msg": "Authorization: "}'],
+    ['{"msg": "Authorization: ", "next": "safe"}', strict, '{"msg": "Authorization: ", "next": "safe"}'],
+    ['{"msg": "Authorization: ""}', strict, '{"msg": "Authorization: ""}'],
+    ['{"msg": "Authorization: Bearer "}', strict, '{"msg": "Authorization: Bearer "}'],
+    ['Authorization: ) "" TOPSECRET123', strict, "Authorization: ***"],
+    ['x-api-key: ) "" TOPSECRET123', keys, "x-api-key: ***"],
+    ['Authorization: Bearer ) "" TOPSECRET123', strict, "Authorization: Bearer ***"],
+    ['Authorization: ) "" status=200', strict, "Authorization: ***"],
+    ['Authorization: ) "" mac=TOPSECRET123', strict, "Authorization: ***"],
+    ['x-api-key: ) "" status=200', keys, "x-api-key: ***"],
+    ['x-api-key: ) "" mac=TOPSECRET123', keys, "x-api-key: ***"],
+    ['Authorization: *** "" TOPSECRET123', strict, "Authorization: *** ***"],
+    ['x-api-key: *** "" TOPSECRET123', keys, "x-api-key: *** ***"],
+    ['Authorization: CustomScheme "" TOPSECRET123', strict, "Authorization: ***"],
+    ['(Authorization: ) "" status=200', strict, '(Authorization: ) "" status=200'],
+    ['Authorization: ) ""', strict, 'Authorization: ) ""'],
+    ['Authorization: *** "" status=200', strict, 'Authorization: *** "" status=200'],
+    ['Authorization: "" TOPSECRET123', strict, 'Authorization: "" TOPSECRET123'],
+    ['Authorization: Bearer "" db prose', strict, 'Authorization: Bearer "" db prose'],
+    ['Authorization: Bearer \\"\\" db prose', strict, 'Authorization: Bearer \\"\\" db prose'],
+    ['Authorization: Bearer Token \\"\\" db prose', strict, 'Authorization: Bearer *** \\"\\" db prose'],
+    ['Authorization: x-api-key: "" sk_live_S3CRETMARK', strict, "Authorization: ***"],
+
+    // Monotonicity from the strict lanes to the all preset.
+    ["Authorization: Bearer &mac=TOPSECRET123", LOG_RULES_ALL, "Authorization: Bearer ***"],
+    ["Authorization: Bearer , TOPSECRET123", LOG_RULES_ALL, "Authorization: Bearer ***"],
+    ["Authorization: ; TOPSECRET123", LOG_RULES_ALL, "Authorization: ***"],
+    ["authorization=; TOPSECRET123", LOG_RULES_ALL, "authorization=***"],
+    ['{"msg": "Authorization: Bearer ""Zq9SecretMarker"}', LOG_RULES_ALL, '{"msg": "Authorization: Bearer ***"}'],
+  ];
+
+  for (const [text, rules, expected] of cases) {
+    const out = scrubLogText(text, rules);
+    assert.equal(out, expected, `${text} under ${JSON.stringify(rules)}`);
+    assert.equal(scrubLogText(out, rules), out, `${text} fixed point`);
+    for (const marker of ["TOPSECRET123", "Zq9SecretMarker", "SECRETMARK42", "sk_live_S3CRETMARK"]) {
+      if (!expected.includes(marker)) {
+        assert.equal(out.includes(marker), false, `${marker} leaked in ${out}`);
+      }
+    }
+  }
+
+  for (const scheme of AUTH_HEADER_SCHEMES) {
+    const text = `Authorization: ${scheme} , TOPSECRET123`;
+    const expected = `Authorization: ${scheme} ***`;
+    for (const rules of [strict, LOG_RULES_ALL]) {
+      assertMasks(rules, text, expected);
+    }
+  }
+});
+
+test("standalone strict and API-key lanes mask the closer-pair shapes", () => {
+  const strict = ["auth_headers_strict"];
+  const keys = ["api_key_headers"];
+  const cases = [
+    ["Authorization: Digest &&Zq9SecretMarker", strict, "Authorization: Digest ***"],
+    ["Authorization: Hawk &:Zq9SecretMarker", strict, "Authorization: Hawk ***"],
+    ["Authorization: AWS4-HMAC-SHA256 &;Zq9SecretMarker", strict, "Authorization: AWS4-HMAC-SHA256 ***"],
+    ["Authorization: Digest ))Zq9SecretMarker", strict, "Authorization: Digest ***"],
+    ["Authorization: CustomScheme &&Zq9SecretMarker", strict, "Authorization: ***"],
+    ["Authorization: &&Zq9SecretMarker", strict, "Authorization: ***"],
+    ["x-api-key: &&Zq9SecretMarker", keys, "x-api-key: ***"],
+    ["x-api-key: ))Zq9SecretMarker", keys, "x-api-key: ***"],
+  ];
+  for (const [text, rules, expected] of cases) {
+    const out = scrubLogText(text, rules);
+    assert.equal(out, expected, text);
+    assert.equal(scrubLogText(out, rules), out, `${text} fixed point`);
+    assert.equal(out.includes("Zq9SecretMarker"), false, `${text} leaked`);
   }
 });

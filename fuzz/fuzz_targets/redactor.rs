@@ -74,9 +74,11 @@
 //! container matrix shared with the `scrub_log_text` target checks the full
 //! anchor-family x owner-mask x delimiter x separator x tail space, nested
 //! `Authorization` subsets, query `&` non-credential siblings, and
-//! `json.dumps`/`repr()` containers with backslash runs for secret absence,
-//! frame and sibling survival, one-call fixed points, UTF-8 span boundaries,
-//! and `CompiledRedactor` agreement. The **folded monotonicity** fixed cells
+//! `json.dumps`/`repr()` containers with backslash runs, plus the
+//! bracket-prefix x role x ampersand-count x empty-quote x seam x wrapper
+//! matrix (with the documented semicolon-ampersand residual characterized
+//! separately), for secret absence, frame and sibling survival, one-call fixed
+//! points, UTF-8 span boundaries, and `CompiledRedactor` agreement. The **folded monotonicity** fixed cells
 //! cover the five multi-stage leak mechanisms (deleted-separator overrun,
 //! deletion-gap boundary erasure, fold-only earlier fire, non-separator fold
 //! overlap, and replacement-created anchors across stages and rounds), and the
@@ -3062,6 +3064,9 @@ fuzz_target!(|data: &[u8]| {
     }
     if let Ok(case) = anchor_handoff::SerializerCase::arbitrary(&mut Unstructured::new(data)) {
         anchor_handoff::check_serializer_case(&case);
+    }
+    if let Ok(case) = anchor_handoff::BracketMatrixCase::arbitrary(&mut Unstructured::new(data)) {
+        anchor_handoff::check_bracket_matrix_case(&case);
     }
     if let Ok(case) = FoldMonotonicCase::arbitrary(&mut Unstructured::new(data)) {
         check_fold_monotonic_case(&case);

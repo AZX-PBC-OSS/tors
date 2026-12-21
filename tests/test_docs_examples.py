@@ -666,6 +666,164 @@ class TestApiReferenceExamples:
         ):
             assert tors.scrub_log_text(text, rules) == expected, text
 
+    def test_scrub_log_text_documented_frame_punctuation_and_empty_quotes(self) -> None:
+        # docs/api.md's strict punctuation, container-bracket, and empty-quote
+        # grammar rows, pinned byte-exact with their fixed points and controls.
+        strict = ["auth_headers_strict"]
+        keys = ["api_key_headers"]
+        for text, rules, expected in (
+            ("Authorization: &mac=TOPSECRET123", strict, "Authorization: ***"),
+            (
+                "Authorization: &mac=TOPSECRET123&next=1",
+                strict,
+                "Authorization: ***&next=1",
+            ),
+            (
+                "Authorization: &mac=TOPSECRET123 status=200",
+                strict,
+                "Authorization: *** status=200",
+            ),
+            (
+                "Authorization: Bearer &mac=TOPSECRET123",
+                strict,
+                "Authorization: Bearer ***",
+            ),
+            ("Authorization: & status=200", strict, "Authorization: & status=200"),
+            ("authorization=&next=1", strict, "authorization=&next=1"),
+            ("Authorization: opaque_tok&next=1", strict, "Authorization: ***&next=1"),
+            (
+                "Proxy-Authorization: ] mac=TOPSECRET123",
+                strict,
+                "Proxy-Authorization: ***",
+            ),
+            (
+                "Proxy-Authorization: ] mac=TOPSECRET123 status=200",
+                strict,
+                "Proxy-Authorization: *** status=200",
+            ),
+            ("(Authorization: ) status=200", strict, "(Authorization: ) status=200"),
+            (
+                "[(Authorization: Bearer ), (x-api-key: )] status=200",
+                "all",
+                "[(Authorization: Bearer ), (x-api-key: )] status=200",
+            ),
+            (
+                "[(Authorization: Bearer secret), (x-api-key: )] status=200",
+                "all",
+                "[(Authorization: Bearer ***), (x-api-key: )] status=200",
+            ),
+            ("(Authorization: )) status=200", strict, "(Authorization: ***"),
+            (
+                "if a < b, Proxy-Authorization: > mac=TOPSECRET123",
+                strict,
+                "if a < b, Proxy-Authorization: ***",
+            ),
+            (
+                "log=[warn; Proxy-Authorization: ] mac=TOPSECRET123",
+                strict,
+                "log=[warn; Proxy-Authorization: ***",
+            ),
+            (
+                "Authorization: Bearer , TOPSECRET123",
+                strict,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer , TOPSECRET123 status=200",
+                strict,
+                "Authorization: Bearer *** status=200",
+            ),
+            (
+                "Authorization: Bearer Token , TOPSECRET123",
+                strict,
+                "Authorization: Bearer ***, TOPSECRET123",
+            ),
+            ("Authorization: ;;", strict, "Authorization: ;;"),
+            ("x-api-key: ;;", keys, "x-api-key: ;;"),
+            ("x-api-key: ;&next=1", keys, "x-api-key: ***&next=1"),
+            (
+                "Authorization: ;&mac=TOPSECRET123",
+                strict,
+                "Authorization: ***&mac=TOPSECRET123",
+            ),
+            ("Authorization: ; &mac=TOPSECRET123", strict, "Authorization: ***"),
+            ("Authorization: ; ] mac=TOPSECRET123", strict, "Authorization: ***"),
+            (
+                '{"msg": "Authorization: ""Zq9SecretMarker"}',
+                strict,
+                '{"msg": "Authorization: ***"}',
+            ),
+            (
+                '{"msg": "x-api-key: ""Zq9SecretMarker"}',
+                keys,
+                '{"msg": "x-api-key: ***"}',
+            ),
+            (
+                '{"msg": "Authorization: Bearer ""Zq9SecretMarker"}',
+                strict,
+                '{"msg": "Authorization: Bearer ***"}',
+            ),
+            (
+                'curl -H "Authorization: ""Zq9SecretMarker"',
+                strict,
+                'curl -H "Authorization: ***"',
+            ),
+            ('Authorization: ) "" status=200', strict, "Authorization: ***"),
+            (
+                '(Authorization: ) "" status=200',
+                strict,
+                '(Authorization: ) "" status=200',
+            ),
+            ('Authorization: ) ""', strict, 'Authorization: ) ""'),
+            (
+                'Authorization: Bearer "" db prose',
+                strict,
+                'Authorization: Bearer "" db prose',
+            ),
+            (
+                'Authorization: *** "" TOPSECRET123',
+                strict,
+                "Authorization: *** ***",
+            ),
+            (
+                'Authorization: CustomScheme "" TOPSECRET123',
+                strict,
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme k1, "value"',
+                strict,
+                'Authorization: ***, "value"',
+            ),
+            (
+                'Authorization: CustomScheme k1, "k2" extra_secret',
+                strict,
+                "Authorization: ***",
+            ),
+            (
+                'authorization=CustomScheme k1, "k2" extra_secret&status=500',
+                strict,
+                "authorization=***&status=500",
+            ),
+            (
+                "Authorization: Bearer Token &mac=TOPSECRET123",
+                strict,
+                "Authorization: Bearer *** &mac=TOPSECRET123",
+            ),
+            (
+                "Authorization: *** &mac=TOPSECRET123",
+                strict,
+                "Authorization: *** &mac=TOPSECRET123",
+            ),
+        ):
+            out = tors.scrub_log_text(text, rules)
+            assert out == expected, f"{text!r} under {rules!r}: {out!r}"
+            assert tors.scrub_log_text(out, rules) == out, f"{text!r} is not a fixed point"
+            if "Zq9SecretMarker" in text:
+                assert "Zq9SecretMarker" not in out
+            if "TOPSECRET123" in text and "TOPSECRET123" not in expected:
+                assert "TOPSECRET123" not in out
+
     def test_scrub_log_text_auth_header_strict_allow_prefixes_examples(self) -> None:
         # docs/api.md's allowlist section: allow_prefixes splits bare comma-OWS
         # list elements on the strict lane, while quoted values and #auth-param

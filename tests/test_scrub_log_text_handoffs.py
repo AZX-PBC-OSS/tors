@@ -997,6 +997,117 @@ class TestActiveOwnerAnchorHandoffs:
             text,
         )
 
+    def test_punctuation_led_handoffs_match_compiled_redactor(self) -> None:
+        for text, rules, expected in [
+            (
+                "Authorization: Bearer &mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer &mac=TOPSECRET123",
+                list(LOG_RULES_ALL),
+                "Authorization: Bearer ***",
+            ),
+            (
+                'error="expected [" Proxy-Authorization: ] mac=TOPSECRET123',
+                AUTH_STRICT,
+                'error="expected [" Proxy-Authorization: ***',
+            ),
+            (
+                '{"note": "["} Authorization: ] mac=TOPSECRET123',
+                list(LOG_RULES_ALL),
+                '{"note": "["} Authorization: ***',
+            ),
+            (
+                "[2026-12-18] Proxy-Authorization: ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "[2026-12-18] Proxy-Authorization: ***",
+            ),
+            (
+                "path=/api/v1/[bad Proxy-Authorization: ] mac=TOPSECRET123",
+                list(LOG_RULES_ALL),
+                "path=/api/v1/[bad Proxy-Authorization: ***",
+            ),
+            (
+                "if a < b, Proxy-Authorization: > mac=TOPSECRET123",
+                AUTH_STRICT,
+                "if a < b, Proxy-Authorization: ***",
+            ),
+            (
+                "note=(unclosed prose, Authorization: ) mac=TOPSECRET123",
+                AUTH_STRICT,
+                "note=(unclosed prose, Authorization: ***",
+            ),
+            (
+                "log=[warn; Proxy-Authorization: ] mac=TOPSECRET123",
+                list(LOG_RULES_ALL),
+                "log=[warn; Proxy-Authorization: ***",
+            ),
+            (
+                "log=[(ok); Proxy-Authorization: ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "log=[(ok); Proxy-Authorization: ***",
+            ),
+            (
+                "[(Authorization: Bearer ), (x-api-key: )] status=200",
+                list(LOG_RULES_ALL),
+                "[(Authorization: Bearer ), (x-api-key: )] status=200",
+            ),
+            (
+                "[(Authorization: Bearer secret), (x-api-key: )] status=200",
+                list(LOG_RULES_ALL),
+                "[(Authorization: Bearer ***), (x-api-key: )] status=200",
+            ),
+            (
+                "(Authorization: ) Cookie: sid=1",
+                AUTH_STRICT,
+                "(Authorization: ***",
+            ),
+            (
+                "(Authorization: ) Cookie: sid=1",
+                list(LOG_RULES_ALL),
+                "(Authorization: ) Cookie: ***",
+            ),
+            (
+                "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
+                list(LOG_RULES_ALL),
+                "x-api-key: Authorization: Bearer ***",
+            ),
+            (
+                "x-api-key: Authorization: Bearer abc, sk_live_S3CRETMARK",
+                list(LOG_RULES_ALL),
+                "x-api-key: ***",
+            ),
+            (
+                "Authorization: Bearer , TOPSECRET123 status=200",
+                AUTH_STRICT,
+                "Authorization: Bearer *** status=200",
+            ),
+            (
+                "Authorization: ; TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: ; TOPSECRET123",
+                list(LOG_RULES_ALL),
+                "Authorization: ***",
+            ),
+            (
+                "authorization=; TOPSECRET123",
+                AUTH_STRICT,
+                "authorization=***",
+            ),
+            (
+                "authorization=; TOPSECRET123",
+                list(LOG_RULES_ALL),
+                "authorization=***",
+            ),
+        ]:
+            self._assert_fixed_point(text, rules, expected)
+            self._assert_compiled_fixed_point(text, rules, expected)
+
     @pytest.mark.parametrize(
         ("text", "expected"),
         [
