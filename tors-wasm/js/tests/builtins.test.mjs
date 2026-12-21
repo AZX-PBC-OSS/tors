@@ -3582,6 +3582,11 @@ test("anchor handoffs and repr containers fail closed at the JS boundary", () =>
     [
       "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
       LOG_RULES_ALL,
+      "x-api-key: Authorization: Bearer ***",
+    ],
+    [
+      "x-api-key: Authorization: Bearer abc, sk_live_S3CRETMARK",
+      LOG_RULES_ALL,
       "x-api-key: ***",
     ],
     [

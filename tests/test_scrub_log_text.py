@@ -6081,6 +6081,10 @@ class TestAuthAnchorPreservation:
             ),
             (
                 "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
+                "x-api-key: Authorization: Bearer ***",
+            ),
+            (
+                "x-api-key: Authorization: Bearer abc, sk_live_S3CRETMARK",
                 "x-api-key: ***",
             ),
             (
@@ -6114,6 +6118,404 @@ class TestAuthAnchorPreservation:
             expected,
             secrets=("S3CRETMARK",),
         )
+
+
+class TestPunctuationLedStrictValues:
+    @staticmethod
+    def _assert_no_edit(
+        text: str, rules: collections.abc.Sequence[str]
+    ) -> None:
+        assert scrub_log_text(text, rules) == text, (text, rules)
+        assert reference_scrub_log_text(text, rules) == text, (text, rules)
+        assert reference.reference_scrub_log_text_once(text, rules) == text, (
+            text,
+            rules,
+        )
+
+    def test_colon_glued_and_repeated_ampersand_prefixes_fail_closed(self) -> None:
+        changed = [
+            ("Authorization: &mac=TOPSECRET123", AUTH_STRICT, "Authorization: ***"),
+            ("Authorization: &mac=TOPSECRET123", LOG_RULES_ALL, "Authorization: ***"),
+            ("Authorization: &next=1", AUTH_STRICT, "Authorization: ***"),
+            ("Authorization: &status=200", LOG_RULES_ALL, "Authorization: ***"),
+            (
+                "Authorization: &mac=TOPSECRET123&next=1",
+                AUTH_STRICT,
+                "Authorization: ***&next=1",
+            ),
+            (
+                "Authorization: &mac=TOPSECRET123 status=200",
+                LOG_RULES_ALL,
+                "Authorization: *** status=200",
+            ),
+            (
+                "Authorization: Bearer &mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer &mac=TOPSECRET123",
+                LOG_RULES_ALL,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer &mac=TOPSECRET123",
+                LOG_RULES_DEFAULT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer \u00a0&mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: CustomScheme &mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme &mac=TOPSECRET123",
+                LOG_RULES_ALL,
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme , "safe" mac=TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                r'Authorization: CustomScheme , \"safe\" mac=TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            ("Authorization: &&mac=TOPSECRET123", AUTH_STRICT, "Authorization: ***"),
+            ("Authorization: &;mac=TOPSECRET123", LOG_RULES_ALL, "Authorization: ***"),
+            ("Authorization: )&mac=TOPSECRET123", AUTH_STRICT, "Authorization: ***"),
+            ("Authorization: ,&mac=TOPSECRET123", AUTH_STRICT, "Authorization: ***"),
+            ("Authorization: , &mac=TOPSECRET123", LOG_RULES_ALL, "Authorization: ***"),
+            (
+                "Authorization: ; &mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            ("Authorization: && status=200", AUTH_STRICT, "Authorization: ***"),
+            (
+                "Authorization: Bearer ,&mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: opaque_tok&next=1",
+                AUTH_STRICT,
+                "Authorization: ***&next=1",
+            ),
+            ("x-api-key: &mac=TOPSECRET123", API_KEY, "x-api-key: ***"),
+            ("x-api-key: &mac=TOPSECRET123", LOG_RULES_ALL, "x-api-key: ***"),
+            (
+                "x-api-key: , &mac=TOPSECRET123",
+                API_KEY,
+                "x-api-key: ***",
+            ),
+            (
+                "x-api-key: k1,&status=200",
+                API_KEY,
+                "x-api-key: ***,&status=200",
+            ),
+        ]
+        for text, rules, expected in changed:
+            _assert_anchor_fixed_point(
+                text, rules, expected, secrets=("TOPSECRET123",)
+            )
+        # Resolved-prefix controls keep the trailing query field syntactically
+        # outside the credential by design.
+        for text, rules, expected in [
+            (
+                "Authorization: Bearer Token &next=1",
+                AUTH_STRICT,
+                "Authorization: Bearer *** &next=1",
+            ),
+            (
+                "Authorization: Bearer Token &mac=TOPSECRET123",
+                LOG_RULES_ALL,
+                "Authorization: Bearer *** &mac=TOPSECRET123",
+            ),
+        ]:
+            _assert_anchor_fixed_point(text, rules, expected)
+        for text, rules in [
+            ("Authorization: & status=200", AUTH_STRICT),
+            ("Authorization: & next=1", LOG_RULES_ALL),
+            ('Authorization: ""& status=200', AUTH_STRICT),
+            ("Authorization: *** &mac=TOPSECRET123", AUTH_STRICT),
+            ("authorization=&next=1", LOG_RULES_ALL),
+            ("authorization=&mac=TOPSECRET123", LOG_RULES_ALL),
+            ("authorization=&verbose", LOG_RULES_ALL),
+            ('Authorization=""&next=1', LOG_RULES_ALL),
+        ]:
+            self._assert_no_edit(text, rules)
+
+    def test_semicolon_query_field_residual_is_characterized(self) -> None:
+        for text, rules, expected in [
+            ("x-api-key: ;&next=1", API_KEY, "x-api-key: ***&next=1"),
+            (
+                "Authorization: ;&mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***&mac=TOPSECRET123",
+            ),
+            (
+                "x-api-key: ;&mac=TOPSECRET123",
+                API_KEY,
+                "x-api-key: ***&mac=TOPSECRET123",
+            ),
+            (
+                "Authorization: Bearer ;&mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***&mac=TOPSECRET123",
+            ),
+        ]:
+            assert scrub_log_text(text, rules) == expected
+            assert reference_scrub_log_text(text, rules) == expected
+            assert scrub_log_text(expected, rules) == expected
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+    def test_container_brackets_distinguish_matched_openers_from_orphans(self) -> None:
+        changed = [
+            (
+                "Proxy-Authorization: ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Proxy-Authorization: ***",
+            ),
+            (
+                "Proxy-Authorization: ] status=200",
+                LOG_RULES_ALL,
+                "Proxy-Authorization: ***",
+            ),
+            (
+                "Proxy-Authorization: ] mac=TOPSECRET123 status=200",
+                AUTH_STRICT,
+                "Proxy-Authorization: *** status=200",
+            ),
+            ("Authorization: ) mac=TOPSECRET123", AUTH_STRICT, "Authorization: ***"),
+            ("x-api-key: ] mac=TOPSECRET123", API_KEY, "x-api-key: ***"),
+            ("x-api-key: ] status=200", API_KEY, "x-api-key: ***"),
+            (
+                "Authorization: Bearer ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: CustomScheme ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            ("Authorization: , ] mac=TOPSECRET123", AUTH_STRICT, "Authorization: ***"),
+            ("Authorization: ; ] mac=TOPSECRET123", LOG_RULES_ALL, "Authorization: ***"),
+            (
+                "Authorization: Bearer ; ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "[2026-12-18] Proxy-Authorization: ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "[2026-12-18] Proxy-Authorization: ***",
+            ),
+            (
+                'error="expected [" Proxy-Authorization: ] mac=TOPSECRET123',
+                AUTH_STRICT,
+                'error="expected [" Proxy-Authorization: ***',
+            ),
+            (
+                '{"note": "["} Authorization: ] mac=TOPSECRET123',
+                AUTH_STRICT,
+                '{"note": "["} Authorization: ***',
+            ),
+            (
+                '{"msg": "error=\\"expected [\\" Proxy-Authorization: ] mac=TOPSECRET123"}',
+                AUTH_STRICT,
+                '{"msg": "error=\\"expected [\\" Proxy-Authorization: ***"}',
+            ),
+            (
+                "path=/api/v1/[bad Proxy-Authorization: ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "path=/api/v1/[bad Proxy-Authorization: ***",
+            ),
+            (
+                "if a < b then Authorization: > mac=TOPSECRET123",
+                AUTH_STRICT,
+                "if a < b then Authorization: ***",
+            ),
+            (
+                "if a < b, Proxy-Authorization: > mac=TOPSECRET123",
+                AUTH_STRICT,
+                "if a < b, Proxy-Authorization: ***",
+            ),
+            (
+                "note=(unclosed prose, Authorization: ) mac=TOPSECRET123",
+                AUTH_STRICT,
+                "note=(unclosed prose, Authorization: ***",
+            ),
+            (
+                "log=[warn; Proxy-Authorization: ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "log=[warn; Proxy-Authorization: ***",
+            ),
+            (
+                "log=[(ok); Proxy-Authorization: ] mac=TOPSECRET123",
+                AUTH_STRICT,
+                "log=[(ok); Proxy-Authorization: ***",
+            ),
+            ("(Authorization: )) status=200", AUTH_STRICT, "(Authorization: ***"),
+            ("(Authorization: )) mac=TOPSECRET123", LOG_RULES_ALL, "(Authorization: ***"),
+            (
+                '(Authorization: ) "safe" ) mac=TOPSECRET123',
+                AUTH_STRICT,
+                "(Authorization: ***",
+            ),
+            (
+                'Authorization: ) "safe" mac=TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: && "safe" mac=TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Error(failed Authorization: ) status=200",
+                AUTH_STRICT,
+                "Error(failed Authorization: ***",
+            ),
+            (
+                '[(Authorization: ), "safe" ] status=200',
+                AUTH_STRICT,
+                "[(Authorization: ***] status=200",
+            ),
+            (
+                "[(Authorization: Bearer secret), (x-api-key: )] status=200",
+                LOG_RULES_ALL,
+                "[(Authorization: Bearer ***), (x-api-key: )] status=200",
+            ),
+            (
+                "Authorization: Bearer Token ] status=200",
+                AUTH_STRICT,
+                "Authorization: Bearer *** ] status=200",
+            ),
+            (
+                "(Authorization: ) Cookie: sid=1",
+                AUTH_STRICT,
+                "(Authorization: ***",
+            ),
+            (
+                "(Authorization: ) Cookie: sid=1",
+                LOG_RULES_ALL,
+                "(Authorization: ) Cookie: ***",
+            ),
+        ]
+        for text, rules, expected in changed:
+            secrets = ("TOPSECRET123", "secret")
+            _assert_anchor_fixed_point(text, rules, expected, secrets=secrets)
+        for text, rules in [
+            ("(Authorization: ) status=200", AUTH_STRICT),
+            ("[Proxy-Authorization: ] status=200", AUTH_STRICT),
+            ("[Proxy-Authorization: ] mac=TOPSECRET123", LOG_RULES_ALL),
+            ("{Authorization: } status=200", AUTH_STRICT),
+            ("<Authorization: > status=200", AUTH_STRICT),
+            ("headers={Authorization: } status=200", AUTH_STRICT),
+            ("((x-api-key: )) status=200", API_KEY),
+            ("[(Authorization: )] status=200", AUTH_STRICT),
+            ("can't (Authorization: ) status=200", AUTH_STRICT),
+            ('{"msg": "(Authorization: ) status=200"}', AUTH_STRICT),
+            (
+                "[(Authorization: Bearer ), (x-api-key: )] status=200",
+                LOG_RULES_ALL,
+            ),
+            ("(Authorization: ))", AUTH_STRICT),
+            ("Proxy-Authorization: ]", AUTH_STRICT),
+            ("Error(failed Authorization: )", AUTH_STRICT),
+        ]:
+            self._assert_no_edit(text, rules)
+
+    def test_known_scheme_leading_comma_and_empty_semicolon_routes(self) -> None:
+        for scheme in AUTH_HEADER_SCHEMES:
+            text = f"Authorization: {scheme} , TOPSECRET123"
+            expected = f"Authorization: {scheme} ***"
+            for rules in (AUTH_STRICT, LOG_RULES_ALL):
+                _assert_anchor_fixed_point(
+                    text, rules, expected, secrets=("TOPSECRET123",)
+                )
+        changed = [
+            (
+                "Authorization: Bearer , TOPSECRET123 status=200",
+                AUTH_STRICT,
+                "Authorization: Bearer *** status=200",
+            ),
+            (
+                "Authorization: Bearer , TOPSECRET123 status=200",
+                LOG_RULES_ALL,
+                "Authorization: Bearer *** status=200",
+            ),
+            (
+                "Authorization: Bearer , TOPSECRET123",
+                LOG_RULES_DEFAULT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer \u00a0, TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
+                LOG_RULES_ALL,
+                "x-api-key: Authorization: Bearer ***",
+            ),
+            (
+                "x-api-key: Authorization: Bearer abc, sk_live_S3CRETMARK",
+                LOG_RULES_ALL,
+                "x-api-key: ***",
+            ),
+            (
+                "Authorization: ; &mac=TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: ; ] mac=TOPSECRET123",
+                LOG_RULES_ALL,
+                "Authorization: ***",
+            ),
+            (
+                "x-api-key: ; ) )SECRETMARK42",
+                API_KEY,
+                "x-api-key: ***",
+            ),
+        ]
+        for text, rules, expected in changed:
+            _assert_anchor_fixed_point(
+                text,
+                rules,
+                expected,
+                secrets=("TOPSECRET123", "S3CRETMARK", "SECRETMARK42"),
+            )
+        _assert_anchor_fixed_point(
+            "Authorization: Bearer Token , TOPSECRET123",
+            AUTH_STRICT,
+            "Authorization: Bearer ***, TOPSECRET123",
+        )
+        for text, rules in [
+            ("Authorization: Bearer ,", AUTH_STRICT),
+            ("Authorization: Bearer , )", LOG_RULES_ALL),
+            ("Authorization: Bearer , next=1", AUTH_STRICT),
+            ("Authorization: ; status=200", AUTH_STRICT),
+            ('x-api-key: , "k2"', API_KEY),
+            ("Authorization: ;;", AUTH_STRICT),
+            ("Authorization: ;;", LOG_RULES_ALL),
+            ("x-api-key: ;;", API_KEY),
+            ("x-api-key: ;;", LOG_RULES_ALL),
+            ("Authorization: ;, status=200", LOG_RULES_ALL),
+        ]:
+            self._assert_no_edit(text, rules)
 
 
 class TestBareBearerStrict:

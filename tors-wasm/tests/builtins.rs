@@ -4771,6 +4771,11 @@ fn log_scrub_anchor_handoffs_and_repr_containers_fail_closed() {
         (
             "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
             Some("all"),
+            "x-api-key: Authorization: Bearer ***",
+        ),
+        (
+            "x-api-key: Authorization: Bearer abc, sk_live_S3CRETMARK",
+            Some("all"),
             "x-api-key: ***",
         ),
         (

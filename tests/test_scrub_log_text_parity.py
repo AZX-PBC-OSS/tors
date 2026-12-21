@@ -2886,6 +2886,74 @@ class TestHypothesisDifferential:
         assert tors.scrub_log_text(text, rules) == expected
         assert reference_scrub_log_text(text, rules) == expected
 
+    def test_punctuation_led_strict_grammar_matches_the_cache_free_oracle(self) -> None:
+        strict = ["auth_headers_strict"]
+        api_key = ["api_key_headers"]
+        all_rules = list(LOG_RULES_ALL)
+        cases = [
+            ("Authorization: &mac=TOPSECRET123", strict),
+            ("Authorization: Bearer &mac=TOPSECRET123", all_rules),
+            ("Authorization: && status=200", strict),
+            ("Authorization: , &mac=TOPSECRET123", all_rules),
+            ("Authorization: ; &mac=TOPSECRET123", strict),
+            ("x-api-key: , &mac=TOPSECRET123", api_key),
+            ("x-api-key: ;&next=1", api_key),
+            ("Authorization: ;&mac=TOPSECRET123", strict),
+            ("Proxy-Authorization: ] mac=TOPSECRET123", all_rules),
+            ("Authorization: ) mac=TOPSECRET123", strict),
+            ("Authorization: Bearer ] mac=TOPSECRET123", strict),
+            ("[2026-12-18] Proxy-Authorization: ] mac=TOPSECRET123", strict),
+            (
+                '[{"note": "["} Authorization: ] mac=TOPSECRET123',
+                all_rules,
+            ),
+            (
+                '{"msg": "error=\\"expected [\\" Proxy-Authorization: ] mac=TOPSECRET123"}',
+                strict,
+            ),
+            ("path=/api/v1/[bad Proxy-Authorization: ] mac=TOPSECRET123", strict),
+            ("if a < b, Proxy-Authorization: > mac=TOPSECRET123", strict),
+            (
+                "log=[(ok); Proxy-Authorization: ] mac=TOPSECRET123",
+                all_rules,
+            ),
+            ("(Authorization: )) status=200", strict),
+            ('(Authorization: ) "safe" ) mac=TOPSECRET123', strict),
+            ('Authorization: ) "safe" mac=TOPSECRET123', strict),
+            ('Authorization: && "safe" mac=TOPSECRET123', strict),
+            ('Authorization: CustomScheme , "safe" mac=TOPSECRET123', strict),
+            (r'Authorization: CustomScheme , \"safe\" mac=TOPSECRET123', strict),
+            ('Authorization: Bearer \u00a0&mac=TOPSECRET123', strict),
+            ('Authorization: Bearer \u00a0, TOPSECRET123', strict),
+            ('[(Authorization: ), "safe" ] status=200', strict),
+            ("Error(failed Authorization: ) status=200", strict),
+            (
+                "[(Authorization: Bearer ), (x-api-key: )] status=200",
+                all_rules,
+            ),
+            (
+                "[(Authorization: Bearer secret), (x-api-key: )] status=200",
+                all_rules,
+            ),
+            ("Authorization: Bearer , TOPSECRET123", strict),
+            ("Authorization: Bearer , TOPSECRET123", all_rules),
+            (
+                "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
+                all_rules,
+            ),
+            ("Authorization: ;;", strict),
+            ("Authorization: ;, status=200", all_rules),
+            ("x-api-key: ;;", api_key),
+        ]
+        for text, rules in cases:
+            got = tors.scrub_log_text(text, rules)
+            assert got == reference_scrub_log_text(text, rules), (text, rules)
+            assert reference_scrub_log_text_once(text, rules) == got, (
+                text,
+                rules,
+            )
+            assert tors.scrub_log_text(got, rules) == got, (text, rules)
+
 
 # --- active-owner anchor handoff structured property space ---------------------------
 
