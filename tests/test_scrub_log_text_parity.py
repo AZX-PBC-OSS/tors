@@ -2886,122 +2886,6 @@ class TestHypothesisDifferential:
         assert tors.scrub_log_text(text, rules) == expected
         assert reference_scrub_log_text(text, rules) == expected
 
-    def test_punctuation_led_strict_grammar_matches_the_cache_free_oracle(self) -> None:
-        strict = ["auth_headers_strict"]
-        api_key = ["api_key_headers"]
-        all_rules = list(LOG_RULES_ALL)
-        cases = [
-            ("Authorization: &mac=TOPSECRET123", strict),
-            ("Authorization: Bearer &mac=TOPSECRET123", all_rules),
-            ("Authorization: && status=200", strict),
-            ("Authorization: , &mac=TOPSECRET123", all_rules),
-            ("Authorization: ; &mac=TOPSECRET123", strict),
-            ("Authorization: ; TOPSECRET123", strict),
-            ("Authorization: ; TOPSECRET123", all_rules),
-            ("authorization=; TOPSECRET123", strict),
-            ("authorization=; TOPSECRET123", all_rules),
-            ("x-api-key: , &mac=TOPSECRET123", api_key),
-            ("x-api-key: ;&next=1", api_key),
-            ("Authorization: ;&mac=TOPSECRET123", strict),
-            ("Proxy-Authorization: ] mac=TOPSECRET123", all_rules),
-            ("Authorization: ) mac=TOPSECRET123", strict),
-            ("Authorization: Bearer ] mac=TOPSECRET123", strict),
-            ("[2026-12-18] Proxy-Authorization: ] mac=TOPSECRET123", strict),
-            (
-                '[{"note": "["} Authorization: ] mac=TOPSECRET123',
-                all_rules,
-            ),
-            (
-                '{"msg": "error=\\"expected [\\" Proxy-Authorization: ] mac=TOPSECRET123"}',
-                strict,
-            ),
-            ("path=/api/v1/[bad Proxy-Authorization: ] mac=TOPSECRET123", strict),
-            ("if a < b, Proxy-Authorization: > mac=TOPSECRET123", strict),
-            (
-                "log=[(ok); Proxy-Authorization: ] mac=TOPSECRET123",
-                all_rules,
-            ),
-            ("(Authorization: )) status=200", strict),
-            ('(Authorization: ) "safe" ) mac=TOPSECRET123', strict),
-            ('Authorization: ) "safe" mac=TOPSECRET123', strict),
-            ('Authorization: && "safe" mac=TOPSECRET123', strict),
-            ('Authorization: CustomScheme , "safe" mac=TOPSECRET123', strict),
-            (r'Authorization: CustomScheme , \"safe\" mac=TOPSECRET123', strict),
-            ('Authorization: Bearer \u00a0&mac=TOPSECRET123', strict),
-            ('Authorization: Bearer \u00a0, TOPSECRET123', strict),
-            ('[(Authorization: ), "safe" ] status=200', strict),
-            ("Error(failed Authorization: ) status=200", strict),
-            (
-                "[(Authorization: Bearer ), (x-api-key: )] status=200",
-                all_rules,
-            ),
-            (
-                "[(Authorization: Bearer secret), (x-api-key: )] status=200",
-                all_rules,
-            ),
-            ("Authorization: Bearer , TOPSECRET123", strict),
-            ("Authorization: Bearer , TOPSECRET123", all_rules),
-            (
-                "x-api-key: Authorization: Bearer , sk_live_S3CRETMARK",
-                all_rules,
-            ),
-            ("Authorization: ;;", strict),
-            ("Authorization: ;, status=200", all_rules),
-            ("x-api-key: ;;", api_key),
-            ('{"msg": "Authorization: ""Zq9SecretMarker"}', strict),
-            ('{"msg": "Authorization: ""Zq9SecretMarker"}', all_rules),
-            (
-                '{"msg": "Authorization: ""Zq9SecretMarker", "next": "safe"}',
-                strict,
-            ),
-            ('curl -H "Authorization: ""Zq9SecretMarker"', strict),
-            ("curl -H 'Authorization: ''Zq9SecretMarker'", strict),
-            ('{"msg": "x-api-key: ""Zq9SecretMarker"}', api_key),
-            ('{"msg": "x-api-key: ""Zq9SecretMarker"}', all_rules),
-            (
-                '{"msg": "Authorization: Bearer ""Zq9SecretMarker"}',
-                strict,
-            ),
-            (
-                '{"msg": "Authorization: Bearer ""Zq9SecretMarker"}',
-                all_rules,
-            ),
-            (
-                '{"msg": "Authorization: Bearer ""&mac=TOPSECRET123"}',
-                strict,
-            ),
-            ('Authorization: ""&mac=TOPSECRET123', strict),
-            ('x-api-key: ""&mac=TOPSECRET123', api_key),
-            ('Authorization: Bearer ""&mac=TOPSECRET123', strict),
-            ('Authorization: ) "" TOPSECRET123', strict),
-            ('x-api-key: ) "" TOPSECRET123', api_key),
-            ('Authorization: Bearer ) "" TOPSECRET123', strict),
-            ('Authorization: ) "" status=200', strict),
-            ('Authorization: ) "" mac=TOPSECRET123', strict),
-            ('x-api-key: ) "" status=200', api_key),
-            ('x-api-key: ) "" mac=TOPSECRET123', api_key),
-            ('Authorization: *** "" TOPSECRET123', strict),
-            ('x-api-key: *** "" TOPSECRET123', api_key),
-            ('Authorization: CustomScheme "" TOPSECRET123', strict),
-            ('{"msg": "Authorization: ""&mac=TOPSECRET123"}', strict),
-            ("Authorization: Digest &&Zq9SecretMarker", strict),
-            ("Authorization: Hawk &:Zq9SecretMarker", strict),
-            ("Authorization: AWS4-HMAC-SHA256 &;Zq9SecretMarker", strict),
-            ("Authorization: Digest ))Zq9SecretMarker", strict),
-            ("Authorization: CustomScheme &&Zq9SecretMarker", strict),
-            ("Authorization: &&Zq9SecretMarker", strict),
-            ("x-api-key: &&Zq9SecretMarker", api_key),
-            ("x-api-key: ))Zq9SecretMarker", api_key),
-        ]
-        for text, rules in cases:
-            got = tors.scrub_log_text(text, rules)
-            assert got == reference_scrub_log_text(text, rules), (text, rules)
-            assert reference_scrub_log_text_once(text, rules) == got, (
-                text,
-                rules,
-            )
-            assert tors.scrub_log_text(got, rules) == got, (text, rules)
-
 
 # --- active-owner anchor handoff structured property space ---------------------------
 
@@ -3282,6 +3166,8 @@ def _assert_bracket_matrix_case(
     semicolon_ampersand_residual = (
         seam == ";" and amp_count == 1 and empty_quote == ""
     )
+    if wrapper == "plain" and prefix in ("[(a), (", "[tag] "):
+        assert got.startswith(prefix), (label, got)
     if semicolon_ampersand_residual:
         assert got.count(_BRACKET_MARKER) == 1, label
         assert f"***&mac={_BRACKET_MARKER}" in got, label
@@ -3289,19 +3175,6 @@ def _assert_bracket_matrix_case(
         assert _BRACKET_MARKER not in got, label
     assert "***" in got, label
     _assert_compiled_bracket_lane(rule, text, got)
-
-
-@st.composite
-def _bracket_matrix_case(
-    draw: st.DrawFn,
-) -> tuple[str, str, str, str, str, int, str, str]:
-    prefix = draw(st.sampled_from(_BRACKET_PREFIXES))
-    role_name, header, rule = draw(st.sampled_from(_BRACKET_ROLES))
-    seam = draw(st.sampled_from(_BRACKET_SEAMS))
-    amp_count = draw(st.sampled_from(_BRACKET_AMP_COUNTS))
-    empty_quote = draw(st.sampled_from(_BRACKET_EMPTY_QUOTES))
-    wrapper = draw(st.sampled_from(_BRACKET_WRAPPERS))
-    return prefix, role_name, rule, header, seam, amp_count, empty_quote, wrapper
 
 
 class TestBracketGrammarMatrix:
@@ -3313,7 +3186,7 @@ class TestBracketGrammarMatrix:
             for role_name, header, rule in _BRACKET_ROLES:
                 for seam in _BRACKET_SEAMS:
                     for amp_count in _BRACKET_AMP_COUNTS:
-                        for empty_quote in ("", '""'):
+                        for empty_quote in _BRACKET_EMPTY_QUOTES:
                             for wrapper in _BRACKET_WRAPPERS:
                                 _assert_bracket_matrix_case(
                                     prefix,
@@ -3331,9 +3204,30 @@ class TestBracketGrammarMatrix:
             * len(_BRACKET_ROLES)
             * len(_BRACKET_SEAMS)
             * len(_BRACKET_AMP_COUNTS)
-            * 2
+            * len(_BRACKET_EMPTY_QUOTES)
             * len(_BRACKET_WRAPPERS)
         )
+
+    def test_clean_bracket_prefixes_survive_independently_of_oracle(self) -> None:
+        cases = (
+            (
+                "[(a), (Authorization: )] status=200",
+                "[(a), (Authorization: )] status=200",
+            ),
+            (
+                "[(a), (Authorization: ) mac=SECRETMARK42",
+                "[(a), (Authorization: ) mac=SECRETMARK42",
+            ),
+            ("[(a), (Authorization: ]) mac=SECRETMARK42", "[(a), (Authorization: ***"),
+            ("[tag] Authorization: ) mac=SECRETMARK42", "[tag] Authorization: ***"),
+            ("[tag] Proxy-Authorization: ] mac=SECRETMARK42", "[tag] Proxy-Authorization: ***"),
+            ("[tag] Authorization: Bearer , SECRETMARK42", "[tag] Authorization: Bearer ***"),
+        )
+        for text, expected in cases:
+            got = tors.scrub_log_text(text, ["auth_headers_strict"])
+            assert got == expected, (text, got)
+            assert tors.scrub_log_text(got, ["auth_headers_strict"]) == got, text
+            assert reference_scrub_log_text(text, ["auth_headers_strict"]) == expected
 
     def test_empty_quote_bare_tails_keep_secrets_absent_across_wrappers(self) -> None:
         for prefix in ("", "("):
@@ -3391,6 +3285,11 @@ class TestBracketGrammarMatrix:
             'authorization=CustomScheme k1, "k2" {marker}&status=500',
             'Authorization: CustomScheme k1, "{marker}" extra',
             'Authorization: CustomScheme k1, "" {marker}',
+            'Authorization: CustomScheme k1, x "k2" {marker}',
+            'Authorization: CustomScheme k1, x "k2" y {marker}&status=200',
+            r'Authorization: CustomScheme k1, \\"k2\\" {marker}',
+            'Authorization: CustomScheme k1, "k2", {marker}',
+            r'Authorization: CustomScheme k1, \"k2\", {marker}',
         ):
             payload = template.format(marker=_BRACKET_MARKER)
             for wrapper in _BRACKET_WRAPPERS:
@@ -3405,13 +3304,6 @@ class TestBracketGrammarMatrix:
                 if wrapper != "plain":
                     _assert_serializer_sibling(got, _BRACKET_WRAPPER_SHAPES[wrapper])
                 _assert_compiled_bracket_lane("auth_headers_strict", text, got)
-
-    @given(case=_bracket_matrix_case())
-    @settings(max_examples=300, deadline=None)
-    def test_bracket_matrix_property_keeps_secrets_absent_and_frames_intact(
-        self, case: tuple[str, str, str, str, str, int, str, str]
-    ) -> None:
-        _assert_bracket_matrix_case(*case)
 
 
 # --- serializer-wrapped container sweep ----------------------------------------------

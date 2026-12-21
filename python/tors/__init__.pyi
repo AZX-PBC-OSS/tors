@@ -578,7 +578,7 @@ def scrub_secrets_report(
 # and active-owner anchors with complete coverage; inactive or owner-declined
 # reserved anchors fail closed and shadow logfmt preservation), and a bare
 # value masks bare list elements across
-# RFC 9110 comma-OWS list separators until a terminator (a quoted or
+# RFC 9110 comma-OWS list separators until a terminator (a quoted or matched
 # closer-bearing element at the start or in the middle ends masking and leaves
 # later bare elements readable). Empty elements inside a non-empty list mask
 # with the list, while comma-only values and preserved *** or
@@ -624,11 +624,10 @@ def scrub_secrets_report(
 # stateless unquoted OAuth spans, an exact last-candidate cache keyed by anchor
 # context, and cold-path BTreeMaps for multi-anchor chain verdicts and nested
 # legacy empty-header chains, keeping scans strictly linear or O(N log N) with
-# no heap allocation on ordinary single-anchor paths; the punctuation,
-# container-bracket, and empty-quote grammar work is linear in the input with a
-# line-scoped lazy persistent-snapshot container index bounded by the furthest
-# queried offset on the active line, while cold multi-anchor chains retain the
-# O(N log N) bound.
+# no heap allocation on ordinary single-anchor paths; punctuation,
+# container-bracket, and empty-quote handling is linear in the input, with
+# container-frame work on an active line bounded by the furthest queried offset
+# on that line, while cold multi-anchor handoff chains remain O(N log N).
 # The bare_bearer and bare_bearer_strict reserved key guards stay
 # unconditional rather than active-owner gated, a documented deferred
 # boundary outside the active-owner anchor contract. In a colon-framed value

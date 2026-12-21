@@ -790,7 +790,8 @@ class TestScrubLogTextExtendedRulesScaling:
     @pytest.mark.timing
     def test_single_line_prefix_header_with_trailing_prose_stays_linear(self) -> None:
         """An auth header near offset 0 with 1 MiB -> 4 MiB of trailing prose
-        on the same line is charged only its queried prefix."""
+        on the same line scales linearly without quadratic index rebuilds (the
+        prefix-bounded allocation proof lives in tests/redaction_alloc_scaling.rs)."""
         prefix = "(Authorization: ) status=200 "
         small_text = prefix + "a" * (1 << 20)
         large_text = prefix + "a" * (4 << 20)

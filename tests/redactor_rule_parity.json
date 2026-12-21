@@ -4327,6 +4327,46 @@
       ],
       "text": "{\"hdr\": \"{\\\"hdr\\\": \\\"{\\\\\\\"hdr\\\\\\\": \\\\\\\"curl -H \\\\\\\\\\\\\\\"Authorization: \\\\\\\\\\\\\\\"Zq9SecretMarker\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\"\\\\\\\", \\\\\\\"next\\\\\\\": \\\\\\\"safe\\\\\\\\\\\\\\\\\\\\\\\", \\\\\\\"tail\\\\\\\": \\\\\\\"safe\\\\\\\"}\\\", \\\"next\\\": \\\"safe\\\\\\\\\\\", \\\"tail\\\": \\\"safe\\\"}\", \"next\": \"safe\\\\\", \"tail\": \"safe\"}",
       "scrub": "{\"hdr\": \"{\\\"hdr\\\": \\\"{\\\\\\\"hdr\\\\\\\": \\\\\\\"curl -H \\\\\\\\\\\\\\\"Authorization: ***\\\\\\\\\\\\\\\"\\\\\\\", \\\\\\\"next\\\\\\\": \\\\\\\"safe\\\\\\\\\\\\\\\\\\\\\\\", \\\\\\\"tail\\\\\\\": \\\\\\\"safe\\\\\\\"}\\\", \\\"next\\\": \\\"safe\\\\\\\\\\\", \\\"tail\\\": \\\"safe\\\"}\", \"next\": \"safe\\\\\", \"tail\": \"safe\"}"
+    },
+    {
+      "name": "strict-unknown-scheme-mid-element-quote-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: CustomScheme k1, x \"k2\" TOPSECRET",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "strict-unknown-scheme-mid-element-quote-stops-at-query-boundary",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: CustomScheme k1, x \"k2\" y TOPSECRET&status=200",
+      "scrub": "Authorization: ***&status=200"
+    },
+    {
+      "name": "strict-unknown-scheme-even-backslash-quote-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: CustomScheme k1, \\\\\"k2\\\\\" TOPSECRET",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "strict-unknown-scheme-trailing-comma-after-quoted-element-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: CustomScheme k1, \"k2\", SECRET",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "strict-unknown-scheme-escaped-trailing-comma-after-quoted-element-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: CustomScheme k1, \\\"k2\\\", SECRET",
+      "scrub": "Authorization: ***"
     }
   ],
   "refusals": [

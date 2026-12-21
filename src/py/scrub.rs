@@ -159,12 +159,11 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// stateless unquoted OAuth spans, an exact last-candidate cache keyed by
 /// anchor context, and cold-path `BTreeMap`s for multi-anchor chains and nested
 /// legacy empty-header chains), keeping scans strictly linear or O(N log N)
-/// with no heap allocation for the memo on ordinary single-anchor paths; the
-/// punctuation, container-bracket, and empty-quote grammar work is linear in
-/// the input with a line-scoped lazy persistent-snapshot container index
-/// bounded by the furthest queried offset on the active line, while cold
-/// multi-anchor chains retain the O(N log N)
-/// bound; the
+/// with no heap allocation for the memo on ordinary single-anchor paths;
+/// punctuation, container-bracket, and empty-quote handling is linear in the
+/// input, with container-frame work on an active line bounded by the furthest
+/// queried offset on that line, while cold multi-anchor handoff chains remain
+/// O(N log N); the
 /// `bare_bearer` and `bare_bearer_strict` reserved key guards stay
 /// unconditional rather than active-owner gated, a documented deferred
 /// boundary. Valid mid-value PEM
@@ -178,7 +177,7 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// (bare list elements across RFC 9110 comma-OWS separators until a
 /// terminator, while trailing non-anchor logfmt fields, active-owner anchors
 /// with complete coverage, query fields, outer closers, and bare elements
-/// after a quoted or closer-bearing item stay readable; inactive or
+/// after a quoted or matched closer-bearing item stay readable; inactive or
 /// owner-declined reserved anchors fail closed to `***`, including the
 /// standalone `x-api-key: Cookie: sid=secret123` and
 /// `x-api-key: access_token=prefix secret123` shapes),
@@ -243,11 +242,10 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// cache keyed by anchor context, and cold-path `BTreeMap`s for multi-anchor
 /// chain verdicts and nested legacy empty-header chains, keeping the scans
 /// strictly linear or O(N log N) with no heap allocation on ordinary
-/// single-anchor paths; the punctuation, container-bracket, and empty-quote
-/// grammar work is linear in the input with a line-scoped lazy persistent-snapshot
-/// container index bounded by the furthest queried offset on the active line,
-/// and does not change the cold multi-anchor
-/// bound. In a colon-framed value `&` ends the
+/// single-anchor paths; punctuation, container-bracket, and empty-quote
+/// handling is linear in the input, with container-frame work on an active line
+/// bounded by the furthest queried offset on that line, while cold multi-anchor
+/// handoff chains remain O(N log N). In a colon-framed value `&` ends the
 /// value only before a complete active handoff, a non-anchor logfmt field, or
 /// an empty record tail; in an `=`-delimited query field it ends the field
 /// unconditionally.

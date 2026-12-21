@@ -1700,6 +1700,30 @@ def test_a_strict_auth_allowlist_judges_and_counts_each_list_element(spec: str) 
         tors.CompiledRedactor([rule], max_spans=1).scrub(text)
 
 
+_PRESERVED_PREFIX_SEMICOLON_LED_CASES = [
+    (
+        "log:api_key_headers",
+        "x-api-key: *** ;public-a, secret-b",
+        ";public-",
+    ),
+    (
+        "log:auth_headers_strict",
+        "Authorization: *** ;public-a, secret-b",
+        ";public-",
+    ),
+    (
+        "log:api_key_headers",
+        "x-api-key: ***;public-a, secret-b",
+        "public-",
+    ),
+]
+_PRESERVED_PREFIX_SEMICOLON_LED_IDS = [
+    "preserved-prefix-semicolon-led-api-key",
+    "preserved-prefix-semicolon-led-auth-value",
+    "preserved-prefix-glued-semicolon-led-api-key",
+]
+
+
 @pytest.mark.parametrize(
     ("spec", "text", "allow_prefix"),
     [
@@ -1738,21 +1762,7 @@ def test_a_strict_auth_allowlist_judges_and_counts_each_list_element(spec: str) 
             "Authorization: CustomScheme ;public-a, secret-b",
             "CustomScheme ;public-",
         ),
-        (
-            "log:api_key_headers",
-            "x-api-key: *** ;public-a, secret-b",
-            ";public-",
-        ),
-        (
-            "log:auth_headers_strict",
-            "Authorization: *** ;public-a, secret-b",
-            ";public-",
-        ),
-        (
-            "log:api_key_headers",
-            "x-api-key: ***;public-a, secret-b",
-            "public-",
-        ),
+        *_PRESERVED_PREFIX_SEMICOLON_LED_CASES,
     ],
     ids=[
         "quoted-value",
@@ -1762,9 +1772,7 @@ def test_a_strict_auth_allowlist_judges_and_counts_each_list_element(spec: str) 
         "semicolon-led-api-key",
         "semicolon-led-auth-value",
         "semicolon-led-scheme-value",
-        "preserved-prefix-semicolon-led-api-key",
-        "preserved-prefix-semicolon-led-auth-value",
-        "preserved-prefix-glued-semicolon-led-api-key",
+        *_PRESERVED_PREFIX_SEMICOLON_LED_IDS,
     ],
 )
 def test_frame_led_credentials_stay_atomic_under_a_matching_prefix_allowlist(
@@ -3080,29 +3088,13 @@ def test_empty_quote_builtins_agree_across_compiled_scan_surfaces(
             'x-api-key: ) ""public-a, secret-b',
             ') ""public-',
         ),
-        (
-            "log:api_key_headers",
-            "x-api-key: *** ;public-a, secret-b",
-            ";public-",
-        ),
-        (
-            "log:auth_headers_strict",
-            "Authorization: *** ;public-a, secret-b",
-            ";public-",
-        ),
-        (
-            "log:api_key_headers",
-            "x-api-key: ***;public-a, secret-b",
-            "public-",
-        ),
+        *_PRESERVED_PREFIX_SEMICOLON_LED_CASES,
     ],
     ids=[
         "unknown-scheme",
         "preserved-prefix",
         "closer-and-empty-quote",
-        "preserved-prefix-semicolon-led-api-key",
-        "preserved-prefix-semicolon-led-auth-value",
-        "preserved-prefix-glued-semicolon-led-api-key",
+        *_PRESERVED_PREFIX_SEMICOLON_LED_IDS,
     ],
 )
 def test_empty_frame_led_credentials_stay_atomic_under_prefix_allowlists(

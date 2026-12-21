@@ -172,7 +172,7 @@ disclosed residuals: after an explicit header separator, ordinary prose followin
 is credential material (`x-api-key: missing, retrying` becomes `x-api-key: ***`),
 and a nonempty generic `name=value` element after comma-OWS counts as a
 trailing field (`x-api-key: k1, k2=pad` becomes `x-api-key: ***, k2=pad`),
-whitespace that is not RFC 9110 OWS ends the list, and a quoted or
+whitespace that is not RFC 9110 OWS ends the list, and a quoted or matched
 closer-bearing element anywhere in the list (at the start or in the middle)
 ends masking and leaves later bare elements readable (`x-api-key: "k1", k2`
 becomes `x-api-key: "***", k2`, `x-api-key: k1, "k2"` becomes
@@ -268,10 +268,10 @@ close glues credential content masks through the bare grammar (`{"msg":
 ***"`), and closer-led empty-quote tails fail closed (`Authorization: ) ""
 status=200` becomes `Authorization: ***`) while `Authorization: Bearer "" db
 prose`, a clean empty wrapper frame, and a matched frame (`(Authorization: ) ""
-status=200`) stay unchanged. The new work is linear in the input with a line-scoped
-lazy persistent-snapshot container index bounded by the furthest queried
-offset on the active line; cold
-multi-anchor chains retain the O(N log N) bound. The `;&<k>=<v>` shape (`Authorization:
+status=200`) stay unchanged. Punctuation, container-bracket, and empty-quote
+handling is linear in the input, with container-frame work on an active line
+bounded by the furthest queried offset on that line; cold multi-anchor handoff
+chains remain O(N log N). The `;&<k>=<v>` shape (`Authorization:
 ;&mac=TOPSECRET123` becomes `Authorization: ***&mac=TOPSECRET123`) and a
 resolved-prefix `&<k>=<v>` shape (`Authorization: Bearer Token
 &mac=TOPSECRET123` becomes `Authorization: Bearer *** &mac=TOPSECRET123`) are

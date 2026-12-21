@@ -1965,11 +1965,11 @@ Twenty names, one closed set:
   `x-api-key: *** ***`), an unknown-scheme value masks
   in one round (`Authorization: CustomScheme "" TOPSECRET123` becomes
   `Authorization: ***`), and a bare quoted empty value stays unchanged
-  (`Authorization: "" TOPSECRET123`). These new punctuation, container, and
-  empty-quote passes are linear in the input, and the line-scoped lazy
-  persistent-snapshot container index is bounded by the furthest queried
-  offset on the active line; cold multi-anchor handoff chains retain
-  the O(N log N) bound noted under `scrub_log_text`. A resolved-prefix
+  (`Authorization: "" TOPSECRET123`). Punctuation, container-bracket, and
+  empty-quote handling is linear in the input, with container-frame work on an
+  active line bounded by the furthest queried offset on that line; cold
+  multi-anchor handoff chains retain the O(N log N) bound noted under
+  `scrub_log_text`. A resolved-prefix
   `&<k>=<v>` shape is also an explicit syntactic boundary:
   `Authorization: Bearer Token &next=1` becomes `Authorization: Bearer ***
   &next=1`, `Authorization: Bearer Token &mac=TOPSECRET123` becomes
@@ -2103,8 +2103,8 @@ Twenty names, one closed set:
   material; a nonempty generic `name=value` element after comma-OWS is
   treated as a trailing field and preserved (`x-api-key: k1, k2=pad`);
   whitespace that is not RFC 9110 OWS (a non-breaking space, for example)
-  ends the list; and a quoted or closer-bearing element anywhere in the list
-  (at the start or in the middle) ends masking and leaves later bare
+  ends the list; and a quoted or matched closer-bearing element anywhere in the
+  list (at the start or in the middle) ends masking and leaves later bare
   elements readable (`x-api-key: "k1", k2` becomes `x-api-key: "***", k2`,
   `x-api-key: k1, "k2"` becomes `x-api-key: ***, "k2"`,
   `x-api-key: k1, "k2", k3` becomes `x-api-key: ***, "k2", k3`, and
@@ -2316,12 +2316,12 @@ to `"***"` rather than returning an unstable, partly redacted string.
 Callers never reapply the scrub. Cost is linear in input size for a fixed
 round count on non-memo paths (O(N log N) where the per-lane anchor-handoff
 memo populates its `BTreeMap`s): a clean input keeps the one-round zero-copy
-path, while a firing input can cost several complete chains. The punctuation,
-container-bracket, and empty-quote strict grammar work is linear in the input,
-and its line-scoped lazy persistent-snapshot container index is built lazily
-when an initial frame-punctuation run encounters a bracket closer and is
-bounded by the furthest queried offset on the active line; the pre-existing cold
-multi-anchor handoff bound remains O(N log N).
+path, while a firing input can cost several complete chains. Punctuation,
+container-bracket, and empty-quote handling in the strict lanes is linear in
+the input, with container-frame work on an active line built lazily when an
+initial frame-punctuation run meets a bracket closer and bounded by the
+furthest queried offset on that line; cold multi-anchor handoff chains remain
+O(N log N).
 
 ```python
 tors.scrub_log_text(

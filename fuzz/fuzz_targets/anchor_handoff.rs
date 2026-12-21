@@ -1387,6 +1387,36 @@ pub fn check_fixed_matrix() {
         "unknown-scheme quoted list element keeps escaped newlines inside",
     );
     assert_exact(
+        strict,
+        r#"Authorization: CustomScheme k1, x "k2" SECRETMARK42"#,
+        "Authorization: ***",
+        "unknown-scheme mid-element quote fails closed over trailing secret",
+    );
+    assert_exact(
+        strict,
+        r#"Authorization: CustomScheme k1, x "k2" y SECRETMARK42&status=200"#,
+        "Authorization: ***&status=200",
+        "unknown-scheme mid-element quote fails closed to query boundary",
+    );
+    assert_exact(
+        strict,
+        r#"Authorization: CustomScheme k1, \\"k2\\" SECRETMARK42"#,
+        "Authorization: ***",
+        "unknown-scheme even-backslash quote fails closed over trailing secret",
+    );
+    assert_exact(
+        strict,
+        r#"Authorization: CustomScheme k1, "k2", SECRETMARK42"#,
+        "Authorization: ***",
+        "unknown-scheme trailing comma after quoted element fails closed",
+    );
+    assert_exact(
+        strict,
+        r#"Authorization: CustomScheme k1, \"k2\", SECRETMARK42"#,
+        "Authorization: ***",
+        "unknown-scheme escaped trailing comma after quoted element fails closed",
+    );
+    assert_exact(
         api_key,
         r#"x-api-key: k1, "k2\nstill" SECRETMARK42"#,
         "x-api-key: ***",

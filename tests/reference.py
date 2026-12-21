@@ -30,9 +30,36 @@ import re
 import struct
 import unicodedata
 from collections.abc import Callable, Sequence
-from typing import Final, Literal, NamedTuple
+from typing import NamedTuple
 
 from hypothesis import strategies as st
+
+from strict_auth_reference import (
+    _BRACKET_CLEAN,
+    _BRACKET_CLOSERS,
+    _ROLE_AFTER_RESOLVED_PREFIX,
+    _ROLE_INITIAL,
+    Role,
+    _following_quoted_key_value_start,
+    _following_quoted_key_value_starts,
+    _FollowingQuotedKeyScan,
+    _FrameRunScanState,
+    _has_odd_preceding_backslashes_since,
+    _immediate_empty_quote_pair_at,
+    _json_number_end,
+    _json_string_content_is_valid,
+    _line_container_stack_at,
+    _quote_frame_at,
+    _quote_frame_before,
+    _QuoteFrame,
+    _skip_hspace,
+    _skip_quote_frame,
+    _starts_with_wrapper_delimiter,
+    _StrictFrameContext,
+    _wrapper_arity,
+    _wrapper_json_outer_closer_at,
+    _wrapper_scan_limit,
+)
 
 # Named constants built from codepoints (pure-ASCII source, never a literal typed
 # accented/space character): a combining-mark sequence and its precomposed form are
@@ -1552,15 +1579,6 @@ _BARE_BEARER_MIN_HYPHENATED_BYTES = 8
 _BARE_BEARER_STRONG_PUNCT = frozenset("_.+/=~")
 
 #: The quote class at a key or value boundary: ``(escaped, quote_char)`` where
-#: ``escaped`` distinguishes singly escaped ``\"``/``\'`` from plain ``"``/``'``.
-#: In ``bare_bearer``, matching opening and closing frames widens post-quote
-#: boundary acceptance to enclosing outer quotes and distinguishes framed padded
-#: tokens from unframed KV pairs; a matching opening frame is not a precondition
-#: for closing at ordinary clean boundaries. Mirrors the live scanner's
-#: ``QuoteFrame``.
-_QuoteFrame = tuple[bool, str]
-
-
 def _is_ascii_digit(c: str) -> bool:
     return "0" <= c <= "9"
 
@@ -1587,59 +1605,6 @@ def _ascii_lower(s: str) -> str:
 _BARE_BEARER_RESERVED_EQ_KEYS: tuple[str, ...] = tuple(
     _ascii_lower(name) for name in _OAUTH_KEY_NAMES + _CRED_PARAM_NAMES
 )
-
-
-def _skip_hspace(text: str, i: int) -> int:
-    """``[ \t]*`` forward: the horizontal whitespace these grammars allow
-    (never a newline, so no arm crosses a line)."""
-    while i < len(text) and text[i] in " \t":
-        i += 1
-    return i
-
-
-def _has_odd_preceding_backslashes_since(text: str, pos: int, floor: int = 0) -> bool:
-    """Whether ``pos`` is preceded (down to ``floor``) by an odd run of
-    backslashes."""
-    count = 0
-    i = pos
-    while i > floor and text[i - 1] == "\\":
-        count += 1
-        i -= 1
-    return count % 2 == 1
-
-
-def _quote_frame_at(text: str, index: int) -> tuple[_QuoteFrame, int] | None:
-    """The quote frame starting at ``index`` and the characters it spans: a
-    plain ``"``/``'`` (length 1) or a singly escaped ``\\"``/``\\'`` (length 2).
-    A double-escaped ``\\\\"`` returns ``None``."""
-    if index >= len(text):
-        return None
-    if text[index] in "\"'":
-        return ((False, text[index]), 1)
-    if text[index] == "\\" and index + 1 < len(text) and text[index + 1] in "\"'":
-        return ((True, text[index + 1]), 2)
-    return None
-
-
-def _quote_frame_before(
-    text: str, at: int, floor: int = 0
-) -> tuple[_QuoteFrame, int] | None:
-    """The quote frame ending at ``at`` (bounded below by ``floor``) and the
-    characters it spans: plain (length 1) for even preceding backslashes
-    (including ``\\\\"``) or escaped (length 2) for odd preceding backslashes
-    (such as ``\\"`` or ``\\\\\\"``)."""
-    if at <= floor or text[at - 1] not in "\"'":
-        return None
-    if _has_odd_preceding_backslashes_since(text, at - 1, floor):
-        return ((True, text[at - 1]), 2)
-    return ((False, text[at - 1]), 1)
-
-
-def _skip_quote_frame(text: str, i: int) -> int:
-    """An optional quote frame ``(?:\\?["'])?`` after a key or separator: the
-    index past it."""
-    frame = _quote_frame_at(text, i)
-    return i if frame is None else i + frame[1]
 
 
 def _wrapper_quote_frame(
@@ -2687,55 +2652,6 @@ def _is_json_element_boundary(text: str, at: int) -> bool:
     return False
 
 
-def _json_escape_end(text: str, pos: int, quote: str, limit: int) -> int | None:
-    """End of one JSON or Python-repr escape after its backslash."""
-    if pos >= limit:
-        return None
-    char = text[pos]
-    if quote == '"':
-        simple = char in "\"'\\/bfnrt"
-    else:
-        simple = char in '"\'\\/abfnrtv'
-    if simple:
-        return pos + 1
-    if quote == "'" and char in "01234567":
-        end = pos + 1
-        while end < limit and end < pos + 3 and text[end] in "01234567":
-            end += 1
-        return end
-    if char == "u":
-        digits = 4
-    elif quote == "'" and char == "x":
-        digits = 2
-    elif quote == "'" and char == "U":
-        digits = 8
-    else:
-        return None
-    end = pos + 1 + digits
-    if end > limit or any(
-        char not in "0123456789abcdefABCDEF" for char in text[pos + 1 : end]
-    ):
-        return None
-    return end
-
-
-def _json_string_content_is_valid(text: str, start: int, end: int, quote: str) -> bool:
-    """Whether closed JSON/repr string content has valid controls/escapes."""
-    i = start
-    while i < end:
-        char = text[i]
-        if ord(char) < 0x20:
-            return False
-        if char != "\\":
-            i += 1
-            continue
-        next_pos = _json_escape_end(text, i + 1, quote, end)
-        if next_pos is None:
-            return False
-        i = next_pos
-    return True
-
-
 def _json_quoted_element_end(
     text: str,
     pos: int,
@@ -2759,39 +2675,6 @@ def _json_quoted_element_end(
     if not _json_string_content_is_valid(text, pos + length, closer, quote):
         return None
     return closer + _auth_frame_closer_len(kind)
-
-
-def _json_number_end(text: str, pos: int) -> int | None:
-    n = len(text)
-    i = pos
-    if i < n and text[i] == "-":
-        i += 1
-    if i >= n:
-        return None
-    if text[i] == "0":
-        i += 1
-    elif "1" <= text[i] <= "9":
-        i += 1
-        while i < n and text[i].isdigit():
-            i += 1
-    else:
-        return None
-    if i < n and text[i] == ".":
-        i += 1
-        if i >= n or not text[i].isdigit():
-            return None
-        while i < n and text[i].isdigit():
-            i += 1
-    if i < n and text[i] in "eE":
-        j = i + 1
-        if j < n and text[j] in "+-":
-            j += 1
-        if j >= n or not text[j].isdigit():
-            return None
-        while j < n and text[j].isdigit():
-            j += 1
-        i = j
-    return i
 
 
 def _is_json_value_at(
@@ -3263,217 +3146,6 @@ class _QuoteCloserMemo:
         query_field: bool,
     ) -> int | None:
         return _find_auth_quote_closer(text, start, kind, quote, query_field, self)
-
-
-Role = Literal["initial", "after_resolved_prefix"]
-
-
-class _StrictFrameContext(NamedTuple):
-    frame_start: int
-    role: Role
-    comma_blocks_eq: bool
-
-
-class _FrameRunScanState:
-    def __init__(self) -> None:
-        self.reset()
-
-    def reset(self) -> None:
-        self.stack: list[tuple[int, int]] | None = None
-        self.amp_count = 0
-        self.all_closers_matched = True
-        self.saw_matched_closer = False
-        self.saw_comma = False
-
-
-_ROLE_INITIAL: Final[Role] = "initial"
-_ROLE_AFTER_RESOLVED_PREFIX: Final[Role] = "after_resolved_prefix"
-_BRACKET_CLEAN = 0
-_BRACKET_AFTER_CLOSED_ITEM = 1
-_BRACKET_DIRTY = 2
-_QUOTE_BARRIER = (-1, 0)
-_BRACKET_OPENERS = {"(": 0, "[": 1, "{": 2, "<": 3}
-_BRACKET_CLOSERS = {")": 0, "]": 1, "}": 2, ">": 3}
-_BRACKET_VALID_LEFT = frozenset("\r\n \t=:,;([{<\"'")
-
-
-def _bracket_dirty_top(stack: list[tuple[int, int]]) -> None:
-    if not stack:
-        return
-    kind, state = stack[-1]
-    if kind >= 0 and state != _BRACKET_DIRTY:
-        stack[-1] = (kind, _BRACKET_DIRTY)
-
-
-def _bracket_mark_after_closed_item(stack: list[tuple[int, int]]) -> None:
-    if not stack:
-        return
-    kind, state = stack[-1]
-    if kind < 0:
-        return
-    if state == _BRACKET_CLEAN:
-        stack[-1] = (kind, _BRACKET_AFTER_CLOSED_ITEM)
-    elif state == _BRACKET_AFTER_CLOSED_ITEM:
-        stack[-1] = (kind, _BRACKET_DIRTY)
-
-
-def _bracket_rearm_clean(stack: list[tuple[int, int]]) -> None:
-    if stack:
-        kind, state = stack[-1]
-        if kind in (0, 1, 2) and state == _BRACKET_AFTER_CLOSED_ITEM:
-            stack[-1] = (kind, _BRACKET_CLEAN)
-            return
-    _bracket_dirty_top(stack)
-
-
-def _line_container_stack_at(text: str, target: int) -> list[tuple[int, int]]:
-    """Pure rescan from the preceding line break to `target`, mirroring the
-    live persistent bracket tracker's 3-state opener stack and quote barriers
-    without copying its snapshot index."""
-    line_start = 0
-    for idx in range(min(target, len(text)) - 1, -1, -1):
-        if text[idx] in "\r\n":
-            line_start = idx + 1
-            break
-    stack: list[tuple[int, int]] = []
-    outer_quote: tuple[str, bool, int] | None = None
-    inner_escaped_quote: tuple[str, int] | None = None
-    i = line_start
-    while i < target:
-        ch = text[i]
-        if ch in "\r\n":
-            stack.clear()
-            outer_quote = None
-            inner_escaped_quote = None
-            i += 1
-            continue
-        if outer_quote is not None:
-            oq, escaped, depth = outer_quote
-            if not escaped:
-                if ch == "\\":
-                    if i + 1 < len(text) and text[i + 1] == "\\":
-                        if i + 2 > target:
-                            return list(stack)
-                        _bracket_dirty_top(stack)
-                        i += 2
-                        continue
-                    if i + 1 < len(text) and text[i + 1] == oq:
-                        if i + 2 > target:
-                            return list(stack)
-                        apostrophe = (
-                            oq == "'"
-                            and i > 0
-                            and text[i - 1].isascii()
-                            and text[i - 1].isalnum()
-                        )
-                        if (
-                            inner_escaped_quote is not None
-                            and inner_escaped_quote[0] == oq
-                        ):
-                            inner_depth = inner_escaped_quote[1]
-                            del stack[inner_depth:]
-                            inner_escaped_quote = None
-                            _bracket_mark_after_closed_item(stack)
-                            i += 2
-                            continue
-                        if inner_escaped_quote is None and not apostrophe:
-                            inner_depth = len(stack)
-                            stack.append(_QUOTE_BARRIER)
-                            inner_escaped_quote = (oq, inner_depth)
-                            i += 2
-                            continue
-                        _bracket_dirty_top(stack)
-                        i += 2
-                        continue
-                elif ch == oq:
-                    del stack[depth:]
-                    outer_quote = None
-                    inner_escaped_quote = None
-                    _bracket_mark_after_closed_item(stack)
-                    i += 1
-                    continue
-            elif ch == "\\":
-                if (
-                    i + 2 < len(text)
-                    and text[i + 1] == "\\"
-                    and text[i + 2] == oq
-                ):
-                    if i + 3 > target:
-                        return list(stack)
-                    _bracket_dirty_top(stack)
-                    i += 3
-                    continue
-                if i + 1 < len(text) and text[i + 1] == oq:
-                    if i + 2 > target:
-                        return list(stack)
-                    del stack[depth:]
-                    outer_quote = None
-                    inner_escaped_quote = None
-                    _bracket_mark_after_closed_item(stack)
-                    i += 2
-                    continue
-        elif ch == "\\":
-            if i + 1 < len(text) and text[i + 1] in "\"'":
-                if i + 2 > target:
-                    return list(stack)
-                q = text[i + 1]
-                apostrophe = (
-                    q == "'"
-                    and i > 0
-                    and text[i - 1].isascii()
-                    and text[i - 1].isalnum()
-                )
-                if apostrophe:
-                    _bracket_dirty_top(stack)
-                else:
-                    depth = len(stack)
-                    stack.append(_QUOTE_BARRIER)
-                    outer_quote = (q, True, depth)
-                i += 2
-                continue
-        elif ch in "\"'":
-            q = ch
-            apostrophe = (
-                q == "'"
-                and i > 0
-                and text[i - 1].isascii()
-                and text[i - 1].isalnum()
-            )
-            if apostrophe:
-                _bracket_dirty_top(stack)
-            else:
-                depth = len(stack)
-                stack.append(_QUOTE_BARRIER)
-                outer_quote = (q, False, depth)
-            i += 1
-            continue
-        if ch in _BRACKET_OPENERS:
-            valid = i == 0 or text[i - 1] in _BRACKET_VALID_LEFT
-            if valid:
-                stack.append((_BRACKET_OPENERS[ch], _BRACKET_CLEAN))
-            else:
-                _bracket_dirty_top(stack)
-            i += 1
-            continue
-        if ch in _BRACKET_CLOSERS:
-            kind = _BRACKET_CLOSERS[ch]
-            if stack and stack[-1][0] == kind:
-                stack.pop()
-                _bracket_mark_after_closed_item(stack)
-            else:
-                _bracket_dirty_top(stack)
-            i += 1
-            continue
-        if ch == ",":
-            _bracket_rearm_clean(stack)
-            i += 1
-            continue
-        if ch in " \t":
-            i += 1
-            continue
-        _bracket_dirty_top(stack)
-        i += 1
-    return stack
 
 
 class _AnchorScanMemo:
@@ -5089,113 +4761,6 @@ def _handoff_punctuation_tail(
     return ("continue", nxt)
 
 
-def _following_quoted_key_value_start(text: str, key_start: int) -> int | None:
-    """If `key_start` opens a quoted field name followed by `:`, return the
-    offset of the value after the colon."""
-    found: int | None = None
-
-    def accept(value: int) -> bool:
-        nonlocal found
-        found = value
-        return True
-
-    _following_quoted_key_value_starts(text, key_start, accept)
-    return found
-
-
-class _FollowingQuotedKeyScan:
-    """Iterator over the plausible value offsets after a quoted key's closing
-    frame. `key_start` sits after the opening quote."""
-
-    def __init__(self, text: str, key_start: int) -> None:
-        self.text = text
-        opening = _quote_frame_before(text, key_start)
-        if opening is None:
-            self.valid = False
-            self.escaped = False
-            self.quote = ""
-            self.i = key_start
-            self.finished = True
-            return
-        (self.escaped, self.quote), _ = opening
-        self.valid = True
-        self.i = key_start
-        self.finished = False
-
-    def next_value(self) -> int | None:
-        if not self.valid or self.finished:
-            return None
-        text = self.text
-        n = len(text)
-        i = self.i
-        while i < n:
-            if ord(text[i]) < 0x20:
-                self.i = i
-                self.finished = True
-                return None
-            if text[i] == self.quote:
-                self.finished = True
-                if not self.escaped:
-                    colon = _skip_hspace(text, i + 1)
-                    if text[colon : colon + 1] == ":":
-                        self.i = i + 1
-                        return _skip_hspace(text, colon + 1)
-                self.i = i + 1
-                return None
-            if text[i] != "\\":
-                i += 1
-                continue
-            run_start = i
-            while i < n and text[i] == "\\":
-                i += 1
-            if i >= n:
-                self.i = i
-                self.finished = True
-                return None
-            if text[i] != self.quote:
-                if (i - run_start) % 2 == 1:
-                    end = _json_escape_end(text, i, self.quote, n)
-                    if end is None:
-                        self.i = i
-                        self.finished = True
-                        return None
-                    i = end
-                continue
-            slashes = i - run_start
-            closes = (
-                slashes % 2 == 0
-                if not self.escaped
-                else slashes % 4 == 1
-            )
-            i += 1
-            if closes:
-                if slashes == 1 and self.escaped:
-                    self.finished = True
-                colon = _skip_hspace(text, i)
-                if text[colon : colon + 1] == ":":
-                    self.i = i
-                    return _skip_hspace(text, colon + 1)
-                if self.finished:
-                    self.i = i
-                    return None
-        self.i = i
-        self.finished = True
-        return None
-
-
-def _following_quoted_key_value_starts(text: str, key_start: int, accept) -> bool:
-    """Try each plausible quoted-key closer after `key_start` (the offset after
-    the opening quote), calling `accept` with the value offset after its colon
-    and continuing when it declines."""
-    scan = _FollowingQuotedKeyScan(text, key_start)
-    while True:
-        value = scan.next_value()
-        if value is None:
-            return False
-        if accept(value):
-            return True
-
-
 def _strict_json_value_end(
     text: str,
     pos: int,
@@ -5304,7 +4869,7 @@ def _strict_json_value_end(
                 return None
 
 
-def _strict_json_sibling_item_end(
+def _strict_json_quoted_member_end(
     text: str,
     pos: int,
     query_field: bool,
@@ -5314,32 +4879,107 @@ def _strict_json_sibling_item_end(
 ) -> int | None:
     i = _skip_hspace(text, pos)
     frame = _quote_frame_at(text, i)
-    if frame is not None:
-        (escaped, _), length = frame
-        allowed = (
-            not escaped
-            if quoted_key_members == "plain"
-            else not following_key_plain_only or not escaped
+    if frame is None:
+        return None
+    (escaped, _), length = frame
+    allowed = (
+        not escaped
+        if quoted_key_members == "plain"
+        else not following_key_plain_only or not escaped
+    )
+    if not allowed:
+        return None
+    found: int | None = None
+
+    def accept(value_start: int) -> bool:
+        nonlocal found
+        end = _strict_json_value_end(
+            text, value_start, query_field, False, memo
         )
-        if allowed:
-            found: int | None = None
+        if end is not None:
+            found = end
+            return True
+        return False
 
-            def accept(value_start: int) -> bool:
-                nonlocal found
-                end = _strict_json_value_end(
-                    text, value_start, query_field, False, memo
-                )
-                if end is not None:
-                    found = end
-                    return True
-                return False
+    _following_quoted_key_value_starts(text, i + length, accept)
+    return found
 
-            _following_quoted_key_value_starts(text, i + length, accept)
-            if found is not None:
-                return found
+
+def _strict_json_sibling_item_end(
+    text: str,
+    pos: int,
+    query_field: bool,
+    following_key_plain_only: bool,
+    quoted_key_members: str,
+    memo: _QuoteCloserMemo,
+) -> int | None:
+    i = _skip_hspace(text, pos)
+    found = _strict_json_quoted_member_end(
+        text, i, query_field, following_key_plain_only, quoted_key_members, memo
+    )
+    if found is not None:
+        return found
     return _strict_json_value_end(
         text, i, query_field, following_key_plain_only, memo
     )
+
+
+def _is_unknown_scheme_comma_boundary(
+    text: str,
+    pos: int,
+    query_field: bool,
+    following_key_plain_only: bool,
+    memo: _QuoteCloserMemo,
+) -> bool:
+    """Whether `pos` after a comma in an unknown-scheme bare list ends masking:
+    either a complete JSON quoted key/value member sequence (without bare/logfmt
+    trailing tokens) or a standalone quoted element at a record/container
+    boundary (never followed by `,`)."""
+    i = _skip_hspace(text, pos)
+    if (
+        _strict_json_quoted_member_end(
+            text, i, query_field, following_key_plain_only, "representation", memo
+        )
+        is not None
+    ):
+        return _is_strict_json_sibling_sequence(
+            text,
+            i,
+            query_field,
+            following_key_plain_only,
+            "representation",
+            memo,
+            allow_logfmt_tail=False,
+        )
+    frame = _quote_frame_at(text, i)
+    if frame is None:
+        return False
+    (escaped, _), _ = frame
+    if following_key_plain_only and escaped:
+        return False
+    end = _strict_json_value_end(
+        text, i, query_field, following_key_plain_only, memo
+    )
+    if end is None:
+        return False
+    n = len(text)
+    tail = _skip_hspace(text, end)
+    if tail >= n or text[tail] in "\r\n":
+        return True
+    ch = text[tail]
+    if ch in ")]}>":
+        k = tail
+        while k < n and text[k] in ")]}>":
+            k += 1
+        after = _skip_hspace(text, k)
+        return (
+            after >= n
+            or text[after] in "\r\n"
+            or (text[after] in "\"'" and _is_json_any_quote_tail(text, after))
+        )
+    if ch in "\"'":
+        return _is_json_any_quote_tail(text, tail)
+    return False
 
 
 def _is_strict_json_sibling_prefix(
@@ -5446,6 +5086,8 @@ def _is_strict_json_sibling_sequence(
     following_key_plain_only: bool,
     quoted_key_members: str,
     memo: _QuoteCloserMemo,
+    *,
+    allow_logfmt_tail: bool = True,
 ) -> bool:
     """Whether `pos` opens a complete remaining strict JSON sibling sequence
     and clean record/container tail. Commas and enclosing quotes are consumed
@@ -5467,7 +5109,7 @@ def _is_strict_json_sibling_sequence(
                 nxt = _skip_hspace(text, i + 1)
                 if nxt >= n or text[nxt] in "\r\n":
                     return True
-                if _is_non_anchor_logfmt_field_at(text, nxt):
+                if allow_logfmt_tail and _is_non_anchor_logfmt_field_at(text, nxt):
                     return _is_clean_unquoted_logfmt_tail(text, nxt, query_field, memo)
                 at = nxt
                 break
@@ -5475,7 +5117,7 @@ def _is_strict_json_sibling_sequence(
                 next_pos = _skip_hspace(text, i + 1)
                 if next_pos >= n or text[next_pos] in "\r\n":
                     return True
-                if _is_non_anchor_logfmt_field_at(text, next_pos):
+                if allow_logfmt_tail and _is_non_anchor_logfmt_field_at(text, next_pos):
                     return _is_clean_unquoted_logfmt_tail(
                         text, next_pos, query_field, memo
                     )
@@ -5487,7 +5129,10 @@ def _is_strict_json_sibling_sequence(
                 return (
                     nxt >= n
                     or text[nxt] in "\r\n"
-                    or _is_clean_unquoted_logfmt_tail(text, nxt, query_field, memo)
+                    or (
+                        allow_logfmt_tail
+                        and _is_clean_unquoted_logfmt_tail(text, nxt, query_field, memo)
+                    )
                 )
             if ch in ")]}>":
                 k = i
@@ -5514,11 +5159,13 @@ def _is_strict_json_sibling_sequence(
                         _ANCHORS_NONE,
                         _AnchorScanMemo(),
                     )
-                return _is_clean_unquoted_logfmt_tail(text, after, query_field, memo)
+                return allow_logfmt_tail and _is_clean_unquoted_logfmt_tail(
+                    text, after, query_field, memo
+                )
             if ch in "\"'":
                 end = i + 1
                 continue
-            if i > end and _is_non_anchor_logfmt_field_at(text, i):
+            if allow_logfmt_tail and i > end and _is_non_anchor_logfmt_field_at(text, i):
                 return _is_clean_unquoted_logfmt_tail(text, i, query_field, memo)
             return _is_strict_structural_quoted_tail_boundary(
                 text,
@@ -6210,30 +5857,6 @@ def _strict_outer_frame_content_start(
     )
 
 
-def _immediate_empty_quote_pair_at(
-    text: str, start: int
-) -> tuple[tuple[str, str], int, int] | None:
-    """Return an adjacent empty-quote pair at one serializer escape depth."""
-    quote_pos = start
-    while quote_pos < len(text) and text[quote_pos] == "\\":
-        quote_pos += 1
-    slashes = quote_pos - start
-    if quote_pos >= len(text) or text[quote_pos] not in "\"'":
-        return None
-    marker = text[start : quote_pos + 1]
-    second = quote_pos + 1
-    closer_end = second + len(marker)
-    if text[second:closer_end] != marker:
-        return None
-    if slashes == 0:
-        kind = "quoted"
-    elif slashes == 1:
-        kind = "escaped_quoted"
-    else:
-        kind = "double_escaped_quoted"
-    return (kind, text[quote_pos]), 2 * len(marker), closer_end
-
-
 def _immediate_empty_frame_closer_len(
     text: str, value: int, frame: tuple[str, str]
 ) -> int | None:
@@ -6401,253 +6024,6 @@ def _wrapper_rejected_run_end(
     return None
 
 
-def _wrapper_arity(text: str, frame_start: int, wrapper: _QuoteFrame) -> tuple[str, int] | None:
-    """The wrapper delimiter's quote and backslash arity."""
-    escaped, quote = wrapper
-    if not escaped:
-        return quote, 0
-    quote_pos = frame_start - 1
-    if quote_pos < 0 or text[quote_pos] != quote:
-        return None
-    start = quote_pos
-    while start > 0 and text[start - 1] == "\\":
-        start -= 1
-    return quote, quote_pos - start
-
-
-def _wrapper_scan_limit(text: str, from_pos: int) -> int:
-    n = len(text)
-    at = min(from_pos, n)
-    while at < n and text[at] not in "\r\n":
-        at += 1
-    return at
-
-
-def _starts_with_wrapper_delimiter(
-    text: str, at: int, quote: str, slashes: int
-) -> bool:
-    pos = at
-    seen = 0
-    n = len(text)
-    while pos < n and text[pos] == "\\":
-        seen += 1
-        pos += 1
-        if seen > slashes:
-            return False
-    return seen == slashes and pos < n and text[pos] == quote
-
-
-def _wrapper_marker_at(text: str, at: int, quote: str, arity: int) -> int | None:
-    if not _starts_with_wrapper_delimiter(text, at, quote, arity):
-        return None
-    return at + arity
-
-
-def _wrapper_json_string_end(
-    text: str, at: int, quote: str, arity: int
-) -> int | None:
-    """End of one validated JSON string at the wrapper's exact arity."""
-    open_quote = _wrapper_marker_at(text, at, quote, arity)
-    if open_quote is None:
-        return None
-    unit = arity + 1
-    i = open_quote + 1
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ord(ch) < 0x20:
-            return None
-        if ch == quote:
-            return i + 1 if arity == 0 else None
-        if ch != "\\":
-            i += 1
-            continue
-        run_start = i
-        while i < n and text[i] == "\\":
-            i += 1
-        slashes = i - run_start
-        if i >= n or ord(text[i]) < 0x20:
-            return None
-        if text[i] == quote:
-            if slashes < arity or (slashes - arity) % unit != 0:
-                return None
-            inner_slashes = (slashes - arity) // unit
-            if inner_slashes % 2 == 0:
-                return i + 1
-            i += 1
-            continue
-        if slashes % unit != 0:
-            return None
-        if (slashes // unit) % 2 == 1:
-            escape_end = _json_escape_end(text, i, quote, n)
-            if escape_end is None:
-                return None
-            i = escape_end
-    return None
-
-
-def _wrapper_json_value_end(
-    text: str, at: int, quote: str, arity: int
-) -> int | None:
-    """End of one JSON value whose structural quotes use the wrapper arity."""
-    stack: list[str] = []
-    i = at
-    state = "value"
-    n = len(text)
-    while True:
-        i = _skip_hspace(text, i)
-        if state == "value":
-            if i >= n:
-                return None
-            if text[i] == "{":
-                stack.append("{")
-                i += 1
-                state = "key_or_close"
-                continue
-            if text[i] == "[":
-                stack.append("[")
-                i += 1
-                state = "value_or_close"
-                continue
-            open_quote = _wrapper_marker_at(text, i, quote, arity)
-            if open_quote is not None:
-                string_end = _wrapper_json_string_end(text, i, quote, arity)
-                if string_end is None:
-                    return None
-                i = string_end
-            else:
-                end = None
-                for literal in ("true", "false", "null"):
-                    if text.startswith(literal, i):
-                        end = i + len(literal)
-                        break
-                if end is None:
-                    end = _json_number_end(text, i)
-                if end is None:
-                    return None
-                i = end
-            if not stack:
-                return i
-            state = "comma_or_close"
-            continue
-        if state == "value_or_close":
-            if i < n and text[i] == "]":
-                stack.pop()
-                i += 1
-                if not stack:
-                    return i
-                state = "comma_or_close"
-            else:
-                state = "value"
-            continue
-        if state == "key_or_close":
-            if i < n and text[i] == "}":
-                stack.pop()
-                i += 1
-                if not stack:
-                    return i
-                state = "comma_or_close"
-            else:
-                state = "key"
-            continue
-        if state == "key":
-            key_end = _wrapper_json_string_end(text, i, quote, arity)
-            if key_end is None:
-                return None
-            colon = _skip_hspace(text, key_end)
-            if not text.startswith(":", colon):
-                return None
-            i = colon + 1
-            state = "value"
-            continue
-        if state == "comma_or_close":
-            current = text[i] if i < n else None
-            if stack[-1] == "[" and current == ",":
-                i += 1
-                state = "value"
-                continue
-            if stack[-1] == "{" and current == ",":
-                i += 1
-                state = "key"
-                continue
-            if (stack[-1] == "[" and current == "]") or (
-                stack[-1] == "{" and current == "}"
-            ):
-                stack.pop()
-                i += 1
-                if not stack:
-                    return i
-                continue
-            return None
-        raise AssertionError("wrapper JSON scanner state")
-
-
-def _wrapper_json_object_tail_end(
-    text: str, at: int, quote: str, arity: int
-) -> int | None:
-    value_start = at
-    while True:
-        value_end = _wrapper_json_value_end(text, value_start, quote, arity)
-        if value_end is None:
-            return None
-        after = _skip_hspace(text, value_end)
-        if after >= len(text) or text[after] in "\r\n":
-            return after
-        if text[after] in "}])":
-            return after + 1
-        if text[after] != ",":
-            return None
-        key_start = _skip_hspace(text, after + 1)
-        key_end = _wrapper_json_string_end(text, key_start, quote, arity)
-        if key_end is None:
-            return None
-        colon = _skip_hspace(text, key_end)
-        if not text.startswith(":", colon):
-            return None
-        value_start = _skip_hspace(text, colon + 1)
-
-
-def _wrapper_json_outer_closer_at(
-    text: str, quote_pos: int, quote: str, arity: int
-) -> bool:
-    if arity < 2:
-        return False
-    n = len(text)
-    after = quote_pos + 1
-    while True:
-        if after >= n or text[after] in "\r\n":
-            return True
-        if text[after] == ",":
-            key_start = _skip_hspace(text, after + 1)
-            key_end = _wrapper_json_string_end(text, key_start, quote, arity)
-            if key_end is None:
-                return False
-            colon = _skip_hspace(text, key_end)
-            if not text.startswith(":", colon):
-                return False
-            value_start = _skip_hspace(text, colon + 1)
-            end = _wrapper_json_object_tail_end(text, value_start, quote, arity)
-            if end is None:
-                return False
-            after = _skip_hspace(text, end)
-        elif text[after] in "}])":
-            while after < n and text[after] in "}])":
-                after += 1
-            after = _skip_hspace(text, after)
-        if after >= n or text[after] in "\r\n":
-            return True
-        run_end = after
-        while run_end < n and text[run_end] == "\\":
-            run_end += 1
-        if run_end >= n or text[run_end] != quote:
-            return False
-        next_arity = run_end - after
-        if next_arity >= arity:
-            return False
-        after = run_end + 1
-        arity = next_arity
-
-
 def _wrapper_closer_is_strong(
     text: str,
     quote_pos: int,
@@ -6749,7 +6125,10 @@ def _clamp_wrapper_quote_end(
                 if _is_strict_outer_quote_closer(
                     text, quote_pos + 1, query_field, memo, anchors
                 ):
-                    if not inner_open:
+                    if not inner_open or (
+                        memo.anchor_probe_stop
+                        and _is_anchor_at(text, quote_pos + 1, anchors, query_field, memo)
+                    ):
                         return quote_pos - 1
                     deferred_closer = quote_pos - 1
                     inner_open = False
@@ -6763,7 +6142,10 @@ def _clamp_wrapper_quote_end(
         ):
             return run_start
         if _is_strict_outer_quote_closer(text, after, query_field, memo, anchors):
-            if not inner_open:
+            if not inner_open or (
+                memo.anchor_probe_stop
+                and _is_anchor_at(text, after, anchors, query_field, memo)
+            ):
                 return run_start
             deferred_closer = run_start
             inner_open = False
@@ -8523,12 +7905,13 @@ def _strict_value_end_scan(
     ):
         return start + 3
     i = start
-    open_quote: str | None = None
+    open_quote: tuple[str, str] | None = None
     # First byte after a comma-OWS list separator; only a quote opening a list
-    # element enters the quoted-element state.
+    # element enters the `("element", ch)` quoted-element state.
     element_start = -1
     while i < n:
         if open_quote is not None:
+            open_kind, open_ch = open_quote
             ch = text[i]
             if ch in "\r\n":
                 return i
@@ -8537,8 +7920,8 @@ def _strict_value_end_scan(
                     return i
                 i += 2
                 continue
-            if comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST:
-                if ch == open_quote:
+            if open_kind == "element":
+                if ch == open_ch:
                     # A closing quote at record end stays outside the span; one
                     # followed by trailing content is consumed fail-closed.
                     if _strict_record_ends_at(text, i + 1):
@@ -8613,7 +7996,7 @@ def _strict_value_end_scan(
                 _STRICT_COMMA_OWS_LIST,
                 _STRICT_COMMA_LEGACY_OWS_LIST,
             ):
-                if open_quote == ch:
+                if open_quote == ("inline", ch):
                     open_quote = None
                     i += 1
                     if _is_anchor_at(text, i, anchors, query_field, memo):
@@ -8625,7 +8008,7 @@ def _strict_value_end_scan(
                     text, i + 1, query_field, memo, anchors
                 ):
                     if open_quote is None:
-                        open_quote = ch
+                        open_quote = ("inline", ch)
                     i += 1
                     if _is_anchor_at(text, i, anchors, query_field, memo):
                         return i
@@ -8634,7 +8017,15 @@ def _strict_value_end_scan(
                     continue
             elif comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST:
                 if i == element_start:
-                    open_quote = ch
+                    open_quote = ("element", ch)
+                    i += 1
+                    if _is_anchor_at(text, i, anchors, query_field, memo):
+                        return i
+                    if _is_reserved_anchor_shape_at(text, i):
+                        fail_closed_anchor_start = True
+                    continue
+                if open_quote == ("inline", ch):
+                    open_quote = None
                     i += 1
                     if _is_anchor_at(text, i, anchors, query_field, memo):
                         return i
@@ -8643,7 +8034,11 @@ def _strict_value_end_scan(
                     continue
                 if not _is_strict_outer_quote_closer(
                     text, i + 1, query_field, memo, anchors
+                ) or (
+                    open_quote is not None and not _strict_record_ends_at(text, i + 1)
                 ):
+                    if open_quote is None:
+                        open_quote = ("inline", ch)
                     i += 1
                     if _is_anchor_at(text, i, anchors, query_field, memo):
                         return i
@@ -8779,6 +8174,19 @@ def _strict_value_end_scan(
             continue
         elif ch == "\\":
             nxt = text[i + 1] if i + 1 < n else ""
+            if (
+                comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST
+                and i == element_start
+                and nxt in "\"'"
+            ):
+                after = _advance_frame_content_start(text, i, query_field, memo)
+                if after > i:
+                    i = after
+                    if _is_anchor_at(text, i, anchors, query_field, memo):
+                        return i
+                    if _is_reserved_anchor_shape_at(text, i):
+                        fail_closed_anchor_start = True
+                    continue
             if nxt in "nr":
                 return i
             if nxt == "t" and _is_anchor_at(
@@ -8878,15 +8286,22 @@ def _comma_ows_list_continuation(
             )
         )
     if nxt == comma_pos + 1:
-        complete_sibling = (
-            _is_following_json_sibling(
-                text, nxt, query_field, True, memo.quote_closer, True
-            )
-            if full_sibling_tail
-            else _is_strict_json_sibling_prefix(
+        if comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST and text[
+            nxt : nxt + 1
+        ] in ('"', "'"):
+            complete_sibling = _is_unknown_scheme_comma_boundary(
                 text, nxt, query_field, True, memo.quote_closer
             )
-        )
+        else:
+            complete_sibling = (
+                _is_following_json_sibling(
+                    text, nxt, query_field, True, memo.quote_closer, True
+                )
+                if full_sibling_tail
+                else _is_strict_json_sibling_prefix(
+                    text, nxt, query_field, True, memo.quote_closer
+                )
+            )
         if complete_sibling:
             return None
         return nxt
@@ -8894,15 +8309,20 @@ def _comma_ows_list_continuation(
         return None
     ch = text[nxt]
     if text[nxt : nxt + 1] in ('"', "'"):
-        complete_sibling = (
-            _is_following_json_sibling(
-                text, nxt, query_field, False, memo.quote_closer, True
-            )
-            if full_sibling_tail
-            else _is_strict_json_sibling_prefix(
+        if comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST:
+            complete_sibling = _is_unknown_scheme_comma_boundary(
                 text, nxt, query_field, False, memo.quote_closer
             )
-        )
+        else:
+            complete_sibling = (
+                _is_following_json_sibling(
+                    text, nxt, query_field, False, memo.quote_closer, True
+                )
+                if full_sibling_tail
+                else _is_strict_json_sibling_prefix(
+                    text, nxt, query_field, False, memo.quote_closer
+                )
+            )
         if complete_sibling:
             return None
         if initial_ctx is not None:
@@ -8931,15 +8351,20 @@ def _comma_ows_list_continuation(
         if not escaped or escaped in "nr\r\n":
             return None
         if escaped in "\"'":
-            complete_sibling = (
-                _is_following_json_sibling(
-                    text, nxt, query_field, False, memo.quote_closer, True
-                )
-                if full_sibling_tail
-                else _is_strict_json_sibling_prefix(
+            if comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST:
+                complete_sibling = _is_unknown_scheme_comma_boundary(
                     text, nxt, query_field, False, memo.quote_closer
                 )
-            )
+            else:
+                complete_sibling = (
+                    _is_following_json_sibling(
+                        text, nxt, query_field, False, memo.quote_closer, True
+                    )
+                    if full_sibling_tail
+                    else _is_strict_json_sibling_prefix(
+                        text, nxt, query_field, False, memo.quote_closer
+                    )
+                )
             if complete_sibling:
                 return None
             if initial_ctx is not None:
@@ -8948,6 +8373,8 @@ def _comma_ows_list_continuation(
                         text, comma_pos, query_field, anchors, memo, initial_ctx
                     )
                 )
+            if comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST:
+                return nxt
             if (
                 _strict_outer_frame_content_start(
                     text, comma_pos, query_field, anchors, memo, None
@@ -9625,9 +9052,18 @@ def _evaluate_partial_anchor(
     )
     reclassified_wrapper: _QuoteFrame | None = None
     if empty_wrapper_closer:
+        probe_memo = _AnchorScanMemo()
+        probe_memo.quote_closer = memo.quote_closer
+        probe_memo.anchor_probe_stop = True
         frame, val_start, empty_wrapper_closer, reclassified_wrapper = (
             _reclassify_glued_empty_wrapper_frame(
-                text, val_start, candidate.start, frame, inner_query_field, anchors, memo
+                text,
+                val_start,
+                candidate.start,
+                frame,
+                inner_query_field,
+                _ANCHORS_NONE,
+                probe_memo,
             )
         )
     if empty_wrapper_closer:
@@ -9805,9 +9241,18 @@ def _auth_anchor_has_nonempty_span(
     )
     reclassified_wrapper: _QuoteFrame | None = None
     if empty_wrapper_closer:
+        probe_memo = _AnchorScanMemo()
+        probe_memo.quote_closer = memo.quote_closer
+        probe_memo.anchor_probe_stop = True
         frame, val_start, empty_wrapper_closer, reclassified_wrapper = (
             _reclassify_glued_empty_wrapper_frame(
-                text, val_start, candidate.start, frame, inner_query_field, anchors, memo
+                text,
+                val_start,
+                candidate.start,
+                frame,
+                inner_query_field,
+                _ANCHORS_NONE,
+                probe_memo,
             )
         )
     if empty_wrapper_closer:

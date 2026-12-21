@@ -54,7 +54,7 @@ are disclosed in `docs/api.md` rather than guessed at: ordinary prose after an
 explicit header separator and a `, ` separator masks as credential material, a
 nonempty generic `name=value` element after comma-OWS is preserved as a
 trailing field, whitespace that is not RFC 9110 OWS ends the list, and a
-quoted or closer-bearing element anywhere in the list (at the start or in the
+quoted or matched closer-bearing element anywhere in the list (at the start or in the
 middle) ends masking and leaves later bare elements readable.
 `auth_headers_strict` has its own comma rules (its single-credential boundary
 and its breaking unknown-scheme changes are disclosed below), and
@@ -140,9 +140,10 @@ glues credential content masks through the bare grammar, closer-led
 empty-quote tails fail closed (`Authorization: ) "" status=200` becomes
 `Authorization: ***`), and `Authorization: Bearer "" db prose`, a clean empty
 wrapper frame, and a matched frame (`(Authorization: ) "" status=200`) stay
-unchanged. The new work is linear in the input with a line-scoped lazy
-persistent-snapshot container index bounded by the furthest queried offset on
-the active line. The `;&<k>=<v>` shape
+unchanged. Punctuation, container-bracket, and empty-quote handling is linear
+in the input, with container-frame work on an active line bounded by the
+furthest queried offset on that line; cold multi-anchor handoff chains remain
+O(N log N). The `;&<k>=<v>` shape
 (`Authorization: ;&mac=TOPSECRET123` becomes
 `Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
 (`Authorization: Bearer Token &mac=TOPSECRET123` becomes

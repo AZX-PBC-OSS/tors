@@ -224,11 +224,10 @@ glues credential content masks through the bare grammar
 `curl -H "Authorization: ***"`), and closer-led empty-quote tails fail closed
 (`Authorization: ) "" status=200` returns `Authorization: ***`) while
 `Authorization: Bearer "" db prose`, a clean empty wrapper frame, and a
-matched frame (`(Authorization: ) "" status=200`) stay unchanged. The new
-work is linear in the input with a line-scoped lazy persistent-snapshot container
-index bounded by the furthest queried offset on the active line; cold
-multi-anchor chains retain the O(N log N)
-bound.
+matched frame (`(Authorization: ) "" status=200`) stay unchanged. Punctuation,
+container-bracket, and empty-quote handling is linear in the input, with
+container-frame work on an active line bounded by the furthest queried offset
+on that line; cold multi-anchor handoff chains remain O(N log N).
 The `;&<k>=<v>` shape (`Authorization: ;&mac=TOPSECRET123` returns
 `Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
 (`Authorization: Bearer Token &mac=TOPSECRET123` returns
@@ -446,7 +445,7 @@ scrubLogText("Bearer access_token: secret123", ["bare_bearer"]);
 > A nonempty generic `name=value` element after comma-OWS counts as a trailing
 > field and is preserved (`x-api-key: k1, k2=pad` becomes
 > `x-api-key: ***, k2=pad`), whitespace that is not RFC 9110 OWS (a
-> non-breaking space, for example) ends the list, and a quoted or
+> non-breaking space, for example) ends the list, and a quoted or matched
 > closer-bearing element anywhere in the list (at the start or in the middle)
 > ends masking and leaves later bare elements readable (`x-api-key: "k1", k2`
 > becomes `x-api-key: "***", k2`, `x-api-key: k1, "k2"` becomes
