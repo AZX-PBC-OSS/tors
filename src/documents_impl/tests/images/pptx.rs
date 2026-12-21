@@ -1,0 +1,950 @@
+//! PPTX PresentationML package extraction: presentation order, slide
+//! provenance, grouped-shape preorder traversal, and selected-part behaviour.
+
+use super::fixtures::*;
+use super::*;
+
+const PPTX_P_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+const PPTX_A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const PPTX_R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const PPTX_V_NS: &str = "urn:schemas-microsoft-com:vml";
+const PPTX_IMAGE_REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+const PPTX_SLIDE_REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+const PPTX_LAYOUT_REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout";
+const PPTX_MASTER_REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster";
+const PPTX_NOTES_REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide";
+const PPTX_VIDEO_REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video";
+
+const PPTX_CONTENT_TYPES: &[u8] = b"<?xml version=\"1.0\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Default Extension=\"png\" ContentType=\"image/png\"/>\
+<Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>\
+</Types>";
+
+const PPTX_ROOT_RELS: &[u8] = b"<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/>\
+</Relationships>";
+
+fn presentation_xml(slide_rids: &[&str]) -> String {
+    let ids: String = slide_rids
+        .iter()
+        .enumerate()
+        .map(|(index, rid)| format!("<p:sldId id=\"{}\" r:id=\"{rid}\"/>", 256 + index))
+        .collect();
+    format!(
+        "<?xml version=\"1.0\"?><p:presentation xmlns:p=\"{PPTX_P_NS}\" xmlns:r=\"{PPTX_R_NS}\"><p:sldIdLst>{ids}</p:sldIdLst></p:presentation>"
+    )
+}
+
+fn slide_xml(name: Option<&str>, shapes: &str) -> String {
+    let name_attr = match name {
+        Some(name) => format!(" name=\"{name}\""),
+        None => String::new(),
+    };
+    format!(
+        "<?xml version=\"1.0\"?><p:sld xmlns:p=\"{PPTX_P_NS}\" xmlns:a=\"{PPTX_A_NS}\" xmlns:r=\"{PPTX_R_NS}\" xmlns:v=\"{PPTX_V_NS}\"><p:cSld{name_attr}><p:spTree>{shapes}</p:spTree></p:cSld></p:sld>"
+    )
+}
+
+fn title_shape(placeholder: &str, text: &str) -> String {
+    format!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"{placeholder}\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"
+    )
+}
+
+fn picture_xml(rid: &str, descr_attr: &str) -> String {
+    format!(
+        "<p:pic><p:nvPicPr><p:cNvPr id=\"4\" name=\"Picture\"{descr_attr}/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"{rid}\"/></p:blipFill><p:spPr/></p:pic>"
+    )
+}
+
+fn group_xml(children: &str) -> String {
+    format!(
+        "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"7\" name=\"Group\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{children}</p:grpSp>"
+    )
+}
+
+fn standard_pptx_entries(presentation: &str) -> Vec<(String, u16, Vec<u8>)> {
+    vec![
+        (
+            "[Content_Types].xml".to_string(),
+            0,
+            PPTX_CONTENT_TYPES.to_vec(),
+        ),
+        ("_rels/.rels".to_string(), 0, PPTX_ROOT_RELS.to_vec()),
+        (
+            "ppt/presentation.xml".to_string(),
+            0,
+            presentation.as_bytes().to_vec(),
+        ),
+    ]
+}
+
+type SlideRels<'a> = (&'a str, &'a [(&'a str, &'a str, &'a str)]);
+
+fn pptx_package(
+    presentation: &str,
+    presentation_rels: &[(&str, &str, &str)],
+    slides: &[(&str, &str)],
+    slide_rels: &[SlideRels<'_>],
+    media: &[(&str, u16, &[u8])],
+) -> Vec<u8> {
+    let mut entries = standard_pptx_entries(presentation);
+    entries.push((
+        "ppt/_rels/presentation.xml.rels".to_string(),
+        0,
+        rels_xml(presentation_rels).into_bytes(),
+    ));
+    for (name, xml) in slides {
+        entries.push(((*name).to_string(), 0, xml.as_bytes().to_vec()));
+    }
+    for (name, rels) in slide_rels {
+        entries.push(((*name).to_string(), 0, rels_xml(rels).into_bytes()));
+    }
+    for (name, method, body) in media {
+        entries.push(((*name).to_string(), *method, body.to_vec()));
+    }
+    package_owned(&entries)
+}
+
+fn single_slide_deck(
+    slide_name: Option<&str>,
+    shapes: &str,
+) -> (String, Vec<(String, u16, Vec<u8>)>) {
+    let presentation = presentation_xml(&["rIdSlide1"]);
+    let slide = slide_xml(slide_name, shapes);
+    (
+        presentation,
+        vec![("ppt/slides/slide1.xml".to_string(), 0, slide.into_bytes())],
+    )
+}
+
+#[test]
+fn pptx_follows_slide_id_list_order_and_extracts_provenance() {
+    let img_a = png(10, 20);
+    let img_b = png(30, 40);
+    let img_vml = png(80, 90);
+    let img_layout = png(50, 50);
+    let img_master = png(60, 60);
+    let img_notes = png(70, 70);
+    let presentation = presentation_xml(&["rIdSlide2", "rIdSlide1"]);
+    let slide2_shapes = format!(
+        "{}{}{}",
+        picture_xml("rIdPicA", " descr=\"Slide two alt\""),
+        "<v:shape><v:imagedata r:id=\"rIdVml\"/></v:shape>",
+        title_shape("ctrTitle", "Declared Title")
+    );
+    let slide2 = slide_xml(Some("Named Deck"), &slide2_shapes);
+    let slide1_shapes = format!(
+        "{}{}",
+        picture_xml("rIdPicB", " descr=\"Slide one alt\""),
+        picture_xml("rIdLogo", "")
+    );
+    let slide1 = slide_xml(Some(""), &slide1_shapes);
+    let layout = slide_xml(
+        Some("Layout"),
+        &format!(
+            "{}{}",
+            title_shape("title", "Layout title"),
+            picture_xml("rIdLayoutPic", " descr=\"Layout pic\"")
+        ),
+    );
+    let master = slide_xml(
+        Some("Master"),
+        &format!(
+            "{}{}",
+            title_shape("title", "Master title"),
+            picture_xml("rIdMasterPic", "")
+        ),
+    );
+    let notes = slide_xml(
+        Some("Notes"),
+        &picture_xml("rIdNotesPic", " descr=\"Notes pic\""),
+    );
+    let mut entries = standard_pptx_entries(&presentation);
+    entries.push((
+        "ppt/_rels/presentation.xml.rels".into(),
+        0,
+        rels_xml(&[
+            ("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml"),
+            ("rIdSlide2", PPTX_SLIDE_REL, "slides/slide2.xml"),
+            (
+                "rIdMaster",
+                PPTX_MASTER_REL,
+                "slideMasters/slideMaster1.xml",
+            ),
+        ])
+        .into_bytes(),
+    ));
+    entries.push(("ppt/slides/slide1.xml".into(), 0, slide1.into_bytes()));
+    entries.push(("ppt/slides/slide2.xml".into(), 0, slide2.into_bytes()));
+    entries.push((
+        "ppt/slides/_rels/slide1.xml.rels".into(),
+        0,
+        rels_xml(&[
+            ("rIdPicB", PPTX_IMAGE_REL, "../media/image-b.png"),
+            ("rIdLogo", PPTX_IMAGE_REL, "../media/image-a.png"),
+            (
+                "rIdLayout",
+                PPTX_LAYOUT_REL,
+                "../slideLayouts/slideLayout1.xml",
+            ),
+            ("rIdNotes", PPTX_NOTES_REL, "../notesSlides/notesSlide1.xml"),
+        ])
+        .into_bytes(),
+    ));
+    entries.push((
+        "ppt/slides/_rels/slide2.xml.rels".into(),
+        0,
+        rels_xml(&[
+            ("rIdPicA", PPTX_IMAGE_REL, "../media/image-a.png"),
+            ("rIdVml", PPTX_IMAGE_REL, "../media/image-vml.png"),
+            (
+                "rIdLayout",
+                PPTX_LAYOUT_REL,
+                "../slideLayouts/slideLayout1.xml",
+            ),
+        ])
+        .into_bytes(),
+    ));
+    entries.push((
+        "ppt/slideLayouts/slideLayout1.xml".into(),
+        0,
+        layout.into_bytes(),
+    ));
+    entries.push((
+        "ppt/slideLayouts/_rels/slideLayout1.xml.rels".into(),
+        0,
+        rels_xml(&[("rIdLayoutPic", PPTX_IMAGE_REL, "../media/layout.png")]).into_bytes(),
+    ));
+    entries.push((
+        "ppt/slideMasters/slideMaster1.xml".into(),
+        0,
+        master.into_bytes(),
+    ));
+    entries.push((
+        "ppt/slideMasters/_rels/slideMaster1.xml.rels".into(),
+        0,
+        rels_xml(&[("rIdMasterPic", PPTX_IMAGE_REL, "../media/master.png")]).into_bytes(),
+    ));
+    entries.push((
+        "ppt/notesSlides/notesSlide1.xml".into(),
+        0,
+        notes.into_bytes(),
+    ));
+    entries.push((
+        "ppt/notesSlides/_rels/notesSlide1.xml.rels".into(),
+        0,
+        rels_xml(&[("rIdNotesPic", PPTX_IMAGE_REL, "../media/notes.png")]).into_bytes(),
+    ));
+    entries.push(("ppt/media/image-a.png".into(), 8, img_a.clone()));
+    entries.push(("ppt/media/image-b.png".into(), 0, img_b.clone()));
+    entries.push(("ppt/media/image-vml.png".into(), 0, img_vml.clone()));
+    entries.push(("ppt/media/layout.png".into(), 0, img_layout));
+    entries.push(("ppt/media/master.png".into(), 0, img_master));
+    entries.push(("ppt/media/notes.png".into(), 0, img_notes));
+    entries.push(("ppt/media/orphan.png".into(), 0, png(99, 99)));
+    entries.push(("docProps/thumbnail.png".into(), 0, png(98, 98)));
+    let deck = package_owned(&entries);
+    let options = DocumentImagesOptions::default();
+    let result = document_images(&deck, Some("deck.pptx"), None, &options).unwrap();
+    assert_eq!(result.format, "pptx");
+    assert_eq!(result.images.len(), 4);
+    assert!(!result.entries_truncated);
+    assert!(!result.bytes_truncated);
+    assert!(
+        result.unreadable_parts.is_empty(),
+        "{:?}",
+        result.unreadable_parts
+    );
+    let locations: Vec<Option<&str>> = result
+        .images
+        .iter()
+        .map(|image| image.location.as_deref())
+        .collect();
+    assert_eq!(
+        locations,
+        vec![
+            Some("ppt/slides/slide2.xml#rIdPicA"),
+            Some("ppt/slides/slide2.xml#rIdVml"),
+            Some("ppt/slides/slide1.xml#rIdPicB"),
+            Some("ppt/slides/slide1.xml#rIdLogo"),
+        ]
+    );
+    let sections: Vec<usize> = result.images.iter().map(|image| image.section).collect();
+    assert_eq!(sections, vec![0, 0, 1, 1]);
+    let labels: Vec<Option<&str>> = result
+        .images
+        .iter()
+        .map(|image| image.section_label.as_deref())
+        .collect();
+    assert_eq!(
+        labels,
+        vec![Some("Named Deck"), Some("Named Deck"), None, None]
+    );
+    let headings: Vec<Option<&str>> = result
+        .images
+        .iter()
+        .map(|image| image.heading.as_deref())
+        .collect();
+    assert_eq!(
+        headings,
+        vec![Some("Declared Title"), Some("Declared Title"), None, None]
+    );
+    let alts: Vec<Option<&str>> = result
+        .images
+        .iter()
+        .map(|image| image.alt_text.as_deref())
+        .collect();
+    assert_eq!(
+        alts,
+        vec![Some("Slide two alt"), None, Some("Slide one alt"), None]
+    );
+    let paths: Vec<Option<&str>> = result
+        .images
+        .iter()
+        .map(|image| image.source_path.as_deref())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            Some("ppt/media/image-a.png"),
+            Some("ppt/media/image-vml.png"),
+            Some("ppt/media/image-b.png"),
+            Some("ppt/media/image-a.png"),
+        ]
+    );
+    for image in &result.images {
+        assert_eq!(image.caption, None);
+        assert_eq!(image.media_type, "image/png");
+        assert_eq!(image.format, Some("png"));
+    }
+    assert!(Arc::ptr_eq(
+        result.images[0].data.as_ref().unwrap(),
+        result.images[3].data.as_ref().unwrap()
+    ));
+    assert_eq!(result.images[0].sha256, result.images[3].sha256);
+    assert_eq!(
+        (result.images[0].width_px, result.images[0].height_px),
+        (Some(10), Some(20))
+    );
+    assert_eq!(
+        (result.images[2].width_px, result.images[2].height_px),
+        (Some(30), Some(40))
+    );
+    assert!(
+        result
+            .images
+            .iter()
+            .all(|image| image
+                .source_path
+                .as_deref()
+                .is_none_or(|path| !path.contains("layout")
+                    && !path.contains("master")
+                    && !path.contains("notes")
+                    && !path.contains("orphan")
+                    && !path.contains("thumbnail")))
+    );
+
+    let mut reader = std::io::Cursor::new(&deck);
+    let reader_result = document_images_reader(
+        &mut reader,
+        deck.len() as u64,
+        Some("deck.pptx"),
+        None,
+        &options,
+    )
+    .unwrap();
+    assert_eq!(reader_result, result);
+
+    let meta = document_images(
+        &deck,
+        Some("deck.pptx"),
+        None,
+        &DocumentImagesOptions::default().with_include_bytes(false),
+    )
+    .unwrap();
+    assert_include_bytes_parity(&result, &meta);
+}
+
+#[test]
+fn pptx_walks_grouped_pictures_in_preorder() {
+    let pic_a = png(1, 1);
+    let pic_b = png(2, 2);
+    let pic_c = png(3, 3);
+    let pic_d = png(4, 4);
+    let pic_e = png(5, 5);
+    let grouped = group_xml(&format!(
+        "{}{}{}",
+        picture_xml("rIdB", " descr=\"Group one\""),
+        group_xml(&picture_xml("rIdC", " descr=\"Nested two\"")),
+        picture_xml("rIdD", " descr=\"Group three\"")
+    ));
+    let shapes = format!(
+        "{}{}{}{}{}",
+        title_shape("title", "Deck Title"),
+        picture_xml("rIdA", " descr=\"Top\""),
+        grouped,
+        picture_xml("rIdE", " descr=\"After group\""),
+        ""
+    );
+    let (presentation, slides) = single_slide_deck(Some("Groups"), &shapes);
+    let mut entries = standard_pptx_entries(&presentation);
+    entries.push((
+        "ppt/_rels/presentation.xml.rels".into(),
+        0,
+        rels_xml(&[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")]).into_bytes(),
+    ));
+    entries.extend(slides);
+    entries.push((
+        "ppt/slides/_rels/slide1.xml.rels".into(),
+        0,
+        rels_xml(&[
+            ("rIdA", PPTX_IMAGE_REL, "../media/a.png"),
+            ("rIdB", PPTX_IMAGE_REL, "../media/b.png"),
+            ("rIdC", PPTX_IMAGE_REL, "../media/c.png"),
+            ("rIdD", PPTX_IMAGE_REL, "../media/d.png"),
+            ("rIdE", PPTX_IMAGE_REL, "../media/e.png"),
+        ])
+        .into_bytes(),
+    ));
+    for (name, body) in [
+        ("ppt/media/a.png", &pic_a),
+        ("ppt/media/b.png", &pic_b),
+        ("ppt/media/c.png", &pic_c),
+        ("ppt/media/d.png", &pic_d),
+        ("ppt/media/e.png", &pic_e),
+    ] {
+        entries.push((name.into(), 0, body.clone()));
+    }
+    let deck = package_owned(&entries);
+    let result = document_images(
+        &deck,
+        Some("groups.pptx"),
+        None,
+        &DocumentImagesOptions::default(),
+    )
+    .unwrap();
+    let locations: Vec<Option<&str>> = result
+        .images
+        .iter()
+        .map(|image| image.location.as_deref())
+        .collect();
+    assert_eq!(
+        locations,
+        vec![
+            Some("ppt/slides/slide1.xml#rIdA"),
+            Some("ppt/slides/slide1.xml#rIdB"),
+            Some("ppt/slides/slide1.xml#rIdC"),
+            Some("ppt/slides/slide1.xml#rIdD"),
+            Some("ppt/slides/slide1.xml#rIdE"),
+        ]
+    );
+    let alts: Vec<Option<&str>> = result
+        .images
+        .iter()
+        .map(|image| image.alt_text.as_deref())
+        .collect();
+    assert_eq!(
+        alts,
+        vec![
+            Some("Top"),
+            Some("Group one"),
+            Some("Nested two"),
+            Some("Group three"),
+            Some("After group"),
+        ]
+    );
+    assert!(result.images.iter().all(|image| image.section == 0
+        && image.section_label.as_deref() == Some("Groups")
+        && image.heading.as_deref() == Some("Deck Title")));
+}
+
+#[test]
+fn pptx_ignores_unreferenced_large_video_and_skips_video_relationships() {
+    let img = png(2, 2);
+    let presentation = presentation_xml(&["rIdSlide1"]);
+    let slide = slide_xml(
+        Some("Deck"),
+        &format!(
+            "{}{}",
+            picture_xml("rIdPic", " descr=\"Usable\""),
+            picture_xml("rIdVideo", "")
+        ),
+    );
+    let mut entries = standard_pptx_entries(&presentation);
+    entries.push((
+        "ppt/_rels/presentation.xml.rels".into(),
+        0,
+        rels_xml(&[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")]).into_bytes(),
+    ));
+    entries.push(("ppt/slides/slide1.xml".into(), 0, slide.into_bytes()));
+    entries.push((
+        "ppt/slides/_rels/slide1.xml.rels".into(),
+        0,
+        rels_xml(&[
+            ("rIdPic", PPTX_IMAGE_REL, "../media/ok.png"),
+            ("rIdVideo", PPTX_VIDEO_REL, "../media/clip.mp4"),
+        ])
+        .into_bytes(),
+    ));
+    entries.push(("ppt/media/ok.png".into(), 0, img));
+    let entry_bodies: Vec<Entry<'_>> = entries
+        .iter()
+        .map(|(name, method, body)| Entry::honest(name, body.as_slice(), *method))
+        .collect();
+    let mut all_entries = entry_bodies;
+    all_entries.push(Entry {
+        declare: Some(150 * 1024 * 1024),
+        local_name: Some("ppt/media/other-huge.mp4"),
+        ..Entry::honest("ppt/media/huge.mp4", b"tiny", 8)
+    });
+    all_entries.push(Entry {
+        method: 99,
+        declare: Some(150 * 1024 * 1024),
+        ..Entry::honest("ppt/media/clip.mp4", b"corrupt video member", 0)
+    });
+    let deck = assemble(&all_entries);
+    for (label, result) in [
+        (
+            "bytes",
+            document_images(
+                &deck,
+                Some("video.pptx"),
+                None,
+                &DocumentImagesOptions::default(),
+            ),
+        ),
+        (
+            "reader",
+            document_images_reader(
+                &mut std::io::Cursor::new(&deck),
+                deck.len() as u64,
+                Some("video.pptx"),
+                None,
+                &DocumentImagesOptions::default(),
+            ),
+        ),
+    ] {
+        let result = result.unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(result.format, "pptx");
+        assert_eq!(result.images.len(), 1, "{label}");
+        assert_eq!(
+            result.images[0].location.as_deref(),
+            Some("ppt/slides/slide1.xml#rIdPic")
+        );
+        assert_eq!(result.images[0].alt_text.as_deref(), Some("Usable"));
+    }
+}
+
+#[test]
+fn pptx_accepts_all_presentation_family_spellings() {
+    let img = png(2, 2);
+    let presentation = presentation_xml(&["rIdSlide1"]);
+    let slide = slide_xml(Some("Deck"), &picture_xml("rIdPic", ""));
+    let deck = pptx_package(
+        &presentation,
+        &[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")],
+        &[("ppt/slides/slide1.xml", &slide)],
+        &[(
+            "ppt/slides/_rels/slide1.xml.rels",
+            &[("rIdPic", PPTX_IMAGE_REL, "../media/ok.png")],
+        )],
+        &[("ppt/media/ok.png", 0, &img)],
+    );
+    let options = DocumentImagesOptions::default();
+    for spelling in ["pptx", "pptm", "ppsx", "ppsm", "potx", "potm"] {
+        let result = document_images(&deck, None, Some(spelling), &options)
+            .unwrap_or_else(|err| panic!("format={spelling}: {err}"));
+        assert_eq!(result.format, "pptx");
+        assert_eq!(result.images.len(), 1);
+        let hinted = document_images(&deck, Some(&format!("deck.{spelling}")), None, &options)
+            .unwrap_or_else(|err| panic!("name_hint={spelling}: {err}"));
+        assert_eq!(hinted, result);
+    }
+}
+
+#[test]
+fn pptx_alternate_content_emits_one_rendering_per_picture() {
+    let alternate = |choice: &str, fallback: &str| {
+        format!(
+            "<mc:AlternateContent \
+             xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">\
+             <mc:Choice Requires=\"a\">{choice}</mc:Choice>\
+             <mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"
+        )
+    };
+    let slide = slide_xml(
+        Some("Alternates"),
+        &format!(
+            "{}{}",
+            alternate(
+                &picture_xml("rIdModern", ""),
+                &picture_xml("rIdModernFallback", "")
+            ),
+            alternate(
+                "<future:rendering xmlns:future=\"urn:future\"/>",
+                &picture_xml("rIdLegacy", "")
+            )
+        ),
+    );
+    let image = png(2, 2);
+    let deck = pptx_package(
+        &presentation_xml(&["rIdSlide1"]),
+        &[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")],
+        &[("ppt/slides/slide1.xml", &slide)],
+        &[(
+            "ppt/slides/_rels/slide1.xml.rels",
+            &[
+                ("rIdModern", PPTX_IMAGE_REL, "../media/shared.png"),
+                ("rIdModernFallback", PPTX_IMAGE_REL, "../media/shared.png"),
+                ("rIdLegacy", PPTX_IMAGE_REL, "../media/shared.png"),
+            ],
+        )],
+        &[("ppt/media/shared.png", 0, &image)],
+    );
+    let options = DocumentImagesOptions::default();
+
+    for (label, result) in [
+        (
+            "bytes",
+            document_images(&deck, Some("alternate.pptx"), None, &options),
+        ),
+        (
+            "reader",
+            document_images_reader(
+                &mut std::io::Cursor::new(&deck),
+                deck.len() as u64,
+                Some("alternate.pptx"),
+                None,
+                &options,
+            ),
+        ),
+    ] {
+        let result = result.unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(
+            result
+                .images
+                .iter()
+                .map(|image| image.location.as_deref())
+                .collect::<Vec<_>>(),
+            vec![
+                Some("ppt/slides/slide1.xml#rIdModern"),
+                Some("ppt/slides/slide1.xml#rIdLegacy")
+            ],
+            "{label}: each AlternateContent block is one visual placement"
+        );
+    }
+}
+
+#[test]
+fn pptx_title_preserves_run_whitespace() {
+    let title = title_shape(
+        "title",
+        "Quarterly&#9;</a:t></a:r><a:r><a:t>Report</a:t></a:r><a:br/><a:r><a:t>2026",
+    );
+    let slide = slide_xml(
+        Some("Whitespace"),
+        &format!("{title}{}", picture_xml("rIdPic", "")),
+    );
+    let img = png(2, 2);
+    let deck = pptx_package(
+        &presentation_xml(&["rIdSlide1"]),
+        &[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")],
+        &[("ppt/slides/slide1.xml", &slide)],
+        &[(
+            "ppt/slides/_rels/slide1.xml.rels",
+            &[("rIdPic", PPTX_IMAGE_REL, "../media/pic.png")],
+        )],
+        &[("ppt/media/pic.png", 0, &img)],
+    );
+    let options = DocumentImagesOptions::default();
+    for (label, result) in [
+        (
+            "bytes",
+            document_images(&deck, Some("whitespace.pptx"), None, &options),
+        ),
+        (
+            "reader",
+            document_images_reader(
+                &mut std::io::Cursor::new(&deck),
+                deck.len() as u64,
+                Some("whitespace.pptx"),
+                None,
+                &options,
+            ),
+        ),
+    ] {
+        let result = result.unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(result.images.len(), 1, "{label}");
+        assert_eq!(
+            result.images[0].heading.as_deref(),
+            Some("Quarterly Report 2026"),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn pptx_empty_deck_returns_no_images() {
+    let deck = pptx_package(&presentation_xml(&[]), &[], &[], &[], &[]);
+    let options = DocumentImagesOptions::default();
+    for (label, result) in [
+        (
+            "bytes",
+            document_images(&deck, Some("empty.pptx"), None, &options),
+        ),
+        (
+            "reader",
+            document_images_reader(
+                &mut std::io::Cursor::new(&deck),
+                deck.len() as u64,
+                Some("empty.pptx"),
+                None,
+                &options,
+            ),
+        ),
+    ] {
+        let result = result.unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(result.format, "pptx");
+        assert!(result.images.is_empty(), "{label}");
+        assert!(!result.entries_truncated, "{label}");
+        assert!(!result.bytes_truncated, "{label}");
+        assert!(!result.text_truncated, "{label}");
+        assert_eq!(result.skipped_oversized, 0, "{label}");
+        assert!(result.unreadable_parts.is_empty(), "{label}");
+    }
+}
+
+#[test]
+fn pptx_reads_strict_namespaces_and_relationship_types() {
+    const STRICT_P: &str = "http://purl.oclc.org/ooxml/presentationml/main";
+    const STRICT_A: &str = "http://purl.oclc.org/ooxml/drawingml/main";
+    const STRICT_R: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+    let strict = |xml: &str| {
+        xml.replace(PPTX_P_NS, STRICT_P)
+            .replace(PPTX_A_NS, STRICT_A)
+            .replace(PPTX_R_NS, STRICT_R)
+    };
+    let presentation = strict(&presentation_xml(&["rIdSlide1"]));
+    let slide = strict(&slide_xml(
+        Some("Strict deck"),
+        &format!(
+            "{}{}",
+            title_shape("title", "Strict title"),
+            picture_xml("rIdPic", " descr=\"Strict alt\"")
+        ),
+    ));
+    let img = png(7, 8);
+    let mut entries = standard_pptx_entries(&presentation);
+    entries.retain(|(name, _, _)| name != "_rels/.rels");
+    entries.push((
+        "_rels/.rels".into(),
+        0,
+        strict(std::str::from_utf8(PPTX_ROOT_RELS).unwrap()).into_bytes(),
+    ));
+    entries.push((
+        "ppt/_rels/presentation.xml.rels".into(),
+        0,
+        rels_xml(&[(
+            "rIdSlide1",
+            &format!("{STRICT_R}/slide"),
+            "slides/slide1.xml",
+        )])
+        .into_bytes(),
+    ));
+    entries.push(("ppt/slides/slide1.xml".into(), 0, slide.into_bytes()));
+    entries.push((
+        "ppt/slides/_rels/slide1.xml.rels".into(),
+        0,
+        rels_xml(&[(
+            "rIdPic",
+            &format!("{STRICT_R}/image"),
+            "../media/strict.png",
+        )])
+        .into_bytes(),
+    ));
+    entries.push(("ppt/media/strict.png".into(), 0, img));
+    let deck = package_owned(&entries);
+    let result = document_images(
+        &deck,
+        Some("strict.pptx"),
+        None,
+        &DocumentImagesOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(result.images.len(), 1);
+    let image = &result.images[0];
+    assert_eq!(image.section_label.as_deref(), Some("Strict deck"));
+    assert_eq!(image.heading.as_deref(), Some("Strict title"));
+    assert_eq!(image.alt_text.as_deref(), Some("Strict alt"));
+    assert_eq!(image.source_path.as_deref(), Some("ppt/media/strict.png"));
+}
+
+#[test]
+fn pptx_placement_cap_stops_before_later_slide_parts() {
+    let presentation = presentation_xml(&["rIdSlide1", "rIdSlide2"]);
+    let first_slide = slide_xml(
+        Some("First"),
+        &format!("{}{}", picture_xml("rIdA", ""), picture_xml("rIdB", "")),
+    );
+    let img = png(2, 2);
+    let deck = pptx_package(
+        &presentation,
+        &[
+            ("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml"),
+            ("rIdSlide2", PPTX_SLIDE_REL, "slides/slide2.xml"),
+        ],
+        &[
+            ("ppt/slides/slide1.xml", &first_slide),
+            ("ppt/slides/slide2.xml", "<notSld/>"),
+        ],
+        &[(
+            "ppt/slides/_rels/slide1.xml.rels",
+            &[
+                ("rIdA", PPTX_IMAGE_REL, "../media/a.png"),
+                ("rIdB", PPTX_IMAGE_REL, "../media/b.png"),
+            ],
+        )],
+        &[("ppt/media/a.png", 0, &img), ("ppt/media/b.png", 0, &img)],
+    );
+    let options = DocumentImagesOptions::default().with_max_images(1);
+    for (label, result) in [
+        (
+            "bytes",
+            document_images(&deck, Some("cap.pptx"), None, &options),
+        ),
+        (
+            "reader",
+            document_images_reader(
+                &mut std::io::Cursor::new(&deck),
+                deck.len() as u64,
+                Some("cap.pptx"),
+                None,
+                &options,
+            ),
+        ),
+    ] {
+        let result = result.unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(result.images.len(), 1, "{label}");
+        assert_eq!(
+            result.images[0].location.as_deref(),
+            Some("ppt/slides/slide1.xml#rIdA"),
+            "{label}"
+        );
+        assert!(result.entries_truncated, "{label}");
+        assert!(!result.bytes_truncated, "{label}");
+    }
+}
+
+#[test]
+fn pptx_caps_slide_metadata_and_marks_text_truncated() {
+    let name = "n".repeat(DEFAULT_STRUCTURE_FIELD_CHARS + 1);
+    let title = "t".repeat(DEFAULT_STRUCTURE_FIELD_CHARS + 1);
+    let alt = "a".repeat(DEFAULT_STRUCTURE_FIELD_CHARS + 1);
+    let slide = slide_xml(
+        Some(&name),
+        &format!(
+            "{}{}",
+            title_shape("title", &title),
+            picture_xml("rIdPic", &format!(" descr=\"{alt}\""))
+        ),
+    );
+    let img = png(2, 2);
+    let deck = pptx_package(
+        &presentation_xml(&["rIdSlide1"]),
+        &[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")],
+        &[("ppt/slides/slide1.xml", &slide)],
+        &[(
+            "ppt/slides/_rels/slide1.xml.rels",
+            &[("rIdPic", PPTX_IMAGE_REL, "../media/pic.png")],
+        )],
+        &[("ppt/media/pic.png", 0, &img)],
+    );
+    let result = document_images(
+        &deck,
+        Some("metadata.pptx"),
+        None,
+        &DocumentImagesOptions::default(),
+    )
+    .unwrap();
+    assert!(result.text_truncated);
+    let image = &result.images[0];
+    assert_eq!(
+        image.section_label.as_deref(),
+        Some(name[..name.len() - 1].as_ref())
+    );
+    assert_eq!(
+        image.heading.as_deref(),
+        Some(title[..title.len() - 1].as_ref())
+    );
+    assert_eq!(
+        image.alt_text.as_deref(),
+        Some(alt[..alt.len() - 1].as_ref())
+    );
+}
+
+#[test]
+fn pptx_requires_presentation_and_slide_roots_and_resolvable_slides() {
+    let options = DocumentImagesOptions::default();
+    let mut bad_presentation = standard_pptx_entries("<notPresentation/>");
+    bad_presentation.push((
+        "ppt/_rels/presentation.xml.rels".into(),
+        0,
+        rels_xml(&[]).into_bytes(),
+    ));
+    let bad_deck = package_owned(&bad_presentation);
+    let err = document_images(&bad_deck, Some("bad.pptx"), None, &options).unwrap_err();
+    assert!(matches!(err, DocumentError::Convert(_)));
+    assert!(err.to_string().contains("presentation root"), "{err}");
+
+    let presentation = presentation_xml(&["rIdMissing"]);
+    let mut missing_slide = standard_pptx_entries(&presentation);
+    missing_slide.push((
+        "ppt/_rels/presentation.xml.rels".into(),
+        0,
+        rels_xml(&[]).into_bytes(),
+    ));
+    let deck = package_owned(&missing_slide);
+    let err = document_images(&deck, Some("missing.pptx"), None, &options).unwrap_err();
+    assert!(matches!(err, DocumentError::Convert(_)));
+    assert!(err.to_string().contains("not declared"), "{err}");
+
+    let mut missing_target = standard_pptx_entries(&presentation);
+    missing_target.push((
+        "ppt/_rels/presentation.xml.rels".into(),
+        0,
+        rels_xml(&[("rIdMissing", PPTX_SLIDE_REL, "slides/slide1.xml")]).into_bytes(),
+    ));
+    let deck = package_owned(&missing_target);
+    let err = document_images(&deck, Some("missing.pptx"), None, &options).unwrap_err();
+    assert!(matches!(err, DocumentError::Convert(_)));
+    assert!(
+        err.to_string().contains("missing from the package"),
+        "{err}"
+    );
+
+    let presentation = presentation_xml(&["rIdSlide1"]);
+    let bad_slide = slide_xml(Some("Deck"), "");
+    let bad_slide = bad_slide.replacen("p:sld", "p:notSld", 2);
+    let mut wrong_slide_root = standard_pptx_entries(&presentation);
+    wrong_slide_root.push((
+        "ppt/_rels/presentation.xml.rels".into(),
+        0,
+        rels_xml(&[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")]).into_bytes(),
+    ));
+    wrong_slide_root.push(("ppt/slides/slide1.xml".into(), 0, bad_slide.into_bytes()));
+    let deck = package_owned(&wrong_slide_root);
+    let err = document_images(&deck, Some("root.pptx"), None, &options).unwrap_err();
+    assert!(matches!(err, DocumentError::Convert(_)));
+    assert!(err.to_string().contains("slide root"), "{err}");
+}

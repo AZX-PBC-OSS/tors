@@ -37,9 +37,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 
-use quick_xml::Reader;
 use quick_xml::XmlVersion;
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::BytesStart;
 
 use crate::msg_impl;
 use crate::zip_audit::{
@@ -49,6 +48,8 @@ use crate::zip_audit::{
 
 use super::DocumentError;
 use super::DocumentError::Convert;
+use super::xml::{CheckedXml, XmlEvent};
+use super::zip::{path_equals, path_starts_with, trim_leading_path_separators};
 
 /// The most one `[Content_Types].xml` or ODF `META-INF/manifest.xml` part may
 /// occupy. Even a large office package's content-type or manifest table stays
@@ -455,17 +456,6 @@ fn is_odf_macro_part_path(name: &[u8]) -> bool {
         || path_equals(trimmed, b"scripts")
 }
 
-fn trim_leading_path_separators(mut name: &[u8]) -> &[u8] {
-    while let Some((first, rest)) = name.split_first() {
-        if *first == b'/' || *first == b'\\' {
-            name = rest;
-        } else {
-            break;
-        }
-    }
-    name
-}
-
 /// Whether an ODF `manifest:media-type` names a StarBasic or script payload.
 /// `application/postscript` is excluded because it names an EPS image/print
 /// payload rather than executable document macros.
@@ -528,30 +518,6 @@ fn is_macro_part_path(name: &[u8]) -> bool {
     path_equals(name, b"word/vbadata.xml")
         || path_starts_with(name, b"xl/macrosheets/")
         || path_starts_with(name, b"xl/intlmacrosheets/")
-}
-
-/// Whether `name` is exactly `wanted`, comparing ASCII case-insensitively with
-/// `\` read as `/`. `wanted` is lowercased ASCII.
-fn path_equals(name: &[u8], wanted: &[u8]) -> bool {
-    name.len() == wanted.len() && path_segment_matches(name, wanted)
-}
-
-/// Whether `name` opens with `prefix`, under the same comparison.
-fn path_starts_with(name: &[u8], prefix: &[u8]) -> bool {
-    name.len() >= prefix.len() && path_segment_matches(&name[..prefix.len()], prefix)
-}
-
-/// Byte-wise comparison of two equal-length path prefixes: ASCII case folded,
-/// with `\` and `/` the same separator.
-fn path_segment_matches(name: &[u8], wanted: &[u8]) -> bool {
-    name.iter().zip(wanted).all(|(&byte, &wanted)| {
-        let folded = if byte == b'\\' {
-            b'/'
-        } else {
-            byte.to_ascii_lowercase()
-        };
-        folded == wanted
-    })
 }
 
 /// One bounded metadata part, or the refusal that says why it could not be
@@ -668,86 +634,26 @@ fn scan_elements(
     xml: &[u8],
     mut visit: impl FnMut(&str, &BytesStart<'_>) -> Result<bool, MacroError>,
 ) -> Result<bool, MacroError> {
-    let xml = xml.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(xml);
-    let mut reader = Reader::from_reader(xml);
-    reader.config_mut().enable_all_checks(true);
-    let mut open_elements = 0usize;
-    let mut root_seen = false;
+    let mut checked = CheckedXml::new(xml, None);
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(element)) => {
-                if open_elements == 0 {
-                    if root_seen {
-                        return Err(refused("its XML carries more than one document root"));
-                    }
-                    root_seen = true;
-                }
-                open_elements += 1;
-                if visit(element.name().local_name().as_ref(), &element)? {
+        match checked
+            .next_event()
+            .map_err(|err| refused(err.to_string()))?
+        {
+            Some(XmlEvent::Start(element)) => {
+                if visit(element.local(), &element.start)? {
                     return Ok(true);
                 }
             }
-            Ok(Event::Empty(element)) => {
-                if open_elements == 0 {
-                    if root_seen {
-                        return Err(refused("its XML carries more than one document root"));
-                    }
-                    root_seen = true;
-                }
-                if visit(element.name().local_name().as_ref(), &element)? {
+            Some(XmlEvent::Empty(element)) => {
+                if visit(element.local(), &element.start)? {
                     return Ok(true);
                 }
             }
-            Ok(Event::End(_)) => {
-                // quick-xml rejects an unmatched end before it reaches here.
-                open_elements -= 1;
-            }
-            Ok(Event::Text(text))
-                if open_elements == 0
-                    && !text
-                        .as_bytes()
-                        .iter()
-                        .all(|byte| matches!(*byte, b' ' | b'\t' | b'\r' | b'\n')) =>
-            {
-                return Err(refused("its XML carries text outside the document root"));
-            }
-            Ok(Event::CData(_)) if open_elements == 0 => {
-                return Err(refused("its XML carries CDATA outside the document root"));
-            }
-            Ok(Event::DocType(_)) => {
-                return Err(refused("it declares a document type definition"));
-            }
-            Ok(Event::GeneralRef(reference)) => {
-                if open_elements == 0 {
-                    return Err(refused(
-                        "its XML carries an entity reference outside the document root",
-                    ));
-                }
-                if !resolves_without_a_dtd(reference.as_ref()) {
-                    return Err(refused(
-                        "it references an entity that only a DTD could resolve",
-                    ));
-                }
-            }
-            Ok(Event::Eof) if open_elements != 0 => {
-                return Err(refused("its XML ended with an unclosed element"));
-            }
-            Ok(Event::Eof) if !root_seen => {
-                return Err(refused("its XML has no document root"));
-            }
-            Ok(Event::Eof) => return Ok(false),
-            Ok(_) => {}
-            Err(err) => return Err(refused(format!("its XML did not parse: {err}"))),
+            Some(XmlEvent::End(_) | XmlEvent::Text(_)) => {}
+            None => return Ok(false),
         }
     }
-}
-
-/// Whether a general entity reference resolves without a DTD: a character
-/// reference or one of XML's five predefined entities.
-pub(super) fn resolves_without_a_dtd(reference: &str) -> bool {
-    // Let quick-xml validate the whole reference, including the numeric
-    // character's syntax and codepoint, rather than accepting every `#` prefix.
-    quick_xml::escape::unescape(&format!("&{reference};")).is_ok()
 }
 
 // --- OLE2 (CFB) -------------------------------------------------------------

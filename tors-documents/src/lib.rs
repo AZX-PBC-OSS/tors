@@ -62,6 +62,10 @@
 //!   reader, the html
 //!   node surface, the msg MAPI metadata surface, the vtt/srt transcript
 //!   surface; the refused rows answer the format-level table's own ValueError)
+//! - `document_images`: bounded, relationship-driven per-placement
+//!   embedded-image extraction from XML OOXML packages and inline HTML
+//!   `data:image/*` elements, returning a frozen `Arc`-backed
+//!   `DocumentImagesResult` of `DocumentImage` leaves
 //! - `detect_page_furniture`: the cross-page running-header and footer
 //!   detector over per-page strings you already hold, returning a frozen
 //!   `Arc`-backed `PageFurniture` report with per-page line lookup and exact
@@ -73,7 +77,8 @@
 //! conversion, and for `to_text` the markdown strip) runs under
 //! `py.detach` — the capability-probing surfaces split it into two, the
 //! pre-read probe and the authoritative read, never holding the GIL for
-//! either — and the exception mapping and return marshalling happen
+//! either (`document_images` keeps both in one detached pass), and the
+//! exception mapping and return marshalling happen
 //! after the GIL is reacquired. Nothing raises from inside the detached
 //! region. The residue classes are `pdf_extract`'s (documented on it) for
 //! string-returning calls (the O(output) string marshalling, plus
@@ -95,7 +100,10 @@ use pyo3::types::{
 use tors::documents_impl::{self, Backend, Converted, DocumentError};
 
 mod furniture;
+mod images;
 mod shared_views;
+
+pub use images::{DocumentImage, DocumentImagesResult, document_images};
 
 use furniture::{FurnitureLine, FurniturePattern, PageFurniture};
 use shared_views::{
@@ -3541,7 +3549,8 @@ impl PageTables {
 /// `pages=` are never inspected: retrying healthy pages with `pages=[i]`
 /// isolates them, whereas retrying an over-budget page alone refuses
 /// identically and skipping that page avoids its refusal); a DOCX's images
-/// are not served (`images: []` with `format` provenance); no-geometry
+/// are not served (`images: []` with `format` provenance; embedded-image
+/// placements for XML OOXML come from `document_images`); no-geometry
 /// formats return one `geometry=None` entry.
 ///
 /// The identity key `(page_index, paint_order)` pairs with `page_layout`'s
@@ -3863,8 +3872,8 @@ impl PageImagesData {
 
     /// The resolved format's vocabulary name (`to_markdown`'s spelling):
     /// the entry's provenance marker — on an office row it is what marks
-    /// `images: []` as "not served here" (a DOCX's images are real)
-    /// rather than "no images".
+    /// `images: []` as "not served here" (embedded-image placements for XML
+    /// OOXML come from `document_images`) rather than "no images".
     #[getter]
     fn format(&self) -> &str {
         &self.inner.format
@@ -5110,7 +5119,7 @@ const REPR_PREVIEW_ENTRIES: usize = 3;
 /// The payload lists' repr: the entries as their own classes' Python
 /// shapes, capped so a repr of a capped payload stays usable (the
 /// truncation marker is part of the shape).
-fn structure_list_repr<T>(entries: &[T], repr: impl Fn(&T) -> String) -> String {
+pub(crate) fn structure_list_repr<T>(entries: &[T], repr: impl Fn(&T) -> String) -> String {
     if entries.is_empty() {
         return "[]".to_string();
     }
@@ -5167,7 +5176,7 @@ fn option_float64_repr(value: Option<f64>) -> String {
 /// `text_preview_repr` for an optional field: a number-format code is
 /// already capped at 255 scalar values, but the preview keeps `repr` a shape
 /// rather than a payload.
-fn option_text_preview_repr(value: Option<&str>) -> String {
+pub(crate) fn option_text_preview_repr(value: Option<&str>) -> String {
     match value {
         Some(text) => text_preview_repr(text),
         None => "None".to_string(),
@@ -5214,7 +5223,7 @@ fn docx_block_repr(block: &SharedDocxBlock) -> String {
     )
 }
 
-fn option_match_repr(value: Option<impl std::fmt::Display>) -> String {
+pub(crate) fn option_match_repr(value: Option<impl std::fmt::Display>) -> String {
     match value {
         Some(number) => format!("{number}"),
         None => "None".to_string(),
@@ -9458,7 +9467,7 @@ fn html_extract_result_repr(title: Option<&str>, markdown: &str) -> String {
 /// A quoted text preview, bounded by codepoints and char-boundary safe. The
 /// suffix counts the bytes not shown, so the preview stays useful for UTF-8
 /// text without walking or allocating the remainder.
-fn text_preview_repr(text: &str) -> String {
+pub(crate) fn text_preview_repr(text: &str) -> String {
     // 120 codepoints is the shape of a document opening (a heading or
     // two), enough to recognize the page without printing a book.
     const PREVIEW_CHARS: usize = 120;
@@ -9866,7 +9875,7 @@ fn parse_path(path: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
 /// call has no name and rests on `format=`/content markers alone, the
 /// doctrine `sniff` encodes (the core's `resolve` says the same, in its
 /// own words).
-enum Source<'a> {
+pub(crate) enum Source<'a> {
     Path(PathBuf),
     Data(&'a [u8]),
 }
@@ -9879,7 +9888,7 @@ enum Source<'a> {
 /// argument and the reason, the house convention). Returned as a value
 /// out of the detached pass (nothing raises from inside the detach)
 /// and mapped to a `PyErr` after the GIL is reacquired.
-enum InputError {
+pub(crate) enum InputError {
     Io(std::io::Error),
     Refused(String),
 }
@@ -10100,7 +10109,7 @@ fn probe_content(
 /// Open `path` once for a document read: the pre-open stat refusal, the open,
 /// the post-open `fstat` refusal, and the handle with the metadata the bounded
 /// readers anchor their windows on.
-fn open_document_file(
+pub(crate) fn open_document_file(
     path: &std::path::Path,
 ) -> Result<(std::fs::File, std::fs::Metadata), InputError> {
     let pre = std::fs::metadata(path).map_err(InputError::Io)?;
@@ -10768,7 +10777,7 @@ fn input_kind(_: &std::fs::FileType) -> &'static str {
 /// `ValueError` arm of `document_error`): the refusal crosses out of
 /// the detach as a value and becomes a Python `ValueError` after the
 /// GIL is reacquired, like every other document refusal.
-fn input_document_error(err: InputError) -> DocumentError {
+pub(crate) fn input_document_error(err: InputError) -> DocumentError {
     match err {
         InputError::Io(io) => DocumentError::Io(io),
         InputError::Refused(what) => DocumentError::Convert(what),
@@ -10871,7 +10880,7 @@ fn finish_pdf_lane<T>(py: Python<'_>, result: Result<T, PdfLaneError>) -> PyResu
 /// copy they are paying anyway. A `data=` call borrows the buffer here
 /// (see [`Source`]'s docs for the soundness argument); any engine-required
 /// copy runs inside the detach.
-fn parse_source<'a>(
+pub(crate) fn parse_source<'a>(
     path: Option<&'a Bound<'_, PyAny>>,
     data: Option<&'a Bound<'_, PyAny>>,
     what: &str,
@@ -10904,7 +10913,7 @@ fn parse_source<'a>(
 /// empty or unknown name passes through and fails in the detached pass as
 /// `ValueError: unknown format name ...` (the core's message, measured
 /// clean), so this layer does not duplicate the vocabulary.
-fn parse_format<'a>(format: Option<&'a Bound<'_, PyAny>>) -> PyResult<Option<&'a str>> {
+pub(crate) fn parse_format<'a>(format: Option<&'a Bound<'_, PyAny>>) -> PyResult<Option<&'a str>> {
     let Some(format) = format else {
         return Ok(None);
     };
@@ -10966,8 +10975,9 @@ fn parse_max_bytes(max_bytes: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usiz
 }
 
 /// Whether a zero budget is refused at the parse or threaded through.
-/// The PDF-only probes and HTML title/extract pair refuse it here (the
-/// house rule: a nonsense argument never reaches the engines). Conversion,
+/// The PDF-only probes, HTML title/extract pair, and `document_images` limits
+/// refuse it here (the house rule: a nonsense argument never reaches the
+/// engines). Conversion,
 /// the geometry surfaces (`page_geometry`, `page_layout`), and
 /// `document_structure` sequence the zero value refusal core-side
 /// after the capability (and, for geometry, the password-kind) checks —
@@ -10976,9 +10986,9 @@ fn parse_max_bytes(max_bytes: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usiz
 /// zero threads through as `Some(0)` for the core's own zero check to
 /// name.
 #[derive(Clone, Copy)]
-enum ZeroRefusal {
-    /// Refuse zero at the parse (the PDF-only probes and HTML
-    /// title/extract pair).
+pub(crate) enum ZeroRefusal {
+    /// Refuse zero at the parse (the PDF-only probes, HTML title/extract
+    /// pair, and `document_images` limits).
     Binding,
     /// Thread zero through as `Some(0)`; the core's sequenced check
     /// refuses it (conversion, the geometry surfaces `page_geometry` and
@@ -10999,13 +11009,14 @@ fn parse_max_bytes_on(
     )
 }
 
-/// The positive-int marshal `max_bytes=`, `max_chars=`, and `max_pages=` share: `None`
-/// passes through, a wrong type is a `TypeError` naming the argument (bool
-/// first: it launders as an int), a non-positive value a `ValueError`
-/// naming the argument and the value, and an i64-overflowing int a
-/// `ValueError`. `detail` is the argument's own description, so each
-/// message says what the count is for without the two spellings drifting.
-fn parse_positive_count(
+/// The positive-int marshal shared by `max_bytes=`, `max_chars=`, `max_pages=`,
+/// and the `document_images` limits: `None` passes through, a wrong type is a
+/// `TypeError` naming the argument (bool first: it launders as an int), a
+/// non-positive value a `ValueError` naming the argument and the value, and an
+/// i64-overflowing int a `ValueError`. `detail` is the argument's own
+/// description, so each message says what the count is for without the two
+/// spellings drifting.
+pub(crate) fn parse_positive_count(
     value: Option<&Bound<'_, PyAny>>,
     name: &str,
     detail: &str,
@@ -11154,7 +11165,7 @@ fn parse_html_links_base_url(
 /// the body's validator can reject explicit `None` without losing the omitted
 /// default. Validation stays in the body, after the family's earlier arguments,
 /// rather than jumping ahead of their refusals during PyO3 extraction.
-fn preserve_explicit_none<'a, 'py>(
+pub(crate) fn preserve_explicit_none<'a, 'py>(
     value: &'a Bound<'py, PyAny>,
 ) -> PyResult<Option<&'a Bound<'py, PyAny>>> {
     Ok(Some(value))
@@ -11571,7 +11582,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
 /// before calling `repr()` so a multi-megabyte blob never allocates a huge
 /// exception message, and formats containers or generic objects by type name
 /// (`<list>`, `<dict>`, etc.) without calling `.repr()`.
-fn py_repr(value: &Bound<'_, PyAny>) -> String {
+pub(crate) fn py_repr(value: &Bound<'_, PyAny>) -> String {
     let py = value.py();
     if value.is_none() {
         return "None".to_string();
@@ -11719,7 +11730,7 @@ fn pdf_error(py: Python<'_>, err: tors::pdf_impl::PdfError) -> PyResult<PyErr> {
 /// convention. The trailing wildcard is the untagged fallback for future
 /// `#[non_exhaustive]` variants: a new refusal reports its own message and
 /// claims no classification this mapper did not measure.
-fn document_error(py: Python<'_>, err: DocumentError) -> PyResult<PyErr> {
+pub(crate) fn document_error(py: Python<'_>, err: DocumentError) -> PyResult<PyErr> {
     match err {
         DocumentError::Io(io) => Ok(PyErr::from(io)),
         DocumentError::NeedsOcr { pages, page_count } => {
@@ -12347,6 +12358,8 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PageFurniture>()?;
     m.add_class::<HtmlLink>()?;
     m.add_class::<HtmlLinksResult>()?;
+    m.add_class::<DocumentImage>()?;
+    m.add_class::<DocumentImagesResult>()?;
     m.add_function(wrap_pyfunction!(furniture::detect_page_furniture, m)?)?;
     m.add_function(wrap_pyfunction!(page_geometry, m)?)?;
     m.add_function(wrap_pyfunction!(page_layout, m)?)?;
@@ -12354,6 +12367,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(page_images, m)?)?;
     m.add_function(wrap_pyfunction!(page_text_chars, m)?)?;
     m.add_function(wrap_pyfunction!(document_structure, m)?)?;
+    m.add_function(wrap_pyfunction!(document_images, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_classify, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_extract, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_link_uris, m)?)?;

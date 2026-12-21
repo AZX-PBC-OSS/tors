@@ -739,9 +739,9 @@ class PageImagesData:
     where ``decode`` asked and the decode succeeded — the bytes; ``==``
     is structural (the four fields). Provenance rides on the entry:
     ``format`` is the resolved format's vocabulary name, and on an OFFICE
-    row ``images: []`` is the per-format capability statement (images are
-    PDF-only in v1 — a DOCX's images are real and are not served), the
-    ``format`` field the marker."""
+    row ``images: []`` is the per-format capability statement (this surface
+    serves PDF page images only; XML OOXML embedded-image placements are
+    served by ``document_images``), the ``format`` field the marker."""
     @property
     def page_index(self) -> int:
         """The 0-based page this entry describes — mandatory on every
@@ -1804,8 +1804,9 @@ def page_images(
     isolates them, while retrying an over-budget page alone refuses
     identically and skipping it avoids its refusal); a decode failure is a
     visible typed entry, siblings intact; office rows carry ``images: []``
-    with ``format`` provenance (a DOCX's images are real and are not
-    served). Identity: ``(page_index, paint_order)`` pairs with
+    with ``format`` provenance (PDF page images only: XML OOXML embedded-image
+    placements for docx/pptx/xlsx are served by ``document_images``). Identity:
+    ``(page_index, paint_order)`` pairs with
     ``page_layout``'s ``images`` — the two surfaces are separate opens,
     so a changed file between the calls breaks the pairing.
     ``pages=``/``backend=``/``password=``/``max_bytes=`` and the
@@ -1850,6 +1851,127 @@ def page_text_chars(
     ``chars: []`` with ``format`` provenance. ``pages=``/``backend=``/
     ``password=``/``max_bytes=`` and the refusal order are
     ``page_layout``'s exactly. Runs GIL-free."""
+
+class DocumentImage:
+    """One ``document_images`` placement: a frozen, read-only view over the
+    call's shared payload leaf (``==`` is structural across every field
+    including raw bytes; ``repr`` never prints raw image bytes)."""
+    @property
+    def index(self) -> int:
+        """0-based sequential ordinal in ``DocumentImagesResult.images``."""
+    @property
+    def media_type(self) -> str:
+        """Canonical lowercase MIME essence without parameters."""
+    @property
+    def format(self) -> str | None:
+        """Canonical short format tag (``"png"``, ``"jpeg"``, ...), or
+        ``None`` for an unrecognized or deferred ``image/*`` payload."""
+    @property
+    def width_px(self) -> int | None:
+        """Encoded intrinsic width in pixels from header-only probing."""
+    @property
+    def height_px(self) -> int | None:
+        """Encoded intrinsic height in pixels from header-only probing."""
+    @property
+    def dpi(self) -> int | None:
+        """Exact isotropic declared DPI where the container declares one."""
+    @property
+    def size_bytes(self) -> int:
+        """Exact verified decoded/inflated byte count."""
+    @property
+    def sha256(self) -> str:
+        """Lowercase 64-character hex SHA-256 of the verified payload bytes."""
+    @property
+    def source_path(self) -> str | None:
+        """Normalized OPC archive member path for OOXML placements, ``None``
+        for HTML placements."""
+    @property
+    def location(self) -> str | None:
+        """Substrate-honest placement anchor."""
+    @property
+    def section(self) -> int:
+        """Logical provenance ordinal for the placement: on DOCX and HTML,
+        ``0`` before the first non-empty heading (preamble) and ``1..N`` for
+        non-empty headings (not a DOCX ``sectPr`` index); on PPTX and XLSX,
+        the 0-based slide or worksheet index (``0..N-1``)."""
+    @property
+    def section_label(self) -> str | None:
+        """Structural container label (slide name or worksheet name)."""
+    @property
+    def heading(self) -> str | None:
+        """Nearest logical heading or slide title."""
+    @property
+    def alt_text(self) -> str | None:
+        """Explicit alternative text only, distinct from ``caption``."""
+    @property
+    def caption(self) -> str | None:
+        """Separate caption text."""
+    @property
+    def data(self) -> bytes | None:
+        """Raw, unsanitized bytes when ``include_bytes=True`` (a fresh copy on
+        every access), else ``None``."""
+
+class DocumentImagesResult:
+    """The ``document_images`` report: resolved format, admitted placements in
+    reading/presentation order, and bounded loss/truncation fields. ``==`` is
+    structural; ``repr`` previews at most three images and three diagnostics."""
+    @property
+    def format(self) -> Literal["docx", "xlsx", "pptx", "html"]:
+        """The resolved format family."""
+    @property
+    def images(self) -> list[DocumentImage]:
+        """The admitted placements in document order; a fresh list on each
+        access."""
+    @property
+    def entries_truncated(self) -> bool:
+        """True when a placement/entry or diagnostic was omitted at a ceiling."""
+    @property
+    def bytes_truncated(self) -> bool:
+        """True when the unique-source total budget stopped extraction."""
+    @property
+    def text_truncated(self) -> bool:
+        """True when any human text field or diagnostic was capped at 32,768
+        Unicode scalar values."""
+    @property
+    def skipped_oversized(self) -> int:
+        """Count of skipped placements whose unique source exceeded
+        ``max_image_bytes``."""
+    @property
+    def unreadable_parts(self) -> list[str]:
+        """Bounded recoverable per-placement diagnostics; a fresh list on each
+        access."""
+
+def document_images(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    format: Format | str | None = None,
+    include_bytes: bool = True,
+    max_bytes: int | None = None,
+    max_images: int | None = None,
+    max_image_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+) -> DocumentImagesResult:
+    """Bounded, relationship-driven embedded-image placement extraction from
+    XML OOXML packages (docx/docm/dotx/dotm, pptx/pptm/ppsx/ppsm/potx/potm,
+    xlsx/xlsm/xltx/xltm) and inline HTML ``data:image/*`` elements (``<img>``,
+    ``<input type="image">``, SVG ``<image>``). Each placement carries
+    verified bytes (optional), SHA-256, header-probed dimensions and isotropic
+    DPI, structural provenance, and accessibility metadata; repeated
+    placements of one source share one payload.
+
+    ``include_bytes=False`` returns identical metadata, counters, flags, and
+    diagnostics with ``data=None`` and zero Python image ``bytes`` while still
+    performing the bounded verification and hashing pass. ``max_images``
+    defaults to 256 (clamped to 10,000), ``max_image_bytes`` to 16 MiB
+    (clamped to 128 MiB), and ``max_total_bytes`` to 64 MiB (clamped to
+    512 MiB); an explicit ``max_bytes`` binds before the authoritative read.
+    Refused formats fail closed with ``ValueError`` before whole-file reads:
+    PDF callers want ``page_images`` instead; XLSB, ODF, legacy
+    OLE2/encrypted CFB, MSG, RTF, EPUB, CSV/TSV, VTT/SRT, unknown, and
+    interleaved OPC ZIP all refuse. The call takes no ``password=``, fetches no external
+    relationships or URLs, and returns raw, unsanitized payload bytes (SVG
+    payloads can carry active script)."""
 
 class DocumentStructure:
     """The ``document_structure`` report: the resolved format's vocabulary

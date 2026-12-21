@@ -53,6 +53,7 @@ import struct
 import unicodedata
 import zipfile
 import zlib
+from collections.abc import Iterable
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -338,7 +339,9 @@ DOCX_CONTENT_TYPES = (
 DOCX_RELS = _root_rels("word/document.xml") + "\n"
 
 
-def _zip_bytes(entries: list[tuple[str, bytes]]) -> bytes:
+def _zip_bytes(
+    entries: Iterable[tuple[str, bytes]], *, compression: int = zipfile.ZIP_DEFLATED
+) -> bytes:
     """A byte-deterministic zip: every entry carries a pinned ZipInfo (the
     1980-01-01 DOS epoch, an explicit create_system and external_attr) so
     the bytes depend on nothing but the entries themselves."""
@@ -348,7 +351,7 @@ def _zip_bytes(entries: list[tuple[str, bytes]]) -> bytes:
             info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             info.create_system = 3
             info.external_attr = 0o644 << 16
-            info.compress_type = zipfile.ZIP_DEFLATED
+            info.compress_type = compression
             archive.writestr(info, data)
     return buffer.getvalue()
 
@@ -6109,3 +6112,355 @@ def encrypted_pdf(user_password: str = "torque", owner_password: str | None = No
     locked = io.BytesIO()
     writer.write(locked)
     return locked.getvalue()
+
+
+# --- document_images fixtures -------------------------------------------------
+#
+# Deterministic minimal OOXML and HTML documents carrying embedded-image
+# placements, shared by the documents-images suite, the hardening refusal
+# tables, the GIL heartbeat cells, and the resource-bound probes.
+
+_DOCUMENT_IMAGE_WP_NS = (
+    "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+)
+_DOCUMENT_IMAGE_PIC_NS = "http://schemas.openxmlformats.org/drawingml/2006/picture"
+_DOCUMENT_IMAGE_V_NS = "urn:schemas-microsoft-com:vml"
+_DOCUMENT_IMAGE_XDR_NS = (
+    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+)
+
+
+def document_images_png(width: int = 1, height: int = 1, filler: bytes = b"") -> bytes:
+    """A deterministic PNG with a real IHDR header (and optional trailing
+    filler inside IDAT) for header-only dimension probing and SHA-256 pins."""
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", b"\x00" + filler)
+        + chunk(b"IEND", b"")
+    )
+
+
+DOCUMENT_IMAGE_PNG_1X1 = document_images_png(1, 1)
+DOCUMENT_IMAGE_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8"></svg>'
+)
+
+
+def _document_images_rels(rels: list[tuple[str, str, str]]) -> str:
+    items = "".join(
+        f'<Relationship Id="{rid}" Type="{rel_type}" Target="{target}"/>'
+        for rid, rel_type, target in rels
+    )
+    return _XML_DECL + f'<Relationships xmlns="{_REL_NS}">{items}</Relationships>'
+
+
+def _document_images_content_types(
+    defaults: list[str], overrides: list[str]
+) -> str:
+    default_entries = "".join(
+        f'<Default Extension="{extension}" ContentType="image/{extension}"/>'
+        for extension in defaults
+    )
+    return (
+        _XML_DECL
+        + f'<Types xmlns="{_CT_NS}">'
+        + _CT_RELS
+        + _CT_XML
+        + default_entries
+        + "".join(overrides)
+        + "</Types>"
+    )
+
+
+def _document_images_docx_drawing(
+    rid: str, *, descr: str | None = None, title: str | None = None
+) -> str:
+    attrs = ""
+    if descr is not None:
+        attrs += f' descr="{_xml_escape(descr)}"'
+    if title is not None:
+        attrs += f' title="{_xml_escape(title)}"'
+    return (
+        "<w:r><w:drawing><wp:inline>"
+        f'<wp:docPr id="1" name="Picture"{attrs}/>'
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+        f'<pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="p"/></pic:nvPicPr>'
+        f'<pic:blipFill><a:blip r:embed="{rid}"/></pic:blipFill></pic:pic>'
+        "</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
+    )
+
+
+def _document_images_docx_xml(
+    body: str, rels: list[tuple[str, str, str]], media: list[tuple[str, bytes]]
+) -> list[tuple[str, bytes]]:
+    namespaces = (
+        f'xmlns:w="{_W_NS}" xmlns:r="{_DOC_NS}" xmlns:a="{_A_NS}" '
+        f'xmlns:wp="{_DOCUMENT_IMAGE_WP_NS}" xmlns:pic="{_DOCUMENT_IMAGE_PIC_NS}" '
+        f'xmlns:v="{_DOCUMENT_IMAGE_V_NS}"'
+    )
+    document = _XML_DECL + f"<w:document {namespaces}><w:body>{body}</w:body></w:document>"
+    entries: list[tuple[str, bytes]] = [
+        (
+            "[Content_Types].xml",
+            _document_images_content_types(
+                ["png"], [_CT_DOCX_MAIN]
+            ).encode("utf-8"),
+        ),
+        ("_rels/.rels", _root_rels("word/document.xml").encode("utf-8")),
+        (
+            "word/_rels/document.xml.rels",
+            _document_images_rels(rels).encode("utf-8"),
+        ),
+        ("word/document.xml", document.encode("utf-8")),
+    ]
+    entries.extend((name, data) for name, data in media)
+    return entries
+
+
+def generate_docx_images() -> bytes:
+    """Two headings, three placements (one duplicated media part with a
+    Caption lookahead, a title-fallback alt, and a legacy VML placement)."""
+    logo = document_images_png(10, 20)
+    detail = document_images_png(30, 40)
+    rels = [
+        ("rId1", f"{_DOC_NS}/image", "media/logo.png"),
+        ("rId2", f"{_DOC_NS}/image", "media/logo.png"),
+        ("rId3", f"{_DOC_NS}/image", "media/detail.png"),
+    ]
+    body = "".join(
+        [
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+            "<w:r><w:t>Overview</w:t></w:r></w:p>",
+            "<w:p>"
+            + _document_images_docx_drawing("rId1", descr="Logo alt")
+            + "</w:p>",
+            '<w:p><w:pPr><w:pStyle w:val="Caption"/></w:pPr>'
+            "<w:r><w:t>Logo caption</w:t></w:r></w:p>",
+            "<w:p>"
+            + _document_images_docx_drawing("rId2", title="Logo title")
+            + "</w:p>",
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+            "<w:r><w:t>Detail</w:t></w:r></w:p>",
+            '<w:p><w:r><w:pict><v:shape><v:imagedata r:id="rId3"/>'
+            "</v:shape></w:pict></w:r></w:p>",
+        ]
+    )
+    return _zip_bytes(
+        _document_images_docx_xml(
+            body,
+            rels,
+            [
+                ("word/media/logo.png", logo),
+                ("word/media/detail.png", detail),
+            ],
+        )
+    )
+
+
+def generate_docx_images_scaled(
+    count: int, payload_size: int = 64 * 1024, *, compression: int = zipfile.ZIP_DEFLATED
+) -> bytes:
+    """A docx with ``count`` unique media placements of roughly
+    ``payload_size`` raw bytes each (for GIL heartbeat and RSS probes)."""
+    rels = []
+    paragraphs = [
+        '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+        "<w:r><w:t>Gallery</w:t></w:r></w:p>"
+    ]
+    for index in range(count):
+        name = f"image{index}.png"
+        rels.append((f"rId{index + 1}", f"{_DOC_NS}/image", f"media/{name}"))
+        paragraphs.append(
+            "<w:p>"
+            + _document_images_docx_drawing(f"rId{index + 1}", descr=f"Image {index}")
+            + "</w:p>"
+        )
+    package_entries = _document_images_docx_xml("".join(paragraphs), rels, [])
+
+    def entries() -> Iterable[tuple[str, bytes]]:
+        yield from package_entries
+        for index in range(count):
+            base = document_images_png(10 + index, 20)
+            pad = max(0, payload_size - len(base))
+            yield (f"word/media/image{index}.png", base + bytes([65 + index % 26]) * pad)
+
+    return _zip_bytes(entries(), compression=compression)
+
+
+def generate_pptx_images() -> bytes:
+    """Two slides in presentation order deliberately differing from their
+    part filenames, one inside a group shape, with slide names and titles."""
+    png_a = document_images_png(10, 20)
+    png_b = document_images_png(30, 40)
+    presentation = _XML_DECL + (
+        f'<p:presentation xmlns:p="{_P_NS}" xmlns:r="{_DOC_NS}">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rIdSlide2"/>'
+        '<p:sldId id="257" r:id="rIdSlide1"/></p:sldIdLst></p:presentation>'
+    )
+    presentation_rels = _document_images_rels(
+        [
+            ("rIdSlide1", f"{_DOC_NS}/slide", "slides/slide1.xml"),
+            ("rIdSlide2", f"{_DOC_NS}/slide", "slides/slide2.xml"),
+        ]
+    )
+
+    def title_shape(text: str) -> str:
+        return (
+            '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/>'
+            '<p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
+            f"<p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>{text}</a:t></a:r>"
+            "</a:p></p:txBody></p:sp>"
+        )
+
+    def picture(rid: str, descr: str) -> str:
+        return (
+            '<p:pic><p:nvPicPr><p:cNvPr id="4" name="Picture"'
+            f' descr="{_xml_escape(descr)}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>'
+            f'<p:blipFill><a:blip r:embed="{rid}"/></p:blipFill><p:spPr/></p:pic>'
+        )
+
+    def slide(name: str, shapes: str) -> str:
+        return _XML_DECL + (
+            f'<p:sld xmlns:p="{_P_NS}" xmlns:a="{_A_NS}" xmlns:r="{_DOC_NS}">'
+            f'<p:cSld name="{_xml_escape(name)}"><p:spTree><p:nvGrpSpPr/>'
+            f"<p:grpSpPr/>{shapes}</p:spTree></p:cSld></p:sld>"
+        )
+
+    group = (
+        '<p:grpSp><p:nvGrpSpPr><p:cNvPr id="7" name="Group"/><p:cNvGrpSpPr/>'
+        '<p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>'
+        + picture("rIdPicB", "Beta alt")
+        + "</p:grpSp>"
+    )
+    slide1 = slide("First Slide", title_shape("Alpha") + picture("rIdPicA", "Alpha alt"))
+    slide2 = slide("Named Deck", title_shape("Beta") + group)
+    content_types = _document_images_content_types(["png"], [_CT_PPTX_MAIN])
+    return _zip_bytes(
+        [
+            ("[Content_Types].xml", content_types.encode("utf-8")),
+            ("_rels/.rels", _root_rels("ppt/presentation.xml").encode("utf-8")),
+            ("ppt/presentation.xml", presentation.encode("utf-8")),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                presentation_rels.encode("utf-8"),
+            ),
+            ("ppt/slides/slide1.xml", slide1.encode("utf-8")),
+            ("ppt/slides/slide2.xml", slide2.encode("utf-8")),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                _document_images_rels(
+                    [("rIdPicA", f"{_DOC_NS}/image", "../media/a.png")]
+                ).encode("utf-8"),
+            ),
+            (
+                "ppt/slides/_rels/slide2.xml.rels",
+                _document_images_rels(
+                    [("rIdPicB", f"{_DOC_NS}/image", "../media/b.png")]
+                ).encode("utf-8"),
+            ),
+            ("ppt/media/a.png", png_a),
+            ("ppt/media/b.png", png_b),
+        ]
+    )
+
+
+def generate_xlsx_images() -> bytes:
+    """Two worksheets sharing one drawing with a B5 oneCellAnchor."""
+    logo = document_images_png(4, 5)
+    workbook = _XML_DECL + (
+        f'<workbook xmlns="{_MAIN_NS}" xmlns:r="{_DOC_NS}"><sheets>'
+        f'<sheet name="Second" sheetId="1" r:id="rIdSheet2"/>'
+        f'<sheet name="First" sheetId="2" r:id="rIdSheet1"/>'
+        "</sheets></workbook>"
+    )
+    workbook_rels = _document_images_rels(
+        [
+            ("rIdSheet1", f"{_DOC_NS}/worksheet", "worksheets/sheet1.xml"),
+            ("rIdSheet2", f"{_DOC_NS}/worksheet", "worksheets/sheet2.xml"),
+        ]
+    )
+    drawing = _XML_DECL + (
+        f'<xdr:wsDr xmlns:xdr="{_DOCUMENT_IMAGE_XDR_NS}" xmlns:a="{_A_NS}" '
+        f'xmlns:r="{_DOC_NS}"><xdr:oneCellAnchor>'
+        "<xdr:from><xdr:col>1</xdr:col><xdr:row>4</xdr:row></xdr:from>"
+        '<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Picture" descr="Chart alt"/>'
+        '<xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdImg"/>'
+        "</xdr:blipFill><xdr:spPr/></xdr:pic></xdr:oneCellAnchor></xdr:wsDr>"
+    )
+    sheet_rels = _document_images_rels(
+        [("rIdDraw1", f"{_DOC_NS}/drawing", "../drawings/drawing1.xml")]
+    )
+    drawing_rels = _document_images_rels(
+        [("rIdImg", f"{_DOC_NS}/image", "../media/logo.png")]
+    )
+    sheet_placeholder = (
+        f'<worksheet xmlns="{_MAIN_NS}"><sheetData/></worksheet>'.encode()
+    )
+    content_types = _document_images_content_types(["png"], [_CT_XLSX_MAIN])
+    return _zip_bytes(
+        [
+            ("[Content_Types].xml", content_types.encode("utf-8")),
+            ("_rels/.rels", _root_rels("xl/workbook.xml").encode("utf-8")),
+            ("xl/workbook.xml", workbook.encode("utf-8")),
+            (
+                "xl/_rels/workbook.xml.rels",
+                workbook_rels.encode("utf-8"),
+            ),
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                sheet_rels.encode("utf-8"),
+            ),
+            (
+                "xl/worksheets/_rels/sheet2.xml.rels",
+                sheet_rels.encode("utf-8"),
+            ),
+            ("xl/drawings/drawing1.xml", drawing.encode("utf-8")),
+            (
+                "xl/drawings/_rels/drawing1.xml.rels",
+                drawing_rels.encode("utf-8"),
+            ),
+            ("xl/worksheets/sheet1.xml", sheet_placeholder),
+            ("xl/worksheets/sheet2.xml", sheet_placeholder),
+            ("xl/media/logo.png", logo),
+        ]
+    )
+
+
+def generate_html_images() -> bytes:
+    """One heading, a data-PNG ``<img>``, a skipped external image, a
+    mixed-case ``<input type="image">``, and an SVG ``<image href>``."""
+    png_url = "data:image/png;base64," + base64.b64encode(DOCUMENT_IMAGE_PNG_1X1).decode(
+        "ascii"
+    )
+    svg_url = "data:image/svg+xml;base64," + base64.b64encode(
+        DOCUMENT_IMAGE_SVG
+    ).decode("ascii")
+    return (
+        "<!doctype html><html><body><h1>Gallery</h1>"
+        f'<img src="{png_url}" alt="chart">'
+        '<img src="https://external.example/ignored.png" alt="remote">'
+        f'<input type="IMAGE" src="{png_url}" alt="field">'
+        f'<svg><image href="{svg_url}" /></svg>'
+        "</body></html>"
+    ).encode()
+
+
+def generate_html_document_images(count: int = 8, payload_size: int = 64 * 1024) -> bytes:
+    """An HTML page with ``count`` unique data-PNG placements of roughly
+    ``payload_size`` raw bytes each (for GIL heartbeat and RSS probes)."""
+    parts = ["<!doctype html><html><body><h1>Gallery</h1>"]
+    for index in range(count):
+        base = document_images_png(10 + index, 20)
+        pad = max(0, payload_size - len(base))
+        payload = base + bytes([65 + index % 26]) * pad
+        url = "data:image/png;base64," + base64.b64encode(payload).decode("ascii")
+        parts.append(f'<img src="{url}" alt="Image {index}">')
+    parts.append("</body></html>")
+    return "".join(parts).encode("utf-8")

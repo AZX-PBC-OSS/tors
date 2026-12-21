@@ -189,7 +189,7 @@ lint: check-version
 	# lib.rs's gating.
 	cargo clippy --locked --all-targets --no-default-features --features redaction,utf16 -- -D warnings
 	cargo clippy --locked --all-targets --manifest-path fuzz/Cargo.toml -- -D warnings
-	bash -c 'set -e; tree=$$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) "'
+	bash -c 'set -e; tree=$$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|data-url|imagesize|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) "'
 	# The same crate-name invariant over `tors-wasm`'s OWN normal graph. It
 	# needs its own call: the crate is deliberately not a workspace member
 	# (tors-wasm/Cargo.toml's header), so the root graph above cannot see the
@@ -199,11 +199,13 @@ lint: check-version
 	# UCD 17.0.0 (`=0.1.25`, the version the other three locks resolve) — while
 	# every host-, Python-, regex-, and document-bound crate stays forbidden.
 	#
-	# `ryu-js` is on both lists for the same reason `cfb`/`crc32fast` are: it is
-	# a `full`-only dependency (the RFC 8785 number formatter), so finding it in
-	# either lean graph means a feature edge widened behind the gating that
-	# keeps this surface WASM-safe and small.
-	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) "; printf "%s\n" "$$tree" | grep -Eq "^unicode-normalization v0\.1\.25$$"'
+	# `ryu-js` is on both lists for the same reason `cfb`/`crc32fast`/`data-url`/
+	# `imagesize` are: it is a `full`-only dependency (the RFC 8785 number
+	# formatter) while the others are `documents`-only (the .msg container/CRC
+	# crates, the HTML data-URL parser, and the header-only image prober), so
+	# finding any of them in either lean graph means a feature edge widened
+	# behind the gating that keeps this surface WASM-safe and small.
+	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|data-url|imagesize|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) "; printf "%s\n" "$$tree" | grep -Eq "^unicode-normalization v0\.1\.25$$"'
 	@set -e; \
 	set -- src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/redactor_error.rs src/limit_impl.rs src/key_matcher_impl.rs src/fold_impl.rs src/fold_table.rs src/casefold_table.rs src/controls_impl.rs src/url_scan_impl.rs; \
 	for f in "$$@"; do \
@@ -281,8 +283,8 @@ test: dev
 
 # Run the criterion suite (CI only compiles it, with --no-run).
 # `full` covers the base benches and `documents` adds the document-engine
-# benches (`page_furniture`, `documents_vtt`, `html`), so both features are
-# required to compile the whole bench set.
+# benches (`page_furniture`, `documents_vtt`, `documents_images`, `html`), so
+# both features are required to compile the whole bench set.
 bench:
 	cargo bench --locked --no-default-features --features full,documents
 
@@ -504,7 +506,18 @@ gen-html-table:
 # every preflight ceiling failing closed. Curated seeds under
 # fuzz/seeds/html_links/ and fuzz/seeds/html_main_content/ replay ordinary
 # HTML pages covering those shapes.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg documents_vtt strip_html_tags compiled_regex jcs fuzzy_align_tokens chunk_markdown page_furniture html_links html_main_content
+#
+# documents_images_ooxml and documents_images_html joined with the bounded
+# OOXML/HTML embedded-image extractor: explicit-format calls only (never
+# format=None, keeping upstream pdf_oxide unreachable), tight placement/
+# per-source/total caps in both include_bytes modes, determinism, sequential
+# indices, independent sha256 oracle checks, metadata parity, and HTML
+# image/* media types. Curated seeds under
+# fuzz/seeds/documents_images_ooxml/ and fuzz/seeds/documents_images_html/
+# carry minimal DOCX/PPTX/XLSX packages with all seven raster plus three
+# vector image formats, WPT data: URLs, quoted HTML attributes, and truncated
+# header fixtures.
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg documents_vtt strip_html_tags compiled_regex jcs fuzzy_align_tokens chunk_markdown page_furniture html_links html_main_content documents_images_ooxml documents_images_html
 
 # Every fuzz run reads the target's gitignored writable corpus dir first
 # (libFuzzer writes newly discovered units only there) and, when the target

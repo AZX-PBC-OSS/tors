@@ -6125,3 +6125,43 @@ def test_page_furniture_strip_in_a_thread_keeps_the_loop_responsive() -> None:
 
     asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(strip_batch)))
     assert strip_batch() == expected
+
+
+@pytest.mark.timing
+def test_document_images_ooxml_keeps_the_event_loop_responsive() -> None:
+    """A multi-image OOXML package (192 unique 1 MiB payloads) runs the whole
+    capability probe, selected-part inflation, header probing, SHA-256, and
+    shared-view construction inside one ``py.detach``; the wall (~110 ms)
+    clears the heartbeat floor so a lost detach reads as a whole-call block."""
+    pytest.importorskip("tors_documents")
+    from documents import generate_docx_images_scaled
+    from tors.documents import document_images
+
+    raw = generate_docx_images_scaled(192, _MIB)
+    assert len(document_images(data=raw, max_total_bytes=256 * _MIB).images) == 192
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(
+                document_images, data=raw, max_total_bytes=256 * _MIB
+            )
+        )
+    )
+
+
+@pytest.mark.timing
+def test_document_images_html_base64_keeps_the_event_loop_responsive() -> None:
+    """A large HTML page with 32 unique 1 MiB base64 ``data:image/*`` payloads
+    runs the streaming tokenizer, base64 decode, header probing, SHA-256, and
+    shared-view construction under ``py.detach``; the wall sits well above the
+    heartbeat floor so a lost detach reads as a whole-call block."""
+    pytest.importorskip("tors_documents")
+    from documents import generate_html_document_images
+    from tors.documents import document_images
+
+    raw = generate_html_document_images(32, _MIB)
+    assert len(document_images(data=raw).images) == 32
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(document_images, data=raw)
+        )
+    )

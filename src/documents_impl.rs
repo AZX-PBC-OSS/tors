@@ -130,8 +130,11 @@
 //! stays `documents_impl::*`: `types` holds the shared vocabulary, `zip` the
 //! container classification and the oxide decompression audit, `macros` the
 //! fail-closed OOXML/ODF/OLE2 macro inspection, `html` the
-//! markdown lane and the title and link scans, `pages` the geometry/layout/table/image
-//! surfaces, `structure` the structure table and entry points, `docx`, `xlsx`,
+//! markdown lane and the title and link scans, `images` the embedded-image API and
+//! budget engine, `docx_images`/`pptx_images`/`xlsx_images` its OOXML walkers,
+//! `ooxml_images` their shared media admission, `opc`/`xml` the checked package
+//! helpers, `pages` the geometry/layout/table/image surfaces,
+//! `structure` the structure table and entry points, `docx`, `xlsx`,
 //! `pptx`, and `odf` their structure builders, `furniture` the cross-page
 //! running header/footer detector and exact stripper, `vtt` the WebVTT/SRT
 //! parser, and `budget` the entry and text ceilings those builders share. The
@@ -145,18 +148,25 @@
 // `documents_impl::*` exactly as it was when this was one file.
 mod budget;
 mod docx;
+mod docx_images;
 mod furniture;
 mod html;
+mod images;
 mod macros;
 mod odf;
+mod ooxml_images;
+mod opc;
 mod pages;
 mod pptx;
+mod pptx_images;
 mod structure;
 #[cfg(test)]
 mod tests;
 mod types;
 mod vtt;
 mod xlsx;
+mod xlsx_images;
+mod xml;
 mod zip;
 
 use std::borrow::Cow;
@@ -190,6 +200,10 @@ pub use self::html::{
     html_extract, html_extract_cow, html_extract_with_options, html_extract_with_options_cow,
     html_links, html_title,
 };
+pub use self::images::{
+    document_images, document_images_reader, document_images_reader_probed,
+    probe_images_capability_with_container,
+};
 pub use self::macros::{has_macros, has_macros_reader};
 pub use self::pages::{
     is_no_geometry_format, page_geometry, page_geometry_cow, page_geometry_with_max_pages,
@@ -206,16 +220,18 @@ pub use self::structure::{
     probe_structure_capability_with_container,
 };
 pub use self::types::{
-    ConvertOptions, Converted, DEFAULT_ANYDOC_INPUT_LIMIT, DEFAULT_XLSX_CELL_CHARS, DocumentError,
-    DocxBlock, DocxCell, DocxImage, DocxLink, DocxStructure, DocxTable, HtmlAnnotation,
-    HtmlExtractOptions, HtmlExtracted, HtmlGrid, HtmlGridCell, HtmlLink, HtmlLinksOptions,
-    HtmlLinksResult, HtmlNode, HtmlStructure, Kind, MAX_STRUCTURE_ENTRIES,
-    MAX_STRUCTURE_TEXT_BYTES, MAX_XLSX_STRUCTURE_TEXT_BYTES, OXIDE_MAX_TOTAL_DECOMPRESSED,
-    OdfBlock, OdfCell, OdfImage, OdfLink, OdfScalar, OdfTable, OdpSlide, OdpStructure,
-    OdsStructure, OdtStructure, PageGeometry, PptxCell, PptxComment, PptxImage, PptxLink,
-    PptxParagraph, PptxShape, PptxSlide, PptxStructure, PptxTable, StructureOptions,
-    StructurePayload, StructureReport, VttCue, VttStructure, XlsxCell, XlsxComment,
-    XlsxDefinedName, XlsxHyperlink, XlsxScalar, XlsxSheet, XlsxStructure,
+    ConvertOptions, Converted, DEFAULT_ANYDOC_INPUT_LIMIT, DEFAULT_MAX_DOCUMENT_IMAGE_BYTES,
+    DEFAULT_MAX_DOCUMENT_IMAGES, DEFAULT_MAX_DOCUMENT_IMAGES_TOTAL_BYTES, DEFAULT_XLSX_CELL_CHARS,
+    DocumentError, DocumentImage, DocumentImagesOptions, DocumentImagesResult, DocxBlock, DocxCell,
+    DocxImage, DocxLink, DocxStructure, DocxTable, HtmlAnnotation, HtmlExtractOptions,
+    HtmlExtracted, HtmlGrid, HtmlGridCell, HtmlLink, HtmlLinksOptions, HtmlLinksResult, HtmlNode,
+    HtmlStructure, Kind, MAX_DOCUMENT_IMAGE_BYTES, MAX_DOCUMENT_IMAGES,
+    MAX_DOCUMENT_IMAGES_TOTAL_BYTES, MAX_STRUCTURE_ENTRIES, MAX_STRUCTURE_TEXT_BYTES,
+    MAX_XLSX_STRUCTURE_TEXT_BYTES, OXIDE_MAX_TOTAL_DECOMPRESSED, OdfBlock, OdfCell, OdfImage,
+    OdfLink, OdfScalar, OdfTable, OdpSlide, OdpStructure, OdsStructure, OdtStructure, PageGeometry,
+    PptxCell, PptxComment, PptxImage, PptxLink, PptxParagraph, PptxShape, PptxSlide, PptxStructure,
+    PptxTable, StructureOptions, StructurePayload, StructureReport, VttCue, VttStructure, XlsxCell,
+    XlsxComment, XlsxDefinedName, XlsxHyperlink, XlsxScalar, XlsxSheet, XlsxStructure,
     validate_structure_cell_cap,
 };
 pub use self::zip::{sniff_late_zip_bytes, sniff_late_zip_container, zip_prefix_may_be_late};

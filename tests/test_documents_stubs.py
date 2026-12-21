@@ -65,6 +65,8 @@ else:
     from tors_documents import (
         Cell,
         ColumnLayout,
+        DocumentImage,
+        DocumentImagesResult,
         DocumentStructure,
         DocxStructure,
         HtmlStructure,
@@ -86,6 +88,7 @@ else:
         VttStructure,
         Word,
         XlsxStructure,
+        document_images,
         document_structure,
         html_links,
         page_geometry,
@@ -723,6 +726,33 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
     getters (``ref``/``type`` on XlsxCell) are the fields the Python
     surface spells, not the Rust field names."""
     field_lists = {
+        "DocumentImage": [
+            "index",
+            "media_type",
+            "format",
+            "width_px",
+            "height_px",
+            "dpi",
+            "size_bytes",
+            "sha256",
+            "source_path",
+            "location",
+            "section",
+            "section_label",
+            "heading",
+            "alt_text",
+            "caption",
+            "data",
+        ],
+        "DocumentImagesResult": [
+            "format",
+            "images",
+            "entries_truncated",
+            "bytes_truncated",
+            "text_truncated",
+            "skipped_oversized",
+            "unreadable_parts",
+        ],
         "DocumentStructure": ["format", "payload"],
         "DocxStructure": [
             "blocks",
@@ -997,6 +1027,7 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
     # BOTH package stubs, and each family representative pins the live
     # getter mechanics the nested classes share.
     from documents import (
+        generate_docx_images,
         generate_docx_structure,
         generate_html_structure,
         generate_msg_structure,
@@ -1009,6 +1040,7 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
     )
 
     docx = document_structure(data=generate_docx_structure()).payload
+    images_result = document_images(data=generate_docx_images())
     xlsx = document_structure(data=generate_xlsx_structure()).payload
     xlsx_with_comment = document_structure(data=generate_xlsx_shared_text("hi", 1)).payload
     html = document_structure(data=generate_html_structure()).payload
@@ -1028,6 +1060,8 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
     assert isinstance(ods, OdsStructure), "the ods fixture serves the ods payload"
     assert isinstance(odp, OdpStructure), "the odp fixture serves the odp payload"
     live_classes = {
+        "DocumentImage": DocumentImage,
+        "DocumentImagesResult": DocumentImagesResult,
         "DocumentStructure": DocumentStructure,
         "DocxStructure": DocxStructure,
         "XlsxStructure": XlsxStructure,
@@ -1076,7 +1110,15 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
 
     # The msg and vtt classes' stubs and getter sets are only half the
     # read-only contract: every live property must reject assignment too.
-    read_only_instances = (msg, msg.sender, msg.attachments[0], vtt, vtt.cues[0])
+    read_only_instances = (
+        msg,
+        msg.sender,
+        msg.attachments[0],
+        vtt,
+        vtt.cues[0],
+        images_result,
+        images_result.images[0],
+    )
     for instance in read_only_instances:
         assert instance is not None
         for field in field_lists[type(instance).__name__]:

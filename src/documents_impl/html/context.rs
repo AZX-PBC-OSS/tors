@@ -1304,6 +1304,19 @@ impl HtmlContextStack {
         matches!(self.stack.last(), Some(HtmlContextFrame::Foreign { .. }))
     }
 
+    /// Whether the active foreign-content frame is an SVG element. Callers
+    /// that already tested [`Self::is_foreign_token`] use this to distinguish
+    /// SVG elements such as `<image>` from same-named MathML elements.
+    pub(super) fn in_svg_foreign_content(&self) -> bool {
+        matches!(
+            self.stack.last(),
+            Some(HtmlContextFrame::Foreign {
+                ns: ForeignNs::Svg,
+                ..
+            })
+        )
+    }
+
     pub(super) fn in_template(&self) -> bool {
         !self.template_indices.is_empty()
     }
@@ -1849,7 +1862,10 @@ impl HtmlTextNormalizer {
 ///
 /// The text arrives entity-decoded exactly once: a second decode would turn
 /// the literal `&amp;amp;` into `&`.
-pub(super) fn normalize_html_text(text: &str, max_chars: Option<usize>) -> Option<String> {
+pub(in crate::documents_impl) fn normalize_html_text(
+    text: &str,
+    max_chars: Option<usize>,
+) -> Option<String> {
     let mut normalizer = HtmlTextNormalizer::new(max_chars);
     normalizer.push_str(text);
     normalizer.finish()

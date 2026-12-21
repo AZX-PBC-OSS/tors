@@ -308,8 +308,8 @@ office_oxide = { version = "=0.1.17", optional = true }
 # schemars/serde/image — an HTTP-serving + MCP + image stack) are pure
 # weight for this lane. The caret bounds to <4.
 html-to-markdown-rs = { version = "3.12", default-features = false, optional = true }
-# The HTML lane's zero-DOM token scanners (`html/mod.rs` `TitleTokenSink` and
-# `html/links.rs`): a streaming WHATWG HTML5 tokenizer driven by zero-DOM
+# The HTML lane's zero-DOM token scanners (`html/mod.rs` `TitleTokenSink`,
+# `html/links.rs`, and `html/images.rs`): a streaming WHATWG HTML5 tokenizer driven by zero-DOM
 # `TokenSink` implementations (strictly O(n) in input length, immune to nesting depth).
 # NOT new weight: html-to-markdown-rs already pulls html5ever 0.40 into
 # every lock, so this is a direct API edge to a compiled crate, same as
@@ -333,7 +333,8 @@ url = { version = "2.5.9", optional = true }
 # optional behind `documents`, so the base wheel and WASM graphs stay free of
 # it.
 legible = { version = "=0.5.1", default-features = false, optional = true }
-# Inflate for the PDF depth pre-scan's compressed-object layer
+# Inflate for the PDF depth pre-scan's compressed-object layer and
+# `document_images`'s selected deflated ZIP parts (`src/zip_audit.rs`):
 # (`src/pdf_impl.rs` `scan_stream_object`): a /Type /ObjStm or /Type /XRef
 # payload is a FlateDecode stream whose CONTENTS pdf_oxide parses with the
 # same uncapped recursive object parser as raw bytes (its objstm.rs:168
@@ -356,8 +357,9 @@ cfb = { version = "0.14", optional = true }
 # reflected IEEE polynomial with an all-zero initial state and no final
 # XOR; `Hasher::new_with_initial(u32::MAX)` + `!finalize()` is exactly
 # that raw form (crc32fast complements its internal state, so the all-ones
-# seed plus the final complement cancels out). MIT OR Apache-2.0, MSRV
-# 1.63; already locked via flate2's tree.
+# seed plus the final complement cancels out). The same crate also streams
+# central CRC-32 verification for `document_images`'s selected ZIP parts
+# (`src/zip_audit.rs`). MIT OR Apache-2.0, MSRV 1.63; already locked via flate2's tree.
 crc32fast = { version = "1.5", optional = true }
 # Unicode General_Category lookup for per-page PDF word-shape analysis
 # (`src/pdf_page_analysis_impl.rs` `is_in_word_mark_or_joiner`): admits
@@ -373,8 +375,9 @@ crc32fast = { version = "1.5", optional = true }
 # the `documents` graph), and gating behind `documents` keeps lean/WASM builds
 # free of it.
 unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"], optional = true }
-# The macro detector's OOXML/ODF metadata walk (`src/documents_impl/macros.rs`)
-# and the streaming ODF structure reader (`src/documents_impl/odf.rs`):
+# The macro detector's OOXML/ODF metadata walk (`src/documents_impl/macros.rs`),
+# the streaming ODF structure reader (`src/documents_impl/odf.rs`), and
+# `document_images`'s strict OPC/OOXML placement walks (`src/documents_impl/xml.rs`):
 # `[Content_Types].xml`, relationship parts, `META-INF/manifest.xml`, and ODF
 # `content.xml` are streamed with quick-xml's event reader, which rejects a DTD
 # or an entity only a DTD could resolve instead of expanding it. Already locked
@@ -385,6 +388,21 @@ unicode-properties = { version = "0.1.5", default-features = false, features = [
 # `serde` in the `documents` graph). MIT OR Apache-2.0, inside `deny.toml`'s
 # allowlist unchanged.
 quick-xml = { version = "0.42", default-features = false, optional = true }
+# `document_images`'s WHATWG `data:` URL decoder (`src/documents_impl/html/images.rs`):
+# Servo's WPT-backed parser for Fetch Section 6 / Infra forgiving-base64. Zero
+# normal transitive dependencies, pure safe Rust (MSRV 1.51), MIT OR Apache-2.0.
+# `default-features = false` plus `std` requests only the standard library
+# surface (no extra crates); strictly private inside the HTML extractor so no
+# `data-url` type crosses the public API.
+data-url = { version = "0.3.2", default-features = false, optional = true, features = ["std"] }
+# `document_images`'s header-only raster dimension prober
+# (`src/documents_impl/images.rs`): seven raster features only (PNG, JPEG, GIF,
+# WebP, BMP, TIFF, ICO); `heif` and `jxl` stay off so encoded-vs-oriented
+# dimensions and HEIF/AVIF brand mapping remain honest. Zero normal transitive
+# dependencies, pure safe Rust, MIT. The BMP signed-`i32` height and VP8 14-bit
+# dimension guards live in this crate, since the upstream readers trust the
+# raw fields.
+imagesize = { version = "0.15", default-features = false, optional = true, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 
 [features]
 # The complete Python extension, unchanged for maturin/PyPI/wasm builds and
@@ -508,8 +526,15 @@ documents = [
     "dep:chardetng",
     "dep:simdutf8",
     # Speaker-name dedup identity over the full canonical decoded name (the
-    # stored field itself is capped): already locked via `full`/`redaction`.
+    # stored field itself is capped) and `document_images`'s per-source
+    # SHA-256 over verified bytes: already locked via `full`/`redaction`.
     "dep:sha2",
+    # `document_images`'s hex digest encoding and HTML `data:` URL decoder /
+    # header-only image prober: optional leaf crates gated behind `documents`
+    # so the base wheel and WASM graphs stay free of them.
+    "dep:const-hex",
+    "dep:data-url",
+    "dep:imagesize",
     "dep:jiff",
     "dep:unicode-properties",
     # The macro detector's metadata walk and the streaming ODF structure reader:
@@ -559,10 +584,22 @@ uuid = { version = "1", features = ["v4"] }
 # the reader both office engines open packages with. Already locked at 9.9.0 via
 # `anydoc` and `office_oxide`, so this host-only dev edge adds zero new packages.
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Offline replay of the vendored WPT `base64.json`, `data-urls.json`, and
+# `mime-types.json` fixtures in the HTML `document_images` test lane. Already
+# locked as the optional `serde_json` dependency; this host-only dev edge lets
+# the `documents`-only test lane parse the fixtures without adding the crate to
+# the `documents` library graph. `--locked` resolves the same existing package.
+serde_json = "1.0.157"
+# The document_images bench's data-URL fixture encoder: already locked as the
+# optional `base64` dependency enabled by `full`, but the documents-only bench
+# compiles without `full`, so this host-only dev edge reuses the same locked
+# crate instead of hand-rolling an encoder in the bench fixtures. `--locked`
+# resolves the same existing package.
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 
 # The base benches drive modules the lean graphs leave out, so each base
 # target declares `required-features = ["full"]` and the document-engine
-# benches (`page_furniture`, `documents_vtt`) declare
+# benches (`page_furniture`, `documents_vtt`, `documents_images`) declare
 # `required-features = ["documents"]`: `--all-targets` check/clippy then skips
 # them in the lean configurations instead of failing to resolve the modules
 # they measure, and a local run spells the matching feature set out
@@ -712,6 +749,11 @@ harness = false
 # its benchmark is gated on `documents` as well.
 [[bench]]
 name = "documents_vtt"
+required-features = ["documents"]
+harness = false
+
+[[bench]]
+name = "documents_images"
 required-features = ["documents"]
 harness = false
 
