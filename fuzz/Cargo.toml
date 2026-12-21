@@ -94,6 +94,21 @@ default-features = false
 # direction.
 features = ["full", "documents"]
 
+# cargo-fuzz always builds the release profile; omitting `-O` injects global
+# `-Cdebug-assertions` via RUSTFLAGS, overriding per-package profile settings.
+# Passing `-O` uniformly lets Cargo's release profile keep debug assertions and
+# overflow checks enabled for `tors-core` and all other crates while disabling
+# them only for `office_oxide` (0.1.17's `pptx::slide::skip_to_end_of`
+# underflows a u32 depth on malformed slide XML under debug overflow checks)
+# in one shared build profile.
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.office_oxide]
+debug-assertions = false
+overflow-checks = false
+
 [[bin]]
 name = "decode_utf8"
 path = "fuzz_targets/decode_utf8.rs"

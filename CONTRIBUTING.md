@@ -138,7 +138,7 @@ seed, build a deterministic workbook ZIP with `_xlsx_package` in
 `tests/documents.py`, prepend `struct.pack("<IH", 0x44444445, len(zip_bytes))`
 (selecting `NonPdfFormat::Xlsx` with `ceiling == len(zip_bytes)`), write it to
 `fuzz/seeds/documents_nonpdf/xlsx_temporal_structure`, and confirm startup
-validation passes with `cargo +nightly fuzz run documents_nonpdf
+validation passes with `cargo +nightly fuzz run -O documents_nonpdf
 fuzz/seeds/documents_nonpdf -- -runs=0` (which runs `verify_xlsx_seed` in the
 target's `init` hook and replays the seed read-only). The PPTX seed is framed
 the same way: build a deck with `generate_pptx_structure` in `tests/documents.py`,
@@ -154,14 +154,17 @@ The `fuzz/` crate is
 intentionally outside the Cargo workspace, so it never affects the main
 `cargo build`/`cargo test` at the repo root. A crash writes a repro case to
 `fuzz/artifacts/<target>/` (gitignored, local-only). Reproduce it directly
-with `cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<crash-file>`.
-`make fuzz-quick` and `make fuzz` run `documents_nonpdf` with cargo-fuzz's
-`-O` flag because `office_oxide 0.1.17` has an unchecked depth decrement in
-`pptx::slide::skip_to_end_of` that panics on malformed slide XML under
-cargo-fuzz's default debug-assertion build; pass `-O` when invoking that
-target directly too (`cargo +nightly fuzz run -O documents_nonpdf ...`). The
-first run builds that profile for the dependency graph and later runs reuse
-it; the CI fuzz jobs cache both profiles.
+with `cargo +nightly fuzz run -O <target> fuzz/artifacts/<target>/<crash-file>`.
+`make fuzz-quick`, `make fuzz`, and CI run every target uniformly with
+cargo-fuzz's `-O` flag so `fuzz/Cargo.toml`'s `[profile.release]` controls
+debug assertions and overflow checks per package in one shared build profile:
+`tors-core` and all other crates keep `debug-assertions = true` and
+`overflow-checks = true`, while `[profile.release.package.office_oxide]`
+disables them only for `office_oxide 0.1.17` (whose
+`pptx::slide::skip_to_end_of` has an unchecked depth decrement on malformed
+slide XML). Pass `-O` when invoking targets directly too
+(`cargo +nightly fuzz run -O <target> ...`) so local runs reuse that same
+cached profile instead of building a second global `-Cdebug-assertions` copy.
 
 ## Commit style
 

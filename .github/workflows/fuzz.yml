@@ -26,9 +26,8 @@ env:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
-    # Cold nightly rebuild builds both fuzz profiles (~15m default
-    # debug-assertion plus ~14m for documents_nonpdf's `-O` release build) plus
-    # 65 targets x 30s (~33m with startup overhead) plus cache save and
+    # Cold nightly rebuild compiles the single shared `-O` fuzz profile (~15m)
+    # plus 65 targets x 30s (~33m with startup overhead) plus cache save and
     # optional artifact upload.
     timeout-minutes: 90
     steps:
@@ -86,11 +85,13 @@ jobs:
         # other) and join the run lists when pdf_oxide
         # ships a recursion cap. documents_msg always names its format
         # explicitly, so no sniffed answer can reach that parser.
-        # documents_nonpdf runs with `-O`: office_oxide 0.1.17's
-        # pptx::slide::skip_to_end_of underflows a u32 depth on malformed slide
-        # XML under `-Cdebug-assertions`, which cargo-fuzz enables by default;
-        # `-O` keeps ASan and every Rust `assert!` check. Rationale and repro
-        # in the Makefile's FUZZ_TARGETS comment.
+        # All targets run with `-O` so `fuzz/Cargo.toml`'s `[profile.release]`
+        # keeps debug assertions and overflow checks enabled for `tors-core`
+        # and every other crate while `[profile.release.package.office_oxide]`
+        # disables them only for `office_oxide` 0.1.17 (whose
+        # `pptx::slide::skip_to_end_of` underflows a u32 depth on malformed
+        # slide XML), sharing one compiled profile across all targets.
+        # Rationale and repro in the Makefile's FUZZ_TARGETS comment.
         #
         # Gitignored writable `corpus/$t` first, tracked read-only `seeds/$t`
         # second when present (the ci.yml fuzz-smoke job's wiring; the seed
@@ -108,8 +109,7 @@ jobs:
             mkdir -p "corpus/$t"
             seeds=()
             if [ -d "seeds/$t" ]; then seeds=("seeds/$t"); fi
-            set --; if [ "$t" = "documents_nonpdf" ]; then set -- -O; fi
-            cargo +nightly fuzz run "$t" "corpus/$t" "${seeds[@]}" "$@" -- -max_total_time=30 -close_fd_mask=3
+            cargo +nightly fuzz run -O "$t" "corpus/$t" "${seeds[@]}" -- -max_total_time=30 -close_fd_mask=3
           done
 
       - name: Upload corpus and crash artifacts

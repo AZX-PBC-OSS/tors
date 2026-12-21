@@ -661,13 +661,10 @@ jobs:
     # target of active suspicion is a local `cargo +nightly fuzz run
     # <target>`, not something this job runs.
     runs-on: ubuntu-latest
-    # Cold nightly toolchain rollovers rebuild both fuzz profiles: the default
-    # debug-assertion build (~15m) and documents_nonpdf's `-O` release build
-    # (~14m), plus 65 targets x 15s (~17m) plus cache save (~2m), about 48m in
-    # total. 30m cut off Post Cache cargo and prevented main from populating
-    # the new nightly cache; 45m sat on the cold-run edge and timed out, so the
-    # ceiling leaves headroom for a cold run while warm-cache runs still take
-    # about 20m.
+    # Cold nightly toolchain rollovers rebuild the single shared `-O` fuzz
+    # profile (~15m) plus 65 targets x 15s (~17m) plus cache save (~2m),
+    # leaving generous headroom on cold runs while warm-cache runs take about
+    # 20m.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -721,11 +718,13 @@ jobs:
         # other) and join the run lists when pdf_oxide
         # ships a recursion cap. documents_msg always names its format
         # explicitly, so no sniffed answer can reach that parser.
-        # documents_nonpdf runs with `-O`: office_oxide 0.1.17's
-        # pptx::slide::skip_to_end_of underflows a u32 depth on malformed slide
-        # XML under `-Cdebug-assertions`, which cargo-fuzz enables by default;
-        # `-O` keeps ASan and every Rust `assert!` check. Rationale and repro
-        # in the Makefile's FUZZ_TARGETS comment.
+        # All targets run with `-O` so `fuzz/Cargo.toml`'s `[profile.release]`
+        # keeps debug assertions and overflow checks enabled for `tors-core`
+        # and every other crate while `[profile.release.package.office_oxide]`
+        # disables them only for `office_oxide` 0.1.17 (whose
+        # `pptx::slide::skip_to_end_of` underflows a u32 depth on malformed
+        # slide XML), sharing one compiled profile across all targets.
+        # Rationale and repro in the Makefile's FUZZ_TARGETS comment.
         #
         # Each target runs against the gitignored `corpus/$t` (libFuzzer
         # writes newly discovered units only into its FIRST corpus dir) plus
@@ -748,6 +747,5 @@ jobs:
             mkdir -p "corpus/$t"
             seeds=()
             if [ -d "seeds/$t" ]; then seeds=("seeds/$t"); fi
-            set --; if [ "$t" = "documents_nonpdf" ]; then set -- -O; fi
-            cargo +nightly fuzz run "$t" "corpus/$t" "${seeds[@]}" "$@" -- -max_total_time=15 -close_fd_mask=3
+            cargo +nightly fuzz run -O "$t" "corpus/$t" "${seeds[@]}" -- -max_total_time=15 -close_fd_mask=3
           done

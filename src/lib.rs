@@ -586,7 +586,10 @@
 //! that needs only `std` gets a feature of its own only when something wants
 //! that module without the rest: `utf16` is the lean graph's. Everything else
 //! that needs no dependency of its own rides under `full` rather than
-//! inventing a feature no consumer would enable alone.
+//! inventing a feature no consumer would enable alone. Shared modules used by
+//! the documents surface (`decode_impl`, `encoding_impl`, `html_impl`,
+//! `html_table`, `utf8_impl`, `utf16_impl`, `utf32_impl`) are also enabled by
+//! `documents` so that feature builds standalone.
 //!
 //! With no features at all (`cargo check --no-default-features`, the base-graph
 //! check in CI's MSRV job) this is an empty library: every module is gated, so
@@ -697,9 +700,9 @@ pub mod fold_table;
 // leans on (`full` implies `redaction`, so the full surface keeps it too).
 #[cfg(feature = "redaction")]
 pub mod controls_impl;
-// The documents surface is feature-gated (`documents`): its engines
-// (pdf_oxide, anydoc, office_oxide, html-to-markdown-rs, html5ever) are
-// optional deps
+// The documents surface is feature-gated (`documents`): its engines and
+// HTML/URL parsers (pdf_oxide, anydoc, office_oxide, html-to-markdown-rs,
+// html5ever, legible, url) are optional deps
 // so the base build and the base PyPI wheel stay lean, and its pyo3
 // wrappers live in the separate `tors-documents` crate (the
 // `tors[documents]` payload wheel): the extraction cores stay here,
