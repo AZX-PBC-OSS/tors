@@ -203,4 +203,70 @@ fn flood_shapes_keep_bounded_linear_allocation_growth() {
         |_| "x-api-key: ***".to_owned(),
         RuleSet::API_KEY_HEADERS | RuleSet::OAUTH_TOKENS,
     );
+    assert_linear_allocation_growth(
+        "deep matched container nesting",
+        |count| "(".repeat(count) + "Authorization: " + &")".repeat(count) + " status=200",
+        |count| "(".repeat(count) + "Authorization: " + &")".repeat(count) + " status=200",
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
+        "prefix closer mismatch flood",
+        |count| "(".repeat(count) + &"]".repeat(count) + " Authorization: ) mac=TOPSECRET123",
+        |count| "(".repeat(count) + &"]".repeat(count) + " Authorization: ***",
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
+        "list-wrapped empty frame chain",
+        |count| {
+            "[".to_owned()
+                + &"(Authorization: Bearer ), ".repeat(count)
+                + "(x-api-key: )] status=200"
+        },
+        |count| {
+            "[".to_owned()
+                + &"(Authorization: Bearer ), ".repeat(count)
+                + "(x-api-key: )] status=200"
+        },
+        RuleSet::ALL,
+    );
+    assert_linear_allocation_growth(
+        "excess closer list-wrapped chain",
+        |count| {
+            "[".to_owned()
+                + &"(Authorization: Bearer )), ".repeat(count)
+                + "(x-api-key: )] status=200"
+        },
+        |count| "[".to_owned() + &"(Authorization: Bearer )), ".repeat(count) + "(x-api-key: ***",
+        RuleSet::ALL,
+    );
+    assert_linear_allocation_growth(
+        "out-of-order multi-anchor boundaries",
+        |count| {
+            "Authorization: Bearer tok (Authorization: ) (Authorization: ) trailing status=200 "
+                .repeat(count)
+        },
+        |_| {
+            "Authorization: Bearer *** (Authorization: ***(Authorization: *** status=200 "
+                .to_owned()
+        },
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
+        "leading ampersand run",
+        |count| "Authorization: ".to_owned() + &"&".repeat(count) + "mac=TOPSECRET123",
+        |_| "Authorization: ***".to_owned(),
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
+        "known-scheme comma run",
+        |count| "Authorization: Bearer ".to_owned() + &", ".repeat(count) + "TOPSECRET123",
+        |_| "Authorization: Bearer ***".to_owned(),
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
+        "quote barrier prefix",
+        |count| "error=\"expected [\" ".repeat(count) + "Proxy-Authorization: ] mac=TOPSECRET123",
+        |count| "error=\"expected [\" ".repeat(count) + "Proxy-Authorization: ***",
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
 }

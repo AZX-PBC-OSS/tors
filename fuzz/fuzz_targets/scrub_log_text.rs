@@ -31,9 +31,11 @@
 //! The structured generator shared with the `redactor` target adds the full
 //! anchor-family x owner-mask x delimiter x separator x tail matrix, nested
 //! `Authorization` ownership subsets, query `&` non-credential siblings, and
-//! `json.dumps`/`repr()` containers with backslash runs, checking secret
-//! absence, frame and sibling preservation, fixed points, UTF-8 span
-//! boundaries, and `CompiledRedactor` agreement.
+//! `json.dumps`/`repr()` containers with backslash runs, plus the
+//! bracket-prefix x role x ampersand-count x empty-quote x seam x wrapper
+//! matrix (with the documented semicolon-ampersand residual characterized
+//! separately), checking secret absence, frame and sibling preservation, fixed
+//! points, UTF-8 span boundaries, and `CompiledRedactor` agreement.
 
 #![no_main]
 
@@ -117,6 +119,11 @@ fuzz_target!(|s: &str| {
         anchor_handoff::SerializerCase::arbitrary(&mut Unstructured::new(s.as_bytes()))
     {
         anchor_handoff::check_serializer_case(&case);
+    }
+    if let Ok(case) =
+        anchor_handoff::BracketMatrixCase::arbitrary(&mut Unstructured::new(s.as_bytes()))
+    {
+        anchor_handoff::check_bracket_matrix_case(&case);
     }
 
     // Input limits, over the raw fuzzer string: the cap counts scalars, is

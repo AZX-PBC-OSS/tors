@@ -199,6 +199,7 @@ import traceback
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from scrub_container_helpers import serialize_container
 
 import reference
 from reference import reference_scrub_log_text
@@ -6499,6 +6500,11 @@ class TestPunctuationLedStrictValues:
                 secrets=("TOPSECRET123", "S3CRETMARK", "SECRETMARK42"),
             )
         _assert_anchor_fixed_point(
+            "Authorization: abc ; ; ;",
+            AUTH_STRICT,
+            "Authorization: ***;",
+        )
+        _assert_anchor_fixed_point(
             "Authorization: Bearer Token , TOPSECRET123",
             AUTH_STRICT,
             "Authorization: Bearer ***, TOPSECRET123",
@@ -6690,6 +6696,72 @@ class TestPunctuationLedStrictValues:
             ("(Authorization: ) '' status=200", AUTH_STRICT),
         ]:
             self._assert_no_edit(text, rules)
+
+    def test_nested_escaped_empty_quote_bare_tail_fails_closed(self) -> None:
+        empty_quote = "\\" * 6 + '"'
+        for prefix, masked in (("Bearer ) ", "Bearer ***"), ("CustomScheme ", "***")):
+            text = serialize_container(
+                f"(Authorization: {prefix}{empty_quote}{empty_quote} TOPSECRET123",
+                "repr",
+            )
+            expected = serialize_container(f"(Authorization: {masked}", "repr")
+
+            _assert_anchor_fixed_point(
+                text, AUTH_STRICT, expected, secrets=("TOPSECRET123",)
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_serialized_empty_quote_known_scheme_prose_fails_closed(self) -> None:
+        empty_quote = '\\"'
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            text = serialize_container(
+                f"(Authorization: Bearer {empty_quote}{empty_quote} db prose",
+                shape,
+            )
+            expected = serialize_container("(Authorization: Bearer ***", shape)
+
+            _assert_anchor_fixed_point(text, AUTH_STRICT, expected)
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_serialized_empty_quote_known_scheme_glued_tail_fails_closed(self) -> None:
+        empty_quote = '\\"'
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            text = serialize_container(
+                f"(Authorization: Bearer {empty_quote}{empty_quote}TOPSECRET123",
+                shape,
+            )
+            expected = serialize_container("(Authorization: Bearer ***", shape)
+
+            _assert_anchor_fixed_point(
+                text, AUTH_STRICT, expected, secrets=("TOPSECRET123",)
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_unwrapped_deep_backslash_quote_credential_fails_closed(self) -> None:
+        for slash_count in (3, 4, 6, 7):
+            empty_quote = "\\" * slash_count + '"'
+            text = f"Authorization: Bearer {empty_quote}{empty_quote} TOPSECRET123"
+
+            _assert_anchor_fixed_point(
+                text,
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+                secrets=("TOPSECRET123",),
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == (
+                "Authorization: Bearer ***"
+            )
+
+        empty_quote = "\\" * 3 + '"'
+        text = (
+            f"Authorization: Bearer {empty_quote}{empty_quote} "
+            'TOPSECRET123", "next": "safe"'
+        )
+        expected = 'Authorization: Bearer ***", "next": "safe"'
+        _assert_anchor_fixed_point(
+            text, AUTH_STRICT, expected, secrets=("TOPSECRET123",)
+        )
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
 
     def test_empty_wrapper_known_scheme_tail_masks_in_standalone_strict_lane(self) -> None:
         for text, expected in [

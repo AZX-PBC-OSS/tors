@@ -3177,6 +3177,218 @@ class TestActiveOwnerAnchorHandoffProperties:
             assert parsed["next"] == "safe"
 
 
+# --- punctuation-led bracket grammar structured matrix -------------------------------
+
+_BRACKET_PREFIXES = (
+    "(",
+    "[",
+    "[(a), (",
+    "[(Authorization: Bearer secret), (",
+    "[tag] ",
+    'err="[" ',
+    r'{"msg": "err=\"[\" ',
+    "path=/a/[b ",
+    "if a < b, ",
+    "note=(prose, ",
+    "log=[warn; ",
+)
+_BRACKET_ROLES = (
+    ("auth", "Authorization: ", "auth_headers_strict"),
+    ("proxy", "Proxy-Authorization: ", "auth_headers_strict"),
+    ("api_key", "x-api-key: ", "api_key_headers"),
+    ("bearer", "Authorization: Bearer ", "auth_headers_strict"),
+    ("custom", "Authorization: CustomScheme ", "auth_headers_strict"),
+)
+_BRACKET_SEAMS = (",", ";")
+_BRACKET_AMP_COUNTS = (0, 1, 2, 3)
+_BRACKET_EMPTY_QUOTES = ("", '""', "''", '\\"\\"', "\\'\\'")
+_BRACKET_WRAPPERS = ("plain", "json", "repr", "repr_solo", "raw_array")
+_BRACKET_WRAPPER_SHAPES = {
+    "json": "raw",
+    "repr": "repr",
+    "repr_solo": "repr_solo",
+    "raw_array": "raw_array",
+}
+_BRACKET_MARKER = "SECRETMARK42"
+
+
+def _encode_bracket_wrapper(payload: str, wrapper: str) -> str:
+    if wrapper == "plain":
+        return payload
+    return _serialize_container(payload, _BRACKET_WRAPPER_SHAPES[wrapper])
+
+
+@functools.cache
+def _bracket_lane(rule: str) -> tors.CompiledRedactor:
+    return tors.CompiledRedactor([tors.Rule.builtin("lane", f"log:{rule}")])
+
+
+def _assert_compiled_bracket_lane(rule: str, text: str, got: str) -> None:
+    redactor = _bracket_lane(rule)
+    assert redactor.scrub(text) == got
+    assert redactor.scrub(got) == got
+    spans = redactor.find_spans(text)
+    report = redactor.scrub_report(text)
+    assert report["text"] == got
+    assert report["spans"] == spans
+    previous_end = 0
+    cursor = 0
+    rebuilt: list[str] = []
+    for span in spans:
+        start, end = span["start"], span["end"]
+        assert 0 <= start < end <= len(text)
+        assert start >= previous_end
+        previous_end = end
+        rebuilt.append(text[cursor:start])
+        rebuilt.append("***")
+        cursor = end
+    rebuilt.append(text[cursor:])
+    assert "".join(rebuilt) == got
+    assert redactor.find_spans(got) == []
+
+
+def _assert_bracket_matrix_case(
+    prefix: str,
+    role_name: str,
+    rule: str,
+    header: str,
+    seam: str,
+    amp_count: int,
+    empty_quote: str,
+    wrapper: str,
+) -> None:
+    label = (
+        f"role={role_name} seam={seam!r} amp={amp_count} "
+        f"quote={empty_quote!r} wrapper={wrapper} prefix={prefix!r}"
+    )
+    payload = (
+        f"{prefix}{header}{seam}{'&' * amp_count}{empty_quote}"
+        f"mac={_BRACKET_MARKER}"
+    )
+    text = _encode_bracket_wrapper(payload, wrapper)
+    rules = [rule]
+    got = tors.scrub_log_text(text, rules)
+    assert got == reference_scrub_log_text(text, rules), (
+        f"{label} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+    )
+    assert tors.scrub_log_text(got, rules) == got, label
+    _assert_one_round_parity(text, rules)
+    if wrapper != "plain":
+        _assert_serializer_sibling(got, _BRACKET_WRAPPER_SHAPES[wrapper])
+    semicolon_ampersand_residual = (
+        seam == ";" and amp_count == 1 and empty_quote == ""
+    )
+    if semicolon_ampersand_residual:
+        assert got.count(_BRACKET_MARKER) == 1, label
+        assert f"***&mac={_BRACKET_MARKER}" in got, label
+    else:
+        assert _BRACKET_MARKER not in got, label
+    assert "***" in got, label
+    _assert_compiled_bracket_lane(rule, text, got)
+
+
+@st.composite
+def _bracket_matrix_case(
+    draw: st.DrawFn,
+) -> tuple[str, str, str, str, str, int, str, str]:
+    prefix = draw(st.sampled_from(_BRACKET_PREFIXES))
+    role_name, header, rule = draw(st.sampled_from(_BRACKET_ROLES))
+    seam = draw(st.sampled_from(_BRACKET_SEAMS))
+    amp_count = draw(st.sampled_from(_BRACKET_AMP_COUNTS))
+    empty_quote = draw(st.sampled_from(_BRACKET_EMPTY_QUOTES))
+    wrapper = draw(st.sampled_from(_BRACKET_WRAPPERS))
+    return prefix, role_name, rule, header, seam, amp_count, empty_quote, wrapper
+
+
+class TestBracketGrammarMatrix:
+    def test_structured_bracket_matrix_keeps_secrets_absent_and_frames_intact(
+        self,
+    ) -> None:
+        executed = 0
+        for prefix in _BRACKET_PREFIXES:
+            for role_name, header, rule in _BRACKET_ROLES:
+                for seam in _BRACKET_SEAMS:
+                    for amp_count in _BRACKET_AMP_COUNTS:
+                        for empty_quote in ("", '""'):
+                            for wrapper in _BRACKET_WRAPPERS:
+                                _assert_bracket_matrix_case(
+                                    prefix,
+                                    role_name,
+                                    rule,
+                                    header,
+                                    seam,
+                                    amp_count,
+                                    empty_quote,
+                                    wrapper,
+                                )
+                                executed += 1
+        assert executed == (
+            len(_BRACKET_PREFIXES)
+            * len(_BRACKET_ROLES)
+            * len(_BRACKET_SEAMS)
+            * len(_BRACKET_AMP_COUNTS)
+            * 2
+            * len(_BRACKET_WRAPPERS)
+        )
+
+    def test_empty_quote_bare_tails_keep_secrets_absent_across_wrappers(self) -> None:
+        for prefix in ("", "("):
+            for role_name, header, rule in _BRACKET_ROLES:
+                for closer in ")]}>":
+                    for empty_quote in _BRACKET_EMPTY_QUOTES[1:]:
+                        for wrapper in _BRACKET_WRAPPERS:
+                            payload = (
+                                f"{prefix}{header}{closer} {empty_quote} "
+                                f"{_BRACKET_MARKER}"
+                            )
+                            text = _encode_bracket_wrapper(payload, wrapper)
+                            rules = [rule]
+                            got = tors.scrub_log_text(text, rules)
+                            label = (
+                                f"role={role_name} closer={closer!r} "
+                                f"quote={empty_quote!r} wrapper={wrapper} "
+                                f"prefix={prefix!r}"
+                            )
+                            assert got == reference_scrub_log_text(text, rules), label
+                            assert _BRACKET_MARKER not in got, (
+                                label,
+                                text,
+                                got,
+                                _bracket_lane(rule).find_spans(text),
+                            )
+                            assert tors.scrub_log_text(got, rules) == got, label
+                            _assert_one_round_parity(text, rules)
+                            if wrapper != "plain":
+                                _assert_serializer_sibling(
+                                    got, _BRACKET_WRAPPER_SHAPES[wrapper]
+                                )
+                            _assert_compiled_bracket_lane(rule, text, got)
+
+        empty_quote = _BRACKET_EMPTY_QUOTES[3]
+        for wrapper in _BRACKET_WRAPPERS:
+            payload = (
+                f"Authorization: CustomScheme {empty_quote}{empty_quote} "
+                f"{_BRACKET_MARKER}"
+            )
+            text = _encode_bracket_wrapper(payload, wrapper)
+            rules = ["auth_headers_strict"]
+            got = tors.scrub_log_text(text, rules)
+            assert got == reference_scrub_log_text(text, rules), (text, got)
+            assert _BRACKET_MARKER not in got, (text, got)
+            assert tors.scrub_log_text(got, rules) == got
+            _assert_one_round_parity(text, rules)
+            if wrapper != "plain":
+                _assert_serializer_sibling(got, _BRACKET_WRAPPER_SHAPES[wrapper])
+            _assert_compiled_bracket_lane("auth_headers_strict", text, got)
+
+    @given(case=_bracket_matrix_case())
+    @settings(max_examples=300, deadline=None)
+    def test_bracket_matrix_property_keeps_secrets_absent_and_frames_intact(
+        self, case: tuple[str, str, str, str, str, int, str, str]
+    ) -> None:
+        _assert_bracket_matrix_case(*case)
+
+
 # --- serializer-wrapped container sweep ----------------------------------------------
 
 _SERIALIZER_SHAPES = ("raw", "repr", "repr_solo", "raw_array", "nested")

@@ -1633,6 +1633,82 @@ class TestAuthHeadersStrictFloodScaling:
             label="the strict-auth preserved-prefix empty-comma flood pin",
         )
 
+    @pytest.mark.timing
+    def test_deep_matched_container_nesting_stays_linear(self) -> None:
+        """N matched openers before one strict auth header and N matched
+        closers as its value grow N -> 2N -> 4N. The bracket index builds once
+        per scan and each closer query is O(1), so the pair grows with the
+        nesting depth."""
+        _assert_exact_then_linear_steps(
+            lambda count: "(" * count + "Authorization: " + ")" * count + " status=200",
+            lambda count: "(" * count
+            + "Authorization: "
+            + ")" * count
+            + " status=200",
+            _STRICT_AUTH_RULES,
+            small=10_000,
+            label="the deep matched container nesting pin",
+        )
+
+    @pytest.mark.timing
+    def test_prefix_closer_mismatch_flood_stays_linear(self) -> None:
+        """N openers followed by N mismatched closers and an orphan-closer
+        auth value grow N -> 2N -> 4N. Mismatch handling reads only the stack
+        top, so an O(1) check per closer keeps the pair linear."""
+        _assert_exact_then_linear_steps(
+            lambda count: "(" * count
+            + "]" * count
+            + " Authorization: ) mac=TOPSECRET123",
+            lambda count: "(" * count
+            + "]" * count
+            + " Authorization: ***",
+            _STRICT_AUTH_RULES,
+            small=10_000,
+            label="the prefix closer mismatch flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_leading_ampersand_run_stays_linear(self) -> None:
+        """One strict auth header whose leading ampersand run grows
+        N -> 2N -> 4N before a credential parameter. The separator grammar
+        consumes each ampersand once and fails closed without a per-prefix
+        rescan."""
+        _assert_exact_then_linear_steps(
+            lambda count: "Authorization: " + "&" * count + "mac=TOPSECRET123",
+            lambda _count: "Authorization: ***",
+            _STRICT_AUTH_RULES,
+            small=20_000,
+            label="the leading ampersand run pin",
+        )
+
+    @pytest.mark.timing
+    def test_known_scheme_comma_run_stays_linear(self) -> None:
+        """A known-scheme value whose leading comma-OWS run grows
+        N -> 2N -> 4N before a credential token. The value scan crosses each
+        separator once."""
+        _assert_exact_then_linear_steps(
+            lambda count: "Authorization: Bearer " + ", " * count + "TOPSECRET123",
+            lambda _count: "Authorization: Bearer ***",
+            _STRICT_AUTH_RULES,
+            small=20_000,
+            label="the known-scheme comma run pin",
+        )
+
+    @pytest.mark.timing
+    def test_quote_barrier_prefix_flood_stays_linear(self) -> None:
+        """Repeated quoted opener-looking prose before an orphan-closer auth
+        header grows N -> 2N -> 4N. Quote barriers advance one byte at a time
+        rather than rescanning the line."""
+        _assert_exact_then_linear_steps(
+            lambda count: 'error="expected [" ' * count
+            + "Proxy-Authorization: ] mac=TOPSECRET123",
+            lambda count: 'error="expected [" ' * count
+            + "Proxy-Authorization: ***",
+            _STRICT_AUTH_RULES,
+            small=5_000,
+            label="the quote barrier prefix flood pin",
+        )
+
 
 # --- scrub_log_text: anchor-handoff and quote-lookahead floods ---------------------
 #
@@ -1808,6 +1884,59 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             ["api_key_headers", "oauth_tokens"],
             small=5_000,
             label="the repr key-closer retry flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_list_wrapped_empty_frame_chain_stays_linear(self) -> None:
+        """A bracketed list holding N matched empty bearer frames and a final
+        empty api-key frame grows N -> 2N -> 4N. The lane scan shares one
+        bracket snapshot across owner scans, so the empty chain stays
+        unchanged in linear time."""
+        _assert_exact_then_linear_steps(
+            lambda count: "["
+            + "(Authorization: Bearer ), " * count
+            + "(x-api-key: )] status=200",
+            lambda count: "["
+            + "(Authorization: Bearer ), " * count
+            + "(x-api-key: )] status=200",
+            "all",
+            small=4_000,
+            label="the list-wrapped empty frame chain pin",
+        )
+
+    @pytest.mark.timing
+    def test_excess_closer_list_wrapped_chain_stays_linear(self) -> None:
+        """A bracketed list holding N excess-closer bearer frames and a final
+        api-key frame grows N -> 2N -> 4N. Excess closers mark the shared
+        bracket state dirty once, and the final frame still fails closed."""
+        _assert_exact_then_linear_steps(
+            lambda count: "["
+            + "(Authorization: Bearer )), " * count
+            + "(x-api-key: )] status=200",
+            lambda count: "["
+            + "(Authorization: Bearer )), " * count
+            + "(x-api-key: ***",
+            "all",
+            small=4_000,
+            label="the excess closer list-wrapped chain pin",
+        )
+
+    @pytest.mark.timing
+    def test_out_of_order_multi_anchor_boundary_flood_stays_linear(self) -> None:
+        """Repeated single-line multi-anchor boundaries with out-of-order anchor
+        positions grow N -> 2N -> 4N. Persistent bracket snapshots answer each
+        boundary query in O(1) regardless of lookup order."""
+        _assert_exact_then_linear_steps(
+            lambda count: (
+                "Authorization: Bearer tok (Authorization: ) (Authorization: ) trailing status=200 "
+                * count
+            ),
+            lambda _count: (
+                "Authorization: Bearer *** (Authorization: ***(Authorization: *** status=200 "
+            ),
+            _STRICT_AUTH_RULES,
+            small=2_000,
+            label="the out-of-order multi-anchor boundary flood pin",
         )
 
     @pytest.mark.timing
