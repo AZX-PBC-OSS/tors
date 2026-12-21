@@ -2910,6 +2910,121 @@ def test_composed_auth_builtins_preserve_owner_anchors_across_scan_surfaces(
 
 
 @pytest.mark.parametrize(
+    ("text", "expected", "masked"),
+    [
+        (
+            '{"msg": "Authorization: Bearer ""Zq9SecretMarker"}',
+            '{"msg": "Authorization: Bearer ***"}',
+            '""Zq9SecretMarker',
+        ),
+        (
+            'Authorization: CustomScheme "" TOPSECRET123',
+            "Authorization: ***",
+            'CustomScheme "" TOPSECRET123',
+        ),
+    ],
+    ids=["empty-wrapper-known-scheme", "empty-quote-unknown-scheme"],
+)
+def test_empty_quote_builtins_agree_across_compiled_scan_surfaces(
+    text: str, expected: str, masked: str
+) -> None:
+    strict = tors.CompiledRedactor(
+        [tors.Rule.builtin("credential", "log:auth_headers_strict")]
+    )
+    start = text.index(masked)
+    strict_spans = [
+        {
+            "start": start,
+            "end": start + len(masked),
+            "rule": "credential",
+            "label": "credential",
+        }
+    ]
+
+    assert strict.scrub(text) == expected
+    assert strict.scrub(expected) == expected
+    assert strict.find_spans(text) == strict_spans
+    assert strict.scrub_report(text) == {
+        "text": expected,
+        "counts": {"credential": 1},
+        "spans": strict_spans,
+    }
+    assert strict.scrub_folded(text) == expected
+    assert strict.find_spans_folded(text) == strict_spans
+
+    preset = tors.CompiledRedactor([tors.Rule.builtin("family", "log:all")])
+    expanded = tors.CompiledRedactor(
+        [tors.Rule.builtin(name, f"log:{name}") for name in tors.LOG_RULES_ALL]
+    )
+    assert preset.scrub(text) == expanded.scrub(text) == expected
+    assert [(span["start"], span["end"]) for span in preset.find_spans(text)] == [
+        (span["start"], span["end"]) for span in expanded.find_spans(text)
+    ]
+
+    staged = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("extended", "log:auth_headers_extended", stage=0),
+            tors.Rule.builtin("strict", "log:auth_headers_strict", stage=1),
+        ]
+    )
+    staged_spans = [
+        {
+            "start": start,
+            "end": start + len(masked),
+            "rule": "strict",
+            "label": "strict",
+        }
+    ]
+    assert staged.scrub(text) == expected
+    assert staged.scrub(expected) == expected
+    assert staged.find_spans(text) == staged_spans
+    assert staged.scrub_report(text) == {
+        "text": expected,
+        "counts": {"strict": 1},
+        "spans": staged_spans,
+    }
+
+
+@pytest.mark.parametrize(
+    ("spec", "text", "allow_prefix"),
+    [
+        (
+            "log:auth_headers_strict",
+            'Authorization: CustomScheme ""public-a, secret-b',
+            'CustomScheme ""public-',
+        ),
+        (
+            "log:auth_headers_strict",
+            'Authorization: *** ""public-a, secret-b',
+            '""public-',
+        ),
+        (
+            "log:api_key_headers",
+            'x-api-key: ) ""public-a, secret-b',
+            ') ""public-',
+        ),
+    ],
+    ids=["unknown-scheme", "preserved-prefix", "closer-and-empty-quote"],
+)
+def test_empty_frame_led_credentials_stay_atomic_under_prefix_allowlists(
+    spec: str, text: str, allow_prefix: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("credential", spec, allow_prefixes=[allow_prefix])]
+    )
+
+    assert redactor.scrub(text) == text
+    assert redactor.find_spans(text) == []
+    assert redactor.scrub_report(text) == {
+        "text": text,
+        "counts": {},
+        "spans": [],
+    }
+    assert redactor.scrub_folded(text) == text
+    assert redactor.find_spans_folded(text) == []
+
+
+@pytest.mark.parametrize(
     "header",
     [
         "X-Authorization",

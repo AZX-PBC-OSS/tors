@@ -3695,6 +3695,358 @@
       ],
       "text": "access_token=\\\"tok\\\" Cookie: sid=\"abc\",SECRETMARK99",
       "scrub": "access_token=\\\"***"
+    },
+    {
+      "name": "strict-empty-wrapper-quote-glued-credential-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"msg\": \"Authorization: \"\"Zq9SecretMarker\"}",
+      "scrub": "{\"msg\": \"Authorization: ***\"}"
+    },
+    {
+      "name": "strict-empty-wrapper-quote-glued-credential-keeps-sibling",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"msg\": \"Authorization: \"\"Zq9SecretMarker\", \"next\": \"safe\"}",
+      "scrub": "{\"msg\": \"Authorization: ***\", \"next\": \"safe\"}"
+    },
+    {
+      "name": "strict-empty-wrapper-quote-glued-credential-preserves-curl-frame",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "curl -H \"Authorization: \"\"Zq9SecretMarker\"",
+      "scrub": "curl -H \"Authorization: ***\""
+    },
+    {
+      "name": "strict-single-quote-wrapper-glued-credential-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "curl -H 'Authorization: ''Zq9SecretMarker'",
+      "scrub": "curl -H 'Authorization: ***'"
+    },
+    {
+      "name": "api-key-empty-wrapper-quote-glued-credential-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "{\"msg\": \"x-api-key: \"\"Zq9SecretMarker\"}",
+      "scrub": "{\"msg\": \"x-api-key: ***\"}"
+    },
+    {
+      "name": "strict-empty-wrapper-quote-amp-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"msg\": \"Authorization: \"\"&mac=TOPSECRET123\"}",
+      "scrub": "{\"msg\": \"Authorization: ***\"}"
+    },
+    {
+      "name": "strict-bearer-empty-wrapper-quote-glued-credential-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"msg\": \"Authorization: Bearer \"\"Zq9SecretMarker\"}",
+      "scrub": "{\"msg\": \"Authorization: Bearer ***\"}"
+    },
+    {
+      "name": "strict-bearer-empty-wrapper-quote-amp-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"msg\": \"Authorization: Bearer \"\"&mac=TOPSECRET123\"}",
+      "scrub": "{\"msg\": \"Authorization: Bearer ***\"}"
+    },
+    {
+      "name": "strict-empty-wrapper-owner-declined-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "family", "builtin": "log:all" }
+      ],
+      "text": "{\"msg\": \"Authorization: \"access_token=secret123,TOPSECRET456\"}",
+      "scrub": "{\"msg\": \"Authorization: ***\"}"
+    },
+    {
+      "name": "strict-bearer-empty-wrapper-owner-declined-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "family", "builtin": "log:all" }
+      ],
+      "text": "{\"msg\": \"Authorization: Bearer \"access_token=secret123,TOPSECRET456\"}",
+      "scrub": "{\"msg\": \"Authorization: Bearer ***\"}"
+    },
+    {
+      "name": "strict-empty-quote-amp-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: \"\"&mac=TOPSECRET123",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "api-key-empty-quote-amp-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: \"\"&mac=TOPSECRET123",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "strict-bearer-empty-quote-amp-tail-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: Bearer \"\"&mac=TOPSECRET123",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "strict-unmatched-closer-empty-quote-token-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: ) \"\" TOPSECRET123",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "api-key-unmatched-closer-empty-quote-token-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: ) \"\" TOPSECRET123",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "strict-bearer-unmatched-closer-empty-quote-token-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: Bearer ) \"\" TOPSECRET123",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "strict-unmatched-closer-empty-quote-field-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: ) \"\" status=200",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "api-key-unmatched-closer-empty-quote-field-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: ) \"\" status=200",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "strict-preserved-prefix-empty-quote-token-masks-one-pass",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: *** \"\" TOPSECRET123",
+      "scrub": "Authorization: *** ***"
+    },
+    {
+      "name": "api-key-preserved-prefix-empty-quote-token-masks-one-pass",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: *** \"\" TOPSECRET123",
+      "scrub": "x-api-key: *** ***"
+    },
+    {
+      "name": "strict-unknown-scheme-empty-quote-token-masks-one-pass",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: CustomScheme \"\" TOPSECRET123",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "strict-matched-closer-empty-quote-field-stays-intact",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "(Authorization: ) \"\" status=200",
+      "scrub": "(Authorization: ) \"\" status=200"
+    },
+    {
+      "name": "strict-unmatched-closer-empty-quote-eof-stays-intact",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: ) \"\"",
+      "scrub": "Authorization: ) \"\""
+    },
+    {
+      "name": "strict-bearer-empty-quote-prose-stays-intact",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: Bearer \"\" db prose",
+      "scrub": "Authorization: Bearer \"\" db prose"
+    },
+    {
+      "name": "strict-empty-wrapper-quote-control-stays-intact",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"msg\": \"Authorization: \"}",
+      "scrub": "{\"msg\": \"Authorization: \"}"
+    },
+    {
+      "name": "strict-digest-double-amp-closer-pair-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: Digest &&Zq9SecretMarker",
+      "scrub": "Authorization: Digest ***"
+    },
+    {
+      "name": "strict-hawk-amp-semicolon-closer-pair-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: Hawk &:Zq9SecretMarker",
+      "scrub": "Authorization: Hawk ***"
+    },
+    {
+      "name": "strict-aws4-amp-semicolon-closer-pair-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: AWS4-HMAC-SHA256 &;Zq9SecretMarker",
+      "scrub": "Authorization: AWS4-HMAC-SHA256 ***"
+    },
+    {
+      "name": "strict-digest-double-closer-pair-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: Digest ))Zq9SecretMarker",
+      "scrub": "Authorization: Digest ***"
+    },
+    {
+      "name": "strict-unknown-scheme-double-amp-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: CustomScheme &&Zq9SecretMarker",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "strict-scheme-less-double-amp-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: &&Zq9SecretMarker",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "api-key-double-amp-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: &&Zq9SecretMarker",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "api-key-double-closer-pair-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: ))Zq9SecretMarker",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "strict-colon-glued-amp-field-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: &mac=TOPSECRET123",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "strict-bearer-colon-glued-amp-field-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: Bearer &mac=TOPSECRET123",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "strict-colon-glued-amp-field-preserves-trailing-query",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: &mac=TOPSECRET123&next=1",
+      "scrub": "Authorization: ***&next=1"
+    },
+    {
+      "name": "strict-repeated-amp-prefix-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: &&mac=TOPSECRET123",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "strict-spaced-semicolon-amp-field-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: ; &mac=TOPSECRET123",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "api-key-colon-glued-amp-field-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }
+      ],
+      "text": "x-api-key: &mac=TOPSECRET123",
+      "scrub": "x-api-key: ***"
+    },
+    {
+      "name": "strict-orphan-closer-before-field-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Proxy-Authorization: ] mac=TOPSECRET123",
+      "scrub": "Proxy-Authorization: ***"
+    },
+    {
+      "name": "strict-excess-closer-after-matched-opener-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "(Authorization: )) status=200",
+      "scrub": "(Authorization: ***"
+    },
+    {
+      "name": "strict-known-scheme-leading-comma-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: Bearer , TOPSECRET123",
+      "scrub": "Authorization: Bearer ***"
+    },
+    {
+      "name": "strict-known-scheme-leading-comma-keeps-trailing-field",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: Bearer , TOPSECRET123 status=200",
+      "scrub": "Authorization: Bearer *** status=200"
+    },
+    {
+      "name": "strict-empty-initial-semicolon-stays-intact",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: ;;",
+      "scrub": "Authorization: ;;"
     }
   ],
   "refusals": [
