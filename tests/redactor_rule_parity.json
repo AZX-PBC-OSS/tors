@@ -2136,10 +2136,10 @@
         {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"}
       ],
       "text": "x-api-key: msg=\"ok\"\nx-api-key: k1 \"a, b\" request_id=abc\nx-api-key: k1 \"a\"Cookie: sid=1",
-      "scrub": "x-api-key: ***\nx-api-key: ***\" request_id=abc\nx-api-key: ***",
+      "scrub": "x-api-key: ***\nx-api-key: *** request_id=abc\nx-api-key: ***",
       "spans": [
         {"start": 11, "end": 19, "rule": "keys", "label": "keys"},
-        {"start": 31, "end": 39, "rule": "keys", "label": "keys"},
+        {"start": 31, "end": 40, "rule": "keys", "label": "keys"},
         {"start": 67, "end": 86, "rule": "keys", "label": "keys"}
       ],
       "labels": ["keys"],
@@ -4241,12 +4241,12 @@
       "scrub": "authorization=***&status=500"
     },
     {
-      "name": "strict-unknown-scheme-standalone-quoted-list-element-survives-at-record-boundary",
+      "name": "strict-unknown-scheme-quoted-list-element-masks-at-record-boundary",
       "rules": [
         { "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_strict" }
       ],
       "text": "Authorization: CustomScheme k1, \"value\"",
-      "scrub": "Authorization: ***, \"value\""
+      "scrub": "Authorization: ***"
     },
     {
       "name": "strict-wrapped-inner-closer-credential-tail-fails-closed",

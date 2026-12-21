@@ -2585,7 +2585,7 @@ class TestCloserAndQuoteLedStrictFrames:
             ("Authorization: Bearer , )", "Authorization: Bearer , )"),
             ("x-api-key: , request_id=abc", "x-api-key: , request_id=abc"),
             ("x-api-key: , , ", "x-api-key: , , "),
-            ('x-api-key: , "k2"', 'x-api-key: , "k2"'),
+            ('x-api-key: , "k2"', 'x-api-key: ***'),
             ("x-api-key: k1, )", "x-api-key: ***, )"),
             ("x-api-key: k1,&status=200", "x-api-key: ***,&status=200"),
             (

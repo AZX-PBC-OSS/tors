@@ -1164,6 +1164,93 @@ def test_an_api_key_allowlist_preserves_a_comma_inside_a_quoted_value(
     assert redactor.find_spans(text) == []
 
 
+def test_quoted_and_mixed_strict_header_lists_mask_atomically() -> None:
+    cases = (
+        (
+            "log:api_key_headers",
+            'x-api-key: "KEY_ONE", "KEY_TWO"',
+            "x-api-key: ***",
+        ),
+        (
+            "log:api_key_headers",
+            'x-api-key: k1, "k2", k3',
+            "x-api-key: ***",
+        ),
+        (
+            "log:api_key_headers",
+            'x-api-key: k1, " status=SECRET',
+            "x-api-key: ***",
+        ),
+        (
+            "log:api_key_headers",
+            "curl -H 'x-api-key: \"k1\"x" + "\\" * 2 + "'SECRET",
+            "curl -H 'x-api-key: ***",
+        ),
+        (
+            "log:api_key_headers",
+            'x-api-key: "***", "KEY_TWO"',
+            'x-api-key: "***", ***',
+        ),
+        (
+            "log:api_key_headers",
+            "curl -H 'x-api-key: \"KEY_ONE\", \"KEY_TWO\"' https://x",
+            "curl -H 'x-api-key: ***' https://x",
+        ),
+        (
+            "log:auth_headers_strict",
+            'Authorization: "KEY_ONE", "KEY_TWO"',
+            "Authorization: ***",
+        ),
+        (
+            "log:auth_headers_strict",
+            'Authorization: CustomScheme k1, "k2"',
+            "Authorization: ***",
+        ),
+        (
+            "log:auth_headers_strict",
+            'Authorization: CustomScheme k1, " status=SECRET',
+            "Authorization: ***",
+        ),
+        (
+            "log:auth_headers_strict",
+            'Authorization: CustomScheme k1, "next": "safe"}',
+            'Authorization: ***, "next": "safe"}',
+        ),
+    )
+    for spec, text, expected in cases:
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("cred", spec)])
+        assert redactor.scrub(text) == expected, (spec, text)
+        assert redactor.scrub(expected) == expected, (spec, expected)
+        assert redactor.find_spans(expected) == []
+
+
+def test_mixed_list_allowlists_split_only_bare_led_values() -> None:
+    keys = tors.CompiledRedactor(
+        [tors.Rule.builtin("keys", "log:api_key_headers", allow_prefixes=["public-"])]
+    )
+    assert keys.scrub('x-api-key: "public-a", "secret-b"') == "x-api-key: ***"
+    assert keys.scrub('x-api-key: "public-a"') == 'x-api-key: "public-a"'
+    assert keys.scrub('x-api-key: "public-a", "secret,b"') == "x-api-key: ***"
+    assert (
+        keys.scrub('x-api-key: public-a, "secret-b"')
+        == 'x-api-key: public-a, ***'
+    )
+    assert (
+        keys.scrub('x-api-key: public-a, "secret,b", tail')
+        == 'x-api-key: public-a, ***, ***'
+    )
+
+
+def test_quoted_list_output_has_no_second_pass_spans() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("cred", "log:all")])
+    text = 'x-api-key: "KEY_ONE", access_token=tok'
+    expected = 'x-api-key: "***", access_token=***'
+
+    assert redactor.scrub(text) == expected
+    assert redactor.scrub(expected) == expected
+    assert redactor.find_spans(expected) == []
+
+
 @pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
 @pytest.mark.parametrize(
     ("text", "allow_prefixes", "expected", "start", "end"),
@@ -1881,7 +1968,7 @@ def test_non_frame_led_lists_still_split_under_a_matching_prefix_allowlist(
         (
             'Authorization: public-a"x,token="a,b", SECRETM7RK00',
             "public-",
-            'Authorization: public-a"x,***,***", SECRETM7RK00',
+            'Authorization: public-a"x,***, ***',
         ),
     ],
     ids=[

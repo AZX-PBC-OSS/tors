@@ -238,15 +238,15 @@ test("docs api-key comma-OWS list examples match runtime behavior", () => {
   );
   assert.equal(
     scrubLogText('x-api-key: "k1", k2', ["api_key_headers"]),
-    'x-api-key: "***", k2',
+    'x-api-key: ***',
   );
   assert.equal(
     scrubLogText('x-api-key: k1, "k2"', ["api_key_headers"]),
-    'x-api-key: ***, "k2"',
+    'x-api-key: ***',
   );
   assert.equal(
     scrubLogText('x-api-key: k1, "k2", k3', ["api_key_headers"]),
-    'x-api-key: ***, "k2", k3',
+    'x-api-key: ***',
   );
   assert.equal(
     scrubLogText("x-api-key: k1, (k2), k3", ["api_key_headers"]),

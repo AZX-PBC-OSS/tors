@@ -421,9 +421,9 @@ class TestApiReferenceExamples:
             ),
             ("x-api-key: k1, Cookie: sid=1", "x-api-key: ***"),
             ("x-api-key: k1, k2=pad", "x-api-key: ***, k2=pad"),
-            ('x-api-key: "k1", k2', 'x-api-key: "***", k2'),
-            ('x-api-key: k1, "k2"', 'x-api-key: ***, "k2"'),
-            ('x-api-key: k1, "k2", k3', 'x-api-key: ***, "k2", k3'),
+            ('x-api-key: "k1", k2', 'x-api-key: ***'),
+            ('x-api-key: k1, "k2"', 'x-api-key: ***'),
+            ('x-api-key: k1, "k2", k3', 'x-api-key: ***'),
             ("x-api-key: k1, (k2), k3", "x-api-key: ***), k3"),
         ):
             assert tors.scrub_log_text(text, ["api_key_headers"]) == expected, text
@@ -793,7 +793,7 @@ class TestApiReferenceExamples:
             (
                 'Authorization: CustomScheme k1, "value"',
                 strict,
-                'Authorization: ***, "value"',
+                "Authorization: ***",
             ),
             (
                 'Authorization: CustomScheme k1, "k2" extra_secret',

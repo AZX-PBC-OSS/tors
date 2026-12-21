@@ -6286,28 +6286,121 @@ class TestApiKeyHeaders:
             # OWS-local semicolons, closers, quotes, and escapes.
             ("x-api-key: k1,;b", "x-api-key: ***"),
             ("x-api-key: k1,;", "x-api-key: ***;"),
-            ('x-goog-api-key: k1,k1; "k2","k2"', 'x-goog-api-key: ***,"k2"'),
+            ('x-goog-api-key: k1,k1; "k2","k2"', 'x-goog-api-key: ***'),
             ("x-api-key: k1, ;next=1", "x-api-key: ***, ;next=1"),
             ("x-api-key: k1,)", "x-api-key: ***)"),
             ("x-api-key: k1, )", "x-api-key: ***, )"),
             ("(x-api-key: k1, k2)", "(x-api-key: ***)"),
-            ('x-api-key: "k1", k2', 'x-api-key: "***", k2'),
-            ('x-api-key: k1, "k2"', 'x-api-key: ***, "k2"'),
-            ('x-api-key: k1, "k2", k3', 'x-api-key: ***, "k2", k3'),
+            ('x-api-key: "k1", k2', 'x-api-key: ***'),
+            ('x-api-key: k1, "k2"', 'x-api-key: ***'),
+            ('x-api-key: k1, "k2", k3', 'x-api-key: ***'),
+            ('x-api-key: "KEY_ONE", "KEY_TWO"', 'x-api-key: ***'),
+            ('x-api-key: "KEY_ONE", KEY_TWO', 'x-api-key: ***'),
+            ('x-api-key: "KEY_ONE"extra, "KEY_TWO"', 'x-api-key: ***'),
+            (r'x-api-key: k1, \t"a status=SECRET"', 'x-api-key: ***'),
+            ('x-api-key: "KEY_ONE", access_token=tok', 'x-api-key: ***'),
+            ('x-api-key: "KEY_ONE", access_token=tok secret2', 'x-api-key: ***'),
+            (
+                "curl -H 'x-api-key: \"KEY_ONE\"' https://x",
+                "curl -H 'x-api-key: \"***\"' https://x",
+            ),
+            (
+                "curl -H 'x-api-key: \"k1\", status=500' https://x",
+                "curl -H 'x-api-key: \"***\", status=500' https://x",
+            ),
+            (
+                '{"hdr": "x-api-key: \'a\'", "user": "ada"}',
+                '{"hdr": "x-api-key: \'***\'", "user": "ada"}',
+            ),
+            (
+                'x-api-key: "KEY_ONE", status=500',
+                'x-api-key: "***", status=500',
+            ),
+            (
+                'x-api-key: "KEY_ONE", "KEY_TWO" status=500',
+                'x-api-key: *** status=500',
+            ),
+            (
+                'x-api-key: "KEY_ONE", "KEY_TWO", status=500',
+                'x-api-key: ***, status=500',
+            ),
+            ("x-api-key: 'KEY_ONE', 'KEY_TWO'", "x-api-key: ***"),
+            (
+                'x-api-key: "KEY_\\"ONE\\"", "KEY_TWO"',
+                "x-api-key: ***",
+            ),
+            ('x-api-key: k1, " secret"', "x-api-key: ***"),
+            ('x-api-key: k1, " status=SECRET', "x-api-key: ***"),
+            ('x-api-key: k1, ",", "SECRET"', "x-api-key: ***"),
+            ('x-api-key: k1, ";", "SECRET"', "x-api-key: ***"),
+            ('x-api-key=k1, "&SECRET"', "x-api-key=***"),
+            ('x-api-key=k1, "&status=500"', "x-api-key=***"),
+            ('x-api-key: k1, "&status=500"', "x-api-key: ***"),
+            ('x-api-key: k1, ", status=500"', "x-api-key: ***"),
+            ('x-api-key: k1, "; status=500"', "x-api-key: ***"),
+            ('x-api-key=k1, "&SECRET', "x-api-key=***"),
+            ('x-api-key: k1, "}", "SECRET"', "x-api-key: ***"),
+            ('x-api-key: k1, "]", "SECRET"', "x-api-key: ***"),
+            ('x-api-key: k1, ")", "SECRET"', "x-api-key: ***"),
+            ('x-api-key: k1, ">", "SECRET"', "x-api-key: ***"),
+            (r'x-api-key: k1, "\nSECRET"', "x-api-key: ***"),
+            ('x-api-key="KEY_ONE", "&SECRET"', "x-api-key=***"),
+            (
+                'msg="x-api-key=k1, "&next="foo"',
+                'msg="x-api-key=***"&next="foo"',
+            ),
+            ('x-api-key: Cookie: bad, "k2"', "x-api-key: ***"),
+            ('x-api-key: "***", "KEY_TWO"', 'x-api-key: "***", ***'),
+            ('x-api-key: ***, "KEY_TWO"', "x-api-key: ***, ***"),
+            (
+                'x-api-key: ***, "***", "k2"',
+                'x-api-key: ***, "***", ***',
+            ),
+            ('x-api-key: , , "k2"', 'x-api-key: ***'),
+            ('x-api-key: ***, , "k2"', 'x-api-key: ***, , ***'),
+            ('x-api-key: "***", , "k2"', 'x-api-key: "***", , ***'),
+            ('x-api-key: "***", , "***"', 'x-api-key: "***", , "***"'),
+            ('x-api-key: "***", "***"', 'x-api-key: "***", "***"'),
+            ('x-api-key: ***, "***"', 'x-api-key: ***, "***"'),
+            (
+                'x-api-key: "github~abc1234def56", "k2"',
+                'x-api-key: "github~abc1234def56", ***',
+            ),
+            (
+                '{"hdr": "x-api-key: \'a\', \'sibling\': \'safe\', '
+                '\'c\': \'raw-secret\'", "user": "ada"}',
+                '{"hdr": "x-api-key: ***", "user": "ada"}',
+            ),
+            (
+                '{"detail": "failed x-api-key: \\"KEY_ONE\\", \\"KEY_TWO\\"", "user": "ada"}',
+                '{"detail": "failed x-api-key: ***", "user": "ada"}',
+            ),
+            (
+                "curl -H 'x-api-key: \"KEY_ONE\", \"KEY_TWO\"' https://x",
+                "curl -H 'x-api-key: ***' https://x",
+            ),
+            (
+                "curl -H 'x-api-key: \"KEY_ONE\"extra' https://x",
+                "curl -H 'x-api-key: ***' https://x",
+            ),
+            (
+                "curl -H 'x-api-key: \"k1\"x" + "\\" * 2 + "'SECRET",
+                "curl -H 'x-api-key: ***",
+            ),
             ("x-api-key: k1, (k2), k3", "x-api-key: ***), k3"),
             # Mid-value quotes open and close within a bare element (resetting
             # across list separators) while stopping at trailing fields and
             # owner-valid anchors.
             ('x-api-key: msg="ok"', "x-api-key: ***"),
-            ('x-api-key: k1 "a, b"', 'x-api-key: ***"'),
+            ('x-api-key: k1 "a, b"', 'x-api-key: ***'),
             ('x-api-key: msg="ok" request_id=abc', "x-api-key: *** request_id=abc"),
-            ('x-api-key: k1 "a, b" request_id=abc', 'x-api-key: ***" request_id=abc'),
+            ('x-api-key: k1 "a, b" request_id=abc', 'x-api-key: *** request_id=abc'),
             ('x-api-key: k1 "a"Cookie: sid=1', "x-api-key: ***"),
             ('x-api-key: k1 "a" Cookie: sid=1', "x-api-key: ***"),
             (r'x-api-key: k1,\"k2\"', "x-api-key: ***"),
-            (r'x-api-key: k1, \"k2\"', r'x-api-key: ***, \"k2\"'),
+            (r'x-api-key: k1, \"k2\"', 'x-api-key: ***'),
             (r'x-api-key: k1, \"', r'x-api-key: ***, \"'),
-            (r"x-api-key: k1, \'k2\'", r"x-api-key: ***, \'k2\'"),
+            (r"x-api-key: k1, \'k2\'", 'x-api-key: ***'),
             ("x-api-key: k1, \\", "x-api-key: ***, \\"),
             (r"x-api-key: k1, \nk2", r"x-api-key: ***, \nk2"),
             (r"x-api-key: k1,\nk2", r"x-api-key: ***\nk2"),
@@ -6388,6 +6481,34 @@ class TestApiKeyHeaders:
         assert reference_scrub_log_text(expected, API_KEY) == expected, expected
         if expected == text:
             assert masked is text, text
+
+    def test_quoted_lists_mask_every_api_key_spelling_and_delimiter(self) -> None:
+        for name in (
+            "x-goog-api-key",
+            "x_goog_api_key",
+            "x-api-key",
+            "x_api_key",
+            "api-key",
+            "api_key",
+        ):
+            for delimiter, expected in (
+                (": ", f"{name}: ***"),
+                ("=", f"{name}=***"),
+            ):
+                text = f'{name}{delimiter}"KEY_ONE", "KEY_TWO"'
+                assert scrub_log_text(text, API_KEY) == expected, text
+                assert reference_scrub_log_text(text, API_KEY) == expected, text
+                assert reference.reference_scrub_log_text_once(text, API_KEY) == expected
+                assert scrub_log_text(expected, API_KEY) == expected, expected
+
+    def test_quoted_list_boundaries_compose_with_oauth_fields(self) -> None:
+        text = 'x-api-key: "KEY_ONE", access_token=tok'
+        expected = 'x-api-key: "***", access_token=***'
+
+        assert scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(expected, LOG_RULES_ALL) == expected
 
     def test_comma_ows_masking_stays_opt_in_and_leaves_the_strict_lane_alone(self) -> None:
         for text in (
