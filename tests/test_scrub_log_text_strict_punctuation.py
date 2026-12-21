@@ -2393,5 +2393,3 @@ class TestPunctuationLedStrictValues:
                 rules,
             )
             assert scrub_log_text(got, rules) == got, (text, rules)
-
-
