@@ -6199,6 +6199,16 @@ class TestPunctuationLedStrictValues:
                 AUTH_STRICT,
                 "Authorization: ***",
             ),
+            (
+                "authorization=; TOPSECRET123",
+                AUTH_STRICT,
+                "authorization=***",
+            ),
+            (
+                "authorization=; TOPSECRET123",
+                LOG_RULES_ALL,
+                "authorization=***",
+            ),
             ("Authorization: && status=200", AUTH_STRICT, "Authorization: ***"),
             (
                 "Authorization: Bearer ,&mac=TOPSECRET123",
@@ -6482,6 +6492,16 @@ class TestPunctuationLedStrictValues:
                 "Authorization: ***",
             ),
             (
+                "Authorization: ; TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: ; TOPSECRET123",
+                LOG_RULES_ALL,
+                "Authorization: ***",
+            ),
+            (
                 "Authorization: ; ] mac=TOPSECRET123",
                 LOG_RULES_ALL,
                 "Authorization: ***",
@@ -6711,6 +6731,21 @@ class TestPunctuationLedStrictValues:
         ]:
             _assert_anchor_fixed_point(text, AUTH_STRICT, expected)
             assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_empty_wrapper_glued_credentials_fail_closed_across_serializer_depths(self) -> None:
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            for header, rules, masked in (
+                ("Authorization: ", AUTH_STRICT, "Authorization: ***"),
+                ("Authorization: Bearer ", AUTH_STRICT, "Authorization: Bearer ***"),
+                ("x-api-key: ", API_KEY, "x-api-key: ***"),
+            ):
+                text = serialize_container(f'{header}""Zq9SecretMarker', shape)
+                expected = serialize_container(masked, shape)
+
+                _assert_anchor_fixed_point(
+                    text, rules, expected, secrets=("Zq9SecretMarker",)
+                )
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
 
     def test_nested_escaped_empty_quote_bare_tail_fails_closed(self) -> None:
         empty_quote = "\\" * 6 + '"'

@@ -3736,6 +3736,8 @@ test("strict auth punctuation, container brackets, and empty quotes fail closed 
     ["Authorization: ,&mac=TOPSECRET123", strict, "Authorization: ***"],
     ["Authorization: , &mac=TOPSECRET123", strict, "Authorization: ***"],
     ["Authorization: ; &mac=TOPSECRET123", strict, "Authorization: ***"],
+    ["Authorization: ; TOPSECRET123", strict, "Authorization: ***"],
+    ["authorization=; TOPSECRET123", strict, "authorization=***"],
     ["x-api-key: , &mac=TOPSECRET123", keys, "x-api-key: ***"],
     ["Authorization: Bearer ,&mac=TOPSECRET123", strict, "Authorization: Bearer ***"],
     ["Authorization: && status=200", strict, "Authorization: ***"],
@@ -3858,6 +3860,8 @@ test("strict auth punctuation, container brackets, and empty quotes fail closed 
     // Monotonicity from the strict lanes to the all preset.
     ["Authorization: Bearer &mac=TOPSECRET123", LOG_RULES_ALL, "Authorization: Bearer ***"],
     ["Authorization: Bearer , TOPSECRET123", LOG_RULES_ALL, "Authorization: Bearer ***"],
+    ["Authorization: ; TOPSECRET123", LOG_RULES_ALL, "Authorization: ***"],
+    ["authorization=; TOPSECRET123", LOG_RULES_ALL, "authorization=***"],
     ['{"msg": "Authorization: Bearer ""Zq9SecretMarker"}', LOG_RULES_ALL, '{"msg": "Authorization: Bearer ***"}'],
   ];
 

@@ -1084,6 +1084,26 @@ class TestActiveOwnerAnchorHandoffs:
                 AUTH_STRICT,
                 "Authorization: Bearer *** status=200",
             ),
+            (
+                "Authorization: ; TOPSECRET123",
+                AUTH_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: ; TOPSECRET123",
+                list(LOG_RULES_ALL),
+                "Authorization: ***",
+            ),
+            (
+                "authorization=; TOPSECRET123",
+                AUTH_STRICT,
+                "authorization=***",
+            ),
+            (
+                "authorization=; TOPSECRET123",
+                list(LOG_RULES_ALL),
+                "authorization=***",
+            ),
         ]:
             self._assert_fixed_point(text, rules, expected)
             self._assert_compiled_fixed_point(text, rules, expected)

@@ -23123,6 +23123,21 @@ mod tests {
                 "Authorization: ***",
             ),
             (
+                "Authorization: ; TOPSECRET123",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "authorization=; TOPSECRET123",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "authorization=***",
+            ),
+            (
+                "authorization=; TOPSECRET123",
+                RuleSet::ALL,
+                "authorization=***",
+            ),
+            (
                 "Authorization: && status=200",
                 RuleSet::AUTH_HEADERS_STRICT,
                 "Authorization: ***",
@@ -23472,6 +23487,16 @@ mod tests {
             (
                 "Authorization: ; &mac=TOPSECRET123",
                 RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: ; TOPSECRET123",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: ; TOPSECRET123",
+                RuleSet::ALL,
                 "Authorization: ***",
             ),
             (

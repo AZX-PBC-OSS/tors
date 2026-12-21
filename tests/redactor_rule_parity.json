@@ -4001,6 +4001,22 @@
       "scrub": "Authorization: ***"
     },
     {
+      "name": "strict-spaced-semicolon-bare-token-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "Authorization: ; TOPSECRET123",
+      "scrub": "Authorization: ***"
+    },
+    {
+      "name": "strict-equals-semicolon-bare-token-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "authorization=; TOPSECRET123",
+      "scrub": "authorization=***"
+    },
+    {
       "name": "api-key-colon-glued-amp-field-fails-closed",
       "rules": [
         { "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers" }

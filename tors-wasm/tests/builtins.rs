@@ -1180,6 +1180,22 @@ fn log_scrub_masks_punctuation_led_and_empty_quote_strict_tails() {
             "Authorization: ; &mac=TOPSECRET123",
             "Authorization: ***",
         ),
+        (
+            strict,
+            "Authorization: ; TOPSECRET123",
+            "Authorization: ***",
+        ),
+        (
+            Some("all"),
+            "Authorization: ; TOPSECRET123",
+            "Authorization: ***",
+        ),
+        (strict, "authorization=; TOPSECRET123", "authorization=***"),
+        (
+            Some("all"),
+            "authorization=; TOPSECRET123",
+            "authorization=***",
+        ),
         (keys, "x-api-key: &mac=TOPSECRET123", "x-api-key: ***"),
         (
             strict,
