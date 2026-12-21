@@ -254,16 +254,17 @@ Known-scheme leading commas mask across all nineteen schemes
 (`Authorization: Bearer , TOPSECRET123` becomes `Authorization: Bearer ***`),
 and an empty initial semicolon no longer fabricates a mask (`Authorization: ;;`,
 `x-api-key: ;;`, and `Authorization: ;, status=200` stay unchanged) while the
-pinned `x-api-key: ;&next=1` still becomes `x-api-key: ***&next=1` and spaced
-`; &` or `; ]` tails fail closed. An immediately empty wrapper quote whose
+pinned `x-api-key: ;&next=1` still becomes `x-api-key: ***&next=1` and a glued
+`; &<field>=<value>` or orphan `; ] <field>` tail fails closed (a spaced
+`; & <field>` stays prose). An immediately empty wrapper quote whose
 close glues credential content masks through the bare grammar (`{"msg":
 "Authorization: ""Zq9SecretMarker"}` becomes `{"msg": "Authorization: ***"}`;
 `curl -H "Authorization: ""Zq9SecretMarker"` becomes `curl -H "Authorization:
 ***"`), and closer-led empty-quote tails fail closed (`Authorization: ) ""
 status=200` becomes `Authorization: ***`) while `Authorization: Bearer "" db
 prose`, a clean empty wrapper frame, and a matched frame (`(Authorization: ) ""
-status=200`) stay unchanged. The new work is linear in the input with a lazily
-built persistent-snapshot container index in bounded linear memory; cold
+status=200`) stay unchanged. The new work is linear in the input with a line-scoped
+lazy persistent-snapshot container index bounded by the queried line length; cold
 multi-anchor chains retain the O(N log N) bound. The `;&<k>=<v>` shape (`Authorization:
 ;&mac=TOPSECRET123` becomes `Authorization: ***&mac=TOPSECRET123`) and a
 resolved-prefix `&<k>=<v>` shape (`Authorization: Bearer Token

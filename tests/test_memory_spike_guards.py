@@ -439,6 +439,65 @@ class TestScrubSecretsPeakIsTiedToInput:
         )
 
 
+# --- scrub_log_text bracket-index peak memory --------------------------------------
+#
+# The bracket tracker indexes only the queried line, so a short leading-closer line
+# in an 8 MiB multi-line log must not scale with the whole input; a single 8 MiB
+# structural-heavy line still stays within the established 30x input ceiling because
+# the compact 4-byte snapshot tops and 8-byte nodes leave ample headroom.
+
+
+class TestScrubLogTextBracketIndexPeakBounded:
+    def test_multiline_leading_closer_peak_tracks_queried_line_not_whole_log(self) -> None:
+        setup = (
+            "unit = '(log line [ok] {k: v})\\n'\n"
+            "text = unit * (8 * 1024 * 1024 // len(unit)) + '(Authorization: ) status=200\\n'\n"
+        )
+        base_kind, base_msg, base_peak_kib, base_source, base_done = _run_child(
+            "output = len(text)", setup=setup, timeout=60.0
+        )
+        _assert_alive(base_kind, base_msg, base_done)
+        assert base_kind == "OK", base_msg
+
+        kind, message, peak_kib, source, done = _run_child(
+            "output = tors.scrub_log_text(text, ['auth_headers_strict'])",
+            setup=setup,
+            timeout=60.0,
+        )
+        _assert_alive(kind, message, done)
+        assert kind == "OK", f"multi-line scrub must succeed, got {kind}: {message}"
+        peak_rss.skip_unmeasurable_peak(base_source)
+        peak_rss.skip_unmeasurable_peak(source)
+        ceiling_kib = base_peak_kib + 32 * 1024
+        assert peak_kib < ceiling_kib, (
+            f"peak {peak_kib / 1024:.0f} MiB exceeds baseline + 32 MiB "
+            f"({ceiling_kib / 1024:.0f} MiB): a leading closer on one short line "
+            "must not index the whole multi-line log"
+        )
+
+    def test_single_line_structural_log_peak_is_bounded_by_input(self) -> None:
+        n = 4 * _MIB
+        input_bytes = 2 * n + len("Authorization: ") + len(" status=200")
+        ceiling_kib = (30 * input_bytes) // 1024
+        setup = (
+            f"half = {n}\n"
+            "text = '(' * half + 'Authorization: ' + ')' * half + ' status=200'\n"
+        )
+        kind, message, peak_kib, source, done = _run_child(
+            "output = tors.scrub_log_text(text, ['auth_headers_strict'])",
+            setup=setup,
+            timeout=60.0,
+        )
+        _assert_alive(kind, message, done)
+        assert kind == "OK", f"structural log must scrub cleanly, got {kind}: {message}"
+        peak_rss.skip_unmeasurable_peak(source)
+        assert peak_kib < ceiling_kib, (
+            f"peak {peak_kib / 1024:.0f} MiB exceeds the input-tied ceiling "
+            f"{ceiling_kib / 1024:.0f} MiB ({input_bytes / _MIB:.1f} MiB input): the "
+            "bracket index allocates beyond its compact per-line representation"
+        )
+
+
 # --- CompiledRedactor: pre-borrow max_input_chars guard -----------------------------
 #
 # A 16M-char lone-surrogate string occupies ~32 MiB as UCS-2 in CPython, while

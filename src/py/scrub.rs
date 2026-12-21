@@ -105,7 +105,8 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `Authorization: Bearer ***`), and an empty initial semicolon no longer
 /// fabricates a mask (`Authorization: ;;` and `x-api-key: ;;` stay unchanged)
 /// while the pinned `x-api-key: ;&next=1` still masks to
-/// `x-api-key: ***&next=1` and spaced `; &` or `; ]` tails fail closed. An
+/// `x-api-key: ***&next=1` and a glued `; &<field>=<value>` or orphan
+/// `; ] <field>` tail fails closed (a spaced `; & <field>` stays prose). An
 /// immediately empty wrapper quote whose close glues credential content masks
 /// through the bare grammar (`{"msg": "Authorization: ""Zq9SecretMarker"}` ->
 /// `{"msg": "Authorization: ***"}`), closer-led empty-quote tails fail
@@ -159,8 +160,8 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// legacy empty-header chains), keeping scans strictly linear or O(N log N)
 /// with no heap allocation for the memo on ordinary single-anchor paths; the
 /// punctuation, container-bracket, and empty-quote grammar work is linear in
-/// the input with a lazily built persistent-snapshot container index in
-/// bounded linear memory, while cold multi-anchor chains retain the O(N log N)
+/// the input with a line-scoped lazy persistent-snapshot container index
+/// bounded by the queried line length, while cold multi-anchor chains retain the O(N log N)
 /// bound; the
 /// `bare_bearer` and `bare_bearer_strict` reserved key guards stay
 /// unconditional rather than active-owner gated, a documented deferred
@@ -241,8 +242,8 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// chain verdicts and nested legacy empty-header chains, keeping the scans
 /// strictly linear or O(N log N) with no heap allocation on ordinary
 /// single-anchor paths; the punctuation, container-bracket, and empty-quote
-/// grammar work is linear in the input with a lazily built persistent-snapshot
-/// container index in bounded linear memory, and does not lower the cold multi-anchor
+/// grammar work is linear in the input with a line-scoped lazy persistent-snapshot
+/// container index bounded by the queried line length, and does not lower the cold multi-anchor
 /// bound. In a colon-framed value `&` ends the
 /// value only before a complete active handoff, a non-anchor logfmt field, or
 /// an empty record tail; in an `=`-delimited query field it ends the field

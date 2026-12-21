@@ -6447,6 +6447,29 @@ class TestPunctuationLedStrictValues:
         ]:
             self._assert_no_edit(text, rules)
 
+    def test_container_bracket_state_is_independent_across_log_lines(self) -> None:
+        lines = [
+            "(Authorization: ) status=200",
+            "Authorization: ) status=200",
+            'error="expected [" Proxy-Authorization: ] status=200',
+            "[Proxy-Authorization: ] status=200",
+            "note=(unclosed prose, Authorization: ) status=200",
+            "((x-api-key: )) status=200",
+        ]
+        expected = [
+            "(Authorization: ) status=200",
+            "Authorization: ***",
+            'error="expected [" Proxy-Authorization: ***',
+            "[Proxy-Authorization: ] status=200",
+            "note=(unclosed prose, Authorization: ***",
+            "((x-api-key: )) status=200",
+        ]
+        for newline in ("\n", "\r\n", "\r"):
+            text = newline.join(lines)
+            want = newline.join(expected)
+            _assert_anchor_fixed_point(text, LOG_RULES_ALL, want)
+            assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == want
+
     def test_known_scheme_leading_comma_and_empty_semicolon_routes(self) -> None:
         for scheme in AUTH_HEADER_SCHEMES:
             text = f"Authorization: {scheme} , TOPSECRET123"
@@ -6891,6 +6914,287 @@ class TestPunctuationLedStrictValues:
             secrets=("secret123", "TOPSECRET456"),
         )
         assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == out
+
+    def test_unclosed_empty_wrapper_nested_anchor_eof_and_eol_fixed_point(self) -> None:
+        for text, expected in (
+            (
+                '"Authorization: "Authorization: Bearer SECRET123',
+                '"Authorization: "Authorization: Bearer ***',
+            ),
+            (
+                '"Authorization: "Authorization: Bearer SECRET123\nnext=1',
+                '"Authorization: "Authorization: Bearer ***\nnext=1',
+            ),
+        ):
+            for rules in (AUTH_STRICT, LOG_RULES_ALL):
+                out = _assert_anchor_fixed_point(
+                    text,
+                    rules,
+                    expected,
+                    secrets=("SECRET123",),
+                )
+                assert reference.reference_scrub_log_text_once(text, rules) == out
+                assert reference.reference_scrub_log_text(text, rules) == out
+                assert reference.reference_scrub_log_text(out, rules) == out
+
+    def test_undoubled_empty_wrapper_and_tail_parity_with_reference(self) -> None:
+        cases = [
+            (
+                '{"msg": "Authorization: "Basic secret123", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: "Basic ***", "next": "safe"}',
+            ),
+            (
+                '{"msg": "Authorization: "Zq9SecretMarker", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                '{"msg": "Authorization: "Zq9SecretMarker", "next": "safe"}',
+                LOG_RULES_ALL,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                '{"msg": "x-api-key: "Zq9SecretMarker", "next": "safe"}',
+                API_KEY,
+                '{"msg": "x-api-key: ***", "next": "safe"}',
+            ),
+            (
+                '{"msg": "Authorization: Bearer "Zq9SecretMarker tail"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: Bearer ***"}',
+            ),
+            (
+                '{"msg": "Authorization: Bearer "Zq9SecretMarker tail", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: Bearer ***", "next": "safe"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: \\"'
+                'Zq9SecretMarker\\", \\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: ***\\", '
+                '\\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: \\"\\"'
+                'Zq9SecretMarker\\", \\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: ***\\", '
+                '\\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: Bearer \\"'
+                'Zq9SecretMarker tail\\", \\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: Bearer ***\\", '
+                '\\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                '{"msg": "Authorization: "CustomScheme &mac=TOPSECRET123", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: \\"CustomScheme &mac=TOPSECRET123\\", '
+                '\\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: ***\\", \\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                '{"msg": "Authorization: "CustomScheme ] mac=TOPSECRET123", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: \\"CustomScheme ] mac=TOPSECRET123\\", '
+                '\\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: ***\\", \\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                '{"msg": "Authorization: "CustomScheme ; &mac=TOPSECRET123", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: \\"CustomScheme ; &mac=TOPSECRET123\\", '
+                '\\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: ***\\", \\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                '{"msg": "Authorization: "CustomScheme "" TOPSECRET123", "next": "safe"}',
+                AUTH_STRICT,
+                '{"msg": "Authorization: ***", "next": "safe"}',
+            ),
+            (
+                '{"outer": "{\\"msg\\": \\"Authorization: \\"CustomScheme \"\" TOPSECRET123\\", '
+                '\\"next\\": \\"safe\\"}"}',
+                AUTH_STRICT,
+                '{"outer": "{\\"msg\\": \\"Authorization: ***\\", \\"next\\": \\"safe\\"}"}',
+            ),
+            (
+                "{'msg': \\'Authorization: \\'Zq9SecretMarker\\', \\'next\\': \\'safe\\'}",
+                AUTH_STRICT,
+                "{'msg': \\'Authorization: ***\\', \\'next\\': \\'safe\\'}",
+            ),
+            (
+                "{'msg': \\'Authorization: Bearer \\'Zq9SecretMarker tail\\', "
+                "\\'next\\': \\'safe\\'}",
+                AUTH_STRICT,
+                "{'msg': \\'Authorization: Bearer ***\\', \\'next\\': \\'safe\\'}",
+            ),
+        ]
+        for text, rules, expected in cases:
+            out = _assert_anchor_fixed_point(
+                text, rules, expected, secrets=("Zq9SecretMarker",)
+            )
+            assert reference.reference_scrub_log_text_once(text, rules) == out
+            assert reference.reference_scrub_log_text(text, rules) == out
+
+    def test_undoubled_empty_wrapper_glued_credentials_across_serializer_depths(self) -> None:
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            for header, rules, masked in (
+                ("Authorization: ", AUTH_STRICT, "Authorization: ***"),
+                ("Authorization: Bearer ", AUTH_STRICT, "Authorization: Bearer ***"),
+                ("x-api-key: ", API_KEY, "x-api-key: ***"),
+            ):
+                text = serialize_container(f'{header}"Zq9SecretMarker', shape)
+                expected = serialize_container(masked, shape)
+
+                _assert_anchor_fixed_point(
+                    text, rules, expected, secrets=("Zq9SecretMarker",)
+                )
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+        for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+            text = serialize_container(
+                'Authorization: Bearer "Zq9SecretMarker tail', shape
+            )
+            expected = serialize_container("Authorization: Bearer ***", shape)
+            _assert_anchor_fixed_point(
+                text, AUTH_STRICT, expected, secrets=("Zq9SecretMarker",)
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_undoubled_empty_wrapper_glued_credentials_survive_deep_json_nesting(self) -> None:
+        for header, rules, masked, tail in (
+            ("Authorization: ", AUTH_STRICT, "Authorization: ***", ""),
+            ("Authorization: Bearer ", AUTH_STRICT, "Authorization: Bearer ***", ""),
+            ("x-api-key: ", API_KEY, "x-api-key: ***", ""),
+            (
+                "Authorization: Bearer ",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+                " tail",
+            ),
+        ):
+            text = json.dumps(
+                {"hdr": f'{header}"Zq9SecretMarker{tail}', "next": "safe"}
+            )
+            expected = json.dumps({"hdr": masked, "next": "safe"})
+            for _ in range(3):
+                text = json.dumps(text)
+                expected = json.dumps(expected)
+                _assert_anchor_fixed_point(
+                    text, rules, expected, secrets=("Zq9SecretMarker",)
+                )
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+    def test_deep_serializer_variants_preserve_siblings(self) -> None:
+        secret = 'Zq9"Secret\\Marker'
+        cases = [
+            (f'Authorization: "{secret}', AUTH_STRICT, "Authorization: ***", (secret,)),
+            (
+                'Authorization: Bearer Token "Zq9SecretMarker',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+                ("Zq9SecretMarker",),
+            ),
+            (
+                'Authorization: Bearer Token "Zq9SecretMarker tail',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+                ("Zq9SecretMarker",),
+            ),
+            (
+                'Authorization: Bearer ) "" TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+                ("TOPSECRET123",),
+            ),
+            (
+                'Authorization: ) "" TOPSECRET123',
+                AUTH_STRICT,
+                "Authorization: ***",
+                ("TOPSECRET123",),
+            ),
+            (
+                'x-api-key: ) "" TOPSECRET123',
+                API_KEY,
+                "x-api-key: ***",
+                ("TOPSECRET123",),
+            ),
+            *[
+                (
+                    f'Authorization: "CustomScheme {tail}',
+                    AUTH_STRICT,
+                    "Authorization: ***",
+                    ("TOPSECRET123",),
+                )
+                for tail in (
+                    "&mac=TOPSECRET123",
+                    "] mac=TOPSECRET123",
+                    "; &mac=TOPSECRET123",
+                    '"" TOPSECRET123',
+                )
+            ],
+            (
+                'Authorization: "Cookie: sid=secret123',
+                AUTH_STRICT,
+                "Authorization: ***",
+                ("secret123",),
+            ),
+            (
+                'x-api-key: "Cookie: sid=secret123',
+                API_KEY,
+                "x-api-key: ***",
+                ("secret123",),
+            ),
+            (
+                'Authorization: "Cookie: sid=secret123,TOPSECRET456',
+                AUTH_STRICT,
+                "Authorization: ***",
+                ("secret123", "TOPSECRET456"),
+            ),
+            (
+                'Authorization: "access_token=secret123,TOPSECRET456',
+                LOG_RULES_ALL,
+                "Authorization: ***",
+                ("secret123", "TOPSECRET456"),
+            ),
+        ]
+        for payload, rules, masked, secrets in cases:
+            text = json.dumps({"hdr": payload, "next": "safe"})
+            expected = json.dumps({"hdr": masked, "next": "safe"})
+            for _ in range(5):
+                text = json.dumps(text)
+                expected = json.dumps(expected)
+                _assert_anchor_fixed_point(text, rules, expected, secrets=secrets)
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+    def test_undoubled_single_quote_wrapper_preserves_curl_frame(self) -> None:
+        for header, masked in (
+            ("Authorization: ", "Authorization: ***"),
+            ("Authorization: Bearer ", "Authorization: Bearer ***"),
+        ):
+            text = f"curl -H '{header}'Zq9SecretMarker' --next"
+            expected = f"curl -H '{masked}' --next"
+            _assert_anchor_fixed_point(
+                text, AUTH_STRICT, expected, secrets=("Zq9SecretMarker",)
+            )
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
 
     def test_standalone_closer_pair_pins_mask_without_all_preset(self) -> None:
         for text, rules, expected in [

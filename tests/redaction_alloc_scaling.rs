@@ -6,12 +6,14 @@
 //! measurement.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::borrow::Cow;
 use std::cell::Cell;
 
 use tors::scrub_impl::{RuleSet, scrub_log_text};
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static ALLOCATED_BYTES: Cell<usize> = const { Cell::new(0) };
     static TRACKING: Cell<bool> = const { Cell::new(false) };
     static IN_ALLOCATION: Cell<bool> = const { Cell::new(false) };
 }
@@ -25,19 +27,19 @@ struct CountingAllocator;
 unsafe impl GlobalAlloc for CountingAllocator {
     #[expect(unsafe_code, reason = "GlobalAlloc::alloc contract is unsafe")]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note_allocation();
+        note_allocation(layout.size());
         unsafe { System.alloc(layout) }
     }
 
     #[expect(unsafe_code, reason = "GlobalAlloc::alloc_zeroed contract is unsafe")]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        note_allocation();
+        note_allocation(layout.size());
         unsafe { System.alloc_zeroed(layout) }
     }
 
     #[expect(unsafe_code, reason = "GlobalAlloc::realloc contract is unsafe")]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        note_allocation();
+        note_allocation(new_size);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
@@ -50,30 +52,43 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
 
-fn note_allocation() {
+fn note_allocation(bytes: usize) {
     let _ = TRACKING.try_with(|tracking| {
         if !tracking.get() {
             return;
         }
         let _ = ALLOCATIONS.try_with(|count| {
-            let _ = IN_ALLOCATION.try_with(|active| {
-                if !active.get() {
-                    active.set(true);
-                    count.set(count.get().saturating_add(1));
-                    active.set(false);
-                }
+            let _ = ALLOCATED_BYTES.try_with(|total_bytes| {
+                let _ = IN_ALLOCATION.try_with(|active| {
+                    if !active.get() {
+                        active.set(true);
+                        count.set(count.get().saturating_add(1));
+                        total_bytes.set(total_bytes.get().saturating_add(bytes));
+                        active.set(false);
+                    }
+                });
             });
         });
     });
 }
 
-fn measure_allocations<R>(f: impl FnOnce() -> R) -> (R, usize) {
+#[derive(Clone, Copy, Debug)]
+struct AllocStats {
+    calls: usize,
+    bytes: usize,
+}
+
+fn measure_allocations<R>(f: impl FnOnce() -> R) -> (R, AllocStats) {
     ALLOCATIONS.with(|count| count.set(0));
+    ALLOCATED_BYTES.with(|bytes| bytes.set(0));
     TRACKING.with(|tracking| tracking.set(true));
     let result = f();
     TRACKING.with(|tracking| tracking.set(false));
-    let allocations = ALLOCATIONS.with(Cell::get);
-    (result, allocations)
+    let stats = AllocStats {
+        calls: ALLOCATIONS.with(Cell::get),
+        bytes: ALLOCATED_BYTES.with(Cell::get),
+    };
+    (result, stats)
 }
 
 #[test]
@@ -99,9 +114,10 @@ fn ordinary_single_anchor_no_edit_paths_allocate_nothing() {
     ];
     for (text, rules) in cases {
         let (_, _) = measure_allocations(|| scrub_log_text(text, rules));
-        let (out, allocations) = measure_allocations(|| scrub_log_text(text, rules));
+        let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
         assert_eq!(out.as_ref(), text, "no-edit path changed {text:?}");
-        assert_eq!(allocations, 0, "{text:?} allocated on a no-edit path");
+        assert_eq!(stats.calls, 0, "{text:?} allocated on a no-edit path");
+        assert_eq!(stats.bytes, 0, "{text:?} allocated bytes on a no-edit path");
     }
 }
 
@@ -113,10 +129,10 @@ fn ordinary_single_anchor_edit_paths_allocate_a_constant_count() {
         let text = format!("Authorization: Bearer {secret}");
         let expected = "Authorization: Bearer ***";
         let _ = measure_allocations(|| scrub_log_text(&text, RuleSet::AUTH_HEADERS_STRICT));
-        let (out, allocations) =
+        let (out, stats) =
             measure_allocations(|| scrub_log_text(&text, RuleSet::AUTH_HEADERS_STRICT));
         assert_eq!(out.as_ref(), expected);
-        counts.push(allocations);
+        counts.push(stats.calls);
     }
     assert!(
         counts.iter().all(|&count| count == counts[0]),
@@ -133,21 +149,47 @@ fn assert_linear_allocation_growth(
     let sizes = [500usize, 1_000, 2_000];
     let texts: Vec<String> = sizes.iter().map(|&size| build(size)).collect();
     let _ = measure_allocations(|| scrub_log_text(&texts[0], rules));
-    let mut allocation_counts = Vec::with_capacity(sizes.len());
+    let mut stats_by_size = Vec::with_capacity(sizes.len());
     for (size, text) in sizes.iter().zip(&texts) {
         let expected = expected(*size);
-        let (out, allocations) = measure_allocations(|| scrub_log_text(text, rules));
+        let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
         assert_eq!(out.as_ref(), expected);
-        allocation_counts.push(allocations);
+        // Worst-case gross allocation across the fixed-point rounds and active
+        // header lanes (up to 2 bracket-indexing lanes x 2 rounds) is ~160N
+        // bytes (line-scoped tops 4N + compact nodes <= 8N live / <32N gross
+        // per lane-pass, plus output/edit/memo slack); 192N + 64 KiB leaves a
+        // margin while still rejecting any O(N^2) tracker rebuild or per-input
+        // byte vector.
+        assert!(
+            stats.bytes <= 192 * text.len() + 64 * 1024,
+            "{label} gross allocation {} bytes exceeds 192*len+64KiB for {} input bytes",
+            stats.bytes,
+            text.len(),
+        );
+        stats_by_size.push(stats);
     }
+    let allocation_counts: Vec<usize> = stats_by_size.iter().map(|stats| stats.calls).collect();
+    let byte_counts: Vec<usize> = stats_by_size.iter().map(|stats| stats.bytes).collect();
     for counts in allocation_counts.windows(2) {
         let previous = counts[0];
         let next = counts[1];
         assert!(
-            next <= previous.saturating_mul(3).saturating_add(8),
+            next <= previous.saturating_mul(2).saturating_add(8),
             "{label} allocations grew faster than linearly: {allocation_counts:?}"
         );
     }
+    for bytes in byte_counts.windows(2) {
+        let previous = bytes[0];
+        let next = bytes[1];
+        assert!(
+            next <= previous.saturating_mul(3).saturating_add(16 * 1024),
+            "{label} gross allocated bytes grew faster than linearly: {byte_counts:?}"
+        );
+    }
+    assert!(
+        byte_counts[2] <= byte_counts[0].saturating_mul(6).saturating_add(64 * 1024),
+        "{label} 4x input span grew gross bytes faster than 6x: {byte_counts:?}"
+    );
 }
 
 #[test]
@@ -268,5 +310,53 @@ fn flood_shapes_keep_bounded_linear_allocation_growth() {
         |count| "error=\"expected [\" ".repeat(count) + "Proxy-Authorization: ] mac=TOPSECRET123",
         |count| "error=\"expected [\" ".repeat(count) + "Proxy-Authorization: ***",
         RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
+        "nested oauth auth legacy extended strict chain",
+        |count| "Authorization: Bearer ".to_owned() + &"x-api-key: ".repeat(count) + "secret123456",
+        |_| "Authorization: Bearer ***".to_owned(),
+        RuleSet::OAUTH_TOKENS
+            | RuleSet::AUTH_HEADERS
+            | RuleSet::AUTH_HEADERS_EXTENDED
+            | RuleSet::AUTH_HEADERS_STRICT,
+    );
+}
+
+#[test]
+fn multiline_leading_closers_reuse_line_index_buffers() {
+    let text = "(Authorization: ) status=200\n".repeat(20_000);
+
+    let (out, stats) = measure_allocations(|| scrub_log_text(&text, RuleSet::AUTH_HEADERS_STRICT));
+
+    assert!(matches!(out, Cow::Borrowed(_)));
+    assert_eq!(out.as_ref(), text);
+    assert!(
+        stats.bytes <= 64 * 1024,
+        "line-index buffers were not reused across records: {} bytes across {} calls",
+        stats.bytes,
+        stats.calls,
+    );
+}
+
+#[test]
+fn multiline_single_leading_closer_allocates_bounded_to_line_not_whole_input() {
+    let prefix = "(log line [ok] {k: v})\n".repeat(45_000);
+    let tail = "(Authorization: ) status=200\n";
+    let text = format!("{prefix}{tail}");
+    assert!(text.len() > 1_000_000, "test fixture should exceed 1 MiB");
+
+    let (out, stats) = measure_allocations(|| scrub_log_text(&text, RuleSet::AUTH_HEADERS_STRICT));
+    assert!(
+        matches!(out, Cow::Borrowed(_)),
+        "clean matched-container line should remain borrowed"
+    );
+    assert_eq!(out.as_ref(), text);
+    // Indexing only the queried line bounds heap allocation to O(line_len)
+    // rather than scaling with the full ~1 MiB multi-line input.
+    assert!(
+        stats.bytes <= 16 * 1024,
+        "expected line-scoped bracket index (<= 16 KiB) on ~1 MiB multi-line input, got {} bytes across {} calls",
+        stats.bytes,
+        stats.calls,
     );
 }

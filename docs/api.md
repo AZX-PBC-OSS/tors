@@ -1924,9 +1924,10 @@ Twenty names, one closed set:
   mask: `Authorization: ;;`, `x-api-key: ;;`, `Authorization: ; status=200`,
   `Authorization: ;, status=200`, and `x-api-key: , "k2"` are unchanged. The
   immediate query-field guard keeps the pinned `x-api-key: ;&next=1` behavior
-  (`x-api-key: ***&next=1`), while a spaced `&` or orphan closer after `;`
-  fails closed (`Authorization: ; &mac=TOPSECRET123` and
-  `Authorization: ; ] mac=TOPSECRET123` become `Authorization: ***`). The
+  (`x-api-key: ***&next=1`), while a glued `; &<field>=<value>` or orphan
+  `; ] <field>` tail fails closed (`Authorization: ; &mac=TOPSECRET123` and
+  `Authorization: ; ] mac=TOPSECRET123` become `Authorization: ***`; a spaced
+  `; & <field>` stays prose). The
   `;&<k>=<v>` shape remains a syntactic boundary:
   `Authorization: ;&mac=TOPSECRET123` becomes
   `Authorization: ***&mac=TOPSECRET123`, with the same residual for
@@ -1953,8 +1954,8 @@ Twenty names, one closed set:
   in one round (`Authorization: CustomScheme "" TOPSECRET123` becomes
   `Authorization: ***`), and a bare quoted empty value stays unchanged
   (`Authorization: "" TOPSECRET123`). These new punctuation, container, and
-  empty-quote passes are linear in the input, and the lazy persistent-snapshot
-  container index uses bounded linear memory; cold multi-anchor handoff chains retain
+  empty-quote passes are linear in the input, and the line-scoped lazy
+  persistent-snapshot container index is bounded by the queried line length; cold multi-anchor handoff chains retain
   the O(N log N) bound noted under `scrub_log_text`. A resolved-prefix
   `&<k>=<v>` shape is also an explicit syntactic boundary:
   `Authorization: Bearer Token &next=1` becomes `Authorization: Bearer ***
@@ -2304,8 +2305,8 @@ round count on non-memo paths (O(N log N) where the per-lane anchor-handoff
 memo populates its `BTreeMap`s): a clean input keeps the one-round zero-copy
 path, while a firing input can cost several complete chains. The punctuation,
 container-bracket, and empty-quote strict grammar work is linear in the input,
-and its lazy persistent-snapshot container index is built only when an initial
-leading closer needs it and uses bounded linear memory; the pre-existing cold
+and its line-scoped lazy persistent-snapshot container index is built only when
+an initial leading closer needs it and is bounded by the queried line length; the pre-existing cold
 multi-anchor handoff bound remains O(N log N).
 
 ```python

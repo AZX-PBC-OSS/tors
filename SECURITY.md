@@ -127,14 +127,15 @@ nineteen schemes (`Authorization: Bearer , TOPSECRET123` becomes
 `Authorization: Bearer ***`), and an empty initial semicolon no longer
 fabricates a mask (`Authorization: ;;`, `x-api-key: ;;`, and
 `Authorization: ;, status=200` stay unchanged) while the pinned
-`x-api-key: ;&next=1` still becomes `x-api-key: ***&next=1` and spaced `; &`
-or `; ]` tails fail closed. An immediately empty wrapper quote whose close
+`x-api-key: ;&next=1` still becomes `x-api-key: ***&next=1` and a glued
+`; &<field>=<value>` or orphan `; ] <field>` tail fails closed (a spaced
+`; & <field>` stays prose). An immediately empty wrapper quote whose close
 glues credential content masks through the bare grammar, closer-led
 empty-quote tails fail closed (`Authorization: ) "" status=200` becomes
 `Authorization: ***`), and `Authorization: Bearer "" db prose`, a clean empty
 wrapper frame, and a matched frame (`(Authorization: ) "" status=200`) stay
-unchanged. The new work is linear in the input with a lazily built
-persistent-snapshot container index in bounded linear memory. The `;&<k>=<v>` shape
+unchanged. The new work is linear in the input with a line-scoped lazy
+persistent-snapshot container index bounded by the queried line length. The `;&<k>=<v>` shape
 (`Authorization: ;&mac=TOPSECRET123` becomes
 `Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
 (`Authorization: Bearer Token &mac=TOPSECRET123` becomes

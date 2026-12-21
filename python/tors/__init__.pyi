@@ -498,7 +498,8 @@ def scrub_secrets_report(
 # `Authorization: Bearer ***`), and an empty initial semicolon no longer
 # fabricates a mask (`Authorization: ;;` and `x-api-key: ;;` stay unchanged)
 # while the pinned `x-api-key: ;&next=1` still masks to `x-api-key: ***&next=1`
-# and spaced `; &` or `; ]` tails fail closed. An immediately empty wrapper
+# and a glued `; &<field>=<value>` or orphan `; ] <field>` tail fails closed (a
+# spaced `; & <field>` stays prose). An immediately empty wrapper
 # quote whose close glues credential content masks through the bare grammar
 # (`{"msg": "Authorization: ""Zq9SecretMarker"}` -> `{"msg":
 # "Authorization: ***"}`), closer-led empty-quote tails fail closed
@@ -623,8 +624,8 @@ def scrub_secrets_report(
 # legacy empty-header chains, keeping scans strictly linear or O(N log N) with
 # no heap allocation on ordinary single-anchor paths; the punctuation,
 # container-bracket, and empty-quote grammar work is linear in the input with a
-# lazily built persistent-snapshot container index in bounded linear memory,
-# while cold multi-anchor chains retain the O(N log N) bound.
+# line-scoped lazy persistent-snapshot container index bounded by the queried
+# line length, while cold multi-anchor chains retain the O(N log N) bound.
 # The bare_bearer and bare_bearer_strict reserved key guards stay
 # unconditional rather than active-owner gated, a documented deferred
 # boundary outside the active-owner anchor contract. In a colon-framed value

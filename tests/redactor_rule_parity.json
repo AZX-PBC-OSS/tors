@@ -3753,6 +3753,118 @@
       "scrub": "{\"msg\": \"Authorization: Bearer ***\"}"
     },
     {
+      "name": "strict-undoubled-empty-wrapper-quote-preserves-sibling",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"msg\": \"Authorization: \"Zq9SecretMarker\", \"next\": \"safe\"}",
+      "scrub": "{\"msg\": \"Authorization: ***\", \"next\": \"safe\"}"
+    },
+    {
+      "name": "strict-undoubled-escaped-empty-wrapper-quote-preserves-sibling",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"outer\": \"{\\\"msg\\\": \\\"Authorization: \\\"Zq9SecretMarker\\\", \\\"next\\\": \\\"safe\\\"}\"}",
+      "scrub": "{\"outer\": \"{\\\"msg\\\": \\\"Authorization: ***\\\", \\\"next\\\": \\\"safe\\\"}\"}"
+    },
+    {
+      "name": "strict-undoubled-bearer-tail-masks-whole-value",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"msg\": \"Authorization: Bearer \"Zq9SecretMarker tail\"}",
+      "scrub": "{\"msg\": \"Authorization: Bearer ***\"}"
+    },
+    {
+      "name": "strict-undoubled-escaped-bearer-tail-masks-whole-value",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"outer\": \"{\\\"msg\\\": \\\"Authorization: Bearer \\\"Zq9SecretMarker tail\\\", \\\"next\\\": \\\"safe\\\"}\"}",
+      "scrub": "{\"outer\": \"{\\\"msg\\\": \\\"Authorization: Bearer ***\\\", \\\"next\\\": \\\"safe\\\"}\"}"
+    },
+    {
+      "name": "strict-undoubled-unknown-scheme-amp-tail-masks-in-one-round",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"msg\": \"Authorization: \"CustomScheme &mac=TOPSECRET123\", \"next\": \"safe\"}",
+      "scrub": "{\"msg\": \"Authorization: ***\", \"next\": \"safe\"}"
+    },
+    {
+      "name": "strict-undoubled-escaped-unknown-scheme-amp-tail-masks-in-one-round",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"outer\": \"{\\\"msg\\\": \\\"Authorization: \\\"CustomScheme &mac=TOPSECRET123\\\", \\\"next\\\": \\\"safe\\\"}\"}",
+      "scrub": "{\"outer\": \"{\\\"msg\\\": \\\"Authorization: ***\\\", \\\"next\\\": \\\"safe\\\"}\"}"
+    },
+    {
+      "name": "strict-undoubled-unknown-scheme-closer-tail-masks-in-one-round",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"msg\": \"Authorization: \"CustomScheme ] mac=TOPSECRET123\", \"next\": \"safe\"}",
+      "scrub": "{\"msg\": \"Authorization: ***\", \"next\": \"safe\"}"
+    },
+    {
+      "name": "strict-undoubled-escaped-unknown-scheme-closer-tail-masks-in-one-round",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"outer\": \"{\\\"msg\\\": \\\"Authorization: \\\"CustomScheme ] mac=TOPSECRET123\\\", \\\"next\\\": \\\"safe\\\"}\"}",
+      "scrub": "{\"outer\": \"{\\\"msg\\\": \\\"Authorization: ***\\\", \\\"next\\\": \\\"safe\\\"}\"}"
+    },
+    {
+      "name": "strict-undoubled-unknown-scheme-semicolon-tail-masks-in-one-round",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"msg\": \"Authorization: \"CustomScheme ; &mac=TOPSECRET123\", \"next\": \"safe\"}",
+      "scrub": "{\"msg\": \"Authorization: ***\", \"next\": \"safe\"}"
+    },
+    {
+      "name": "strict-undoubled-escaped-unknown-scheme-semicolon-tail-masks-in-one-round",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"outer\": \"{\\\"msg\\\": \\\"Authorization: \\\"CustomScheme ; &mac=TOPSECRET123\\\", \\\"next\\\": \\\"safe\\\"}\"}",
+      "scrub": "{\"outer\": \"{\\\"msg\\\": \\\"Authorization: ***\\\", \\\"next\\\": \\\"safe\\\"}\"}"
+    },
+    {
+      "name": "strict-undoubled-unknown-scheme-empty-quote-tail-masks-in-one-round",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"msg\": \"Authorization: \"CustomScheme \"\" TOPSECRET123\", \"next\": \"safe\"}",
+      "scrub": "{\"msg\": \"Authorization: ***\", \"next\": \"safe\"}"
+    },
+    {
+      "name": "strict-undoubled-escaped-unknown-scheme-empty-quote-tail-masks-in-one-round",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "{\"outer\": \"{\\\"msg\\\": \\\"Authorization: \\\"CustomScheme \\\"\\\" TOPSECRET123\\\", \\\"next\\\": \\\"safe\\\"}\"}",
+      "scrub": "{\"outer\": \"{\\\"msg\\\": \\\"Authorization: ***\\\", \\\"next\\\": \\\"safe\\\"}\"}"
+    },
+    {
+      "name": "strict-unclosed-empty-wrapper-nested-anchor-eof-fixed-point",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "\"Authorization: \"Authorization: Bearer Zq9SecretMarker",
+      "scrub": "\"Authorization: \"Authorization: Bearer ***"
+    },
+    {
+      "name": "strict-unclosed-empty-wrapper-nested-anchor-eol-fixed-point",
+      "rules": [
+        { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
+      ],
+      "text": "\"Authorization: \"Authorization: Bearer Zq9SecretMarker\nnext=1",
+      "scrub": "\"Authorization: \"Authorization: Bearer ***\nnext=1"
+    },
+    {
       "name": "strict-bearer-empty-wrapper-quote-amp-tail-fails-closed",
       "rules": [
         { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
