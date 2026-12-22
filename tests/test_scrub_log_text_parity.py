@@ -3471,6 +3471,20 @@ class TestSerializerWrappedContainers:
             _assert_serializer_sibling(got, _shape_of(text))
             _assert_one_round_parity(text, [lane])
 
+    @example(
+        family=next(family for family in _SERIALIZER_FAMILIES if family[0] == "cookie"),
+        run=1,
+        punct="\\",
+        shape="repr",
+        inner="",
+    )
+    @example(
+        family=next(family for family in _SERIALIZER_FAMILIES if family[0] == "cookie"),
+        run=9,
+        punct="\\",
+        shape="repr_solo",
+        inner=",",
+    )
     @given(
         family=st.sampled_from(_SERIALIZER_FAMILIES),
         run=st.integers(min_value=0, max_value=18),

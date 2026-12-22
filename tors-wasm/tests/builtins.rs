@@ -1035,9 +1035,9 @@ fn log_scrub_keeps_urls_anchors_and_challenges_whole_at_the_widened_boundary() {
 fn log_scrub_masks_an_api_key_header_comma_ows_list() {
     // A bare `*api-key` value masks bare list elements across RFC 9110
     // comma-OWS separators until a terminator, while a trailing
-    // whitespace-delimited logfmt field, an outer closer, or bare elements
-    // after a quoted or closer-bearing item keep their text. A foreign anchor
-    // without its owning lane fails closed.
+    // whitespace-delimited logfmt field, an outer closer, or a closer-led
+    // list keeps its boundary. A foreign anchor without its owning lane fails
+    // closed.
     for (text, expected) in [
         // Multi-value comma-OWS lists, compact commas included.
         ("x-api-key: k1, k2", "x-api-key: ***"),
@@ -1084,7 +1084,7 @@ fn log_scrub_masks_an_api_key_header_comma_ows_list() {
         ("x-api-key: , , ", "x-api-key: , , "),
         ("x-api-key: , request_id=abc", "x-api-key: , request_id=abc"),
         // Boundaries: an outer closer, an unowned following header (including
-        // one glued to punctuation), quoted or closer-bearing elements, and
+        // one glued to punctuation), quoted and closer-led elements, and
         // ordinary prose after a bare header name.
         ("(x-api-key: k1, k2)", "(x-api-key: ***)"),
         ("x-api-key: k1, Cookie: sid=1", "x-api-key: ***"),
@@ -3568,6 +3568,423 @@ fn legacy_auth_complement_covers_hyphen_unicode_and_outer_closers() {
             &expected,
             Some(&format!("{header}: Bearer ***")),
             &["abcdefghijklmnop1", "opaque_tok"],
+        );
+    }
+}
+
+#[test]
+fn log_scrub_masks_quoted_and_mixed_strict_header_lists() {
+    // Quoted and mixed strict header lists mask atomically across every API-key
+    // spelling and both delimiters, while preserved prefixes, wrapper quotes,
+    // escaped openers, and closer-led lists keep their documented boundaries.
+    for name in [
+        "x-goog-api-key",
+        "x_goog_api_key",
+        "x-api-key",
+        "x_api_key",
+        "api-key",
+        "api_key",
+    ] {
+        for delimiter in [": ", "="] {
+            let text = format!("{name}{delimiter}\"KEY_ONE\", \"KEY_TWO\"");
+            let expected = format!("{name}{delimiter}***");
+            let out = core::scrub_log_text(&text, Some(r#"["api_key_headers"]"#))
+                .expect("the rule name is accepted");
+            assert_eq!(out, expected, "{text:?}");
+            assert_eq!(
+                core::scrub_log_text(&out, Some(r#"["api_key_headers"]"#))
+                    .expect("the rule name is accepted"),
+                out,
+                "{text:?} is a fixed point"
+            );
+        }
+    }
+
+    for (rules, text, expected) in [
+        (
+            r#"["api_key_headers"]"#,
+            r#"x-api-key: "KEY_ONE", "KEY_TWO""#,
+            "x-api-key: ***",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"x-api-key: k1, "k2", k3"#,
+            "x-api-key: ***",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"x-api-key: k1, " secret""#,
+            "x-api-key: ***",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"x-goog-api-key: k1,k1; "k2","k2""#,
+            "x-goog-api-key: ***",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"x-api-key: "***", "KEY_TWO""#,
+            r#"x-api-key: "***", ***"#,
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"x-api-key: "***", "***""#,
+            r#"x-api-key: "***", "***""#,
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"x-api-key: "KEY_ONE"extra"#,
+            "x-api-key: ***",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"x-api-key: "KEY_ONE"extra, "KEY_TWO""#,
+            "x-api-key: ***",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"curl -H 'x-api-key: "KEY_ONE"' https://x"#,
+            r#"curl -H 'x-api-key: "***"' https://x"#,
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"curl -H 'x-api-key: "KEY_ONE", status=500' https://x"#,
+            r#"curl -H 'x-api-key: "***", status=500' https://x"#,
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"curl -H 'x-api-key: "KEY_ONE", "KEY_TWO"' https://x"#,
+            r#"curl -H 'x-api-key: ***' https://x"#,
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"curl -H 'x-api-key: "KEY_ONE"extra' https://x"#,
+            r#"curl -H 'x-api-key: ***' https://x"#,
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"r'x-api-key: k1, \"k2\"'"#,
+            "r'x-api-key: ***'",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"x-api-key: k1, \""#,
+            r#"x-api-key: ***, \""#,
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            "x-api-key: k1, (k2), k3",
+            "x-api-key: ***), k3",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"Authorization: "KEY_ONE", "KEY_TWO""#,
+            "Authorization: ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"Authorization: k1, "k2""#,
+            "Authorization: ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"Authorization: CustomScheme k1, "k2""#,
+            "Authorization: ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"Authorization: CustomScheme k1, "value""#,
+            "Authorization: ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"Authorization: CustomScheme k1, "k2" extra_secret"#,
+            "Authorization: ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"Authorization: CustomScheme k1, "next": "safe"}"#,
+            r#"Authorization: ***, "next": "safe"}"#,
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r#"Authorization: ***, "k2""#,
+            "Authorization: ***, ***",
+        ),
+    ] {
+        let once = core::scrub_log_text(text, Some(rules)).expect("the rule selection");
+        assert_eq!(once, expected, "{text:?}");
+        assert_eq!(
+            core::scrub_log_text(&once, Some(rules)).expect("the rule selection"),
+            once,
+            "{text:?} is a fixed point"
+        );
+        assert!(
+            !once.contains("KEY_ONE")
+                && !once.contains("KEY_TWO")
+                && !once.contains("extra_secret"),
+            "{text:?} leaked a secret: {once:?}"
+        );
+    }
+
+    let json_text = r#"{"detail": "failed x-api-key: \"KEY_ONE\", \"KEY_TWO\"", "user": "ada"}"#;
+    let json_expected = r#"{"detail": "failed x-api-key: ***", "user": "ada"}"#;
+    let json_out = core::scrub_log_text(json_text, Some(r#"["api_key_headers"]"#))
+        .expect("the rule selection");
+    assert_eq!(json_out, json_expected);
+    assert_eq!(json(&json_out), json(json_expected));
+
+    let nested_text =
+        r#""{\"detail\": \"failed x-api-key: \\\"A\\\", \\\"='\\\"\", \"user\": \"ada\"}""#;
+    let nested_expected = r#""{\"detail\": \"failed x-api-key: ***\", \"user\": \"ada\"}""#;
+    let nested_out = core::scrub_log_text(nested_text, Some(r#"["api_key_headers"]"#))
+        .expect("the rule selection");
+    assert_eq!(nested_out, nested_expected);
+    assert_eq!(json(&nested_out), json(nested_expected));
+    assert_eq!(
+        core::scrub_log_text(&nested_out, Some(r#"["api_key_headers"]"#))
+            .expect("the rule selection"),
+        nested_out
+    );
+}
+
+#[test]
+fn log_scrub_masks_comma_joined_quoted_cookies() {
+    for (text, expected) in [
+        (
+            r#"Cookie: theme="dark", session=SECRETVALUE"#,
+            "Cookie: ***",
+        ),
+        (r#"Cookie: a="1", b="SECRET", c=SECRET2"#, "Cookie: ***"),
+        (r#"Cookie: a="foo', bar", b=SECRET"#, "Cookie: ***"),
+        (
+            r#"Cookie: prefs="v1", "opaque_cookie_val", session=SECRETVALUE"#,
+            "Cookie: ***",
+        ),
+        (
+            r#"Cookie: theme="dark", "user": "ada""#,
+            r#"Cookie: ***, "user": "ada""#,
+        ),
+        (r#"Cookie: theme="dark", status=500"#, "Cookie: ***"),
+        (
+            "Cookie: theme=\"dark\"\r\nHost: example.com",
+            "Cookie: ***\r\nHost: example.com",
+        ),
+        (r#"Cookie: theme="a\\", session=SECRET"#, "Cookie: ***"),
+        (
+            r#"Set-Cookie: a="1", b="SECRET"; Path=/"#,
+            "Set-Cookie: ***",
+        ),
+        (
+            r#"["hdr Cookie: sid=foo\\", "safe"]"#,
+            r#"["hdr Cookie: ***", "safe"]"#,
+        ),
+    ] {
+        let rules = Some(r#"["cookie_headers"]"#);
+        let out = core::scrub_log_text(text, rules).expect("the rule selection");
+        assert_eq!(out, expected, "{text:?}");
+        assert_eq!(
+            core::scrub_log_text(&out, rules).expect("the rule selection"),
+            out,
+            "{text:?} is a fixed point"
+        );
+        assert!(
+            !out.contains("SECRETVALUE") && !out.contains("opaque_cookie_val"),
+            "{text:?} leaked: {out:?}"
+        );
+    }
+
+    let json_text = r#"{"msg": "hdr Cookie: theme='dark', session=SECRET", "user": "ada"}"#;
+    let json_expected = r#"{"msg": "hdr Cookie: ***", "user": "ada"}"#;
+    let json_out =
+        core::scrub_log_text(json_text, Some(r#"["cookie_headers"]"#)).expect("the rule selection");
+    assert_eq!(json_out, json_expected);
+    assert_eq!(json(&json_out), json(json_expected));
+
+    let repr_text = r#"'{"msg": "Cookie: theme=\\",0,\\", session=SECRETMARK42", "user": "ada"}'"#;
+    let repr_expected = r#"'{"msg": "Cookie: ***", "user": "ada"}'"#;
+    let repr_out =
+        core::scrub_log_text(repr_text, Some(r#"["cookie_headers"]"#)).expect("the rule selection");
+    assert_eq!(repr_out, repr_expected);
+    assert!(!repr_out.contains("SECRETMARK42"));
+    assert_eq!(
+        core::scrub_log_text(&repr_out, Some(r#"["cookie_headers"]"#)).expect("the rule selection"),
+        repr_out
+    );
+
+    let later_text =
+        r#"'{"msg": "Cookie: a=\\"1\\", theme=\\",0,\\", session=SECRETMARK42", "user": "ada"}'"#;
+    let later_out = core::scrub_log_text(later_text, Some(r#"["cookie_headers"]"#))
+        .expect("the rule selection");
+    assert_eq!(later_out, repr_expected);
+    assert!(!later_out.contains("SECRETMARK42"));
+    assert_eq!(
+        core::scrub_log_text(&later_out, Some(r#"["cookie_headers"]"#))
+            .expect("the rule selection"),
+        later_out
+    );
+
+    let trailing_text =
+        r#"{'payload': '{"hdr": "Cookie: sid=\\"raw-secret\\\\\\"\\\\", "next": "safe"}'}"#;
+    let trailing_expected = r#"{'payload': '{"hdr": "Cookie: ***", "next": "safe"}'}"#;
+    let trailing_out = core::scrub_log_text(trailing_text, Some(r#"["cookie_headers"]"#))
+        .expect("the rule selection");
+    assert_eq!(trailing_out, trailing_expected);
+    assert!(!trailing_out.contains("raw-secret"));
+    assert_eq!(
+        core::scrub_log_text(&trailing_out, Some(r#"["cookie_headers"]"#))
+            .expect("the rule selection"),
+        trailing_out
+    );
+}
+
+#[test]
+fn log_scrub_masks_serialized_header_arrays_across_lanes_and_serializers() {
+    // Every header name across the five lanes masks its array string elements
+    // in place, with the lane-specific prefix/prose rules intact.
+    let lanes: [(&str, &[&str], &str, &str); 5] = [
+        (
+            "cookie_headers",
+            &["set-cookie", "cookie"],
+            "session=SECRETALPHA; Path=/",
+            "***",
+        ),
+        (
+            "api_key_headers",
+            &[
+                "x-goog-api-key",
+                "x_goog_api_key",
+                "x-api-key",
+                "x_api_key",
+                "api-key",
+                "api_key",
+            ],
+            "SECRETALPHA",
+            "***",
+        ),
+        (
+            "auth_headers",
+            &[
+                "authorization",
+                "proxy-authorization",
+                "proxy_authorization",
+            ],
+            "Bearer SECRETALPHA",
+            "Bearer ***",
+        ),
+        (
+            "auth_headers_extended",
+            &[
+                "authorization",
+                "proxy-authorization",
+                "proxy_authorization",
+            ],
+            "DPoP SECRETALPHA",
+            "DPoP ***",
+        ),
+        (
+            "auth_headers_strict",
+            &[
+                "authorization",
+                "proxy-authorization",
+                "proxy_authorization",
+            ],
+            "Custom SECRETALPHA",
+            "***",
+        ),
+    ];
+    for (lane, headers, element, expected_element) in lanes {
+        let rules = Some(format!("[\"{lane}\"]"));
+        for header in headers {
+            let text = format!(r#"{{"{header}": ["{element}"], "user": "ada"}}"#);
+            let expected = format!(r#"{{"{header}": ["{expected_element}"], "user": "ada"}}"#);
+            let expected_obj = json(&expected);
+            let out = core::scrub_log_text(&text, rules.as_deref()).expect("the rule selection");
+            assert_eq!(out, expected, "{lane} {header} {text}");
+            assert_eq!(json(&out), expected_obj, "{lane} {header}");
+            assert!(!out.contains("SECRETALPHA"), "{lane} {header} leaked");
+            assert_eq!(
+                core::scrub_log_text(&out, rules.as_deref()).expect("the rule selection"),
+                out,
+                "{lane} {header} is a fixed point"
+            );
+        }
+    }
+
+    let obj = json!({"x-api-key": ["SECRETALPHA", "SECRETBETA"], "user": "ada"});
+    let expected_obj = json!({"x-api-key": ["***", "***"], "user": "ada"});
+    let compact = obj.to_string();
+    let expected_compact = expected_obj.to_string();
+    let pretty = serde_json::to_string_pretty(&obj).expect("pretty JSON");
+    let expected_pretty = serde_json::to_string_pretty(&expected_obj).expect("pretty JSON");
+    let pretty_crlf = pretty.replace('\n', "\r\n");
+    let expected_pretty_crlf = expected_pretty.replace('\n', "\r\n");
+    let depth1 = Value::String(compact.clone()).to_string();
+    let expected_depth1 = Value::String(expected_compact.clone()).to_string();
+    let repr_json = format!("'{}'", compact);
+    let expected_repr_json = format!("'{}'", expected_compact);
+    for (serializer, text, expected, parse_json) in [
+        ("compact", compact, expected_compact, true),
+        ("pretty", pretty, expected_pretty, true),
+        ("pretty_crlf", pretty_crlf, expected_pretty_crlf, true),
+        ("depth1", depth1, expected_depth1, false),
+        ("repr_json", repr_json, expected_repr_json, false),
+    ] {
+        let out = core::scrub_log_text(&text, Some(r#"["api_key_headers"]"#))
+            .expect("the rule selection");
+        assert_eq!(out, expected, "{serializer}");
+        assert_eq!(
+            core::scrub_log_text(&out, Some(r#"["api_key_headers"]"#)).expect("the rule selection"),
+            out,
+            "{serializer} is a fixed point"
+        );
+        if parse_json {
+            assert_eq!(json(&out), expected_obj, "{serializer}");
+        } else if serializer == "depth1" {
+            let inner: String = serde_json::from_str(&out).expect("the nested JSON string");
+            assert_eq!(json(&inner), expected_obj, "{serializer}");
+        }
+    }
+
+    // A single-quoted Python repr object and the explicit deferrals keep their
+    // documented outputs.
+    let repr_obj = r#"{'set-cookie': ['session=SECRETALPHA; Path=/'], 'user': 'ada'}"#;
+    let out =
+        core::scrub_log_text(repr_obj, Some(r#"["cookie_headers"]"#)).expect("the rule selection");
+    assert_eq!(out, r#"{'set-cookie': ['***'], 'user': 'ada'}"#);
+    for (rules, text, expected) in [
+        (
+            Some("all"),
+            r#"{"access_token": ["t1", "t2"]}"#,
+            r#"{"access_token": ***"t1", "t2"]}"#,
+        ),
+        (
+            Some("all"),
+            "map[Set-Cookie:[x=1]]",
+            "map[Set-Cookie:[x=1]]",
+        ),
+        (
+            Some(r#"["api_key_headers"]"#),
+            "x-api-key: [k1]",
+            "x-api-key: ***]",
+        ),
+        (
+            Some(r#"["api_key_headers"]"#),
+            "{'x-api-key': ('k1', 'k2')}",
+            "{'x-api-key': ***)}",
+        ),
+        (
+            Some(r#"["auth_headers"]"#),
+            r#"{"authorization": ["msg: Authorization: Bearer ***"]}"#,
+            r#"{"authorization": ["msg: Authorization: Bearer ***"]}"#,
+        ),
+    ] {
+        let out = core::scrub_log_text(text, rules).expect("the rule selection");
+        assert_eq!(out, expected, "{text:?}");
+        assert_eq!(
+            core::scrub_log_text(&out, rules).expect("the rule selection"),
+            out,
+            "{text:?} is a fixed point"
         );
     }
 }

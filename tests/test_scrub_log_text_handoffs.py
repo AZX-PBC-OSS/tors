@@ -637,8 +637,9 @@ class TestReprEscapedContainers:
         values = [
             'hdr Cookie: theme="dark", "user": "ada", session=SECRETVALUE',
             'hdr Cookie: theme="dark", session=OTHERSECRET',
+            'hdr Cookie: theme=",0,", session=THIRDSECRET',
         ]
-        expected_values = ["hdr Cookie: ***", "hdr Cookie: ***"]
+        expected_values = ["hdr Cookie: ***", "hdr Cookie: ***", "hdr Cookie: ***"]
         if shape == "raw":
             text = json.dumps(values)
             expected = json.dumps(expected_values)
@@ -664,6 +665,7 @@ class TestReprEscapedContainers:
         assert masked == expected, (text, masked, compiled_masked, expected)
         assert "SECRETVALUE" not in masked
         assert "OTHERSECRET" not in masked
+        assert "THIRDSECRET" not in masked
         assert scrub_log_text(masked, COOKIE) == masked
         assert compiled_masked == expected
         assert compiled.find_spans(expected) == []

@@ -1,3 +1,26 @@
+//! In-place scrubbing for serialized multi-value HTTP credential header
+//! arrays: a quoted header key followed by `:` and `[` in JSON or Python
+//! repr logs (`{"x-api-key": ["a", "b"]}`).
+//!
+//! The tokenizer is iterative (a stack-local root container plus a lazy
+//! `nested` vector that stays empty on flat arrays) and handles compact,
+//! pretty LF/CRLF, Python `repr`, depth-1 JSON-in-JSON, `repr(json.dumps(...))`,
+//! and depth-2 serializers with escape-depth-aware string scanning. Each
+//! string element resolves through its concrete [`ArrayLane`], with flat scans
+//! streaming mask spans directly into caller-owned buffers without per-array
+//! temporary vectors; [`ArrayScanWatermark`] bounds rescans to six inline slots (plus
+//! lazily allocated deep encodings for prose reentry), and
+//! [`merge_slot_spans`]/[`intersect_sorted_exact_subset`] keep emitted spans
+//! sorted, disjoint, and exact-subset synchronized for the redactor's
+//! `quoted_containers` walk.
+//!
+//! Explicit out-of-scope deferrals (not handled here): `oauth_tokens` arrays,
+//! Go `fmt.Printf` unquoted bracket syntax and bare unquoted `[` values,
+//! Python tuple serialization, closer-led comma lists, the pre-existing scalar
+//! Basic `auth_headers` no-op span on `Authorization: Bearer ***`, and
+//! arbitrary self-matching custom-replacement idempotence / caller replacement
+//! JSON-escaping.
+
 use super::*;
 
 /// The concrete header lane a serialized array's string elements resolve

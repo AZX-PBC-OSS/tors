@@ -6502,6 +6502,52 @@ class TestApiKeyHeaders:
                 assert reference.reference_scrub_log_text_once(text, API_KEY) == expected
                 assert scrub_log_text(expected, API_KEY) == expected, expected
 
+    @given(
+        first=st.text(
+            alphabet=list("aZ09'\\\"]/}{[(),;:=😀é"), min_size=1, max_size=8
+        ),
+        second=st.text(
+            alphabet=list("aZ09'\\\"]/}{[(),;:=😀é"), min_size=1, max_size=8
+        ),
+        serializer=st.sampled_from(["bare", "json", "depth1", "repr_dumps"]),
+    )
+    @settings(max_examples=120, deadline=None)
+    def test_quoted_list_elements_mask_across_escape_boundaries(
+        self, first: str, second: str, serializer: str
+    ) -> None:
+        first_secret = f"{first}SECRETONE42"
+        second_secret = f"{second}SECRETTWO42"
+        value = f"{json.dumps(first_secret)}, {json.dumps(second_secret)}"
+        if serializer == "bare":
+            text = f"x-api-key: {value}"
+            expected = "x-api-key: ***"
+        else:
+            obj = {"detail": f"failed x-api-key: {value}", "user": "ada"}
+            expected_obj = {"detail": "failed x-api-key: ***", "user": "ada"}
+            if serializer == "json":
+                text = json.dumps(obj)
+                expected = json.dumps(expected_obj)
+            elif serializer == "depth1":
+                text = json.dumps(json.dumps(obj))
+                expected = json.dumps(json.dumps(expected_obj))
+            else:
+                text = repr(json.dumps(obj))
+                expected = repr(json.dumps(expected_obj))
+
+        out = scrub_log_text(text, API_KEY)
+
+        assert out == expected, (serializer, text)
+        assert "SECRETONE42" not in out
+        assert "SECRETTWO42" not in out
+        assert scrub_log_text(out, API_KEY) == out
+        assert reference_scrub_log_text(text, API_KEY) == out
+        if serializer == "json":
+            assert json.loads(out) == expected_obj
+        elif serializer == "depth1":
+            assert json.loads(json.loads(out)) == expected_obj
+        elif serializer == "repr_dumps":
+            assert json.loads(ast.literal_eval(out)) == expected_obj
+
     def test_quoted_list_boundaries_compose_with_oauth_fields(self) -> None:
         text = 'x-api-key: "KEY_ONE", access_token=tok'
         expected = 'x-api-key: "***", access_token=***'
@@ -6772,6 +6818,52 @@ class TestCookieHeaders:
             assert secret not in masked, (text, masked)
         assert scrub_log_text(masked, COOKIE) is masked, masked
         assert reference.reference_scrub_log_text_once(text, COOKIE) == expected, text
+
+    @example(theme=",0,", serializer="repr_dumps", leading_pair=True)
+    @given(
+        theme=st.text(
+            alphabet=list("aZ09'\\\"]/}{[(),;:=😀é"), min_size=0, max_size=12
+        ),
+        serializer=st.sampled_from(["compact", "depth1", "repr_dumps", "depth2"]),
+        leading_pair=st.booleans(),
+    )
+    @settings(max_examples=120, deadline=None)
+    def test_quoted_cookie_content_stays_inside_serialized_record_frames(
+        self, theme: str, serializer: str, leading_pair: bool
+    ) -> None:
+        prefix = 'a="1", ' if leading_pair else ""
+        obj = {
+            "msg": f"Cookie: {prefix}theme={json.dumps(theme)}, session=SECRETMARK42",
+            "user": "ada",
+        }
+        expected_obj = {"msg": "Cookie: ***", "user": "ada"}
+        if serializer == "compact":
+            text = json.dumps(obj)
+            expected = json.dumps(expected_obj)
+        elif serializer == "depth1":
+            text = json.dumps(json.dumps(obj))
+            expected = json.dumps(json.dumps(expected_obj))
+        elif serializer == "repr_dumps":
+            text = repr(json.dumps(obj))
+            expected = repr(json.dumps(expected_obj))
+        else:
+            text = repr({"payload": json.dumps(obj)})
+            expected = repr({"payload": json.dumps(expected_obj)})
+
+        out = scrub_log_text(text, COOKIE)
+
+        assert out == expected, (serializer, text)
+        assert "SECRETMARK42" not in out
+        assert scrub_log_text(out, COOKIE) == out
+        assert reference_scrub_log_text(text, COOKIE) == out
+        if serializer == "compact":
+            assert json.loads(out) == expected_obj
+        elif serializer == "depth1":
+            assert json.loads(json.loads(out)) == expected_obj
+        elif serializer == "repr_dumps":
+            assert json.loads(ast.literal_eval(out)) == expected_obj
+        else:
+            assert json.loads(ast.literal_eval(out)["payload"]) == expected_obj
 
     @pytest.mark.parametrize(
         "text",

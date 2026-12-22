@@ -15,6 +15,7 @@ commit.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import binascii
 import json
@@ -403,9 +404,10 @@ class TestApiReferenceExamples:
         )
 
     def test_scrub_log_text_api_key_comma_ows_list_examples(self) -> None:
-        # docs/api.md's `api_key_headers` bullet: a bare RFC 9110 comma-OWS list
-        # masks bare elements until a terminator while trailing fields, anchors,
-        # closers, quoted items, and preserved prefixes keep their boundaries.
+        # docs/api.md's `api_key_headers` bullet: a bare or quoted RFC 9110
+        # comma-OWS list masks its elements while trailing fields, anchors,
+        # closers, closer-led lists, and preserved prefixes keep their
+        # boundaries.
         for text, expected in (
             ("x-api-key: k1, k2", "x-api-key: ***"),
             ("x-api-key: k1, k2, k3", "x-api-key: ***"),
@@ -414,6 +416,7 @@ class TestApiReferenceExamples:
             ("x-api-key: k1, , k2", "x-api-key: ***"),
             ("x-api-key: ,", "x-api-key: ,"),
             ("x-api-key: , ,", "x-api-key: , ,"),
+            ('x-api-key: , "k2"', "x-api-key: ***"),
             ("x-api-key: ***, k2", "x-api-key: ***, ***"),
             (
                 "x-api-key: ***, , github~0123456789ab",
@@ -1238,6 +1241,307 @@ class TestApiReferenceExamples:
         )
         for text in ["cookie: chocolate chip", '{"cookie": "enabled"}']:
             assert tors.scrub_log_text(text) is text, text
+
+    def test_scrub_log_text_quoted_strict_header_list_examples(self) -> None:
+        # docs/api.md's quoted and mixed strict header list examples for both
+        # `api_key_headers` and `auth_headers_strict`, including preserved
+        # prefixes, wrapper quotes, escaped openers, and the closer-led control.
+        keys = ["api_key_headers"]
+        strict = ["auth_headers_strict"]
+        for text, rules, expected in (
+            ('x-api-key: "KEY_ONE", "KEY_TWO"', keys, "x-api-key: ***"),
+            ("x-api-key: k1, \"k2\"", keys, "x-api-key: ***"),
+            ('x-api-key: k1, "k2", k3', keys, "x-api-key: ***"),
+            ('x-api-key: k1, " secret"', keys, "x-api-key: ***"),
+            ("x-goog-api-key: k1,k1; \"k2\",\"k2\"", keys, "x-goog-api-key: ***"),
+            ('x-api-key: "***", "KEY_TWO"', keys, 'x-api-key: "***", ***'),
+            ('x-api-key: "***", "***"', keys, 'x-api-key: "***", "***"'),
+            ('x-api-key: "KEY_ONE"extra', keys, "x-api-key: ***"),
+            ("x-api-key: \"KEY_ONE\"extra, \"KEY_TWO\"", keys, "x-api-key: ***"),
+            (
+                "curl -H 'x-api-key: \"KEY_ONE\"' https://x",
+                keys,
+                "curl -H 'x-api-key: \"***\"' https://x",
+            ),
+            (
+                "curl -H 'x-api-key: \"KEY_ONE\", status=500' https://x",
+                keys,
+                "curl -H 'x-api-key: \"***\", status=500' https://x",
+            ),
+            (
+                "curl -H 'x-api-key: \"KEY_ONE\", \"KEY_TWO\"' https://x",
+                keys,
+                "curl -H 'x-api-key: ***' https://x",
+            ),
+            (
+                "curl -H 'x-api-key: \"KEY_ONE\"extra' https://x",
+                keys,
+                "curl -H 'x-api-key: ***' https://x",
+            ),
+            (r"r'x-api-key: k1, \"k2\"'", keys, "r'x-api-key: ***'"),
+            (r"x-api-key: k1, \"", keys, r"x-api-key: ***, \""),
+            ("x-api-key: k1, (k2), k3", keys, "x-api-key: ***), k3"),
+            ('Authorization: "KEY_ONE", "KEY_TWO"', strict, "Authorization: ***"),
+            ('Authorization: k1, "k2"', strict, "Authorization: ***"),
+            ('Authorization: CustomScheme k1, "k2"', strict, "Authorization: ***"),
+            (
+                'Authorization: CustomScheme k1, "a status=SECRET"',
+                strict,
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme k1, "value"',
+                strict,
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme k1, "k2" extra_secret',
+                strict,
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme k1, "next": "safe"}',
+                strict,
+                'Authorization: ***, "next": "safe"}',
+            ),
+            ("Authorization: ***, \"k2\"", strict, "Authorization: ***, ***"),
+        ):
+            out = tors.scrub_log_text(text, rules)
+            assert out == expected, (text, rules)
+            assert tors.scrub_log_text(out, rules) == out, text
+            for marker in ("KEY_ONE", "KEY_TWO", "extra_secret"):
+                if marker not in expected:
+                    assert marker not in out, text
+
+    def test_scrub_log_text_cookie_comma_joined_quoted_examples(self) -> None:
+        # docs/api.md's `cookie_headers` bullet: comma-joined quoted cookies mask
+        # whole, quoted-key record boundaries and newlines stay intact, and an
+        # unprovable suffix is fail-closed.
+        cookie = ["cookie_headers"]
+        for text, expected in (
+            ('Cookie: theme="dark", session=SECRETVALUE', "Cookie: ***"),
+            ('Cookie: a="1", b="SECRET", c=SECRET2', "Cookie: ***"),
+            ('Cookie: a="foo\', bar", b=SECRET', "Cookie: ***"),
+            (
+                'Cookie: prefs="v1", "opaque_cookie_val", session=SECRETVALUE',
+                "Cookie: ***",
+            ),
+            ('Cookie: theme="dark", "user": "ada"', 'Cookie: ***, "user": "ada"'),
+            ('Cookie: theme="dark", status=500', "Cookie: ***"),
+            (
+                'Cookie: theme="dark"\r\nHost: example.com',
+                "Cookie: ***\r\nHost: example.com",
+            ),
+            (
+                r'Cookie: theme="a\\", session=SECRET',
+                "Cookie: ***",
+            ),
+        ):
+            out = tors.scrub_log_text(text, cookie)
+            assert out == expected, text
+            assert tors.scrub_log_text(out, cookie) == out, text
+            assert "SECRET" not in out, text
+        json_text = '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}'
+        json_out = tors.scrub_log_text(json_text, cookie)
+        assert json_out == '{"msg": "hdr Cookie: ***", "user": "ada"}'
+        assert json.loads(json_out) == {"msg": "hdr Cookie: ***", "user": "ada"}
+        repr_text = "{'msg': 'hdr Cookie: theme=\"dark\", session=SECRET', 'user': 'ada'}"
+        repr_out = tors.scrub_log_text(repr_text, cookie)
+        assert repr_out == "{'msg': 'hdr Cookie: ***', 'user': 'ada'}"
+        assert ast.literal_eval(repr_out) == {"msg": "hdr Cookie: ***", "user": "ada"}
+
+    def test_scrub_log_text_serialized_header_array_examples(self) -> None:
+        # docs/api.md's serialized multi-value header array section: every
+        # documented lane and serializer round-trips, per-element
+        # allowlists/replacements/max_spans apply, and the explicit deferrals
+        # stay pinned to their legacy results.
+        for text, rules, expected in (
+            (
+                '{"x-api-key": ["TOPSECRET1231", "TOPSECRET1232"], "user": "ada"}',
+                ["api_key_headers"],
+                '{"x-api-key": ["***", "***"], "user": "ada"}',
+            ),
+            (
+                '{"set-cookie": ["session=TOPSECRET123; Path=/", "user": "ada"}',
+                ["cookie_headers"],
+                '{"set-cookie": ["***", "user": "ada"}',
+            ),
+            (
+                '{"set-cookie": ["session=TOPSECRET123; Path=/"], "user": "ada"}',
+                ["cookie_headers"],
+                '{"set-cookie": ["***"], "user": "ada"}',
+            ),
+            (
+                "{'set-cookie': ['session=TOPSECRET123; Path=/'], 'user': 'ada'}",
+                ["cookie_headers"],
+                "{'set-cookie': ['***'], 'user': 'ada'}",
+            ),
+            (
+                '{"cookie": ["analytics", "functional"]}',
+                ["cookie_headers"],
+                '{"cookie": ["analytics", "functional"]}',
+            ),
+            (
+                '{"cookie": ["analytics", "session=SECRET"], "user": "ada"}',
+                ["cookie_headers"],
+                '{"cookie": ["analytics", "***"], "user": "ada"}',
+            ),
+            (
+                '{"cookie": ["failed to parse Cookie: sid=SECRET", "a=1"]}',
+                ["cookie_headers"],
+                '{"cookie": ["failed to parse Cookie: ***", "***"]}',
+            ),
+            (
+                '{"cookie": ["analytics", {"cookie": ["msg: Cookie: sid=SECRET"]}]}',
+                ["cookie_headers"],
+                '{"cookie": ["analytics", {"cookie": ["msg: Cookie: ***"]}]}',
+            ),
+            (
+                '{"authorization": ["Bearer A", "Bearer B"], "user": "ada"}',
+                ["auth_headers"],
+                '{"authorization": ["Bearer ***", "Bearer ***"], "user": "ada"}',
+            ),
+            (
+                '{"authorization": ["Bearer t1", "Custom t2"], "user": "ada"}',
+                ["auth_headers_strict"],
+                '{"authorization": ["Bearer ***", "***"], "user": "ada"}',
+            ),
+            (
+                '{"authorization": ["DPoP t1", "prose"], "user": "ada"}',
+                ["auth_headers_extended"],
+                '{"authorization": ["DPoP ***", "prose"], "user": "ada"}',
+            ),
+            (
+                '{"authorization": ["msg: Authorization: Bearer SECRET", "Bearer OTHER"]}',
+                ["auth_headers"],
+                '{"authorization": ["msg: Authorization: Bearer ***", "Bearer ***"]}',
+            ),
+            (
+                '{"x-api-key": [123, null, true, false, "secret"], "user": "ada"}',
+                ["api_key_headers"],
+                '{"x-api-key": [123, null, true, false, "***"], "user": "ada"}',
+            ),
+            (
+                '{"x-api-key": [{"token": "x"}], "user": "ada"}',
+                ["api_key_headers"],
+                '{"x-api-key": [{"token": "***"}], "user": "ada"}',
+            ),
+            (
+                '{"x-api-key": ["A", "user": "ada"}',
+                ["api_key_headers"],
+                '{"x-api-key": ["***", "user": "ada"}',
+            ),
+            (
+                '{"x-api-key": ["A",}',
+                ["api_key_headers"],
+                '{"x-api-key": ["***",}',
+            ),
+            (
+                '{"x-api-key": []}',
+                ["api_key_headers"],
+                '{"x-api-key": []}',
+            ),
+            (
+                '{"authorization": ["Bearer ***"]}',
+                ["auth_headers"],
+                '{"authorization": ["Bearer ***"]}',
+            ),
+            (
+                '{"authorization": ["Bearer Cookie: sid=SECRET"]}',
+                None,
+                '{"authorization": ["Bearer Cookie: ***"]}',
+            ),
+        ):
+            out = tors.scrub_log_text(text) if rules is None else tors.scrub_log_text(text, rules)
+            assert out == expected, (text, rules)
+            assert (
+                tors.scrub_log_text(out) if rules is None else tors.scrub_log_text(out, rules)
+            ) == out, text
+        obj = {"x-api-key": ["a", "b"], "user": "ada"}
+        expected_obj = {"x-api-key": ["***", "***"], "user": "ada"}
+        serializers = {
+            "compact": (json.dumps(obj), json.dumps(expected_obj)),
+            "pretty_lf": (json.dumps(obj, indent=2), json.dumps(expected_obj, indent=2)),
+            "pretty_crlf": (
+                json.dumps(obj, indent=2).replace("\n", "\r\n"),
+                json.dumps(expected_obj, indent=2).replace("\n", "\r\n"),
+            ),
+            "repr": (repr(obj), repr(expected_obj)),
+            "depth1": (json.dumps(json.dumps(obj)), json.dumps(json.dumps(expected_obj))),
+            "repr_dumps": (repr(json.dumps(obj)), repr(json.dumps(expected_obj))),
+            "depth2": (
+                repr({"payload": json.dumps(obj, indent=2)}),
+                repr({"payload": json.dumps(expected_obj, indent=2)}),
+            ),
+        }
+        for serializer, (text, expected) in serializers.items():
+            out = tors.scrub_log_text(text, ["api_key_headers"])
+            assert out == expected, serializer
+            assert tors.scrub_log_text(out, ["api_key_headers"]) == out, serializer
+            if serializer in ("compact", "pretty_lf", "pretty_crlf"):
+                assert json.loads(out) == expected_obj
+            elif serializer in ("repr",):
+                assert ast.literal_eval(out) == expected_obj
+            elif serializer == "depth1":
+                assert json.loads(json.loads(out)) == expected_obj
+            elif serializer == "repr_dumps":
+                assert json.loads(ast.literal_eval(out)) == expected_obj
+            else:
+                assert json.loads(ast.literal_eval(out)["payload"]) == expected_obj
+        allowed = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "keys",
+                    "log:api_key_headers",
+                    allow_prefixes=["public-"],
+                    allow_exact=["also-ok"],
+                )
+            ]
+        )
+        allowed_text = '{"x-api-key": ["public-a", "secret-1", "also-ok"], "user": "ada"}'
+        assert allowed.scrub(allowed_text) == (
+            '{"x-api-key": ["public-a", "***", "also-ok"], "user": "ada"}'
+        )
+        tight = tors.CompiledRedactor(
+            [tors.Rule.builtin("keys", "log:api_key_headers")], max_spans=1
+        )
+        one = '{"x-api-key": ["secret-1"], "user": "ada"}'
+        assert tight.scrub(one) == '{"x-api-key": ["***"], "user": "ada"}'
+        two = '{"x-api-key": ["secret-1", "secret-2"], "user": "ada"}'
+        with pytest.raises(ValueError, match="max_spans"):
+            tight.scrub(two)
+        tokenized = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "keys",
+                    "log:api_key_headers",
+                    replace=tors.Replace.token("tok"),
+                )
+            ]
+        )
+        token_text = '{"x-api-key": ["SECRETALPHA", "SECRETBETA"], "user": "ada"}'
+        tokenized_out = json.loads(tokenized.scrub(token_text))["x-api-key"]
+        assert tokenized_out[0] != tokenized_out[1]
+        assert all(value.startswith("tok~") for value in tokenized_out)
+        # The explicit out-of-scope deferral examples keep their legacy shapes.
+        for text, rules, expected in (
+            ('{"access_token": ["t1", "t2"]}', "all", '{"access_token": ***"t1", "t2"]}'),
+            ("map[Set-Cookie:[x=1]]", "all", "map[Set-Cookie:[x=1]]"),
+            ("x-api-key: [k1]", ["api_key_headers"], "x-api-key: ***]"),
+            (
+                "{'x-api-key': ('k1', 'k2')}",
+                ["api_key_headers"],
+                "{'x-api-key': ***)}",
+            ),
+            (
+                '{"authorization": ["msg: Authorization: Bearer ***"]}',
+                ["auth_headers"],
+                '{"authorization": ["msg: Authorization: Bearer ***"]}',
+            ),
+        ):
+            out = tors.scrub_log_text(text, rules)
+            assert out == expected, (text, rules)
+            assert tors.scrub_log_text(out, rules) == out, text
 
     def test_scrub_log_text_extended_key_set_examples(self) -> None:
         # docs/api.md's extended-key-set examples (uri_query_creds_extended,

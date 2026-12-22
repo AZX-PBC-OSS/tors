@@ -358,7 +358,15 @@
 //!   `Authorization: CustomScheme token=secret status=200` becomes
 //!   `Authorization: *** status=200` and
 //!   `Authorization: CustomScheme k1, status=200 request_id=abc` becomes
-//!   `Authorization: *** request_id=abc`. A single unquoted `name=value` in
+//!   `Authorization: *** request_id=abc`. Quoted and mixed strict header lists
+//!   mask atomically too (`Authorization: "KEY_ONE", "KEY_TWO"`,
+//!   `Authorization: k1, "k2"`, `Authorization: CustomScheme k1, "k2"`, and
+//!   `Authorization: CustomScheme k1, "a status=SECRET"` all become
+//!   `Authorization: ***`), while a quoted-key record boundary keeps its
+//!   following sibling (`Authorization: CustomScheme k1, "next": "safe"}`
+//!   becomes `Authorization: ***, "next": "safe"}`) and a preserved `***`
+//!   first element keeps traversing (`Authorization: ***, "k2"` becomes
+//!   `Authorization: ***, ***`). A single unquoted `name=value` in
 //!   that first slot is credential material too, so
 //!   `Authorization: opaque_tok status=500` becomes `Authorization: ***`, and a
 //!   credential that is not a parameter at all, such as
@@ -512,10 +520,15 @@
 //!   words and `-` so `my_api_key:` and `some-api-key:` are not
 //!   frames), behind `:` or `=` in all four value frames. Every value masks up
 //!   to its strict bare or quoted record boundary because these headers carry a
-//!   bare credential with no scheme. Bare values continue across RFC 9110
-//!   comma-OWS list separators, masking every element while preserving trailing
-//!   non-anchor logfmt fields, complete active-owner anchors, query fields, and
-//!   outer closers.
+//!   bare credential with no scheme. Bare and quoted values continue across
+//!   RFC 9110 comma-OWS list separators and compact quoted/mixed lists,
+//!   masking every element while preserving trailing non-anchor logfmt fields,
+//!   complete active-owner anchors, query fields, outer closers, preserved
+//!   `***`/correlation-token prefixes, and closer-led lists such as
+//!   `x-api-key: k1, (k2), k3` (`x-api-key: "KEY_ONE", "KEY_TWO"` and
+//!   `x-api-key: k1, "k2"` become `x-api-key: ***`, while a wrapper-quoted
+//!   `curl -H 'x-api-key: "KEY_ONE"' https://x` becomes
+//!   `curl -H 'x-api-key: "***"' https://x`).
 //!   An exact `***` or correlation token stays, so the lane is a one-pass value
 //!   fixed point. Runs as its OWN pass
 //!   immediately after
@@ -530,7 +543,16 @@
 //!   `***`. To avoid false positives on prose (`"cookie: chocolate chip"`)
 //!   and keep masked output a strict 1-round fixed point (`"Cookie: ***"`),
 //!   the value must begin with an RFC 6265 `<cookie-name>=` token
-//!   (`[A-Za-z0-9_.\-$~+]+=`). Runs immediately after `auth_headers`, so
+//!   (`[A-Za-z0-9_.\-$~+]+=`). Commas after a quoted cookie value continue the
+//!   mask across comma-joined quoted cookie lists
+//!   (`Cookie: theme="dark", session=SECRETVALUE` and
+//!   `Cookie: a="foo', bar", b=SECRET` become `Cookie: ***`), a quoted-key
+//!   record boundary keeps its sibling
+//!   (`Cookie: theme="dark", "user": "ada"` becomes
+//!   `Cookie: ***, "user": "ada"`), real or literal newlines end the mask
+//!   cleanly, and a suffix that is neither a continuation nor a record
+//!   boundary is fail-closed (`Cookie: theme="dark", status=500` becomes
+//!   `Cookie: ***`). Runs immediately after `auth_headers`, so
 //!   cookie values mask whole before `api_key_headers`, `oauth_tokens`,
 //!   `jwt_tokens`, conninfo,
 //!   and `secret_tokens`.
@@ -676,6 +698,34 @@
 //!   that returns a fresh object, and a correlation token (below) is preserved
 //!   whole, quoted interior included. Anything else after the mask is value
 //!   content, so the run masks whole and the pass fails closed.
+//!
+//! Serialized multi-value header arrays (a quoted header key followed by `:`
+//! and `[`) are masked per string element in place across all eleven HTTP
+//! credential header names and the five lanes: `cookie_headers`
+//! (`set-cookie`/`cookie`; cookie-shaped elements mask, non-cookie prose is
+//! rescanned), `api_key_headers`, and the colon-only `authorization`,
+//! `proxy-authorization`, and `proxy_authorization` names in `auth_headers`,
+//! `auth_headers_extended`, and `auth_headers_strict`. Compact/pretty JSON,
+//! Python `repr`, depth-1 JSON-in-JSON, `repr(json.dumps(...))`, and depth-2
+//! forms round-trip with JSON/Python scalars and preserved elements (`"***"`,
+//! empty/whitespace strings, correlation tokens, valid PEM private-key
+//! headers) verbatim and other bare unquoted tokens failing closed to `***`.
+//! Each string element is a separate candidate and every emitted mask span is
+//! its own edit: in a `CompiledRedactor`, `allow_exact`/`allow_prefixes` judge
+//! each element, literal/template/token replacements apply per emitted span
+//! (known-scheme auth lanes keep their scheme prefix and span the credential),
+//! and `max_spans` charges one edit per emitted span. On the Node/Bun surface
+//! every span is a UTF-16 code unit, so `text.slice(span.start, span.end)`
+//! recovers the exact masked span. Explicit out-of-scope deferrals:
+//! `oauth_tokens` arrays
+//! (`{"access_token": ["t1", "t2"]}`), Go `fmt.Printf` unquoted bracket
+//! syntax (`map[Set-Cookie:[...]]`) and bare unquoted `[` values
+//! (`x-api-key: [k1]`), Python tuple serialization
+//! (`{'x-api-key': ('k1', 'k2')}`), closer-led comma lists, the pre-existing
+//! scalar Basic `auth_headers` no-op span on `Authorization: Bearer ***`
+//! (including nested scalar headers reached via prose reentry), and arbitrary
+//! self-matching custom-replacement idempotence and caller replacement
+//! JSON-escaping.
 //!
 //! Composing with `scrub_secrets`: every value-masking rule above leaves a
 //! value that is exactly one `scrub_secrets` correlation token
@@ -12957,11 +13007,17 @@ fn strict_preserved_prefix_end(
     let bytes = text.as_bytes();
     if bytes[start..].starts_with(b"***")
         && (is_strict_value_boundary(text, start + 3)
-            || is_anchor_at(text, start + 3, anchors, query_field, memo))
+            || is_anchor_at(text, start + 3, anchors, query_field, memo)
+            || quote_frame_at(bytes, start + 3).is_some_and(|(_, open_len)| {
+                is_json_outer_quote_closer(text, start + 3 + open_len - 1, &mut memo.quote_closer)
+            }))
     {
         Some(start + 3)
     } else if let Some(token_end) = secret_impl::secret_correlation_token_end_at(text, start)
-        && is_strict_value_boundary(text, token_end)
+        && (is_strict_value_boundary(text, token_end)
+            || quote_frame_at(bytes, token_end).is_some_and(|(_, open_len)| {
+                is_json_outer_quote_closer(text, token_end + open_len - 1, &mut memo.quote_closer)
+            }))
     {
         Some(token_end)
     } else {
@@ -13031,6 +13087,11 @@ fn strict_comma_ows_list_value(
     let mut start = strict_preserved_prefix_end(text, value_start, anchors, query_field, memo)
         .unwrap_or(value_start);
     if start > value_start {
+        if let Some((_, open_len)) = quote_frame_at(bytes, start)
+            && is_json_outer_quote_closer(text, start + open_len - 1, &mut memo.quote_closer)
+        {
+            return None;
+        }
         let after_ws = skip_hspace(bytes, start);
         if bytes.get(after_ws) == Some(&b',') {
             let scan = StrictScanContext {
@@ -13306,7 +13367,11 @@ fn strict_bare_content_end_with_mode(
         let scan_from =
             match find_auth_quote_closer(text, content, frame, query_field, &mut memo.quote_closer)
             {
-                Some(closer) => closer + auth_frame_closer_len(frame),
+                Some(closer) => {
+                    let after = closer + auth_frame_closer_len(frame);
+                    enclosing_json_quote_delimiter_start(text, after, &mut memo.quote_closer)
+                        .unwrap_or(after)
+                }
                 None => strict_outer_frame_content_start(
                     text,
                     content,
@@ -13573,6 +13638,21 @@ fn is_quoted_element_start(bytes: &[u8], i: usize, start: usize) -> bool {
         || (i >= start + 2
             && bytes.get(i - 2) == Some(&b'\\')
             && matches!(bytes.get(i - 1), Some(b't' | b'n' | b'r')))
+}
+
+/// A quoted list element opener at arbitrary serializer escape depth. The
+/// legacy frame enum covers depths zero through two; deeper JSON-in-JSON
+/// strings use the wrapper parser's explicit arity instead.
+fn serialized_list_quote_frame(bytes: &[u8], at: usize) -> Option<(u8, usize, usize)> {
+    let mut quote_pos = at;
+    while bytes.get(quote_pos) == Some(&b'\\') {
+        quote_pos += 1;
+    }
+    let arity = quote_pos - at;
+    if arity < 3 || !matches!(bytes.get(quote_pos), Some(b'"' | b'\'')) {
+        return None;
+    }
+    Some((bytes[quote_pos], arity, quote_pos + 1))
 }
 
 enum QuotedElementScan {
@@ -13955,6 +14035,43 @@ struct StrictValueTailScan<'a> {
     clean_tail_until: usize,
 }
 
+/// The first byte of an enclosing JSON quote delimiter at `at`, including
+/// any backslashes that must remain outside the mask.
+fn enclosing_json_quote_delimiter_start(
+    text: &str,
+    at: usize,
+    memo: &mut QuoteCloserMemo,
+) -> Option<usize> {
+    if !is_json_outer_quote_closer(text, at, memo) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut start = at;
+    while start > 0 && bytes[start - 1] == b'\\' {
+        start -= 1;
+    }
+    Some(start)
+}
+
+/// Whether `at` begins the escape delimiter of an enclosing JSON string
+/// immediately after a quoted list element. The whole delimiter must stay
+/// outside the mask so the output remains serialized.
+fn is_enclosing_json_quote_after_quoted_element(
+    text: &str,
+    at: usize,
+    start: usize,
+    memo: &mut QuoteCloserMemo,
+) -> bool {
+    let bytes = text.as_bytes();
+    if !matches!(bytes.get(at + 1), Some(b'"' | b'\'')) {
+        return false;
+    }
+    let before = skip_hspace_back(bytes, at, start);
+    before > start
+        && matches!(bytes[before - 1], b'"' | b'\'')
+        && is_json_outer_quote_closer(text, at + 1, memo)
+}
+
 impl StrictValueTailScan<'_> {
     fn run(
         &mut self,
@@ -13993,6 +14110,16 @@ impl StrictValueTailScan<'_> {
         let mut i = start;
         let mut open_quote: Option<StrictOpenQuote> = None;
         while i < limit {
+            if bytes[i] == b'\\'
+                && is_enclosing_json_quote_after_quoted_element(
+                    text,
+                    i,
+                    start,
+                    &mut memo.quote_closer,
+                )
+            {
+                break;
+            }
             if let Some(open) = open_quote {
                 match (open, bytes[i]) {
                     (_, b'\r' | b'\n') => break,
@@ -14019,30 +14146,28 @@ impl StrictValueTailScan<'_> {
                 StrictCommaMode::CommaOwsList | StrictCommaMode::UnknownSchemeOwsList
             ) && open_quote.is_none()
                 && is_quoted_element_start(bytes, i, start)
-                && let Some((inner_frame, open_len)) = auth_param_quote_frame(bytes, i)
             {
-                if is_comma_list_outer_quote_closer(
-                    text,
-                    i + open_len,
-                    inner_frame,
-                    skip_hspace_back(bytes, i, 0)
-                        .checked_sub(1)
-                        .is_some_and(|comma| bytes[comma] == b','),
-                    scan,
-                    memo,
-                ) {
-                    break;
-                }
-                match scan_quoted_element_closer(
-                    text,
-                    i + open_len,
-                    inner_frame,
-                    scan.clamp_wrapper(),
-                    query_field,
-                    memo,
-                ) {
-                    QuotedElementScan::Closed(closer_end) => {
-                        i = closer_end;
+                if let Some((quote, arity, _)) = serialized_list_quote_frame(bytes, i)
+                    && let Some(encoded_end) =
+                        cookie_encoded_frame_content_end(text, i, scan.frame_start, memo)
+                {
+                    let mut element_end = None;
+                    for stride in [arity + 1, arity + 2] {
+                        if let Some(end) =
+                            wrapper_json_string_end_with_stride(bytes, i, quote, arity, stride)
+                        {
+                            element_end = Some(end);
+                            break;
+                        }
+                    }
+                    if let Some(end) = element_end {
+                        i = end;
+                        if let Some(delimiter_start) =
+                            enclosing_json_quote_delimiter_start(text, i, &mut memo.quote_closer)
+                        {
+                            i = delimiter_start;
+                            break;
+                        }
                         if is_anchor_at(text, i, anchors, query_field, memo) {
                             break;
                         }
@@ -14051,9 +14176,59 @@ impl StrictValueTailScan<'_> {
                         }
                         continue;
                     }
-                    QuotedElementScan::Stopped(stop_pos) => {
-                        i = stop_pos;
+                    i = encoded_end;
+                    break;
+                }
+                if let Some((inner_frame, open_len)) = auth_param_quote_frame(bytes, i) {
+                    if is_comma_list_outer_quote_closer(
+                        text,
+                        i + open_len,
+                        inner_frame,
+                        skip_hspace_back(bytes, i, 0)
+                            .checked_sub(1)
+                            .is_some_and(|comma| bytes[comma] == b','),
+                        scan,
+                        memo,
+                    ) {
                         break;
+                    }
+                    match scan_quoted_element_closer(
+                        text,
+                        i + open_len,
+                        inner_frame,
+                        scan.clamp_wrapper(),
+                        query_field,
+                        memo,
+                    ) {
+                        QuotedElementScan::Closed(closer_end) => {
+                            i = closer_end;
+                            if let Some(delimiter_start) = enclosing_json_quote_delimiter_start(
+                                text,
+                                i,
+                                &mut memo.quote_closer,
+                            ) {
+                                i = delimiter_start;
+                                break;
+                            }
+                            if is_anchor_at(text, i, anchors, query_field, memo) {
+                                break;
+                            }
+                            if is_reserved_anchor_shape_at(text, i) {
+                                fail_closed_anchor_start = true;
+                            }
+                            continue;
+                        }
+                        QuotedElementScan::Stopped(stop_pos) => {
+                            i = stop_pos;
+                            if let Some(delimiter_start) = enclosing_json_quote_delimiter_start(
+                                text,
+                                i,
+                                &mut memo.quote_closer,
+                            ) {
+                                i = delimiter_start;
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -17292,6 +17467,48 @@ fn cookie_bare_after_inner_quote_stop(
 /// JSON strings does not terminate early), tracks quotes at cookie/attribute
 /// boundaries as inner value delimiters rather than outer closers, and fails
 /// closed to EOL/EOF when unclosed or without a structural closer.
+/// Whether any doubly escaped quoted cookie element contains a comma. Each
+/// candidate is parsed once; a malformed candidate keeps the legacy wrapper.
+fn cookie_wrapper_quoted_values_have_comma(bytes: &[u8], start: usize) -> bool {
+    let mut cursor = start;
+    loop {
+        let mut candidate = cursor;
+        let mut found = None;
+        while candidate + 2 < bytes.len() {
+            if bytes[candidate] == b'\\'
+                && bytes[candidate + 1] == b'\\'
+                && matches!(bytes[candidate + 2], b'"' | b'\'')
+                && (candidate == start
+                    || matches!(bytes[candidate - 1], b'=' | b' ' | b'\t' | b',' | b';'))
+            {
+                found = Some(candidate);
+                break;
+            }
+            candidate += 1;
+        }
+        let Some(candidate) = found else {
+            return false;
+        };
+        let quote = bytes[candidate + 2];
+        let mut element_end = None;
+        for stride in [3, 4] {
+            if let Some(end) =
+                wrapper_json_string_end_with_stride(bytes, candidate, quote, 2, stride)
+            {
+                element_end = Some(end);
+                break;
+            }
+        }
+        let Some(end) = element_end else {
+            return false;
+        };
+        if bytes[candidate + 3..end - 3].contains(&b',') {
+            return true;
+        }
+        cursor = end;
+    }
+}
+
 fn cookie_value_end(
     text: &str,
     start: usize,
@@ -17300,6 +17517,14 @@ fn cookie_value_end(
 ) -> usize {
     let bytes = text.as_bytes();
     let limit = bytes.len();
+    let frame = match frame {
+        CookieValueFrame::WrapperQuoted(_)
+            if cookie_wrapper_quoted_values_have_comma(bytes, start) =>
+        {
+            CookieValueFrame::Bare
+        }
+        _ => frame,
+    };
     match frame {
         CookieValueFrame::Quoted(quote) | CookieValueFrame::WrapperQuoted(quote) => {
             match scan_header_container_closer(text, start, quote, false, &mut memo.quote_closer) {
@@ -17309,10 +17534,11 @@ fn cookie_value_end(
             }
         }
         CookieValueFrame::Bare => {
-            let encoded_frame = cookie_enclosing_encoded_frame(text, start, memo);
+            let encoded_frame = cookie_enclosing_encoded_frame_record(text, start, memo);
             let mut i = start;
             let mut open_quote: Option<u8> = None;
             let mut escaped_open_quote: Option<(u8, usize, usize)> = None;
+            let mut last_escaped_quote_run: Option<usize> = None;
             let mut enclosing_quote: Option<Option<u8>> = None;
             while i < limit {
                 let b = bytes[i];
@@ -17336,9 +17562,27 @@ fn cookie_value_end(
                         continue;
                     }
                     if matches!(next, b'"' | b'\'') {
-                        if let Some((frame_quote, frame_arity)) = encoded_frame
-                            && next == frame_quote
-                            && slashes == frame_arity
+                        if let Some(previous_run) = last_escaped_quote_run.replace(slashes)
+                            && slashes < previous_run
+                        {
+                            let after = skip_hspace(bytes, i + 1);
+                            if bytes.get(after) == Some(&b',')
+                                && is_quoted_key_member_sibling(
+                                    text,
+                                    after + 1,
+                                    false,
+                                    false,
+                                    true,
+                                    None,
+                                    &mut memo.quote_closer,
+                                )
+                            {
+                                return i;
+                            }
+                        }
+                        if let Some(frame) = encoded_frame
+                            && next == frame.quote
+                            && run_start == frame.closer_run_start
                         {
                             return run_start;
                         }
@@ -17397,21 +17641,10 @@ fn cookie_value_end(
                         let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
                         i += ch_len;
                     }
+                    last_escaped_quote_run = Some(slashes);
                     continue;
                 }
                 if matches!(b, b'"' | b'\'') {
-                    if escaped_open_quote.is_some() {
-                        let enclosing = *enclosing_quote.get_or_insert_with(|| {
-                            cookie_enclosing_quote_before(bytes, start, memo)
-                        });
-                        if (b == b'"' || enclosing == Some(b))
-                            && cookie_bare_after_inner_quote_stop(text, i + 1, memo)
-                        {
-                            return i;
-                        }
-                        i += 1;
-                        continue;
-                    }
                     if open_quote == Some(b) {
                         open_quote = None;
                         i += 1;
@@ -22986,6 +23219,73 @@ mod tests {
     }
 
     #[test]
+    fn quoted_cookie_commas_stay_inside_repr_serialized_values() {
+        let text = r#"'{"msg": "Cookie: theme=\\",0,\\", session=SECRETMARK42", "user": "ada"}'"#;
+        let expected = r#"'{"msg": "Cookie: ***", "user": "ada"}'"#;
+        assert_eq!(scrub_log_text_once(text, RuleSet::COOKIE_HEADERS), expected);
+        assert_eq!(scrub(text, RuleSet::COOKIE_HEADERS), expected);
+        assert_eq!(scrub(expected, RuleSet::COOKIE_HEADERS), expected);
+
+        let later_text = r#"'{"msg": "Cookie: a=\\"1\\", theme=\\",0,\\", session=SECRETMARK42", "user": "ada"}'"#;
+        assert_eq!(
+            scrub_log_text_once(later_text, RuleSet::COOKIE_HEADERS),
+            expected
+        );
+        assert_eq!(scrub(later_text, RuleSet::COOKIE_HEADERS), expected);
+        assert_eq!(scrub(expected, RuleSet::COOKIE_HEADERS), expected);
+    }
+
+    #[test]
+    fn quoted_cookie_unclosed_inner_quote_preserves_repr_siblings() {
+        // The odd credential backslash run leaves the inner cookie quote open;
+        // the enclosing JSON sibling must still terminate the mask.
+        let text = format!(
+            "'{{\"hdr\": \"Cookie: sid={}raw-secret,{}{}\", \"next\": \"safe\"}}'",
+            "\\".repeat(2) + "\"",
+            "\\".repeat(38) + "\"",
+            "\\".repeat(4),
+        );
+        let expected = r#"'{"hdr": "Cookie: ***", "next": "safe"}'"#;
+        assert_eq!(
+            scrub_log_text_once(&text, RuleSet::COOKIE_HEADERS),
+            expected
+        );
+        assert_eq!(scrub(&text, RuleSet::COOKIE_HEADERS), expected);
+        assert_eq!(scrub(expected, RuleSet::COOKIE_HEADERS), expected);
+        assert!(RuleSet::COOKIE_HEADERS.spans(expected).is_empty());
+    }
+
+    #[test]
+    fn quoted_cookie_high_backslash_runs_preserve_repr_siblings() {
+        let text =
+            r#"'{"hdr": "Cookie: sid=\\"raw-secret,\\\\\\\\\\\\\\\\\\"\\\\", "next": "safe"}'"#;
+        let expected = r#"'{"hdr": "Cookie: ***", "next": "safe"}'"#;
+        assert_eq!(scrub_log_text_once(text, RuleSet::COOKIE_HEADERS), expected);
+        assert_eq!(scrub(text, RuleSet::COOKIE_HEADERS), expected);
+        assert_eq!(scrub(expected, RuleSet::COOKIE_HEADERS), expected);
+
+        let higher_text = r#"'{"hdr": "Cookie: sid=\\"raw-secret,\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\", "next": "safe"}'"#;
+        assert_eq!(
+            scrub_log_text_once(higher_text, RuleSet::COOKIE_HEADERS),
+            expected
+        );
+        assert_eq!(scrub(higher_text, RuleSet::COOKIE_HEADERS), expected);
+        assert_eq!(scrub(expected, RuleSet::COOKIE_HEADERS), expected);
+        assert_eq!(scrub(higher_text, RuleSet::ALL), expected);
+        assert_eq!(scrub(expected, RuleSet::ALL), expected);
+    }
+
+    #[test]
+    fn quoted_cookie_trailing_backslashes_preserve_repr_siblings() {
+        let text =
+            r#"{'payload': '{"hdr": "Cookie: sid=\\"raw-secret\\\\\\"\\\\", "next": "safe"}'}"#;
+        let expected = r#"{'payload': '{"hdr": "Cookie: ***", "next": "safe"}'}"#;
+        assert_eq!(scrub_log_text_once(text, RuleSet::COOKIE_HEADERS), expected);
+        assert_eq!(scrub(text, RuleSet::COOKIE_HEADERS), expected);
+        assert_eq!(scrub(expected, RuleSet::COOKIE_HEADERS), expected);
+    }
+
+    #[test]
     fn cookie_headers_mask_comma_joined_quoted_values_to_record_boundaries() {
         for (text, want) in [
             ("Cookie: theme=\"dark\", session=SECRETVALUE", "Cookie: ***"),
@@ -26625,6 +26925,25 @@ mod tests {
                     "fixed point: {quoted:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn quoted_lists_preserve_json_in_json_sibling_boundaries() {
+        let expected = r#""{\"detail\": \"failed x-api-key: ***\", \"user\": \"ada\"}""#;
+        for text in [
+            r#""{\"detail\": \"failed x-api-key: \\\"A\\\", \\\"B\\\"\", \"user\": \"ada\"}""#,
+            r#""{\"detail\": \"failed x-api-key: \\\"A\\\", \\\"'\\\"\", \"user\": \"ada\"}""#,
+            r#""{\"detail\": \"failed x-api-key: \\\"A\\\", \\\"='\\\"\", \"user\": \"ada\"}""#,
+            r#""{\"detail\": \"failed x-api-key: \\\"A\\\", \\\"]0=\\\"\", \"user\": \"ada\"}""#,
+        ] {
+            assert_eq!(
+                scrub_log_text_once(text, RuleSet::API_KEY_HEADERS),
+                expected
+            );
+            assert_eq!(scrub(text, RuleSet::API_KEY_HEADERS), expected);
+            assert_eq!(scrub(expected, RuleSet::API_KEY_HEADERS), expected);
+            assert!(RuleSet::API_KEY_HEADERS.spans(expected).is_empty());
         }
     }
 

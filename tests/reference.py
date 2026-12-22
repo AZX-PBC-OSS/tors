@@ -7780,6 +7780,7 @@ def _strict_auth_value(
                             memo,
                             None,
                             reclassified_wrapper or enclosing_wrapper,
+                            field_start=frame_start,
                         )
                         return _checked_auth_span(text, (value_start, end))
                     return _strict_opaque_value(
@@ -8042,6 +8043,7 @@ def _strict_value_derived_glued_tail_span(
             memo,
             None,
             enclosing_wrapper,
+            field_start=frame_start,
         )
     if enclosing_wrapper is not None:
         clamped = _clamp_wrapper_quote_end(
@@ -8161,6 +8163,7 @@ def _strict_opaque_value(
                         memo,
                         None,
                         wrapper,
+                        field_start=frame_start,
                     )
                     return _checked_comma_ows_list_span(text, (tail_start, list_end))
                 list_end = _strict_value_end_scan(
@@ -8172,6 +8175,7 @@ def _strict_opaque_value(
                     memo,
                     None,
                     wrapper,
+                    field_start=frame_start,
                 )
                 return _checked_comma_ows_list_span(text, (raw_value_start, list_end))
     glued = _strict_value_derived_glued_tail_span(
@@ -8233,6 +8237,16 @@ def _is_quoted_element_start(text: str, i: int, start: int) -> bool:
     if text[i - 1] in " \t,=":
         return True
     return i >= start + 2 and text[i - 2] == "\\" and text[i - 1] in "tnr"
+
+
+def _serialized_list_quote_frame(text: str, at: int) -> tuple[str, int] | None:
+    quote_pos = at
+    while quote_pos < len(text) and text[quote_pos] == "\\":
+        quote_pos += 1
+    arity = quote_pos - at
+    if arity < 3 or quote_pos >= len(text) or text[quote_pos] not in "\"'":
+        return None
+    return text[quote_pos], arity
 
 
 def _scan_quoted_element_closer(
@@ -8531,13 +8545,24 @@ def _strict_preserved_prefix_end(
     """The end of an already-redacted value prefix at `start`: an exact `***`
     or a `scrub_secrets` correlation token that closes at a value boundary
     stays visible."""
+
+    def escaped_outer_boundary(pos: int) -> bool:
+        quote_frame = _quote_frame_at(text, pos)
+        return quote_frame is not None and _is_json_outer_quote_closer(
+            text, pos + quote_frame[1] - 1, memo.quote_closer
+        )
+
     if text.startswith("***", start) and (
         _is_strict_value_boundary(text, start + 3)
         or _is_anchor_at(text, start + 3, anchors, query_field, memo)
+        or escaped_outer_boundary(start + 3)
     ):
         return start + 3
     token_end = _correlation_token_end(text, start)
-    if token_end is not None and _is_strict_value_boundary(text, token_end):
+    if token_end is not None and (
+        _is_strict_value_boundary(text, token_end)
+        or escaped_outer_boundary(token_end)
+    ):
         return token_end
     return None
 
@@ -8585,6 +8610,11 @@ def _strict_comma_ows_list_value(
     start = value_start if preserved is None else preserved
     wrapper = reclassified_wrapper or enclosing_wrapper
     if start > value_start:
+        quote_frame = _quote_frame_at(text, start)
+        if quote_frame is not None and _is_json_outer_quote_closer(
+            text, start + quote_frame[1] - 1, memo.quote_closer
+        ):
+            return None
         after_ws = _skip_hspace(text, start)
         if after_ws < len(text) and text[after_ws] == ",":
             next_elem = _comma_ows_list_continuation(
@@ -8620,6 +8650,7 @@ def _strict_comma_ows_list_value(
                 memo,
                 None,
                 wrapper,
+                field_start=frame_start,
             )
             return _checked_comma_ows_list_span(text, (next_elem, end))
     if start > value_start:
@@ -8652,6 +8683,7 @@ def _strict_comma_ows_list_value(
                 memo,
                 None,
                 wrapper,
+                field_start=frame_start,
             )
     else:
         end = _strict_bare_content_end_with_mode(
@@ -8773,7 +8805,15 @@ def _strict_bare_content_end_with_mode(
                 return closer_end
             return start
         end = _strict_value_end_scan(
-            text, content_start, comma_mode, query_field, anchors, memo, None, wrapper
+            text,
+            content_start,
+            comma_mode,
+            query_field,
+            anchors,
+            memo,
+            None,
+            wrapper,
+            field_start=frame_start,
         )
         return clamp_tail(end)
     if role == _ROLE_INITIAL and reclassified_wrapper is not None:
@@ -8781,7 +8821,15 @@ def _strict_bare_content_end_with_mode(
         if quote_at is not None and quote_at[0] == reclassified_wrapper:
             scan_start = start + quote_at[1]
             end = _strict_value_end_scan(
-                text, scan_start, comma_mode, query_field, anchors, memo, None, wrapper
+                text,
+                scan_start,
+                comma_mode,
+                query_field,
+                anchors,
+                memo,
+                None,
+                wrapper,
+                field_start=frame_start,
             )
             return clamp_tail(end)
     quote_frame = _auth_param_quote_frame(text, start)
@@ -8804,6 +8852,11 @@ def _strict_bare_content_end_with_mode(
         )
         if closer is not None:
             scan_from = closer + _auth_frame_closer_len(kind)
+            delimiter_start = _enclosing_json_quote_delimiter_start(
+                text, scan_from, memo.quote_closer
+            )
+            if delimiter_start is not None:
+                scan_from = delimiter_start
         else:
             outer_content = _strict_outer_frame_content_start(
                 text, content, query_field, anchors, memo, None
@@ -8811,7 +8864,15 @@ def _strict_bare_content_end_with_mode(
             scan_from = content if outer_content is None else outer_content
         return clamp_tail(
             _strict_value_end_scan(
-                text, scan_from, comma_mode, query_field, anchors, memo, None, wrapper
+                text,
+                scan_from,
+                comma_mode,
+                query_field,
+                anchors,
+                memo,
+                None,
+                wrapper,
+                field_start=frame_start,
             )
         )
     def resume(start: int) -> int:
@@ -8821,7 +8882,15 @@ def _strict_bare_content_end_with_mode(
         if tail[0] == "clean_start":
             return start
         end = _strict_value_end_scan(
-            text, tail[1], comma_mode, query_field, anchors, memo, None, wrapper
+            text,
+            tail[1],
+            comma_mode,
+            query_field,
+            anchors,
+            memo,
+            None,
+            wrapper,
+            field_start=frame_start,
         )
         return clamp_tail(end)
 
@@ -8844,7 +8913,15 @@ def _strict_bare_content_end_with_mode(
         if immediate_query_field:
             return clamp_tail(
                 _strict_value_end_scan(
-                    text, start, comma_mode, query_field, anchors, memo, frame_start, wrapper
+                    text,
+                    start,
+                    comma_mode,
+                    query_field,
+                    anchors,
+                    memo,
+                    frame_start,
+                    wrapper,
+                    field_start=frame_start,
                 )
             )
         return resume(start)
@@ -8858,6 +8935,7 @@ def _strict_bare_content_end_with_mode(
             memo,
             frame_start if role == _ROLE_INITIAL else None,
             wrapper,
+            field_start=frame_start,
         )
     )
 
@@ -8938,6 +9016,31 @@ def _skip_python_non_eol_space(text: str, i: int) -> int:
     return i
 
 
+def _enclosing_json_quote_delimiter_start(
+    text: str, at: int, memo: _QuoteCloserMemo
+) -> int | None:
+    if not _is_json_outer_quote_closer(text, at, memo):
+        return None
+    while at > 0 and text[at - 1] == "\\":
+        at -= 1
+    return at
+
+
+def _is_enclosing_json_quote_after_quoted_element(
+    text: str, at: int, start: int, memo: _QuoteCloserMemo
+) -> bool:
+    if at + 1 >= len(text) or text[at + 1] not in "\"'":
+        return False
+    before = at
+    while before > start and text[before - 1] in " \t":
+        before -= 1
+    return (
+        before > start
+        and text[before - 1] in "\"'"
+        and _is_json_outer_quote_closer(text, at + 1, memo)
+    )
+
+
 def _strict_value_end_scan(
     text: str,
     start: int,
@@ -8948,6 +9051,7 @@ def _strict_value_end_scan(
     initial_frame_start: int | None,
     wrapper: _QuoteFrame | None,
     *,
+    field_start: int | None = None,
     watermark: _CleanTailWatermark | None = None,
 ) -> int:
     """The exclusive end of a bare strict header value from `start`."""
@@ -8968,6 +9072,10 @@ def _strict_value_end_scan(
     i = start
     open_quote: tuple[str, str] | None = None
     while i < n:
+        if text[i] == "\\" and _is_enclosing_json_quote_after_quoted_element(
+            text, i, start, memo.quote_closer
+        ):
+            return i
         if open_quote is not None:
             ch = text[i]
             if ch in "\r\n":
@@ -8990,39 +9098,78 @@ def _strict_value_end_scan(
             comma_mode in (_STRICT_COMMA_OWS_LIST, _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST)
             and open_quote is None
             and _is_quoted_element_start(text, i, start)
-            and (quote_frame := _auth_param_quote_frame(text, i)) is not None
         ):
-            inner_frame, open_len = quote_frame
-            before = i
-            while before > 0 and text[before - 1] in " \t":
-                before -= 1
-            if _is_comma_list_outer_quote_closer(
-                text,
-                i + open_len,
-                inner_frame,
-                wrapper,
-                before > 0 and text[before - 1] == ",",
-                query_field,
-                anchors,
-                memo,
-            ):
-                return i
-            scan_kind, scan_pos = _scan_quoted_element_closer(
-                text,
-                i + open_len,
-                inner_frame,
-                wrapper,
-                query_field,
-                memo,
-            )
-            if scan_kind == "closed":
-                i = scan_pos
-                if _is_anchor_at(text, i, anchors, query_field, memo):
+            serialized_frame = _serialized_list_quote_frame(text, i)
+            if serialized_frame is not None:
+                quote, arity = serialized_frame
+                encoded_end = (
+                    None
+                    if field_start is None
+                    else _cookie_encoded_frame_content_end(text, i, field_start, memo)
+                )
+                if encoded_end is not None:
+                    element_end = None
+                    for stride in (arity + 1, arity + 2):
+                        element_end = _wrapper_json_string_end_with_stride(
+                            text, i, quote, arity, stride
+                        )
+                        if element_end is not None:
+                            break
+                    if element_end is not None:
+                        i = element_end
+                        delimiter_start = _enclosing_json_quote_delimiter_start(
+                            text, i, memo.quote_closer
+                        )
+                        if delimiter_start is not None:
+                            return delimiter_start
+                        if _is_anchor_at(text, i, anchors, query_field, memo):
+                            return i
+                        if _is_reserved_anchor_shape_at(text, i):
+                            fail_closed_anchor_start = True
+                        continue
+                    return encoded_end
+            quote_frame = _auth_param_quote_frame(text, i)
+            if quote_frame is not None:
+                inner_frame, open_len = quote_frame
+                before = i
+                while before > 0 and text[before - 1] in " \t":
+                    before -= 1
+                if _is_comma_list_outer_quote_closer(
+                    text,
+                    i + open_len,
+                    inner_frame,
+                    wrapper,
+                    before > 0 and text[before - 1] == ",",
+                    query_field,
+                    anchors,
+                    memo,
+                ):
                     return i
-                if _is_reserved_anchor_shape_at(text, i):
-                    fail_closed_anchor_start = True
-                continue
-            return scan_pos
+                scan_kind, scan_pos = _scan_quoted_element_closer(
+                    text,
+                    i + open_len,
+                    inner_frame,
+                    wrapper,
+                    query_field,
+                    memo,
+                )
+                if scan_kind == "closed":
+                    i = scan_pos
+                    delimiter_start = _enclosing_json_quote_delimiter_start(
+                        text, i, memo.quote_closer
+                    )
+                    if delimiter_start is not None:
+                        return delimiter_start
+                    if _is_anchor_at(text, i, anchors, query_field, memo):
+                        return i
+                    if _is_reserved_anchor_shape_at(text, i):
+                        fail_closed_anchor_start = True
+                    continue
+                i = scan_pos
+                delimiter_start = _enclosing_json_quote_delimiter_start(
+                    text, i, memo.quote_closer
+                )
+                return i if delimiter_start is None else delimiter_start
         if fail_closed_anchor_start and ch in ")]}>":
             decision, next_pos = _handoff_tail_transition(text, i, query_field, memo)
             if decision == "accept":
@@ -10972,6 +11119,40 @@ def _cookie_bare_after_inner_quote_stop(
     return False
 
 
+def _cookie_wrapper_quoted_values_have_comma(text: str, start: int) -> bool:
+    cursor = start
+    while True:
+        candidate = cursor
+        found = None
+        while candidate + 2 < len(text):
+            if (
+                text.startswith("\\\\", candidate)
+                and text[candidate + 2] in "\"'"
+                and (
+                    candidate == start
+                    or text[candidate - 1] in "= \t,;"
+                )
+            ):
+                found = candidate
+                break
+            candidate += 1
+        if found is None:
+            return False
+        quote = text[found + 2]
+        element_end = None
+        for stride in (3, 4):
+            element_end = _wrapper_json_string_end_with_stride(
+                text, found, quote, 2, stride
+            )
+            if element_end is not None:
+                break
+        if element_end is None:
+            return False
+        if "," in text[found + 3 : element_end - 3]:
+            return True
+        cursor = element_end
+
+
 def _cookie_value_end(
     text: str,
     start: int,
@@ -10981,15 +11162,20 @@ def _cookie_value_end(
 ) -> int:
     """The exclusive end of one cookie value under its framing."""
     n = len(text)
+    if frame_kind == "wrapper" and _cookie_wrapper_quoted_values_have_comma(
+        text, start
+    ):
+        frame_kind = "bare"
     if frame_kind in ("quoted", "wrapper"):
         return _scan_header_container_closer(
             text, start, frame_quote, False, memo.quote_closer
         )[1]
     i = start
     if frame_kind == "bare":
-        encoded_frame = _cookie_enclosing_encoded_frame(text, start, memo)
+        encoded_frame = _cookie_enclosing_encoded_frame_record(text, start, memo)
         open_quote: str | None = None
         escaped_open_quote: tuple[str, int, int] | None = None
+        last_escaped_quote_run: int | None = None
         enclosing_quote: str | None = None
         enclosing_checked = False
         while i < n:
@@ -11009,10 +11195,28 @@ def _cookie_value_end(
                         return i - 1
                     continue
                 if nxt in "\"'":
+                    previous_run = last_escaped_quote_run
+                    last_escaped_quote_run = slashes
+                    if previous_run is not None and slashes < previous_run:
+                        after = _skip_hspace(text, i + 1)
+                        if (
+                            after < n
+                            and text[after] == ","
+                            and _is_quoted_key_member_sibling(
+                                text,
+                                after + 1,
+                                False,
+                                False,
+                                True,
+                                None,
+                                memo.quote_closer,
+                            )
+                        ):
+                            return i
                     if (
                         encoded_frame is not None
                         and nxt == encoded_frame[0]
-                        and slashes == encoded_frame[1]
+                        and run_start == encoded_frame[2]
                     ):
                         return run_start
                     if escaped_open_quote is not None:
@@ -11056,19 +11260,9 @@ def _cookie_value_end(
                     continue
                 if slashes % 2 == 1:
                     i += 1
+                last_escaped_quote_run = slashes
                 continue
             if ch in "\"'":
-                if escaped_open_quote is not None:
-                    if not enclosing_checked:
-                        enclosing_quote = _cookie_enclosing_quote_before(text, start)
-                        enclosing_checked = True
-                    if (
-                        ch == '"'
-                        or enclosing_quote == ch
-                    ) and _cookie_bare_after_inner_quote_stop(text, i + 1, memo):
-                        return i
-                    i += 1
-                    continue
                 if open_quote == ch:
                     open_quote = None
                     i += 1
