@@ -1082,6 +1082,22 @@ _CORPUS: list[str] = [
     "{'msg': 'req Cookie: sid=abc', 'level': 'INFO'}",
     "Cookie: ***",
     "Set-Cookie: ***",
+    'Cookie: theme="dark", session=SECRETVALUE',
+    "Cookie: a=\"foo', bar\", b=SECRET",
+    'Cookie: prefs="v1", "opaque_cookie_val", session=SECRETVALUE',
+    'Cookie: theme="dark", "user": "ada"',
+    'Cookie: theme="dark"\r\nHost: example.com',
+    r'Cookie: theme="a\\", session=SECRET',
+    '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}',
+    "{'msg': 'hdr Cookie: theme=\"dark\", session=SECRET', 'user': 'ada'}",
+    '["req Cookie: theme=\'dark\'", "other"]',
+    '["req Cookie: name=O\'Brien", "other"]',
+    r'["hdr Cookie: sid=foo\\", "safe"]',
+    '["req Cookie: theme=\'unclosed", "other"]',
+    "Cookie: theme='a\", \"session=SECRETVALUE\"",
+    'msg="x" Cookie: theme=\'a", "session=SECRETVALUE"',
+    r'''{'payload': '{"msg": "hdr Cookie: theme=\\"dark\\", session=SECRET''',
+    'x-api-key: Cookie: theme="dark", session=SECRETVALUE',
     "cookie: chocolate chip",
     "No cookie: retrying",
     '{"cookie": "enabled"}',
@@ -1661,8 +1677,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 15_310
-_RULE_LANE_COUNT = 39  # 15,310 x 39 = 597,090 (lane, text) pairs
+_CORPUS_CASE_COUNT = 15_326
+_RULE_LANE_COUNT = 39  # 15,326 x 39 = 597,714 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -3526,6 +3542,93 @@ class TestSerializerWrappedContainers:
         assert "secret123" not in got
         assert "extra=leak" not in got
         assert tors.scrub_log_text(got, ["cookie_headers"]) == got
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ('Cookie: theme="dark", session=SECRETVALUE', "Cookie: ***"),
+            ('Cookie: a="1", b="SECRET", c=SECRET2', "Cookie: ***"),
+            (
+                'Cookie: prefs="v1", "opaque_cookie_val", session=SECRETVALUE',
+                "Cookie: ***",
+            ),
+            (
+                'Cookie: theme="dark", "user": "ada"',
+                'Cookie: ***, "user": "ada"',
+            ),
+            (
+                'Cookie: theme="dark"\r\nHost: example.com',
+                "Cookie: ***\r\nHost: example.com",
+            ),
+            (r'Cookie: theme="a\\", session=SECRET', "Cookie: ***"),
+            (
+                'Cookie: theme="a\\\\"\r\nHost: example.com',
+                "Cookie: ***\r\nHost: example.com",
+            ),
+            (
+                '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}',
+                '{"msg": "hdr Cookie: ***", "user": "ada"}',
+            ),
+            (
+                '["req Cookie: theme=\'dark\'", "other"]',
+                '["req Cookie: ***", "other"]',
+            ),
+            (
+                '["req Cookie: name=O\'Brien", "other"]',
+                '["req Cookie: ***", "other"]',
+            ),
+            (
+                r'["hdr Cookie: sid=foo\\", "safe"]',
+                r'["hdr Cookie: ***", "safe"]',
+            ),
+            (
+                r'''{'payload': '{"msg": "hdr Cookie: theme=\\"dark\\", session=SECRET''',
+                r'''{'payload': '{"msg": "hdr Cookie: ***''',
+            ),
+            ("Cookie: sid=abc')secret", "Cookie: ***"),
+            ('Cookie: theme="dark")secret', "Cookie: ***"),
+            (
+                "Cookie: theme='a\", \"session=SECRETVALUE\"",
+                "Cookie: ***",
+            ),
+            (
+                'msg="x" Cookie: theme=\'a", "session=SECRETVALUE"',
+                'msg="x" Cookie: ***',
+            ),
+            ('log(Cookie: theme="dark")', "log(Cookie: ***)"),
+            ("Error('hdr Cookie: theme=\"dark\"')", "Error('hdr Cookie: ***')"),
+            ('Cookie: "theme=dark", status=500', 'Cookie: "***", status=500'),
+        ],
+    )
+    def test_comma_joined_quoted_cookie_values_match_oracle_and_mask_whole(
+        self, text: str, expected: str
+    ) -> None:
+        got = tors.scrub_log_text(text, ["cookie_headers"])
+        want = reference_scrub_log_text(text, ["cookie_headers"])
+
+        assert got == expected
+        assert want == expected
+        assert "SECRET" not in got
+        assert "opaque_cookie_val" not in got
+        assert tors.scrub_log_text(got, ["cookie_headers"]) == got
+        _assert_one_round_parity(text, ["cookie_headers"])
+
+    @pytest.mark.parametrize("shape", ["raw", "repr", "repr_solo", "raw_array"])
+    def test_comma_joined_quoted_cookie_values_preserve_serializer_siblings(
+        self, shape: str
+    ) -> None:
+        text = _serialize_container(
+            'hdr Cookie: theme="dark", session=SECRETVALUE', shape
+        )
+
+        got = tors.scrub_log_text(text, ["cookie_headers"])
+        want = reference_scrub_log_text(text, ["cookie_headers"])
+
+        assert got == want
+        assert "SECRETVALUE" not in got
+        _assert_serializer_sibling(got, shape)
+        assert tors.scrub_log_text(got, ["cookie_headers"]) == got
+        _assert_one_round_parity(text, ["cookie_headers"])
 
     @pytest.mark.parametrize(
         ("text", "rules", "expected", "secret"),

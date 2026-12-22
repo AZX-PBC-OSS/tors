@@ -57,7 +57,10 @@ from strict_auth_reference import (
     _starts_with_wrapper_delimiter,
     _StrictFrameContext,
     _wrapper_arity,
+    _wrapper_json_array_tail_end_with_stride,
+    _wrapper_json_object_tail_end_with_stride,
     _wrapper_json_outer_closer_at,
+    _wrapper_json_string_end_with_stride,
     _wrapper_scan_limit,
 )
 
@@ -2755,7 +2758,7 @@ def _classify_even_quote_suffix(
     memo: _QuoteCloserMemo,
 ) -> str:
     return _classify_even_quote_suffix_impl(
-        text, quote_pos, quote, query_field, False, False, False, memo
+        text, quote_pos, quote, query_field, False, False, False, False, memo
     )
 
 
@@ -2770,7 +2773,7 @@ def _classify_escaped_even_quote_suffix(
     inside an outer JSON string, where a same-spelling quote may enclose it
     after a closing bracket."""
     return _classify_even_quote_suffix_impl(
-        text, quote_pos, quote, query_field, False, True, False, memo
+        text, quote_pos, quote, query_field, False, True, False, False, memo
     )
 
 
@@ -2783,7 +2786,20 @@ def _classify_even_quote_suffix_with_following_key(
     memo: _QuoteCloserMemo,
 ) -> str:
     return _classify_even_quote_suffix_impl(
-        text, quote_pos, quote, query_field, following_key_plain_only, False, True, memo
+        text, quote_pos, quote, query_field, following_key_plain_only, False, True, False, memo
+    )
+
+
+def _classify_cookie_bare_even_quote_suffix(
+    text: str,
+    quote_pos: int,
+    quote: str,
+    memo: _QuoteCloserMemo,
+) -> str:
+    """Suffix classifier for a bare cookie value: non-closing suffixes are
+    credential content, never deferred to a later plain quote."""
+    return _classify_even_quote_suffix_impl(
+        text, quote_pos, quote, False, False, False, False, True, memo
     )
 
 
@@ -2821,10 +2837,14 @@ def _classify_even_quote_suffix_impl(
     following_key_plain_only: bool,
     allow_same_enclosing_quote: bool,
     strict_structural_tail: bool,
+    deny_defer_safe: bool,
     memo: _QuoteCloserMemo,
 ) -> str:
     """Classify a quote after an even backslash run: `close`, `defer_safe`,
-    or `content`."""
+    or `content`.
+
+    `deny_defer_safe` maps every non-closing suffix to `content`."""
+    non_close_decision = "content" if deny_defer_safe else "defer_safe"
     n = len(text)
     after = quote_pos + 1
     if after >= n or text[after] in "\r\n":
@@ -2854,7 +2874,7 @@ def _classify_even_quote_suffix_impl(
             or text[nxt] in "\r\n"
             or _is_non_anchor_logfmt_field_at(text, nxt)
         ):
-            return "defer_safe"
+            return non_close_decision
         return "content"
     if ch in "}])":
         k = after
@@ -2884,7 +2904,7 @@ def _classify_even_quote_suffix_impl(
             if sibling:
                 return "close"
         if _is_non_anchor_logfmt_field_at(text, nxt):
-            return "defer_safe"
+            return non_close_decision
         return "content"
     if ch in ">;":
         nxt = _skip_hspace(text, after + 1)
@@ -2893,7 +2913,7 @@ def _classify_even_quote_suffix_impl(
             or text[nxt] in "\r\n"
             or _is_non_anchor_logfmt_field_at(text, nxt)
         ):
-            return "defer_safe"
+            return non_close_decision
         return "content"
     if ch == "&":
         # In a query field the `&` ends the value, but the quote before it may
@@ -2906,7 +2926,7 @@ def _classify_even_quote_suffix_impl(
             or text[after + 1] in "\r\n"
             or _is_non_anchor_logfmt_field_at(text, after + 1)
         ):
-            return "defer_safe"
+            return non_close_decision
         return "content"
     if ch in " \t":
         nxt = _skip_hspace(text, after)
@@ -2915,7 +2935,7 @@ def _classify_even_quote_suffix_impl(
             or text[nxt] in "\r\n"
             or _is_non_anchor_logfmt_field_at(text, nxt)
         ):
-            return "defer_safe"
+            return non_close_decision
         return "content"
     return "content"
 
@@ -10285,6 +10305,195 @@ _ASCII_WORD_CHARS: frozenset[str] = frozenset(
 )
 
 
+def _cookie_enclosing_quote_before(text: str, at: int) -> str | None:
+    """The quote spelling enclosing `at` on its line, if any."""
+    line_start = max(text.rfind("\n", 0, at), text.rfind("\r", 0, at)) + 1
+    quote: str | None = None
+    i = line_start
+    while i < at:
+        ch = text[i]
+        if ch == "\\":
+            run_start = i
+            while i < at and text[i] == "\\":
+                i += 1
+            if (i - run_start) % 2 == 1 and i < at:
+                i += 1
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        i += 1
+    return quote
+
+
+def _cookie_encoded_closer_is_strong(
+    text: str,
+    quote_pos: int,
+    quote: str,
+    arity: int,
+    memo: _QuoteCloserMemo,
+) -> bool:
+    """Whether a quote closing an encoded string of `arity` backslashes
+    validates as a serialized record boundary, including complete sibling
+    tails and shallower or plain cross-quote enclosing closers."""
+    n = len(text)
+    while True:
+        if _wrapper_closer_is_strong(text, quote_pos, quote, arity, memo):
+            return True
+        i = _skip_hspace(text, quote_pos + 1)
+        if i < n and text[i] == ",":
+            key_start = _skip_hspace(text, i + 1)
+            end = None
+            for stride in (arity + 1, arity + 2):
+                end = None
+                key_end = _wrapper_json_string_end_with_stride(
+                    text, key_start, quote, arity, stride
+                )
+                if key_end is not None:
+                    colon = _skip_hspace(text, key_end)
+                    if colon < n and text[colon] == ":":
+                        value_start = _skip_hspace(text, colon + 1)
+                        end = _wrapper_json_object_tail_end_with_stride(
+                            text, value_start, quote, arity, stride
+                        )
+                if end is None:
+                    end = _wrapper_json_array_tail_end_with_stride(
+                        text, key_start, quote, arity, stride
+                    )
+                if end is not None:
+                    break
+            if end is None:
+                return False
+            i = _skip_hspace(text, end)
+        while i < n and text[i] in "}])":
+            i += 1
+            i = _skip_hspace(text, i)
+        if i >= n or text[i] in "\r\n":
+            return True
+        run_start = i
+        while i < n and text[i] == "\\":
+            i += 1
+        marker_arity = i - run_start
+        if i >= n or text[i] not in "\"'":
+            return False
+        cross_plain_repr_frame = (
+            arity == 0 and marker_arity == 0 and text[i] != quote
+        )
+        if marker_arity >= arity and not cross_plain_repr_frame:
+            return False
+        quote_pos = i
+        quote = text[i]
+        arity = marker_arity
+
+
+def _cookie_serialized_string_end(
+    text: str, start: int, at: int, quote: str, arity: int
+) -> int | None:
+    """End of a JSON- or repr-doubled serialized string enclosing `start`."""
+    for stride in (arity + 1, arity + 2):
+        end = _wrapper_json_string_end_with_stride(text, at, quote, arity, stride)
+        if end is not None and end - 1 - arity > start:
+            return end
+    return None
+
+
+def _cookie_enclosing_encoded_frame(
+    text: str,
+    start: int,
+    memo: _AnchorScanMemo,
+) -> tuple[str, int] | None:
+    """The innermost validated escaped serialized-string frame enclosing
+    `start` (serializer escape depth >= 1), if any."""
+    n = len(text)
+    line_start = max(text.rfind("\n", 0, start), text.rfind("\r", 0, start)) + 1
+    i = line_start
+    found: tuple[str, int] | None = None
+    while i < start:
+        if text[i] != "\\":
+            i += 1
+            continue
+        run_start = i
+        while i < n and text[i] == "\\":
+            i += 1
+        arity = i - run_start
+        if i >= start or i >= n or arity == 0 or text[i] not in "\"'":
+            continue
+        quote = text[i]
+        end = _cookie_serialized_string_end(text, start, run_start, quote, arity)
+        if end is None:
+            continue
+        closer_quote_pos = end - 1
+        closer_run_start = closer_quote_pos - arity
+        if closer_run_start <= start:
+            continue
+        if not _cookie_encoded_closer_is_strong(
+            text, closer_quote_pos, quote, arity, memo.quote_closer
+        ):
+            continue
+        if _cookie_enclosing_quote_before(text, run_start) is None:
+            continue
+        found = (quote, arity)
+    return found
+
+
+def _cookie_inner_quote_step(slashes: int) -> int | None:
+    """The backslash stride between successive raw escape levels for an
+    escaped inner cookie quote opened by `slashes` backslashes."""
+    if slashes == 0:
+        return None
+    plus_one = slashes + 1
+    if plus_one & (plus_one - 1) == 0:
+        return plus_one
+    plus_two = slashes + 2
+    if plus_two & (plus_two - 1) == 0:
+        return plus_two
+    return None
+
+
+def _cookie_inner_quote_closes(slashes: int, baseline: int, step: int) -> bool:
+    """Whether an inner escaped quote run closes an inner quote opened at
+    `baseline` slashes with the given stride."""
+    if slashes < baseline or (slashes - baseline) % step != 0:
+        return False
+    return ((slashes - baseline) // step) % 2 == 0
+
+
+def _cookie_inner_quote_boundary(text: str, run_start: int, start: int) -> bool:
+    return run_start == start or (
+        run_start > 0 and text[run_start - 1] in "= \t,;"
+    )
+
+
+def _cookie_bare_after_inner_quote_stop(
+    text: str,
+    after_quote: int,
+    memo: _AnchorScanMemo,
+) -> bool:
+    """Whether an inner cookie-attribute quote consumed at `after_quote` ends
+    the bare cookie value instead of continuing into comma-joined content."""
+    n = len(text)
+    k = _skip_hspace(text, after_quote)
+    if k >= n or text[k] in "\r\n":
+        return True
+    ch = text[k]
+    if ch in "}]":
+        return True
+    if ch == ")":
+        return _is_strict_outer_quote_closer(text, k, False, memo, _ANCHORS_NONE)
+    if ch == ",":
+        nxt = _skip_hspace(text, k + 1)
+        frame = _quote_frame_at(text, nxt)
+        if frame is None:
+            return False
+        _, open_len = frame
+        return _is_complete_following_quoted_key(
+            text, nxt + open_len, False, memo
+        )
+    return False
+
+
 def _cookie_value_end(
     text: str,
     start: int,
@@ -10300,62 +10509,138 @@ def _cookie_value_end(
         )[1]
     i = start
     if frame_kind == "bare":
-        deferred_safe: int | None = None
+        encoded_frame = _cookie_enclosing_encoded_frame(text, start, memo)
         open_quote: str | None = None
+        escaped_open_quote: tuple[str, int, int] | None = None
+        enclosing_quote: str | None = None
+        enclosing_checked = False
         while i < n:
             ch = text[i]
             if ch in "\r\n":
-                return deferred_safe if deferred_safe is not None else i
+                return i
             if ch == "\\":
                 run_start = i
                 while i < n and text[i] == "\\":
                     i += 1
                 slashes = i - run_start
                 if i >= n:
-                    return deferred_safe if deferred_safe is not None else n
+                    return n
                 nxt = text[i]
                 if nxt in "nr":
                     if slashes % 2 == 1:
-                        return deferred_safe if deferred_safe is not None else i - 1
+                        return i - 1
                     continue
                 if nxt in "\"'":
-                    if slashes % 2 == 1:
+                    if (
+                        encoded_frame is not None
+                        and nxt == encoded_frame[0]
+                        and slashes == encoded_frame[1]
+                    ):
+                        return run_start
+                    if escaped_open_quote is not None:
+                        open_char, baseline, step = escaped_open_quote
+                        if nxt == open_char and _cookie_inner_quote_closes(
+                            slashes, baseline, step
+                        ):
+                            escaped_open_quote = None
                         i += 1
                         continue
-                    decision = _classify_even_quote_suffix(
-                        text, i, nxt, False, memo.quote_closer
+                    if slashes % 2 == 1:
+                        if (
+                            open_quote is None
+                            and _cookie_inner_quote_boundary(text, run_start, start)
+                        ):
+                            step = _cookie_inner_quote_step(slashes)
+                            if step is not None:
+                                escaped_open_quote = (nxt, slashes, step)
+                        i += 1
+                        continue
+                    if open_quote == nxt:
+                        open_quote = None
+                        i += 1
+                        if _cookie_bare_after_inner_quote_stop(text, i, memo):
+                            return i
+                        continue
+                    if open_quote is None and _cookie_inner_quote_boundary(
+                        text, run_start, start
+                    ):
+                        step = _cookie_inner_quote_step(slashes)
+                        if step is not None:
+                            escaped_open_quote = (nxt, slashes, step)
+                            i += 1
+                            continue
+                    decision = _classify_cookie_bare_even_quote_suffix(
+                        text, i, nxt, memo.quote_closer
                     )
                     if decision == "close":
                         return i
-                    if decision == "defer_safe":
-                        deferred_safe = i
                     i += 1
                     continue
                 if slashes % 2 == 1:
                     i += 1
                 continue
             if ch in "\"'":
-                k = i + 1
-                while k < n and text[k] in (" ", "\t"):
-                    k += 1
-                if k < n and text[k] in (",", "}", "]", "\r", "\n"):
-                    return i
-                if k < n and text[k] == ")" and _is_strict_outer_quote_closer(
-                    text, k, False, memo, _ANCHORS_NONE
-                ):
-                    return i
+                if escaped_open_quote is not None:
+                    if not enclosing_checked:
+                        enclosing_quote = _cookie_enclosing_quote_before(text, start)
+                        enclosing_checked = True
+                    if (
+                        ch == '"'
+                        or enclosing_quote == ch
+                    ) and _cookie_bare_after_inner_quote_stop(text, i + 1, memo):
+                        return i
+                    i += 1
+                    continue
                 if open_quote == ch:
                     open_quote = None
-                elif open_quote is None:
-                    if k >= n:
-                        # An unmatched quote at EOF is the enclosing
-                        # container's closer, not cookie value content.
+                    i += 1
+                    if _cookie_bare_after_inner_quote_stop(text, i, memo):
                         return i
+                    continue
+                if open_quote is not None:
+                    if not enclosing_checked:
+                        enclosing_quote = _cookie_enclosing_quote_before(text, start)
+                        enclosing_checked = True
+                    if enclosing_quote == ch and _is_json_outer_quote_closer(
+                        text, i, memo.quote_closer
+                    ):
+                        return i
+                    i += 1
+                    continue
+                if not enclosing_checked:
+                    enclosing_quote = _cookie_enclosing_quote_before(text, start)
+                    enclosing_checked = True
+                structural_quote = enclosing_quote == ch or (
+                    ch == '"'
+                    and enclosing_quote is not None
+                    and _is_json_outer_quote_closer(text, i, memo.quote_closer)
+                )
+                k = _skip_hspace(text, i + 1)
+                if structural_quote and (
+                    k >= n
+                    or text[k] in ",}]\r\n"
+                    or (
+                        text[k] in "\"'"
+                        and _is_strict_outer_quote_closer(
+                            text, k + 1, False, memo, _ANCHORS_NONE
+                        )
+                    )
+                ):
+                    return i
+                if (
+                    structural_quote
+                    and text[k] == ")"
+                    and _is_strict_outer_quote_closer(
+                        text, k, False, memo, _ANCHORS_NONE
+                    )
+                ):
+                    return i
+                if i == start or text[i - 1] in "= \t,;":
                     open_quote = ch
-                i = k
+                i += 1
                 continue
             i += 1
-        return deferred_safe if deferred_safe is not None else i
+        return i
     # escaped
     quote = frame_quote
     while i < n:

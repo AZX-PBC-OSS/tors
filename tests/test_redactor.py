@@ -20,6 +20,7 @@ clear, and a token replacement digests the whole union.
 
 from __future__ import annotations
 
+import ast
 import functools
 import hashlib
 import inspect
@@ -4456,6 +4457,93 @@ def test_builtin_cookie_headers_redacts_cookie_values_and_preserves_prose() -> N
         "Cookie: ***",
     ]:
         assert redactor.scrub(text) is text, text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('Cookie: theme="dark", session=SECRETVALUE', "Cookie: ***"),
+        ('Cookie: a="1", b="SECRET", c=SECRET2', "Cookie: ***"),
+        (
+            'Cookie: prefs="v1", "opaque_cookie_val", session=SECRETVALUE',
+            "Cookie: ***",
+        ),
+        (
+            'Cookie: theme="dark", "user": "ada"',
+            'Cookie: ***, "user": "ada"',
+        ),
+        (
+            'Cookie: theme="dark"\r\nHost: example.com',
+            "Cookie: ***\r\nHost: example.com",
+        ),
+        (r'Cookie: theme="a\\", session=SECRET', "Cookie: ***"),
+        (
+            '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}',
+            '{"msg": "hdr Cookie: ***", "user": "ada"}',
+        ),
+        (
+            r'''{'payload': '{"msg": "hdr Cookie: theme=\\"dark\\", session=SECRET''',
+            r'''{'payload': '{"msg": "hdr Cookie: ***''',
+        ),
+        (
+            r'["hdr Cookie: sid=foo\\", "safe"]',
+            r'["hdr Cookie: ***", "safe"]',
+        ),
+        ("Cookie: sid=abc')secret", "Cookie: ***"),
+        ('log(Cookie: theme="dark")', "log(Cookie: ***)"),
+        (
+            "Cookie: theme='a\", \"session=SECRETVALUE\"",
+            "Cookie: ***",
+        ),
+    ],
+)
+def test_builtin_cookie_headers_masks_comma_joined_quoted_values(
+    text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}]
+    )
+
+    masked = redactor.scrub(text)
+
+    assert masked == expected
+    assert "SECRET" not in masked
+    assert "opaque_cookie_val" not in masked
+    assert redactor.scrub(masked) == masked
+    assert redactor.find_spans(masked) == []
+    assert redactor.scrub_report(text)["text"] == expected
+
+
+def test_log_all_cookie_handoff_masks_quoted_comma_cookie_value() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "builtin", "name": "all", "builtin": "log:all"}]
+    )
+    text = 'x-api-key: Cookie: theme="dark", session=SECRETVALUE'
+
+    masked = redactor.scrub(text)
+
+    assert masked == "x-api-key: Cookie: ***"
+    assert "SECRET" not in masked
+    assert redactor.scrub(masked) == masked
+    assert redactor.find_spans(masked) == []
+
+
+def test_builtin_cookie_headers_preserves_json_and_repr_siblings_after_masking() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}]
+    )
+
+    json_text = '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}'
+    masked_json = redactor.scrub(json_text)
+    assert masked_json == '{"msg": "hdr Cookie: ***", "user": "ada"}'
+    assert "SECRET" not in masked_json
+    assert json.loads(masked_json) == {"msg": "hdr Cookie: ***", "user": "ada"}
+
+    repr_text = "{'msg': 'hdr Cookie: theme=\"dark\", session=SECRET', 'user': 'ada'}"
+    masked_repr = redactor.scrub(repr_text)
+    assert masked_repr == "{'msg': 'hdr Cookie: ***', 'user': 'ada'}"
+    assert "SECRET" not in masked_repr
+    assert ast.literal_eval(masked_repr) == {"msg": "hdr Cookie: ***", "user": "ada"}
 
 
 # --- the literals rule -----------------------------------------------------

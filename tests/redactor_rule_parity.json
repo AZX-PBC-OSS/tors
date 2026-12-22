@@ -3694,7 +3694,7 @@
         { "kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers" }
       ],
       "text": "access_token=\\\"tok\\\" Cookie: sid=\"abc\",SECRETMARK99",
-      "scrub": "access_token=\\\"***"
+      "scrub": "access_token=\\\"***\\\" Cookie: ***"
     },
     {
       "name": "strict-empty-wrapper-quote-glued-credential-fails-closed",

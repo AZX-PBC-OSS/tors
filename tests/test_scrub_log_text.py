@@ -188,6 +188,7 @@ What this gate pins, oracle-derived literal by literal:
 
 from __future__ import annotations
 
+import ast
 import collections.abc
 import itertools
 import json
@@ -6642,6 +6643,137 @@ class TestCookieHeaders:
         assert reference_scrub_log_text(text, COOKIE) == "Cookie: ***"
 
     @pytest.mark.parametrize(
+        ("text", "expected", "secret"),
+        [
+            ('Cookie: theme="dark", session=SECRETVALUE', "Cookie: ***", "SECRETVALUE"),
+            ('Cookie: theme="dark", session="SECRETVALUE"', "Cookie: ***", "SECRETVALUE"),
+            (
+                'Cookie: theme="dark", "session=SECRETVALUE"',
+                "Cookie: ***",
+                "SECRETVALUE",
+            ),
+            ('Cookie: a="1", b="SECRET", c=SECRET2', "Cookie: ***", "SECRET2"),
+            ('Cookie: a="", b=SECRET', "Cookie: ***", "SECRET"),
+            ("Cookie: a=\"foo', bar\", b=SECRET", "Cookie: ***", "SECRET"),
+            (
+                'Cookie: prefs="v1", "opaque_cookie_val", session=SECRETVALUE',
+                "Cookie: ***",
+                "opaque_cookie_val",
+            ),
+            ('Cookie: theme="dark", "other"', "Cookie: ***", "dark"),
+            ('Cookie: theme="dark", status=500', "Cookie: ***", "dark"),
+            ('Cookie: theme="a\\\\", session=SECRET', "Cookie: ***", "SECRET"),
+            ('Cookie: theme="a\\\\", "other"', "Cookie: ***", "dark"),
+            (
+                'Cookie: theme="dark", "user": "ada"',
+                'Cookie: ***, "user": "ada"',
+                "dark",
+            ),
+            (
+                'Cookie: theme="a\\\\", "user": "ada"',
+                'Cookie: ***, "user": "ada"',
+                "theme",
+            ),
+            (
+                'Cookie: theme="dark"\r\nHost: example.com',
+                "Cookie: ***\r\nHost: example.com",
+                "dark",
+            ),
+            (
+                'Cookie: theme="a\\\\"\r\nHost: example.com',
+                "Cookie: ***\r\nHost: example.com",
+                "dark",
+            ),
+            (
+                'Cookie: theme="dark"\nNext: ok',
+                "Cookie: ***\nNext: ok",
+                "dark",
+            ),
+            ('Set-Cookie: a="1", b="SECRET"; Path=/', "Set-Cookie: ***", "SECRET"),
+            (
+                '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}',
+                '{"msg": "hdr Cookie: ***", "user": "ada"}',
+                "SECRET",
+            ),
+            (
+                "{'msg': 'hdr Cookie: theme=\"dark\", session=SECRET', 'user': 'ada'}",
+                "{'msg': 'hdr Cookie: ***', 'user': 'ada'}",
+                "SECRET",
+            ),
+            (
+                '{"msg": "hdr Cookie: theme=\'unclosed", "user": "ada"}',
+                '{"msg": "hdr Cookie: ***", "user": "ada"}',
+                "dark",
+            ),
+            (
+                '["req Cookie: sid=abc", "other"]',
+                '["req Cookie: ***", "other"]',
+                "abc",
+            ),
+            (
+                '["req Cookie: theme=\'dark\'", "other"]',
+                '["req Cookie: ***", "other"]',
+                "dark",
+            ),
+            (
+                '["req Cookie: name=O\'Brien", "other"]',
+                '["req Cookie: ***", "other"]',
+                "Brien",
+            ),
+            (
+                r'["hdr Cookie: sid=foo\\", "safe"]',
+                r'["hdr Cookie: ***", "safe"]',
+                "foo",
+            ),
+            (
+                r'{"msg":"hdr Cookie: sid=abc\\","level":"INFO"}',
+                r'{"msg":"hdr Cookie: ***","level":"INFO"}',
+                "abc",
+            ),
+            (
+                'msg="hdr Cookie: sid=abc", status=500',
+                'msg="hdr Cookie: ***", status=500',
+                "abc",
+            ),
+            ('Cookie: "theme=dark", status=500', 'Cookie: "***", status=500', None),
+            (
+                "Error('hdr Cookie: theme=\"dark\"')",
+                "Error('hdr Cookie: ***')",
+                "dark",
+            ),
+            ('log(Cookie: theme="dark")', "log(Cookie: ***)", "dark"),
+            (
+                "Cookie: theme='a\", \"session=SECRETVALUE\"",
+                "Cookie: ***",
+                "SECRETVALUE",
+            ),
+            (
+                'msg="x" Cookie: theme=\'a", "session=SECRETVALUE"',
+                'msg="x" Cookie: ***',
+                "SECRETVALUE",
+            ),
+            ("Cookie: sid=abc')secret", "Cookie: ***", "secret"),
+            ('Cookie: theme="dark")secret', "Cookie: ***", "secret"),
+            (
+                r'''{'payload': '{"msg": "hdr Cookie: theme=\\"dark\\", session=SECRET''',
+                r'''{'payload': '{"msg": "hdr Cookie: ***''',
+                "SECRET",
+            ),
+            ('Cookie: theme="dark"; session=SECRETVALUE', "Cookie: ***", "SECRETVALUE"),
+        ],
+    )
+    def test_comma_joined_quoted_cookie_values_mask_to_record_boundaries(
+        self, text: str, expected: str, secret: str | None
+    ) -> None:
+        masked = scrub_log_text(text, COOKIE)
+        assert masked == expected, text
+        assert reference_scrub_log_text(text, COOKIE) == expected, text
+        if secret is not None:
+            assert secret not in masked, (text, masked)
+        assert scrub_log_text(masked, COOKIE) is masked, masked
+        assert reference.reference_scrub_log_text_once(text, COOKIE) == expected, text
+
+    @pytest.mark.parametrize(
         "text",
         [
             "cookie: chocolate chip",
@@ -6770,6 +6902,36 @@ class TestCookieHeaders:
                 r'{"msg":"req Cookie: ***\nNext: ok","level":"INFO"}',
                 {"msg": "req Cookie: ***\nNext: ok", "level": "INFO"},
             ),
+            (
+                '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}',
+                '{"msg": "hdr Cookie: ***", "user": "ada"}',
+                {"msg": "hdr Cookie: ***", "user": "ada"},
+            ),
+            (
+                '{"msg": "hdr Cookie: theme=\'unclosed", "user": "ada"}',
+                '{"msg": "hdr Cookie: ***", "user": "ada"}',
+                {"msg": "hdr Cookie: ***", "user": "ada"},
+            ),
+            (
+                '["req Cookie: theme=\'dark\'", "other"]',
+                '["req Cookie: ***", "other"]',
+                ["req Cookie: ***", "other"],
+            ),
+            (
+                '["req Cookie: name=O\'Brien", "other"]',
+                '["req Cookie: ***", "other"]',
+                ["req Cookie: ***", "other"],
+            ),
+            (
+                '["req Cookie: theme=\'unclosed", "other"]',
+                '["req Cookie: ***", "other"]',
+                ["req Cookie: ***", "other"],
+            ),
+            (
+                r'["hdr Cookie: sid=foo\\", "safe"]',
+                r'["hdr Cookie: ***", "safe"]',
+                ["hdr Cookie: ***", "safe"],
+            ),
         ],
     )
     def test_cookie_headers_preserve_json_records(
@@ -6781,6 +6943,17 @@ class TestCookieHeaders:
             assert reference_scrub_log_text(text, rules) == expected, (rules, text)
             assert json.loads(masked) == parsed_expected, masked
             assert scrub_log_text(masked, COOKIE) is masked, masked
+
+    def test_cookie_headers_preserve_python_repr_records(self) -> None:
+        text = "{'msg': 'hdr Cookie: theme=\"dark\", session=SECRET', 'user': 'ada'}"
+        expected = "{'msg': 'hdr Cookie: ***', 'user': 'ada'}"
+
+        masked = scrub_log_text(text, COOKIE)
+
+        assert masked == expected
+        assert reference_scrub_log_text(text, COOKIE) == expected
+        assert ast.literal_eval(masked) == {"msg": "hdr Cookie: ***", "user": "ada"}
+        assert scrub_log_text(masked, COOKIE) is masked
 
     def test_cookie_headers_preserve_jsonl_python_repr_and_raw_bare_fail_closed(self) -> None:
         jsonl = (
