@@ -9381,3 +9381,739 @@ class TestHypothesisInvariants:
         # The whole DETAIL line (prefix spaces through end of line) goes,
         # leaving exactly the surrounding lines and the blank line behind.
         assert scrub_log_text(f"x\nDETAIL:{payload}\ny") == "x\n\ny"
+
+
+_JSON_HEADER_ARRAY_LANES = (
+    ("cookie_headers", ("set-cookie", "cookie"), "session={secret}; Path=/"),
+    (
+        "api_key_headers",
+        (
+            "x-goog-api-key",
+            "x_goog_api_key",
+            "x-api-key",
+            "x_api_key",
+            "api-key",
+            "api_key",
+        ),
+        "{secret}",
+    ),
+    (
+        "auth_headers",
+        ("proxy-authorization", "proxy_authorization", "authorization"),
+        "Bearer {secret}",
+    ),
+    (
+        "auth_headers_extended",
+        ("proxy-authorization", "proxy_authorization", "authorization"),
+        "Bearer {secret}",
+    ),
+    (
+        "auth_headers_strict",
+        ("proxy-authorization", "proxy_authorization", "authorization"),
+        "Bearer {secret}",
+    ),
+)
+
+
+def test_serialized_header_arrays_mask_every_header_lane_and_serializer() -> None:
+    for lane, headers, template in _JSON_HEADER_ARRAY_LANES:
+        for header in headers:
+            if lane == "auth_headers_strict":
+                elements = ["Bearer SECRETALPHA", "Custom SECRETBETA"]
+                expected_elements = ["Bearer ***", "***"]
+            elif lane == "cookie_headers":
+                elements = [
+                    template.format(secret="SECRETALPHA"),
+                    template.format(secret="SECRETBETA"),
+                ]
+                expected_elements = ["***", "***"]
+            else:
+                elements = [
+                    template.format(secret="SECRETALPHA"),
+                    template.format(secret="SECRETBETA"),
+                ]
+                expected_elements = [
+                    template.format(secret="***"),
+                    template.format(secret="***"),
+                ]
+            obj = {header: elements, "user": "ada"}
+            expected_obj = {header: expected_elements, "user": "ada"}
+            pretty = json.dumps(obj, indent=2)
+            serializers = [
+                ("compact", json.dumps(obj)),
+                ("pretty_lf", pretty),
+                ("pretty_crlf", pretty.replace("\n", "\r\n")),
+                ("depth1", json.dumps(json.dumps(obj))),
+                ("repr_dumps", repr(json.dumps(obj))),
+                ("depth2", repr({"payload": json.dumps(obj, indent=2)})),
+                ("repr", repr(obj)),
+            ]
+            redactor = CompiledRedactor(
+                [Rule.builtin(lane, f"log:{lane}")]
+            )
+            for serializer, text in serializers:
+                out = scrub_log_text(text, [lane])
+                expected_text = (
+                    text.replace(elements[0], expected_elements[0])
+                    .replace(elements[1], expected_elements[1])
+                )
+                assert out == expected_text, (lane, header, serializer, text)
+                assert "SECRETALPHA" not in out
+                assert "SECRETBETA" not in out
+                assert scrub_log_text(out, [lane]) == out
+                assert reference_scrub_log_text(text, [lane]) == out
+                assert reference.reference_scrub_log_text_once(out, [lane]) == out
+                if serializer in ("compact", "pretty_lf", "pretty_crlf"):
+                    assert json.loads(out) == expected_obj
+                elif serializer == "depth1":
+                    assert json.loads(json.loads(out)) == expected_obj
+                elif serializer == "repr_dumps":
+                    assert json.loads(ast.literal_eval(out)) == expected_obj
+                elif serializer == "depth2":
+                    assert (
+                        json.loads(ast.literal_eval(out)["payload"]) == expected_obj
+                    )
+                else:
+                    assert ast.literal_eval(out) == expected_obj
+                assert redactor.scrub(text) == out
+                assert redactor.find_spans(out) == []
+
+
+@pytest.mark.parametrize(
+    (
+        "lane",
+        "header",
+        "inner_elements",
+        "outer_element",
+        "expected_inner_elements",
+        "expected_outer",
+    ),
+    [
+        (
+            "cookie_headers",
+            "cookie",
+            [
+                "a=INNER1234567890",
+                "b=SECOND1234567890",
+            ],
+            "c=OUTER1234567890",
+            ["***", "***"],
+            "***",
+        ),
+        (
+            "auth_headers",
+            "authorization",
+            [
+                "inner: Authorization: Bearer INNER1234567890",
+                "Bearer SECOND1234567890",
+            ],
+            "Bearer OUTER1234567890",
+            [
+                "inner: Authorization: Bearer ***",
+                "Bearer ***",
+            ],
+            "Bearer ***",
+        ),
+        (
+            "auth_headers_extended",
+            "authorization",
+            [
+                "inner: Authorization: Bearer INNER1234567890",
+                "Bearer SECOND1234567890",
+            ],
+            "Bearer OUTER1234567890",
+            [
+                "inner: Authorization: Bearer ***",
+                "Bearer ***",
+            ],
+            "Bearer ***",
+        ),
+    ],
+)
+def test_depth_one_serialized_prose_arrays_mask_nested_header_elements(
+    lane,
+    header,
+    inner_elements,
+    outer_element,
+    expected_inner_elements,
+    expected_outer,
+) -> None:
+    inner = {header: inner_elements}
+    obj = {
+        header: [f"msg: {json.dumps(inner)}", outer_element],
+        "user": "ada",
+    }
+    expected_inner = {header: expected_inner_elements}
+    expected_obj = {
+        header: [f"msg: {json.dumps(expected_inner)}", expected_outer],
+        "user": "ada",
+    }
+    text = json.dumps(json.dumps(obj))
+    expected = json.dumps(json.dumps(expected_obj))
+    redactor = CompiledRedactor([Rule.builtin(lane, f"log:{lane}")])
+
+    out = scrub_log_text(text, [lane])
+
+    assert out == expected
+    assert json.loads(json.loads(out)) == expected_obj
+    assert "INNER1234567890" not in out
+    assert "SECOND1234567890" not in out
+    assert "OUTER1234567890" not in out
+    assert scrub_log_text(out, [lane]) == out
+    assert reference_scrub_log_text(text, [lane]) == out
+    assert reference.reference_scrub_log_text_once(out, [lane]) == out
+    assert redactor.scrub(text) == expected
+    assert redactor.scrub(out) == out
+
+    # Each prose child must emit before the parent sibling that follows it,
+    # including with a second prose child and another deferred parent sibling.
+    child = {header: [inner_elements[0]]}
+    second_child = {header: [inner_elements[1]]}
+    parent = {
+        header: [
+            f"msg: {json.dumps(child)}",
+            inner_elements[1],
+            f"msg: {json.dumps(second_child)}",
+            inner_elements[0],
+        ],
+    }
+    nested_obj = {
+        header: [f"msg: {json.dumps(parent)}", outer_element],
+        "user": "ada",
+    }
+    expected_child = {header: [expected_inner_elements[0]]}
+    expected_second_child = {header: [expected_inner_elements[1]]}
+    expected_parent = {
+        header: [
+            f"msg: {json.dumps(expected_child)}",
+            expected_inner_elements[1],
+            f"msg: {json.dumps(expected_second_child)}",
+            expected_inner_elements[0],
+        ],
+    }
+    nested_expected_obj = {
+        header: [
+            f"msg: {json.dumps(expected_parent)}",
+            expected_outer,
+        ],
+        "user": "ada",
+    }
+    nested_text = json.dumps(json.dumps(json.dumps(nested_obj)))
+    nested_expected = json.dumps(json.dumps(json.dumps(nested_expected_obj)))
+    nested_out = scrub_log_text(nested_text, [lane])
+
+    assert nested_out == nested_expected
+    assert json.loads(json.loads(json.loads(nested_out))) == nested_expected_obj
+    for marker in ("INNER1234567890", "SECOND1234567890", "OUTER1234567890"):
+        assert marker not in nested_out
+    assert scrub_log_text(nested_out, [lane]) == nested_out
+    assert reference_scrub_log_text(nested_text, [lane]) == nested_out
+    assert reference.reference_scrub_log_text_once(nested_out, [lane]) == nested_out
+    assert redactor.scrub(nested_text) == nested_expected
+    assert redactor.scrub(nested_out) == nested_out
+
+
+@pytest.mark.parametrize(
+    ("lane", "header", "template"),
+    [
+        (row[0], row[1][0], row[2])
+        for row in _JSON_HEADER_ARRAY_LANES
+        if row[0] in {"cookie_headers", "auth_headers", "auth_headers_extended"}
+    ],
+)
+@pytest.mark.parametrize("depth", [2, 3])
+@pytest.mark.parametrize("form", ["json", "repr", "repr_payload"])
+@pytest.mark.parametrize(
+    "secret",
+    [
+        'SECRETALPHA1234567890"]SECRETMARK',
+        "SECRETALPHA1234567890'SECRETMARK",
+    ],
+    ids=["escaped-quote", "plain-apostrophe"],
+)
+def test_deep_serialized_prose_arrays_mask_escaped_credentials(
+    lane: str, header: str, template: str, depth: int, form: str, secret: str
+) -> None:
+    inner = template.format(secret=secret)
+    second = template.format(secret="SECOND1234567890")
+    outer = template.format(secret="OUTER1234567890")
+    if lane == "cookie_headers":
+        expected_inner = expected_second = expected_outer = "***"
+    else:
+        inner = f"inner: Authorization: {inner}"
+        expected_inner = "inner: Authorization: Bearer ***"
+        expected_second = "Bearer ***"
+        expected_outer = "Bearer ***"
+    obj = {header: [f"msg: {json.dumps({header: [inner, second]})}", outer]}
+    expected_obj = {
+        header: [
+            f"msg: {json.dumps({header: [expected_inner, expected_second]})}",
+            expected_outer,
+        ]
+    }
+    text = json.dumps(obj)
+    expected = json.dumps(expected_obj)
+    for _ in range(depth - 1):
+        text = json.dumps(text)
+        expected = json.dumps(expected)
+    if form == "repr":
+        text = repr(text)
+        expected = repr(expected)
+    elif form == "repr_payload":
+        text = repr({"payload": text})
+        expected = repr({"payload": expected})
+    redactor = CompiledRedactor([Rule.builtin(lane, f"log:{lane}")])
+
+    out = scrub_log_text(text, [lane])
+
+    assert out == expected
+    assert reference_scrub_log_text(text, [lane]) == expected
+    assert redactor.scrub(text) == expected
+    assert scrub_log_text(out, [lane]) == out
+    if form == "repr":
+        decoded = ast.literal_eval(out)
+    elif form == "repr_payload":
+        decoded = ast.literal_eval(out)["payload"]
+    else:
+        decoded = out
+    for _ in range(depth):
+        decoded = json.loads(decoded)
+    assert decoded == expected_obj
+    for marker in ("SECRETALPHA", "SECRETMARK", "SECOND123", "OUTER123"):
+        assert marker not in out
+
+
+@pytest.mark.parametrize(
+    (
+        "lane",
+        "header",
+        "inner_elements",
+        "outer_element",
+        "expected_outer",
+    ),
+    [
+        (
+            "api_key_headers",
+            "x-api-key",
+            ["SECRETALPHA", "SECRETAPOST'ROPHE"],
+            "SECRETOUTER",
+            "***",
+        ),
+        (
+            "auth_headers_strict",
+            "authorization",
+            ["Bearer SECRETALPHA", "Custom SECRETAPOST'ROPHE"],
+            "Bearer SECRETOUTER",
+            "Bearer ***",
+        ),
+    ],
+)
+def test_deep_serialized_prose_arrays_mask_non_reentry_lanes(
+    lane,
+    header,
+    inner_elements,
+    outer_element,
+    expected_outer,
+) -> None:
+    inner = {header: inner_elements}
+    obj = {
+        header: [f"msg: {json.dumps(inner)}", outer_element],
+        "user": "ada",
+    }
+    expected_obj = {header: ["***", expected_outer], "user": "ada"}
+    compact = json.dumps(obj)
+    text = json.dumps(json.dumps(compact))
+    expected = json.dumps(json.dumps(json.dumps(expected_obj)))
+    redactor = CompiledRedactor([Rule.builtin(lane, f"log:{lane}")])
+
+    out = scrub_log_text(text, [lane])
+
+    assert out == expected
+    assert json.loads(json.loads(json.loads(out))) == expected_obj
+    for secret in ("SECRETALPHA", "SECRETAPOST", "SECRETOUTER"):
+        assert secret not in out
+    assert scrub_log_text(out, [lane]) == out
+    assert reference_scrub_log_text(text, [lane]) == out
+    assert redactor.scrub(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "rules", "expected"),
+    [
+        (
+            '{"x-api-key": ["TOPSECRET1231", "TOPSECRET1232"], "user": "ada"}',
+            API_KEY,
+            '{"x-api-key": ["***", "***"], "user": "ada"}',
+        ),
+        (
+            '{"set-cookie": ["session=TOPSECRET123; Path=/"], "user": "ada"}',
+            COOKIE,
+            '{"set-cookie": ["***"], "user": "ada"}',
+        ),
+        (
+            "{'set-cookie': ['session=TOPSECRET123; Path=/'], 'user': 'ada'}",
+            COOKIE,
+            "{'set-cookie': ['***'], 'user': 'ada'}",
+        ),
+        (
+            '{"cookie": ["analytics", "session=SECRET"], "user": "ada"}',
+            COOKIE,
+            '{"cookie": ["analytics", "***"], "user": "ada"}',
+        ),
+        (
+            '{"cookie": ["failed to parse Cookie: sid=SECRET", "a=1"]}',
+            COOKIE,
+            '{"cookie": ["failed to parse Cookie: ***", "***"]}',
+        ),
+        (
+            '{"cookie": ["analytics", {"cookie": ["msg: Cookie: sid=SECRET"]}]}',
+            COOKIE,
+            '{"cookie": ["analytics", {"cookie": ["msg: Cookie: ***"]}]}',
+        ),
+        (
+            r"""{"cookie": ["theme=\\"dark\\", \\"other\\""]}""",
+            COOKIE,
+            r"""{"cookie": ["***"]}""",
+        ),
+        (
+            '{"authorization": ["Bearer A", "Bearer B"], "user": "ada"}',
+            AUTH,
+            '{"authorization": ["Bearer ***", "Bearer ***"], "user": "ada"}',
+        ),
+        (
+            '{"authorization": ["Bearer t1", "Custom t2"], "user": "ada"}',
+            AUTH_STRICT,
+            '{"authorization": ["Bearer ***", "***"], "user": "ada"}',
+        ),
+        (
+            '{"authorization": ["Bearer t1", "Custom t2"], "user": "ada"}',
+            AUTH,
+            '{"authorization": ["Bearer ***", "Custom t2"], "user": "ada"}',
+        ),
+        (
+            '{"authorization": ["DPoP t1", "prose"], "user": "ada"}',
+            AUTH_EXTENDED,
+            '{"authorization": ["DPoP ***", "prose"], "user": "ada"}',
+        ),
+        (
+            '{"authorization": ["msg: Authorization: Bearer SECRET", "Bearer OTHER"]}',
+            AUTH,
+            '{"authorization": ["msg: Authorization: Bearer ***", "Bearer ***"]}',
+        ),
+        (
+            r'''{"authorization": ["msg: \"authorization\": ['''
+            r'''\"inner: Authorization: Bearer S1\", \"Bearer S2\"]"'''
+            r''', "Bearer S3"]}''',
+            AUTH,
+            r'''{"authorization": ["msg: \"authorization\": ['''
+            r'''\"inner: Authorization: Bearer ***\", \"Bearer ***\"]"'''
+            r''', "Bearer ***"]}''',
+        ),
+        (
+            '{"x-api-key": [123, null, true, false, "secret"], "user": "ada"}',
+            API_KEY,
+            '{"x-api-key": [123, null, true, false, "***"], "user": "ada"}',
+        ),
+        (
+            '{"x-api-key": [{"token": "x"}], "user": "ada"}',
+            API_KEY,
+            '{"x-api-key": [{"token": "***"}], "user": "ada"}',
+        ),
+        (
+            '{"x-api-key": ["github~abc1234def56", "SECRET"], "user": "ada"}',
+            API_KEY,
+            '{"x-api-key": ["github~abc1234def56", "***"], "user": "ada"}',
+        ),
+        (
+            '{"x-api-key": ["A", "B"',
+            API_KEY,
+            '{"x-api-key": ["***", "***"',
+        ),
+        (
+            '{"x-api-key": ["A", "user": "ada"}',
+            API_KEY,
+            '{"x-api-key": ["***", "user": "ada"}',
+        ),
+        ('{"x-api-key": ["A"', API_KEY, '{"x-api-key": ["***"'),
+        ('{"x-api-key": ["A",}', API_KEY, '{"x-api-key": ["***",}'),
+        (
+            '{"cookie": ["analytics", {"cookie": ["a=1"]}',
+            COOKIE,
+            '{"cookie": ["analytics", {"cookie": ***',
+        ),
+        (
+            '{"authorization": ["Bearer Cookie: sid=SECRET"]}',
+            None,
+            '{"authorization": ["Bearer Cookie: ***"]}',
+        ),
+        (
+            '{"authorization": ["Bearer Cookie: sid=SECRET"]}',
+            "all",
+            '{"authorization": ["Bearer ***"]}',
+        ),
+        (
+            "map[Set-Cookie:[x=1]]",
+            "all",
+            "map[Set-Cookie:[x=1]]",
+        ),
+        # Explicit deferrals retain their legacy scalar results; the new
+        # per-element array path must not claim these shapes.
+        (
+            "x-api-key: [k1]",
+            API_KEY,
+            "x-api-key: ***]",
+        ),
+        (
+            "{'x-api-key': ('k1', 'k2')}",
+            API_KEY,
+            "{'x-api-key': ***)}",
+        ),
+        (
+            '{"access_token": ["t1", "t2"]}',
+            "all",
+            '{"access_token": ***"t1", "t2"]}',
+        ),
+        (
+            'pré 😀 {"x-api-key": ["😀SECRET1", "éSECRET2"], "user": "ada"}',
+            API_KEY,
+            'pré 😀 {"x-api-key": ["***", "***"], "user": "ada"}',
+        ),
+    ],
+)
+def test_serialized_header_array_behavior_table_rows(
+    text: str, rules: list[str] | str | None, expected: str
+) -> None:
+    out = scrub_log_text(text, rules)
+    assert out == expected
+    assert reference_scrub_log_text(text, rules) == out
+    assert reference.reference_scrub_log_text_once(out, rules) == out
+    assert scrub_log_text(out, rules) == out
+    if rules is None:
+        redactor = CompiledRedactor([Rule.builtin("all-default", "log:default")])
+    elif rules == "all":
+        redactor = CompiledRedactor([Rule.builtin("all", "log:all")])
+    else:
+        redactor = CompiledRedactor(
+            [Rule.builtin(name, f"log:{name}") for name in rules]
+        )
+    reported = redactor.find_spans(out)
+    if text != '{"authorization": ["msg: Authorization: Bearer ***"]}':
+        assert reported == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('{"cookie": ["analytics", "functional"]}', '{"cookie": ["analytics", "functional"]}'),
+        ('{"cookie": ["enabled"]}', '{"cookie": ["enabled"]}'),
+        ('{"set-cookie": ["enabled"]}', '{"set-cookie": ["enabled"]}'),
+        (
+            '{"cookie": ["analytics", {"cookie": ["functional"]}]}',
+            '{"cookie": ["analytics", {"cookie": ["functional"]}]}',
+        ),
+        ('{"authorization": ["Bearer ***"]}', '{"authorization": ["Bearer ***"]}'),
+        ('{"x-api-key": []}', '{"x-api-key": []}'),
+        (
+            '{"x-api-key": ["***", "", "  "]}',
+            '{"x-api-key": ["***", "", "  "]}',
+        ),
+    ],
+)
+def test_serialized_header_array_no_edit_inputs_stay_borrowed(
+    text: str, expected: str
+) -> None:
+    for rules in (API_KEY, COOKIE, AUTH, AUTH_EXTENDED, AUTH_STRICT, None, "all"):
+        out = scrub_log_text(text, rules)
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+
+
+def test_serialized_header_array_astral_offsets_project_onto_original_code_points() -> None:
+    text = 'pré 😀 {"x-api-key": ["😀SECRET1", "éSECRET2"], "user": "ada"}'
+    redactor = CompiledRedactor([Rule.builtin("keys", "log:api_key_headers")])
+    out = scrub_log_text(text, API_KEY)
+    assert out == 'pré 😀 {"x-api-key": ["***", "***"], "user": "ada"}'
+    assert "😀SECRET1" not in out
+    assert "éSECRET2" not in out
+    spans = redactor.find_spans(text)
+    assert [text[span["start"] : span["end"]] for span in spans] == [
+        "😀SECRET1",
+        "éSECRET2",
+    ]
+    assert reference_scrub_log_text(text, API_KEY) == out
+    assert scrub_log_text(out, API_KEY) == out
+    assert redactor.find_spans(out) == []
+
+
+def test_serialized_header_arrays_mask_escaped_credential_content() -> None:
+    secrets = [
+        'SECRET"QUOTE',
+        "SECRET'APOSTROPHE",
+        "SECRET\\BACKSLASH",
+        "SECRETTRAILING\\",
+        'SECRETTRAILING"',
+        '"]SECRETMARK',
+        '"}SECRETMARK',
+        ':"SECRETMARK',
+        ',"SECRETMARK',
+        'SECRETALPHA1234567890"]SECRETMARK',
+        "SECRET\nLINE",
+        "SECRET\rRETURN",
+        "SECRET\tTAB",
+        "SECRET😀UNICODE",
+    ]
+
+    def serialize(value: object) -> dict[str, str]:
+        pretty = json.dumps(value, indent=2)
+        pretty_crlf = pretty.replace("\n", "\r\n")
+        return {
+            "compact": json.dumps(value),
+            "pretty": pretty,
+            "pretty_crlf": pretty_crlf,
+            "repr": repr(value),
+            "depth1": json.dumps(json.dumps(value)),
+            "depth1_crlf": json.dumps(json.dumps(value, indent=2).replace("\n", "\r\n")),
+            "repr_dumps": repr(json.dumps(value)),
+            "depth2": repr({"payload": pretty}),
+            "depth2_crlf": repr({"payload": pretty_crlf}),
+        }
+
+    for lane, headers, template in _JSON_HEADER_ARRAY_LANES:
+        header = headers[0]
+        obj = {
+            header: [template.format(secret=secret) for secret in secrets],
+            "user": "ada",
+        }
+        expected_elements = (
+            ["***" for _ in secrets]
+            if lane == "cookie_headers"
+            else [template.format(secret="***") for _ in secrets]
+        )
+        expected_obj = {header: expected_elements, "user": "ada"}
+        expected = serialize(expected_obj)
+        redactor = CompiledRedactor([Rule.builtin(lane, f"log:{lane}")])
+        for serializer, text in serialize(obj).items():
+            out = scrub_log_text(text, [lane])
+            expected_text = expected[serializer]
+            if serializer == "repr":
+                # Python repr chooses each string's quote from its content.
+                # Masking must retain the original delimiter rather than
+                # canonicalizing an apostrophe-bearing element to new quotes.
+                expected_text = text
+                for original, masked in zip(
+                    obj[header], expected_elements, strict=True
+                ):
+                    original_repr = repr(original)
+                    quote = original_repr[0]
+                    assert quote in ("'", '"')
+                    assert original_repr in expected_text
+                    expected_text = expected_text.replace(
+                        original_repr, f"{quote}{masked}{quote}", 1
+                    )
+
+            assert out == expected_text, (lane, serializer, text)
+            assert reference_scrub_log_text(text, [lane]) == out
+            assert redactor.scrub(text) == out
+            assert scrub_log_text(out, [lane]) == out
+            assert redactor.find_spans(out) == []
+            for secret in secrets:
+                assert secret not in out
+            if serializer in ("compact", "pretty", "pretty_crlf"):
+                decoded = json.loads(out)
+            elif serializer == "repr":
+                decoded = ast.literal_eval(out)
+            elif serializer in ("depth1", "depth1_crlf"):
+                decoded = json.loads(json.loads(out))
+            elif serializer == "repr_dumps":
+                decoded = json.loads(ast.literal_eval(out))
+            else:
+                decoded = json.loads(ast.literal_eval(out)["payload"])
+            assert decoded == expected_obj, (lane, serializer, text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            '{"x-api-key": [{"token": "SECRETALPHA" "SECRETBETA"}]}',
+            '{"x-api-key": [{"token": "***" "***"}]}',
+        ),
+        (
+            '{"x-api-key": [{"token" "SECRETALPHA"}]}',
+            '{"x-api-key": [{"***" "***"}]}',
+        ),
+        (
+            '{"x-api-key": [{SECRETALPHA}]}',
+            '{"x-api-key": [{***}]}',
+        ),
+        (
+            '{"x-api-key": [{"token": "SECRETALPHA"} "SECRETBETA"]}',
+            '{"x-api-key": [{"token": "***"} ***]}',
+        ),
+    ],
+)
+def test_malformed_serialized_object_containers_fail_closed(
+    text: str, expected: str
+) -> None:
+    for rules in (API_KEY, "all"):
+        out = scrub_log_text(text, rules)
+        assert out == expected
+        assert "SECRETALPHA" not in out
+        assert "SECRETBETA" not in out
+        assert reference_scrub_log_text(text, rules) == out
+        assert scrub_log_text(out, rules) == out
+    redactor = CompiledRedactor([Rule.builtin("keys", "log:api_key_headers")])
+    assert redactor.scrub(text) == expected
+    assert redactor.find_spans(expected) == []
+
+
+def test_repr_wrapped_auth_array_long_escaped_credentials_keep_json() -> None:
+    secret = 'SECRETALPHA1234567890"]SECRETMARK'
+    for element, masked in (
+        (f"Bearer {secret}", "Bearer ***"),
+        (f"msg: Authorization: Bearer {secret}", "msg: Authorization: Bearer ***"),
+    ):
+        obj = {"authorization": [element], "user": "ada"}
+        expected_obj = {"authorization": [masked], "user": "ada"}
+        redactor = CompiledRedactor(
+            [Rule.builtin("auth", "log:auth_headers")]
+        )
+        for form in ("repr_dumps", "repr_payload"):
+            text = (
+                repr(json.dumps(obj))
+                if form == "repr_dumps"
+                else repr({"payload": json.dumps(obj)})
+            )
+            want = (
+                repr(json.dumps(expected_obj))
+                if form == "repr_dumps"
+                else repr({"payload": json.dumps(expected_obj)})
+            )
+
+            out = scrub_log_text(text, AUTH)
+
+            assert out == want
+            assert "SECRETALPHA" not in out
+            assert "SECRETMARK" not in out
+            assert reference_scrub_log_text(text, AUTH) == out
+            assert scrub_log_text(out, AUTH) == out
+            assert redactor.scrub(text) == out
+            if element.startswith("Bearer "):
+                assert redactor.find_spans(out) == []
+            value = ast.literal_eval(out)
+            decoded = json.loads(
+                value if isinstance(value, str) else value["payload"]
+            )
+            assert decoded == expected_obj
+
+
+def test_malformed_serialized_strict_object_container_fails_closed() -> None:
+    strict_text = '{"authorization": [{"token": "SECRETALPHA" "SECRETBETA"}]}'
+    strict_expected = '{"authorization": [{"token": "***" "***"}]}'
+    out = scrub_log_text(strict_text, AUTH_STRICT)
+    assert out == strict_expected
+    assert "SECRETALPHA" not in out
+    assert "SECRETBETA" not in out
+    assert reference_scrub_log_text(strict_text, AUTH_STRICT) == strict_expected
+    assert scrub_log_text(strict_expected, AUTH_STRICT) == strict_expected

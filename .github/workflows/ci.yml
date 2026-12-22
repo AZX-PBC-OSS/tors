@@ -162,6 +162,7 @@ jobs:
             src/pii_impl.rs
             src/secret_impl.rs
             src/scrub_impl.rs
+            src/scrub_impl/serialized_headers.rs
             src/utf16_impl.rs
             src/redactor_impl.rs
             src/redactor_error.rs

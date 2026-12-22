@@ -4367,6 +4367,155 @@
       ],
       "text": "Authorization: CustomScheme k1, \\\"k2\\\", SECRET",
       "scrub": "Authorization: ***"
+    },
+    {
+      "name": "api-key-array-masks-each-element-in-place",
+      "labels": [
+        "keys"
+      ],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers"
+        }
+      ],
+      "text": "{\"x-api-key\": [\"SECRETALPHA\", \"SECRETBETA\"], \"user\": \"ada\"}",
+      "scrub": "{\"x-api-key\": [\"***\", \"***\"], \"user\": \"ada\"}",
+      "spans": [
+        {
+          "start": 16,
+          "end": 27,
+          "rule": "keys",
+          "label": "keys"
+        },
+        {
+          "start": 31,
+          "end": 41,
+          "rule": "keys",
+          "label": "keys"
+        }
+      ],
+      "report_counts": {
+        "keys": 2
+      },
+      "contains": true
+    },
+    {
+      "name": "api-key-array-allowlist-exempts-matching-elements",
+      "labels": [
+        "keys"
+      ],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_prefixes": [
+            "public-"
+          ],
+          "allow_exact": [
+            "also-ok"
+          ]
+        }
+      ],
+      "text": "{\"x-api-key\": [\"public-a\", \"secret-1\", \"also-ok\"], \"user\": \"ada\"}",
+      "scrub": "{\"x-api-key\": [\"public-a\", \"***\", \"also-ok\"], \"user\": \"ada\"}",
+      "spans": [
+        {
+          "start": 28,
+          "end": 36,
+          "rule": "keys",
+          "label": "keys"
+        }
+      ],
+      "report_counts": {
+        "keys": 1
+      },
+      "contains": true
+    },
+    {
+      "name": "cookie-array-masks-each-element-in-place",
+      "labels": [
+        "cookies"
+      ],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "cookies",
+          "builtin": "log:cookie_headers"
+        }
+      ],
+      "text": "{\"set-cookie\": [\"session=SECRETALPHA; Path=/\", \"a=1\"], \"user\": \"ada\"}",
+      "scrub": "{\"set-cookie\": [\"***\", \"***\"], \"user\": \"ada\"}",
+      "spans": [
+        {
+          "start": 17,
+          "end": 44,
+          "rule": "cookies",
+          "label": "cookies"
+        },
+        {
+          "start": 48,
+          "end": 51,
+          "rule": "cookies",
+          "label": "cookies"
+        }
+      ],
+      "report_counts": {
+        "cookies": 2
+      },
+      "contains": true
+    },
+    {
+      "name": "auth-strict-array-masks-known-and-unknown-scheme-elements",
+      "labels": [
+        "auth"
+      ],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "text": "{\"authorization\": [\"Bearer SECRETALPHA\", \"Custom SECRETBETA\"], \"user\": \"ada\"}",
+      "scrub": "{\"authorization\": [\"Bearer ***\", \"***\"], \"user\": \"ada\"}",
+      "spans": [
+        {
+          "start": 27,
+          "end": 38,
+          "rule": "auth",
+          "label": "auth"
+        },
+        {
+          "start": 42,
+          "end": 59,
+          "rule": "auth",
+          "label": "auth"
+        }
+      ],
+      "report_counts": {
+        "auth": 2
+      },
+      "contains": true
+    },
+    {
+      "name": "api-key-array-token-replacement-digests-each-element",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "replace": {
+            "mode": "token",
+            "prefix": "tok"
+          }
+        }
+      ],
+      "text": "{\"x-api-key\": [\"SECRETALPHA\", \"SECRETBETA\"], \"user\": \"ada\"}",
+      "scrub": "{\"x-api-key\": [\"tok~c1cadf74533d\", \"tok~6d86c3fb4e39\"], \"user\": \"ada\"}",
+      "contains": true
     }
   ],
   "refusals": [

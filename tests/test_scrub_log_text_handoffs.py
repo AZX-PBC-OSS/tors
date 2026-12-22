@@ -728,6 +728,35 @@ class TestReprEscapedContainers:
         assert compiled.scrub(text) == expected
         assert compiled.find_spans(expected) == []
 
+    def test_cookie_backslash_runs_keep_nested_serializer_boundaries(self) -> None:
+        for slashes in range(9):
+            value = (
+                'hdr Cookie: theme="a'
+                + "\\" * slashes
+                + '", session=SECRETVALUE'
+            )
+            for depth in range(3):
+                for outer_format in ("json", "repr"):
+                    text: object = {"msg": value, "next": "safe"}
+                    expected: object = {"msg": "hdr Cookie: ***", "next": "safe"}
+                    for _ in range(depth + 1):
+                        text = json.dumps(text)
+                        expected = json.dumps(expected)
+                    if outer_format == "repr":
+                        text = repr(text)
+                        expected = repr(expected)
+
+                    masked = scrub_log_text(text, COOKIE)
+
+                    assert masked == expected, (slashes, depth, outer_format, text)
+                    assert reference_scrub_log_text(text, COOKIE) == expected
+                    assert "SECRETVALUE" not in masked
+                    assert scrub_log_text(masked, COOKIE) == masked
+                    decoded = ast.literal_eval(masked) if outer_format == "repr" else masked
+                    for _ in range(depth + 1):
+                        decoded = json.loads(decoded)
+                    assert decoded == {"msg": "hdr Cookie: ***", "next": "safe"}
+
     @pytest.mark.parametrize(
         "value",
         [
@@ -3826,3 +3855,135 @@ class TestCloserAndQuoteLedStrictFrames:
             assert "SECRETMARK43" not in out, (selected, out)
             assert reference_scrub_log_text(text, selected) == out
             assert scrub_log_text(out, selected) == out
+
+
+@pytest.mark.parametrize(
+    ("text", "rules", "expected"),
+    [
+        (
+            '{"cookie": ["analytics", {"cookie": ["msg: Cookie: sid=SECRET"]}]}',
+            COOKIE,
+            '{"cookie": ["analytics", {"cookie": ["msg: Cookie: ***"]}]}',
+        ),
+        (
+            '{"cookie": ["analytics", {"cookie": ["a=1"]}]}',
+            COOKIE,
+            '{"cookie": ["analytics", {"cookie": ["***"]}]}',
+        ),
+        (
+            '{"cookie": ["analytics", {"cookie": ["a=1"]}',
+            COOKIE,
+            '{"cookie": ["analytics", {"cookie": ***',
+        ),
+        (
+            '{"authorization": ["msg: \\"authorization\\": ['
+            '\\"inner: Authorization: Bearer S1\\", \\"Bearer S2\\"]", '
+            '"Bearer S3"]}',
+            ["auth_headers"],
+            '{"authorization": ["msg: \\"authorization\\": ['
+            '\\"inner: Authorization: Bearer ***\\", \\"Bearer ***\\"]", '
+            '"Bearer ***"]}',
+        ),
+        (
+            '{"x-api-key": ["a", "authorization": ["a", "x"]]}',
+            API_KEY,
+            '{"x-api-key": ["***", "authorization": ["a", "x"]]}',
+        ),
+        (
+            '{"authorization": ["Bearer Cookie: sid=SECRET"]}',
+            [*["auth_headers"], *["cookie_headers"]],
+            '{"authorization": ["Bearer Cookie: ***"]}',
+        ),
+        (
+            '{"authorization": ["Bearer Cookie: sid=SECRET"]}',
+            [*AUTH_EXTENDED, *["cookie_headers"]],
+            '{"authorization": ["Bearer Cookie: ***"]}',
+        ),
+    ],
+)
+def test_serialized_header_array_nested_reentry_and_watermark_collisions(
+    text: str, rules: list[str], expected: str
+) -> None:
+    out = scrub_log_text(text, rules)
+    assert out == expected
+    assert "SECRET" not in out
+    assert reference_scrub_log_text(text, rules) == out
+    assert scrub_log_text(out, rules) == out
+    redactor = CompiledRedactor(
+        [Rule.builtin(name, f"log:{name}") for name in rules]
+    )
+    assert redactor.scrub(text) == expected
+    if text.startswith('{"cookie": ["analytics", {"cookie": ["a=1"]}'):
+        assert redactor.find_spans(expected) == []
+        return
+    assert redactor.find_spans(out) == []
+    try:
+        parsed_expected = json.loads(expected)
+    except json.JSONDecodeError:
+        return
+    assert json.loads(out) == parsed_expected
+
+
+def test_nested_auth_array_prose_bounds_survive_long_escaped_credentials() -> None:
+    secret = 'SECRETALPHA1234567890"]SECRETMARK'
+    inner = {
+        "authorization": [
+            f"inner: Authorization: Bearer {secret}",
+            "Bearer SECRETBETA1234567890",
+        ]
+    }
+    obj = {
+        "authorization": [
+            f"msg: {json.dumps(inner)}",
+            "Bearer SECRETGAMMA1234567890",
+        ],
+        "user": "ada",
+    }
+    expected_inner = {
+        "authorization": [
+            "inner: Authorization: Bearer ***",
+            "Bearer ***",
+        ]
+    }
+    expected_obj = {
+        "authorization": [
+            f"msg: {json.dumps(expected_inner)}",
+            "Bearer ***",
+        ],
+        "user": "ada",
+    }
+    text = json.dumps(obj)
+    expected = json.dumps(expected_obj)
+    redactor = CompiledRedactor([Rule.builtin("auth", "log:auth_headers")])
+
+    out = scrub_log_text(text, ["auth_headers"])
+
+    assert out == expected
+    assert reference_scrub_log_text(text, ["auth_headers"]) == expected
+    assert redactor.scrub(text) == expected
+    assert scrub_log_text(out, ["auth_headers"]) == out
+    assert json.loads(out) == expected_obj
+    assert secret not in out
+    assert "SECRETBETA" not in out
+    assert "SECRETGAMMA" not in out
+
+
+def test_serialized_header_array_owner_clamping_preserves_cookie_handoff() -> None:
+    text = '{"authorization": ["Bearer Cookie: sid=SECRET"]}'
+    assert (
+        scrub_log_text(text, ["auth_headers", "cookie_headers"])
+        == '{"authorization": ["Bearer Cookie: ***"]}'
+    )
+    assert (
+        scrub_log_text(text, ["auth_headers_extended", "cookie_headers"])
+        == '{"authorization": ["Bearer Cookie: ***"]}'
+    )
+    assert (
+        scrub_log_text(text, ["auth_headers_strict"])
+        == '{"authorization": ["Bearer ***"]}'
+    )
+    assert scrub_log_text(text, LOG_RULES_DEFAULT) == '{"authorization": ["Bearer Cookie: ***"]}'
+    assert scrub_log_text(text, LOG_RULES_ALL) == '{"authorization": ["Bearer ***"]}'
+    assert reference_scrub_log_text(text, LOG_RULES_ALL) == scrub_log_text(
+        text, LOG_RULES_ALL
+    )

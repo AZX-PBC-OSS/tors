@@ -150,6 +150,7 @@ from hypothesis import strategies as st
 from scrub_container_helpers import assert_serializer_sibling as _assert_serializer_sibling
 from scrub_container_helpers import serialize_container as _serialize_container
 
+import reference
 import tors
 from reference import (
     _CRED_PARAM_NAMES,
@@ -4207,3 +4208,89 @@ def test_reference_oracle_handles_string_preset_names_explicitly() -> None:
     assert tors.scrub_log_text(truncated_pem, "all") == "***"
     with pytest.raises(ValueError, match="unknown rules preset"):
         reference_scrub_log_text(sample, "bogus")
+
+
+_SERIALIZED_ARRAY_PARITY_HEADERS = (
+    ("cookie_headers", ("set-cookie", "cookie"), "session={secret}; Path=/", "***"),
+    (
+        "api_key_headers",
+        (
+            "x-goog-api-key",
+            "x_goog_api_key",
+            "x-api-key",
+            "x_api_key",
+            "api-key",
+            "api_key",
+        ),
+        "{secret}",
+        "***",
+    ),
+    (
+        "auth_headers",
+        ("proxy-authorization", "proxy_authorization", "authorization"),
+        "Bearer {secret}",
+        "Bearer ***",
+    ),
+    (
+        "auth_headers_extended",
+        ("proxy-authorization", "proxy_authorization", "authorization"),
+        "Bearer {secret}",
+        "Bearer ***",
+    ),
+)
+
+
+def test_serialized_header_array_lanes_match_reference_one_shot() -> None:
+    for lane, headers, template, _masked in _SERIALIZED_ARRAY_PARITY_HEADERS:
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin(lane, f"log:{lane}")]
+        )
+        for header in headers:
+            obj = {
+                header: [
+                    template.format(secret="SECRETALPHA"),
+                    template.format(secret="SECRETBETA"),
+                ],
+                "user": "ada",
+            }
+            pretty = json.dumps(obj, indent=2)
+            for text in (
+                json.dumps(obj),
+                pretty,
+                pretty.replace("\n", "\r\n"),
+                json.dumps(json.dumps(obj)),
+                repr(json.dumps(obj)),
+                repr({"payload": json.dumps(obj, indent=2)}),
+                repr(obj),
+            ):
+                once = reference.reference_scrub_log_text_once(text, [lane])
+                assert redactor.scrub(text) == once, (lane, header, text)
+                assert tors.scrub_log_text(
+                    text, [lane]
+                ) == reference.reference_scrub_log_text(text, [lane])
+                out = tors.scrub_log_text(text, [lane])
+                assert "SECRETALPHA" not in out
+                assert "SECRETBETA" not in out
+                assert tors.scrub_log_text(out, [lane]) == out
+
+
+def test_reference_strict_array_candidate_frames_match_emitted_any() -> None:
+    anchors = reference._PreservedAnchors(auth_strict=True)
+    strict_frames: list[tuple[int, int]] = []
+    candidates: list[tuple[int, int]] = []
+    spans = reference._auth_headers_strict_spans(
+        '{"authorization": ["***"]}', strict_frames, anchors, candidates
+    )
+    assert spans == []
+    assert strict_frames and candidates == []
+
+    strict_frames = []
+    candidates = []
+    spans = reference._auth_headers_strict_spans(
+        '{"authorization": ["Bearer SECRETALPHA"]}',
+        strict_frames,
+        anchors,
+        candidates,
+    )
+    assert spans
+    assert strict_frames and candidates

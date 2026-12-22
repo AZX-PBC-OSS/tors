@@ -800,6 +800,15 @@ use crate::pii_impl::{ends_with_re_ci, starts_with_re_ci};
 use crate::redactor_error::RedactorError;
 use crate::secret_impl;
 
+mod serialized_headers;
+
+use serialized_headers::{
+    ArrayEncoding, ArrayLane, ArrayScanOutcome, ArrayScanWatermark, ArrayWatermarkSlot,
+    OrderedSpanStream, ProseSpan, array_key_slot, intersect_sorted_exact_subset, merge_slot_spans,
+    scan_serialized_array_elements, scan_serialized_array_elements_encoded,
+    serialized_array_key_before, serialized_array_key_with_arity_before,
+};
+
 /// Chars Rust's std classifies as alphanumeric but CPython's `re` `\w`
 /// (`L* ∪ N* ∪ _`) does not: the Other_Alphabetic codepoints that are
 /// neither letters nor numbers. 19,000 codepoints in 302 sorted,
@@ -3922,6 +3931,141 @@ fn value_spans(
     spans
 }
 
+/// The colon and bracket offsets of a colon-delimited quoted `AUTH_HEADER_NAMES`
+/// array key whose name starts at `pos`, when the key opens a serialized array.
+fn serialized_auth_array_at(text: &str, pos: usize) -> Option<(usize, AuthValueFrame, usize)> {
+    let bytes = text.as_bytes();
+    if !bytes.get(pos).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    for name in AUTH_HEADER_NAMES {
+        let name_end = pos.checked_add(name.len())?;
+        if name_end > bytes.len() || !bytes[pos..name_end].eq_ignore_ascii_case(name.as_bytes()) {
+            continue;
+        }
+        let close_len = match bytes.get(name_end) {
+            Some(b'"' | b'\'') => 1,
+            Some(b'\\') => {
+                if matches!(bytes.get(name_end + 1), Some(b'"' | b'\'')) {
+                    2
+                } else if bytes.get(name_end + 1) == Some(&b'\\')
+                    && matches!(bytes.get(name_end + 2), Some(b'"' | b'\''))
+                {
+                    3
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        let after_name = name_end + close_len;
+        let colon = skip_hspace(bytes, after_name);
+        if bytes.get(colon) != Some(&b':') {
+            continue;
+        }
+        let bracket_pos = skip_hspace(bytes, colon + 1);
+        if bytes.get(bracket_pos) != Some(&b'[') {
+            continue;
+        }
+        if let Some((name_start, key_frame)) = serialized_array_key_before(
+            &AUTH_HEADER_NAMES,
+            bytes,
+            colon,
+            pos.saturating_sub(close_len),
+        ) && name_start == pos
+        {
+            return Some((colon, key_frame, bracket_pos));
+        }
+    }
+    None
+}
+
+/// The structural quote arity expected for a serialized header array nested
+/// one escape level inside the innermost validated escaped string at `at`.
+fn encoded_deep_array_arity(text: &str, at: usize, memo: &mut AnchorScanMemo) -> Option<usize> {
+    let (_, arity) = cookie_enclosing_encoded_frame(text, at, memo)?;
+    (arity > 0).then(|| arity + ArrayEncoding::stride_for_arity(arity))
+}
+
+/// The innermost prose array string containing `pos`, if any, from the
+/// monotonic prose-span contexts recorded by earlier array scans.
+fn active_prose_span(
+    pos: usize,
+    prose_spans: &[ProseSpan],
+    root: &mut Option<AuthArrayProseContext>,
+    nested: &mut Vec<AuthArrayProseContext>,
+) -> Option<ProseSpan> {
+    while nested
+        .last()
+        .is_some_and(|context| pos >= context.array_end)
+    {
+        nested.pop();
+    }
+    if nested.is_empty() && root.is_some_and(|context| pos >= context.array_end) {
+        *root = None;
+    }
+    let context = nested.last_mut().or(root.as_mut())?;
+    while context.next_span < context.spans_end && prose_spans[context.next_span].content_end <= pos
+    {
+        context.next_span += 1;
+    }
+    let span = *prose_spans.get(context.next_span)?;
+    (pos >= span.content_start && pos < span.content_end).then_some(span)
+}
+
+/// Match a colon-delimited quoted `AUTH_HEADER_NAMES` array key whose name
+/// starts at `pos` at whatever raw backslash arity its closing quote uses,
+/// without scanning backward past the candidate key's own quote run.
+fn serialized_auth_array_at_any_arity(
+    text: &str,
+    pos: usize,
+) -> Option<(usize, ArrayEncoding, usize)> {
+    let bytes = text.as_bytes();
+    if !bytes.get(pos).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    for name in AUTH_HEADER_NAMES {
+        let name_end = pos.checked_add(name.len())?;
+        if name_end > bytes.len() || !bytes[pos..name_end].eq_ignore_ascii_case(name.as_bytes()) {
+            continue;
+        }
+        let mut quote_pos = name_end;
+        while quote_pos < bytes.len() && bytes[quote_pos] == b'\\' {
+            quote_pos += 1;
+        }
+        let arity = quote_pos.checked_sub(name_end)?;
+        if arity < 3 || !matches!(bytes.get(quote_pos), Some(b'"' | b'\'')) {
+            continue;
+        }
+        let colon = skip_hspace(bytes, quote_pos + 1);
+        if bytes.get(colon) != Some(&b':') {
+            continue;
+        }
+        let bracket_pos = skip_hspace(bytes, colon + 1);
+        if bytes.get(bracket_pos) != Some(&b'[') {
+            continue;
+        }
+        if let Some((name_start, encoding)) = serialized_array_key_with_arity_before(
+            &AUTH_HEADER_NAMES,
+            bytes,
+            colon,
+            pos.saturating_sub(arity + 1),
+            arity,
+        ) && name_start == pos
+        {
+            return Some((colon, encoding, bracket_pos));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct AuthArrayProseContext {
+    array_end: usize,
+    next_span: usize,
+    spans_end: usize,
+}
+
 /// Mask `Authorization` header credentials and standalone
 /// `Bearer`/`Token`/`Basic` credentials. One pass; only the value is
 /// replaced, so `Authorization: Bearer <jwt>` becomes
@@ -3929,13 +4073,224 @@ fn value_spans(
 /// BEFORE `jwt_tokens`).
 fn mask_auth_headers_edits(text: &str, anchors: PreservedAnchors) -> Vec<(usize, usize)> {
     let mut memo = AnchorScanMemo::default();
-    except_correlation_tokens(
-        text,
-        value_spans(text, |pos| {
+    let mut scalar_edits: Vec<(usize, usize)> = Vec::new();
+    let mut slot_edits: [Vec<(usize, usize)>; 6] = [const { Vec::new() }; 6];
+    // Scalar reentry only visits prose array strings; resolved elements are
+    // already owned by the array scanner, and prose bounds keep scalar spans
+    // from consuming the serialized string's closing quote.
+    let mut prose_spans: Vec<ProseSpan> = Vec::new();
+    let mut root_prose: Option<AuthArrayProseContext> = None;
+    let mut nested_prose: Vec<AuthArrayProseContext> = Vec::new();
+    let mut prose_memo = AnchorScanMemo::default();
+    let mut clamp_memo = AnchorScanMemo::default();
+    let mut prose_bound_end = None;
+    let mut deep_stream = OrderedSpanStream::default();
+    let mut watermark = ArrayScanWatermark::default();
+    let mut pos = 0usize;
+    while pos < text.len() {
+        deep_stream.flush_before(pos);
+        while nested_prose
+            .last()
+            .is_some_and(|context| pos >= context.array_end)
+        {
+            nested_prose.pop();
+        }
+        if nested_prose.is_empty() && root_prose.is_some_and(|context| pos >= context.array_end) {
+            root_prose = None;
+        }
+        let prose_bounds = if let Some(context) = nested_prose.last_mut().or(root_prose.as_mut()) {
+            while context.next_span < context.spans_end
+                && prose_spans[context.next_span].content_end <= pos
+            {
+                context.next_span += 1;
+            }
+            if context.next_span == context.spans_end {
+                pos = context.array_end;
+                continue;
+            }
+            let span = prose_spans[context.next_span];
+            if pos < span.content_start {
+                pos = span.content_start;
+                continue;
+            }
+            Some(span)
+        } else {
+            None
+        };
+        let bounded_array = serialized_auth_array_at(text, pos);
+        if bounded_array.is_none()
+            && let Some((_colon, encoding, bracket_pos)) =
+                serialized_auth_array_at_any_arity(text, pos)
+            && let Some(active) = prose_bounds
+                .map(|span| span.embedded_arity)
+                .filter(|&arity| arity >= 3)
+                .or_else(|| encoded_deep_array_arity(text, pos, &mut memo))
+            && encoding.arity() == active
+        {
+            let entry = watermark.deep_slot(encoding);
+            let mut scanned_prose = None;
+            let outcome = if bracket_pos >= entry.seen_until {
+                let prose_start = prose_spans.len();
+                let mut scan_edits = Vec::new();
+                let (outcome, closed_nested_walk) = scan_serialized_array_elements_encoded(
+                    text,
+                    bracket_pos,
+                    encoding,
+                    ArrayLane::AuthBasic,
+                    anchors,
+                    &mut memo,
+                    &mut scan_edits,
+                    None,
+                    Some(&mut prose_spans),
+                );
+                deep_stream.emit_scan(scan_edits, &prose_spans[prose_start..]);
+                scanned_prose = Some((prose_start, prose_spans.len()));
+                watermark.set_deep_slot(
+                    encoding,
+                    ArrayWatermarkSlot {
+                        seen_until: outcome.scan_end,
+                        closed_nested_walk,
+                    },
+                );
+                outcome
+            } else if entry.closed_nested_walk {
+                ArrayScanOutcome {
+                    scan_end: bracket_pos + 1,
+                    emitted_any: false,
+                    has_prose_element: false,
+                    had_collision: false,
+                }
+            } else {
+                scalar_edits.push((bracket_pos, entry.seen_until));
+                ArrayScanOutcome {
+                    scan_end: entry.seen_until,
+                    emitted_any: true,
+                    has_prose_element: false,
+                    had_collision: true,
+                }
+            };
+            debug_assert!(!outcome.has_prose_element || ArrayLane::AuthBasic.is_reentry());
+            if let Some((next_span, spans_end)) = scanned_prose {
+                let context = AuthArrayProseContext {
+                    array_end: outcome.scan_end,
+                    next_span,
+                    spans_end,
+                };
+                if root_prose.is_none() {
+                    root_prose = Some(context);
+                } else {
+                    nested_prose.push(context);
+                }
+            }
+            pos = if outcome.had_collision {
+                outcome.scan_end
+            } else {
+                bracket_pos + 1
+            };
+            continue;
+        }
+        if let Some((_colon, key_frame, bracket_pos)) = bounded_array {
+            let slot = array_key_slot(key_frame);
+            let entry = watermark.slots[slot];
+            let mut scanned_prose = None;
+            let outcome = if bracket_pos >= entry.seen_until {
+                let prose_start = prose_spans.len();
+                let (outcome, closed_nested_walk) = scan_serialized_array_elements(
+                    text,
+                    bracket_pos,
+                    key_frame,
+                    ArrayLane::AuthBasic,
+                    anchors,
+                    &mut memo,
+                    &mut slot_edits[slot],
+                    None,
+                    Some(&mut prose_spans),
+                );
+                scanned_prose = Some((prose_start, prose_spans.len()));
+                watermark.slots[slot] = ArrayWatermarkSlot {
+                    seen_until: outcome.scan_end,
+                    closed_nested_walk,
+                };
+                outcome
+            } else if entry.closed_nested_walk {
+                ArrayScanOutcome {
+                    scan_end: bracket_pos + 1,
+                    emitted_any: false,
+                    has_prose_element: false,
+                    had_collision: false,
+                }
+            } else {
+                scalar_edits.push((bracket_pos, entry.seen_until));
+                ArrayScanOutcome {
+                    scan_end: entry.seen_until,
+                    emitted_any: true,
+                    has_prose_element: false,
+                    had_collision: true,
+                }
+            };
+            debug_assert!(!outcome.has_prose_element || ArrayLane::AuthBasic.is_reentry());
+            if let Some((next_span, spans_end)) = scanned_prose {
+                let context = AuthArrayProseContext {
+                    array_end: outcome.scan_end,
+                    next_span,
+                    spans_end,
+                };
+                if root_prose.is_none() {
+                    root_prose = Some(context);
+                } else {
+                    nested_prose.push(context);
+                }
+            }
+            pos = if outcome.had_collision {
+                outcome.scan_end
+            } else {
+                bracket_pos + 1
+            };
+            continue;
+        }
+        let scalar_span = if let Some(span) = prose_bounds {
+            if prose_bound_end != Some(span.content_end) {
+                prose_memo = AnchorScanMemo::default();
+                prose_bound_end = Some(span.content_end);
+            }
+            let bounded = &text[..span.content_end];
+            auth_header_value(bounded, pos, anchors, &mut prose_memo)
+                .or_else(|| bare_scheme_value(bounded, pos, anchors, &mut prose_memo))
+        } else {
             auth_header_value(text, pos, anchors, &mut memo)
                 .or_else(|| bare_scheme_value(text, pos, anchors, &mut memo))
-        }),
-    )
+        };
+        if let Some((mut start, mut end)) = scalar_span {
+            if let Some(span) = prose_bounds {
+                let bytes = text.as_bytes();
+                let string_end = if span.encoded {
+                    cookie_encoded_frame_content_end(text, start, pos, &mut clamp_memo)
+                        .map_or(span.content_end, |encoded| encoded.min(span.content_end))
+                } else {
+                    span.content_end
+                };
+                end = end.min(string_end);
+                // Do not detach a trailing escape introducer from its escaped
+                // character, or the replacement would leave an unescaped quote.
+                if end > start && end < string_end && bytes[end - 1] == b'\\' {
+                    end += text[end..].chars().next().map_or(0, char::len_utf8);
+                }
+                while start > span.content_start && bytes[start - 1] == b'\\' {
+                    start -= 1;
+                }
+            }
+            if end > start {
+                scalar_edits.push((start, end));
+                pos = end;
+            } else {
+                pos += 1;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    let merged = merge_slot_spans(scalar_edits, slot_edits, deep_stream.finish());
+    except_correlation_tokens(text, merged)
 }
 
 /// An RFC 6750 §2.1 `b64token` byte other than its trailing `=` padding:
@@ -4481,6 +4836,9 @@ enum EvenQuoteSuffixMode {
     /// A bare cookie value never defers to a later plain quote: every
     /// non-closing suffix is credential content.
     CookieBare,
+    /// A string element inside a serialized header array: closes only at a
+    /// structural boundary or before a plain depth-0 quote after a comma.
+    ArrayElement,
 }
 
 /// Classify the suffix of a quote that follows an even backslash run.
@@ -5446,6 +5804,9 @@ fn classify_even_quote_suffix_impl(
     mode: EvenQuoteSuffixMode,
     memo: &mut QuoteCloserMemo,
 ) -> PlainQuoteDecision {
+    if mode == EvenQuoteSuffixMode::ArrayElement {
+        return serialized_headers::classify_array_element_quote_suffix(text, quote_pos);
+    }
     let allow_same_enclosing_quote = mode == EvenQuoteSuffixMode::EscapedContainer;
     let strict_structural_tail = mode == EvenQuoteSuffixMode::OAuth;
     let non_close_decision = if mode == EvenQuoteSuffixMode::CookieBare {
@@ -10358,6 +10719,7 @@ fn mask_auth_headers_extended_edits(text: &str, anchors: PreservedAnchors) -> Ve
         text,
         &AUTH_HEADER_NAMES,
         HeaderLaneMode::Extended,
+        Some(ArrayLane::AuthExtended),
         anchors,
         |text, site, separators, memo| auth_extended_value(text, site, separators, anchors, memo),
         HeaderLaneOutputs::default(),
@@ -11333,6 +11695,36 @@ fn reclassified_empty_wrapper_anchor_span(
 /// adds a `BTreeMap` log factor (O(N log N), never quadratic) only on
 /// multi-anchor chains and nested legacy empty-header chains, and ordinary
 /// single-anchor paths allocate nothing for the memo.
+/// Finish an extended-auth single token after its raw parser stopped at
+/// punctuation inside a validated serialized prose string. An escaped quote
+/// or a plain unlike quote is content, not a credential boundary; real or
+/// escaped whitespace and ordinary field separators still bound the
+/// fail-closed continuation.
+fn encoded_prose_token_end(text: &str, mut end: usize, limit: usize, query_field: bool) -> usize {
+    let bytes = text.as_bytes();
+    while end < limit {
+        match bytes[end] {
+            b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' => break,
+            b'&' if query_field => break,
+            b'\\' => {
+                let run_start = end;
+                while end < limit && bytes[end] == b'\\' {
+                    end += 1;
+                }
+                if end < limit && matches!(bytes[end], b'n' | b'r' | b't') {
+                    end = run_start;
+                    break;
+                }
+                if end < limit {
+                    end += text[end..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            _ => end += text[end..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    end
+}
+
 #[derive(Default)]
 struct HeaderLaneOutputs<'a> {
     bare_lists: Option<&'a mut BareListSpans>,
@@ -11344,6 +11736,7 @@ fn mask_header_lane_edits(
     text: &str,
     names: &[&str],
     mode: HeaderLaneMode,
+    array_lane: Option<ArrayLane>,
     anchors: PreservedAnchors,
     value_at: impl Fn(
         &str,
@@ -11355,11 +11748,224 @@ fn mask_header_lane_edits(
 ) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut scalar_edits: Vec<(usize, usize)> = Vec::new();
+    let mut slot_edits: [Vec<(usize, usize)>; 6] = [const { Vec::new() }; 6];
+    let mut deep_stream = OrderedSpanStream::default();
+    let mut prose_spans: Vec<ProseSpan> = Vec::new();
+    let mut root_prose: Option<AuthArrayProseContext> = None;
+    let mut nested_prose: Vec<AuthArrayProseContext> = Vec::new();
+    let mut watermark = ArrayScanWatermark::default();
+    let mut clamp_memo = AnchorScanMemo::default();
+    let reentry = array_lane.is_some_and(ArrayLane::is_reentry);
     let mut memo = AnchorScanMemo::default();
     let mut cursor = 0usize;
     for delimiter in memchr2_iter(b':', b'=', bytes) {
         if delimiter < cursor {
             continue;
+        }
+        deep_stream.flush_before(delimiter);
+        let active_prose =
+            active_prose_span(delimiter, &prose_spans, &mut root_prose, &mut nested_prose);
+        if bytes[delimiter] == b':'
+            && let Some(lane) = array_lane
+            && bytes.get(skip_hspace(bytes, delimiter + 1)) == Some(&b'[')
+        {
+            let bracket_pos = skip_hspace(bytes, delimiter + 1);
+            let legacy_key = serialized_array_key_before(names, bytes, delimiter, cursor)
+                .filter(|&(name_start, _)| header_left_boundary_ok(bytes, name_start));
+            let mut handled = false;
+            if let Some((array_name_start, key_frame)) = legacy_key {
+                let slot = array_key_slot(key_frame);
+                let entry = watermark.slots[slot];
+                let outcome = if bracket_pos >= entry.seen_until {
+                    let target = if reentry {
+                        &mut slot_edits[slot]
+                    } else {
+                        &mut edits
+                    };
+                    let collect_prose = reentry
+                        && matches!(
+                            key_frame,
+                            AuthValueFrame::EscapedQuoted(_)
+                                | AuthValueFrame::DoubleEscapedQuoted(_)
+                        );
+                    let prose_start = prose_spans.len();
+                    let scan_prose = if collect_prose {
+                        Some(&mut prose_spans)
+                    } else {
+                        None
+                    };
+                    let (outcome, closed_nested_walk) = scan_serialized_array_elements(
+                        text,
+                        bracket_pos,
+                        key_frame,
+                        lane,
+                        anchors,
+                        &mut memo,
+                        target,
+                        None,
+                        scan_prose,
+                    );
+                    if collect_prose && prose_spans.len() > prose_start {
+                        let context = AuthArrayProseContext {
+                            array_end: outcome.scan_end,
+                            next_span: prose_start,
+                            spans_end: prose_spans.len(),
+                        };
+                        if root_prose.is_none() {
+                            root_prose = Some(context);
+                        } else {
+                            nested_prose.push(context);
+                        }
+                    }
+                    watermark.slots[slot] = ArrayWatermarkSlot {
+                        seen_until: outcome.scan_end,
+                        closed_nested_walk,
+                    };
+                    outcome
+                } else if entry.closed_nested_walk {
+                    ArrayScanOutcome {
+                        scan_end: bracket_pos + 1,
+                        emitted_any: false,
+                        has_prose_element: false,
+                        had_collision: false,
+                    }
+                } else {
+                    if reentry {
+                        scalar_edits.push((bracket_pos, entry.seen_until));
+                    } else {
+                        edits.push((bracket_pos, entry.seen_until));
+                    }
+                    ArrayScanOutcome {
+                        scan_end: entry.seen_until,
+                        emitted_any: true,
+                        has_prose_element: false,
+                        had_collision: true,
+                    }
+                };
+                if let Some(frames) = outputs.strict_frames.as_deref_mut() {
+                    record_strict_frame(frames, text, array_name_start, outcome.scan_end);
+                }
+                if outcome.emitted_any
+                    && let Some(frames) = outputs.strict_candidate_frames.as_deref_mut()
+                {
+                    record_strict_frame(frames, text, array_name_start, outcome.scan_end);
+                }
+                cursor = if reentry {
+                    if outcome.had_collision {
+                        outcome.scan_end
+                    } else {
+                        bracket_pos + 1
+                    }
+                } else {
+                    outcome.scan_end.max(bracket_pos + 1)
+                };
+                handled = true;
+            }
+            let deep_expected = active_prose
+                .map(|span| span.embedded_arity)
+                .filter(|&arity| arity >= 3)
+                .or_else(|| encoded_deep_array_arity(text, delimiter, &mut memo));
+            if !handled
+                && let Some(expected) = deep_expected
+                && let Some((array_name_start, encoding)) = serialized_array_key_with_arity_before(
+                    names, bytes, delimiter, cursor, expected,
+                )
+                && header_left_boundary_ok(bytes, array_name_start)
+            {
+                let entry = watermark.deep_slot(encoding);
+                let outcome = if bracket_pos >= entry.seen_until {
+                    let prose_start = prose_spans.len();
+                    let (outcome, closed_nested_walk) = if reentry {
+                        let mut scan_edits = Vec::new();
+                        let scanned = scan_serialized_array_elements_encoded(
+                            text,
+                            bracket_pos,
+                            encoding,
+                            lane,
+                            anchors,
+                            &mut memo,
+                            &mut scan_edits,
+                            None,
+                            Some(&mut prose_spans),
+                        );
+                        deep_stream.emit_scan(scan_edits, &prose_spans[prose_start..]);
+                        scanned
+                    } else {
+                        scan_serialized_array_elements_encoded(
+                            text,
+                            bracket_pos,
+                            encoding,
+                            lane,
+                            anchors,
+                            &mut memo,
+                            &mut edits,
+                            None,
+                            None,
+                        )
+                    };
+                    if reentry && prose_spans.len() > prose_start {
+                        let context = AuthArrayProseContext {
+                            array_end: outcome.scan_end,
+                            next_span: prose_start,
+                            spans_end: prose_spans.len(),
+                        };
+                        if root_prose.is_none() {
+                            root_prose = Some(context);
+                        } else {
+                            nested_prose.push(context);
+                        }
+                    }
+                    watermark.set_deep_slot(
+                        encoding,
+                        ArrayWatermarkSlot {
+                            seen_until: outcome.scan_end,
+                            closed_nested_walk,
+                        },
+                    );
+                    outcome
+                } else if entry.closed_nested_walk {
+                    ArrayScanOutcome {
+                        scan_end: bracket_pos + 1,
+                        emitted_any: false,
+                        has_prose_element: false,
+                        had_collision: false,
+                    }
+                } else {
+                    if reentry {
+                        scalar_edits.push((bracket_pos, entry.seen_until));
+                    } else {
+                        edits.push((bracket_pos, entry.seen_until));
+                    }
+                    ArrayScanOutcome {
+                        scan_end: entry.seen_until,
+                        emitted_any: true,
+                        has_prose_element: false,
+                        had_collision: true,
+                    }
+                };
+                if let Some(frames) = outputs.strict_frames.as_deref_mut() {
+                    record_strict_frame(frames, text, array_name_start, outcome.scan_end);
+                }
+                if outcome.emitted_any
+                    && let Some(frames) = outputs.strict_candidate_frames.as_deref_mut()
+                {
+                    record_strict_frame(frames, text, array_name_start, outcome.scan_end);
+                }
+                cursor = if reentry {
+                    if outcome.had_collision {
+                        outcome.scan_end
+                    } else {
+                        bracket_pos + 1
+                    }
+                } else {
+                    outcome.scan_end.max(bracket_pos + 1)
+                };
+                handled = true;
+            }
+            if handled {
+                continue;
+            }
         }
         let before = skip_hspace_back(bytes, delimiter, cursor);
         let name_end = skip_quote_frame_back(bytes, before, cursor);
@@ -11435,7 +12041,7 @@ fn mask_header_lane_edits(
             };
             (end > start).then_some((start, end))
         });
-        let Some((start, end)) = accepted else {
+        let Some((start, mut end)) = accepted else {
             if let Some(lists) = outputs.bare_lists.as_deref_mut() {
                 lists.separators.truncate(sep_start);
             }
@@ -11445,6 +12051,31 @@ fn mask_header_lane_edits(
             }
             continue;
         };
+        let mut string_end = active_prose.map(|span| span.content_end);
+        if reentry
+            && let Some(encoded_end) =
+                cookie_encoded_frame_content_end(text, start, name_start, &mut clamp_memo)
+        {
+            string_end = Some(string_end.map_or(encoded_end, |bound| bound.min(encoded_end)));
+        }
+        if mode == HeaderLaneMode::Extended
+            && active_prose.is_some_and(|span| span.encoded)
+            && end > start
+            && let Some(bound) = string_end
+            && end < bound
+            && is_auth_token_stop_punct(bytes[end])
+        {
+            end = encoded_prose_token_end(text, end, bound, query_field);
+        }
+        if let Some(bound) = string_end {
+            end = end.min(bound);
+            if end <= start {
+                if let Some(lists) = outputs.bare_lists.as_deref_mut() {
+                    lists.separators.truncate(sep_start);
+                }
+                continue;
+            }
+        }
         if let Some(frames) = outputs.strict_frames.as_deref_mut() {
             record_strict_frame(frames, text, name_start, end);
         }
@@ -11470,10 +12101,19 @@ fn mask_header_lane_edits(
                 });
             }
         }
-        edits.push((start, end));
+        if reentry {
+            scalar_edits.push((start, end));
+        } else {
+            edits.push((start, end));
+        }
         cursor = end;
     }
-    except_correlation_tokens(text, edits)
+    if reentry {
+        let merged = merge_slot_spans(scalar_edits, slot_edits, deep_stream.finish());
+        except_correlation_tokens(text, merged)
+    } else {
+        except_correlation_tokens(text, edits)
+    }
 }
 
 /// Mask every `Authorization`/`Proxy-Authorization`/`proxy_authorization`
@@ -11510,6 +12150,7 @@ fn mask_auth_headers_strict_edits_with(
         text,
         &AUTH_HEADER_NAMES,
         HeaderLaneMode::Strict,
+        Some(ArrayLane::AuthStrict),
         anchors,
         |text, site, separators, memo| strict_auth_value(text, site, separators, anchors, memo),
         HeaderLaneOutputs {
@@ -12145,6 +12786,7 @@ fn mask_api_key_headers_edits(text: &str, anchors: PreservedAnchors) -> Vec<(usi
         text,
         &API_KEY_HEADER_NAMES,
         HeaderLaneMode::Strict,
+        Some(ArrayLane::ApiKey),
         anchors,
         |text, site, separators, memo| strict_opaque_value(text, site, separators, anchors, memo),
         HeaderLaneOutputs::default(),
@@ -12163,6 +12805,7 @@ fn mask_api_key_headers_edits_with_bare_lists(
         text,
         &API_KEY_HEADER_NAMES,
         HeaderLaneMode::Strict,
+        Some(ArrayLane::ApiKey),
         anchors,
         |text, site, separators, memo| strict_opaque_value(text, site, separators, anchors, memo),
         HeaderLaneOutputs {
@@ -13022,6 +13665,10 @@ fn scan_quoted_element_closer(
             }
             AuthValueFrame::EscapedQuoted(_) => {
                 if b == quote {
+                    if wrapper.is_none() {
+                        i += 1;
+                        continue;
+                    }
                     return QuotedElementScan::Stopped(i);
                 }
                 if b != b'\\' {
@@ -13074,6 +13721,10 @@ fn scan_quoted_element_closer(
             }
             AuthValueFrame::DoubleEscapedQuoted(_) => {
                 if b == quote {
+                    if wrapper.is_none() {
+                        i += 1;
+                        continue;
+                    }
                     return QuotedElementScan::Stopped(i);
                 }
                 if b != b'\\' {
@@ -15894,9 +16545,8 @@ fn merge_lane_spans(mut lanes: Vec<Vec<(usize, usize)>>) -> Vec<(usize, usize)> 
 
 /// Merge start-sorted, non-overlapping span lists in O(total spans), unioning
 /// strictly overlapping spans (`span.0 < last.1`) while keeping adjacent spans
-/// (`span.0 == last.1`) distinct. A k-way merge (k is the number of selected
-/// scanners, at most [`AUTH_LANE_CAPACITY`]) so a lane combination never folds
-/// pairwise.
+/// (`span.0 == last.1`) distinct. A k-way merge over a bounded number of scan
+/// lists so a lane combination never folds pairwise.
 fn merge_overlapping_spans(lists: &[&[(usize, usize)]]) -> Vec<(usize, usize)> {
     for list in lists {
         debug_assert!(
@@ -16501,11 +17151,11 @@ fn cookie_serialized_string_end(
 /// serializer escape depth >= 1), if any. Scans forward from a monotonic
 /// per-line floor and caches the validated span so repeated headers in one
 /// serialized record stay linear.
-fn cookie_enclosing_encoded_frame(
+fn cookie_enclosing_encoded_frame_record(
     text: &str,
     start: usize,
     memo: &mut AnchorScanMemo,
-) -> Option<(u8, usize)> {
+) -> Option<CookieEncodedFrame> {
     let bytes = text.as_bytes();
     let line_start = cookie_line_start(bytes, start, memo.cookie_frame_floor);
     if let Some(cached) = memo.cookie_encoded_frame
@@ -16514,7 +17164,7 @@ fn cookie_enclosing_encoded_frame(
         && start < cached.closer_run_start
     {
         memo.cookie_frame_floor = Some((line_start, start));
-        return Some((cached.quote, cached.arity));
+        return Some(cached);
     }
     let floor = match memo.cookie_frame_floor {
         Some((cached_line, floor)) if cached_line == line_start && floor <= start => floor,
@@ -16566,7 +17216,28 @@ fn cookie_enclosing_encoded_frame(
     }
     memo.cookie_frame_floor = Some((line_start, start));
     memo.cookie_encoded_frame = found;
-    found.map(|frame| (frame.quote, frame.arity))
+    found
+}
+
+fn cookie_enclosing_encoded_frame(
+    text: &str,
+    start: usize,
+    memo: &mut AnchorScanMemo,
+) -> Option<(u8, usize)> {
+    cookie_enclosing_encoded_frame_record(text, start, memo).map(|frame| (frame.quote, frame.arity))
+}
+
+/// The innermost active escaped serialized string's content end around
+/// `start`, provided that string encloses the scalar header field starting at
+/// `field_start` rather than being the field's own quoted value delimiter.
+fn cookie_encoded_frame_content_end(
+    text: &str,
+    start: usize,
+    field_start: usize,
+    memo: &mut AnchorScanMemo,
+) -> Option<usize> {
+    let frame = cookie_enclosing_encoded_frame_record(text, start, memo)?;
+    (frame.opener < field_start).then_some(frame.closer_run_start)
 }
 
 /// Whether an inner cookie-attribute quote consumed at `after_quote` ends the
@@ -16863,15 +17534,192 @@ fn mask_cookie_headers_edits(text: &str) -> Vec<(usize, usize)> {
 /// value frame is a quoted or wrapper-quoted container in `containers`.
 fn mask_cookie_headers_edits_into(
     text: &str,
-    mut containers: Option<&mut Vec<(usize, usize)>>,
+    containers: Option<&mut Vec<(usize, usize)>>,
 ) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
-    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut scalar_edits: Vec<(usize, usize)> = Vec::new();
+    let mut scalar_containers: Vec<(usize, usize)> = Vec::new();
+    let mut slot_edits: [Vec<(usize, usize)>; 6] = [const { Vec::new() }; 6];
+    let mut slot_containers: [Vec<(usize, usize)>; 6] = [const { Vec::new() }; 6];
+    let mut deep_stream = OrderedSpanStream::default();
+    let mut deep_container_stream = OrderedSpanStream::default();
+    let mut prose_spans: Vec<ProseSpan> = Vec::new();
+    let mut root_prose: Option<AuthArrayProseContext> = None;
+    let mut nested_prose: Vec<AuthArrayProseContext> = Vec::new();
+    let mut watermark = ArrayScanWatermark::default();
+    let collect_containers = containers.is_some();
     let mut memo = AnchorScanMemo::default();
     let mut cursor = 0usize;
     for colon in memchr_iter(b':', bytes) {
         if colon < cursor {
             continue;
+        }
+        deep_stream.flush_before(colon);
+        if collect_containers {
+            deep_container_stream.flush_before(colon);
+        }
+        let active_prose =
+            active_prose_span(colon, &prose_spans, &mut root_prose, &mut nested_prose);
+        let bracket_pos = skip_hspace(bytes, colon + 1);
+        if bytes.get(bracket_pos) == Some(&b'[') {
+            let legacy_key =
+                serialized_array_key_before(&COOKIE_HEADER_NAMES, bytes, colon, cursor)
+                    .filter(|&(name_start, _)| header_left_boundary_ok(bytes, name_start));
+            if let Some((_array_name_start, key_frame)) = legacy_key {
+                let slot = array_key_slot(key_frame);
+                let entry = watermark.slots[slot];
+                let outcome = if bracket_pos >= entry.seen_until {
+                    let collect_prose = matches!(
+                        key_frame,
+                        AuthValueFrame::EscapedQuoted(_) | AuthValueFrame::DoubleEscapedQuoted(_)
+                    );
+                    let prose_start = prose_spans.len();
+                    let scan_containers = if collect_containers {
+                        Some(&mut slot_containers[slot])
+                    } else {
+                        None
+                    };
+                    let scan_prose = if collect_prose {
+                        Some(&mut prose_spans)
+                    } else {
+                        None
+                    };
+                    let (outcome, closed_nested_walk) = scan_serialized_array_elements(
+                        text,
+                        bracket_pos,
+                        key_frame,
+                        ArrayLane::Cookie,
+                        PreservedAnchors::default(),
+                        &mut memo,
+                        &mut slot_edits[slot],
+                        scan_containers,
+                        scan_prose,
+                    );
+                    if collect_prose && prose_spans.len() > prose_start {
+                        let context = AuthArrayProseContext {
+                            array_end: outcome.scan_end,
+                            next_span: prose_start,
+                            spans_end: prose_spans.len(),
+                        };
+                        if root_prose.is_none() {
+                            root_prose = Some(context);
+                        } else {
+                            nested_prose.push(context);
+                        }
+                    }
+                    watermark.slots[slot] = ArrayWatermarkSlot {
+                        seen_until: outcome.scan_end,
+                        closed_nested_walk,
+                    };
+                    outcome
+                } else if entry.closed_nested_walk {
+                    ArrayScanOutcome {
+                        scan_end: bracket_pos + 1,
+                        emitted_any: false,
+                        has_prose_element: false,
+                        had_collision: false,
+                    }
+                } else {
+                    scalar_edits.push((bracket_pos, entry.seen_until));
+                    ArrayScanOutcome {
+                        scan_end: entry.seen_until,
+                        emitted_any: true,
+                        has_prose_element: false,
+                        had_collision: true,
+                    }
+                };
+                debug_assert!(!outcome.has_prose_element || ArrayLane::Cookie.is_reentry());
+                cursor = if outcome.had_collision {
+                    outcome.scan_end
+                } else {
+                    bracket_pos + 1
+                };
+                continue;
+            }
+            let expected = active_prose
+                .map(|span| span.embedded_arity)
+                .filter(|&arity| arity >= 3)
+                .or_else(|| encoded_deep_array_arity(text, colon, &mut memo));
+            if let Some(expected) = expected
+                && let Some((array_name_start, encoding)) = serialized_array_key_with_arity_before(
+                    &COOKIE_HEADER_NAMES,
+                    bytes,
+                    colon,
+                    cursor,
+                    expected,
+                )
+                && header_left_boundary_ok(bytes, array_name_start)
+            {
+                let entry = watermark.deep_slot(encoding);
+                let outcome = if bracket_pos >= entry.seen_until {
+                    let mut scan_edits = Vec::new();
+                    let mut scan_containers = Vec::new();
+                    let prose_start = prose_spans.len();
+                    let container_target = if collect_containers {
+                        Some(&mut scan_containers)
+                    } else {
+                        None
+                    };
+                    let (outcome, closed_nested_walk) = scan_serialized_array_elements_encoded(
+                        text,
+                        bracket_pos,
+                        encoding,
+                        ArrayLane::Cookie,
+                        PreservedAnchors::default(),
+                        &mut memo,
+                        &mut scan_edits,
+                        container_target,
+                        Some(&mut prose_spans),
+                    );
+                    let new_prose = &prose_spans[prose_start..];
+                    deep_stream.emit_scan(scan_edits, new_prose);
+                    if collect_containers {
+                        deep_container_stream.emit_scan(scan_containers, new_prose);
+                    }
+                    if prose_spans.len() > prose_start {
+                        let context = AuthArrayProseContext {
+                            array_end: outcome.scan_end,
+                            next_span: prose_start,
+                            spans_end: prose_spans.len(),
+                        };
+                        if root_prose.is_none() {
+                            root_prose = Some(context);
+                        } else {
+                            nested_prose.push(context);
+                        }
+                    }
+                    watermark.set_deep_slot(
+                        encoding,
+                        ArrayWatermarkSlot {
+                            seen_until: outcome.scan_end,
+                            closed_nested_walk,
+                        },
+                    );
+                    outcome
+                } else if entry.closed_nested_walk {
+                    ArrayScanOutcome {
+                        scan_end: bracket_pos + 1,
+                        emitted_any: false,
+                        has_prose_element: false,
+                        had_collision: false,
+                    }
+                } else {
+                    scalar_edits.push((bracket_pos, entry.seen_until));
+                    ArrayScanOutcome {
+                        scan_end: entry.seen_until,
+                        emitted_any: true,
+                        has_prose_element: false,
+                        had_collision: true,
+                    }
+                };
+                debug_assert!(!outcome.has_prose_element || ArrayLane::Cookie.is_reentry());
+                cursor = if outcome.had_collision {
+                    outcome.scan_end
+                } else {
+                    bracket_pos + 1
+                };
+                continue;
+            }
         }
         let before_colon = skip_hspace_back(bytes, colon, cursor);
         let name_end = skip_quote_frame_back(bytes, before_colon, cursor);
@@ -16904,19 +17752,36 @@ fn mask_cookie_headers_edits_into(
             continue;
         };
         let value_end = cookie_value_end(text, eq + 1, frame, &mut memo);
-        edits.push((value_start, value_end));
-        if !matches!(frame, CookieValueFrame::Bare)
-            && let Some(containers) = containers.as_deref_mut()
-        {
-            containers.push((value_start, value_end));
+        let mut value_end = value_end;
+        if let Some(span) = active_prose {
+            value_end = value_end.min(span.content_end);
         }
-        cursor = value_end;
+        if let Some(encoded_end) =
+            cookie_encoded_frame_content_end(text, eq + 1, name_start, &mut memo)
+        {
+            value_end = value_end.min(encoded_end);
+        }
+        if value_end > value_start {
+            scalar_edits.push((value_start, value_end));
+            if collect_containers && !matches!(frame, CookieValueFrame::Bare) {
+                scalar_containers.push((value_start, value_end));
+            }
+            cursor = value_end;
+        } else {
+            cursor = cursor.max(value_end);
+        }
     }
-    let edits = except_correlation_tokens(text, edits);
+    let merged = merge_slot_spans(scalar_edits, slot_edits, deep_stream.finish());
+    let edits = except_correlation_tokens(text, merged);
     if let Some(containers) = containers {
-        containers.retain(|&(start, end)| {
-            !crate::secret_impl::is_secret_correlation_token(&text[start..end])
-        });
+        let merged_containers = merge_slot_spans(
+            scalar_containers,
+            slot_containers,
+            deep_container_stream.finish(),
+        );
+        let merged_containers = except_correlation_tokens(text, merged_containers);
+        let exact = intersect_sorted_exact_subset(&edits, &merged_containers);
+        containers.extend(exact);
     }
     edits
 }
@@ -29830,5 +30695,698 @@ mod tests {
         assert!(fresh.match_closer(&text, frame_start, &mut fresh_cursor, b')'));
         assert!(fresh.match_closer(&text, frame_start, &mut fresh_cursor, b')'));
         assert!(!fresh.match_closer(&text, frame_start, &mut fresh_cursor, b')'));
+    }
+    #[test]
+    fn serialized_header_arrays_mask_rows_and_preserve_controls() {
+        let cases: &[(&str, RuleSet, &str)] = &[
+            (
+                r#"{"x-api-key": ["TOPSECRET1231", "TOPSECRET1232"], "user": "ada"}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": ["***", "***"], "user": "ada"}"#,
+            ),
+            (
+                r#"{"set-cookie": ["session=TOPSECRET123; Path=/"], "user": "ada"}"#,
+                RuleSet::COOKIE_HEADERS,
+                r#"{"set-cookie": ["***"], "user": "ada"}"#,
+            ),
+            (
+                r#"{'set-cookie': ['session=TOPSECRET123; Path=/'], 'user': 'ada'}"#,
+                RuleSet::COOKIE_HEADERS,
+                r#"{'set-cookie': ['***'], 'user': 'ada'}"#,
+            ),
+            (
+                r#"{"cookie": ["a=1", "b=2"], "user": "ada"}"#,
+                RuleSet::COOKIE_HEADERS,
+                r#"{"cookie": ["***", "***"], "user": "ada"}"#,
+            ),
+            (
+                r#"{"cookie": ["analytics", "session=SECRET"], "user": "ada"}"#,
+                RuleSet::COOKIE_HEADERS,
+                r#"{"cookie": ["analytics", "***"], "user": "ada"}"#,
+            ),
+            (
+                r#"{"cookie": ["failed to parse Cookie: sid=SECRET", "a=1"]}"#,
+                RuleSet::COOKIE_HEADERS,
+                r#"{"cookie": ["failed to parse Cookie: ***", "***"]}"#,
+            ),
+            (
+                r#"{"cookie": ["analytics", {"cookie": ["msg: Cookie: sid=SECRET"]}]}"#,
+                RuleSet::COOKIE_HEADERS,
+                r#"{"cookie": ["analytics", {"cookie": ["msg: Cookie: ***"]}]}"#,
+            ),
+            (
+                r#"{'payload': '{"set-cookie": ["theme=\\"dark\\", \\"other\\""]}'}"#,
+                RuleSet::COOKIE_HEADERS,
+                r#"{'payload': '{"set-cookie": ["***"]}'}"#,
+            ),
+            (
+                r#"{"authorization": ["Bearer A", "Bearer B"], "user": "ada"}"#,
+                RuleSet::AUTH_HEADERS,
+                r#"{"authorization": ["Bearer ***", "Bearer ***"], "user": "ada"}"#,
+            ),
+            (
+                r#"{"proxy-authorization": ["Bearer A", "Bearer B"], "user": "ada"}"#,
+                RuleSet::AUTH_HEADERS_EXTENDED,
+                r#"{"proxy-authorization": ["Bearer ***", "Bearer ***"], "user": "ada"}"#,
+            ),
+            (
+                r#"{"proxy_authorization": ["Bearer A", "Bearer B"], "user": "ada"}"#,
+                RuleSet::AUTH_HEADERS_STRICT,
+                r#"{"proxy_authorization": ["Bearer ***", "Bearer ***"], "user": "ada"}"#,
+            ),
+            (
+                r#"{"authorization": ["Bearer t1", "Custom t2"], "user": "ada"}"#,
+                RuleSet::AUTH_HEADERS_STRICT,
+                r#"{"authorization": ["Bearer ***", "***"], "user": "ada"}"#,
+            ),
+            (
+                r#"{"authorization": ["Bearer t1", "Custom t2"], "user": "ada"}"#,
+                RuleSet::AUTH_HEADERS,
+                r#"{"authorization": ["Bearer ***", "Custom t2"], "user": "ada"}"#,
+            ),
+            (
+                r#"{"authorization": ["DPoP t1", "prose"], "user": "ada"}"#,
+                RuleSet::AUTH_HEADERS_EXTENDED,
+                r#"{"authorization": ["DPoP ***", "prose"], "user": "ada"}"#,
+            ),
+            (
+                r#"{"authorization": ["msg: Authorization: Bearer SECRET", "Bearer OTHER"]}"#,
+                RuleSet::AUTH_HEADERS,
+                r#"{"authorization": ["msg: Authorization: Bearer ***", "Bearer ***"]}"#,
+            ),
+            (
+                r#"{"authorization": ["msg: Authorization: Bearer SECRET", "Bearer OTHER"]}"#,
+                RuleSet::AUTH_HEADERS_EXTENDED,
+                r#"{"authorization": ["msg: Authorization: Bearer ***", "Bearer ***"]}"#,
+            ),
+            (
+                r#"{"authorization": ["msg: \"authorization\": [\"inner: Authorization: Bearer S1\", \"Bearer S2\"]", "Bearer S3"]}"#,
+                RuleSet::AUTH_HEADERS,
+                r#"{"authorization": ["msg: \"authorization\": [\"inner: Authorization: Bearer ***\", \"Bearer ***\"]", "Bearer ***"]}"#,
+            ),
+            (
+                r#"{"authorization": ["msg: Authorization: Bearer ***"]}"#,
+                RuleSet::AUTH_HEADERS,
+                r#"{"authorization": ["msg: Authorization: Bearer ***"]}"#,
+            ),
+            (
+                r#"{"x-api-key": [123, null, true, false, "secret"], "user": "ada"}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": [123, null, true, false, "***"], "user": "ada"}"#,
+            ),
+            (
+                r#"{"x-api-key": [{"token": "x"}], "user": "ada"}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": [{"token": "***"}], "user": "ada"}"#,
+            ),
+            (
+                r#"{"x-api-key": ["a\\", {"token": "x"}]}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": ["***", {"token": "***"}]}"#,
+            ),
+            (
+                r#"{"x-api-key": ["github~abc1234def56", "SECRET"], "user": "ada"}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": ["github~abc1234def56", "***"], "user": "ada"}"#,
+            ),
+            (
+                r#"{"x-api-key": ["A", "B""#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": ["***", "***""#,
+            ),
+            (
+                r#"{"x-api-key": ["A", "user": "ada"}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": ["***", "user": "ada"}"#,
+            ),
+            (
+                r#"{"x-api-key": ["A"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": ["***"#,
+            ),
+            (
+                r#"{"x-api-key": ["A",}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": ["***",}"#,
+            ),
+            (
+                r#"pré 😀 {"set-cookie": ["session=😀SECRET; Path=/"], "user": "ada"}"#,
+                RuleSet::COOKIE_HEADERS,
+                r#"pré 😀 {"set-cookie": ["***"], "user": "ada"}"#,
+            ),
+        ];
+        for &(text, rules, want) in cases {
+            assert_fixed_point(text, rules, want);
+        }
+        for &(text, rules) in &[
+            (
+                r#"{"cookie": ["analytics", "functional"]}"#,
+                RuleSet::COOKIE_HEADERS,
+            ),
+            (r#"{"cookie": ["enabled"]}"#, RuleSet::COOKIE_HEADERS),
+            (r#"{"set-cookie": ["enabled"]}"#, RuleSet::COOKIE_HEADERS),
+            (
+                r#"{"cookie": ["analytics", {"cookie": ["functional"]}]}"#,
+                RuleSet::COOKIE_HEADERS,
+            ),
+            (
+                r#"{"authorization": ["Bearer ***"]}"#,
+                RuleSet::AUTH_HEADERS,
+            ),
+            (
+                r#"{"authorization": ["Bearer ***"]}"#,
+                RuleSet::AUTH_HEADERS_EXTENDED,
+            ),
+            (
+                r#"{"authorization": ["Bearer ***"]}"#,
+                RuleSet::AUTH_HEADERS_STRICT,
+            ),
+            (r#"{"x-api-key": []}"#, RuleSet::API_KEY_HEADERS),
+            (
+                r#"{"x-api-key": ["***", "", "  "]}"#,
+                RuleSet::API_KEY_HEADERS,
+            ),
+            (r#"map[Set-Cookie:[x=1]]"#, RuleSet::ALL),
+            (
+                r#"{"cookie": ["alpha", {"cookie": ["msg: Cookie: sid=SECRET"]}]}"#,
+                RuleSet::API_KEY_HEADERS,
+            ),
+        ] {
+            assert_unchanged(text, rules);
+        }
+        assert_fixed_point(
+            r#"x-api-key: [k1]"#,
+            RuleSet::API_KEY_HEADERS,
+            r#"x-api-key: ***]"#,
+        );
+        assert_fixed_point(
+            r#"{"authorization": ["Bearer Cookie: sid=SECRET"]}"#,
+            RuleSet::DEFAULT,
+            r#"{"authorization": ["Bearer Cookie: ***"]}"#,
+        );
+        assert_fixed_point(
+            r#"{"authorization": ["Bearer Cookie: sid=SECRET"]}"#,
+            RuleSet::ALL,
+            r#"{"authorization": ["Bearer ***"]}"#,
+        );
+        assert_fixed_point(
+            r#"{"cookie": ["analytics", {"cookie": ["a=1"]}"#,
+            RuleSet::COOKIE_HEADERS,
+            r#"{"cookie": ["analytics", {"cookie": ***"#,
+        );
+    }
+
+    #[test]
+    fn serialized_header_arrays_cover_every_header_lane_and_serializer() {
+        let cookie_headers = ["set-cookie", "cookie"];
+        let api_headers = [
+            "x-goog-api-key",
+            "x_goog_api_key",
+            "x-api-key",
+            "x_api_key",
+            "api-key",
+            "api_key",
+        ];
+        let auth_headers = [
+            "proxy-authorization",
+            "proxy_authorization",
+            "authorization",
+        ];
+        let cases: Vec<(&str, RuleSet, [&str; 2], Vec<String>)> = {
+            let mut cases = Vec::new();
+            for header in cookie_headers {
+                cases.push((
+                    header,
+                    RuleSet::COOKIE_HEADERS,
+                    ["session=SECRETA123; Path=/", "session=SECRETB456; Path=/"],
+                    vec!["***".to_owned(), "***".to_owned()],
+                ));
+            }
+            for header in api_headers {
+                cases.push((
+                    header,
+                    RuleSet::API_KEY_HEADERS,
+                    ["SECRETA123", "SECRETB456"],
+                    vec!["***".to_owned(), "***".to_owned()],
+                ));
+            }
+            for header in auth_headers {
+                cases.push((
+                    header,
+                    RuleSet::AUTH_HEADERS,
+                    ["Bearer SECRETA123", "Bearer SECRETB456"],
+                    vec!["Bearer ***".to_owned(), "Bearer ***".to_owned()],
+                ));
+                cases.push((
+                    header,
+                    RuleSet::AUTH_HEADERS_EXTENDED,
+                    ["Bearer SECRETA123", "Bearer SECRETB456"],
+                    vec!["Bearer ***".to_owned(), "Bearer ***".to_owned()],
+                ));
+                cases.push((
+                    header,
+                    RuleSet::AUTH_HEADERS_STRICT,
+                    ["Bearer SECRETA123", "Custom SECRETB456"],
+                    vec!["Bearer ***".to_owned(), "***".to_owned()],
+                ));
+            }
+            cases
+        };
+        for (header, rules, elements, masked) in cases {
+            let compact = format!(
+                "{{\"{}\": [\"{}\", \"{}\"], \"user\": \"ada\"}}",
+                header, elements[0], elements[1]
+            );
+            let pretty_lf = format!(
+                "{{\n  \"{}\": [\n    \"{}\",\n    \"{}\"\n  ],\n  \"user\": \"ada\"\n}}",
+                header, elements[0], elements[1]
+            );
+            let pretty_crlf = pretty_lf.replace('\n', "\r\n");
+            let depth1 = format!("\"{}\"", compact.replace('"', "\\\""));
+            let repr_dumps = format!("'{}'", compact);
+            let depth2 = format!("{{'payload': '{}'}}", pretty_lf.replace('\n', "\\n"));
+            let repr_single = format!(
+                "{{'{}': ['{}', '{}'], 'user': 'ada'}}",
+                header, elements[0], elements[1]
+            );
+            let serializers = [
+                compact,
+                pretty_lf,
+                pretty_crlf,
+                depth1,
+                repr_dumps,
+                depth2,
+                repr_single,
+            ];
+            for text in serializers {
+                let want = text
+                    .replace(elements[0], &masked[0])
+                    .replace(elements[1], &masked[1]);
+                assert_fixed_point(&text, rules, &want);
+                for secret in ["SECRETA123", "SECRETB456"] {
+                    assert!(
+                        !want.contains(secret),
+                        "{rules:?} leaked {secret} in {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repr_wrapped_serialized_header_arrays_preserve_quoted_structural_suffixes() {
+        fn repr_single(value: &str) -> String {
+            let mut out = String::with_capacity(value.len() + 2);
+            out.push('\'');
+            for ch in value.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '\'' => out.push_str("\\'"),
+                    _ => out.push(ch),
+                }
+            }
+            out.push('\'');
+            out
+        }
+
+        let cases = [
+            (
+                "set-cookie",
+                RuleSet::COOKIE_HEADERS,
+                r#"session=\"]SECRETMARK; Path=/"#,
+                "***",
+            ),
+            (
+                "x-api-key",
+                RuleSet::API_KEY_HEADERS,
+                r#"\"]SECRETMARK"#,
+                "***",
+            ),
+            (
+                "authorization",
+                RuleSet::AUTH_HEADERS,
+                r#"Bearer \"]SECRETMARK"#,
+                "Bearer ***",
+            ),
+            (
+                "authorization",
+                RuleSet::AUTH_HEADERS_EXTENDED,
+                r#"Bearer \"]SECRETMARK"#,
+                "Bearer ***",
+            ),
+            (
+                "authorization",
+                RuleSet::AUTH_HEADERS_STRICT,
+                r#"Bearer \"]SECRETMARK"#,
+                "Bearer ***",
+            ),
+        ];
+        for (header, rules, element, masked) in cases {
+            let compact = format!("{{\"{header}\": [\"{element}\"], \"user\": \"ada\"}}");
+            let want_compact = format!("{{\"{header}\": [\"{masked}\"], \"user\": \"ada\"}}");
+            let repr_dumps = repr_single(&compact);
+            let want_repr_dumps = repr_single(&want_compact);
+            let repr_payload = format!("{{'payload': {}}}", repr_single(&compact));
+            let want_repr_payload = format!("{{'payload': {}}}", repr_single(&want_compact));
+            for (text, want) in [
+                (repr_dumps, want_repr_dumps),
+                (repr_payload, want_repr_payload),
+            ] {
+                assert_fixed_point(&text, rules, &want);
+                assert!(!want.contains("SECRETMARK"));
+            }
+        }
+        assert_fixed_point(
+            r#"{"x-api-key": ["TRAILING\\"], "user": "ada"}"#,
+            RuleSet::API_KEY_HEADERS,
+            r#"{"x-api-key": ["***"], "user": "ada"}"#,
+        );
+        for (element, masked) in [
+            (
+                r#"Bearer SECRETALPHA1234567890\"]SECRETMARK"#,
+                r#"Bearer ***"#,
+            ),
+            (
+                r#"msg: Authorization: Bearer SECRETALPHA1234567890\"]SECRETMARK"#,
+                r#"msg: Authorization: Bearer ***"#,
+            ),
+        ] {
+            let compact = format!("{{\"authorization\": [\"{element}\"], \"user\": \"ada\"}}");
+            let compact_masked =
+                format!("{{\"authorization\": [\"{masked}\"], \"user\": \"ada\"}}");
+            for (text, want) in [
+                (repr_single(&compact), repr_single(&compact_masked)),
+                (
+                    format!("{{'payload': {}}}", repr_single(&compact)),
+                    format!("{{'payload': {}}}", repr_single(&compact_masked)),
+                ),
+            ] {
+                assert_fixed_point(&text, RuleSet::AUTH_HEADERS, &want);
+                assert!(!want.contains("SECRETMARK"));
+            }
+        }
+    }
+
+    #[test]
+    fn depth_one_serialized_prose_arrays_mask_nested_header_elements() {
+        fn json_string_content(value: &str) -> String {
+            let mut out = String::with_capacity(value.len() + 2);
+            out.push('"');
+            for ch in value.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    _ => out.push(ch),
+                }
+            }
+            out.push('"');
+            out
+        }
+
+        let cases = [
+            (
+                "cookie",
+                RuleSet::COOKIE_HEADERS,
+                ["a=INNER1234567890", "b=SECOND1234567890"],
+                "c=OUTER1234567890",
+                ["***", "***"],
+                "***",
+            ),
+            (
+                "authorization",
+                RuleSet::AUTH_HEADERS,
+                [
+                    "inner: Authorization: Bearer INNER1234567890",
+                    "Bearer SECOND1234567890",
+                ],
+                "Bearer OUTER1234567890",
+                ["inner: Authorization: Bearer ***", "Bearer ***"],
+                "Bearer ***",
+            ),
+            (
+                "authorization",
+                RuleSet::AUTH_HEADERS_EXTENDED,
+                [
+                    "inner: Authorization: Bearer INNER1234567890",
+                    "Bearer SECOND1234567890",
+                ],
+                "Bearer OUTER1234567890",
+                ["inner: Authorization: Bearer ***", "Bearer ***"],
+                "Bearer ***",
+            ),
+        ];
+        for (header, rules, inner_elements, outer, masked_inner, masked_outer) in cases {
+            let inner = format!(
+                "{{\"{header}\": [\"{}\", \"{}\"]}}",
+                inner_elements[0], inner_elements[1]
+            );
+            let compact = format!(
+                "{{\"{header}\": [{}, \"{outer}\"], \"user\": \"ada\"}}",
+                json_string_content(&format!("msg: {inner}"))
+            );
+            let masked_inner_json = format!(
+                "{{\"{header}\": [\"{}\", \"{}\"]}}",
+                masked_inner[0], masked_inner[1]
+            );
+            let want_compact = format!(
+                "{{\"{header}\": [{}, \"{masked_outer}\"], \"user\": \"ada\"}}",
+                json_string_content(&format!("msg: {masked_inner_json}"))
+            );
+            let text = json_string_content(&compact);
+            let want = json_string_content(&want_compact);
+            assert_fixed_point(&text, rules, &want);
+            assert!(want.contains(r#"\"user\": \"ada\""#));
+            for secret in ["INNER1234567890", "SECOND1234567890", "OUTER1234567890"] {
+                assert!(!want.contains(secret), "{rules:?} leaked {secret}");
+            }
+        }
+    }
+
+    #[test]
+    fn deep_serialized_prose_arrays_flatten_many_sibling_records() {
+        fn json_string_content(value: &str) -> String {
+            let mut out = String::with_capacity(value.len() + 2);
+            out.push('"');
+            for ch in value.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    _ => out.push(ch),
+                }
+            }
+            out.push('"');
+            out
+        }
+
+        let count = 32usize;
+        let mut elements = Vec::with_capacity(count * 2);
+        let mut masked_elements = Vec::with_capacity(count * 2);
+        for index in 0..count {
+            let record = format!(r#"{{"cookie": ["a=SECRET{index:03}"]}}"#);
+            let masked_record = r#"{"cookie": ["***"]}"#;
+            elements.push(json_string_content(&format!("msg: {record}")));
+            masked_elements.push(json_string_content(&format!("msg: {masked_record}")));
+            elements.push(format!(r#""c{index}=OUTER{index:03}""#));
+            masked_elements.push(r#""***""#.to_owned());
+        }
+        let outer = format!(r#"{{"cookie": [{}], "user": "ada"}}"#, elements.join(", "));
+        let masked_outer = format!(
+            r#"{{"cookie": [{}], "user": "ada"}}"#,
+            masked_elements.join(", ")
+        );
+        let text = json_string_content(&json_string_content(&outer));
+        let want = json_string_content(&json_string_content(&masked_outer));
+
+        assert_fixed_point(&text, RuleSet::COOKIE_HEADERS, &want);
+        assert!(!want.contains("SECRET"));
+        assert!(!want.contains("OUTER"));
+        assert!(want.contains("user") && want.contains("ada"));
+
+        // A deep parent whose prose child and resolved sibling exercise the
+        // deferred post-prose ordering of the deep span stream.
+        let nested_cases = [
+            (
+                "cookie",
+                RuleSet::COOKIE_HEADERS,
+                "a=CHILD1234567890",
+                "b=SECOND1234567890",
+                "c=OUTER1234567890",
+                "***",
+                "***",
+                "***",
+            ),
+            (
+                "authorization",
+                RuleSet::AUTH_HEADERS,
+                "inner: Authorization: Bearer CHILD1234567890",
+                "Bearer SECOND1234567890",
+                "Bearer OUTER1234567890",
+                "inner: Authorization: Bearer ***",
+                "Bearer ***",
+                "Bearer ***",
+            ),
+            (
+                "authorization",
+                RuleSet::AUTH_HEADERS_EXTENDED,
+                "inner: Authorization: Bearer CHILD1234567890",
+                "Bearer SECOND1234567890",
+                "Bearer OUTER1234567890",
+                "inner: Authorization: Bearer ***",
+                "Bearer ***",
+                "Bearer ***",
+            ),
+        ];
+        for (header, rules, child, sibling, outer, masked_child, masked_sibling, masked_outer) in
+            nested_cases
+        {
+            let child_obj = format!(r#"{{"{header}": ["{child}"]}}"#);
+            let parent_obj = format!(
+                r#"{{"{header}": [{}, "{sibling}"]}}"#,
+                json_string_content(&format!("msg: {child_obj}"))
+            );
+            let root_obj = format!(
+                r#"{{"{header}": [{}, "{outer}"], "user": "ada"}}"#,
+                json_string_content(&format!("msg: {parent_obj}"))
+            );
+            let masked_child_obj = format!(r#"{{"{header}": ["{masked_child}"]}}"#);
+            let masked_parent_obj = format!(
+                r#"{{"{header}": [{}, "{masked_sibling}"]}}"#,
+                json_string_content(&format!("msg: {masked_child_obj}"))
+            );
+            let masked_root_obj = format!(
+                r#"{{"{header}": [{}, "{masked_outer}"], "user": "ada"}}"#,
+                json_string_content(&format!("msg: {masked_parent_obj}"))
+            );
+            let nested_text = json_string_content(&json_string_content(&root_obj));
+            let nested_want = json_string_content(&json_string_content(&masked_root_obj));
+            assert_fixed_point(&nested_text, rules, &nested_want);
+            for secret in ["CHILD1234567890", "SECOND1234567890", "OUTER1234567890"] {
+                assert!(!nested_want.contains(secret), "{rules:?} leaked {secret}");
+            }
+            assert!(nested_want.contains("ada"));
+        }
+    }
+
+    #[test]
+    fn serialized_header_array_strict_frames_and_cookie_containers_stay_consistent() {
+        let text = r#"{"authorization": ["Bearer SECRETA123", "Custom SECRETB456"], "set-cookie": ["session=SECRETC789; Path=/"]}"#;
+        let anchors = all_anchors();
+        let mut strict_frames = Vec::new();
+        let mut candidate_frames = Vec::new();
+        let strict_edits = mask_auth_headers_strict_edits_with_frames_and_candidates(
+            text,
+            &mut strict_frames,
+            &mut candidate_frames,
+            anchors,
+        );
+        assert!(!strict_edits.is_empty());
+        assert!(strict_frames.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+        assert!(
+            candidate_frames
+                .windows(2)
+                .all(|pair| pair[0].1 <= pair[1].0)
+        );
+        assert_eq!(strict_frames.len(), candidate_frames.len());
+
+        let mut empty_strict_frames = Vec::new();
+        let mut empty_candidates = Vec::new();
+        let empty_edits = mask_auth_headers_strict_edits_with_frames_and_candidates(
+            r#"{"authorization": ["***"]}"#,
+            &mut empty_strict_frames,
+            &mut empty_candidates,
+            anchors,
+        );
+        assert!(empty_edits.is_empty());
+        assert!(!empty_strict_frames.is_empty());
+        assert!(empty_candidates.is_empty());
+
+        for cookie_text in [
+            r#"{"set-cookie": ["session=SECRETC789; Path=/"], "cookie": "a=1"}"#,
+            r#"Cookie: "theme=dark", status=500"#,
+            r#"{"cookie": ["analytics", "functional"]}"#,
+        ] {
+            let mut containers = Vec::new();
+            let edits = mask_cookie_headers_edits_into(cookie_text, Some(&mut containers));
+            assert!(
+                edits.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+                "edits sorted/disjoint for {cookie_text:?}"
+            );
+            assert!(
+                containers.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+                "containers sorted/disjoint for {cookie_text:?}"
+            );
+            assert!(
+                containers.iter().all(|span| edits.contains(span)),
+                "containers must be an exact subset of edits for {cookie_text:?}: {containers:?} vs {edits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_escaped_quoted_strict_lists_fail_closed_and_keep_json_siblings() {
+        for (text, want) in [
+            (
+                r#"Authorization: CustomScheme public-a,\"SECRETM7RK00, "OTHER""#,
+                "Authorization: ***",
+            ),
+            (
+                r#"Authorization: CustomScheme public-a,\\"SECRETM7RK00, "OTHER""#,
+                "Authorization: ***",
+            ),
+            (
+                r#"{"hdr": "Authorization: CustomScheme \"unclosed", "next": "safe"}"#,
+                r#"{"hdr": "Authorization: ***", "next": "safe"}"#,
+            ),
+            (
+                r#"{"authorization": ["A", "user": "ada"}"#,
+                r#"{"authorization": ["***", "user": "ada"}"#,
+            ),
+            (
+                r#"{"authorization": ["A",}"#,
+                r#"{"authorization": ["***",}"#,
+            ),
+        ] {
+            assert_fixed_point(text, RuleSet::AUTH_HEADERS_STRICT, want);
+        }
+    }
+
+    #[test]
+    fn malformed_nested_object_containers_fail_closed() {
+        for (text, rules, want) in [
+            (
+                r#"{"x-api-key": [{"token": "SECRETALPHA" "SECRETBETA"}]}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": [{"token": "***" "***"}]}"#,
+            ),
+            (
+                r#"{"x-api-key": [{"token" "SECRETALPHA"}]}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": [{"***" "***"}]}"#,
+            ),
+            (
+                r#"{"x-api-key": [{SECRETALPHA}]}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": [{***}]}"#,
+            ),
+            (
+                r#"{"x-api-key": [{"token": "SECRETALPHA"} "SECRETBETA"]}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": [{"token": "***"} ***]}"#,
+            ),
+            (
+                r#"{"x-api-key": [{"token": "SECRETALPHA", "user": "ada"}]}"#,
+                RuleSet::API_KEY_HEADERS,
+                r#"{"x-api-key": [{"token": "***", "user": "***"}]}"#,
+            ),
+            (
+                r#"{"authorization": [{"token": "SECRETALPHA" "SECRETBETA"}]}"#,
+                RuleSet::AUTH_HEADERS_STRICT,
+                r#"{"authorization": [{"token": "***" "***"}]}"#,
+            ),
+        ] {
+            assert_fixed_point(text, rules, want);
+            assert!(!want.contains("SECRETALPHA"));
+            assert!(!want.contains("SECRETBETA"));
+        }
     }
 }

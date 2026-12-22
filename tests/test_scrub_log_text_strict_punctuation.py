@@ -1833,6 +1833,9 @@ class TestPunctuationLedStrictValues:
         cases = (
             (API_KEY, 'x-api-key: "KEY_ONE", "KEY_TWO"', "x-api-key: ***"),
             (API_KEY, 'x-api-key: k1, "KEY_TWO"', "x-api-key: ***"),
+            (API_KEY, r'x-api-key: "KEY_\"ONE", "KEY_TWO"', "x-api-key: ***"),
+            (API_KEY, r'x-api-key: "KEY_ONE\\", "KEY_TWO"', "x-api-key: ***"),
+            (API_KEY, r'x-api-key: k1, "KEY_\"TWO"', "x-api-key: ***"),
             # A same-quote JSON wrapper owns the whole quoted list, including
             # any marker-shaped elements, rather than reclassifying the inner
             # quotes as value-derived list frames.

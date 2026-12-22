@@ -11660,3 +11660,135 @@ def test_strict_subsumption_covers_bare_credentials_on_both_sides_of_frames(
             assert any(
                 s["start"] <= start and s["end"] >= end for s in folded_spans
             ), (folded_text, secret, folded_spans)
+
+
+def test_builtin_serialized_header_arrays_support_per_element_allowlists_and_reports() -> None:
+    text = '{"x-api-key": ["public-a", "secret-1", "also-ok"], "user": "ada"}'
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys",
+                "log:api_key_headers",
+                allow_prefixes=["public-"],
+                allow_exact=["also-ok"],
+            )
+        ]
+    )
+    expected = '{"x-api-key": ["public-a", "***", "also-ok"], "user": "ada"}'
+    masked = redactor.scrub(text)
+    assert masked == expected
+    assert "secret-1" not in masked
+    assert json.loads(masked) == {
+        "x-api-key": ["public-a", "***", "also-ok"],
+        "user": "ada",
+    }
+    start = text.index("secret-1")
+    reported = [
+        {"start": start, "end": start + len("secret-1"), "rule": "keys", "label": "keys"}
+    ]
+    assert redactor.find_spans(text) == reported
+    assert redactor.scrub_report(text) == {
+        "text": expected,
+        "counts": {"keys": 1},
+        "spans": reported,
+    }
+    assert redactor.contains(text) is True
+    assert redactor.matched_labels(text) == ["keys"]
+    assert redactor.scrub(masked) == masked
+    assert redactor.find_spans(masked) == []
+    assert redactor.contains(masked) is False
+
+    two_secret_text = '{"x-api-key": ["secret-1", "secret-2"], "user": "ada"}'
+    tight = tors.CompiledRedactor(
+        [tors.Rule.builtin("keys", "log:api_key_headers")], max_spans=1
+    )
+    with pytest.raises(ValueError, match="max_spans"):
+        tight.scrub(two_secret_text)
+    one_secret_text = '{"x-api-key": ["secret-1"], "user": "ada"}'
+    assert tight.scrub(one_secret_text) == '{"x-api-key": ["***"], "user": "ada"}'
+
+
+def test_builtin_serialized_header_arrays_support_custom_replacements() -> None:
+    text = '{"x-api-key": ["SECRETALPHA", "SECRETBETA"], "user": "ada"}'
+    for replace in (tors.Replace.literal("<redacted>"), tors.Replace.template("<{rule}>")):
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("keys", "log:api_key_headers", replace=replace)]
+        )
+        masked = redactor.scrub(text)
+        assert "SECRETALPHA" not in masked
+        assert "SECRETBETA" not in masked
+        assert json.loads(masked)["user"] == "ada"
+        value = "<redacted>" if replace["mode"] == "literal" else "<keys>"
+        assert json.loads(masked)["x-api-key"] == [value, value]
+        assert redactor.scrub(masked) == masked
+
+    token_redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys", "log:api_key_headers", replace=tors.Replace.token("tok")
+            )
+        ]
+    )
+    tokenized = token_redactor.scrub(text)
+    expected = [
+        f"tok~{digest(DEFAULT_SALT, 'SECRETALPHA')}",
+        f"tok~{digest(DEFAULT_SALT, 'SECRETBETA')}",
+    ]
+    assert expected[0] != expected[1]
+    assert json.loads(tokenized)["x-api-key"] == expected
+
+
+def test_serialized_header_arrays_agree_across_all_expanded_and_reversed_stages() -> None:
+    text = (
+        '{"authorization": ["Bearer SECRETALPHA", "Custom SECRETBETA"], '
+        '"x-api-key": ["SECRETGAMMA"], '
+        '"set-cookie": ["session=SECRETDELTA; Path=/"], "user": "ada"}'
+    )
+    expected = (
+        '{"authorization": ["Bearer ***", "***"], '
+        '"x-api-key": ["***"], '
+        '"set-cookie": ["***"], "user": "ada"}'
+    )
+    preset = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    expanded = tors.CompiledRedactor(
+        [tors.Rule.builtin(name, f"log:{name}") for name in tors.LOG_RULES_ALL]
+    )
+    reversed_stages = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("cookie", "log:cookie_headers", stage=3),
+            tors.Rule.builtin("keys", "log:api_key_headers", stage=2),
+            tors.Rule.builtin("strict", "log:auth_headers_strict", stage=1),
+            tors.Rule.builtin("auth", "log:auth_headers", stage=0),
+        ]
+    )
+    for redactor in (preset, expanded, reversed_stages):
+        masked = redactor.scrub(text)
+        assert masked == expected
+        for secret in ("SECRETALPHA", "SECRETBETA", "SECRETGAMMA", "SECRETDELTA"):
+            assert secret not in masked
+        assert json.loads(masked)["user"] == "ada"
+        assert redactor.scrub(masked) == masked
+        assert redactor.find_spans(masked) == []
+    assert [
+        (span["start"], span["end"]) for span in preset.find_spans(text)
+    ] == [(span["start"], span["end"]) for span in expanded.find_spans(text)]
+
+
+def test_folded_serialized_cookie_arrays_match_raw_scrub_and_spans() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    for text in (
+        '{"set-cookie": ["session=SECRETALPHA; Path=/"], "user": "ada"}',
+        '{"cookie": ["sid=1 x-api-\u200bkey: sk-SECRET123"], "user": "ada"}',
+        '{"cookie": ["a=1", {"cookie": ["msg: Cookie: sid=SECRETALPHA"]}]}',
+    ):
+        raw = redactor.scrub(text)
+        folded = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+        assert folded == raw, text
+        assert "SECRET" not in folded
+        assert redactor.scrub_folded(folded, mode="nfkc_default_ignorable") == raw
+        assert redactor.find_spans_folded(
+            text, mode="nfkc_default_ignorable"
+        ) == redactor.find_spans(text)
+        assert redactor.find_spans_folded(
+            text, mode="nfkc_default_ignorable", resolve_overlaps=False
+        ) == redactor.find_spans(text, resolve_overlaps=False)
