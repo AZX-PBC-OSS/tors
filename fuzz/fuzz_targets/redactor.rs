@@ -77,8 +77,11 @@
 //! `json.dumps`/`repr()` containers with backslash runs, plus the
 //! bracket-prefix x role x ampersand-count x empty-quote x seam x wrapper
 //! matrix (with the documented semicolon-ampersand residual characterized
-//! separately), for secret absence, frame and sibling survival, one-call fixed
-//! points, UTF-8 span boundaries, and `CompiledRedactor` agreement. The **folded monotonicity** fixed cells
+//! separately), and structured quoted/mixed strict header lists, comma-joined
+//! quoted cookies, and serialized multi-value header arrays across their lanes
+//! and JSON/repr serializer shapes, for secret absence, frame and sibling
+//! survival, one-call fixed points, UTF-8 span boundaries, and
+//! `CompiledRedactor` agreement. The **folded monotonicity** fixed cells
 //! cover the five multi-stage leak mechanisms (deleted-separator overrun,
 //! deletion-gap boundary erasure, fold-only earlier fire, non-separator fold
 //! overlap, and replacement-created anchors across stages and rounds), and the
@@ -3067,6 +3070,15 @@ fuzz_target!(|data: &[u8]| {
     }
     if let Ok(case) = anchor_handoff::BracketMatrixCase::arbitrary(&mut Unstructured::new(data)) {
         anchor_handoff::check_bracket_matrix_case(&case);
+    }
+    if let Ok(case) = anchor_handoff::QuotedListCase::arbitrary(&mut Unstructured::new(data)) {
+        anchor_handoff::check_quoted_list_case(&case);
+    }
+    if let Ok(case) = anchor_handoff::CookieQuotedCase::arbitrary(&mut Unstructured::new(data)) {
+        anchor_handoff::check_cookie_quoted_case(&case);
+    }
+    if let Ok(case) = anchor_handoff::SerializedArrayCase::arbitrary(&mut Unstructured::new(data)) {
+        anchor_handoff::check_serialized_array_case(&case);
     }
     if let Ok(case) = FoldMonotonicCase::arbitrary(&mut Unstructured::new(data)) {
         check_fold_monotonic_case(&case);

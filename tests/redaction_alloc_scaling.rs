@@ -122,6 +122,57 @@ fn ordinary_single_anchor_no_edit_paths_allocate_nothing() {
 }
 
 #[test]
+fn preserved_quoted_list_and_array_no_edit_paths_allocate_nothing() {
+    let cases: [(&str, RuleSet); 7] = [
+        (r#"x-api-key: "***", "***""#, RuleSet::API_KEY_HEADERS),
+        (r#"{"x-api-key": []}"#, RuleSet::API_KEY_HEADERS),
+        (r#"{"x-api-key": ["***", ""]}"#, RuleSet::API_KEY_HEADERS),
+        (
+            r#"{"cookie": ["analytics", "functional"]}"#,
+            RuleSet::COOKIE_HEADERS,
+        ),
+        (
+            r#"{"authorization": ["Bearer ***"]}"#,
+            RuleSet::AUTH_HEADERS,
+        ),
+        (
+            r#"{"authorization": ["Bearer ***"]}"#,
+            RuleSet::AUTH_HEADERS_EXTENDED,
+        ),
+        (
+            r#"{"authorization": ["Bearer ***"]}"#,
+            RuleSet::AUTH_HEADERS_STRICT,
+        ),
+    ];
+    for (text, rules) in cases {
+        let _ = measure_allocations(|| scrub_log_text(text, rules));
+        let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
+        assert_eq!(out.as_ref(), text, "no-edit path changed {text:?}");
+        assert!(matches!(out, Cow::Borrowed(_)), "{text:?} was copied");
+        assert_eq!(stats.calls, 0, "{text:?} allocated on a no-edit path");
+        assert_eq!(stats.bytes, 0, "{text:?} allocated bytes on a no-edit path");
+    }
+}
+
+#[test]
+fn single_element_array_edit_paths_allocate_a_constant_count() {
+    let mut counts = Vec::new();
+    for length in [32usize, 64, 128] {
+        let secret = "a1".repeat(length / 2);
+        let text = format!(r#"{{"x-api-key": ["{secret}"]}}"#);
+        let expected = r#"{"x-api-key": ["***"]}"#;
+        let _ = measure_allocations(|| scrub_log_text(&text, RuleSet::API_KEY_HEADERS));
+        let (out, stats) = measure_allocations(|| scrub_log_text(&text, RuleSet::API_KEY_HEADERS));
+        assert_eq!(out.as_ref(), expected);
+        counts.push(stats.calls);
+    }
+    assert!(
+        counts.iter().all(|&count| count == counts[0]),
+        "single-element array edit allocation count grew with payload length: {counts:?}"
+    );
+}
+
+#[test]
 fn ordinary_single_anchor_edit_paths_allocate_a_constant_count() {
     let mut counts = Vec::new();
     for length in [32usize, 64, 128] {
@@ -331,6 +382,57 @@ fn flood_shapes_keep_bounded_linear_allocation_growth() {
         |count| "Authorization: tok".to_owned() + &"; \"\"".repeat(count) + "Z",
         |_| "Authorization: ***".to_owned(),
         RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
+        "quoted header list flood",
+        |count| "x-api-key: ".to_owned() + &"\"a\", ".repeat(count) + "\"secret\"",
+        |_| "x-api-key: ***".to_owned(),
+        RuleSet::API_KEY_HEADERS,
+    );
+    assert_linear_allocation_growth(
+        "quoted cookie list flood",
+        |count| "Cookie: theme=\"dark\", ".to_owned() + &"a=v, ".repeat(count) + "session=secret",
+        |_| "Cookie: ***".to_owned(),
+        RuleSet::COOKIE_HEADERS,
+    );
+    assert_linear_allocation_growth(
+        "flat serialized header array flood",
+        |count| "{\"x-api-key\": [".to_owned() + &"\"a\", ".repeat(count) + "\"a\"]}",
+        |count| "{\"x-api-key\": [".to_owned() + &"\"***\", ".repeat(count) + "\"***\"]}",
+        RuleSet::API_KEY_HEADERS,
+    );
+    assert_linear_allocation_growth(
+        "nested serialized header array reentry flood",
+        |count| "{\"authorization\": [\"a\", \"authorization\": [\"a\", ".repeat(count),
+        |count| {
+            "{\"authorization\": [\"a\", \"authorization\": [\"a\", ".to_owned()
+                + &"{\"authorization\": [\"***\", \"***\"*** ***, ".repeat(count - 1)
+        },
+        RuleSet::AUTH_HEADERS,
+    );
+    assert_linear_allocation_growth(
+        "nested cookie watermark flood",
+        |count| {
+            "{\"cookie\": [\"a\", {\"cookie\": [\"a\", ".repeat(count)
+                + "\"\""
+                + &"]}".repeat(count)
+        },
+        |_| "{\"cookie\": [\"a\", {\"cookie\": ***".to_owned(),
+        RuleSet::COOKIE_HEADERS,
+    );
+    assert_linear_allocation_growth(
+        "deeply nested serialized header array flood",
+        |count| {
+            "{\"x-api-key\": ".to_owned() + &"[".repeat(count) + "\"k\"" + &"]".repeat(count) + "}"
+        },
+        |count| {
+            "{\"x-api-key\": ".to_owned()
+                + &"[".repeat(count)
+                + "\"***\""
+                + &"]".repeat(count)
+                + "}"
+        },
+        RuleSet::API_KEY_HEADERS,
     );
 }
 

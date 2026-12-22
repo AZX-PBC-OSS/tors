@@ -10032,6 +10032,87 @@ def test_serialized_header_arrays_mask_escaped_credential_content() -> None:
             assert decoded == expected_obj, (lane, serializer, text)
 
 
+@given(
+    prefix=st.text(
+        alphabet=list("aZ09'\\\"]/}{[(),;:=😀é"), min_size=0, max_size=6
+    ),
+    suffix=st.text(
+        alphabet=list("aZ09'\\\"]/}{[(),;:=😀é"), min_size=0, max_size=6
+    ),
+    serializer=st.sampled_from(
+        [
+            "compact",
+            "pretty",
+            "pretty_crlf",
+            "repr",
+            "depth1",
+            "repr_dumps",
+            "depth2",
+        ]
+    ),
+    lane=st.sampled_from(_JSON_HEADER_ARRAY_LANES),
+)
+@settings(max_examples=120, deadline=None)
+def test_serialized_array_credentials_stay_masked_across_escape_boundaries(
+    prefix: str, suffix: str, serializer: str, lane
+) -> None:
+    lane_name, headers, template = lane
+    secret = f"{prefix}SECRETMARK42{suffix}"
+    element = template.format(secret=secret)
+    masked = (
+        "***"
+        if lane_name == "cookie_headers"
+        else template.format(secret="***")
+    )
+    header = headers[0]
+    obj = {header: [element], "user": "ada"}
+    expected_obj = {header: [masked], "user": "ada"}
+
+    def serialize(value: object) -> str:
+        pretty = json.dumps(value, indent=2)
+        if serializer == "compact":
+            return json.dumps(value)
+        if serializer == "pretty":
+            return pretty
+        if serializer == "pretty_crlf":
+            return pretty.replace("\n", "\r\n")
+        if serializer == "repr":
+            return repr(value)
+        if serializer == "depth1":
+            return json.dumps(json.dumps(value))
+        if serializer == "repr_dumps":
+            return repr(json.dumps(value))
+        return repr({"payload": pretty})
+
+    text = serialize(obj)
+    expected = serialize(expected_obj)
+    if serializer == "repr":
+        original_repr = repr(element)
+        quote = original_repr[0]
+        expected = text.replace(original_repr, f"{quote}{masked}{quote}", 1)
+    redactor = CompiledRedactor([Rule.builtin(lane_name, f"log:{lane_name}")])
+
+    out = scrub_log_text(text, [lane_name])
+
+    assert out == expected, (lane_name, serializer, text)
+    assert "SECRETMARK42" not in out
+    assert reference_scrub_log_text(text, [lane_name]) == out
+    assert redactor.scrub(text) == out
+    assert redactor.find_spans(out) == []
+    assert scrub_log_text(out, [lane_name]) == out
+    if serializer in ("compact", "pretty", "pretty_crlf"):
+        decoded = json.loads(out)
+    elif serializer == "repr":
+        decoded = ast.literal_eval(out)
+    elif serializer == "depth1":
+        decoded = json.loads(json.loads(out))
+    elif serializer == "repr_dumps":
+        decoded = json.loads(ast.literal_eval(out))
+    else:
+        decoded = json.loads(ast.literal_eval(out)["payload"])
+    assert decoded == expected_obj
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

@@ -524,6 +524,63 @@ class TestScrubLogTextBracketIndexPeakBounded:
         )
 
 
+# --- scrub_log_text serialized-array peak memory -----------------------------------
+#
+# Both structured array walks keep their parser stack explicit and bounded by
+# the input bytes: a deep container stack grows linearly in depth (never as a
+# call-stack recursion), and a deeply nested reentry header chain tracks its
+# watermark slots in place while contracting its output.
+
+
+class TestScrubLogTextSerializedArrayPeakBounded:
+    def test_deep_container_stack_peak_is_tied_to_input(self) -> None:
+        depth = 200_000
+        input_bytes = len('{"x-api-key": ') + 2 * depth + len('"k"}')
+        ceiling_kib = (30 * input_bytes) // 1024 + 64 * 1024
+        setup = (
+            f"depth = {depth}\n"
+            "text = '{\"x-api-key\": ' + '[' * depth + '\"k\"' + ']' * depth + '}'\n"
+        )
+        kind, message, peak_kib, source, done = _run_child(
+            "output = tors.scrub_log_text(text, ['api_key_headers'])",
+            setup=setup,
+            timeout=60.0,
+        )
+        _assert_alive(kind, message, done)
+        assert kind == "OK", f"deep array stack must scrub cleanly, got {kind}: {message}"
+        peak_rss.skip_unmeasurable_peak(source)
+        assert peak_kib < ceiling_kib, (
+            f"peak {peak_kib / 1024:.0f} MiB exceeds the input-tied ceiling "
+            f"{ceiling_kib / 1024:.0f} MiB ({input_bytes / _MIB:.1f} MiB input): the "
+            "iterative container stack is not bounded by the input bytes"
+        )
+
+    def test_nested_reentry_flood_peak_is_tied_to_input(self) -> None:
+        depth = 50_000
+        unit = '{"cookie": ["a", {"cookie": ["a", '
+        input_bytes = len(unit) * depth + len('""') + len(']}') * depth
+        ceiling_kib = (30 * input_bytes) // 1024 + 64 * 1024
+        setup = (
+            f"depth = {depth}\n"
+            "text = '{\"cookie\": [\"a\", {\"cookie\": [\"a\", ' * depth "
+            "+ '\"\"' + ']}' * depth\n"
+        )
+        kind, message, peak_kib, source, done = _run_child(
+            "output = tors.scrub_log_text(text, ['cookie_headers']); "
+            "assert output == '{\"cookie\": [\"a\", {\"cookie\": ***'",
+            setup=setup,
+            timeout=60.0,
+        )
+        _assert_alive(kind, message, done)
+        assert kind == "OK", f"nested reentry flood must scrub cleanly, got {kind}: {message}"
+        peak_rss.skip_unmeasurable_peak(source)
+        assert peak_kib < ceiling_kib, (
+            f"peak {peak_kib / 1024:.0f} MiB exceeds the input-tied ceiling "
+            f"{ceiling_kib / 1024:.0f} MiB ({input_bytes / _MIB:.1f} MiB input): the "
+            "nested array watermark state is not bounded by the input bytes"
+        )
+
+
 # --- CompiledRedactor: pre-borrow max_input_chars guard -----------------------------
 #
 # A 16M-char lone-surrogate string occupies ~32 MiB as UCS-2 in CPython, while

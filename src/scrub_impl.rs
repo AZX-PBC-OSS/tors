@@ -15599,10 +15599,16 @@ fn evaluate_partial_anchor(
             }
             // An already-redacted `***` value emits no owner span (the owner
             // refuses to re-mask it), but the anchor still owns a fixed-point
-            // value: accept it with the same tail validation.
-            if scheme_cred_start < bytes.len()
+            // value: accept it with the same tail validation. The proof runs
+            // with anchor probing stopped so a following anchor is a boundary
+            // on the iterative chain instead of recursively evaluating its
+            // ownership.
+            let redacted_end = if scheme_cred_start < bytes.len()
                 && bytes[scheme_cred_start..].starts_with(b"***")
-                && let Some(final_end) = redacted_auth_value_final_end(
+            {
+                let previous_probe_stop = memo.anchor_probe_stop;
+                memo.anchor_probe_stop = true;
+                let end = redacted_auth_value_final_end(
                     text,
                     scheme_cred_start,
                     frame,
@@ -15610,8 +15616,13 @@ fn evaluate_partial_anchor(
                     anchors,
                     inner_query_field,
                     memo,
-                )
-            {
+                );
+                memo.anchor_probe_stop = previous_probe_stop;
+                end
+            } else {
+                None
+            };
+            if let Some(final_end) = redacted_end {
                 return match handoff_tail_transition(text, final_end, query_field, memo) {
                     TailDecision::Accept => PartialStep::Verdict {
                         delegable: true,
@@ -30503,6 +30514,34 @@ mod tests {
         handle
             .join()
             .expect("glued quoted auth headers overflowed the stack");
+    }
+
+    #[test]
+    fn redacted_strict_header_chains_do_not_overflow_small_stack() {
+        let raw = "Authorization: Bearer abc,".repeat(600) + "Authorization: Bearer \"abc\" tail";
+        let expected = "Authorization: Bearer ***,".repeat(600) + "Authorization: Bearer *** tail";
+        let cases = [
+            ("raw_strict_header_chain", raw, RuleSet::AUTH_HEADERS_STRICT),
+            (
+                "redacted_strict_header_chain",
+                expected.clone(),
+                RuleSet::AUTH_HEADERS_STRICT,
+            ),
+            ("redacted_all_header_chain", expected.clone(), RuleSet::ALL),
+        ];
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                for (label, text, rules) in cases {
+                    let out = scrub(&text, rules);
+                    assert_eq!(out, expected, "{label}");
+                    assert_eq!(scrub(&out, rules), out, "{label}: not a fixed point");
+                }
+            })
+            .expect("small-stack worker thread");
+        handle
+            .join()
+            .expect("redacted strict header chains overflowed the stack");
     }
 
     #[test]

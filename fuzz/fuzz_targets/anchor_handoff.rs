@@ -13,7 +13,10 @@
 //!   quotes, and literal Unicode escape spellings;
 //! * the bracket-prefix x role x ampersand-count x empty-quote x separator x
 //!   wrapper matrix over punctuation-led strict and API-key values, with the
-//!   documented semicolon-ampersand residual characterized separately.
+//!   documented semicolon-ampersand residual characterized separately;
+//! * quoted and mixed strict header lists, comma-joined quoted cookies, and
+//!   serialized multi-value header arrays across the owning lanes and their
+//!   JSON/repr serializer shapes.
 //!
 //! Every generated case checks the observable contract without consulting a
 //! reference model: planted credential markers are absent, non-credential
@@ -685,6 +688,410 @@ impl BracketMatrixCase {
     }
 }
 
+// --- structured quoted-header-list, comma-joined-cookie, and serialized-array cases ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum QuotedListHeader {
+    ApiKey,
+    AuthStrict,
+}
+
+impl QuotedListHeader {
+    fn header_name(self, seed: u8) -> &'static str {
+        match self {
+            Self::ApiKey => API_KEY_NAMES[usize::from(seed) % API_KEY_NAMES.len()],
+            Self::AuthStrict => AUTH_NAMES[usize::from(seed) % AUTH_NAMES.len()],
+        }
+    }
+
+    fn rules(self) -> RuleSet {
+        match self {
+            Self::ApiKey => RuleSet::API_KEY_HEADERS,
+            Self::AuthStrict => RuleSet::AUTH_HEADERS_STRICT,
+        }
+    }
+
+    fn builtin(self) -> &'static str {
+        match self {
+            Self::ApiKey => "log:api_key_headers",
+            Self::AuthStrict => "log:auth_headers_strict",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum QuotedListShape {
+    QuotedPair,
+    MixedBareQuoted,
+    MixedQuotedBare,
+    LeadingSpaceQuoted,
+    SingleQuotedPair,
+    EscapedQuoted,
+    GluedAfterQuote,
+    CompactQuotedPair,
+    TrailingLogfmt,
+    AstralQuoted,
+}
+
+impl QuotedListShape {
+    fn list_text(self) -> String {
+        match self {
+            Self::QuotedPair => format!("\"{CREDENTIAL_MARKER}\", \"other\""),
+            Self::MixedBareQuoted => format!("k1, \"{CREDENTIAL_MARKER}\""),
+            Self::MixedQuotedBare => format!("\"a\", {CREDENTIAL_MARKER}"),
+            Self::LeadingSpaceQuoted => format!("k1, \" {CREDENTIAL_MARKER}\""),
+            Self::SingleQuotedPair => format!("'a', '{CREDENTIAL_MARKER}'"),
+            Self::EscapedQuoted => format!("\"a\\\"{CREDENTIAL_MARKER}\\\"\", \"b\""),
+            Self::GluedAfterQuote => format!("\"a\"{CREDENTIAL_MARKER}"),
+            Self::CompactQuotedPair => format!("\"a\",\"{CREDENTIAL_MARKER}\""),
+            Self::TrailingLogfmt => {
+                format!("k1, \"a\", \"{CREDENTIAL_MARKER}\", status=500")
+            }
+            Self::AstralQuoted => format!("\"😀\", \"{CREDENTIAL_MARKER}\""),
+        }
+    }
+}
+
+/// One structured quoted or mixed comma-separated strict header list case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub struct QuotedListCase {
+    pub header: QuotedListHeader,
+    pub shape: QuotedListShape,
+    pub wrapper: WrapperShape,
+    pub seed: u8,
+}
+
+struct BuiltQuotedListCase {
+    text: String,
+    rules: RuleSet,
+    builtin: &'static str,
+    wrapper: WrapperShape,
+    sibling_selector: u8,
+}
+
+impl QuotedListCase {
+    fn build(self) -> BuiltQuotedListCase {
+        let header = self.header.header_name(self.seed);
+        let payload = format!("{header}: {}", self.shape.list_text());
+        BuiltQuotedListCase {
+            text: encode_wrapper(&payload, self.wrapper, self.seed),
+            rules: self.header.rules(),
+            builtin: self.header.builtin(),
+            wrapper: self.wrapper,
+            sibling_selector: self.seed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum CookieQuotedHeader {
+    Cookie,
+    SetCookie,
+}
+
+impl CookieQuotedHeader {
+    fn header_name(self) -> &'static str {
+        match self {
+            Self::Cookie => COOKIE_NAMES[0],
+            Self::SetCookie => COOKIE_NAMES[1],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum CookieQuotedShape {
+    QuotedPair,
+    MultipleQuoted,
+    OpaqueQuoted,
+    EmptyQuoted,
+    InnerQuoteComma,
+    EscapedBackslash,
+    UnterminatedQuoted,
+}
+
+impl CookieQuotedShape {
+    fn cookie_text(self) -> String {
+        match self {
+            Self::QuotedPair => format!("theme=\"dark\", session={CREDENTIAL_MARKER}"),
+            Self::MultipleQuoted => {
+                format!("a=\"1\", b=\"{CREDENTIAL_MARKER}\", c=other")
+            }
+            Self::OpaqueQuoted => {
+                format!("prefs=\"v1\", \"opaque_cookie\", session={CREDENTIAL_MARKER}")
+            }
+            Self::EmptyQuoted => format!("a=\"\", b={CREDENTIAL_MARKER}"),
+            Self::InnerQuoteComma => format!("a=\"foo', bar\", b={CREDENTIAL_MARKER}"),
+            Self::EscapedBackslash => {
+                format!("theme=\"a\\\\\", session={CREDENTIAL_MARKER}")
+            }
+            Self::UnterminatedQuoted => format!("theme=\"unclosed, session={CREDENTIAL_MARKER}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum CookieTail {
+    None,
+    PathAttribute,
+    StatusField,
+    NewlineHost,
+}
+
+impl CookieTail {
+    fn text(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::PathAttribute => "; Path=/",
+            Self::StatusField => " status=200",
+            Self::NewlineHost => "\r\nHost: example.com",
+        }
+    }
+}
+
+/// One structured comma-joined quoted cookie case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub struct CookieQuotedCase {
+    pub header: CookieQuotedHeader,
+    pub shape: CookieQuotedShape,
+    pub tail: CookieTail,
+    pub wrapper: WrapperShape,
+    pub seed: u8,
+}
+
+struct BuiltCookieQuotedCase {
+    text: String,
+    wrapper: WrapperShape,
+    sibling_selector: u8,
+}
+
+impl CookieQuotedCase {
+    fn build(self) -> BuiltCookieQuotedCase {
+        let payload = format!(
+            "{}: {}{}",
+            self.header.header_name(),
+            self.shape.cookie_text(),
+            self.tail.text()
+        );
+        BuiltCookieQuotedCase {
+            text: encode_wrapper(&payload, self.wrapper, self.seed),
+            wrapper: self.wrapper,
+            sibling_selector: self.seed,
+        }
+    }
+}
+
+const ARRAY_SIBLING_KEY: &str = "user";
+const ARRAY_SIBLING_VALUE: &str = "ada";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum SerializedArrayLane {
+    Cookie,
+    ApiKey,
+    AuthHeaders,
+    AuthHeadersExtended,
+    AuthHeadersStrict,
+}
+
+impl SerializedArrayLane {
+    fn header_name(self, seed: u8) -> &'static str {
+        match self {
+            Self::Cookie => COOKIE_NAMES[usize::from(seed) % COOKIE_NAMES.len()],
+            Self::ApiKey => API_KEY_NAMES[usize::from(seed) % API_KEY_NAMES.len()],
+            Self::AuthHeaders | Self::AuthHeadersExtended | Self::AuthHeadersStrict => {
+                AUTH_NAMES[usize::from(seed) % AUTH_NAMES.len()]
+            }
+        }
+    }
+
+    fn lane_name(self) -> &'static str {
+        match self {
+            Self::Cookie => "cookie_headers",
+            Self::ApiKey => "api_key_headers",
+            Self::AuthHeaders => "auth_headers",
+            Self::AuthHeadersExtended => "auth_headers_extended",
+            Self::AuthHeadersStrict => "auth_headers_strict",
+        }
+    }
+
+    fn rules(self) -> RuleSet {
+        match self {
+            Self::Cookie => RuleSet::COOKIE_HEADERS,
+            Self::ApiKey => RuleSet::API_KEY_HEADERS,
+            Self::AuthHeaders => RuleSet::AUTH_HEADERS,
+            Self::AuthHeadersExtended => RuleSet::AUTH_HEADERS_EXTENDED,
+            Self::AuthHeadersStrict => RuleSet::AUTH_HEADERS_STRICT,
+        }
+    }
+
+    fn builtin(self) -> String {
+        format!("log:{}", self.lane_name())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum SerializedArrayShape {
+    CompactJson,
+    PrettyJsonLf,
+    PrettyJsonCrlf,
+    Depth1JsonString,
+    ReprJsonString,
+    Depth2ReprJson,
+    MalformedMissingClosers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum SerializedArrayContent {
+    CredentialPair,
+    PreservedAndCredential,
+    ProseAndCredential,
+    PrimitivesAndCredential,
+    NestedProseHeader,
+}
+
+/// One structured serialized multi-value header array case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub struct SerializedArrayCase {
+    pub lane: SerializedArrayLane,
+    pub shape: SerializedArrayShape,
+    pub content: SerializedArrayContent,
+    pub seed: u8,
+}
+
+struct BuiltSerializedArrayCase {
+    text: String,
+    rules: RuleSet,
+    builtin: String,
+    shape: SerializedArrayShape,
+    header: &'static str,
+    lane: SerializedArrayLane,
+    content: SerializedArrayContent,
+}
+
+fn serialized_array_elements(
+    lane: SerializedArrayLane,
+    content: SerializedArrayContent,
+) -> Vec<String> {
+    match lane {
+        SerializedArrayLane::Cookie => match content {
+            SerializedArrayContent::CredentialPair => vec![
+                json_string(&format!("session={CREDENTIAL_MARKER}; Path=/")),
+                json_string("a=1"),
+            ],
+            SerializedArrayContent::PreservedAndCredential => vec![
+                json_string("***"),
+                json_string(&format!("session={CREDENTIAL_MARKER}")),
+            ],
+            SerializedArrayContent::ProseAndCredential => vec![
+                json_string("analytics"),
+                json_string(&format!("session={CREDENTIAL_MARKER}")),
+            ],
+            SerializedArrayContent::PrimitivesAndCredential => vec![
+                "123".to_owned(),
+                "null".to_owned(),
+                "true".to_owned(),
+                "false".to_owned(),
+                json_string(&format!("session={CREDENTIAL_MARKER}")),
+            ],
+            SerializedArrayContent::NestedProseHeader => {
+                vec![json_string(&format!(
+                    "msg: Cookie: sid={CREDENTIAL_MARKER}"
+                ))]
+            }
+        },
+        SerializedArrayLane::ApiKey => match content {
+            SerializedArrayContent::CredentialPair => {
+                vec![json_string(CREDENTIAL_MARKER), json_string("other")]
+            }
+            SerializedArrayContent::PreservedAndCredential => {
+                vec![json_string("***"), json_string(CREDENTIAL_MARKER)]
+            }
+            SerializedArrayContent::ProseAndCredential => {
+                vec![json_string("analytics"), json_string(CREDENTIAL_MARKER)]
+            }
+            SerializedArrayContent::PrimitivesAndCredential => vec![
+                "123".to_owned(),
+                "null".to_owned(),
+                "true".to_owned(),
+                "false".to_owned(),
+                json_string(CREDENTIAL_MARKER),
+            ],
+            SerializedArrayContent::NestedProseHeader => {
+                vec![json_string(&format!("x-api-key: {CREDENTIAL_MARKER}"))]
+            }
+        },
+        SerializedArrayLane::AuthHeaders
+        | SerializedArrayLane::AuthHeadersExtended
+        | SerializedArrayLane::AuthHeadersStrict => match content {
+            SerializedArrayContent::CredentialPair => vec![
+                json_string(&format!("Bearer {CREDENTIAL_MARKER}")),
+                json_string("Bearer other"),
+            ],
+            SerializedArrayContent::PreservedAndCredential => vec![
+                json_string("Bearer ***"),
+                json_string(&format!("Bearer {CREDENTIAL_MARKER}")),
+            ],
+            SerializedArrayContent::ProseAndCredential => vec![
+                json_string("prose"),
+                json_string(&format!("Bearer {CREDENTIAL_MARKER}")),
+            ],
+            SerializedArrayContent::PrimitivesAndCredential => vec![
+                "123".to_owned(),
+                "null".to_owned(),
+                "true".to_owned(),
+                "false".to_owned(),
+                json_string(&format!("Bearer {CREDENTIAL_MARKER}")),
+            ],
+            SerializedArrayContent::NestedProseHeader => vec![json_string(&format!(
+                "msg: Authorization: Bearer {CREDENTIAL_MARKER}"
+            ))],
+        },
+    }
+}
+
+impl SerializedArrayCase {
+    fn build(self) -> BuiltSerializedArrayCase {
+        let header = self.lane.header_name(self.seed);
+        let elements = serialized_array_elements(self.lane, self.content);
+        let compact = format!(
+            "{{\"{header}\": [{}], \"{ARRAY_SIBLING_KEY}\": \"{ARRAY_SIBLING_VALUE}\"}}",
+            elements.join(", ")
+        );
+        let text = match self.shape {
+            SerializedArrayShape::CompactJson => compact,
+            SerializedArrayShape::PrettyJsonLf => {
+                let value: Value = serde_json::from_str(&compact)
+                    .expect("the generated serialized array body is valid JSON");
+                serde_json::to_string_pretty(&value)
+                    .expect("the generated serialized array body pretty-prints")
+            }
+            SerializedArrayShape::PrettyJsonCrlf => {
+                let value: Value = serde_json::from_str(&compact)
+                    .expect("the generated serialized array body is valid JSON");
+                serde_json::to_string_pretty(&value)
+                    .expect("the generated serialized array body pretty-prints")
+                    .replace('\n', "\r\n")
+            }
+            SerializedArrayShape::Depth1JsonString => json_string(&compact),
+            SerializedArrayShape::ReprJsonString => python_repr_string(&compact),
+            SerializedArrayShape::Depth2ReprJson => {
+                format!("{{'payload': {}}}", python_repr_string(&compact))
+            }
+            SerializedArrayShape::MalformedMissingClosers => {
+                format!("{{\"{header}\": [{}", elements.join(", "))
+            }
+        };
+        BuiltSerializedArrayCase {
+            text,
+            rules: self.lane.rules(),
+            builtin: self.lane.builtin(),
+            shape: self.shape,
+            header,
+            lane: self.lane,
+            content: self.content,
+        }
+    }
+}
+
 fn serializer_header_text(family: SerializerFamily, shape: WrapperShape, inner: &str) -> String {
     encode_wrapper(&family.header(inner, ""), shape, 0)
 }
@@ -1092,6 +1499,163 @@ pub fn check_serializer_case(case: &SerializerCase) {
     let lane_spec = format!("log:{}", built.lane);
     let lane_redactor = compile_builtins(&[lane_spec.as_str()]);
     check_compiled(&lane_redactor, &built.text, &lane_out, &label);
+}
+
+fn decode_python_repr_literal(text: &str) -> Result<String, String> {
+    let inner = text
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .ok_or_else(|| format!("the Python repr string frame did not survive: {text:?}"))?;
+    decode_python_repr_string(inner)
+}
+
+fn check_serialized_array_json(body: &str, header: &str) -> Result<(), String> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|error| format!("invalid serialized array JSON {body:?}: {error}"))?;
+    let sibling_ok = value
+        .get(ARRAY_SIBLING_KEY)
+        .and_then(Value::as_str)
+        .is_some_and(|sibling| sibling == ARRAY_SIBLING_VALUE);
+    let array_ok = value.get(header).is_some_and(Value::is_array);
+    if sibling_ok && array_ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "the serialized array frame or sibling did not survive: {body:?}"
+        ))
+    }
+}
+
+fn check_serialized_array_frame(
+    output: &str,
+    shape: SerializedArrayShape,
+    header: &str,
+) -> Result<(), String> {
+    match shape {
+        SerializedArrayShape::CompactJson
+        | SerializedArrayShape::PrettyJsonLf
+        | SerializedArrayShape::PrettyJsonCrlf => check_serialized_array_json(output, header),
+        SerializedArrayShape::Depth1JsonString => {
+            let body: String = serde_json::from_str(output)
+                .map_err(|error| format!("invalid JSON string frame {output:?}: {error}"))?;
+            check_serialized_array_json(&body, header)
+        }
+        SerializedArrayShape::ReprJsonString => {
+            let body = decode_python_repr_literal(output)?;
+            check_serialized_array_json(&body, header)
+        }
+        SerializedArrayShape::Depth2ReprJson => {
+            let payload = output
+                .strip_prefix("{'payload': ")
+                .and_then(|rest| rest.strip_suffix('}'))
+                .ok_or_else(|| format!("the repr payload frame did not survive: {output:?}"))?;
+            let body = decode_python_repr_literal(payload)?;
+            check_serialized_array_json(&body, header)
+        }
+        SerializedArrayShape::MalformedMissingClosers => Ok(()),
+    }
+}
+
+fn assert_marker_absent(out: &str, label: &str, text: &str) {
+    assert!(
+        !out.contains(CREDENTIAL_MARKER),
+        "the planted credential marker survived: {label} text={text:?} out={out:?}"
+    );
+}
+
+fn assert_second_pass_spans_empty(redactor: &CompiledRedactor, out: &str, label: &str) {
+    let spans = redactor.find_spans(out, true).unwrap_or_else(|error| {
+        panic!("second-pass find_spans failed: {label} {error:?} out={out:?}")
+    });
+    check_spans_codepoint_aligned(out, &spans, label);
+    assert!(
+        spans.is_empty(),
+        "the scrubbed output still reports resolved second-pass spans: {label} out={out:?} spans={spans:?}"
+    );
+}
+
+/// Check one generated quoted or mixed header-list case.
+pub fn check_quoted_list_case(case: &QuotedListCase) {
+    let built = case.build();
+    let label = format!("{case:?}");
+    let lane_redactor = compile_builtins(&[built.builtin]);
+    let checks: [(RuleSet, &CompiledRedactor); 2] = [
+        (built.rules, &lane_redactor),
+        (RuleSet::ALL, compiled_log_all()),
+    ];
+    for (rules, redactor) in checks {
+        let out = scrub_log(&built.text, rules);
+        assert_marker_absent(&out, &label, &built.text);
+        let decoded =
+            decode_wrapper(&out, built.wrapper, built.sibling_selector).unwrap_or_else(|error| {
+                panic!("the outer container frame did not survive: {label} {error}")
+            });
+        assert!(
+            decoded.sibling_ok,
+            "the sibling field did not survive: {label} text={:?} out={out:?}",
+            built.text
+        );
+        assert_fixed_point(&built.text, rules, &out, &label);
+        check_compiled(redactor, &built.text, &out, &label);
+        assert_second_pass_spans_empty(redactor, &out, &label);
+    }
+}
+
+/// Check one generated comma-joined quoted cookie case.
+pub fn check_cookie_quoted_case(case: &CookieQuotedCase) {
+    let built = case.build();
+    let label = format!("{case:?}");
+    let lane_redactor = compile_builtins(&["log:cookie_headers"]);
+    let checks: [(RuleSet, &CompiledRedactor); 2] = [
+        (RuleSet::COOKIE_HEADERS, &lane_redactor),
+        (RuleSet::ALL, compiled_log_all()),
+    ];
+    for (rules, redactor) in checks {
+        let out = scrub_log(&built.text, rules);
+        assert_marker_absent(&out, &label, &built.text);
+        let decoded =
+            decode_wrapper(&out, built.wrapper, built.sibling_selector).unwrap_or_else(|error| {
+                panic!("the outer container frame did not survive: {label} {error}")
+            });
+        assert!(
+            decoded.sibling_ok,
+            "the sibling field did not survive: {label} text={:?} out={out:?}",
+            built.text
+        );
+        assert_fixed_point(&built.text, rules, &out, &label);
+        check_compiled(redactor, &built.text, &out, &label);
+        assert_second_pass_spans_empty(redactor, &out, &label);
+    }
+}
+
+/// Check one generated serialized multi-value header array case.
+pub fn check_serialized_array_case(case: &SerializedArrayCase) {
+    let built = case.build();
+    let label = format!("{case:?}");
+    let lane_redactor = compile_builtins(&[built.builtin.as_str()]);
+    let checks: [(RuleSet, &CompiledRedactor); 2] = [
+        (built.rules, &lane_redactor),
+        (RuleSet::ALL, compiled_log_all()),
+    ];
+    // The exact nested scalar Basic header prose shape keeps its documented
+    // pre-existing deferral: the output is still a one-call fixed point, but
+    // it is excluded from the blanket empty-second-pass assertion.
+    let nested_basic_prose_deferral = built.lane == SerializedArrayLane::AuthHeaders
+        && built.content == SerializedArrayContent::NestedProseHeader;
+    for (rules, redactor) in checks {
+        let out = scrub_log(&built.text, rules);
+        assert_marker_absent(&out, &label, &built.text);
+        if built.shape != SerializedArrayShape::MalformedMissingClosers {
+            check_serialized_array_frame(&out, built.shape, built.header).unwrap_or_else(|error| {
+                panic!("the serialized array frame or sibling did not survive: {label} {error}")
+            });
+        }
+        assert_fixed_point(&built.text, rules, &out, &label);
+        check_compiled(redactor, &built.text, &out, &label);
+        if !(nested_basic_prose_deferral && rules == built.rules) {
+            assert_second_pass_spans_empty(redactor, &out, &label);
+        }
+    }
 }
 
 fn assert_exact(rules: RuleSet, text: &str, expected: &str, label: &str) {
