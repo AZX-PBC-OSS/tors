@@ -2006,6 +2006,50 @@ class TestActiveOwnerAnchorHandoffs:
             outer = ast.literal_eval(got)
             assert json.loads(outer["payload"])["next"] == "safe"
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: &api_key=secret1 secret2",
+                "Authorization: ***",
+            ),
+            (
+                "x-api-key: k1&api_key=secret1 secret2",
+                "x-api-key: ***",
+            ),
+            (
+                "Authorization: Bearer tok&api_key=secret1 secret2",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "x-api-key: k1&authorization=secret1 secret2",
+                "x-api-key: ***",
+            ),
+            (
+                "x-api-key: k1&api_key=secret1 status=200",
+                "x-api-key: ***&api_key=*** status=200",
+            ),
+            (
+                "x-api-key: k1, api_key=secret1 secret2",
+                "x-api-key: ***, api_key=***",
+            ),
+        ],
+        ids=[
+            "authorization-nested-api-key",
+            "api-key-nested-api-key-rejects",
+            "bearer-nested-api-key",
+            "api-key-nested-authorization",
+            "api-key-query-sibling-status",
+            "api-key-flattened-comma",
+        ],
+    )
+    def test_uri_query_header_handoffs_match_the_cache_free_oracle(
+        self, text: str, expected: str
+    ) -> None:
+        self._assert_fixed_point(text, list(LOG_RULES_ALL), expected)
+        assert "secret1" not in scrub_log_text(text, LOG_RULES_ALL)
+        assert "secret2" not in scrub_log_text(text, LOG_RULES_ALL)
+
 
 class TestCloserAndQuoteLedStrictFrames:
     """Independent literal and secret-absence vectors for closer-led and

@@ -1750,7 +1750,12 @@ impl RuleSet {
             lanes.push(mask_presigned_url_sigs_edits(text));
         }
         if query != QueryNames::None || libpq_conninfo_creds {
-            lanes.push(mask_conninfo_creds_edits(text, query, libpq_conninfo_creds));
+            lanes.push(mask_conninfo_creds_edits(
+                text,
+                query,
+                libpq_conninfo_creds,
+                anchors,
+            ));
         }
         if secret_rules != crate::secret_impl::SecretRules::EMPTY {
             if let Some(allow_fn) = allow {
@@ -3401,7 +3406,7 @@ fn legacy_empty_known_scheme_header_at(text: &str, pos: usize, memo: &mut Anchor
         text,
         frame.val_start,
         true,
-        StrictScanContext::plain(false, PreservedAnchors::default()),
+        StrictScanContext::plain(BareFrameKind::Colon, PreservedAnchors::default()),
         memo,
         None,
     )
@@ -3540,7 +3545,7 @@ fn legacy_quoted_content_is_empty_header_chain(
                     text,
                     value,
                     true,
-                    StrictScanContext::plain(false, PreservedAnchors::default()),
+                    StrictScanContext::plain(BareFrameKind::Colon, PreservedAnchors::default()),
                     memo,
                     None,
                 )
@@ -3627,7 +3632,7 @@ fn legacy_fail_closed_end(
         StrictCommaMode::LegacyCommaOwsList,
         None,
         None,
-        StrictScanContext::plain(query_field, anchors),
+        StrictScanContext::plain(BareFrameKind::from_query_field(query_field), anchors),
         memo,
     )
 }
@@ -3702,7 +3707,15 @@ fn legacy_bare_token_ends_cleanly(
     if stop_at_amp {
         end = memchr(b'&', &bytes[run_start..end]).map_or(end, |rel| run_start + rel);
     }
-    clamped || end < run_end || is_auth_value_tail_boundary(text, end, query_field, anchors, memo)
+    clamped
+        || end < run_end
+        || is_auth_value_tail_boundary(
+            text,
+            end,
+            BareFrameKind::from_query_field(query_field),
+            anchors,
+            memo,
+        )
 }
 
 /// The credential value span after a legacy header scheme (or nested scheme) at
@@ -3781,7 +3794,10 @@ fn legacy_auth_value_span(
                         text,
                         value,
                         true,
-                        StrictScanContext::plain(query_field, anchors),
+                        StrictScanContext::plain(
+                            BareFrameKind::from_query_field(query_field),
+                            anchors,
+                        ),
                         memo,
                         None,
                     )
@@ -3828,7 +3844,10 @@ fn legacy_auth_value_span(
                         text,
                         next,
                         true,
-                        StrictScanContext::plain(query_field, anchors),
+                        StrictScanContext::plain(
+                            BareFrameKind::from_query_field(query_field),
+                            anchors,
+                        ),
                         memo,
                         None,
                     )
@@ -3854,7 +3873,7 @@ fn legacy_auth_value_span(
                 text,
                 current,
                 true,
-                StrictScanContext::plain(query_field, anchors),
+                StrictScanContext::plain(BareFrameKind::from_query_field(query_field), anchors),
                 memo,
                 None,
             )
@@ -3865,7 +3884,13 @@ fn legacy_auth_value_span(
             let end = legacy_quoted_fail_closed_end(text, content, query_field, anchors, memo);
             return legacy_accept_span(text, start, end, memo);
         }
-        if is_auth_value_tail_boundary(text, end, query_field, anchors, memo) {
+        if is_auth_value_tail_boundary(
+            text,
+            end,
+            BareFrameKind::from_query_field(query_field),
+            anchors,
+            memo,
+        ) {
             return legacy_accept_span(text, start, end, memo);
         }
         let end = legacy_quoted_fail_closed_end(text, end, query_field, anchors, memo);
@@ -3969,7 +3994,7 @@ fn bare_scheme_value(
     if end < raw_end {
         return checked_auth_span(text, (start, end));
     }
-    if is_auth_value_tail_boundary(text, end, false, anchors, memo) {
+    if is_auth_value_tail_boundary(text, end, BareFrameKind::Colon, anchors, memo) {
         return checked_auth_span(text, (start, end));
     }
     let end = legacy_quoted_fail_closed_end(text, end, false, anchors, memo);
@@ -4616,6 +4641,53 @@ pub const AUTH_HEADER_SCHEMES: &[&str] = &[
 /// tell (see [`is_opaque_auth_credential`]) is token-shaped.
 const OPAQUE_AUTH_MIN_BYTES: usize = 16;
 
+/// How a delimiter-driven header frame's bare value is bounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BareFrameKind {
+    /// `:` delimiter (`Authorization: ...`, `x-api-key: ...`).
+    Colon,
+    /// `=` delimiter not immediately preceded by `?`/`&`, or a quoted key
+    /// (`api_key=k1`, `x_api_key=k1, k2 status=200`).
+    FlattenedEq,
+    /// Unquoted name immediately preceded by `?` or `&` with an `=` delimiter
+    /// (`?api_key=...`, `&x-api-key=...`, `?authorization=...`).
+    UriQuery,
+}
+
+impl BareFrameKind {
+    fn stops_at_query_amp(self) -> bool {
+        matches!(self, Self::FlattenedEq | Self::UriQuery)
+    }
+
+    fn stops_at_whitespace(self) -> bool {
+        matches!(self, Self::UriQuery)
+    }
+
+    fn from_query_field(query_field: bool) -> Self {
+        if query_field {
+            Self::FlattenedEq
+        } else {
+            Self::Colon
+        }
+    }
+}
+
+/// The byte-boundary kind of the frame one delimiter opens.
+fn bare_frame_kind_at(
+    bytes: &[u8],
+    name_start: usize,
+    delimiter: usize,
+    key_had_closing_quote: bool,
+) -> BareFrameKind {
+    if bytes.get(delimiter) != Some(&b'=') {
+        return BareFrameKind::Colon;
+    }
+    if !key_had_closing_quote && name_start > 0 && matches!(bytes[name_start - 1], b'?' | b'&') {
+        return BareFrameKind::UriQuery;
+    }
+    BareFrameKind::FlattenedEq
+}
+
 /// The value frame a header's value sits in: opened by a plain quote, an
 /// escaped quote, the quote that wraps the whole header before its name, or
 /// nothing at all.
@@ -4631,9 +4703,12 @@ enum AuthValueFrame {
     DoubleEscapedQuoted(u8),
     /// Whole header wrapped in `'` or `"` (`curl -H 'Authorization: ...'`).
     WrapperQuoted(u8),
-    /// Bare header value, bounded by its line or record (`query_field` is true
-    /// behind `=`, where an unquoted `&` starts the next flattened field).
-    Bare { query_field: bool },
+    /// Bare header value, bounded by its delimiter kind and whether the header
+    /// name itself was quoted.
+    Bare {
+        kind: BareFrameKind,
+        key_quoted: bool,
+    },
 }
 
 /// The quote a value frame is opened by, or `None` for [`AuthValueFrame::Bare`]
@@ -6906,7 +6981,7 @@ struct HeaderValueSite {
     frame_start: usize,
     frame: AuthValueFrame,
     key_had_closing_quote: bool,
-    query_field: bool,
+    bare_kind: BareFrameKind,
     wrapper: WrapperProvenance,
 }
 
@@ -6920,7 +6995,7 @@ impl HeaderValueSite {
 /// frame-run scanner.
 #[derive(Clone, Copy)]
 struct StrictScanContext {
-    query_field: bool,
+    bare_kind: BareFrameKind,
     anchors: PreservedAnchors,
     frame_start: usize,
     role: StrictValueRole,
@@ -6929,13 +7004,13 @@ struct StrictScanContext {
 
 impl StrictScanContext {
     fn new(
-        query_field: bool,
+        bare_kind: BareFrameKind,
         anchors: PreservedAnchors,
         frame_start: usize,
         role: StrictValueRole,
     ) -> Self {
         Self {
-            query_field,
+            bare_kind,
             anchors,
             frame_start,
             role,
@@ -6943,13 +7018,12 @@ impl StrictScanContext {
         }
     }
 
-    fn plain(query_field: bool, anchors: PreservedAnchors) -> Self {
-        Self::new(
-            query_field,
-            anchors,
-            0,
-            StrictValueRole::AfterResolvedPrefix,
-        )
+    fn plain(bare_kind: BareFrameKind, anchors: PreservedAnchors) -> Self {
+        Self::new(bare_kind, anchors, 0, StrictValueRole::AfterResolvedPrefix)
+    }
+
+    fn query_field(&self) -> bool {
+        self.bare_kind.stops_at_query_amp()
     }
 
     /// The wrapper quote that bounds scans of this value, whether it came from
@@ -7398,9 +7472,10 @@ fn auth_extended_value(
     let HeaderValueSite {
         value_start,
         frame,
-        query_field,
+        bare_kind,
         ..
     } = site;
+    let query_field = bare_kind.stops_at_query_amp();
     // The closed-table scheme plus horizontal whitespace is the cheapest
     // accept signal, so it is tested before any frame scan happens.
     if let Some(scheme_end) = leading_known_scheme_end(text, value_start) {
@@ -7520,9 +7595,10 @@ fn known_scheme_credential(
     let HeaderValueSite {
         frame_start,
         frame,
-        query_field: delimiter_query_field,
+        bare_kind,
         ..
     } = site;
+    let delimiter_query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
     let anchors = match bare_mode {
         KnownSchemeBareMode::SingleToken(anchors) | KnownSchemeBareMode::Strict(anchors) => anchors,
@@ -7535,7 +7611,8 @@ fn known_scheme_credential(
         return None;
     }
     match frame {
-        AuthValueFrame::Bare { query_field } => {
+        AuthValueFrame::Bare { kind, .. } => {
+            let query_field = kind.stops_at_query_amp();
             if let KnownSchemeBareMode::Strict(anchors) = bare_mode
                 && let Some(candidate) = classify_anchor_at(text, start)
             {
@@ -7581,7 +7658,7 @@ fn known_scheme_credential(
                             text,
                             start,
                             frame_start,
-                            query_field,
+                            kind,
                             anchors,
                             memo,
                         )
@@ -7590,7 +7667,7 @@ fn known_scheme_credential(
                         text,
                         start,
                         frame_start,
-                        query_field,
+                        kind,
                         anchors,
                         memo,
                         site.clamp_wrapper(),
@@ -7654,7 +7731,7 @@ fn known_scheme_credential(
                                 text,
                                 start,
                                 frame_start,
-                                delimiter_query_field,
+                                bare_kind,
                                 anchors,
                                 memo,
                                 site.clamp_wrapper(),
@@ -7693,7 +7770,7 @@ fn known_scheme_credential(
                         text,
                         start,
                         frame_start,
-                        delimiter_query_field,
+                        bare_kind,
                         anchors,
                         memo,
                         site.clamp_wrapper(),
@@ -7742,16 +7819,17 @@ fn single_token_known_scheme_bare_value(
     text: &str,
     start: usize,
     frame_start: usize,
-    query_field: bool,
+    bare_kind: BareFrameKind,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> Option<(usize, usize)> {
+    let query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
     if let Some(resolved) = known_scheme_quoted_frame_credential(
         text,
         start,
         start,
-        StrictScanContext::new(query_field, anchors, frame_start, StrictValueRole::Initial),
+        StrictScanContext::new(bare_kind, anchors, frame_start, StrictValueRole::Initial),
         memo,
     ) {
         return resolved;
@@ -7876,7 +7954,7 @@ fn known_scheme_quoted_frame_credential(
         frame_start: scan.frame_start,
         frame,
         key_had_closing_quote: false,
-        query_field: scan.query_field,
+        bare_kind: scan.bare_kind,
         wrapper: WrapperProvenance::from_parts(None, scan.clamp_wrapper()),
     };
     Some(strict_known_scheme_quoted(
@@ -7909,11 +7987,12 @@ fn strict_known_scheme_bare_value(
     text: &str,
     start: usize,
     frame_start: usize,
-    query_field: bool,
+    bare_kind: BareFrameKind,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
     wrapper: Option<QuoteFrame>,
 ) -> Option<(usize, usize)> {
+    let query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
     let initial_cur = skip_python_non_eol_space(text, start);
     let mut cur = initial_cur;
@@ -8011,7 +8090,7 @@ fn strict_known_scheme_bare_value(
         start,
         cur,
         StrictScanContext {
-            query_field,
+            bare_kind,
             anchors,
             frame_start,
             role: StrictValueRole::Initial,
@@ -8113,7 +8192,7 @@ fn strict_known_scheme_bare_value(
                 frame_start,
                 frame,
                 key_had_closing_quote: false,
-                query_field,
+                bare_kind,
                 wrapper: WrapperProvenance::from_parts(None, wrapper),
             };
             return strict_known_scheme_quoted(text, start, site, anchors, memo);
@@ -8217,7 +8296,7 @@ fn strict_known_scheme_bare_value(
                         frame_start,
                         frame,
                         key_had_closing_quote: false,
-                        query_field,
+                        bare_kind,
                         wrapper: WrapperProvenance::from_parts(None, wrapper),
                     };
                     return strict_known_scheme_quoted(text, start, site, anchors, memo);
@@ -8262,7 +8341,7 @@ fn strict_known_scheme_bare_value(
             strict_known_scheme_bare_fail_closed_end(text, end, query_field, anchors, memo);
         return checked_auth_span(text, (start, fail_end));
     }
-    let final_end = if is_auth_value_tail_boundary(text, end, query_field, anchors, memo) {
+    let final_end = if is_auth_value_tail_boundary(text, end, bare_kind, anchors, memo) {
         end
     } else {
         strict_known_scheme_bare_fail_closed_end(text, end, query_field, anchors, memo)
@@ -8315,7 +8394,7 @@ fn auth_fail_closed_end(
         text,
         comma_mode: StrictCommaMode::RecordTail,
         initial_frame_start: None,
-        scan: StrictScanContext::plain(query_field, anchors),
+        scan: StrictScanContext::plain(BareFrameKind::from_query_field(query_field), anchors),
         clean_tail_until: 0,
     };
     let mut end = tail.run(scan_from, None, memo);
@@ -8391,7 +8470,7 @@ fn clean_structural_tail_from(
         text,
         from,
         true,
-        StrictScanContext::plain(query_field, anchors),
+        StrictScanContext::plain(BareFrameKind::from_query_field(query_field), anchors),
         memo,
         None,
     ) {
@@ -8531,10 +8610,11 @@ fn is_clean_auth_whitespace_tail(
 fn is_auth_value_tail_boundary(
     text: &str,
     i: usize,
-    query_field: bool,
+    bare_kind: BareFrameKind,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> bool {
+    let query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
     match bytes.get(i) {
         None => true,
@@ -8551,14 +8631,24 @@ fn is_auth_value_tail_boundary(
             strict_frame_run_glued_content_start(text, i, query_field, anchors, memo).is_none()
         }
         Some(b'"' | b'\'') => is_strict_outer_quote_closer(text, i + 1, query_field, memo, anchors),
-        Some(b'\\') => match bytes.get(i + 1) {
-            None | Some(b'\r' | b'\n' | b'n' | b'r') => true,
-            Some(b't') => is_anchor_at(text, i + 2, anchors, query_field, memo),
-            Some(b'"' | b'\'') => {
-                is_strict_outer_quote_closer(text, i + 2, query_field, memo, anchors)
+        Some(b'\\') => {
+            if bare_kind.stops_at_whitespace()
+                && serialized_outer_quote_run_start(text, i, 0, &mut memo.quote_closer).is_some()
+            {
+                return true;
             }
-            Some(_) => false,
-        },
+            match bytes.get(i + 1) {
+                None | Some(b'\r' | b'\n' | b'n' | b'r') => true,
+                Some(b't') => {
+                    bare_kind.stops_at_whitespace()
+                        || is_anchor_at(text, i + 2, anchors, query_field, memo)
+                }
+                Some(b'"' | b'\'') => {
+                    is_strict_outer_quote_closer(text, i + 2, query_field, memo, anchors)
+                }
+                Some(_) => false,
+            }
+        }
         // The token scan only stops at EOF, `&`, anchor-introducing
         // separators, the punctuation above, or Python whitespace.
         Some(_) => {
@@ -8584,9 +8674,10 @@ fn strict_known_scheme_quoted(
         value_start: value,
         frame_start,
         frame,
-        query_field,
+        bare_kind,
         ..
     } = site;
+    let query_field = bare_kind.stops_at_query_amp();
     if is_strict_known_scheme_quote_empty(
         text,
         value,
@@ -8626,7 +8717,7 @@ fn strict_known_scheme_quoted(
                 text,
                 closer_end,
                 true,
-                StrictScanContext::plain(query_field, anchors),
+                StrictScanContext::plain(bare_kind, anchors),
                 memo,
                 Some(context),
             ) {
@@ -8668,7 +8759,7 @@ fn strict_known_scheme_quoted(
         text,
         comma_mode: StrictCommaMode::RecordTail,
         initial_frame_start: None,
-        scan: StrictScanContext::plain(query_field, anchors),
+        scan: StrictScanContext::plain(bare_kind, anchors),
         clean_tail_until: 0,
     };
     let mut end = tail.run(scan_from, None, memo);
@@ -9403,7 +9494,7 @@ fn is_comma_list_outer_quote_closer(
     scan: StrictScanContext,
     memo: &mut AnchorScanMemo,
 ) -> bool {
-    let query_field = scan.query_field;
+    let query_field = scan.query_field();
     let anchors = scan.anchors;
     let wrapper = scan.clamp_wrapper();
     let bytes = text.as_bytes();
@@ -9743,7 +9834,7 @@ impl<'a> FrameRunWalker<'a> {
         let initial = context.filter(|ctx| ctx.role == StrictValueRole::Initial);
         Self {
             text,
-            query_field: scan.query_field,
+            query_field: scan.query_field(),
             anchors: scan.anchors,
             cross_whitespace,
             i,
@@ -9767,7 +9858,7 @@ impl<'a> FrameRunWalker<'a> {
             text,
             i,
             true,
-            StrictScanContext::plain(query_field, anchors),
+            StrictScanContext::plain(BareFrameKind::from_query_field(query_field), anchors),
             None,
         )
     }
@@ -10136,7 +10227,7 @@ fn strict_frame_run_glued_content_start(
         i,
         false,
         StrictScanContext::new(
-            query_field,
+            BareFrameKind::from_query_field(query_field),
             anchors,
             i,
             StrictValueRole::AfterResolvedPrefix,
@@ -10165,7 +10256,12 @@ fn strict_outer_frame_content_start(
         text,
         pos,
         true,
-        StrictScanContext::new(query_field, anchors, frame_start, role),
+        StrictScanContext::new(
+            BareFrameKind::from_query_field(query_field),
+            anchors,
+            frame_start,
+            role,
+        ),
         memo,
         context,
     )
@@ -10366,7 +10462,7 @@ fn is_strict_empty_quote_tail_clean(
                     closer_end,
                     true,
                     StrictScanContext::new(
-                        query_field,
+                        BareFrameKind::from_query_field(query_field),
                         anchors,
                         frame_start,
                         StrictValueRole::Initial,
@@ -10751,9 +10847,15 @@ fn auth_value_frame_at(
             let frame = match wrapper {
                 Some(QuoteFrame::Plain(quote)) => AuthValueFrame::WrapperQuoted(quote),
                 Some(QuoteFrame::Escaped(quote)) => AuthValueFrame::EscapedQuoted(quote),
-                None => AuthValueFrame::Bare {
-                    query_field: bytes[delimiter] == b'=',
-                },
+                None => {
+                    debug_assert!(wrapper.is_none());
+                    let kind =
+                        bare_frame_kind_at(bytes, name_start, delimiter, key_had_closing_quote);
+                    AuthValueFrame::Bare {
+                        kind,
+                        key_quoted: key_had_closing_quote,
+                    }
+                }
             };
             AuthValueFrameAt {
                 frame,
@@ -10908,11 +11010,15 @@ fn reclassify_glued_empty_wrapper_frame(
     value_start: usize,
     frame_start: usize,
     frame: AuthValueFrame,
-    query_field: bool,
+    bare_frame: AuthValueFrame,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> (AuthValueFrame, usize, bool, Option<QuoteFrame>) {
     let after_close = value_start + auth_frame_closer_len(frame);
+    let query_field = match bare_frame {
+        AuthValueFrame::Bare { kind, .. } => kind.stops_at_query_amp(),
+        _ => false,
+    };
     if is_clean_wrapper_empty_closer_tail(
         text,
         after_close,
@@ -10931,12 +11037,7 @@ fn reclassify_glued_empty_wrapper_frame(
             | AuthValueFrame::DoubleEscapedQuoted(_)
             | AuthValueFrame::Bare { .. } => None,
         };
-        (
-            AuthValueFrame::Bare { query_field },
-            value_start,
-            false,
-            wrapper,
-        )
+        (bare_frame, value_start, false, wrapper)
     }
 }
 
@@ -11331,6 +11432,34 @@ fn wrapper_closer_is_strong(
     }
 }
 
+/// Start of a validated serialized outer-quote delimiter containing
+/// `backslash_pos`, preserving the whole escape run.
+fn serialized_outer_quote_run_start(
+    text: &str,
+    backslash_pos: usize,
+    floor: usize,
+    memo: &mut QuoteCloserMemo,
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut run_start = backslash_pos;
+    while run_start > floor && bytes[run_start - 1] == b'\\' {
+        run_start -= 1;
+    }
+    let mut quote_pos = backslash_pos;
+    while bytes.get(quote_pos) == Some(&b'\\') {
+        quote_pos += 1;
+    }
+    let quote = match bytes.get(quote_pos) {
+        Some(&quote @ (b'"' | b'\'')) => quote,
+        _ => return None,
+    };
+    let slashes = quote_pos - run_start;
+    if slashes.is_multiple_of(2) {
+        return None;
+    }
+    wrapper_closer_is_strong(text, quote_pos, quote, slashes, memo).then_some(run_start)
+}
+
 /// Target of one enclosing-wrapper closer scan: where to start, the line /
 /// record limit, the wrapper frame, and the header frame start used to derive
 /// the wrapper's escape arity.
@@ -11509,7 +11638,7 @@ fn wrapper_rejected_run_end(
             text,
             from,
             true,
-            StrictScanContext::plain(query_field, anchors),
+            StrictScanContext::plain(BareFrameKind::from_query_field(query_field), anchors),
             memo,
             None,
         ) {
@@ -11582,7 +11711,7 @@ fn clamp_enclosing_wrapper_end(
             wrapper,
             frame_start: site.frame_start,
         },
-        site.query_field,
+        site.bare_kind.stops_at_query_amp(),
         anchors,
         memo,
     )
@@ -11783,7 +11912,8 @@ fn mask_header_lane_edits(
         let value_start = value_at_start.value_start;
         let enclosing_wrapper = value_at_start.enclosing_wrapper;
         let mut empty_wrapper_closer = value_at_start.empty_wrapper_closer;
-        let query_field = bytes[delimiter] == b'=';
+        let bare_kind = bare_frame_kind_at(bytes, name_start, delimiter, key_had_closing_quote);
+        let query_field = bare_kind.stops_at_query_amp();
         let mut reclassified_wrapper = None;
         if empty_wrapper_closer && mode == HeaderLaneMode::Strict {
             (frame, _, empty_wrapper_closer, reclassified_wrapper) =
@@ -11792,7 +11922,10 @@ fn mask_header_lane_edits(
                     value_start,
                     frame_start,
                     frame,
-                    query_field,
+                    AuthValueFrame::Bare {
+                        kind: bare_kind,
+                        key_quoted: key_had_closing_quote,
+                    },
                     anchors,
                     scan_memo,
                 );
@@ -11801,7 +11934,10 @@ fn mask_header_lane_edits(
             .bare_lists
             .as_ref()
             .map_or(0, |lists| lists.separators.len());
-        let separators = if matches!(frame, AuthValueFrame::Bare { .. }) {
+        let separators = if matches!(
+            frame,
+            AuthValueFrame::Bare { kind, .. } if kind != BareFrameKind::UriQuery
+        ) {
             outputs
                 .bare_lists
                 .as_deref_mut()
@@ -11815,7 +11951,7 @@ fn mask_header_lane_edits(
             frame_start,
             frame,
             key_had_closing_quote,
-            query_field,
+            bare_kind,
             wrapper: WrapperProvenance::from_parts(reclassified_wrapper, enclosing_wrapper),
         };
         let accepted = value_at(scan_text, site, separators, scan_memo).and_then(|(start, end)| {
@@ -11826,10 +11962,10 @@ fn mask_header_lane_edits(
             // lane runs through this cut so extended, strict, and api-key bare
             // `=` spans enforce the same query boundary.
             let end = match frame {
-                AuthValueFrame::Bare { query_field: true } => {
+                AuthValueFrame::Bare { kind, .. } if kind.stops_at_query_amp() => {
                     auth_bare_query_value_end(scan_text, start, end)
                 }
-                AuthValueFrame::Bare { query_field: false }
+                AuthValueFrame::Bare { .. }
                 | AuthValueFrame::Quoted(_)
                 | AuthValueFrame::EscapedQuoted(_)
                 | AuthValueFrame::DoubleEscapedQuoted(_)
@@ -12022,10 +12158,11 @@ fn strict_auth_value(
         value_start,
         frame_start,
         frame,
-        query_field: delimiter_query_field,
+        bare_kind,
         wrapper,
         ..
     } = site;
+    let delimiter_query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
     let wrapper_scheme_start = if matches!(frame, AuthValueFrame::Bare { .. })
         && let WrapperProvenance::Reclassified(wrapper) = wrapper
@@ -12078,7 +12215,7 @@ fn strict_auth_value(
             StrictCommaMode::UnknownSchemeOwsList,
             None,
             StrictScanContext {
-                query_field: delimiter_query_field,
+                bare_kind,
                 anchors,
                 frame_start,
                 role: StrictValueRole::Initial,
@@ -12088,11 +12225,18 @@ fn strict_auth_value(
         );
         return checked_auth_span(text, (value_start, end));
     }
-    if let AuthValueFrame::Bare { query_field } = frame
+    if let AuthValueFrame::Bare { kind, .. } = frame
+        && kind != BareFrameKind::UriQuery
         && !is_reserved_anchor_shape_at(text, value_start)
-        && let Some((scheme_end, credential_start)) =
-            unknown_auth_scheme_credential_start(text, scheme_start, anchors, query_field, memo)
+        && let Some((scheme_end, credential_start)) = unknown_auth_scheme_credential_start(
+            text,
+            scheme_start,
+            anchors,
+            kind.stops_at_query_amp(),
+            memo,
+        )
     {
+        let query_field = kind.stops_at_query_amp();
         if matches!(bytes.get(credential_start), None | Some(b'\r' | b'\n')) {
             return checked_auth_span(text, (value_start, credential_start));
         }
@@ -12158,7 +12302,7 @@ fn strict_auth_value(
                             None,
                             None,
                             StrictScanContext {
-                                query_field,
+                                bare_kind,
                                 anchors,
                                 frame_start,
                                 role: StrictValueRole::Initial,
@@ -12207,7 +12351,7 @@ fn strict_auth_value(
             StrictCommaMode::UnknownSchemeOwsList,
             separators.filter(|_| !is_frame_led_bare_value(bytes, credential_start)),
             StrictScanContext {
-                query_field,
+                bare_kind,
                 anchors,
                 frame_start,
                 role,
@@ -12264,7 +12408,12 @@ fn is_clean_immediate_empty_amp_tail(
         text,
         closer_end,
         true,
-        StrictScanContext::new(query_field, anchors, frame_start, StrictValueRole::Initial),
+        StrictScanContext::new(
+            BareFrameKind::from_query_field(query_field),
+            anchors,
+            frame_start,
+            StrictValueRole::Initial,
+        ),
         memo,
         Some(context),
     ) {
@@ -12293,10 +12442,16 @@ fn strict_value_derived_glued_tail_span(
         value_start: frame_content_start,
         frame_start,
         frame,
-        query_field,
+        bare_kind,
         wrapper,
         ..
     } = site;
+    let query_field = bare_kind.stops_at_query_amp();
+    let comma_mode = if bare_kind == BareFrameKind::UriQuery {
+        StrictCommaMode::UriQuery
+    } else {
+        StrictCommaMode::CommaOwsList
+    };
     let AuthQuoteCloser::Closed(closer) = outcome else {
         return None;
     };
@@ -12341,35 +12496,21 @@ fn strict_value_derived_glued_tail_span(
     }
     let frame_start_offset = frame_content_start - open_len;
     let mut scan = StrictScanContext::new(
-        query_field,
+        bare_kind,
         anchors,
         frame_start,
         StrictValueRole::AfterResolvedPrefix,
     );
     scan.wrapper = wrapper;
-    let mut tail_end = strict_bare_content_end_with_mode(
-        text,
-        closer_end,
-        StrictCommaMode::CommaOwsList,
-        None,
-        scan,
-        memo,
-    );
+    let mut tail_end =
+        strict_bare_content_end_with_mode(text, closer_end, comma_mode, None, scan, memo);
     let resume_after_amp = closer == frame_content_start
         && !query_field
         && tail_end > closer_end
         && bytes.get(tail_end) == Some(&b'&');
     if (tail_end == closer_end || resume_after_amp) && tail_end < bytes.len() {
         let next = tail_end + text[tail_end..].chars().next().map_or(1, char::len_utf8);
-        tail_end = strict_value_end_scan(
-            text,
-            next,
-            StrictCommaMode::CommaOwsList,
-            None,
-            None,
-            scan,
-            memo,
-        );
+        tail_end = strict_value_end_scan(text, next, comma_mode, None, None, scan, memo);
     }
     if let Some(wrapper) = enclosing_wrapper {
         tail_end = clamp_wrapper_quote_end(
@@ -12397,9 +12538,10 @@ fn strict_value_derived_glued_tail_span(
 /// The strict value span of a header value no scheme vouches for.
 ///
 /// A quoted frame masks whole up to its closer and fails closed to the
-/// line/record end when the closer never arrives. A bare value walks the
+/// line/record end when the closer never arrives. A bare URI-query value is
+/// atomic under [`StrictCommaMode::UriQuery`]; other bare values walk the
 /// RFC 9110 comma-OWS list under [`StrictCommaMode::CommaOwsList`], masking
-/// from its first byte to the earliest record boundary, recognized anchor, or
+/// from the first byte to the earliest record boundary, recognized anchor, or
 /// comma-OWS-introduced nonempty `name=value` field (which stays outside the
 /// credential for the logfmt lane). Both arms skip an empty or
 /// whitespace-only value, and both leave an already-masked `***` and a
@@ -12418,10 +12560,11 @@ fn strict_opaque_value(
         frame_start,
         frame,
         key_had_closing_quote,
-        query_field: delimiter_query_field,
+        bare_kind,
         wrapper,
         ..
     } = site;
+    let delimiter_query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
     if matches!(frame, AuthValueFrame::Bare { .. })
         && let WrapperProvenance::Reclassified(wrapper) = wrapper
@@ -12461,6 +12604,7 @@ fn strict_opaque_value(
                 &mut memo.quote_closer,
             );
             if !key_had_closing_quote
+                && bare_kind != BareFrameKind::UriQuery
                 && let AuthQuoteCloser::Closed(close_pos) = outcome
                 && value_derived_frame_open_len(bytes, value_start, frame).is_some()
             {
@@ -12468,7 +12612,7 @@ fn strict_opaque_value(
                 let ws_after = skip_hspace(bytes, closer_end);
                 if bytes.get(ws_after) == Some(&b',') {
                     let scan = StrictScanContext {
-                        query_field: delimiter_query_field,
+                        bare_kind,
                         anchors,
                         frame_start,
                         role: StrictValueRole::Initial,
@@ -12560,6 +12704,11 @@ enum StrictCommaMode {
     /// nested legacy header instead of manufacturing a fallback span.
     LegacyCommaOwsList,
     UnknownSchemeOwsList,
+    /// A query-parameter value behind `?`/`&`: atomic, stopping at ASCII or
+    /// Python whitespace, literal odd-backslash `\t`, query `&`, and clean
+    /// record, anchor, closer, or quote boundaries, with no list continuation
+    /// or separator recording.
+    UriQuery,
 }
 
 /// Mask the six `*api-key`/`api_key` header values. The names are separate
@@ -12797,11 +12946,11 @@ fn is_frame_led_bare_value(bytes: &[u8], start: usize) -> bool {
 /// the remaining value masks to its earliest terminator (including credentials
 /// that open with a quote or a closer followed by value content).
 ///
-/// The value walks the RFC 9110 comma-OWS list of
-/// [`StrictCommaMode::CommaOwsList`], so a preserved prefix traverses the rest
-/// of the list and trailing elements mask while the prefix and any later
-/// redacted element survive as one-round fixed points. Every step moves `start`
-/// forward, so the traversal stays O(N).
+/// URI-query values use [`StrictCommaMode::UriQuery`]; other values walk the
+/// RFC 9110 comma-OWS list of [`StrictCommaMode::CommaOwsList`], so a preserved
+/// prefix traverses the rest of the list and trailing elements mask while the
+/// prefix and any later redacted element survive as one-round fixed points.
+/// Every step moves `start` forward, so the traversal stays O(N).
 ///
 /// When `separators` is supplied, every non-frame-led list separator crossed by
 /// the returned value walk is recorded so the allowlist cold path can split the
@@ -12816,13 +12965,50 @@ fn strict_comma_ows_list_value(
     let HeaderValueSite {
         value_start,
         frame_start,
-        query_field,
+        bare_kind,
         wrapper,
         ..
     } = site;
+    let query_field = bare_kind.stops_at_query_amp();
+    let uri_query = bare_kind == BareFrameKind::UriQuery;
     let bytes = text.as_bytes();
     let mut start = strict_preserved_prefix_end(text, value_start, anchors, query_field, memo)
         .unwrap_or(value_start);
+    if uri_query && start > value_start {
+        let next = text[start..].chars().next();
+        if next.is_none()
+            || next.is_some_and(is_python_space)
+            || matches!(next, Some('&'))
+            || (matches!(next, Some(',' | ';')) && is_strict_record_tail(text, start + 1))
+            || (matches!(next, Some(')' | ']' | '}' | '>'))
+                && strict_frame_run_glued_content_start(text, start, query_field, anchors, memo)
+                    .is_none())
+        {
+            return None;
+        }
+        let scan = StrictScanContext {
+            bare_kind,
+            anchors,
+            frame_start,
+            role: StrictValueRole::Initial,
+            wrapper,
+        };
+        let end = strict_value_end_scan(
+            text,
+            start,
+            StrictCommaMode::UriQuery,
+            None,
+            None,
+            scan,
+            memo,
+        );
+        if end <= start {
+            return None;
+        }
+        let mut span_start = start;
+        span_start += text[start..].chars().next().map_or(1, char::len_utf8);
+        return checked_comma_ows_list_span(text, (span_start, end));
+    }
     if start > value_start {
         if let Some((_, open_len)) = quote_frame_at(bytes, start)
             && is_json_outer_quote_closer(text, start + open_len - 1, &mut memo.quote_closer)
@@ -12832,7 +13018,7 @@ fn strict_comma_ows_list_value(
         let after_ws = skip_hspace(bytes, start);
         if bytes.get(after_ws) == Some(&b',') {
             let scan = StrictScanContext {
-                query_field,
+                bare_kind,
                 anchors,
                 frame_start,
                 role: StrictValueRole::Initial,
@@ -12887,7 +13073,7 @@ fn strict_comma_ows_list_value(
                     StrictCommaMode::CommaOwsList,
                     separators.filter(|_| !is_frame_led_bare_value(bytes, tail_start)),
                     StrictScanContext {
-                        query_field,
+                        bare_kind,
                         anchors,
                         frame_start,
                         role: StrictValueRole::AfterResolvedPrefix,
@@ -12908,7 +13094,7 @@ fn strict_comma_ows_list_value(
                             && !is_frame_led_bare_value(bytes, after_sep)
                     }),
                     StrictScanContext {
-                        query_field,
+                        bare_kind,
                         anchors,
                         frame_start,
                         role: StrictValueRole::Initial,
@@ -12919,13 +13105,22 @@ fn strict_comma_ows_list_value(
             }
         }
     } else {
+        let comma_mode = if uri_query {
+            StrictCommaMode::UriQuery
+        } else {
+            StrictCommaMode::CommaOwsList
+        };
         strict_bare_content_end_with_mode(
             text,
             start,
-            StrictCommaMode::CommaOwsList,
-            separators.filter(|_| !is_frame_led_bare_value(bytes, start)),
+            comma_mode,
+            if uri_query {
+                None
+            } else {
+                separators.filter(|_| !is_frame_led_bare_value(bytes, start))
+            },
             StrictScanContext {
-                query_field,
+                bare_kind,
                 anchors,
                 frame_start,
                 role: StrictValueRole::Initial,
@@ -12993,7 +13188,12 @@ fn strict_structural_empty_quote_content_start(
         text,
         closer_end,
         true,
-        StrictScanContext::new(query_field, anchors, context.frame_start, context.role),
+        StrictScanContext::new(
+            BareFrameKind::from_query_field(query_field),
+            anchors,
+            context.frame_start,
+            context.role,
+        ),
         memo,
         Some(context),
     ) {
@@ -13018,7 +13218,7 @@ fn strict_bare_content_end_with_mode(
     scan: StrictScanContext,
     memo: &mut AnchorScanMemo,
 ) -> usize {
-    let query_field = scan.query_field;
+    let query_field = scan.query_field();
     let anchors = scan.anchors;
     let frame_start = scan.frame_start;
     let role = scan.role;
@@ -13136,8 +13336,24 @@ fn strict_bare_content_end_with_mode(
                 resume_strict_frame_tail_scan(text, start, comma_mode, scan, memo, context)
             }
         }
+        Some(b')' | b']' | b'}' | b'>') if matches!(comma_mode, StrictCommaMode::UriQuery) => {
+            let Some(content) =
+                strict_frame_run_glued_content_start(text, start, query_field, anchors, memo)
+            else {
+                return start;
+            };
+            let end = strict_value_end_scan(text, content, comma_mode, None, None, scan, memo);
+            clamp_tail(end, memo)
+        }
         Some(b')' | b']' | b'}' | b'>') => {
             resume_strict_frame_tail_scan(text, start, comma_mode, scan, memo, context)
+        }
+        Some(b';')
+            if role == StrictValueRole::Initial
+                && matches!(comma_mode, StrictCommaMode::UriQuery) =>
+        {
+            let end = strict_value_end_scan(text, start, comma_mode, None, None, scan, memo);
+            clamp_tail(end, memo)
         }
         Some(b';') if role == StrictValueRole::Initial => {
             let immediate_query_field = !query_field
@@ -13189,7 +13405,7 @@ fn resume_strict_frame_tail_scan(
     memo: &mut AnchorScanMemo,
     context: StrictFrameContext,
 ) -> usize {
-    let query_field = scan.query_field;
+    let query_field = scan.query_field();
     let anchors = scan.anchors;
     let end = match strict_frame_tail_scan_start(
         text,
@@ -13268,7 +13484,7 @@ fn strict_frame_tail_scan_start(
 ) -> StrictFrameTailScan {
     let mut state = FrameRunScanState::default();
     let scan_ctx = StrictScanContext::new(
-        query_field,
+        BareFrameKind::from_query_field(query_field),
         anchors,
         context.map_or(start, |ctx| ctx.frame_start),
         context.map_or(StrictValueRole::AfterResolvedPrefix, |ctx| ctx.role),
@@ -13640,7 +13856,7 @@ fn scan_preserved_list_tail(
 ) -> PreservedListTail {
     let bytes = text.as_bytes();
     let scan = StrictScanContext {
-        query_field,
+        bare_kind: BareFrameKind::from_query_field(query_field),
         anchors,
         frame_start,
         role: StrictValueRole::Initial,
@@ -13823,7 +14039,8 @@ impl StrictValueTailScan<'_> {
         let comma_mode = self.comma_mode;
         let initial_frame_start = self.initial_frame_start;
         let scan = self.scan;
-        let query_field = scan.query_field;
+        let query_field = scan.query_field();
+        let uri_query = matches!(comma_mode, StrictCommaMode::UriQuery);
         let anchors = scan.anchors;
         let preserve_legacy_empty_headers =
             matches!(comma_mode, StrictCommaMode::LegacyCommaOwsList);
@@ -14070,7 +14287,7 @@ impl StrictValueTailScan<'_> {
                                 continue;
                             }
                         }
-                        StrictCommaMode::UnknownSchemeOwsList => {
+                        StrictCommaMode::UnknownSchemeOwsList | StrictCommaMode::UriQuery => {
                             if open_quote == Some(StrictOpenQuote::Inline(quote)) {
                                 open_quote = None;
                                 i += 1;
@@ -14108,6 +14325,13 @@ impl StrictValueTailScan<'_> {
                     break;
                 }
                 b',' => match comma_mode {
+                    StrictCommaMode::UriQuery => {
+                        if is_strict_record_tail(text, i + 1)
+                            || is_anchor_at(text, i + 1, anchors, query_field, memo)
+                        {
+                            break;
+                        }
+                    }
                     StrictCommaMode::RecordTail => {
                         if is_clean_auth_record_tail(text, i, query_field, anchors, memo)
                             || is_anchor_at(text, i + 1, anchors, query_field, memo)
@@ -14196,7 +14420,8 @@ impl StrictValueTailScan<'_> {
                                     }
                                     StrictCommaMode::RecordTail
                                     | StrictCommaMode::CommaOwsList
-                                    | StrictCommaMode::LegacyCommaOwsList => {}
+                                    | StrictCommaMode::LegacyCommaOwsList
+                                    | StrictCommaMode::UriQuery => {}
                                 }
                                 i = next;
                                 continue;
@@ -14209,39 +14434,56 @@ impl StrictValueTailScan<'_> {
                     }
                 },
                 b';' => {
-                    let next = skip_hspace(bytes, i + 1);
-                    let had_ows = next > i + 1;
-                    if matches!(bytes.get(next), None | Some(b'\r' | b'\n'))
-                        || is_anchor_at(text, next, anchors, query_field, memo)
-                        || (had_ows
-                            && is_strict_field_or_delegable_anchor_at(
+                    if matches!(comma_mode, StrictCommaMode::UriQuery) {
+                        if is_strict_record_tail(text, i + 1)
+                            || is_anchor_at(text, i + 1, anchors, query_field, memo)
+                        {
+                            break;
+                        }
+                    } else {
+                        let next = skip_hspace(bytes, i + 1);
+                        let had_ows = next > i + 1;
+                        if matches!(bytes.get(next), None | Some(b'\r' | b'\n'))
+                            || is_anchor_at(text, next, anchors, query_field, memo)
+                            || (had_ows
+                                && is_strict_field_or_delegable_anchor_at(
+                                    text,
+                                    next,
+                                    anchors,
+                                    query_field,
+                                    memo,
+                                ))
+                        {
+                            break;
+                        }
+                        if is_reserved_anchor_shape_at(text, next) {
+                            fail_closed_anchor_start = true;
+                        }
+                        if i >= clean_tail_until {
+                            if let Some(clean_end) =
+                                clean_auth_record_tail_end(text, i, query_field, anchors, memo)
+                            {
+                                clean_tail_until = clean_tail_until.max(clean_end);
+                            } else if let Some(next) = strict_frame_tail_scan_start(
                                 text,
-                                next,
-                                anchors,
+                                i,
                                 query_field,
+                                anchors,
                                 memo,
-                            ))
-                    {
-                        break;
-                    }
-                    if is_reserved_anchor_shape_at(text, next) {
-                        fail_closed_anchor_start = true;
-                    }
-                    if i >= clean_tail_until {
-                        if let Some(clean_end) =
-                            clean_auth_record_tail_end(text, i, query_field, anchors, memo)
-                        {
-                            clean_tail_until = clean_tail_until.max(clean_end);
-                        } else if let Some(next) =
-                            strict_frame_tail_scan_start(text, i, query_field, anchors, memo, None)
-                                .consume(i, &mut clean_tail_until)
-                        {
-                            i = next;
-                            continue;
+                                None,
+                            )
+                            .consume(i, &mut clean_tail_until)
+                            {
+                                i = next;
+                                continue;
+                            }
                         }
                     }
                 }
                 b' ' | b'\t' => {
+                    if uri_query {
+                        break;
+                    }
                     let name_start = skip_hspace(bytes, i);
                     if auth_header_scheme_suffix_start(text, start, i).is_some()
                         && !is_anchor_at(text, name_start, anchors, query_field, memo)
@@ -14291,12 +14533,26 @@ impl StrictValueTailScan<'_> {
                     continue;
                 }
                 b'\\' => {
+                    // Only the final backslash in a run can begin an odd
+                    // serialized outer delimiter. Checking there avoids
+                    // rescanning an even run at every pair.
+                    if uri_query
+                        && bytes.get(i + 1) != Some(&b'\\')
+                        && let Some(run_start) =
+                            serialized_outer_quote_run_start(text, i, start, &mut memo.quote_closer)
+                    {
+                        i = run_start;
+                        break;
+                    }
                     match bytes.get(i + 1) {
                         // (1) A literal `\n`/`\r` separator ends the record.
                         Some(b'n' | b'r') => break,
                         // A literal `\t` before a recognized header/PEM anchor also
                         // ends the value so the following header survives.
-                        Some(b't') if is_anchor_at(text, i + 2, anchors, query_field, memo) => {
+                        Some(b't')
+                            if uri_query
+                                || is_anchor_at(text, i + 2, anchors, query_field, memo) =>
+                        {
                             break;
                         }
                         // An escaped byte is value content, never a closer.
@@ -14317,6 +14573,9 @@ impl StrictValueTailScan<'_> {
                 // non-EOL run in one step so repeated whitespace stays O(N) while
                 // still stopping before a recognized header or PEM anchor.
                 b'\x0b' | b'\x0c' | 0x1c..=0x1f => {
+                    if uri_query {
+                        break;
+                    }
                     let next = skip_python_non_eol_space(text, i + 1);
                     if is_anchor_at(text, next, anchors, query_field, memo) {
                         break;
@@ -14350,6 +14609,9 @@ impl StrictValueTailScan<'_> {
                 }
                 b if b >= 0x80 => {
                     if let Some(c) = text[i..].chars().next() {
+                        if uri_query && is_python_space(c) {
+                            break;
+                        }
                         // Every non-ASCII scalar is a header left boundary, not
                         // only the Unicode whitespace that ends this value class.
                         let next = i + c.len_utf8();
@@ -14428,7 +14690,7 @@ fn comma_ows_list_continuation(
     memo: &mut AnchorScanMemo,
 ) -> Option<usize> {
     let anchors = scan.anchors;
-    let query_field = scan.query_field;
+    let query_field = scan.query_field();
     let wrapper = scan.clamp_wrapper();
     let bytes = text.as_bytes();
     let next = skip_hspace(bytes, comma_pos + 1);
@@ -14596,7 +14858,8 @@ fn comma_ows_list_continuation(
             StrictCommaMode::RecordTail
             | StrictCommaMode::CommaOwsList
             | StrictCommaMode::LegacyCommaOwsList
-            | StrictCommaMode::UnknownSchemeOwsList => Some(next),
+            | StrictCommaMode::UnknownSchemeOwsList
+            | StrictCommaMode::UriQuery => Some(next),
         },
     }
 }
@@ -15457,8 +15720,13 @@ fn evaluate_partial_anchor(
                     record: None,
                 };
             }
-            let inner_query_field = bytes.get(delim) == Some(&b'=');
             let frame_at = auth_value_frame_at(text, candidate.start, delim, false);
+            let inner_bare_kind = bare_frame_kind_at(
+                bytes,
+                candidate.start,
+                delim,
+                frame_at.key_had_closing_quote,
+            );
             let mut frame = frame_at.frame;
             let val_start = frame_at.value_start;
             let enclosing_wrapper = frame_at.enclosing_wrapper;
@@ -15477,7 +15745,10 @@ fn evaluate_partial_anchor(
                         val_start,
                         candidate.start,
                         frame,
-                        inner_query_field,
+                        AuthValueFrame::Bare {
+                            kind: inner_bare_kind,
+                            key_quoted: frame_at.key_had_closing_quote,
+                        },
                         PreservedAnchors::default(),
                         &mut probe_memo,
                     );
@@ -15529,7 +15800,7 @@ fn evaluate_partial_anchor(
                     frame,
                     wrapper.wrap(),
                     anchors,
-                    inner_query_field,
+                    inner_bare_kind,
                     memo,
                 );
                 memo.anchor_probe_stop = previous_probe_stop;
@@ -15613,7 +15884,7 @@ fn evaluate_partial_anchor(
                 frame_start: candidate.start,
                 frame,
                 key_had_closing_quote: frame_at.key_had_closing_quote,
-                query_field: inner_query_field,
+                bare_kind: inner_bare_kind,
                 wrapper,
             };
             let span = if is_api_key {
@@ -15651,7 +15922,7 @@ fn evaluate_partial_anchor(
                     record: None,
                 };
             };
-            if matches!(frame, AuthValueFrame::Bare { query_field: true }) {
+            if matches!(frame, AuthValueFrame::Bare { kind, .. } if kind.stops_at_query_amp()) {
                 end = auth_bare_query_value_end(text, start, end);
             }
             if end <= start {
@@ -15849,8 +16120,13 @@ fn is_following_header_anchor_boundary_at(
     let Some(delim) = candidate.delimiter else {
         return false;
     };
-    let inner_query_field = text.as_bytes().get(delim) == Some(&b'=');
     let frame_at = auth_value_frame_at(text, candidate.start, delim, false);
+    let inner_bare_kind = bare_frame_kind_at(
+        text.as_bytes(),
+        candidate.start,
+        delim,
+        frame_at.key_had_closing_quote,
+    );
     let mut frame = frame_at.frame;
     let val_start = frame_at.value_start;
     let enclosing_wrapper = frame_at.enclosing_wrapper;
@@ -15869,7 +16145,10 @@ fn is_following_header_anchor_boundary_at(
                 val_start,
                 candidate.start,
                 frame,
-                inner_query_field,
+                AuthValueFrame::Bare {
+                    kind: inner_bare_kind,
+                    key_quoted: frame_at.key_had_closing_quote,
+                },
                 PreservedAnchors::default(),
                 &mut probe_memo,
             );
@@ -15897,11 +16176,11 @@ fn is_following_header_anchor_boundary_at(
     if text.as_bytes()[cred_start..].starts_with(b"***") {
         let after = cred_start + 3;
         let closed = match frame {
-            AuthValueFrame::Bare { query_field } => strict_preserved_prefix_end(
+            AuthValueFrame::Bare { kind, .. } => strict_preserved_prefix_end(
                 text,
                 cred_start,
                 disabled,
-                query_field,
+                kind.stops_at_query_amp(),
                 &mut owner_memo,
             )
             .is_some(),
@@ -15930,7 +16209,7 @@ fn is_following_header_anchor_boundary_at(
         frame_start: candidate.start,
         frame,
         key_had_closing_quote: frame_at.key_had_closing_quote,
-        query_field: inner_query_field,
+        bare_kind: inner_bare_kind,
         wrapper,
     };
     let span = if is_api_key {
@@ -15943,7 +16222,7 @@ fn is_following_header_anchor_boundary_at(
     let Some((start, mut end)) = span else {
         return false;
     };
-    if matches!(frame, AuthValueFrame::Bare { query_field: true }) {
+    if matches!(frame, AuthValueFrame::Bare { kind, .. } if kind.stops_at_query_amp()) {
         end = auth_bare_query_value_end(text, start, end);
     }
     end > start
@@ -17889,9 +18168,10 @@ fn redacted_auth_value_final_end(
     frame: AuthValueFrame,
     wrapper: Option<QuoteFrame>,
     anchors: PreservedAnchors,
-    query_field: bool,
+    bare_kind: BareFrameKind,
     memo: &mut AnchorScanMemo,
 ) -> Option<usize> {
+    let query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
     let after = cred_start + 3;
     // An exact marker at the record boundary is complete even when the
@@ -17934,7 +18214,7 @@ fn redacted_auth_value_final_end(
         return Some(element_end);
     }
     let scan = StrictScanContext {
-        query_field,
+        bare_kind,
         anchors,
         frame_start: cred_start,
         role: StrictValueRole::Initial,
@@ -17993,7 +18273,7 @@ fn legacy_extended_auth_anchor_final_end(
     if empty_wrapper_closer {
         return None;
     }
-    let inner_query_field = bytes[delim] == b'=';
+    let inner_bare_kind = bare_frame_kind_at(bytes, candidate.start, delim, key_had_closing_quote);
     let disabled = PreservedAnchors::default();
     let mut owner_memo = AnchorScanMemo {
         anchor_probe_stop: true,
@@ -18018,7 +18298,7 @@ fn legacy_extended_auth_anchor_final_end(
             frame,
             enclosing_wrapper,
             anchors,
-            inner_query_field,
+            inner_bare_kind,
             &mut owner_memo,
         ) {
             std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
@@ -18032,7 +18312,7 @@ fn legacy_extended_auth_anchor_final_end(
             auth_header_value(text, candidate.start, disabled, &mut owner_memo)
     {
         let end = match frame {
-            AuthValueFrame::Bare { query_field: true } => {
+            AuthValueFrame::Bare { kind, .. } if kind.stops_at_query_amp() => {
                 auth_bare_query_value_end(text, start, end)
             }
             _ => end,
@@ -18052,7 +18332,7 @@ fn legacy_extended_auth_anchor_final_end(
         frame_start: extended_frame_start,
         frame,
         key_had_closing_quote,
-        query_field: inner_query_field,
+        bare_kind: inner_bare_kind,
         wrapper: WrapperProvenance::from_parts(None, enclosing_wrapper),
     };
     if value_span.is_none()
@@ -18061,7 +18341,7 @@ fn legacy_extended_auth_anchor_final_end(
             auth_extended_value(text, extended_site, None, disabled, &mut owner_memo)
     {
         let end = match frame {
-            AuthValueFrame::Bare { query_field: true } => {
+            AuthValueFrame::Bare { kind, .. } if kind.stops_at_query_amp() => {
                 auth_bare_query_value_end(text, start, end)
             }
             _ => end,
@@ -19472,6 +19752,85 @@ fn match_name(names: &[&str], bytes: &[u8], name_end: usize, cursor: usize) -> O
     None
 }
 
+const API_KEY_QUERY_NAME: &str = "api_key";
+
+/// Whether `frame`'s closing delimiter sits exactly at `pos`.
+fn auth_frame_closer_at(bytes: &[u8], pos: usize, frame: AuthValueFrame) -> bool {
+    match frame {
+        AuthValueFrame::Quoted(quote) | AuthValueFrame::WrapperQuoted(quote) => {
+            bytes.get(pos) == Some(&quote)
+        }
+        AuthValueFrame::EscapedQuoted(quote) => {
+            bytes.get(pos) == Some(&b'\\') && bytes.get(pos + 1) == Some(&quote)
+        }
+        AuthValueFrame::DoubleEscapedQuoted(quote) => {
+            bytes.get(pos) == Some(&b'\\')
+                && bytes.get(pos + 1) == Some(&b'\\')
+                && bytes.get(pos + 2) == Some(&quote)
+        }
+        AuthValueFrame::Bare { .. } => false,
+    }
+}
+
+/// The exact byte end of a `[?&]api_key=` value owned by `api_key_headers`.
+/// Mirrors the owning lane's strict scan so the conninfo pass advances its
+/// cursor past the whole owned extent without re-masking the value or leaking
+/// a compact sibling or a nested `;password=` inside it.
+fn uri_query_api_key_owned_end(
+    text: &str,
+    name_start: usize,
+    eq: usize,
+    api_key_anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> usize {
+    let frame_at = auth_value_frame_at(text, name_start, eq, false);
+    let frame = frame_at.frame;
+    let frame_val_start = frame_at.value_start;
+    if frame_at.empty_wrapper_closer {
+        return frame_val_start;
+    }
+    let bytes = text.as_bytes();
+    let site = HeaderValueSite {
+        value_start: frame_val_start,
+        raw_value_start: frame_at.raw_value_start,
+        frame_start: name_start,
+        frame,
+        key_had_closing_quote: frame_at.key_had_closing_quote,
+        bare_kind: BareFrameKind::UriQuery,
+        wrapper: WrapperProvenance::from_parts(None, frame_at.enclosing_wrapper),
+    };
+    match strict_opaque_value(text, site, None, api_key_anchors, memo) {
+        Some((start, end)) => {
+            if matches!(frame, AuthValueFrame::Bare { kind, .. } if kind.stops_at_query_amp()) {
+                auth_bare_query_value_end(text, start, end)
+            } else if start == frame_val_start {
+                if auth_frame_closer_at(bytes, end, frame) {
+                    end + auth_frame_closer_len(frame)
+                } else {
+                    end
+                }
+            } else {
+                end
+            }
+        }
+        None => match frame {
+            AuthValueFrame::Quoted(_)
+            | AuthValueFrame::EscapedQuoted(_)
+            | AuthValueFrame::DoubleEscapedQuoted(_)
+            | AuthValueFrame::WrapperQuoted(_) => {
+                find_auth_quote_closer(text, frame_val_start, frame, true, &mut memo.quote_closer)
+                    .map_or(frame_val_start, |closer| {
+                        closer + auth_frame_closer_len(frame)
+                    })
+            }
+            AuthValueFrame::Bare { .. } => {
+                strict_preserved_prefix_end(text, frame_val_start, api_key_anchors, true, memo)
+                    .unwrap_or(frame_val_start)
+            }
+        },
+    }
+}
+
 /// Mask the values of the shared and extended credential connection parameters:
 /// one pass over the live chain's combined, case-insensitive anchor grammar — `query` selects
 /// the URI query `[?&]` anchor
@@ -19532,11 +19891,13 @@ fn mask_conninfo_creds_edits(
     text: &str,
     query: QueryNames,
     lookbehind: bool,
+    anchors: PreservedAnchors,
 ) -> Vec<(usize, usize)> {
     debug_assert!(query != QueryNames::None || lookbehind);
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
+    let mut owner_memo = AnchorScanMemo::default();
     for eq in memchr_iter(b'=', bytes) {
         if eq < cursor {
             continue; // inside a previous value (values may hold =)
@@ -19549,6 +19910,23 @@ fn mask_conninfo_creds_edits(
         // the shared six — libpq has no ops-param extension). `[ \t]*`
         // before the `=` is skipped first (libpq's `password = 'x'`).
         let name_end = skip_hspace_back(bytes, eq, cursor);
+        if anchors.api_key && name_end >= API_KEY_QUERY_NAME.len() {
+            let start = name_end - API_KEY_QUERY_NAME.len();
+            if start >= cursor
+                && start > 0
+                && matches!(bytes[start - 1], b'?' | b'&')
+                && bytes[start..name_end].eq_ignore_ascii_case(API_KEY_QUERY_NAME.as_bytes())
+            {
+                cursor = uri_query_api_key_owned_end(
+                    text,
+                    start,
+                    eq,
+                    anchors.without_legacy(),
+                    &mut owner_memo,
+                );
+                continue;
+            }
+        }
         let mut name_start = None;
         if query != QueryNames::None {
             let names: &[&str] = match query {
@@ -19675,10 +20053,15 @@ fn conninfo_credential_value(text: &str, value_start: usize) -> CredentialValue 
     CredentialValue::Mask(end)
 }
 
-fn mask_conninfo_creds(text: &str, query: QueryNames, lookbehind: bool) -> Cow<'_, str> {
+fn mask_conninfo_creds(
+    text: &str,
+    query: QueryNames,
+    lookbehind: bool,
+    anchors: PreservedAnchors,
+) -> Cow<'_, str> {
     splice_edits(
         text,
-        &mask_conninfo_creds_edits(text, query, lookbehind),
+        &mask_conninfo_creds_edits(text, query, lookbehind, anchors),
         "***",
     )
 }
@@ -19943,7 +20326,8 @@ fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
     }
     if query != QueryNames::None || libpq_conninfo_creds {
         let src: &str = owned.as_deref().unwrap_or(text);
-        if let Cow::Owned(out) = mask_conninfo_creds(src, query, libpq_conninfo_creds) {
+        if let Cow::Owned(out) = mask_conninfo_creds(src, query, libpq_conninfo_creds, auth.anchors)
+        {
             owned = Some(out);
         }
     }
@@ -22561,6 +22945,176 @@ mod tests {
             scrub_log_text("plain text", both_userinfo),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn uri_query_header_values_stop_at_query_boundaries_for_every_name() {
+        let api_rules = RuleSet::API_KEY_HEADERS;
+        for name in API_KEY_HEADER_NAMES {
+            for prefix in ["?", "&"] {
+                let text = format!("GET https://x/v1{prefix}{name}=tok_secret rejected");
+                let expected = format!("GET https://x/v1{prefix}{name}=*** rejected");
+                let out = scrub_log_text(&text, api_rules);
+                assert_eq!(out, expected, "{text:?}");
+                assert_eq!(scrub_log_text(out.as_ref(), api_rules), out);
+            }
+        }
+        let auth_rules = RuleSet::AUTH_HEADERS_STRICT;
+        for name in AUTH_HEADER_NAMES {
+            for prefix in ["?", "&"] {
+                let text = format!("GET https://x/v1{prefix}{name}=tok_secret rejected");
+                let expected = format!("GET https://x/v1{prefix}{name}=*** rejected");
+                let out = scrub_log_text(&text, auth_rules);
+                assert_eq!(out, expected, "{text:?}");
+                assert_eq!(scrub_log_text(out.as_ref(), auth_rules), out);
+            }
+        }
+        for (text, want) in [
+            (
+                "GET https://x/v1?api_key=tok_secret (401 Unauthorized)",
+                "GET https://x/v1?api_key=*** (401 Unauthorized)",
+            ),
+            (
+                "GET https://x/v1?api_key=S \"401 Unauthorized\"",
+                "GET https://x/v1?api_key=*** \"401 Unauthorized\"",
+            ),
+            (
+                "GET https://x/v1?authorization=Bearer%20tok_secret rejected",
+                "GET https://x/v1?authorization=*** rejected",
+            ),
+            (
+                "GET https://x/v1?authorization=Bearer tok123 rejected",
+                "GET https://x/v1?authorization=Bearer *** rejected",
+            ),
+            (
+                r"GET https://x/v1?authorization=Bearer tok123\trejected",
+                r"GET https://x/v1?authorization=Bearer ***\trejected",
+            ),
+            (
+                "GET https://x?api_key=tok, retrying",
+                "GET https://x?api_key=***, retrying",
+            ),
+            (
+                "GET https://x?api_key=tok; retrying",
+                "GET https://x?api_key=***; retrying",
+            ),
+            (
+                "GET https://x?api_key=tok1,tok2 rejected",
+                "GET https://x?api_key=*** rejected",
+            ),
+            ("(...?api_key=tok) rejected", "(...?api_key=***) rejected"),
+            ("?api_key=)secret rejected", "?api_key=*** rejected"),
+            ("?api_key=;secret rejected", "?api_key=*** rejected"),
+            ("?api_key=***,secret rejected", "?api_key=***,*** rejected"),
+            ("?api_key=***)secret rejected", "?api_key=***)*** rejected"),
+            ("?api_key=*** rejected", "?api_key=*** rejected"),
+            ("?api_key=&next=1", "?api_key=&next=1"),
+            ("?api_key=) rejected", "?api_key=) rejected"),
+            ("?api_key=; rejected", "?api_key=; rejected"),
+            ("?api_key=, rejected", "?api_key=, rejected"),
+            ("?api_key=***\"secret\" rejected", "?api_key=*** rejected"),
+        ] {
+            let out = scrub_log_text(text, RuleSet::ALL);
+            assert_eq!(out, want, "{text:?}");
+            assert_eq!(scrub_log_text(out.as_ref(), RuleSet::ALL), out);
+        }
+    }
+
+    #[test]
+    fn uri_query_api_key_ownership_borrows_and_preserves_json_framing() {
+        for text in [
+            "?api_key=***",
+            "?api_key=*** rejected",
+            "{\"url\":\"https://x?api_key=***\"}",
+            r#"{"msg":"{\"url\":\"https://x?api_key=***\",\"ok\":1}"}"#,
+        ] {
+            for rules in [
+                RuleSet::API_KEY_HEADERS,
+                RuleSet::API_KEY_HEADERS | RuleSet::URI_QUERY_CREDS_EXTENDED,
+                RuleSet::ALL,
+            ] {
+                let out = scrub_log_text(text, rules);
+                assert_eq!(out, text);
+                assert!(
+                    matches!(out, Cow::Borrowed(_)),
+                    "owned {text:?} under {rules:?}"
+                );
+            }
+        }
+        assert!(matches!(
+            scrub_log_text("?api_key=***", RuleSet::DEFAULT),
+            Cow::Owned(_)
+        ));
+        assert!(matches!(
+            scrub_log_text("?api_key=***", RuleSet::URI_QUERY_CREDS_EXTENDED),
+            Cow::Owned(_)
+        ));
+        assert!(matches!(
+            scrub_log_text("?api_key=***", RuleSet::URI_QUERY_CREDS_BARE),
+            Cow::Owned(_)
+        ));
+        assert!(matches!(
+            scrub_log_text("?password=***", RuleSet::ALL),
+            Cow::Owned(_)
+        ));
+        assert!(matches!(
+            scrub_log_text("a://u:***@h", RuleSet::ALL),
+            Cow::Owned(_)
+        ));
+        for (text, want) in [
+            (
+                "{\"url\": \"https://x?api_key=tok\", \"status\": 401}",
+                "{\"url\": \"https://x?api_key=***\", \"status\": 401}",
+            ),
+            (
+                "{\"url\":\"https://x?api_key=tok\",\"next\":\"https://y?token=secret&ok=1\"}",
+                "{\"url\":\"https://x?api_key=***\",\"next\":\"https://y?token=***&ok=1\"}",
+            ),
+            (
+                r#"{"msg":"{\"url\":\"https://x?api_key=tok\",\"next\":\"https://y?token=secret&ok=1\"}"}"#,
+                r#"{"msg":"{\"url\":\"https://x?api_key=***\",\"next\":\"https://y?token=***&ok=1\"}"}"#,
+            ),
+            (
+                "{\"url\":\"https://x?api_key=abc;password=secret\", \"status\": 401}",
+                "{\"url\":\"https://x?api_key=***\", \"status\": 401}",
+            ),
+            (
+                "curl -H 'GET https://x/v1?api_key=tok_secret' https://y",
+                "curl -H 'GET https://x/v1?api_key=***' https://y",
+            ),
+            (
+                "GET https://x?api_key=\"tok_secret\" rejected",
+                "GET https://x?api_key=\"***\" rejected",
+            ),
+            (
+                "GET https://x?api_key=\"a&token=secret\" rejected",
+                "GET https://x?api_key=\"***\" rejected",
+            ),
+            (
+                "GET https://x?api_key=\"tok_secret\"SECRETMARK rejected",
+                "GET https://x?api_key=*** rejected",
+            ),
+            (
+                "GET https://x?api_key=\"a\"SECRETMARK;password=secret\", \"status\": 401",
+                "GET https://x?api_key=***\", \"status\": 401",
+            ),
+            (
+                "Authorization: &api_key=secret1 secret2",
+                "Authorization: ***",
+            ),
+            (
+                "x-api-key: k1&api_key=secret1 status=200",
+                "x-api-key: ***&api_key=*** status=200",
+            ),
+            (
+                "x-api-key: k1, api_key=secret1 secret2",
+                "x-api-key: ***, api_key=***",
+            ),
+        ] {
+            let out = scrub_log_text(text, RuleSet::ALL);
+            assert_eq!(out, want, "{text:?}");
+            assert_eq!(scrub_log_text(out.as_ref(), RuleSet::ALL), out);
+        }
     }
 
     #[test]

@@ -4516,6 +4516,93 @@
       "text": "{\"x-api-key\": [\"SECRETALPHA\", \"SECRETBETA\"], \"user\": \"ada\"}",
       "scrub": "{\"x-api-key\": [\"tok~c1cadf74533d\", \"tok~6d86c3fb4e39\"], \"user\": \"ada\"}",
       "contains": true
+    },
+    {
+      "name": "api-key-query-fixed-point-emits-zero-spans-under-log-all",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "?api_key=*** rejected",
+      "scrub": "?api_key=*** rejected",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "api-key-query-exact-allowlist-not-remasked-by-conninfo",
+      "labels": [
+        "all"
+      ],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all",
+          "allow_exact": [
+            "public-tok"
+          ]
+        }
+      ],
+      "text": "?api_key=public-tok&password=secret",
+      "scrub": "?api_key=public-tok&password=***",
+      "contains": true
+    },
+    {
+      "name": "api-key-query-nested-conninfo-preserves-json",
+      "labels": [
+        "all"
+      ],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "{\"url\":\"https://x?api_key=abc;password=secret\", \"status\": 401}",
+      "scrub": "{\"url\":\"https://x?api_key=***\", \"status\": 401}",
+      "contains": true
+    },
+    {
+      "name": "api-key-query-compact-json-sibling-is-masked",
+      "labels": [
+        "all"
+      ],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "{\"url\":\"https://x?api_key=tok\",\"next\":\"https://y?token=secret&ok=1\"}",
+      "scrub": "{\"url\":\"https://x?api_key=***\",\"next\":\"https://y?token=***&ok=1\"}",
+      "contains": true
+    },
+    {
+      "name": "api-key-query-folded-raw-shadow-monotonic",
+      "fold_mode": "nfkc_default_ignorable",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "?api_key=secret\u200b rejected",
+      "scrub": "?api_key=*** rejected",
+      "scrub_folded": "?api_key=*** rejected",
+      "spans_folded": [
+        { "start": 9, "end": 16, "rule": "all", "label": "all" }
+      ],
+      "contains_folded": true,
+      "labels_folded": ["all"],
+      "contains": true
     }
   ],
   "refusals": [

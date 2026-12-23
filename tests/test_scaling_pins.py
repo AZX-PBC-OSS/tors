@@ -1235,6 +1235,31 @@ class TestApiKeyHeaderListScaling:
         )
 
     @pytest.mark.timing
+    def test_an_even_backslash_query_value_flood_stays_linear(self) -> None:
+        """Even escape runs do not rescan their prefix at every pair."""
+        _assert_exact_then_linear(
+            lambda count: "?api_key=tok" + "\\" * count + '"',
+            lambda _count: '?api_key=***"',
+            ["api_key_headers"],
+            small=2_000,
+            large=8_000,
+            label="the URI-query even-backslash flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_malformed_serialized_query_sibling_flood_stays_linear(self) -> None:
+        """Rejected serialized sibling candidates do not rescan the whole tail."""
+        unit = r'\\\",\\\"k\\\":{\\\"x\\\":\\\"v\\\"}'
+        _assert_exact_then_linear(
+            lambda count: "?api_key=tok" + unit * count + r'\\\",oops',
+            lambda _count: "?api_key=***",
+            ["api_key_headers"],
+            small=1_000,
+            large=4_000,
+            label="the malformed serialized query sibling flood pin",
+        )
+
+    @pytest.mark.timing
     def test_a_mixed_quote_escaped_key_flood_stays_linear(self) -> None:
         """16k -> 64k mixed-quote escaped-key units (160k -> 640k chars, 4x).
 

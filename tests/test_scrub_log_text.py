@@ -4938,6 +4938,24 @@ class TestAuthHeadersStrict:
             assert out == expected, (rules, text)
             assert reference_scrub_log_text(text, rules) == expected, (rules, text)
 
+    def test_uri_query_known_scheme_preserves_serialized_json_siblings(self) -> None:
+        original = '{"url":"https://x?authorization=Bearer tok","next":"https://y?token=secret&ok=1"}'
+        strict_redacted = original.replace("Bearer tok", "Bearer ***")
+        all_redacted = strict_redacted.replace("token=secret", "token=***")
+        for depth in (1, 2):
+            text = original
+            strict_expected = strict_redacted
+            all_expected = all_redacted
+            for _ in range(depth):
+                text = json.dumps(text)
+                strict_expected = json.dumps(strict_expected)
+                all_expected = json.dumps(all_expected)
+            for rules, expected in ((AUTH_STRICT, strict_expected), (LOG_RULES_ALL, all_expected)):
+                out = scrub_log_text(text, rules)
+                assert out == expected, (depth, rules)
+                assert reference_scrub_log_text(text, rules) == expected
+                assert scrub_log_text(out, rules) == out
+
 
 class TestAuthAnchorPreservation:
     @pytest.mark.parametrize(
@@ -6624,6 +6642,246 @@ class TestApiKeyHeaders:
         for empty in ("(x-api-key: )", "(x-api-key: ) status=200", "x_api_key=&next=1"):
             assert scrub_log_text(empty, API_KEY) is empty, empty
             assert reference_scrub_log_text(empty, API_KEY) == empty, empty
+
+    def test_query_parameter_header_names_stop_at_uri_query_boundaries(self) -> None:
+        api_rule_sets = (
+            API_KEY,
+            API_KEY + ["uri_query_creds_extended"],
+            LOG_RULES_ALL,
+        )
+        for name in (
+            "x-goog-api-key",
+            "x_goog_api_key",
+            "x-api-key",
+            "x_api_key",
+            "api-key",
+            "api_key",
+        ):
+            for display in (name, name.upper(), name.title()):
+                for prefix in ("?", "&"):
+                    text = f"GET https://x/v1{prefix}{display}=tok_secret rejected"
+                    expected = f"GET https://x/v1{prefix}{display}=*** rejected"
+                    for rules in api_rule_sets:
+                        out = scrub_log_text(text, rules)
+                        assert out == expected, (text, rules)
+                        assert reference_scrub_log_text(text, rules) == expected
+                        assert reference.reference_scrub_log_text_once(text, rules) == expected
+                        assert scrub_log_text(out, rules) == out
+        auth_rule_sets = (
+            AUTH_STRICT,
+            ["auth_headers_strict", "api_key_headers"],
+            LOG_RULES_ALL,
+        )
+        for name in ("proxy-authorization", "proxy_authorization", "authorization"):
+            for display in (name, name.upper(), name.title()):
+                for prefix in ("?", "&"):
+                    text = f"GET https://x/v1{prefix}{display}=tok_secret rejected"
+                    expected = f"GET https://x/v1{prefix}{display}=*** rejected"
+                    for rules in auth_rule_sets:
+                        out = scrub_log_text(text, rules)
+                        assert out == expected, (text, rules)
+                        assert reference_scrub_log_text(text, rules) == expected
+                        assert reference.reference_scrub_log_text_once(text, rules) == expected
+                        assert scrub_log_text(out, rules) == out
+
+    def test_query_parameter_boundary_table(self) -> None:
+        owner_rows = [
+            (
+                "GET https://x/v1?api_key=tok_secret (401 Unauthorized)",
+                "GET https://x/v1?api_key=*** (401 Unauthorized)",
+            ),
+            (
+                "GET https://x/v1?api_key=S \"401 Unauthorized\"",
+                "GET https://x/v1?api_key=*** \"401 Unauthorized\"",
+            ),
+            (
+                "GET https://x/v1?authorization=Bearer%20tok_secret rejected",
+                "GET https://x/v1?authorization=*** rejected",
+            ),
+            (
+                "GET https://x/v1?authorization=Bearer tok123 rejected",
+                "GET https://x/v1?authorization=Bearer *** rejected",
+            ),
+            (
+                "GET https://x/v1?authorization=Bearer tok123\\trejected",
+                "GET https://x/v1?authorization=Bearer ***\\trejected",
+            ),
+            (
+                "GET https://x/v1?authorization=Bearer tok123\trejected",
+                "GET https://x/v1?authorization=Bearer ***\trejected",
+            ),
+            (
+                'GET https://x?api_key="tok_secret" rejected',
+                'GET https://x?api_key="***" rejected',
+            ),
+            (
+                'GET https://x?api_key="tok", retrying',
+                'GET https://x?api_key="***", retrying',
+            ),
+            (
+                'GET https://x?api_key="tok",secret rejected',
+                'GET https://x?api_key=*** rejected',
+            ),
+            (
+                'GET https://x?api_key="tok_secret"SECRETMARK rejected',
+                "GET https://x?api_key=*** rejected",
+            ),
+            (
+                'GET https://x?api_key=abc"def123 rejected',
+                "GET https://x?api_key=*** rejected",
+            ),
+            (
+                "GET https://x?api_key=abc)def123 rejected",
+                "GET https://x?api_key=*** rejected",
+            ),
+            (
+                "GET https://x?api_key=tok, retrying",
+                "GET https://x?api_key=***, retrying",
+            ),
+            (
+                "GET https://x?api_key=tok; retrying",
+                "GET https://x?api_key=***; retrying",
+            ),
+            (
+                "GET https://x?api_key=tok1,tok2 rejected",
+                "GET https://x?api_key=*** rejected",
+            ),
+            (
+                "GET https://x?api_key=tok1;tok2 rejected",
+                "GET https://x?api_key=*** rejected",
+            ),
+            (
+                "(...?api_key=tok) rejected",
+                "(...?api_key=***) rejected",
+            ),
+            (
+                "GET https://x?api_key=S\\trejected",
+                "GET https://x?api_key=***\\trejected",
+            ),
+            (
+                "GET https://x?api_key=S\trejected",
+                "GET https://x?api_key=***\trejected",
+            ),
+            (
+                "GET https://x?api_key=S\u00a0rejected",
+                "GET https://x?api_key=***\u00a0rejected",
+            ),
+            (
+                "GET https://x?api_key=S\\\\trejected",
+                "GET https://x?api_key=***",
+            ),
+            (
+                "GET https://x?api_key= rejected",
+                "GET https://x?api_key= ***",
+            ),
+            (
+                "?api_key= secret trailing",
+                "?api_key= *** trailing",
+            ),
+            ("?api_key=&next=1", "?api_key=&next=1"),
+            ("?api_key= &next=1", "?api_key= &next=1"),
+            ("?api_key=) rejected", "?api_key=) rejected"),
+            ("?api_key=; rejected", "?api_key=; rejected"),
+            ("?api_key=, rejected", "?api_key=, rejected"),
+            ("?api_key=)secret rejected", "?api_key=*** rejected"),
+            ("?api_key=;secret rejected", "?api_key=*** rejected"),
+            ("?api_key=*** rejected", "?api_key=*** rejected"),
+            ('?api_key=*** "401"', '?api_key=*** "401"'),
+            ("?api_key=*** )secret", "?api_key=*** )secret"),
+            ("?api_key=*** :: 401", "?api_key=*** :: 401"),
+            ("?api_key=*** &&Zq9SecretMarker", "?api_key=*** &&Zq9SecretMarker"),
+            ("?api_key=***&next=1", "?api_key=***&next=1"),
+            ("?api_key=***\\trejected", "?api_key=***\\trejected"),
+            ("?api_key=***,secret rejected", "?api_key=***,*** rejected"),
+            ("?api_key=***;secret rejected", "?api_key=***;*** rejected"),
+            ("?api_key=***)secret rejected", "?api_key=***)*** rejected"),
+            ('?api_key=***"secret" rejected', "?api_key=*** rejected"),
+        ]
+        auth_rule_sets = (
+            AUTH_STRICT,
+            ["auth_headers_strict", "api_key_headers"],
+            LOG_RULES_ALL,
+        )
+        for text, expected in owner_rows:
+            rule_sets = (
+                auth_rule_sets if "authorization=" in text else (
+                    API_KEY,
+                    API_KEY + ["uri_query_creds_extended"],
+                    LOG_RULES_ALL,
+                )
+            )
+            for rules in rule_sets:
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules)
+                assert reference_scrub_log_text(text, rules) == expected
+                assert scrub_log_text(out, rules) == out
+        all_rows = [
+            (
+                '{"url": "https://x/v1?api_key=tok_secret", "status": 401}',
+                '{"url": "https://x/v1?api_key=***", "status": 401}',
+            ),
+            (
+                '{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}',
+                '{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}',
+            ),
+            (
+                '{"url":"https://x?api_key=abc;password=secret", "status": 401}',
+                '{"url":"https://x?api_key=***", "status": 401}',
+            ),
+            (
+                "curl -H 'GET https://x/v1?api_key=tok_secret' https://y",
+                "curl -H 'GET https://x/v1?api_key=***' https://y",
+            ),
+            (
+                'GET https://x?api_key="a&token=secret" rejected',
+                'GET https://x?api_key="***" rejected',
+            ),
+            (
+                'GET https://x?api_key="a"SECRETMARK;password=secret", "status": 401',
+                'GET https://x?api_key=***", "status": 401',
+            ),
+            (
+                r'{"msg":"{\"url\":\"https://x?api_key=tok\",\"next\":\"https://y?token=secret&ok=1\"}"}',
+                r'{"msg":"{\"url\":\"https://x?api_key=***\",\"next\":\"https://y?token=***&ok=1\"}"}',
+            ),
+        ]
+        for text, expected in all_rows:
+            out = scrub_log_text(text, LOG_RULES_ALL)
+            assert out == expected, text
+            assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+            assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == expected
+            assert scrub_log_text(out, LOG_RULES_ALL) == out
+            if text.startswith("{"):
+                assert json.loads(out) == json.loads(expected)
+                if '"msg"' in text:
+                    assert json.loads(json.loads(out)["msg"]) == json.loads(
+                        json.loads(expected)["msg"]
+                    )
+        compact = '{"url":"https://x?api_key=tok","next":"https://y?token=secret"}'
+        compact_out = scrub_log_text(compact, LOG_RULES_ALL)
+        assert "secret" not in compact_out
+        assert "api_key=***" in compact_out
+        assert reference_scrub_log_text(compact, LOG_RULES_ALL) == compact_out
+
+    def test_query_parameter_ownership_preserves_deeply_serialized_json(self) -> None:
+        text = '{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}'
+        expected = (
+            '{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}'
+        )
+        for _ in range(2):
+            text = json.dumps(text)
+            expected = json.dumps(expected)
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+        for _ in range(2):
+            out = json.loads(out)
+            expected = json.loads(expected)
+        assert json.loads(out) == json.loads(expected)
 
 
 class TestCookieHeaders:
@@ -8938,6 +9196,31 @@ class TestIdentityReturn:
             out = scrub_log_text(text)
             assert out == text
             assert out is not text, text
+
+    def test_api_key_query_ownership_identity_rows(self) -> None:
+        for text in (
+            "?api_key=***",
+            "?api_key=*** rejected",
+            '{"url":"https://x?api_key=***"}',
+            r'{"msg":"{\"url\":\"https://x?api_key=***\",\"ok\":1}"}',
+        ):
+            for rules in (
+                API_KEY,
+                API_KEY + ["uri_query_creds_extended"],
+                LOG_RULES_ALL,
+            ):
+                out = scrub_log_text(text, rules)
+                assert out == text
+                assert out is text, (text, rules)
+        for text, rules in (
+            ("?api_key=***", LOG_RULES_DEFAULT),
+            ("?api_key=***", ["uri_query_creds_extended"]),
+            ("?api_key=***", ["uri_query_creds_bare"]),
+            ("?password=***", LOG_RULES_ALL),
+            ("a://u:***@h", LOG_RULES_ALL),
+        ):
+            out = scrub_log_text(text, rules)
+            assert out is not text, (text, rules)
 
 
 class TestIdempotence:

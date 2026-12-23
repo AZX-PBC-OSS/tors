@@ -4841,3 +4841,96 @@ def test_reference_strict_array_candidate_frames_match_emitted_any() -> None:
     )
     assert spans
     assert strict_frames and candidates
+
+
+_URI_QUERY_HEADER_NAMES = (
+    "x-goog-api-key",
+    "x_goog_api_key",
+    "x-api-key",
+    "x_api_key",
+    "api-key",
+    "api_key",
+    "proxy-authorization",
+    "proxy_authorization",
+    "authorization",
+)
+_URI_QUERY_RULE_SETS = (
+    ("api_key_headers",),
+    ("auth_headers_strict",),
+    ("api_key_headers", "uri_query_creds_extended"),
+    ("auth_headers_strict", "api_key_headers"),
+    LOG_RULES_ALL,
+)
+_URI_QUERY_PARITY_CASES = tuple(
+    (name, prefix, rules)
+    for name in _URI_QUERY_HEADER_NAMES
+    for prefix in ("?", "&")
+    for rules in _URI_QUERY_RULE_SETS
+    if (
+        ("authorization" in name and "auth_headers_strict" in rules)
+        or ("authorization" not in name and "api_key_headers" in rules)
+    )
+)
+
+
+@pytest.mark.parametrize(("name", "prefix", "rules"), _URI_QUERY_PARITY_CASES)
+def test_uri_query_header_boundaries_match_the_cache_free_oracle(
+    name: str, prefix: str, rules: tuple[str, ...]
+) -> None:
+    text = f"GET https://x/v1{prefix}{name}=tok_secret rejected"
+    expected = f"GET https://x/v1{prefix}{name}=*** rejected"
+
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == expected, (text, rules)
+    assert reference.reference_scrub_log_text(text, rules) == expected
+    assert reference.reference_scrub_log_text_once(text, rules) == expected
+    assert tors.scrub_log_text(out, rules) == out
+    assert reference.reference_scrub_log_text(out, rules) == out
+
+
+@given(
+    name=st.sampled_from(_URI_QUERY_HEADER_NAMES),
+    prefix=st.sampled_from(["?", "&"]),
+    key_quoted=st.booleans(),
+    value=st.sampled_from(
+        [
+            "tok_secret",
+            '"tok_secret"',
+            '"a&token=secret"',
+            'abc"def123',
+            "abc)def123",
+            "tok1,tok2",
+            "tok1;tok2",
+            "***",
+            "***,secret",
+            ";secret",
+            ",secret",
+            ")secret",
+            "S\\trejected",
+            "S\\\\trejected",
+            "S\u00a0rejected",
+        ]
+    ),
+    suffix=st.sampled_from(
+        ["", " rejected", ", retrying", "; retrying", ') rejected', '" rejected']
+    ),
+    rules=st.sampled_from(_URI_QUERY_RULE_SETS),
+)
+@settings(max_examples=250, deadline=None)
+def test_uri_query_header_boundary_hypothesis_parity_and_fixed_point(
+    name: str,
+    prefix: str,
+    key_quoted: bool,
+    value: str,
+    suffix: str,
+    rules: tuple[str, ...],
+) -> None:
+    key = f'"{name}"' if key_quoted else name
+    text = f"GET https://x/v1{prefix}{key}={value}{suffix}"
+
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == reference.reference_scrub_log_text(text, rules), (text, rules)
+    assert tors.scrub_log_text(out, rules) == out, (text, rules, out)
+    assert reference.reference_scrub_log_text(out, rules) == out, (text, rules, out)

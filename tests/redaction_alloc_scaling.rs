@@ -122,6 +122,24 @@ fn ordinary_single_anchor_no_edit_paths_allocate_nothing() {
 }
 
 #[test]
+fn uri_query_api_key_no_edit_paths_allocate_nothing() {
+    let composed = RuleSet::API_KEY_HEADERS | RuleSet::URI_QUERY_CREDS_EXTENDED;
+    for rules in [RuleSet::API_KEY_HEADERS, composed, RuleSet::ALL] {
+        for text in [
+            "?api_key=*** rejected",
+            r#"{"url":"https://x?api_key=***"}"#,
+        ] {
+            let _ = measure_allocations(|| scrub_log_text(text, rules));
+            let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
+            assert_eq!(out.as_ref(), text, "no-edit path changed {text:?}");
+            assert!(matches!(out, Cow::Borrowed(_)), "{text:?} was copied");
+            assert_eq!(stats.calls, 0, "{text:?} allocated on a no-edit path");
+            assert_eq!(stats.bytes, 0, "{text:?} allocated bytes on a no-edit path");
+        }
+    }
+}
+
+#[test]
 fn preserved_quoted_list_and_array_no_edit_paths_allocate_nothing() {
     let cases: [(&str, RuleSet); 8] = [
         (r#"x-api-key: "***", "***""#, RuleSet::API_KEY_HEADERS),

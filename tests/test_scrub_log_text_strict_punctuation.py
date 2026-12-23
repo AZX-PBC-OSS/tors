@@ -2491,3 +2491,110 @@ class TestPunctuationLedStrictValues:
                 rules,
             )
             assert scrub_log_text(got, rules) == got, (text, rules)
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                "GET https://x?api_key=S\\trejected",
+                API_KEY,
+                "GET https://x?api_key=***\\trejected",
+            ),
+            (
+                "GET https://x?api_key=S\trejected",
+                API_KEY,
+                "GET https://x?api_key=***\trejected",
+            ),
+            (
+                "GET https://x?api_key=S\u00a0rejected",
+                API_KEY,
+                "GET https://x?api_key=***\u00a0rejected",
+            ),
+            (
+                "GET https://x?api_key=S\\\\trejected",
+                API_KEY,
+                "GET https://x?api_key=***",
+            ),
+            (
+                'GET https://x?api_key=abc"def" rejected',
+                API_KEY,
+                "GET https://x?api_key=*** rejected",
+            ),
+            (
+                "GET https://x?api_key=abc)def123 rejected",
+                API_KEY,
+                "GET https://x?api_key=*** rejected",
+            ),
+            (
+                "?api_key=)secret rejected",
+                API_KEY,
+                "?api_key=*** rejected",
+            ),
+            (
+                "?api_key=;secret rejected",
+                API_KEY,
+                "?api_key=*** rejected",
+            ),
+            (
+                "?api_key=***,secret rejected",
+                API_KEY,
+                "?api_key=***,*** rejected",
+            ),
+            (
+                "?api_key=***;secret rejected",
+                API_KEY,
+                "?api_key=***;*** rejected",
+            ),
+            (
+                "?api_key=***)secret rejected",
+                API_KEY,
+                "?api_key=***)*** rejected",
+            ),
+            (
+                '?api_key=***"secret" rejected',
+                API_KEY,
+                "?api_key=*** rejected",
+            ),
+            (
+                '?api_key="tok_secret"SECRETMARK rejected',
+                API_KEY,
+                "?api_key=*** rejected",
+            ),
+            (
+                '?api_key="a&token=secret" rejected',
+                LOG_RULES_ALL,
+                '?api_key="***" rejected',
+            ),
+            (
+                '{"url":"https://x?api_key=abc;password=secret", "status": 401}',
+                LOG_RULES_ALL,
+                '{"url":"https://x?api_key=***", "status": 401}',
+            ),
+            (
+                "curl -H 'GET https://x?api_key=tok_secret' https://y",
+                LOG_RULES_ALL,
+                "curl -H 'GET https://x?api_key=***' https://y",
+            ),
+            (
+                "?api_key=*** rejected",
+                API_KEY,
+                "?api_key=*** rejected",
+            ),
+            (
+                "?api_key=*** &&Zq9SecretMarker",
+                API_KEY,
+                "?api_key=*** &&Zq9SecretMarker",
+            ),
+        ],
+    )
+    def test_uri_query_punctuation_and_wrapper_boundaries(
+        self, text: str, rules: list[str], expected: str
+    ) -> None:
+        _assert_anchor_fixed_point(
+            text,
+            rules,
+            expected,
+            secrets=("tok_secret", "SECRETMARK", "password=secret"),
+        )
+        if text.startswith("{"):
+            assert json.loads(scrub_log_text(text, rules)) == json.loads(expected)
