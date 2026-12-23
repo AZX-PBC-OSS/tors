@@ -8881,18 +8881,17 @@ fn strict_known_scheme_quoted(
                 FrameRunStop::Clean(_) => return None,
                 FrameRunStop::Content(content) => empty_amp_content = Some(content),
             }
-        } else if is_strict_known_scheme_quoted_tail_boundary(
-            text,
-            closer_end,
-            query_field,
-            anchors,
-            memo,
-        ) || is_frame_json_outer_quote_closer(
-            text,
-            closer_end,
-            frame,
-            &mut memo.quote_closer,
-        ) {
+        } else if (bare_kind.stops_at_whitespace()
+            && bytes.get(closer_end..closer_end + 2) == Some(b"\\t"))
+            || is_strict_known_scheme_quoted_tail_boundary(
+                text,
+                closer_end,
+                query_field,
+                anchors,
+                memo,
+            )
+            || is_frame_json_outer_quote_closer(text, closer_end, frame, &mut memo.quote_closer)
+        {
             return checked_auth_span(text, (start, closer_end));
         }
     }
@@ -10873,8 +10872,15 @@ fn opaque_auth_token(bytes: &[u8], value_start: usize) -> Option<(usize, usize)>
 /// The end of a bare `=`-delimited auth value before its query separator.
 /// `&` inside a quoted auth-param is credential content, not a field boundary;
 /// an unclosed quote keeps the parser's fail-closed end rather than exposing
-/// the remainder of that quote.
+/// the remainder of that quote. A fail-closed span extending past a
+/// correlation token also keeps its suffix instead of collapsing back to a
+/// preserved token at the separator.
 fn auth_bare_query_value_end(text: &str, start: usize, end: usize) -> usize {
+    if secret_impl::secret_correlation_token_end_at(text, start)
+        .is_some_and(|token_end| token_end < end)
+    {
+        return end;
+    }
     let bytes = text.as_bytes();
     let mut i = start;
     let mut memo = QuoteCloserMemo::default();
@@ -12705,6 +12711,8 @@ fn strict_value_derived_glued_tail_span(
             )
         } else {
             is_strict_outer_quote_closer(text, closer_end, query_field, memo, anchors)
+                || (bare_kind.stops_at_whitespace()
+                    && bytes.get(closer_end..closer_end + 2) == Some(b"\\t"))
                 || is_frame_json_outer_quote_closer(text, closer_end, frame, &mut memo.quote_closer)
                 || enclosing_wrapper.is_some_and(|wrapper| {
                     matches_clean_wrapper_closer_at(
@@ -13207,7 +13215,15 @@ fn strict_comma_ows_list_value(
     let bytes = text.as_bytes();
     let mut start = strict_preserved_prefix_end(text, value_start, anchors, query_field, memo)
         .unwrap_or(value_start);
-    if uri_query && start > value_start {
+    // A following correlation token must not become a preserved one-field
+    // span at a query `&`: use the colon tail geometry so a credential-bearing
+    // glued suffix remains inside the fail-closed edit.
+    let preserved_tail_start = skip_python_non_eol_space(text, start);
+    let fail_closed_trailing_correlation = start > value_start
+        && known_scheme_correlation_token_end_at(text, value_start).is_some()
+        && preserved_tail_start > start
+        && secret_impl::secret_correlation_token_end_at(text, preserved_tail_start).is_some();
+    if uri_query && start > value_start && !fail_closed_trailing_correlation {
         let next = text[start..].chars().next();
         if next.is_none()
             || next.is_some_and(is_python_space)
@@ -13290,6 +13306,11 @@ fn strict_comma_ows_list_value(
             return checked_comma_ows_list_span(text, (next_elem, end));
         }
     }
+    let bare_kind = if fail_closed_trailing_correlation {
+        BareFrameKind::Colon
+    } else {
+        bare_kind
+    };
     let end = if start > value_start {
         // After a preserved `***` or correlation token, a non-whitespace
         // closer/terminator ends the header cleanly; horizontal whitespace
@@ -17216,14 +17237,31 @@ fn scan_auth_lanes(
                 count += 1;
                 strict_bare_lists = Some(bare_lists);
             } else if with_legacy_complement {
-                let mut strict_frames = Vec::new();
+                // Scan the legacy complement before materializing the strict
+                // frame list. A clean no-edit input such as a preserved
+                // correlation token leaves the complement empty, so the
+                // frame list is never allocated; a non-empty result reruns
+                // the exact frame-filtered pair below.
+                let complement_without_frames =
+                    mask_auth_headers_strict_complement_edits(text, &[], anchors);
                 strict_list = Some(count);
-                lists[count] =
-                    mask_auth_headers_strict_edits_with_frames(text, &mut strict_frames, anchors);
-                count += 1;
-                lists[count] =
-                    mask_auth_headers_strict_complement_edits(text, &strict_frames, anchors);
-                count += 1;
+                if complement_without_frames.is_empty() {
+                    lists[count] = mask_auth_headers_strict_edits(text, anchors);
+                    count += 1;
+                    lists[count] = complement_without_frames;
+                    count += 1;
+                } else {
+                    let mut strict_frames = Vec::new();
+                    lists[count] = mask_auth_headers_strict_edits_with_frames(
+                        text,
+                        &mut strict_frames,
+                        anchors,
+                    );
+                    count += 1;
+                    lists[count] =
+                        mask_auth_headers_strict_complement_edits(text, &strict_frames, anchors);
+                    count += 1;
+                }
             } else {
                 strict_list = Some(count);
                 lists[count] = mask_auth_headers_strict_edits(text, anchors);

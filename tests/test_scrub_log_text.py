@@ -3795,6 +3795,14 @@ class TestAuthHeadersStrict:
                 "Authorization: Bearer~2cfeea2142b1 ***",
             ),
             (
+                "Authorization=Bearer~2cfeea2142b1 github~0123456789ab&hunter2secret",
+                "Authorization=Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "?authorization=Bearer~2cfeea2142b1 github~0123456789ab&hunter2secret",
+                "?authorization=Bearer~2cfeea2142b1 ***",
+            ),
+            (
                 "Authorization: Bearer~2cfeea2142b1 ***secret",
                 "Authorization: Bearer~2cfeea2142b1 ***",
             ),
@@ -3842,6 +3850,8 @@ class TestAuthHeadersStrict:
             "status-trailing-quote",
             "nested-scheme",
             "nested-correlation-token",
+            "flattened-nested-correlation-token",
+            "query-nested-correlation-token",
             "trailing-asterisks",
             "non-scheme-aws-head",
             "non-scheme-github-head",
@@ -3861,6 +3871,33 @@ class TestAuthHeadersStrict:
         assert reference.reference_scrub_log_text_once(text, rules) == expected
         assert scrub_log_text(out, rules) == out
         assert reference.reference_scrub_log_text_once(out, rules) == out
+
+    def test_nested_flattened_correlation_guard_fails_closed(self) -> None:
+        text = (
+            "x-api-key: k1&authorization=Bearer~2cfeea2142b1 "
+            "github~0123456789ab&hunter2secret"
+        )
+
+        strict_out = scrub_log_text(text, AUTH_STRICT)
+        assert strict_out == "x-api-key: k1&authorization=Bearer~2cfeea2142b1 ***"
+        assert reference_scrub_log_text(text, AUTH_STRICT) == strict_out
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == strict_out
+
+        all_out = scrub_log_text(text, LOG_RULES_ALL)
+        assert all_out == "x-api-key: ***"
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == all_out
+        assert scrub_log_text(all_out, LOG_RULES_ALL) == all_out
+
+        payload = "?authorization=Bearer~2cfeea2142b1 github~0123456789ab&hunter2secret"
+        expected_payload = "?authorization=Bearer~2cfeea2142b1 ***"
+        wrapped = json.dumps({"hdr": payload, "next": "safe"})
+        expected = json.dumps({"hdr": expected_payload, "next": "safe"})
+        for rules in (AUTH_STRICT, LOG_RULES_ALL):
+            out = scrub_log_text(wrapped, rules)
+            assert out == expected
+            assert json.loads(out) == json.loads(expected)
+            assert reference_scrub_log_text(wrapped, rules) == expected
+            assert scrub_log_text(out, rules) == out
 
     def test_active_cookie_anchor_keeps_correlation_tail_under_all(self) -> None:
         token = "Bearer~2cfeea2142b1"
@@ -7188,6 +7225,51 @@ class TestApiKeyHeaders:
         assert "secret" not in compact_out
         assert "api_key=***" in compact_out
         assert reference_scrub_log_text(compact, LOG_RULES_ALL) == compact_out
+
+    def test_query_parameter_serialized_unicode_whitespace_is_not_escape_decoded(self) -> None:
+        for name, owner in (("api_key", API_KEY), ("authorization", AUTH_STRICT)):
+            scalar = f"https://x/v1?{name}=tok_secret\u00a0rejected"
+            scalar_expected = f"https://x/v1?{name}=***\u00a0rejected"
+            escaped = f"https://x/v1?{name}=tok_secret\\u00a0rejected"
+            escaped_expected = f"https://x/v1?{name}=***"
+            for rules in (owner, LOG_RULES_ALL):
+                for payload, expected, ensure_ascii in (
+                    (scalar, scalar_expected, False),
+                    (escaped, escaped_expected, True),
+                ):
+                    text = json.dumps(
+                        {"hdr": payload, "next": "safe"}, ensure_ascii=ensure_ascii
+                    )
+                    wanted = json.dumps(
+                        {"hdr": expected, "next": "safe"}, ensure_ascii=ensure_ascii
+                    )
+
+                    out = scrub_log_text(text, rules)
+
+                    assert out == wanted, (text, rules)
+                    assert reference_scrub_log_text(text, rules) == wanted
+                    assert reference.reference_scrub_log_text_once(text, rules) == wanted
+                    assert scrub_log_text(out, rules) == out
+
+    def test_query_parameter_serialized_quoted_values_preserve_tab_diagnostics(self) -> None:
+        cases = (
+            ("api_key", API_KEY, '"tok_secret"', '"***"'),
+            ("authorization", AUTH_STRICT, '"tok_secret"', '"***"'),
+            ("authorization", AUTH_STRICT, 'Bearer "tok_secret"', "Bearer ***"),
+        )
+        for name, owner, value, masked in cases:
+            payload = f"https://x/v1?{name}={value}\trejected"
+            expected_payload = f"https://x/v1?{name}={masked}\trejected"
+            text = json.dumps({"hdr": payload, "next": "safe"})
+            expected = json.dumps({"hdr": expected_payload, "next": "safe"})
+            for rules in (owner, LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+
+                assert out == expected, (text, rules)
+                assert json.loads(out) == json.loads(expected)
+                assert reference_scrub_log_text(text, rules) == expected
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+                assert scrub_log_text(out, rules) == out
 
     def test_query_parameter_ownership_preserves_deeply_serialized_json(self) -> None:
         text = '{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}'

@@ -1277,6 +1277,31 @@ class TestApiKeyHeaderListScaling:
             label="the api-key mixed-quote escaped-key flood pin",
         )
 
+    @pytest.mark.timing
+    def test_a_long_query_value_flood_stays_linear(self) -> None:
+        """A growing URI-query value (N -> 2N -> 4N) scans its quoted and
+        bare boundaries once per byte rather than rescanning the remaining
+        value at every escape or boundary byte."""
+        _assert_exact_then_linear_steps(
+            lambda count: "https://x/v1?api_key=" + "a" * count,
+            lambda _count: "https://x/v1?api_key=***",
+            _API_KEY_LIST_RULES,
+            small=10_000,
+            label="the URI-query long value flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_repeated_query_parameters_stay_linear(self) -> None:
+        """A repeated `?api_key=` query parameter chain (N -> 2N -> 4N) keeps
+        each parameter's value scan bounded to its own extent."""
+        _assert_exact_then_linear_steps(
+            lambda count: "?api_key=a" + "&api_key=a" * count,
+            lambda count: "?api_key=***" + "&api_key=***" * count,
+            _API_KEY_LIST_RULES,
+            small=2_000,
+            label="the repeated query parameter flood pin",
+        )
+
 
 class TestAuthHeadersStrictListScaling:
     @pytest.mark.timing
@@ -1490,6 +1515,30 @@ class TestAuthHeadersStrictListScaling:
             small=10_000,
             large=40_000,
             label="the strict-auth malformed PEM anchor flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_long_query_value_flood_stays_linear(self) -> None:
+        """A growing URI-query `authorization` value (N -> 2N -> 4N) stays a
+        single forward strict-value walk."""
+        _assert_exact_then_linear_steps(
+            lambda count: "https://x/v1?authorization=" + "a" * count,
+            lambda _count: "https://x/v1?authorization=***",
+            ["auth_headers_strict"],
+            small=10_000,
+            label="the strict-auth URI-query long value flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_repeated_query_parameters_stay_linear(self) -> None:
+        """Repeated `?authorization=` query parameters (N -> 2N -> 4N) each
+        charge only their own value extent."""
+        _assert_exact_then_linear_steps(
+            lambda count: "?authorization=a" + "&authorization=a" * count,
+            lambda count: "?authorization=***" + "&authorization=***" * count,
+            ["auth_headers_strict"],
+            small=2_000,
+            label="the strict-auth repeated query parameter flood pin",
         )
 
 
@@ -1980,6 +2029,41 @@ class TestAuthHeadersStrictFloodScaling:
             label="the compiled-redactor empty-quote tail flood pin",
         )
 
+    @pytest.mark.timing
+    def test_repeated_correlation_status_tails_stay_linear(self) -> None:
+        """Repeated correlation headers, repeated spaced status diagnostics,
+        and repeated bare `::` tails (N -> 2N -> 4N) keep the iterative tail
+        landing and inline correlation filter on single forward walks."""
+        token = "Authorization: Bearer~2cfeea2142b1"
+        _assert_exact_then_linear_steps(
+            lambda count: (token + " :: 401 ") * count,
+            lambda count: (token + " :: 401 ") * count,
+            _STRICT_AUTH_RULES,
+            small=2_000,
+            label="the repeated correlation header flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: token + " :: 401" * count,
+            lambda count: token + " :: 401" * count,
+            _STRICT_AUTH_RULES,
+            small=10_000,
+            label="the repeated correlation status tail flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: token + " ::" * count,
+            lambda count: token + " ::" * count,
+            _STRICT_AUTH_RULES,
+            small=10_000,
+            label="the repeated correlation bare colon tail flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: token + " :: SECRET" * count,
+            lambda _count: token + " ***",
+            _STRICT_AUTH_RULES,
+            small=5_000,
+            label="the repeated malformed correlation status tail flood pin",
+        )
+
 
 # --- scrub_log_text: anchor-handoff and quote-lookahead floods ---------------------
 #
@@ -2245,6 +2329,27 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             ),
             factor=large_fields // small_fields,
             label="the folded dense anchor reconciliation pin",
+        )
+
+    @pytest.mark.timing
+    def test_query_anchor_partial_owner_floods_stay_linear(self) -> None:
+        """Repeated `&api_key=a` and `?api_key=a ` partial-owner anchors inside
+        an API-key header (N -> 2N -> 4N) resolve through the cached handoff
+        chain instead of rescanning the remaining suffix per anchor."""
+        rules = ["api_key_headers", "uri_query_creds_extended"]
+        _assert_exact_then_linear_steps(
+            lambda count: "x-api-key: " + "&api_key=a" * count + " secret",
+            lambda _count: "x-api-key: ***",
+            rules,
+            small=5_000,
+            label="the query-anchor ampersand partial-owner flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: "x-api-key: " + "?api_key=a " * count + "secret",
+            lambda _count: "x-api-key: ***",
+            rules,
+            small=5_000,
+            label="the query-anchor space partial-owner flood pin",
         )
 
 
@@ -2564,6 +2669,30 @@ class TestSerializedHeaderArrayFloodScaling:
             ['api_key_headers'],
             small=10_000,
             label="the deeply nested serialized array stack pin",
+        )
+
+    @pytest.mark.timing
+    def test_serialized_query_and_correlation_tail_arrays_stay_linear(self) -> None:
+        """Serialized header arrays whose elements are URI-query parameters or
+        correlation status diagnostics (N -> 2N -> 4N) stay on the linear
+        serialized-array driver."""
+        _assert_exact_then_linear_steps(
+            lambda count: '{"x-api-key": ['
+            + '"?api_key=a", ' * count
+            + '"?api_key=a"]}',
+            lambda count: '{"x-api-key": [' + '"***", ' * count + '"***"]}',
+            _API_KEY_LIST_RULES,
+            small=5_000,
+            label="the serialized query-parameter array flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: '{"authorization": ['
+            + '"Bearer~2cfeea2142b1 :: 401", ' * count
+            + '"Bearer~2cfeea2142b1 :: 401"]}',
+            lambda count: '{"authorization": [' + '"***", ' * count + '"***"]}',
+            _STRICT_AUTH_RULES,
+            small=5_000,
+            label="the serialized correlation-tail array flood pin",
         )
 
 

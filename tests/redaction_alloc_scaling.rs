@@ -140,6 +140,30 @@ fn uri_query_api_key_no_edit_paths_allocate_nothing() {
 }
 
 #[test]
+fn scheme_correlation_no_edit_paths_allocate_nothing() {
+    for rules in [RuleSet::AUTH_HEADERS_STRICT, RuleSet::ALL] {
+        for text in [
+            "Authorization: Bearer~2cfeea2142b1 :: 401",
+            "Authorization: Bearer *** :: 401",
+        ] {
+            let _ = measure_allocations(|| scrub_log_text(text, rules));
+            let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
+            assert_eq!(out.as_ref(), text, "no-edit path changed {text:?}");
+            assert!(matches!(out, Cow::Borrowed(_)), "{text:?} was copied");
+            assert_eq!(
+                stats.calls, 0,
+                "{text:?} under {rules:?} allocated {} bytes across {} calls on a no-edit path",
+                stats.bytes, stats.calls
+            );
+            assert_eq!(
+                stats.bytes, 0,
+                "{text:?} under {rules:?} allocated bytes on a no-edit path"
+            );
+        }
+    }
+}
+
+#[test]
 fn preserved_quoted_list_and_array_no_edit_paths_allocate_nothing() {
     let cases: [(&str, RuleSet); 8] = [
         (r#"x-api-key: "***", "***""#, RuleSet::API_KEY_HEADERS),
@@ -280,6 +304,65 @@ fn ordinary_single_anchor_edit_paths_allocate_a_constant_count() {
         counts.iter().all(|&count| count == counts[0]),
         "ordinary single-anchor edit allocation count grew with payload length: {counts:?}"
     );
+}
+
+#[test]
+fn uri_query_api_key_edit_paths_allocate_a_constant_count() {
+    for rules in [RuleSet::API_KEY_HEADERS, RuleSet::ALL] {
+        let mut counts = Vec::new();
+        for length in [32usize, 64, 128] {
+            let secret = "a1".repeat(length / 2);
+            let text = format!("?api_key={secret} rejected");
+            let expected = "?api_key=*** rejected";
+            let _ = measure_allocations(|| scrub_log_text(&text, rules));
+            let (out, stats) = measure_allocations(|| scrub_log_text(&text, rules));
+            assert_eq!(out.as_ref(), expected);
+            counts.push(stats.calls);
+        }
+        assert!(
+            counts.iter().all(|&count| count == counts[0]),
+            "URI-query edit allocation count grew with payload length under {rules:?}: {counts:?}"
+        );
+    }
+}
+
+#[test]
+fn correlation_status_tail_edit_paths_allocate_a_constant_count() {
+    let cases: [(&str, RuleSet); 4] = [
+        (
+            "Authorization: Bearer {secret} :: 401",
+            RuleSet::AUTH_HEADERS,
+        ),
+        ("Authorization: Bearer {secret} :: 401", RuleSet::ALL),
+        (
+            "Authorization: Bearer~2cfeea2142b1 :: {secret}",
+            RuleSet::AUTH_HEADERS_STRICT,
+        ),
+        (
+            "Authorization: Bearer~2cfeea2142b1 :: {secret}",
+            RuleSet::ALL,
+        ),
+    ];
+    for (template, rules) in cases {
+        let mut counts = Vec::new();
+        for length in [32usize, 64, 128] {
+            let secret = "a1".repeat(length / 2);
+            let text = template.replace("{secret}", &secret);
+            let expected = if template.contains("Bearer~") {
+                "Authorization: Bearer~2cfeea2142b1 ***".to_owned()
+            } else {
+                "Authorization: Bearer *** :: 401".to_owned()
+            };
+            let _ = measure_allocations(|| scrub_log_text(&text, rules));
+            let (out, stats) = measure_allocations(|| scrub_log_text(&text, rules));
+            assert_eq!(out.as_ref(), expected);
+            counts.push(stats.calls);
+        }
+        assert!(
+            counts.iter().all(|&count| count == counts[0]),
+            "correlation tail edit allocation count grew with payload length for {template:?} under {rules:?}: {counts:?}"
+        );
+    }
 }
 
 fn assert_linear_allocation_growth(
@@ -524,6 +607,36 @@ fn flood_shapes_keep_bounded_linear_allocation_growth() {
                 + "}"
         },
         RuleSet::API_KEY_HEADERS,
+    );
+    assert_linear_allocation_growth(
+        "nested query-anchor ampersand flood",
+        |count| "x-api-key: ".to_owned() + &"&api_key=a".repeat(count) + " secret",
+        |_| "x-api-key: ***".to_owned(),
+        RuleSet::ALL,
+    );
+    assert_linear_allocation_growth(
+        "nested query-anchor space flood",
+        |count| "x-api-key: ".to_owned() + &"?api_key=a ".repeat(count) + "secret",
+        |_| "x-api-key: ***".to_owned(),
+        RuleSet::ALL,
+    );
+    assert_linear_allocation_growth(
+        "repeated correlation status diagnostics",
+        |count| "Authorization: Bearer~2cfeea2142b1".to_owned() + &" :: 401".repeat(count),
+        |count| "Authorization: Bearer~2cfeea2142b1".to_owned() + &" :: 401".repeat(count),
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
+        "repeated malformed correlation status tails",
+        |count| "Authorization: Bearer~2cfeea2142b1".to_owned() + &" :: SECRET".repeat(count),
+        |_| "Authorization: Bearer~2cfeea2142b1 ***".to_owned(),
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
+        "repeated correlation status headers",
+        |count| "Authorization: Bearer~2cfeea2142b1 :: 401 ".repeat(count),
+        |count| "Authorization: Bearer~2cfeea2142b1 :: 401 ".repeat(count),
+        RuleSet::AUTH_HEADERS_STRICT,
     );
 }
 

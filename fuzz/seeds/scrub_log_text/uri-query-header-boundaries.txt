@@ -1,0 +1,4 @@
+GET https://x/v1?api_key=tok_secret rejected
+GET https://x/v1?a=1&authorization=Bearer tok123 (401 Unauthorized)
+{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}
+?api_key=*** rejected

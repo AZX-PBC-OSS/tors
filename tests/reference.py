@@ -4753,7 +4753,10 @@ def _strict_known_scheme_quoted(
             if result_kind == "clean":
                 return None
             empty_amp_content = content
-        elif _is_strict_known_scheme_quoted_tail_boundary(
+        elif (
+            bare_kind == _BARE_KIND_URI_QUERY
+            and text[closed_end : closed_end + 2] == "\\t"
+        ) or _is_strict_known_scheme_quoted_tail_boundary(
             text, closed_end, query_field, anchors, memo
         ) or _is_frame_json_outer_quote_closer(
             text, closed_end, kind, quote, memo.quote_closer
@@ -7115,8 +7118,13 @@ def _auth_bare_query_value_end(text: str, start: int, end: int) -> int:
 
     `&` inside a quoted auth-param is credential content, not a field boundary.
     An unclosed quote keeps the parser's fail-closed end rather than exposing
-    the remainder of that quote.
+    the remainder of that quote. A fail-closed span extending past a
+    correlation token also keeps its suffix instead of collapsing back to a
+    preserved token at the separator.
     """
+    correlation_end = _correlation_token_end(text, start)
+    if correlation_end is not None and correlation_end < end:
+        return end
     i = start
     memo = _QuoteCloserMemo()
     while i < end:
@@ -8114,6 +8122,10 @@ def _strict_value_derived_glued_tail_span(
             _is_strict_outer_quote_closer(
                 text, closer_end, query_field, memo, anchors
             )
+            or (
+                bare_kind == _BARE_KIND_URI_QUERY
+                and text[closer_end : closer_end + 2] == "\\t"
+            )
             or _is_frame_json_outer_quote_closer(
                 text, closer_end, kind, quote, memo.quote_closer
             )
@@ -8762,7 +8774,17 @@ def _strict_comma_ows_list_value(
     )
     start = value_start if preserved is None else preserved
     wrapper = reclassified_wrapper or enclosing_wrapper
-    if uri_query and start > value_start:
+    # A following correlation token must not become a preserved one-field
+    # span at a query `&`: use the colon tail geometry so a credential-bearing
+    # glued suffix remains inside the fail-closed edit.
+    preserved_tail_start = _skip_python_non_eol_space(text, start)
+    fail_closed_trailing_correlation = (
+        start > value_start
+        and _known_scheme_correlation_token_end_at(text, value_start) is not None
+        and preserved_tail_start > start
+        and _correlation_token_end(text, preserved_tail_start) is not None
+    )
+    if uri_query and start > value_start and not fail_closed_trailing_correlation:
         nxt = text[start : start + 1]
         if (
             nxt == ""
@@ -8839,6 +8861,8 @@ def _strict_comma_ows_list_value(
                 field_start=frame_start,
             )
             return _checked_comma_ows_list_span(text, (next_elem, end))
+    if fail_closed_trailing_correlation:
+        query_field = False
     if start > value_start:
         if (
             start < len(text)
