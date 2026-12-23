@@ -2322,7 +2322,7 @@ class TestSerializedHeaderArrayFloodScaling:
 
     @pytest.mark.timing
     def test_reentry_and_nested_watermark_floods_stay_linear(self) -> None:
-        """Growing prose reentry and nested cookie watermark floods."""
+        """Growing legacy, prose, and no-prose nested watermark floods."""
         unit = '{"authorization": ["a", "authorization": ["a", '
         masked = '{"authorization": ["***", "***"*** ***, '
 
@@ -2341,6 +2341,21 @@ class TestSerializedHeaderArrayFloodScaling:
             ['cookie_headers'],
             small=2_000,
             label="the serialized array nested watermark flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: '{"cookie": ["a=1", {"cookie": ["a=1", ' * count,
+            lambda _count: '{"cookie": ["***", {"cookie": ***',
+            ['cookie_headers'],
+            small=2_000,
+            label="the serialized array nested collision flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: '{"authorization": ["Bearer SECRET", {'
+            '"authorization": ["Bearer SECRET", ' * count,
+            lambda _count: '{"authorization": ["Bearer ***", {"authorization": ***',
+            ['auth_headers_extended'],
+            small=2_000,
+            label="the serialized array extended nested collision flood pin",
         )
 
     @pytest.mark.timing
@@ -2371,35 +2386,76 @@ class TestSerializedHeaderArrayFloodScaling:
         shared gate; bounding the reentry scan per element keeps the sweep
         linear."""
         prose = "lorem ipsum " * 10
+
+        def assert_lane(
+            header: str,
+            rules: list[str],
+            credential: str,
+            masked: str,
+            label: str,
+            serializer_depth: int = 0,
+            small: int = 200,
+        ) -> None:
+            def build(count: int) -> str:
+                text = json.dumps({header: [prose + credential for _ in range(count)]})
+                for _ in range(serializer_depth):
+                    text = json.dumps(text)
+                return text
+
+            def expected(count: int) -> str:
+                text = json.dumps({header: [prose + masked for _ in range(count)]})
+                for _ in range(serializer_depth):
+                    text = json.dumps(text)
+                return text
+
+            _assert_exact_then_linear_steps(
+                build,
+                expected,
+                rules,
+                small=small,
+                label=label,
+            )
+
         # The trailing escaped-quote run sits against the element's JSON
         # closing quote, so an unbounded scalar scan crosses into later siblings.
-        credential = 'Authorization: Bearer "a\\\\'
-
-        def build(count: int) -> str:
-            return (
-                '{"authorization": ['
-                + ", ".join(
-                    json.dumps(prose + credential) for _ in range(count)
-                )
-                + "]}"
-            )
-
-        def expected(count: int) -> str:
-            return (
-                '{"authorization": ['
-                + ", ".join(
-                    json.dumps(prose + "Authorization: Bearer ***")
-                    for _ in range(count)
-                )
-                + "]}"
-            )
-
-        _assert_exact_then_linear_steps(
-            build,
-            expected,
+        assert_lane(
+            "authorization",
             ["auth_headers"],
-            small=200,
-            label="the many-sibling deep-prose records pin",
+            'Authorization: Bearer "a\\\\',
+            "Authorization: Bearer ***",
+            "the many-sibling deep-prose records pin",
+        )
+        assert_lane(
+            "authorization",
+            ["auth_headers_extended"],
+            'Authorization: Bearer "a\\\\',
+            "Authorization: Bearer ***",
+            "the many-sibling deep-prose extended records pin",
+        )
+        assert_lane(
+            "cookie",
+            ["cookie_headers"],
+            'msg: Cookie: a="SECRETMARK42\\',
+            "msg: Cookie: ***",
+            "the many-sibling deep-prose cookie records pin",
+        )
+        assert_lane(
+            "authorization",
+            ["auth_headers_extended"],
+            'Authorization: Bearer "a\\\\',
+            "Authorization: Bearer ***",
+            "the many-sibling depth-1 extended prose records pin",
+            serializer_depth=1,
+            small=50,
+        )
+        assert_lane(
+            "cookie",
+            ["cookie_headers"],
+            'msg: Cookie: a="SECRETMARK42\\',
+            "msg: Cookie: ***",
+            "the many-sibling depth-1 cookie prose records pin",
+            serializer_depth=1,
+            small=50,
         )
 
     @pytest.mark.timing

@@ -3878,6 +3878,26 @@ class TestCloserAndQuoteLedStrictFrames:
             '{"cookie": ["analytics", {"cookie": ***',
         ),
         (
+            '{"cookie": [{"cookie": ["a=1"]}',
+            COOKIE,
+            '{"cookie": [{"cookie": ***',
+        ),
+        (
+            '{"cookie": [{"cookie": []}',
+            COOKIE,
+            '{"cookie": [{"cookie": ***',
+        ),
+        (
+            '{"authorization": ["analytics", {"authorization": ["Bearer SECRET"]}',
+            AUTH_EXTENDED,
+            '{"authorization": ["analytics", {"authorization": ***',
+        ),
+        (
+            '{"authorization": [{"authorization": ["Bearer SECRET"]}',
+            AUTH_EXTENDED,
+            '{"authorization": [{"authorization": ***',
+        ),
+        (
             '{"authorization": ["msg: \\"authorization\\": ['
             '\\"inner: Authorization: Bearer S1\\", \\"Bearer S2\\"]", '
             '"Bearer S3"]}',
@@ -3924,6 +3944,38 @@ def test_serialized_header_array_nested_reentry_and_watermark_collisions(
     except json.JSONDecodeError:
         return
     assert json.loads(out) == parsed_expected
+
+
+@pytest.mark.parametrize(
+    ("header", "rules", "element"),
+    [
+        ("cookie", COOKIE, "a=1"),
+        ("authorization", AUTH_EXTENDED, "Bearer SECRET"),
+    ],
+    ids=["cookie", "extended-auth"],
+)
+def test_unclosed_nested_array_collisions_cover_deep_serializer_frames(
+    header: str, rules: list[str], element: str
+) -> None:
+    text = f'{{"{header}": [{{"{header}": ["{element}"]}}'
+    expected = f'{{"{header}": [{{"{header}": ***'
+    redactor = CompiledRedactor(
+        [Rule.builtin(name, f"log:{name}") for name in rules]
+    )
+
+    for _depth in (1, 2):
+        text = json.dumps(text)
+        # The unclosed root's fail-closed collision includes the serializer
+        # quote at its scan end, just as it includes inner structural closers.
+        expected = json.dumps(expected)[:-1]
+
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert "SECRET" not in out
+        assert reference_scrub_log_text(text, rules) == out
+        assert redactor.scrub(text) == out
+        assert scrub_log_text(out, rules) == out
 
 
 def test_nested_auth_array_prose_bounds_survive_long_escaped_credentials() -> None:

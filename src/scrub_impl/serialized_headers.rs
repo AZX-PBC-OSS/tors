@@ -60,6 +60,10 @@ pub(super) struct ArrayScanOutcome {
     pub(super) emitted_any: bool,
     pub(super) has_prose_element: bool,
     pub(super) had_collision: bool,
+    /// A walk that entered a nested container and stopped before closing the
+    /// root array; prose reentry must still visit structural positions for the
+    /// unclosed-nested watermark collision.
+    pub(super) unclosed_nested_walk: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1647,6 +1651,7 @@ impl ArrayWalk {
                     emitted_any,
                     has_prose_element,
                     had_collision: false,
+                    unclosed_nested_walk: walked_nested && !closed_cleanly,
                 },
                 walked_nested && closed_cleanly,
             )
@@ -1767,6 +1772,494 @@ impl ArrayProseCursor {
             WalkEvent::Prose(span) => Some(span),
             WalkEvent::Finished(..) => None,
         }
+    }
+}
+
+/// Where a scan position sits relative to the innermost active array's lazily
+/// scanned prose elements.
+#[derive(Clone, Copy)]
+pub(super) enum ProsePosition {
+    Unbounded,
+    Span(ProseSpan),
+    /// Outside any prose span in an unclosed nested walk: structural positions
+    /// stay visitable for the watermark collision, but scalar matching is off.
+    OutsideUnclosedNested,
+    Jump(usize),
+}
+
+struct AuthArrayProseContext {
+    array_end: usize,
+    cursor: ArrayProseCursor,
+    current: Option<ProseSpan>,
+    unclosed_nested_walk: bool,
+}
+
+impl AuthArrayProseContext {
+    fn new(array_end: usize, cursor: ArrayProseCursor, unclosed_nested_walk: bool) -> Self {
+        Self {
+            array_end,
+            cursor,
+            current: None,
+            unclosed_nested_walk,
+        }
+    }
+}
+
+fn push_prose_context(
+    root: &mut Option<AuthArrayProseContext>,
+    nested: &mut Vec<AuthArrayProseContext>,
+    context: AuthArrayProseContext,
+) {
+    if root.is_none() {
+        *root = Some(context);
+    } else {
+        nested.push(context);
+    }
+}
+
+fn active_array_context<'a>(
+    pos: usize,
+    root: &'a mut Option<AuthArrayProseContext>,
+    nested: &'a mut Vec<AuthArrayProseContext>,
+) -> Option<&'a mut AuthArrayProseContext> {
+    while nested
+        .last()
+        .is_some_and(|context| pos >= context.array_end)
+    {
+        nested.pop();
+    }
+    if nested.is_empty()
+        && root
+            .as_ref()
+            .is_some_and(|context| pos >= context.array_end)
+    {
+        *root = None;
+    }
+    nested.last_mut().or(root.as_mut())
+}
+
+/// Locate `pos` relative to the innermost active array's lazily scanned prose
+/// elements, advancing past any prose content that ended before `pos`.
+fn active_prose_at(
+    pos: usize,
+    text: &str,
+    root: &mut Option<AuthArrayProseContext>,
+    nested: &mut Vec<AuthArrayProseContext>,
+    unclosed_nested_collision: bool,
+) -> ProsePosition {
+    let Some(context) = active_array_context(pos, root, nested) else {
+        return ProsePosition::Unbounded;
+    };
+    loop {
+        if context.current.is_none() {
+            context.current = context.cursor.next(text);
+        }
+        let Some(span) = context.current else {
+            return if context.unclosed_nested_walk && unclosed_nested_collision {
+                ProsePosition::OutsideUnclosedNested
+            } else {
+                ProsePosition::Jump(context.array_end)
+            };
+        };
+        if span.content_end <= pos {
+            context.current = None;
+            continue;
+        }
+        if pos < span.content_start {
+            return if context.unclosed_nested_walk && unclosed_nested_collision {
+                ProsePosition::OutsideUnclosedNested
+            } else {
+                ProsePosition::Jump(span.content_start)
+            };
+        }
+        return ProsePosition::Span(span);
+    }
+}
+
+/// One lane's serialized-array lifecycle: watermark slots, scalar/deep span
+/// buffers, lazy prose contexts, pre-bounded scalar memos, and the final
+/// linear merge. All array-bearing header lanes drive their array handling
+/// through this single owner so per-lane scan bounds cannot drift.
+pub(super) struct SerializedArrayDriver {
+    array_lane: ArrayLane,
+    anchors: PreservedAnchors,
+    collect_containers: bool,
+    watermark: ArrayScanWatermark,
+    scalar_edits: Vec<(usize, usize)>,
+    direct_edits: Vec<(usize, usize)>,
+    slot_edits: [Vec<(usize, usize)>; 6],
+    deep_stream: OrderedSpanStream,
+    scalar_containers: Vec<(usize, usize)>,
+    slot_containers: [Vec<(usize, usize)>; 6],
+    deep_container_stream: OrderedSpanStream,
+    root_prose: Option<AuthArrayProseContext>,
+    nested_prose: Vec<AuthArrayProseContext>,
+    memo: AnchorScanMemo,
+    prose_memo: AnchorScanMemo,
+    prose_bound_end: Option<usize>,
+    clamp_memo: AnchorScanMemo,
+}
+
+impl SerializedArrayDriver {
+    pub(super) fn new(
+        array_lane: ArrayLane,
+        anchors: PreservedAnchors,
+        collect_containers: bool,
+    ) -> Self {
+        Self {
+            array_lane,
+            anchors,
+            collect_containers,
+            watermark: ArrayScanWatermark::default(),
+            scalar_edits: Vec::new(),
+            direct_edits: Vec::new(),
+            slot_edits: [const { Vec::new() }; 6],
+            deep_stream: OrderedSpanStream::default(),
+            scalar_containers: Vec::new(),
+            slot_containers: [const { Vec::new() }; 6],
+            deep_container_stream: OrderedSpanStream::default(),
+            root_prose: None,
+            nested_prose: Vec::new(),
+            memo: AnchorScanMemo::default(),
+            prose_memo: AnchorScanMemo::default(),
+            prose_bound_end: None,
+            clamp_memo: AnchorScanMemo::default(),
+        }
+    }
+
+    pub(super) fn flush_before(&mut self, pos: usize) {
+        self.deep_stream.flush_before(pos);
+        if self.collect_containers {
+            self.deep_container_stream.flush_before(pos);
+        }
+    }
+
+    pub(super) fn step_prose(&mut self, pos: usize, text: &str) -> ProsePosition {
+        // The legacy auth lane already walked reentry prose eagerly before
+        // this driver, and jumping an unclosed nested walk is its pinned
+        // behavior; the array-key lanes visit structural positions so an
+        // unclosed nested walk still produces its watermark collision.
+        let unclosed_nested_collision = self.array_lane != ArrayLane::AuthBasic;
+        active_prose_at(
+            pos,
+            text,
+            &mut self.root_prose,
+            &mut self.nested_prose,
+            unclosed_nested_collision,
+        )
+    }
+
+    pub(super) fn scalar_input<'s, 'm>(
+        &'m mut self,
+        text: &'s str,
+        span: Option<ProseSpan>,
+    ) -> (&'s str, &'m mut AnchorScanMemo) {
+        if let Some(span) = span {
+            if self.prose_bound_end != Some(span.content_end) {
+                if self
+                    .prose_bound_end
+                    .is_some_and(|bound| span.content_end >= bound)
+                {
+                    self.prose_memo
+                        .retain_monotonic_cookie_caches_for_grown_prefix();
+                } else {
+                    self.prose_memo = AnchorScanMemo::default();
+                }
+                self.prose_bound_end = Some(span.content_end);
+            }
+            (&text[..span.content_end], &mut self.prose_memo)
+        } else {
+            (text, &mut self.memo)
+        }
+    }
+
+    pub(super) fn encoded_deep_shape(&mut self, text: &str, at: usize) -> Option<(usize, usize)> {
+        encoded_deep_array_shape(text, at, &mut self.memo)
+    }
+
+    pub(super) fn clamp_encoded_frame_end(
+        &mut self,
+        text: &str,
+        start: usize,
+        field_start: usize,
+        prose: Option<ProseSpan>,
+    ) -> Option<usize> {
+        if let Some(span) = prose {
+            // Earlier siblings cannot tighten this prose element's own content
+            // bound. Keep full-text forward validation, but look for enclosing
+            // frames only inside the active element so sibling scans stay linear.
+            let line_start = cookie_line_start(
+                text.as_bytes(),
+                span.content_start,
+                self.clamp_memo.cookie_frame_floor,
+            );
+            self.clamp_memo.cookie_frame_floor = Some((line_start, span.content_start));
+        }
+        cookie_encoded_frame_content_end(text, start, field_start, &mut self.clamp_memo)
+    }
+
+    pub(super) fn push_scalar(&mut self, span: (usize, usize)) {
+        if self.array_lane.is_reentry() {
+            self.scalar_edits.push(span);
+        } else {
+            self.direct_edits.push(span);
+        }
+    }
+
+    pub(super) fn push_cookie_container(&mut self, span: (usize, usize), quoted: bool) {
+        self.scalar_edits.push(span);
+        if self.collect_containers && quoted {
+            self.scalar_containers.push(span);
+        }
+    }
+
+    /// Legacy scans always arm their watermark. Deep callers pass
+    /// `outcome.emitted_any` because their no-edit scans leave it unarmed and
+    /// must skip an unclosed suffix instead of rescanning each nested array.
+    pub(super) fn next_cursor(
+        &self,
+        outcome: &ArrayScanOutcome,
+        bracket_pos: usize,
+        visit_unclosed_nested: bool,
+    ) -> usize {
+        if self.array_lane.is_reentry() {
+            if outcome.had_collision {
+                outcome.scan_end
+            } else if outcome.has_prose_element
+                || (self.array_lane != ArrayLane::AuthBasic
+                    && outcome.unclosed_nested_walk
+                    && visit_unclosed_nested)
+            {
+                bracket_pos + 1
+            } else {
+                outcome.scan_end
+            }
+        } else {
+            outcome.scan_end.max(bracket_pos + 1)
+        }
+    }
+
+    pub(super) fn legacy_array(
+        &mut self,
+        text: &str,
+        bracket_pos: usize,
+        key_frame: AuthValueFrame,
+    ) -> ArrayScanOutcome {
+        let slot = array_key_slot(key_frame);
+        let entry = self.watermark.slots[slot];
+        if bracket_pos >= entry.seen_until {
+            let lane = self.array_lane;
+            let anchors = self.anchors;
+            let reentry = lane.is_reentry();
+            let collect = self.collect_containers;
+            let (outcome, closed_nested_walk) = if reentry {
+                let containers = if collect {
+                    Some(&mut self.slot_containers[slot])
+                } else {
+                    None
+                };
+                scan_serialized_array_elements(
+                    text,
+                    bracket_pos,
+                    key_frame,
+                    lane,
+                    anchors,
+                    &mut self.memo,
+                    &mut self.slot_edits[slot],
+                    containers,
+                )
+            } else {
+                scan_serialized_array_elements(
+                    text,
+                    bracket_pos,
+                    key_frame,
+                    lane,
+                    anchors,
+                    &mut self.memo,
+                    &mut self.direct_edits,
+                    None,
+                )
+            };
+            if reentry && outcome.has_prose_element {
+                let cursor =
+                    ArrayProseCursor::from_legacy(text, bracket_pos, key_frame, lane, anchors);
+                push_prose_context(
+                    &mut self.root_prose,
+                    &mut self.nested_prose,
+                    AuthArrayProseContext::new(
+                        outcome.scan_end,
+                        cursor,
+                        outcome.unclosed_nested_walk,
+                    ),
+                );
+            }
+            self.watermark.slots[slot] = ArrayWatermarkSlot {
+                seen_until: outcome.scan_end,
+                closed_nested_walk,
+            };
+            outcome
+        } else if entry.closed_nested_walk {
+            ArrayScanOutcome {
+                scan_end: bracket_pos + 1,
+                emitted_any: false,
+                has_prose_element: false,
+                had_collision: false,
+                unclosed_nested_walk: false,
+            }
+        } else {
+            let span = (bracket_pos, entry.seen_until);
+            if self.array_lane.is_reentry() {
+                self.scalar_edits.push(span);
+            } else {
+                self.direct_edits.push(span);
+            }
+            ArrayScanOutcome {
+                scan_end: entry.seen_until,
+                emitted_any: true,
+                has_prose_element: false,
+                had_collision: true,
+                unclosed_nested_walk: false,
+            }
+        }
+    }
+
+    pub(super) fn deep_array(
+        &mut self,
+        text: &str,
+        bracket_pos: usize,
+        encoding: ArrayEncoding,
+    ) -> ArrayScanOutcome {
+        let entry = self.watermark.deep_slot(encoding);
+        if bracket_pos >= entry.seen_until {
+            let lane = self.array_lane;
+            let anchors = self.anchors;
+            let reentry = lane.is_reentry();
+            let collect = self.collect_containers;
+            let (outcome, closed_nested_walk) = if reentry {
+                let mut scan_edits = Vec::new();
+                let mut scan_containers = Vec::new();
+                let (outcome, closed) = scan_serialized_array_elements_encoded(
+                    text,
+                    bracket_pos,
+                    encoding,
+                    lane,
+                    anchors,
+                    &mut self.memo,
+                    &mut scan_edits,
+                    collect.then_some(&mut scan_containers),
+                );
+                if !scan_edits.is_empty() && outcome.has_prose_element {
+                    let mut order_cursor =
+                        ArrayProseCursor::new(text, bracket_pos, encoding, lane, anchors);
+                    self.deep_stream
+                        .emit_scan(scan_edits, || order_cursor.next(text));
+                } else {
+                    self.deep_stream.emit_scan(scan_edits, || None);
+                }
+                if collect {
+                    if !scan_containers.is_empty() && outcome.has_prose_element {
+                        let mut order_cursor =
+                            ArrayProseCursor::new(text, bracket_pos, encoding, lane, anchors);
+                        self.deep_container_stream
+                            .emit_scan(scan_containers, || order_cursor.next(text));
+                    } else {
+                        self.deep_container_stream
+                            .emit_scan(scan_containers, || None);
+                    }
+                }
+                if outcome.has_prose_element {
+                    let cursor = ArrayProseCursor::new(text, bracket_pos, encoding, lane, anchors);
+                    push_prose_context(
+                        &mut self.root_prose,
+                        &mut self.nested_prose,
+                        AuthArrayProseContext::new(
+                            outcome.scan_end,
+                            cursor,
+                            outcome.unclosed_nested_walk,
+                        ),
+                    );
+                }
+                (outcome, closed)
+            } else {
+                scan_serialized_array_elements_encoded(
+                    text,
+                    bracket_pos,
+                    encoding,
+                    lane,
+                    anchors,
+                    &mut self.memo,
+                    &mut self.direct_edits,
+                    None,
+                )
+            };
+            if outcome.emitted_any {
+                self.watermark.set_deep_slot(
+                    encoding,
+                    ArrayWatermarkSlot {
+                        seen_until: outcome.scan_end,
+                        closed_nested_walk,
+                    },
+                );
+            }
+            outcome
+        } else if entry.closed_nested_walk {
+            ArrayScanOutcome {
+                scan_end: bracket_pos + 1,
+                emitted_any: false,
+                has_prose_element: false,
+                had_collision: false,
+                unclosed_nested_walk: false,
+            }
+        } else {
+            let span = (bracket_pos, entry.seen_until);
+            if self.array_lane.is_reentry() {
+                self.scalar_edits.push(span);
+            } else {
+                self.direct_edits.push(span);
+            }
+            ArrayScanOutcome {
+                scan_end: entry.seen_until,
+                emitted_any: true,
+                has_prose_element: false,
+                had_collision: true,
+                unclosed_nested_walk: false,
+            }
+        }
+    }
+
+    pub(super) fn finish(
+        self,
+        text: &str,
+        containers: Option<&mut Vec<(usize, usize)>>,
+    ) -> Vec<(usize, usize)> {
+        let reentry = self.array_lane.is_reentry();
+        let Self {
+            scalar_edits,
+            direct_edits,
+            slot_edits,
+            deep_stream,
+            scalar_containers,
+            slot_containers,
+            deep_container_stream,
+            ..
+        } = self;
+        let edits = if reentry {
+            let merged = merge_slot_spans(scalar_edits, slot_edits, deep_stream.finish());
+            except_correlation_tokens(text, merged)
+        } else {
+            except_correlation_tokens(text, direct_edits)
+        };
+        if let Some(containers) = containers {
+            let merged_containers = merge_slot_spans(
+                scalar_containers,
+                slot_containers,
+                deep_container_stream.finish(),
+            );
+            let merged_containers = except_correlation_tokens(text, merged_containers);
+            let exact = intersect_sorted_exact_subset(&edits, &merged_containers);
+            containers.extend(exact);
+        }
+        edits
     }
 }
 

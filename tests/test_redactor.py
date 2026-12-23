@@ -11738,6 +11738,74 @@ def test_folded_nested_oauth_query_sibling_survives_api_key_composition() -> Non
     assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == out
 
 
+def test_folded_nested_oauth_suppression_handles_deletion_gap_at_value_boundary() -> None:
+    text = 'x-api-key=access_\u200btoken=\\"\u200bSECRETMARK42\\"&secret2'
+    expected = "x-api-key=***&secret2"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("api", "log:api_key_headers"),
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+        ]
+    )
+
+    assert redactor.scrub(text) == expected
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "SECRETMARK42" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == out
+
+
+def test_nested_anchor_suppression_is_invariant_to_equal_end_declaration_order() -> None:
+    text = 'x-api-key=access_token=\\"SECRETMARK42\\"&safe'
+    expected = "x-api-key=***&safe"
+    low_first = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("api_low", "log:api_key_headers", priority=0),
+            tors.Rule.builtin("api_high", "log:api_key_headers", priority=100),
+            tors.Rule.builtin("oauth", "log:oauth_tokens", priority=50),
+        ]
+    )
+    high_first = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("api_high", "log:api_key_headers", priority=100),
+            tors.Rule.builtin("api_low", "log:api_key_headers", priority=0),
+            tors.Rule.builtin("oauth", "log:oauth_tokens", priority=50),
+        ]
+    )
+
+    low_out = low_first.scrub(text)
+    high_out = high_first.scrub(text)
+
+    assert low_out == expected
+    assert high_out == expected
+    assert "SECRETMARK42" not in low_out
+    assert low_first.find_spans(text) == high_first.find_spans(text)
+    assert low_first.scrub(low_out) == low_out
+    assert high_first.scrub(high_out) == high_out
+
+
+def test_longer_lower_priority_survivor_does_not_shadow_higher_priority_eligible_survivor() -> None:
+    text = (
+        'msg Authorization: Bearer x-api-key=access_token='
+        '\\"SECRETMARK42\\"&safe&more, tail'
+    )
+    expected = "msg Authorization: Bearer ***, tail"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("strict_low", "log:auth_headers_strict", priority=0),
+            tors.Rule.builtin("api_high", "log:api_key_headers", priority=100),
+            tors.Rule.builtin("oauth", "log:oauth_tokens", priority=50),
+        ]
+    )
+
+    out = redactor.scrub(text)
+
+    assert out == expected
+    assert "SECRETMARK42" not in out
+    assert redactor.scrub(out) == out
+
+
 def test_builtin_serialized_header_arrays_support_per_element_allowlists_and_reports() -> None:
     text = '{"x-api-key": ["public-a", "secret-1", "also-ok"], "user": "ada"}'
     redactor = tors.CompiledRedactor(

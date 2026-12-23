@@ -3185,6 +3185,24 @@ impl<'a> FoldedSpanProjector<'a> {
             });
         (orig_start, orig_end)
     }
+
+    /// Project a folded anchor frame used as a value-boundary marker: both
+    /// endpoints follow the start-boundary convention of [`FoldedMapper::map`],
+    /// so `end` lands exactly where the folded candidate's start does.
+    fn map_value_boundary_span(&mut self, start: usize, end: usize) -> (usize, usize) {
+        debug_assert!(start <= end && end <= self.folded_len);
+        let start_idx = self.folded_start.char_at(start);
+        let end_idx = self.folded_end.char_at(end);
+        let orig_start = folded_start_origin(self.origins, start_idx)
+            .map_or(self.original_len, |origin| {
+                self.original_start.byte_at(origin)
+            });
+        let orig_end = folded_start_origin(self.origins, end_idx)
+            .map_or(self.original_len, |origin| {
+                self.original_end.byte_at(origin)
+            });
+        (orig_start, orig_end)
+    }
 }
 
 #[cfg(all(test, feature = "fold"))]
@@ -3216,6 +3234,26 @@ fn map_sorted_folded_anchor_frames(
     let mut projector = FoldedSpanProjector::new(original, folded_text, origins);
     for frame in frames {
         let (start, end) = projector.map_span(frame.start, frame.end);
+        frame.start = start;
+        frame.end = end;
+    }
+}
+
+/// Project folded anchor frames whose `end` is a value-boundary marker matched
+/// against a projected candidate start, using the same start-boundary
+/// convention for both endpoints.
+fn map_sorted_folded_anchor_value_frames(
+    original: &str,
+    folded_text: &str,
+    origins: &[usize],
+    frames: &mut [AnchorFrame],
+) {
+    if frames.is_empty() {
+        return;
+    }
+    let mut projector = FoldedSpanProjector::new(original, folded_text, origins);
+    for frame in frames {
+        let (start, end) = projector.map_value_boundary_span(frame.start, frame.end);
         frame.start = start;
         frame.end = end;
     }
@@ -7575,7 +7613,7 @@ fn suppress_nested_builtin_anchors(
         && let Some(origins) = folded.origins.as_deref()
     {
         let mut projected = active_anchor_frames(&folded.text, anchors);
-        map_sorted_folded_anchor_frames(text, &folded.text, origins, &mut projected);
+        map_sorted_folded_anchor_value_frames(text, &folded.text, origins, &mut projected);
         if !projected.is_empty() {
             frames.extend_from_slice(&projected);
             frames.sort_unstable_by_key(|frame| (frame.end, frame.start, frame.families));
@@ -7585,12 +7623,11 @@ fn suppress_nested_builtin_anchors(
         return None;
     }
     let mut suppressed = vec![false; candidates.len()];
-    let mut survivor_starts: Vec<usize> = Vec::with_capacity(order.len());
-    let mut survivor_max_ends: Vec<usize> = Vec::with_capacity(order.len());
-    let mut survivor_best: Vec<usize> = Vec::with_capacity(order.len());
+    let mut active_survivors: Vec<usize> = Vec::new();
     let mut any = false;
     for &index in &order {
         let candidate = candidates[index];
+        active_survivors.retain(|&survivor| candidates[survivor].end > candidate.start);
         let frame_start = frames.partition_point(|frame| frame.end < candidate.start);
         let mut nested = false;
         for frame in &frames[frame_start..] {
@@ -7601,18 +7638,14 @@ fn suppress_nested_builtin_anchors(
                 continue;
             }
             let anchor_start = anchor_name_start(text, frame.start);
-            let covered = survivor_starts.partition_point(|&start| start <= anchor_start);
-            if covered == 0 {
-                continue;
-            }
-            let best_index = survivor_best[covered - 1];
-            let max_end = survivor_max_ends[covered - 1];
-            let beats_nested = beats(&candidates[best_index], &candidate, rules);
-            let tail_is_query_sibling = text.as_bytes().get(max_end) == Some(&b'&');
-            if max_end > frame.end
-                && (max_end >= candidate.end || tail_is_query_sibling)
-                && beats_nested
-            {
+            let suppressed_by = active_survivors.iter().any(|&survivor_index| {
+                let survivor = candidates[survivor_index];
+                survivor.start <= anchor_start
+                    && (survivor.end >= candidate.end
+                        || text.as_bytes().get(survivor.end) == Some(&b'&'))
+                    && beats(&survivor, &candidate, rules)
+            });
+            if suppressed_by {
                 suppressed[index] = true;
                 any = true;
                 nested = true;
@@ -7620,15 +7653,7 @@ fn suppress_nested_builtin_anchors(
             }
         }
         if !nested {
-            let previous_max = survivor_max_ends.last().copied().unwrap_or(0);
-            let (max_end, best_index) = if candidate.end > previous_max {
-                (candidate.end, index)
-            } else {
-                (previous_max, survivor_best.last().copied().unwrap_or(index))
-            };
-            survivor_starts.push(candidate.start);
-            survivor_max_ends.push(max_end);
-            survivor_best.push(best_index);
+            active_survivors.push(index);
         }
     }
     any.then_some(suppressed)

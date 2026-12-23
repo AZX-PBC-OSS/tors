@@ -542,7 +542,8 @@ class TestScrubLogTextSerializedArrayPeakBounded:
             "text = '{\"x-api-key\": ' + '[' * depth + '\"k\"' + ']' * depth + '}'\n"
         )
         kind, message, peak_kib, source, done = _run_child(
-            "output = tors.scrub_log_text(text, ['api_key_headers'])",
+            "output = tors.scrub_log_text(text, ['api_key_headers']); "
+            "assert output == '{\"x-api-key\": ' + '[' * depth + '\"***\"' + ']' * depth + '}'",
             setup=setup,
             timeout=60.0,
         )

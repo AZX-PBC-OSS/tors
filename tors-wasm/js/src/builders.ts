@@ -205,7 +205,9 @@ interface RuleCommon extends RuleBase {
    * `log:api_key_headers` and `log:auth_headers_strict`, a prefix matching the
    * whole candidate splits bare comma-OWS list elements so non-exempt elements
    * are still redacted, while quoted values, frame-led bare values, and
-   * leading `#auth-param` lists stay atomic.
+   * leading `#auth-param` lists stay atomic. Each string element of a
+   * serialized multi-value header array is a separate candidate on every
+   * `log:*` builtin lane.
    */
   readonly allow_prefixes?: readonly string[];
   /** Whole values that are not redacted. */
@@ -227,7 +229,9 @@ export interface RuleAllowlistOptions extends RuleBaseOptions {
    * `log:api_key_headers` and `log:auth_headers_strict`, a prefix matching the
    * whole candidate splits bare comma-OWS list elements so non-exempt elements
    * are still redacted, while quoted values, frame-led bare values, and
-   * leading `#auth-param` lists stay atomic.
+   * leading `#auth-param` lists stay atomic. Each string element of a
+   * serialized multi-value header array is a separate candidate on every
+   * `log:*` builtin lane.
    */
   readonly allowPrefixes?: readonly string[];
   /** Whole values that are not redacted. */
@@ -249,7 +253,9 @@ export interface RuleAllowlistOptions extends RuleBaseOptions {
  *
  * A built-in rule carries no `validator`: the engine compiles the built-in rule set and
  * refuses a spec that sets one, so the type does not offer it. Its allowlists still
- * apply, because they filter the built-in rule's own matches.
+ * apply, because they filter the built-in rule's own matches. Each string element of a
+ * serialized multi-value header array is a separate candidate on every `log:*` builtin
+ * lane.
  */
 export interface BuiltinRuleSpec extends Omit<RuleCommon, "validator"> {
   readonly kind: "builtin";

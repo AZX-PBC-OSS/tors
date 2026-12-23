@@ -4643,11 +4643,30 @@ _SERIALIZED_ARRAY_PARITY_HEADERS = (
         "Bearer {secret}",
         "Bearer ***",
     ),
+    (
+        "auth_headers_strict",
+        ("proxy-authorization", "proxy_authorization", "authorization"),
+        "Bearer {secret}",
+        "Bearer ***",
+    ),
 )
 
 
+def _serialized_array_renditions(value: dict[str, object]) -> tuple[str, ...]:
+    pretty = json.dumps(value, indent=2)
+    return (
+        json.dumps(value),
+        pretty,
+        pretty.replace("\n", "\r\n"),
+        json.dumps(json.dumps(value)),
+        repr(json.dumps(value)),
+        repr({"payload": json.dumps(value, indent=2)}),
+        repr(value),
+    )
+
+
 def test_serialized_header_array_lanes_match_reference_one_shot() -> None:
-    for lane, headers, template, _masked in _SERIALIZED_ARRAY_PARITY_HEADERS:
+    for lane, headers, template, masked in _SERIALIZED_ARRAY_PARITY_HEADERS:
         redactor = tors.CompiledRedactor(
             [tors.Rule.builtin(lane, f"log:{lane}")]
         )
@@ -4659,15 +4678,11 @@ def test_serialized_header_array_lanes_match_reference_one_shot() -> None:
                 ],
                 "user": "ada",
             }
-            pretty = json.dumps(obj, indent=2)
-            for text in (
-                json.dumps(obj),
-                pretty,
-                pretty.replace("\n", "\r\n"),
-                json.dumps(json.dumps(obj)),
-                repr(json.dumps(obj)),
-                repr({"payload": json.dumps(obj, indent=2)}),
-                repr(obj),
+            expected_obj = {header: [masked, masked], "user": "ada"}
+            for text, expected in zip(
+                _serialized_array_renditions(obj),
+                _serialized_array_renditions(expected_obj),
+                strict=True,
             ):
                 once = reference.reference_scrub_log_text_once(text, [lane])
                 assert redactor.scrub(text) == once, (lane, header, text)
@@ -4675,9 +4690,135 @@ def test_serialized_header_array_lanes_match_reference_one_shot() -> None:
                     text, [lane]
                 ) == reference.reference_scrub_log_text(text, [lane])
                 out = tors.scrub_log_text(text, [lane])
+                assert out == expected, (lane, header, text)
                 assert "SECRETALPHA" not in out
                 assert "SECRETBETA" not in out
                 assert tors.scrub_log_text(out, [lane]) == out
+
+
+_NEW_GRAMMAR_MARKER = "SECRETMARK42"
+
+_NEW_GRAMMAR_FLAT_CASES = (
+    (
+        'Authorization: "a", ' + _NEW_GRAMMAR_MARKER,
+        ["auth_headers_strict"],
+        "Authorization: ***",
+    ),
+    (
+        'Authorization: k1, "' + _NEW_GRAMMAR_MARKER + '"',
+        ["auth_headers_strict"],
+        "Authorization: ***",
+    ),
+    (
+        'Authorization: "a",' + _NEW_GRAMMAR_MARKER,
+        ["auth_headers_strict"],
+        "Authorization: ***",
+    ),
+    (
+        'Cookie: theme="dark", session=' + _NEW_GRAMMAR_MARKER,
+        ["cookie_headers"],
+        "Cookie: ***",
+    ),
+    (
+        'Cookie: a="1", b="' + _NEW_GRAMMAR_MARKER + '", c=other',
+        ["cookie_headers"],
+        "Cookie: ***",
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "rules", "expected"),
+    _NEW_GRAMMAR_FLAT_CASES,
+    ids=[
+        "strict-quoted-pair",
+        "strict-mixed-bare-quoted",
+        "strict-compact-quoted",
+        "cookie-quoted-pair",
+        "cookie-multiple-quoted",
+    ],
+)
+def test_new_header_list_and_cookie_grammar_keeps_secrets_absent_and_is_fixed_point(
+    text: str, rules: list[str], expected: str
+) -> None:
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == expected
+    assert _NEW_GRAMMAR_MARKER not in out
+    assert reference.reference_scrub_log_text(text, rules) == expected
+    assert tors.scrub_log_text(out, rules) == out
+
+
+_NEW_GRAMMAR_SERIALIZED_CASES = (
+    (
+        "cookie_headers",
+        "cookie",
+        ("msg: Cookie: sid=" + _NEW_GRAMMAR_MARKER, "other"),
+        ("msg: Cookie: ***", "other"),
+    ),
+    (
+        "api_key_headers",
+        "x-api-key",
+        ("msg: x-api-key: " + _NEW_GRAMMAR_MARKER, "other"),
+        ("***", "***"),
+    ),
+    (
+        "auth_headers",
+        "authorization",
+        ("msg: Authorization: Bearer " + _NEW_GRAMMAR_MARKER, "other"),
+        ("msg: Authorization: Bearer ***", "other"),
+    ),
+    (
+        "auth_headers_extended",
+        "authorization",
+        ("msg: Authorization: Bearer " + _NEW_GRAMMAR_MARKER, "other"),
+        ("msg: Authorization: Bearer ***", "other"),
+    ),
+    (
+        "auth_headers_strict",
+        "authorization",
+        ("msg: Authorization: Bearer " + _NEW_GRAMMAR_MARKER, "other"),
+        ("***", "***"),
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("lane", "header", "elements", "masked_elements"),
+    _NEW_GRAMMAR_SERIALIZED_CASES,
+    ids=[case[0] for case in _NEW_GRAMMAR_SERIALIZED_CASES],
+)
+def test_new_serialized_header_array_grammar_keeps_secrets_absent_across_depths(
+    lane: str,
+    header: str,
+    elements: tuple[str, ...],
+    masked_elements: tuple[str, ...],
+) -> None:
+    obj = {header: list(elements), "user": "ada"}
+    expected_obj = {header: list(masked_elements), "user": "ada"}
+    for depth in (0, 1, 2):
+        text = json.dumps(obj)
+        expected = json.dumps(expected_obj)
+        for _ in range(depth):
+            text = json.dumps(text)
+            expected = json.dumps(expected)
+
+        out = tors.scrub_log_text(text, [lane])
+
+        assert out == expected, (lane, depth)
+        assert _NEW_GRAMMAR_MARKER not in out, (lane, depth)
+        assert reference.reference_scrub_log_text(text, [lane]) == expected, (
+            lane,
+            depth,
+        )
+        assert tors.scrub_log_text(out, [lane]) == out, (lane, depth)
+        parsed: object = json.loads(out)
+        for _ in range(depth):
+            assert isinstance(parsed, str)
+            parsed = json.loads(parsed)
+        assert isinstance(parsed, dict)
+        assert parsed["user"] == "ada", (lane, depth)
+        assert parsed[header] == list(masked_elements), (lane, depth)
 
 
 def test_reference_strict_array_candidate_frames_match_emitted_any() -> None:
