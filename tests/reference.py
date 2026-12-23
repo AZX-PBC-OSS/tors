@@ -4480,9 +4480,12 @@ def _whitespace_tail_landing(
     text: str,
     i: int,
     query_field: bool,
+    anchors: _PreservedAnchors,
     memo: _AnchorScanMemo,
 ) -> tuple[str, int]:
-    """Non-recursive leaf classifier for the whitespace tail."""
+    """Non-recursive leaf classifier for the whitespace tail. Complete closed
+    quotes and whitespace-flanked `:: <HTTP status>` diagnostics join the walk
+    iteratively; other structural runs continue as a plain frame run."""
     n = len(text)
     while True:
         nxt = _skip_python_non_eol_space(text, i)
@@ -4503,6 +4506,79 @@ def _whitespace_tail_landing(
                 if not (empty and glued_content):
                     i = after_quote
                     continue
+        if nxt > i and text[nxt : nxt + 2] == "::":
+            status_start = _skip_python_non_eol_space(text, nxt + 2)
+            if (
+                status_start > nxt + 2
+                and status_start + 3 <= n
+                and text[status_start] in "12345"
+                and text[status_start + 1] in _ASCII_DIGITS
+                and text[status_start + 2] in _ASCII_DIGITS
+            ):
+                status_end = status_start + 3
+                ch = text[status_end : status_end + 1]
+                if ch in ("", "\r", "\n"):
+                    return ("clean", status_end)
+                if ch in ",;":
+                    end = _clean_auth_record_tail_end(
+                        text, status_end, query_field, anchors, memo
+                    )
+                    if end is not None:
+                        return ("clean", end)
+                    if _is_following_header_anchor_boundary_at(
+                        text, status_end + 1, anchors, query_field, memo
+                    ):
+                        return ("clean", status_end)
+                elif ch == "&":
+                    if (
+                        query_field
+                        or _is_clean_auth_record_tail(
+                            text, status_end, query_field, anchors, memo
+                        )
+                        or _is_strict_field_or_delegable_anchor_at(
+                            text, status_end + 1, anchors, query_field, memo
+                        )
+                    ):
+                        return ("clean", status_end)
+                elif ch in ")]}>":
+                    if (
+                        _strict_frame_run_glued_content_start(
+                            text, status_end, query_field, anchors, memo
+                        )
+                        is None
+                    ):
+                        return ("clean", status_end)
+                elif ch in "\"'":
+                    if _is_strict_outer_quote_closer(
+                        text, status_end + 1, query_field, memo, anchors
+                    ):
+                        return ("clean", status_end)
+                elif ch == "\\":
+                    if (
+                        _serialized_outer_quote_run_start(
+                            text, status_end, 0, memo.quote_closer
+                        )
+                        is not None
+                    ):
+                        return ("clean", status_end)
+                    nxt_escape = text[status_end + 1 : status_end + 2]
+                    if nxt_escape == "" or nxt_escape in "\r\nnr":
+                        return ("clean", status_end)
+                    if nxt_escape == "t" and _is_anchor_at(
+                        text, status_end + 2, anchors, query_field, memo
+                    ):
+                        return ("clean", status_end)
+                    if nxt_escape in "\"'" and _is_strict_outer_quote_closer(
+                        text, status_end + 2, query_field, memo, anchors
+                    ):
+                        return ("clean", status_end)
+                elif ch.isspace():
+                    i = status_end
+                    continue
+                elif _is_anchor_separator_at(
+                    text, status_end, anchors, query_field, memo
+                ):
+                    return ("clean", status_end)
         if nxt < n and text[nxt] in ",;:&)]}>\"'\\":
             return ("continue", i)
         return ("clean", nxt)
@@ -4543,7 +4619,7 @@ def _clean_auth_whitespace_tail_end(
     memo: _AnchorScanMemo,
 ) -> int | None:
     """Return the clean endpoint after whitespace, if the tail is clean."""
-    kind, at = _whitespace_tail_landing(text, i, query_field, memo)
+    kind, at = _whitespace_tail_landing(text, i, query_field, anchors, memo)
     if kind == "continue":
         return _clean_structural_tail_from(text, at, query_field, anchors, memo)
     return at
@@ -5536,7 +5612,7 @@ def _resolve_following_quoted_key(
                     resolved = False
             elif ch.isspace():
                 landing, at = _whitespace_tail_landing(
-                    text, closer_end, query_field, memo
+                    text, closer_end, query_field, anchors, memo
                 )
                 if landing == "clean":
                     resolved = True
@@ -6371,7 +6447,7 @@ def _wrapper_rejected_run_end(
     if ch in ",;&":
         landing, at = _record_tail_landing(text, after, query_field, memo)
     elif ch.isspace():
-        landing, at = _whitespace_tail_landing(text, after, query_field, memo)
+        landing, at = _whitespace_tail_landing(text, after, query_field, anchors, memo)
     else:
         return None
     if landing == "continue":
@@ -6394,11 +6470,19 @@ def _wrapper_closer_is_strong(
     n = len(text)
     at = quote_pos + 1
     arity = wrapper_slashes
+    crossed_closers = False
     while True:
         if at >= n or text[at] in "\r\n":
-            return True
+            return not crossed_closers
         if text[at] not in ("\\", quote):
-            return False
+            if text[at] not in "}])":
+                return False
+            crossed_closers = True
+            while at < n and text[at] in "}])":
+                at += 1
+            at = _skip_hspace(text, at)
+            continue
+        crossed_closers = False
         run_end = at
         while run_end < n and text[run_end] == "\\":
             run_end += 1
@@ -6691,7 +6775,9 @@ def _classify_empty_quote_tail_step(
             return ("clean", closer_end)
         return ("content", closer_end)
     if ch.isspace():
-        landing, at = _whitespace_tail_landing(text, closer_end, query_field, memo)
+        landing, at = _whitespace_tail_landing(
+            text, closer_end, query_field, anchors, memo
+        )
         if landing == "clean":
             return ("clean", at)
         if landing == "continue":
@@ -7335,6 +7421,11 @@ def _header_lane_spans(
                 frame_end = _leading_known_scheme_end(text, value_start) or value_start
                 _record_strict_frame(strict_frames, text, name_start, frame_end)
             continue
+        if _is_correlation_token(text[span[0] : span[1]]):
+            if strict_frames is not None:
+                _record_strict_frame(strict_frames, text, name_start, span[1])
+            cursor = span[1]
+            continue
         if strict_frames is not None:
             _record_strict_frame(strict_frames, text, name_start, span[1])
         if strict_candidate_frames is not None:
@@ -7593,6 +7684,69 @@ def _auth_headers_strict_complement_spans(
     return _except_correlation_tokens(text, spans)
 
 
+def _known_scheme_correlation_token_end_at(text: str, start: int) -> int | None:
+    """The end offset of a scheme-collapsed correlation token whose head is a
+    closed-table auth scheme."""
+    found = _correlation_token_at(text, start)
+    if found is None:
+        return None
+    head, end = found
+    return end if _ascii_lower(head) in _AUTH_HEADER_SCHEMES_LOWER else None
+
+
+def _scheme_correlation_credential(
+    text: str,
+    value_start: int,
+    frame: tuple[str, str],
+    bare_kind: str,
+    key_had_closing_quote: bool,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
+) -> tuple[int, int] | None:
+    """The credential span of a bare scheme-collapsed `scrub_secrets`
+    correlation token closing at a clean value boundary with no guarded tail.
+    Quoted and quoted-key frames decline so the ordinary strict grammar
+    resolves them."""
+    if frame[0] != "bare" or key_had_closing_quote:
+        return None
+    token_end = _known_scheme_correlation_token_end_at(text, value_start)
+    if token_end is None:
+        return None
+    query_field = _bare_query_field(bare_kind)
+    if token_end >= len(text):
+        stopped_at_end = True
+    else:
+        char = text[token_end]
+        stopped_at_end = (
+            char.isspace()
+            or char in _AUTH_EXT_TOKEN_STOPS
+            or char == "&"
+            or _is_anchor_separator_at(
+                text, token_end, anchors, query_field, memo
+            )
+        )
+    if not stopped_at_end:
+        return None
+    spaced = _skip_python_non_eol_space(text, token_end)
+    if spaced > token_end and (
+        (
+            _is_reserved_anchor_shape_at(text, spaced)
+            and not _is_following_header_anchor_boundary_at(
+                text, spaced, anchors, query_field, memo
+            )
+        )
+        or _leading_known_scheme_end(text, spaced) is not None
+        or _correlation_token_end(text, spaced) is not None
+        or text.startswith("***", spaced)
+    ):
+        return None
+    if not _is_auth_value_tail_boundary(
+        text, token_end, bare_kind, anchors, memo
+    ):
+        return None
+    return _checked_auth_span(text, (value_start, token_end))
+
+
 def _strict_auth_value(
     text: str,
     value_start: int,
@@ -7633,6 +7787,17 @@ def _strict_auth_value(
             reclassified_wrapper=reclassified_wrapper,
             enclosing_wrapper=enclosing_wrapper,
         )
+    span = _scheme_correlation_credential(
+        text,
+        value_start,
+        frame,
+        bare_kind,
+        key_had_closing_quote,
+        anchors,
+        memo,
+    )
+    if span is not None:
+        return span
     kind, quote = frame
     if (
         kind in ("wrapper_quoted", "escaped_quoted", "double_escaped_quoted")
@@ -14049,21 +14214,29 @@ def _is_scrub_secret_head(head: str) -> bool:
     return False
 
 
-def _correlation_token_end(text: str, start: int) -> int | None:
-    """The end offset of a `scrub_secrets` correlation token opening at
-    `start`, or `None`: exactly `<head>~<12 lowercase hex>`. The `~` search is
-    bounded to one head's width, so the parse is O(1) in the input."""
+def _correlation_token_at(text: str, start: int) -> tuple[str, int] | None:
+    """The head and end offset of a `scrub_secrets` correlation token opening
+    at `start`, or `None`: exactly `<head>~<12 lowercase hex>`. The `~` search
+    is bounded to one head's width, so the parse is O(1) in the input."""
     window = text[start : start + _TOKEN_MAX_HEAD + 1]
     tilde = window.find("~")
     if tilde < _TOKEN_MIN_HEAD or tilde > _TOKEN_MAX_HEAD:
         return None
-    if not _is_scrub_secret_head(window[:tilde]):
+    head = window[:tilde]
+    if not _is_scrub_secret_head(head):
         return None
     digest_start = start + tilde + 1
     digest = text[digest_start : digest_start + _TOKEN_HEX]
     if len(digest) != _TOKEN_HEX or any(ch not in _TOKEN_HEX_CHARS for ch in digest):
         return None
-    return digest_start + _TOKEN_HEX
+    return (head, digest_start + _TOKEN_HEX)
+
+
+def _correlation_token_end(text: str, start: int) -> int | None:
+    """The end offset of a `scrub_secrets` correlation token opening at
+    `start`, or `None`."""
+    found = _correlation_token_at(text, start)
+    return None if found is None else found[1]
 
 
 def _is_correlation_token(value: str) -> bool:

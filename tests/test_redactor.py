@@ -2474,6 +2474,139 @@ def test_builtin_auth_headers_strict_resolves_one_credential_and_keeps_prose() -
         ] == [(22, 27, "wide")], case
 
 
+def test_builtin_http_status_diagnostic_survives_literal_bearer_credential() -> None:
+    text = "Authorization: Bearer super_secret_token_987654321 :: 401"
+    expected_spans = [
+        {"start": 22, "end": 50, "rule": "auth", "label": "auth"}
+    ]
+    for builtin in (
+        "log:auth_headers",
+        "log:auth_headers_extended",
+        "log:auth_headers_strict",
+        "log:all",
+    ):
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", builtin)])
+        out = redactor.scrub(text)
+        assert out == "Authorization: Bearer *** :: 401", builtin
+        assert redactor.find_spans(text) == expected_spans, builtin
+        assert redactor.contains(text) is True, builtin
+        assert redactor.matched_labels(text) == ["auth"], builtin
+        assert redactor.scrub_report(text) == {
+            "text": out,
+            "counts": {"auth": 1},
+            "spans": expected_spans,
+        }, builtin
+        custom = tors.CompiledRedactor(
+            [tors.Rule.builtin("auth", builtin)], default_replace="[X]"
+        )
+        assert custom.scrub(text) == "Authorization: Bearer [X] :: 401", builtin
+        assert custom.find_spans(text) == expected_spans, builtin
+        already = "Authorization: Bearer *** :: 401"
+        assert redactor.scrub(already) is already, builtin
+        if builtin != "log:auth_headers":
+            assert redactor.find_spans(already) == [], builtin
+
+
+def test_scheme_collapsed_correlation_token_stays_borrowed_without_spans() -> None:
+    token = "Bearer~2cfeea2142b1"
+    text = f"Authorization: {token} :: 401"
+    for builtin in ("log:auth_headers_strict", "log:all"):
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", builtin)])
+        out = redactor.scrub(text)
+        assert out is text, builtin
+        assert redactor.find_spans(text) == [], builtin
+        assert redactor.find_spans(text, resolve_overlaps=False) == [], builtin
+        assert redactor.scrub_report(text) == {
+            "text": text,
+            "counts": {},
+            "spans": [],
+        }, builtin
+        assert redactor.contains(text) is False, builtin
+        assert redactor.matched_labels(text) == [], builtin
+        assert redactor.scrub_folded(text, mode="nfkc_default_ignorable") == text
+        assert redactor.find_spans_folded(text, mode="nfkc_default_ignorable") == []
+        assert redactor.contains_folded(text, mode="nfkc_default_ignorable") is False
+        custom = tors.CompiledRedactor(
+            [tors.Rule.builtin("auth", builtin)], default_replace="[X]"
+        )
+        assert custom.scrub(text) is text, builtin
+        assert custom.find_spans(text) == [], builtin
+        allow = tors.CompiledRedactor(
+            [tors.Rule.builtin("auth", builtin, allow_exact=[token])]
+        )
+        assert allow.scrub(text) is text, builtin
+        assert allow.find_spans(text) == [], builtin
+        limited = tors.CompiledRedactor(
+            [tors.Rule.builtin("auth", builtin)], max_spans=0
+        )
+        assert limited.scrub(text) is text, builtin
+        assert limited.find_spans(text) == [], builtin
+
+
+def test_scheme_collapsed_correlation_serialized_bare_frames_emit_no_spans() -> None:
+    token = "Bearer~2cfeea2142b1"
+    depth_one = json.dumps({"error": f"failed Authorization: {token} :: 401"})
+    depth_two = json.dumps({"msg": depth_one})
+    for text in (json.dumps({"msg": depth_one}), json.dumps({"msg": depth_two})):
+        for builtin in ("log:auth_headers_strict", "log:all"):
+            redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", builtin)])
+
+            assert redactor.scrub(text) is text
+            assert redactor.find_spans(text) == []
+            assert redactor.contains(text) is False
+            assert redactor.matched_labels(text) == []
+
+
+def test_scheme_collapsed_correlation_companions_and_folded_raw_shadow() -> None:
+    token = "Bearer~2cfeea2142b1"
+    clean = f"Authorization: {token} :: 401"
+    for rules in (
+        [
+            tors.Rule.builtin("legacy", "log:auth_headers"),
+            tors.Rule.builtin("strict", "log:auth_headers_strict"),
+        ],
+        [
+            tors.Rule.builtin("legacy", "log:auth_headers", stage=0),
+            tors.Rule.builtin("strict", "log:auth_headers_strict", stage=1),
+        ],
+        [
+            tors.Rule.builtin("strict", "log:auth_headers_strict", stage=1),
+            tors.Rule.builtin("legacy", "log:auth_headers", stage=0),
+        ],
+        [
+            tors.Rule.builtin(f"r{index}", f"log:{name}", stage=0)
+            for index, name in enumerate(tors.LOG_RULES_ALL)
+        ],
+    ):
+        redactor = tors.CompiledRedactor(rules)
+        out = redactor.scrub(clean)
+        assert out is clean, [rule["name"] for rule in rules]
+        assert redactor.find_spans(clean) == [], [rule["name"] for rule in rules]
+
+    obfuscated = "Authorization: Bearer\u200b~2cfeea2142b1 :: 401"
+    all_redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("auth", "log:all")]
+    )
+    raw = all_redactor.scrub(obfuscated)
+    folded = all_redactor.scrub_folded(
+        obfuscated, mode="nfkc_default_ignorable"
+    )
+    assert raw == "Authorization: ***"
+    assert folded == "Authorization: ***"
+    assert all_redactor.scrub(raw) is raw
+    assert all_redactor.scrub_folded(
+        folded, mode="nfkc_default_ignorable"
+    ) == folded
+    assert all_redactor.find_spans(obfuscated) == [
+        {"start": 15, "end": 42, "rule": "auth", "label": "auth"}
+    ]
+    assert all_redactor.find_spans_folded(
+        obfuscated, mode="nfkc_default_ignorable"
+    ) == [
+        {"start": 15, "end": 42, "rule": "auth", "label": "auth"}
+    ]
+
+
 def test_builtin_uri_userinfo_passwordless_masks_a_colon_free_authority() -> None:
     redactor = tors.CompiledRedactor(
         [tors.Rule.builtin("passwordless", "log:uri_userinfo_passwordless")]
@@ -11967,6 +12100,7 @@ def test_folded_serialized_cookie_arrays_match_raw_scrub_and_spans() -> None:
         "?api_key=*** rejected",
         '{"url":"https://x?api_key=***"}',
         r'{"msg":"{\"url\":\"https://x?api_key=***\",\"ok\":1}"}',
+        r'{"msg":"{\"url\":\"https://x?api_key=***\"}"}',
     ],
 )
 def test_api_key_query_fixed_point_emits_zero_spans_and_keeps_replacements(
@@ -12051,6 +12185,10 @@ def test_api_key_query_exact_allowlist_is_not_remasked_by_conninfo(
         (
             r'{"msg":"{\"url\":\"https://x?api_key=tok\",\"next\":\"https://y?token=secret&ok=1\"}"}',
             r'{"msg":"{\"url\":\"https://x?api_key=***\",\"next\":\"https://y?token=***&ok=1\"}"}',
+        ),
+        (
+            r'{"msg":"{\"url\":\"https://x?api_key=tok\"}"}',
+            r'{"msg":"{\"url\":\"https://x?api_key=***\"}"}',
         ),
     ],
 )

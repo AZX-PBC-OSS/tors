@@ -2598,3 +2598,93 @@ class TestPunctuationLedStrictValues:
         )
         if text.startswith("{"):
             assert json.loads(scrub_log_text(text, rules)) == json.loads(expected)
+
+    def test_scheme_collapsed_correlation_status_and_colon_tails_match_oracle(
+        self,
+    ) -> None:
+        strict = AUTH_STRICT
+        all_rules = list(LOG_RULES_ALL)
+        token = "Bearer~2cfeea2142b1"
+        clean_tails = [
+            " :: 401",
+            " :: 401 Unauthorized",
+            " :: 401, retrying",
+            " :: 401; retrying",
+            " :: 401 (Unauthorized)",
+            ' :: 401 "Unauthorized"',
+            " :: 401 :: 502",
+            " :: status=401",
+        ]
+        malformed_tails = [
+            " ::401",
+            " : 401",
+            " ::: 401",
+            " :: 099",
+            " :: 999",
+            " :: 401SECRET",
+            " :: 4010",
+            " :: SECRETMARK42",
+            ' :: "SECRETMARK42"',
+            " : ) )SECRETMARK42",
+            " :&&SECRETMARK42",
+            " :: 401 : ) )SECRETMARK42",
+            " :: 401)SECRETMARK42",
+            ' :: 401"SECRETMARK42',
+        ]
+        for rules in (strict, all_rules):
+            for tail in clean_tails:
+                text = f"Authorization: {token}{tail}"
+                _assert_anchor_fixed_point(text, rules, text)
+            for tail in malformed_tails:
+                text = f"Authorization: {token}{tail}"
+                _assert_anchor_fixed_point(
+                    text,
+                    rules,
+                    f"Authorization: {token} ***",
+                    secrets=("SECRETMARK42",),
+                )
+            for tail in ("::401", "secret", r"\trejected"):
+                text = f"Authorization: {token}{tail}"
+                _assert_anchor_fixed_point(
+                    text, rules, "Authorization: ***", secrets=("SECRETMARK42",)
+                )
+        for text, rules, expected in [
+            (
+                "Authorization: Bearer : ) )SECRETMARK42",
+                all_rules,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer :&&SECRETMARK42",
+                all_rules,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer : ]SECRETMARK42",
+                all_rules,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "x-api-key: : ) )SECRETMARK42",
+                API_KEY,
+                "x-api-key: ***",
+            ),
+            (
+                f"Authorization: {token}",
+                strict,
+                f"Authorization: {token}",
+            ),
+            (
+                "Authorization: Bearer super_secret_token_987654321 :: 401",
+                strict,
+                "Authorization: Bearer *** :: 401",
+            ),
+            (
+                "Authorization: Bearer super_secret_token_987654321 :: 401",
+                all_rules,
+                "Authorization: Bearer *** :: 401",
+            ),
+        ]:
+            _assert_anchor_fixed_point(
+                text, rules, expected, secrets=("SECRETMARK42",)
+            )

@@ -924,6 +924,26 @@ class TestScrubLogTextComposition:
                 assert tors.scrub_log_text(text, [rule]) == text, (credential, rule)
             assert tors.scrub_log_text(text, tors.LOG_RULES_ALL) == text, credential
 
+    def test_a_scrubbed_jwt_correlation_token_survives_http_status_diagnostics(
+        self,
+    ) -> None:
+        jwt = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghij"
+        assert tors.scrub_secrets(jwt, "all") == "Bearer~2cfeea2142b1"
+        line = f"Authorization: {jwt} :: 401"
+        scrubbed = tors.scrub_secrets(line, "all")
+
+        assert scrubbed == "Authorization: Bearer~2cfeea2142b1 :: 401"
+        for rules in (["auth_headers_strict"], tors.LOG_RULES_ALL):
+            out = tors.scrub_log_text(scrubbed, rules)
+            assert out == scrubbed, rules
+            assert out is scrubbed, rules
+        literal = "Authorization: Bearer super_secret_token_987654321 :: 401"
+        assert tors.scrub_secrets(literal, "all") == literal
+        assert (
+            tors.scrub_log_text(literal, "all")
+            == "Authorization: Bearer *** :: 401"
+        )
+
     def test_a_pii_only_token_is_not_a_secret_correlation_token(self) -> None:
         # The seven AWS resource-ID heads belong to the keys rule, never to
         # the secret surface, so a token for them is not preserved: the log

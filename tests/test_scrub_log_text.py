@@ -3648,6 +3648,332 @@ class TestAuthHeadersStrict:
         assert reference_scrub_log_text(text, AUTH_STRICT) == masked
         assert scrub_log_text(masked, AUTH_STRICT) == masked
 
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            " :: 401",
+            " :: 401 Unauthorized",
+            " :: 401, retrying",
+            " :: 401; retrying",
+            " :: 401 (Unauthorized)",
+            ' :: 401 "Unauthorized"',
+            " :: 401 :: 502",
+            " rejected",
+            " status=401",
+            " (401)",
+            ", retrying",
+            "; retrying",
+            " :: status=401",
+            "\trejected",
+            "&next=1",
+        ],
+        ids=[
+            "status",
+            "status-prose",
+            "status-comma",
+            "status-semicolon",
+            "status-paren",
+            "status-quote",
+            "status-chain",
+            "prose",
+            "field",
+            "paren",
+            "comma-prose",
+            "semicolon-prose",
+            "double-colon-field",
+            "real-tab",
+            "query-next",
+        ],
+    )
+    def test_scheme_collapsed_correlation_clean_tails_are_borrowed(
+        self, tail: str, rules: list[str]
+    ) -> None:
+        token = "Bearer~2cfeea2142b1"
+        text = f"Authorization: {token}{tail}"
+
+        out = scrub_log_text(text, rules)
+
+        assert out is text
+        assert reference_scrub_log_text(text, rules) == text
+        assert reference.reference_scrub_log_text_once(text, rules) == text
+
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    def test_scheme_collapsed_correlation_aliases_and_frames_keep_borrowed_forms(
+        self, rules: list[str]
+    ) -> None:
+        token = "Bearer~2cfeea2142b1"
+        for text in (
+            "Authorization: bearer~2cfeea2142b1 :: 401",
+            "Authorization: BEARER~2cfeea2142b1 :: 401",
+            f"Proxy-Authorization: {token} :: 401",
+            f"proxy_authorization={token} :: 401",
+            f"?authorization={token}&hunter2secret",
+            f'{{"msg": "failed Authorization: {token} :: 401", "ok": 1}}',
+            f"Error('failed Authorization: {token} :: 401')",
+        ):
+            assert scrub_log_text(text, rules) is text, (text, rules)
+            assert reference_scrub_log_text(text, rules) == text, (text, rules)
+
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: Bearer~2cfeea2142b1&hunter2secret",
+                "Authorization: Bearer~2cfeea2142b1&***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1,hunter2secret",
+                "Authorization: Bearer~2cfeea2142b1,***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1;hunter2secret",
+                "Authorization: Bearer~2cfeea2142b1;***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1)hunter2secret",
+                "Authorization: Bearer~2cfeea2142b1)***",
+            ),
+            ("Authorization: Bearer~2cfeea2142b1::401", "Authorization: ***"),
+            ("Authorization: Bearer~2cfeea2142b1secret", "Authorization: ***"),
+            (
+                "Authorization: Bearer~2cfeea2142b1github~0123456789ab&hunter2secret",
+                "Authorization: ***",
+            ),
+            ("Authorization: Bearer~2cfeea2142b1\\trejected", "Authorization: ***"),
+            ("Authorization: Bearer~2cfeea2142b1 ::401", "Authorization: Bearer~2cfeea2142b1 ***"),
+            ("Authorization: Bearer~2cfeea2142b1 : 401", "Authorization: Bearer~2cfeea2142b1 ***"),
+            (
+                "Authorization: Bearer~2cfeea2142b1 ::: 401",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            ("Authorization: Bearer~2cfeea2142b1 :: 099", "Authorization: Bearer~2cfeea2142b1 ***"),
+            ("Authorization: Bearer~2cfeea2142b1 :: 999", "Authorization: Bearer~2cfeea2142b1 ***"),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401SECRET",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 4010",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: SECRETMARK42",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                'Authorization: Bearer~2cfeea2142b1 :: "SECRETMARK42"',
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 : ) )SECRETMARK42",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :&&SECRETMARK42",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 : ) )SECRETMARK42",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401)SECRETMARK42",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                'Authorization: Bearer~2cfeea2142b1 :: 401"SECRETMARK42',
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 Bearer secret_token_123456",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 github~0123456789ab&hunter2secret",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 ***secret",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: AKIA~0123456789ab aws_secret",
+                "Authorization: AKIA~0123456789ab ***",
+            ),
+            (
+                "Authorization: github~0123456789ab trailing",
+                "Authorization: github~0123456789ab ***",
+            ),
+            ("Authorization: Basic~0123456789ab :: 401", "Authorization: ***"),
+            ("Authorization: Token~0123456789ab :: 401", "Authorization: ***"),
+            (
+                '{"Authorization": "Bearer~2cfeea2142b1 :: 401"}',
+                '{"Authorization": "***"}',
+            ),
+            (
+                "curl -H 'Authorization: Bearer~2cfeea2142b1 :: 401' https://x",
+                "curl -H 'Authorization: ***' https://x",
+            ),
+        ],
+        ids=[
+            "glued-ampersand",
+            "glued-comma",
+            "glued-semicolon",
+            "glued-closer",
+            "glued-colon-status",
+            "glued-word",
+            "glued-correlation-token",
+            "literal-tab",
+            "no-space-status",
+            "single-colon-status",
+            "triple-colon-status",
+            "status-below-range",
+            "status-above-range",
+            "status-word-suffix",
+            "status-extra-digit",
+            "status-prose",
+            "status-quoted-prose",
+            "closer-run",
+            "ampersand-run",
+            "status-trailing-run",
+            "status-trailing-closer",
+            "status-trailing-quote",
+            "nested-scheme",
+            "nested-correlation-token",
+            "trailing-asterisks",
+            "non-scheme-aws-head",
+            "non-scheme-github-head",
+            "unemitted-basic-head",
+            "unemitted-token-head",
+            "quoted-key-frame",
+            "wrapper-frame",
+        ],
+    )
+    def test_scheme_collapsed_correlation_guards_and_malformed_tails_fail_closed(
+        self, text: str, expected: str, rules: list[str]
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+        assert reference.reference_scrub_log_text_once(out, rules) == out
+
+    def test_active_cookie_anchor_keeps_correlation_tail_under_all(self) -> None:
+        token = "Bearer~2cfeea2142b1"
+        text = f"Authorization: {token} Cookie: sid=secret123"
+
+        strict_out = scrub_log_text(text, AUTH_STRICT)
+        assert strict_out == f"Authorization: {token} ***"
+        assert reference_scrub_log_text(text, AUTH_STRICT) == strict_out
+
+        all_out = scrub_log_text(text, LOG_RULES_ALL)
+        assert all_out == f"Authorization: {token} Cookie: ***"
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == all_out
+        assert scrub_log_text(all_out, LOG_RULES_ALL) == all_out
+
+    @pytest.mark.parametrize(
+        "rules",
+        [AUTH, AUTH_EXTENDED, AUTH_STRICT, LOG_RULES_ALL],
+        ids=["legacy", "extended", "strict", "all"],
+    )
+    def test_literal_bearer_status_diagnostic_survives_all_auth_lanes(
+        self, rules: list[str]
+    ) -> None:
+        text = "Authorization: Bearer super_secret_token_987654321 :: 401"
+
+        out = scrub_log_text(text, rules)
+
+        assert out == "Authorization: Bearer *** :: 401"
+        assert reference_scrub_log_text(text, rules) == out
+        assert reference.reference_scrub_log_text_once(text, rules) == out
+        assert scrub_log_text(out, rules) == out
+        already = "Authorization: Bearer *** :: 401"
+        assert scrub_log_text(already, rules) == already
+        if rules != AUTH:
+            assert scrub_log_text(already, rules) is already
+
+    @pytest.mark.parametrize(
+        "rules",
+        [AUTH, AUTH_EXTENDED, AUTH_STRICT, LOG_RULES_ALL],
+        ids=["legacy", "extended", "strict", "all"],
+    )
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            " :: 100",
+            " :: 599",
+            " :: 100 Unauthorized",
+            " :: 599, retrying",
+            " :: 100 :: 599",
+        ],
+        ids=["lower-bound", "upper-bound", "prose", "record", "chain"],
+    )
+    def test_http_status_diagnostic_boundaries_survive_every_auth_lane(
+        self, tail: str, rules: list[str]
+    ) -> None:
+        text = f"Authorization: Bearer super_secret_token_987654321{tail}"
+        expected = f"Authorization: Bearer ***{tail}"
+
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+        already = f"Authorization: Bearer ***{tail}"
+        assert scrub_log_text(already, rules) == already
+
+    @pytest.mark.parametrize(
+        "rules",
+        [AUTH, AUTH_STRICT, LOG_RULES_ALL],
+        ids=["legacy", "strict", "all"],
+    )
+    @pytest.mark.parametrize(
+        "tail",
+        [" :: 600", " :: 1000", " :: 401 : ) )SECRETMARK42"],
+        ids=["above-range", "extra-digit", "structural-suffix"],
+    )
+    def test_malformed_http_status_diagnostics_fail_closed_in_legacy_strict_and_all(
+        self, tail: str, rules: list[str]
+    ) -> None:
+        text = f"Authorization: Bearer super_secret_token_987654321{tail}"
+
+        out = scrub_log_text(text, rules)
+
+        assert out == "Authorization: Bearer ***"
+        assert reference_scrub_log_text(text, rules) == out
+        assert scrub_log_text(out, rules) == out
+        assert "SECRETMARK42" not in out
+
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    def test_scheme_collapsed_correlation_survives_serialized_bare_frames(
+        self, rules: list[str]
+    ) -> None:
+        token = "Bearer~2cfeea2142b1"
+        depth_one = json.dumps(
+            {"error": f"failed Authorization: {token} :: 401"}, separators=(",", ":")
+        )
+        depth_two = json.dumps(
+            {"msg": json.dumps({"error": f"failed Authorization: {token} :: 599"})},
+            separators=(",", ":"),
+        )
+        for text in (
+            json.dumps({"msg": depth_one}, separators=(",", ":")),
+            json.dumps({"msg": depth_two}, separators=(",", ":")),
+            f"Error(\"failed Authorization: {token} :: 100\")",
+        ):
+            out = scrub_log_text(text, rules)
+
+            assert (
+                out,
+                reference_scrub_log_text(text, rules),
+                reference.reference_scrub_log_text_once(text, rules),
+            ) == (text, text, text)
+            assert scrub_log_text(out, rules) is out
+
     def test_an_unknown_opaque_scheme_word_gets_no_asterisk_exemption(self) -> None:
         # The security case: `my_secret_token ***` is credential material, so
         # the whole value masks rather than keeping the opaque word visible.
@@ -6882,6 +7208,25 @@ class TestApiKeyHeaders:
             out = json.loads(out)
             expected = json.loads(expected)
         assert json.loads(out) == json.loads(expected)
+
+    def test_query_parameter_ownership_preserves_serialized_object_close(self) -> None:
+        for depth in (1, 2):
+            text = '{"url":"https://x?api_key=tok"}'
+            expected = '{"url":"https://x?api_key=***"}'
+            for _ in range(depth):
+                text = json.dumps(text)
+                expected = json.dumps(expected)
+
+            out = scrub_log_text(text, LOG_RULES_ALL)
+
+            assert out == expected, depth
+            assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+            assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == expected
+            assert scrub_log_text(out, LOG_RULES_ALL) == out
+            for _ in range(depth):
+                out = json.loads(out)
+                expected = json.loads(expected)
+            assert json.loads(out) == json.loads(expected)
 
 
 class TestCookieHeaders:

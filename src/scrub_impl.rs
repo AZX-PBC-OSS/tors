@@ -7534,6 +7534,16 @@ fn leading_known_scheme_end(text: &str, value_start: usize) -> Option<usize> {
     })
 }
 
+/// The end offset of a scheme-collapsed `scrub_secrets` correlation token
+/// opening at `start` whose head is one of [`AUTH_HEADER_SCHEMES`].
+fn known_scheme_correlation_token_end_at(text: &str, start: usize) -> Option<usize> {
+    let (head, end) = secret_impl::secret_correlation_token_at(text, start)?;
+    AUTH_HEADER_SCHEMES
+        .iter()
+        .any(|scheme| head.as_bytes().eq_ignore_ascii_case(scheme.as_bytes()))
+        .then_some(end)
+}
+
 /// Whether a byte is one of the structural stops, including quote and escape
 /// frames, that can separate a bare-token prefix from a nested known-scheme word.
 fn is_auth_token_stop_punct(b: u8) -> bool {
@@ -8506,17 +8516,20 @@ fn record_tail_landing(
 }
 
 /// Non-recursive leaf classifier for the whitespace tail after a resolved
-/// token: complete closed quotes join the walk iteratively, while an unclosed
-/// quote or an empty quote with glued content stops on structural punctuation.
+/// token: complete closed quotes and whitespace-flanked `:: <HTTP status>`
+/// diagnostics join the walk iteratively, while an unclosed quote, an empty
+/// quote with glued content, or any other structural run stops on punctuation.
 fn whitespace_tail_landing(
     text: &str,
     mut i: usize,
     query_field: bool,
+    anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> TailLanding {
+    let bytes = text.as_bytes();
     loop {
         let next = skip_python_non_eol_space(text, i);
-        if let Some((frame, open_len)) = auth_param_quote_frame(text.as_bytes(), next)
+        if let Some((frame, open_len)) = auth_param_quote_frame(bytes, next)
             && let Some(closer) = find_auth_quote_closer(
                 text,
                 next + open_len,
@@ -8539,7 +8552,150 @@ fn whitespace_tail_landing(
                 continue;
             }
         }
-        return if is_structural_run_start(text.as_bytes(), next) {
+        // A whitespace-flanked `:: <HTTP 3-digit status (100..=599)>` with a
+        // clean existing tail boundary is a diagnostic tail. Every other
+        // colon form falls through to the structural machine below.
+        if next > i && bytes.get(next..next + 2) == Some(b"::") {
+            let status_start = skip_python_non_eol_space(text, next + 2);
+            if status_start > next + 2
+                && let Some(&[d0, d1, d2]) = bytes.get(status_start..status_start + 3)
+                && matches!(d0, b'1'..=b'5')
+                && d1.is_ascii_digit()
+                && d2.is_ascii_digit()
+            {
+                let status_end = status_start + 3;
+                let landing = match bytes.get(status_end) {
+                    None | Some(b'\r' | b'\n') => Some(TailLanding::Clean(status_end)),
+                    Some(b',' | b';') => {
+                        if let Some(end) =
+                            clean_auth_record_tail_end(text, status_end, query_field, anchors, memo)
+                        {
+                            Some(TailLanding::Clean(end))
+                        } else if is_following_header_anchor_boundary_at(
+                            text,
+                            status_end + 1,
+                            anchors,
+                            query_field,
+                            memo,
+                        ) {
+                            Some(TailLanding::Clean(status_end))
+                        } else {
+                            None
+                        }
+                    }
+                    Some(b'&') => {
+                        if query_field
+                            || is_clean_auth_record_tail(
+                                text,
+                                status_end,
+                                query_field,
+                                anchors,
+                                memo,
+                            )
+                            || is_strict_field_or_delegable_anchor_at(
+                                text,
+                                status_end + 1,
+                                anchors,
+                                query_field,
+                                memo,
+                            )
+                        {
+                            Some(TailLanding::Clean(status_end))
+                        } else {
+                            None
+                        }
+                    }
+                    Some(b')' | b']' | b'}' | b'>') => {
+                        if strict_frame_run_glued_content_start(
+                            text,
+                            status_end,
+                            query_field,
+                            anchors,
+                            memo,
+                        )
+                        .is_none()
+                        {
+                            Some(TailLanding::Clean(status_end))
+                        } else {
+                            None
+                        }
+                    }
+                    Some(b'"' | b'\'') => {
+                        if is_strict_outer_quote_closer(
+                            text,
+                            status_end + 1,
+                            query_field,
+                            memo,
+                            anchors,
+                        ) {
+                            Some(TailLanding::Clean(status_end))
+                        } else {
+                            None
+                        }
+                    }
+                    Some(b'\\') => {
+                        if serialized_outer_quote_run_start(
+                            text,
+                            status_end,
+                            0,
+                            &mut memo.quote_closer,
+                        )
+                        .is_some()
+                        {
+                            Some(TailLanding::Clean(status_end))
+                        } else {
+                            match bytes.get(status_end + 1) {
+                                None | Some(b'\r' | b'\n' | b'n' | b'r') => {
+                                    Some(TailLanding::Clean(status_end))
+                                }
+                                Some(b't')
+                                    if is_anchor_at(
+                                        text,
+                                        status_end + 2,
+                                        anchors,
+                                        query_field,
+                                        memo,
+                                    ) =>
+                                {
+                                    Some(TailLanding::Clean(status_end))
+                                }
+                                Some(b'"' | b'\'')
+                                    if is_strict_outer_quote_closer(
+                                        text,
+                                        status_end + 2,
+                                        query_field,
+                                        memo,
+                                        anchors,
+                                    ) =>
+                                {
+                                    Some(TailLanding::Clean(status_end))
+                                }
+                                _ => None,
+                            }
+                        }
+                    }
+                    Some(_)
+                        if text[status_end..]
+                            .chars()
+                            .next()
+                            .is_some_and(is_python_space) =>
+                    {
+                        i = status_end;
+                        continue;
+                    }
+                    Some(_)
+                        if is_anchor_separator_at(text, status_end, anchors, query_field, memo) =>
+                    {
+                        Some(TailLanding::Clean(status_end))
+                    }
+                    Some(_) => None,
+                };
+                if let Some(landing) = landing {
+                    return landing;
+                }
+            }
+        }
+        return if is_structural_run_start(bytes, next) {
             TailLanding::ContinuePlain(i)
         } else {
             TailLanding::Clean(next)
@@ -8577,8 +8733,9 @@ fn is_clean_auth_record_tail(
 }
 
 /// End of the clean whitespace tail after a resolved token. Complete closed
-/// quotes join the walk iteratively; an unclosed quote or an empty quote with
-/// glued content is not a clean tail.
+/// quotes and whitespace-flanked HTTP status diagnostics join the walk
+/// iteratively; an unclosed quote or an empty quote with glued content is not
+/// a clean tail.
 fn clean_auth_whitespace_tail_end(
     text: &str,
     i: usize,
@@ -8586,7 +8743,7 @@ fn clean_auth_whitespace_tail_end(
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> Option<usize> {
-    match whitespace_tail_landing(text, i, query_field, memo) {
+    match whitespace_tail_landing(text, i, query_field, anchors, memo) {
         TailLanding::Clean(end) => Some(end),
         TailLanding::ContinuePlain(from) => {
             clean_structural_tail_from(text, from, query_field, anchors, memo)
@@ -9322,7 +9479,8 @@ fn resolve_following_quoted_key(
                         .next()
                         .is_some_and(is_python_space)
                     {
-                        match whitespace_tail_landing(text, closer_end, query_field, memo) {
+                        match whitespace_tail_landing(text, closer_end, query_field, anchors, memo)
+                        {
                             TailLanding::Clean(_) => resolved = Some(true),
                             TailLanding::ContinuePlain(from) => {
                                 awaiting.push(FollowingKeyAwaiting::TailLeaf(
@@ -10361,7 +10519,7 @@ fn classify_empty_quote_tail_step(
                 .next()
                 .is_some_and(is_python_space)
             {
-                match whitespace_tail_landing(text, closer_end, query_field, memo) {
+                match whitespace_tail_landing(text, closer_end, query_field, anchors, memo) {
                     TailLanding::Clean(end) => EmptyQuoteTailStep::Clean(end),
                     TailLanding::ContinuePlain(from) => EmptyQuoteTailStep::ContinuePlain(from),
                     TailLanding::Reject => EmptyQuoteTailStep::Content(closer_end),
@@ -11402,13 +11560,23 @@ fn wrapper_closer_is_strong(
     }
     let mut at = quote_pos + 1;
     let mut arity = wrapper_slashes;
+    let mut crossed_closers = false;
     loop {
         if at >= bytes.len() || matches!(bytes[at], b'\r' | b'\n') {
-            return true;
+            return !crossed_closers;
         }
         if bytes[at] != b'\\' && bytes[at] != quote {
-            return false;
+            if !matches!(bytes[at], b'}' | b']' | b')') {
+                return false;
+            }
+            crossed_closers = true;
+            while matches!(bytes.get(at), Some(b'}' | b']' | b')')) {
+                at += 1;
+            }
+            at = skip_hspace(bytes, at);
+            continue;
         }
+        crossed_closers = false;
         let mut run_end = at;
         while run_end < bytes.len() && bytes[run_end] == b'\\' {
             run_end += 1;
@@ -11629,7 +11797,7 @@ fn wrapper_rejected_run_end(
     let landing = match bytes.get(after) {
         Some(b',' | b';' | b'&') => record_tail_landing(text, after, query_field, memo),
         Some(_) if text[after..].chars().next().is_some_and(is_python_space) => {
-            whitespace_tail_landing(text, after, query_field, memo)
+            whitespace_tail_landing(text, after, query_field, anchors, memo)
         }
         _ => return None,
     };
@@ -12008,6 +12176,16 @@ fn mask_header_lane_edits(
                 continue;
             }
         }
+        if secret_impl::is_secret_correlation_token(&text[start..end]) {
+            if let Some(lists) = outputs.bare_lists.as_deref_mut() {
+                lists.separators.truncate(sep_start);
+            }
+            if let Some(frames) = outputs.strict_frames.as_deref_mut() {
+                record_strict_frame(frames, text, name_start, end);
+            }
+            cursor = end;
+            continue;
+        }
         if let Some(frames) = outputs.strict_frames.as_deref_mut() {
             record_strict_frame(frames, text, name_start, end);
         }
@@ -12139,11 +12317,63 @@ fn mask_auth_headers_strict_edits_with_bare_lists_frames_and_candidates(
     )
 }
 
+/// The credential span of a bare scheme-collapsed `scrub_secrets` correlation
+/// token (`Bearer~<12 lowercase hex>` in any ASCII scheme casing, restricted
+/// to [`AUTH_HEADER_SCHEMES`]) when it closes at a clean value boundary and
+/// no reserved or credential-bearing tail follows it. Any other frame or a
+/// guarded tail returns `None` so the ordinary strict grammar resolves it.
+fn scheme_correlation_credential(
+    text: &str,
+    value_start: usize,
+    frame: AuthValueFrame,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> Option<(usize, usize)> {
+    let AuthValueFrame::Bare {
+        kind: bare_kind,
+        key_quoted: false,
+    } = frame
+    else {
+        return None;
+    };
+    let token_end = known_scheme_correlation_token_end_at(text, value_start)?;
+    let query_field = bare_kind.stops_at_query_amp();
+    let stopped_at_end = match text[token_end..].chars().next() {
+        None => true,
+        Some(c) => {
+            !is_auth_ext_token_byte(c)
+                || c == '&'
+                || is_anchor_separator_at(text, token_end, anchors, query_field, memo)
+        }
+    };
+    if !stopped_at_end {
+        return None;
+    }
+    let spaced = skip_python_non_eol_space(text, token_end);
+    if spaced > token_end {
+        let bytes = text.as_bytes();
+        if (is_reserved_anchor_shape_at(text, spaced)
+            && !is_following_header_anchor_boundary_at(text, spaced, anchors, query_field, memo))
+            || leading_known_scheme_end(text, spaced).is_some()
+            || secret_impl::secret_correlation_token_end_at(text, spaced).is_some()
+            || bytes[spaced..].starts_with(b"***")
+        {
+            return None;
+        }
+    }
+    if !is_auth_value_tail_boundary(text, token_end, bare_kind, anchors, memo) {
+        return None;
+    }
+    checked_auth_span(text, (value_start, token_end))
+}
+
 /// The credential span of a strict auth-header value: a known scheme delegates
 /// to [`known_scheme_credential`] in [`KnownSchemeBareMode::Strict`], a bare
-/// unknown scheme resolves its credential against the `#auth-param` grammar so
-/// a secret parameter or list element masks while a later field survives, and
-/// everything else delegates to [`strict_opaque_value`].
+/// scheme-collapsed correlation token delegates to
+/// [`scheme_correlation_credential`], a bare unknown scheme resolves its
+/// credential against the `#auth-param` grammar so a secret parameter or list
+/// element masks while a later field survives, and everything else delegates
+/// to [`strict_opaque_value`].
 ///
 /// Known schemes, top-level `#auth-param` lists, and frame-led bare values
 /// ignore `separators` so they stay atomic under prefix allowlists.
@@ -12186,6 +12416,9 @@ fn strict_auth_value(
             KnownSchemeBareMode::Strict(anchors),
             memo,
         );
+    }
+    if let Some(span) = scheme_correlation_credential(text, value_start, frame, anchors, memo) {
+        return Some(span);
     }
     if matches!(
         frame,
@@ -26065,6 +26298,229 @@ mod tests {
             ),
             "Authorization: github~abc1234def56 ***"
         );
+    }
+
+    #[test]
+    fn scheme_collapsed_correlation_and_http_status_diagnostics_keep_clean_tails() {
+        const TOKEN: &str = "Bearer~2cfeea2142b1";
+        let literal = "Authorization: Bearer super_secret_token_987654321 :: 401";
+        for rules in [
+            RuleSet::AUTH_HEADERS,
+            RuleSet::AUTH_HEADERS_EXTENDED,
+            RuleSet::AUTH_HEADERS_STRICT,
+            RuleSet::ALL,
+        ] {
+            assert_eq!(
+                scrub(literal, rules),
+                "Authorization: Bearer *** :: 401",
+                "{rules:?}"
+            );
+        }
+        assert_unchanged("Authorization: Bearer *** :: 401", RuleSet::ALL);
+
+        let strict_and_all = [RuleSet::AUTH_HEADERS_STRICT, RuleSet::ALL];
+        for rules in strict_and_all {
+            for tail in [
+                " :: 401",
+                " :: 401 Unauthorized",
+                " :: 401, retrying",
+                " :: 401; retrying",
+                " :: 401 (Unauthorized)",
+                " :: 401 \"Unauthorized\"",
+                " :: 401 :: 502",
+                " rejected",
+                " status=401",
+                " (401)",
+                ", retrying",
+                "; retrying",
+                " :: status=401",
+                "\trejected",
+            ] {
+                assert_unchanged(&format!("Authorization: {TOKEN}{tail}"), rules);
+            }
+            assert_unchanged(&format!("Authorization: {TOKEN}&next=1"), rules);
+        }
+        for rules in strict_and_all {
+            for (text, want) in [
+                (
+                    format!("Authorization: {TOKEN}&hunter2secret"),
+                    format!("Authorization: {TOKEN}&***"),
+                ),
+                (
+                    format!("Authorization: {TOKEN},hunter2secret"),
+                    format!("Authorization: {TOKEN},***"),
+                ),
+                (
+                    format!("Authorization: {TOKEN};hunter2secret"),
+                    format!("Authorization: {TOKEN};***"),
+                ),
+                (
+                    format!("Authorization: {TOKEN})hunter2secret"),
+                    format!("Authorization: {TOKEN})***"),
+                ),
+            ] {
+                assert_fixed_point(&text, rules, &want);
+            }
+        }
+        assert_unchanged(
+            &format!("?authorization={TOKEN}&hunter2secret"),
+            RuleSet::AUTH_HEADERS_STRICT,
+        );
+        assert_unchanged(
+            &format!("?authorization={TOKEN}&hunter2secret"),
+            RuleSet::ALL,
+        );
+
+        for rules in strict_and_all {
+            for text in [
+                format!("Authorization: {TOKEN}::401"),
+                format!("Authorization: {TOKEN}secret"),
+                format!("Authorization: {TOKEN}github~0123456789ab&hunter2secret"),
+                format!("Authorization: {TOKEN}\\trejected"),
+            ] {
+                assert_fixed_point(&text, rules, "Authorization: ***");
+            }
+            for tail in [
+                " ::401",
+                " : 401",
+                " ::: 401",
+                " :: 099",
+                " :: 999",
+                " :: 401SECRET",
+                " :: 4010",
+                " :: SECRETMARK42",
+                " :: \"SECRETMARK42\"",
+                " : ) )SECRETMARK42",
+                " :&&SECRETMARK42",
+                " :: 401 : ) )SECRETMARK42",
+                " :: 401)SECRETMARK42",
+                " :: 401\"SECRETMARK42",
+                " Bearer secret_token_123456",
+                " github~0123456789ab&hunter2secret",
+                " ***secret",
+            ] {
+                let want = format!("Authorization: {TOKEN} ***");
+                assert_fixed_point(&format!("Authorization: {TOKEN}{tail}"), rules, &want);
+            }
+            assert_fixed_point(
+                "Authorization: AKIA~0123456789ab aws_secret",
+                rules,
+                "Authorization: AKIA~0123456789ab ***",
+            );
+            assert_fixed_point(
+                "Authorization: github~0123456789ab trailing",
+                rules,
+                "Authorization: github~0123456789ab ***",
+            );
+            assert_fixed_point(
+                "Authorization: Basic~0123456789ab :: 401",
+                rules,
+                "Authorization: ***",
+            );
+            assert_fixed_point(
+                "Authorization: Token~0123456789ab :: 401",
+                rules,
+                "Authorization: ***",
+            );
+            assert_unchanged("Authorization: bearer~2cfeea2142b1 :: 401", rules);
+            assert_unchanged("Authorization: BEARER~2cfeea2142b1 :: 401", rules);
+            assert_unchanged(&format!("Proxy-Authorization: {TOKEN} :: 401"), rules);
+            assert_unchanged(&format!("proxy_authorization={TOKEN} :: 401"), rules);
+            assert_unchanged(
+                &format!("{{'msg': 'failed Authorization: {TOKEN} :: 401', 'ok': 1}}"),
+                rules,
+            );
+            assert_fixed_point(
+                &format!("{{\"Authorization\": \"{TOKEN} :: 401\"}}"),
+                rules,
+                "{\"Authorization\": \"***\"}",
+            );
+            assert_fixed_point(
+                &format!("curl -H 'Authorization: {TOKEN} :: 401' https://x"),
+                rules,
+                "curl -H 'Authorization: ***' https://x",
+            );
+        }
+        assert_fixed_point(
+            &format!("Authorization: {TOKEN} Cookie: sid=secret123"),
+            RuleSet::AUTH_HEADERS_STRICT,
+            &format!("Authorization: {TOKEN} ***"),
+        );
+        assert_fixed_point(
+            &format!("Authorization: {TOKEN} Cookie: sid=secret123"),
+            RuleSet::ALL,
+            &format!("Authorization: {TOKEN} Cookie: ***"),
+        );
+        for (text, rules, want) in [
+            (
+                "Authorization: Bearer : ) )SECRETMARK42",
+                RuleSet::ALL,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer :&&SECRETMARK42",
+                RuleSet::ALL,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer : ]SECRETMARK42",
+                RuleSet::ALL,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "x-api-key: : ) )SECRETMARK42",
+                RuleSet::API_KEY_HEADERS,
+                "x-api-key: ***",
+            ),
+            (
+                "Authorization: Bearer tok : SECRETMARK42",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer tok :: SECRETMARK42",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer access_token : secret123",
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Authorization: Bearer ***",
+            ),
+        ] {
+            assert_fixed_point(text, rules, want);
+        }
+    }
+
+    #[test]
+    fn scheme_collapsed_correlation_frames_stay_out_of_strict_candidates() {
+        let clean = "Authorization: Bearer~2cfeea2142b1 :: 401";
+        let token_end = "Authorization: ".len() + "Bearer~2cfeea2142b1".len();
+        let mut strict_frames = Vec::new();
+        let mut candidates = Vec::new();
+        let edits = mask_auth_headers_strict_edits_with_frames_and_candidates(
+            clean,
+            &mut strict_frames,
+            &mut candidates,
+            all_anchors(),
+        );
+        assert!(edits.is_empty());
+        assert_eq!(strict_frames, vec![(0, token_end)]);
+        assert!(candidates.is_empty());
+
+        let guarded = "Authorization: Bearer~2cfeea2142b1 Bearer secret_token_123456";
+        let mut strict_frames = Vec::new();
+        let mut candidates = Vec::new();
+        let edits = mask_auth_headers_strict_edits_with_frames_and_candidates(
+            guarded,
+            &mut strict_frames,
+            &mut candidates,
+            all_anchors(),
+        );
+        assert_eq!(edits.len(), 1);
+        assert_eq!(strict_frames.len(), 1);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(strict_frames, candidates);
     }
 
     #[test]

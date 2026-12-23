@@ -2050,6 +2050,46 @@ class TestActiveOwnerAnchorHandoffs:
         assert "secret1" not in scrub_log_text(text, LOG_RULES_ALL)
         assert "secret2" not in scrub_log_text(text, LOG_RULES_ALL)
 
+    def test_scheme_collapsed_correlation_anchor_handoffs_match_oracle(self) -> None:
+        token = "Bearer~2cfeea2142b1"
+        cases = [
+            (
+                f"Authorization: {token} Cookie: sid=secret123",
+                AUTH_STRICT,
+                f"Authorization: {token} ***",
+            ),
+            (
+                f"Authorization: {token} Cookie: sid=secret123",
+                list(LOG_RULES_ALL),
+                f"Authorization: {token} Cookie: ***",
+            ),
+            (
+                f"Authorization: {token} Cookie: sid=secret123",
+                AUTH_STRICT + COOKIE,
+                f"Authorization: {token} Cookie: ***",
+            ),
+            (
+                f"Authorization: {token} x-api-key: secret123",
+                AUTH_STRICT,
+                f"Authorization: {token} ***",
+            ),
+            (
+                f"Authorization: {token} x-api-key: secret123",
+                list(LOG_RULES_ALL),
+                f"Authorization: {token} x-api-key: ***",
+            ),
+            (
+                f"Authorization: {token} x-api-key: secret123",
+                AUTH_STRICT + API_KEY,
+                f"Authorization: {token} x-api-key: ***",
+            ),
+        ]
+        for text, rules, expected in cases:
+            self._assert_fixed_point(text, rules, expected)
+            assert "secret123" not in scrub_log_text(text, rules)
+        for text, rules, expected in cases[1:3] + cases[4:6]:
+            self._assert_compiled_fixed_point(text, rules, expected)
+
 
 class TestCloserAndQuoteLedStrictFrames:
     """Independent literal and secret-absence vectors for closer-led and

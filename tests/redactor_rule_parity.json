@@ -3526,6 +3526,58 @@
       "scrub": "Authorization: Bearer ***"
     },
     {
+      "name": "log-default-literal-bearer-http-status-diagnostic-preserved",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer super_secret_token_987654321 :: 401",
+      "scrub": "Authorization: Bearer *** :: 401",
+      "contains": true
+    },
+    {
+      "name": "log-all-scheme-collapsed-correlation-status-tail-preserved",
+      "labels": [],
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer~2cfeea2142b1 :: 401",
+      "scrub": "Authorization: Bearer~2cfeea2142b1 :: 401",
+      "spans": [],
+      "report_counts": {},
+      "contains": false,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "Authorization: Bearer~2cfeea2142b1 :: 401",
+      "spans_folded": [],
+      "contains_folded": false
+    },
+    {
+      "name": "log-all-scheme-collapsed-correlation-glued-suffix-masks-tail",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer~2cfeea2142b1&hunter2secret",
+      "scrub": "Authorization: Bearer~2cfeea2142b1&***",
+      "contains": true
+    },
+    {
+      "name": "log-all-scheme-collapsed-correlation-nested-scheme-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer~2cfeea2142b1 Bearer secret_token_123456",
+      "scrub": "Authorization: Bearer~2cfeea2142b1 ***",
+      "contains": true
+    },
+    {
+      "name": "log-all-non-scheme-correlation-head-preserves-prefix",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: github~0123456789ab trailing",
+      "scrub": "Authorization: github~0123456789ab ***",
+      "contains": true
+    },
+    {
       "name": "auth-strict-record-comma-ampersand-closer-fails-closed",
       "rules": [
         { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
