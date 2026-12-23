@@ -23,7 +23,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from loop_harness import assert_bounded, first_clean
+from loop_harness import assert_bounded, first_clean, min_thread_cpu_ms
 from tors import repair_json, repair_json_diagnostics, repair_json_loads
 
 _KEY_SCHEMA: dict[str, Any] = {
@@ -2346,8 +2346,10 @@ class TestEnumSuggestionDeadline:
     — a forced clock read per member, and the clock's remaining budget handed
     to each jaro-winkler comparison — and an expired clock raises rather than
     falling out as a silent ``None`` suggestion that would mask the timeout as
-    a plain data error. The wide-enum wall pin below carries generous room
-    (50ms at a 5ms budget, measured ~8ms) for CI load."""
+    a plain data error. The wide-enum pin below measures the calling thread's
+    CPU time (``loop_harness.min_thread_cpu_ms``) against a generous 50ms
+    ceiling for a 5ms budget: a saturated runner stretches wall without
+    touching CPU, while a full 2000-member walk burns ~1150ms of CPU."""
 
     _WIDE_ENUM = [("a" * 1500) + str(i) for i in range(2000)]
 
@@ -2361,7 +2363,12 @@ class TestEnumSuggestionDeadline:
                     deadline_ms=5,
                 )
 
-        assert_bounded(fire, 0.05, samples=3, label="the wide-enum walk past a 5ms budget")
+        cpu_ms = min_thread_cpu_ms(fire, samples=3)
+        assert cpu_ms < 50.0, (
+            f"the wide-enum walk burned {cpu_ms:.0f}ms of CPU past a 5ms budget "
+            "(a full 2000-member walk is ~1150ms CPU): the suggestion loop stopped "
+            "checking the deadline"
+        )
 
     def test_a_budget_expired_before_the_enum_still_raises(self) -> None:
         # Expiry before the loop and expiry inside it must BOTH raise (a

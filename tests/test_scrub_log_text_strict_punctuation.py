@@ -1725,18 +1725,44 @@ class TestPunctuationLedStrictValues:
                 text = json.dumps({"hdr": text, "next": sibling, "tail": "safe"})
                 expected = json.dumps({"hdr": expected, "next": sibling, "tail": "safe"})
 
+    def test_nested_wrapper_credentials_preserve_sibling_containers(self) -> None:
+        first = 'curl -H "Authorization: "FirstSecretMarker""'
+        second = 'curl -H "Authorization: "SecondSecretMarker""'
+        masked = 'curl -H "Authorization: ***"'
+        text = json.dumps({"hdr": [first, [second, 200], "tail"], "next": "safe"})
+        expected = json.dumps(
+            {"hdr": [masked, [masked, 200], "tail"], "next": "safe"}
+        )
+
+        for depth in range(1, 5):
+            out = scrub_log_text(text, AUTH_STRICT)
+
+            assert out == expected, (depth, text, out)
+            assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+            assert _STRICT_ONE_SHOT.scrub(text) == expected
+            assert scrub_log_text(out, AUTH_STRICT) == out
+            text = json.dumps({"hdr": text, "next": "safe"})
+            expected = json.dumps({"hdr": expected, "next": "safe"})
+
     def test_nested_wrapper_malformed_sibling_tail_fails_closed(self) -> None:
         raw = 'curl -H "Authorization: "Zq9SecretMarker""'
         valid = json.dumps({"hdr": raw, "next": 200})
         valid_string = json.dumps({"hdr": raw, "next": "safe"})
         malformed_string = valid_string.replace('"safe"', r'"\qextra_secret"')
         malformed_key = valid_string.replace('"next"', r'"\qextra_secret"')
+        malformed_array = (
+            '{"hdr":['
+            + json.dumps(raw)
+            + ',{"safe":1},200,extra_secret],"tail":"safe"}'
+        )
         for malformed in (
             valid[:-1] + ",extra_secret}",
             valid + "extra_secret",
             valid[:-1] + '], "tail": "extra_secret"}',
             malformed_string,
             malformed_key,
+            malformed_array,
         ):
             text = malformed
             for _ in range(2):
@@ -1750,6 +1776,32 @@ class TestPunctuationLedStrictValues:
             assert reference_scrub_log_text(text, AUTH_STRICT) == out
             assert _STRICT_ONE_SHOT.scrub(text) == out
             assert scrub_log_text(out, AUTH_STRICT) == out
+
+    def test_nested_wrapper_malformed_repeated_credentials_fail_closed(self) -> None:
+        first = 'curl -H "Authorization: "FirstSecretMarker""'
+        second = 'curl -H "Authorization: "SecondSecretMarker""'
+        text = (
+            '{"hdr":['
+            + json.dumps(first)
+            + ',200,'
+            + json.dumps(second)
+            + ',{"safe":1},extra_secret],"tail":"safe"}'
+        )
+        for _ in range(2):
+            text = json.dumps({"hdr": text, "safe": "visible"})
+
+        out = scrub_log_text(text, AUTH_STRICT)
+        compiled = _STRICT_ONE_SHOT.scrub(text)
+
+        for scrubbed in (out, compiled):
+            assert "FirstSecretMarker" not in scrubbed, scrubbed
+            assert "SecondSecretMarker" not in scrubbed, scrubbed
+            assert "extra_secret" not in scrubbed, scrubbed
+            assert json.loads(scrubbed)["safe"] == "visible"
+        assert reference_scrub_log_text(text, AUTH_STRICT) == out
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == compiled
+        assert scrub_log_text(out, AUTH_STRICT) == out
+        assert scrub_log_text(compiled, AUTH_STRICT) == out
 
     def test_wrapped_inner_closer_shapes_mask_whole_and_stay_fixed_points(self) -> None:
         cases = (

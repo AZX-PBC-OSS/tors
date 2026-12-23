@@ -2543,6 +2543,20 @@ def test_scheme_collapsed_correlation_token_stays_borrowed_without_spans() -> No
         assert limited.find_spans(text) == [], builtin
 
 
+@pytest.mark.parametrize("tail", [" rejected", " :: 401"], ids=["prose", "status"])
+@pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
+def test_uri_query_scheme_correlation_clean_tails_emit_no_spans(
+    tail: str, spec: str
+) -> None:
+    text = f"?authorization=Bearer~2cfeea2142b1{tail}"
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", spec)])
+
+    assert redactor.scrub(text) is text
+    assert redactor.find_spans(text) == []
+    assert redactor.contains(text) is False
+    assert redactor.scrub_report(text) == {"text": text, "counts": {}, "spans": []}
+
+
 def test_scheme_collapsed_correlation_serialized_bare_frames_emit_no_spans() -> None:
     token = "Bearer~2cfeea2142b1"
     depth_one = json.dumps({"error": f"failed Authorization: {token} :: 401"})
@@ -2605,6 +2619,67 @@ def test_scheme_collapsed_correlation_companions_and_folded_raw_shadow() -> None
     ) == [
         {"start": 15, "end": 42, "rule": "auth", "label": "auth"}
     ]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "secret"),
+    [
+        (
+            "?authorization=Bearer~2cfeea2142b1 :: 401SECRET",
+            "?authorization=Bearer~2cfeea2142b1 ***",
+            "401SECRET",
+        ),
+        (
+            "?authorization=Bearer~2cfeea2142b1 Bearer secret_token_123456",
+            "?authorization=Bearer~2cfeea2142b1 ***",
+            "secret_token_123456",
+        ),
+        (
+            "?authorization=AKIA~0123456789ab aws_secret",
+            "?authorization=AKIA~0123456789ab ***",
+            "aws_secret",
+        ),
+        (
+            "?authorization=AKIA~0123456789ab, hunter2secret",
+            "?authorization=AKIA~0123456789ab, ***",
+            "hunter2secret",
+        ),
+        (
+            "?api_key=github~0123456789ab trailing",
+            "?api_key=github~0123456789ab ***",
+            "trailing",
+        ),
+    ],
+    ids=[
+        "malformed-status",
+        "nested-scheme",
+        "non-scheme-prose",
+        "non-scheme-record",
+        "api-key-non-scheme",
+    ],
+)
+def test_uri_query_correlation_guards_emit_compiled_suffix_spans(
+    text: str, expected: str, secret: str
+) -> None:
+    specs = (
+        ("log:api_key_headers", "log:all")
+        if text.startswith("?api_key=")
+        else ("log:auth_headers_strict", "log:all")
+    )
+    for spec in specs:
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", spec)])
+
+        out = redactor.scrub(text)
+
+        assert out == expected, spec
+        assert secret not in out, spec
+        start = text.index(secret)
+        end = start + len(secret)
+        assert any(
+            span["start"] <= start and span["end"] >= end
+            for span in redactor.find_spans(text)
+        ), spec
+        assert redactor.scrub(out) == out, spec
 
 
 def test_builtin_uri_userinfo_passwordless_masks_a_colon_free_authority() -> None:

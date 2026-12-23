@@ -3924,6 +3924,137 @@ class TestAuthHeadersStrict:
         assert scrub_log_text(out, rules) == out
         assert reference.reference_scrub_log_text_once(out, rules) == out
 
+    @pytest.mark.parametrize("prefix", ["?", "&"])
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    @pytest.mark.parametrize(
+        "tail",
+        [" rejected", " :: 401", " :: 401 Unauthorized", " :: 401, retrying"],
+        ids=["prose", "status", "status-prose", "status-record"],
+    )
+    def test_uri_query_scheme_correlation_clean_tails_are_borrowed(
+        self, prefix: str, tail: str, rules: list[str]
+    ) -> None:
+        text = f"GET https://x/v1{prefix}authorization=Bearer~2cfeea2142b1{tail}"
+
+        out = scrub_log_text(text, rules)
+
+        assert out is text
+        assert reference_scrub_log_text(text, rules) == text
+        assert reference.reference_scrub_log_text_once(text, rules) == text
+
+    @pytest.mark.parametrize(
+        "name", ("proxy-authorization", "proxy_authorization", "authorization")
+    )
+    @pytest.mark.parametrize("prefix", ["?", "&"])
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            " :: 401SECRET",
+            " :: 999",
+            " :: SECRETMARK42",
+            " Bearer secret_token_123456",
+            " ***secret",
+            " :: 401 : ) )SECRETMARK42",
+        ],
+        ids=[
+            "status-word-suffix",
+            "status-above-range",
+            "status-prose",
+            "nested-scheme",
+            "trailing-asterisks",
+            "status-structural-suffix",
+        ],
+    )
+    def test_uri_query_correlation_guards_fail_closed(
+        self, name: str, prefix: str, tail: str, rules: list[str]
+    ) -> None:
+        token = "Bearer~2cfeea2142b1"
+        text = f"GET https://x/v1{prefix}{name}={token}{tail}"
+        expected = f"GET https://x/v1{prefix}{name}={token} ***"
+
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+
+    @pytest.mark.parametrize(
+        ("token", "tail"),
+        [
+            ("Bearer~2cfeea2142b1", " :: 401SECRET"),
+            ("Bearer~2cfeea2142b1", " Bearer secret_token_123456"),
+            ("AKIA~0123456789ab", " aws_secret"),
+        ],
+        ids=["malformed-status", "nested-scheme", "non-scheme-prose"],
+    )
+    def test_uri_query_correlation_rejected_tail_preserves_next_field(
+        self, token: str, tail: str
+    ) -> None:
+        text = f"?authorization={token}{tail}&next=safe"
+        expected = f"?authorization={token} ***&next=safe"
+
+        out = scrub_log_text(text, AUTH_STRICT)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+        assert scrub_log_text(out, AUTH_STRICT) == out
+
+    @pytest.mark.parametrize("head", ["AKIA", "github"])
+    @pytest.mark.parametrize("tail", ["aws_secret", "trailing"])
+    @pytest.mark.parametrize("prefix", ["?", "&"])
+    def test_uri_query_non_scheme_correlation_tails_mask(
+        self, head: str, tail: str, prefix: str
+    ) -> None:
+        token = f"{head}~0123456789ab"
+        text = f"{prefix}authorization={token} {tail}"
+        expected = f"{prefix}authorization={token} ***"
+
+        out = scrub_log_text(text, AUTH_STRICT)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+        assert scrub_log_text(out, AUTH_STRICT) == out
+
+    @pytest.mark.parametrize("separator", [",", ";"])
+    @pytest.mark.parametrize("prefix", ["?", "&"])
+    def test_uri_query_non_scheme_correlation_record_tail_masks(
+        self, separator: str, prefix: str
+    ) -> None:
+        token = "AKIA~0123456789ab"
+        text = f"{prefix}authorization={token}{separator} hunter2secret"
+        expected_suffix = ", ***" if separator == "," else ";***"
+        expected = f"{prefix}authorization={token}{expected_suffix}"
+
+        out = scrub_log_text(text, AUTH_STRICT)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+        assert scrub_log_text(out, AUTH_STRICT) == out
+
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    def test_uri_query_correlation_inactive_cookie_anchor_fails_closed(
+        self, rules: list[str]
+    ) -> None:
+        token = "Bearer~2cfeea2142b1"
+        text = f"?authorization={token} Cookie: sid=secret123"
+        expected = (
+            f"?authorization={token} ***"
+            if rules == AUTH_STRICT
+            else f"?authorization={token} Cookie: ***"
+        )
+
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+
     def test_nested_flattened_correlation_guard_fails_closed(self) -> None:
         text = (
             "x-api-key: k1&authorization=Bearer~2cfeea2142b1 "
@@ -4062,6 +4193,55 @@ class TestAuthHeadersStrict:
                 reference.reference_scrub_log_text_once(text, rules),
             ) == (text, text, text)
             assert scrub_log_text(out, rules) is out
+
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    def test_correlation_status_survives_nested_container_closes(
+        self, rules: list[str]
+    ) -> None:
+        token = "Bearer~2cfeea2142b1"
+        value = {
+            "outer": [
+                {"msg": f"failed Authorization: {token} :: 401"},
+                {"msg": f"failed Authorization: {token} :: 402"},
+            ],
+            "next": "https://y?token=secret&ok=1",
+        }
+        for depth in range(3):
+            text = json.dumps(value, separators=(",", ":"))
+            for _ in range(depth):
+                text = json.dumps(
+                    {"payload": text, "outer_next": "safe"}, separators=(",", ":")
+                )
+            expected_value = {
+                "outer": [
+                    {"msg": f"failed Authorization: {token} :: 401"},
+                    {"msg": f"failed Authorization: {token} :: 402"},
+                ],
+                "next": (
+                    "https://y?token=***&ok=1"
+                    if rules == LOG_RULES_ALL
+                    else "https://y?token=secret&ok=1"
+                ),
+            }
+            expected = json.dumps(expected_value, separators=(",", ":"))
+            for _ in range(depth):
+                expected = json.dumps(
+                    {"payload": expected, "outer_next": "safe"},
+                    separators=(",", ":"),
+                )
+
+            out = scrub_log_text(text, rules)
+
+            assert out == expected, depth
+            if rules == AUTH_STRICT:
+                assert out is text
+            assert reference_scrub_log_text(text, rules) == expected
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+            assert scrub_log_text(out, rules) == out
+            for _ in range(depth):
+                out = json.loads(out)["payload"]
+                expected = json.loads(expected)["payload"]
+            assert json.loads(out) == expected_value
 
     def test_an_unknown_opaque_scheme_word_gets_no_asterisk_exemption(self) -> None:
         # The security case: `my_secret_token ***` is credential material, so
@@ -5370,6 +5550,74 @@ class TestAuthHeadersStrict:
                 assert out == expected, (depth, rules)
                 assert reference_scrub_log_text(text, rules) == expected
                 assert scrub_log_text(out, rules) == out
+
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "GET https://x/v1?authorization=Bearer tok123 :: 401\\\\trejected",
+            '?authorization="Bearer tok123" :: 401\\\\trejected',
+            "curl -H 'GET https://x/v1?authorization=Bearer tok123 :: 401'\\\\trejected",
+        ],
+        ids=["bare", "quoted", "shell-wrapper"],
+    )
+    def test_uri_query_status_rejects_even_backslash_tab_tail(
+        self, text: str, rules: list[str]
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert "rejected" not in out
+        assert "***" in out
+        assert reference_scrub_log_text(text, rules) == out
+        assert reference.reference_scrub_log_text_once(text, rules) == out
+        assert scrub_log_text(out, rules) == out
+
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    def test_uri_query_status_preserves_shell_wrapper_and_literal_tab(
+        self, rules: list[str]
+    ) -> None:
+        text = "curl -H 'GET https://x/v1?authorization=Bearer tok123 :: 401'\\trejected"
+        expected = "curl -H 'GET https://x/v1?authorization=Bearer *** :: 401'\\trejected"
+
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    def test_uri_query_quoted_value_status_preserves_literal_tab_boundary(
+        self, rules: list[str]
+    ) -> None:
+        text = '?authorization="Bearer tok123" :: 401\\trejected'
+        expected = '?authorization="Bearer ***" :: 401\\trejected'
+
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+
+    @pytest.mark.parametrize(
+        "name", ("proxy-authorization", "proxy_authorization", "authorization")
+    )
+    @pytest.mark.parametrize("prefix", ["?", "&"])
+    @pytest.mark.parametrize("credential", ["tok123", '"tok123"'], ids=["bare", "quoted"])
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    def test_uri_query_status_diagnostic_preserves_literal_tab_boundary(
+        self, name: str, prefix: str, credential: str, rules: list[str]
+    ) -> None:
+        text = f"GET https://x/v1{prefix}{name}=Bearer {credential} :: 401\\trejected"
+        expected = f"GET https://x/v1{prefix}{name}=Bearer *** :: 401\\trejected"
+
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
 
 
 class TestAuthAnchorPreservation:
@@ -7298,6 +7546,44 @@ class TestApiKeyHeaders:
         assert "api_key=***" in compact_out
         assert reference_scrub_log_text(compact, LOG_RULES_ALL) == compact_out
 
+    def test_query_parameter_non_scheme_correlation_tail_masks(self) -> None:
+        for text, expected in (
+            (
+                "?api_key=github~0123456789ab trailing",
+                "?api_key=github~0123456789ab ***",
+            ),
+            (
+                "?api_key=github~0123456789ab, hunter2secret",
+                "?api_key=github~0123456789ab, ***",
+            ),
+            (
+                "?api_key=github~0123456789ab; hunter2secret",
+                "?api_key=github~0123456789ab;***",
+            ),
+        ):
+            for rules in (API_KEY, LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+
+                assert out == expected
+                assert reference_scrub_log_text(text, rules) == expected
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+                assert scrub_log_text(out, rules) == out
+        assert scrub_log_text("?api_key=*** rejected", API_KEY) == "?api_key=*** rejected"
+
+    @pytest.mark.parametrize("rules", [API_KEY, LOG_RULES_ALL], ids=["owner", "all"])
+    def test_quoted_query_value_status_preserves_literal_tab_boundary(
+        self, rules: list[str]
+    ) -> None:
+        text = '?api_key="tok123" :: 401\\trejected'
+        expected = '?api_key="***" :: 401\\trejected'
+
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+
     def test_query_parameter_serialized_unicode_whitespace_is_not_escape_decoded(self) -> None:
         for name, owner in (("api_key", API_KEY), ("authorization", AUTH_STRICT)):
             scalar = f"https://x/v1?{name}=tok_secret\u00a0rejected"
@@ -7381,6 +7667,97 @@ class TestApiKeyHeaders:
                 out = json.loads(out)
                 expected = json.loads(expected)
             assert json.loads(out) == json.loads(expected)
+
+    def test_query_parameter_ownership_preserves_nested_container_closes(self) -> None:
+        cases = (
+            ("api_key", "tok", "***", API_KEY),
+            ("api_key", '"tok"', '"***"', API_KEY),
+            ("authorization", "tok", "***", AUTH_STRICT),
+            ("authorization", '"tok"', '"***"', AUTH_STRICT),
+            ("authorization", "Bearer tok", "Bearer ***", AUTH_STRICT),
+            ("authorization", 'Bearer "tok"', "Bearer ***", AUTH_STRICT),
+        )
+        for name, raw, masked, owner in cases:
+            value = {
+                "outer": [
+                    {"url": f"https://x?{name}={raw}"},
+                    {"url": f"https://z?{name}={raw}"},
+                ],
+                "next": "https://y?token=secret&ok=1",
+            }
+            # Direct escaped values keep their quoted credential spelling;
+            # bare values exercise the nested-close boundary at every depth.
+            depths = range(1) if raw in ('"tok"', 'Bearer "tok"') else range(3)
+            for depth in depths:
+                text = json.dumps(value, separators=(",", ":"))
+                for _ in range(depth):
+                    text = json.dumps(
+                        {"payload": text, "outer_next": "safe"},
+                        separators=(",", ":"),
+                    )
+                for rules in (owner, LOG_RULES_ALL):
+                    expected_value = {
+                        "outer": [
+                            {"url": f"https://x?{name}={masked}"},
+                            {"url": f"https://z?{name}={masked}"},
+                        ],
+                        "next": (
+                            "https://y?token=***&ok=1"
+                            if rules == LOG_RULES_ALL
+                            else "https://y?token=secret&ok=1"
+                        ),
+                    }
+                    expected = json.dumps(expected_value, separators=(",", ":"))
+                    for _ in range(depth):
+                        expected = json.dumps(
+                            {"payload": expected, "outer_next": "safe"},
+                            separators=(",", ":"),
+                        )
+
+                    out = scrub_log_text(text, rules)
+
+                    assert out == expected, (name, raw, depth, rules)
+                    assert reference_scrub_log_text(text, rules) == expected
+                    assert reference.reference_scrub_log_text_once(text, rules) == expected
+                    assert scrub_log_text(out, rules) == out
+                    for _ in range(depth):
+                        out = json.loads(out)["payload"]
+                        expected = json.loads(expected)["payload"]
+                    assert json.loads(out) == expected_value
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '{"outer":[{"url":"https://x?api_key=tok"}],"next":https://y?token=SECRETMARK42}',
+            '{"outer":[{"url":"https://x?api_key=tok"},{"url":https://y?token=SECRETMARK42}],"next":"safe"}',
+            '{"outer":[{"url":"https://x?api_key=tok"}],"next":"safe"}SECRETMARK42',
+            '{"outer":[{"url":"https://x?api_key=tok"}],"next":"safe",SECRETMARK42}',
+        ],
+        ids=[
+            "unquoted-sibling",
+            "malformed-array-element",
+            "trailing-content",
+            "malformed-member",
+        ],
+    )
+    def test_query_parameter_malformed_nested_siblings_fail_closed(
+        self, text: str
+    ) -> None:
+        for depth in range(3):
+            wrapped = text
+            for _ in range(depth):
+                wrapped = json.dumps(
+                    {"payload": wrapped, "outer_next": "safe"},
+                    separators=(",", ":"),
+                )
+
+            out = scrub_log_text(wrapped, LOG_RULES_ALL)
+
+            assert "SECRETMARK42" not in out, (depth, out)
+            assert "api_key=***" in out, (depth, out)
+            assert reference_scrub_log_text(wrapped, LOG_RULES_ALL) == out
+            assert reference.reference_scrub_log_text_once(wrapped, LOG_RULES_ALL) == out
+            assert scrub_log_text(out, LOG_RULES_ALL) == out
 
 
 class TestCookieHeaders:

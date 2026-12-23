@@ -846,7 +846,7 @@ class TestScrubLogTextExtendedRulesScaling:
     def test_strict_single_line_floods_stay_linear(self) -> None:
         """Single-line adversarial floods for `auth_headers_strict` and
         `bare_bearer_strict`: accepted-span header floods, unknown-scheme
-        `#auth-param` query floods, and repeated nested `Bearer Bearer` spans
+        `#auth-param` list floods, and repeated nested `Bearer Bearer` spans
         must each visit every byte once without quadratic rescanning."""
         auth_small = "Authorization: tok " * 8_000
         auth_large = "Authorization: tok " * 32_000
@@ -876,11 +876,15 @@ class TestScrubLogTextExtendedRulesScaling:
             label="the strict single-line back-to-back Authorization anchor flood pin",
         )
 
-        param_small = 'Authorization=Signature id="a&b",mac="sec"&' * 4_000
-        param_large = 'Authorization=Signature id="a&b",mac="sec"&' * 16_000
+        # `;` separates the flattened headers so every chunk stays a
+        # non-query `=` frame whose unknown-scheme auth-param list is inside
+        # the mask; after `&` the frame is a URI-query field, whose bare value
+        # intentionally stops at the whitespace after `Signature`.
+        param_small = 'Authorization=Signature id="a&b",mac="sec";' * 4_000
+        param_large = 'Authorization=Signature id="a&b",mac="sec";' * 16_000
         assert (
             tors.scrub_log_text(param_small, ["auth_headers_strict"])
-            == "Authorization=***&" * 4_000
+            == "Authorization=***;" * 4_000
         )
         _assert_linear_pair(
             lambda: tors.scrub_log_text(param_small, ["auth_headers_strict"]),

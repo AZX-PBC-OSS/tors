@@ -3843,7 +3843,7 @@ fn legacy_auth_value_span(
                     if is_strict_known_scheme_quoted_tail_boundary(
                         text,
                         closer_end,
-                        query_field,
+                        BareFrameKind::from_query_field(query_field),
                         anchors,
                         memo,
                     ) || is_frame_json_outer_quote_closer(
@@ -5683,8 +5683,9 @@ fn is_strict_json_sibling_sequence_tail(
 }
 
 /// Whether a complete non-array JSON value starts at `pos` and ends at a
-/// clean [`is_json_element_boundary`]. Objects carrying a quoted key delegate
-/// their tail check to [`is_complete_following_quoted_key_at_quote_frame`].
+/// clean [`is_json_element_boundary`]. Objects keep the flat quoted-key chain
+/// when it accepts, then fall back to one complete value so nested container
+/// closes and object array elements preserve the sibling boundary.
 fn is_json_value_at_with(
     text: &str,
     pos: usize,
@@ -5699,13 +5700,17 @@ fn is_json_value_at_with(
             if bytes.get(nxt) == Some(&b'}') {
                 return is_json_element_boundary(text, nxt + 1);
             }
-            is_complete_following_quoted_key_at_quote_frame(
+            if is_complete_following_quoted_key_at_quote_frame(
                 text,
                 nxt,
                 query_field,
                 following_key_plain_only,
                 memo,
-            )
+            ) {
+                return true;
+            }
+            strict_json_value_end(text, pos, query_field, following_key_plain_only, memo)
+                .is_some_and(|end| is_json_element_boundary(text, end))
         }
         Some(&b'"' | &b'\'' | &b'\\') => {
             json_quoted_element_end(text, pos, query_field, following_key_plain_only, memo)
@@ -6267,6 +6272,17 @@ struct QuoteCloserSlot {
     closer: Option<usize>,
 }
 
+/// One validated (or invalid) same-arity wrapper array tail interval.
+#[derive(Clone, Copy, Default)]
+struct WrapperArrayTailSlot {
+    valid: bool,
+    quote: u8,
+    arity: usize,
+    start: usize,
+    end: usize,
+    complete: bool,
+}
+
 /// Monotonic per-line watermark memo for [`find_auth_quote_closer`] across the
 /// four quote-frame shapes (`Plain('"')`, `Plain('\'')`, `Escaped('"')`,
 /// `Escaped('\'')`).
@@ -6281,6 +6297,11 @@ struct QuoteCloserMemo {
     slots: [QuoteCloserSlot; 4],
     /// Per-quote cache for the next plain quote before EOL.
     next_plain_quote: [NextPlainQuoteMemo; 2],
+    /// Recently validated same-arity wrapper array tails, keyed by quote and
+    /// arity. A successful tail covers every later value start in its range;
+    /// a failed tail rejects the positions up to its failure offset.
+    wrapper_array_tails: [WrapperArrayTailSlot; 4],
+    wrapper_array_tail_next: u8,
     /// True while validating the value of a following sibling key, so the
     /// nested scan treats comma-plus-key suffixes as key presence rather than
     /// recursing into another full key-value validation.
@@ -6293,6 +6314,51 @@ struct QuoteCloserMemo {
 impl QuoteCloserMemo {
     fn scan_context(&self) -> u8 {
         u8::from(self.in_following_key_lookahead) | (u8::from(self.object_value_tail_only) << 1)
+    }
+
+    fn wrapper_array_tail(
+        &mut self,
+        bytes: &[u8],
+        start: usize,
+        quote: u8,
+        arity: usize,
+    ) -> Option<usize> {
+        for slot in self.wrapper_array_tails.iter().copied() {
+            if !slot.valid || slot.quote != quote || slot.arity != arity {
+                continue;
+            }
+            if slot.complete {
+                if start >= slot.start && start < slot.end {
+                    return Some(slot.end);
+                }
+            } else if start >= slot.start && start <= slot.end {
+                return None;
+            }
+        }
+        let (complete, end) =
+            match wrapper_json_array_tail_with_stride(bytes, start, quote, arity, arity + 1) {
+                WrapperArrayTail::Complete(end) => (true, end),
+                WrapperArrayTail::Failed(failure) => (false, failure),
+            };
+        let index = self
+            .wrapper_array_tails
+            .iter()
+            .position(|slot| !slot.valid || (slot.quote == quote && slot.arity == arity))
+            .unwrap_or_else(|| {
+                let index =
+                    usize::from(self.wrapper_array_tail_next) % self.wrapper_array_tails.len();
+                self.wrapper_array_tail_next = ((index + 1) % self.wrapper_array_tails.len()) as u8;
+                index
+            });
+        self.wrapper_array_tails[index] = WrapperArrayTailSlot {
+            valid: true,
+            quote,
+            arity,
+            start,
+            end,
+            complete,
+        };
+        complete.then_some(end)
     }
 
     fn next_plain_quote_before_eol(&mut self, text: &str, from: usize, quote: u8) -> Option<usize> {
@@ -8601,10 +8667,11 @@ fn record_tail_landing(
 fn whitespace_tail_landing(
     text: &str,
     mut i: usize,
-    query_field: bool,
+    bare_kind: BareFrameKind,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> TailLanding {
+    let query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
     loop {
         let next = skip_python_non_eol_space(text, i);
@@ -8700,13 +8767,15 @@ fn whitespace_tail_landing(
                         }
                     }
                     Some(b'"' | b'\'') => {
-                        if is_strict_outer_quote_closer(
-                            text,
-                            status_end + 1,
-                            query_field,
-                            memo,
-                            anchors,
-                        ) {
+                        if is_json_outer_quote_closer(text, status_end, &mut memo.quote_closer)
+                            || is_strict_outer_quote_closer_with_kind(
+                                text,
+                                status_end + 1,
+                                bare_kind,
+                                memo,
+                                anchors,
+                            )
+                        {
                             Some(TailLanding::Clean(status_end))
                         } else {
                             None
@@ -8728,21 +8797,22 @@ fn whitespace_tail_landing(
                                     Some(TailLanding::Clean(status_end))
                                 }
                                 Some(b't')
-                                    if is_anchor_at(
-                                        text,
-                                        status_end + 2,
-                                        anchors,
-                                        query_field,
-                                        memo,
-                                    ) =>
+                                    if bare_kind.stops_at_whitespace()
+                                        || is_anchor_at(
+                                            text,
+                                            status_end + 2,
+                                            anchors,
+                                            query_field,
+                                            memo,
+                                        ) =>
                                 {
                                     Some(TailLanding::Clean(status_end))
                                 }
                                 Some(b'"' | b'\'')
-                                    if is_strict_outer_quote_closer(
+                                    if is_strict_outer_quote_closer_with_kind(
                                         text,
                                         status_end + 2,
-                                        query_field,
+                                        bare_kind,
                                         memo,
                                         anchors,
                                     ) =>
@@ -8818,11 +8888,12 @@ fn is_clean_auth_record_tail(
 fn clean_auth_whitespace_tail_end(
     text: &str,
     i: usize,
-    query_field: bool,
+    bare_kind: BareFrameKind,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> Option<usize> {
-    match whitespace_tail_landing(text, i, query_field, anchors, memo) {
+    let query_field = bare_kind.stops_at_query_amp();
+    match whitespace_tail_landing(text, i, bare_kind, anchors, memo) {
         TailLanding::Clean(end) => Some(end),
         TailLanding::ContinuePlain(from) => {
             clean_structural_tail_from(text, from, query_field, anchors, memo)
@@ -8834,11 +8905,11 @@ fn clean_auth_whitespace_tail_end(
 fn is_clean_auth_whitespace_tail(
     text: &str,
     i: usize,
-    query_field: bool,
+    bare_kind: BareFrameKind,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> bool {
-    clean_auth_whitespace_tail_end(text, i, query_field, anchors, memo).is_some()
+    clean_auth_whitespace_tail_end(text, i, bare_kind, anchors, memo).is_some()
 }
 
 /// Whether the stop byte at `i` after an ordinary bare auth token is a clean
@@ -8866,7 +8937,11 @@ fn is_auth_value_tail_boundary(
         Some(b')' | b']' | b'}' | b'>') => {
             strict_frame_run_glued_content_start(text, i, query_field, anchors, memo).is_none()
         }
-        Some(b'"' | b'\'') => is_strict_outer_quote_closer(text, i + 1, query_field, memo, anchors),
+        Some(b'"' | b'\'') => {
+            (bare_kind.stops_at_whitespace()
+                && is_json_outer_quote_closer(text, i, &mut memo.quote_closer))
+                || is_strict_outer_quote_closer_with_kind(text, i + 1, bare_kind, memo, anchors)
+        }
         Some(b'\\') => {
             if bare_kind.stops_at_whitespace()
                 && serialized_outer_quote_run_start(text, i, 0, &mut memo.quote_closer).is_some()
@@ -8880,7 +8955,7 @@ fn is_auth_value_tail_boundary(
                         || is_anchor_at(text, i + 2, anchors, query_field, memo)
                 }
                 Some(b'"' | b'\'') => {
-                    is_strict_outer_quote_closer(text, i + 2, query_field, memo, anchors)
+                    is_strict_outer_quote_closer_with_kind(text, i + 2, bare_kind, memo, anchors)
                 }
                 Some(_) => false,
             }
@@ -8889,7 +8964,7 @@ fn is_auth_value_tail_boundary(
         // separators, the punctuation above, or Python whitespace.
         Some(_) => {
             !text[i..].chars().next().is_some_and(is_python_space)
-                || is_clean_auth_whitespace_tail(text, i, query_field, anchors, memo)
+                || is_clean_auth_whitespace_tail(text, i, bare_kind, anchors, memo)
         }
     }
 }
@@ -8963,11 +9038,7 @@ fn strict_known_scheme_quoted(
         } else if (bare_kind.stops_at_whitespace()
             && bytes.get(closer_end..closer_end + 2) == Some(b"\\t"))
             || is_strict_known_scheme_quoted_tail_boundary(
-                text,
-                closer_end,
-                query_field,
-                anchors,
-                memo,
+                text, closer_end, bare_kind, anchors, memo,
             )
             || is_frame_json_outer_quote_closer(text, closer_end, frame, &mut memo.quote_closer)
         {
@@ -9009,7 +9080,7 @@ fn strict_known_scheme_quoted(
         if matches!(byte, b'"' | b'\'') {
             if wrapped
                 && matches!(outcome, AuthQuoteCloser::Closed(closer) if closer == value)
-                && is_strict_outer_quote_closer(text, end + 1, query_field, memo, anchors)
+                && is_strict_outer_quote_closer_with_kind(text, end + 1, bare_kind, memo, anchors)
             {
                 break;
             }
@@ -9040,10 +9111,11 @@ fn strict_known_scheme_quoted(
 fn is_strict_known_scheme_quoted_tail_boundary(
     text: &str,
     i: usize,
-    query_field: bool,
+    bare_kind: BareFrameKind,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> bool {
+    let query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
     match bytes.get(i) {
         None => true,
@@ -9062,12 +9134,15 @@ fn is_strict_known_scheme_quoted_tail_boundary(
         Some(b'"' | b'\'') => false,
         Some(b'\\') => match bytes.get(i + 1) {
             None | Some(b'\r' | b'\n' | b'n' | b'r') => true,
-            Some(b't') => is_anchor_at(text, i + 2, anchors, query_field, memo),
+            Some(b't') => {
+                bare_kind.stops_at_whitespace()
+                    || is_anchor_at(text, i + 2, anchors, query_field, memo)
+            }
             Some(_) => false,
         },
         Some(_) => {
             (text[i..].chars().next().is_some_and(is_python_space)
-                && is_clean_auth_whitespace_tail(text, i, query_field, anchors, memo))
+                && is_clean_auth_whitespace_tail(text, i, bare_kind, anchors, memo))
                 || is_anchor_at(text, i, anchors, query_field, memo)
                 || is_anchor_separator_at(text, i, anchors, query_field, memo)
         }
@@ -9557,8 +9632,13 @@ fn resolve_following_quoted_key(
                         .next()
                         .is_some_and(is_python_space)
                     {
-                        match whitespace_tail_landing(text, closer_end, query_field, anchors, memo)
-                        {
+                        match whitespace_tail_landing(
+                            text,
+                            closer_end,
+                            BareFrameKind::from_query_field(query_field),
+                            anchors,
+                            memo,
+                        ) {
                             TailLanding::Clean(_) => resolved = Some(true),
                             TailLanding::ContinuePlain(from) => {
                                 awaiting.push(FollowingKeyAwaiting::TailLeaf(
@@ -9625,8 +9705,25 @@ fn is_strict_outer_quote_closer(
     memo: &mut AnchorScanMemo,
     anchors: PreservedAnchors,
 ) -> bool {
+    is_strict_outer_quote_closer_with_kind(
+        text,
+        after_quote,
+        BareFrameKind::from_query_field(query_field),
+        memo,
+        anchors,
+    )
+}
+
+fn is_strict_outer_quote_closer_with_kind(
+    text: &str,
+    after_quote: usize,
+    bare_kind: BareFrameKind,
+    memo: &mut AnchorScanMemo,
+    anchors: PreservedAnchors,
+) -> bool {
     let bytes = text.as_bytes();
-    is_strict_known_scheme_quoted_tail_boundary(text, after_quote, query_field, anchors, memo)
+    let query_field = bare_kind.stops_at_query_amp();
+    is_strict_known_scheme_quoted_tail_boundary(text, after_quote, bare_kind, anchors, memo)
         || (matches!(bytes.get(after_quote), Some(b',' | b';'))
             && is_following_json_sibling_with(
                 text,
@@ -10597,7 +10694,13 @@ fn classify_empty_quote_tail_step(
                 .next()
                 .is_some_and(is_python_space)
             {
-                match whitespace_tail_landing(text, closer_end, query_field, anchors, memo) {
+                match whitespace_tail_landing(
+                    text,
+                    closer_end,
+                    BareFrameKind::from_query_field(query_field),
+                    anchors,
+                    memo,
+                ) {
                     TailLanding::Clean(end) => EmptyQuoteTailStep::Clean(end),
                     TailLanding::ContinuePlain(from) => EmptyQuoteTailStep::ContinuePlain(from),
                     TailLanding::Reject => EmptyQuoteTailStep::Content(closer_end),
@@ -11549,6 +11652,39 @@ fn wrapper_json_object_tail_end(bytes: &[u8], at: usize, quote: u8, arity: usize
     wrapper_json_object_tail_end_with_stride(bytes, at, quote, arity, arity + 1)
 }
 
+enum WrapperArrayTail {
+    /// Validated tail ending after its first closing container (or at EOL/EOF).
+    Complete(usize),
+    /// Offset where the remaining sibling grammar became invalid.
+    Failed(usize),
+}
+
+/// Validate a same-arity JSON array's remaining values, including its first
+/// closing bracket. Each value is parsed once; commas never skip validation.
+fn wrapper_json_array_tail_with_stride(
+    bytes: &[u8],
+    at: usize,
+    quote: u8,
+    arity: usize,
+    stride: usize,
+) -> WrapperArrayTail {
+    let mut value_start = at;
+    loop {
+        let Some(value_end) =
+            wrapper_json_value_end_with_stride(bytes, value_start, quote, arity, stride)
+        else {
+            return WrapperArrayTail::Failed(value_start);
+        };
+        let after = skip_hspace(bytes, value_end);
+        match bytes.get(after) {
+            None | Some(b'\r' | b'\n') => return WrapperArrayTail::Complete(after),
+            Some(b'}' | b']' | b')') => return WrapperArrayTail::Complete(after + 1),
+            Some(b',') => value_start = skip_hspace(bytes, after + 1),
+            _ => return WrapperArrayTail::Failed(after),
+        }
+    }
+}
+
 /// End of a same-arity JSON array's remaining values, including its first
 /// closing bracket. Each value is parsed once; commas never skip validation.
 fn wrapper_json_array_tail_end_with_stride(
@@ -11558,55 +11694,84 @@ fn wrapper_json_array_tail_end_with_stride(
     arity: usize,
     stride: usize,
 ) -> Option<usize> {
-    let mut value_start = at;
-    loop {
-        let value_end =
-            wrapper_json_value_end_with_stride(bytes, value_start, quote, arity, stride)?;
-        let after = skip_hspace(bytes, value_end);
-        match bytes.get(after) {
-            None | Some(b'\r' | b'\n') => return Some(after),
-            Some(b'}' | b']' | b')') => return Some(after + 1),
-            Some(b',') => value_start = skip_hspace(bytes, after + 1),
-            _ => return None,
-        }
+    match wrapper_json_array_tail_with_stride(bytes, at, quote, arity, stride) {
+        WrapperArrayTail::Complete(end) => Some(end),
+        WrapperArrayTail::Failed(_) => None,
     }
 }
 
 /// Whether the same-arity delimiter ending at `quote_pos` closes a JSON
-/// string at serializer escape depth >= 2. Validate the remaining object
-/// members and each strictly shallower enclosing wrapper tail so malformed
-/// content after a plausible sibling cannot masquerade as the outer boundary.
-fn wrapper_json_outer_closer_at(text: &str, quote_pos: usize, quote: u8, arity: usize) -> bool {
-    if arity < 2 {
+/// string at serializer escape depth >= 1. Validate remaining object members
+/// and complete array sibling tails at each strictly shallower enclosing
+/// wrapper tail so malformed content after a plausible sibling cannot
+/// masquerade as the outer boundary.
+fn wrapper_json_outer_closer_at(
+    text: &str,
+    quote_pos: usize,
+    quote: u8,
+    arity: usize,
+    memo: &mut QuoteCloserMemo,
+) -> bool {
+    if arity == 0 {
         return false;
     }
     let bytes = text.as_bytes();
     let mut after = quote_pos + 1;
     let mut arity = arity;
+    let mut crossed_closers = false;
     loop {
         match bytes.get(after) {
             None | Some(b'\r' | b'\n') => return true,
             Some(b',') => {
-                let key_start = skip_hspace(bytes, after + 1);
-                let Some(key_end) = wrapper_json_string_end(bytes, key_start, quote, arity) else {
-                    return false;
+                let next_start = skip_hspace(bytes, after + 1);
+                let original_arity = arity;
+                let member_arity = if crossed_closers {
+                    let mut key_quote = next_start;
+                    while bytes.get(key_quote) == Some(&b'\\') {
+                        key_quote += 1;
+                    }
+                    if bytes.get(key_quote) != Some(&quote) {
+                        None
+                    } else {
+                        let key_arity = key_quote - next_start;
+                        (key_arity <= arity).then_some(key_arity)
+                    }
+                } else {
+                    Some(arity)
                 };
-                let colon = skip_hspace(bytes, key_end);
-                if bytes.get(colon) != Some(&b':') {
-                    return false;
+                let member_end = member_arity.and_then(|member_arity| {
+                    let key_end = wrapper_json_string_end(bytes, next_start, quote, member_arity)?;
+                    let colon = skip_hspace(bytes, key_end);
+                    if bytes.get(colon) != Some(&b':') {
+                        return None;
+                    }
+                    let value_start = skip_hspace(bytes, colon + 1);
+                    let end =
+                        wrapper_json_object_tail_end(bytes, value_start, quote, member_arity)?;
+                    Some((member_arity, end))
+                });
+                if let Some((member_arity, end)) = member_end {
+                    arity = member_arity;
+                    after = skip_hspace(bytes, end);
+                } else {
+                    let Some(end) =
+                        memo.wrapper_array_tail(bytes, next_start, quote, original_arity)
+                    else {
+                        return false;
+                    };
+                    crossed_closers |=
+                        end > 0 && matches!(bytes.get(end - 1), Some(b'}' | b']' | b')'));
+                    after = skip_hspace(bytes, end);
+                    continue;
                 }
-                let value_start = skip_hspace(bytes, colon + 1);
-                let Some(end) = wrapper_json_object_tail_end(bytes, value_start, quote, arity)
-                else {
-                    return false;
-                };
-                after = skip_hspace(bytes, end);
             }
             Some(b'}' | b']' | b')') => {
+                crossed_closers = true;
                 while matches!(bytes.get(after), Some(b'}' | b']' | b')')) {
                     after += 1;
                 }
                 after = skip_hspace(bytes, after);
+                continue;
             }
             _ => {}
         }
@@ -11626,6 +11791,7 @@ fn wrapper_json_outer_closer_at(text: &str, quote_pos: usize, quote: u8, arity: 
         }
         after = run_end + 1;
         arity = next_arity;
+        crossed_closers = false;
     }
 }
 
@@ -11642,7 +11808,7 @@ fn wrapper_closer_is_strong(
 ) -> bool {
     let bytes = text.as_bytes();
     if is_json_outer_quote_closer(text, quote_pos, memo)
-        || wrapper_json_outer_closer_at(text, quote_pos, quote, wrapper_slashes)
+        || wrapper_json_outer_closer_at(text, quote_pos, quote, wrapper_slashes, memo)
     {
         return true;
     }
@@ -11679,7 +11845,7 @@ fn wrapper_closer_is_strong(
         if if marker_arity < 2 {
             is_json_outer_quote_closer(text, run_end, memo)
         } else {
-            wrapper_json_outer_closer_at(text, run_end, quote, marker_arity)
+            wrapper_json_outer_closer_at(text, run_end, quote, marker_arity, memo)
         } {
             return true;
         }
@@ -11885,7 +12051,13 @@ fn wrapper_rejected_run_end(
     let landing = match bytes.get(after) {
         Some(b',' | b';' | b'&') => record_tail_landing(text, after, query_field, memo),
         Some(_) if text[after..].chars().next().is_some_and(is_python_space) => {
-            whitespace_tail_landing(text, after, query_field, anchors, memo)
+            whitespace_tail_landing(
+                text,
+                after,
+                BareFrameKind::from_query_field(query_field),
+                anchors,
+                memo,
+            )
         }
         _ => return None,
     };
@@ -12792,7 +12964,7 @@ fn strict_value_derived_glued_tail_span(
                 memo,
             )
         } else {
-            is_strict_outer_quote_closer(text, closer_end, query_field, memo, anchors)
+            is_strict_outer_quote_closer_with_kind(text, closer_end, bare_kind, memo, anchors)
                 || (bare_kind.stops_at_whitespace()
                     && bytes.get(closer_end..closer_end + 2) == Some(b"\\t"))
                 || is_frame_json_outer_quote_closer(text, closer_end, frame, &mut memo.quote_closer)
@@ -13305,7 +13477,22 @@ fn strict_comma_ows_list_value(
         && known_scheme_correlation_token_end_at(text, value_start).is_some()
         && preserved_tail_start > start
         && secret_impl::secret_correlation_token_end_at(text, preserved_tail_start).is_some();
-    if uri_query && start > value_start && !fail_closed_trailing_correlation {
+    // Only `***` skips the colon tail grammar at URI-query whitespace and
+    // record `,`/`;` boundaries. A correlation token without a scheme owner
+    // uses that grammar so trailing credential material masks instead of
+    // staying live.
+    let preserved_next = text[start..].chars().next();
+    let uri_query_correlation_tail = uri_query
+        && start > value_start
+        && !bytes[value_start..].starts_with(b"***")
+        && (preserved_next.is_some_and(is_python_space)
+            || (matches!(preserved_next, Some(',' | ';'))
+                && is_strict_record_tail(text, start + 1)));
+    if uri_query
+        && start > value_start
+        && !fail_closed_trailing_correlation
+        && !uri_query_correlation_tail
+    {
         let next = text[start..].chars().next();
         if next.is_none()
             || next.is_some_and(is_python_space)
@@ -13340,6 +13527,12 @@ fn strict_comma_ows_list_value(
         span_start += text[start..].chars().next().map_or(1, char::len_utf8);
         return checked_comma_ows_list_span(text, (span_start, end));
     }
+    let bare_kind = if fail_closed_trailing_correlation || uri_query_correlation_tail {
+        BareFrameKind::Colon
+    } else {
+        bare_kind
+    };
+    let query_field = bare_kind.stops_at_query_amp();
     if start > value_start {
         if let Some((_, open_len)) = quote_frame_at(bytes, start)
             && is_json_outer_quote_closer(text, start + open_len - 1, &mut memo.quote_closer)
@@ -13388,11 +13581,6 @@ fn strict_comma_ows_list_value(
             return checked_comma_ows_list_span(text, (next_elem, end));
         }
     }
-    let bare_kind = if fail_closed_trailing_correlation {
-        BareFrameKind::Colon
-    } else {
-        bare_kind
-    };
     let end = if start > value_start {
         // After a preserved `***` or correlation token, a non-whitespace
         // closer/terminator ends the header cleanly; horizontal whitespace
@@ -14603,10 +14791,10 @@ impl StrictValueTailScan<'_> {
                                 }
                                 continue;
                             }
-                            if !is_strict_outer_quote_closer(
+                            if !is_strict_outer_quote_closer_with_kind(
                                 text,
                                 i + 1,
-                                query_field,
+                                scan.bare_kind,
                                 memo,
                                 anchors,
                             ) {
@@ -14624,6 +14812,11 @@ impl StrictValueTailScan<'_> {
                             }
                         }
                         StrictCommaMode::UnknownSchemeOwsList | StrictCommaMode::UriQuery => {
+                            if uri_query
+                                && is_json_outer_quote_closer(text, i, &mut memo.quote_closer)
+                            {
+                                break;
+                            }
                             if open_quote == Some(StrictOpenQuote::Inline(quote)) {
                                 open_quote = None;
                                 i += 1;
@@ -14635,10 +14828,10 @@ impl StrictValueTailScan<'_> {
                                 }
                                 continue;
                             }
-                            if !is_strict_outer_quote_closer(
+                            if !is_strict_outer_quote_closer_with_kind(
                                 text,
                                 i + 1,
-                                query_field,
+                                scan.bare_kind,
                                 memo,
                                 anchors,
                             ) || (open_quote.is_some() && !strict_record_ends_at(bytes, i + 1))
@@ -14854,7 +15047,7 @@ impl StrictValueTailScan<'_> {
                     if i >= clean_tail_until && !matches!(bytes.get(name_start), Some(b',' | b';'))
                     {
                         if let Some(clean_end) =
-                            clean_auth_whitespace_tail_end(text, i, query_field, anchors, memo)
+                            clean_auth_whitespace_tail_end(text, i, scan.bare_kind, anchors, memo)
                         {
                             clean_tail_until = clean_tail_until.max(clean_end);
                         } else if let Some(next) =
@@ -23344,6 +23537,22 @@ mod tests {
                 r"GET https://x/v1?authorization=Bearer ***\trejected",
             ),
             (
+                r"GET https://x/v1?authorization=Bearer tok123 :: 401\trejected",
+                r"GET https://x/v1?authorization=Bearer *** :: 401\trejected",
+            ),
+            (
+                r#"GET https://x/v1?authorization=Bearer "tok123" :: 401\trejected"#,
+                r#"GET https://x/v1?authorization=Bearer *** :: 401\trejected"#,
+            ),
+            (
+                r#"GET https://x/v1?authorization="Bearer tok123" :: 401\trejected"#,
+                r#"GET https://x/v1?authorization="Bearer ***" :: 401\trejected"#,
+            ),
+            (
+                r#"curl -H 'GET https://x/v1?authorization=Bearer tok123 :: 401'\trejected"#,
+                r#"curl -H 'GET https://x/v1?authorization=Bearer *** :: 401'\trejected"#,
+            ),
+            (
                 "GET https://x?api_key=tok, retrying",
                 "GET https://x?api_key=***, retrying",
             ),
@@ -26538,6 +26747,18 @@ mod tests {
                 let want = format!("Authorization: {TOKEN} ***");
                 assert_fixed_point(&format!("Authorization: {TOKEN}{tail}"), rules, &want);
             }
+            for tail in [
+                " :: 401SECRET",
+                " :: 999",
+                " :: SECRETMARK42",
+                " Bearer secret_token_123456",
+                " ***secret",
+                " :: 401 : ) )SECRETMARK42",
+            ] {
+                let text = format!("?authorization={TOKEN}{tail}");
+                let want = format!("?authorization={TOKEN} ***");
+                assert_fixed_point(&text, rules, &want);
+            }
             assert_fixed_point(
                 "Authorization: AKIA~0123456789ab aws_secret",
                 rules,
@@ -26547,6 +26768,26 @@ mod tests {
                 "Authorization: github~0123456789ab trailing",
                 rules,
                 "Authorization: github~0123456789ab ***",
+            );
+            assert_fixed_point(
+                "?authorization=AKIA~0123456789ab aws_secret",
+                rules,
+                "?authorization=AKIA~0123456789ab ***",
+            );
+            assert_fixed_point(
+                "?authorization=github~0123456789ab trailing",
+                rules,
+                "?authorization=github~0123456789ab ***",
+            );
+            assert_fixed_point(
+                "?authorization=AKIA~0123456789ab, hunter2secret",
+                rules,
+                "?authorization=AKIA~0123456789ab, ***",
+            );
+            assert_fixed_point(
+                "?authorization=AKIA~0123456789ab; hunter2secret",
+                rules,
+                "?authorization=AKIA~0123456789ab;***",
             );
             assert_fixed_point(
                 "Authorization: Basic~0123456789ab :: 401",

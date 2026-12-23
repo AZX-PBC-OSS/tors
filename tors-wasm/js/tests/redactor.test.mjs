@@ -5350,6 +5350,11 @@ test("a compiled log:all redactor slices URI-query and correlation-tail spans in
           "\u{1f510} Authorization: Bearer *** :: 401",
           ["super_secret_token_987654321"],
         ],
+        [
+          "\u{1f510} ?authorization=Bearer~2cfeea2142b1 :: 401SECRET",
+          "\u{1f510} ?authorization=Bearer~2cfeea2142b1 ***",
+          [":: 401SECRET"],
+        ],
       ]) {
         assert.equal(redactor.scrub(text), expected, text);
         const report = redactor.scrubReport(text);
@@ -5363,6 +5368,7 @@ test("a compiled log:all redactor slices URI-query and correlation-tail spans in
       for (const text of [
         "\u{1f510} ?api_key=*** rejected",
         "\u{1f510} Authorization: Bearer~2cfeea2142b1 :: 401",
+        "\u{1f510} ?authorization=Bearer~2cfeea2142b1 rejected",
       ]) {
         assert.equal(redactor.scrub(text), text, text);
         assert.deepEqual(redactor.scrubReport(text).spans, [], text);

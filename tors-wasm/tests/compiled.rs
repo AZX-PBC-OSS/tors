@@ -685,6 +685,11 @@ fn compiled_log_query_and_correlation_tails_slice_utf16_spans() {
             "\u{1f510} Authorization: Bearer *** :: 401",
             vec!["super_secret_token_987654321"],
         ),
+        (
+            "\u{1f510} ?authorization=Bearer~2cfeea2142b1 :: 401SECRET",
+            "\u{1f510} ?authorization=Bearer~2cfeea2142b1 ***",
+            vec![":: 401SECRET"],
+        ),
     ] {
         assert_eq!(all.scrub(text).expect("a scan"), expected, "{text:?}");
         assert_eq!(
@@ -709,6 +714,7 @@ fn compiled_log_query_and_correlation_tails_slice_utf16_spans() {
     for text in [
         "\u{1f510} ?api_key=*** rejected",
         "\u{1f510} Authorization: Bearer~2cfeea2142b1 :: 401",
+        "\u{1f510} ?authorization=Bearer~2cfeea2142b1 rejected",
     ] {
         assert_eq!(all.scrub(text).expect("a scan"), text, "{text:?}");
         let report = parse_json(&all.scrub_report_json(text).expect("a report"));
