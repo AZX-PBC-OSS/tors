@@ -11662,6 +11662,82 @@ def test_strict_subsumption_covers_bare_credentials_on_both_sides_of_frames(
             ), (folded_text, secret, folded_spans)
 
 
+def test_escaped_oauth_query_sibling_survives_api_key_composition() -> None:
+    text = 'x-api-key=access_token=\\"SECRETMARK42\\"&secret2'
+    expected = "x-api-key=***&secret2"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("cookies", "log:cookie_headers"),
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+            tors.Rule.builtin("keys", "log:api_key_headers"),
+        ]
+    )
+
+    assert tors.scrub_log_text(text, "all") == expected
+    assert redactor.scrub(text) == expected
+    assert "SECRETMARK42" not in redactor.scrub(text)
+    assert redactor.scrub(expected) == expected
+
+
+def test_exempt_outer_api_key_does_not_suppress_nested_oauth() -> None:
+    text = 'x-api-key=access_token=\\"SECRETMARK42\\"&secret2'
+    oauth_only = tors.CompiledRedactor(
+        [tors.Rule.builtin("oauth", "log:oauth_tokens")]
+    )
+    expected = oauth_only.scrub(text)
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+            tors.Rule.builtin(
+                "keys",
+                "log:api_key_headers",
+                allow_exact=['access_token=\\"SECRETMARK42\\"'],
+            ),
+        ]
+    )
+
+    out = redactor.scrub(text)
+
+    assert out == expected
+    assert "SECRETMARK42" not in out
+    assert redactor.scrub(out) == out
+
+
+def test_query_sibling_oauth_credential_survives_nested_anchor_suppression() -> None:
+    text = 'x-api-key=access_token=\\"FIRSTSECRET\\"&access_token=SECONDSECRET'
+    expected = tors.scrub_log_text(text, ["api_key_headers", "oauth_tokens"])
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+            tors.Rule.builtin("keys", "log:api_key_headers"),
+        ]
+    )
+
+    out = redactor.scrub(text)
+
+    assert out == expected
+    assert "FIRSTSECRET" not in out
+    assert "SECONDSECRET" not in out
+    assert redactor.scrub(out) == out
+
+
+def test_folded_nested_oauth_query_sibling_survives_api_key_composition() -> None:
+    text = 'x-api-key=access_\u200btoken=\\"SECRETMARK42\\"&secret2'
+    expected = "x-api-key=***&secret2"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+            tors.Rule.builtin("keys", "log:api_key_headers"),
+        ]
+    )
+
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "SECRETMARK42" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == out
+
+
 def test_builtin_serialized_header_arrays_support_per_element_allowlists_and_reports() -> None:
     text = '{"x-api-key": ["public-a", "secret-1", "also-ok"], "user": "ada"}'
     redactor = tors.CompiledRedactor(

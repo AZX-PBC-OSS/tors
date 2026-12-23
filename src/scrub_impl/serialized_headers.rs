@@ -5,7 +5,8 @@
 //! The tokenizer is iterative (a stack-local root container plus a lazy
 //! `nested` vector that stays empty on flat arrays) and handles compact,
 //! pretty LF/CRLF, Python `repr`, depth-1 JSON-in-JSON, `repr(json.dumps(...))`,
-//! and depth-2 serializers with escape-depth-aware string scanning. Each
+//! mixed `json.dumps(repr(json.dumps(...)))`, and depth-2 serializers with
+//! escape-depth-aware string scanning. Each
 //! string element resolves through its concrete [`ArrayLane`], with flat scans
 //! streaming mask spans directly into caller-owned buffers without per-array
 //! temporary vectors; [`ArrayScanWatermark`] bounds rescans to six inline slots (plus
@@ -136,14 +137,14 @@ impl ArrayEncoding {
         if arity % 2 == 1 { arity + 1 } else { arity + 2 }
     }
 
-    fn deep(quote: u8, arity: usize) -> Option<Self> {
+    fn deep(quote: u8, arity: usize, stride: usize) -> Option<Self> {
         if arity < 3 {
             return None;
         }
         Some(Self {
             quote,
             arity,
-            stride: Self::stride_for_arity(arity),
+            stride,
             legacy: None,
         })
     }
@@ -152,8 +153,16 @@ impl ArrayEncoding {
         self.arity
     }
 
+    pub(super) fn set_stride(&mut self, stride: usize) {
+        self.stride = stride;
+    }
+
     fn embedded_record_arity(self) -> usize {
         self.arity + self.stride
+    }
+
+    fn embedded_record_stride(self) -> usize {
+        self.stride * 2
     }
 }
 
@@ -165,6 +174,7 @@ pub(super) struct ProseSpan {
     pub(super) content_start: usize,
     pub(super) content_end: usize,
     pub(super) embedded_arity: usize,
+    pub(super) embedded_stride: usize,
     pub(super) encoded: bool,
 }
 
@@ -260,6 +270,7 @@ pub(super) fn serialized_array_key_with_arity_before(
     colon: usize,
     floor: usize,
     arity: usize,
+    stride: usize,
 ) -> Option<(usize, ArrayEncoding)> {
     if colon > bytes.len() || floor > colon || arity < 3 {
         return None;
@@ -299,7 +310,7 @@ pub(super) fn serialized_array_key_with_arity_before(
     if open_start > 0 && is_ascii_word_byte(bytes[open_start - 1]) {
         return None;
     }
-    Some((name_start, ArrayEncoding::deep(quote, arity)?))
+    Some((name_start, ArrayEncoding::deep(quote, arity, stride)?))
 }
 
 /// Skip structural whitespace at any serializer depth: real spaces, tabs,
@@ -457,7 +468,13 @@ fn array_escape_stride(
                 1
             }
         }
-        AuthValueFrame::EscapedQuoted(_) => 2,
+        AuthValueFrame::EscapedQuoted(quote) => {
+            if cookie_enclosing_plain_repr_before(text, bracket_pos, quote, memo) {
+                4
+            } else {
+                2
+            }
+        }
         AuthValueFrame::DoubleEscapedQuoted(_) => 4,
         AuthValueFrame::WrapperQuoted(_) | AuthValueFrame::Bare { .. } => 1,
     }
@@ -550,7 +567,8 @@ fn scan_array_string(
                 i += 1;
             }
         }
-        AuthValueFrame::EscapedQuoted(_) => {
+        AuthValueFrame::EscapedQuoted(_) | AuthValueFrame::DoubleEscapedQuoted(_) => {
+            let arity = key_frame_depth(frame);
             while i < limit {
                 let b = bytes[i];
                 if matches!(b, b'\r' | b'\n') {
@@ -569,81 +587,28 @@ fn scan_array_string(
                     }
                     if bytes[run_end] == quote {
                         let quote_pos = run_end;
-                        match slashes % 4 {
-                            1 => {
-                                return ArrayStringScan {
-                                    string: ArrayString {
-                                        content_start,
-                                        content_end: quote_pos - 1,
-                                        closer_end: quote_pos + 1,
-                                    },
-                                    closed: true,
-                                };
+                        let inner_bytes = slashes
+                            .checked_sub(arity)
+                            .filter(|inner| inner.is_multiple_of(escape_stride));
+                        let Some(inner_bytes) = inner_bytes else {
+                            if slashes.is_multiple_of(2) {
+                                break;
                             }
-                            3 => {
-                                i = quote_pos + 1;
-                                continue;
-                            }
-                            _ => {
-                                if slashes.is_multiple_of(2) {
-                                    break;
-                                }
-                                i = quote_pos + 1;
-                                continue;
-                            }
+                            i = quote_pos + 1;
+                            continue;
+                        };
+                        if (inner_bytes / escape_stride) % 2 == 1 {
+                            i = quote_pos + 1;
+                            continue;
                         }
-                    }
-                    i = run_end;
-                    continue;
-                }
-                if b == quote {
-                    break;
-                }
-                i += 1;
-            }
-        }
-        AuthValueFrame::DoubleEscapedQuoted(_) => {
-            while i < limit {
-                let b = bytes[i];
-                if matches!(b, b'\r' | b'\n') {
-                    break;
-                }
-                if b == b'\\' {
-                    let run_start = i;
-                    let mut run_end = i;
-                    while run_end < limit && bytes[run_end] == b'\\' {
-                        run_end += 1;
-                    }
-                    let slashes = run_end - run_start;
-                    if run_end >= limit {
-                        i = run_end;
-                        continue;
-                    }
-                    if bytes[run_end] == quote {
-                        let quote_pos = run_end;
-                        match slashes % 8 {
-                            2 => {
-                                return ArrayStringScan {
-                                    string: ArrayString {
-                                        content_start,
-                                        content_end: quote_pos - 2,
-                                        closer_end: quote_pos + 1,
-                                    },
-                                    closed: true,
-                                };
-                            }
-                            6 => {
-                                i = quote_pos + 1;
-                                continue;
-                            }
-                            _ => {
-                                if slashes.is_multiple_of(2) {
-                                    break;
-                                }
-                                i = quote_pos + 1;
-                                continue;
-                            }
-                        }
+                        return ArrayStringScan {
+                            string: ArrayString {
+                                content_start,
+                                content_end: quote_pos - arity,
+                                closer_end: quote_pos + 1,
+                            },
+                            closed: true,
+                        };
                     }
                     i = run_end;
                     continue;
@@ -740,13 +705,7 @@ fn scan_array_string_encoded(
             // Python repr escapes its outer single quote even when the JSON
             // content leaves apostrophes unescaped; remove that repr escape
             // slash before validating the encoded backslash run.
-            if stride == arity + 2
-                && quote == b'"'
-                && bytes[i] == b'\''
-                && slashes
-                    .checked_sub(1)
-                    .is_some_and(|encoded| encoded.is_multiple_of(stride))
-            {
+            if stride != arity + 1 && quote == b'"' && bytes[i] == b'\'' {
                 i += 1;
                 continue;
             }
@@ -787,12 +746,94 @@ fn scan_array_string_encoded(
     }
 }
 
-fn skip_hspace_bounded(bytes: &[u8], from: usize, end: usize) -> usize {
-    let mut i = from;
-    while i < end && matches!(bytes[i], b' ' | b'\t') {
-        i += 1;
+fn array_hspace_end(bytes: &[u8], pos: usize, end: usize, escape_stride: usize) -> Option<usize> {
+    if pos >= end {
+        return None;
     }
-    i
+    match bytes.get(pos)? {
+        b' ' | b'\t' => Some(pos + 1),
+        b'\\' => {
+            let mut run_end = pos;
+            while run_end < end && bytes[run_end] == b'\\' {
+                run_end += 1;
+            }
+            (run_end - pos == escape_stride && run_end < end && bytes[run_end] == b't')
+                .then_some(run_end + 1)
+        }
+        _ => None,
+    }
+}
+
+fn skip_array_hspace_bounded(
+    bytes: &[u8],
+    mut from: usize,
+    end: usize,
+    escape_stride: usize,
+) -> usize {
+    while let Some(next) = array_hspace_end(bytes, from, end, escape_stride) {
+        from = next;
+    }
+    from
+}
+
+fn array_whitespace_end(
+    bytes: &[u8],
+    pos: usize,
+    end: usize,
+    escape_stride: usize,
+) -> Option<usize> {
+    if let Some(next) = array_hspace_end(bytes, pos, end, escape_stride) {
+        return Some(next);
+    }
+    if bytes.get(pos) != Some(&b'\\') {
+        return None;
+    }
+    let mut run_end = pos;
+    while run_end < end && bytes[run_end] == b'\\' {
+        run_end += 1;
+    }
+    (run_end - pos == escape_stride
+        && run_end < end
+        && matches!(bytes[run_end], b'n' | b'r' | b't'))
+    .then_some(run_end + 1)
+}
+
+fn skip_array_whitespace_bounded(
+    bytes: &[u8],
+    mut from: usize,
+    end: usize,
+    escape_stride: usize,
+) -> usize {
+    while let Some(next) = array_whitespace_end(bytes, from, end, escape_stride) {
+        from = next;
+    }
+    from
+}
+
+fn skip_array_hspace_back_bounded(
+    bytes: &[u8],
+    mut at: usize,
+    floor: usize,
+    escape_stride: usize,
+) -> usize {
+    while at > floor {
+        if matches!(bytes[at - 1], b' ' | b'\t') {
+            at -= 1;
+            continue;
+        }
+        if bytes[at - 1] == b't' {
+            let mut run_start = at - 1;
+            while run_start > floor && bytes[run_start - 1] == b'\\' {
+                run_start -= 1;
+            }
+            if at - 1 - run_start == escape_stride {
+                at = run_start;
+                continue;
+            }
+        }
+        break;
+    }
+    at
 }
 
 fn checked_array_auth_span(text: &str, span: (usize, usize)) -> Option<(usize, usize)> {
@@ -809,11 +850,19 @@ fn checked_array_auth_span(text: &str, span: (usize, usize)) -> Option<(usize, u
     Some(span)
 }
 
-fn bounded_legacy_scheme_end(bounded: &str, trimmed: usize) -> Option<usize> {
+fn bounded_legacy_scheme_end(bounded: &str, trimmed: usize, escape_stride: usize) -> Option<usize> {
     let bytes = bounded.as_bytes();
     AUTH_SCHEMES.iter().find_map(|scheme| {
         let end = starts_with_re_ci(bounded, trimmed, scheme)?;
-        matches!(bytes.get(end), Some(b' ' | b'\t')).then_some(end)
+        array_hspace_end(bytes, end, bytes.len(), escape_stride).map(|_| end)
+    })
+}
+
+fn bounded_known_scheme_end(bounded: &str, trimmed: usize, escape_stride: usize) -> Option<usize> {
+    let bytes = bounded.as_bytes();
+    AUTH_HEADER_SCHEMES.iter().find_map(|scheme| {
+        let end = starts_with_re_ci(bounded, trimmed, scheme.as_bytes())?;
+        array_hspace_end(bytes, end, bytes.len(), escape_stride).map(|_| end)
     })
 }
 
@@ -825,20 +874,22 @@ fn valid_bounded_cookie_pair(bytes: &[u8], start: usize, end: usize) -> bool {
     eq > start && eq < end && bytes[eq] == b'='
 }
 
-fn array_string_is_preserved(text: &str, string: ArrayString) -> bool {
+fn array_string_is_preserved(text: &str, string: ArrayString, escape_stride: usize) -> bool {
     let bytes = text.as_bytes();
     let content_start = string.content_start;
     let content_end = string.content_end;
     let content = &text[content_start..content_end];
     if content.is_empty()
         || content.chars().all(is_python_space)
+        || skip_array_whitespace_bounded(bytes, content_start, content_end, escape_stride)
+            == content_end
         || content == "***"
         || secret_impl::is_secret_correlation_token(content)
         || is_pem_private_key_header_at(bytes, content_start)
     {
         return true;
     }
-    let trimmed = skip_hspace_bounded(bytes, content_start, content_end);
+    let trimmed = skip_hspace(bytes, content_start).min(content_end);
     trimmed > content_start && is_pem_private_key_header_at(bytes, trimmed)
 }
 
@@ -847,16 +898,17 @@ fn resolve_array_string_element(
     string: ArrayString,
     lane: ArrayLane,
     root: bool,
+    escape_stride: usize,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> ElementResolution {
     let bytes = text.as_bytes();
     let content_start = string.content_start;
     let content_end = string.content_end;
-    if array_string_is_preserved(text, string) {
+    if array_string_is_preserved(text, string, escape_stride) {
         return ElementResolution::Preserved;
     }
-    let trimmed = skip_hspace_bounded(bytes, content_start, content_end);
+    let trimmed = skip_array_hspace_bounded(bytes, content_start, content_end, escape_stride);
     match lane {
         ArrayLane::Cookie => {
             if valid_bounded_cookie_pair(bytes, trimmed, content_end) {
@@ -871,10 +923,12 @@ fn resolve_array_string_element(
                 return ElementResolution::Masked((content_start, content_end));
             }
             let bounded = &text[..content_end];
-            let Some(scheme_end) = bounded_legacy_scheme_end(bounded, trimmed) else {
+            let Some(scheme_end) = bounded_legacy_scheme_end(bounded, trimmed, escape_stride)
+            else {
                 return ElementResolution::Prose;
             };
-            let cred_start = skip_hspace_bounded(bytes, scheme_end, content_end);
+            let cred_start =
+                skip_array_hspace_bounded(bytes, scheme_end, content_end, escape_stride);
             if cred_start >= content_end {
                 return ElementResolution::Preserved;
             }
@@ -892,8 +946,9 @@ fn resolve_array_string_element(
                 return ElementResolution::Masked((content_start, content_end));
             }
             let bounded = &text[..content_end];
-            if let Some(scheme_end) = leading_known_scheme_end(bounded, trimmed) {
-                let cred_start = skip_hspace_bounded(bytes, scheme_end, content_end);
+            if let Some(scheme_end) = bounded_known_scheme_end(bounded, trimmed, escape_stride) {
+                let cred_start =
+                    skip_array_hspace_bounded(bytes, scheme_end, content_end, escape_stride);
                 if cred_start >= content_end {
                     return ElementResolution::Preserved;
                 }
@@ -907,7 +962,8 @@ fn resolve_array_string_element(
                     None => ElementResolution::Preserved,
                 };
             }
-            let trimmed_end = skip_hspace_back(bytes, content_end, trimmed);
+            let trimmed_end =
+                skip_array_hspace_back_bounded(bytes, content_end, trimmed, escape_stride);
             if trimmed < trimmed_end
                 && let Some((start, end)) = opaque_auth_token(&bytes[..trimmed_end], trimmed)
                 && end == trimmed_end
@@ -924,8 +980,9 @@ fn resolve_array_string_element(
                 return ElementResolution::Masked((content_start, content_end));
             }
             let bounded = &text[..content_end];
-            if let Some(scheme_end) = leading_known_scheme_end(bounded, trimmed) {
-                let cred_start = skip_hspace_bounded(bytes, scheme_end, content_end);
+            if let Some(scheme_end) = bounded_known_scheme_end(bounded, trimmed, escape_stride) {
+                let cred_start =
+                    skip_array_hspace_bounded(bytes, scheme_end, content_end, escape_stride);
                 if cred_start >= content_end {
                     return ElementResolution::Preserved;
                 }
@@ -1005,38 +1062,712 @@ fn store_state(root: &mut ContainerState, nested: &mut [ContainerState], state: 
     }
 }
 
-fn push_array_edit(
-    edits: &mut Vec<(usize, usize)>,
-    containers: &mut Option<&mut Vec<(usize, usize)>>,
-    span: (usize, usize),
-    quoted_string: bool,
-) {
-    if span.0 >= span.1 {
-        return;
-    }
-    edits.push(span);
-    if quoted_string && let Some(containers) = containers.as_deref_mut() {
-        containers.push(span);
+trait ArrayScanSink {
+    fn emit(&mut self, span: (usize, usize), quoted_string: bool);
+}
+
+struct EditSink<'a> {
+    edits: &'a mut Vec<(usize, usize)>,
+    containers: Option<&'a mut Vec<(usize, usize)>>,
+}
+
+impl ArrayScanSink for EditSink<'_> {
+    fn emit(&mut self, span: (usize, usize), quoted_string: bool) {
+        if span.0 >= span.1 {
+            return;
+        }
+        self.edits.push(span);
+        if quoted_string && let Some(containers) = self.containers.as_deref_mut() {
+            containers.push(span);
+        }
     }
 }
 
-fn emit_fail_closed_string(
+struct NoopSink;
+
+impl ArrayScanSink for NoopSink {
+    fn emit(&mut self, _span: (usize, usize), _quoted_string: bool) {}
+}
+
+fn emit_fail_closed_string<S: ArrayScanSink>(
+    sink: &mut S,
     text: &str,
     string: ArrayString,
-    edits: &mut Vec<(usize, usize)>,
-    containers: &mut Option<&mut Vec<(usize, usize)>>,
+    escape_stride: usize,
     quoted_string: bool,
 ) -> bool {
-    if array_string_is_preserved(text, string) {
+    if array_string_is_preserved(text, string, escape_stride) {
         return false;
     }
-    push_array_edit(
+    sink.emit((string.content_start, string.content_end), quoted_string);
+    true
+}
+
+enum WalkEvent {
+    Prose(ProseSpan),
+    Finished(ArrayScanOutcome, bool),
+}
+
+struct ArrayWalk {
+    root: ContainerState,
+    nested: Vec<ContainerState>,
+    i: usize,
+    walked_nested: bool,
+    closed_cleanly: bool,
+    emitted_any: bool,
+    has_prose_element: bool,
+    finished: bool,
+}
+
+impl ArrayWalk {
+    fn new(text: &str, bracket_pos: usize) -> Self {
+        let len = text.len();
+        Self {
+            root: ContainerState::root_array(),
+            nested: Vec::new(),
+            i: skip_serialized_array_ws(text.as_bytes(), (bracket_pos + 1).min(len)),
+            walked_nested: false,
+            closed_cleanly: false,
+            emitted_any: false,
+            has_prose_element: false,
+            finished: false,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one concrete tokenizer stays stack-local without a per-array parameter allocation"
+    )]
+    fn run<S: ArrayScanSink>(
+        &mut self,
+        text: &str,
+        encoding: ArrayEncoding,
+        lane: ArrayLane,
+        anchors: PreservedAnchors,
+        memo: &mut AnchorScanMemo,
+        sink: &mut S,
+        stop_at_prose: bool,
+    ) -> WalkEvent {
+        let mut root = self.root;
+        let mut nested = std::mem::take(&mut self.nested);
+        let mut i = self.i;
+        let mut walked_nested = self.walked_nested;
+        let mut closed_cleanly = self.closed_cleanly;
+        let mut emitted_any = self.emitted_any;
+        let mut has_prose_element = self.has_prose_element;
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut scan_end = len;
+        let mut suspended_prose = None;
+
+        loop {
+            i = skip_serialized_array_ws(bytes, i);
+            if i >= len {
+                scan_end = len;
+                break;
+            }
+            let mut frame = current_state(root, &nested);
+            match frame.kind {
+                ContainerKind::Array => {
+                    if frame.phase == 0 {
+                        match bytes[i] {
+                            b']' => {
+                                if nested.is_empty() {
+                                    scan_end = i + 1;
+                                    closed_cleanly = true;
+                                    break;
+                                }
+                                nested.pop();
+                                i += 1;
+                                continue;
+                            }
+                            b'}' => {
+                                scan_end = i;
+                                break;
+                            }
+                            _ => {}
+                        }
+                        if let Some((string_frame, open_len)) =
+                            array_string_opener_encoded(bytes, i, encoding)
+                        {
+                            let content_start = i + open_len;
+                            let scanned = scan_array_string_encoded(
+                                text,
+                                content_start,
+                                string_frame,
+                                encoding,
+                                memo,
+                            );
+                            if !scanned.closed {
+                                if emit_fail_closed_string(
+                                    sink,
+                                    text,
+                                    scanned.string,
+                                    encoding.stride,
+                                    true,
+                                ) {
+                                    emitted_any = true;
+                                }
+                                scan_end = scanned.string.content_end;
+                                break;
+                            }
+                            let string = scanned.string;
+                            let after_ws = skip_serialized_array_ws(bytes, string.closer_end);
+                            if nested.is_empty()
+                                && frame.last_comma.is_some()
+                                && bytes.get(after_ws) == Some(&b':')
+                            {
+                                scan_end = frame.last_comma.unwrap_or(string.closer_end);
+                                break;
+                            }
+                            match resolve_array_string_element(
+                                text,
+                                string,
+                                lane,
+                                nested.is_empty(),
+                                encoding.stride,
+                                anchors,
+                                memo,
+                            ) {
+                                ElementResolution::Masked(span) => {
+                                    sink.emit(span, true);
+                                    emitted_any = true;
+                                }
+                                ElementResolution::Preserved => {}
+                                ElementResolution::Prose => {
+                                    has_prose_element = true;
+                                    if stop_at_prose {
+                                        suspended_prose = Some(ProseSpan {
+                                            content_start: string.content_start,
+                                            content_end: string.content_end,
+                                            embedded_arity: encoding.embedded_record_arity(),
+                                            embedded_stride: encoding.embedded_record_stride(),
+                                            encoded: encoding.arity > 0
+                                                || encoding.stride > 1
+                                                || encoding.legacy.is_none(),
+                                        });
+                                        frame.phase = 1;
+                                        store_state(&mut root, &mut nested, frame);
+                                        i = string.closer_end;
+                                        break;
+                                    }
+                                }
+                            }
+                            frame.phase = 1;
+                            store_state(&mut root, &mut nested, frame);
+                            i = string.closer_end;
+                            continue;
+                        }
+                        match bytes[i] {
+                            b'{' => {
+                                frame.phase = 1;
+                                store_state(&mut root, &mut nested, frame);
+                                nested.push(ContainerState::nested_object());
+                                walked_nested = true;
+                                i += 1;
+                                continue;
+                            }
+                            b'[' => {
+                                frame.phase = 1;
+                                store_state(&mut root, &mut nested, frame);
+                                nested.push(ContainerState::nested_array());
+                                walked_nested = true;
+                                i += 1;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        let token_start = i;
+                        let token_end = scan_bare_token(bytes, token_start).min(len);
+                        if token_start < token_end
+                            && !is_bare_preserved_token(bytes, token_start, token_end)
+                        {
+                            sink.emit((token_start, token_end), false);
+                            emitted_any = true;
+                        }
+                        frame.phase = 1;
+                        store_state(&mut root, &mut nested, frame);
+                        i = token_end.max(i + 1);
+                    } else {
+                        match bytes[i] {
+                            b',' => {
+                                frame.phase = 0;
+                                if nested.is_empty() {
+                                    frame.last_comma = Some(i);
+                                }
+                                store_state(&mut root, &mut nested, frame);
+                                i += 1;
+                            }
+                            b']' => {
+                                if nested.is_empty() {
+                                    scan_end = i + 1;
+                                    closed_cleanly = true;
+                                    break;
+                                }
+                                nested.pop();
+                                i += 1;
+                            }
+                            b'}' => {
+                                scan_end = i;
+                                break;
+                            }
+                            _ => {
+                                // A token glued after a value without a comma is
+                                // malformed; mask it fail-closed as an element.
+                                let token_start = i;
+                                let token_end = scan_bare_token(bytes, token_start).min(len);
+                                if !is_bare_preserved_token(bytes, token_start, token_end) {
+                                    sink.emit((token_start, token_end), false);
+                                    emitted_any = true;
+                                }
+                                i = token_end.max(i + 1);
+                            }
+                        }
+                    }
+                }
+                ContainerKind::Object => match frame.phase {
+                    0 => match bytes[i] {
+                        b'}' => {
+                            nested.pop();
+                            i += 1;
+                        }
+                        b']' => {
+                            scan_end = i;
+                            break;
+                        }
+                        _ => {
+                            if let Some((string_frame, open_len)) =
+                                array_string_opener_encoded(bytes, i, encoding)
+                            {
+                                let scanned = scan_array_string_encoded(
+                                    text,
+                                    i + open_len,
+                                    string_frame,
+                                    encoding,
+                                    memo,
+                                );
+                                if !scanned.closed {
+                                    if emit_fail_closed_string(
+                                        sink,
+                                        text,
+                                        scanned.string,
+                                        encoding.stride,
+                                        false,
+                                    ) {
+                                        emitted_any = true;
+                                    }
+                                    scan_end = scanned.string.content_end;
+                                    break;
+                                }
+                                let string = scanned.string;
+                                let after = skip_serialized_array_ws(bytes, string.closer_end);
+                                if bytes.get(after) == Some(&b':') {
+                                    frame.phase = 1;
+                                } else {
+                                    if emit_fail_closed_string(
+                                        sink,
+                                        text,
+                                        string,
+                                        encoding.stride,
+                                        false,
+                                    ) {
+                                        emitted_any = true;
+                                    }
+                                    frame.phase = 3;
+                                }
+                                store_state(&mut root, &mut nested, frame);
+                                i = string.closer_end;
+                            } else {
+                                let token_start = i;
+                                let token_end = scan_bare_token(bytes, token_start).min(len);
+                                let after = skip_serialized_array_ws(bytes, token_end);
+                                if bytes.get(after) == Some(&b':') {
+                                    frame.phase = 1;
+                                } else {
+                                    if token_start < token_end
+                                        && !is_bare_preserved_token(bytes, token_start, token_end)
+                                    {
+                                        sink.emit((token_start, token_end), false);
+                                        emitted_any = true;
+                                    }
+                                    frame.phase = 3;
+                                }
+                                store_state(&mut root, &mut nested, frame);
+                                i = token_end.max(i + 1);
+                            }
+                        }
+                    },
+                    1 => match bytes[i] {
+                        b':' => {
+                            frame.phase = 2;
+                            store_state(&mut root, &mut nested, frame);
+                            i += 1;
+                        }
+                        b'}' => {
+                            nested.pop();
+                            i += 1;
+                        }
+                        b']' => {
+                            scan_end = i;
+                            break;
+                        }
+                        _ => {
+                            if let Some((string_frame, open_len)) =
+                                array_string_opener_encoded(bytes, i, encoding)
+                            {
+                                let scanned = scan_array_string_encoded(
+                                    text,
+                                    i + open_len,
+                                    string_frame,
+                                    encoding,
+                                    memo,
+                                );
+                                if !scanned.closed {
+                                    if emit_fail_closed_string(
+                                        sink,
+                                        text,
+                                        scanned.string,
+                                        encoding.stride,
+                                        true,
+                                    ) {
+                                        emitted_any = true;
+                                    }
+                                    scan_end = scanned.string.content_end;
+                                    break;
+                                }
+                                if emit_fail_closed_string(
+                                    sink,
+                                    text,
+                                    scanned.string,
+                                    encoding.stride,
+                                    true,
+                                ) {
+                                    emitted_any = true;
+                                }
+                                frame.phase = 3;
+                                store_state(&mut root, &mut nested, frame);
+                                i = scanned.string.closer_end;
+                            } else {
+                                let token_start = i;
+                                let token_end = scan_bare_token(bytes, token_start).min(len);
+                                if token_start < token_end
+                                    && !is_bare_preserved_token(bytes, token_start, token_end)
+                                {
+                                    sink.emit((token_start, token_end), false);
+                                    emitted_any = true;
+                                }
+                                frame.phase = 3;
+                                store_state(&mut root, &mut nested, frame);
+                                i = token_end.max(i + 1);
+                            }
+                        }
+                    },
+                    2 => {
+                        if bytes[i] == b']' {
+                            scan_end = i;
+                            break;
+                        }
+                        if bytes[i] == b'}' {
+                            nested.pop();
+                            i += 1;
+                            continue;
+                        }
+                        if let Some((string_frame, open_len)) =
+                            array_string_opener_encoded(bytes, i, encoding)
+                        {
+                            let scanned = scan_array_string_encoded(
+                                text,
+                                i + open_len,
+                                string_frame,
+                                encoding,
+                                memo,
+                            );
+                            if !scanned.closed {
+                                if emit_fail_closed_string(
+                                    sink,
+                                    text,
+                                    scanned.string,
+                                    encoding.stride,
+                                    true,
+                                ) {
+                                    emitted_any = true;
+                                }
+                                scan_end = scanned.string.content_end;
+                                break;
+                            }
+                            let string = scanned.string;
+                            match resolve_array_string_element(
+                                text,
+                                string,
+                                lane,
+                                false,
+                                encoding.stride,
+                                anchors,
+                                memo,
+                            ) {
+                                ElementResolution::Masked(span) => {
+                                    sink.emit(span, true);
+                                    emitted_any = true;
+                                }
+                                ElementResolution::Preserved => {}
+                                ElementResolution::Prose => {
+                                    has_prose_element = true;
+                                    if stop_at_prose {
+                                        suspended_prose = Some(ProseSpan {
+                                            content_start: string.content_start,
+                                            content_end: string.content_end,
+                                            embedded_arity: encoding.embedded_record_arity(),
+                                            embedded_stride: encoding.embedded_record_stride(),
+                                            encoded: encoding.arity > 0
+                                                || encoding.stride > 1
+                                                || encoding.legacy.is_none(),
+                                        });
+                                        frame.phase = 3;
+                                        store_state(&mut root, &mut nested, frame);
+                                        i = string.closer_end;
+                                        break;
+                                    }
+                                }
+                            }
+                            frame.phase = 3;
+                            store_state(&mut root, &mut nested, frame);
+                            i = string.closer_end;
+                            continue;
+                        }
+                        match bytes[i] {
+                            b'{' => {
+                                frame.phase = 3;
+                                store_state(&mut root, &mut nested, frame);
+                                nested.push(ContainerState::nested_object());
+                                walked_nested = true;
+                                i += 1;
+                                continue;
+                            }
+                            b'[' => {
+                                frame.phase = 3;
+                                store_state(&mut root, &mut nested, frame);
+                                nested.push(ContainerState::nested_array());
+                                walked_nested = true;
+                                i += 1;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        let token_start = i;
+                        let token_end = scan_bare_token(bytes, token_start).min(len);
+                        if token_start < token_end
+                            && !is_bare_preserved_token(bytes, token_start, token_end)
+                        {
+                            sink.emit((token_start, token_end), false);
+                            emitted_any = true;
+                        }
+                        frame.phase = 3;
+                        store_state(&mut root, &mut nested, frame);
+                        i = token_end.max(i + 1);
+                    }
+                    _ => match bytes[i] {
+                        b',' => {
+                            frame.phase = 0;
+                            store_state(&mut root, &mut nested, frame);
+                            i += 1;
+                        }
+                        b'}' => {
+                            nested.pop();
+                            i += 1;
+                        }
+                        b']' => {
+                            scan_end = i;
+                            break;
+                        }
+                        _ => {
+                            if let Some((string_frame, open_len)) =
+                                array_string_opener_encoded(bytes, i, encoding)
+                            {
+                                let scanned = scan_array_string_encoded(
+                                    text,
+                                    i + open_len,
+                                    string_frame,
+                                    encoding,
+                                    memo,
+                                );
+                                if !scanned.closed {
+                                    if emit_fail_closed_string(
+                                        sink,
+                                        text,
+                                        scanned.string,
+                                        encoding.stride,
+                                        true,
+                                    ) {
+                                        emitted_any = true;
+                                    }
+                                    scan_end = scanned.string.content_end;
+                                    break;
+                                }
+                                if emit_fail_closed_string(
+                                    sink,
+                                    text,
+                                    scanned.string,
+                                    encoding.stride,
+                                    true,
+                                ) {
+                                    emitted_any = true;
+                                }
+                                i = scanned.string.closer_end;
+                            } else {
+                                let token_start = i;
+                                let token_end = scan_bare_token(bytes, token_start).min(len);
+                                if token_start < token_end
+                                    && !is_bare_preserved_token(bytes, token_start, token_end)
+                                {
+                                    sink.emit((token_start, token_end), false);
+                                    emitted_any = true;
+                                }
+                                i = token_end.max(i + 1);
+                            }
+                        }
+                    },
+                },
+            }
+        }
+
+        self.root = root;
+        self.nested = nested;
+        self.i = i;
+        self.walked_nested = walked_nested;
+        self.closed_cleanly = closed_cleanly;
+        self.emitted_any = emitted_any;
+        self.has_prose_element = has_prose_element;
+        if let Some(prose) = suspended_prose {
+            WalkEvent::Prose(prose)
+        } else {
+            self.finished = true;
+            WalkEvent::Finished(
+                ArrayScanOutcome {
+                    scan_end,
+                    emitted_any,
+                    has_prose_element,
+                    had_collision: false,
+                },
+                walked_nested && closed_cleanly,
+            )
+        }
+    }
+}
+
+/// Scan one serialized header array starting at the `[` at `bracket_pos`,
+/// resolving per-lane string elements and streaming mask spans directly into
+/// `edits` (quoted string spans into `containers`, when supplied). Returns the
+/// outcome plus whether the walk visited a nested container and closed the
+/// root array cleanly, for the caller's watermark slot.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single concrete tokenizer keeps array state stack-local without a per-array parameter allocation"
+)]
+pub(super) fn scan_serialized_array_elements(
+    text: &str,
+    bracket_pos: usize,
+    key_frame: AuthValueFrame,
+    lane: ArrayLane,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+    edits: &mut Vec<(usize, usize)>,
+    containers: Option<&mut Vec<(usize, usize)>>,
+) -> (ArrayScanOutcome, bool) {
+    let encoding = ArrayEncoding::from_legacy(text, bracket_pos, key_frame, memo);
+    scan_serialized_array_elements_encoded(
+        text,
+        bracket_pos,
+        encoding,
+        lane,
+        anchors,
+        memo,
         edits,
         containers,
-        (string.content_start, string.content_end),
-        quoted_string,
-    );
-    true
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single concrete tokenizer keeps array state stack-local without a per-array parameter allocation"
+)]
+pub(super) fn scan_serialized_array_elements_encoded(
+    text: &str,
+    bracket_pos: usize,
+    encoding: ArrayEncoding,
+    lane: ArrayLane,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+    edits: &mut Vec<(usize, usize)>,
+    containers: Option<&mut Vec<(usize, usize)>>,
+) -> (ArrayScanOutcome, bool) {
+    let mut sink = EditSink { edits, containers };
+    let mut walk = ArrayWalk::new(text, bracket_pos);
+    match walk.run(text, encoding, lane, anchors, memo, &mut sink, false) {
+        WalkEvent::Finished(outcome, closed) => (outcome, closed),
+        WalkEvent::Prose(_) => unreachable!("edit scan never suspends on prose"),
+    }
+}
+
+/// Lazy cursor over one scanned array's prose elements. The cursor owns its
+/// tokenizer state and anchor memo so a flat array requires no prose-span
+/// vector on the stack or heap.
+pub(super) struct ArrayProseCursor {
+    walk: ArrayWalk,
+    encoding: ArrayEncoding,
+    lane: ArrayLane,
+    anchors: PreservedAnchors,
+    memo: AnchorScanMemo,
+}
+
+impl ArrayProseCursor {
+    pub(super) fn new(
+        text: &str,
+        bracket_pos: usize,
+        encoding: ArrayEncoding,
+        lane: ArrayLane,
+        anchors: PreservedAnchors,
+    ) -> Self {
+        Self {
+            walk: ArrayWalk::new(text, bracket_pos),
+            encoding,
+            lane,
+            anchors,
+            memo: AnchorScanMemo::default(),
+        }
+    }
+
+    pub(super) fn from_legacy(
+        text: &str,
+        bracket_pos: usize,
+        key_frame: AuthValueFrame,
+        lane: ArrayLane,
+        anchors: PreservedAnchors,
+    ) -> Self {
+        let mut memo = AnchorScanMemo::default();
+        let encoding = ArrayEncoding::from_legacy(text, bracket_pos, key_frame, &mut memo);
+        let mut cursor = Self::new(text, bracket_pos, encoding, lane, anchors);
+        cursor.memo = memo;
+        cursor
+    }
+
+    pub(super) fn next(&mut self, text: &str) -> Option<ProseSpan> {
+        if self.walk.finished {
+            return None;
+        }
+        let mut sink = NoopSink;
+        match self.walk.run(
+            text,
+            self.encoding,
+            self.lane,
+            self.anchors,
+            &mut self.memo,
+            &mut sink,
+            true,
+        ) {
+            WalkEvent::Prose(span) => Some(span),
+            WalkEvent::Finished(..) => None,
+        }
+    }
 }
 
 fn is_bare_preserved_token(bytes: &[u8], start: usize, end: usize) -> bool {
@@ -1079,550 +1810,6 @@ fn scan_bare_token(bytes: &[u8], start: usize) -> usize {
     i.max(start + 1)
 }
 
-/// Scan one serialized header array starting at the `[` at `bracket_pos`,
-/// resolving per-lane string elements and streaming mask spans directly into
-/// `edits` (quoted string spans into `containers`, and prose element contents
-/// into `prose_spans`, when supplied). Returns the outcome plus whether the
-/// walk visited a nested container and closed the root array cleanly, for the
-/// caller's watermark slot.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single concrete tokenizer keeps array state stack-local without a per-array parameter allocation"
-)]
-pub(super) fn scan_serialized_array_elements(
-    text: &str,
-    bracket_pos: usize,
-    key_frame: AuthValueFrame,
-    lane: ArrayLane,
-    anchors: PreservedAnchors,
-    memo: &mut AnchorScanMemo,
-    edits: &mut Vec<(usize, usize)>,
-    containers: Option<&mut Vec<(usize, usize)>>,
-    prose_spans: Option<&mut Vec<ProseSpan>>,
-) -> (ArrayScanOutcome, bool) {
-    let encoding = ArrayEncoding::from_legacy(text, bracket_pos, key_frame, memo);
-    scan_serialized_array_elements_encoded(
-        text,
-        bracket_pos,
-        encoding,
-        lane,
-        anchors,
-        memo,
-        edits,
-        containers,
-        prose_spans,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single concrete tokenizer keeps array state stack-local without a per-array parameter allocation"
-)]
-pub(super) fn scan_serialized_array_elements_encoded(
-    text: &str,
-    bracket_pos: usize,
-    encoding: ArrayEncoding,
-    lane: ArrayLane,
-    anchors: PreservedAnchors,
-    memo: &mut AnchorScanMemo,
-    edits: &mut Vec<(usize, usize)>,
-    mut containers: Option<&mut Vec<(usize, usize)>>,
-    mut prose_spans: Option<&mut Vec<ProseSpan>>,
-) -> (ArrayScanOutcome, bool) {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut root = ContainerState::root_array();
-    let mut nested: Vec<ContainerState> = Vec::new();
-    let mut walked_nested = false;
-    let mut closed_cleanly = false;
-    let mut emitted_any = false;
-    let mut has_prose_element = false;
-    let mut i = skip_serialized_array_ws(bytes, (bracket_pos + 1).min(len));
-    let scan_end;
-
-    loop {
-        i = skip_serialized_array_ws(bytes, i);
-        if i >= len {
-            scan_end = len;
-            break;
-        }
-        let mut frame = current_state(root, &nested);
-        match frame.kind {
-            ContainerKind::Array => {
-                if frame.phase == 0 {
-                    match bytes[i] {
-                        b']' => {
-                            if nested.is_empty() {
-                                scan_end = i + 1;
-                                closed_cleanly = true;
-                                break;
-                            }
-                            nested.pop();
-                            i += 1;
-                            continue;
-                        }
-                        b'}' => {
-                            scan_end = i;
-                            break;
-                        }
-                        _ => {}
-                    }
-                    if let Some((string_frame, open_len)) =
-                        array_string_opener_encoded(bytes, i, encoding)
-                    {
-                        let content_start = i + open_len;
-                        let scanned = scan_array_string_encoded(
-                            text,
-                            content_start,
-                            string_frame,
-                            encoding,
-                            memo,
-                        );
-                        if !scanned.closed {
-                            if emit_fail_closed_string(
-                                text,
-                                scanned.string,
-                                edits,
-                                &mut containers,
-                                true,
-                            ) {
-                                emitted_any = true;
-                            }
-                            scan_end = scanned.string.content_end;
-                            break;
-                        }
-                        let string = scanned.string;
-                        let after_ws = skip_serialized_array_ws(bytes, string.closer_end);
-                        if nested.is_empty()
-                            && frame.last_comma.is_some()
-                            && bytes.get(after_ws) == Some(&b':')
-                        {
-                            scan_end = frame.last_comma.unwrap_or(string.closer_end);
-                            break;
-                        }
-                        match resolve_array_string_element(
-                            text,
-                            string,
-                            lane,
-                            nested.is_empty(),
-                            anchors,
-                            memo,
-                        ) {
-                            ElementResolution::Masked(span) => {
-                                push_array_edit(edits, &mut containers, span, true);
-                                emitted_any = true;
-                            }
-                            ElementResolution::Preserved => {}
-                            ElementResolution::Prose => {
-                                has_prose_element = true;
-                                if let Some(spans) = prose_spans.as_deref_mut() {
-                                    spans.push(ProseSpan {
-                                        content_start: string.content_start,
-                                        content_end: string.content_end,
-                                        embedded_arity: encoding.embedded_record_arity(),
-                                        encoded: encoding.arity > 0
-                                            || encoding.stride > 1
-                                            || encoding.legacy.is_none(),
-                                    });
-                                }
-                            }
-                        }
-                        frame.phase = 1;
-                        store_state(&mut root, &mut nested, frame);
-                        i = string.closer_end;
-                        continue;
-                    }
-                    match bytes[i] {
-                        b'{' => {
-                            frame.phase = 1;
-                            store_state(&mut root, &mut nested, frame);
-                            nested.push(ContainerState::nested_object());
-                            walked_nested = true;
-                            i += 1;
-                            continue;
-                        }
-                        b'[' => {
-                            frame.phase = 1;
-                            store_state(&mut root, &mut nested, frame);
-                            nested.push(ContainerState::nested_array());
-                            walked_nested = true;
-                            i += 1;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    let token_start = i;
-                    let token_end = scan_bare_token(bytes, token_start).min(len);
-                    if token_start < token_end
-                        && !is_bare_preserved_token(bytes, token_start, token_end)
-                    {
-                        push_array_edit(edits, &mut containers, (token_start, token_end), false);
-                        emitted_any = true;
-                    }
-                    frame.phase = 1;
-                    store_state(&mut root, &mut nested, frame);
-                    i = token_end.max(i + 1);
-                } else {
-                    match bytes[i] {
-                        b',' => {
-                            frame.phase = 0;
-                            if nested.is_empty() {
-                                frame.last_comma = Some(i);
-                            }
-                            store_state(&mut root, &mut nested, frame);
-                            i += 1;
-                        }
-                        b']' => {
-                            if nested.is_empty() {
-                                scan_end = i + 1;
-                                closed_cleanly = true;
-                                break;
-                            }
-                            nested.pop();
-                            i += 1;
-                        }
-                        b'}' => {
-                            scan_end = i;
-                            break;
-                        }
-                        _ => {
-                            // A token glued after a value without a comma is
-                            // malformed; mask it fail-closed as an element.
-                            let token_start = i;
-                            let token_end = scan_bare_token(bytes, token_start).min(len);
-                            if !is_bare_preserved_token(bytes, token_start, token_end) {
-                                push_array_edit(
-                                    edits,
-                                    &mut containers,
-                                    (token_start, token_end),
-                                    false,
-                                );
-                                emitted_any = true;
-                            }
-                            i = token_end.max(i + 1);
-                        }
-                    }
-                }
-            }
-            ContainerKind::Object => match frame.phase {
-                0 => match bytes[i] {
-                    b'}' => {
-                        nested.pop();
-                        i += 1;
-                    }
-                    b']' => {
-                        scan_end = i;
-                        break;
-                    }
-                    _ => {
-                        if let Some((string_frame, open_len)) =
-                            array_string_opener_encoded(bytes, i, encoding)
-                        {
-                            let scanned = scan_array_string_encoded(
-                                text,
-                                i + open_len,
-                                string_frame,
-                                encoding,
-                                memo,
-                            );
-                            if !scanned.closed {
-                                if emit_fail_closed_string(
-                                    text,
-                                    scanned.string,
-                                    edits,
-                                    &mut containers,
-                                    false,
-                                ) {
-                                    emitted_any = true;
-                                }
-                                scan_end = scanned.string.content_end;
-                                break;
-                            }
-                            let string = scanned.string;
-                            let after = skip_serialized_array_ws(bytes, string.closer_end);
-                            if bytes.get(after) == Some(&b':') {
-                                frame.phase = 1;
-                            } else {
-                                if emit_fail_closed_string(
-                                    text,
-                                    string,
-                                    edits,
-                                    &mut containers,
-                                    false,
-                                ) {
-                                    emitted_any = true;
-                                }
-                                frame.phase = 3;
-                            }
-                            store_state(&mut root, &mut nested, frame);
-                            i = string.closer_end;
-                        } else {
-                            let token_start = i;
-                            let token_end = scan_bare_token(bytes, token_start).min(len);
-                            let after = skip_serialized_array_ws(bytes, token_end);
-                            if bytes.get(after) == Some(&b':') {
-                                frame.phase = 1;
-                            } else {
-                                if token_start < token_end
-                                    && !is_bare_preserved_token(bytes, token_start, token_end)
-                                {
-                                    push_array_edit(
-                                        edits,
-                                        &mut containers,
-                                        (token_start, token_end),
-                                        false,
-                                    );
-                                    emitted_any = true;
-                                }
-                                frame.phase = 3;
-                            }
-                            store_state(&mut root, &mut nested, frame);
-                            i = token_end.max(i + 1);
-                        }
-                    }
-                },
-                1 => match bytes[i] {
-                    b':' => {
-                        frame.phase = 2;
-                        store_state(&mut root, &mut nested, frame);
-                        i += 1;
-                    }
-                    b'}' => {
-                        nested.pop();
-                        i += 1;
-                    }
-                    b']' => {
-                        scan_end = i;
-                        break;
-                    }
-                    _ => {
-                        if let Some((string_frame, open_len)) =
-                            array_string_opener_encoded(bytes, i, encoding)
-                        {
-                            let scanned = scan_array_string_encoded(
-                                text,
-                                i + open_len,
-                                string_frame,
-                                encoding,
-                                memo,
-                            );
-                            if !scanned.closed {
-                                if emit_fail_closed_string(
-                                    text,
-                                    scanned.string,
-                                    edits,
-                                    &mut containers,
-                                    true,
-                                ) {
-                                    emitted_any = true;
-                                }
-                                scan_end = scanned.string.content_end;
-                                break;
-                            }
-                            if emit_fail_closed_string(
-                                text,
-                                scanned.string,
-                                edits,
-                                &mut containers,
-                                true,
-                            ) {
-                                emitted_any = true;
-                            }
-                            frame.phase = 3;
-                            store_state(&mut root, &mut nested, frame);
-                            i = scanned.string.closer_end;
-                        } else {
-                            let token_start = i;
-                            let token_end = scan_bare_token(bytes, token_start).min(len);
-                            if token_start < token_end
-                                && !is_bare_preserved_token(bytes, token_start, token_end)
-                            {
-                                push_array_edit(
-                                    edits,
-                                    &mut containers,
-                                    (token_start, token_end),
-                                    false,
-                                );
-                                emitted_any = true;
-                            }
-                            frame.phase = 3;
-                            store_state(&mut root, &mut nested, frame);
-                            i = token_end.max(i + 1);
-                        }
-                    }
-                },
-                2 => {
-                    if bytes[i] == b']' {
-                        scan_end = i;
-                        break;
-                    }
-                    if bytes[i] == b'}' {
-                        nested.pop();
-                        i += 1;
-                        continue;
-                    }
-                    if let Some((string_frame, open_len)) =
-                        array_string_opener_encoded(bytes, i, encoding)
-                    {
-                        let scanned = scan_array_string_encoded(
-                            text,
-                            i + open_len,
-                            string_frame,
-                            encoding,
-                            memo,
-                        );
-                        if !scanned.closed {
-                            if emit_fail_closed_string(
-                                text,
-                                scanned.string,
-                                edits,
-                                &mut containers,
-                                true,
-                            ) {
-                                emitted_any = true;
-                            }
-                            scan_end = scanned.string.content_end;
-                            break;
-                        }
-                        let string = scanned.string;
-                        match resolve_array_string_element(text, string, lane, false, anchors, memo)
-                        {
-                            ElementResolution::Masked(span) => {
-                                push_array_edit(edits, &mut containers, span, true);
-                                emitted_any = true;
-                            }
-                            ElementResolution::Preserved => {}
-                            ElementResolution::Prose => {
-                                has_prose_element = true;
-                                if let Some(spans) = prose_spans.as_deref_mut() {
-                                    spans.push(ProseSpan {
-                                        content_start: string.content_start,
-                                        content_end: string.content_end,
-                                        embedded_arity: encoding.embedded_record_arity(),
-                                        encoded: encoding.arity > 0
-                                            || encoding.stride > 1
-                                            || encoding.legacy.is_none(),
-                                    });
-                                }
-                            }
-                        }
-                        frame.phase = 3;
-                        store_state(&mut root, &mut nested, frame);
-                        i = string.closer_end;
-                        continue;
-                    }
-                    match bytes[i] {
-                        b'{' => {
-                            frame.phase = 3;
-                            store_state(&mut root, &mut nested, frame);
-                            nested.push(ContainerState::nested_object());
-                            walked_nested = true;
-                            i += 1;
-                            continue;
-                        }
-                        b'[' => {
-                            frame.phase = 3;
-                            store_state(&mut root, &mut nested, frame);
-                            nested.push(ContainerState::nested_array());
-                            walked_nested = true;
-                            i += 1;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    let token_start = i;
-                    let token_end = scan_bare_token(bytes, token_start).min(len);
-                    if token_start < token_end
-                        && !is_bare_preserved_token(bytes, token_start, token_end)
-                    {
-                        push_array_edit(edits, &mut containers, (token_start, token_end), false);
-                        emitted_any = true;
-                    }
-                    frame.phase = 3;
-                    store_state(&mut root, &mut nested, frame);
-                    i = token_end.max(i + 1);
-                }
-                _ => match bytes[i] {
-                    b',' => {
-                        frame.phase = 0;
-                        store_state(&mut root, &mut nested, frame);
-                        i += 1;
-                    }
-                    b'}' => {
-                        nested.pop();
-                        i += 1;
-                    }
-                    b']' => {
-                        scan_end = i;
-                        break;
-                    }
-                    _ => {
-                        if let Some((string_frame, open_len)) =
-                            array_string_opener_encoded(bytes, i, encoding)
-                        {
-                            let scanned = scan_array_string_encoded(
-                                text,
-                                i + open_len,
-                                string_frame,
-                                encoding,
-                                memo,
-                            );
-                            if !scanned.closed {
-                                if emit_fail_closed_string(
-                                    text,
-                                    scanned.string,
-                                    edits,
-                                    &mut containers,
-                                    true,
-                                ) {
-                                    emitted_any = true;
-                                }
-                                scan_end = scanned.string.content_end;
-                                break;
-                            }
-                            if emit_fail_closed_string(
-                                text,
-                                scanned.string,
-                                edits,
-                                &mut containers,
-                                true,
-                            ) {
-                                emitted_any = true;
-                            }
-                            i = scanned.string.closer_end;
-                        } else {
-                            let token_start = i;
-                            let token_end = scan_bare_token(bytes, token_start).min(len);
-                            if token_start < token_end
-                                && !is_bare_preserved_token(bytes, token_start, token_end)
-                            {
-                                push_array_edit(
-                                    edits,
-                                    &mut containers,
-                                    (token_start, token_end),
-                                    false,
-                                );
-                                emitted_any = true;
-                            }
-                            i = token_end.max(i + 1);
-                        }
-                    }
-                },
-            },
-        }
-    }
-
-    (
-        ArrayScanOutcome {
-            scan_end,
-            emitted_any,
-            has_prose_element,
-            had_collision: false,
-        },
-        walked_nested && closed_cleanly,
-    )
-}
-
 /// One lane's deep-array spans in strictly start-sorted order. A deep scan
 /// emits spans before and after its prose elements; spans following a prose
 /// element wait until that element's content ends so child arrays scanned
@@ -1631,6 +1818,7 @@ pub(super) fn scan_serialized_array_elements_encoded(
 pub(super) struct OrderedSpanStream {
     spans: Vec<(usize, usize)>,
     deferred: Vec<DeferredSpan>,
+    scratch: Vec<DeferredSpan>,
 }
 
 #[derive(Clone, Copy)]
@@ -1641,12 +1829,17 @@ struct DeferredSpan {
 
 impl OrderedSpanStream {
     /// Append one scan's ordered spans, deferring spans after each prose
-    /// element until that element has been traversed.
-    pub(super) fn emit_scan(&mut self, spans: Vec<(usize, usize)>, prose: &[ProseSpan]) {
+    /// element until that element has been traversed. The prose cursor is
+    /// consulted lazily and only when the scan emitted spans.
+    pub(super) fn emit_scan(
+        &mut self,
+        spans: Vec<(usize, usize)>,
+        mut next_prose: impl FnMut() -> Option<ProseSpan>,
+    ) {
         if spans.is_empty() {
             return;
         }
-        let Some(first) = prose.first() else {
+        let Some(first) = next_prose() else {
             self.spans.extend(spans);
             return;
         };
@@ -1656,16 +1849,18 @@ impl OrderedSpanStream {
         if split == spans.len() {
             return;
         }
-        let mut prose_end = prose.len();
-        let mut release_at = prose[prose_end - 1].content_end;
-        for &span in spans[split..].iter().rev() {
-            while prose_end > 0 && prose[prose_end - 1].content_end > span.0 {
-                prose_end -= 1;
+        let mut release_at = first_release;
+        let mut next = next_prose();
+        self.scratch.clear();
+        for &span in &spans[split..] {
+            while let Some(prose) = next.filter(|prose| prose.content_end <= span.0) {
+                release_at = prose.content_end;
+                next = next_prose();
             }
-            if prose_end > 0 {
-                release_at = prose[prose_end - 1].content_end;
-            }
-            self.deferred.push(DeferredSpan { release_at, span });
+            self.scratch.push(DeferredSpan { release_at, span });
+        }
+        while let Some(deferred) = self.scratch.pop() {
+            self.deferred.push(deferred);
         }
     }
 

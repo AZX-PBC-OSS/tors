@@ -186,8 +186,15 @@ wrapper-quoted header keeps its outer wrapper
 (`curl -H 'x-api-key: "KEY_ONE"' https://x` becomes
 `curl -H 'x-api-key: "***"' https://x` while
 `curl -H 'x-api-key: "KEY_ONE", "KEY_TWO"' https://x` becomes
-`curl -H 'x-api-key: ***' https://x`). Closer-led lists stay a preserved
-control (`x-api-key: k1, (k2), k3` becomes `x-api-key: ***), k3`).
+`curl -H 'x-api-key: ***' https://x`). Escaped repr-quoted elements mask
+the same way (`r'x-api-key: k1, \"k2\"'` becomes `r'x-api-key: ***'`),
+while a trailing escaped opener stays preserved in bare and
+raw-string-wrapped headers (`x-api-key: k1, \"` and
+`r'x-api-key: k1, \"'` become `x-api-key: ***, \"` and
+`r'x-api-key: ***, \"'`), and an unterminated escaped element keeps its
+closing wrapper (`r'x-api-key: k1, \"secret'` becomes `r'x-api-key: ***'`).
+Closer-led lists stay a preserved control (`x-api-key: k1, (k2), k3` becomes
+`x-api-key: ***), k3`).
 
 Under `auth_headers_strict`, a bare known-scheme credential ends at the RFC 9110
 single-credential boundary (a single token, a closed quoted string, or an
@@ -499,7 +506,8 @@ across the five lanes are covered: `cookie_headers` (`set-cookie`, `cookie`),
   t2"]}` becomes `{"authorization": ["Bearer ***", "***"]}`).
 
 Compact JSON, pretty JSON (LF or CRLF), Python `repr` (single or double
-quotes), JSON-in-JSON depth 1, `repr(json.dumps(...))`, and depth-2
+quotes), JSON-in-JSON depth 1, `repr(json.dumps(...))`, mixed
+`json.dumps(repr(json.dumps(...)))`, and depth-2
 `repr({"payload": json.dumps(..., indent=2)})` all round-trip. Non-string
 scalars (`null`, `true`, `false`, `None`, `True`, `False`, numbers) stay
 verbatim, strings inside nested objects/arrays mask per string, and malformed
@@ -1114,8 +1122,15 @@ resolved mode).
 
 Within a stage, overlapping candidates are grouped by their provisional match
 union and ranked by highest `priority`, longest original span, earliest start,
-lowest rule index, and longest capture. Overlapping candidates merge into a
-fail-closed union except when every member is either a `context` rule with
+lowest rule index, and longest capture. Before clustering, a nested
+log-builtin candidate that starts at its anchor frame's value boundary is
+dropped when an outranking surviving log-builtin candidate fully covers that
+anchor frame and either covers the nested candidate whole or ends at a `&`
+query separator before its fail-closed tail, matching the canonical pass chain
+erasing the nested anchor. Both candidates' own filters run first, so an exempt
+or rejected outer owner cannot hide the nested credential. Otherwise,
+overlapping candidates merge into a fail-closed union except when every member
+is either a `context` rule with
 `redactTarget: "value"` and a non-empty value capture sharing the same value
 start, or a capture-targeting `kv` rule (`preserveKey: true` or `mask_capture`,
 excluding `drop`) sharing the exact same non-empty value capture and closing

@@ -373,9 +373,10 @@ impl AnchorCase {
         } else if !recognized || !owner_active {
             Some(false)
         } else if self.tail == TailKind::QuerySibling && style == ValueStyle::Escaped {
-            // An escaped deferred closer followed by a non-logfmt `&` tail is
-            // ambiguous and fails closed; the query sibling itself survives.
-            Some(false)
+            // An escaped deferred closer may preserve a resolved inner anchor
+            // or mask it fail-closed; marker absence and the query sibling
+            // are the contract in either case.
+            None
         } else if !partial_owner
             || matches!(self.tail, TailKind::Eof | TailKind::QuerySibling)
             || !direct_tail

@@ -6401,6 +6401,12 @@ class TestApiKeyHeaders:
             (r'x-api-key: k1,\"k2\"', "x-api-key: ***"),
             (r'x-api-key: k1, \"k2\"', 'x-api-key: ***'),
             (r'x-api-key: k1, \"', r'x-api-key: ***, \"'),
+            ("r'x-api-key: k1, \\\"k2\\\"'", "r'x-api-key: ***'"),
+            ("r'x-api-key: k1, \\\"secret'", "r'x-api-key: ***'"),
+            ("r'x-api-key: k1, \\\"'", "r'x-api-key: ***, \\\"'"),
+            ("r\"x-api-key: k1, \\'k2\\'\"", 'r"x-api-key: ***"'),
+            ("r\"x-api-key: k1, \\'secret\"", 'r"x-api-key: ***"'),
+            ("r\"x-api-key: k1, \\'\"", "r\"x-api-key: ***, \\'\""),
             (r"x-api-key: k1, \'k2\'", 'x-api-key: ***'),
             ("x-api-key: k1, \\", "x-api-key: ***, \\"),
             (r"x-api-key: k1, \nk2", r"x-api-key: ***, \nk2"),
@@ -9536,6 +9542,7 @@ def test_serialized_header_arrays_mask_every_header_lane_and_serializer() -> Non
                 ("pretty_lf", pretty),
                 ("pretty_crlf", pretty.replace("\n", "\r\n")),
                 ("depth1", json.dumps(json.dumps(obj))),
+                ("mixed", json.dumps(repr(json.dumps(obj)))),
                 ("repr_dumps", repr(json.dumps(obj))),
                 ("depth2", repr({"payload": json.dumps(obj, indent=2)})),
                 ("repr", repr(obj)),
@@ -9559,6 +9566,8 @@ def test_serialized_header_arrays_mask_every_header_lane_and_serializer() -> Non
                     assert json.loads(out) == expected_obj
                 elif serializer == "depth1":
                     assert json.loads(json.loads(out)) == expected_obj
+                elif serializer == "mixed":
+                    assert json.loads(ast.literal_eval(json.loads(out))) == expected_obj
                 elif serializer == "repr_dumps":
                     assert json.loads(ast.literal_eval(out)) == expected_obj
                 elif serializer == "depth2":
@@ -9569,6 +9578,88 @@ def test_serialized_header_arrays_mask_every_header_lane_and_serializer() -> Non
                     assert ast.literal_eval(out) == expected_obj
                 assert redactor.scrub(text) == out
                 assert redactor.find_spans(out) == []
+
+
+@pytest.mark.parametrize(
+    "lane",
+    ["auth_headers", "auth_headers_extended", "auth_headers_strict"],
+)
+@pytest.mark.parametrize("serializer", ["compact", "depth1", "repr_dumps", "mixed"])
+def test_serialized_auth_arrays_mask_credentials_after_escaped_tabs(
+    lane: str, serializer: str
+) -> None:
+    credential = "Bearer\tSECRETMARK42"
+    masked = "Bearer\t***"
+    obj = {"authorization": [credential], "user": "ada"}
+    expected_obj = {"authorization": [masked], "user": "ada"}
+    if serializer == "compact":
+        text = json.dumps(obj)
+        expected = json.dumps(expected_obj)
+    elif serializer == "depth1":
+        text = json.dumps(json.dumps(obj))
+        expected = json.dumps(json.dumps(expected_obj))
+    elif serializer == "repr_dumps":
+        text = repr(json.dumps(obj))
+        expected = repr(json.dumps(expected_obj))
+    else:
+        text = json.dumps(repr(json.dumps(obj)))
+        expected = json.dumps(repr(json.dumps(expected_obj)))
+    redactor = CompiledRedactor([Rule.builtin(lane, f"log:{lane}")])
+
+    out = scrub_log_text(text, [lane])
+
+    assert out == expected
+    assert "SECRETMARK42" not in out
+    assert reference_scrub_log_text(text, [lane]) == expected
+    assert reference.reference_scrub_log_text_once(out, [lane]) == out
+    assert redactor.scrub(text) == expected
+    assert redactor.find_spans(out) == []
+    assert scrub_log_text(out, [lane]) == out
+    if serializer == "compact":
+        assert json.loads(out) == expected_obj
+    elif serializer == "depth1":
+        assert json.loads(json.loads(out)) == expected_obj
+    elif serializer == "repr_dumps":
+        assert json.loads(ast.literal_eval(out)) == expected_obj
+    else:
+        assert json.loads(ast.literal_eval(json.loads(out))) == expected_obj
+
+
+@pytest.mark.parametrize("serializer", ["compact", "depth1", "mixed"])
+def test_serialized_extended_auth_array_masks_opaque_credential_before_escaped_tab(
+    serializer: str,
+) -> None:
+    credential = "OPAQUESECRETMARK42\t"
+    masked = "***\t"
+    obj = {"authorization": [credential], "user": "ada"}
+    expected_obj = {"authorization": [masked], "user": "ada"}
+    if serializer == "compact":
+        text = json.dumps(obj)
+        expected = json.dumps(expected_obj)
+    elif serializer == "depth1":
+        text = json.dumps(json.dumps(obj))
+        expected = json.dumps(json.dumps(expected_obj))
+    else:
+        text = json.dumps(repr(json.dumps(obj)))
+        expected = json.dumps(repr(json.dumps(expected_obj)))
+    redactor = CompiledRedactor(
+        [Rule.builtin("auth", "log:auth_headers_extended")]
+    )
+
+    out = scrub_log_text(text, AUTH_EXTENDED)
+
+    assert out == expected
+    assert "OPAQUESECRETMARK42" not in out
+    assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
+    assert redactor.scrub(text) == expected
+    assert redactor.find_spans(out) == []
+    assert scrub_log_text(out, AUTH_EXTENDED) == out
+    if serializer == "compact":
+        assert json.loads(out) == expected_obj
+    elif serializer == "depth1":
+        assert json.loads(json.loads(out)) == expected_obj
+    else:
+        assert json.loads(ast.literal_eval(json.loads(out))) == expected_obj
 
 
 @pytest.mark.parametrize(
@@ -9830,6 +9921,230 @@ def test_deep_serialized_prose_arrays_mask_non_reentry_lanes(
 
 
 @pytest.mark.parametrize(
+    ("lane", "header", "template"),
+    [
+        ("cookie_headers", "cookie", "session={secret}; Path=/"),
+        ("auth_headers", "authorization", "Bearer {secret}"),
+        ("auth_headers_extended", "authorization", "Bearer {secret}"),
+    ],
+)
+@pytest.mark.parametrize(
+    "secret",
+    ["SECRETMARK42", "SECRETMARK42'SECRETTAIL", 'SECRETMARK42"]SECRETTAIL'],
+    ids=["plain", "apostrophe-escape", "structural-suffix"],
+)
+def test_mixed_json_and_repr_serializers_reach_nested_header_arrays(
+    lane: str, header: str, template: str, secret: str
+) -> None:
+    credential = template.format(secret=secret)
+    masked = template.format(secret="***") if lane != "cookie_headers" else "***"
+    inner = {header: [credential]}
+    obj = {header: [f"msg: {json.dumps(inner)}", credential], "user": "ada"}
+    expected_inner = {header: [masked]}
+    expected_obj = {
+        header: [f"msg: {json.dumps(expected_inner)}", masked],
+        "user": "ada",
+    }
+
+    def serialize(value: object) -> str:
+        return json.dumps(repr(json.dumps(value)))
+
+    text = serialize(obj)
+    expected = serialize(expected_obj)
+    redactor = CompiledRedactor([Rule.builtin(lane, f"log:{lane}")])
+
+    out = scrub_log_text(text, [lane])
+
+    assert out == expected
+    assert reference_scrub_log_text(text, [lane]) == expected
+    assert reference.reference_scrub_log_text_once(out, [lane]) == out
+    assert redactor.scrub(text) == expected
+    assert scrub_log_text(out, [lane]) == out
+    assert "SECRETMARK42" not in out
+    assert "SECRETTAIL" not in out
+    assert json.loads(ast.literal_eval(json.loads(out))) == expected_obj
+
+
+def test_json_apostrophe_prose_does_not_change_array_escape_stride() -> None:
+    obj = {"x-api-key": ["SECRETMARK42\\"], "user": "ada"}
+    expected_obj = {"x-api-key": ["***"], "user": "ada"}
+    text = json.dumps(f"'{json.dumps(obj)} it's'")
+    expected = json.dumps(f"'{json.dumps(expected_obj)} it's'")
+    redactor = CompiledRedactor([Rule.builtin("keys", "log:api_key_headers")])
+
+    out = scrub_log_text(text, API_KEY)
+
+    assert out == expected
+    assert reference_scrub_log_text(text, API_KEY) == expected
+    assert redactor.scrub(text) == expected
+    assert scrub_log_text(out, API_KEY) == out
+    assert redactor.find_spans(out) == []
+    assert "SECRETMARK42" not in out
+    assert json.loads(out) == f"'{json.dumps(expected_obj)} it's'"
+
+
+@pytest.mark.parametrize("depth", [3, 4])
+@pytest.mark.parametrize("form", ["json", "repr", "repr_payload"])
+@pytest.mark.parametrize(
+    ("lane", "header", "template"),
+    [
+        ("cookie_headers", "cookie", "session={secret}; Path=/"),
+        ("auth_headers", "authorization", "Bearer {secret}"),
+        ("auth_headers_extended", "authorization", "Bearer {secret}"),
+    ],
+)
+def test_deep_serialized_prose_arrays_preserve_nested_containers(
+    lane: str, header: str, template: str, form: str, depth: int
+) -> None:
+    secret = 'SECRETMARK42\\"\']SECRETTAIL'
+    credential = template.format(secret=secret)
+    masked = template.format(secret="***") if lane != "cookie_headers" else "***"
+    inner = {header: [credential, credential]}
+    expected_inner = {header: [masked, masked]}
+    obj = {
+        header: [
+            f"msg: {json.dumps(inner)}",
+            [credential, {"token": credential}],
+            credential,
+        ],
+        "user": "ada",
+    }
+    expected_obj = {
+        header: [
+            f"msg: {json.dumps(expected_inner)}",
+            ["***", {"token": "***"}],
+            masked,
+        ],
+        "user": "ada",
+    }
+    text = json.dumps(obj)
+    expected = json.dumps(expected_obj)
+    for _ in range(depth):
+        text = json.dumps(text)
+        expected = json.dumps(expected)
+    if form == "repr":
+        text = repr(text)
+        expected = repr(expected)
+    elif form == "repr_payload":
+        text = repr({"payload": text})
+        expected = repr({"payload": expected})
+    redactor = CompiledRedactor([Rule.builtin(lane, f"log:{lane}")])
+
+    out = scrub_log_text(text, [lane])
+
+    assert out == expected
+    assert reference_scrub_log_text(text, [lane]) == expected
+    assert reference.reference_scrub_log_text_once(out, [lane]) == out
+    assert redactor.scrub(text) == expected
+    assert scrub_log_text(out, [lane]) == out
+    assert "SECRETMARK42" not in out
+    assert "SECRETTAIL" not in out
+    if form == "repr":
+        decoded = ast.literal_eval(out)
+    elif form == "repr_payload":
+        decoded = ast.literal_eval(out)["payload"]
+    else:
+        decoded = out
+    for _ in range(depth + 1):
+        decoded = json.loads(decoded)
+    assert decoded == expected_obj
+
+
+@pytest.mark.parametrize("depth", [3, 4])
+@pytest.mark.parametrize("form", ["json", "repr", "repr_payload"])
+@pytest.mark.parametrize(
+    ("lane", "header"),
+    [("api_key_headers", "x-api-key"), ("auth_headers_strict", "authorization")],
+)
+def test_deep_serialized_header_arrays_preserve_nested_containers(
+    lane: str, header: str, form: str, depth: int
+) -> None:
+    secret = 'SECRETMARK42\\"\']SECRETTAIL'
+    obj = {
+        header: [
+            secret,
+            [secret, {"token": secret, "preserved": "***"}],
+            {"nested": [{"deep": secret}], "number": 123},
+        ],
+        "user": "ada",
+    }
+    expected_obj = {
+        header: [
+            "***",
+            ["***", {"token": "***", "preserved": "***"}],
+            {"nested": [{"deep": "***"}], "number": 123},
+        ],
+        "user": "ada",
+    }
+    text = json.dumps(obj)
+    expected = json.dumps(expected_obj)
+    for _ in range(depth):
+        text = json.dumps(text)
+        expected = json.dumps(expected)
+    if form == "repr":
+        text = repr(text)
+        expected = repr(expected)
+    elif form == "repr_payload":
+        text = repr({"payload": text})
+        expected = repr({"payload": expected})
+    redactor = CompiledRedactor([Rule.builtin(lane, f"log:{lane}")])
+
+    out = scrub_log_text(text, [lane])
+
+    assert out == expected
+    assert reference_scrub_log_text(text, [lane]) == expected
+    assert reference.reference_scrub_log_text_once(out, [lane]) == out
+    assert redactor.scrub(text) == expected
+    assert redactor.find_spans(out) == []
+    assert scrub_log_text(out, [lane]) == out
+    assert "SECRETMARK42" not in out
+    assert "SECRETTAIL" not in out
+    if form == "repr":
+        decoded = ast.literal_eval(out)
+    elif form == "repr_payload":
+        decoded = ast.literal_eval(out)["payload"]
+    else:
+        decoded = out
+    for _ in range(depth + 1):
+        decoded = json.loads(decoded)
+    assert decoded == expected_obj
+
+
+@pytest.mark.parametrize(
+    ("lane", "header"),
+    [("api_key_headers", "x-api-key"), ("auth_headers_strict", "authorization")],
+)
+def test_nested_repr_header_arrays_preserve_original_string_delimiters(
+    lane: str, header: str
+) -> None:
+    secret = 'SECRETMARK42\\"\']SECRETTAIL'
+    obj = {
+        header: [secret, [{"token": secret}], "***"],
+        "user": "ada",
+    }
+    text = repr(obj)
+    original_repr = repr(secret)
+    quote = original_repr[0]
+    expected = text.replace(original_repr, f"{quote}***{quote}")
+    redactor = CompiledRedactor([Rule.builtin(lane, f"log:{lane}")])
+
+    out = scrub_log_text(text, [lane])
+
+    assert out == expected
+    assert reference_scrub_log_text(text, [lane]) == expected
+    assert reference.reference_scrub_log_text_once(out, [lane]) == out
+    assert redactor.scrub(text) == expected
+    assert redactor.find_spans(out) == []
+    assert scrub_log_text(out, [lane]) == out
+    assert "SECRETMARK42" not in out
+    assert "SECRETTAIL" not in out
+    assert ast.literal_eval(out) == {
+        header: ["***", [{"token": "***"}], "***"],
+        "user": "ada",
+    }
+
+
+@pytest.mark.parametrize(
     ("text", "rules", "expected"),
     [
         (
@@ -10009,6 +10324,10 @@ def test_serialized_header_array_behavior_table_rows(
             '{"x-api-key": ["***", "", "  "]}',
             '{"x-api-key": ["***", "", "  "]}',
         ),
+        (
+            '{"x-api-key": ["\\t", "\\n"]}',
+            '{"x-api-key": ["\\t", "\\n"]}',
+        ),
     ],
 )
 def test_serialized_header_array_no_edit_inputs_stay_borrowed(
@@ -10066,6 +10385,7 @@ def test_serialized_header_arrays_mask_escaped_credential_content() -> None:
             "repr": repr(value),
             "depth1": json.dumps(json.dumps(value)),
             "depth1_crlf": json.dumps(json.dumps(value, indent=2).replace("\n", "\r\n")),
+            "mixed": json.dumps(repr(json.dumps(value))),
             "repr_dumps": repr(json.dumps(value)),
             "depth2": repr({"payload": pretty}),
             "depth2_crlf": repr({"payload": pretty_crlf}),
@@ -10117,6 +10437,8 @@ def test_serialized_header_arrays_mask_escaped_credential_content() -> None:
                 decoded = ast.literal_eval(out)
             elif serializer in ("depth1", "depth1_crlf"):
                 decoded = json.loads(json.loads(out))
+            elif serializer == "mixed":
+                decoded = json.loads(ast.literal_eval(json.loads(out)))
             elif serializer == "repr_dumps":
                 decoded = json.loads(ast.literal_eval(out))
             else:

@@ -3668,6 +3668,16 @@ fn log_scrub_masks_quoted_and_mixed_strict_header_lists() {
         ),
         (
             r#"["api_key_headers"]"#,
+            r#"r'x-api-key: k1, \"secret'"#,
+            "r'x-api-key: ***'",
+        ),
+        (
+            r#"["api_key_headers"]"#,
+            r#"r'x-api-key: k1, \"'"#,
+            r#"r'x-api-key: ***, \"'"#,
+        ),
+        (
+            r#"["api_key_headers"]"#,
             r#"x-api-key: k1, \""#,
             r#"x-api-key: ***, \""#,
         ),
@@ -3909,6 +3919,25 @@ fn log_scrub_masks_serialized_header_arrays_across_lanes_and_serializers() {
                 "{lane} {header} is a fixed point"
             );
         }
+    }
+
+    for lane in [
+        "auth_headers",
+        "auth_headers_extended",
+        "auth_headers_strict",
+    ] {
+        let rules = Some(format!("[\"{lane}\"]"));
+        let text = r#"{"authorization": ["Bearer\tSECRETMARK42"], "user": "ada"}"#;
+        let expected = r#"{"authorization": ["Bearer\t***"], "user": "ada"}"#;
+        let out = core::scrub_log_text(text, rules.as_deref()).expect("the rule selection");
+        assert_eq!(out, expected, "{lane} escaped tab");
+        assert!(!out.contains("SECRETMARK42"), "{lane} escaped tab");
+        assert_eq!(json(&out), json(expected), "{lane} escaped tab");
+        assert_eq!(
+            core::scrub_log_text(&out, rules.as_deref()).expect("the rule selection"),
+            out,
+            "{lane} escaped tab is a fixed point"
+        );
     }
 
     let obj = json!({"x-api-key": ["SECRETALPHA", "SECRETBETA"], "user": "ada"});

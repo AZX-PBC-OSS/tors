@@ -123,10 +123,11 @@ fn ordinary_single_anchor_no_edit_paths_allocate_nothing() {
 
 #[test]
 fn preserved_quoted_list_and_array_no_edit_paths_allocate_nothing() {
-    let cases: [(&str, RuleSet); 7] = [
+    let cases: [(&str, RuleSet); 8] = [
         (r#"x-api-key: "***", "***""#, RuleSet::API_KEY_HEADERS),
         (r#"{"x-api-key": []}"#, RuleSet::API_KEY_HEADERS),
         (r#"{"x-api-key": ["***", ""]}"#, RuleSet::API_KEY_HEADERS),
+        (r#"{"x-api-key": ["\t", "\n"]}"#, RuleSet::API_KEY_HEADERS),
         (
             r#"{"cookie": ["analytics", "functional"]}"#,
             RuleSet::COOKIE_HEADERS,
@@ -141,6 +142,78 @@ fn preserved_quoted_list_and_array_no_edit_paths_allocate_nothing() {
         ),
         (
             r#"{"authorization": ["Bearer ***"]}"#,
+            RuleSet::AUTH_HEADERS_STRICT,
+        ),
+    ];
+    for (text, rules) in cases {
+        let _ = measure_allocations(|| scrub_log_text(text, rules));
+        let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
+        assert_eq!(out.as_ref(), text, "no-edit path changed {text:?}");
+        assert!(matches!(out, Cow::Borrowed(_)), "{text:?} was copied");
+        assert_eq!(stats.calls, 0, "{text:?} allocated on a no-edit path");
+        assert_eq!(stats.bytes, 0, "{text:?} allocated bytes on a no-edit path");
+    }
+}
+
+#[test]
+fn reentry_array_no_edit_paths_allocate_nothing() {
+    let cases: [(&str, RuleSet); 9] = [
+        (
+            r#""{\"cookie\": [\"analytics\", \"functional\"]}""#,
+            RuleSet::COOKIE_HEADERS,
+        ),
+        (
+            r#""{\\"cookie\\": [\\"analytics\\", \\"functional\\"]}""#,
+            RuleSet::COOKIE_HEADERS,
+        ),
+        (
+            r#"{"authorization": ["analytics", "functional"]}"#,
+            RuleSet::AUTH_HEADERS,
+        ),
+        (
+            r#""{\"authorization\": [\"analytics\", \"functional\"]}""#,
+            RuleSet::AUTH_HEADERS,
+        ),
+        (
+            r#""{\"authorization\": [\"analytics\", \"functional\"]}""#,
+            RuleSet::AUTH_HEADERS_EXTENDED,
+        ),
+        (
+            r#""{\\"authorization\\": [\\"analytics\\", \\"functional\\"]}""#,
+            RuleSet::AUTH_HEADERS_EXTENDED,
+        ),
+        (
+            r#""\"{\\\"cookie\\\": [\\\"analytics\\\", \\\"functional\\\"]}\""#,
+            RuleSet::COOKIE_HEADERS,
+        ),
+        (
+            r#""\"{\\\"authorization\\\": [\\\"analytics\\\", \\\"functional\\\"]}\""#,
+            RuleSet::AUTH_HEADERS,
+        ),
+        (
+            r#""\"{\\\"authorization\\\": [\\\"analytics\\\", \\\"functional\\\"]}\""#,
+            RuleSet::AUTH_HEADERS_EXTENDED,
+        ),
+    ];
+    for (text, rules) in cases {
+        let _ = measure_allocations(|| scrub_log_text(text, rules));
+        let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
+        assert_eq!(out.as_ref(), text, "no-edit path changed {text:?}");
+        assert!(matches!(out, Cow::Borrowed(_)), "{text:?} was copied");
+        assert_eq!(stats.calls, 0, "{text:?} allocated on a no-edit path");
+        assert_eq!(stats.bytes, 0, "{text:?} allocated bytes on a no-edit path");
+    }
+}
+
+#[test]
+fn deep_array_no_edit_paths_allocate_nothing() {
+    let cases: [(&str, RuleSet); 2] = [
+        (
+            r#""\"{\\\"x-api-key\\\": [\\\"***\\\"]}\""#,
+            RuleSet::API_KEY_HEADERS,
+        ),
+        (
+            r#""\"{\\\"authorization\\\": [\\\"Bearer ***\\\"]}\""#,
             RuleSet::AUTH_HEADERS_STRICT,
         ),
     ];

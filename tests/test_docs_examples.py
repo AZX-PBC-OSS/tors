@@ -1279,6 +1279,8 @@ class TestApiReferenceExamples:
                 "curl -H 'x-api-key: ***' https://x",
             ),
             (r"r'x-api-key: k1, \"k2\"'", keys, "r'x-api-key: ***'"),
+            (r"r'x-api-key: k1, \"secret'", keys, "r'x-api-key: ***'"),
+            (r"r'x-api-key: k1, \"'", keys, r"r'x-api-key: ***, \"'"),
             (r"x-api-key: k1, \"", keys, r"x-api-key: ***, \""),
             ("x-api-key: k1, (k2), k3", keys, "x-api-key: ***), k3"),
             ('Authorization: "KEY_ONE", "KEY_TWO"', strict, "Authorization: ***"),

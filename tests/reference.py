@@ -1626,6 +1626,23 @@ def _wrapper_quote_frame(
     return None
 
 
+def _raw_string_wrapper_quote_frame(
+    text: str, name_start: int, key_had_closing_quote: bool
+) -> _QuoteFrame | None:
+    """The quote wrapping a whole header after a Python raw-string prefix."""
+    if key_had_closing_quote or name_start < 2:
+        return None
+    quote = text[name_start - 1]
+    prefix = name_start - 2
+    if (
+        quote in "\"'"
+        and text[prefix] in "rR"
+        and (prefix == 0 or text[prefix - 1] not in _ASCII_WORD_CHARS)
+    ):
+        return (False, quote)
+    return None
+
+
 def _is_reserved_suffix(
     lowered: str, names: tuple[str, ...], *, word_boundary: bool
 ) -> bool:
@@ -5603,6 +5620,10 @@ def _is_comma_list_outer_quote_closer(
     skipped = _skip_hspace(text, after)
     if skipped >= n or text[skipped] in "\r\n":
         return True
+    if wrapper is not None and _matches_clean_wrapper_closer_at(
+        text, after, wrapper, query_field, anchors, memo
+    ):
+        return True
     if after >= n:
         return False
 
@@ -6972,9 +6993,8 @@ def _header_lane_spans(
     scalar_spans: list[tuple[int, int]] = []
     slot_spans: list[list[tuple[int, int]]] = [[] for _ in range(6)]
     deep_stream = _OrderedSpanStream()
-    prose_spans: list[_ProseSpan] = []
-    root_prose: list[int] | None = None
-    nested_prose: list[list[int]] = []
+    root_prose: _AuthArrayProseContext | None = None
+    nested_prose: list[_AuthArrayProseContext] = []
     watermark = _ArrayScanWatermark()
     clamp_memo = _AnchorScanMemo()
     reentry = array_lane in _ARRAY_REENTRY_LANES
@@ -6992,9 +7012,13 @@ def _header_lane_spans(
         if delimiter < cursor:
             continue
         deep_stream.flush_before(delimiter)
-        active_prose, root_prose = _active_prose_span(
-            delimiter, prose_spans, root_prose, nested_prose
+        lookup, root_prose = _active_prose_at(
+            delimiter, root_prose, nested_prose
         )
+        if lookup.jump is not None:
+            cursor = lookup.jump
+            continue
+        active_prose = lookup.span
         if (
             text[delimiter] == ":"
             and array_lane is not None
@@ -7013,7 +7037,6 @@ def _header_lane_spans(
                         "escaped_quoted",
                         "double_escaped_quoted",
                     )
-                    prose_start = len(prose_spans)
                     outcome, closed_nested_walk = _scan_serialized_array_elements(
                         text,
                         bracket_pos,
@@ -7023,14 +7046,20 @@ def _header_lane_spans(
                         memo,
                         target,
                         None,
-                        prose_spans if collect_prose else None,
                     )
-                    if collect_prose and len(prose_spans) > prose_start:
-                        context = [outcome.scan_end, prose_start, len(prose_spans)]
-                        if root_prose is None:
-                            root_prose = context
-                        else:
-                            nested_prose.append(context)
+                    if collect_prose and outcome.has_prose_element:
+                        cursor = _ArrayProseCursor.from_legacy(
+                            text,
+                            bracket_pos,
+                            key_frame,
+                            array_lane,
+                            anchors,
+                        )
+                        root_prose = _push_prose_context(
+                            root_prose,
+                            nested_prose,
+                            _AuthArrayProseContext(outcome.scan_end, cursor),
+                        )
                     watermark.slots[slot] = _ArrayWatermarkSlot(
                         outcome.scan_end, closed_nested_walk
                     )
@@ -7064,13 +7093,13 @@ def _header_lane_spans(
                     cursor = max(outcome.scan_end, bracket_pos + 1)
                 continue
             expected = (
-                active_prose.embedded_arity
+                (active_prose.embedded_arity, active_prose.embedded_stride)
                 if active_prose is not None and active_prose.embedded_arity >= 3
-                else _encoded_deep_array_arity(text, delimiter, memo)
+                else _encoded_deep_array_shape(text, delimiter, memo)
             )
             deep_key = (
                 _serialized_array_key_with_arity_before(
-                    names, text, delimiter, cursor, expected
+                    names, text, delimiter, cursor, expected[0], expected[1]
                 )
                 if expected is not None
                 else None
@@ -7079,7 +7108,6 @@ def _header_lane_spans(
                 array_name_start, encoding = deep_key
                 entry = watermark.deep_slot(encoding)
                 if bracket_pos >= entry.seen_until:
-                    prose_start = len(prose_spans)
                     if reentry:
                         scan_edits: list[tuple[int, int]] = []
                         outcome, closed_nested_walk = (
@@ -7092,20 +7120,34 @@ def _header_lane_spans(
                                 memo,
                                 scan_edits,
                                 None,
-                                prose_spans,
                             )
                         )
-                        deep_stream.emit_scan(scan_edits, prose_spans[prose_start:])
-                        if len(prose_spans) > prose_start:
-                            context = [
-                                outcome.scan_end,
-                                prose_start,
-                                len(prose_spans),
-                            ]
-                            if root_prose is None:
-                                root_prose = context
-                            else:
-                                nested_prose.append(context)
+                        if scan_edits and outcome.has_prose_element:
+                            order_cursor = _ArrayProseCursor(
+                                text,
+                                bracket_pos,
+                                encoding,
+                                array_lane,
+                                anchors,
+                            )
+                            deep_stream.emit_scan(scan_edits, order_cursor.next)
+                        else:
+                            deep_stream.emit_scan(scan_edits, lambda: None)
+                        if outcome.has_prose_element:
+                            cursor = _ArrayProseCursor(
+                                text,
+                                bracket_pos,
+                                encoding,
+                                array_lane,
+                                anchors,
+                            )
+                            root_prose = _push_prose_context(
+                                root_prose,
+                                nested_prose,
+                                _AuthArrayProseContext(
+                                    outcome.scan_end, cursor
+                                ),
+                            )
                     else:
                         outcome, closed_nested_walk = (
                             _scan_serialized_array_elements_encoded(
@@ -7118,10 +7160,13 @@ def _header_lane_spans(
                                 spans,
                             )
                         )
-                    watermark.set_deep_slot(
-                        encoding,
-                        _ArrayWatermarkSlot(outcome.scan_end, closed_nested_walk),
-                    )
+                    if outcome.emitted_any:
+                        watermark.set_deep_slot(
+                            encoding,
+                            _ArrayWatermarkSlot(
+                                outcome.scan_end, closed_nested_walk
+                            ),
+                        )
                 elif entry.closed_nested_walk:
                     outcome = _ArrayScanOutcome(bracket_pos + 1, False, False, False)
                 else:
@@ -7146,6 +7191,10 @@ def _header_lane_spans(
                     cursor = (
                         outcome.scan_end
                         if outcome.had_collision
+                        or (
+                            not outcome.emitted_any
+                            and not outcome.has_prose_element
+                        )
                         else bracket_pos + 1
                     )
                 else:
@@ -7169,6 +7218,14 @@ def _header_lane_spans(
         after = _skip_hspace(text, delimiter + 1)
         raw_value_start = after
         wrapper_frame = _wrapper_quote_frame(text, name_start, key_had_closing_quote)
+        raw_wrapper_frame = (
+            _raw_string_wrapper_quote_frame(text, name_start, key_had_closing_quote)
+            if wrapper_frame is None
+            else None
+        )
+        enclosing_frame = (
+            wrapper_frame if wrapper_frame is not None else raw_wrapper_frame
+        )
         value_frame_at = _quote_frame_at(text, after)
         empty_wrapper_closer = value_frame_at is not None and wrapper_frame == value_frame_at[0]
         if empty_wrapper_closer:
@@ -7191,7 +7248,7 @@ def _header_lane_spans(
             (escaped, quote), length = value_frame_at
             frame = ("escaped_quoted" if escaped else "quoted", quote)
             value_start = after + length
-            enclosing_wrapper = wrapper_frame
+            enclosing_wrapper = enclosing_frame
         else:
             if wrapper_frame is not None:
                 escaped, quote = wrapper_frame
@@ -7199,7 +7256,7 @@ def _header_lane_spans(
             else:
                 frame = ("bare", text[delimiter])
             value_start = after
-            enclosing_wrapper = wrapper_frame
+            enclosing_wrapper = enclosing_frame
         frame_start_frame = _quote_frame_before(text, name_start, cursor)
         frame_start = (
             name_start - frame_start_frame[1]
@@ -7338,12 +7395,11 @@ def _auth_headers_rule_spans(
     # Scalar reentry only visits prose array strings; resolved elements are
     # already owned by the array scanner, and prose bounds keep scalar spans
     # from consuming the serialized string's closing quote.
-    prose_spans: list[_ProseSpan] = []
-    # Each nested array gets its own prose-span range. A root context plus a
+    # Each nested array gets its own lazy prose cursor. A root context plus a
     # lazy nested stack keeps flat arrays allocation-free while ensuring an
     # inner string's closer bounds scalar parsing before its outer string.
-    root_prose: list[int] | None = None
-    nested_prose: list[list[int]] = []
+    root_prose: _AuthArrayProseContext | None = None
+    nested_prose: list[_AuthArrayProseContext] = []
     deep_stream = _OrderedSpanStream()
     prose_memo = _AnchorScanMemo()
     watermark = _ArrayScanWatermark()
@@ -7351,43 +7407,25 @@ def _auth_headers_rule_spans(
     n = len(text)
     while pos < n:
         deep_stream.flush_before(pos)
-        prose_bounds: _ProseSpan | None = None
-        while nested_prose and pos >= nested_prose[-1][0]:
-            nested_prose.pop()
-        if not nested_prose and root_prose is not None and pos >= root_prose[0]:
-            root_prose = None
-        context = nested_prose[-1] if nested_prose else root_prose
-        if context is not None:
-            array_end, next_span, spans_end = context
-            while (
-                next_span < spans_end
-                and prose_spans[next_span].content_end <= pos
-            ):
-                next_span += 1
-            context[1] = next_span
-            if next_span == spans_end:
-                pos = array_end
-                continue
-            span = prose_spans[next_span]
-            if pos < span.content_start:
-                pos = span.content_start
-                continue
-            prose_bounds = span
+        lookup, root_prose = _active_prose_at(pos, root_prose, nested_prose)
+        if lookup.jump is not None:
+            pos = lookup.jump
+            continue
+        prose_bounds = lookup.span
         array_at = _serialized_auth_array_at(text, pos)
         if array_at is None:
             deep = _serialized_auth_array_at_any_arity(text, pos)
             if deep is not None:
                 _colon, encoding, bracket_pos = deep
                 active = (
-                    prose_bounds.embedded_arity
+                    (prose_bounds.embedded_arity, prose_bounds.embedded_stride)
                     if prose_bounds is not None and prose_bounds.embedded_arity >= 3
-                    else _encoded_deep_array_arity(text, pos, memo)
+                    else _encoded_deep_array_shape(text, pos, memo)
                 )
-                if active == encoding.arity:
+                if active is not None and active[0] == encoding.arity:
+                    encoding = encoding._replace(stride=active[1])
                     entry = watermark.deep_slot(encoding)
-                    scanned_prose: tuple[int, int] | None = None
                     if bracket_pos >= entry.seen_until:
-                        prose_start = len(prose_spans)
                         scan_edits: list[tuple[int, int]] = []
                         outcome, closed_nested_walk = _scan_serialized_array_elements_encoded(
                             text,
@@ -7398,16 +7436,25 @@ def _auth_headers_rule_spans(
                             memo,
                             scan_edits,
                             None,
-                            prose_spans,
                         )
-                        deep_stream.emit_scan(scan_edits, prose_spans[prose_start:])
-                        scanned_prose = (prose_start, len(prose_spans))
-                        watermark.set_deep_slot(
-                            encoding,
-                            _ArrayWatermarkSlot(
-                                outcome.scan_end, closed_nested_walk
-                            ),
-                        )
+                        if scan_edits and outcome.has_prose_element:
+                            order_cursor = _ArrayProseCursor(
+                                text,
+                                bracket_pos,
+                                encoding,
+                                _ARRAY_LANE_AUTH_BASIC,
+                                anchors,
+                            )
+                            deep_stream.emit_scan(scan_edits, order_cursor.next)
+                        else:
+                            deep_stream.emit_scan(scan_edits, lambda: None)
+                        if outcome.emitted_any:
+                            watermark.set_deep_slot(
+                                encoding,
+                                _ArrayWatermarkSlot(
+                                    outcome.scan_end, closed_nested_walk
+                                ),
+                            )
                     elif entry.closed_nested_walk:
                         outcome = _ArrayScanOutcome(
                             bracket_pos + 1, False, False, False
@@ -7417,15 +7464,23 @@ def _auth_headers_rule_spans(
                         outcome = _ArrayScanOutcome(
                             entry.seen_until, True, False, True
                         )
-                    if scanned_prose is not None:
-                        context = [outcome.scan_end, *scanned_prose]
-                        if root_prose is None:
-                            root_prose = context
-                        else:
-                            nested_prose.append(context)
+                    if outcome.has_prose_element:
+                        cursor = _ArrayProseCursor(
+                            text,
+                            bracket_pos,
+                            encoding,
+                            _ARRAY_LANE_AUTH_BASIC,
+                            anchors,
+                        )
+                        root_prose = _push_prose_context(
+                            root_prose,
+                            nested_prose,
+                            _AuthArrayProseContext(outcome.scan_end, cursor),
+                        )
                     pos = (
                         outcome.scan_end
                         if outcome.had_collision
+                        or not outcome.has_prose_element
                         else bracket_pos + 1
                     )
                     continue
@@ -7433,9 +7488,7 @@ def _auth_headers_rule_spans(
             _colon, key_frame, bracket_pos = array_at
             slot = _array_key_slot(key_frame)
             entry = watermark.slots[slot]
-            scanned_prose: tuple[int, int] | None = None
             if bracket_pos >= entry.seen_until:
-                prose_start = len(prose_spans)
                 outcome, closed_nested_walk = _scan_serialized_array_elements(
                     text,
                     bracket_pos,
@@ -7445,9 +7498,7 @@ def _auth_headers_rule_spans(
                     memo,
                     slot_spans[slot],
                     None,
-                    prose_spans,
                 )
-                scanned_prose = (prose_start, len(prose_spans))
                 watermark.slots[slot] = _ArrayWatermarkSlot(
                     outcome.scan_end, closed_nested_walk
                 )
@@ -7456,15 +7507,23 @@ def _auth_headers_rule_spans(
             else:
                 scalar_spans.append((bracket_pos, entry.seen_until))
                 outcome = _ArrayScanOutcome(entry.seen_until, True, False, True)
-            if scanned_prose is not None:
-                context = [outcome.scan_end, *scanned_prose]
-                if root_prose is None:
-                    root_prose = context
-                else:
-                    nested_prose.append(context)
+            if outcome.has_prose_element:
+                cursor = _ArrayProseCursor.from_legacy(
+                    text,
+                    bracket_pos,
+                    key_frame,
+                    _ARRAY_LANE_AUTH_BASIC,
+                    anchors,
+                )
+                root_prose = _push_prose_context(
+                    root_prose,
+                    nested_prose,
+                    _AuthArrayProseContext(outcome.scan_end, cursor),
+                )
             pos = (
                 outcome.scan_end
                 if outcome.had_collision
+                or not outcome.has_prose_element
                 else bracket_pos + 1
             )
             continue
@@ -8768,13 +8827,19 @@ def _strict_bare_content_end_with_mode(
         else enclosing_wrapper
     )
 
+    # A raw-string wrapper only bounds the value; it must not pull a later
+    # list separator or preserved escaped opener back into the mask.
+    raw_wrapper = (
+        _raw_string_wrapper_quote_frame(text, frame_start, False) is not None
+    )
+
     def clamp_tail(end: int) -> int:
         if wrapper is None:
             return end
         resolved = _clamp_wrapper_quote_end(
             text,
             start,
-            _wrapper_scan_limit(text, start),
+            end if raw_wrapper else _wrapper_scan_limit(text, start),
             wrapper,
             frame_start,
             query_field,
@@ -10057,6 +10122,12 @@ def _auth_value_frame_at(
     `auth_value_frame_at`."""
     after = _skip_hspace(text, delimiter + 1)
     wrapper = _wrapper_quote_frame(text, name_start, key_had_closing_quote)
+    raw_wrapper = (
+        _raw_string_wrapper_quote_frame(text, name_start, key_had_closing_quote)
+        if wrapper is None
+        else None
+    )
+    enclosing_wrapper = wrapper if wrapper is not None else raw_wrapper
     qf = _quote_frame_at(text, after)
     if qf is not None:
         (escaped, quote), length = qf
@@ -10079,7 +10150,7 @@ def _auth_value_frame_at(
                 after,
                 key_had_closing_quote,
                 False,
-                wrapper,
+                enclosing_wrapper,
             )
         return (
             ("quoted", quote),
@@ -10087,7 +10158,7 @@ def _auth_value_frame_at(
             after,
             key_had_closing_quote,
             False,
-            wrapper,
+            enclosing_wrapper,
         )
     if wrapper is not None:
         escaped, quote = wrapper
@@ -10105,7 +10176,7 @@ def _auth_value_frame_at(
         after,
         key_had_closing_quote,
         False,
-        None,
+        raw_wrapper,
     )
 
 
@@ -10909,10 +10980,13 @@ _ASCII_WORD_CHARS: frozenset[str] = frozenset(
 )
 
 
-def _cookie_enclosing_quote_before(text: str, at: int) -> str | None:
-    """The quote spelling enclosing `at` on its line, if any."""
+def _cookie_enclosing_quote_frame_before(
+    text: str, at: int
+) -> tuple[str, int] | None:
+    """The quote spelling and opener enclosing `at` on its line, if any."""
     line_start = max(text.rfind("\n", 0, at), text.rfind("\r", 0, at)) + 1
     quote: str | None = None
+    opener: int | None = None
     i = line_start
     while i < at:
         ch = text[i]
@@ -10926,10 +11000,60 @@ def _cookie_enclosing_quote_before(text: str, at: int) -> str | None:
         if quote is not None:
             if ch == quote:
                 quote = None
+                opener = None
         elif ch in "\"'":
             quote = ch
+            opener = i
         i += 1
-    return quote
+    if quote is None or opener is None:
+        return None
+    return quote, opener
+
+
+def _cookie_enclosing_quote_before(text: str, at: int) -> str | None:
+    """The quote spelling enclosing `at` on its line, if any."""
+    frame = _cookie_enclosing_quote_frame_before(text, at)
+    return frame[0] if frame is not None else None
+
+
+def _cookie_enclosing_plain_repr_before(
+    text: str, at: int, outer_quote: str
+) -> bool:
+    """Whether a plain JSON string encloses one complete Python-repr string."""
+    frame = _cookie_enclosing_quote_frame_before(text, at)
+    if frame is None:
+        return False
+    quote, opener = frame
+    if quote != outer_quote or opener + 1 >= len(text):
+        return False
+    repr_quote = text[opener + 1]
+    if quote != '"' or repr_quote != "'":
+        return False
+    outer_end = _wrapper_json_string_end_with_stride(text, opener, quote, 0, 1)
+    if outer_end is None or outer_end < opener + 4 or text[outer_end - 2] != repr_quote:
+        return False
+    final_quote = outer_end - 2
+    i = opener + 2
+    while i < final_quote:
+        if text[i] == repr_quote:
+            return False
+        if text[i] != "\\":
+            i += 1
+            continue
+        run_start = i
+        while i < final_quote and text[i] == "\\":
+            i += 1
+        slashes = i - run_start
+        if i < final_quote and text[i] == repr_quote:
+            if slashes % 2 == 1:
+                return False
+            if (slashes // 2) % 2 == 1:
+                i += 1
+                continue
+            return i == final_quote
+        if slashes % 2 == 1 and i < final_quote:
+            i += 1
+    return True
 
 
 def _cookie_encoded_closer_is_strong(
@@ -11387,6 +11511,7 @@ class _ProseSpan(NamedTuple):
     content_start: int
     content_end: int
     embedded_arity: int
+    embedded_stride: int
 
 
 class _ArrayScanWatermark:
@@ -11521,6 +11646,7 @@ def _serialized_array_key_with_arity_before(
     colon: int,
     floor: int,
     arity: int,
+    stride: int,
 ) -> tuple[int, _ArrayEncoding] | None:
     if colon > len(text) or floor > colon or arity < 3:
         return None
@@ -11559,13 +11685,12 @@ def _serialized_array_key_with_arity_before(
         return None
     if open_start > 0 and text[open_start - 1] in _ASCII_WORD_CHARS:
         return None
-    stride = arity + 1 if arity % 2 == 1 else arity + 2
     return name_start, _ArrayEncoding(quote, arity, stride, None)
 
 
-def _encoded_deep_array_arity(
+def _encoded_deep_array_shape(
     text: str, at: int, memo: _AnchorScanMemo
-) -> int | None:
+) -> tuple[int, int] | None:
     frame = _cookie_enclosing_encoded_frame(text, at, memo)
     if frame is None:
         return None
@@ -11573,7 +11698,7 @@ def _encoded_deep_array_arity(
     if arity <= 0:
         return None
     stride = arity + 1 if arity % 2 == 1 else arity + 2
-    return arity + stride
+    return arity + stride, stride * 2
 
 
 def _serialized_auth_array_at_any_arity(
@@ -11604,35 +11729,73 @@ def _serialized_auth_array_at_any_arity(
             colon,
             max(0, pos - (arity + 1)),
             arity,
+            arity + 1 if arity % 2 == 1 else arity + 2,
         )
         if key is not None and key[0] == pos:
             return colon, key[1], bracket_pos
     return None
 
 
-def _active_prose_span(
+class _AuthArrayProseContext:
+    __slots__ = ("array_end", "cursor", "current")
+
+    def __init__(self, array_end: int, cursor: _ArrayProseCursor) -> None:
+        self.array_end = array_end
+        self.cursor = cursor
+        self.current: _ProseSpan | None = None
+
+
+class _ProseLookup(NamedTuple):
+    span: _ProseSpan | None
+    jump: int | None
+
+
+def _active_array_prose_context(
     pos: int,
-    prose_spans: list[_ProseSpan],
-    root_prose: list[int] | None,
-    nested_prose: list[list[int]],
-) -> tuple[_ProseSpan | None, list[int] | None]:
-    while nested_prose and pos >= nested_prose[-1][0]:
+    root_prose: _AuthArrayProseContext | None,
+    nested_prose: list[_AuthArrayProseContext],
+) -> tuple[_AuthArrayProseContext | None, _AuthArrayProseContext | None]:
+    while nested_prose and pos >= nested_prose[-1].array_end:
         nested_prose.pop()
-    if not nested_prose and root_prose is not None and pos >= root_prose[0]:
+    if not nested_prose and root_prose is not None and pos >= root_prose.array_end:
         root_prose = None
     context = nested_prose[-1] if nested_prose else root_prose
+    return context, root_prose
+
+
+def _active_prose_at(
+    pos: int,
+    root_prose: _AuthArrayProseContext | None,
+    nested_prose: list[_AuthArrayProseContext],
+) -> tuple[_ProseLookup, _AuthArrayProseContext | None]:
+    context, root_prose = _active_array_prose_context(
+        pos, root_prose, nested_prose
+    )
     if context is None:
-        return None, root_prose
-    array_end, next_span, spans_end = context
-    while next_span < spans_end and prose_spans[next_span].content_end <= pos:
-        next_span += 1
-    context[1] = next_span
-    if next_span == spans_end:
-        return None, root_prose
-    span = prose_spans[next_span]
-    if span.content_start <= pos < span.content_end:
-        return span, root_prose
-    return None, root_prose
+        return _ProseLookup(None, None), root_prose
+    while True:
+        if context.current is None:
+            context.current = context.cursor.next()
+        span = context.current
+        if span is None:
+            return _ProseLookup(None, context.array_end), root_prose
+        if span.content_end <= pos:
+            context.current = None
+            continue
+        if pos < span.content_start:
+            return _ProseLookup(None, span.content_start), root_prose
+        return _ProseLookup(span, None), root_prose
+
+
+def _push_prose_context(
+    root_prose: _AuthArrayProseContext | None,
+    nested_prose: list[_AuthArrayProseContext],
+    context: _AuthArrayProseContext,
+) -> _AuthArrayProseContext | None:
+    if root_prose is None:
+        return context
+    nested_prose.append(context)
+    return root_prose
 
 
 def _skip_serialized_array_ws(text: str, i: int) -> int:
@@ -11740,7 +11903,7 @@ def _array_escape_stride(
         enclosing = _cookie_enclosing_quote_before(text, bracket_pos)
         return 2 if enclosing is not None and enclosing != quote else 1
     if kind == "escaped_quoted":
-        return 2
+        return 4 if _cookie_enclosing_plain_repr_before(text, bracket_pos, quote) else 2
     if kind == "double_escaped_quoted":
         return 4
     return 1
@@ -11789,7 +11952,8 @@ def _scan_array_string(
                     continue
                 continue
             i += 1
-    elif kind == "escaped_quoted":
+    elif kind in ("escaped_quoted", "double_escaped_quoted"):
+        arity = 1 if kind == "escaped_quoted" else 2
         while i < n:
             ch = text[i]
             if ch in "\r\n":
@@ -11803,48 +11967,18 @@ def _scan_array_string(
                     continue
                 if text[i] == quote:
                     quote_pos = i
-                    rem = slashes % 4
-                    if rem == 1:
-                        return _ArrayString(
-                            content_start, quote_pos - 1, quote_pos + 1
-                        ), True
-                    if rem == 3:
+                    inner_bytes = slashes - arity
+                    if slashes < arity or inner_bytes % escape_stride != 0:
+                        if slashes % 2 == 0:
+                            break
                         i = quote_pos + 1
                         continue
-                    if slashes % 2 == 0:
-                        break
-                    i = quote_pos + 1
-                    continue
-                continue
-            if ch == quote:
-                break
-            i += 1
-    elif kind == "double_escaped_quoted":
-        while i < n:
-            ch = text[i]
-            if ch in "\r\n":
-                break
-            if ch == "\\":
-                run_start = i
-                while i < n and text[i] == "\\":
-                    i += 1
-                slashes = i - run_start
-                if i >= n:
-                    continue
-                if text[i] == quote:
-                    quote_pos = i
-                    rem = slashes % 8
-                    if rem == 2:
-                        return _ArrayString(
-                            content_start, quote_pos - 2, quote_pos + 1
-                        ), True
-                    if rem == 6:
+                    if (inner_bytes // escape_stride) % 2 == 1:
                         i = quote_pos + 1
                         continue
-                    if slashes % 2 == 0:
-                        break
-                    i = quote_pos + 1
-                    continue
+                    return _ArrayString(
+                        content_start, quote_pos - arity, quote_pos + 1
+                    ), True
                 continue
             if ch == quote:
                 break
@@ -11966,10 +12100,7 @@ def _scan_array_string_encoded(
                     content_start, quote_pos - arity, quote_pos + 1
                 ), True
             if (
-                stride == arity + 2
-                and quote == '"'
-                and text[i] == "'"
-                and (slashes - 1) % stride == 0
+                stride != arity + 1 and quote == '"' and text[i] == "'"
             ):
                 i += 1
                 continue
@@ -12010,13 +12141,106 @@ def _checked_array_auth_span(
     return span
 
 
-def _bounded_legacy_scheme_end(bounded: str, trimmed: int) -> int | None:
+def _array_hspace_end(
+    text: str, pos: int, end: int, escape_stride: int
+) -> int | None:
+    if pos >= end:
+        return None
+    if text[pos] in " \t":
+        return pos + 1
+    if text[pos] != "\\":
+        return None
+    run_end = pos
+    while run_end < end and text[run_end] == "\\":
+        run_end += 1
+    if (
+        run_end - pos == escape_stride
+        and run_end < end
+        and text[run_end] == "t"
+    ):
+        return run_end + 1
+    return None
+
+
+def _skip_array_hspace_bounded(
+    text: str, start: int, end: int, escape_stride: int
+) -> int:
+    i = start
+    while (next_pos := _array_hspace_end(text, i, end, escape_stride)) is not None:
+        i = next_pos
+    return i
+
+
+def _array_whitespace_end(
+    text: str, pos: int, end: int, escape_stride: int
+) -> int | None:
+    if (next_pos := _array_hspace_end(text, pos, end, escape_stride)) is not None:
+        return next_pos
+    if pos >= end or text[pos] != "\\":
+        return None
+    run_end = pos
+    while run_end < end and text[run_end] == "\\":
+        run_end += 1
+    if (
+        run_end - pos == escape_stride
+        and run_end < end
+        and text[run_end] in "nrt"
+    ):
+        return run_end + 1
+    return None
+
+
+def _skip_array_whitespace_bounded(
+    text: str, start: int, end: int, escape_stride: int
+) -> int:
+    i = start
+    while (next_pos := _array_whitespace_end(text, i, end, escape_stride)) is not None:
+        i = next_pos
+    return i
+
+
+def _skip_array_hspace_back_bounded(
+    text: str, at: int, floor: int, escape_stride: int
+) -> int:
+    i = at
+    while i > floor:
+        if text[i - 1] in " \t":
+            i -= 1
+            continue
+        if text[i - 1] == "t":
+            run_start = i - 1
+            while run_start > floor and text[run_start - 1] == "\\":
+                run_start -= 1
+            if i - 1 - run_start == escape_stride:
+                i = run_start
+                continue
+        break
+    return i
+
+
+def _bounded_legacy_scheme_end(
+    bounded: str, trimmed: int, escape_stride: int
+) -> int | None:
     match = _LEGACY_AUTH_SCHEME_RE.match(bounded, trimmed)
     if match is None:
         return None
     end = match.end()
-    if end < len(bounded) and bounded[end] in " \t":
+    if _array_hspace_end(bounded, end, len(bounded), escape_stride) is not None:
         return end
+    return None
+
+
+def _bounded_known_scheme_end(
+    bounded: str, trimmed: int, escape_stride: int
+) -> int | None:
+    for scheme in _AUTH_HEADER_SCHEMES_LOWER:
+        scheme_end = trimmed + len(scheme)
+        if (
+            _starts_with_ascii_ci(bounded, trimmed, scheme)
+            and _array_hspace_end(bounded, scheme_end, len(bounded), escape_stride)
+            is not None
+        ):
+            return scheme_end
     return None
 
 
@@ -12027,13 +12251,19 @@ def _valid_bounded_cookie_pair(text: str, start: int, end: int) -> bool:
     return eq > start and eq < end and text[eq] == "="
 
 
-def _array_string_is_preserved(text: str, string: _ArrayString) -> bool:
+def _array_string_is_preserved(
+    text: str, string: _ArrayString, escape_stride: int
+) -> bool:
     content_start = string.content_start
     content_end = string.content_end
     content = text[content_start:content_end]
     if (
         not content
         or content.isspace()
+        or _skip_array_whitespace_bounded(
+            text, content_start, content_end, escape_stride
+        )
+        == content_end
         or content == "***"
         or _is_correlation_token(content)
         or _is_pem_private_key_header_at(text, content_start)
@@ -12048,14 +12278,17 @@ def _resolve_array_string_element(
     string: _ArrayString,
     lane: str,
     root: bool,
+    escape_stride: int,
     anchors: _PreservedAnchors,
     memo: _AnchorScanMemo,
 ) -> tuple[str, tuple[int, int] | None]:
     content_start = string.content_start
     content_end = string.content_end
-    if _array_string_is_preserved(text, string):
+    if _array_string_is_preserved(text, string, escape_stride):
         return ("preserved", None)
-    trimmed = _skip_hspace_bounded(text, content_start, content_end)
+    trimmed = _skip_array_hspace_bounded(
+        text, content_start, content_end, escape_stride
+    )
     if lane == _ARRAY_LANE_COOKIE:
         if _valid_bounded_cookie_pair(text, trimmed, content_end):
             return ("masked", (content_start, content_end))
@@ -12066,10 +12299,12 @@ def _resolve_array_string_element(
         if not root:
             return ("masked", (content_start, content_end))
         bounded = text[:content_end]
-        scheme_end = _bounded_legacy_scheme_end(bounded, trimmed)
+        scheme_end = _bounded_legacy_scheme_end(bounded, trimmed, escape_stride)
         if scheme_end is None:
             return ("prose", None)
-        cred_start = _skip_hspace_bounded(text, scheme_end, content_end)
+        cred_start = _skip_array_hspace_bounded(
+            text, scheme_end, content_end, escape_stride
+        )
         if cred_start >= content_end:
             return ("preserved", None)
         end = _anchor_prefix_end(
@@ -12083,9 +12318,11 @@ def _resolve_array_string_element(
         if not root:
             return ("masked", (content_start, content_end))
         bounded = text[:content_end]
-        scheme_end = _leading_known_scheme_end(bounded, trimmed)
+        scheme_end = _bounded_known_scheme_end(bounded, trimmed, escape_stride)
         if scheme_end is not None:
-            cred_start = _skip_hspace_bounded(text, scheme_end, content_end)
+            cred_start = _skip_array_hspace_bounded(
+                text, scheme_end, content_end, escape_stride
+            )
             if cred_start >= content_end:
                 return ("preserved", None)
             end = _anchor_prefix_end(
@@ -12095,9 +12332,9 @@ def _resolve_array_string_element(
                 return ("preserved", None)
             span = _checked_array_auth_span(text, (cred_start, end))
             return ("masked", span) if span is not None else ("preserved", None)
-        trimmed_end = content_end
-        while trimmed_end > trimmed and text[trimmed_end - 1] in " \t":
-            trimmed_end -= 1
+        trimmed_end = _skip_array_hspace_back_bounded(
+            text, content_end, trimmed, escape_stride
+        )
         if trimmed < trimmed_end:
             token = _opaque_auth_token(text[:trimmed_end], trimmed)
             if token is not None and token[1] == trimmed_end:
@@ -12108,9 +12345,11 @@ def _resolve_array_string_element(
     if not root:
         return ("masked", (content_start, content_end))
     bounded = text[:content_end]
-    scheme_end = _leading_known_scheme_end(bounded, trimmed)
+    scheme_end = _bounded_known_scheme_end(bounded, trimmed, escape_stride)
     if scheme_end is not None:
-        cred_start = _skip_hspace_bounded(text, scheme_end, content_end)
+        cred_start = _skip_array_hspace_bounded(
+            text, scheme_end, content_end, escape_stride
+        )
         if cred_start >= content_end:
             return ("preserved", None)
         span = _checked_array_auth_span(text, (cred_start, content_end))
@@ -12165,9 +12404,10 @@ def _array_emit_fail_closed_string(
     string: _ArrayString,
     edits: list[tuple[int, int]],
     containers: list[tuple[int, int]] | None,
+    escape_stride: int,
     quoted_string: bool = True,
 ) -> bool:
-    if _array_string_is_preserved(text, string):
+    if _array_string_is_preserved(text, string, escape_stride):
         return False
     if string.content_start < string.content_end:
         span = (string.content_start, string.content_end)
@@ -12200,7 +12440,6 @@ def _scan_serialized_array_elements(
     memo: _AnchorScanMemo,
     edits: list[tuple[int, int]],
     containers: list[tuple[int, int]] | None = None,
-    prose_spans: list[_ProseSpan] | None = None,
 ) -> tuple[_ArrayScanOutcome, bool]:
     encoding = _array_encoding_from_legacy(text, bracket_pos, key_frame)
     return _scan_serialized_array_elements_encoded(
@@ -12212,21 +12451,45 @@ def _scan_serialized_array_elements(
         memo,
         edits,
         containers,
-        prose_spans,
     )
 
 
-def _scan_serialized_array_elements_encoded(
+def _array_try_push(
+    edits: list[tuple[int, int]] | None,
+    containers: list[tuple[int, int]] | None,
+    span: tuple[int, int],
+    quoted_string: bool,
+) -> None:
+    if edits is not None:
+        _push_array_edit(edits, containers, span, quoted_string)
+
+
+def _array_try_fail_closed(
+    text: str,
+    string: _ArrayString,
+    edits: list[tuple[int, int]] | None,
+    containers: list[tuple[int, int]] | None,
+    escape_stride: int,
+    quoted_string: bool = True,
+) -> bool:
+    if edits is None:
+        return False
+    return _array_emit_fail_closed_string(
+        text, string, edits, containers, escape_stride, quoted_string
+    )
+
+
+def _walk_serialized_array(
     text: str,
     bracket_pos: int,
     encoding: _ArrayEncoding,
     lane: str,
     anchors: _PreservedAnchors,
     memo: _AnchorScanMemo,
-    edits: list[tuple[int, int]],
-    containers: list[tuple[int, int]] | None = None,
-    prose_spans: list[_ProseSpan] | None = None,
-) -> tuple[_ArrayScanOutcome, bool]:
+    edits: list[tuple[int, int]] | None,
+    containers: list[tuple[int, int]] | None,
+    stop_at_prose: bool,
+):
     n = len(text)
     root: dict[str, object] = {"kind": "array", "phase": 0, "last_comma": None}
     nested: list[dict[str, object]] = []
@@ -12267,8 +12530,8 @@ def _scan_serialized_array_elements_encoded(
                         memo,
                     )
                     if not closed:
-                        if _array_emit_fail_closed_string(
-                            text, string, edits, containers
+                        if _array_try_fail_closed(
+                            text, string, edits, containers, encoding.stride
                         ):
                             emitted_any = True
                         scan_end = string.content_end
@@ -12287,22 +12550,25 @@ def _scan_serialized_array_elements_encoded(
                         string,
                         lane,
                         not nested,
+                        encoding.stride,
                         anchors,
                         memo,
                     )
                     if resolution == "masked" and span is not None:
-                        _push_array_edit(edits, containers, span, True)
+                        _array_try_push(edits, containers, span, True)
                         emitted_any = True
                     elif resolution == "prose":
                         has_prose_element = True
-                        if prose_spans is not None:
-                            prose_spans.append(
-                                _ProseSpan(
-                                    string.content_start,
-                                    string.content_end,
-                                    encoding.arity + encoding.stride,
-                                )
+                        if stop_at_prose:
+                            frame["phase"] = 1
+                            i = string.closer_end
+                            yield _ProseSpan(
+                                string.content_start,
+                                string.content_end,
+                                encoding.arity + encoding.stride,
+                                encoding.stride * 2,
                             )
+                            continue
                     frame["phase"] = 1
                     i = string.closer_end
                     continue
@@ -12323,7 +12589,7 @@ def _scan_serialized_array_elements_encoded(
                 if token_start < token_end and not _is_bare_preserved_token(
                     text, token_start, token_end
                 ):
-                    _push_array_edit(
+                    _array_try_push(
                         edits,
                         containers,
                         (token_start, token_end),
@@ -12352,7 +12618,7 @@ def _scan_serialized_array_elements_encoded(
                     token_start = i
                     token_end = min(_array_scan_bare_token(text, token_start), n)
                     if not _is_bare_preserved_token(text, token_start, token_end):
-                        _push_array_edit(
+                        _array_try_push(
                             edits,
                             containers,
                             (token_start, token_end),
@@ -12381,8 +12647,8 @@ def _scan_serialized_array_elements_encoded(
                         memo,
                     )
                     if not closed:
-                        if _array_emit_fail_closed_string(
-                            text, string, edits, containers, False
+                        if _array_try_fail_closed(
+                            text, string, edits, containers, encoding.stride, False
                         ):
                             emitted_any = True
                         scan_end = string.content_end
@@ -12391,8 +12657,8 @@ def _scan_serialized_array_elements_encoded(
                     if after < n and text[after] == ":":
                         frame["phase"] = 1
                     else:
-                        if _array_emit_fail_closed_string(
-                            text, string, edits, containers, False
+                        if _array_try_fail_closed(
+                            text, string, edits, containers, encoding.stride, False
                         ):
                             emitted_any = True
                         frame["phase"] = 3
@@ -12407,7 +12673,7 @@ def _scan_serialized_array_elements_encoded(
                         if token_start < token_end and not _is_bare_preserved_token(
                             text, token_start, token_end
                         ):
-                            _push_array_edit(
+                            _array_try_push(
                                 edits,
                                 containers,
                                 (token_start, token_end),
@@ -12438,14 +12704,14 @@ def _scan_serialized_array_elements_encoded(
                             memo,
                         )
                         if not closed:
-                            if _array_emit_fail_closed_string(
-                                text, string, edits, containers
+                            if _array_try_fail_closed(
+                                text, string, edits, containers, encoding.stride
                             ):
                                 emitted_any = True
                             scan_end = string.content_end
                             break
-                        if _array_emit_fail_closed_string(
-                            text, string, edits, containers
+                        if _array_try_fail_closed(
+                            text, string, edits, containers, encoding.stride
                         ):
                             emitted_any = True
                         frame["phase"] = 3
@@ -12456,7 +12722,7 @@ def _scan_serialized_array_elements_encoded(
                         if token_start < token_end and not _is_bare_preserved_token(
                             text, token_start, token_end
                         ):
-                            _push_array_edit(
+                            _array_try_push(
                                 edits,
                                 containers,
                                 (token_start, token_end),
@@ -12484,28 +12750,30 @@ def _scan_serialized_array_elements_encoded(
                         memo,
                     )
                     if not closed:
-                        if _array_emit_fail_closed_string(
-                            text, string, edits, containers
+                        if _array_try_fail_closed(
+                            text, string, edits, containers, encoding.stride
                         ):
                             emitted_any = True
                         scan_end = string.content_end
                         break
                     resolution, span = _resolve_array_string_element(
-                        text, string, lane, False, anchors, memo
+                        text, string, lane, False, encoding.stride, anchors, memo
                     )
                     if resolution == "masked" and span is not None:
-                        _push_array_edit(edits, containers, span, True)
+                        _array_try_push(edits, containers, span, True)
                         emitted_any = True
                     elif resolution == "prose":
                         has_prose_element = True
-                        if prose_spans is not None:
-                            prose_spans.append(
-                                _ProseSpan(
-                                    string.content_start,
-                                    string.content_end,
-                                    encoding.arity + encoding.stride,
-                                )
+                        if stop_at_prose:
+                            frame["phase"] = 3
+                            i = string.closer_end
+                            yield _ProseSpan(
+                                string.content_start,
+                                string.content_end,
+                                encoding.arity + encoding.stride,
+                                encoding.stride * 2,
                             )
+                            continue
                     frame["phase"] = 3
                     i = string.closer_end
                     continue
@@ -12526,7 +12794,7 @@ def _scan_serialized_array_elements_encoded(
                 if token_start < token_end and not _is_bare_preserved_token(
                     text, token_start, token_end
                 ):
-                    _push_array_edit(
+                    _array_try_push(
                         edits,
                         containers,
                         (token_start, token_end),
@@ -12557,14 +12825,14 @@ def _scan_serialized_array_elements_encoded(
                             memo,
                         )
                         if not closed:
-                            if _array_emit_fail_closed_string(
-                                text, string, edits, containers
+                            if _array_try_fail_closed(
+                                text, string, edits, containers, encoding.stride
                             ):
                                 emitted_any = True
                             scan_end = string.content_end
                             break
-                        if _array_emit_fail_closed_string(
-                            text, string, edits, containers
+                        if _array_try_fail_closed(
+                            text, string, edits, containers, encoding.stride
                         ):
                             emitted_any = True
                         i = string.closer_end
@@ -12574,7 +12842,7 @@ def _scan_serialized_array_elements_encoded(
                         if token_start < token_end and not _is_bare_preserved_token(
                             text, token_start, token_end
                         ):
-                            _push_array_edit(
+                            _array_try_push(
                                 edits,
                                 containers,
                                 (token_start, token_end),
@@ -12594,41 +12862,123 @@ def _scan_serialized_array_elements_encoded(
     )
 
 
+def _scan_serialized_array_elements_encoded(
+    text: str,
+    bracket_pos: int,
+    encoding: _ArrayEncoding,
+    lane: str,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
+    edits: list[tuple[int, int]],
+    containers: list[tuple[int, int]] | None = None,
+) -> tuple[_ArrayScanOutcome, bool]:
+    walk = _walk_serialized_array(
+        text,
+        bracket_pos,
+        encoding,
+        lane,
+        anchors,
+        memo,
+        edits,
+        containers,
+        False,
+    )
+    try:
+        while True:
+            next(walk)
+    except StopIteration as done:
+        return done.value
+
+
+class _ArrayProseCursor:
+    """Lazy cursor over one scanned array's prose elements."""
+
+    __slots__ = ("_walk",)
+
+    def __init__(
+        self,
+        text: str,
+        bracket_pos: int,
+        encoding: _ArrayEncoding,
+        lane: str,
+        anchors: _PreservedAnchors,
+    ) -> None:
+        self._walk = _walk_serialized_array(
+            text,
+            bracket_pos,
+            encoding,
+            lane,
+            anchors,
+            _AnchorScanMemo(),
+            None,
+            None,
+            True,
+        )
+
+    @classmethod
+    def from_legacy(
+        cls,
+        text: str,
+        bracket_pos: int,
+        key_frame: tuple[str, str],
+        lane: str,
+        anchors: _PreservedAnchors,
+    ) -> _ArrayProseCursor:
+        return cls(
+            text,
+            bracket_pos,
+            _array_encoding_from_legacy(text, bracket_pos, key_frame),
+            lane,
+            anchors,
+        )
+
+    def next(self) -> _ProseSpan | None:
+        try:
+            return next(self._walk)
+        except StopIteration:
+            return None
+
+
 class _OrderedSpanStream:
     """One lane's deep-array spans in start order. Spans after a prose element
     wait until that element's content ends so child arrays scanned inside the
     prose are flattened between the parent's surrounding spans."""
 
-    __slots__ = ("_spans", "_deferred")
+    __slots__ = ("_spans", "_deferred", "_scratch")
 
     def __init__(self) -> None:
         self._spans: list[tuple[int, int]] = []
         self._deferred: list[tuple[int, tuple[int, int]]] = []
+        self._scratch: list[tuple[int, tuple[int, int]]] = []
 
     def emit_scan(
-        self, spans: list[tuple[int, int]], prose: list[_ProseSpan]
+        self,
+        spans: list[tuple[int, int]],
+        next_prose: Callable[[], _ProseSpan | None],
     ) -> None:
         if not spans:
             return
-        if not prose:
+        first = next_prose()
+        if first is None:
             self._spans.extend(spans)
             return
-        first_release = prose[0].content_end
+        first_release = first.content_end
         split = 0
         while split < len(spans) and spans[split][0] < first_release:
             split += 1
         self._spans.extend(spans[:split])
         if split == len(spans):
             return
-        prose_end = len(prose)
-        release_at = prose[prose_end - 1].content_end
-        for index in range(len(spans) - 1, split - 1, -1):
-            span = spans[index]
-            while prose_end > 0 and prose[prose_end - 1].content_end > span[0]:
-                prose_end -= 1
-            if prose_end > 0:
-                release_at = prose[prose_end - 1].content_end
-            self._deferred.append((release_at, span))
+        release_at = first_release
+        following = next_prose()
+        self._scratch.clear()
+        for span in spans[split:]:
+            while following is not None and following.content_end <= span[0]:
+                release_at = following.content_end
+                following = next_prose()
+            self._scratch.append((release_at, span))
+        while self._scratch:
+            self._deferred.append(self._scratch.pop())
 
     def flush_before(self, pos: int) -> None:
         while self._deferred and self._deferred[-1][0] <= pos:
@@ -12684,9 +13034,8 @@ def _cookie_headers_edits_into(
     slot_containers: list[list[tuple[int, int]]] = [[] for _ in range(6)]
     deep_stream = _OrderedSpanStream()
     deep_container_stream = _OrderedSpanStream()
-    prose_spans: list[_ProseSpan] = []
-    root_prose: list[int] | None = None
-    nested_prose: list[list[int]] = []
+    root_prose: _AuthArrayProseContext | None = None
+    nested_prose: list[_AuthArrayProseContext] = []
     watermark = _ArrayScanWatermark()
     collect_containers = containers is not None
     memo = _AnchorScanMemo()
@@ -12702,9 +13051,11 @@ def _cookie_headers_edits_into(
         deep_stream.flush_before(colon)
         if collect_containers:
             deep_container_stream.flush_before(colon)
-        active_prose, root_prose = _active_prose_span(
-            colon, prose_spans, root_prose, nested_prose
-        )
+        lookup, root_prose = _active_prose_at(colon, root_prose, nested_prose)
+        if lookup.jump is not None:
+            cursor = lookup.jump
+            continue
+        active_prose = lookup.span
 
         after_colon = _skip_hspace(text, colon + 1)
         if after_colon < n and text[after_colon] == "[":
@@ -12721,7 +13072,6 @@ def _cookie_headers_edits_into(
                         "escaped_quoted",
                         "double_escaped_quoted",
                     )
-                    prose_start = len(prose_spans)
                     outcome, closed_nested_walk = _scan_serialized_array_elements(
                         text,
                         bracket_pos,
@@ -12731,14 +13081,20 @@ def _cookie_headers_edits_into(
                         memo,
                         slot_edits[slot],
                         slot_containers[slot] if collect_containers else None,
-                        prose_spans if collect_prose else None,
                     )
-                    if collect_prose and len(prose_spans) > prose_start:
-                        context = [outcome.scan_end, prose_start, len(prose_spans)]
-                        if root_prose is None:
-                            root_prose = context
-                        else:
-                            nested_prose.append(context)
+                    if collect_prose and outcome.has_prose_element:
+                        cursor = _ArrayProseCursor.from_legacy(
+                            text,
+                            bracket_pos,
+                            key_frame,
+                            _ARRAY_LANE_COOKIE,
+                            _ANCHORS_NONE,
+                        )
+                        root_prose = _push_prose_context(
+                            root_prose,
+                            nested_prose,
+                            _AuthArrayProseContext(outcome.scan_end, cursor),
+                        )
                     watermark.slots[slot] = _ArrayWatermarkSlot(
                         outcome.scan_end, closed_nested_walk
                     )
@@ -12756,13 +13112,13 @@ def _cookie_headers_edits_into(
                 )
                 continue
             expected = (
-                active_prose.embedded_arity
+                (active_prose.embedded_arity, active_prose.embedded_stride)
                 if active_prose is not None and active_prose.embedded_arity >= 3
-                else _encoded_deep_array_arity(text, colon, memo)
+                else _encoded_deep_array_shape(text, colon, memo)
             )
             deep_key = (
                 _serialized_array_key_with_arity_before(
-                    _COOKIE_HEADER_NAMES, text, colon, cursor, expected
+                    _COOKIE_HEADER_NAMES, text, colon, cursor, expected[0], expected[1]
                 )
                 if expected is not None
                 else None
@@ -12774,7 +13130,6 @@ def _cookie_headers_edits_into(
                 if bracket_pos >= entry.seen_until:
                     scan_edits: list[tuple[int, int]] = []
                     scan_containers: list[tuple[int, int]] = []
-                    prose_start = len(prose_spans)
                     outcome, closed_nested_walk = _scan_serialized_array_elements_encoded(
                         text,
                         bracket_pos,
@@ -12784,22 +13139,54 @@ def _cookie_headers_edits_into(
                         memo,
                         scan_edits,
                         scan_containers if collect_containers else None,
-                        prose_spans,
                     )
-                    new_prose = prose_spans[prose_start:]
-                    deep_stream.emit_scan(scan_edits, new_prose)
+                    if scan_edits and outcome.has_prose_element:
+                        order_cursor = _ArrayProseCursor(
+                            text,
+                            bracket_pos,
+                            encoding,
+                            _ARRAY_LANE_COOKIE,
+                            _ANCHORS_NONE,
+                        )
+                        deep_stream.emit_scan(scan_edits, order_cursor.next)
+                    else:
+                        deep_stream.emit_scan(scan_edits, lambda: None)
                     if collect_containers:
-                        deep_container_stream.emit_scan(scan_containers, new_prose)
-                    if len(prose_spans) > prose_start:
-                        context = [outcome.scan_end, prose_start, len(prose_spans)]
-                        if root_prose is None:
-                            root_prose = context
+                        if scan_containers and outcome.has_prose_element:
+                            order_cursor = _ArrayProseCursor(
+                                text,
+                                bracket_pos,
+                                encoding,
+                                _ARRAY_LANE_COOKIE,
+                                _ANCHORS_NONE,
+                            )
+                            deep_container_stream.emit_scan(
+                                scan_containers, order_cursor.next
+                            )
                         else:
-                            nested_prose.append(context)
-                    watermark.set_deep_slot(
-                        encoding,
-                        _ArrayWatermarkSlot(outcome.scan_end, closed_nested_walk),
-                    )
+                            deep_container_stream.emit_scan(
+                                scan_containers, lambda: None
+                            )
+                    if outcome.has_prose_element:
+                        cursor = _ArrayProseCursor(
+                            text,
+                            bracket_pos,
+                            encoding,
+                            _ARRAY_LANE_COOKIE,
+                            _ANCHORS_NONE,
+                        )
+                        root_prose = _push_prose_context(
+                            root_prose,
+                            nested_prose,
+                            _AuthArrayProseContext(outcome.scan_end, cursor),
+                        )
+                    if outcome.emitted_any:
+                        watermark.set_deep_slot(
+                            encoding,
+                            _ArrayWatermarkSlot(
+                                outcome.scan_end, closed_nested_walk
+                            ),
+                        )
                 elif entry.closed_nested_walk:
                     outcome = _ArrayScanOutcome(bracket_pos + 1, False, False, False)
                 else:
@@ -12810,6 +13197,10 @@ def _cookie_headers_edits_into(
                 cursor = (
                     outcome.scan_end
                     if outcome.had_collision
+                    or (
+                        not outcome.emitted_any
+                        and not outcome.has_prose_element
+                    )
                     else bracket_pos + 1
                 )
                 continue

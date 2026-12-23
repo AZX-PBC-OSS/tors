@@ -59,8 +59,10 @@ and mixed comma-OWS lists mask atomically (`x-api-key: "KEY_ONE", "KEY_TWO"`,
 `x-goog-api-key: k1,k1; "k2","k2"` become `x-api-key: ***` /
 `x-goog-api-key: ***`), with preserved `***` or correlation-token first
 elements traversing the list, glued quoted tails failing closed over the rest,
-and wrapper-quoted lists keeping their outer wrapper; closer-led lists stay a
-preserved control. `auth_headers_strict` has its own comma rules (its
+and wrapper-quoted lists keeping their outer wrapper (including
+raw-string-wrapped headers, where a trailing escaped opener stays preserved
+and an unterminated escaped element keeps its closing wrapper); closer-led
+lists stay a preserved control. `auth_headers_strict` has its own comma rules (its
 single-credential boundary and its breaking unknown-scheme changes are
 disclosed below), and `LOG_RULES_DEFAULT` leaves `api_key_headers` untouched.
 
@@ -256,7 +258,8 @@ and the colon-only `authorization`, `proxy-authorization`, and
 `proxy_authorization` names in `auth_headers`, `auth_headers_extended`, and
 `auth_headers_strict`. Valid JSON and Python `repr` framing is preserved at
 compact, pretty LF/CRLF, repr, depth-1 JSON-in-JSON, `repr(json.dumps(...))`,
-and depth-2 forms, with JSON/Python scalars and preserved elements (`"***"`,
+mixed `json.dumps(repr(json.dumps(...)))`, and depth-2 forms, with JSON/Python
+scalars and preserved elements (`"***"`,
 empty/whitespace strings, correlation tokens, valid PEM private-key headers)
 left verbatim and other bare unquoted tokens failing closed to `***`. In
 `CompiledRedactor`, each string element is a separate candidate and every
@@ -323,7 +326,13 @@ redaction if the union expands past the winner or if any non-empty losing
 candidate's redaction window falls outside the winner's capture (for example,
 a secret or PII span inside an unredacted anchor phrase), while exact same-span
 full-match priority overrides against a non-empty capture continue to honor the
-higher-priority frame.
+higher-priority frame. Before clustering, a nested log-builtin candidate that
+starts at its anchor frame's value boundary is dropped when an outranking
+surviving log-builtin candidate fully covers that anchor frame and either
+covers the nested candidate whole or ends at a `&` query separator before its
+fail-closed tail, reflecting the canonical ordered chain erasing the nested
+anchor; both candidates' own filters run first, so an exempt or rejected outer
+owner cannot hide the nested credential.
 
 The `url` rule's `allow_hosts` field carries its own disclosed boundaries.
 The rule matches a whole RFC 3986 ASCII URL token (scheme through path,

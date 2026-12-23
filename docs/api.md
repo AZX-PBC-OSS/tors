@@ -2132,8 +2132,11 @@ Twenty names, one closed set:
   `curl -H 'x-api-key: "KEY_ONE"extra' https://x` become
   `curl -H 'x-api-key: ***' https://x`. Escaped repr-quoted elements mask the
   same way (`r'x-api-key: k1, \"k2\"'` becomes `r'x-api-key: ***'`), while
-  a trailing escaped opener stays preserved (`x-api-key: k1, \"` becomes
-  `x-api-key: ***, \"`). Closer-led lists remain a preserved control
+  a trailing escaped opener stays preserved in bare and raw-string-wrapped
+  headers (`x-api-key: k1, \"` and `r'x-api-key: k1, \"'` become
+  `x-api-key: ***, \"` and `r'x-api-key: ***, \"'`), and an unterminated
+  escaped element keeps its closing wrapper (`r'x-api-key: k1, \"secret'`
+  becomes `r'x-api-key: ***'`). Closer-led lists remain a preserved control
   (`x-api-key: k1, (k2), k3` becomes `x-api-key: ***), k3`). A serialized
   multi-value header array (`{"x-api-key": ["a", "b"]}`) is handled per
   element instead of this scalar comma-list grammar; see
@@ -2488,7 +2491,8 @@ quoted keys (`:` followed by `[`):
   scheme vouches for masks whole.
 
 Compact JSON, pretty JSON (LF or CRLF), Python `repr` (single or double
-quotes), JSON-in-JSON depth 1, `repr(json.dumps(...))`, and depth-2
+quotes), JSON-in-JSON depth 1, `repr(json.dumps(...))`, mixed
+`json.dumps(repr(json.dumps(...)))`, and depth-2
 `repr({"payload": json.dumps(..., indent=2)})` all round-trip. Non-string
 JSON/Python scalars (`null`, `true`, `false`, `None`, `True`, `False`,
 numbers) stay verbatim, strings inside nested objects/arrays mask per
@@ -5109,7 +5113,14 @@ does not re-scan its own output. Each `log:*` builtin scans that pass's input
 independently and `CompiledRedactor` resolves overlapping spans within that
 pass under the fail-closed rules in [The pipeline](#the-pipeline), and a
 `log:`/`secret:`/`pii:` preset does the same for its whole family as ONE
-rule. A compiled redactor unions the active anchor-owning families of all its
+rule. A nested log-builtin candidate that starts at its anchor frame's value
+boundary is dropped when an outranking surviving log-builtin candidate fully
+covers that anchor frame (name through delimiter/opener) and either covers the
+nested candidate whole or ends at a `&` query separator before its fail-closed
+tail, matching the canonical pass chain erasing the nested anchor; both
+candidates' own filters still run first, so an exempt or rejected outer owner
+cannot hide the nested credential. A compiled redactor unions the active
+anchor-owning families of all its
 compiled builtin rules at compile time and threads that union into each
 builtin scan, so separately composed same-stage or multi-stage builtins
 preserve each other's valid auth-header anchors just like `log:all`; each
@@ -5680,7 +5691,8 @@ capture. At equal priority, a fold-widened alternative whose geometry changed
 under folding may replace the raw winner only when its capture covers the
 losing capture; higher priority still outranks geometry.
 
-Every other overlap uses the fail-closed match union `[min(start)..max(end)]`.
+Except for the nested log-builtin anchor suppression above, every other overlap
+uses the fail-closed match union `[min(start)..max(end)]`.
 A frame-preserving winner keeps its capture window only when the union did not
 expand past the winner's own bounds and every non-empty losing candidate's
 redaction window lies inside the winner's capture (or matches the winner's

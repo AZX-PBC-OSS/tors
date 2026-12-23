@@ -651,7 +651,8 @@ def scrub_secrets_report(
 # api_key_headers, and the colon-only authorization, proxy-authorization, and
 # proxy_authorization names in auth_headers, auth_headers_extended, and
 # auth_headers_strict. Compact/pretty JSON, Python repr, depth-1 JSON-in-JSON,
-# repr(json.dumps(...)), and depth-2 forms round-trip with JSON/Python scalars
+# repr(json.dumps(...)), mixed json.dumps(repr(json.dumps(...))), and depth-2
+# forms round-trip with JSON/Python scalars
 # and preserved elements ("***", empty/whitespace strings, correlation tokens,
 # valid PEM private-key headers) verbatim and other bare unquoted tokens
 # failing closed to ***. Each string element is a separate candidate and
@@ -1551,7 +1552,12 @@ class CompiledRedactor:
         the cluster or a non-alternative frame-preserving winner fails capture
         coverage (except an exact same-span full-match override against a
         non-empty capture, which applies only within one lane and never to a
-        projected obligation). A fold-only candidate never forms a same-value
+        projected obligation). A nested log-builtin candidate that starts at
+        its anchor frame's value boundary is dropped when an outranking
+        surviving log-builtin candidate fully covers that anchor frame and
+        either covers the nested candidate whole or ends at a ``&`` query
+        separator before its fail-closed tail, matching the canonical ordered
+        chain erasing the nested anchor. A fold-only candidate never forms a same-value
         alternative with a raw-lane or projected obligation, so mixed clusters
         fall back to the fail-closed union; a projected raw-shadow obligation
         keeps its authority when it outranks a competing candidate and a

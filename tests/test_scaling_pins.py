@@ -2344,6 +2344,25 @@ class TestSerializedHeaderArrayFloodScaling:
         )
 
     @pytest.mark.timing
+    def test_mixed_serializer_sibling_arrays_stay_linear(self) -> None:
+        """Sibling arrays share one validated mixed-wrapper verdict."""
+
+        def serialize(values: list[dict[str, list[str]]]) -> str:
+            return json.dumps(repr(json.dumps(values)))
+
+        _assert_exact_then_linear_steps(
+            lambda count: serialize(
+                [{"x-api-key": ["SECRETMARK42"]} for _ in range(count)]
+            ),
+            lambda count: serialize(
+                [{"x-api-key": ["***"]} for _ in range(count)]
+            ),
+            ['api_key_headers'],
+            small=1_000,
+            label="the mixed serializer sibling array pin",
+        )
+
+    @pytest.mark.timing
     def test_a_deeply_nested_iterative_container_stack_stays_linear(self) -> None:
         """A growing nested array stack (N/2N/4N) walks iteratively."""
         _assert_exact_then_linear_steps(

@@ -701,6 +701,8 @@ test("scrubLogText masks quoted and mixed strict header lists across runtime", (
       "curl -H 'x-api-key: ***' https://x",
     ],
     [String.raw`r'x-api-key: k1, \"k2\"'`, keys, "r'x-api-key: ***'"],
+    [String.raw`r'x-api-key: k1, \"secret'`, keys, "r'x-api-key: ***'"],
+    [String.raw`r'x-api-key: k1, \"'`, keys, String.raw`r'x-api-key: ***, \"'`],
     [String.raw`x-api-key: k1, \"`, keys, String.raw`x-api-key: ***, \"`],
     ["x-api-key: k1, (k2), k3", keys, "x-api-key: ***), k3"],
     ['Authorization: "KEY_ONE", "KEY_TWO"', strict, "Authorization: ***"],
@@ -842,6 +844,16 @@ test("scrubLogText masks serialized header arrays with JSON.parse roundtrips", (
         user: "ada",
       });
     }
+  }
+
+  for (const lane of ["auth_headers", "auth_headers_extended", "auth_headers_strict"]) {
+    const text = '{"authorization": ["Bearer\\tSECRETMARK42"], "user": "ada"}';
+    const expected = '{"authorization": ["Bearer\\t***"], "user": "ada"}';
+    const out = scrubLogText(text, [lane]);
+    assert.equal(out, expected, `${lane} escaped tab`);
+    assert.equal(out.includes("SECRETMARK42"), false, `${lane} escaped tab leaked`);
+    assert.equal(scrubLogText(out, [lane]), out, `${lane} escaped tab fixed point`);
+    assert.deepEqual(JSON.parse(out), { authorization: ["Bearer\t***"], user: "ada" });
   }
 
   const obj = { "x-api-key": ["a", "b"], user: "ada" };

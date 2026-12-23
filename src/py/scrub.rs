@@ -265,7 +265,8 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// rescanned), `api_key_headers`, and the colon-only `authorization`,
 /// `proxy-authorization`, and `proxy_authorization` names in `auth_headers`,
 /// `auth_headers_extended`, and `auth_headers_strict`. Compact/pretty JSON,
-/// Python `repr`, depth-1 JSON-in-JSON, `repr(json.dumps(...))`, and depth-2
+/// Python `repr`, depth-1 JSON-in-JSON, `repr(json.dumps(...))`, mixed
+/// `json.dumps(repr(json.dumps(...)))`, and depth-2
 /// forms round-trip with JSON/Python scalars and preserved elements (`"***"`,
 /// empty/whitespace strings, correlation tokens, valid PEM private-key
 /// headers) verbatim and other bare unquoted tokens failing closed to `***`.

@@ -465,8 +465,15 @@ scrubLogText("Bearer access_token: secret123", ["bare_bearer"]);
 > (`curl -H 'x-api-key: "KEY_ONE"' https://x` becomes
 > `curl -H 'x-api-key: "***"' https://x` while
 > `curl -H 'x-api-key: "KEY_ONE", "KEY_TWO"' https://x` becomes
-> `curl -H 'x-api-key: ***' https://x`). Closer-led lists stay a preserved
-> control (`x-api-key: k1, (k2), k3` becomes `x-api-key: ***), k3`).
+> `curl -H 'x-api-key: ***' https://x`). Escaped repr-quoted elements mask
+> the same way (`r'x-api-key: k1, \"k2\"'` becomes `r'x-api-key: ***'`),
+> while a trailing escaped opener stays preserved in bare and
+> raw-string-wrapped headers (`x-api-key: k1, \"` and
+> `r'x-api-key: k1, \"'` become `x-api-key: ***, \"` and
+> `r'x-api-key: ***, \"'`), and an unterminated escaped element keeps its
+> closing wrapper (`r'x-api-key: k1, \"secret'` becomes `r'x-api-key: ***'`).
+> Closer-led lists stay a preserved control (`x-api-key: k1, (k2), k3`
+> becomes `x-api-key: ***), k3`).
 > `auth_headers_strict` masks an unknown-scheme bare comma-OWS list whole
 > (`Authorization: CustomScheme k1, k2` and
 > `Authorization: CustomScheme k1, "value"` become `Authorization: ***`)
@@ -562,7 +569,8 @@ across the five lanes are covered: `cookie_headers` (`set-cookie`, `cookie`),
   t2"]}` becomes `{"authorization": ["Bearer ***", "***"]}`).
 
 Compact JSON, pretty JSON (LF or CRLF), Python `repr` (single or double
-quotes), JSON-in-JSON depth 1, `repr(json.dumps(...))`, and depth-2
+quotes), JSON-in-JSON depth 1, `repr(json.dumps(...))`, mixed
+`json.dumps(repr(json.dumps(...)))`, and depth-2
 `repr({"payload": json.dumps(..., indent=2)})` all round-trip. Non-string
 scalars (`null`, `true`, `false`, `None`, `True`, `False`, numbers) stay
 verbatim, strings inside nested objects/arrays mask per string, and malformed
@@ -1452,6 +1460,14 @@ provisional union, so any incompatible candidate overlapping even a losing
 alternative's tail joins the cluster and reverts the whole cluster to the
 fail-closed union.
 
+Before clustering, a nested log-builtin candidate that starts at its anchor
+frame's value boundary is dropped when an outranking surviving log-builtin
+candidate fully covers that anchor frame and either covers the nested
+candidate whole or ends at a `&` query separator before its fail-closed tail,
+matching the canonical pass chain erasing the nested anchor. Both candidates'
+own filters run first, so an exempt or rejected outer owner cannot hide the
+nested credential.
+
 A folded scan adds provenance to these rules. A fold-only candidate (no raw
 provenance) never forms a same-value alternative with a raw-lane or projected
 obligation, so any such mixed cluster falls back to the fail-closed union. A
@@ -1461,7 +1477,8 @@ capture. At equal priority, a fold-widened alternative whose geometry changed
 under folding may replace the raw winner only when its capture covers the
 losing capture; higher priority still outranks geometry.
 
-Every other overlap uses the fail-closed match union `[min(start), max(end))`.
+Except for that nested-anchor suppression, every other overlap uses the
+fail-closed match union `[min(start), max(end))`.
 In a non-alternative cluster, a frame-preserving winner keeps its capture
 window only when the union did not expand past the winner's own bounds and
 every non-empty losing candidate's redaction window lies inside the winner's

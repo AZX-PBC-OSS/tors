@@ -1390,8 +1390,14 @@ class TestAioTwins:
         # Attack the 0.80 GIL-ratio cell through its aio twin while the
         # loop heartbeats: the worst blocked share of the wall must stay
         # inside the pinned 0.80 band's own margin (pass-on-first-clean
-        # over 4 samples, the harness's own retry discipline).
-        lists = _fusion_lists(200_000)
+        # over 4 samples, the harness's own retry discipline). The 800k
+        # workload keeps the call's wall well above the 10ms ping floor on
+        # fast machines: at 200k its wall is close enough to the ping
+        # cadence that a detached window can miss the heartbeat phase and
+        # still read as a full hold even though the GIL was released.
+        import tors.aio
+
+        lists = _fusion_lists(800_000)
 
         async def measure() -> None:
             for _ in range(4):

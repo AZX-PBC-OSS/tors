@@ -114,6 +114,14 @@
 //!   the exact same non-empty value capture and closing boundary (`cap` and
 //!   `end`).
 //!
+//! Before clustering, a nested log-builtin candidate that starts at its anchor
+//! frame's value boundary is dropped when an outranking surviving log-builtin
+//! candidate fully covers that anchor frame and either covers the nested
+//! candidate whole or ends at a `&` query separator before its fail-closed
+//! tail, matching the canonical pass chain erasing the nested anchor. Each
+//! candidate's filters have already run, so an exempt outer owner cannot hide
+//! the nested credential.
+//!
 //! Membership still uses the provisional union while scanning, so any
 //! incompatible candidate that overlaps even a losing alternative's tail
 //! joins the cluster and forces the ordinary fail-closed union for the whole
@@ -235,7 +243,7 @@ use crate::scrub_impl::{
     ANCHOR_FAMILY_API_KEY, ANCHOR_FAMILY_AUTH_LEGACY, ANCHOR_FAMILY_AUTH_STRICT,
     ANCHOR_FAMILY_COOKIE, ANCHOR_FAMILY_OAUTH, ANCHOR_FAMILY_PEM, AllowMatch, AnchorFrame,
     AnchorScanMemo, LogRule, PreparedFoldedAnchors, PreservedAnchors, RuleSet,
-    header_left_boundary_ok, is_inside_exempt_region, is_python_space,
+    active_anchor_frames, header_left_boundary_ok, is_inside_exempt_region, is_python_space,
     legacy_hyphen_suffix_frame_end, merge_exempt_regions, preserved_anchor_frame_end_with_memo,
     preserved_anchor_raw_frame_valid, preserved_anchor_spans_split,
 };
@@ -4630,7 +4638,7 @@ impl CompiledRedactor {
             if candidates.is_empty() {
                 continue;
             }
-            let resolved = resolve_raw(&candidates, &self.rules);
+            let resolved = resolve_raw(&candidates, &self.rules, source, self.preserved_anchors);
             let Some(splice) = self.splice_stage(
                 source,
                 stage,
@@ -4668,7 +4676,7 @@ impl CompiledRedactor {
             if candidates.is_empty() {
                 continue;
             }
-            let resolved = resolve_raw(&candidates, &self.rules);
+            let resolved = resolve_raw(&candidates, &self.rules, text, self.preserved_anchors);
             self.confirm_unchanged(text, &resolved, stage, rounds, ceiling)?;
         }
         Ok(())
@@ -5064,7 +5072,13 @@ impl CompiledRedactor {
             let resolved_f = if surviving.is_empty() {
                 Vec::new()
             } else {
-                resolve(surviving, &self.rules)
+                resolve(
+                    surviving,
+                    &self.rules,
+                    source,
+                    self.preserved_anchors,
+                    fold.as_ref(),
+                )
             };
 
             let mut just_diverged = false;
@@ -5073,7 +5087,7 @@ impl CompiledRedactor {
                 let resolved_r = if raw_cands.is_empty() {
                     Vec::new()
                 } else {
-                    resolve_raw(&raw_cands, &self.rules)
+                    resolve_raw(&raw_cands, &self.rules, source, self.preserved_anchors)
                 };
                 if !same_resolved_splices(&self.rules, &resolved_f, &resolved_r) {
                     // Stages before this divergence had identical raw and
@@ -5229,7 +5243,7 @@ impl CompiledRedactor {
         if raw_cands.is_empty() {
             return Ok(None);
         }
-        let resolved_r = resolve_raw(&raw_cands, &self.rules);
+        let resolved_r = resolve_raw(&raw_cands, &self.rules, raw_text, self.preserved_anchors);
         project_raw_obligations(
             &self.rules,
             &resolved_r,
@@ -5281,7 +5295,8 @@ impl CompiledRedactor {
                 self.confirm_unchanged(raw_text, &resolved_r, stage, rounds, raw_limit)?;
             }
             if !surviving.is_empty() {
-                let resolved_f = resolve(surviving, &self.rules);
+                let resolved_f =
+                    resolve(surviving, &self.rules, text, self.preserved_anchors, fold);
                 self.confirm_unchanged(text, &resolved_f, stage, rounds, ceiling)?;
             }
         }
@@ -7472,6 +7487,153 @@ fn emit_cluster(
     }
 }
 
+/// The anchor families a log builtin's own lanes protect. Non-log, secret,
+/// PII, and builtin rules without an anchor namespace return zero and take no
+/// part in nested-anchor ownership.
+fn log_builtin_anchor_families(rule: &CompiledRule) -> u8 {
+    let RuleKind::Builtin(builtin) = &rule.kind else {
+        return 0;
+    };
+    if !matches!(builtin, BuiltinRule::Log(_) | BuiltinRule::LogPreset(_)) {
+        return 0;
+    }
+    let owned = builtin.owned_anchors();
+    let mut families = 0u8;
+    if owned.cookie {
+        families |= ANCHOR_FAMILY_COOKIE;
+    }
+    if owned.oauth {
+        families |= ANCHOR_FAMILY_OAUTH;
+    }
+    if owned.api_key {
+        families |= ANCHOR_FAMILY_API_KEY;
+    }
+    if owned.auth_strict {
+        families |= ANCHOR_FAMILY_AUTH_STRICT;
+    }
+    if owned.auth_legacy {
+        families |= ANCHOR_FAMILY_AUTH_LEGACY;
+    }
+    families
+}
+
+/// The name offset of an anchor frame whose protected start may include the
+/// separator immediately before the key name.
+fn anchor_name_start(text: &str, frame_start: usize) -> usize {
+    match text[frame_start..].chars().next() {
+        Some(c) if c.is_ascii_alphanumeric() => frame_start,
+        Some(c) => frame_start + c.len_utf8(),
+        None => frame_start,
+    }
+}
+
+/// Drop a builtin candidate whose anchor name and delimiter another surviving
+/// log-builtin candidate masks. The earlier lane's replacement erases the
+/// nested anchor before its scanner could fire in the canonical pass chain;
+/// without this, a fail-closed nested span can extend past its own anchor to
+/// swallow a safe query sibling in failure resolution's union.
+///
+/// Runs only when two log-builtin candidates overlap and only for candidates
+/// whose span starts at an owner-valid anchor frame's value boundary. Every
+/// candidate's own filters have already run, so an exempted or rejected owner
+/// never suppresses a surviving nested credential.
+fn suppress_nested_builtin_anchors(
+    candidates: &[Candidate],
+    rules: &[CompiledRule],
+    text: &str,
+    anchors: PreservedAnchors,
+    folded: Option<&MutatedFold>,
+) -> Option<Vec<bool>> {
+    if candidates.len() < 2 || !anchors.any() {
+        return None;
+    }
+    let families: Vec<u8> = candidates
+        .iter()
+        .map(|candidate| log_builtin_anchor_families(&rules[candidate.rule]))
+        .collect();
+    let candidate_starts: Vec<usize> = candidates.iter().map(|c| c.start).collect();
+    let mut order = order_by_key(&candidate_starts);
+    order.retain(|&index| families[index] != 0);
+    if order.len() < 2 {
+        return None;
+    }
+    let mut max_end = 0usize;
+    let mut overlapping = false;
+    for &index in &order {
+        let candidate = candidates[index];
+        if candidate.start < max_end {
+            overlapping = true;
+            break;
+        }
+        max_end = max_end.max(candidate.end);
+    }
+    if !overlapping {
+        return None;
+    }
+    let mut frames = active_anchor_frames(text, anchors);
+    if let Some(folded) = folded
+        && let Some(origins) = folded.origins.as_deref()
+    {
+        let mut projected = active_anchor_frames(&folded.text, anchors);
+        map_sorted_folded_anchor_frames(text, &folded.text, origins, &mut projected);
+        if !projected.is_empty() {
+            frames.extend_from_slice(&projected);
+            frames.sort_unstable_by_key(|frame| (frame.end, frame.start, frame.families));
+        }
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    let mut suppressed = vec![false; candidates.len()];
+    let mut survivor_starts: Vec<usize> = Vec::with_capacity(order.len());
+    let mut survivor_max_ends: Vec<usize> = Vec::with_capacity(order.len());
+    let mut survivor_best: Vec<usize> = Vec::with_capacity(order.len());
+    let mut any = false;
+    for &index in &order {
+        let candidate = candidates[index];
+        let frame_start = frames.partition_point(|frame| frame.end < candidate.start);
+        let mut nested = false;
+        for frame in &frames[frame_start..] {
+            if frame.end != candidate.start {
+                break;
+            }
+            if frame.families & families[index] == 0 {
+                continue;
+            }
+            let anchor_start = anchor_name_start(text, frame.start);
+            let covered = survivor_starts.partition_point(|&start| start <= anchor_start);
+            if covered == 0 {
+                continue;
+            }
+            let best_index = survivor_best[covered - 1];
+            let max_end = survivor_max_ends[covered - 1];
+            let beats_nested = beats(&candidates[best_index], &candidate, rules);
+            let tail_is_query_sibling = text.as_bytes().get(max_end) == Some(&b'&');
+            if max_end > frame.end
+                && (max_end >= candidate.end || tail_is_query_sibling)
+                && beats_nested
+            {
+                suppressed[index] = true;
+                any = true;
+                nested = true;
+                break;
+            }
+        }
+        if !nested {
+            let previous_max = survivor_max_ends.last().copied().unwrap_or(0);
+            let (max_end, best_index) = if candidate.end > previous_max {
+                (candidate.end, index)
+            } else {
+                (previous_max, survivor_best.last().copied().unwrap_or(index))
+            };
+            survivor_starts.push(candidate.start);
+            survivor_max_ends.push(max_end);
+            survivor_best.push(best_index);
+        }
+    }
+    any.then_some(suppressed)
+}
+
 /// Group overlapping candidates within one stage into resolved disjoint spans.
 ///
 /// Cluster membership always uses the provisional match union `[min(start),
@@ -7479,7 +7641,32 @@ fn emit_cluster(
 /// alternative, the ranked winner's own match geometry is emitted; otherwise
 /// the provisional match union is emitted with capture coverage verified before
 /// any frame-preserving render.
-fn resolve_raw(candidates: &[Candidate], rules: &[CompiledRule]) -> Vec<Resolved> {
+fn resolve_raw(
+    candidates: &[Candidate],
+    rules: &[CompiledRule],
+    text: &str,
+    anchors: PreservedAnchors,
+) -> Vec<Resolved> {
+    resolve_raw_with_fold(candidates, rules, text, anchors, None)
+}
+
+fn resolve_raw_with_fold(
+    candidates: &[Candidate],
+    rules: &[CompiledRule],
+    text: &str,
+    anchors: PreservedAnchors,
+    folded: Option<&MutatedFold>,
+) -> Vec<Resolved> {
+    let suppressed = suppress_nested_builtin_anchors(candidates, rules, text, anchors, folded);
+    let filtered = suppressed.map(|suppressed| {
+        candidates
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !suppressed[*index])
+            .map(|(_, candidate)| *candidate)
+            .collect::<Vec<_>>()
+    });
+    let candidates = filtered.as_deref().unwrap_or(candidates);
     // Start order only: the cluster below merges every equal-start and
     // overlapping candidate, and `beats` breaks ties fail-closed down to
     // capture width (`order_by_key` is also a stable sort, so identical-rank
@@ -7529,7 +7716,13 @@ fn resolve_raw(candidates: &[Candidate], rules: &[CompiledRule]) -> Vec<Resolved
 }
 
 /// Canonicalize mixed-lane candidates, then resolve them.
-fn resolve(mut candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolved> {
+fn resolve(
+    mut candidates: Vec<Candidate>,
+    rules: &[CompiledRule],
+    text: &str,
+    anchors: PreservedAnchors,
+    folded: Option<&MutatedFold>,
+) -> Vec<Resolved> {
     let has_raw = candidates.iter().any(|c| c.lane != Lane::Folded);
     let has_folded_capture = candidates
         .iter()
@@ -7539,7 +7732,7 @@ fn resolve(mut candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolv
     if has_raw && has_folded_capture && !already_canonical {
         canonicalize_candidates(&mut candidates, rules);
     }
-    resolve_raw(&candidates, rules)
+    resolve_raw_with_fold(&candidates, rules, text, anchors, folded)
 }
 
 /// The winning candidate's ranking: priority desc, original span length
@@ -10026,6 +10219,32 @@ mod tests {
             assert!(redactor.contains(text).expect("contains runs"));
             assert_eq!(scrub(&redactor, want), want, "2-call fixed point");
         }
+    }
+
+    #[test]
+    fn compiled_redactor_keeps_query_sibling_when_outer_owner_masks_nested_anchor() {
+        let text = r#"x-api-key=access_token=\"SECRETMARK42\"&secret2"#;
+        let want = "x-api-key=***&secret2";
+        for rules in [
+            vec![builtin_rule("all", "log:all")],
+            vec![
+                builtin_rule("cookies", "log:cookie_headers"),
+                builtin_rule("oauth", "log:oauth_tokens"),
+                builtin_rule("keys", "log:api_key_headers"),
+            ],
+        ] {
+            let redactor = compile(rules);
+            let out = scrub(&redactor, text);
+            assert_eq!(out, want, "nested escaped OAuth query sibling");
+            assert!(!out.contains("SECRETMARK42"));
+            assert_eq!(scrub(&redactor, want), want, "2-call fixed point");
+        }
+        let strict = r#"Authorization=access_token=\"SECRETMARK42\"&secret2"#;
+        let redactor = compile(vec![
+            builtin_rule("strict", "log:auth_headers_strict"),
+            builtin_rule("oauth", "log:oauth_tokens"),
+        ]);
+        assert_eq!(scrub(&redactor, strict), "Authorization=***&secret2");
     }
 
     #[test]
