@@ -2363,6 +2363,46 @@ class TestSerializedHeaderArrayFloodScaling:
         )
 
     @pytest.mark.timing
+    def test_many_sibling_deep_prose_records_stay_linear(self) -> None:
+        """Sibling serialized prose elements whose escaped-quote credential
+        sits at the element tail stay bounded to each element's content
+        window. A scalar scan that runs past the element boundary into the
+        remaining siblings grows with every sibling pair and trips the
+        shared gate; bounding the reentry scan per element keeps the sweep
+        linear."""
+        prose = "lorem ipsum " * 10
+        # The trailing escaped-quote run sits against the element's JSON
+        # closing quote, so an unbounded scalar scan crosses into later siblings.
+        credential = 'Authorization: Bearer "a\\\\'
+
+        def build(count: int) -> str:
+            return (
+                '{"authorization": ['
+                + ", ".join(
+                    json.dumps(prose + credential) for _ in range(count)
+                )
+                + "]}"
+            )
+
+        def expected(count: int) -> str:
+            return (
+                '{"authorization": ['
+                + ", ".join(
+                    json.dumps(prose + "Authorization: Bearer ***")
+                    for _ in range(count)
+                )
+                + "]}"
+            )
+
+        _assert_exact_then_linear_steps(
+            build,
+            expected,
+            ["auth_headers"],
+            small=200,
+            label="the many-sibling deep-prose records pin",
+        )
+
+    @pytest.mark.timing
     def test_a_deeply_nested_iterative_container_stack_stays_linear(self) -> None:
         """A growing nested array stack (N/2N/4N) walks iteratively."""
         _assert_exact_then_linear_steps(
