@@ -207,7 +207,7 @@ lint: check-version
 	# behind the gating that keeps this surface WASM-safe and small.
 	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|data-url|imagesize|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) "; printf "%s\n" "$$tree" | grep -Eq "^unicode-normalization v0\.1\.25$$"'
 	@set -e; \
-	set -- src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/redactor_error.rs src/limit_impl.rs src/key_matcher_impl.rs src/fold_impl.rs src/fold_table.rs src/casefold_table.rs src/controls_impl.rs src/url_scan_impl.rs; \
+	set -- src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/scrub_impl/serialized_headers.rs src/utf16_impl.rs src/redactor_impl.rs src/redactor_error.rs src/limit_impl.rs src/key_matcher_impl.rs src/fold_impl.rs src/fold_table.rs src/casefold_table.rs src/controls_impl.rs src/url_scan_impl.rs; \
 	for f in "$$@"; do \
 		if [ ! -f "$$f" ] || [ ! -r "$$f" ]; then \
 			echo "lean module missing or unreadable: $$f" >&2; \
@@ -323,9 +323,8 @@ wasm:
 
 # The ci.yml `wasm-node` job, verbatim: the host cargo test over the
 # pure-Rust cores (no WASM runtime needed), the release build, then the npm
-# package's own check/build/test — the order matters, because the size-budget
-# test measures the wasm-opt output of the build and the packaging tests load
-# dist/, which `npm run build` bundles from pkg/. `npm ci` enforces the
+# package's own check/build/test; the order matters, because the packaging
+# tests load dist/, which `npm run build` bundles from pkg/. `npm ci` enforces the
 # dependency/lock agreement; the lockfile's two release-version fields are
 # check-version's gate (and CI reaches this lane only after lint passes).
 # The one CI leg this cannot reproduce is the declared-Node-floor rerun of

@@ -84,8 +84,11 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// the RFC 9110 single-credential boundary so trailing log prose survives
 /// while failing closed on nested known schemes, malformed quotes, closer-led
 /// values, glued non-boundary tails, and any value no scheme vouches for
-/// (unknown-scheme bare comma-OWS lists and a following non-anchor field
-/// included, so `Authorization: opaque_tok status=500` and
+/// (quoted and mixed strict header lists such as `Authorization: "KEY_ONE",
+/// "KEY_TWO"`, `Authorization: k1, "k2"`, and
+/// `Authorization: CustomScheme k1, "value"` mask atomically to
+/// `Authorization: ***`; unknown-scheme bare comma-OWS lists and a following
+/// non-anchor field included, so `Authorization: opaque_tok status=500` and
 /// `Authorization: CustomScheme k1, k2` both become `Authorization: ***`,
 /// while `Authorization: ,,` stays unchanged, trailing logfmt fields survive,
 /// `abc=` and `abc==` stay credential material, and a `'` or `&` never joins
@@ -173,11 +176,16 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// width in one round, and standalone `auth_headers`/`auth_headers_extended`
 /// with no companion owning lane keep their existing non-PEM behavior),
 /// `Cookie`/`Set-Cookie`
-/// header values, the opt-in `api_key_headers` values in their own pass
-/// (bare list elements across RFC 9110 comma-OWS separators until a
-/// terminator, while trailing non-anchor logfmt fields, active-owner anchors
-/// with complete coverage, query fields, outer closers, and bare elements
-/// after a quoted or matched closer-bearing item stay readable; inactive or
+/// header values (comma-joined quoted cookie lists mask whole, a quoted-key
+/// record boundary keeps its sibling, newlines end the mask cleanly, and a
+/// non-continuation suffix such as `, status=500` is fail-closed), the opt-in
+/// `api_key_headers` values in their own pass
+/// (bare and quoted list elements across RFC 9110 comma-OWS separators and
+/// compact quoted/mixed lists, so `x-api-key: "KEY_ONE", "KEY_TWO"` and
+/// `x-api-key: k1, "k2"` become `x-api-key: ***`; trailing non-anchor logfmt
+/// fields, active-owner anchors with complete coverage, query fields, outer
+/// closers, preserved `***`/correlation-token prefixes, and closer-led lists
+/// such as `x-api-key: k1, (k2), k3` stay readable; inactive or
 /// owner-declined reserved anchors fail closed to `***`, including the
 /// standalone `x-api-key: Cookie: sid=secret123` and
 /// `x-api-key: access_token=prefix secret123` shapes),
@@ -249,6 +257,34 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// value only before a complete active handoff, a non-anchor logfmt field, or
 /// an empty record tail; in an `=`-delimited query field it ends the field
 /// unconditionally.
+///
+/// Serialized multi-value header arrays (a quoted header key followed by `:`
+/// and `[`) are masked per string element in place across all eleven HTTP
+/// credential header names and the five lanes: `cookie_headers`
+/// (`set-cookie`/`cookie`; cookie-shaped elements mask, non-cookie prose is
+/// rescanned), `api_key_headers`, and the colon-only `authorization`,
+/// `proxy-authorization`, and `proxy_authorization` names in `auth_headers`,
+/// `auth_headers_extended`, and `auth_headers_strict`. Compact/pretty JSON,
+/// Python `repr`, depth-1 JSON-in-JSON, `repr(json.dumps(...))`, mixed
+/// `json.dumps(repr(json.dumps(...)))`, and depth-2
+/// forms round-trip with JSON/Python scalars and preserved elements (`"***"`,
+/// empty/whitespace strings, correlation tokens, valid PEM private-key
+/// headers) verbatim and other bare unquoted tokens failing closed to `***`.
+/// Every emitted mask span is its own edit, and a prose element or bare-led
+/// comma list can emit more than one span: in a `CompiledRedactor`,
+/// `allow_exact`/`allow_prefixes` judge each emitted candidate span
+/// (credential-only for known-scheme auth lanes, element content for
+/// whole-element lanes), literal/template/token replacements apply per emitted
+/// span, and `max_spans` charges one edit per emitted span. Explicit out-of-scope
+/// deferrals:
+/// `oauth_tokens` arrays (`{"access_token": ["t1", "t2"]}`), Go
+/// `fmt.Printf` unquoted bracket syntax (`map[Set-Cookie:[...]]`) and bare
+/// unquoted `[` values (`x-api-key: [k1]`), Python tuple serialization
+/// (`{'x-api-key': ('k1', 'k2')}`), closer-led comma lists, the pre-existing
+/// scalar Basic `auth_headers` no-op span on `Authorization: Bearer ***`
+/// (including nested scalar headers reached via prose reentry), and arbitrary
+/// self-matching custom-replacement idempotence and caller replacement
+/// JSON-escaping.
 ///
 /// One-call contract: the chain repeats over its own output until the value
 /// stops changing (capped at the core's round budget; a value still

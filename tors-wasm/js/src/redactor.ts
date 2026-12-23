@@ -456,9 +456,14 @@ export class CompiledRedactor implements Disposable {
    * reverts it to the whole union. A frame-preserving winner also falls back to
    * the whole union when the union expands past it or a non-empty losing
    * candidate's redaction window lies outside its capture, except an exact
-   * same-span full-match override against a non-empty capture. Without overlap
-   * resolution every rule's surviving candidates are reported separately, which
-   * is the diagnostic for seeing what overlapped.
+   * same-span full-match override against a non-empty capture. A nested
+   * log-builtin candidate that starts at its anchor frame's value boundary is
+   * dropped when an outranking surviving log-builtin candidate fully covers
+   * that anchor frame and either covers the nested candidate whole or ends at a
+   * `&` query separator before its fail-closed tail, matching the canonical
+   * ordered chain erasing the nested anchor. Without overlap resolution every
+   * rule's surviving candidates are reported separately, which is the
+   * diagnostic for seeing what overlapped.
    */
   findSpans(text: string, resolveOverlaps = true): readonly CompiledSpan[] {
     const handle = this.#managed.live("findSpans");
@@ -643,7 +648,12 @@ export class CompiledRedactor implements Disposable {
    * those projected obligations (not necessarily a superset of resolved mode).
    * Deletion gaps immediately before or after a match widen the reported span through
    * the gap, and a lone surrogate is non-printable exactly as it is in
-   * {@link scrubFolded}.
+   * {@link scrubFolded}. A nested log-builtin candidate that starts at its
+   * anchor frame's value boundary is dropped when an outranking surviving
+   * log-builtin candidate fully covers that anchor frame and either covers the
+   * nested candidate whole or ends at a `&` query separator before its
+   * fail-closed tail, matching the canonical ordered chain erasing the nested
+   * anchor.
    *
    * The compiled `onLimitExceeded` policy does not apply: a span report can never be
    * fabricated from a text the engine did not scan, so every limit overflow throws.

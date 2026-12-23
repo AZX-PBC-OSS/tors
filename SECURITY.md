@@ -53,12 +53,18 @@ owning lane is inactive or the tail is incomplete). Its residuals
 are disclosed in `docs/api.md` rather than guessed at: ordinary prose after an
 explicit header separator and a `, ` separator masks as credential material, a
 nonempty generic `name=value` element after comma-OWS is preserved as a
-trailing field, whitespace that is not RFC 9110 OWS ends the list, and a
-quoted or matched closer-bearing element anywhere in the list (at the start or in the
-middle) ends masking and leaves later bare elements readable.
-`auth_headers_strict` has its own comma rules (its single-credential boundary
-and its breaking unknown-scheme changes are disclosed below), and
-`LOG_RULES_DEFAULT` leaves `api_key_headers` untouched.
+trailing field, and whitespace that is not RFC 9110 OWS ends the list. Quoted
+and mixed comma-OWS lists mask atomically (`x-api-key: "KEY_ONE", "KEY_TWO"`,
+`x-api-key: k1, "k2"`, `x-api-key: k1, "k2", k3`, and
+`x-goog-api-key: k1,k1; "k2","k2"` become `x-api-key: ***` /
+`x-goog-api-key: ***`), with preserved `***` or correlation-token first
+elements traversing the list, glued quoted tails failing closed over the rest,
+and wrapper-quoted lists keeping their outer wrapper (including
+raw-string-wrapped headers, where a trailing escaped opener stays preserved
+and an unterminated escaped element keeps its closing wrapper); closer-led
+lists stay a preserved control. `auth_headers_strict` has its own comma rules (its
+single-credential boundary and its breaking unknown-scheme changes are
+disclosed below), and `LOG_RULES_DEFAULT` leaves `api_key_headers` untouched.
 
 The auth-header lanes carry the same contract. When selected together,
 `auth_headers_strict` completely subsumes `auth_headers_extended`. Paired with
@@ -92,14 +98,18 @@ credential or list survives (`Authorization: opaque_tok, next=1` becomes
 `Authorization: ***, next=1`, and
 `Authorization: CustomScheme k1, k2 request_id=abc` becomes
 `Authorization: *** request_id=abc`). On bare-led unknown-scheme or scheme-less
-lists, a standalone quoted element at a record boundary ends masking just
-like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
-`Authorization: ***, "value"`), while a quoted element with trailing
-credential material or a glued tail fails closed over the rest of the value
+lists, quoted and mixed strict header lists mask atomically
+(`Authorization: "KEY_ONE", "KEY_TWO"`, `Authorization: k1, "k2"`,
+`Authorization: CustomScheme k1, "k2"`, and
+`Authorization: CustomScheme k1, "a status=SECRET"` all become
+`Authorization: ***`); a quoted element with trailing credential material or a
+glued tail fails closed over the rest of the value
 (`Authorization: CustomScheme k1, "k2" extra_secret` becomes
 `Authorization: ***`, and
 `authorization=CustomScheme k1, "k2" extra_secret&status=500` becomes
-`authorization=***&status=500`), whereas a leading `#auth-param` list
+`authorization=***&status=500`), while a quoted-key record boundary keeps the
+following sibling (`Authorization: CustomScheme k1, "next": "safe"}` becomes
+`Authorization: ***, "next": "safe"}`), and a leading `#auth-param` list
 (`Authorization: CustomScheme id=1, "value"`) fails closed to
 `Authorization: ***`. A `'` and an
 `&` never join an unknown scheme name, so repr-style outer quotes and
@@ -205,7 +215,14 @@ context, and cold-path `BTreeMap`s for multi-anchor chain verdicts and nested
 legacy empty-header chains), so scans stay strictly linear or O(N log N) and
 ordinary single-anchor paths allocate nothing for the memo; the punctuation,
 container-bracket, and empty-quote grammar work is linear in the input and
-does not change the cold multi-anchor O(N log N) bound. Valid
+does not change the cold multi-anchor O(N log N) bound. `cookie_headers` masks
+comma-joined quoted cookie lists whole (`Cookie: theme="dark",
+session=SECRETVALUE` and `Cookie: a="foo', bar", b=SECRET` become
+`Cookie: ***`), keeps a quoted-key record boundary
+(`Cookie: theme="dark", "user": "ada"` becomes `Cookie: ***, "user": "ada"`),
+ends cleanly at real or literal newlines, and is fail-closed when a suffix is
+neither a continuation nor a record boundary
+(`Cookie: theme="dark", status=500` becomes `Cookie: ***`). Valid
 mid-value PEM private-key headers are preserved
 unconditionally across the auth and bare-Bearer lanes because the header text
 is never credential material; the PEM key block is left to `secret_tokens` or
@@ -232,6 +249,41 @@ multi-stage builtins preserve each other's valid anchors just like `log:all`,
 while standalone compiled auth builtins keep the same non-regression. Those
 are expected behaviour at the documented boundary, not vulnerabilities;
 under-redaction outside the disclosed boundaries is in scope.
+
+A serialized multi-value header array (a quoted header key followed by `:` and
+`[`) is masked per string element in place across all eleven HTTP credential
+header names and the five lanes: `cookie_headers` (`set-cookie`, `cookie`;
+cookie-shaped elements mask, non-cookie prose is rescanned), `api_key_headers`,
+and the colon-only `authorization`, `proxy-authorization`, and
+`proxy_authorization` names in `auth_headers`, `auth_headers_extended`, and
+`auth_headers_strict`. Valid JSON and Python `repr` framing is preserved at
+compact, pretty LF/CRLF, repr, depth-1 JSON-in-JSON, `repr(json.dumps(...))`,
+mixed `json.dumps(repr(json.dumps(...)))`, and depth-2 forms, with JSON/Python
+scalars and preserved elements (`"***"`,
+empty/whitespace strings, correlation tokens, valid PEM private-key headers)
+left verbatim and other bare unquoted tokens failing closed to `***`. In
+`CompiledRedactor`, allowlists judge each emitted candidate span
+(credential-only for known-scheme auth lanes, element content for whole-element
+lanes) and every emitted mask span is its own edit for
+`allow_exact`/`allow_prefixes`, literal/template/token replacements, and
+`max_spans`; a prose element or bare-led comma list can emit more than one
+span. Every reported span is UTF-16 on the Node/Bun surface, so
+`slice(start, end)` recovers the exact masked span.
+
+Explicit out-of-scope deferrals under this serialized-array path (not
+supported, and never claimed as fixed):
+
+1. `oauth_tokens` arrays (`{"access_token": ["t1", "t2"]}`).
+2. Go `fmt.Printf` unquoted bracket syntax (`map[Set-Cookie:[...]]`) and bare
+   unquoted `[` values (`x-api-key: [k1]`).
+3. Python tuple serialization (`{'x-api-key': ('k1', 'k2')}`).
+4. Closer-led comma lists (`x-api-key: k1, (k2), k3`).
+5. The pre-existing scalar Basic `auth_headers` no-op span on
+   `Authorization: Bearer ***` (including nested scalar headers reached via
+   prose reentry).
+6. Arbitrary self-matching custom-replacement idempotence and caller
+   replacement JSON-escaping (the engine masks with a destination-safe built-in
+   and does not JSON-escape arbitrary caller replacement text).
 
 The compiled redactor's multi-round mode is fail-closed by construction.
 `max_rounds` (default `1`, accepted range `1..=32`) bounds how many
@@ -275,7 +327,13 @@ redaction if the union expands past the winner or if any non-empty losing
 candidate's redaction window falls outside the winner's capture (for example,
 a secret or PII span inside an unredacted anchor phrase), while exact same-span
 full-match priority overrides against a non-empty capture continue to honor the
-higher-priority frame.
+higher-priority frame. Before clustering, a nested log-builtin candidate that
+starts at its anchor frame's value boundary is dropped when an outranking
+surviving log-builtin candidate fully covers that anchor frame and either
+covers the nested candidate whole or ends at a `&` query separator before its
+fail-closed tail, reflecting the canonical ordered chain erasing the nested
+anchor; both candidates' own filters run first, so an exempt or rejected outer
+owner cannot hide the nested credential.
 
 The `url` rule's `allow_hosts` field carries its own disclosed boundaries.
 The rule matches a whole RFC 3986 ASCII URL token (scheme through path,

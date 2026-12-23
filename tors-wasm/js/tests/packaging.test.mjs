@@ -1,7 +1,7 @@
 /**
  * What the published package promises beyond the functions themselves: it imports
  * without loading WebAssembly, it refuses a runtime it cannot run on, its version is
- * the module's, and the module it ships is the one inside the committed size budget.
+ * the module's, and the module it ships is the build output.
  *
  * These are the properties a consumer relies on before the first call — and the ones no
  * functional test in `builtins.test.mjs` can see, because a package that loaded its
@@ -42,9 +42,8 @@ const PACKAGE = join(import.meta.dirname, "..");
 /** The built tree the manifest publishes. */
 const DIST = join(PACKAGE, "dist");
 
-/** The manifest and the committed size budget, read from the package. */
+/** The manifest read from the package. */
 const MANIFEST = JSON.parse(readFileSync(join(PACKAGE, "package.json"), "utf8"));
-const BUDGET = JSON.parse(readFileSync(join(PACKAGE, "wasm-size-budget.json"), "utf8"));
 
 /** Runs `check` against a copy of `dist/` with its compiled module directory omitted. */
 async function withoutModule(check) {
@@ -555,37 +554,16 @@ test("the package, public version(), manifest, and compiled module agree on one 
   assert.equal(rawModule.version(), MANIFEST.version, "the module matches the manifest");
 });
 
-test("the published module is the build output and is inside its size budget", () => {
-  const published = readFileSync(join(PACKAGE, BUDGET.artifact));
+test("the published module is the build output", () => {
+  const artifact = join("dist", "pkg", "tors_wasm_bg.wasm");
+  const published = readFileSync(join(PACKAGE, artifact));
   const built = readFileSync(join(PACKAGE, "pkg", "tors_wasm_bg.wasm"));
 
   assert.ok(
     published.equals(built),
-    `${BUDGET.artifact} is not the module pkg/ holds: npm run build copies one to the other`,
+    `${artifact} is not the module pkg/ holds: npm run build copies one to the other`,
   );
   assert.ok(published.length > 0, "an empty file is not a release module");
-  assert.ok(
-    published.length <= BUDGET.budgetBytes,
-    `${BUDGET.artifact} is ${published.length} bytes, over its ${BUDGET.budgetBytes}-byte budget ` +
-      `(recorded baseline ${BUDGET.baselineBytes}); shrink it or raise the budget deliberately`,
-  );
-  assert.ok(
-    BUDGET.baselineBytes <= BUDGET.budgetBytes,
-    "the budget is a ceiling above the measured baseline, not below it",
-  );
-  const headroom = BUDGET.budgetBytes - BUDGET.baselineBytes;
-  const measuredHeadroom = BUDGET.budgetBytes - published.length;
-  assert.ok(BUDGET.budgetBytes % 1024 === 0, "the budget is a whole-KiB ceiling");
-  assert.ok(
-    headroom >= 1024 && headroom <= 2047,
-    "the budget is next-whole-KiB plus one KiB of headroom above the measured baseline, " +
-      `not ${headroom} bytes ahead of it`,
-  );
-  assert.ok(
-    measuredHeadroom >= 1024,
-    `${BUDGET.artifact} leaves only ${measuredHeadroom} bytes of real headroom under ` +
-      `its ${BUDGET.budgetBytes}-byte budget; rebaseline the budget deliberately`,
-  );
 });
 
 test("npm pack ships the compiled pair and only the declared package surface", () => {

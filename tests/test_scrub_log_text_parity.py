@@ -150,6 +150,7 @@ from hypothesis import strategies as st
 from scrub_container_helpers import assert_serializer_sibling as _assert_serializer_sibling
 from scrub_container_helpers import serialize_container as _serialize_container
 
+import reference
 import tors
 from reference import (
     _CRED_PARAM_NAMES,
@@ -1082,6 +1083,22 @@ _CORPUS: list[str] = [
     "{'msg': 'req Cookie: sid=abc', 'level': 'INFO'}",
     "Cookie: ***",
     "Set-Cookie: ***",
+    'Cookie: theme="dark", session=SECRETVALUE',
+    "Cookie: a=\"foo', bar\", b=SECRET",
+    'Cookie: prefs="v1", "opaque_cookie_val", session=SECRETVALUE',
+    'Cookie: theme="dark", "user": "ada"',
+    'Cookie: theme="dark"\r\nHost: example.com',
+    r'Cookie: theme="a\\", session=SECRET',
+    '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}',
+    "{'msg': 'hdr Cookie: theme=\"dark\", session=SECRET', 'user': 'ada'}",
+    '["req Cookie: theme=\'dark\'", "other"]',
+    '["req Cookie: name=O\'Brien", "other"]',
+    r'["hdr Cookie: sid=foo\\", "safe"]',
+    '["req Cookie: theme=\'unclosed", "other"]',
+    "Cookie: theme='a\", \"session=SECRETVALUE\"",
+    'msg="x" Cookie: theme=\'a", "session=SECRETVALUE"',
+    r'''{'payload': '{"msg": "hdr Cookie: theme=\\"dark\\", session=SECRET''',
+    'x-api-key: Cookie: theme="dark", session=SECRETVALUE',
     "cookie: chocolate chip",
     "No cookie: retrying",
     '{"cookie": "enabled"}',
@@ -1661,8 +1678,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 15_310
-_RULE_LANE_COUNT = 39  # 15,310 x 39 = 597,090 (lane, text) pairs
+_CORPUS_CASE_COUNT = 15_326
+_RULE_LANE_COUNT = 39  # 15,326 x 39 = 597,714 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -3454,6 +3471,20 @@ class TestSerializerWrappedContainers:
             _assert_serializer_sibling(got, _shape_of(text))
             _assert_one_round_parity(text, [lane])
 
+    @example(
+        family=next(family for family in _SERIALIZER_FAMILIES if family[0] == "cookie"),
+        run=1,
+        punct="\\",
+        shape="repr",
+        inner="",
+    )
+    @example(
+        family=next(family for family in _SERIALIZER_FAMILIES if family[0] == "cookie"),
+        run=9,
+        punct="\\",
+        shape="repr_solo",
+        inner=",",
+    )
     @given(
         family=st.sampled_from(_SERIALIZER_FAMILIES),
         run=st.integers(min_value=0, max_value=18),
@@ -3526,6 +3557,93 @@ class TestSerializerWrappedContainers:
         assert "secret123" not in got
         assert "extra=leak" not in got
         assert tors.scrub_log_text(got, ["cookie_headers"]) == got
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ('Cookie: theme="dark", session=SECRETVALUE', "Cookie: ***"),
+            ('Cookie: a="1", b="SECRET", c=SECRET2', "Cookie: ***"),
+            (
+                'Cookie: prefs="v1", "opaque_cookie_val", session=SECRETVALUE',
+                "Cookie: ***",
+            ),
+            (
+                'Cookie: theme="dark", "user": "ada"',
+                'Cookie: ***, "user": "ada"',
+            ),
+            (
+                'Cookie: theme="dark"\r\nHost: example.com',
+                "Cookie: ***\r\nHost: example.com",
+            ),
+            (r'Cookie: theme="a\\", session=SECRET', "Cookie: ***"),
+            (
+                'Cookie: theme="a\\\\"\r\nHost: example.com',
+                "Cookie: ***\r\nHost: example.com",
+            ),
+            (
+                '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}',
+                '{"msg": "hdr Cookie: ***", "user": "ada"}',
+            ),
+            (
+                '["req Cookie: theme=\'dark\'", "other"]',
+                '["req Cookie: ***", "other"]',
+            ),
+            (
+                '["req Cookie: name=O\'Brien", "other"]',
+                '["req Cookie: ***", "other"]',
+            ),
+            (
+                r'["hdr Cookie: sid=foo\\", "safe"]',
+                r'["hdr Cookie: ***", "safe"]',
+            ),
+            (
+                r'''{'payload': '{"msg": "hdr Cookie: theme=\\"dark\\", session=SECRET''',
+                r'''{'payload': '{"msg": "hdr Cookie: ***''',
+            ),
+            ("Cookie: sid=abc')secret", "Cookie: ***"),
+            ('Cookie: theme="dark")secret', "Cookie: ***"),
+            (
+                "Cookie: theme='a\", \"session=SECRETVALUE\"",
+                "Cookie: ***",
+            ),
+            (
+                'msg="x" Cookie: theme=\'a", "session=SECRETVALUE"',
+                'msg="x" Cookie: ***',
+            ),
+            ('log(Cookie: theme="dark")', "log(Cookie: ***)"),
+            ("Error('hdr Cookie: theme=\"dark\"')", "Error('hdr Cookie: ***')"),
+            ('Cookie: "theme=dark", status=500', 'Cookie: "***", status=500'),
+        ],
+    )
+    def test_comma_joined_quoted_cookie_values_match_oracle_and_mask_whole(
+        self, text: str, expected: str
+    ) -> None:
+        got = tors.scrub_log_text(text, ["cookie_headers"])
+        want = reference_scrub_log_text(text, ["cookie_headers"])
+
+        assert got == expected
+        assert want == expected
+        assert "SECRET" not in got
+        assert "opaque_cookie_val" not in got
+        assert tors.scrub_log_text(got, ["cookie_headers"]) == got
+        _assert_one_round_parity(text, ["cookie_headers"])
+
+    @pytest.mark.parametrize("shape", ["raw", "repr", "repr_solo", "raw_array"])
+    def test_comma_joined_quoted_cookie_values_preserve_serializer_siblings(
+        self, shape: str
+    ) -> None:
+        text = _serialize_container(
+            'hdr Cookie: theme="dark", session=SECRETVALUE', shape
+        )
+
+        got = tors.scrub_log_text(text, ["cookie_headers"])
+        want = reference_scrub_log_text(text, ["cookie_headers"])
+
+        assert got == want
+        assert "SECRETVALUE" not in got
+        _assert_serializer_sibling(got, shape)
+        assert tors.scrub_log_text(got, ["cookie_headers"]) == got
+        _assert_one_round_parity(text, ["cookie_headers"])
 
     @pytest.mark.parametrize(
         ("text", "rules", "expected", "secret"),
@@ -3711,6 +3829,398 @@ class TestSerializerWrappedContainers:
         assert parsed[0] == "Authorization: ***"
         assert parsed[1] == sibling
         assert tors.scrub_log_text(got, rules) == got
+
+# --- structured quoted-list, quoted-cookie, and serialized-array properties ----------
+
+_STRUCTURED_MARKER = "SECRETMARK42"
+_QUOTED_LIST_HEADER_KINDS = ("api_key", "auth_strict")
+_QUOTED_LIST_HEADERS = {
+    "api_key": (
+        "x-api-key",
+        "x_api_key",
+        "api-key",
+        "api_key",
+        "x-goog-api-key",
+        "x_goog_api_key",
+    ),
+    "auth_strict": ("Authorization", "Proxy-Authorization", "proxy_authorization"),
+}
+_QUOTED_LIST_SHAPES = (
+    "quoted_pair",
+    "mixed_bare_quoted",
+    "mixed_quoted_bare",
+    "leading_space_quoted",
+    "single_quoted_pair",
+    "escaped_quoted",
+    "glued_after_quote",
+    "compact_quoted_pair",
+    "trailing_logfmt",
+    "astral_quoted",
+)
+_COOKIE_QUOTED_HEADERS = ("Cookie", "Set-Cookie")
+_COOKIE_QUOTED_SHAPES = (
+    "quoted_pair",
+    "multiple_quoted",
+    "opaque_quoted",
+    "empty_quoted",
+    "inner_quote_comma",
+    "escaped_backslash",
+    "unterminated_quoted",
+)
+_COOKIE_TAILS = {
+    "none": "",
+    "path_attribute": "; Path=/",
+    "status_field": " status=200",
+    "newline_host": "\r\nHost: example.com",
+}
+_STRUCTURED_WRAPPERS = ("plain", "json", "repr", "repr_solo", "raw_array")
+_STRUCTURED_WRAPPER_SHAPES = {
+    "json": "raw",
+    "repr": "repr",
+    "repr_solo": "repr_solo",
+    "raw_array": "raw_array",
+}
+_SERIALIZED_ARRAY_HEADERS = {
+    "cookie_headers": ("set-cookie", "cookie"),
+    "api_key_headers": (
+        "x-api-key",
+        "x_api_key",
+        "api-key",
+        "api_key",
+        "x-goog-api-key",
+        "x_goog_api_key",
+    ),
+    "auth_headers": (
+        "Authorization",
+        "Proxy-Authorization",
+        "proxy_authorization",
+    ),
+    "auth_headers_extended": (
+        "Authorization",
+        "Proxy-Authorization",
+        "proxy_authorization",
+    ),
+    "auth_headers_strict": (
+        "Authorization",
+        "Proxy-Authorization",
+        "proxy_authorization",
+    ),
+}
+_SERIALIZED_ARRAY_LANES = tuple(_SERIALIZED_ARRAY_HEADERS)
+_SERIALIZED_ARRAY_SHAPES = (
+    "compact_json",
+    "pretty_json_lf",
+    "pretty_json_crlf",
+    "depth1_json_string",
+    "repr_json_string",
+    "depth2_repr_json",
+    "malformed_missing_closers",
+)
+_SERIALIZED_ARRAY_CONTENTS = (
+    "credential_pair",
+    "preserved_and_credential",
+    "prose_and_credential",
+    "primitives_and_credential",
+    "nested_prose_header",
+)
+
+
+def _python_repr_string(text: str) -> str:
+    return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _quoted_list_text(shape: str) -> str:
+    marker = _STRUCTURED_MARKER
+    if shape == "quoted_pair":
+        return f'"{marker}", "other"'
+    if shape == "mixed_bare_quoted":
+        return f'k1, "{marker}"'
+    if shape == "mixed_quoted_bare":
+        return f'"a", {marker}'
+    if shape == "leading_space_quoted":
+        return f'k1, " {marker}"'
+    if shape == "single_quoted_pair":
+        return f"'a', '{marker}'"
+    if shape == "escaped_quoted":
+        return r'"a\"' + marker + r'\"", "b"'
+    if shape == "glued_after_quote":
+        return f'"a"{marker}'
+    if shape == "compact_quoted_pair":
+        return f'"a","{marker}"'
+    if shape == "trailing_logfmt":
+        return f'k1, "a", "{marker}", status=500'
+    return f'"😀", "{marker}"'
+
+
+def _cookie_quoted_text(shape: str) -> str:
+    marker = _STRUCTURED_MARKER
+    if shape == "quoted_pair":
+        return f'theme="dark", session={marker}'
+    if shape == "multiple_quoted":
+        return f'a="1", b="{marker}", c=other'
+    if shape == "opaque_quoted":
+        return f'prefs="v1", "opaque_cookie", session={marker}'
+    if shape == "empty_quoted":
+        return f'a="", b={marker}'
+    if shape == "inner_quote_comma":
+        return f'a="foo\', bar", b={marker}'
+    if shape == "escaped_backslash":
+        return r'theme="a\\", session=' + marker
+    return f'theme="unclosed, session={marker}'
+
+
+def _structured_wrapper_text(payload: str, wrapper: str) -> str:
+    if wrapper == "plain":
+        return payload
+    return _serialize_container(payload, _STRUCTURED_WRAPPER_SHAPES[wrapper])
+
+
+def _serialized_array_elements(lane: str, content: str) -> list[str]:
+    marker = _STRUCTURED_MARKER
+    if lane == "cookie_headers":
+        if content == "credential_pair":
+            return [json.dumps(f"session={marker}; Path=/"), json.dumps("a=1")]
+        if content == "preserved_and_credential":
+            return [json.dumps("***"), json.dumps(f"session={marker}")]
+        if content == "prose_and_credential":
+            return [json.dumps("analytics"), json.dumps(f"session={marker}")]
+        if content == "primitives_and_credential":
+            return [
+                "123",
+                "null",
+                "true",
+                "false",
+                json.dumps(f"session={marker}"),
+            ]
+        return [json.dumps(f"msg: Cookie: sid={marker}")]
+    if lane == "api_key_headers":
+        if content == "credential_pair":
+            return [json.dumps(marker), json.dumps("other")]
+        if content == "preserved_and_credential":
+            return [json.dumps("***"), json.dumps(marker)]
+        if content == "prose_and_credential":
+            return [json.dumps("analytics"), json.dumps(marker)]
+        if content == "primitives_and_credential":
+            return ["123", "null", "true", "false", json.dumps(marker)]
+        return [json.dumps(f"x-api-key: {marker}")]
+    if content == "credential_pair":
+        return [json.dumps(f"Bearer {marker}"), json.dumps("Bearer other")]
+    if content == "preserved_and_credential":
+        return [json.dumps("Bearer ***"), json.dumps(f"Bearer {marker}")]
+    if content == "prose_and_credential":
+        return [json.dumps("prose"), json.dumps(f"Bearer {marker}")]
+    if content == "primitives_and_credential":
+        return ["123", "null", "true", "false", json.dumps(f"Bearer {marker}")]
+    return [json.dumps(f"msg: Authorization: Bearer {marker}")]
+
+
+def _serialized_array_text(
+    lane: str, shape: str, content: str, seed: int
+) -> tuple[str, str]:
+    headers = _SERIALIZED_ARRAY_HEADERS[lane]
+    header = headers[seed % len(headers)]
+    elements = _serialized_array_elements(lane, content)
+    rendered = ", ".join(elements)
+    compact = f'{{"{header}": [{rendered}], "user": "ada"}}'
+    if shape == "compact_json":
+        text = compact
+    elif shape == "pretty_json_lf":
+        text = json.dumps(json.loads(compact), indent=2)
+    elif shape == "pretty_json_crlf":
+        text = json.dumps(json.loads(compact), indent=2).replace("\n", "\r\n")
+    elif shape == "depth1_json_string":
+        text = json.dumps(compact)
+    elif shape == "repr_json_string":
+        text = _python_repr_string(compact)
+    elif shape == "depth2_repr_json":
+        text = "{'payload': " + _python_repr_string(compact) + "}"
+    else:
+        text = f'{{"{header}": [{rendered}'
+    return text, header
+
+
+def _assert_serialized_array_sibling(got: str, shape: str, header: str) -> None:
+    if shape in ("compact_json", "pretty_json_lf", "pretty_json_crlf"):
+        parsed = json.loads(got)
+    elif shape == "depth1_json_string":
+        parsed = json.loads(json.loads(got))
+    elif shape == "repr_json_string":
+        parsed = json.loads(ast.literal_eval(got))
+    else:
+        parsed = json.loads(ast.literal_eval(got)["payload"])
+    assert parsed.get("user") == "ada", (shape, got)
+    assert isinstance(parsed.get(header), list), (shape, header, got)
+
+
+@functools.cache
+def _structured_lane(builtin: str) -> tors.CompiledRedactor:
+    return tors.CompiledRedactor([tors.Rule.builtin("lane", builtin)])
+
+
+def _assert_structured_compiled(
+    redactor: tors.CompiledRedactor,
+    text: str,
+    got: str,
+    *,
+    label: str,
+    second_pass_clean: bool = True,
+) -> None:
+    assert redactor.scrub(text) == got, label
+    assert redactor.scrub(got) == got, label
+    spans = redactor.find_spans(text)
+    report = redactor.scrub_report(text)
+    assert report["text"] == got, label
+    assert report["spans"] == spans, label
+    previous_end = 0
+    cursor = 0
+    rebuilt: list[str] = []
+    for span in spans:
+        start, end = span["start"], span["end"]
+        assert 0 <= start < end <= len(text), (label, span)
+        assert start >= previous_end, (label, span)
+        previous_end = end
+        rebuilt.append(text[cursor:start])
+        rebuilt.append("***")
+        cursor = end
+    rebuilt.append(text[cursor:])
+    assert "".join(rebuilt) == got, label
+    if second_pass_clean:
+        assert redactor.find_spans(got) == [], (label, got)
+
+
+@st.composite
+def _quoted_list_case(draw: st.DrawFn) -> tuple[str, str, str, int]:
+    return (
+        draw(st.sampled_from(_QUOTED_LIST_HEADER_KINDS)),
+        draw(st.sampled_from(_QUOTED_LIST_SHAPES)),
+        draw(st.sampled_from(_STRUCTURED_WRAPPERS)),
+        draw(st.integers(min_value=0, max_value=255)),
+    )
+
+
+@st.composite
+def _cookie_quoted_case(draw: st.DrawFn) -> tuple[str, str, str, str, int]:
+    return (
+        draw(st.sampled_from(_COOKIE_QUOTED_HEADERS)),
+        draw(st.sampled_from(_COOKIE_QUOTED_SHAPES)),
+        draw(st.sampled_from(tuple(_COOKIE_TAILS))),
+        draw(st.sampled_from(_STRUCTURED_WRAPPERS)),
+        draw(st.integers(min_value=0, max_value=255)),
+    )
+
+
+@st.composite
+def _serialized_array_case(draw: st.DrawFn) -> tuple[str, str, str, int]:
+    return (
+        draw(st.sampled_from(_SERIALIZED_ARRAY_LANES)),
+        draw(st.sampled_from(_SERIALIZED_ARRAY_SHAPES)),
+        draw(st.sampled_from(_SERIALIZED_ARRAY_CONTENTS)),
+        draw(st.integers(min_value=0, max_value=255)),
+    )
+
+
+def _assert_quoted_list_structured(
+    header_kind: str, shape: str, wrapper: str, seed: int
+) -> None:
+    headers = _QUOTED_LIST_HEADERS[header_kind]
+    header = headers[seed % len(headers)]
+    text = _structured_wrapper_text(f"{header}: {_quoted_list_text(shape)}", wrapper)
+    lane = "api_key_headers" if header_kind == "api_key" else "auth_headers_strict"
+    label = f"header={header_kind} shape={shape} wrapper={wrapper} seed={seed}"
+    for rules, builtin in (([lane], f"log:{lane}"), ("all", "log:all")):
+        got = tors.scrub_log_text(text, rules)
+        assert got == reference_scrub_log_text(text, rules), label
+        assert _STRUCTURED_MARKER not in got, (label, got)
+        assert tors.scrub_log_text(got, rules) == got, label
+        if wrapper != "plain":
+            _assert_serializer_sibling(got, _STRUCTURED_WRAPPER_SHAPES[wrapper])
+        _assert_structured_compiled(
+            _structured_lane(builtin), text, got, label=label
+        )
+
+
+def _assert_cookie_quoted_structured(
+    header: str, shape: str, tail: str, wrapper: str, seed: int
+) -> None:
+    payload = f"{header}: {_cookie_quoted_text(shape)}{_COOKIE_TAILS[tail]}"
+    text = _structured_wrapper_text(payload, wrapper)
+    label = f"header={header} shape={shape} tail={tail} wrapper={wrapper} seed={seed}"
+    for rules, builtin in (
+        (["cookie_headers"], "log:cookie_headers"),
+        ("all", "log:all"),
+    ):
+        got = tors.scrub_log_text(text, rules)
+        assert got == reference_scrub_log_text(text, rules), label
+        assert _STRUCTURED_MARKER not in got, (label, got)
+        assert tors.scrub_log_text(got, rules) == got, label
+        if wrapper != "plain":
+            _assert_serializer_sibling(got, _STRUCTURED_WRAPPER_SHAPES[wrapper])
+        _assert_structured_compiled(
+            _structured_lane(builtin), text, got, label=label
+        )
+
+
+def _assert_serialized_array_structured(
+    lane: str, shape: str, content: str, seed: int
+) -> None:
+    text, header = _serialized_array_text(lane, shape, content, seed)
+    label = f"lane={lane} shape={shape} content={content} seed={seed}"
+    # The exact nested scalar Basic header prose shape keeps its documented
+    # pre-existing deferral: the output is still a one-call fixed point, but
+    # it is excluded from the blanket empty-second-pass assertion.
+    nested_basic_prose_deferral = (
+        lane == "auth_headers" and content == "nested_prose_header"
+    )
+    for rules, builtin in (([lane], f"log:{lane}"), ("all", "log:all")):
+        got = tors.scrub_log_text(text, rules)
+        assert got == reference_scrub_log_text(text, rules), label
+        assert _STRUCTURED_MARKER not in got, (label, got)
+        assert tors.scrub_log_text(got, rules) == got, label
+        if shape != "malformed_missing_closers":
+            _assert_serialized_array_sibling(got, shape, header)
+        _assert_structured_compiled(
+            _structured_lane(builtin),
+            text,
+            got,
+            label=label,
+            second_pass_clean=not (
+                rules == ["auth_headers"] and nested_basic_prose_deferral
+            ),
+        )
+
+
+class TestStructuredHeaderListAndArrayProperties:
+    def test_nested_basic_prose_deferral_does_not_extend_to_log_all(self) -> None:
+        text = '{"authorization": ["msg: Authorization: Bearer ***"]}'
+        redactor = _structured_lane("log:all")
+
+        out = tors.scrub_log_text(text, "all")
+
+        assert out == '{"authorization": ["***"]}'
+        assert redactor.scrub(out) == out
+        assert redactor.find_spans(out) == []
+
+    @given(case=_quoted_list_case())
+    @settings(max_examples=160, deadline=None)
+    def test_quoted_header_list_property_keeps_secrets_absent_and_frames_intact(
+        self, case: tuple[str, str, str, int]
+    ) -> None:
+        _assert_quoted_list_structured(*case)
+
+    @given(case=_cookie_quoted_case())
+    @settings(max_examples=160, deadline=None)
+    def test_quoted_cookie_property_keeps_secrets_absent_and_frames_intact(
+        self, case: tuple[str, str, str, str, int]
+    ) -> None:
+        _assert_cookie_quoted_structured(*case)
+
+    @given(case=_serialized_array_case())
+    @settings(max_examples=200, deadline=None)
+    def test_serialized_array_property_keeps_secrets_absent_and_frames_intact(
+        self, case: tuple[str, str, str, int]
+    ) -> None:
+        _assert_serialized_array_structured(*case)
+
 
 def _shape_of(text: str) -> str:
     if text.startswith("["):
@@ -4104,3 +4614,230 @@ def test_reference_oracle_handles_string_preset_names_explicitly() -> None:
     assert tors.scrub_log_text(truncated_pem, "all") == "***"
     with pytest.raises(ValueError, match="unknown rules preset"):
         reference_scrub_log_text(sample, "bogus")
+
+
+_SERIALIZED_ARRAY_PARITY_HEADERS = (
+    ("cookie_headers", ("set-cookie", "cookie"), "session={secret}; Path=/", "***"),
+    (
+        "api_key_headers",
+        (
+            "x-goog-api-key",
+            "x_goog_api_key",
+            "x-api-key",
+            "x_api_key",
+            "api-key",
+            "api_key",
+        ),
+        "{secret}",
+        "***",
+    ),
+    (
+        "auth_headers",
+        ("proxy-authorization", "proxy_authorization", "authorization"),
+        "Bearer {secret}",
+        "Bearer ***",
+    ),
+    (
+        "auth_headers_extended",
+        ("proxy-authorization", "proxy_authorization", "authorization"),
+        "Bearer {secret}",
+        "Bearer ***",
+    ),
+    (
+        "auth_headers_strict",
+        ("proxy-authorization", "proxy_authorization", "authorization"),
+        "Bearer {secret}",
+        "Bearer ***",
+    ),
+)
+
+
+def _serialized_array_renditions(value: dict[str, object]) -> tuple[str, ...]:
+    pretty = json.dumps(value, indent=2)
+    return (
+        json.dumps(value),
+        pretty,
+        pretty.replace("\n", "\r\n"),
+        json.dumps(json.dumps(value)),
+        repr(json.dumps(value)),
+        repr({"payload": json.dumps(value, indent=2)}),
+        repr(value),
+    )
+
+
+def test_serialized_header_array_lanes_match_reference_one_shot() -> None:
+    for lane, headers, template, masked in _SERIALIZED_ARRAY_PARITY_HEADERS:
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin(lane, f"log:{lane}")]
+        )
+        for header in headers:
+            obj = {
+                header: [
+                    template.format(secret="SECRETALPHA"),
+                    template.format(secret="SECRETBETA"),
+                ],
+                "user": "ada",
+            }
+            expected_obj = {header: [masked, masked], "user": "ada"}
+            for text, expected in zip(
+                _serialized_array_renditions(obj),
+                _serialized_array_renditions(expected_obj),
+                strict=True,
+            ):
+                once = reference.reference_scrub_log_text_once(text, [lane])
+                assert redactor.scrub(text) == once, (lane, header, text)
+                assert tors.scrub_log_text(
+                    text, [lane]
+                ) == reference.reference_scrub_log_text(text, [lane])
+                out = tors.scrub_log_text(text, [lane])
+                assert out == expected, (lane, header, text)
+                assert "SECRETALPHA" not in out
+                assert "SECRETBETA" not in out
+                assert tors.scrub_log_text(out, [lane]) == out
+
+
+_NEW_GRAMMAR_MARKER = "SECRETMARK42"
+
+_NEW_GRAMMAR_FLAT_CASES = (
+    (
+        'Authorization: "a", ' + _NEW_GRAMMAR_MARKER,
+        ["auth_headers_strict"],
+        "Authorization: ***",
+    ),
+    (
+        'Authorization: k1, "' + _NEW_GRAMMAR_MARKER + '"',
+        ["auth_headers_strict"],
+        "Authorization: ***",
+    ),
+    (
+        'Authorization: "a",' + _NEW_GRAMMAR_MARKER,
+        ["auth_headers_strict"],
+        "Authorization: ***",
+    ),
+    (
+        'Cookie: theme="dark", session=' + _NEW_GRAMMAR_MARKER,
+        ["cookie_headers"],
+        "Cookie: ***",
+    ),
+    (
+        'Cookie: a="1", b="' + _NEW_GRAMMAR_MARKER + '", c=other',
+        ["cookie_headers"],
+        "Cookie: ***",
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "rules", "expected"),
+    _NEW_GRAMMAR_FLAT_CASES,
+    ids=[
+        "strict-quoted-pair",
+        "strict-mixed-bare-quoted",
+        "strict-compact-quoted",
+        "cookie-quoted-pair",
+        "cookie-multiple-quoted",
+    ],
+)
+def test_new_header_list_and_cookie_grammar_keeps_secrets_absent_and_is_fixed_point(
+    text: str, rules: list[str], expected: str
+) -> None:
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == expected
+    assert _NEW_GRAMMAR_MARKER not in out
+    assert reference.reference_scrub_log_text(text, rules) == expected
+    assert tors.scrub_log_text(out, rules) == out
+
+
+_NEW_GRAMMAR_SERIALIZED_CASES = (
+    (
+        "cookie_headers",
+        "cookie",
+        ("msg: Cookie: sid=" + _NEW_GRAMMAR_MARKER, "other"),
+        ("msg: Cookie: ***", "other"),
+    ),
+    (
+        "api_key_headers",
+        "x-api-key",
+        ("msg: x-api-key: " + _NEW_GRAMMAR_MARKER, "other"),
+        ("***", "***"),
+    ),
+    (
+        "auth_headers",
+        "authorization",
+        ("msg: Authorization: Bearer " + _NEW_GRAMMAR_MARKER, "other"),
+        ("msg: Authorization: Bearer ***", "other"),
+    ),
+    (
+        "auth_headers_extended",
+        "authorization",
+        ("msg: Authorization: Bearer " + _NEW_GRAMMAR_MARKER, "other"),
+        ("msg: Authorization: Bearer ***", "other"),
+    ),
+    (
+        "auth_headers_strict",
+        "authorization",
+        ("msg: Authorization: Bearer " + _NEW_GRAMMAR_MARKER, "other"),
+        ("***", "***"),
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("lane", "header", "elements", "masked_elements"),
+    _NEW_GRAMMAR_SERIALIZED_CASES,
+    ids=[case[0] for case in _NEW_GRAMMAR_SERIALIZED_CASES],
+)
+def test_new_serialized_header_array_grammar_keeps_secrets_absent_across_depths(
+    lane: str,
+    header: str,
+    elements: tuple[str, ...],
+    masked_elements: tuple[str, ...],
+) -> None:
+    obj = {header: list(elements), "user": "ada"}
+    expected_obj = {header: list(masked_elements), "user": "ada"}
+    for depth in (0, 1, 2):
+        text = json.dumps(obj)
+        expected = json.dumps(expected_obj)
+        for _ in range(depth):
+            text = json.dumps(text)
+            expected = json.dumps(expected)
+
+        out = tors.scrub_log_text(text, [lane])
+
+        assert out == expected, (lane, depth)
+        assert _NEW_GRAMMAR_MARKER not in out, (lane, depth)
+        assert reference.reference_scrub_log_text(text, [lane]) == expected, (
+            lane,
+            depth,
+        )
+        assert tors.scrub_log_text(out, [lane]) == out, (lane, depth)
+        parsed: object = json.loads(out)
+        for _ in range(depth):
+            assert isinstance(parsed, str)
+            parsed = json.loads(parsed)
+        assert isinstance(parsed, dict)
+        assert parsed["user"] == "ada", (lane, depth)
+        assert parsed[header] == list(masked_elements), (lane, depth)
+
+
+def test_reference_strict_array_candidate_frames_match_emitted_any() -> None:
+    anchors = reference._PreservedAnchors(auth_strict=True)
+    strict_frames: list[tuple[int, int]] = []
+    candidates: list[tuple[int, int]] = []
+    spans = reference._auth_headers_strict_spans(
+        '{"authorization": ["***"]}', strict_frames, anchors, candidates
+    )
+    assert spans == []
+    assert strict_frames and candidates == []
+
+    strict_frames = []
+    candidates = []
+    spans = reference._auth_headers_strict_spans(
+        '{"authorization": ["Bearer SECRETALPHA"]}',
+        strict_frames,
+        anchors,
+        candidates,
+    )
+    assert spans
+    assert strict_frames and candidates

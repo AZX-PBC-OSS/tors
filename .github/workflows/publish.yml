@@ -302,8 +302,8 @@ jobs:
 
       - name: Test
         # The same suite the PR was merged under, over the artifact about to be
-        # published (the size-budget cell measures pkg/, the packaging cells
-        # read dist/, which the build above just produced).
+        # published (the packaging cells read dist/, which the build above just
+        # produced).
         working-directory: tors-wasm/js
         run: npm test
 

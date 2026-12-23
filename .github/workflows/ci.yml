@@ -162,6 +162,7 @@ jobs:
             src/pii_impl.rs
             src/secret_impl.rs
             src/scrub_impl.rs
+            src/scrub_impl/serialized_headers.rs
             src/utf16_impl.rs
             src/redactor_impl.rs
             src/redactor_error.rs
@@ -570,8 +571,7 @@ jobs:
     # (the pure-Rust cores, no WASM runtime), the release wasm-pack build
     # (its wasm-opt profile lives in tors-wasm/Cargo.toml), and the TypeScript
     # package's own tsc check, bundle, and node:test suite. Order matters: the
-    # size-budget test measures the wasm-opt output and the packaging tests
-    # load dist/, which `npm run build` bundles out of pkg/.
+    # packaging tests load dist/, which `npm run build` bundles out of pkg/.
     #
     # Gated on `lint` like the Python lanes: that job runs the same crate's
     # fmt/clippy/deny steps and fails in minutes, while these build-and-test

@@ -20,6 +20,7 @@ clear, and a token replacement digests the whole union.
 
 from __future__ import annotations
 
+import ast
 import functools
 import hashlib
 import inspect
@@ -1164,6 +1165,93 @@ def test_an_api_key_allowlist_preserves_a_comma_inside_a_quoted_value(
     assert redactor.find_spans(text) == []
 
 
+def test_quoted_and_mixed_strict_header_lists_mask_atomically() -> None:
+    cases = (
+        (
+            "log:api_key_headers",
+            'x-api-key: "KEY_ONE", "KEY_TWO"',
+            "x-api-key: ***",
+        ),
+        (
+            "log:api_key_headers",
+            'x-api-key: k1, "k2", k3',
+            "x-api-key: ***",
+        ),
+        (
+            "log:api_key_headers",
+            'x-api-key: k1, " status=SECRET',
+            "x-api-key: ***",
+        ),
+        (
+            "log:api_key_headers",
+            "curl -H 'x-api-key: \"k1\"x" + "\\" * 2 + "'SECRET",
+            "curl -H 'x-api-key: ***",
+        ),
+        (
+            "log:api_key_headers",
+            'x-api-key: "***", "KEY_TWO"',
+            'x-api-key: "***", ***',
+        ),
+        (
+            "log:api_key_headers",
+            "curl -H 'x-api-key: \"KEY_ONE\", \"KEY_TWO\"' https://x",
+            "curl -H 'x-api-key: ***' https://x",
+        ),
+        (
+            "log:auth_headers_strict",
+            'Authorization: "KEY_ONE", "KEY_TWO"',
+            "Authorization: ***",
+        ),
+        (
+            "log:auth_headers_strict",
+            'Authorization: CustomScheme k1, "k2"',
+            "Authorization: ***",
+        ),
+        (
+            "log:auth_headers_strict",
+            'Authorization: CustomScheme k1, " status=SECRET',
+            "Authorization: ***",
+        ),
+        (
+            "log:auth_headers_strict",
+            'Authorization: CustomScheme k1, "next": "safe"}',
+            'Authorization: ***, "next": "safe"}',
+        ),
+    )
+    for spec, text, expected in cases:
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("cred", spec)])
+        assert redactor.scrub(text) == expected, (spec, text)
+        assert redactor.scrub(expected) == expected, (spec, expected)
+        assert redactor.find_spans(expected) == []
+
+
+def test_mixed_list_allowlists_split_only_bare_led_values() -> None:
+    keys = tors.CompiledRedactor(
+        [tors.Rule.builtin("keys", "log:api_key_headers", allow_prefixes=["public-"])]
+    )
+    assert keys.scrub('x-api-key: "public-a", "secret-b"') == "x-api-key: ***"
+    assert keys.scrub('x-api-key: "public-a"') == 'x-api-key: "public-a"'
+    assert keys.scrub('x-api-key: "public-a", "secret,b"') == "x-api-key: ***"
+    assert (
+        keys.scrub('x-api-key: public-a, "secret-b"')
+        == 'x-api-key: public-a, ***'
+    )
+    assert (
+        keys.scrub('x-api-key: public-a, "secret,b", tail')
+        == 'x-api-key: public-a, ***, ***'
+    )
+
+
+def test_quoted_list_output_has_no_second_pass_spans() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("cred", "log:all")])
+    text = 'x-api-key: "KEY_ONE", access_token=tok'
+    expected = 'x-api-key: "***", access_token=***'
+
+    assert redactor.scrub(text) == expected
+    assert redactor.scrub(expected) == expected
+    assert redactor.find_spans(expected) == []
+
+
 @pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
 @pytest.mark.parametrize(
     ("text", "allow_prefixes", "expected", "start", "end"),
@@ -1881,7 +1969,7 @@ def test_non_frame_led_lists_still_split_under_a_matching_prefix_allowlist(
         (
             'Authorization: public-a"x,token="a,b", SECRETM7RK00',
             "public-",
-            'Authorization: public-a"x,***,***", SECRETM7RK00',
+            'Authorization: public-a"x,***, ***',
         ),
     ],
     ids=[
@@ -4369,6 +4457,93 @@ def test_builtin_cookie_headers_redacts_cookie_values_and_preserves_prose() -> N
         "Cookie: ***",
     ]:
         assert redactor.scrub(text) is text, text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('Cookie: theme="dark", session=SECRETVALUE', "Cookie: ***"),
+        ('Cookie: a="1", b="SECRET", c=SECRET2', "Cookie: ***"),
+        (
+            'Cookie: prefs="v1", "opaque_cookie_val", session=SECRETVALUE',
+            "Cookie: ***",
+        ),
+        (
+            'Cookie: theme="dark", "user": "ada"',
+            'Cookie: ***, "user": "ada"',
+        ),
+        (
+            'Cookie: theme="dark"\r\nHost: example.com',
+            "Cookie: ***\r\nHost: example.com",
+        ),
+        (r'Cookie: theme="a\\", session=SECRET', "Cookie: ***"),
+        (
+            '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}',
+            '{"msg": "hdr Cookie: ***", "user": "ada"}',
+        ),
+        (
+            r'''{'payload': '{"msg": "hdr Cookie: theme=\\"dark\\", session=SECRET''',
+            r'''{'payload': '{"msg": "hdr Cookie: ***''',
+        ),
+        (
+            r'["hdr Cookie: sid=foo\\", "safe"]',
+            r'["hdr Cookie: ***", "safe"]',
+        ),
+        ("Cookie: sid=abc')secret", "Cookie: ***"),
+        ('log(Cookie: theme="dark")', "log(Cookie: ***)"),
+        (
+            "Cookie: theme='a\", \"session=SECRETVALUE\"",
+            "Cookie: ***",
+        ),
+    ],
+)
+def test_builtin_cookie_headers_masks_comma_joined_quoted_values(
+    text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}]
+    )
+
+    masked = redactor.scrub(text)
+
+    assert masked == expected
+    assert "SECRET" not in masked
+    assert "opaque_cookie_val" not in masked
+    assert redactor.scrub(masked) == masked
+    assert redactor.find_spans(masked) == []
+    assert redactor.scrub_report(text)["text"] == expected
+
+
+def test_log_all_cookie_handoff_masks_quoted_comma_cookie_value() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "builtin", "name": "all", "builtin": "log:all"}]
+    )
+    text = 'x-api-key: Cookie: theme="dark", session=SECRETVALUE'
+
+    masked = redactor.scrub(text)
+
+    assert masked == "x-api-key: Cookie: ***"
+    assert "SECRET" not in masked
+    assert redactor.scrub(masked) == masked
+    assert redactor.find_spans(masked) == []
+
+
+def test_builtin_cookie_headers_preserves_json_and_repr_siblings_after_masking() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}]
+    )
+
+    json_text = '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}'
+    masked_json = redactor.scrub(json_text)
+    assert masked_json == '{"msg": "hdr Cookie: ***", "user": "ada"}'
+    assert "SECRET" not in masked_json
+    assert json.loads(masked_json) == {"msg": "hdr Cookie: ***", "user": "ada"}
+
+    repr_text = "{'msg': 'hdr Cookie: theme=\"dark\", session=SECRET', 'user': 'ada'}"
+    masked_repr = redactor.scrub(repr_text)
+    assert masked_repr == "{'msg': 'hdr Cookie: ***', 'user': 'ada'}"
+    assert "SECRET" not in masked_repr
+    assert ast.literal_eval(masked_repr) == {"msg": "hdr Cookie: ***", "user": "ada"}
 
 
 # --- the literals rule -----------------------------------------------------
@@ -11485,3 +11660,296 @@ def test_strict_subsumption_covers_bare_credentials_on_both_sides_of_frames(
             assert any(
                 s["start"] <= start and s["end"] >= end for s in folded_spans
             ), (folded_text, secret, folded_spans)
+
+
+def test_escaped_oauth_query_sibling_survives_api_key_composition() -> None:
+    text = 'x-api-key=access_token=\\"SECRETMARK42\\"&secret2'
+    expected = "x-api-key=***&secret2"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("cookies", "log:cookie_headers"),
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+            tors.Rule.builtin("keys", "log:api_key_headers"),
+        ]
+    )
+
+    assert tors.scrub_log_text(text, "all") == expected
+    assert redactor.scrub(text) == expected
+    assert "SECRETMARK42" not in redactor.scrub(text)
+    assert redactor.scrub(expected) == expected
+
+
+def test_exempt_outer_api_key_does_not_suppress_nested_oauth() -> None:
+    text = 'x-api-key=access_token=\\"SECRETMARK42\\"&secret2'
+    oauth_only = tors.CompiledRedactor(
+        [tors.Rule.builtin("oauth", "log:oauth_tokens")]
+    )
+    expected = oauth_only.scrub(text)
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+            tors.Rule.builtin(
+                "keys",
+                "log:api_key_headers",
+                allow_exact=['access_token=\\"SECRETMARK42\\"'],
+            ),
+        ]
+    )
+
+    out = redactor.scrub(text)
+
+    assert out == expected
+    assert "SECRETMARK42" not in out
+    assert redactor.scrub(out) == out
+
+
+def test_query_sibling_oauth_credential_survives_nested_anchor_suppression() -> None:
+    text = 'x-api-key=access_token=\\"FIRSTSECRET\\"&access_token=SECONDSECRET'
+    expected = tors.scrub_log_text(text, ["api_key_headers", "oauth_tokens"])
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+            tors.Rule.builtin("keys", "log:api_key_headers"),
+        ]
+    )
+
+    out = redactor.scrub(text)
+
+    assert out == expected
+    assert "FIRSTSECRET" not in out
+    assert "SECONDSECRET" not in out
+    assert redactor.scrub(out) == out
+
+
+def test_folded_nested_oauth_query_sibling_survives_api_key_composition() -> None:
+    text = 'x-api-key=access_\u200btoken=\\"SECRETMARK42\\"&secret2'
+    expected = "x-api-key=***&secret2"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+            tors.Rule.builtin("keys", "log:api_key_headers"),
+        ]
+    )
+
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "SECRETMARK42" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == out
+
+
+def test_folded_nested_oauth_suppression_handles_deletion_gap_at_value_boundary() -> None:
+    text = 'x-api-key=access_\u200btoken=\\"\u200bSECRETMARK42\\"&secret2'
+    expected = "x-api-key=***&secret2"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("api", "log:api_key_headers"),
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+        ]
+    )
+
+    assert redactor.scrub(text) == expected
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "SECRETMARK42" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == out
+
+
+def test_folded_nested_oauth_suppression_keeps_sibling_across_deletion_gaps() -> None:
+    text = 'x-api-key\u200b=access_\u200btoken=\\"SECRETMARK42\\"&secret2'
+    expected = "x-api-key\u200b=***&secret2"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("api", "log:api_key_headers"),
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+        ]
+    )
+
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "SECRETMARK42" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == out
+
+
+def test_nested_anchor_suppression_is_invariant_to_equal_end_declaration_order() -> None:
+    text = 'x-api-key=access_token=\\"SECRETMARK42\\"&safe'
+    expected = "x-api-key=***&safe"
+    low_first = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("api_low", "log:api_key_headers", priority=0),
+            tors.Rule.builtin("api_high", "log:api_key_headers", priority=100),
+            tors.Rule.builtin("oauth", "log:oauth_tokens", priority=50),
+        ]
+    )
+    high_first = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("api_high", "log:api_key_headers", priority=100),
+            tors.Rule.builtin("api_low", "log:api_key_headers", priority=0),
+            tors.Rule.builtin("oauth", "log:oauth_tokens", priority=50),
+        ]
+    )
+
+    low_out = low_first.scrub(text)
+    high_out = high_first.scrub(text)
+
+    assert low_out == expected
+    assert high_out == expected
+    assert "SECRETMARK42" not in low_out
+    assert low_first.find_spans(text) == high_first.find_spans(text)
+    assert low_first.scrub(low_out) == low_out
+    assert high_first.scrub(high_out) == high_out
+
+
+def test_longer_lower_priority_survivor_does_not_shadow_higher_priority_eligible_survivor() -> None:
+    text = (
+        'msg Authorization: Bearer x-api-key=access_token='
+        '\\"SECRETMARK42\\"&safe&more, tail'
+    )
+    expected = "msg Authorization: Bearer ***, tail"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("strict_low", "log:auth_headers_strict", priority=0),
+            tors.Rule.builtin("api_high", "log:api_key_headers", priority=100),
+            tors.Rule.builtin("oauth", "log:oauth_tokens", priority=50),
+        ]
+    )
+
+    out = redactor.scrub(text)
+
+    assert out == expected
+    assert "SECRETMARK42" not in out
+    assert redactor.scrub(out) == out
+
+
+def test_builtin_serialized_header_arrays_support_per_element_allowlists_and_reports() -> None:
+    text = '{"x-api-key": ["public-a", "secret-1", "also-ok"], "user": "ada"}'
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys",
+                "log:api_key_headers",
+                allow_prefixes=["public-"],
+                allow_exact=["also-ok"],
+            )
+        ]
+    )
+    expected = '{"x-api-key": ["public-a", "***", "also-ok"], "user": "ada"}'
+    masked = redactor.scrub(text)
+    assert masked == expected
+    assert "secret-1" not in masked
+    assert json.loads(masked) == {
+        "x-api-key": ["public-a", "***", "also-ok"],
+        "user": "ada",
+    }
+    start = text.index("secret-1")
+    reported = [
+        {"start": start, "end": start + len("secret-1"), "rule": "keys", "label": "keys"}
+    ]
+    assert redactor.find_spans(text) == reported
+    assert redactor.scrub_report(text) == {
+        "text": expected,
+        "counts": {"keys": 1},
+        "spans": reported,
+    }
+    assert redactor.contains(text) is True
+    assert redactor.matched_labels(text) == ["keys"]
+    assert redactor.scrub(masked) == masked
+    assert redactor.find_spans(masked) == []
+    assert redactor.contains(masked) is False
+
+    two_secret_text = '{"x-api-key": ["secret-1", "secret-2"], "user": "ada"}'
+    tight = tors.CompiledRedactor(
+        [tors.Rule.builtin("keys", "log:api_key_headers")], max_spans=1
+    )
+    with pytest.raises(ValueError, match="max_spans"):
+        tight.scrub(two_secret_text)
+    one_secret_text = '{"x-api-key": ["secret-1"], "user": "ada"}'
+    assert tight.scrub(one_secret_text) == '{"x-api-key": ["***"], "user": "ada"}'
+
+
+def test_builtin_serialized_header_arrays_support_custom_replacements() -> None:
+    text = '{"x-api-key": ["SECRETALPHA", "SECRETBETA"], "user": "ada"}'
+    for replace in (tors.Replace.literal("<redacted>"), tors.Replace.template("<{rule}>")):
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("keys", "log:api_key_headers", replace=replace)]
+        )
+        masked = redactor.scrub(text)
+        assert "SECRETALPHA" not in masked
+        assert "SECRETBETA" not in masked
+        assert json.loads(masked)["user"] == "ada"
+        value = "<redacted>" if replace["mode"] == "literal" else "<keys>"
+        assert json.loads(masked)["x-api-key"] == [value, value]
+        assert redactor.scrub(masked) == masked
+
+    token_redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys", "log:api_key_headers", replace=tors.Replace.token("tok")
+            )
+        ]
+    )
+    tokenized = token_redactor.scrub(text)
+    expected = [
+        f"tok~{digest(DEFAULT_SALT, 'SECRETALPHA')}",
+        f"tok~{digest(DEFAULT_SALT, 'SECRETBETA')}",
+    ]
+    assert expected[0] != expected[1]
+    assert json.loads(tokenized)["x-api-key"] == expected
+
+
+def test_serialized_header_arrays_agree_across_all_expanded_and_reversed_stages() -> None:
+    text = (
+        '{"authorization": ["Bearer SECRETALPHA", "Custom SECRETBETA"], '
+        '"x-api-key": ["SECRETGAMMA"], '
+        '"set-cookie": ["session=SECRETDELTA; Path=/"], "user": "ada"}'
+    )
+    expected = (
+        '{"authorization": ["Bearer ***", "***"], '
+        '"x-api-key": ["***"], '
+        '"set-cookie": ["***"], "user": "ada"}'
+    )
+    preset = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    expanded = tors.CompiledRedactor(
+        [tors.Rule.builtin(name, f"log:{name}") for name in tors.LOG_RULES_ALL]
+    )
+    reversed_stages = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("cookie", "log:cookie_headers", stage=3),
+            tors.Rule.builtin("keys", "log:api_key_headers", stage=2),
+            tors.Rule.builtin("strict", "log:auth_headers_strict", stage=1),
+            tors.Rule.builtin("auth", "log:auth_headers", stage=0),
+        ]
+    )
+    for redactor in (preset, expanded, reversed_stages):
+        masked = redactor.scrub(text)
+        assert masked == expected
+        for secret in ("SECRETALPHA", "SECRETBETA", "SECRETGAMMA", "SECRETDELTA"):
+            assert secret not in masked
+        assert json.loads(masked)["user"] == "ada"
+        assert redactor.scrub(masked) == masked
+        assert redactor.find_spans(masked) == []
+    assert [
+        (span["start"], span["end"]) for span in preset.find_spans(text)
+    ] == [(span["start"], span["end"]) for span in expanded.find_spans(text)]
+
+
+def test_folded_serialized_cookie_arrays_match_raw_scrub_and_spans() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+    for text in (
+        '{"set-cookie": ["session=SECRETALPHA; Path=/"], "user": "ada"}',
+        '{"cookie": ["sid=1 x-api-\u200bkey: sk-SECRET123"], "user": "ada"}',
+        '{"cookie": ["a=1", {"cookie": ["msg: Cookie: sid=SECRETALPHA"]}]}',
+    ):
+        raw = redactor.scrub(text)
+        folded = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+        assert folded == raw, text
+        assert "SECRET" not in folded
+        assert redactor.scrub_folded(folded, mode="nfkc_default_ignorable") == raw
+        assert redactor.find_spans_folded(
+            text, mode="nfkc_default_ignorable"
+        ) == redactor.find_spans(text)
+        assert redactor.find_spans_folded(
+            text, mode="nfkc_default_ignorable", resolve_overlaps=False
+        ) == redactor.find_spans(text, resolve_overlaps=False)

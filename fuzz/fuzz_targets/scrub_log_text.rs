@@ -34,8 +34,11 @@
 //! `json.dumps`/`repr()` containers with backslash runs, plus the
 //! bracket-prefix x role x ampersand-count x empty-quote x seam x wrapper
 //! matrix (with the documented semicolon-ampersand residual characterized
-//! separately), checking secret absence, frame and sibling preservation, fixed
-//! points, UTF-8 span boundaries, and `CompiledRedactor` agreement.
+//! separately), plus quoted/mixed strict header lists, comma-joined quoted
+//! cookies, and serialized multi-value header arrays across their lanes and
+//! JSON/repr serializer shapes, checking secret absence, frame and sibling
+//! preservation, fixed points, UTF-8 span boundaries, and `CompiledRedactor`
+//! agreement.
 
 #![no_main]
 
@@ -124,6 +127,21 @@ fuzz_target!(|s: &str| {
         anchor_handoff::BracketMatrixCase::arbitrary(&mut Unstructured::new(s.as_bytes()))
     {
         anchor_handoff::check_bracket_matrix_case(&case);
+    }
+    if let Ok(case) =
+        anchor_handoff::QuotedListCase::arbitrary(&mut Unstructured::new(s.as_bytes()))
+    {
+        anchor_handoff::check_quoted_list_case(&case);
+    }
+    if let Ok(case) =
+        anchor_handoff::CookieQuotedCase::arbitrary(&mut Unstructured::new(s.as_bytes()))
+    {
+        anchor_handoff::check_cookie_quoted_case(&case);
+    }
+    if let Ok(case) =
+        anchor_handoff::SerializedArrayCase::arbitrary(&mut Unstructured::new(s.as_bytes()))
+    {
+        anchor_handoff::check_serialized_array_case(&case);
     }
 
     // Input limits, over the raw fuzzer string: the cap counts scalars, is

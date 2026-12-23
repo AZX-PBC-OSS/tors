@@ -1742,17 +1742,27 @@ Twenty names, one closed set:
   fields (`Authorization: CustomScheme token=secret status=200` becomes
   `Authorization: *** status=200`), and logfmt following a resolved list
   survives (`Authorization: CustomScheme k1, k2 request_id=abc` becomes
-  `Authorization: *** request_id=abc`). On bare-led unknown-scheme or
-  scheme-less lists, a standalone quoted element at a record boundary ends
-  masking just like `api_key_headers` (`Authorization: CustomScheme k1,
-  "value"` becomes `Authorization: ***, "value"`), while a quoted element
-  with trailing credential material or a glued tail fails closed over the rest
-  of the value (`Authorization: CustomScheme k1, "k2" extra_secret` becomes
+  `Authorization: *** request_id=abc`). Quoted and mixed strict header lists
+  mask atomically: `Authorization: "KEY_ONE", "KEY_TWO"`,
+  `Authorization: k1, "k2"`, `Authorization: CustomScheme k1, "k2"`, and
+  `Authorization: CustomScheme k1, "a status=SECRET"` all become
+  `Authorization: ***`. A quoted element with trailing credential material or
+  a glued tail fails closed over the rest of the value
+  (`Authorization: CustomScheme k1, "k2" extra_secret` becomes
   `Authorization: ***`, and
   `authorization=CustomScheme k1, "k2" extra_secret&status=500` becomes
-  `authorization=***&status=500`), whereas a leading `#auth-param` list
+  `authorization=***&status=500`), while a quoted-key record boundary keeps
+  the following sibling
+  (`Authorization: CustomScheme k1, "next": "safe"}` becomes
+  `Authorization: ***, "next": "safe"}`). A leading `#auth-param` list
   (`Authorization: CustomScheme id=1, "value"`) fails closed to
-  `Authorization: ***`. A bare first token that is itself no
+  `Authorization: ***`, and a preserved `***` or correlation-token first
+  element keeps traversing the list (`Authorization: ***, "k2"` becomes
+  `Authorization: ***, ***`). A serialized multi-value header array
+  (`{"authorization": ["Bearer A", "Bearer B"]}`) is handled per element
+  instead of this scalar comma-list grammar; see
+  [Serialized multi-value header arrays](#serialized-multi-value-header-arrays).
+  A bare first token that is itself no
   `name=value` parameter masks a following non-anchor field too, so
   `Authorization: opaque_tok status=500` and
   `Authorization: opaque_tok status=200` become `Authorization: ***`
@@ -1929,9 +1939,10 @@ Twenty names, one closed set:
   `Authorization: Bearer ***, TOPSECRET123`) keep their comma boundaries. An empty initial semicolon no longer fabricates a
   mask: `Authorization: ;;`, `Authorization: ; status=200`, and
   `Authorization: ;, status=200` are unchanged. `api_key_headers` shares the
-  same punctuation, container, and empty-quote grammar: `x-api-key: ;;` and
-  `x-api-key: , "k2"` stay unchanged, and its immediate query-field guard
-  keeps the pinned `x-api-key: ;&next=1` behavior (`x-api-key: ***&next=1`).
+  same punctuation, container, and empty-quote grammar: `x-api-key: ;;` stays
+  unchanged while `x-api-key: , "k2"` becomes `x-api-key: ***`, and its
+  immediate query-field guard keeps the pinned `x-api-key: ;&next=1` behavior
+  (`x-api-key: ***&next=1`).
   A glued `; &<field>=<value>` or orphan
   `; ] <field>` tail fails closed (`Authorization: ; &mac=TOPSECRET123` and
   `Authorization: ; ] mac=TOPSECRET123` become `Authorization: ***`; a spaced
@@ -2094,21 +2105,42 @@ Twenty names, one closed set:
   the lane untouched. The same structural punctuation rules apply to a bare
   API-key value: `x-api-key: &mac=TOPSECRET123`, `x-api-key: ]
   mac=TOPSECRET123`, `x-api-key: ) "" status=200`, and `x-api-key:
-  ""&mac=TOPSECRET123` become `x-api-key: ***`, while `x-api-key: ;;` and
-  `x-api-key: , "k2"` stay unchanged and `x-api-key: ;&next=1` becomes
-  `x-api-key: ***&next=1`.
+  ""&mac=TOPSECRET123` become `x-api-key: ***`, while `x-api-key: ;;` stays
+  unchanged and `x-api-key: ;&next=1` becomes `x-api-key: ***&next=1`.
 
   Disclosed lexical boundaries: after an explicit header separator, an
   ordinary word followed by `, ` and more prose masks as credential
   material; a nonempty generic `name=value` element after comma-OWS is
-  treated as a trailing field and preserved (`x-api-key: k1, k2=pad`);
+  treated as a trailing field and preserved (`x-api-key: k1, k2=pad`); and
   whitespace that is not RFC 9110 OWS (a non-breaking space, for example)
-  ends the list; and a quoted or matched closer-bearing element anywhere in the
-  list (at the start or in the middle) ends masking and leaves later bare
-  elements readable (`x-api-key: "k1", k2` becomes `x-api-key: "***", k2`,
-  `x-api-key: k1, "k2"` becomes `x-api-key: ***, "k2"`,
-  `x-api-key: k1, "k2", k3` becomes `x-api-key: ***, "k2", k3`, and
-  `x-api-key: k1, (k2), k3` becomes `x-api-key: ***), k3`).
+  ends the list. Quoted and mixed comma-OWS lists mask atomically:
+  `x-api-key: "KEY_ONE", "KEY_TWO"`, `x-api-key: k1, "k2"`,
+  `x-api-key: k1, "k2", k3`, `x-api-key: k1, " secret"`, and
+  `x-goog-api-key: k1,k1; "k2","k2"` become `x-api-key: ***` /
+  `x-goog-api-key: ***`. A preserved `***` or correlation-token first element
+  keeps traversing the list (`x-api-key: "***", "KEY_TWO"` becomes
+  `x-api-key: "***", ***` and `x-api-key: "***", "***"` stays unchanged),
+  and a quoted element with trailing credential material or a glued tail fails
+  closed over the rest (`x-api-key: "KEY_ONE"extra` and
+  `x-api-key: "KEY_ONE"extra, "KEY_TWO"` become `x-api-key: ***`). In a wrapper-quoted
+  header the outer wrapper is respected:
+  `curl -H 'x-api-key: "KEY_ONE"' https://x` becomes
+  `curl -H 'x-api-key: "***"' https://x`,
+  `curl -H 'x-api-key: "KEY_ONE", status=500' https://x` becomes
+  `curl -H 'x-api-key: "***", status=500' https://x`, and
+  `curl -H 'x-api-key: "KEY_ONE", "KEY_TWO"' https://x` and
+  `curl -H 'x-api-key: "KEY_ONE"extra' https://x` become
+  `curl -H 'x-api-key: ***' https://x`. Escaped repr-quoted elements mask the
+  same way (`r'x-api-key: k1, \"k2\"'` becomes `r'x-api-key: ***'`), while
+  a trailing escaped opener stays preserved in bare and raw-string-wrapped
+  headers (`x-api-key: k1, \"` and `r'x-api-key: k1, \"'` become
+  `x-api-key: ***, \"` and `r'x-api-key: ***, \"'`), and an unterminated
+  escaped element keeps its closing wrapper (`r'x-api-key: k1, \"secret'`
+  becomes `r'x-api-key: ***'`). Closer-led lists remain a preserved control
+  (`x-api-key: k1, (k2), k3` becomes `x-api-key: ***), k3`). A serialized
+  multi-value header array (`{"x-api-key": ["a", "b"]}`) is handled per
+  element instead of this scalar comma-list grammar; see
+  [Serialized multi-value header arrays](#serialized-multi-value-header-arrays).
 
   The pass runs immediately after `cookie_headers` and before
   `oauth_tokens`, so `Cookie: sid=1; x-api-key=secret` masks its whole
@@ -2132,19 +2164,35 @@ Twenty names, one closed set:
   backslash runs as value content and terminates before an unescaped `"` or
   `'` followed (with optional horizontal spaces/tabs) by `,`, `}`, `]`, or a
   real newline so the enclosing record and sibling fields remain valid. An
-  even repr-escaped run before a quote is classified as inner content, a
-  deferred safe closer, or a real outer closer, so
+  even repr-escaped run before a quote is classified as inner content or a
+  real outer closer, so
   `repr({'payload': json.dumps({'msg': 'hdr Cookie: sid="a", b="raw-secret"', 'next': 'safe'})})`
   masks the value and preserves the sibling field, while
   `{"msg":"hdr Cookie: sid=abc\\\\","level":"INFO"}` closes at the
-  outer quote. Unclosed quoted frames, single-backslash escaped bare headers
-  without a plain outer closer, and space-separated logfmt fields still fail
-  closed to EOL/EOF. To prevent prose false positives (`cookie: chocolate chip`,
+  outer quote. Commas after a quoted cookie value continue the mask across a
+  comma-joined quoted cookie list (`Cookie: theme="dark", session=SECRETVALUE`,
+  `Cookie: a="1", b="SECRET", c=SECRET2`,
+  `Cookie: a="foo', bar", b=SECRET`, and
+  `Cookie: prefs="v1", "opaque_cookie_val", session=SECRETVALUE` all become
+  `Cookie: ***`), while a quoted-key record boundary keeps its sibling
+  (`Cookie: theme="dark", "user": "ada"` becomes
+  `Cookie: ***, "user": "ada"`), and a real or literal newline ends the
+  mask cleanly (`Cookie: theme="dark"\r\nHost: example.com` becomes
+  `Cookie: ***\r\nHost: example.com`). The quoted-cookie contract is
+  fail-closed when a suffix cannot be proved a continuation or record
+  boundary, so `Cookie: theme="dark", status=500` becomes `Cookie: ***`.
+  Unclosed quoted frames, single-backslash escaped bare headers without a
+  plain outer closer, and space-separated logfmt fields still fail closed to
+  EOL/EOF. To prevent prose false positives (`cookie: chocolate chip`,
   `{"cookie": "enabled"}`) and keep masked output a strict 1-round fixed
   point (`Cookie: ***`), the value must begin with an RFC 6265
-  `<cookie-name>=` token (`[A-Za-z0-9_.\-$~+]+=`). Runs immediately after
-  `auth_headers` so cookie values mask whole before `api_key_headers`,
-  `oauth_tokens`, `jwt_tokens`, conninfo, and `secret_tokens`.
+  `<cookie-name>=` token (`[A-Za-z0-9_.\-$~+]+=`). A serialized multi-value
+  header array (`{"set-cookie": ["session=abc; Path=/"]}`) is handled per
+  element instead of this scalar cookie grammar; see
+  [Serialized multi-value header arrays](#serialized-multi-value-header-arrays).
+  Runs immediately after `auth_headers` so cookie values mask whole before
+  `api_key_headers`, `oauth_tokens`, `jwt_tokens`, conninfo, and
+  `secret_tokens`.
 - `oauth_tokens` — RFC 6749's `access_token` and `refresh_token`, OpenID
   Connect's `id_token`, RFC 6749 §2.3.1's `client_secret`, RFC 7523 §2.2's
   `client_assertion`, and the camelCase JSON spellings of each
@@ -2417,6 +2465,104 @@ tors.scrub_log_text("(Authorization: Bearer abcdef123456)", "all")
 tors.scrub_log_text("bearer foo-bearer ab1234", "all")
 # "bearer *** ***"  (independent bare_bearer and bare_bearer_strict lanes)
 ```
+
+### Serialized multi-value header arrays
+
+A quoted header key followed by `:` and `[` is parsed as a serialized
+multi-value header array and masked in place per string element, preserving
+valid JSON and Python `repr` syntax. The path covers all eleven HTTP
+credential header names across the five header lanes above with colon-only
+quoted keys (`:` followed by `[`):
+
+- `cookie_headers` (`set-cookie`, `cookie`): a string element holding a valid
+  RFC 6265 `<cookie-name>=` pair masks whole, a non-cookie prose element is
+  re-scanned so embedded headers still mask, and a prose array such as
+  `{"cookie": ["analytics", "functional"]}` stays unchanged.
+- `api_key_headers` (all six spellings): each non-preserved string element
+  masks whole.
+- `auth_headers` (`authorization`, `proxy-authorization`,
+  `proxy_authorization`): a known-scheme credential resolves at its
+  single-credential boundary, and a prose element is re-scanned so an
+  embedded header masks.
+- `auth_headers_extended`: a known-scheme or opaque credential element masks
+  its credential while a nonmatching prose element stays, and prose elements
+  are re-scanned for embedded headers.
+- `auth_headers_strict`: a known scheme keeps its prefix and any element no
+  scheme vouches for masks whole.
+
+Compact JSON, pretty JSON (LF or CRLF), Python `repr` (single or double
+quotes), JSON-in-JSON depth 1, `repr(json.dumps(...))`, mixed
+`json.dumps(repr(json.dumps(...)))`, and depth-2
+`repr({"payload": json.dumps(..., indent=2)})` all round-trip. Non-string
+JSON/Python scalars (`null`, `true`, `false`, `None`, `True`, `False`,
+numbers) stay verbatim, and malformed recovery keeps the record shape:
+`{"x-api-key": ["A", "B"` becomes `{"x-api-key": ["***", "***"`,
+`{"x-api-key": ["A", "user": "ada"}` becomes
+`{"x-api-key": ["***", "user": "ada"}`, and
+`{"x-api-key": ["A",}` becomes `{"x-api-key": ["***",}`. Strings inside
+nested objects/arrays mask per string in `api_key_headers`, `auth_headers`,
+`auth_headers_extended`, and `auth_headers_strict`; `cookie_headers` treats a
+non-cookie nested string as prose and re-scans it for embedded headers, so
+`{"cookie": [{"a": "SECRET"}]}` stays unchanged. Empty
+strings, whitespace-only strings, exact `"***"`, `scrub_secrets`
+correlation tokens, valid PEM private-key headers, and JSON/Python scalars
+stay unchanged; other unquoted bare tokens fail closed to `***`. Unedited
+inputs return the original object, including `{"x-api-key": []}`,
+`{"x-api-key": ["***", ""]}`, and `{"authorization": ["Bearer ***"]}`.
+
+On `log:*` builtin lanes, `allow_exact` and `allow_prefixes` judge each
+emitted candidate span rather than each array element, and every emitted mask
+span is a separate edit. A known-scheme auth lane's span covers only the
+credential after its scheme prefix (so `allow_exact=["TRUSTED"]` preserves
+`"Bearer TRUSTED"` while `allow_exact=["Bearer TRUSTED"]` does not), while a
+whole-element lane's span covers the element content. A prose element or
+bare-led comma list can emit more than one span. A custom literal, template, or
+`token` `replace` applies per emitted span, so a `token` replacement digests
+each matched credential independently, and `max_spans` charges one edit per
+emitted span, so `max_spans=1` refuses a two-element array such as
+`{"x-api-key": ["a", "b"]}` with `span_limit_exceeded`. `scrub_report` and
+`find_spans` report those spans; `contains` and `matched_labels` classify the
+same candidates. On the Node/Bun surface every offset is a UTF-16 code unit, so
+`text.slice(span.start, span.end)` recovers the exact masked span (the whole
+element content for whole-element lanes, the credential for known-scheme auth
+lanes) even after an astral prefix.
+
+```python
+tors.scrub_log_text(
+    '{"x-api-key": ["TOPSECRET1231", "TOPSECRET1232"], "user": "ada"}',
+    ["api_key_headers"],
+)
+# '{"x-api-key": ["***", "***"], "user": "ada"}'
+tors.scrub_log_text(
+    '{"set-cookie": ["session=TOPSECRET123; Path=/"], "user": "ada"}',
+    ["cookie_headers"],
+)
+# '{"set-cookie": ["***"], "user": "ada"}'
+tors.scrub_log_text(
+    '{"authorization": ["Bearer A", "Bearer B"], "user": "ada"}',
+)
+# '{"authorization": ["Bearer ***", "Bearer ***"], "user": "ada"}'
+tors.scrub_log_text(
+    '{"cookie": ["analytics", "session=SECRET"], "user": "ada"}',
+    ["cookie_headers"],
+)
+# '{"cookie": ["analytics", "***"], "user": "ada"}'
+```
+
+Explicit out-of-scope deferrals (not supported by this per-element path, and
+never claimed as fixed):
+
+1. `oauth_tokens` arrays (`{"access_token": ["t1", "t2"]}`).
+2. Go `fmt.Printf` unquoted bracket syntax (`map[Set-Cookie:[...]]`) and bare
+   unquoted `[` values (`x-api-key: [k1]`).
+3. Python tuple serialization (`{'x-api-key': ('k1', 'k2')}`).
+4. Closer-led comma lists (`x-api-key: k1, (k2), k3`).
+5. The pre-existing scalar Basic `auth_headers` no-op span on
+   `Authorization: Bearer ***` (including nested scalar headers reached via
+   prose reentry).
+6. Arbitrary self-matching custom-replacement idempotence and caller
+   replacement JSON-escaping (the engine masks with a destination-safe
+   built-in and does not JSON-escape arbitrary caller replacement text).
 
 **Async**: `await tors.aio.scrub_log_text(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 
@@ -4972,7 +5118,14 @@ does not re-scan its own output. Each `log:*` builtin scans that pass's input
 independently and `CompiledRedactor` resolves overlapping spans within that
 pass under the fail-closed rules in [The pipeline](#the-pipeline), and a
 `log:`/`secret:`/`pii:` preset does the same for its whole family as ONE
-rule. A compiled redactor unions the active anchor-owning families of all its
+rule. A nested log-builtin candidate that starts at its anchor frame's value
+boundary is dropped when an outranking surviving log-builtin candidate fully
+covers that anchor frame (name through delimiter/opener) and either covers the
+nested candidate whole or ends at a `&` query separator before its fail-closed
+tail, matching the canonical pass chain erasing the nested anchor; both
+candidates' own filters still run first, so an exempt or rejected outer owner
+cannot hide the nested credential. A compiled redactor unions the active
+anchor-owning families of all its
 compiled builtin rules at compile time and threads that union into each
 builtin scan, so separately composed same-stage or multi-stage builtins
 preserve each other's valid auth-header anchors just like `log:all`; each
@@ -5145,6 +5298,15 @@ otherwise. With `allow_prefixes=["CustomScheme public-"]`:
   and masks whole to `Authorization: ***`;
 - `Authorization: CustomScheme public-a=1, secret-b=2` matches as one atomic
   `#auth-param` list and stays unchanged with 0 spans and empty `counts`.
+
+On the `log:*` builtin lanes, both allowlists judge each emitted candidate
+span of a serialized multi-value header array on its own text (credential-only
+for known-scheme auth lanes, element content for whole-element lanes; a prose
+element or bare-led comma list can emit more than one span), and each emitted
+non-exempt mask span is its own edit in `find_spans`, `counts`, and `max_spans`.
+The same per-span rule applies to `replace`: a literal, template, or `token`
+replacement applies to each emitted span separately, and a `token` replacement
+digests each matched credential on its own.
 
 A match its **validator**
 rejects is always a per-candidate verdict ("this is not the number"): it is
@@ -5534,7 +5696,8 @@ capture. At equal priority, a fold-widened alternative whose geometry changed
 under folding may replace the raw winner only when its capture covers the
 losing capture; higher priority still outranks geometry.
 
-Every other overlap uses the fail-closed match union `[min(start)..max(end)]`.
+Except for the nested log-builtin anchor suppression above, every other overlap
+uses the fail-closed match union `[min(start)..max(end)]`.
 A frame-preserving winner keeps its capture window only when the union did not
 expand past the winner's own bounds and every non-empty losing candidate's
 redaction window lies inside the winner's capture (or matches the winner's
@@ -5590,7 +5753,11 @@ literal/template/token replacement). `token` emits
 unquoted value. `mask_capture` preserves the match frame and replaces only the
 capture, so `kv`'s `password=hunter2` becomes `password=***` and
 `{"password": "hunter2"}`
-becomes `{"password": "***"}` while the key and quotes survive.
+becomes `{"password": "***"}` while the key and quotes survive. On the
+`log:*` builtin lanes, each emitted span of a serialized multi-value header
+array receives the rule's replacement independently (known-scheme auth lanes
+keep their scheme prefix and replace only the credential), so a `token`
+replacement yields a distinct digest per matched credential.
 
 `Replace.token`'s salt spellings, pinned as golden digests (the match is
 `secret1234567890`, prefix `tok`):
@@ -5628,7 +5795,9 @@ multi-round round budget and growth ceiling (the Rounds paragraph above).
 detections and projected obligations applied to a folded scan's output; the
 raw shadow's own splices are not charged), while `max_input_chars` caps the
 input's scalar count and the growth ceiling bounds later-round expansion on
-both lanes. Invalid
+both lanes. A serialized multi-value header array charges one edit per emitted
+mask span, so `max_spans=1` refuses a two-element direct-element array such as
+`{"x-api-key": ["a", "b"]}` with `span_limit_exceeded`. Invalid
 arguments raise `ValueError`/`TypeError`; an exceeded budget follows
 `on_limit_exceeded`, and no scan silently truncates.
 Every `ValueError` raised by `CompiledRedactor` carries a machine-readable

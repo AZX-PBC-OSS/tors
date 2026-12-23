@@ -535,14 +535,14 @@ def _wrapper_marker_at(text: str, at: int, quote: str, arity: int) -> int | None
     return at + arity
 
 
-def _wrapper_json_string_end(
-    text: str, at: int, quote: str, arity: int
+def _wrapper_json_string_end_with_stride(
+    text: str, at: int, quote: str, arity: int, stride: int
 ) -> int | None:
-    """End of one validated JSON string at the wrapper's exact arity."""
+    """End of one validated JSON string at an exact arity and escape stride."""
     open_quote = _wrapper_marker_at(text, at, quote, arity)
     if open_quote is None:
         return None
-    unit = arity + 1
+    unit = stride
     i = open_quote + 1
     n = len(text)
     while i < n:
@@ -568,6 +568,11 @@ def _wrapper_json_string_end(
                 return i + 1
             i += 1
             continue
+        if stride == arity + 2 and slashes == 1 and quote == '"' and text[i] == "'":
+            # Python repr escapes its outer single quote even though JSON
+            # leaves apostrophes alone; this is not an inner escape level.
+            i += 1
+            continue
         if slashes % unit != 0:
             return None
         if (slashes // unit) % 2 == 1:
@@ -578,10 +583,17 @@ def _wrapper_json_string_end(
     return None
 
 
-def _wrapper_json_value_end(
+def _wrapper_json_string_end(
     text: str, at: int, quote: str, arity: int
 ) -> int | None:
-    """End of one JSON value whose structural quotes use the wrapper arity."""
+    """End of one ordinarily JSON-nested string at the wrapper's arity."""
+    return _wrapper_json_string_end_with_stride(text, at, quote, arity, arity + 1)
+
+
+def _wrapper_json_value_end_with_stride(
+    text: str, at: int, quote: str, arity: int, stride: int
+) -> int | None:
+    """End of one JSON value at an exact arity and escape stride."""
     stack: list[str] = []
     i = at
     state = "value"
@@ -603,7 +615,9 @@ def _wrapper_json_value_end(
                 continue
             open_quote = _wrapper_marker_at(text, i, quote, arity)
             if open_quote is not None:
-                string_end = _wrapper_json_string_end(text, i, quote, arity)
+                string_end = _wrapper_json_string_end_with_stride(
+                    text, i, quote, arity, stride
+                )
                 if string_end is None:
                     return None
                 i = string_end
@@ -643,7 +657,9 @@ def _wrapper_json_value_end(
                 state = "key"
             continue
         if state == "key":
-            key_end = _wrapper_json_string_end(text, i, quote, arity)
+            key_end = _wrapper_json_string_end_with_stride(
+                text, i, quote, arity, stride
+            )
             if key_end is None:
                 return None
             colon = _skip_hspace(text, key_end)
@@ -674,12 +690,21 @@ def _wrapper_json_value_end(
         raise AssertionError("wrapper JSON scanner state")
 
 
-def _wrapper_json_object_tail_end(
+def _wrapper_json_value_end(
     text: str, at: int, quote: str, arity: int
+) -> int | None:
+    """End of one ordinarily JSON-nested value at the wrapper's arity."""
+    return _wrapper_json_value_end_with_stride(text, at, quote, arity, arity + 1)
+
+
+def _wrapper_json_object_tail_end_with_stride(
+    text: str, at: int, quote: str, arity: int, stride: int
 ) -> int | None:
     value_start = at
     while True:
-        value_end = _wrapper_json_value_end(text, value_start, quote, arity)
+        value_end = _wrapper_json_value_end_with_stride(
+            text, value_start, quote, arity, stride
+        )
         if value_end is None:
             return None
         after = _skip_hspace(text, value_end)
@@ -690,13 +715,44 @@ def _wrapper_json_object_tail_end(
         if text[after] != ",":
             return None
         key_start = _skip_hspace(text, after + 1)
-        key_end = _wrapper_json_string_end(text, key_start, quote, arity)
+        key_end = _wrapper_json_string_end_with_stride(
+            text, key_start, quote, arity, stride
+        )
         if key_end is None:
             return None
         colon = _skip_hspace(text, key_end)
         if not text.startswith(":", colon):
             return None
         value_start = _skip_hspace(text, colon + 1)
+
+
+def _wrapper_json_object_tail_end(
+    text: str, at: int, quote: str, arity: int
+) -> int | None:
+    return _wrapper_json_object_tail_end_with_stride(
+        text, at, quote, arity, arity + 1
+    )
+
+
+def _wrapper_json_array_tail_end_with_stride(
+    text: str, at: int, quote: str, arity: int, stride: int
+) -> int | None:
+    """End of a same-arity JSON array's remaining values and first closer."""
+    value_start = at
+    while True:
+        value_end = _wrapper_json_value_end_with_stride(
+            text, value_start, quote, arity, stride
+        )
+        if value_end is None:
+            return None
+        after = _skip_hspace(text, value_end)
+        if after >= len(text) or text[after] in "\r\n":
+            return after
+        if text[after] in "}])":
+            return after + 1
+        if text[after] != ",":
+            return None
+        value_start = _skip_hspace(text, after + 1)
 
 
 def _wrapper_json_outer_closer_at(

@@ -485,12 +485,16 @@ class TestPunctuationLedStrictValues:
             AUTH_STRICT,
             "Authorization: Bearer ***, TOPSECRET123",
         )
+        _assert_anchor_fixed_point(
+            'x-api-key: , "k2"',
+            API_KEY,
+            "x-api-key: ***",
+        )
         for text, rules in [
             ("Authorization: Bearer ,", AUTH_STRICT),
             ("Authorization: Bearer , )", LOG_RULES_ALL),
             ("Authorization: Bearer , next=1", AUTH_STRICT),
             ("Authorization: ; status=200", AUTH_STRICT),
-            ('x-api-key: , "k2"', API_KEY),
             ("Authorization: ;;", AUTH_STRICT),
             ("Authorization: ;;", LOG_RULES_ALL),
             ("x-api-key: ;;", API_KEY),
@@ -1825,6 +1829,42 @@ class TestPunctuationLedStrictValues:
             )
             assert redactor.scrub(text) == expected, (text, rules)
 
+    def test_quoted_lists_mask_across_serializer_depths(self) -> None:
+        cases = (
+            (API_KEY, 'x-api-key: "KEY_ONE", "KEY_TWO"', "x-api-key: ***"),
+            (API_KEY, 'x-api-key: k1, "KEY_TWO"', "x-api-key: ***"),
+            (API_KEY, r'x-api-key: "KEY_\"ONE", "KEY_TWO"', "x-api-key: ***"),
+            (API_KEY, r'x-api-key: "KEY_ONE\\", "KEY_TWO"', "x-api-key: ***"),
+            (API_KEY, r'x-api-key: k1, "KEY_\"TWO"', "x-api-key: ***"),
+            # A same-quote JSON wrapper owns the whole quoted list, including
+            # any marker-shaped elements, rather than reclassifying the inner
+            # quotes as value-derived list frames.
+            (API_KEY, 'x-api-key: "***", "KEY_TWO"', "x-api-key: ***"),
+            (
+                AUTH_STRICT,
+                'Authorization: "KEY_ONE", "KEY_TWO"',
+                "Authorization: ***",
+            ),
+            (
+                AUTH_STRICT,
+                'Authorization: CustomScheme k1, "KEY_TWO"',
+                "Authorization: ***",
+            ),
+        )
+        for rules, payload, expected_payload in cases:
+            for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
+                text = serialize_container(payload, shape)
+                expected = serialize_container(expected_payload, shape)
+                out = _assert_anchor_fixed_point(
+                    text,
+                    rules,
+                    expected,
+                    secrets=("KEY_ONE", "KEY_TWO"),
+                )
+                assert reference_scrub_log_text(text, rules) == expected
+                assert reference.reference_scrub_log_text_once(text, rules) == expected
+                assert_serializer_sibling(out, shape)
+
     def test_unknown_scheme_quoted_comma_list_fails_closed_over_trailing_credentials(
         self,
     ) -> None:
@@ -1856,7 +1896,7 @@ class TestPunctuationLedStrictValues:
             ),
             (
                 'Authorization: CustomScheme k1, "value"',
-                'Authorization: ***, "value"',
+                "Authorization: ***",
                 ("k1",),
             ),
         )
@@ -2117,18 +2157,58 @@ class TestPunctuationLedStrictValues:
             ),
             (
                 'Authorization: CustomScheme k1, "value"',
-                'Authorization: ***, "value"',
+                "Authorization: ***",
                 ("k1",),
             ),
             (
                 r'Authorization: CustomScheme k1, \"value\"',
-                r'Authorization: ***, \"value\"',
+                "Authorization: ***",
                 ("k1",),
             ),
             (
                 'Authorization: CustomScheme k1, "next": "safe"}',
                 'Authorization: ***, "next": "safe"}',
                 ("k1",),
+            ),
+            (
+                'Authorization: "KEY_ONE", "KEY_TWO"',
+                "Authorization: ***",
+                ("KEY_ONE", "KEY_TWO"),
+            ),
+            (
+                'Authorization: k1, "k2"',
+                "Authorization: ***",
+                ("k1", "k2"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "k2"',
+                "Authorization: ***",
+                ("k1", "k2"),
+            ),
+            (
+                'Authorization: CustomScheme "k1", "k2"',
+                "Authorization: ***",
+                ("k1", "k2"),
+            ),
+            (
+                'Authorization: CustomScheme k1, "a status=SECRET"',
+                "Authorization: ***",
+                ("k1", "SECRET"),
+            ),
+            (
+                'Authorization: CustomScheme k1, " status=SECRET',
+                "Authorization: ***",
+                ("k1", "SECRET"),
+            ),
+            (
+                'authorization="KEY_ONE", "KEY_TWO"',
+                "authorization=***",
+                ("KEY_ONE", "KEY_TWO"),
+            ),
+            (
+                'authorization=CustomScheme k1, "&SECRET"',
+                "authorization=***",
+                ("k1", "&SECRET"),
             ),
         )
         for text, expected, secrets in cases:
@@ -2140,6 +2220,24 @@ class TestPunctuationLedStrictValues:
                 assert reference.reference_scrub_log_text_once(text, rules) == expected
                 assert out == expected
             assert _STRICT_ONE_SHOT.scrub(text) == expected
+
+        for name in ("proxy-authorization", "proxy_authorization", "authorization"):
+            for delimiter, expected in (
+                (": ", f"{name}: ***"),
+                ("=", f"{name}=***"),
+            ):
+                for payload in (
+                    '"KEY_ONE", "KEY_TWO"',
+                    'k1, "KEY_TWO"',
+                    'CustomScheme k1, "KEY_TWO"',
+                ):
+                    text = f"{name}{delimiter}{payload}"
+                    for rules in (AUTH_STRICT, LOG_RULES_ALL):
+                        assert scrub_log_text(text, rules) == expected, (text, rules)
+                        assert reference_scrub_log_text(text, rules) == expected, (text, rules)
+                        assert reference.reference_scrub_log_text_once(text, rules) == expected
+                        assert scrub_log_text(expected, rules) == expected
+                    assert _STRICT_ONE_SHOT.scrub(text) == expected
 
         wrapped_payloads = (
             (

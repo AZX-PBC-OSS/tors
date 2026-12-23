@@ -29,8 +29,9 @@ auth_headers_strict unknown-scheme floods (comma-OWS lists, padding-shaped
 elements, direct-comma ``#auth-param`` transitions, long ``tchar`` schemes,
 preserved-prefix empty commas, and the compiled ``allow_prefixes`` split of
 such a list), the anchor-handoff interval-subsumption and failing multi-hop
-chain floods, the quoted Cookie chain flood, the backslash and whitespace
-lookahead floods, deep and wide repair_json schemas,
+chain floods, the quoted Cookie chain flood, the quoted/mixed strict header
+lists, comma-joined quoted cookies, and serialized multi-value header arrays,
+the backslash and whitespace lookahead floods, deep and wide repair_json schemas,
 match-dense replace_many inputs, deeply-nested and backtick-heavy
 documents HTML, the PDF page-analysis shapes (dense two-column pages,
 alternating wrapped table bands, wide schedules, quarter-turned columns, and
@@ -1269,7 +1270,9 @@ class TestAuthHeadersStrictListScaling:
             return prefix + unit * count + "x, secret-b"
 
         def expected(count: int) -> str:
-            return prefix + '\\""' + ",***" * count + ", ***"
+            # The escaped quotes pair into atomic quoted list elements, so
+            # each two units collapse into one masked element.
+            return prefix + unit + "***" + ",***" * (count // 2 - 1)
 
         small_count = 5_000
         large_count = 4 * small_count
@@ -1309,7 +1312,9 @@ class TestAuthHeadersStrictListScaling:
             return prefix + unit * count + "x, secret-b"
 
         def expected(count: int) -> str:
-            return prefix + '\\\\"' + ",***" * count + ", ***"
+            # Even backslash runs are atomic quoted list elements, so each
+            # two units collapse into one masked element.
+            return prefix + unit + "***" + ",***" * (count // 2 - 1)
 
         small_count = 5_000
         large_count = 4 * small_count
@@ -2215,6 +2220,325 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             ),
             factor=large_fields // small_fields,
             label="the folded dense anchor reconciliation pin",
+        )
+
+
+# --- scrub_log_text: quoted header lists, quoted cookies, and serialized arrays ---
+#
+# Each flood grows one adversarial axis inside a single header value or
+# serialized array so a lookahead-to-record-end, a re-scanning prefix walk, or
+# a recursive prose reentry would grow superlinearly and trip the N/2N/4N
+# sweep. Every cell pins the exact output (and its one-call fixed point) first.
+
+
+class TestQuotedHeaderListFloodScaling:
+    @pytest.mark.timing
+    def test_a_quoted_comma_list_flood_stays_linear(self) -> None:
+        """80k -> 160k quoted elements in one api-key list (N/2N/4N)."""
+        _assert_exact_then_linear_steps(
+            lambda count: 'x-api-key: ' + '"a", ' * count + '"secret"',
+            lambda _count: 'x-api-key: ***',
+            ['api_key_headers'],
+            small=40_000,
+            label="the quoted comma list flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_mixed_comma_list_flood_stays_linear(self) -> None:
+        """A bare leading element followed by quoted list elements."""
+        _assert_exact_then_linear_steps(
+            lambda count: 'x-api-key: k1, ' + '"a", ' * count + '"secret"',
+            lambda _count: 'x-api-key: ***',
+            ['api_key_headers'],
+            small=40_000,
+            label="the mixed comma list flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_an_unclosed_quote_flood_stays_linear(self) -> None:
+        """Repeated unclosed quoted elements must recover in one pass."""
+        _assert_exact_then_linear_steps(
+            lambda count: 'x-api-key: ' + '"a, ' * count,
+            lambda _count: 'x-api-key: ***, ',
+            ['api_key_headers'],
+            small=40_000,
+            label="the unclosed quote flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_mixed_quoted_sibling_key_flood_stays_linear(self) -> None:
+        """Repeated `k1, "a": "b", ` units must classify one element per step."""
+        _assert_exact_then_linear_steps(
+            lambda count: 'x-api-key: k1, "a": "b", ' * count,
+            lambda count: 'x-api-key: ***, "a": "b", ' * count,
+            ['api_key_headers'],
+            small=20_000,
+            label="the mixed quoted sibling-key flood pin",
+        )
+
+
+class TestCommaJoinedCookieFloodScaling:
+    @pytest.mark.timing
+    def test_a_comma_joined_quoted_cookie_flood_stays_linear(self) -> None:
+        """A quoted cookie pair followed by a growing comma-joined tail."""
+        _assert_exact_then_linear_steps(
+            lambda count: 'Cookie: theme="dark", ' + 'a=v, ' * count + 'session=secret',
+            lambda _count: 'Cookie: ***',
+            ['cookie_headers'],
+            small=40_000,
+            label="the comma-joined quoted cookie flood pin",
+        )
+
+
+class TestSerializedHeaderArrayFloodScaling:
+    @pytest.mark.timing
+    def test_flat_array_and_backslash_run_floods_stay_linear(self) -> None:
+        """Flat array elements and one growing backslash run (N/2N/4N)."""
+        _assert_exact_then_linear_steps(
+            lambda count: '{"x-api-key": [' + '"a", ' * count + '"a"]}',
+            lambda count: '{"x-api-key": [' + '"***", ' * count + '"***"]}',
+            ['api_key_headers'],
+            small=30_000,
+            label="the flat serialized array flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: '{"x-api-key": ["' + '\\' * count + '", "b"]}',
+            lambda _count: '{"x-api-key": ["***", "***"]}',
+            ['api_key_headers'],
+            small=50_000,
+            label="the serialized array backslash-run flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_an_escaped_backslash_whitespace_lookahead_flood_stays_linear(self) -> None:
+        """A growing whitespace run after an escaped backslash lookahead."""
+        _assert_exact_then_linear_steps(
+            lambda count: '{"x-api-key": ["a\\",' + ' ' * count + '"b"]}',
+            lambda _count: '{"x-api-key": ["***"***]}',
+            ['api_key_headers'],
+            small=100_000,
+            label="the serialized array escaped-backslash whitespace flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_reentry_and_nested_watermark_floods_stay_linear(self) -> None:
+        """Growing legacy, prose, and no-prose nested watermark floods."""
+        unit = '{"authorization": ["a", "authorization": ["a", '
+        masked = '{"authorization": ["***", "***"*** ***, '
+
+        _assert_exact_then_linear_steps(
+            lambda count: unit * count,
+            lambda count: unit + masked * (count - 1),
+            ['auth_headers'],
+            small=2_000,
+            label="the serialized array reentry flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: '{"cookie": ["a", {"cookie": ["a", ' * count
+            + '""'
+            + ']}' * count,
+            lambda _count: '{"cookie": ["a", {"cookie": ***',
+            ['cookie_headers'],
+            small=2_000,
+            label="the serialized array nested watermark flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: '{"cookie": ["a=1", {"cookie": ["a=1", ' * count,
+            lambda _count: '{"cookie": ["***", {"cookie": ***',
+            ['cookie_headers'],
+            small=2_000,
+            label="the serialized array nested collision flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: '{"authorization": ["Bearer SECRET", {'
+            '"authorization": ["Bearer SECRET", ' * count,
+            lambda _count: '{"authorization": ["Bearer ***", {"authorization": ***',
+            ['auth_headers_extended'],
+            small=2_000,
+            label="the serialized array extended nested collision flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_mixed_serializer_sibling_arrays_stay_linear(self) -> None:
+        """Sibling arrays share one validated mixed-wrapper verdict."""
+
+        def serialize(values: list[dict[str, list[str]]]) -> str:
+            return json.dumps(repr(json.dumps(values)))
+
+        _assert_exact_then_linear_steps(
+            lambda count: serialize(
+                [{"x-api-key": ["SECRETMARK42"]} for _ in range(count)]
+            ),
+            lambda count: serialize(
+                [{"x-api-key": ["***"]} for _ in range(count)]
+            ),
+            ['api_key_headers'],
+            small=1_000,
+            label="the mixed serializer sibling array pin",
+        )
+
+    @pytest.mark.timing
+    def test_many_sibling_deep_prose_records_stay_linear(self) -> None:
+        """Sibling serialized prose elements whose escaped-quote credential
+        sits at the element tail stay bounded to each element's content
+        window. A scalar scan that runs past the element boundary into the
+        remaining siblings grows with every sibling pair and trips the
+        shared gate; bounding the reentry scan per element keeps the sweep
+        linear."""
+        prose = "lorem ipsum " * 10
+
+        def assert_lane(
+            header: str,
+            rules: list[str],
+            credential: str,
+            masked: str,
+            label: str,
+            serializer_depth: int = 0,
+            small: int = 200,
+        ) -> None:
+            def build(count: int) -> str:
+                text = json.dumps({header: [prose + credential for _ in range(count)]})
+                for _ in range(serializer_depth):
+                    text = json.dumps(text)
+                return text
+
+            def expected(count: int) -> str:
+                text = json.dumps({header: [prose + masked for _ in range(count)]})
+                for _ in range(serializer_depth):
+                    text = json.dumps(text)
+                return text
+
+            _assert_exact_then_linear_steps(
+                build,
+                expected,
+                rules,
+                small=small,
+                label=label,
+            )
+
+        # The trailing escaped-quote run sits against the element's JSON
+        # closing quote, so an unbounded scalar scan crosses into later siblings.
+        assert_lane(
+            "authorization",
+            ["auth_headers"],
+            'Authorization: Bearer "a\\\\',
+            "Authorization: Bearer ***",
+            "the many-sibling deep-prose records pin",
+        )
+        assert_lane(
+            "authorization",
+            ["auth_headers_extended"],
+            'Authorization: Bearer "a\\\\',
+            "Authorization: Bearer ***",
+            "the many-sibling deep-prose extended records pin",
+        )
+        assert_lane(
+            "cookie",
+            ["cookie_headers"],
+            'msg: Cookie: a="SECRETMARK42\\',
+            "msg: Cookie: ***",
+            "the many-sibling deep-prose cookie records pin",
+        )
+        assert_lane(
+            "authorization",
+            ["auth_headers_extended"],
+            'Authorization: Bearer "a\\\\',
+            "Authorization: Bearer ***",
+            "the many-sibling depth-1 extended prose records pin",
+            serializer_depth=1,
+            small=50,
+        )
+        assert_lane(
+            "cookie",
+            ["cookie_headers"],
+            'msg: Cookie: a="SECRETMARK42\\',
+            "msg: Cookie: ***",
+            "the many-sibling depth-1 cookie prose records pin",
+            serializer_depth=1,
+            small=50,
+        )
+
+    @pytest.mark.timing
+    def test_nested_prose_array_siblings_stay_linear(self) -> None:
+        """Nested serialized arrays inside sibling prose elements reuse the
+        parent scan's derived encoding instead of rebuilding a fresh memo and
+        rescanning the line prefix per sibling."""
+
+        def assert_lane(header: str, rules: list[str], label: str) -> None:
+            def build(count: int) -> str:
+                return json.dumps(
+                    {
+                        header: [
+                            json.dumps({header: ["plain text"]})
+                            for _ in range(count)
+                        ]
+                    }
+                )
+
+            _assert_exact_then_linear_steps(
+                build, build, rules, small=100, label=label
+            )
+
+        assert_lane(
+            "cookie",
+            ["cookie_headers"],
+            "the nested sibling prose cookie array pin",
+        )
+        assert_lane(
+            "authorization",
+            ["auth_headers_extended"],
+            "the nested sibling prose extended array pin",
+        )
+
+    @pytest.mark.timing
+    def test_many_header_records_in_one_prose_element_stay_linear(self) -> None:
+        """A single prose element holding many serialized header records keeps
+        the encoded-frame floor monotonic instead of rescanning the element
+        prefix per record."""
+
+        def assert_lane(
+            header: str,
+            rules: list[str],
+            raw: str,
+            masked: str,
+            label: str,
+        ) -> None:
+            def build(count: int, message: str = raw) -> str:
+                inner = json.dumps([{"msg": message} for _ in range(count)])
+                return json.dumps({header: [inner]})
+
+            _assert_exact_then_linear_steps(
+                build,
+                lambda count: build(count, masked),
+                rules,
+                small=100,
+                label=label,
+            )
+
+        assert_lane(
+            "cookie",
+            ["cookie_headers"],
+            'Cookie: a="x"',
+            "Cookie: ***",
+            "the single-element many-record cookie pin",
+        )
+        assert_lane(
+            "authorization",
+            ["auth_headers_extended"],
+            'Authorization: Bearer "SECRET"',
+            "Authorization: Bearer ***",
+            "the single-element many-record extended pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_deeply_nested_iterative_container_stack_stays_linear(self) -> None:
+        """A growing nested array stack (N/2N/4N) walks iteratively."""
+        _assert_exact_then_linear_steps(
+            lambda count: '{"x-api-key": ' + '[' * count + '"k"' + ']' * count + '}',
+            lambda count: '{"x-api-key": ' + '[' * count + '"***"' + ']' * count + '}',
+            ['api_key_headers'],
+            small=10_000,
+            label="the deeply nested serialized array stack pin",
         )
 
 

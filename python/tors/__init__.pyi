@@ -471,8 +471,10 @@ def scrub_secrets_report(
 # while nested known schemes, unclosed or quote-desynchronized strings,
 # closer-led values, and glued non-boundary tails (compact `,`/`;` without a
 # record tail or anchor, glued closers, quotes, or backslashes) fail closed,
-# unknown-scheme #auth-param lists and bare comma-OWS lists mask whole
-# (CustomScheme k1, k2 -> ***), and any value no scheme vouches for masks
+# unknown-scheme #auth-param lists, bare comma-OWS lists, and quoted/mixed
+# strict header lists mask whole (CustomScheme k1, k2, Authorization:
+# "KEY_ONE", "KEY_TWO", Authorization: k1, "k2", and CustomScheme k1, "value"
+# all -> ***), and any value no scheme vouches for masks
 # whole too, including an unrecognized scheme word (authorization: granted
 # -> authorization: ***) and a bare first token's following non-anchor field
 # (opaque_tok status=500 -> ***, where earlier releases returned
@@ -569,18 +571,25 @@ def scrub_secrets_report(
 # text after \\" fails closed through end of line. Basic auth_headers keeps
 # its single-token grammar and does not parse #auth-param values, but quoted
 # values and malformed closer/quote-led tails fail closed while genuine empty
-# frames and ordinary trailing prose stay intact.
+# frames and ordinary trailing prose stay intact. cookie_headers masks
+# comma-joined quoted cookie lists whole (Cookie: theme="dark",
+# session=SECRETVALUE -> Cookie: ***), keeps a quoted-key record boundary
+# (Cookie: theme="dark", "user": "ada" -> Cookie: ***, "user": "ada"),
+# ends cleanly at real or literal newlines, and is fail-closed when a suffix
+# is neither a continuation nor a record boundary (Cookie: theme="dark",
+# status=500 -> Cookie: ***).
 # The opt-in
 # api_key_headers rule is its OWN pass, immediately after cookie_headers and
 # before oauth_tokens: it masks the six x-goog-api-key / x_goog_api_key /
 # x-api-key / x_api_key / api-key / api_key header values up to the strict
 # bare or quoted record boundary (preserving trailing non-anchor logfmt fields
 # and active-owner anchors with complete coverage; inactive or owner-declined
-# reserved anchors fail closed and shadow logfmt preservation), and a bare
-# value masks bare list elements across
-# RFC 9110 comma-OWS list separators until a terminator (a quoted or matched
-# closer-bearing element at the start or in the middle ends masking and leaves
-# later bare elements readable). Empty elements inside a non-empty list mask
+# reserved anchors fail closed and shadow logfmt preservation), and bare and
+# quoted list elements mask across RFC 9110 comma-OWS separators and compact
+# quoted/mixed lists (x-api-key: "KEY_ONE", "KEY_TWO" and x-api-key: k1, "k2"
+# -> x-api-key: ***), while preserved ***/correlation-token prefixes traverse
+# the list and closer-led lists such as x-api-key: k1, (k2), k3 stay readable.
+# Empty elements inside a non-empty list mask
 # with the list, while comma-only values and preserved *** or
 # correlation-token prefixes stay unchanged in one round. With owning lanes
 # paired, clean anchors delegate (`x-api-key: access_token=secret123` ->
@@ -634,6 +643,32 @@ def scrub_secrets_report(
 # `&` ends the value only before a complete active
 # handoff, a non-anchor logfmt field, or an empty record tail; in an
 # `=`-delimited query field it ends the field unconditionally.
+#
+# Serialized multi-value header arrays (a quoted header key followed by `:`
+# and `[`) are masked per string element in place across all eleven HTTP
+# credential header names and the five lanes: cookie_headers (set-cookie /
+# cookie; cookie-shaped elements mask, non-cookie prose is rescanned),
+# api_key_headers, and the colon-only authorization, proxy-authorization, and
+# proxy_authorization names in auth_headers, auth_headers_extended, and
+# auth_headers_strict. Compact/pretty JSON, Python repr, depth-1 JSON-in-JSON,
+# repr(json.dumps(...)), mixed json.dumps(repr(json.dumps(...))), and depth-2
+# forms round-trip with JSON/Python scalars
+# and preserved elements ("***", empty/whitespace strings, correlation tokens,
+# valid PEM private-key headers) verbatim and other bare unquoted tokens
+# failing closed to ***. Every emitted mask span is its own edit, and a prose
+# element or bare-led comma list can emit more than one span: in a
+# CompiledRedactor, allow_exact/allow_prefixes judge each emitted candidate
+# span (credential-only for known-scheme auth lanes, element content for
+# whole-element lanes), literal/template/token replacements apply per emitted
+# span, and max_spans charges one edit per emitted span. Explicit out-of-scope
+# deferrals: oauth_tokens arrays ({"access_token": ["t1", "t2"]}), Go
+# fmt.Printf unquoted bracket syntax (map[Set-Cookie:[...]]) and bare unquoted
+# `[` values (x-api-key: [k1]), Python tuple serialization
+# ({'x-api-key': ('k1', 'k2')}), closer-led comma lists, the pre-existing
+# scalar Basic auth_headers no-op span on Authorization: Bearer *** (including
+# nested scalar headers reached via prose reentry), and arbitrary
+# self-matching custom-replacement idempotence and caller replacement
+# JSON-escaping.
 #
 # One call returns the stable, fully redacted value: the chain repeats
 # over its own output until the value stops changing (capped at 32 whole
@@ -1387,6 +1422,13 @@ class CompiledRedactor:
     opaque-token recognition (leaving the credential body exposed), whereas
     placing them in the same or an earlier stage masks the whole credential.
 
+    On the ``log:*`` builtin lanes, every emitted mask span of a serialized
+    multi-value header array is its own edit: allowlists judge each emitted
+    candidate span (credential-only for known-scheme auth lanes, element
+    content for whole-element lanes; a prose element or bare-led comma list can
+    emit more than one span), literal/template/token replacements apply per
+    emitted span, and ``max_spans`` charges one edit per emitted span.
+
     ``max_input_chars`` caps the Unicode scalar values one scan accepts
     (lone surrogates and astral scalars each count one), checked before the
     text is scanned. ``on_limit_exceeded`` selects what a scan past a limit
@@ -1510,7 +1552,12 @@ class CompiledRedactor:
         the cluster or a non-alternative frame-preserving winner fails capture
         coverage (except an exact same-span full-match override against a
         non-empty capture, which applies only within one lane and never to a
-        projected obligation). A fold-only candidate never forms a same-value
+        projected obligation). A nested log-builtin candidate that starts at
+        its anchor frame's value boundary is dropped when an outranking
+        surviving log-builtin candidate fully covers that anchor frame and
+        either covers the nested candidate whole or ends at a ``&`` query
+        separator before its fail-closed tail, matching the canonical ordered
+        chain erasing the nested anchor. A fold-only candidate never forms a same-value
         alternative with a raw-lane or projected obligation, so mixed clusters
         fall back to the fail-closed union; a projected raw-shadow obligation
         keeps its authority when it outranks a competing candidate and a
@@ -1679,7 +1726,11 @@ class Rule:
     # candidate from its start (a later-element-only prefix fails closed and
     # masks whole). Bare-first comma-OWS lists split so non-exempt elements are
     # judged separately, while quoted values, frame-led bare values, and
-    # leading ``#auth-param`` lists stay atomic. The engine refuses any
+    # leading ``#auth-param`` lists stay atomic. On every ``log:*`` builtin
+    # lane, allowlists judge each emitted candidate span of a serialized
+    # multi-value header array (credential-only for known-scheme auth lanes,
+    # element content for whole-element lanes; a prose element or bare-led comma
+    # list can emit more than one span). The engine refuses any
     # other spelling with ``ValueError`` naming the accepted set.
     @staticmethod
     def builtin(

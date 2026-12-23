@@ -834,7 +834,12 @@ impl CompiledRedactor {
     /// whole union; in a non-alternative cluster, a frame-preserving winner
     /// also falls back to the whole union if the union expands past it or a
     /// non-empty loser window lies outside its capture (except an exact
-    /// same-span full-match override against a non-empty capture).
+    /// same-span full-match override against a non-empty capture). A nested
+    /// log-builtin candidate that starts at its anchor frame's value boundary
+    /// is dropped when an outranking surviving log-builtin candidate fully
+    /// covers that anchor frame and either covers the nested candidate whole
+    /// or ends at a `&` query separator before its fail-closed tail, matching
+    /// the canonical ordered chain erasing the nested anchor.
     /// Neutralization is 1:1 in characters, so a surrogate-bearing input's
     /// spans are still exact Python character indices into the argument.
     #[pyo3(signature = (text, *, resolve_overlaps = true))]
@@ -992,7 +997,12 @@ impl CompiledRedactor {
     /// non-alternative cluster falls back to the whole union when expanded or
     /// when a non-empty loser window lies outside its capture (except an exact
     /// same-span full-match override against a non-empty capture, which applies
-    /// only within one lane and never to a projected obligation). A fold-only
+    /// only within one lane and never to a projected obligation). A nested
+    /// log-builtin candidate that starts at its anchor frame's value boundary
+    /// is dropped when an outranking surviving log-builtin candidate fully
+    /// covers that anchor frame and either covers the nested candidate whole
+    /// or ends at a `&` query separator before its fail-closed tail, matching
+    /// the canonical ordered chain erasing the nested anchor. A fold-only
     /// candidate never forms a same-value alternative with a raw-lane or
     /// projected obligation, so mixed clusters fall back to the fail-closed
     /// union; a projected raw-shadow obligation keeps its authority when it

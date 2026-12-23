@@ -205,8 +205,9 @@ test("docs api-key comma-OWS list examples match runtime behavior", () => {
     "x-api-key: ***, ***",
   );
   // The documented boundaries: an active-owner following header, ordinary
-  // prose that masks as value content, a preserved trailing field, a quoted
-  // suffix, and the comma-only value that keeps its own text.
+  // prose that masks as value content, a preserved trailing field, quoted and
+  // mixed lists that mask atomically, a closer-led preserved control, and the
+  // comma-only value that keeps its own text.
   assert.equal(scrubLogText("x-api-key: missing, retrying", ["api_key_headers"]), "x-api-key: ***");
   assert.equal(
     scrubLogText("x-api-key: k1, Cookie: sid=1", ["api_key_headers"]),
@@ -238,15 +239,15 @@ test("docs api-key comma-OWS list examples match runtime behavior", () => {
   );
   assert.equal(
     scrubLogText('x-api-key: "k1", k2', ["api_key_headers"]),
-    'x-api-key: "***", k2',
+    'x-api-key: ***',
   );
   assert.equal(
     scrubLogText('x-api-key: k1, "k2"', ["api_key_headers"]),
-    'x-api-key: ***, "k2"',
+    'x-api-key: ***',
   );
   assert.equal(
     scrubLogText('x-api-key: k1, "k2", k3', ["api_key_headers"]),
-    'x-api-key: ***, "k2", k3',
+    'x-api-key: ***',
   );
   assert.equal(
     scrubLogText("x-api-key: k1, (k2), k3", ["api_key_headers"]),
@@ -264,6 +265,302 @@ test("docs api-key comma-OWS list examples match runtime behavior", () => {
     scrubLogText("Authorization: Bearer k1, k2", ["auth_headers_strict"]),
     "Authorization: Bearer ***, k2",
   );
+});
+
+test("docs quoted and mixed strict header list examples match runtime behavior", () => {
+  const keys = ["api_key_headers"];
+  const strict = ["auth_headers_strict"];
+  const cases = [
+    ['x-api-key: "KEY_ONE", "KEY_TWO"', keys, "x-api-key: ***"],
+    ['x-api-key: k1, "k2"', keys, "x-api-key: ***"],
+    ['x-api-key: k1, "k2", k3', keys, "x-api-key: ***"],
+    ['x-api-key: k1, " secret"', keys, "x-api-key: ***"],
+    ["x-goog-api-key: k1,k1; \"k2\",\"k2\"", keys, "x-goog-api-key: ***"],
+    ['x-api-key: "***", "KEY_TWO"', keys, 'x-api-key: "***", ***'],
+    ['x-api-key: "***", "***"', keys, 'x-api-key: "***", "***"'],
+    ['x-api-key: "KEY_ONE"extra', keys, "x-api-key: ***"],
+    ['x-api-key: "KEY_ONE"extra, "KEY_TWO"', keys, "x-api-key: ***"],
+    [
+      "curl -H 'x-api-key: \"KEY_ONE\"' https://x",
+      keys,
+      "curl -H 'x-api-key: \"***\"' https://x",
+    ],
+    [
+      "curl -H 'x-api-key: \"KEY_ONE\", status=500' https://x",
+      keys,
+      "curl -H 'x-api-key: \"***\", status=500' https://x",
+    ],
+    [
+      "curl -H 'x-api-key: \"KEY_ONE\", \"KEY_TWO\"' https://x",
+      keys,
+      "curl -H 'x-api-key: ***' https://x",
+    ],
+    [
+      "curl -H 'x-api-key: \"KEY_ONE\"extra' https://x",
+      keys,
+      "curl -H 'x-api-key: ***' https://x",
+    ],
+    [String.raw`r'x-api-key: k1, \"k2\"'`, keys, "r'x-api-key: ***'"],
+    [String.raw`r'x-api-key: k1, \"secret'`, keys, "r'x-api-key: ***'"],
+    [String.raw`r'x-api-key: k1, \"'`, keys, String.raw`r'x-api-key: ***, \"'`],
+    [String.raw`x-api-key: k1, \"`, keys, String.raw`x-api-key: ***, \"`],
+    ["x-api-key: k1, (k2), k3", keys, "x-api-key: ***), k3"],
+    ['Authorization: "KEY_ONE", "KEY_TWO"', strict, "Authorization: ***"],
+    ['Authorization: k1, "k2"', strict, "Authorization: ***"],
+    ['Authorization: CustomScheme k1, "k2"', strict, "Authorization: ***"],
+    ['Authorization: CustomScheme k1, "a status=SECRET"', strict, "Authorization: ***"],
+    ['Authorization: CustomScheme k1, "value"', strict, "Authorization: ***"],
+    ['Authorization: CustomScheme k1, "k2" extra_secret', strict, "Authorization: ***"],
+    [
+      'Authorization: CustomScheme k1, "next": "safe"}',
+      strict,
+      'Authorization: ***, "next": "safe"}',
+    ],
+    ['Authorization: ***, "k2"', strict, "Authorization: ***, ***"],
+  ];
+  for (const [text, rules, expected] of cases) {
+    const out = scrubLogText(text, rules);
+    assert.equal(out, expected, `${text} under ${JSON.stringify(rules)}`);
+    assert.equal(scrubLogText(out, rules), out, `${text} fixed point`);
+    for (const marker of ["KEY_ONE", "KEY_TWO", "extra_secret"]) {
+      if (!expected.includes(marker)) {
+        assert.equal(out.includes(marker), false, `${marker} leaked in ${out}`);
+      }
+    }
+  }
+});
+
+test("docs comma-joined quoted cookie examples match runtime behavior", () => {
+  const cookie = ["cookie_headers"];
+  const cases = [
+    ['Cookie: theme="dark", session=SECRETVALUE', "Cookie: ***"],
+    ['Cookie: a="1", b="SECRET", c=SECRET2', "Cookie: ***"],
+    ['Cookie: a="foo\', bar", b=SECRET', "Cookie: ***"],
+    [
+      'Cookie: prefs="v1", "opaque_cookie_val", session=SECRETVALUE',
+      "Cookie: ***",
+    ],
+    ['Cookie: theme="dark", "user": "ada"', 'Cookie: ***, "user": "ada"'],
+    ['Cookie: theme="dark", status=500', "Cookie: ***"],
+    [
+      'Cookie: theme="dark"\r\nHost: example.com',
+      "Cookie: ***\r\nHost: example.com",
+    ],
+    [String.raw`Cookie: theme="a\\", session=SECRET`, "Cookie: ***"],
+  ];
+  for (const [text, expected] of cases) {
+    const out = scrubLogText(text, cookie);
+    assert.equal(out, expected, text);
+    assert.equal(scrubLogText(out, cookie), out, `${text} fixed point`);
+    assert.equal(out.includes("SECRET"), false, `${text} leaked`);
+  }
+  const jsonText = '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}';
+  const jsonOut = scrubLogText(jsonText, cookie);
+  assert.equal(jsonOut, '{"msg": "hdr Cookie: ***", "user": "ada"}');
+  assert.deepEqual(JSON.parse(jsonOut), { msg: "hdr Cookie: ***", user: "ada" });
+  const reprText = "{'msg': 'hdr Cookie: theme=\"dark\", session=SECRET', 'user': 'ada'}";
+  assert.equal(scrubLogText(reprText, cookie), "{'msg': 'hdr Cookie: ***', 'user': 'ada'}");
+});
+
+test("docs serialized multi-value header array examples match runtime behavior", () => {
+  const cases = [
+    [
+      '{"x-api-key": ["TOPSECRET1231", "TOPSECRET1232"], "user": "ada"}',
+      ["api_key_headers"],
+      '{"x-api-key": ["***", "***"], "user": "ada"}',
+    ],
+    [
+      '{"set-cookie": ["session=TOPSECRET123; Path=/"], "user": "ada"}',
+      ["cookie_headers"],
+      '{"set-cookie": ["***"], "user": "ada"}',
+    ],
+    [
+      "{'set-cookie': ['session=TOPSECRET123; Path=/'], 'user': 'ada'}",
+      ["cookie_headers"],
+      "{'set-cookie': ['***'], 'user': 'ada'}",
+    ],
+    [
+      '{"cookie": ["analytics", "functional"]}',
+      ["cookie_headers"],
+      '{"cookie": ["analytics", "functional"]}',
+    ],
+    [
+      '{"cookie": ["analytics", "session=SECRET"], "user": "ada"}',
+      ["cookie_headers"],
+      '{"cookie": ["analytics", "***"], "user": "ada"}',
+    ],
+    [
+      '{"cookie": ["failed to parse Cookie: sid=SECRET", "a=1"]}',
+      ["cookie_headers"],
+      '{"cookie": ["failed to parse Cookie: ***", "***"]}',
+    ],
+    [
+      '{"cookie": ["analytics", {"cookie": ["msg: Cookie: sid=SECRET"]}]}',
+      ["cookie_headers"],
+      '{"cookie": ["analytics", {"cookie": ["msg: Cookie: ***"]}]}',
+    ],
+    [
+      '{"authorization": ["Bearer A", "Bearer B"], "user": "ada"}',
+      ["auth_headers"],
+      '{"authorization": ["Bearer ***", "Bearer ***"], "user": "ada"}',
+    ],
+    [
+      '{"authorization": ["Bearer t1", "Custom t2"], "user": "ada"}',
+      ["auth_headers_strict"],
+      '{"authorization": ["Bearer ***", "***"], "user": "ada"}',
+    ],
+    [
+      '{"authorization": ["DPoP t1", "prose"], "user": "ada"}',
+      ["auth_headers_extended"],
+      '{"authorization": ["DPoP ***", "prose"], "user": "ada"}',
+    ],
+    [
+      '{"authorization": ["msg: Authorization: Bearer SECRET", "Bearer OTHER"]}',
+      ["auth_headers"],
+      '{"authorization": ["msg: Authorization: Bearer ***", "Bearer ***"]}',
+    ],
+    [
+      '{"x-api-key": [123, null, true, false, "secret"], "user": "ada"}',
+      ["api_key_headers"],
+      '{"x-api-key": [123, null, true, false, "***"], "user": "ada"}',
+    ],
+    [
+      '{"x-api-key": [{"token": "x"}], "user": "ada"}',
+      ["api_key_headers"],
+      '{"x-api-key": [{"token": "***"}], "user": "ada"}',
+    ],
+    [
+      '{"x-api-key": ["A", "user": "ada"}',
+      ["api_key_headers"],
+      '{"x-api-key": ["***", "user": "ada"}',
+    ],
+    [
+      '{"x-api-key": ["A",}',
+      ["api_key_headers"],
+      '{"x-api-key": ["***",}',
+    ],
+    ['{"x-api-key": []}', ["api_key_headers"], '{"x-api-key": []}'],
+    [
+      '{"authorization": ["Bearer ***"]}',
+      ["auth_headers"],
+      '{"authorization": ["Bearer ***"]}',
+    ],
+    [
+      '{"authorization": ["Bearer Cookie: sid=SECRET"]}',
+      "default",
+      '{"authorization": ["Bearer Cookie: ***"]}',
+    ],
+  ];
+  for (const [text, rules, expected] of cases) {
+    const out = scrubLogText(text, rules);
+    assert.equal(out, expected, `${text} under ${JSON.stringify(rules)}`);
+    assert.equal(scrubLogText(out, rules), out, `${text} fixed point`);
+  }
+
+  const obj = { "x-api-key": ["a", "b"], user: "ada" };
+  const expectedObj = { "x-api-key": ["***", "***"], user: "ada" };
+  const serializers = {
+    compact: [JSON.stringify(obj), JSON.stringify(expectedObj)],
+    pretty_lf: [JSON.stringify(obj, null, 2), JSON.stringify(expectedObj, null, 2)],
+    pretty_crlf: [
+      JSON.stringify(obj, null, 2).replaceAll("\n", "\r\n"),
+      JSON.stringify(expectedObj, null, 2).replaceAll("\n", "\r\n"),
+    ],
+    depth1: [JSON.stringify(JSON.stringify(obj)), JSON.stringify(JSON.stringify(expectedObj))],
+  };
+  for (const [serializer, [text, expected]] of Object.entries(serializers)) {
+    const out = scrubLogText(text, ["api_key_headers"]);
+    assert.equal(out, expected, serializer);
+    assert.equal(scrubLogText(out, ["api_key_headers"]), out, serializer);
+    if (serializer === "depth1") {
+      assert.deepEqual(JSON.parse(JSON.parse(out)), expectedObj);
+    } else {
+      assert.deepEqual(JSON.parse(out), expectedObj);
+    }
+  }
+
+  const astral = '🔐 {"x-api-key": ["SECRETALPHA", "SECRETBETA"], "user": "ada"}';
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("keys", "log:api_key_headers")]),
+    (redactor) => {
+      assert.equal(redactor.scrub(astral), '🔐 {"x-api-key": ["***", "***"], "user": "ada"}');
+      assert.deepEqual(
+        redactor.scrubReport(astral).spans.map((span) => astral.slice(span.start, span.end)),
+        ["SECRETALPHA", "SECRETBETA"],
+      );
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules(
+      [
+        Rule.builtin("keys", "log:api_key_headers", {
+          allowPrefixes: ["public-"],
+          allowExact: ["also-ok"],
+        }),
+      ],
+    ),
+    (redactor) => {
+      const text = '{"x-api-key": ["public-a", "secret-1", "also-ok"], "user": "ada"}';
+      assert.equal(
+        redactor.scrub(text),
+        '{"x-api-key": ["public-a", "***", "also-ok"], "user": "ada"}',
+      );
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("keys", "log:api_key_headers")], { maxSpans: 1 }),
+    (redactor) => {
+      assert.equal(
+        redactor.scrub('{"x-api-key": ["secret-1"], "user": "ada"}'),
+        '{"x-api-key": ["***"], "user": "ada"}',
+      );
+      refused("span_limit_exceeded", () =>
+        redactor.scrub('{"x-api-key": ["secret-1", "secret-2"], "user": "ada"}'),
+      );
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("cookie", "log:cookie_headers")], {
+      maxSpans: 1,
+    }),
+    (redactor) => {
+      const text = '{"set-cookie": ["session=SECRET1; Path=/", "session=SECRET2; Path=/"]}';
+      refused("span_limit_exceeded", () => redactor.scrub(text));
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("keys", "log:api_key_headers", { replace: Replace.token("tok") }),
+    ]),
+    (redactor) => {
+      const tokenized = JSON.parse(
+        redactor.scrub('{"x-api-key": ["SECRETALPHA", "SECRETBETA"], "user": "ada"}'),
+      )["x-api-key"];
+      assert.notEqual(tokenized[0], tokenized[1]);
+      assert.ok(tokenized.every((value) => value.startsWith("tok~")));
+    },
+  );
+
+  // Explicit out-of-scope deferrals keep their legacy shapes.
+  for (const [text, rules, expected] of [
+    ['{"access_token": ["t1", "t2"]}', "all", '{"access_token": ***"t1", "t2"]}'],
+    ["map[Set-Cookie:[x=1]]", "all", "map[Set-Cookie:[x=1]]"],
+    ["x-api-key: [k1]", ["api_key_headers"], "x-api-key: ***]"],
+    ["{'x-api-key': ('k1', 'k2')}", ["api_key_headers"], "{'x-api-key': ***)}"],
+    [
+      '{"authorization": ["msg: Authorization: Bearer ***"]}',
+      ["auth_headers"],
+      '{"authorization": ["msg: Authorization: Bearer ***"]}',
+    ],
+  ]) {
+    const out = scrubLogText(text, rules);
+    assert.equal(out, expected, `${text} under ${JSON.stringify(rules)}`);
+    assert.equal(scrubLogText(out, rules), out, `${text} deferral fixed point`);
+  }
 });
 
 test("docs auth_headers_strict single-credential and staged examples match runtime behavior", () => {

@@ -948,6 +948,317 @@ fn strict_auth_allowlists_keep_atomic_credentials_whole() {
 }
 
 #[test]
+fn compiled_log_lanes_report_utf16_spans_for_quoted_strict_lists() {
+    let api_key = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "cred", "builtin": "log:api_key_headers"
+    }]}));
+    let strict = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "cred", "builtin": "log:auth_headers_strict"
+    }]}));
+    for (redactor, text, expected, masked) in [
+        (
+            &api_key,
+            "\u{1f510} x-api-key: \"KEY_ONE\", \"KEY_TWO\"",
+            "\u{1f510} x-api-key: ***",
+            "\"KEY_ONE\", \"KEY_TWO\"",
+        ),
+        (
+            &strict,
+            "\u{1f510} Authorization: CustomScheme k1, \"value\"",
+            "\u{1f510} Authorization: ***",
+            "CustomScheme k1, \"value\"",
+        ),
+    ] {
+        assert_eq!(redactor.scrub(text).expect("a scan"), expected);
+        assert_eq!(redactor.scrub(expected).expect("a scan"), expected);
+        assert!(redactor.contains(text).expect("a scan"));
+        assert!(!redactor.contains(expected).expect("a scan"));
+        let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+        assert_eq!(report["text"], expected);
+        assert_eq!(report["counts"], json!({"cred": 1}));
+        let reported = spans(&report);
+        assert_eq!(reported.len(), 1);
+        let (start, end, rule) = &reported[0];
+        assert_eq!(rule, "cred");
+        assert_eq!(js_slice(text, *start, *end), masked);
+        assert_eq!(
+            spans(&parse_json(
+                &redactor.find_spans_json(text, true).expect("a scan")
+            )),
+            reported
+        );
+        assert_eq!(
+            parse_json(&redactor.matched_labels_json(text).expect("a scan")),
+            json!(["cred"])
+        );
+    }
+
+    let json_text = r#"{"detail": "failed x-api-key: \"KEY_ONE\", \"KEY_TWO\"", "user": "ada"}"#;
+    let expected = r#"{"detail": "failed x-api-key: ***", "user": "ada"}"#;
+    let out = api_key.scrub(json_text).expect("a scan");
+    assert_eq!(out, expected);
+    assert_eq!(parse_json(&out), parse_json(expected));
+}
+
+#[test]
+fn compiled_log_lanes_report_utf16_spans_for_comma_joined_quoted_cookies() {
+    let cookie = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"
+    }]}));
+    let text = "\u{1f510} Cookie: theme=\"dark\", session=SECRETVALUE";
+    let expected = "\u{1f510} Cookie: ***";
+    assert_eq!(cookie.scrub(text).expect("a scan"), expected);
+    assert_eq!(cookie.scrub(expected).expect("a scan"), expected);
+    assert!(cookie.contains(text).expect("a scan"));
+    assert!(!cookie.contains(expected).expect("a scan"));
+    let report = parse_json(&cookie.scrub_report_json(text).expect("a report"));
+    assert_eq!(report["text"], expected);
+    assert_eq!(report["counts"], json!({"cookie": 1}));
+    let reported = spans(&report);
+    assert_eq!(reported.len(), 1);
+    let (start, end, rule) = &reported[0];
+    assert_eq!(rule, "cookie");
+    assert_eq!(
+        js_slice(text, *start, *end),
+        "theme=\"dark\", session=SECRETVALUE"
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &cookie.find_spans_json(text, true).expect("a scan")
+        )),
+        reported
+    );
+    assert_eq!(
+        parse_json(&cookie.matched_labels_json(text).expect("a scan")),
+        json!(["cookie"])
+    );
+
+    for (text, expected) in [
+        ("Cookie: theme=\"dark\", status=500", "Cookie: ***"),
+        (
+            "Cookie: theme=\"dark\", \"user\": \"ada\"",
+            "Cookie: ***, \"user\": \"ada\"",
+        ),
+        (
+            "\u{1f510} Cookie: theme=\"dark\"\r\nHost: example.com",
+            "\u{1f510} Cookie: ***\r\nHost: example.com",
+        ),
+    ] {
+        let out = cookie.scrub(text).expect("a scan");
+        assert_eq!(out, expected, "{text:?}");
+        assert_eq!(cookie.scrub(&out).expect("a scan"), out, "{text:?}");
+        assert!(!out.contains("SECRET"), "{text:?}");
+    }
+    let json_text = r#"{"msg": "hdr Cookie: theme='dark', session=SECRET", "user": "ada"}"#;
+    let json_expected = r#"{"msg": "hdr Cookie: ***", "user": "ada"}"#;
+    let json_out = cookie.scrub(json_text).expect("a scan");
+    assert_eq!(json_out, json_expected);
+    assert_eq!(parse_json(&json_out), parse_json(json_expected));
+    assert_eq!(
+        cookie
+            .scrub("{'msg': 'hdr Cookie: theme=\"dark\", session=SECRET', 'user': 'ada'}")
+            .expect("a scan"),
+        "{'msg': 'hdr Cookie: ***', 'user': 'ada'}"
+    );
+}
+
+#[test]
+fn compiled_log_serialized_header_arrays_report_utf16_spans() {
+    let lanes: [(&str, &str, &str, &str, &[&str]); 5] = [
+        (
+            "log:cookie_headers",
+            "\u{1f510} {\"set-cookie\": [\"session=SECRET; Path=/\"], \"user\": \"ada\"}",
+            "\u{1f510} {\"set-cookie\": [\"***\"], \"user\": \"ada\"}",
+            "cookie",
+            &["session=SECRET; Path=/"],
+        ),
+        (
+            "log:api_key_headers",
+            "\u{1f510} {\"x-api-key\": [\"\u{1f600}SECRET1\", \"\u{e9}SECRET2\"], \"user\": \"ada\"}",
+            "\u{1f510} {\"x-api-key\": [\"***\", \"***\"], \"user\": \"ada\"}",
+            "keys",
+            &["\u{1f600}SECRET1", "\u{e9}SECRET2"],
+        ),
+        (
+            "log:auth_headers",
+            "\u{1f510} {\"authorization\": [\"Bearer A\", \"Bearer B\"], \"user\": \"ada\"}",
+            "\u{1f510} {\"authorization\": [\"Bearer ***\", \"Bearer ***\"], \"user\": \"ada\"}",
+            "auth",
+            &["A", "B"],
+        ),
+        (
+            "log:auth_headers_extended",
+            "\u{1f510} {\"authorization\": [\"DPoP t1\", \"prose\"], \"user\": \"ada\"}",
+            "\u{1f510} {\"authorization\": [\"DPoP ***\", \"prose\"], \"user\": \"ada\"}",
+            "auth",
+            &["t1"],
+        ),
+        (
+            "log:auth_headers_strict",
+            "\u{1f510} {\"authorization\": [\"Bearer t1\", \"Custom t2\"], \"user\": \"ada\"}",
+            "\u{1f510} {\"authorization\": [\"Bearer ***\", \"***\"], \"user\": \"ada\"}",
+            "auth",
+            &["t1", "Custom t2"],
+        ),
+    ];
+    for (spec, text, expected, name, slices) in lanes {
+        let redactor = compiled(json!({"rules": [{
+            "kind": "builtin", "name": name, "builtin": spec, "label": name
+        }]}));
+        assert_eq!(redactor.scrub(text).expect("a scan"), expected, "{spec}");
+        assert_eq!(
+            redactor.scrub(expected).expect("a scan"),
+            expected,
+            "{spec}"
+        );
+        assert!(redactor.contains(text).expect("a scan"), "{spec}");
+        assert!(!redactor.contains(expected).expect("a scan"), "{spec}");
+        let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+        assert_eq!(report["text"], expected, "{spec}");
+        let counts = report["counts"].as_object().expect("counts object");
+        assert_eq!(counts.len(), 1, "{spec}");
+        assert_eq!(report["counts"][name], json!(slices.len()), "{spec}");
+        let reported = spans(&report);
+        let recovered: Vec<String> = reported
+            .iter()
+            .map(|(start, end, _)| js_slice(text, *start, *end))
+            .collect();
+        assert_eq!(recovered, slices, "{spec}");
+        assert_eq!(
+            spans(&parse_json(
+                &redactor.find_spans_json(text, true).expect("a scan")
+            )),
+            reported,
+            "{spec}"
+        );
+        assert_eq!(
+            parse_json(&redactor.matched_labels_json(text).expect("a scan")),
+            json!([name]),
+            "{spec}"
+        );
+        // The masked JSON record still parses after the astral prefix.
+        let stripped = expected
+            .strip_prefix("\u{1f510} ")
+            .expect("the astral prefix");
+        assert!(parse_json(stripped).is_object(), "{spec}");
+    }
+
+    // Per-element allowlists and reports: each element is its own candidate.
+    let allowed = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers",
+        "allow_prefixes": ["public-"], "allow_exact": ["also-ok"]
+    }]}));
+    let allowed_text = r#"{"x-api-key": ["public-a", "secret-1", "also-ok"], "user": "ada"}"#;
+    let allowed_expected = r#"{"x-api-key": ["public-a", "***", "also-ok"], "user": "ada"}"#;
+    assert_eq!(
+        allowed.scrub(allowed_text).expect("a scan"),
+        allowed_expected
+    );
+    let allowed_report = parse_json(&allowed.scrub_report_json(allowed_text).expect("a report"));
+    assert_eq!(allowed_report["text"], allowed_expected);
+    assert_eq!(allowed_report["counts"], json!({"keys": 1}));
+    let allowed_spans = spans(&allowed_report);
+    assert_eq!(allowed_spans.len(), 1);
+    assert_eq!(
+        js_slice(allowed_text, allowed_spans[0].0, allowed_spans[0].1),
+        "secret-1"
+    );
+    assert_eq!(
+        allowed.scrub(allowed_expected).expect("a scan"),
+        allowed_expected
+    );
+
+    // A token replacement digests each changed element independently, and
+    // literal/template replacements apply per element too.
+    let tokenized = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers",
+        "replace": {"mode": "token", "prefix": "tok"}
+    }]}));
+    let token_text = r#"{"x-api-key": ["SECRETALPHA", "SECRETBETA"], "user": "ada"}"#;
+    let tokenized_out = tokenized.scrub(token_text).expect("a scan");
+    let token_values = parse_json(&tokenized_out)["x-api-key"]
+        .as_array()
+        .expect("the element array")
+        .clone();
+    assert_eq!(token_values.len(), 2);
+    assert_ne!(token_values[0], token_values[1]);
+    for value in &token_values {
+        assert!(value.as_str().expect("a string").starts_with("tok~"));
+    }
+    assert!(!tokenized_out.contains("SECRETALPHA"));
+    assert!(!tokenized_out.contains("SECRETBETA"));
+    for (replace, expected_value) in [
+        (json!("<redacted>"), "<redacted>"),
+        (
+            json!({"mode": "template", "template": "<{rule}>"}),
+            "<keys>",
+        ),
+    ] {
+        let redactor = compiled(json!({"rules": [{
+            "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers",
+            "replace": replace
+        }]}));
+        let out = redactor.scrub(token_text).expect("a scan");
+        assert_eq!(
+            parse_json(&out),
+            json!({"x-api-key": [expected_value, expected_value], "user": "ada"})
+        );
+    }
+
+    // `maxSpans` charges one edit per changed element: one element fits, a
+    // second refuses the whole scan instead of truncating it.
+    let tight = compiled(json!({
+        "rules": [{"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"}],
+        "max_spans": 1
+    }));
+    assert_eq!(
+        tight
+            .scrub("{\"x-api-key\": [\"secret-1\"], \"user\": \"ada\"}")
+            .expect("one element fits"),
+        "{\"x-api-key\": [\"***\"], \"user\": \"ada\"}"
+    );
+    let two = "{\"x-api-key\": [\"secret-1\", \"secret-2\"], \"user\": \"ada\"}";
+    assert_err(tight.scrub(two), ErrorCode::SpanLimitExceeded);
+    assert_err(tight.scrub_report_json(two), ErrorCode::SpanLimitExceeded);
+    assert_err(
+        tight.find_spans_json(two, true),
+        ErrorCode::SpanLimitExceeded,
+    );
+
+    // The whole-log preset and a reversed multi-stage composition agree with
+    // the individual lanes on a record carrying all three behavior families.
+    let combined = "\u{1f510} {\"authorization\": [\"Bearer SECRETALPHA\", \"Custom SECRETBETA\"], \"x-api-key\": [\"SECRETGAMMA\"], \"set-cookie\": [\"session=SECRETDELTA; Path=/\"], \"user\": \"ada\"}";
+    let combined_expected = "\u{1f510} {\"authorization\": [\"Bearer ***\", \"***\"], \"x-api-key\": [\"***\"], \"set-cookie\": [\"***\"], \"user\": \"ada\"}";
+    let all =
+        compiled(json!({"rules": [{"kind": "builtin", "name": "all", "builtin": "log:all"}]}));
+    let reversed = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers", "stage": 3},
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers", "stage": 2},
+        {"kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict", "stage": 1},
+        {"kind": "builtin", "name": "auth", "builtin": "log:auth_headers", "stage": 0}
+    ]}));
+    for redactor in [&all, &reversed] {
+        let out = redactor.scrub(combined).expect("a scan");
+        assert_eq!(out, combined_expected);
+        for secret in ["SECRETALPHA", "SECRETBETA", "SECRETGAMMA", "SECRETDELTA"] {
+            assert!(!out.contains(secret));
+        }
+        assert_eq!(
+            redactor.scrub(combined_expected).expect("a scan"),
+            combined_expected
+        );
+        assert!(
+            spans(&parse_json(
+                &redactor
+                    .find_spans_json(combined_expected, true)
+                    .expect("a scan")
+            ))
+            .is_empty()
+        );
+    }
+}
+
+#[test]
 fn kv_explicit_empty_name_lists_do_not_become_defaults() {
     let text = "/token=abc";
     let rule = |anchors: Value| {

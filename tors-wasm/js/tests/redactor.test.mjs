@@ -3554,6 +3554,269 @@ test("a log:api_key_headers builtin masks a comma-OWS list with UTF-16 spans", (
   });
 });
 
+test("a compiled log lane reports UTF-16 spans for quoted strict lists and comma-joined cookies", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("keys", "log:api_key_headers")]),
+    (redactor) => {
+      const text = '🔐 x-api-key: "KEY_ONE", "KEY_TWO"';
+      const expected = "🔐 x-api-key: ***";
+      assert.equal(redactor.scrub(text), expected);
+      assert.equal(redactor.scrub(expected), expected);
+      assert.equal(redactor.contains(text), true);
+      assert.equal(redactor.contains(expected), false);
+      const report = redactor.scrubReport(text);
+      assert.equal(report.text, expected);
+      assert.deepEqual(report.counts, { keys: 1 });
+      assert.equal(report.spans.length, 1);
+      const [span] = report.spans;
+      assert.equal(span.rule, "keys");
+      assert.equal(text.slice(span.start, span.end), '"KEY_ONE", "KEY_TWO"');
+      assert.deepEqual(redactor.findSpans(text), report.spans);
+      assert.deepEqual(redactor.findSpans(expected), []);
+      assert.deepEqual(redactor.matchedLabels(text), ["keys"]);
+
+      const jsonText = '{"detail": "failed x-api-key: \\"KEY_ONE\\", \\"KEY_TWO\\"", "user": "ada"}';
+      const jsonOut = redactor.scrub(jsonText);
+      assert.equal(jsonOut, '{"detail": "failed x-api-key: ***", "user": "ada"}');
+      assert.deepEqual(JSON.parse(jsonOut), { detail: "failed x-api-key: ***", user: "ada" });
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("narrow", "log:auth_headers_strict")]),
+    (redactor) => {
+      const text = '🔐 Authorization: CustomScheme k1, "value"';
+      const expected = "🔐 Authorization: ***";
+      assert.equal(redactor.scrub(text), expected);
+      assert.equal(redactor.scrub(expected), expected);
+      const report = redactor.scrubReport(text);
+      assert.equal(report.text, expected);
+      assert.deepEqual(report.counts, { narrow: 1 });
+      assert.equal(report.spans.length, 1);
+      const [span] = report.spans;
+      assert.equal(text.slice(span.start, span.end), 'CustomScheme k1, "value"');
+      assert.deepEqual(redactor.findSpans(text), report.spans);
+      assert.deepEqual(redactor.findSpans(expected), []);
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("cookie", "log:cookie_headers")]),
+    (redactor) => {
+      for (const [text, expected, masked] of [
+        [
+          '🔐 Cookie: theme="dark", session=SECRETVALUE',
+          "🔐 Cookie: ***",
+          'theme="dark", session=SECRETVALUE',
+        ],
+        [
+          '🔐 Cookie: prefs="v1", "opaque_cookie_val", session=SECRETVALUE',
+          "🔐 Cookie: ***",
+          'prefs="v1", "opaque_cookie_val", session=SECRETVALUE',
+        ],
+        ['🔐 Cookie: theme="dark", status=500', "🔐 Cookie: ***", 'theme="dark", status=500'],
+        [
+          '🔐 Cookie: theme="dark", "user": "ada"',
+          '🔐 Cookie: ***, "user": "ada"',
+          'theme="dark"',
+        ],
+      ]) {
+        assert.equal(redactor.scrub(text), expected, text);
+        assert.equal(redactor.scrub(expected), expected, text);
+        const report = redactor.scrubReport(text);
+        assert.equal(report.text, expected, text);
+        assert.deepEqual(report.counts, { cookie: 1 }, text);
+        assert.equal(report.spans.length, 1, text);
+        const [span] = report.spans;
+        assert.equal(text.slice(span.start, span.end), masked, text);
+        assert.deepEqual(redactor.findSpans(text), report.spans, text);
+        assert.deepEqual(redactor.findSpans(expected), [], text);
+      }
+
+      const jsonText = '{"msg": "hdr Cookie: theme=\'dark\', session=SECRET", "user": "ada"}';
+      const jsonOut = redactor.scrub(jsonText);
+      assert.equal(jsonOut, '{"msg": "hdr Cookie: ***", "user": "ada"}');
+      assert.deepEqual(JSON.parse(jsonOut), { msg: "hdr Cookie: ***", user: "ada" });
+    },
+  );
+});
+
+test("a compiled log lane reports UTF-16 spans for serialized array elements", () => {
+  const lanes = [
+    [
+      "log:cookie_headers",
+      "cookie",
+      '🔐 {"set-cookie": ["session=SECRET; Path=/"], "user": "ada"}',
+      '🔐 {"set-cookie": ["***"], "user": "ada"}',
+      ["session=SECRET; Path=/"],
+    ],
+    [
+      "log:api_key_headers",
+      "keys",
+      '🔐 {"x-api-key": ["😀SECRET1", "éSECRET2"], "user": "ada"}',
+      '🔐 {"x-api-key": ["***", "***"], "user": "ada"}',
+      ["😀SECRET1", "éSECRET2"],
+    ],
+    [
+      "log:auth_headers",
+      "auth",
+      '🔐 {"authorization": ["Bearer A", "Bearer B"], "user": "ada"}',
+      '🔐 {"authorization": ["Bearer ***", "Bearer ***"], "user": "ada"}',
+      ["A", "B"],
+    ],
+    [
+      "log:auth_headers_extended",
+      "auth",
+      '🔐 {"authorization": ["DPoP t1", "prose"], "user": "ada"}',
+      '🔐 {"authorization": ["DPoP ***", "prose"], "user": "ada"}',
+      ["t1"],
+    ],
+    [
+      "log:auth_headers_strict",
+      "auth",
+      '🔐 {"authorization": ["Bearer t1", "Custom t2"], "user": "ada"}',
+      '🔐 {"authorization": ["Bearer ***", "***"], "user": "ada"}',
+      ["t1", "Custom t2"],
+    ],
+  ];
+  for (const [spec, name, text, expected, slices] of lanes) {
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin(name, spec, { label: name })]),
+      (redactor) => {
+        assert.equal(redactor.scrub(text), expected, spec);
+        assert.equal(redactor.scrub(expected), expected, spec);
+        assert.equal(redactor.contains(text), true, spec);
+        assert.equal(redactor.contains(expected), false, spec);
+        const report = redactor.scrubReport(text);
+        assert.equal(report.text, expected, spec);
+        assert.deepEqual(report.counts, { [name]: slices.length }, spec);
+        const recovered = report.spans.map((span) => text.slice(span.start, span.end));
+        assert.deepEqual(recovered, slices, spec);
+        assert.deepEqual(redactor.findSpans(text), report.spans, spec);
+        assert.deepEqual(redactor.findSpans(expected), [], spec);
+        assert.deepEqual(redactor.matchedLabels(text), [name], spec);
+        assert.ok(JSON.parse(expected.slice(3)), spec);
+      },
+    );
+  }
+
+  const obj = { "x-api-key": ["a", "b"], user: "ada" };
+  const expectedObj = { "x-api-key": ["***", "***"], user: "ada" };
+  const serializers = {
+    compact: [JSON.stringify(obj), JSON.stringify(expectedObj)],
+    pretty_lf: [JSON.stringify(obj, null, 2), JSON.stringify(expectedObj, null, 2)],
+    pretty_crlf: [
+      JSON.stringify(obj, null, 2).replaceAll("\n", "\r\n"),
+      JSON.stringify(expectedObj, null, 2).replaceAll("\n", "\r\n"),
+    ],
+    depth1: [JSON.stringify(JSON.stringify(obj)), JSON.stringify(JSON.stringify(expectedObj))],
+  };
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("keys", "log:api_key_headers")]),
+    (redactor) => {
+      for (const [serializer, [text, expected]] of Object.entries(serializers)) {
+        assert.equal(redactor.scrub(text), expected, serializer);
+        assert.equal(redactor.scrub(expected), expected, serializer);
+        const decoded = serializer === "depth1" ? JSON.parse(JSON.parse(expected)) : JSON.parse(expected);
+        assert.deepEqual(decoded, expectedObj, serializer);
+      }
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("keys", "log:api_key_headers", {
+        allowPrefixes: ["public-"],
+        allowExact: ["also-ok"],
+      }),
+    ]),
+    (redactor) => {
+      const text = '{"x-api-key": ["public-a", "secret-1", "also-ok"], "user": "ada"}';
+      const expected = '{"x-api-key": ["public-a", "***", "also-ok"], "user": "ada"}';
+      assert.equal(redactor.scrub(text), expected);
+      const report = redactor.scrubReport(text);
+      assert.equal(report.text, expected);
+      assert.deepEqual(report.counts, { keys: 1 });
+      assert.equal(report.spans.length, 1);
+      assert.equal(text.slice(report.spans[0].start, report.spans[0].end), "secret-1");
+      assert.equal(redactor.scrub(expected), expected);
+    },
+  );
+
+  const replacementText = '{"x-api-key": ["SECRETALPHA", "SECRETBETA"], "user": "ada"}';
+  for (const [replace, expectedValue] of [
+    ["<redacted>", "<redacted>"],
+    [Replace.template("<{rule}>"), "<keys>"],
+  ]) {
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin("keys", "log:api_key_headers", { replace })]),
+      (redactor) => {
+        const out = redactor.scrub(replacementText);
+        assert.equal(out.includes("SECRETALPHA"), false);
+        assert.equal(out.includes("SECRETBETA"), false);
+        assert.deepEqual(JSON.parse(out), {
+          "x-api-key": [expectedValue, expectedValue],
+          user: "ada",
+        });
+      },
+    );
+  }
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("keys", "log:api_key_headers", { replace: Replace.token("tok") }),
+    ]),
+    (redactor) => {
+      const tokenized = JSON.parse(redactor.scrub(replacementText))["x-api-key"];
+      assert.notEqual(tokenized[0], tokenized[1]);
+      assert.ok(tokenized.every((value) => value.startsWith("tok~")));
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("keys", "log:api_key_headers")], { maxSpans: 1 }),
+    (redactor) => {
+      assert.equal(
+        redactor.scrub('{"x-api-key": ["secret-1"], "user": "ada"}'),
+        '{"x-api-key": ["***"], "user": "ada"}',
+      );
+      const two = '{"x-api-key": ["secret-1", "secret-2"], "user": "ada"}';
+      refused("span_limit_exceeded", () => redactor.scrub(two));
+      refused("span_limit_exceeded", () => redactor.scrubReport(two));
+      refused("span_limit_exceeded", () => redactor.findSpans(two));
+      assert.equal(redactor.contains(two), true);
+    },
+  );
+
+  const combined =
+    '🔐 {"authorization": ["Bearer SECRETALPHA", "Custom SECRETBETA"], "x-api-key": ["SECRETGAMMA"], "set-cookie": ["session=SECRETDELTA; Path=/"], "user": "ada"}';
+  const combinedExpected =
+    '🔐 {"authorization": ["Bearer ***", "***"], "x-api-key": ["***"], "set-cookie": ["***"], "user": "ada"}';
+  withHandle(CompiledRedactor.fromRules([Rule.builtin("all", "log:all")]), (all) => {
+    withHandle(
+      CompiledRedactor.fromRules([
+        Rule.builtin("cookie", "log:cookie_headers", { stage: 3 }),
+        Rule.builtin("keys", "log:api_key_headers", { stage: 2 }),
+        Rule.builtin("strict", "log:auth_headers_strict", { stage: 1 }),
+        Rule.builtin("auth", "log:auth_headers", { stage: 0 }),
+      ]),
+      (reversed) => {
+        for (const [name, redactor] of [
+          ["log:all", all],
+          ["reversed", reversed],
+        ]) {
+          const out = redactor.scrub(combined);
+          assert.equal(out, combinedExpected, name);
+          for (const secret of ["SECRETALPHA", "SECRETBETA", "SECRETGAMMA", "SECRETDELTA"]) {
+            assert.equal(out.includes(secret), false, `${name} leaked ${secret}`);
+          }
+          assert.equal(redactor.scrub(combinedExpected), combinedExpected, name);
+          assert.deepEqual(redactor.findSpans(combinedExpected), [], name);
+        }
+      },
+    );
+  });
+});
+
 test("an api-key prefix allowlist does not exempt later list elements", () => {
   for (const spec of ["log:api_key_headers", "log:all"]) {
     withHandle(
