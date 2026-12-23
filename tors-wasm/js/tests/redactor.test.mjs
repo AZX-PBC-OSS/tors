@@ -5227,6 +5227,170 @@ test("composed auth and secret builtins converge across rounds", () => {
   });
 });
 
+test("a compiled log:all redactor reports zero spans for api-key query fixed points while conninfo alone owns them", () => {
+  for (const spec of ["log:api_key_headers", "log:all"]) {
+    withHandle(CompiledRedactor.fromRules([Rule.builtin("cred", spec)]), (redactor) => {
+      for (const text of ["?api_key=***", "?api_key=*** rejected", "?api_key=\u00a0*** trailing"]) {
+        assert.equal(redactor.scrub(text), text, `${spec}: ${text}`);
+        const report = redactor.scrubReport(text);
+        assert.deepEqual(report.spans, [], `${spec}: ${text}`);
+        assert.deepEqual(report.counts, {}, `${spec}: ${text}`);
+        assert.deepEqual(redactor.findSpans(text), [], `${spec}: ${text}`);
+        assert.equal(redactor.contains(text), false, `${spec}: ${text}`);
+        assert.deepEqual(redactor.matchedLabels(text), [], `${spec}: ${text}`);
+      }
+      const text = "GET https://x/v1?api_key=tok_secret rejected";
+      assert.equal(redactor.scrub(text), "GET https://x/v1?api_key=*** rejected", spec);
+      const report = redactor.scrubReport(text);
+      assert.deepEqual(report.counts, { cred: 1 }, spec);
+      assert.equal(report.spans.length, 1, spec);
+      const [span] = report.spans;
+      assert.equal(span.rule, "cred", spec);
+      assert.equal(span.label, "cred", spec);
+      assert.equal(text.slice(span.start, span.end), "tok_secret", spec);
+      assert.deepEqual(redactor.findSpans(text), report.spans, spec);
+      assert.equal(redactor.contains(text), true, spec);
+      assert.deepEqual(redactor.matchedLabels(text), ["cred"], spec);
+    });
+  }
+
+  for (const spec of ["log:default", "log:uri_query_creds_extended"]) {
+    withHandle(CompiledRedactor.fromRules([Rule.builtin("cred", spec)]), (redactor) => {
+      for (const text of ["?api_key=***", "?api_key=*** rejected"]) {
+        assert.equal(redactor.scrub(text), text, `${spec}: ${text}`);
+        const report = redactor.scrubReport(text);
+        assert.deepEqual(report.counts, { cred: 1 }, `${spec}: ${text}`);
+        assert.equal(report.spans.length, 1, `${spec}: ${text}`);
+        const [span] = report.spans;
+        assert.equal(text.slice(span.start, span.end), "***", `${spec}: ${text}`);
+        assert.equal(redactor.contains(text), true, `${spec}: ${text}`);
+      }
+    });
+  }
+
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("all", "log:all")]),
+    (redactor) => {
+      for (const [text, expected, slices] of [
+        [
+          '{"url": "https://x?api_key=tok", "status": 401}',
+          '{"url": "https://x?api_key=***", "status": 401}',
+          ["tok"],
+        ],
+        [
+          '{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}',
+          '{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}',
+          ["tok", "secret"],
+        ],
+        [
+          '{"url":"https://x?api_key=abc;password=secret", "status": 401}',
+          '{"url":"https://x?api_key=***", "status": 401}',
+          ["abc;password=secret"],
+        ],
+        [
+          "curl -H 'GET https://x/v1?api_key=tok_secret' https://y",
+          "curl -H 'GET https://x/v1?api_key=***' https://y",
+          ["tok_secret"],
+        ],
+        [
+          "?api_key=\u00a0\u{1f510}secret trailing",
+          "?api_key=\u00a0*** trailing",
+          ["\u{1f510}secret"],
+        ],
+        [
+          'GET https://x?api_key="a&token=secret" rejected',
+          'GET https://x?api_key="***" rejected',
+          ["a&token=secret"],
+        ],
+      ]) {
+        assert.equal(redactor.scrub(text), expected, text);
+        if (text.startsWith("{")) {
+          assert.deepEqual(JSON.parse(redactor.scrub(text)), JSON.parse(expected), text);
+        }
+        const report = redactor.scrubReport(text);
+        assert.deepEqual(
+          report.spans.map((span) => text.slice(span.start, span.end)),
+          slices,
+          text,
+        );
+        assert.deepEqual(redactor.findSpans(text), report.spans, text);
+      }
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("all", "log:all", { allowExact: ["public-tok"] }),
+    ]),
+    (redactor) => {
+      const text = "?api_key=public-tok&password=secret";
+      assert.equal(redactor.scrub(text), "?api_key=public-tok&password=***");
+      assert.deepEqual(redactor.matchedLabels(text), ["all"]);
+    },
+  );
+});
+
+test("a compiled log:all redactor slices URI-query and correlation-tail spans in UTF-16 code units", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("all", "log:all")]),
+    (redactor) => {
+      for (const [text, expected, slices] of [
+        [
+          "\u{1f510} GET https://x/v1?api_key=tok_secret rejected",
+          "\u{1f510} GET https://x/v1?api_key=*** rejected",
+          ["tok_secret"],
+        ],
+        [
+          "\u{1f510} Authorization: Bearer~2cfeea2142b1&hunter2secret",
+          "\u{1f510} Authorization: Bearer~2cfeea2142b1&***",
+          ["hunter2secret"],
+        ],
+        [
+          "\u{1f510} Authorization: Bearer super_secret_token_987654321 :: 401",
+          "\u{1f510} Authorization: Bearer *** :: 401",
+          ["super_secret_token_987654321"],
+        ],
+      ]) {
+        assert.equal(redactor.scrub(text), expected, text);
+        const report = redactor.scrubReport(text);
+        assert.deepEqual(
+          report.spans.map((span) => text.slice(span.start, span.end)),
+          slices,
+          text,
+        );
+        assert.deepEqual(redactor.findSpans(text), report.spans, text);
+      }
+      for (const text of [
+        "\u{1f510} ?api_key=*** rejected",
+        "\u{1f510} Authorization: Bearer~2cfeea2142b1 :: 401",
+      ]) {
+        assert.equal(redactor.scrub(text), text, text);
+        assert.deepEqual(redactor.scrubReport(text).spans, [], text);
+        assert.equal(redactor.contains(text), false, text);
+      }
+    },
+  );
+  for (const spec of [
+    "log:auth_headers",
+    "log:auth_headers_extended",
+    "log:auth_headers_strict",
+    "log:all",
+  ]) {
+    withHandle(CompiledRedactor.fromRules([Rule.builtin("cred", spec)]), (redactor) => {
+      const literal = "Authorization: Bearer super_secret_token_987654321 :: 401";
+      assert.equal(redactor.scrub(literal), "Authorization: Bearer *** :: 401", spec);
+      const report = redactor.scrubReport(literal);
+      assert.equal(report.spans.length, 1, spec);
+      const [span] = report.spans;
+      assert.equal(
+        literal.slice(span.start, span.end),
+        "super_secret_token_987654321",
+        spec,
+      );
+    });
+  }
+});
+
 // --- the handle lifetime --------------------------------------------------
 
 test("a compiled redactor releases its handle once, and every later call refuses", () => {

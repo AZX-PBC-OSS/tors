@@ -348,6 +348,43 @@
 //!   `Authorization: Bearer <head>~<12 hex>`), which makes the lane a
 //!   one-round value fixed point.
 //!
+//!   URI-query parameters are bounded across all three header names when one
+//!   is immediately preceded by `?` or `&` with an `=` delimiter: the bare
+//!   value stops at ASCII or Python Unicode whitespace, a literal `\t`, `&`,
+//!   and a record `,`/`;` boundary while compact `,`/`;` stay value content.
+//!   `GET https://x/v1?authorization=tok_secret rejected` becomes
+//!   `GET https://x/v1?authorization=*** rejected`, and
+//!   `?authorization=Bearer tok123\trejected` keeps its `\trejected` tail. A
+//!   flattened `=` field not preceded by `?` or `&` keeps RFC 9110 comma-OWS
+//!   behavior.
+//!
+//!   Under `auth_headers_strict` and `LOG_RULES_ALL`, a bare unquoted-key frame
+//!   whose whole credential is a scheme-collapsed `scrub_secrets` correlation
+//!   token whose head is in
+//!   [`AUTH_HEADER_SCHEMES`] (`Authorization: Bearer~<12 lowercase hex>`) is
+//!   preserved with clean trailing diagnostics (`Authorization:
+//!   Bearer~2cfeea2142b1 :: 401`), while quoted, escaped-quoted,
+//!   double-escaped-quoted, wrapper-quoted, and quoted-key frames stay
+//!   excluded. Trailing text is a lexical boundary, not a certification that
+//!   the remainder is benign: glued material
+//!   (`Bearer~2cfeea2142b1&hunter2secret` ->
+//!   `Bearer~2cfeea2142b1&***`), a nested known scheme, a following emitted
+//!   correlation token, a trailing `***` prefix, and an inactive reserved
+//!   anchor all fail closed.
+//!
+//!   All auth-header lanes preserve a narrow whitespace-flanked `::`
+//!   diagnostic tail whose status is a three-digit HTTP status `100..=599`
+//!   followed by an existing clean boundary:
+//!   `Authorization: Bearer super_secret_token_987654321 :: 401` becomes
+//!   `Authorization: Bearer *** :: 401` under `auth_headers`,
+//!   `auth_headers_extended`, `auth_headers_strict`, and `LOG_RULES_ALL`.
+//!   Chained `:: 401 :: 502` and `:: 401 Unauthorized` survive.
+//!   `auth_headers`, `auth_headers_strict`, and `LOG_RULES_ALL` fail closed on
+//!   every other colon form (`:`, `:::`, `::401`, out-of-range statuses, glued
+//!   status text, and structural runs after the status) with all colon and
+//!   container-bracket protections intact. `auth_headers_extended` keeps its
+//!   existing single-token trailing-prose behavior for those other forms.
+//!
 //!   A bare value that opens with any other `tchar` scheme word followed by
 //!   horizontal whitespace is an unknown scheme, and the credential after that
 //!   word masks while a later logfmt field or recognized anchor survives:
@@ -523,14 +560,42 @@
 //!   bare credential with no scheme. Bare and quoted values continue across
 //!   RFC 9110 comma-OWS list separators and compact quoted/mixed lists,
 //!   masking every element while preserving trailing non-anchor logfmt fields,
-//!   complete active-owner anchors, query fields, outer closers, preserved
+//!   complete active-owner anchors, following query fields, outer closers, preserved
 //!   `***`/correlation-token prefixes, and closer-led lists such as
 //!   `x-api-key: k1, (k2), k3` (`x-api-key: "KEY_ONE", "KEY_TWO"` and
 //!   `x-api-key: k1, "k2"` become `x-api-key: ***`, while a wrapper-quoted
 //!   `curl -H 'x-api-key: "KEY_ONE"' https://x` becomes
 //!   `curl -H 'x-api-key: "***"' https://x`).
 //!   An exact `***` or correlation token stays, so the lane is a one-pass value
-//!   fixed point. Runs as its OWN pass
+//!   fixed point.
+//!
+//!   URL query parameters are bounded as URI-query fields across all six
+//!   names when one is immediately preceded by `?` or `&` with an `=`
+//!   delimiter: the bare value stops at ASCII or Python Unicode whitespace, a
+//!   literal `\t`, `&`, and a record `,`/`;` boundary while compact `,`/`;`
+//!   stay value content. `GET https://x/v1?api_key=tok_secret rejected`
+//!   becomes `GET https://x/v1?api_key=*** rejected`, and `?api_key=***
+//!   rejected` is an unchanged fixed point with borrowed identity and zero
+//!   spans when `api_key_headers` is active.
+//!
+//!   When `api_key_headers` is active, standalone, composed with
+//!   `uri_query_creds*`, or under `LOG_RULES_ALL`, it owns `[?&]api_key=` in
+//!   the conninfo pass and advances past the exact owned value extent, so
+//!   JSON and shell wrappers stay valid and compact JSON siblings still mask:
+//!   `{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}`
+//!   becomes
+//!   `{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}`,
+//!   and `{"url":"https://x?api_key=abc;password=secret", "status": 401}`
+//!   becomes `{"url":"https://x?api_key=***", "status": 401}`. Byte-0
+//!   `api_key=`, `apikey`, and other query names stay with the conninfo
+//!   rules; `LOG_RULES_DEFAULT`, standalone `uri_query_creds_extended`, and
+//!   standalone `uri_query_creds_bare` keep their existing owned behavior and
+//!   one compiled span on `?api_key=***` (the shared-six `uri_query_creds`
+//!   selection does not match `api_key`). The query walks and cursor advance
+//!   are linear with bounded stack state and allocate nothing on clean no-edit
+//!   paths for these walks.
+//!
+//!   Runs as its OWN pass
 //!   immediately after
 //!   `cookie_headers` and before `oauth_tokens` (never inside the auth-header
 //!   union) so `Cookie: sid=1; x-api-key=secret` masks its whole cookie value
@@ -697,7 +762,16 @@
 //!   `,`/`;`), through an equal edit so the value is still a fixed point
 //!   that returns a fresh object, and a correlation token (below) is preserved
 //!   whole, quoted interior included. Anything else after the mask is value
-//!   content, so the run masks whole and the pass fails closed.
+//!   content, so the run masks whole and the pass fails closed. When
+//!   `api_key_headers` is active, `[?&]api_key=` is delegated to that lane and
+//!   the conninfo pass advances its cursor past the exact owned value extent
+//!   instead of re-masking it: `?api_key=***` stays borrowed with zero
+//!   compiled spans and compact JSON or shell wrappers are not corrupted,
+//!   while `LOG_RULES_DEFAULT`, standalone `uri_query_creds_extended`, and
+//!   standalone `uri_query_creds_bare` keep the owned one-span behavior (the
+//!   shared-six `uri_query_creds` selection does not match `api_key`). The
+//!   delegation is a single monotonic cursor advance with no heap allocation,
+//!   and the pass stays linear in its input.
 //!
 //! Serialized multi-value header arrays (a quoted header key followed by `:`
 //! and `[`) are masked per string element in place across all eleven HTTP
@@ -735,9 +809,14 @@
 //! caller kept. A value holding a token AND other material is never exempt,
 //! except that a strict scheme-less or api-key header value preserves a
 //! leading token and its clean boundary while masking the remaining value.
-//! A known-scheme credential ends at its own RFC 9110 single-token boundary,
-//! so a correlation token there is the whole credential and whatever follows
-//! it is trailing log prose.
+//! A known-scheme credential ends at its own RFC 9110 single-token boundary;
+//! a bare unquoted-key frame holding a scheme-collapsed correlation token
+//! whose head is in [`AUTH_HEADER_SCHEMES`] keeps clean trailing diagnostics,
+//! while quoted, escaped-quoted, double-escaped-quoted, wrapper-quoted, and
+//! quoted-key frames stay excluded. Trailing text is a lexical boundary, not
+//! a certification that the remainder is benign, and glued material, a nested
+//! known scheme, a following emitted correlation token, a trailing `***`
+//! prefix, or an inactive reserved anchor fails closed.
 //!
 //! Canonical order (the chain's own application order, not a caller
 //! choice): the userinfo pass (`uri_userinfo`, or widest-mode-wins
@@ -10951,7 +11030,12 @@ fn auth_value_frame_at(
     key_had_closing_quote: bool,
 ) -> AuthValueFrameAt {
     let bytes = text.as_bytes();
-    let after = skip_hspace(bytes, delimiter + 1);
+    let bare_kind = bare_frame_kind_at(bytes, name_start, delimiter, key_had_closing_quote);
+    let after = if bare_kind.stops_at_whitespace() {
+        skip_python_non_eol_space(text, delimiter + 1)
+    } else {
+        skip_hspace(bytes, delimiter + 1)
+    };
     let wrapper = wrapper_quote_frame(bytes, name_start, key_had_closing_quote);
     let raw_wrapper = if wrapper.is_none() {
         raw_string_wrapper_quote_frame(bytes, name_start, key_had_closing_quote)
@@ -11013,10 +11097,8 @@ fn auth_value_frame_at(
                 Some(QuoteFrame::Escaped(quote)) => AuthValueFrame::EscapedQuoted(quote),
                 None => {
                     debug_assert!(wrapper.is_none());
-                    let kind =
-                        bare_frame_kind_at(bytes, name_start, delimiter, key_had_closing_quote);
                     AuthValueFrame::Bare {
-                        kind,
+                        kind: bare_kind,
                         key_quoted: key_had_closing_quote,
                     }
                 }
@@ -23274,6 +23356,22 @@ mod tests {
                 "GET https://x?api_key=*** rejected",
             ),
             ("(...?api_key=tok) rejected", "(...?api_key=***) rejected"),
+            (
+                "?api_key=\u{00a0}secret trailing",
+                "?api_key=\u{00a0}*** trailing",
+            ),
+            (
+                "?authorization=\u{00a0}Bearer tok123 rejected",
+                "?authorization=\u{00a0}Bearer *** rejected",
+            ),
+            (
+                "GET https://x?api_key=\u{00a0}\"secret\" rejected",
+                "GET https://x?api_key=\u{00a0}\"***\" rejected",
+            ),
+            (
+                "curl -H 'GET https://x?api_key=\u{00a0}secret' https://y",
+                "curl -H 'GET https://x?api_key=\u{00a0}***' https://y",
+            ),
             ("?api_key=)secret rejected", "?api_key=*** rejected"),
             ("?api_key=;secret rejected", "?api_key=*** rejected"),
             ("?api_key=***,secret rejected", "?api_key=***,*** rejected"),

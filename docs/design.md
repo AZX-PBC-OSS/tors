@@ -43,7 +43,12 @@ splice) a fixed, input-linear operation for declarative rules, with an O(N log N
 cold path only for the builtin log rules' memoized anchor handoffs and for
 compiled strict-auth candidate-frame canonicalization and suppression in
 same-stage strict/companion compositions or allowlisted fused strict presets:
-each stage knows its automaton and its run bounds up front. A heavily nested literal set adds
+each stage knows its automaton and its run bounds up front. The builtin log
+scrub's URI-query header boundary walk and narrow whitespace-flanked
+`:: <HTTP status 100..=599>` diagnostic walk are forward-only linear scans with
+bounded stack state, and active-owner `[?&]api_key=` conninfo delegation
+advances one monotonic cursor with one bounded owner-extent scan and no
+allocation on clean no-edit paths. A heavily nested literal set adds
 per-candidate work at one position, but its horizon scanner bounds buffered
 starts. A `url` rule scans in one forward `memmem("://")` walk whose failed
 authority intervals stay disjoint, keeping URL detection linear with no regex

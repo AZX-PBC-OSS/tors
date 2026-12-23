@@ -127,6 +127,7 @@ fn uri_query_api_key_no_edit_paths_allocate_nothing() {
     for rules in [RuleSet::API_KEY_HEADERS, composed, RuleSet::ALL] {
         for text in [
             "?api_key=*** rejected",
+            "?api_key=\u{00a0}*** trailing",
             r#"{"url":"https://x?api_key=***"}"#,
         ] {
             let _ = measure_allocations(|| scrub_log_text(text, rules));

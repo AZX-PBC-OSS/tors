@@ -31,6 +31,16 @@ The same secret scrubs to the same correlation token, so occurrences stay linked
 log lines without the secret itself leaving the process. Pass `salt` to change the digest's
 domain separation; the token keeps the rule's head (`AKIA~…`) so the kind stays readable.
 
+Under `auth_headers_strict` and `LOG_RULES_ALL`, a scheme-collapsed `scrub_secrets`
+correlation token (`Bearer~<12 lowercase hex>`) in a bare unquoted-key header frame is
+treated as already redacted and preserves clean trailing
+diagnostics (`Authorization: Bearer~2cfeea2142b1 :: 401` stays unchanged), while quoted,
+escaped-quoted, double-escaped-quoted, wrapper-quoted, and quoted-key frames stay excluded.
+Trailing text is a lexical boundary, not a certification that the remainder is benign:
+glued material (`Authorization: Bearer~2cfeea2142b1&hunter2secret` becomes
+`Authorization: Bearer~2cfeea2142b1&***`), a nested known scheme, a following emitted
+correlation token, a trailing `***` prefix, and an inactive reserved anchor fail closed.
+
 Presets and scheme tables are exported as constants and run without loading WebAssembly (`LOG_RULES_DEFAULT`, `LOG_RULES_ALL`, `AUTH_HEADER_SCHEMES`, `PII_RULES_DEFAULT`, `PII_RULES_STRUCTURED`, `PII_RULES_ALL`):
 
 ```ts
@@ -81,6 +91,18 @@ scrubLogText("callback url=https://api.test/cb?auth=Bearer abc123secret&", "all"
 // "callback url=https://api.test/cb?auth=*** ***&"
 scrubLogText("x-api-key: sk-live-1", ["api_key_headers"]);
 // "x-api-key: ***"
+scrubLogText("GET https://x/v1?api_key=tok_secret rejected", ["api_key_headers"]);
+// "GET https://x/v1?api_key=*** rejected"
+scrubLogText('{"url":"https://x?api_key=abc;password=secret", "status": 401}', "all");
+// '{"url":"https://x?api_key=***", "status": 401}' (valid JSON)
+scrubLogText("Authorization: Bearer super_secret_token_987654321 :: 401", "all");
+// "Authorization: Bearer *** :: 401"
+scrubLogText("Authorization: Bearer~2cfeea2142b1 :: 401", ["auth_headers_strict"]);
+// "Authorization: Bearer~2cfeea2142b1 :: 401"
+scrubLogText("Authorization: Bearer~2cfeea2142b1&hunter2secret", "all");
+// "Authorization: Bearer~2cfeea2142b1&***"
+scrubLogText("Authorization: Bearer~2cfeea2142b1 :: 401 : ) )SECRETMARK42", "all");
+// "Authorization: Bearer~2cfeea2142b1 ***"
 scrubLogText("fetch postgres://worker@db:5432/p", ["uri_userinfo_passwordless"]);
 // "fetch postgres://***@db:5432/p"
 ```
@@ -125,6 +147,25 @@ custom_key: value` becomes `Bearer ***: value` while `Bearer sessionid: value`
 stays unchanged (under `bare_bearer_strict`, any 6+ byte alphanumeric run
 masks, so both mask).
 
+URL query parameters are bounded as URI-query fields across the six
+`api_key_headers` names and the three `auth_headers_strict` names: when a name
+is immediately preceded by `?` or `&` with an `=` delimiter, its bare value
+stops at ASCII or Python Unicode whitespace, a literal `\t`, `&`, and a record
+`,`/`;` boundary while compact `,`/`;` stay value content. `GET
+https://x/v1?api_key=tok_secret rejected` becomes `GET
+https://x/v1?api_key=*** rejected`. When `api_key_headers` is active, standalone,
+composed with `uri_query_creds*`, or under `LOG_RULES_ALL`, it owns
+`[?&]api_key=` in the conninfo pass and advances past the exact owned value
+extent, so JSON and shell wrappers stay valid and compact JSON siblings still
+mask: `{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}`
+becomes `{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}`, and
+`{"url":"https://x?api_key=abc;password=secret", "status": 401}` becomes
+`{"url":"https://x?api_key=***", "status": 401}`. A `CompiledRedactor` reports
+zero spans on `?api_key=***` under `log:api_key_headers` and `log:all`, while
+`log:default` and `log:uri_query_creds_extended` keep their existing one-span
+behavior. The query-boundary walks and active-owner cursor advance are linear
+with bounded stack state and allocate nothing on clean no-edit fixed points.
+
 `api_key_headers` also masks bare list elements across RFC 9110 comma-OWS list
 separators (a comma followed by a space or tab) until a terminator, and a
 preserved `***` or correlation token keeps traversing the list:
@@ -147,7 +188,7 @@ scrubLogText("x-api-key: prefix abc==", ["api_key_headers"]);
 ```
 
 Trailing whitespace-delimited non-anchor logfmt fields, active-owner anchors
-with complete coverage, query fields, and outer closers stay outside the mask,
+with complete coverage, following query fields, and outer closers stay outside the mask,
 while inactive or owner-declined reserved anchors shadow generic logfmt
 preservation and fail closed. Under standalone `api_key_headers` the foreign
 anchors are unowned: `x-api-key: k1, Cookie: sid=1` and
@@ -208,7 +249,15 @@ masks whole, and a bare first token masks a following non-anchor field too:
 from the earlier `Authorization: *** status=500`, while a single unquoted
 `name=value` first element preserves trailing logfmt fields
 (`Authorization: CustomScheme token=secret status=200` becomes
-`Authorization: *** status=200`)). A `'` and an `&` never join an unknown
+`Authorization: *** status=200`)). All auth-header lanes preserve a narrow
+whitespace-flanked `::` diagnostic tail whose status is a three-digit HTTP
+status `100..=599` followed by an existing clean boundary:
+`Authorization: Bearer super_secret_token_987654321 :: 401` becomes
+`Authorization: Bearer *** :: 401`. `auth_headers`, `auth_headers_strict`, and
+`LOG_RULES_ALL` fail closed on every other colon form (`:`, `:::`, `::401`,
+`:: 099`, `:: 999`, glued status text, or a structural run after the status).
+`auth_headers_extended` keeps its existing single-token trailing-prose behavior
+for those other forms. A `'` and an `&` never join an unknown
 scheme name, so repr-style outer quotes and query-`&` boundaries keep working
 (`Error('failed Authorization: opaque_tok' status=200)` masks only the token),
 and a padded `token68` credential with one or more trailing `=` bytes (`abc=`
@@ -290,7 +339,11 @@ prose`, a clean empty wrapper frame, and a matched frame (`(Authorization: ) ""
 status=200`) stay unchanged. Punctuation, container-bracket, and empty-quote
 handling is linear in the input, with container-frame work on an active line
 bounded by the furthest queried offset on that line; cold multi-anchor handoff
-chains remain O(N log N). The `;&<k>=<v>` shape (`Authorization:
+chains remain O(N log N). URI-query header boundary and narrow
+`:: <HTTP status 100..=599>` diagnostic scans are forward-only linear walks with
+bounded stack state, and active-owner `[?&]api_key=` conninfo delegation
+advances one monotonic cursor with one bounded owner-extent scan and no
+allocation on clean no-edit paths. The `;&<k>=<v>` shape (`Authorization:
 ;&mac=TOPSECRET123` becomes `Authorization: ***&mac=TOPSECRET123`) and a
 resolved-prefix `&<k>=<v>` shape (`Authorization: Bearer Token
 &mac=TOPSECRET123` becomes `Authorization: Bearer *** &mac=TOPSECRET123`) are

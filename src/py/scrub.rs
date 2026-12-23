@@ -94,7 +94,29 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `abc=` and `abc==` stay credential material, and a `'` or `&` never joins
 /// an unknown scheme name; a valid PEM private-key header
 /// `-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`
-/// is preserved unconditionally. Frame punctuation is read syntactically: an
+/// is preserved unconditionally. URL query parameters are bounded across all
+/// three auth header names when immediately preceded by `?` or `&` with an
+/// `=` delimiter: the bare value stops at ASCII or Python Unicode whitespace,
+/// a literal `\t`, `&`, and a record `,`/`;` boundary while compact `,`/`;`
+/// stay value content. `GET https://x/v1?authorization=tok_secret rejected`
+/// becomes `GET https://x/v1?authorization=*** rejected`. Under
+/// `auth_headers_strict` and `LOG_RULES_ALL`, a bare unquoted-key frame holding
+/// a scheme-collapsed `scrub_secrets` correlation
+/// token whose head is in `AUTH_HEADER_SCHEMES`
+/// (`Authorization: Bearer~<12 lowercase hex>`) keeps clean trailing
+/// diagnostics, while quoted, escaped-quoted, double-escaped-quoted,
+/// wrapper-quoted, and quoted-key frames stay excluded. Trailing text is a
+/// lexical boundary, not a certification that the remainder is benign; glued
+/// material, a nested known scheme, a following emitted correlation token, a
+/// trailing `***` prefix, and an inactive reserved anchor fail closed. All
+/// auth-header lanes preserve a narrow whitespace-flanked `::` diagnostic tail
+/// whose status is a three-digit HTTP status `100..=599` followed by an
+/// existing clean boundary (`Authorization: Bearer
+/// super_secret_token_987654321 :: 401` -> `Authorization: Bearer *** ::
+/// 401`). `auth_headers`, `auth_headers_strict`, and `LOG_RULES_ALL` fail
+/// closed on every other colon form with all colon and container-bracket
+/// protections intact, while `auth_headers_extended` keeps its existing
+/// single-token trailing-prose behavior for those other forms. Frame punctuation is read syntactically: an
 /// initial colon-glued or repeated `&` run masks (`Authorization:
 /// &mac=TOPSECRET123` -> `Authorization: ***`), while `=`-delimited query
 /// fields and spaced `& <field>` stay unchanged (`authorization=&next=1`,
@@ -183,13 +205,28 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// (bare and quoted list elements across RFC 9110 comma-OWS separators and
 /// compact quoted/mixed lists, so `x-api-key: "KEY_ONE", "KEY_TWO"` and
 /// `x-api-key: k1, "k2"` become `x-api-key: ***`; trailing non-anchor logfmt
-/// fields, active-owner anchors with complete coverage, query fields, outer
+/// fields, active-owner anchors with complete coverage, following query fields, outer
 /// closers, preserved `***`/correlation-token prefixes, and closer-led lists
 /// such as `x-api-key: k1, (k2), k3` stay readable; inactive or
 /// owner-declined reserved anchors fail closed to `***`, including the
 /// standalone `x-api-key: Cookie: sid=secret123` and
-/// `x-api-key: access_token=prefix secret123` shapes),
-/// OAuth token parameters, bare JWTs and presigned-URL
+/// `x-api-key: access_token=prefix secret123` shapes), and URL query
+/// parameters are bounded as URI-query fields across all six names when
+/// immediately preceded by `?` or `&` with `=` (the value stops at ASCII or
+/// Python Unicode whitespace, literal `\t`, `&`, and record `,`/`;`
+/// boundaries while compact `,`/`;` stay value content; `GET
+/// https://x/v1?api_key=tok_secret rejected` -> `GET
+/// https://x/v1?api_key=*** rejected`), with `api_key_headers` owning
+/// `[?&]api_key=` in the conninfo pass when active (standalone, composed, or
+/// under `LOG_RULES_ALL`) and advancing past the exact owned extent so JSON and
+/// shell wrappers stay valid and compact JSON siblings still mask, while
+/// `?api_key=***` stays borrowed (`out is s`) with zero `CompiledRedactor`
+/// spans and `LOG_RULES_DEFAULT`, standalone `uri_query_creds_extended`, or
+/// standalone `uri_query_creds_bare` keep their existing owned one-span
+/// behavior (the shared-six `uri_query_creds` selection does not match
+/// `api_key`). The query walks and active-owner cursor advance are linear with
+/// bounded stack state and allocate nothing on clean no-edit paths for these
+/// walks. OAuth token parameters, bare JWTs and presigned-URL
 /// signatures (quote-aware frames across the auth-header, API-key, cookie,
 /// and OAuth lanes scan maximal backslash runs by escape depth: `1 mod 4` and
 /// `2 mod 8` closer runs preserve repr-escaped JSON outer quotes and sibling
@@ -214,7 +251,9 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `sas_token`, ...; the shared six included, a superset lane),
 /// `uri_query_creds_bare` that extended set with byte 0 admitted as an
 /// anchor, and `libpq_conninfo_creds` the libpq keyword lookbehind over the
-/// shared six; any combination runs the pass ONCE.
+/// shared six; any combination runs the pass ONCE. When `api_key_headers` is
+/// active, `[?&]api_key=` is delegated to that lane and the pass advances its
+/// cursor past the exact owned value extent instead of re-masking it.
 ///
 /// `rules=None` and `"default"` BOTH run `LOG_RULES_DEFAULT`, the eleven
 /// high-precision rules in canonical order; `"all"` and `LOG_RULES_ALL` add

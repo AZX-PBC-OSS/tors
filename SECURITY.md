@@ -45,7 +45,7 @@ handling belongs to the same disclosed grammar: a bare value masks bare list
 elements across comma-OWS separators (a comma followed by SP or HTAB) until a
 terminator, empty list elements and `=`/`==`-padding-shaped elements mask with
 it, and trailing whitespace-delimited non-anchor logfmt fields, active-owner
-anchors with complete coverage, query fields, and outer closers stay outside
+anchors with complete coverage, following query fields, and outer closers stay outside
 the mask. Inactive or owner-declined reserved anchors shadow generic logfmt
 preservation and fail closed (`x-api-key: Cookie: sid=secret123` and
 `x-api-key: access_token=prefix secret123` become `x-api-key: ***` when their
@@ -65,6 +65,40 @@ and an unterminated escaped element keeps its closing wrapper); closer-led
 lists stay a preserved control. `auth_headers_strict` has its own comma rules (its
 single-credential boundary and its breaking unknown-scheme changes are
 disclosed below), and `LOG_RULES_DEFAULT` leaves `api_key_headers` untouched.
+
+The header lanes also bound URI-query parameters: when one of the six
+`api_key_headers` names or one of the three `auth_headers_strict` names is
+immediately preceded by `?` or `&` with an `=` delimiter, its bare value stops
+at ASCII or Python Unicode whitespace, a literal `\t`, `&`, and record `,`/`;`
+boundaries while compact `,`/`;` stay value content. When `api_key_headers` is
+active (standalone, composed with `uri_query_creds*`, or under
+`LOG_RULES_ALL`), it owns `[?&]api_key=` in the conninfo pass and advances past
+the exact owned value extent, so JSON and shell wrappers stay valid, compact
+JSON siblings still mask, and a clean `?api_key=***` returns the input unchanged
+(`is s` in Python) with zero `CompiledRedactor` spans; `LOG_RULES_DEFAULT`,
+standalone `uri_query_creds_extended`, and standalone `uri_query_creds_bare`
+keep their existing owned one-span behavior (the shared-six `uri_query_creds`
+selection does not match `api_key`). The query walks, narrow spaced status-tail
+walk, and active-owner cursor advance are forward-only linear scans with
+bounded stack state, and these paths allocate nothing on clean no-edit fixed
+points.
+
+Under `auth_headers_strict` and `LOG_RULES_ALL`, a bare unquoted-key frame
+holding a scheme-collapsed `scrub_secrets` correlation token whose head is in
+`AUTH_HEADER_SCHEMES` (`Bearer~<12 lowercase
+hex>`) is preserved with clean trailing diagnostics, while quoted,
+escaped-quoted, double-escaped-quoted, wrapper-quoted, and quoted-key frames
+stay excluded. Trailing text after the token is a lexical boundary, not a
+certification that the remainder is benign: glued material, a nested known
+scheme, a following emitted correlation token, a trailing `***` prefix, and an
+inactive reserved anchor fail closed. All auth-header lanes also preserve a
+narrow whitespace-flanked `:: <HTTP 3-digit status 100..=599>` diagnostic tail
+at an existing clean boundary. `auth_headers`, `auth_headers_strict`, and
+`LOG_RULES_ALL` fail closed on every other colon form, including `:`, `:::`,
+`::401`, out-of-range statuses, glued status text, and a structural colon run
+after the status, with all colon and container-bracket protections intact.
+`auth_headers_extended` keeps its existing single-token trailing-prose behavior
+for those other forms.
 
 The auth-header lanes carry the same contract. When selected together,
 `auth_headers_strict` completely subsumes `auth_headers_extended`. Paired with

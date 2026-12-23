@@ -1406,7 +1406,15 @@ Twenty names, one closed set:
   becomes `dict(password=***)`; both are fixed points. A value that is exactly
   one `scrub_secrets` correlation token is
   preserved (`password='AKIA~d46f248e6407'` stays verbatim, quoted interior
-  included).
+  included). When `api_key_headers` is active, `[?&]api_key=` is delegated to
+  that lane and the conninfo pass advances its cursor past the exact owned
+  value extent instead of re-masking it: `?api_key=***` stays borrowed with
+  zero compiled spans and compact JSON or shell wrappers are not corrupted,
+  while `LOG_RULES_DEFAULT`, standalone `uri_query_creds_extended`, and
+  standalone `uri_query_creds_bare` keep the owned one-span behavior (the
+  shared-six `uri_query_creds` selection does not match `api_key` and stays
+  borrowed). The delegation is a single monotonic cursor advance with no heap
+  allocation, and the pass stays linear in the input.
 - `uri_query_creds_bare`: the opt-in bare query anchor of the SAME pass.
   It uses the extended key set with byte 0 admitted alongside `?` and `&`, so an
   un-anchored leading parameter of a query-shaped log field masks too
@@ -1985,8 +1993,50 @@ Twenty names, one closed set:
   `Authorization: Bearer Token &next=1` becomes `Authorization: Bearer ***
   &next=1`, `Authorization: Bearer Token &mac=TOPSECRET123` becomes
   `Authorization: Bearer *** &mac=TOPSECRET123`, and `Authorization: ***
-  &mac=TOPSECRET123` stays unchanged. Part of `LOG_RULES_ALL`, never the
-  default.
+  &mac=TOPSECRET123` stays unchanged.
+
+  URL query parameters are bounded as URI-query fields across all three names
+  `Authorization`, `Proxy-Authorization`, and `proxy_authorization`: when one
+  is immediately preceded by `?` or `&` with an `=` delimiter, the bare value
+  stops at ASCII or Python Unicode whitespace, a literal `\t`, `&`, and a
+  record `,` or `;` boundary, while compact `,`/`;` stay value content.
+  `GET https://x/v1?authorization=tok_secret rejected` becomes
+  `GET https://x/v1?authorization=*** rejected`,
+  `GET https://x/v1?authorization=Bearer tok123\trejected` keeps the
+  `\trejected` tail, `?authorization=tok1,tok2 rejected` masks whole, and
+  `?authorization=tok, retrying` keeps its record comma. A flattened `=`
+  field not preceded by `?` or `&` keeps its RFC 9110 comma-OWS behavior.
+
+  Under `auth_headers_strict` and `LOG_RULES_ALL`, a bare unquoted-key frame
+  whose whole credential is a scheme-collapsed `scrub_secrets` correlation
+  token whose head is in `AUTH_HEADER_SCHEMES`
+  (`Authorization: Bearer~<12 lowercase hex>`) is the redacted form and stays
+  verbatim while preserving clean trailing diagnostics such as
+  `Authorization: Bearer~2cfeea2142b1 :: 401` or
+  `Authorization: Bearer~2cfeea2142b1 rejected`. Quoted, escaped-quoted,
+  double-escaped-quoted, wrapper-quoted, and quoted-key frames are excluded
+  and keep their existing fail-closed geometry. Trailing text after the token
+  is a lexical boundary, not a certification that the trailing content is
+  benign: glued material (`Bearer~2cfeea2142b1&hunter2secret` becomes
+  `Bearer~2cfeea2142b1&***`), a nested known scheme, a following emitted
+  correlation token, a trailing `***` prefix, and an inactive reserved anchor
+  all fail closed.
+
+  All auth-header lanes preserve a narrow whitespace-flanked `::` diagnostic
+  tail whose status is a three-digit HTTP status `100..=599` followed by an
+  existing clean tail boundary: `Authorization: Bearer
+  super_secret_token_987654321 :: 401` becomes `Authorization: Bearer *** ::
+  401` under `auth_headers`, `auth_headers_extended`, `auth_headers_strict`,
+  and `LOG_RULES_ALL`, and `Authorization: Bearer *** :: 401` stays
+  unchanged. Chained `:: 401 :: 502`, `:: 401 Unauthorized`,
+  `:: 401, retrying`, and `:: 401; retrying` survive. `auth_headers`,
+  `auth_headers_strict`, and `LOG_RULES_ALL` fail closed on every other colon
+  form: `:`, `:::`, `::401`, `:: 099`, `:: 999`, `:: 401SECRET`, `:: 4010`,
+  `:: SECRETMARK42`, `:: "SECRETMARK42"`, `:: 401)SECRETMARK42`,
+  `:: 401"SECRETMARK42`, and `:: 401 : ) )SECRETMARK42`, preserving the colon
+  and container-bracket protections above. `auth_headers_extended` keeps its
+  existing single-token trailing-prose behavior for those other forms. Part of
+  `LOG_RULES_ALL`, never the default.
 
   > [!IMPORTANT]
   > The disclosed tradeoff, accepted by opting in: an unrecognized scheme word
@@ -2069,6 +2119,43 @@ Twenty names, one closed set:
   `{"x-goog-api-key": "***"}`, `api-key: ***`, and
   `x_api_key=***&next=1`. An exact
   `***` and a `scrub_secrets` correlation token are preserved in one pass.
+
+  URL query parameters are bounded as URI-query fields across all six names:
+  when a name is immediately preceded by `?` or `&` with an `=` delimiter, its
+  bare value stops at ASCII or Python Unicode whitespace, a literal `\t`, `&`,
+  and a record `,` or `;` boundary, while compact `,`/`;` stay value content
+  and never record RFC 9110 list separators. `GET
+  https://x/v1?api_key=tok_secret rejected` becomes `GET
+  https://x/v1?api_key=*** rejected`, `GET
+  https://x/v1?x-api-key=tok_secret (401 Unauthorized)` keeps the diagnostic,
+  `?api_key=S "401 Unauthorized"` keeps its quoted tail, and `?api_key=tok,
+  retrying` keeps its record comma. Quoted query values follow the same
+  boundary: `GET https://x?api_key="a&token=secret" rejected` becomes `GET
+  https://x?api_key="***" rejected`, while `GET
+  https://x?api_key="tok_secret"SECRETMARK rejected` becomes `GET
+  https://x?api_key=*** rejected`. `?api_key=*** rejected` is an unchanged
+  one-round fixed point with borrowed identity (`tors.scrub_log_text(s, rules)
+  is s`) and zero `CompiledRedactor` spans when `api_key_headers` is active.
+
+  When `api_key_headers` is active, standalone, composed with
+  `uri_query_creds*`, or under `LOG_RULES_ALL`, it owns `[?&]api_key=` in the
+  conninfo pass and advances past the exact owned value extent, so wrappers
+  stay valid and compact JSON siblings still mask:
+  `{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}`
+  becomes
+  `{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}`, and
+  `{"url":"https://x?api_key=abc;password=secret", "status": 401}` becomes
+  `{"url":"https://x?api_key=***", "status": 401}` in both `scrub_log_text`
+  and `CompiledRedactor`. `curl -H 'GET
+  https://x/v1?api_key=tok_secret' https://y` keeps its closing quote, and the
+  quoted glued tail `GET
+  https://x?api_key="a"SECRETMARK;password=secret", "status": 401` keeps the
+  outer JSON wrapper. Byte-0 `api_key=`, `apikey`, and other query names stay
+  with the conninfo rules; `LOG_RULES_DEFAULT`, standalone
+  `uri_query_creds_extended`, and standalone `uri_query_creds_bare` keep their
+  existing owned behavior and one compiled span on `?api_key=***` (the
+  shared-six `uri_query_creds` selection does not match `api_key`).
+
   A bare value also masks across RFC 9110 comma-OWS list separators until a
   terminator, so bare list elements of a multi-value header mask together:
   `x-api-key: k1, k2` and `x-api-key: k1, k2, k3` become `x-api-key: ***`,
@@ -2081,7 +2168,7 @@ Twenty names, one closed set:
   traversing the list, so `x-api-key: ***, k2` becomes
   `x-api-key: ***, ***`, while `x-api-key: ***, , github~0123456789ab`
   stays unchanged. Trailing whitespace-delimited non-anchor logfmt fields,
-  active-owner anchors with complete coverage, query fields, and outer closers
+  active-owner anchors with complete coverage, following query fields, and outer closers
   stay outside the mask, while inactive or owner-declined reserved anchors
   shadow generic logfmt preservation and fail closed. Under standalone
   `api_key_headers` the foreign anchors are unowned: `x-api-key: k1, Cookie: sid=1`,
@@ -2345,7 +2432,22 @@ chain, however, repeats over its own output until the value stops changing.
 `tors.scrub_log_text(s, rules) is s` exactly when `s` is surrogate-free and no
 rule fires in any round — including the `***` fixed points, where a rule fires
 and splices to an equal value:
-those return a fresh, equal string.
+those return a fresh, equal string. `?api_key=***` is the documented boundary
+case: when `api_key_headers` is active, standalone or composed or under
+`LOG_RULES_ALL`, that lane owns `[?&]api_key=` and no rule fires, so the
+original object comes back (`out is s`) with zero `CompiledRedactor` spans;
+`LOG_RULES_DEFAULT`, standalone `uri_query_creds_extended`, and standalone
+`uri_query_creds_bare` retain the owned one-span behavior on `?api_key=***`
+(the shared-six `uri_query_creds` selection does not match `api_key`), and
+other fixed points such as `?password=***` keep theirs under
+`LOG_RULES_ALL`. The URI-query boundary walk and the narrow
+whitespace-flanked `:: <HTTP status 100..=599>` diagnostic walk are
+forward-only linear scans with bounded stack state; active-owner
+`[?&]api_key=` conninfo delegation is a single monotonic cursor advance, and
+these paths allocate nothing on clean no-edit fixed points. Trailing text
+preserved after a
+bare scheme-collapsed correlation token is a lexical boundary, not a
+certification that the trailing content is benign.
 
 A lone surrogate in `text` is neutralized 1:1 to `U+FFFD` at the argument
 boundary, so the scrub is total: the rules still run over the replacement as
@@ -2428,6 +2530,16 @@ tors.scrub_log_text("Authorization: opaque_tok", ["auth_headers_strict"])
 # "Authorization: ***"  (an unknown scheme fails closed)
 tors.scrub_log_text("x-api-key: sk-live-1", ["api_key_headers"])
 # "x-api-key: ***"  (the opt-in API-key header lane)
+tors.scrub_log_text("GET https://x/v1?api_key=tok_secret rejected", ["api_key_headers"])
+# "GET https://x/v1?api_key=*** rejected"  (URI-query parameter boundary)
+tors.scrub_log_text(
+    '{"url":"https://x?api_key=abc;password=secret", "status": 401}', "all"
+)
+# '{"url":"https://x?api_key=***", "status": 401}'  (valid JSON; api_key_headers owns the value)
+tors.scrub_log_text("Authorization: Bearer super_secret_token_987654321 :: 401", "all")
+# "Authorization: Bearer *** :: 401"  (narrow HTTP status diagnostic preserved)
+tors.scrub_log_text("Authorization: Bearer~2cfeea2142b1 :: 401", ["auth_headers_strict"])
+# "Authorization: Bearer~2cfeea2142b1 :: 401"  (correlation token stays verbatim)
 tors.scrub_log_text("Bearer status-secret", "all")
 # "Bearer ***"  (the string preset spelling of tors.LOG_RULES_ALL)
 tors.scrub_log_text('Bearer access_token="my-real-oauth-secret-value"', "all")

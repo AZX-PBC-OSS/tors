@@ -12098,6 +12098,7 @@ def test_folded_serialized_cookie_arrays_match_raw_scrub_and_spans() -> None:
     [
         "?api_key=***",
         "?api_key=*** rejected",
+        "?api_key=\u00a0*** trailing",
         '{"url":"https://x?api_key=***"}',
         r'{"msg":"{\"url\":\"https://x?api_key=***\",\"ok\":1}"}',
         r'{"msg":"{\"url\":\"https://x?api_key=***\"}"}',
@@ -12165,6 +12166,10 @@ def test_api_key_query_exact_allowlist_is_not_remasked_by_conninfo(
         (
             "curl -H 'GET https://x?api_key=tok_secret' https://y",
             "curl -H 'GET https://x?api_key=***' https://y",
+        ),
+        (
+            "?api_key=\u00a0secret trailing",
+            "?api_key=\u00a0*** trailing",
         ),
         (
             'GET https://x?api_key="a&token=secret" rejected',

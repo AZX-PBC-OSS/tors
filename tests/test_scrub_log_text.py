@@ -2693,6 +2693,33 @@ class TestAuthHeadersExtended:
         assert scrub_log_text(text, AUTH_EXTENDED) == expected
         assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
 
+    @pytest.mark.parametrize(
+        "tail",
+        [" :: 600", " :: 1000", " :: 401 : ) )SECRETMARK42"],
+        ids=["above-range", "extra-digit", "structural-suffix"],
+    )
+    def test_single_token_lane_keeps_malformed_status_text_as_trailing_prose(
+        self, tail: str
+    ) -> None:
+        text = f"Authorization: Bearer super_secret_token_987654321{tail}"
+        expected = f"Authorization: Bearer ***{tail}"
+
+        out = scrub_log_text(text, AUTH_EXTENDED)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
+        assert reference.reference_scrub_log_text_once(text, AUTH_EXTENDED) == expected
+        assert scrub_log_text(out, AUTH_EXTENDED) == out
+
+    def test_single_token_lane_preserves_correlation_tail_in_quoted_frames(self) -> None:
+        for text in (
+            '{"Authorization": "Bearer~2cfeea2142b1 :: 401"}',
+            "curl -H 'Authorization: Bearer~2cfeea2142b1 :: 401' https://x",
+        ):
+            assert scrub_log_text(text, AUTH_EXTENDED) is text
+            assert reference_scrub_log_text(text, AUTH_EXTENDED) == text
+            assert reference.reference_scrub_log_text_once(text, AUTH_EXTENDED) == text
+
     def test_escaped_wrapper_quote_preserves_trailing_record_across_presets(
         self,
     ) -> None:
@@ -3775,6 +3802,26 @@ class TestAuthHeadersStrict:
                 "Authorization: Bearer~2cfeea2142b1 ***",
             ),
             (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 : 502",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 ::: 502",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 ::401",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 :: 099",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 :: 4010",
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
                 "Authorization: Bearer~2cfeea2142b1 :: 401 : ) )SECRETMARK42",
                 "Authorization: Bearer~2cfeea2142b1 ***",
             ),
@@ -3845,6 +3892,11 @@ class TestAuthHeadersStrict:
             "status-quoted-prose",
             "closer-run",
             "ampersand-run",
+            "status-then-single-colon-status",
+            "status-then-triple-colon-status",
+            "status-then-glued-status",
+            "status-then-status-below-range",
+            "status-then-status-extra-digit",
             "status-trailing-run",
             "status-trailing-closer",
             "status-trailing-quote",
@@ -7141,6 +7193,26 @@ class TestApiKeyHeaders:
                 "?api_key= secret trailing",
                 "?api_key= *** trailing",
             ),
+            (
+                "?api_key=\u00a0secret trailing",
+                "?api_key=\u00a0*** trailing",
+            ),
+            (
+                "?authorization=\u00a0secret trailing",
+                "?authorization=\u00a0*** trailing",
+            ),
+            (
+                "?authorization=\u00a0Bearer tok123 rejected",
+                "?authorization=\u00a0Bearer *** rejected",
+            ),
+            (
+                "GET https://x?api_key=\u00a0\"secret\" rejected",
+                "GET https://x?api_key=\u00a0\"***\" rejected",
+            ),
+            (
+                "curl -H 'GET https://x?api_key=\u00a0secret' https://y",
+                "curl -H 'GET https://x?api_key=\u00a0***' https://y",
+            ),
             ("?api_key=&next=1", "?api_key=&next=1"),
             ("?api_key= &next=1", "?api_key= &next=1"),
             ("?api_key=) rejected", "?api_key=) rejected"),
@@ -9628,6 +9700,7 @@ class TestIdentityReturn:
         for text in (
             "?api_key=***",
             "?api_key=*** rejected",
+            "?api_key=\u00a0*** trailing",
             '{"url":"https://x?api_key=***"}',
             r'{"msg":"{\"url\":\"https://x?api_key=***\",\"ok\":1}"}',
         ):

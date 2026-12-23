@@ -7305,7 +7305,14 @@ def _header_lane_spans(
         if name_start is None or not _header_left_boundary_ok(text, name_start):
             continue
         parse_text, scan_memo = driver.scalar_input(text, active_prose)
-        after = _skip_hspace(parse_text, delimiter + 1)
+        bare_kind = _bare_frame_kind_at(
+            text, name_start, delimiter, key_had_closing_quote
+        )
+        after = (
+            _skip_python_non_eol_space(parse_text, delimiter + 1)
+            if bare_kind == _BARE_KIND_URI_QUERY
+            else _skip_hspace(parse_text, delimiter + 1)
+        )
         raw_value_start = after
         wrapper_frame = _wrapper_quote_frame(
             parse_text, name_start, key_had_closing_quote
@@ -7358,9 +7365,6 @@ def _header_lane_spans(
             else name_start
         )
         query_field = text[delimiter] == "="
-        bare_kind = _bare_frame_kind_at(
-            text, name_start, delimiter, key_had_closing_quote
-        )
         reclassified_wrapper: _QuoteFrame | None = None
         if empty_wrapper_closer and strict_wrapper:
             frame, value_start, empty_wrapper_closer, reclassified_wrapper = (
@@ -10332,7 +10336,12 @@ def _auth_value_frame_at(
     `(frame, value_start, raw_value_start, key_had_closing_quote,
     empty_wrapper_closer, enclosing_wrapper)`, mirroring the Rust
     `auth_value_frame_at`."""
-    after = _skip_hspace(text, delimiter + 1)
+    bare_kind = _bare_frame_kind_at(text, name_start, delimiter, key_had_closing_quote)
+    after = (
+        _skip_python_non_eol_space(text, delimiter + 1)
+        if bare_kind == _BARE_KIND_URI_QUERY
+        else _skip_hspace(text, delimiter + 1)
+    )
     wrapper = _wrapper_quote_frame(text, name_start, key_had_closing_quote)
     raw_wrapper = (
         _raw_string_wrapper_quote_frame(text, name_start, key_had_closing_quote)
