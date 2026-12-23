@@ -3924,6 +3924,106 @@ class TestAuthHeadersStrict:
         assert scrub_log_text(out, rules) == out
         assert reference.reference_scrub_log_text_once(out, rules) == out
 
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 Bearer secret_token_123456",
+                AUTH_STRICT,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 Bearer secret_token_123456",
+                LOG_RULES_ALL,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 github~0123456789ab&hunter2secret",
+                AUTH_STRICT,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 github~0123456789ab&hunter2secret",
+                LOG_RULES_ALL,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 ***secret",
+                AUTH_STRICT,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 ***secret",
+                LOG_RULES_ALL,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 Cookie: sid=secret123",
+                AUTH_STRICT,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 Cookie: sid=secret123",
+                LOG_RULES_ALL,
+                "Authorization: Bearer~2cfeea2142b1 :: 401 Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer super_secret_token_987654321 :: 401 Cookie: sid=secret123",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer super_secret_token_987654321 :: 401 Cookie: sid=secret123",
+                LOG_RULES_ALL,
+                "Authorization: Bearer *** :: 401 Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401, Bearer secret_token_123456",
+                AUTH_STRICT,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401; github~0123456789ab&hunter2secret",
+                LOG_RULES_ALL,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401, Cookie: sid=secret123",
+                AUTH_STRICT,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401, ***secret",
+                LOG_RULES_ALL,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 Unauthorized",
+                AUTH_STRICT,
+                "Authorization: Bearer~2cfeea2142b1 :: 401 Unauthorized",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401, retrying",
+                AUTH_STRICT,
+                "Authorization: Bearer~2cfeea2142b1 :: 401, retrying",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 :: 401 :: 502",
+                AUTH_STRICT,
+                "Authorization: Bearer~2cfeea2142b1 :: 401 :: 502",
+            ),
+        ],
+    )
+    def test_status_diagnostic_continuations_reapply_guarded_tail_policy(
+        self, text: str, rules: list[str], expected: str
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+
     @pytest.mark.parametrize("prefix", ["?", "&"])
     @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
     @pytest.mark.parametrize(
@@ -7582,6 +7682,166 @@ class TestApiKeyHeaders:
         assert out == expected
         assert reference_scrub_log_text(text, rules) == expected
         assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ('?password=secret,"next":"secret2"', "?password=***"),
+            ('?password=secret,"next":"secret2"}', "?password=***"),
+            ('?password=secret,"next":"secret2"]', "?password=***"),
+            ('?pwd=***,"next":"secret2"', "?pwd=***"),
+            (r'?password=secret\"', "?password=***"),
+            (r'?password=secret\"}', "?password=***"),
+            ('Error(\'password=secret\',"next":"secret2"', "Error('password=***"),
+            (
+                '{"url":"https://x?password=secret","next":"secret2"',
+                '{"url":"https://x?password=***',
+            ),
+            (
+                'curl -H \'GET https://x?password=secret\',"next":"secret2"',
+                "curl -H 'GET https://x?password=***",
+            ),
+            (
+                r'{"msg":"{\"url\":\"https://x?password=secret\",\"next\":\"secret2\""',
+                r'{"msg":"{\"url\":\"https://x?password=***',
+            ),
+            (
+                '{"url":"https://x?password=secret","token":"secret2"}',
+                '{"url":"https://x?password=***"}',
+            ),
+            (
+                r'{"url":"https://x?password=secret\","token":"secret2"}',
+                '{"url":"https://x?password=***',
+            ),
+            (
+                '{"url":"https://x?password=secret"","next":"https://y?token=secret2"}',
+                '{"url":"https://x?password=***',
+            ),
+        ],
+        ids=[
+            "unclosed-sibling",
+            "object-close",
+            "array-close",
+            "masked-prefix",
+            "escaped-close",
+            "escaped-object-close",
+            "unclosed-repr",
+            "unclosed-json",
+            "unclosed-shell",
+            "unclosed-serialized",
+            "credential-sibling",
+            "escaped-credential-sibling",
+            "doubled-close",
+        ],
+    )
+    def test_json_shaped_conninfo_tails_stay_fail_closed(
+        self, text: str, expected: str
+    ) -> None:
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert "secret2" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == out
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                '{"url":"https://x?api_key=tok","next":"https://y?password=secret"}',
+                '{"url":"https://x?api_key=***","next":"https://y?password=***"}',
+            ),
+            (
+                '{"url":"https://x?api_key=tok","next":"https://y?token=secret"}',
+                '{"url":"https://x?api_key=***","next":"https://y?token=***"}',
+            ),
+            (
+                '{"url":"https://x?password=\'secret\'","next":"https://y?token=secret2"}',
+                '{"url":"https://x?password=***","next":"https://y?token=***"}',
+            ),
+        ],
+        ids=["password-sibling", "token-sibling", "quoted-leg-json-sibling"],
+    )
+    def test_compact_json_conninfo_siblings_preserve_valid_json_and_fixed_point(
+        self, text: str, expected: str
+    ) -> None:
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert json.loads(out) == json.loads(expected)
+        assert 'api_key=tok"' not in out
+        assert "=secret\"" not in out
+        assert "=secret2\"" not in out
+        assert out == expected
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize("quote", ["", "'"], ids=["unquoted", "quoted-leg"])
+    def test_conninfo_siblings_survive_deep_serialization(self, quote: str) -> None:
+        inner = (
+            f'{{"url":"https://x?password={quote}secret{quote}",'
+            '"next":"https://y?token=secret2"}'
+        )
+        # Conninfo replaces the quoted leg including its delimiters; the
+        # enclosing serialized JSON frame and its sibling must remain intact.
+        expected_inner = '{"url":"https://x?password=***","next":"https://y?token=***"}'
+        text = inner
+        expected = expected_inner
+        for _ in range(2):
+            text = json.dumps(text, separators=(",", ":"))
+            expected = json.dumps(expected, separators=(",", ":"))
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert "secret" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+        for _ in range(2):
+            out = json.loads(out)
+        assert json.loads(out) == json.loads(expected_inner)
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                'Error(\'password="secret"\')',
+                "Error('password=***')",
+            ),
+            (
+                'curl -H \'GET https://x?password="secret"\' https://y',
+                "curl -H 'GET https://x?password=***' https://y",
+            ),
+        ],
+        ids=["repr-wrapper", "shell-wrapper"],
+    )
+    def test_quoted_conninfo_value_preserves_serialized_and_shell_wrappers(
+        self, text: str, expected: str
+    ) -> None:
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert "secret" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize("rules", [AUTH_STRICT, LOG_RULES_ALL], ids=["strict", "all"])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            r'GET https://x?authorization=Bearer ""\trejected',
+            r'GET https://x?authorization=Bearer "" :: 401\trejected',
+        ],
+        ids=["immediate-literal-tab", "status-literal-tab"],
+    )
+    def test_empty_quoted_uri_query_value_preserves_literal_tab_boundary(
+        self, text: str, rules: list[str]
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == text
+        assert reference_scrub_log_text(text, rules) == text
         assert scrub_log_text(out, rules) == out
 
     def test_query_parameter_serialized_unicode_whitespace_is_not_escape_decoded(self) -> None:

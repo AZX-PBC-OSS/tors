@@ -2031,8 +2031,9 @@ Twenty names, one closed set:
   unchanged. Chained `:: 401 :: 502`, `:: 401 Unauthorized`,
   `:: 401, retrying`, and `:: 401; retrying` survive. `auth_headers`,
   `auth_headers_strict`, and `LOG_RULES_ALL` fail closed on every other colon
-  form: `:`, `:::`, `::401`, `:: 099`, `:: 999`, `:: 401SECRET`, `:: 4010`,
-  `:: SECRETMARK42`, `:: "SECRETMARK42"`, `:: 401)SECRETMARK42`,
+  form each lane recognizes: `:`, `:::`, `::401`, `:: 099`, `:: 999`,
+  `:: 401SECRET`, `:: 4010`, `:: SECRETMARK42`, `:: "SECRETMARK42"`,
+  `:: 401)SECRETMARK42`,
   `:: 401"SECRETMARK42`, and `:: 401 : ) )SECRETMARK42`, preserving the colon
   and container-bracket protections above. `auth_headers_extended` keeps its
   existing single-token trailing-prose behavior for those other forms. Part of

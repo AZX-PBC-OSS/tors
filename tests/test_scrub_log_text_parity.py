@@ -112,9 +112,9 @@ hex>``) is preserved verbatim by every value-masking lane, because that value
 is already the redacted form; a value holding a token AND other material
 (userinfo with a username, a multi-pair cookie) is never exempt. Both sides
 implement the one rule: the Python side filters the lane span lists
-(``_except_correlation_tokens``) and gives the regex-driven lanes a
-replacement function (``_mask_cred_value``, ``_mask_presigned_value``)
-because a substitution cannot leave a value unwritten.
+(``_except_correlation_tokens``) and gives the presigned lane a
+replacement function (``_mask_presigned_value``) because a substitution
+cannot leave a value unwritten.
 
 Why the failure mode needs this file: silent under-redaction. A port bug
 that leaves a row value or a password in the output crashes nothing and
@@ -4956,6 +4956,21 @@ def test_uri_query_header_boundary_hypothesis_parity_and_fixed_point(
 
     out = tors.scrub_log_text(text, rules)
 
+    owner = "auth_headers_strict" if "authorization" in name else "api_key_headers"
+    owner_active = owner in rules
+    if owner_active and value != "***":
+        for marker in ("tok_secret", "secret", "def123", "tok1", "tok2"):
+            assert marker not in out, (name, value, suffix, rules, out)
+    if not owner_active and "token=secret" not in value:
+        assert out == text, (name, value, suffix, rules, out)
+    if (
+        owner_active
+        and not key_quoted
+        and value == "tok_secret"
+        and suffix in (" rejected", ", retrying", "; retrying")
+    ):
+        assert suffix.strip(",; ") in out, (name, suffix, rules, out)
+
     assert out == reference.reference_scrub_log_text(text, rules), (text, rules)
     assert tors.scrub_log_text(out, rules) == out, (text, rules, out)
     assert reference.reference_scrub_log_text(out, rules) == out, (text, rules, out)
@@ -5010,6 +5025,12 @@ _SCHEME_CORRELATION_MALFORMED_TAILS = (
     " Bearer secret_token_123456",
     " github~0123456789ab&hunter2secret",
     " ***secret",
+    " :: 401 Bearer secret_token_123456",
+    " :: 401 github~0123456789ab&hunter2secret",
+    " :: 401 ***secret",
+    " :: 401, Bearer secret_token_123456",
+    " :: 401; github~0123456789ab&hunter2secret",
+    " :: 401, ***secret",
 )
 _SCHEME_CORRELATION_TAILS = (
     _SCHEME_CORRELATION_UNCHANGED_TAILS
@@ -5021,7 +5042,11 @@ _SCHEME_CORRELATION_TAILS = (
         "\\trejected",
     )
     + _SCHEME_CORRELATION_MALFORMED_TAILS
-    + (" Cookie: sid=secret123",)
+    + (
+        " Cookie: sid=secret123",
+        " :: 401 Cookie: sid=secret123",
+        " :: 401, Cookie: sid=secret123",
+    )
 )
 _SCHEME_CORRELATION_EXPLICIT_CASES: list[tuple[str, str, tuple[str, ...], str]] = []
 for _rules_name, _rules in _SCHEME_CORRELATION_RULE_SETS:
@@ -5090,6 +5115,26 @@ for _rules_name, _rules in (
     )
     _SCHEME_CORRELATION_EXPLICIT_CASES.extend(
         [
+            (
+                f"{_rules_name}-status-cookie-anchor",
+                f"Authorization: {_SCHEME_CORRELATION_TOKEN} :: 401 Cookie: sid=secret123",
+                _rules,
+                (
+                    f"Authorization: {_SCHEME_CORRELATION_TOKEN} :: 401 Cookie: ***"
+                    if _rules_name == "all"
+                    else f"Authorization: {_SCHEME_CORRELATION_TOKEN} ***"
+                ),
+            ),
+            (
+                f"{_rules_name}-status-comma-cookie-anchor",
+                f"Authorization: {_SCHEME_CORRELATION_TOKEN} :: 401, Cookie: sid=secret123",
+                _rules,
+                (
+                    f"Authorization: {_SCHEME_CORRELATION_TOKEN} :: 401, Cookie: ***"
+                    if _rules_name == "all"
+                    else f"Authorization: {_SCHEME_CORRELATION_TOKEN} ***"
+                ),
+            ),
             (
                 f"{_rules_name}-inactive-cookie-anchor",
                 f"Authorization: {_SCHEME_CORRELATION_TOKEN} Cookie: sid=secret123",
@@ -5205,6 +5250,31 @@ def test_scheme_collapsed_correlation_hypothesis_parity_and_fixed_point(
         text = f"curl -H '{header}: {token}{tail}' https://x"
 
     out = tors.scrub_log_text(text, rules)
+
+    if "auth_headers_strict" in rules:
+        scrubbed = out
+        if shape in ("query", "equals"):
+            # A URI-query or `=` frame ends at whitespace, so a tail past that
+            # boundary is prose rather than credential content.
+            scrubbed = out.split("?" if shape == "query" else "=", 1)[1]
+            scrubbed = scrubbed.split(" ", 1)[0].replace("&hunter2secret", "")
+        for marker in (
+            "SECRETMARK42",
+            "secret_token_123456",
+            "hunter2secret",
+            "secret123",
+            "***secret",
+        ):
+            assert marker not in scrubbed, (text, rules, out)
+        if (
+            (shape in ("quoted-key", "wrapper") and tail != "")
+            or token_head in ("Basic", "Token")
+        ):
+            assert token not in out, (text, rules, out)
+    if rules == ("auth_headers",) and not any(
+        marker in tail for marker in ("Bearer ", "secret", "github~", "***")
+    ):
+        assert token in out, (text, rules, out)
 
     assert out == reference.reference_scrub_log_text(text, rules), (text, rules)
     assert reference.reference_scrub_log_text_once(text, rules) == out, (text, rules)

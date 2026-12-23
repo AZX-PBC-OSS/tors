@@ -345,7 +345,11 @@ test("docs URI-query header boundaries, correlation tails, and status diagnostic
       }
     });
   }
-  for (const spec of ["log:default", "log:uri_query_creds_extended"]) {
+  for (const spec of [
+    "log:default",
+    "log:uri_query_creds_extended",
+    "log:uri_query_creds_bare",
+  ]) {
     withHandle(CompiledRedactor.fromRules([Rule.builtin("cred", spec)]), (redactor) => {
       const spans = redactor.findSpans("?api_key=***");
       assert.equal(spans.length, 1, spec);

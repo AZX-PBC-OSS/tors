@@ -5254,7 +5254,11 @@ test("a compiled log:all redactor reports zero spans for api-key query fixed poi
     });
   }
 
-  for (const spec of ["log:default", "log:uri_query_creds_extended"]) {
+  for (const spec of [
+    "log:default",
+    "log:uri_query_creds_extended",
+    "log:uri_query_creds_bare",
+  ]) {
     withHandle(CompiledRedactor.fromRules([Rule.builtin("cred", spec)]), (redactor) => {
       for (const text of ["?api_key=***", "?api_key=*** rejected"]) {
         assert.equal(redactor.scrub(text), text, `${spec}: ${text}`);

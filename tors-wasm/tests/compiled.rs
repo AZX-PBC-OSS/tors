@@ -577,7 +577,11 @@ fn compiled_log_query_fixed_points_emit_zero_spans_while_conninfo_alone_owns_the
         );
     }
 
-    for spec in ["log:default", "log:uri_query_creds_extended"] {
+    for spec in [
+        "log:default",
+        "log:uri_query_creds_extended",
+        "log:uri_query_creds_bare",
+    ] {
         let redactor = compiled(json!({"rules": [{
             "kind": "builtin", "name": "cred", "builtin": spec
         }]}));

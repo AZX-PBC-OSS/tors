@@ -162,8 +162,9 @@ becomes `{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}`, and
 `{"url":"https://x?api_key=abc;password=secret", "status": 401}` becomes
 `{"url":"https://x?api_key=***", "status": 401}`. A `CompiledRedactor` reports
 zero spans on `?api_key=***` under `log:api_key_headers` and `log:all`, while
-`log:default` and `log:uri_query_creds_extended` keep their existing one-span
-behavior. The query-boundary walks and active-owner cursor advance are linear
+`log:default`, `log:uri_query_creds_extended`, and `log:uri_query_creds_bare`
+keep their existing one-span behavior. The query-boundary walks and
+active-owner cursor advance are linear
 with bounded stack state and allocate nothing on clean no-edit fixed points.
 
 `api_key_headers` also masks bare list elements across RFC 9110 comma-OWS list
@@ -254,8 +255,9 @@ whitespace-flanked `::` diagnostic tail whose status is a three-digit HTTP
 status `100..=599` followed by an existing clean boundary:
 `Authorization: Bearer super_secret_token_987654321 :: 401` becomes
 `Authorization: Bearer *** :: 401`. `auth_headers`, `auth_headers_strict`, and
-`LOG_RULES_ALL` fail closed on every other colon form (`:`, `:::`, `::401`,
-`:: 099`, `:: 999`, glued status text, or a structural run after the status).
+`LOG_RULES_ALL` fail closed on every other colon form each lane recognizes
+(`:`, `:::`, `::401`, `:: 099`, `:: 999`, glued status text, or a structural
+run after the status).
 `auth_headers_extended` keeps its existing single-token trailing-prose behavior
 for those other forms. A `'` and an `&` never join an unknown
 scheme name, so repr-style outer quotes and query-`&` boundaries keep working

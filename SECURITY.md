@@ -94,9 +94,10 @@ scheme, a following emitted correlation token, a trailing `***` prefix, and an
 inactive reserved anchor fail closed. All auth-header lanes also preserve a
 narrow whitespace-flanked `:: <HTTP 3-digit status 100..=599>` diagnostic tail
 at an existing clean boundary. `auth_headers`, `auth_headers_strict`, and
-`LOG_RULES_ALL` fail closed on every other colon form, including `:`, `:::`,
-`::401`, out-of-range statuses, glued status text, and a structural colon run
-after the status, with all colon and container-bracket protections intact.
+`LOG_RULES_ALL` fail closed on every other colon form each lane recognizes,
+including `:`, `:::`, `::401`, out-of-range statuses, glued status text, and a
+structural colon run after the status, with all colon and container-bracket
+protections intact.
 `auth_headers_extended` keeps its existing single-token trailing-prose behavior
 for those other forms.
 

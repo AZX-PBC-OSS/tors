@@ -2166,6 +2166,15 @@ impl BuiltinRule {
         rules.has_internal_strict_auth_companion()
     }
 
+    /// Whether this builtin owns an `api_key_headers` lane.
+    fn owns_api_key_headers(self) -> bool {
+        match self {
+            Self::Log(rule) => RuleSet::from_rule(rule).owns_api_key_headers(),
+            Self::LogPreset(rules) => rules.owns_api_key_headers(),
+            Self::Secret(_) | Self::Pii(_) => false,
+        }
+    }
+
     /// The spans this rule alone redacts, in input byte coordinates. `allow`
     /// receives a candidate's span and decides whether its substitution
     /// applies; callers map that span onto the original lane before answering.
@@ -2180,12 +2189,15 @@ impl BuiltinRule {
         allow: Option<&mut dyn FnMut(usize, usize) -> AllowMatch>,
         extra_anchors: PreservedAnchors,
         strict_companion: bool,
+        defer_api_key_delegation: bool,
     ) -> BuiltinSpans {
         let from_rule = |spans: crate::scrub_impl::RuleSpans| BuiltinSpans {
             spans: spans.spans,
             strict_auth: spans.strict_auth,
             strict_candidate_frames: spans.strict_candidate_frames,
             auth_companion: spans.auth_companion,
+            api_key_owner: spans.api_key_owner,
+            api_key_query_fallback: spans.api_key_query_fallback,
             anchor_aware_all: spans.anchor_aware_all,
             anchor_aware: spans.anchor_aware,
             quoted_containers: spans.quoted_containers,
@@ -2197,10 +2209,15 @@ impl BuiltinRule {
                 allow,
                 extra_anchors,
                 strict_companion,
+                defer_api_key_delegation,
             )),
-            Self::LogPreset(rules) => {
-                from_rule(rules.spans_with_allowlist(text, allow, extra_anchors, strict_companion))
-            }
+            Self::LogPreset(rules) => from_rule(rules.spans_with_allowlist(
+                text,
+                allow,
+                extra_anchors,
+                strict_companion,
+                defer_api_key_delegation,
+            )),
             Self::Secret(rules) => {
                 let spans = if let Some(allow_fn) = allow {
                     crate::secret_impl::scan_secrets_with_allowlist(text, rules, |start, end| {
@@ -2217,6 +2234,8 @@ impl BuiltinRule {
                     strict_auth: Vec::new(),
                     strict_candidate_frames: Vec::new(),
                     auth_companion: Vec::new(),
+                    api_key_owner: Vec::new(),
+                    api_key_query_fallback: Vec::new(),
                     anchor_aware_all: false,
                     anchor_aware: Vec::new(),
                     quoted_containers: Vec::new(),
@@ -2243,6 +2262,8 @@ impl BuiltinRule {
                     strict_auth: Vec::new(),
                     strict_candidate_frames: Vec::new(),
                     auth_companion: Vec::new(),
+                    api_key_owner: Vec::new(),
+                    api_key_query_fallback: Vec::new(),
                     anchor_aware_all: false,
                     anchor_aware: Vec::new(),
                     quoted_containers: Vec::new(),
@@ -2268,6 +2289,10 @@ struct BuiltinSpans {
     /// The basic/extended auth subset eligible for strict subsumption. This
     /// is span-level provenance because a preset also emits independent lanes.
     auth_companion: Vec<(usize, usize)>,
+    /// `api_key_headers` spans owning an `[?&]api_key=` query value.
+    api_key_owner: Vec<(usize, usize)>,
+    /// Conninfo fallback spans for a deferred `[?&]api_key=` value.
+    api_key_query_fallback: Vec<(usize, usize)>,
     /// Whether every emitted span came from an anchor-aware lane.
     anchor_aware_all: bool,
     /// Anchor-aware lane spans when the selection mixes lanes.
@@ -2960,6 +2985,11 @@ struct Candidate {
     /// Whether this candidate came from the basic/extended auth subset of a
     /// companion builtin, rather than an independent lane in that builtin.
     auth_companion: bool,
+    /// Whether this candidate is an `api_key_headers` query owner.
+    api_key_owner: bool,
+    /// Whether this candidate is a deferred conninfo fallback for an
+    /// `[?&]api_key=` value owned by a separately filtered rule.
+    api_key_query_fallback: bool,
     /// Whether the producing lane's own scanner already consulted preserved
     /// anchors.
     anchor_aware: bool,
@@ -3060,6 +3090,8 @@ impl FoldedMapper {
             rule: candidate.rule,
             strict_auth: candidate.strict_auth,
             auth_companion: candidate.auth_companion,
+            api_key_owner: candidate.api_key_owner,
+            api_key_query_fallback: candidate.api_key_query_fallback,
             anchor_aware: candidate.anchor_aware,
             quoted_container: candidate.quoted_container,
             lane: candidate.lane,
@@ -4244,6 +4276,10 @@ pub struct CompiledRedactor {
     /// subsumption without changing cross-stage rule isolation or letting an
     /// exempt strict candidate hide a companion's secret.
     strict_auth_stages: u8,
+    /// True when `api_key_headers` is active but only through filtered rules
+    /// (allowlist or validator), so a separate conninfo rule must emit a
+    /// post-filter fallback for live `[?&]api_key=` values.
+    has_deferred_api_key_query_composition: bool,
     /// Bit `stage` is set when at least one compiled rule belongs to that
     /// stage. Used to skip divergence tracking after the last populated
     /// stage.
@@ -4311,6 +4347,7 @@ impl CompiledRedactor {
         let mut folded_scan_anchors = PreservedAnchors::default();
         let mut strict_auth_stages = 0u8;
         let mut populated_stages = 0u8;
+        let mut has_unfiltered_api_key_headers = false;
         for (index, spec) in specs.into_iter().enumerate() {
             let (rule, bytes) = compile_rule(spec, index)?;
             populated_stages |= 1 << rule.stage;
@@ -4320,6 +4357,12 @@ impl CompiledRedactor {
                 folded_scan_anchors |= builtin.folded_scan_anchors();
                 if owned.auth_strict {
                     strict_auth_stages |= 1 << rule.stage;
+                }
+                if builtin.owns_api_key_headers()
+                    && !rule.has_allowlist()
+                    && rule.validator.is_none()
+                {
+                    has_unfiltered_api_key_headers = true;
                 }
             }
             spec_bytes = spec_bytes.saturating_add(bytes);
@@ -4336,6 +4379,8 @@ impl CompiledRedactor {
             preserved_anchors,
             folded_scan_anchors,
             strict_auth_stages,
+            has_deferred_api_key_query_composition: preserved_anchors.api_key
+                && !has_unfiltered_api_key_headers,
             populated_stages,
             max_spans,
             max_input_chars,
@@ -4510,7 +4555,9 @@ impl CompiledRedactor {
             let mut scan = ValidatorScan::new(text);
             let mut cache = FoldedCache::default();
             let mut report = UnresolvedSpans::new(self, false);
-            if self.has_strict_subsumed_auth_composition() {
+            if self.has_strict_subsumed_auth_composition()
+                || self.has_deferred_api_key_query_composition
+            {
                 let mut candidates = Vec::new();
                 for index in 0..self.rules.len() {
                     self.collect_lane_survivors(
@@ -4525,6 +4572,7 @@ impl CompiledRedactor {
                     );
                 }
                 self.suppress_strict_subsumed_auth(&mut candidates, &cache);
+                self.suppress_subsumed_api_key_query(&mut candidates);
                 for candidate in candidates {
                     report.keep(candidate);
                     if report.overflow.is_some() {
@@ -4853,7 +4901,10 @@ impl CompiledRedactor {
         let mut report = UnresolvedSpans::new(self, folded.is_some());
         let reconcile_active = self.folded_anchor_reconciliation_active(folded.as_ref());
         let cross_lane_exemptions = self.has_folded_builtin_allowlist(folded.as_ref());
-        if reconcile_active || self.has_strict_subsumed_auth_composition() || cross_lane_exemptions
+        if reconcile_active
+            || self.has_strict_subsumed_auth_composition()
+            || self.has_deferred_api_key_query_composition
+            || cross_lane_exemptions
         {
             let mut candidates = Vec::new();
             for index in 0..self.rules.len() {
@@ -4886,6 +4937,7 @@ impl CompiledRedactor {
             }
             self.retain_cross_lane_exempt_candidates(&mut candidates, &cache);
             self.suppress_strict_subsumed_auth(&mut candidates, &cache);
+            self.suppress_subsumed_api_key_query(&mut candidates);
             for candidate in candidates {
                 report.keep(candidate);
                 if report.overflow.is_some() {
@@ -5414,6 +5466,7 @@ impl CompiledRedactor {
         }
         self.retain_cross_lane_exempt_candidates(&mut surviving, cache);
         self.suppress_strict_subsumed_auth(&mut surviving, cache);
+        self.suppress_subsumed_api_key_query(&mut surviving);
         let may_diverge = track_divergence
             && (surviving
                 .iter()
@@ -5670,6 +5723,56 @@ impl CompiledRedactor {
         });
     }
 
+    /// Drop conninfo fallback candidates for a deferred `[?&]api_key=` value
+    /// when a surviving same-stage `api_key_headers` owner overlaps them.
+    /// Because every rule's own allowlist and validator filters have already
+    /// run, an exempt or rejected owner leaves the fallback to mask the
+    /// secret. Owners are indexed with a prefix-max-end table so overlap
+    /// checks stay O(log N) per fallback.
+    fn suppress_subsumed_api_key_query(&self, candidates: &mut Vec<Candidate>) {
+        if !self.has_deferred_api_key_query_composition
+            || !candidates.iter().any(|c| c.api_key_query_fallback)
+            || !candidates.iter().any(|c| c.api_key_owner)
+        {
+            return;
+        }
+        let mut owners: [Vec<(usize, usize)>; 4] = std::array::from_fn(|_| Vec::new());
+        for candidate in candidates.iter().filter(|c| c.api_key_owner) {
+            let stage = usize::from(self.rules[candidate.rule].stage);
+            owners[stage].push((candidate.start, candidate.end));
+        }
+        let mut prefix_max_end: [Vec<usize>; 4] = std::array::from_fn(|_| Vec::new());
+        for (stage, list) in owners.iter_mut().enumerate() {
+            list.sort_unstable();
+            let mut max_end = 0usize;
+            prefix_max_end[stage] = list
+                .iter()
+                .map(|&(_, end)| {
+                    max_end = max_end.max(end);
+                    max_end
+                })
+                .collect();
+        }
+        let mut suppressed = vec![false; candidates.len()];
+        for (index, candidate) in candidates.iter().enumerate() {
+            if !candidate.api_key_query_fallback {
+                continue;
+            }
+            let stage = usize::from(self.rules[candidate.rule].stage);
+            let list = &owners[stage];
+            let partition = list.partition_point(|&(start, _)| start < candidate.end);
+            if partition > 0 && prefix_max_end[stage][partition - 1] > candidate.start {
+                suppressed[index] = true;
+            }
+        }
+        let mut index = 0usize;
+        candidates.retain(|_| {
+            let keep = !suppressed[index];
+            index += 1;
+            keep
+        });
+    }
+
     /// Collect one rule's survivors from one lane. Candidates are enumerated
     /// over `scan.text` (so a validator reads the exact bytes the rule matched)
     /// and projected via `lane` / `cache` into `text`'s byte coordinates for
@@ -5706,6 +5809,8 @@ impl CompiledRedactor {
         // borrows the mapper for validation, containment, and collection.
         let builtin_spans = match &rule.kind {
             RuleKind::Builtin(builtin) => {
+                let defer_api_key_delegation =
+                    self.has_deferred_api_key_query_composition && !builtin.owns_api_key_headers();
                 if rule.has_allowlist() {
                     let mut map = lane_mapper(lane, text, folded, &mut cache.mapper);
                     let mut allow = |start, end| {
@@ -5716,6 +5821,8 @@ impl CompiledRedactor {
                             rule: index,
                             strict_auth: false,
                             auth_companion: false,
+                            api_key_owner: false,
+                            api_key_query_fallback: false,
                             anchor_aware: false,
                             quoted_container: false,
                             lane: Lane::Raw,
@@ -5729,6 +5836,7 @@ impl CompiledRedactor {
                         Some(&mut allow),
                         self.preserved_anchors,
                         strict_companion,
+                        defer_api_key_delegation,
                     )
                 } else {
                     builtin.spans(
@@ -5737,6 +5845,7 @@ impl CompiledRedactor {
                         None,
                         self.preserved_anchors,
                         strict_companion,
+                        defer_api_key_delegation,
                     )
                 }
             }
@@ -6340,6 +6449,7 @@ impl CompiledRedactor {
             );
         }
         self.suppress_strict_subsumed_auth(&mut out, &cache);
+        self.suppress_subsumed_api_key_query(&mut out);
         out
     }
 
@@ -6411,7 +6521,9 @@ impl CompiledRedactor {
     /// cross-lane suppression and list-exemption reconciliation; the ordinary
     /// path keeps the early exits above.
     fn fire_labels(&self, text: &str, folded: Option<&MutatedFold>, fired: &mut FiredLabels) {
-        if self.has_strict_subsumed_auth_composition() || self.has_folded_builtin_allowlist(folded)
+        if self.has_strict_subsumed_auth_composition()
+            || self.has_deferred_api_key_query_composition
+            || self.has_folded_builtin_allowlist(folded)
         {
             self.fire_labels_collected(text, folded, fired);
             return;
@@ -6481,6 +6593,7 @@ impl CompiledRedactor {
         }
         self.retain_cross_lane_exempt_candidates(&mut candidates, &cache);
         self.suppress_strict_subsumed_auth(&mut candidates, &cache);
+        self.suppress_subsumed_api_key_query(&mut candidates);
         for candidate in candidates {
             fired.insert(self.rules[candidate.rule].label_id.into());
             if fired.is_complete() {
@@ -7212,6 +7325,8 @@ fn project_raw_obligations(
                 rule: span_r.winner.rule,
                 strict_auth: false,
                 auth_companion: false,
+                api_key_owner: false,
+                api_key_query_fallback: false,
                 anchor_aware: false,
                 quoted_container: false,
                 lane: Lane::Raw,
@@ -7862,6 +7977,8 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
             // strict subsumption runs.
             let mut strict_index = 0usize;
             let mut companion_index = 0usize;
+            let mut api_key_owner_index = 0usize;
+            let mut api_key_fallback_index = 0usize;
             let mut anchor_index = 0usize;
             let mut quoted_index = 0usize;
             for &span in &builtin_spans.spans {
@@ -7882,6 +7999,14 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                 // not a companion that may suppress itself. Only a wider
                 // fallback remains companion-eligible.
                 let auth_companion = companion_span && !strict_exact;
+                let api_key_owner =
+                    builtin_spans.api_key_owner.get(api_key_owner_index) == Some(&span);
+                api_key_owner_index += usize::from(api_key_owner);
+                let api_key_query_fallback = builtin_spans
+                    .api_key_query_fallback
+                    .get(api_key_fallback_index)
+                    == Some(&span);
+                api_key_fallback_index += usize::from(api_key_query_fallback);
                 let anchor_aware_span = !builtin_spans.anchor_aware_all
                     && builtin_spans.anchor_aware.get(anchor_index) == Some(&span);
                 let anchor_aware = builtin_spans.anchor_aware_all || anchor_aware_span;
@@ -7896,6 +8021,8 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     rule: index,
                     strict_auth,
                     auth_companion,
+                    api_key_owner,
+                    api_key_query_fallback,
                     anchor_aware,
                     quoted_container,
                     lane: Lane::Raw,
@@ -7968,6 +8095,8 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     rule: index,
                     strict_auth: false,
                     auth_companion: false,
+                    api_key_owner: false,
+                    api_key_query_fallback: false,
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
@@ -8000,6 +8129,8 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                         rule: index,
                         strict_auth: false,
                         auth_companion: false,
+                        api_key_owner: false,
+                        api_key_query_fallback: false,
                         anchor_aware: false,
                         quoted_container: false,
                         lane: Lane::Raw,
@@ -8082,6 +8213,8 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     rule: index,
                     strict_auth: false,
                     auth_companion: false,
+                    api_key_owner: false,
+                    api_key_query_fallback: false,
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
@@ -8115,6 +8248,8 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     rule: index,
                     strict_auth: false,
                     auth_companion: false,
+                    api_key_owner: false,
+                    api_key_query_fallback: false,
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
@@ -8185,6 +8320,8 @@ fn literal_candidates_with_pending_hook<F: FnMut(&Candidate) -> Verdict>(
                 rule: index,
                 strict_auth: false,
                 auth_companion: false,
+                api_key_owner: false,
+                api_key_query_fallback: false,
                 anchor_aware: false,
                 quoted_container: false,
                 lane: Lane::Raw,
@@ -8243,6 +8380,8 @@ fn drain_literal_start<F: FnMut(&Candidate) -> Verdict>(
             rule: index,
             strict_auth: false,
             auth_companion: false,
+            api_key_owner: false,
+            api_key_query_fallback: false,
             anchor_aware: false,
             quoted_container: false,
             lane: Lane::Raw,
@@ -8403,6 +8542,8 @@ fn kv_candidates(
             rule: index,
             strict_auth: false,
             auth_companion: false,
+            api_key_owner: false,
+            api_key_query_fallback: false,
             anchor_aware: false,
             quoted_container: false,
             lane: Lane::Raw,
@@ -10590,6 +10731,8 @@ mod tests {
                 rule: 0,
                 strict_auth: false,
                 auth_companion: false,
+                api_key_owner: false,
+                api_key_query_fallback: false,
                 anchor_aware: false,
                 quoted_container: false,
                 lane: Lane::Raw,
@@ -19900,6 +20043,8 @@ mod tests {
                     rule: 0,
                     strict_auth: false,
                     auth_companion: false,
+                    api_key_owner: false,
+                    api_key_query_fallback: false,
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
@@ -19917,6 +20062,8 @@ mod tests {
                     rule: 1,
                     strict_auth: false,
                     auth_companion: false,
+                    api_key_owner: false,
+                    api_key_query_fallback: false,
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
@@ -19946,6 +20093,8 @@ mod tests {
                     rule: 0,
                     strict_auth: false,
                     auth_companion: false,
+                    api_key_owner: false,
+                    api_key_query_fallback: false,
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
@@ -19963,6 +20112,8 @@ mod tests {
                     rule: 0,
                     strict_auth: false,
                     auth_companion: false,
+                    api_key_owner: false,
+                    api_key_query_fallback: false,
                     anchor_aware: false,
                     quoted_container: false,
                     lane: Lane::Raw,
@@ -20203,6 +20354,8 @@ mod tests {
             rule,
             strict_auth: false,
             auth_companion: false,
+            api_key_owner: false,
+            api_key_query_fallback: false,
             anchor_aware,
             quoted_container: false,
             lane,

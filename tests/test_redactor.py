@@ -11822,10 +11822,6 @@ def test_strict_subsumption_covers_bare_credentials_on_both_sides_of_frames(
     side of every frame shape, including companions extending past a frame."""
     first = "sk-live-ABCDEF123456"
     second = "SECRETMARK99-ABCDEF12"
-    # An `=`-delimited header behind `&` is a URI-query parameter, whose value
-    # ends at whitespace, so trailing text is diagnostic prose rather than a
-    # credential this composition promises to mask.
-    assume(not (before == "&" and "=" in header))
     text = f"{scheme} {first}{before}{header}{after}{scheme} {second}"
     legacy = tors.CompiledRedactor([tors.Rule.builtin("legacy", "log:auth_headers")])
     baseline = legacy.scrub(text)
@@ -11872,6 +11868,81 @@ def test_strict_subsumption_covers_bare_credentials_on_both_sides_of_frames(
             assert any(
                 s["start"] <= start and s["end"] >= end for s in folded_spans
             ), (folded_text, secret, folded_spans)
+
+
+def test_uri_query_frame_does_not_leak_following_bare_credential() -> None:
+    first = "sk-live-ABCDEF123456"
+    second = "sk-live-ZZZZZZZZZZZZZ9"
+    for scheme in ("Token", "Basic"):
+        for after in (",", " "):
+            text = (
+                f"{scheme} {first}&Proxy-Authorization=opaque_tok"
+                f"{after}{scheme} {second}"
+            )
+            for redactor in (
+                tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")]),
+                tors.CompiledRedactor(
+                    [
+                        tors.Rule.builtin("strict", "log:auth_headers_strict"),
+                        tors.Rule.builtin("legacy", "log:auth_headers"),
+                    ]
+                ),
+            ):
+                out = redactor.scrub(text)
+                assert first not in out, (scheme, after, out)
+                assert second not in out, (scheme, after, out)
+                assert redactor.scrub(out) == out, (scheme, after, out)
+
+
+def test_companion_coverage_crosses_multiple_uri_query_frames() -> None:
+    secrets = ("SECRETFIRST-ABCDEF12", "SECRETSECOND-ABCDEF12", "SECRETTHIRD-ABCDEF12")
+    for separator in (",", " ", "&"):
+        text = (
+            f"Token {secrets[0]}&Proxy-Authorization=opaque_tok"
+            f"{separator}Token {secrets[1]}&Authorization=other_opaque_tok"
+            f"{separator}Basic {secrets[2]}"
+        )
+        for redactor in (
+            tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")]),
+            tors.CompiledRedactor(
+                [
+                    tors.Rule.builtin("strict", "log:auth_headers_strict"),
+                    tors.Rule.builtin("legacy", "log:auth_headers"),
+                ]
+            ),
+        ):
+            out = redactor.scrub(text)
+
+            for secret in secrets:
+                assert secret not in out, (separator, out)
+                start = text.index(secret)
+                assert any(
+                    span["start"] <= start and span["end"] >= start + len(secret)
+                    for span in redactor.find_spans(text)
+                ), (separator, secret, out)
+            assert redactor.scrub(out) == out, (separator, out)
+
+
+def test_companion_coverage_after_inline_frame_capacity() -> None:
+    secrets = [f"SECRET{i}-ABCDEF12" for i in range(10)]
+    text = f"Token {secrets[0]}" + "".join(
+        f"&Proxy-Authorization=opaque_tok{i},Token {secret}"
+        for i, secret in enumerate(secrets[1:], start=1)
+    )
+    for redactor in (
+        tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")]),
+        tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("strict", "log:auth_headers_strict"),
+                tors.Rule.builtin("legacy", "log:auth_headers"),
+            ]
+        ),
+    ):
+        out = redactor.scrub(text)
+
+        for secret in secrets:
+            assert secret not in out, out
+        assert redactor.scrub(out) == out
 
 
 def test_escaped_oauth_query_sibling_survives_api_key_composition() -> None:
@@ -12306,6 +12377,286 @@ def test_api_key_query_conninfo_ownership_holds_across_stage_orders(
         else:
             assert "tok_secret" not in out
             assert "secret" not in out
+
+
+def test_allowlisted_api_key_owner_does_not_hide_extended_query_match() -> None:
+    allowlisted = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("query", "log:uri_query_creds_extended"),
+            tors.Rule.builtin(
+                "keys", "log:api_key_headers", allow_prefixes=["sk-"]
+            ),
+        ]
+    )
+    text = "GET https://x?api_key=sk-REALSECRET"
+    out = allowlisted.scrub(text)
+    assert out == "GET https://x?api_key=***"
+    assert "sk-REALSECRET" not in out
+    assert allowlisted.scrub(out) == out
+    secret_start = text.index("sk-REALSECRET")
+    expected_spans = [
+        {
+            "start": secret_start,
+            "end": secret_start + len("sk-REALSECRET"),
+            "rule": "query",
+            "label": "query",
+        }
+    ]
+    assert allowlisted.find_spans(text) == expected_spans
+    assert allowlisted.find_spans(text, resolve_overlaps=False) == expected_spans
+    assert allowlisted.scrub_report(text) == {
+        "text": out,
+        "counts": {"query": 1},
+        "spans": expected_spans,
+    }
+    assert allowlisted.contains(text) is True
+    assert allowlisted.matched_labels(text) == ["query"]
+
+    # Non-allowlisted control: api_key_headers still owns and masks the value
+    # while keeping JSON framing intact.
+    non_allowlisted_in = '{"url":"https://x?api_key=other_secret", "status": 401}'
+    non_allowlisted_out = allowlisted.scrub(non_allowlisted_in)
+    assert non_allowlisted_out == '{"url":"https://x?api_key=***", "status": 401}'
+    assert json.loads(non_allowlisted_out) == {
+        "url": "https://x?api_key=***",
+        "status": 401,
+    }
+    assert allowlisted.scrub(non_allowlisted_out) == non_allowlisted_out
+    owner_start = non_allowlisted_in.index("other_secret")
+    owner_spans = [
+        {
+            "start": owner_start,
+            "end": owner_start + len("other_secret"),
+            "rule": "keys",
+            "label": "keys",
+        }
+    ]
+    assert allowlisted.find_spans(non_allowlisted_in) == owner_spans
+    assert allowlisted.find_spans(non_allowlisted_in, resolve_overlaps=False) == owner_spans
+    assert allowlisted.matched_labels(non_allowlisted_in) == ["keys"]
+
+    # Canonical fixed-point control: active api_key_headers preserves borrowed
+    # zero-span behavior on already-masked ?api_key=***.
+    canonical = "GET https://x?api_key=***"
+    for redactor in (
+        tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")]),
+        tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("query", "log:uri_query_creds_extended"),
+                tors.Rule.builtin("keys", "log:api_key_headers"),
+            ]
+        ),
+        allowlisted,
+    ):
+        assert redactor.scrub(canonical) is canonical
+        assert redactor.find_spans(canonical) == []
+
+    # Both stage orders preserve the owner-shaped quoted value and diagnostics.
+    for allow_kwargs in (
+        {"allow_prefixes": ["sk-"]},
+        {"allow_exact": ["sk-REALSECRET"]},
+    ):
+        for query_stage, keys_stage in ((0, 1), (1, 0)):
+            redactor = tors.CompiledRedactor(
+                [
+                    tors.Rule.builtin(
+                        "query", "log:uri_query_creds_extended", stage=query_stage
+                    ),
+                    tors.Rule.builtin(
+                        "keys",
+                        "log:api_key_headers",
+                        stage=keys_stage,
+                        **allow_kwargs,
+                    ),
+                ]
+            )
+            for text, expected in (
+                (
+                    'GET https://x?api_key="tok", retrying',
+                    'GET https://x?api_key="***", retrying',
+                ),
+                (
+                    'GET https://x?api_key="tok" rejected',
+                    'GET https://x?api_key="***" rejected',
+                ),
+                (
+                    "GET https://x?api_key=***",
+                    "GET https://x?api_key=***",
+                ),
+            ):
+                out = redactor.scrub(text)
+                assert out == expected, (allow_kwargs, query_stage, text, out)
+                assert redactor.scrub(out) == out
+            folded_in = "GET https://x?api_key=sk-REALSECRET"
+            folded_out = redactor.scrub_folded(folded_in)
+            assert "sk-REALSECRET" not in folded_out
+            assert redactor.scrub_folded(folded_out) == folded_out
+
+    for rule_name in ("log:uri_query_creds_extended", "log:uri_query_creds_bare"):
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("query", rule_name),
+                tors.Rule.builtin(
+                    "keys", "log:api_key_headers", allow_prefixes=["sk-"]
+                ),
+            ]
+        )
+        out = redactor.scrub("GET https://x?api_key=sk-REALSECRET")
+        assert out == "GET https://x?api_key=***", (rule_name, out)
+        assert redactor.scrub(out) == out
+
+
+def test_filtered_api_key_owner_does_not_hide_nested_libpq_credential() -> None:
+    text = '{"url":"https://x?api_key=sk-abc;password=secret", "status": 401}'
+    expected = '{"url":"https://x?api_key=sk-abc;password=***", "status": 401}'
+    secret_start = text.index("secret")
+    expected_spans = [
+        {
+            "start": secret_start,
+            "end": secret_start + len("secret"),
+            "rule": "conninfo",
+            "label": "conninfo",
+        }
+    ]
+    for filter_kwargs in (
+        {"allow_prefixes": ["sk-"]},
+        {"allow_exact": ["sk-abc;password=secret"]},
+    ):
+        # An exact exemption judges the current stage's candidate text, so a
+        # preceding nested redaction intentionally changes that text. Exercise
+        # its original-candidate contract in one stage; a prefix exemption is
+        # stable across both stage orders.
+        stage_orders = ((0, 0),) if "allow_exact" in filter_kwargs else ((0, 1), (1, 0))
+        for conninfo_stage, keys_stage in stage_orders:
+            redactor = tors.CompiledRedactor(
+                [
+                    tors.Rule.builtin("conninfo", "log:libpq_conninfo_creds", stage=conninfo_stage),
+                    tors.Rule.builtin(
+                        "keys",
+                        "log:api_key_headers",
+                        stage=keys_stage,
+                        **filter_kwargs,
+                    ),
+                ]
+            )
+
+            out = redactor.scrub(text)
+
+            assert out == expected, (filter_kwargs, conninfo_stage, out)
+            assert json.loads(out) == json.loads(expected)
+            if "allow_exact" not in filter_kwargs:
+                assert redactor.scrub(out) == out
+            assert redactor.find_spans(text) == expected_spans
+            assert redactor.find_spans(text, resolve_overlaps=False) == expected_spans
+            assert redactor.scrub_report(text) == {
+                "text": expected,
+                "counts": {"conninfo": 1},
+                "spans": expected_spans,
+            }
+            assert redactor.contains(text) is True
+            assert redactor.matched_labels(text) == ["conninfo"]
+            assert redactor.scrub_folded(text) == expected
+            assert redactor.find_spans_folded(text) == expected_spans
+            assert redactor.find_spans_folded(text, resolve_overlaps=False) == expected_spans
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('?password=secret,"next":"secret2"', "?password=***"),
+        ('?password=secret,"next":"secret2"}', "?password=***"),
+        ('?password=secret,"next":"secret2"]', "?password=***"),
+        ('?pwd=***,"next":"secret2"', "?pwd=***"),
+        (r'?password=secret\"', "?password=***"),
+        (r'?password=secret\"}', "?password=***"),
+        ('Error(\'password=secret\',"next":"secret2"', "Error('password=***"),
+        (
+            '{"url":"https://x?password=secret","next":"secret2"',
+            '{"url":"https://x?password=***',
+        ),
+        (
+            'curl -H \'GET https://x?password=secret\',"next":"secret2"',
+            "curl -H 'GET https://x?password=***",
+        ),
+        (
+            r'{"msg":"{\"url\":\"https://x?password=secret\",\"next\":\"secret2\""',
+            r'{"msg":"{\"url\":\"https://x?password=***',
+        ),
+        (
+            '{"url":"https://x?password=secret","token":"secret2"}',
+            '{"url":"https://x?password=***"}',
+        ),
+        (
+            r'{"url":"https://x?password=secret\","token":"secret2"}',
+            '{"url":"https://x?password=***',
+        ),
+        (
+            '{"url":"https://x?password=secret"","next":"https://y?token=secret2"}',
+            '{"url":"https://x?password=***',
+        ),
+    ],
+    ids=[
+        "unclosed-sibling",
+        "object-close",
+        "array-close",
+        "masked-prefix",
+        "escaped-close",
+        "escaped-object-close",
+        "unclosed-repr",
+        "unclosed-json",
+        "unclosed-shell",
+        "unclosed-serialized",
+        "credential-sibling",
+        "escaped-credential-sibling",
+        "doubled-close",
+    ],
+)
+def test_json_shaped_conninfo_tails_are_single_pass_fixed_points(
+    text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+
+    out = redactor.scrub(text)
+
+    assert out == expected
+    assert "secret2" not in out
+    assert redactor.scrub(out) == out
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            '{"url":"https://x?api_key=tok","next":"https://y?password=secret"}',
+            '{"url":"https://x?api_key=***","next":"https://y?password=***"}',
+        ),
+        (
+            '{"url":"https://x?api_key=tok","next":"https://y?token=secret"}',
+            '{"url":"https://x?api_key=***","next":"https://y?token=***"}',
+        ),
+        (
+            '{"url":"https://x?password=\'secret\'","next":"https://y?token=secret2"}',
+            '{"url":"https://x?password=***","next":"https://y?token=***"}',
+        ),
+    ],
+    ids=["password-sibling", "token-sibling", "quoted-leg-json-sibling"],
+)
+def test_compact_json_conninfo_siblings_preserve_valid_json_in_compiled_redactor(
+    text: str, expected: str
+) -> None:
+    for redactor in (
+        tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")]),
+        tors.CompiledRedactor(
+            [tors.Rule.builtin(name, f"log:{name}") for name in tors.LOG_RULES_ALL]
+        ),
+    ):
+        out = redactor.scrub(text)
+        assert json.loads(out) == json.loads(expected)
+        assert 'api_key=tok"' not in out
+        assert '=secret"' not in out
+        assert '=secret2"' not in out
+        assert out == expected
+        assert redactor.scrub(out) == out
 
 
 @pytest.mark.parametrize(

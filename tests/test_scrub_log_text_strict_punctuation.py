@@ -2740,3 +2740,89 @@ class TestPunctuationLedStrictValues:
             _assert_anchor_fixed_point(
                 text, rules, expected, secrets=("SECRETMARK42",)
             )
+
+    def test_nested_object_array_element_with_sibling_survives_depth_two_serialization(
+        self,
+    ) -> None:
+        inner = json.dumps(
+            [{"hdr": "Authorization: Bearer tokSecretMarker", "x": 1}],
+            separators=(",", ":"),
+        )
+        depth1 = json.dumps({"p": inner}, separators=(",", ":"))
+        depth2 = json.dumps({"outer": depth1}, separators=(",", ":"))
+        expected_inner = json.dumps(
+            [{"hdr": "Authorization: Bearer ***", "x": 1}],
+            separators=(",", ":"),
+        )
+        expected = json.dumps(
+            {"outer": json.dumps({"p": expected_inner}, separators=(",", ":"))},
+            separators=(",", ":"),
+        )
+
+        out = scrub_log_text(depth2, AUTH_STRICT)
+
+        assert out == expected
+        assert "tokSecretMarker" not in out
+        assert json.loads(json.loads(json.loads(out)["outer"])["p"]) == [
+            {"hdr": "Authorization: Bearer ***", "x": 1}
+        ]
+        assert reference_scrub_log_text(depth2, AUTH_STRICT) == expected
+        assert scrub_log_text(out, AUTH_STRICT) == out
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            r'{"hdr":["curl -H \"Authorization: \"Bearer tokSecretMarker1\"\""],"next":"safe"}',
+            r'{"hdr":["x Authorization: Bearer \"tokSecretMarker1\"\""],"next":"safe"}',
+            r'{"hdr":["x Authorization: Bearer \"tokSecretMarker1\""],"next":"safe"}',
+        ],
+        ids=[
+            "shell-wrapper-reclassified-escaped-quotes",
+            "bare-header-escaped-double-close",
+            "bare-header-escaped-single-close",
+        ],
+    )
+    def test_single_element_array_escaped_shell_wrapper_preserves_json_sibling(
+        self, text: str
+    ) -> None:
+        out = scrub_log_text(text, AUTH_STRICT)
+
+        parsed = json.loads(out)
+        assert parsed["next"] == "safe"
+        assert "tokSecretMarker1" not in out
+        assert reference_scrub_log_text(text, AUTH_STRICT) == out
+        assert scrub_log_text(out, AUTH_STRICT) == out
+
+    def test_escaped_shell_wrapper_preserves_trailing_wrapper_content(self) -> None:
+        text = (
+            r'{"hdr":["curl -H \"Authorization: \"Bearer tokSecretMarker1\"\" '
+            r'https://x"],"next":"safe"}'
+        )
+        expected = (
+            r'{"hdr":["curl -H \"Authorization: \"Bearer ***\" '
+            r'https://x"],"next":"safe"}'
+        )
+
+        out = scrub_log_text(text, AUTH_STRICT)
+
+        assert out == expected
+        assert "tokSecretMarker1" not in out
+        assert json.loads(out)["next"] == "safe"
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+        assert scrub_log_text(out, AUTH_STRICT) == out
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            r'{"hdr":["x Authorization: Bearer \"tokSecretMarker1\"\""],"next":"safe" SECRETMARK}',
+            r'{"hdr":["x Authorization: Bearer \"tokSecretMarker1\"\""]SECRETMARK}',
+        ],
+        ids=["malformed-record-tail", "glued-container-tail"],
+    )
+    def test_escaped_shell_wrapper_rejects_credential_after_close(self, text: str) -> None:
+        out = scrub_log_text(text, AUTH_STRICT)
+
+        assert "tokSecretMarker1" not in out
+        assert "SECRETMARK" not in out
+        assert reference_scrub_log_text(text, AUTH_STRICT) == out
+        assert scrub_log_text(out, AUTH_STRICT) == out

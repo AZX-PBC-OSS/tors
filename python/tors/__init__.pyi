@@ -506,9 +506,9 @@ def scrub_secrets_report(
 # existing clean boundary (Authorization: Bearer super_secret_token_987654321
 # :: 401 -> Authorization: Bearer *** :: 401). auth_headers,
 # auth_headers_strict, and LOG_RULES_ALL fail closed on every other colon form
-# with all colon and container-bracket protections intact, while
-# auth_headers_extended keeps its existing single-token trailing-prose behavior
-# for those other forms.
+# each lane recognizes, with all colon and container-bracket protections
+# intact, while auth_headers_extended keeps its existing single-token
+# trailing-prose behavior for those other forms.
 # Frame punctuation is read syntactically: an initial colon-glued or repeated
 # `&` run masks (`Authorization: &mac=TOPSECRET123` -> `Authorization: ***`),
 # while `=`-delimited query fields and spaced `& <field>` stay unchanged

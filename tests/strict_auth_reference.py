@@ -795,9 +795,18 @@ def _wrapper_json_outer_closer_at(
                         )
                         if end is not None:
                             member_end = (member_arity, end)
+            if (
+                member_end is not None
+                and member_end[1] > 0
+                and text[member_end[1] - 1] in "])"
+            ):
+                member_end = None
             if member_end is not None:
                 arity, end = member_end
+                if end > 0 and text[end - 1] == "}":
+                    crossed_closers = True
                 after = _skip_hspace(text, end)
+                continue
             else:
                 end = _wrapper_json_array_tail_end_with_stride(
                     text,
