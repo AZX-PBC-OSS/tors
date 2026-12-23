@@ -323,7 +323,7 @@ wasm:
 
 # The ci.yml `wasm-node` job, verbatim: the host cargo test over the
 # pure-Rust cores (no WASM runtime needed), the release build, then the npm
-# package's own check/build/test — the order matters, because the packaging
+# package's own check/build/test; the order matters, because the packaging
 # tests load dist/, which `npm run build` bundles from pkg/. `npm ci` enforces the
 # dependency/lock agreement; the lockfile's two release-version fields are
 # check-version's gate (and CI reaches this lane only after lint passes).

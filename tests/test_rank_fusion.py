@@ -1390,7 +1390,7 @@ class TestAioTwins:
         # Attack the 0.80 GIL-ratio cell through its aio twin while the
         # loop heartbeats: the worst blocked share of the wall must stay
         # inside the pinned 0.80 band's own margin (pass-on-first-clean
-        # over 4 samples, the harness's own retry discipline). The 800k
+        # over 4 samples, the measurement loop's own retry discipline). The 800k
         # workload keeps the call's wall well above the 10ms ping floor on
         # fast machines: at 200k its wall is close enough to the ping
         # cadence that a detached window can miss the heartbeat phase and
