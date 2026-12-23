@@ -573,23 +573,29 @@ quotes), JSON-in-JSON depth 1, `repr(json.dumps(...))`, mixed
 `json.dumps(repr(json.dumps(...)))`, and depth-2
 `repr({"payload": json.dumps(..., indent=2)})` all round-trip. Non-string
 scalars (`null`, `true`, `false`, `None`, `True`, `False`, numbers) stay
-verbatim, strings inside nested objects/arrays mask per string, and malformed
-recovery keeps the record shape. Empty strings, whitespace-only strings, exact
-`"***"`, correlation tokens, valid PEM private-key headers, and JSON/Python
-scalars stay unchanged; other bare unquoted tokens fail closed to `***`.
+verbatim, and malformed recovery keeps the record shape. Strings inside nested
+objects/arrays mask per string in `api_key_headers`, `auth_headers`,
+`auth_headers_extended`, and `auth_headers_strict`; `cookie_headers` treats a
+non-cookie nested string as prose and re-scans it for embedded headers, so
+`{"cookie": [{"a": "SECRET"}]}` stays unchanged. Empty strings, whitespace-only
+strings, exact `"***"`, correlation tokens, valid PEM private-key headers, and
+JSON/Python scalars stay unchanged; other bare unquoted tokens fail closed to
+`***`.
 
-On `CompiledRedactor`, each string element is a separate candidate:
-`allowExact` and `allowPrefixes` judge each element, and every emitted mask
-span is a separate edit. A known-scheme element in `auth_headers`,
-`auth_headers_extended`, or `auth_headers_strict` keeps its scheme prefix and
-spans only the credential; the whole-element lanes span the element content. A
-custom literal, template, or `token` replacement applies per emitted span, so
-a `token` replacement digests each matched credential independently, and
-`maxSpans` charges one edit per emitted span (so `maxSpans: 1` throws
-`span_limit_exceeded` on a two-element array such as
+On `CompiledRedactor`, `allowExact` and `allowPrefixes` judge each emitted
+candidate span rather than each array element, and every emitted mask span is a
+separate edit. A known-scheme auth lane's span covers only the credential after
+its scheme prefix (so `allowExact: ["TRUSTED"]` preserves `"Bearer TRUSTED"`
+while `allowExact: ["Bearer TRUSTED"]` does not), while a whole-element lane's
+span covers the element content. A prose element or bare-led comma list can
+emit more than one span. A custom literal, template, or `token` replacement
+applies per emitted span, so a `token` replacement digests each matched
+credential independently, and `maxSpans` charges one edit per emitted span (so
+`maxSpans: 1` throws `span_limit_exceeded` on a two-element array such as
 `{"x-api-key": ["a", "b"]}`). Every offset is a UTF-16 code unit, so
 `text.slice(span.start, span.end)` recovers the exact masked span (the whole
-element content for whole-element lanes) even after an astral prefix.
+element content for whole-element lanes, the credential for known-scheme auth
+lanes) even after an astral prefix.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";
@@ -1059,8 +1065,9 @@ builders (`allow_prefixes`, `allow_exact`, `allow_case_insensitive` in the
 portable document). A match on that list is not redacted; for a `kv` rule the
 list reads the unquoted value, and for every other kind it reads the whole
 match (with per-element splitting for `allowPrefixes` on bare comma-OWS lists
-in `log:api_key_headers` and `log:auth_headers_strict`, and per-element
-judging of every string element in a serialized multi-value header array). On
+in `log:api_key_headers` and `log:auth_headers_strict`, and per-candidate-span
+judging in a serialized multi-value header array, credential-only for
+known-scheme auth lanes and element content for whole-element lanes). On
 those two built-ins, `allowExact` matches the whole candidate atomically, while
 `allowPrefixes` splits bare comma-OWS list elements only when a prefix matches
 the whole candidate from its start (a prefix that matches only a later element

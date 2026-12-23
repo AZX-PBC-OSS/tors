@@ -940,6 +940,13 @@ fn resolve_array_string_element(
             else {
                 return ElementResolution::Preserved;
             };
+            if end < content_end {
+                // A partial credential ends before the element ends (for
+                // example a second header record follows): fail closed over
+                // the whole remainder instead of leaving it for a prose
+                // reentry the legacy array lane never schedules.
+                return ElementResolution::Masked((cred_start, content_end));
+            }
             match checked_array_auth_span(text, (cred_start, end)) {
                 Some(span) => ElementResolution::Masked(span),
                 None => ElementResolution::Preserved,
@@ -1659,38 +1666,6 @@ impl ArrayWalk {
     }
 }
 
-/// Scan one serialized header array starting at the `[` at `bracket_pos`,
-/// resolving per-lane string elements and streaming mask spans directly into
-/// `edits` (quoted string spans into `containers`, when supplied). Returns the
-/// outcome plus whether the walk visited a nested container and closed the
-/// root array cleanly, for the caller's watermark slot.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single concrete tokenizer keeps array state stack-local without a per-array parameter allocation"
-)]
-pub(super) fn scan_serialized_array_elements(
-    text: &str,
-    bracket_pos: usize,
-    key_frame: AuthValueFrame,
-    lane: ArrayLane,
-    anchors: PreservedAnchors,
-    memo: &mut AnchorScanMemo,
-    edits: &mut Vec<(usize, usize)>,
-    containers: Option<&mut Vec<(usize, usize)>>,
-) -> (ArrayScanOutcome, bool) {
-    let encoding = ArrayEncoding::from_legacy(text, bracket_pos, key_frame, memo);
-    scan_serialized_array_elements_encoded(
-        text,
-        bracket_pos,
-        encoding,
-        lane,
-        anchors,
-        memo,
-        edits,
-        containers,
-    )
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "single concrete tokenizer keeps array state stack-local without a per-array parameter allocation"
@@ -1739,20 +1714,6 @@ impl ArrayProseCursor {
             anchors,
             memo: AnchorScanMemo::default(),
         }
-    }
-
-    pub(super) fn from_legacy(
-        text: &str,
-        bracket_pos: usize,
-        key_frame: AuthValueFrame,
-        lane: ArrayLane,
-        anchors: PreservedAnchors,
-    ) -> Self {
-        let mut memo = AnchorScanMemo::default();
-        let encoding = ArrayEncoding::from_legacy(text, bracket_pos, key_frame, &mut memo);
-        let mut cursor = Self::new(text, bracket_pos, encoding, lane, anchors);
-        cursor.memo = memo;
-        cursor
     }
 
     pub(super) fn next(&mut self, text: &str) -> Option<ProseSpan> {
@@ -1898,6 +1859,7 @@ pub(super) struct SerializedArrayDriver {
     prose_memo: AnchorScanMemo,
     prose_bound_end: Option<usize>,
     clamp_memo: AnchorScanMemo,
+    clamp_prose: Option<(usize, usize)>,
 }
 
 impl SerializedArrayDriver {
@@ -1924,6 +1886,7 @@ impl SerializedArrayDriver {
             prose_memo: AnchorScanMemo::default(),
             prose_bound_end: None,
             clamp_memo: AnchorScanMemo::default(),
+            clamp_prose: None,
         }
     }
 
@@ -1988,12 +1951,24 @@ impl SerializedArrayDriver {
             // Earlier siblings cannot tighten this prose element's own content
             // bound. Keep full-text forward validation, but look for enclosing
             // frames only inside the active element so sibling scans stay linear.
-            let line_start = cookie_line_start(
-                text.as_bytes(),
-                span.content_start,
-                self.clamp_memo.cookie_frame_floor,
-            );
-            self.clamp_memo.cookie_frame_floor = Some((line_start, span.content_start));
+            // The floor stays monotonic within one prose element so many header
+            // records in a single serialized element do not rescan its prefix.
+            let bounds = (span.content_start, span.content_end);
+            if self.clamp_prose != Some(bounds) {
+                let line_start = cookie_line_start(
+                    text.as_bytes(),
+                    span.content_start,
+                    self.clamp_memo.cookie_frame_floor,
+                );
+                let offset = match self.clamp_memo.cookie_frame_floor {
+                    Some((cached_line, floor)) if cached_line == line_start => {
+                        floor.max(span.content_start)
+                    }
+                    _ => span.content_start,
+                };
+                self.clamp_memo.cookie_frame_floor = Some((line_start, offset));
+                self.clamp_prose = Some(bounds);
+            }
         }
         cookie_encoded_frame_content_end(text, start, field_start, &mut self.clamp_memo)
     }
@@ -2052,16 +2027,17 @@ impl SerializedArrayDriver {
             let anchors = self.anchors;
             let reentry = lane.is_reentry();
             let collect = self.collect_containers;
+            let encoding = ArrayEncoding::from_legacy(text, bracket_pos, key_frame, &mut self.memo);
             let (outcome, closed_nested_walk) = if reentry {
                 let containers = if collect {
                     Some(&mut self.slot_containers[slot])
                 } else {
                     None
                 };
-                scan_serialized_array_elements(
+                scan_serialized_array_elements_encoded(
                     text,
                     bracket_pos,
-                    key_frame,
+                    encoding,
                     lane,
                     anchors,
                     &mut self.memo,
@@ -2069,10 +2045,10 @@ impl SerializedArrayDriver {
                     containers,
                 )
             } else {
-                scan_serialized_array_elements(
+                scan_serialized_array_elements_encoded(
                     text,
                     bracket_pos,
-                    key_frame,
+                    encoding,
                     lane,
                     anchors,
                     &mut self.memo,
@@ -2081,8 +2057,7 @@ impl SerializedArrayDriver {
                 )
             };
             if reentry && outcome.has_prose_element {
-                let cursor =
-                    ArrayProseCursor::from_legacy(text, bracket_pos, key_frame, lane, anchors);
+                let cursor = ArrayProseCursor::new(text, bracket_pos, encoding, lane, anchors);
                 push_prose_context(
                     &mut self.root_prose,
                     &mut self.nested_prose,

@@ -3186,14 +3186,20 @@ impl<'a> FoldedSpanProjector<'a> {
         (orig_start, orig_end)
     }
 
-    /// Project a folded anchor frame used as a value-boundary marker: both
-    /// endpoints follow the start-boundary convention of [`FoldedMapper::map`],
-    /// so `end` lands exactly where the folded candidate's start does.
+    /// Project a folded anchor frame used as a value-boundary marker. `end`
+    /// follows the start-boundary convention of [`FoldedMapper::map`], so it
+    /// lands exactly where the folded candidate's start does. `start` names the
+    /// kept scalar that opens the frame or its preceding delimiter; pulling it
+    /// back over a fold-deleted scalar would make anchor-name recovery skip
+    /// onto the delimiter instead of the name.
     fn map_value_boundary_span(&mut self, start: usize, end: usize) -> (usize, usize) {
         debug_assert!(start <= end && end <= self.folded_len);
         let start_idx = self.folded_start.char_at(start);
         let end_idx = self.folded_end.char_at(end);
-        let orig_start = folded_start_origin(self.origins, start_idx)
+        let orig_start = self
+            .origins
+            .get(start_idx)
+            .copied()
             .map_or(self.original_len, |origin| {
                 self.original_start.byte_at(origin)
             });

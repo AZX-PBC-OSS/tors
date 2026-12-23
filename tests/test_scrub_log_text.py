@@ -9580,6 +9580,31 @@ def test_serialized_header_arrays_mask_every_header_lane_and_serializer() -> Non
                 assert redactor.find_spans(out) == []
 
 
+def test_serialized_auth_array_partial_credential_fails_closed_over_remainder() -> None:
+    text = (
+        '{"authorization": ["Bearer SECRETONE, '
+        'Authorization: Bearer SECRETTWO"], "user": "ada"}'
+    )
+    expected = '{"authorization": ["Bearer ***"], "user": "ada"}'
+    expected_obj = {"authorization": ["Bearer ***"], "user": "ada"}
+    cases = (
+        (AUTH, CompiledRedactor([Rule.builtin("auth", "log:auth_headers")])),
+        (None, CompiledRedactor([Rule.builtin("default", "log:default")])),
+    )
+    for rules, redactor in cases:
+        out = scrub_log_text(text, rules)
+        assert out == expected
+        assert "SECRETONE" not in out
+        assert "SECRETTWO" not in out
+        assert json.loads(out) == expected_obj
+        assert reference_scrub_log_text(text, rules) == out
+        assert reference.reference_scrub_log_text_once(out, rules) == out
+        assert scrub_log_text(out, rules) == out
+        assert redactor.scrub(text) == out
+        assert redactor.scrub(out) == out
+        assert redactor.find_spans(out) == []
+
+
 @pytest.mark.parametrize(
     "lane",
     ["auth_headers", "auth_headers_extended", "auth_headers_strict"],
@@ -10671,93 +10696,95 @@ def test_serialized_array_prose_reentry_bounds_cookie_siblings() -> None:
 
 def test_auth_headers_extended_masks_escaped_quote_credentials_across_depths() -> None:
     redactor = CompiledRedactor([Rule.builtin("ext", "log:auth_headers_extended")])
-    obj = {
-        "authorization": [
-            'msg: Authorization: Bearer "unclosed SECRETMARK42',
-            "safe",
-        ]
-    }
-    expected_obj = {
-        "authorization": [
-            "msg: Authorization: Bearer ***",
-            "safe",
-        ]
-    }
+    for quote in ('"', "'"):
+        obj = {
+            "authorization": [
+                f"msg: Authorization: Bearer {quote}unclosed SECRETMARK42",
+                "safe",
+            ]
+        }
+        expected_obj = {
+            "authorization": [
+                "msg: Authorization: Bearer ***",
+                "safe",
+            ]
+        }
 
-    depth1_text = json.dumps(json.dumps(obj))
-    depth1_expected = json.dumps(json.dumps(expected_obj))
-    depth1_out = scrub_log_text(depth1_text, AUTH_EXTENDED)
-    assert depth1_out == depth1_expected
-    assert "SECRETMARK42" not in depth1_out
-    assert json.loads(json.loads(depth1_out)) == expected_obj
-    assert reference_scrub_log_text(depth1_text, AUTH_EXTENDED) == depth1_out
-    assert redactor.scrub(depth1_text) == depth1_out
-    assert scrub_log_text(depth1_out, AUTH_EXTENDED) == depth1_out
+        depth1_text = json.dumps(json.dumps(obj))
+        depth1_expected = json.dumps(json.dumps(expected_obj))
+        depth1_out = scrub_log_text(depth1_text, AUTH_EXTENDED)
+        assert depth1_out == depth1_expected
+        assert "SECRETMARK42" not in depth1_out
+        assert json.loads(json.loads(depth1_out)) == expected_obj
+        assert reference_scrub_log_text(depth1_text, AUTH_EXTENDED) == depth1_out
+        assert redactor.scrub(depth1_text) == depth1_out
+        assert scrub_log_text(depth1_out, AUTH_EXTENDED) == depth1_out
 
-    depth2_text = json.dumps(json.dumps(json.dumps(obj)))
-    depth2_expected = json.dumps(json.dumps(json.dumps(expected_obj)))
-    depth2_out = scrub_log_text(depth2_text, AUTH_EXTENDED)
-    assert depth2_out == depth2_expected
-    assert "SECRETMARK42" not in depth2_out
-    assert json.loads(json.loads(json.loads(depth2_out))) == expected_obj
-    assert reference_scrub_log_text(depth2_text, AUTH_EXTENDED) == depth2_out
-    assert redactor.scrub(depth2_text) == depth2_out
-    assert scrub_log_text(depth2_out, AUTH_EXTENDED) == depth2_out
+        depth2_text = json.dumps(json.dumps(json.dumps(obj)))
+        depth2_expected = json.dumps(json.dumps(json.dumps(expected_obj)))
+        depth2_out = scrub_log_text(depth2_text, AUTH_EXTENDED)
+        assert depth2_out == depth2_expected
+        assert "SECRETMARK42" not in depth2_out
+        assert json.loads(json.loads(json.loads(depth2_out))) == expected_obj
+        assert reference_scrub_log_text(depth2_text, AUTH_EXTENDED) == depth2_out
+        assert redactor.scrub(depth2_text) == depth2_out
+        assert scrub_log_text(depth2_out, AUTH_EXTENDED) == depth2_out
 
-    scalar_text = 'Authorization: Bearer \\\\\\"unclosed SECRETMARK42'
-    scalar_expected = "Authorization: Bearer ***"
-    scalar_out = scrub_log_text(scalar_text, AUTH_EXTENDED)
-    assert scalar_out == scalar_expected
-    assert "SECRETMARK42" not in scalar_out
-    assert reference_scrub_log_text(scalar_text, AUTH_EXTENDED) == scalar_out
-    assert redactor.scrub(scalar_text) == scalar_out
-    assert redactor.find_spans(scalar_out) == []
-    assert scrub_log_text(scalar_out, AUTH_EXTENDED) == scalar_out
+        scalar_text = 'Authorization: Bearer \\\\\\"unclosed SECRETMARK42'
+        scalar_expected = "Authorization: Bearer ***"
+        scalar_out = scrub_log_text(scalar_text, AUTH_EXTENDED)
+        assert scalar_out == scalar_expected
+        assert "SECRETMARK42" not in scalar_out
+        assert reference_scrub_log_text(scalar_text, AUTH_EXTENDED) == scalar_out
+        assert redactor.scrub(scalar_text) == scalar_out
+        assert redactor.find_spans(scalar_out) == []
+        assert scrub_log_text(scalar_out, AUTH_EXTENDED) == scalar_out
 
-    prefixed_cases = (
-        'Authorization: Bearer abc\\"SECRETMARK42 tail',
-        'Authorization: Bearer abc\\\\"SECRETMARK42 tail',
-        'Authorization: Bearer abc\\\\\\"SECRETMARK42 tail',
-    )
-    for prefixed_text in prefixed_cases:
-        prefixed_out = scrub_log_text(prefixed_text, AUTH_EXTENDED)
-        assert prefixed_out == "Authorization: Bearer ***"
-        assert "SECRETMARK42" not in prefixed_out
-        assert reference_scrub_log_text(prefixed_text, AUTH_EXTENDED) == prefixed_out
-        assert redactor.scrub(prefixed_text) == prefixed_out
-        assert redactor.find_spans(prefixed_out) == []
-        assert scrub_log_text(prefixed_out, AUTH_EXTENDED) == prefixed_out
+        prefixed_cases = []
+        for slashes in (1, 2, 3):
+            escapes = "\\" * slashes
+            prefixed_cases.append(
+                f"Authorization: Bearer abc{escapes}{quote}SECRETMARK42 tail"
+            )
+        for prefixed_text in prefixed_cases:
+            prefixed_out = scrub_log_text(prefixed_text, AUTH_EXTENDED)
+            assert prefixed_out == "Authorization: Bearer ***"
+            assert "SECRETMARK42" not in prefixed_out
+            assert reference_scrub_log_text(prefixed_text, AUTH_EXTENDED) == prefixed_out
+            assert redactor.scrub(prefixed_text) == prefixed_out
+            assert redactor.find_spans(prefixed_out) == []
+            assert scrub_log_text(prefixed_out, AUTH_EXTENDED) == prefixed_out
 
-    clean_closer_text = 'Authorization: Bearer abc\\" safe'
-    clean_closer_expected = 'Authorization: Bearer ***\\" safe'
-    clean_closer_out = scrub_log_text(clean_closer_text, AUTH_EXTENDED)
-    assert clean_closer_out == clean_closer_expected
-    assert reference_scrub_log_text(clean_closer_text, AUTH_EXTENDED) == clean_closer_out
-    assert redactor.scrub(clean_closer_text) == clean_closer_out
-    assert scrub_log_text(clean_closer_out, AUTH_EXTENDED) == clean_closer_out
+        clean_closer_text = f"Authorization: Bearer abc\\{quote} safe"
+        clean_closer_expected = f"Authorization: Bearer ***\\{quote} safe"
+        clean_closer_out = scrub_log_text(clean_closer_text, AUTH_EXTENDED)
+        assert clean_closer_out == clean_closer_expected
+        assert reference_scrub_log_text(clean_closer_text, AUTH_EXTENDED) == clean_closer_out
+        assert redactor.scrub(clean_closer_text) == clean_closer_out
+        assert scrub_log_text(clean_closer_out, AUTH_EXTENDED) == clean_closer_out
 
-    prefixed_obj = {
-        "authorization": [
-            'msg: Authorization: Bearer abc\\"SECRETMARK42 tail',
-            "safe",
-        ]
-    }
-    prefixed_expected_obj = {
-        "authorization": [
-            "msg: Authorization: Bearer ***",
-            "safe",
-        ]
-    }
-    for depth in (0, 1, 2):
-        prose_text = json.dumps(prefixed_obj)
-        for _ in range(depth):
-            prose_text = json.dumps(prose_text)
-        prose_expected = json.dumps(prefixed_expected_obj)
-        for _ in range(depth):
-            prose_expected = json.dumps(prose_expected)
-        prose_out = scrub_log_text(prose_text, AUTH_EXTENDED)
-        assert prose_out == prose_expected
-        assert "SECRETMARK42" not in prose_out
-        assert reference_scrub_log_text(prose_text, AUTH_EXTENDED) == prose_out
-        assert redactor.scrub(prose_text) == prose_out
-        assert scrub_log_text(prose_out, AUTH_EXTENDED) == prose_out
+        prefixed_obj = {
+            "authorization": [
+                f"msg: Authorization: Bearer abc\\{quote}SECRETMARK42 tail",
+                "safe",
+            ]
+        }
+        prefixed_expected_obj = {
+            "authorization": [
+                "msg: Authorization: Bearer ***",
+                "safe",
+            ]
+        }
+        for depth in (0, 1, 2):
+            prose_text = json.dumps(prefixed_obj)
+            for _ in range(depth):
+                prose_text = json.dumps(prose_text)
+            prose_expected = json.dumps(prefixed_expected_obj)
+            for _ in range(depth):
+                prose_expected = json.dumps(prose_expected)
+            prose_out = scrub_log_text(prose_text, AUTH_EXTENDED)
+            assert prose_out == prose_expected
+            assert "SECRETMARK42" not in prose_out
+            assert reference_scrub_log_text(prose_text, AUTH_EXTENDED) == prose_out
+            assert redactor.scrub(prose_text) == prose_out
+            assert scrub_log_text(prose_out, AUTH_EXTENDED) == prose_out

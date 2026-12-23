@@ -270,11 +270,12 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// forms round-trip with JSON/Python scalars and preserved elements (`"***"`,
 /// empty/whitespace strings, correlation tokens, valid PEM private-key
 /// headers) verbatim and other bare unquoted tokens failing closed to `***`.
-/// Each string element is a separate candidate and every emitted mask span is
-/// its own edit: in a `CompiledRedactor`, `allow_exact`/`allow_prefixes` judge
-/// each element, literal/template/token replacements apply per emitted span
-/// (known-scheme auth lanes keep their scheme prefix and span the credential),
-/// and `max_spans` charges one edit per emitted span. Explicit out-of-scope
+/// Every emitted mask span is its own edit, and a prose element or bare-led
+/// comma list can emit more than one span: in a `CompiledRedactor`,
+/// `allow_exact`/`allow_prefixes` judge each emitted candidate span
+/// (credential-only for known-scheme auth lanes, element content for
+/// whole-element lanes), literal/template/token replacements apply per emitted
+/// span, and `max_spans` charges one edit per emitted span. Explicit out-of-scope
 /// deferrals:
 /// `oauth_tokens` arrays (`{"access_token": ["t1", "t2"]}`), Go
 /// `fmt.Printf` unquoted bracket syntax (`map[Set-Cookie:[...]]`) and bare

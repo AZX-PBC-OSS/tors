@@ -262,12 +262,13 @@ mixed `json.dumps(repr(json.dumps(...)))`, and depth-2 forms, with JSON/Python
 scalars and preserved elements (`"***"`,
 empty/whitespace strings, correlation tokens, valid PEM private-key headers)
 left verbatim and other bare unquoted tokens failing closed to `***`. In
-`CompiledRedactor`, each string element is a separate candidate and every
-emitted mask span is its own edit for `allow_exact`/`allow_prefixes`,
-literal/template/token replacements, and `max_spans` (known-scheme auth lanes
-keep their scheme prefix and span the credential); every reported span is
-UTF-16 on the Node/Bun surface, so `slice(start, end)` recovers the exact
-masked span.
+`CompiledRedactor`, allowlists judge each emitted candidate span
+(credential-only for known-scheme auth lanes, element content for whole-element
+lanes) and every emitted mask span is its own edit for
+`allow_exact`/`allow_prefixes`, literal/template/token replacements, and
+`max_spans`; a prose element or bare-led comma list can emit more than one
+span. Every reported span is UTF-16 on the Node/Bun surface, so
+`slice(start, end)` recovers the exact masked span.
 
 Explicit out-of-scope deferrals under this serialized-array path (not
 supported, and never claimed as fixed):

@@ -11756,6 +11756,23 @@ def test_folded_nested_oauth_suppression_handles_deletion_gap_at_value_boundary(
     assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == out
 
 
+def test_folded_nested_oauth_suppression_keeps_sibling_across_deletion_gaps() -> None:
+    text = 'x-api-key\u200b=access_\u200btoken=\\"SECRETMARK42\\"&secret2'
+    expected = "x-api-key\u200b=***&secret2"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("api", "log:api_key_headers"),
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+        ]
+    )
+
+    out = redactor.scrub_folded(text, mode="nfkc_default_ignorable")
+
+    assert out == expected
+    assert "SECRETMARK42" not in out
+    assert redactor.scrub_folded(out, mode="nfkc_default_ignorable") == out
+
+
 def test_nested_anchor_suppression_is_invariant_to_equal_end_declaration_order() -> None:
     text = 'x-api-key=access_token=\\"SECRETMARK42\\"&safe'
     expected = "x-api-key=***&safe"

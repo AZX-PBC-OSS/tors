@@ -257,9 +257,11 @@ class Rule:
         Leading shape decides atomicity: bare-first comma-OWS lists split so
         each non-exempt element is judged and counted separately, whereas
         quoted values, frame-led bare values, and leading ``#auth-param`` lists
-        stay one atomic candidate. Each string element of a serialized
-        multi-value header array is a separate candidate on every ``log:*``
-        builtin lane.
+        stay one atomic candidate. On every ``log:*`` builtin lane, allowlists
+        judge each emitted candidate span of a serialized multi-value header
+        array (credential-only for known-scheme auth lanes, element content for
+        whole-element lanes; a prose element or bare-led comma list can emit
+        more than one span).
         A built-in rule carries no ``validator``: the engine compiles the
         built-in rule set and refuses a spec that sets one.
         """

@@ -655,12 +655,12 @@ def scrub_secrets_report(
 # forms round-trip with JSON/Python scalars
 # and preserved elements ("***", empty/whitespace strings, correlation tokens,
 # valid PEM private-key headers) verbatim and other bare unquoted tokens
-# failing closed to ***. Each string element is a separate candidate and
-# every emitted mask span is its own edit: in a CompiledRedactor,
-# allow_exact/allow_prefixes judge each element, literal/template/token
-# replacements apply per emitted span (known-scheme auth lanes keep their
-# scheme prefix and span the credential), and max_spans charges one edit per
-# emitted span. Explicit out-of-scope
+# failing closed to ***. Every emitted mask span is its own edit, and a prose
+# element or bare-led comma list can emit more than one span: in a
+# CompiledRedactor, allow_exact/allow_prefixes judge each emitted candidate
+# span (credential-only for known-scheme auth lanes, element content for
+# whole-element lanes), literal/template/token replacements apply per emitted
+# span, and max_spans charges one edit per emitted span. Explicit out-of-scope
 # deferrals: oauth_tokens arrays ({"access_token": ["t1", "t2"]}), Go
 # fmt.Printf unquoted bracket syntax (map[Set-Cookie:[...]]) and bare unquoted
 # `[` values (x-api-key: [k1]), Python tuple serialization
@@ -1422,12 +1422,12 @@ class CompiledRedactor:
     opaque-token recognition (leaving the credential body exposed), whereas
     placing them in the same or an earlier stage masks the whole credential.
 
-    On the ``log:*`` builtin lanes, each string element of a serialized
-    multi-value header array is a separate candidate and every emitted mask
-    span is its own edit: allowlists judge each element, literal/template/token
-    replacements apply per emitted span (known-scheme auth lanes keep their
-    scheme prefix and span the credential), and ``max_spans`` charges one edit
-    per emitted span.
+    On the ``log:*`` builtin lanes, every emitted mask span of a serialized
+    multi-value header array is its own edit: allowlists judge each emitted
+    candidate span (credential-only for known-scheme auth lanes, element
+    content for whole-element lanes; a prose element or bare-led comma list can
+    emit more than one span), literal/template/token replacements apply per
+    emitted span, and ``max_spans`` charges one edit per emitted span.
 
     ``max_input_chars`` caps the Unicode scalar values one scan accepts
     (lone surrogates and astral scalars each count one), checked before the
@@ -1726,9 +1726,11 @@ class Rule:
     # candidate from its start (a later-element-only prefix fails closed and
     # masks whole). Bare-first comma-OWS lists split so non-exempt elements are
     # judged separately, while quoted values, frame-led bare values, and
-    # leading ``#auth-param`` lists stay atomic. Each string element of a
-    # serialized multi-value header array is a separate candidate on every
-    # ``log:*`` builtin lane. The engine refuses any
+    # leading ``#auth-param`` lists stay atomic. On every ``log:*`` builtin
+    # lane, allowlists judge each emitted candidate span of a serialized
+    # multi-value header array (credential-only for known-scheme auth lanes,
+    # element content for whole-element lanes; a prose element or bare-led comma
+    # list can emit more than one span). The engine refuses any
     # other spelling with ``ValueError`` naming the accepted set.
     @staticmethod
     def builtin(

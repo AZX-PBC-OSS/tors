@@ -11728,12 +11728,11 @@ fn mask_header_lane_edits(
                 cursor = driver.next_cursor(&outcome, bracket_pos, true);
                 handled = true;
             }
-            let deep_expected = active_prose
-                .map(|span| (span.embedded_arity, span.embedded_stride))
-                .filter(|&(arity, _)| arity >= 3)
-                .or_else(|| driver.encoded_deep_shape(text, delimiter));
             if !handled
-                && let Some((expected_arity, expected_stride)) = deep_expected
+                && let Some((expected_arity, expected_stride)) = active_prose
+                    .map(|span| (span.embedded_arity, span.embedded_stride))
+                    .filter(|&(arity, _)| arity >= 3)
+                    .or_else(|| driver.encoded_deep_shape(text, delimiter))
                 && let Some((array_name_start, encoding)) = serialized_array_key_with_arity_before(
                     names,
                     bytes,

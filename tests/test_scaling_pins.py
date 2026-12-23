@@ -2459,6 +2459,78 @@ class TestSerializedHeaderArrayFloodScaling:
         )
 
     @pytest.mark.timing
+    def test_nested_prose_array_siblings_stay_linear(self) -> None:
+        """Nested serialized arrays inside sibling prose elements reuse the
+        parent scan's derived encoding instead of rebuilding a fresh memo and
+        rescanning the line prefix per sibling."""
+
+        def assert_lane(header: str, rules: list[str], label: str) -> None:
+            def build(count: int) -> str:
+                return json.dumps(
+                    {
+                        header: [
+                            json.dumps({header: ["plain text"]})
+                            for _ in range(count)
+                        ]
+                    }
+                )
+
+            _assert_exact_then_linear_steps(
+                build, build, rules, small=100, label=label
+            )
+
+        assert_lane(
+            "cookie",
+            ["cookie_headers"],
+            "the nested sibling prose cookie array pin",
+        )
+        assert_lane(
+            "authorization",
+            ["auth_headers_extended"],
+            "the nested sibling prose extended array pin",
+        )
+
+    @pytest.mark.timing
+    def test_many_header_records_in_one_prose_element_stay_linear(self) -> None:
+        """A single prose element holding many serialized header records keeps
+        the encoded-frame floor monotonic instead of rescanning the element
+        prefix per record."""
+
+        def assert_lane(
+            header: str,
+            rules: list[str],
+            raw: str,
+            masked: str,
+            label: str,
+        ) -> None:
+            def build(count: int, message: str = raw) -> str:
+                inner = json.dumps([{"msg": message} for _ in range(count)])
+                return json.dumps({header: [inner]})
+
+            _assert_exact_then_linear_steps(
+                build,
+                lambda count: build(count, masked),
+                rules,
+                small=100,
+                label=label,
+            )
+
+        assert_lane(
+            "cookie",
+            ["cookie_headers"],
+            'Cookie: a="x"',
+            "Cookie: ***",
+            "the single-element many-record cookie pin",
+        )
+        assert_lane(
+            "authorization",
+            ["auth_headers_extended"],
+            'Authorization: Bearer "SECRET"',
+            "Authorization: Bearer ***",
+            "the single-element many-record extended pin",
+        )
+
+    @pytest.mark.timing
     def test_a_deeply_nested_iterative_container_stack_stays_linear(self) -> None:
         """A growing nested array stack (N/2N/4N) walks iteratively."""
         _assert_exact_then_linear_steps(

@@ -12108,6 +12108,11 @@ def _resolve_array_string_element(
         )
         if end is None:
             return ("preserved", None)
+        if end < content_end:
+            # A partial credential ends before the element ends: fail closed
+            # over the whole remainder instead of leaving it for a prose
+            # reentry the legacy array lane never schedules.
+            return ("masked", (cred_start, content_end))
         span = _checked_array_auth_span(text, (cred_start, end))
         return ("masked", span) if span is not None else ("preserved", None)
     if lane == _ARRAY_LANE_AUTH_EXTENDED:
@@ -12225,29 +12230,6 @@ def _push_array_edit(
     edits.append(span)
     if quoted_string and containers is not None:
         containers.append(span)
-
-
-def _scan_serialized_array_elements(
-    text: str,
-    bracket_pos: int,
-    key_frame: tuple[str, str],
-    lane: str,
-    anchors: _PreservedAnchors,
-    memo: _AnchorScanMemo,
-    edits: list[tuple[int, int]],
-    containers: list[tuple[int, int]] | None = None,
-) -> tuple[_ArrayScanOutcome, bool]:
-    encoding = _array_encoding_from_legacy(text, bracket_pos, key_frame)
-    return _scan_serialized_array_elements_encoded(
-        text,
-        bracket_pos,
-        encoding,
-        lane,
-        anchors,
-        memo,
-        edits,
-        containers,
-    )
 
 
 def _array_try_push(
@@ -12712,23 +12694,6 @@ class _ArrayProseCursor:
             True,
         )
 
-    @classmethod
-    def from_legacy(
-        cls,
-        text: str,
-        bracket_pos: int,
-        key_frame: tuple[str, str],
-        lane: str,
-        anchors: _PreservedAnchors,
-    ) -> _ArrayProseCursor:
-        return cls(
-            text,
-            bracket_pos,
-            _array_encoding_from_legacy(text, bracket_pos, key_frame),
-            lane,
-            anchors,
-        )
-
     def next(self) -> _ProseSpan | None:
         try:
             return next(self._walk)
@@ -12920,10 +12885,11 @@ class _SerializedArrayDriver:
         slot = _array_key_slot(key_frame)
         entry = self.watermark.slots[slot]
         if bracket_pos >= entry.seen_until:
-            outcome, closed_nested_walk = _scan_serialized_array_elements(
+            encoding = _array_encoding_from_legacy(text, bracket_pos, key_frame)
+            outcome, closed_nested_walk = _scan_serialized_array_elements_encoded(
                 text,
                 bracket_pos,
-                key_frame,
+                encoding,
                 self.array_lane,
                 self.anchors,
                 self.memo,
@@ -12933,10 +12899,10 @@ class _SerializedArrayDriver:
                 else None,
             )
             if self.reentry and outcome.has_prose_element:
-                cursor = _ArrayProseCursor.from_legacy(
+                cursor = _ArrayProseCursor(
                     text,
                     bracket_pos,
-                    key_frame,
+                    encoding,
                     self.array_lane,
                     self.anchors,
                 )

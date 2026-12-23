@@ -2495,32 +2495,37 @@ quotes), JSON-in-JSON depth 1, `repr(json.dumps(...))`, mixed
 `json.dumps(repr(json.dumps(...)))`, and depth-2
 `repr({"payload": json.dumps(..., indent=2)})` all round-trip. Non-string
 JSON/Python scalars (`null`, `true`, `false`, `None`, `True`, `False`,
-numbers) stay verbatim, strings inside nested objects/arrays mask per
-string, and malformed recovery keeps the record shape:
+numbers) stay verbatim, and malformed recovery keeps the record shape:
 `{"x-api-key": ["A", "B"` becomes `{"x-api-key": ["***", "***"`,
 `{"x-api-key": ["A", "user": "ada"}` becomes
 `{"x-api-key": ["***", "user": "ada"}`, and
-`{"x-api-key": ["A",}` becomes `{"x-api-key": ["***",}`. Empty
+`{"x-api-key": ["A",}` becomes `{"x-api-key": ["***",}`. Strings inside
+nested objects/arrays mask per string in `api_key_headers`, `auth_headers`,
+`auth_headers_extended`, and `auth_headers_strict`; `cookie_headers` treats a
+non-cookie nested string as prose and re-scans it for embedded headers, so
+`{"cookie": [{"a": "SECRET"}]}` stays unchanged. Empty
 strings, whitespace-only strings, exact `"***"`, `scrub_secrets`
 correlation tokens, valid PEM private-key headers, and JSON/Python scalars
 stay unchanged; other unquoted bare tokens fail closed to `***`. Unedited
 inputs return the original object, including `{"x-api-key": []}`,
 `{"x-api-key": ["***", ""]}`, and `{"authorization": ["Bearer ***"]}`.
 
-In `CompiledRedactor` each string element is a separate candidate:
-`allow_exact` and `allow_prefixes` judge each element, and every emitted mask
-span is a separate edit. A known-scheme element in `auth_headers`,
-`auth_headers_extended`, or `auth_headers_strict` keeps its scheme prefix and
-spans only the credential; the whole-element lanes span the element content. A
-custom literal, template, or `token` `replace` applies per emitted span, so a
-`token` replacement digests each matched credential independently, and
-`max_spans` charges one edit per emitted span, so `max_spans=1` refuses a
-two-element array such as `{"x-api-key": ["a", "b"]}` with
-`span_limit_exceeded`. `scrub_report` and `find_spans` report those spans;
-`contains` and `matched_labels` classify the same candidates. On the Node/Bun
-surface every offset is a UTF-16 code unit, so `text.slice(span.start,
-span.end)` recovers the exact masked span (the whole element content for
-whole-element lanes) even after an astral prefix.
+On `log:*` builtin lanes, `allow_exact` and `allow_prefixes` judge each
+emitted candidate span rather than each array element, and every emitted mask
+span is a separate edit. A known-scheme auth lane's span covers only the
+credential after its scheme prefix (so `allow_exact=["TRUSTED"]` preserves
+`"Bearer TRUSTED"` while `allow_exact=["Bearer TRUSTED"]` does not), while a
+whole-element lane's span covers the element content. A prose element or
+bare-led comma list can emit more than one span. A custom literal, template, or
+`token` `replace` applies per emitted span, so a `token` replacement digests
+each matched credential independently, and `max_spans` charges one edit per
+emitted span, so `max_spans=1` refuses a two-element array such as
+`{"x-api-key": ["a", "b"]}` with `span_limit_exceeded`. `scrub_report` and
+`find_spans` report those spans; `contains` and `matched_labels` classify the
+same candidates. On the Node/Bun surface every offset is a UTF-16 code unit, so
+`text.slice(span.start, span.end)` recovers the exact masked span (the whole
+element content for whole-element lanes, the credential for known-scheme auth
+lanes) even after an astral prefix.
 
 ```python
 tors.scrub_log_text(
@@ -5294,14 +5299,14 @@ otherwise. With `allow_prefixes=["CustomScheme public-"]`:
 - `Authorization: CustomScheme public-a=1, secret-b=2` matches as one atomic
   `#auth-param` list and stays unchanged with 0 spans and empty `counts`.
 
-On the `log:*` builtin lanes, each string element of a serialized multi-value
-header array is a separate candidate: both allowlists judge each element on its
-own text, and each emitted non-exempt mask span is its own edit in
-`find_spans`, `counts`, and `max_spans` (known-scheme auth lanes keep their
-scheme prefix and span the credential). The same per-span rule applies to
-`replace`: a literal, template, or `token` replacement applies to each emitted
-span separately, and a `token` replacement digests each matched credential on
-its own.
+On the `log:*` builtin lanes, both allowlists judge each emitted candidate
+span of a serialized multi-value header array on its own text (credential-only
+for known-scheme auth lanes, element content for whole-element lanes; a prose
+element or bare-led comma list can emit more than one span), and each emitted
+non-exempt mask span is its own edit in `find_spans`, `counts`, and `max_spans`.
+The same per-span rule applies to `replace`: a literal, template, or `token`
+replacement applies to each emitted span separately, and a `token` replacement
+digests each matched credential on its own.
 
 A match its **validator**
 rejects is always a per-candidate verdict ("this is not the number"): it is
