@@ -372,12 +372,16 @@
 //!   correlation token, a trailing `***` prefix, and an inactive reserved
 //!   anchor all fail closed.
 //!
-//!   All auth-header lanes preserve a narrow whitespace-flanked `::`
-//!   diagnostic tail whose status is a three-digit HTTP status `100..=599`
-//!   followed by an existing clean boundary:
+//!   Known-scheme single-token credentials across the auth-header lanes and
+//!   bare scheme-collapsed correlation tokens under `auth_headers_strict` /
+//!   `LOG_RULES_ALL` preserve a narrow whitespace-flanked `::` diagnostic tail
+//!   whose status is a three-digit HTTP status `100..=599` followed by an
+//!   existing clean boundary:
 //!   `Authorization: Bearer super_secret_token_987654321 :: 401` becomes
 //!   `Authorization: Bearer *** :: 401` under `auth_headers`,
-//!   `auth_headers_extended`, `auth_headers_strict`, and `LOG_RULES_ALL`.
+//!   `auth_headers_extended`, `auth_headers_strict`, and `LOG_RULES_ALL`,
+//!   while scheme-less and unknown-scheme values still mask whole
+//!   (`Authorization: opaque_tok :: 401` becomes `Authorization: ***`).
 //!   Chained `:: 401 :: 502` and `:: 401 Unauthorized` survive.
 //!   `auth_headers`, `auth_headers_strict`, and `LOG_RULES_ALL` fail closed on
 //!   every other colon form each lane recognizes (`:`, `:::`, `::401`,
@@ -457,16 +461,22 @@
 //!   `AnchorScanMemo` holding two interval slots (one per query-field
 //!   context) restricted to stateless unquoted OAuth spans, an exact
 //!   last-candidate cache keyed by anchor
-//!   context, and cold-path `BTreeMap`s for multi-anchor chain verdicts and
-//!   nested legacy empty-header chains, keeping the scan strictly linear or
-//!   O(N log N) with zero heap allocation on ordinary single-anchor paths. The
-//!   punctuation, container-bracket, and empty-quote grammar work is linear
-//!   in the input, and its line-scoped container index is bounded by the
-//!   furthest queried offset on the active line; cold multi-anchor chains
-//!   retain the O(N log N) `BTreeMap` bound. In a colon-framed value `&` ends
+//!   context, cold-path `BTreeMap`s for multi-anchor chain verdicts,
+//!   nested legacy empty-header chains, and conninfo's line-scoped
+//!   sibling-sequence verdict memo (O(N log N)), with zero heap allocation
+//!   on ordinary single-anchor paths. Deferred `api_key` owner/fallback
+//!   suppression adds its sort/partition path, and conninfo's per-arity line
+//!   container views add `O(N)` per cached escape arity plus `O(log K)`
+//!   active-container lookup (with a stack-inline slot for a single opener; each
+//!   additional arity requires a longer distinct backslash run). The punctuation,
+//!   container-bracket, and empty-quote grammar work is linear in the input,
+//!   and its line-scoped container index is bounded by the furthest queried
+//!   offset on the active line; cold multi-anchor chains retain the O(N log N)
+//!   `BTreeMap` bound. In a colon-framed value `&` ends
 //!   the value only before a complete active
 //!   handoff, a non-anchor logfmt field, or an empty record tail; in an
-//!   `=`-delimited query field it ends the field unconditionally. A
+//!   `=`-delimited query field a clean `&` ends the field, with a tail
+//!   rejected by the active strict guard failing closed across the separator. A
 //!   pre-existing `***` immediately before a
 //!   preserved anchor keeps its exact width in one round.
 //!
@@ -588,13 +598,21 @@
 //!   `{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}`,
 //!   and `{"url":"https://x?api_key=abc;password=secret", "status": 401}`
 //!   becomes `{"url":"https://x?api_key=***", "status": 401}`. Byte-0
-//!   `api_key=`, `apikey`, and other query names stay with the conninfo
-//!   rules; `LOG_RULES_DEFAULT`, standalone `uri_query_creds_extended`, and
+//!   `api_key=`, `apikey`, and other query names fall outside the
+//!   `[?&]api_key=` delegation rule and keep their existing lane behavior;
+//!   `LOG_RULES_DEFAULT`, standalone `uri_query_creds_extended`, and
 //!   standalone `uri_query_creds_bare` keep their existing owned behavior and
 //!   one compiled span on `?api_key=***` (the shared-six `uri_query_creds`
 //!   selection does not match `api_key`). The query walks and cursor advance
-//!   are linear with bounded stack state and allocate nothing on clean no-edit
-//!   paths for these walks.
+//!   are linear with bounded stack state. Clean no-edit fixed points that
+//!   take a rule-free `Cow::Borrowed` path — standalone
+//!   `auth_headers_strict`, `api_key_headers`, clean `[?&]api_key=***`, these
+//!   walks, active-owner cursor advances, and unbracketed conninfo scans —
+//!   allocate nothing; companion strict+legacy scans keep strict frames
+//!   inline through eight frames and spill linearly above that, while plain
+//!   bracketed conninfo lines allocate linearly through the line-scoped
+//!   bracket index and multi-opener/nested lines additionally retain per-arity
+//!   line container views with `O(log K)` active-container lookups.
 //!
 //!   Runs as its OWN pass
 //!   immediately after
@@ -771,8 +789,14 @@
 //!   while `LOG_RULES_DEFAULT`, standalone `uri_query_creds_extended`, and
 //!   standalone `uri_query_creds_bare` keep the owned one-span behavior (the
 //!   shared-six `uri_query_creds` selection does not match `api_key`). The
-//!   delegation is a single monotonic cursor advance with no heap allocation,
-//!   and the pass stays linear in its input.
+//!   delegation itself is a single monotonic, allocation-free cursor advance.
+//!   Conninfo structural handling is linear for one cached escape arity; each
+//!   additional distinct arity adds another O(N) line-view build, with O(log K)
+//!   active-container lookups. Clean no-edit fixed points that take a rule-free
+//!   `Cow::Borrowed` path allocate nothing, while plain bracketed conninfo
+//!   lines allocate linearly through the line-scoped bracket index and
+//!   multi-opener/nested lines additionally retain per-arity line container
+//!   views with `O(log K)` active-container lookups.
 //!
 //! Serialized multi-value header arrays (a quoted header key followed by `:`
 //! and `[`) are masked per string element in place across all eleven HTTP
@@ -909,8 +933,12 @@
 //! API port; hand-rolled is the point. Every non-memo pass is linear in its
 //! input, and the per-lane anchor-handoff memo adds a `BTreeMap` log factor
 //! (O(N log N), never quadratic) only on multi-anchor chains and nested
-//! legacy empty-header chains; compiled same-stage strict-auth compositions
-//! and allowlisted fused strict presets add an `O(N log N)` frame
+//! legacy empty-header chains and conninfo's line-scoped sibling-sequence
+//! memo; deferred `api_key` owner/fallback suppression's sort/partition path
+//! adds its own factor, conninfo's per-arity line container views add `O(N)` per
+//! cached escape arity plus `O(log K)` active lookup, and
+//! compiled same-stage strict-auth compositions and allowlisted fused strict
+//! presets add an `O(N log N)` frame
 //! canonicalization/suppression path, and ordinary single-anchor paths
 //! allocate nothing for the memo. The strict lanes' punctuation, container,
 //! and empty-quote grammar work is linear in the input, with container-index
@@ -1562,6 +1590,14 @@ impl RuleSet {
         self.api_key_headers()
     }
 
+    /// Whether this selection owns any conninfo-based query or libpq lane.
+    pub(crate) fn has_conninfo_lane(self) -> bool {
+        self.uri_query_creds()
+            || self.uri_query_creds_extended()
+            || self.uri_query_creds_bare()
+            || self.libpq_conninfo_creds()
+    }
+
     /// The owner-valid anchor families whose owning lane is active in this
     /// selection, so non-strict auth scanners preserve those anchors instead
     /// of overwriting them and stranding the trailing credential.
@@ -1942,8 +1978,8 @@ pub(crate) struct RuleSpans {
     /// Basic/extended auth spans that a same-stage strict survivor may
     /// subsume. Other lanes in the same builtin are deliberately excluded.
     pub(crate) auth_companion: Vec<(usize, usize)>,
-    /// `api_key_headers` spans that own an `[?&]api_key=` query value and may
-    /// suppress a same-stage conninfo fallback for the same value.
+    /// All `api_key_headers` spans, used to suppress same-stage conninfo
+    /// fallbacks that overlap a surviving header-lane owner.
     pub(crate) api_key_owner: Vec<(usize, usize)>,
     /// Conninfo fallback spans emitted for a deferred `[?&]api_key=` value
     /// whose separate `api_key_headers` rule carries its own filters.
@@ -5557,6 +5593,19 @@ fn is_clean_unquoted_logfmt_tail(
 /// clean record/container tail. Each item is parsed iteratively; a comma or
 /// enclosing quote is consumed as structure, never as proof that the remaining
 /// bytes are safe.
+struct StrictSiblingRecorder<'a> {
+    allow_logfmt_tail: bool,
+    starts: Option<&'a mut Vec<usize>>,
+}
+
+impl StrictSiblingRecorder<'_> {
+    fn item_start(&mut self, pos: usize) {
+        if let Some(starts) = self.starts.as_deref_mut() {
+            starts.push(pos);
+        }
+    }
+}
+
 fn is_strict_json_sibling_sequence(
     text: &str,
     pos: usize,
@@ -5565,26 +5614,33 @@ fn is_strict_json_sibling_sequence(
     quoted_key_members: QuotedKeyMemberMode,
     memo: &mut QuoteCloserMemo,
 ) -> bool {
-    is_strict_json_sibling_sequence_with(
+    let mut recorder = StrictSiblingRecorder {
+        allow_logfmt_tail: true,
+        starts: None,
+    };
+    is_strict_json_sibling_sequence_record(
         text,
         pos,
         query_field,
         following_key_plain_only,
         quoted_key_members,
-        true,
         memo,
+        &mut recorder,
     )
 }
 
-fn is_strict_json_sibling_sequence_with(
+/// Validate a strict JSON sibling sequence, reporting every item-start offset
+/// visited so a line-scoped caller can memoize suffix verdicts for all of them.
+fn is_strict_json_sibling_sequence_record(
     text: &str,
     pos: usize,
     query_field: bool,
     following_key_plain_only: bool,
     quoted_key_members: QuotedKeyMemberMode,
-    allow_logfmt_tail: bool,
     memo: &mut QuoteCloserMemo,
+    recorder: &mut StrictSiblingRecorder,
 ) -> bool {
+    recorder.item_start(pos);
     let Some(end) = strict_json_sibling_item_end(
         text,
         pos,
@@ -5595,14 +5651,14 @@ fn is_strict_json_sibling_sequence_with(
     ) else {
         return false;
     };
-    is_strict_json_sibling_sequence_tail(
+    is_strict_json_sibling_sequence_tail_record(
         text,
         end,
         query_field,
         following_key_plain_only,
         quoted_key_members,
-        allow_logfmt_tail,
         memo,
+        recorder,
     )
 }
 
@@ -5610,12 +5666,36 @@ fn is_strict_json_sibling_sequence_with(
 /// `end`, so callers that consumed the first member do not reparse it.
 fn is_strict_json_sibling_sequence_tail(
     text: &str,
-    mut end: usize,
+    end: usize,
     query_field: bool,
     following_key_plain_only: bool,
     quoted_key_members: QuotedKeyMemberMode,
     allow_logfmt_tail: bool,
     memo: &mut QuoteCloserMemo,
+) -> bool {
+    let mut recorder = StrictSiblingRecorder {
+        allow_logfmt_tail,
+        starts: None,
+    };
+    is_strict_json_sibling_sequence_tail_record(
+        text,
+        end,
+        query_field,
+        following_key_plain_only,
+        quoted_key_members,
+        memo,
+        &mut recorder,
+    )
+}
+
+fn is_strict_json_sibling_sequence_tail_record(
+    text: &str,
+    mut end: usize,
+    query_field: bool,
+    following_key_plain_only: bool,
+    quoted_key_members: QuotedKeyMemberMode,
+    memo: &mut QuoteCloserMemo,
+    recorder: &mut StrictSiblingRecorder,
 ) -> bool {
     let bytes = text.as_bytes();
     let n = bytes.len();
@@ -5631,7 +5711,7 @@ fn is_strict_json_sibling_sequence_tail(
                     if nxt >= n || matches!(bytes[nxt], b'\r' | b'\n') {
                         return true;
                     }
-                    if allow_logfmt_tail && is_non_anchor_logfmt_field_at(text, nxt) {
+                    if recorder.allow_logfmt_tail && is_non_anchor_logfmt_field_at(text, nxt) {
                         return is_clean_unquoted_logfmt_tail(text, nxt, query_field, memo);
                     }
                     break nxt;
@@ -5641,7 +5721,7 @@ fn is_strict_json_sibling_sequence_tail(
                     if matches!(bytes.get(next), None | Some(b'\r' | b'\n')) {
                         return true;
                     }
-                    if allow_logfmt_tail && is_non_anchor_logfmt_field_at(text, next) {
+                    if recorder.allow_logfmt_tail && is_non_anchor_logfmt_field_at(text, next) {
                         return is_clean_unquoted_logfmt_tail(text, next, query_field, memo);
                     }
                     let mut tail_memo = AnchorScanMemo::default();
@@ -5657,7 +5737,7 @@ fn is_strict_json_sibling_sequence_tail(
                     let nxt = skip_hspace(bytes, i + 1);
                     return nxt >= n
                         || matches!(bytes[nxt], b'\r' | b'\n')
-                        || (allow_logfmt_tail
+                        || (recorder.allow_logfmt_tail
                             && is_clean_unquoted_logfmt_tail(text, nxt, query_field, memo));
                 }
                 b')' | b']' | b'}' | b'>' => {
@@ -5693,7 +5773,7 @@ fn is_strict_json_sibling_sequence_tail(
                             );
                         }
                         _ => {
-                            return allow_logfmt_tail
+                            return recorder.allow_logfmt_tail
                                 && is_clean_unquoted_logfmt_tail(text, after, query_field, memo);
                         }
                     }
@@ -5703,7 +5783,10 @@ fn is_strict_json_sibling_sequence_tail(
                     continue;
                 }
                 _ => {
-                    if allow_logfmt_tail && i > end && is_non_anchor_logfmt_field_at(text, i) {
+                    if recorder.allow_logfmt_tail
+                        && i > end
+                        && is_non_anchor_logfmt_field_at(text, i)
+                    {
                         return is_clean_unquoted_logfmt_tail(text, i, query_field, memo);
                     }
                     let mut tail_memo = AnchorScanMemo::default();
@@ -5717,6 +5800,7 @@ fn is_strict_json_sibling_sequence_tail(
                 }
             }
         };
+        recorder.item_start(next_item);
         let Some(item_end) = strict_json_sibling_item_end(
             text,
             next_item,
@@ -6351,6 +6435,10 @@ struct QuoteCloserMemo {
     /// a failed tail rejects the positions up to its failure offset.
     wrapper_array_tails: [WrapperArrayTailSlot; 4],
     wrapper_array_tail_next: u8,
+    /// Recently validated same-arity wrapper object member tails, with the
+    /// same start/end interval reuse as the array-tail cache.
+    wrapper_object_tails: [WrapperArrayTailSlot; 4],
+    wrapper_object_tail_next: u8,
     /// True while validating the value of a following sibling key, so the
     /// nested scan treats comma-plus-key suffixes as key presence rather than
     /// recursing into another full key-value validation.
@@ -6400,6 +6488,52 @@ impl QuoteCloserMemo {
                 index
             });
         self.wrapper_array_tails[index] = WrapperArrayTailSlot {
+            valid: true,
+            quote,
+            arity,
+            start,
+            end,
+            complete,
+        };
+        complete.then_some(end)
+    }
+
+    fn wrapper_object_tail(
+        &mut self,
+        bytes: &[u8],
+        start: usize,
+        quote: u8,
+        arity: usize,
+    ) -> Option<usize> {
+        for slot in self.wrapper_object_tails.iter().copied() {
+            if !slot.valid || slot.quote != quote || slot.arity != arity {
+                continue;
+            }
+            if slot.complete {
+                if start >= slot.start && start < slot.end {
+                    return Some(slot.end);
+                }
+            } else if start >= slot.start && start <= slot.end {
+                return None;
+            }
+        }
+        let (complete, end) =
+            match wrapper_json_object_tail_with_stride(bytes, start, quote, arity, arity + 1) {
+                WrapperArrayTail::Complete(end) => (true, end),
+                WrapperArrayTail::Failed(failure) => (false, failure),
+            };
+        let index = self
+            .wrapper_object_tails
+            .iter()
+            .position(|slot| !slot.valid || (slot.quote == quote && slot.arity == arity))
+            .unwrap_or_else(|| {
+                let index =
+                    usize::from(self.wrapper_object_tail_next) % self.wrapper_object_tails.len();
+                self.wrapper_object_tail_next =
+                    ((index + 1) % self.wrapper_object_tails.len()) as u8;
+                index
+            });
+        self.wrapper_object_tails[index] = WrapperArrayTailSlot {
             valid: true,
             quote,
             arity,
@@ -7046,36 +7180,6 @@ impl LineBracketTracker {
         )
     }
 
-    /// Whether `at` closes the current open container kind, regardless of
-    /// whether that container has content. Quote barriers and mismatched
-    /// bracket kinds still reject the candidate.
-    fn matches_open_kind_at(&mut self, text: &str, at: usize) -> bool {
-        let bytes = text.as_bytes();
-        let Some(kind) = bytes.get(at).and_then(|&byte| bracket_closer_kind(byte)) else {
-            return false;
-        };
-        let cursor = self.snapshot_at(text, at);
-        if cursor.node == u32::MAX {
-            let (line_start, line_end) = self
-                .line_range
-                .unwrap_or_else(|| bracket_line_bounds(bytes, at.min(bytes.len())));
-            let line = &bytes[line_start..line_end];
-            let limit = at.min(line_end).saturating_sub(line_start);
-            let mut store = DirectBracketStore::default();
-            let Some(node) = scan_bracket_line(&mut store, line, limit) else {
-                return false;
-            };
-            return matches!(
-                store.top_entry(node),
-                BracketEntry::Opener(open_kind, _) if open_kind == kind
-            );
-        }
-        matches!(
-            self.nodes.get(cursor.node as usize).map(|node| node.entry),
-            Some(BracketEntry::Opener(open_kind, _)) if open_kind == kind
-        )
-    }
-
     fn match_closer(
         &mut self,
         text: &str,
@@ -7224,6 +7328,10 @@ struct StrictScanContext {
     frame_start: usize,
     role: StrictValueRole,
     wrapper: WrapperProvenance,
+    /// Tail guard the record and `&` exit checks reapply while walking the
+    /// value, so a fail-closed scan cannot stop at a separator whose tail the
+    /// resolving grammar would have rejected.
+    tail_guard_policy: TailGuardPolicy,
 }
 
 impl StrictScanContext {
@@ -7239,6 +7347,7 @@ impl StrictScanContext {
             frame_start,
             role,
             wrapper: WrapperProvenance::None,
+            tail_guard_policy: TailGuardPolicy::None,
         }
     }
 
@@ -7272,11 +7381,25 @@ struct UnquotedOAuthSpanMemo {
 /// context) restricted to stateless unquoted OAuth spans, an exact
 /// last-candidate cache keyed by anchor
 /// context, a cold-path exact-position verdict map for multi-anchor chains,
-/// and a nested legacy empty-header-chain map. It also carries
+/// a nested legacy empty-header-chain map, and conninfo's line-scoped
+/// sibling-sequence verdict map. It also carries
 /// `LineBracketTracker`'s line-scoped retained heap buffers, allocated lazily
-/// when an initial frame-punctuation run encounters a bracket closer. The
-/// `BTreeMap`s allocate only for multi-hop chains and nested legacy chains,
-/// so ordinary single-anchor inputs allocate nothing for the memo.
+/// when an initial frame-punctuation run encounters a bracket closer, plus the
+/// conninfo line container memo: one cached structural view per escape arity
+/// seen on the current line, built in `O(N)` per arity; a single opener stays
+/// in the inline slot without allocating, while multi-opener/nested lines
+/// spill a retained opener-ordered table plus a closer-position segment tree
+/// (`O(log K)` active-container lookup, never a closed-parent walk). It also
+/// memoizes strict sibling-sequence verdicts across sibling starts in that
+/// `BTreeMap`. The `BTreeMap`s allocate only for multi-hop chains, nested
+/// legacy chains, and conninfo sibling-sequence validation on lines with
+/// sibling continuations, so ordinary single-anchor inputs allocate nothing for
+/// the memo. Clean no-edit fixed points that take a rule-free `Cow::Borrowed`
+/// path — standalone strict/API-key lanes, clean `[?&]api_key=***`, `::
+/// <status>` walks, active-owner cursor advances, and unbracketed conninfo
+/// scans — allocate nothing; plain bracketed conninfo lines allocate linearly
+/// through `LineBracketTracker`, and companion strict+legacy scans keep strict
+/// frames inline through eight frames and spill linearly above that.
 #[derive(Default)]
 pub(crate) struct AnchorScanMemo {
     quote_closer: QuoteCloserMemo,
@@ -7300,6 +7423,11 @@ pub(crate) struct AnchorScanMemo {
     cookie_plain_quote: Option<(usize, usize, Option<u8>, Option<usize>)>,
     /// Mixed JSON/repr wrapper verdicts keyed by the plain outer opener.
     cookie_plain_repr: Option<(usize, bool)>,
+    /// Line-scoped conninfo views, built on demand per escape arity and reused
+    /// across alternating arities on the same line. A single opener stays in
+    /// the inline slot; multiple openers spill to the retained opener-ordered
+    /// table plus a closer-position segment tree for `O(log K)` active lookup.
+    conninfo_line: ConninfoLineMemo,
 }
 
 impl AnchorScanMemo {
@@ -8076,7 +8204,7 @@ fn single_token_known_scheme_bare_value(
             return checked_auth_span(text, (start, clamped_end));
         }
         if let Some(scheme_start) = punctuated_nested_scheme_start(text, start, end, query_field) {
-            let fail_end = strict_known_scheme_bare_fail_closed_end(
+            let fail_end = single_token_known_scheme_bare_fail_closed_end(
                 text,
                 scheme_start,
                 bare_kind,
@@ -8101,7 +8229,7 @@ fn single_token_known_scheme_bare_value(
                 && run_end == token_end + 1
                 && is_strict_outer_quote_closer(text, run_end + 1, query_field, memo, anchors);
             if !clean_outer_closer {
-                let fail_end = strict_known_scheme_bare_fail_closed_end(
+                let fail_end = single_token_known_scheme_bare_fail_closed_end(
                     text,
                     token_end,
                     bare_kind,
@@ -8165,7 +8293,7 @@ fn stop_punct_nested_scheme_fail_closed_end(
         if let Some(scheme_start) =
             punctuated_nested_scheme_start(text, start, token_end, query_field)
         {
-            return Some(strict_known_scheme_bare_fail_closed_end(
+            return Some(single_token_known_scheme_bare_fail_closed_end(
                 text,
                 scheme_start,
                 bare_kind,
@@ -8360,6 +8488,7 @@ fn strict_known_scheme_bare_value(
             frame_start,
             role: StrictValueRole::Initial,
             wrapper: WrapperProvenance::from_parts(None, wrapper),
+            tail_guard_policy: TailGuardPolicy::None,
         },
         memo,
     ) {
@@ -8645,26 +8774,45 @@ fn strict_known_scheme_bare_value(
         );
         return checked_auth_span(text, (start, fail_end));
     }
-    let final_end = if is_auth_value_tail_boundary(
-        text,
-        end,
-        bare_kind,
-        anchors,
-        TailGuardPolicy::InactiveReservedAnchor,
-        memo,
-    ) {
-        end
+    let boundary_policy = if bare_kind == BareFrameKind::UriQuery {
+        TailGuardPolicy::SchemeCorrelation
     } else {
-        strict_known_scheme_bare_fail_closed_end(
-            text,
-            end,
-            bare_kind,
-            frame_start,
-            wrapper,
-            anchors,
-            memo,
-        )
+        TailGuardPolicy::InactiveReservedAnchor
     };
+    let guarded_prose_tail = match bytes.get(end) {
+        Some(b',' | b';') => prose_tail_has_guarded_separator(text, end, bare_kind, anchors, memo),
+        Some(_) if text[end..].chars().next().is_some_and(is_python_space) => {
+            prose_tail_has_guarded_separator(
+                text,
+                skip_python_non_eol_space(text, end),
+                bare_kind,
+                anchors,
+                memo,
+            )
+        }
+        _ => false,
+    };
+    let final_end =
+        if is_auth_value_tail_boundary(text, end, bare_kind, anchors, boundary_policy, memo)
+            && !guarded_prose_tail
+        {
+            end
+        } else {
+            let scan_from = if guarded_prose_tail && bytes.get(end) == Some(&b',') {
+                end + 1
+            } else {
+                end
+            };
+            strict_known_scheme_bare_fail_closed_end(
+                text,
+                scan_from,
+                bare_kind,
+                frame_start,
+                wrapper,
+                anchors,
+                memo,
+            )
+        };
     checked_auth_span(text, (start, final_end))
 }
 
@@ -8706,21 +8854,34 @@ fn auth_fail_closed_end(
     scan_from: usize,
     query_field: bool,
     anchors: PreservedAnchors,
+    policy: TailGuardPolicy,
     memo: &mut AnchorScanMemo,
 ) -> usize {
     let bytes = text.as_bytes();
+    let bare_kind = BareFrameKind::from_query_field(query_field);
+    let mut scan = StrictScanContext::plain(bare_kind, anchors);
+    scan.tail_guard_policy = policy;
     let mut tail = StrictValueTailScan {
         text,
         comma_mode: StrictCommaMode::RecordTail,
         initial_frame_start: None,
-        scan: StrictScanContext::plain(BareFrameKind::from_query_field(query_field), anchors),
+        scan,
         clean_tail_until: 0,
     };
     let mut end = tail.run(scan_from, None, memo);
     while let Some(&byte) = bytes.get(end) {
         if byte == b'&' {
+            let clean_record_tail = is_strict_record_tail(text, end + 1)
+                && !tail_guard_rejects(
+                    text,
+                    skip_python_non_eol_space(text, end + 1),
+                    bare_kind,
+                    anchors,
+                    separator_tail_guard_policy(policy),
+                    memo,
+                );
             if query_field
-                || is_strict_record_tail(text, end + 1)
+                || clean_record_tail
                 || is_strict_field_or_delegable_anchor_at(text, end + 1, anchors, query_field, memo)
             {
                 break;
@@ -8757,11 +8918,78 @@ fn strict_known_scheme_bare_fail_closed_end(
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> usize {
+    let policy = if bare_kind == BareFrameKind::UriQuery {
+        TailGuardPolicy::SchemeCorrelation
+    } else {
+        TailGuardPolicy::InactiveReservedAnchor
+    };
+    strict_known_scheme_bare_fail_closed_end_with_policy(
+        text,
+        scan_from,
+        KnownSchemeTail {
+            bare_kind,
+            frame_start,
+            wrapper,
+        },
+        anchors,
+        policy,
+        memo,
+    )
+}
+
+/// Fail-closed end for the legacy single-token grammar, whose established
+/// boundary contract keeps `TailGuardPolicy::None`.
+fn single_token_known_scheme_bare_fail_closed_end(
+    text: &str,
+    scan_from: usize,
+    bare_kind: BareFrameKind,
+    frame_start: usize,
+    wrapper: Option<QuoteFrame>,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> usize {
+    strict_known_scheme_bare_fail_closed_end_with_policy(
+        text,
+        scan_from,
+        KnownSchemeTail {
+            bare_kind,
+            frame_start,
+            wrapper,
+        },
+        anchors,
+        TailGuardPolicy::None,
+        memo,
+    )
+}
+
+/// The enclosing value frame and lane tail policy shared by the known-scheme
+/// fail-closed wrappers.
+#[derive(Clone, Copy)]
+struct KnownSchemeTail {
+    bare_kind: BareFrameKind,
+    frame_start: usize,
+    wrapper: Option<QuoteFrame>,
+}
+
+fn strict_known_scheme_bare_fail_closed_end_with_policy(
+    text: &str,
+    scan_from: usize,
+    tail: KnownSchemeTail,
+    anchors: PreservedAnchors,
+    policy: TailGuardPolicy,
+    memo: &mut AnchorScanMemo,
+) -> usize {
+    let KnownSchemeTail {
+        bare_kind,
+        frame_start,
+        wrapper,
+    } = tail;
     let fail_end = auth_fail_closed_end(
         text,
         scan_from,
         bare_kind.stops_at_query_amp(),
         anchors,
+        policy,
         memo,
     );
     match wrapper {
@@ -8850,10 +9078,184 @@ fn record_tail_landing(
 
 /// Which tail guards apply to a resolved bare token or diagnostic tail.
 #[derive(Clone, Copy)]
-enum TailGuardPolicy {
+pub(crate) enum TailGuardPolicy {
     None,
     InactiveReservedAnchor,
     SchemeCorrelation,
+    /// Like [`SchemeCorrelation`](Self::SchemeCorrelation), but never exempts
+    /// a redacted known-scheme credential, used to validate the suffix after
+    /// one without recursive re-entry.
+    SchemeCorrelationStrict,
+}
+
+/// Nested known schemes after an explicit separator fail closed even where
+/// direct whitespace prose keeps the known-scheme boundary's narrower
+/// reserved-anchor policy.
+fn separator_tail_guard_policy(policy: TailGuardPolicy) -> TailGuardPolicy {
+    match policy {
+        TailGuardPolicy::InactiveReservedAnchor => TailGuardPolicy::SchemeCorrelation,
+        other => other,
+    }
+}
+
+/// End of an already-redacted value (`***` or `<scheme> ***`) at `pos`.
+fn redacted_tail_token_end(text: &str, pos: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes
+        .get(pos..)
+        .is_some_and(|rest| rest.starts_with(b"***"))
+        && is_strict_value_boundary(text, pos + 3)
+    {
+        return Some(pos + 3);
+    }
+    let scheme_end = leading_known_scheme_end(text, pos)?;
+    let cred = skip_hspace(bytes, scheme_end);
+    (bytes
+        .get(cred..)
+        .is_some_and(|rest| rest.starts_with(b"***"))
+        && is_strict_value_boundary(text, cred + 3))
+    .then_some(cred + 3)
+}
+
+/// Whether the suffix after an already-redacted value is clean, walking
+/// chained redacted values iteratively so no nested scheme is left live.
+fn redacted_tail_is_clean(
+    text: &str,
+    mut after: usize,
+    bare_kind: BareFrameKind,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> bool {
+    let bytes = text.as_bytes();
+    loop {
+        if is_auth_value_tail_boundary(
+            text,
+            after,
+            bare_kind,
+            anchors,
+            TailGuardPolicy::SchemeCorrelationStrict,
+            memo,
+        ) {
+            return true;
+        }
+        let mut pos = skip_python_non_eol_space(text, after);
+        let spaced = pos > after;
+        if spaced && bytes.get(pos..).is_some_and(|rest| rest.starts_with(b"::")) {
+            let status_start = skip_python_non_eol_space(text, pos + 2);
+            if status_start > pos + 2
+                && matches!(
+                    bytes.get(status_start..status_start + 3),
+                    Some([d0, d1, d2])
+                        if matches!(d0, b'1'..=b'5')
+                            && d1.is_ascii_digit()
+                            && d2.is_ascii_digit()
+                )
+            {
+                let status_end = status_start + 3;
+                match bytes.get(status_end) {
+                    None | Some(b'\r' | b'\n') => return true,
+                    Some(_)
+                        if text[status_end..]
+                            .chars()
+                            .next()
+                            .is_some_and(is_python_space) =>
+                    {
+                        pos = skip_python_non_eol_space(text, status_end);
+                    }
+                    Some(
+                        b',' | b';' | b':' | b'&' | b')' | b']' | b'}' | b'>' | b'"' | b'\''
+                        | b'\\',
+                    ) => {
+                        pos = status_end;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        if bytes
+            .get(pos)
+            .is_some_and(|b| matches!(b, b',' | b';' | b'&'))
+        {
+            pos = skip_python_non_eol_space(text, pos + 1);
+        }
+        let Some(end) = redacted_tail_token_end(text, pos) else {
+            return false;
+        };
+        after = end;
+    }
+}
+
+/// Whether trailing prose after a resolved known-scheme credential contains a
+/// record or query separator whose continuation is a guarded tail. Closed
+/// quotes are skipped so quoted prose keeps its existing boundary; an unclosed
+/// quote fails closed. Each byte is visited once for this boundary check.
+fn prose_tail_has_guarded_separator(
+    text: &str,
+    mut i: usize,
+    bare_kind: BareFrameKind,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> bool {
+    let bytes = text.as_bytes();
+    let query_field = bare_kind.stops_at_query_amp();
+    let start = i;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric()
+            && (i == start
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[i - 1], b'_' | b'.' | b'-')))
+            && is_following_header_anchor_boundary_at(text, i, anchors, query_field, memo)
+        {
+            return false;
+        }
+        match bytes[i] {
+            b'\r' | b'\n' => return false,
+            b'"' | b'\'' | b'\\' => {
+                if let Some((frame, open_len)) = auth_param_quote_frame(bytes, i) {
+                    if is_json_outer_quote_closer(text, i, &mut memo.quote_closer)
+                        || is_strict_outer_quote_closer_with_kind(
+                            text,
+                            i + open_len,
+                            bare_kind,
+                            memo,
+                            anchors,
+                        )
+                        || serialized_outer_quote_run_start(text, i, 0, &mut memo.quote_closer)
+                            .is_some()
+                    {
+                        return false;
+                    }
+                    if let Some(closer) = find_auth_quote_closer(
+                        text,
+                        i + open_len,
+                        frame,
+                        query_field,
+                        &mut memo.quote_closer,
+                    ) {
+                        i = closer + auth_frame_closer_len(frame);
+                        continue;
+                    }
+                    return true;
+                }
+            }
+            b',' | b';' | b'&' => {
+                let tail = skip_python_non_eol_space(text, i + 1);
+                if tail_guard_rejects(
+                    text,
+                    tail,
+                    bare_kind,
+                    anchors,
+                    TailGuardPolicy::SchemeCorrelation,
+                    memo,
+                ) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 /// Whether `pos` after skipped whitespace still carries a tail that must fail
@@ -8875,11 +9277,22 @@ fn tail_guard_rejects(
     match policy {
         TailGuardPolicy::None => false,
         TailGuardPolicy::InactiveReservedAnchor => inactive_reserved,
-        TailGuardPolicy::SchemeCorrelation => {
+        TailGuardPolicy::SchemeCorrelation | TailGuardPolicy::SchemeCorrelationStrict => {
+            let bytes = text.as_bytes();
+            let scheme_end = leading_known_scheme_end(text, pos);
+            let already_masked_scheme = matches!(policy, TailGuardPolicy::SchemeCorrelation)
+                && scheme_end.is_some_and(|scheme_end| {
+                    let cred = skip_hspace(bytes, scheme_end);
+                    bytes
+                        .get(cred..)
+                        .is_some_and(|rest| rest.starts_with(b"***"))
+                        && is_strict_value_boundary(text, cred + 3)
+                        && redacted_tail_is_clean(text, cred + 3, bare_kind, anchors, memo)
+                });
             inactive_reserved
-                || leading_known_scheme_end(text, pos).is_some()
+                || (scheme_end.is_some() && !already_masked_scheme)
                 || secret_impl::secret_correlation_token_end_at(text, pos).is_some()
-                || text.as_bytes()[pos..].starts_with(b"***")
+                || bytes[pos..].starts_with(b"***")
         }
     }
 }
@@ -8912,17 +9325,15 @@ fn auth_tail_boundary_end(
     bare_kind: BareFrameKind,
     anchors: PreservedAnchors,
     policy: TailGuardPolicy,
-    guard_record_tails: bool,
+    allow_json_outer_quote_closer: bool,
     memo: &mut AnchorScanMemo,
 ) -> Option<usize> {
     let query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
+    let separator_policy = separator_tail_guard_policy(policy);
     let record_tail_end = |i: usize, memo: &mut AnchorScanMemo| -> Option<usize> {
         let end = clean_auth_record_tail_end(text, i, query_field, anchors, memo)?;
-        if guard_record_tails
-            && matches!(bytes.get(i), Some(b',' | b';'))
-            && tail_guard_rejects(text, end, bare_kind, anchors, policy, memo)
-        {
+        if tail_guard_rejects(text, end, bare_kind, anchors, separator_policy, memo) {
             return None;
         }
         Some(end)
@@ -8931,6 +9342,17 @@ fn auth_tail_boundary_end(
         None => Some(i),
         Some(b'&') => {
             if query_field
+                && tail_guard_rejects(
+                    text,
+                    skip_python_non_eol_space(text, i + 1),
+                    bare_kind,
+                    anchors,
+                    separator_policy,
+                    memo,
+                )
+            {
+                None
+            } else if query_field
                 || record_tail_end(i, memo).is_some()
                 || is_strict_field_or_delegable_anchor_at(text, i + 1, anchors, query_field, memo)
             {
@@ -8949,13 +9371,13 @@ fn auth_tail_boundary_end(
                 .then_some(i)
         }
         Some(b'"' | b'\'') => {
-            let ungated = guard_record_tails || bare_kind.stops_at_whitespace();
+            let ungated = allow_json_outer_quote_closer || bare_kind.stops_at_whitespace();
             ((ungated && is_json_outer_quote_closer(text, i, &mut memo.quote_closer))
                 || is_strict_outer_quote_closer_with_kind(text, i + 1, bare_kind, memo, anchors))
             .then_some(i)
         }
         Some(b'\\') => {
-            if (guard_record_tails || bare_kind.stops_at_whitespace())
+            if (allow_json_outer_quote_closer || bare_kind.stops_at_whitespace())
                 && serialized_outer_quote_run_start(text, i, 0, &mut memo.quote_closer).is_some()
             {
                 return Some(i);
@@ -9123,7 +9545,11 @@ fn clean_auth_whitespace_tail_end(
     match whitespace_tail_landing(text, i, bare_kind, anchors, policy, memo) {
         TailLanding::Clean(end) => Some(end),
         TailLanding::ContinuePlain(from) => {
-            clean_structural_tail_from(text, from, query_field, anchors, memo)
+            let end = clean_structural_tail_from(text, from, query_field, anchors, memo)?;
+            if !matches!(policy, TailGuardPolicy::None) && text.as_bytes().get(end) == Some(&b'&') {
+                return None;
+            }
+            Some(end)
         }
         TailLanding::Reject => None,
     }
@@ -9214,9 +9640,11 @@ fn strict_known_scheme_quoted(
             }
         } else if (bare_kind.stops_at_whitespace()
             && bytes.get(closer_end..closer_end + 2) == Some(b"\\t"))
-            || is_strict_known_scheme_quoted_tail_boundary(
+            || (is_strict_known_scheme_quoted_tail_boundary(
                 text, closer_end, bare_kind, anchors, memo,
-            )
+            ) && !strict_quoted_tail_has_guarded_content(
+                text, closer_end, bare_kind, anchors, memo,
+            ))
             || is_frame_json_outer_quote_closer(text, closer_end, frame, &mut memo.quote_closer)
             || (matches!(
                 frame,
@@ -9246,11 +9674,13 @@ fn strict_known_scheme_quoted(
         }
     };
     let stop_at_query_amp = closed_end.is_some() && query_field;
+    let mut scan = StrictScanContext::plain(bare_kind, anchors);
+    scan.tail_guard_policy = TailGuardPolicy::SchemeCorrelation;
     let mut tail = StrictValueTailScan {
         text,
         comma_mode: StrictCommaMode::RecordTail,
         initial_frame_start: None,
-        scan: StrictScanContext::plain(bare_kind, anchors),
+        scan,
         clean_tail_until: 0,
     };
     let mut end = tail.run(scan_from, None, memo);
@@ -9283,6 +9713,23 @@ fn strict_known_scheme_quoted(
     }
     let end = clamp_enclosing_wrapper_end(text, site, scan_from, end, anchors, memo);
     checked_auth_span(text, (start, end))
+}
+
+/// Whether a clean quoted credential's trailing diagnostics contain a live
+/// guarded suffix rather than only prose or genuinely redacted values.
+fn strict_quoted_tail_has_guarded_content(
+    text: &str,
+    i: usize,
+    bare_kind: BareFrameKind,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> bool {
+    let pos = match text[i..].chars().next() {
+        Some(c) if is_python_space(c) => skip_python_non_eol_space(text, i),
+        Some(',' | ';' | '&') => skip_python_non_eol_space(text, i + 1),
+        _ => i,
+    };
+    preserved_tail_verdict(text, pos, bare_kind, anchors, memo).rejected
 }
 
 /// Whether a closed quote ends a bare known-scheme credential. Unlike an
@@ -11282,11 +11729,6 @@ fn opaque_auth_token(bytes: &[u8], value_start: usize) -> Option<(usize, usize)>
 /// correlation token also keeps its suffix instead of collapsing back to a
 /// preserved token at the separator.
 fn auth_bare_query_value_end(text: &str, start: usize, end: usize) -> usize {
-    if secret_impl::secret_correlation_token_end_at(text, start)
-        .is_some_and(|token_end| token_end < end)
-    {
-        return end;
-    }
     let bytes = text.as_bytes();
     let mut i = start;
     let mut memo = QuoteCloserMemo::default();
@@ -11314,6 +11756,49 @@ fn auth_bare_query_value_end(text: &str, start: usize, end: usize) -> usize {
         }
     }
     end
+}
+
+/// Apply the value grammar's tail guard when the generic query-boundary cut
+/// lands on a separator the fail-closed scan deliberately crossed. A
+/// structural fail-closed prefix before the `&` is never a clean flattened
+/// field boundary, so that cut cannot split the rejected tail.
+fn auth_bare_query_value_end_with_policy(
+    text: &str,
+    start: usize,
+    end: usize,
+    bare_kind: BareFrameKind,
+    anchors: PreservedAnchors,
+    policy: TailGuardPolicy,
+    memo: &mut AnchorScanMemo,
+) -> usize {
+    let cut = auth_bare_query_value_end(text, start, end);
+    if cut < end && text.as_bytes().get(cut) == Some(&b'&') {
+        let structural_prefix = text[start..cut].chars().any(|c| {
+            is_python_space(c)
+                || matches!(
+                    c,
+                    ',' | ';' | ':' | '"' | '\'' | '\\' | ')' | ']' | '}' | '>'
+                )
+        });
+        let guard_rejected = structural_prefix
+            || tail_guard_rejects(
+                text,
+                skip_python_non_eol_space(text, cut + 1),
+                bare_kind,
+                anchors,
+                separator_tail_guard_policy(policy),
+                memo,
+            );
+        if guard_rejected {
+            return end;
+        }
+        if secret_impl::secret_correlation_token_end_at(text, start)
+            .is_some_and(|token_end| token_end < end)
+        {
+            return end;
+        }
+    }
+    cut
 }
 
 /// Mask `Authorization`, `Proxy-Authorization`, and `proxy_authorization`
@@ -11842,6 +12327,42 @@ fn wrapper_json_value_end_with_stride(
 /// End of the remaining same-arity JSON object members starting with the
 /// value at `at`. A comma is only a boundary when another complete key/value
 /// member follows it.
+fn wrapper_json_object_tail_with_stride(
+    bytes: &[u8],
+    at: usize,
+    quote: u8,
+    arity: usize,
+    stride: usize,
+) -> WrapperArrayTail {
+    let mut value_start = at;
+    loop {
+        let Some(value_end) =
+            wrapper_json_value_end_with_stride(bytes, value_start, quote, arity, stride)
+        else {
+            return WrapperArrayTail::Failed(value_start);
+        };
+        let after = skip_hspace(bytes, value_end);
+        match bytes.get(after) {
+            None | Some(b'\r' | b'\n') => return WrapperArrayTail::Complete(after),
+            Some(b'}' | b']' | b')') => return WrapperArrayTail::Complete(after + 1),
+            Some(b',') => {
+                let key_start = skip_hspace(bytes, after + 1);
+                let Some(key_end) =
+                    wrapper_json_string_end_with_stride(bytes, key_start, quote, arity, stride)
+                else {
+                    return WrapperArrayTail::Failed(after);
+                };
+                let colon = skip_hspace(bytes, key_end);
+                if bytes.get(colon) != Some(&b':') {
+                    return WrapperArrayTail::Failed(after);
+                }
+                value_start = skip_hspace(bytes, colon + 1);
+            }
+            _ => return WrapperArrayTail::Failed(after),
+        }
+    }
+}
+
 fn wrapper_json_object_tail_end_with_stride(
     bytes: &[u8],
     at: usize,
@@ -11849,31 +12370,10 @@ fn wrapper_json_object_tail_end_with_stride(
     arity: usize,
     stride: usize,
 ) -> Option<usize> {
-    let mut value_start = at;
-    loop {
-        let value_end =
-            wrapper_json_value_end_with_stride(bytes, value_start, quote, arity, stride)?;
-        let after = skip_hspace(bytes, value_end);
-        match bytes.get(after) {
-            None | Some(b'\r' | b'\n') => return Some(after),
-            Some(b'}' | b']' | b')') => return Some(after + 1),
-            Some(b',') => {
-                let key_start = skip_hspace(bytes, after + 1);
-                let key_end =
-                    wrapper_json_string_end_with_stride(bytes, key_start, quote, arity, stride)?;
-                let colon = skip_hspace(bytes, key_end);
-                if bytes.get(colon) != Some(&b':') {
-                    return None;
-                }
-                value_start = skip_hspace(bytes, colon + 1);
-            }
-            _ => return None,
-        }
+    match wrapper_json_object_tail_with_stride(bytes, at, quote, arity, stride) {
+        WrapperArrayTail::Complete(end) => Some(end),
+        WrapperArrayTail::Failed(_) => None,
     }
-}
-
-fn wrapper_json_object_tail_end(bytes: &[u8], at: usize, quote: u8, arity: usize) -> Option<usize> {
-    wrapper_json_object_tail_end_with_stride(bytes, at, quote, arity, arity + 1)
 }
 
 enum WrapperArrayTail {
@@ -11970,8 +12470,7 @@ fn wrapper_json_outer_closer_at(
                         return None;
                     }
                     let value_start = skip_hspace(bytes, colon + 1);
-                    let end =
-                        wrapper_json_object_tail_end(bytes, value_start, quote, member_arity)?;
+                    let end = memo.wrapper_object_tail(bytes, value_start, quote, member_arity)?;
                     Some((member_arity, end))
                 });
                 // An object member tail must close with `}`; a `]`/`)` terminator
@@ -12206,6 +12705,21 @@ fn clamp_wrapper_quote_end(
             }
         }
         if slashes != wrapper_slashes {
+            if slashes < wrapper_slashes {
+                if slashes.is_multiple_of(2) {
+                    if is_json_outer_quote_closer(text, quote_pos, &mut memo.quote_closer) {
+                        return Some(quote_pos);
+                    }
+                } else if wrapper_closer_is_strong(
+                    text,
+                    quote_pos,
+                    quote,
+                    slashes,
+                    &mut memo.quote_closer,
+                ) {
+                    return Some(run_start);
+                }
+            }
             if matches!(wrapper, QuoteFrame::Escaped(_))
                 && slashes > wrapper_slashes
                 && slashes % 4 == 1
@@ -12426,8 +12940,12 @@ fn reclassified_empty_wrapper_anchor_span(
 /// every accepted span advances `cursor` past the consumed value, so each
 /// candidate inspects only its own bytes; the per-lane anchor-handoff memo
 /// adds a `BTreeMap` log factor (O(N log N), never quadratic) only on
-/// multi-anchor chains and nested legacy empty-header chains, and ordinary
-/// single-anchor paths allocate nothing for the memo.
+/// multi-anchor chains and nested legacy empty-header chains, conninfo's
+/// line-scoped sibling-sequence memo adds its `BTreeMap` log factor, deferred
+/// `api_key` owner/fallback suppression adds its sort/partition path, conninfo's
+/// per-arity line container views add `O(N)` per cached escape arity plus
+/// `O(log K)` active lookup, and ordinary single-anchor paths allocate nothing
+/// for the memo.
 /// Finish an extended-auth single token after its raw parser stopped at
 /// punctuation inside a validated serialized prose string. An escaped quote
 /// or a plain unlike quote is content, not a credential boundary; real or
@@ -12460,9 +12978,10 @@ fn encoded_prose_token_end(text: &str, mut end: usize, limit: usize, query_field
 
 const INLINE_STRICT_FRAMES: usize = 8;
 
-/// Small stack-inline buffer for the strict-owned header frames of one line.
-/// Ordinary lines with a few frames allocate nothing; only a line with more
-/// than [`INLINE_STRICT_FRAMES`] strict frames spills to the heap.
+/// Small stack-inline buffer for the strict-owned header frames of one scan
+/// call (shared across the input's lines). Inputs with at most
+/// [`INLINE_STRICT_FRAMES`] strict frames allocate nothing; only a scan call
+/// with more than that spills to the heap.
 enum StrictFrameBuf {
     Inline {
         items: [(usize, usize); INLINE_STRICT_FRAMES],
@@ -12668,14 +13187,26 @@ fn mask_header_lane_edits(
         };
         let accepted = value_at(scan_text, site, separators, scan_memo).and_then(|(start, end)| {
             // A `=`-delimited bare credential is one field of a flattened
-            // `key=value` dump, where an unquoted `&` opens the next field
-            // (while `&` inside a quoted `#auth-param` stays inside the
+            // `key=value` dump, where a clean unquoted `&` opens the next
+            // field (while `&` inside a quoted `#auth-param` stays inside the
             // value); the `:` frame runs to the end of the line. Every header
             // lane runs through this cut so extended, strict, and api-key bare
-            // `=` spans enforce the same query boundary.
+            // `=` spans enforce the same query boundary, with the strict
+            // grammar's guard retaining a rejected tail in the current span.
             let end = match frame {
                 AuthValueFrame::Bare { kind, .. } if kind.stops_at_query_amp() => {
-                    auth_bare_query_value_end(scan_text, start, end)
+                    let policy = if matches!(mode, HeaderLaneMode::Strict) {
+                        if leading_known_scheme_end(scan_text, value_start).is_some() {
+                            TailGuardPolicy::InactiveReservedAnchor
+                        } else {
+                            TailGuardPolicy::SchemeCorrelation
+                        }
+                    } else {
+                        TailGuardPolicy::None
+                    };
+                    auth_bare_query_value_end_with_policy(
+                        scan_text, start, end, kind, anchors, policy, scan_memo,
+                    )
                 }
                 AuthValueFrame::Bare { .. }
                 | AuthValueFrame::Quoted(_)
@@ -12929,7 +13460,8 @@ fn scheme_correlation_credential(
         anchors,
         TailGuardPolicy::SchemeCorrelation,
         memo,
-    ) {
+    ) || prose_tail_has_guarded_separator(text, token_end, bare_kind, anchors, memo)
+    {
         return None;
     }
     checked_auth_span(text, (value_start, token_end))
@@ -13021,6 +13553,7 @@ fn strict_auth_value(
                 frame_start,
                 role: StrictValueRole::Initial,
                 wrapper: wrapper.or_enclosing(frame_wrapper),
+                tail_guard_policy: TailGuardPolicy::None,
             },
             memo,
         );
@@ -13112,6 +13645,7 @@ fn strict_auth_value(
                                 frame_start,
                                 role: StrictValueRole::Initial,
                                 wrapper,
+                                tail_guard_policy: TailGuardPolicy::SchemeCorrelation,
                             },
                             memo,
                         );
@@ -13161,6 +13695,7 @@ fn strict_auth_value(
                 frame_start,
                 role,
                 wrapper,
+                tail_guard_policy: TailGuardPolicy::SchemeCorrelation,
             },
             memo,
         );
@@ -13264,40 +13799,59 @@ fn strict_value_derived_glued_tail_span(
     let bytes = text.as_bytes();
     let open_len = value_derived_frame_open_len(bytes, frame_content_start, frame)?;
     let closer_end = closer + auth_frame_closer_len(frame);
-    let clean_tail =
-        if closer == frame_content_start && !query_field && bytes.get(closer_end) == Some(&b'&') {
-            is_clean_immediate_empty_amp_tail(
-                text,
-                closer_end,
-                frame_start,
-                enclosing_wrapper,
-                query_field,
-                anchors,
-                memo,
-            )
-        } else {
-            is_strict_outer_quote_closer_with_kind(text, closer_end, bare_kind, memo, anchors)
-                || (bare_kind.stops_at_whitespace()
-                    && bytes.get(closer_end..closer_end + 2) == Some(b"\\t"))
-                || is_frame_json_outer_quote_closer(text, closer_end, frame, &mut memo.quote_closer)
-                || enclosing_wrapper.is_some_and(|wrapper| {
-                    matches_clean_wrapper_closer_at(
+    let clean_tail = if closer == frame_content_start
+        && !query_field
+        && bytes.get(closer_end) == Some(&b'&')
+    {
+        is_clean_immediate_empty_amp_tail(
+            text,
+            closer_end,
+            frame_start,
+            enclosing_wrapper,
+            query_field,
+            anchors,
+            memo,
+        )
+    } else {
+        (is_strict_outer_quote_closer_with_kind(text, closer_end, bare_kind, memo, anchors)
+            && !strict_quoted_tail_has_guarded_content(text, closer_end, bare_kind, anchors, memo))
+            || (bare_kind.stops_at_whitespace()
+                && bytes.get(closer_end..closer_end + 2) == Some(b"\\t"))
+            || is_frame_json_outer_quote_closer(text, closer_end, frame, &mut memo.quote_closer)
+            || (matches!(
+                frame,
+                AuthValueFrame::EscapedQuoted(_) | AuthValueFrame::DoubleEscapedQuoted(_)
+            ) && auth_frame_quote(frame).is_some_and(|quote| {
+                is_escaped_wrapper_close_before_json_delimiter(
+                    text, closer_end, quote, bare_kind, anchors, memo,
+                ) || (bytes.get(closer_end) == Some(&b'\\')
+                    && bytes.get(closer_end + 1) == Some(&quote)
+                    && is_strict_outer_quote_closer_with_kind(
                         text,
-                        closer_end,
-                        wrapper,
-                        query_field,
-                        anchors,
+                        closer_end + 2,
+                        bare_kind,
                         memo,
-                    ) || is_clean_enclosing_wrapper_closer(
-                        text,
-                        closer_end,
-                        wrapper,
-                        query_field,
                         anchors,
-                        memo,
-                    )
-                })
-        };
+                    ))
+            }))
+            || enclosing_wrapper.is_some_and(|wrapper| {
+                matches_clean_wrapper_closer_at(
+                    text,
+                    closer_end,
+                    wrapper,
+                    query_field,
+                    anchors,
+                    memo,
+                ) || is_clean_enclosing_wrapper_closer(
+                    text,
+                    closer_end,
+                    wrapper,
+                    query_field,
+                    anchors,
+                    memo,
+                )
+            })
+    };
     if clean_tail {
         return None;
     }
@@ -13309,8 +13863,22 @@ fn strict_value_derived_glued_tail_span(
         StrictValueRole::AfterResolvedPrefix,
     );
     scan.wrapper = wrapper;
+    scan.tail_guard_policy = TailGuardPolicy::SchemeCorrelation;
     let mut tail_end =
         strict_bare_content_end_with_mode(text, closer_end, comma_mode, None, scan, memo);
+    if let Some(scheme_end) = leading_known_scheme_end(text, closer_end) {
+        let cred_start = skip_hspace(bytes, scheme_end);
+        let known_end = strict_known_scheme_bare_fail_closed_end(
+            text,
+            cred_start,
+            bare_kind,
+            frame_start,
+            wrapper.wrap(),
+            anchors,
+            memo,
+        );
+        tail_end = tail_end.max(known_end);
+    }
     let resume_after_amp = closer == frame_content_start
         && !query_field
         && tail_end > closer_end
@@ -13424,6 +13992,7 @@ fn strict_opaque_value(
                         frame_start,
                         role: StrictValueRole::Initial,
                         wrapper,
+                        tail_guard_policy: TailGuardPolicy::None,
                     };
                     if let Some(next) = comma_ows_list_continuation(
                         text,
@@ -13438,7 +14007,7 @@ fn strict_opaque_value(
                             let tail_start = strict_preserved_list_tail_start(
                                 text,
                                 next,
-                                delimiter_query_field,
+                                bare_kind,
                                 wrapper.wrap(),
                                 frame_start,
                                 anchors,
@@ -13718,6 +14287,52 @@ fn strict_preserved_prefix_end(
     }
 }
 
+/// Whether `pos` starts an already-redacted preserved tail: an exact clean
+/// `***`, or a known scheme followed by an exact clean `***` credential, with
+/// no guarded suffix after any following separator, status, or whitespace.
+fn preserved_tail_is_already_redacted(
+    text: &str,
+    pos: usize,
+    bare_kind: BareFrameKind,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> bool {
+    let Some(end) = redacted_tail_token_end(text, pos) else {
+        return false;
+    };
+    redacted_tail_is_clean(text, end, bare_kind, anchors, memo)
+}
+
+/// Classification of the suffix after a preserved `***` or correlation token.
+struct PreservedTailVerdict {
+    clean_redacted: bool,
+    rejected: bool,
+}
+
+fn preserved_tail_verdict(
+    text: &str,
+    pos: usize,
+    bare_kind: BareFrameKind,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> PreservedTailVerdict {
+    let clean_redacted = preserved_tail_is_already_redacted(text, pos, bare_kind, anchors, memo);
+    let rejected = prose_tail_has_guarded_separator(text, pos, bare_kind, anchors, memo)
+        || (!clean_redacted
+            && tail_guard_rejects(
+                text,
+                pos,
+                bare_kind,
+                anchors,
+                TailGuardPolicy::SchemeCorrelation,
+                memo,
+            ));
+    PreservedTailVerdict {
+        clean_redacted,
+        rejected,
+    }
+}
+
 /// Whether `slice` holds no credential at all, only list separators and
 /// whitespace, so masking it would fabricate a `***` and change a comma-only
 /// value on the first round.
@@ -13781,34 +14396,40 @@ fn strict_comma_ows_list_value(
     let bytes = text.as_bytes();
     let mut start = strict_preserved_prefix_end(text, value_start, anchors, query_field, memo)
         .unwrap_or(value_start);
-    // A following correlation token must not become a preserved one-field
-    // span at a query `&`: use the colon tail geometry so a credential-bearing
-    // glued suffix remains inside the fail-closed edit.
-    let preserved_tail_start = skip_python_non_eol_space(text, start);
-    let fail_closed_trailing_correlation = start > value_start
-        && known_scheme_correlation_token_end_at(text, value_start).is_some()
-        && preserved_tail_start > start
-        && secret_impl::secret_correlation_token_end_at(text, preserved_tail_start).is_some();
-    // Only `***` skips the colon tail grammar at URI-query whitespace and
-    // record `,`/`;` boundaries. A correlation token without a scheme owner
-    // uses that grammar so trailing credential material masks instead of
-    // staying live.
     let preserved_next = text[start..].chars().next();
-    let uri_query_correlation_tail = uri_query
-        && start > value_start
-        && !bytes[value_start..].starts_with(b"***")
-        && (preserved_next.is_some_and(is_python_space)
-            || (matches!(preserved_next, Some(',' | ';'))
-                && is_strict_record_tail(text, start + 1)));
-    if uri_query
-        && start > value_start
-        && !fail_closed_trailing_correlation
-        && !uri_query_correlation_tail
-    {
-        let next = text[start..].chars().next();
+    let preserved_prefix = start > value_start;
+    let correlation_prefix = preserved_prefix && !bytes[value_start..].starts_with(b"***");
+    // A following guarded tail must not become a preserved one-field span at
+    // a separator: evaluate `SchemeCorrelation` over `&`, compact `,`/`;`, and
+    // whitespace tails before accepting the prefix, then use the colon tail
+    // geometry so a credential-bearing glued suffix stays in the fail-closed
+    // edit. A clean query `&`/`,`/`;` still ends the value.
+    let preserved_tail_position = if !preserved_prefix {
+        None
+    } else {
+        match preserved_next {
+            Some(c) if is_python_space(c) => Some(skip_python_non_eol_space(text, start)),
+            Some('&' | ',' | ';') => Some(skip_python_non_eol_space(text, start + 1)),
+            _ => None,
+        }
+    };
+    let (preserved_tail_clean_redacted, preserved_tail_rejected) =
+        preserved_tail_position.map_or((false, false), |pos| {
+            let verdict = preserved_tail_verdict(text, pos, bare_kind, anchors, memo);
+            (verdict.clean_redacted, verdict.rejected)
+        });
+    let guarded_preserved_tail = preserved_tail_rejected
+        || (uri_query
+            && correlation_prefix
+            && (preserved_next.is_some_and(is_python_space)
+                || (matches!(preserved_next, Some(',' | ';'))
+                    && is_strict_record_tail(text, start + 1))));
+    if uri_query && start > value_start && !guarded_preserved_tail {
+        let next = preserved_next;
         if next.is_none()
             || next.is_some_and(is_python_space)
             || matches!(next, Some('&'))
+            || preserved_tail_clean_redacted
             || (matches!(next, Some(',' | ';')) && is_strict_record_tail(text, start + 1))
             || (matches!(next, Some(')' | ']' | '}' | '>'))
                 && strict_frame_run_glued_content_start(text, start, query_field, anchors, memo)
@@ -13822,6 +14443,7 @@ fn strict_comma_ows_list_value(
             frame_start,
             role: StrictValueRole::Initial,
             wrapper,
+            tail_guard_policy: TailGuardPolicy::SchemeCorrelation,
         };
         let end = strict_value_end_scan(
             text,
@@ -13839,7 +14461,7 @@ fn strict_comma_ows_list_value(
         span_start += text[start..].chars().next().map_or(1, char::len_utf8);
         return checked_comma_ows_list_span(text, (span_start, end));
     }
-    let bare_kind = if fail_closed_trailing_correlation || uri_query_correlation_tail {
+    let bare_kind = if guarded_preserved_tail {
         BareFrameKind::Colon
     } else {
         bare_kind
@@ -13859,6 +14481,7 @@ fn strict_comma_ows_list_value(
                 frame_start,
                 role: StrictValueRole::Initial,
                 wrapper,
+                tail_guard_policy: TailGuardPolicy::SchemeCorrelation,
             };
             let next_elem = comma_ows_list_continuation(
                 text,
@@ -13872,7 +14495,7 @@ fn strict_comma_ows_list_value(
             let next_elem = match scan_preserved_list_tail(
                 text,
                 next_elem,
-                query_field,
+                bare_kind,
                 wrapper.wrap(),
                 frame_start,
                 anchors,
@@ -13914,15 +14537,21 @@ fn strict_comma_ows_list_value(
                         frame_start,
                         role: StrictValueRole::AfterResolvedPrefix,
                         wrapper,
+                        tail_guard_policy: TailGuardPolicy::SchemeCorrelation,
                     },
                     memo,
                 )
             }
             _ => {
                 let after_sep = start + text[start..].chars().next().map_or(1, char::len_utf8);
+                let scan_start = if uri_query && guarded_preserved_tail {
+                    after_sep
+                } else {
+                    start
+                };
                 strict_value_end_scan(
                     text,
-                    start,
+                    scan_start,
                     StrictCommaMode::CommaOwsList,
                     None,
                     separators.filter(|_| {
@@ -13935,6 +14564,7 @@ fn strict_comma_ows_list_value(
                         frame_start,
                         role: StrictValueRole::Initial,
                         wrapper,
+                        tail_guard_policy: TailGuardPolicy::SchemeCorrelation,
                     },
                     memo,
                 )
@@ -13961,6 +14591,11 @@ fn strict_comma_ows_list_value(
                 frame_start,
                 role: StrictValueRole::Initial,
                 wrapper,
+                tail_guard_policy: if uri_query {
+                    TailGuardPolicy::SchemeCorrelation
+                } else {
+                    TailGuardPolicy::None
+                },
             },
             memo,
         )
@@ -14659,19 +15294,30 @@ fn is_preserved_quoted_element(text: &str, content_start: usize, close_pos: usiz
 fn is_clean_preserved_list_tail(
     text: &str,
     after: usize,
-    query_field: bool,
+    bare_kind: BareFrameKind,
     wrapper: Option<QuoteFrame>,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> bool {
+    let query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
-    matches!(bytes.get(after), None | Some(b'\r' | b'\n'))
+    let clean_boundary = matches!(bytes.get(after), None | Some(b'\r' | b'\n'))
         || wrapper.is_some_and(|wrapper| {
             matches_wrapper_closer_at(text, after, wrapper, query_field, &mut memo.quote_closer)
         })
-        || is_strict_outer_quote_closer(text, after, query_field, memo, anchors)
+        || is_strict_outer_quote_closer_with_kind(text, after, bare_kind, memo, anchors)
         || is_anchor_at(text, after, anchors, query_field, memo)
-        || is_strict_field_or_delegable_anchor_at(text, after, anchors, query_field, memo)
+        || is_strict_field_or_delegable_anchor_at(text, after, anchors, query_field, memo);
+    if !clean_boundary {
+        return false;
+    }
+    let tail_position = match text[after..].chars().next() {
+        Some(c) if is_python_space(c) => Some(skip_python_non_eol_space(text, after)),
+        Some('&' | ',' | ';') => Some(skip_python_non_eol_space(text, after + 1)),
+        _ => None,
+    };
+    !tail_position
+        .is_some_and(|pos| preserved_tail_verdict(text, pos, bare_kind, anchors, memo).rejected)
 }
 
 enum PreservedListTail {
@@ -14685,19 +15331,21 @@ enum PreservedListTail {
 fn scan_preserved_list_tail(
     text: &str,
     mut elem_pos: usize,
-    query_field: bool,
+    bare_kind: BareFrameKind,
     wrapper: Option<QuoteFrame>,
     frame_start: usize,
     anchors: PreservedAnchors,
     memo: &mut AnchorScanMemo,
 ) -> PreservedListTail {
+    let query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
     let scan = StrictScanContext {
-        bare_kind: BareFrameKind::from_query_field(query_field),
+        bare_kind,
         anchors,
         frame_start,
         role: StrictValueRole::Initial,
         wrapper: WrapperProvenance::from_parts(None, wrapper),
+        tail_guard_policy: TailGuardPolicy::SchemeCorrelation,
     };
     let mut last_end = elem_pos;
     loop {
@@ -14748,7 +15396,7 @@ fn scan_preserved_list_tail(
                         None => return PreservedListTail::AllPreserved(closer_end),
                     }
                 }
-                if is_clean_preserved_list_tail(text, after, query_field, wrapper, anchors, memo) {
+                if is_clean_preserved_list_tail(text, after, bare_kind, wrapper, anchors, memo) {
                     return PreservedListTail::AllPreserved(closer_end);
                 }
                 return PreservedListTail::Unredacted(elem_pos);
@@ -14777,7 +15425,7 @@ fn scan_preserved_list_tail(
                     None => return PreservedListTail::AllPreserved(preserved_end),
                 }
             }
-            if is_clean_preserved_list_tail(text, after, query_field, wrapper, anchors, memo) {
+            if is_clean_preserved_list_tail(text, after, bare_kind, wrapper, anchors, memo) {
                 return PreservedListTail::AllPreserved(preserved_end);
             }
             return PreservedListTail::Unredacted(elem_pos);
@@ -14791,7 +15439,7 @@ fn scan_preserved_list_tail(
 fn strict_preserved_list_tail_start(
     text: &str,
     elem_pos: usize,
-    query_field: bool,
+    bare_kind: BareFrameKind,
     wrapper: Option<QuoteFrame>,
     frame_start: usize,
     anchors: PreservedAnchors,
@@ -14800,7 +15448,7 @@ fn strict_preserved_list_tail_start(
     match scan_preserved_list_tail(
         text,
         elem_pos,
-        query_field,
+        bare_kind,
         wrapper,
         frame_start,
         anchors,
@@ -15010,6 +15658,21 @@ impl StrictValueTailScan<'_> {
                             if is_reserved_anchor_shape_at(text, i) {
                                 fail_closed_anchor_start = true;
                             }
+                            if let Some(scheme_end) = leading_known_scheme_end(text, i) {
+                                let cred_start = skip_hspace(bytes, scheme_end);
+                                let known_end = strict_known_scheme_bare_fail_closed_end(
+                                    text,
+                                    cred_start,
+                                    scan.bare_kind,
+                                    scan.frame_start,
+                                    scan.clamp_wrapper(),
+                                    anchors,
+                                    memo,
+                                );
+                                if known_end > i {
+                                    i = known_end;
+                                }
+                            }
                             continue;
                         }
                         QuotedElementScan::Stopped(stop_pos) => {
@@ -15042,19 +15705,65 @@ impl StrictValueTailScan<'_> {
             match bytes[i] {
                 b'\r' | b'\n' => break,
                 b'&' => {
-                    if query_field
-                        || is_clean_auth_record_tail(text, i, query_field, anchors, memo)
-                        || is_strict_field_or_delegable_anchor_at(
+                    let clean_record_end =
+                        clean_auth_record_tail_end(text, i, query_field, anchors, memo);
+                    let separator_policy = separator_tail_guard_policy(scan.tail_guard_policy);
+                    let guard_rejected = (query_field
+                        && !matches!(scan.tail_guard_policy, TailGuardPolicy::None)
+                        && tail_guard_rejects(
                             text,
-                            i + 1,
+                            skip_python_non_eol_space(text, i + 1),
+                            scan.bare_kind,
                             anchors,
-                            query_field,
+                            separator_policy,
                             memo,
-                        )
-                    {
+                        ))
+                        || clean_record_end.is_some_and(|end| {
+                            tail_guard_rejects(
+                                text,
+                                end,
+                                scan.bare_kind,
+                                anchors,
+                                separator_policy,
+                                memo,
+                            )
+                        });
+                    let clean_record_tail = clean_record_end.is_some() && !guard_rejected;
+                    let tail_field = is_strict_field_or_delegable_anchor_at(
+                        text,
+                        i + 1,
+                        anchors,
+                        query_field,
+                        memo,
+                    );
+                    let query_amp_boundary = if !query_field {
+                        clean_record_tail || tail_field
+                    } else if matches!(scan.tail_guard_policy, TailGuardPolicy::None) {
+                        true
+                    } else {
+                        !guard_rejected
+                            && (i == start
+                                || tail_field
+                                || !text[start..i].chars().any(|c| {
+                                    is_python_space(c)
+                                        || matches!(
+                                            c,
+                                            ',' | ';'
+                                                | ':'
+                                                | '"'
+                                                | '\''
+                                                | '\\'
+                                                | ')'
+                                                | ']'
+                                                | '}'
+                                                | '>'
+                                        )
+                                }))
+                    };
+                    if query_amp_boundary {
                         break;
                     }
-                    if is_reserved_anchor_shape_at(text, i + 1) {
+                    if guard_rejected || is_reserved_anchor_shape_at(text, i + 1) {
                         fail_closed_anchor_start = true;
                     }
                     if i >= clean_tail_until {
@@ -15102,6 +15811,21 @@ impl StrictValueTailScan<'_> {
                                 if is_reserved_anchor_shape_at(text, i) {
                                     fail_closed_anchor_start = true;
                                 }
+                                if let Some(scheme_end) = leading_known_scheme_end(text, i) {
+                                    let cred_start = skip_hspace(bytes, scheme_end);
+                                    let known_end = strict_known_scheme_bare_fail_closed_end(
+                                        text,
+                                        cred_start,
+                                        scan.bare_kind,
+                                        scan.frame_start,
+                                        scan.clamp_wrapper(),
+                                        anchors,
+                                        memo,
+                                    );
+                                    if known_end > i {
+                                        i = known_end;
+                                    }
+                                }
                                 continue;
                             }
                             if !is_strict_outer_quote_closer_with_kind(
@@ -15139,6 +15863,21 @@ impl StrictValueTailScan<'_> {
                                 if is_reserved_anchor_shape_at(text, i) {
                                     fail_closed_anchor_start = true;
                                 }
+                                if let Some(scheme_end) = leading_known_scheme_end(text, i) {
+                                    let cred_start = skip_hspace(bytes, scheme_end);
+                                    let known_end = strict_known_scheme_bare_fail_closed_end(
+                                        text,
+                                        cred_start,
+                                        scan.bare_kind,
+                                        scan.frame_start,
+                                        scan.clamp_wrapper(),
+                                        anchors,
+                                        memo,
+                                    );
+                                    if known_end > i {
+                                        i = known_end;
+                                    }
+                                }
                                 continue;
                             }
                             if !is_strict_outer_quote_closer_with_kind(
@@ -15168,19 +15907,47 @@ impl StrictValueTailScan<'_> {
                 }
                 b',' => match comma_mode {
                     StrictCommaMode::UriQuery => {
-                        if is_strict_record_tail(text, i + 1)
+                        let clean_record_end =
+                            clean_auth_record_tail_end(text, i, query_field, anchors, memo);
+                        let guard_rejected = clean_record_end.is_some_and(|end| {
+                            tail_guard_rejects(
+                                text,
+                                end,
+                                scan.bare_kind,
+                                anchors,
+                                separator_tail_guard_policy(scan.tail_guard_policy),
+                                memo,
+                            )
+                        });
+                        if (clean_record_end.is_some() && !guard_rejected)
                             || is_anchor_at(text, i + 1, anchors, query_field, memo)
                         {
                             break;
+                        }
+                        if guard_rejected {
+                            fail_closed_anchor_start = true;
                         }
                     }
                     StrictCommaMode::RecordTail => {
-                        if is_clean_auth_record_tail(text, i, query_field, anchors, memo)
+                        let clean_record_end =
+                            clean_auth_record_tail_end(text, i, query_field, anchors, memo);
+                        let guard_rejected = clean_record_end.is_some_and(|end| {
+                            tail_guard_rejects(
+                                text,
+                                end,
+                                scan.bare_kind,
+                                anchors,
+                                separator_tail_guard_policy(scan.tail_guard_policy),
+                                memo,
+                            )
+                        });
+                        let clean_record_tail = clean_record_end.is_some() && !guard_rejected;
+                        if clean_record_tail
                             || is_anchor_at(text, i + 1, anchors, query_field, memo)
                         {
                             break;
                         }
-                        if is_reserved_anchor_shape_at(text, i + 1) {
+                        if guard_rejected || is_reserved_anchor_shape_at(text, i + 1) {
                             fail_closed_anchor_start = true;
                         }
                         if i >= clean_tail_until
@@ -15277,10 +16044,25 @@ impl StrictValueTailScan<'_> {
                 },
                 b';' => {
                     if matches!(comma_mode, StrictCommaMode::UriQuery) {
-                        if is_strict_record_tail(text, i + 1)
+                        let clean_record_end =
+                            clean_auth_record_tail_end(text, i, query_field, anchors, memo);
+                        let guard_rejected = clean_record_end.is_some_and(|end| {
+                            tail_guard_rejects(
+                                text,
+                                end,
+                                scan.bare_kind,
+                                anchors,
+                                separator_tail_guard_policy(scan.tail_guard_policy),
+                                memo,
+                            )
+                        });
+                        if (clean_record_end.is_some() && !guard_rejected)
                             || is_anchor_at(text, i + 1, anchors, query_field, memo)
                         {
                             break;
+                        }
+                        if guard_rejected {
+                            fail_closed_anchor_start = true;
                         }
                     } else {
                         let next = skip_hspace(bytes, i + 1);
@@ -15305,6 +16087,16 @@ impl StrictValueTailScan<'_> {
                             if let Some(clean_end) =
                                 clean_auth_record_tail_end(text, i, query_field, anchors, memo)
                             {
+                                if tail_guard_rejects(
+                                    text,
+                                    clean_end,
+                                    scan.bare_kind,
+                                    anchors,
+                                    separator_tail_guard_policy(scan.tail_guard_policy),
+                                    memo,
+                                ) {
+                                    fail_closed_anchor_start = true;
+                                }
                                 clean_tail_until = clean_tail_until.max(clean_end);
                             } else if let Some(next) = strict_frame_tail_scan_start(
                                 text,
@@ -15323,8 +16115,27 @@ impl StrictValueTailScan<'_> {
                     }
                 }
                 b' ' | b'\t' => {
-                    if uri_query {
-                        break;
+                    if uri_query && !fail_closed_anchor_start {
+                        let next = skip_python_non_eol_space(text, i);
+                        if matches!(scan.tail_guard_policy, TailGuardPolicy::None)
+                            || (!tail_guard_rejects(
+                                text,
+                                next,
+                                scan.bare_kind,
+                                anchors,
+                                scan.tail_guard_policy,
+                                memo,
+                            ) && !prose_tail_has_guarded_separator(
+                                text,
+                                next,
+                                scan.bare_kind,
+                                anchors,
+                                memo,
+                            ))
+                        {
+                            break;
+                        }
+                        fail_closed_anchor_start = true;
                     }
                     let name_start = skip_hspace(bytes, i);
                     if auth_header_scheme_suffix_start(text, start, i).is_some()
@@ -15364,7 +16175,7 @@ impl StrictValueTailScan<'_> {
                             i,
                             scan.bare_kind,
                             anchors,
-                            TailGuardPolicy::None,
+                            scan.tail_guard_policy,
                             memo,
                         ) {
                             clean_tail_until = clean_tail_until.max(clean_end);
@@ -15420,10 +16231,39 @@ impl StrictValueTailScan<'_> {
                 // non-EOL run in one step so repeated whitespace stays O(N) while
                 // still stopping before a recognized header or PEM anchor.
                 b'\x0b' | b'\x0c' | 0x1c..=0x1f => {
-                    if uri_query {
-                        break;
-                    }
                     let next = skip_python_non_eol_space(text, i + 1);
+                    if uri_query {
+                        if !fail_closed_anchor_start
+                            && (matches!(scan.tail_guard_policy, TailGuardPolicy::None)
+                                || (!tail_guard_rejects(
+                                    text,
+                                    next,
+                                    scan.bare_kind,
+                                    anchors,
+                                    scan.tail_guard_policy,
+                                    memo,
+                                ) && !prose_tail_has_guarded_separator(
+                                    text,
+                                    next,
+                                    scan.bare_kind,
+                                    anchors,
+                                    memo,
+                                )))
+                        {
+                            break;
+                        }
+                        if !fail_closed_anchor_start {
+                            fail_closed_anchor_start = true;
+                        }
+                        if is_anchor_at(text, next, anchors, query_field, memo) {
+                            break;
+                        }
+                        if is_reserved_anchor_shape_at(text, next) {
+                            fail_closed_anchor_start = true;
+                        }
+                        i = next;
+                        continue;
+                    }
                     if is_anchor_at(text, next, anchors, query_field, memo) {
                         break;
                     }
@@ -15457,7 +16297,37 @@ impl StrictValueTailScan<'_> {
                 b if b >= 0x80 => {
                     if let Some(c) = text[i..].chars().next() {
                         if uri_query && is_python_space(c) {
-                            break;
+                            let next = skip_python_non_eol_space(text, i + c.len_utf8());
+                            if !fail_closed_anchor_start
+                                && (matches!(scan.tail_guard_policy, TailGuardPolicy::None)
+                                    || (!tail_guard_rejects(
+                                        text,
+                                        next,
+                                        scan.bare_kind,
+                                        anchors,
+                                        scan.tail_guard_policy,
+                                        memo,
+                                    ) && !prose_tail_has_guarded_separator(
+                                        text,
+                                        next,
+                                        scan.bare_kind,
+                                        anchors,
+                                        memo,
+                                    )))
+                            {
+                                break;
+                            }
+                            if !fail_closed_anchor_start {
+                                fail_closed_anchor_start = true;
+                            }
+                            if is_anchor_at(text, next, anchors, query_field, memo) {
+                                break;
+                            }
+                            if is_reserved_anchor_shape_at(text, next) {
+                                fail_closed_anchor_start = true;
+                            }
+                            i = next;
+                            continue;
                         }
                         // Every non-ASCII scalar is a header left boundary, not
                         // only the Unicode whitespace that ends this value class.
@@ -15545,22 +16415,32 @@ fn comma_ows_list_continuation(
         StrictFrameContext::for_mode(frame_start, StrictValueRole::Initial, comma_mode)
     });
     let clean_record_tail = if bytes.get(next) == Some(&b'&') {
-        if let Some(ctx) = initial_ctx {
-            matches!(
-                strict_frame_tail_scan_start(
-                    text,
-                    comma_pos,
-                    query_field,
-                    anchors,
-                    memo,
-                    Some(ctx)
-                ),
-                StrictFrameTailScan::CleanFromStart(_)
-                    | StrictFrameTailScan::CleanAfterQuote { .. }
-            )
+        let landed = if let Some(ctx) = initial_ctx {
+            match strict_frame_tail_scan_start(
+                text,
+                comma_pos,
+                query_field,
+                anchors,
+                memo,
+                Some(ctx),
+            ) {
+                StrictFrameTailScan::CleanFromStart(end)
+                | StrictFrameTailScan::CleanAfterQuote { end, .. } => Some(end),
+                StrictFrameTailScan::Content(_) => None,
+            }
         } else {
-            is_clean_auth_record_tail(text, comma_pos, query_field, anchors, memo)
-        }
+            clean_auth_record_tail_end(text, comma_pos, query_field, anchors, memo)
+        };
+        landed.is_some_and(|end| {
+            !tail_guard_rejects(
+                text,
+                end,
+                scan.bare_kind,
+                anchors,
+                scan.tail_guard_policy,
+                memo,
+            )
+        })
     } else {
         is_strict_record_tail(text, next)
     };
@@ -19173,6 +20053,7 @@ fn redacted_auth_value_final_end(
         frame_start: cred_start,
         role: StrictValueRole::Initial,
         wrapper: WrapperProvenance::from_parts(None, wrapper),
+        tail_guard_policy: TailGuardPolicy::None,
     };
     let Some(next_elem) = comma_ows_list_continuation(
         text,
@@ -19186,13 +20067,7 @@ fn redacted_auth_value_final_end(
         return Some(element_end);
     };
     match scan_preserved_list_tail(
-        text,
-        next_elem,
-        query_field,
-        wrapper,
-        cred_start,
-        anchors,
-        memo,
+        text, next_elem, bare_kind, wrapper, cred_start, anchors, memo,
     ) {
         PreservedListTail::AllPreserved(end) => Some(end),
         PreservedListTail::Unredacted(_) => None,
@@ -21033,124 +21908,391 @@ impl ConninfoOpenQuotes {
     }
 }
 
-/// Whether a real opener from the value's container stack matches a closing
-/// bracket after a candidate outer quote. Raw bracket positions are only
-/// candidates; the tracker's quote barriers reject brackets inside siblings.
-fn conninfo_matching_container_close_after(
-    text: &str,
-    start: usize,
-    mut at: usize,
-    memo: &mut AnchorScanMemo,
-) -> bool {
-    let bytes = text.as_bytes();
-    while at < bytes.len() {
-        let c = text[at..].chars().next().expect("at is in bounds");
-        if matches!(c, '\r' | '\n') {
-            return false;
-        }
-        if matches!(c, ')' | ']' | '}' | '>') {
-            if memo.brackets.matches_open_kind_at(text, at) {
-                return true;
-            }
-            if c == ')'
-                && let Some(open) = memchr::memrchr(b'(', &bytes[..start])
-                && !bytes[open + 1..start].contains(&b')')
-            {
-                return true;
-            }
-        }
-        at += c.len_utf8();
-    }
-    false
+/// Sentinel for an absent position in [`ConninfoContainerSpan`].
+const CONNINFO_NO_POS: usize = usize::MAX;
+
+/// One container opener on the conninfo line's structural view, with its
+/// matching closer and the last depth-0 credential-named object key inside it.
+#[derive(Clone, Copy, Default)]
+struct ConninfoContainerSpan {
+    open_pos: usize,
+    close_pos: usize,
+    open_byte: u8,
+    last_cred_key_pos: usize,
+    parent: u32,
 }
 
-/// Whether a following sibling contains a credential-named key. Conninfo's
-/// `name=` grammar cannot mask a JSON `name:` sibling independently, so such a
-/// sibling must remain inside the current fail-closed value instead of being
-/// exposed by an early outer-quote stop.
-fn conninfo_sibling_has_credential_key(text: &str, at: usize) -> bool {
-    let bytes = text.as_bytes();
-    let line_end = memchr::memchr2(b'\r', b'\n', &bytes[at..]).map_or(bytes.len(), |rel| at + rel);
-    let mut cursor = at;
-    while let Some(rel) = memchr::memchr(b':', &bytes[cursor..line_end]) {
-        let colon = cursor + rel;
-        let before = skip_hspace_back(bytes, colon, at);
-        let name_end = skip_quote_frame_back(bytes, before, at);
-        if match_name(&EXTENDED_PARAM_NAMES, bytes, name_end, at).is_some() {
-            return true;
-        }
-        cursor = colon + 1;
+impl ConninfoContainerSpan {
+    fn active_at(self, pos: usize) -> bool {
+        pos > self.open_pos && (self.close_pos == CONNINFO_NO_POS || pos <= self.close_pos)
     }
-    false
+
+    fn has_credential_key_from(self, from: usize) -> bool {
+        self.last_cred_key_pos != CONNINFO_NO_POS && self.last_cred_key_pos >= from
+    }
+}
+
+/// Structural view of one conninfo line at one escape arity: a single opener
+/// stays in the inline slot without allocating, while lines with multiple
+/// openers spill into the retained, opener-ordered table plus a segment tree
+/// over closer positions for `O(log K)` active-container lookup.
+#[derive(Default)]
+struct ConninfoArityView {
+    arity: usize,
+    inline: ConninfoContainerSpan,
+    inline_valid: bool,
+    spilled: bool,
+    spans: Vec<ConninfoContainerSpan>,
+    /// Iterative segment tree of maximum `close_pos`; only populated when
+    /// `spans` is spilled (a single opener resolves from `inline`).
+    max_close: Vec<usize>,
+}
+
+impl ConninfoArityView {
+    fn build(&mut self, text: &str, line_start: usize, line_end: usize, arity: usize) {
+        let bytes = text.as_bytes();
+        let mut top: Option<usize> = None;
+        let mut i = line_start;
+        while i < line_end {
+            let b = bytes[i];
+            let quote_start = if arity == 0 {
+                if matches!(b, b'"' | b'\'') {
+                    let mut back = 0;
+                    let mut k = i;
+                    while k > line_start && bytes[k - 1] == b'\\' {
+                        back += 1;
+                        k -= 1;
+                    }
+                    (back % 2 == 0).then_some((i, b))
+                } else {
+                    None
+                }
+            } else if b == b'\\' {
+                let mut j = i;
+                while j < line_end && bytes[j] == b'\\' {
+                    j += 1;
+                }
+                let marker = (j - i == arity && matches!(bytes.get(j), Some(b'"' | b'\'')))
+                    .then(|| (i, bytes[j]));
+                if marker.is_none() {
+                    i = j;
+                    continue;
+                }
+                marker
+            } else {
+                None
+            };
+            if let Some((marker_start, quote)) = quote_start {
+                let Some(end) = wrapper_json_string_end_with_stride(
+                    bytes,
+                    marker_start,
+                    quote,
+                    arity,
+                    arity + 1,
+                ) else {
+                    break;
+                };
+                if end > line_end {
+                    break;
+                }
+                if let Some(ti) = top {
+                    let open_byte = if self.spilled {
+                        self.spans[ti].open_byte
+                    } else {
+                        self.inline.open_byte
+                    };
+                    if open_byte == b'{' {
+                        let after = skip_hspace(bytes, end);
+                        if bytes.get(after) == Some(&b':') {
+                            let content_start = marker_start + arity + 1;
+                            let content_end = end - (arity + 1);
+                            if content_start <= content_end {
+                                let name = &bytes[content_start..content_end];
+                                // An escaped key's raw bytes are not its decoded
+                                // name; treat any escape as unclassifiable and
+                                // fail closed as a credential-named key.
+                                if name.contains(&b'\\')
+                                    || EXTENDED_PARAM_NAMES
+                                        .iter()
+                                        .any(|param| name.eq_ignore_ascii_case(param.as_bytes()))
+                                {
+                                    let slot = if self.spilled {
+                                        &mut self.spans[ti]
+                                    } else {
+                                        &mut self.inline
+                                    };
+                                    slot.last_cred_key_pos = marker_start;
+                                }
+                            }
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+            if matches!(b, b'{' | b'[' | b'(') {
+                let span = ConninfoContainerSpan {
+                    open_pos: i,
+                    close_pos: CONNINFO_NO_POS,
+                    open_byte: b,
+                    last_cred_key_pos: CONNINFO_NO_POS,
+                    parent: top.map_or(u32::MAX, |ti| ti as u32),
+                };
+                if !self.spilled && !self.inline_valid {
+                    self.inline = span;
+                    self.inline_valid = true;
+                    top = Some(0);
+                } else {
+                    if !self.spilled {
+                        let inline = self.inline;
+                        self.spans.clear();
+                        self.spans.push(inline);
+                        self.inline_valid = false;
+                        self.spilled = true;
+                    }
+                    let index = self.spans.len();
+                    self.spans.push(span);
+                    top = Some(index);
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'}' | b']' | b')') {
+                if let Some(ti) = top {
+                    let current = if self.spilled {
+                        self.spans[ti]
+                    } else {
+                        self.inline
+                    };
+                    if matches!(
+                        (current.open_byte, b),
+                        (b'{', b'}') | (b'[', b']') | (b'(', b')')
+                    ) {
+                        if self.spilled {
+                            self.spans[ti].close_pos = i;
+                        } else {
+                            self.inline.close_pos = i;
+                        }
+                        top = (current.parent != u32::MAX).then_some(current.parent as usize);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            i += 1;
+        }
+        if self.spilled {
+            self.build_close_tree();
+        }
+    }
+
+    fn build_close_tree(&mut self) {
+        let count = self.spans.len();
+        if count == 0 {
+            self.max_close.clear();
+            return;
+        }
+        let size = count.next_power_of_two();
+        self.max_close.clear();
+        self.max_close.resize(size * 2, 0);
+        for (index, span) in self.spans.iter().enumerate() {
+            self.max_close[size + index] = span.close_pos;
+        }
+        for node in (1..size).rev() {
+            self.max_close[node] = self.max_close[node * 2].max(self.max_close[node * 2 + 1]);
+        }
+    }
+
+    fn find_rightmost_active(
+        &self,
+        node: usize,
+        left: usize,
+        right: usize,
+        max_index: usize,
+        pos: usize,
+    ) -> Option<usize> {
+        if left > max_index || self.max_close[node] < pos {
+            return None;
+        }
+        if left == right {
+            return Some(left);
+        }
+        let mid = left + (right - left) / 2;
+        self.find_rightmost_active(node * 2 + 1, mid + 1, right, max_index, pos)
+            .or_else(|| self.find_rightmost_active(node * 2, left, mid, max_index, pos))
+    }
+
+    fn rightmost_active(&self, max_index: usize, pos: usize) -> Option<usize> {
+        let size = self.max_close.len() / 2;
+        // Find the rightmost leaf in `[0, max_index]` whose closer is at or
+        // after `pos`, skipping subtrees whose maximum closer is too early
+        // and backtracking left when a later sibling only contains inactive
+        // spans. Ancestor links are never walked.
+        self.find_rightmost_active(1, 0, size - 1, max_index, pos)
+    }
+
+    fn active_at(&self, pos: usize) -> Option<ConninfoContainerSpan> {
+        if !self.spilled {
+            let span = self.inline;
+            return (self.inline_valid && span.active_at(pos)).then_some(span);
+        }
+        let index = self.spans.partition_point(|span| span.open_pos < pos);
+        let current = index.checked_sub(1)?;
+        let found = self.rightmost_active(current, pos)?;
+        Some(self.spans[found])
+    }
+}
+
+/// Line-scoped conninfo memo caching one [`ConninfoArityView`] per escape arity
+/// seen on the current line. Alternating serializer depths reuse their built
+/// views instead of rebuilding the line, while a single active arity stays in
+/// the allocation-free inline slot.
+#[derive(Default)]
+struct ConninfoLineMemo {
+    line_valid: bool,
+    line_start: usize,
+    line_end: usize,
+    primary: ConninfoArityView,
+    primary_valid: bool,
+    extra: Vec<ConninfoArityView>,
+    /// Memoized strict sibling-sequence verdicts keyed by item start on the
+    /// current line; one validation records every sibling start it visited.
+    sibling_sequences: BTreeMap<usize, bool>,
+}
+
+impl ConninfoLineMemo {
+    fn view_mut(&mut self, text: &str, pos: usize, arity: usize) -> &mut ConninfoArityView {
+        let bytes = text.as_bytes();
+        let at = pos.min(bytes.len());
+        if !self.line_valid || at < self.line_start || at > self.line_end {
+            let (line_start, line_end) = bracket_line_bounds(bytes, at);
+            self.line_valid = true;
+            self.line_start = line_start;
+            self.line_end = line_end;
+            self.primary = ConninfoArityView::default();
+            self.primary_valid = false;
+            self.extra.clear();
+            self.sibling_sequences.clear();
+        }
+        let line_start = self.line_start;
+        let line_end = self.line_end;
+        if self.primary_valid && self.primary.arity == arity {
+            return &mut self.primary;
+        }
+        if !self.primary_valid {
+            self.primary_valid = true;
+            self.primary.arity = arity;
+            self.primary.build(text, line_start, line_end, arity);
+            return &mut self.primary;
+        }
+        match self.extra.binary_search_by_key(&arity, |view| view.arity) {
+            Ok(index) => &mut self.extra[index],
+            Err(index) => {
+                self.extra.insert(index, ConninfoArityView::default());
+                let view = &mut self.extra[index];
+                view.arity = arity;
+                view.build(text, line_start, line_end, arity);
+                view
+            }
+        }
+    }
+}
+
+impl AnchorScanMemo {
+    /// The innermost unclosed container span in front of `pos` on its line in
+    /// the given conninfo escape arity, built once per line and arity and
+    /// queried without walking closed parent chains.
+    fn conninfo_span_at(
+        &mut self,
+        text: &str,
+        pos: usize,
+        arity: usize,
+    ) -> Option<ConninfoContainerSpan> {
+        self.conninfo_line.view_mut(text, pos, arity).active_at(pos)
+    }
+
+    /// Whether the strict sibling sequence starting at `pos` is valid, reusing
+    /// the line-scoped verdict memo and recording every visited sibling start.
+    fn conninfo_sibling_sequence_valid(&mut self, text: &str, pos: usize) -> bool {
+        if let Some(&valid) = self.conninfo_line.sibling_sequences.get(&pos) {
+            return valid;
+        }
+        let mut starts = Vec::new();
+        let valid = {
+            let mut recorder = StrictSiblingRecorder {
+                allow_logfmt_tail: true,
+                starts: Some(&mut starts),
+            };
+            is_strict_json_sibling_sequence_record(
+                text,
+                pos,
+                false,
+                false,
+                QuotedKeyMemberMode::Representation,
+                &mut self.quote_closer,
+                &mut recorder,
+            )
+        };
+        for start in starts {
+            self.conninfo_line.sibling_sequences.insert(start, valid);
+        }
+        valid
+    }
 }
 
 /// Whether a plain quote closes a complete serialized container rather than
-/// merely a plausible sibling prefix. The strict sibling parser owns the
-/// grammar; the bracket tracker proves that the enclosing container closes.
+/// merely a plausible sibling prefix. The enclosing container span proves both
+/// sibling depth and that the container closes after the candidate quote.
 fn conninfo_json_outer_quote_closer(
     text: &str,
     start: usize,
     quote_pos: usize,
     memo: &mut AnchorScanMemo,
 ) -> bool {
-    if !is_json_outer_quote_closer(text, quote_pos, &mut memo.quote_closer) {
+    let Some(span) = memo.conninfo_span_at(text, start, 0) else {
+        return false;
+    };
+    if span.close_pos == CONNINFO_NO_POS {
+        return false;
+    }
+    if memo
+        .conninfo_span_at(text, quote_pos, 0)
+        .map(|active| active.open_pos)
+        != Some(span.open_pos)
+    {
         return false;
     }
     let bytes = text.as_bytes();
     let after = quote_pos + 1;
     let mut tail = after;
+    let mut crossed_closer = false;
     while matches!(bytes.get(tail), Some(b')' | b']' | b'}' | b'>')) {
         tail += 1;
+        crossed_closer = true;
     }
     tail = skip_hspace(bytes, tail);
-    if bytes.get(tail) == Some(&b',') {
-        if conninfo_sibling_has_credential_key(text, tail + 1) {
-            return false;
-        }
+    if !crossed_closer && bytes.get(tail) == Some(&b',') {
         let next = skip_hspace(bytes, tail + 1);
-        if !is_strict_json_sibling_sequence(
-            text,
-            next,
-            false,
-            false,
-            QuotedKeyMemberMode::Representation,
-            &mut memo.quote_closer,
-        ) {
-            return false;
-        }
-    }
-    conninfo_matching_container_close_after(text, start, after, memo)
-}
-
-/// Whether any container-closing byte follows an escaped outer quote before
-/// EOL. `wrapper_closer_is_strong` has already validated the nested grammar;
-/// this only rejects an unclosed serialized tail without asking the plain
-/// bracket tracker to cross its own quote barriers.
-fn conninfo_container_close_byte_after(text: &str, start: usize, mut at: usize) -> bool {
-    let bytes = text.as_bytes();
-    let mut expected = None;
-    for (open, close) in [(b'{', b'}'), (b'[', b']'), (b'(', b')')] {
-        if let Some(pos) = memchr::memrchr(open, &bytes[..start])
-            && !bytes[pos + 1..start].contains(&close)
-            && expected.is_none_or(|(previous, _)| pos > previous)
+        if after == tail
+            && let Some(&valid) = memo.conninfo_line.sibling_sequences.get(&next)
         {
-            expected = Some((pos, close));
+            return valid && !span.has_credential_key_from(tail + 1) && span.close_pos >= after;
         }
-    }
-    let Some((_, expected_close)) = expected else {
-        return false;
-    };
-    while at < bytes.len() {
-        let c = text[at..].chars().next().expect("at is in bounds");
-        if matches!(c, '\r' | '\n') {
+        if !is_json_outer_quote_closer(text, quote_pos, &mut memo.quote_closer) {
             return false;
         }
-        if matches!(c, ')' | ']' | '}' | '>') {
-            return c == expected_close as char;
+        if span.has_credential_key_from(tail + 1) {
+            return false;
         }
-        at += c.len_utf8();
+        if !memo.conninfo_sibling_sequence_valid(text, next) {
+            return false;
+        }
+        return span.close_pos >= after;
     }
-    false
+    if !is_json_outer_quote_closer(text, quote_pos, &mut memo.quote_closer) {
+        return false;
+    }
+    span.close_pos >= after
 }
 
 /// End of a conninfo value tail from `start`, stopping at whitespace, `&`,
@@ -21174,25 +22316,36 @@ fn conninfo_unquoted_tail_end(
         }
         if stop_at_start || end > start {
             if matches!(bytes[end], b'"' | b'\'') {
-                let enclosing_open = if bytes[end] == b'"' {
-                    double_open
-                } else {
-                    single_open
-                };
-                let doubled_quote = end > start && bytes[end - 1] == bytes[end];
-                let json_close = conninfo_json_outer_quote_closer(text, start, end, memo);
-                if !json_close && is_json_outer_quote_closer(text, end, &mut memo.quote_closer) {
-                    rejected_json_tail = true;
+                let mut backslashes = 0;
+                let mut probe = end;
+                while probe > start && bytes[probe - 1] == b'\\' {
+                    backslashes += 1;
+                    probe -= 1;
                 }
-                let follows_boundary = match text[end + 1..].chars().next() {
-                    None => true,
-                    Some(next) => matches!(next, '\r' | '\n') || is_python_space(next),
-                };
-                if enclosing_open
-                    && !doubled_quote
-                    && (json_close || (follows_boundary && !rejected_json_tail))
-                {
-                    break;
+                if backslashes % 2 == 0 {
+                    let enclosing_open = if bytes[end] == b'"' {
+                        double_open
+                    } else {
+                        single_open
+                    };
+                    let doubled_quote = end > start && bytes[end - 1] == bytes[end];
+                    let json_close = conninfo_json_outer_quote_closer(text, start, end, memo);
+                    if !json_close
+                        && !rejected_json_tail
+                        && is_json_outer_quote_closer(text, end, &mut memo.quote_closer)
+                    {
+                        rejected_json_tail = true;
+                    }
+                    let follows_boundary = match text[end + 1..].chars().next() {
+                        None => true,
+                        Some(next) => matches!(next, '\r' | '\n') || is_python_space(next),
+                    };
+                    if enclosing_open
+                        && !doubled_quote
+                        && (json_close || (follows_boundary && !rejected_json_tail))
+                    {
+                        break;
+                    }
                 }
             }
             if bytes[end] == b'\\' && bytes.get(end + 1) != Some(&b'\\') {
@@ -21202,20 +22355,46 @@ fn conninfo_unquoted_tail_end(
                     _ => false,
                 };
                 if enclosing_open {
-                    let run_start =
-                        serialized_outer_quote_run_start(text, end, start, &mut memo.quote_closer);
                     let quote_pos = end + 1;
                     let needs_container =
                         matches!(bytes.get(quote_pos + 1), Some(b',' | b')' | b']' | b'}'));
                     if needs_container {
-                        if !conninfo_sibling_has_credential_key(text, quote_pos + 1)
-                            && let Some(run_start) = run_start
-                            && conninfo_container_close_byte_after(text, start, quote_pos + 1)
+                        let mut run_start = end;
+                        while run_start > start && bytes[run_start - 1] == b'\\' {
+                            run_start -= 1;
+                        }
+                        let arity = end - run_start + 1;
+                        let container_ok = match memo.conninfo_span_at(text, start, arity) {
+                            Some(span)
+                                if span.close_pos != CONNINFO_NO_POS
+                                    && span.close_pos > quote_pos =>
+                            {
+                                memo.conninfo_span_at(text, quote_pos, arity)
+                                    .map(|active| active.open_pos)
+                                    == Some(span.open_pos)
+                                    && !span.has_credential_key_from(quote_pos + 1)
+                            }
+                            _ => false,
+                        };
+                        if container_ok
+                            && let Some(run_start) = serialized_outer_quote_run_start(
+                                text,
+                                end,
+                                start,
+                                &mut memo.quote_closer,
+                            )
                         {
                             return run_start;
                         }
                         rejected_json_tail = true;
-                    } else if !rejected_json_tail && let Some(run_start) = run_start {
+                    } else if !rejected_json_tail
+                        && let Some(run_start) = serialized_outer_quote_run_start(
+                            text,
+                            end,
+                            start,
+                            &mut memo.quote_closer,
+                        )
+                    {
                         return run_start;
                     }
                 }

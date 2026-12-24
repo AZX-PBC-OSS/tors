@@ -4868,6 +4868,56 @@ def test_reference_strict_candidate_frames_skip_clean_correlation_frames() -> No
     assert candidates == [(0, 61)]
 
 
+_CONNINFO_SAFE_SCALARS = st.one_of(
+    st.text(alphabet="abcXYZ019 {}[]():,'\\", max_size=12),
+    st.integers(-10, 10),
+    st.booleans(),
+    st.none(),
+)
+_CONNINFO_SAFE_VALUES = st.recursive(
+    _CONNINFO_SAFE_SCALARS,
+    lambda children: st.one_of(
+        st.lists(children, max_size=3),
+        st.dictionaries(
+            st.sampled_from(("msg", "level", "token", "next")),
+            children,
+            max_size=3,
+        ),
+    ),
+    max_leaves=8,
+)
+
+
+@given(payload=_CONNINFO_SAFE_VALUES, depth=st.integers(0, 2))
+@settings(max_examples=200, deadline=None)
+def test_conninfo_nested_safe_siblings_survive_serializer_arities(
+    payload: object, depth: int
+) -> None:
+    value = {"url": "https://x?password=SECRETMARK42", "payload": payload}
+    text = json.dumps(value, separators=(",", ":"))
+    for _ in range(depth):
+        text = json.dumps(text, separators=(",", ":"))
+    expected = text.replace("SECRETMARK42", "***")
+    rules = ["uri_query_creds_extended"]
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("query", "log:uri_query_creds_extended")]
+    )
+
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == expected
+    assert redactor.scrub(text) == expected
+    assert reference_scrub_log_text_once(text, rules) == expected
+    assert "SECRETMARK42" not in out
+    assert tors.scrub_log_text(out, rules) == out
+    assert redactor.scrub(out) == out
+    assert reference_scrub_log_text_once(out, rules) == out
+    for _ in range(depth + 1):
+        out = json.loads(out)
+        expected = json.loads(expected)
+    assert out == expected
+
+
 _URI_QUERY_HEADER_NAMES = (
     "x-goog-api-key",
     "x_goog_api_key",
@@ -5252,12 +5302,30 @@ def test_scheme_collapsed_correlation_hypothesis_parity_and_fixed_point(
     out = tors.scrub_log_text(text, rules)
 
     if "auth_headers_strict" in rules:
-        scrubbed = out
-        if shape in ("query", "equals"):
-            # A URI-query or `=` frame ends at whitespace, so a tail past that
-            # boundary is prose rather than credential content.
-            scrubbed = out.split("?" if shape == "query" else "=", 1)[1]
-            scrubbed = scrubbed.split(" ", 1)[0].replace("&hunter2secret", "")
+        preserved_head = token_head in (
+            "Bearer",
+            "bearer",
+            "BEARER",
+            "AKIA",
+            "github",
+            "sk_live_",
+        )
+        if shape == "query" and not preserved_head:
+            # A non-preserved URI-query head masks its value to the terminating
+            # whitespace; trailing prose past that boundary is outside it.
+            scrubbed = out.split(" ", 1)[0]
+        elif shape in ("equals", "query"):
+            scrubbed = out
+        else:
+            scrubbed = out
+        if tail in ("&next=1", "&hunter2secret") and shape in ("equals", "query"):
+            assert tail in out, (text, rules, out)
+        # `&` terminates only the URI-query or flattened query-frame value,
+        # so a following non-credential `&hunter2secret` sibling legitimately
+        # survives there. In every other frame the same bytes remain credential
+        # tail material and must stay covered by the marker-absence assertion.
+        if shape in ("equals", "query"):
+            scrubbed = scrubbed.replace("&hunter2secret", "")
         for marker in (
             "SECRETMARK42",
             "secret_token_123456",

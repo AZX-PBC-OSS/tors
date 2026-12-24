@@ -80,8 +80,18 @@ standalone `uri_query_creds_extended`, and standalone `uri_query_creds_bare`
 keep their existing owned one-span behavior (the shared-six `uri_query_creds`
 selection does not match `api_key`). The query walks, narrow spaced status-tail
 walk, and active-owner cursor advance are forward-only linear scans with
-bounded stack state, and these paths allocate nothing on clean no-edit fixed
-points.
+bounded stack state. Clean no-edit fixed points that take a rule-free
+`Cow::Borrowed` path — standalone `auth_headers_strict`, `api_key_headers`,
+clean `[?&]api_key=***`, these URI-query boundary walks, `:: <status>` walks,
+active-owner `[?&]api_key=` cursor advances, and unbracketed conninfo scans —
+allocate nothing. Companion strict+legacy scans keep their strict frames inline
+through eight frames and spill linearly above that, while plain bracketed
+conninfo lines allocate linearly through the line-scoped bracket index
+(including equal-splice fixed points such as
+`{"url":"https://x?password=***"}`), and multi-opener/nested conninfo lines
+additionally retain per-arity line container views (`O(N)` per cached escape
+arity) with `O(log K)` active-container lookups and line-scoped sibling-
+sequence memoization.
 
 Under `auth_headers_strict` and `LOG_RULES_ALL`, a bare unquoted-key frame
 holding a scheme-collapsed `scrub_secrets` correlation token whose head is in
@@ -91,9 +101,12 @@ escaped-quoted, double-escaped-quoted, wrapper-quoted, and quoted-key frames
 stay excluded. Trailing text after the token is a lexical boundary, not a
 certification that the remainder is benign: glued material, a nested known
 scheme, a following emitted correlation token, a trailing `***` prefix, and an
-inactive reserved anchor fail closed. All auth-header lanes also preserve a
-narrow whitespace-flanked `:: <HTTP 3-digit status 100..=599>` diagnostic tail
-at an existing clean boundary. `auth_headers`, `auth_headers_strict`, and
+inactive reserved anchor fail closed. Known-scheme single-token credentials
+across the auth-header lanes and bare scheme-collapsed correlation tokens under
+`auth_headers_strict` / `LOG_RULES_ALL` preserve a narrow whitespace-flanked
+`:: <HTTP 3-digit status 100..=599>` diagnostic tail at an existing clean
+boundary, while scheme-less and unknown-scheme values still mask whole
+(`Authorization: opaque_tok :: 401` becomes `Authorization: ***`). `auth_headers`, `auth_headers_strict`, and
 `LOG_RULES_ALL` fail closed on every other colon form each lane recognizes,
 including `:`, `:::`, `::401`, out-of-range statuses, glued status text, and a
 structural colon run after the status, with all colon and container-bracket
@@ -188,7 +201,8 @@ wrapper frame, and a matched frame (`(Authorization: ) "" status=200`) stay
 unchanged. Punctuation, container-bracket, and empty-quote handling is linear
 in the input, with container-frame work on an active line bounded by the
 furthest queried offset on that line; cold multi-anchor handoff chains remain
-O(N log N). The `;&<k>=<v>` shape
+O(N log N), and conninfo's line-scoped sibling-sequence verdict memo adds its
+`BTreeMap` log factor. The `;&<k>=<v>` shape
 (`Authorization: ;&mac=TOPSECRET123` becomes
 `Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
 (`Authorization: Bearer Token &mac=TOPSECRET123` becomes
@@ -239,18 +253,26 @@ another builtin compiled into the same `CompiledRedactor`, the non-strict auth
 scanners preserve that owner's valid anchors so the owning lane masks the
 following secret. Non-query `&` ends a colon-framed value only before a
 complete active handoff, a non-anchor logfmt field, or an empty record tail,
-while `&` in an `=`-delimited query field ends the field unconditionally;
+while `&` in an `=`-delimited query field ends a clean field, with a tail
+rejected by the active lane's guard failing closed across the separator;
 `x-api-key: access_token=tok&secret2` becomes `x-api-key: ***` while
 `x_api_key=access_token=tok&secret2` becomes
 `x_api_key=access_token=***&secret2`. Handoff validation is iterative and
 keeps one stack-allocated memo per lane scan (two interval slots, one per
 query-field context, restricted to
 stateless unquoted OAuth spans, an exact last-candidate cache keyed by anchor
-context, and cold-path `BTreeMap`s for multi-anchor chain verdicts and nested
-legacy empty-header chains), so scans stay strictly linear or O(N log N) and
-ordinary single-anchor paths allocate nothing for the memo; the punctuation,
-container-bracket, and empty-quote grammar work is linear in the input and
-does not change the cold multi-anchor O(N log N) bound. `cookie_headers` masks
+context, cold-path `BTreeMap`s for multi-anchor chain verdicts and nested
+legacy empty-header chains, and conninfo's line-scoped sibling-sequence verdict
+memo), so ordinary anchor paths stay linear and cold
+multi-anchor chains are O(N log N), with no heap allocation for the memo on
+ordinary single-anchor paths; deferred `api_key`
+owner/fallback suppression's sort/partition path and conninfo's per-arity line
+container views add their own bounded factors (`O(N)` build per cached escape
+arity plus `O(log K)` active-container lookup, with a stack-inline slot for a
+single opener; each additional escape arity requires a longer distinct
+backslash run on the line).
+The punctuation, container-bracket, and empty-quote grammar work is linear in
+the input and does not change the cold multi-anchor O(N log N) bound. `cookie_headers` masks
 comma-joined quoted cookie lists whole (`Cookie: theme="dark",
 session=SECRETVALUE` and `Cookie: a="foo', bar", b=SECRET` become
 `Cookie: ***`), keeps a quoted-key record boundary

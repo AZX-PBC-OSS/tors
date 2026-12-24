@@ -2087,8 +2087,53 @@ class TestActiveOwnerAnchorHandoffs:
         for text, rules, expected in cases:
             self._assert_fixed_point(text, rules, expected)
             assert "secret123" not in scrub_log_text(text, rules)
-        for text, rules, expected in cases[1:3] + cases[4:6]:
+        for text, rules, expected in cases:
             self._assert_compiled_fixed_point(text, rules, expected)
+
+    @pytest.mark.parametrize("shape", ["raw", "repr", "repr_solo", "raw_array"])
+    @pytest.mark.parametrize(
+        ("rules", "spec"),
+        [(AUTH_STRICT, "log:auth_headers_strict"), (list(LOG_RULES_ALL), "log:all")],
+        ids=["strict", "all"],
+    )
+    def test_scheme_collapsed_correlation_clean_payload_survives_wrapped_containers(
+        self, shape: str, rules: list[str], spec: str
+    ) -> None:
+        value = "Authorization: Bearer~2cfeea2142b1"
+        text = serialize_container(value, shape)
+
+        out = scrub_log_text(text, rules)
+
+        assert out is text
+        assert reference_scrub_log_text(text, rules) == text
+        redactor = CompiledRedactor([Rule.builtin("auth", spec)])
+        assert redactor.scrub(text) == text
+        assert_serializer_sibling(out, shape, require_mask=False)
+
+    @pytest.mark.parametrize("shape", ["raw", "repr", "repr_solo", "raw_array"])
+    @pytest.mark.parametrize(
+        ("rules", "spec"),
+        [(AUTH_STRICT, "log:auth_headers_strict"), (list(LOG_RULES_ALL), "log:all")],
+        ids=["strict", "all"],
+    )
+    def test_scheme_collapsed_correlation_wrapped_diagnostics_fail_closed(
+        self, shape: str, rules: list[str], spec: str
+    ) -> None:
+        value = "Proxy-Authorization: BEARER~2cfeea2142b1 :: 401 Unauthorized"
+        expected = serialize_container("Proxy-Authorization: ***", shape)
+        text = serialize_container(value, shape)
+
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert "2cfeea2142b1" not in out
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+        redactor = CompiledRedactor([Rule.builtin("auth", spec)])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(out) == out
+        assert_serializer_sibling(out, shape)
 
 
 class TestCloserAndQuoteLedStrictFrames:

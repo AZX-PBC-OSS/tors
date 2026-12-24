@@ -2175,6 +2175,15 @@ impl BuiltinRule {
         }
     }
 
+    /// Whether this builtin owns any conninfo-based query or libpq lane.
+    fn has_conninfo_lane(self) -> bool {
+        match self {
+            Self::Log(rule) => RuleSet::from_rule(rule).has_conninfo_lane(),
+            Self::LogPreset(rules) => rules.has_conninfo_lane(),
+            Self::Secret(_) | Self::Pii(_) => false,
+        }
+    }
+
     /// The spans this rule alone redacts, in input byte coordinates. `allow`
     /// receives a candidate's span and decides whether its substitution
     /// applies; callers map that span onto the original lane before answering.
@@ -2289,7 +2298,8 @@ struct BuiltinSpans {
     /// The basic/extended auth subset eligible for strict subsumption. This
     /// is span-level provenance because a preset also emits independent lanes.
     auth_companion: Vec<(usize, usize)>,
-    /// `api_key_headers` spans owning an `[?&]api_key=` query value.
+    /// All `api_key_headers` spans, used to suppress same-stage conninfo
+    /// fallbacks that overlap a surviving header-lane owner.
     api_key_owner: Vec<(usize, usize)>,
     /// Conninfo fallback spans for a deferred `[?&]api_key=` value.
     api_key_query_fallback: Vec<(usize, usize)>,
@@ -4276,9 +4286,9 @@ pub struct CompiledRedactor {
     /// subsumption without changing cross-stage rule isolation or letting an
     /// exempt strict candidate hide a companion's secret.
     strict_auth_stages: u8,
-    /// True when `api_key_headers` is active but only through filtered rules
-    /// (allowlist or validator), so a separate conninfo rule must emit a
-    /// post-filter fallback for live `[?&]api_key=` values.
+    /// True when `api_key_headers` is active only through allowlist-filtered
+    /// rules alongside a separate conninfo builtin, so that conninfo builtin
+    /// must emit a post-filter fallback for live `[?&]api_key=` values.
     has_deferred_api_key_query_composition: bool,
     /// Bit `stage` is set when at least one compiled rule belongs to that
     /// stage. Used to skip divergence tracking after the last populated
@@ -4348,6 +4358,7 @@ impl CompiledRedactor {
         let mut strict_auth_stages = 0u8;
         let mut populated_stages = 0u8;
         let mut has_unfiltered_api_key_headers = false;
+        let mut has_separate_conninfo_rule = false;
         for (index, spec) in specs.into_iter().enumerate() {
             let (rule, bytes) = compile_rule(spec, index)?;
             populated_stages |= 1 << rule.stage;
@@ -4358,11 +4369,11 @@ impl CompiledRedactor {
                 if owned.auth_strict {
                     strict_auth_stages |= 1 << rule.stage;
                 }
-                if builtin.owns_api_key_headers()
-                    && !rule.has_allowlist()
-                    && rule.validator.is_none()
-                {
+                if builtin.owns_api_key_headers() && !rule.has_allowlist() {
                     has_unfiltered_api_key_headers = true;
+                }
+                if !builtin.owns_api_key_headers() && builtin.has_conninfo_lane() {
+                    has_separate_conninfo_rule = true;
                 }
             }
             spec_bytes = spec_bytes.saturating_add(bytes);
@@ -4380,7 +4391,8 @@ impl CompiledRedactor {
             folded_scan_anchors,
             strict_auth_stages,
             has_deferred_api_key_query_composition: preserved_anchors.api_key
-                && !has_unfiltered_api_key_headers,
+                && !has_unfiltered_api_key_headers
+                && has_separate_conninfo_rule,
             populated_stages,
             max_spans,
             max_input_chars,

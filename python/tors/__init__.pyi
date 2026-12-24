@@ -501,10 +501,13 @@ def scrub_secrets_report(
 # lexical boundary, not a certification that the remainder is benign, and
 # glued material, a nested known scheme, a following emitted correlation
 # token, a trailing *** prefix, and an inactive reserved anchor fail closed.
-# All auth-header lanes preserve a narrow whitespace-flanked `::` diagnostic
-# tail whose status is a three-digit HTTP status 100..=599 followed by an
-# existing clean boundary (Authorization: Bearer super_secret_token_987654321
-# :: 401 -> Authorization: Bearer *** :: 401). auth_headers,
+# Known-scheme single-token credentials across the auth-header lanes and bare
+# scheme-collapsed correlation tokens under auth_headers_strict / LOG_RULES_ALL
+# preserve a narrow whitespace-flanked `::` diagnostic tail whose status is a
+# three-digit HTTP status 100..=599 followed by an existing clean boundary
+# (Authorization: Bearer super_secret_token_987654321 :: 401 -> Authorization:
+# Bearer *** :: 401), while scheme-less and unknown-scheme values still mask
+# whole (Authorization: opaque_tok :: 401 -> Authorization: ***). auth_headers,
 # auth_headers_strict, and LOG_RULES_ALL fail closed on every other colon form
 # each lane recognizes, with all colon and container-bracket protections
 # intact, while auth_headers_extended keeps its existing single-token
@@ -664,22 +667,34 @@ def scrub_secrets_report(
 # keeps one stack-allocated per-lane memo with two interval slots (one per
 # query-field context) restricted to
 # stateless unquoted OAuth spans, an exact last-candidate cache keyed by anchor
-# context, and cold-path BTreeMaps for multi-anchor chain verdicts and nested
-# legacy empty-header chains, keeping scans strictly linear or O(N log N) with
-# no heap allocation on ordinary single-anchor paths; punctuation,
+# context, cold-path BTreeMaps for multi-anchor chain verdicts and nested
+# legacy empty-header chains, and conninfo's line-scoped sibling-sequence
+# verdict memo, keeping ordinary anchor paths linear and cold
+# multi-anchor chains O(N log N), with no heap allocation on ordinary
+# single-anchor paths; punctuation,
 # container-bracket, and empty-quote handling is linear in the input, with
 # container-frame work on an active line bounded by the furthest queried offset
-# on that line, while cold multi-anchor handoff chains remain O(N log N). The
+# on that line, while cold multi-anchor handoff chains remain O(N log N) and
+# conninfo's line-scoped sibling-sequence memo adds its BTreeMap log factor. The
 # URI-query header boundary and narrow spaced status-tail walks are forward-only
 # linear scans with bounded stack state, and active-owner `[?&]api_key=`
 # conninfo delegation advances one monotonic cursor with one bounded
-# owner-extent scan and no allocation on clean no-edit paths for these walks.
+# owner-extent scan. Clean no-edit fixed points that take a rule-free
+# Cow::Borrowed path — standalone auth_headers_strict, api_key_headers, clean
+# ?api_key=***, these walks, active-owner [?&]api_key= cursor advances, and
+# unbracketed conninfo scans — allocate nothing. Companion strict+legacy scans
+# keep strict frames inline through eight frames and spill linearly above that,
+# while plain bracketed conninfo lines allocate linearly through the
+# line-scoped bracket index and multi-opener/nested lines additionally retain
+# per-arity line container views (O(N) per cached escape arity) with O(log K)
+# active-container lookups and line-scoped sibling-sequence memoization.
 # The bare_bearer and bare_bearer_strict reserved key guards stay
 # unconditional rather than active-owner gated, a documented deferred
 # boundary outside the active-owner anchor contract. In a colon-framed value
 # `&` ends the value only before a complete active
 # handoff, a non-anchor logfmt field, or an empty record tail; in an
-# `=`-delimited query field it ends the field unconditionally.
+# `=`-delimited query field a clean `&` ends the field, with a tail rejected
+# by the active strict guard failing closed across the separator.
 #
 # Serialized multi-value header arrays (a quoted header key followed by `:`
 # and `[`) are masked per string element in place across all eleven HTTP
@@ -1406,11 +1421,15 @@ class CompiledRegex:
 
 class CompiledRedactor:
     """A declarative redaction spec compiled once: zero regex, input-linear
-    automaton walks (the ``O(N log N)`` log factor appears only on the builtin
-    log rules' memoized multi-anchor and nested legacy empty-header chains and
-    on compiled strict-auth candidate-frame canonicalization and suppression in
-    same-stage strict/companion compositions or allowlisted fused strict
-    presets), immutable and shareable across threads. The rules are
+    automaton walks (the ``BTreeMap`` log factor appears only on the builtin
+    log rules' memoized multi-anchor and nested legacy empty-header chains, on
+    conninfo's line-scoped sibling-sequence memo, on deferred ``api_key``
+    owner/fallback suppression's sort/partition path, and on compiled strict-auth
+    candidate-frame canonicalization and suppression in same-stage
+    strict/companion compositions or allowlisted fused strict presets; per-arity
+    conninfo line container views add ``O(N)`` per cached escape arity plus
+    ``O(log K)`` active-container lookup), immutable and
+    shareable across threads. The rules are
     the direct mapping schema (``Rule``/``Seg``/``Replace`` are typed
     builders for it), and every scan method releases the GIL.
 

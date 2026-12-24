@@ -1413,8 +1413,10 @@ Twenty names, one closed set:
   while `LOG_RULES_DEFAULT`, standalone `uri_query_creds_extended`, and
   standalone `uri_query_creds_bare` keep the owned one-span behavior (the
   shared-six `uri_query_creds` selection does not match `api_key` and stays
-  borrowed). The delegation is a single monotonic cursor advance with no heap
-  allocation, and the pass stays linear in the input.
+  borrowed). The delegation itself is a single monotonic, allocation-free
+  cursor advance. Conninfo structural handling is linear for one cached escape
+  arity; each additional distinct arity adds another O(N) line-view build,
+  with O(log K) active-container lookups.
 - `uri_query_creds_bare`: the opt-in bare query anchor of the SAME pass.
   It uses the extended key set with byte 0 admitted alongside `?` and `&`, so an
   un-anchored leading parameter of a query-shaped log field masks too
@@ -1469,10 +1471,11 @@ Twenty names, one closed set:
   iterative and keeps one stack-allocated per-lane memo (two interval slots,
   one per query-field context, restricted to stateless unquoted OAuth spans,
   an exact last-candidate cache
-  keyed by anchor context, and cold-path `BTreeMap`s for multi-anchor chain
-  verdicts and nested legacy empty-header chains), so scans stay strictly
-  linear or O(N log N) and ordinary single-anchor paths allocate nothing for
-  the memo. A valid mid-value PEM
+  keyed by anchor context, cold-path `BTreeMap`s for multi-anchor chain
+  verdicts and nested legacy empty-header chains, and conninfo's line-scoped
+  sibling-sequence verdict memo), so ordinary anchor paths
+  stay linear and cold multi-anchor chains are O(N log N), with no heap
+  allocation for the memo on ordinary single-anchor paths. A valid mid-value PEM
   private-key header is
   preserved unconditionally because the header label is never credential
   material; `secret_tokens`/`pem_key_truncated` owns the key block. A
@@ -1795,8 +1798,9 @@ Twenty names, one closed set:
   non-word/non-`-` separator), or a trailing `,`/`;` at a record boundary. In
   a colon-framed value, `&` ends the value only before a complete active
   handoff, a non-anchor logfmt field, or an empty record tail; otherwise it is
-  credential content. In an `=`-delimited query field, `&` ends the field
-  unconditionally. Thus `Authorization: opaque_tok&next=1` becomes
+  credential content. In an `=`-delimited query field, a clean `&` ends the
+  field; a tail rejected by the active strict guard fails closed across the
+  separator. Thus `Authorization: opaque_tok&next=1` becomes
   `Authorization: ***&next=1`, `Authorization: CustomScheme abc&` becomes
   `Authorization: ***&`, `x-api-key: access_token=tok&secret2` becomes
   `x-api-key: ***`, and `x_api_key=access_token=tok&secret2` becomes
@@ -1988,7 +1992,8 @@ Twenty names, one closed set:
   empty-quote handling is linear in the input, with container-frame work on an
   active line bounded by the furthest queried offset on that line; cold
   multi-anchor handoff chains retain the O(N log N) bound noted under
-  `scrub_log_text`. A resolved-prefix
+  `scrub_log_text`; conninfo's line-scoped sibling-sequence memo adds its
+  `BTreeMap` log factor. A resolved-prefix
   `&<k>=<v>` shape is also an explicit syntactic boundary:
   `Authorization: Bearer Token &next=1` becomes `Authorization: Bearer ***
   &next=1`, `Authorization: Bearer Token &mac=TOPSECRET123` becomes
@@ -2022,9 +2027,13 @@ Twenty names, one closed set:
   correlation token, a trailing `***` prefix, and an inactive reserved anchor
   all fail closed.
 
-  All auth-header lanes preserve a narrow whitespace-flanked `::` diagnostic
-  tail whose status is a three-digit HTTP status `100..=599` followed by an
-  existing clean tail boundary: `Authorization: Bearer
+  Known-scheme single-token credentials across the auth-header lanes and bare
+  scheme-collapsed correlation tokens under `auth_headers_strict` /
+  `LOG_RULES_ALL` preserve a narrow whitespace-flanked `::` diagnostic tail
+  whose status is a three-digit HTTP status `100..=599` followed by an
+  existing clean tail boundary, while scheme-less and unknown-scheme values
+  still mask whole (`Authorization: opaque_tok :: 401` becomes
+  `Authorization: ***`): `Authorization: Bearer
   super_secret_token_987654321 :: 401` becomes `Authorization: Bearer *** ::
   401` under `auth_headers`, `auth_headers_extended`, `auth_headers_strict`,
   and `LOG_RULES_ALL`, and `Authorization: Bearer *** :: 401` stays
@@ -2151,11 +2160,12 @@ Twenty names, one closed set:
   https://x/v1?api_key=tok_secret' https://y` keeps its closing quote, and the
   quoted glued tail `GET
   https://x?api_key="a"SECRETMARK;password=secret", "status": 401` keeps the
-  outer JSON wrapper. Byte-0 `api_key=`, `apikey`, and other query names stay
-  with the conninfo rules; `LOG_RULES_DEFAULT`, standalone
-  `uri_query_creds_extended`, and standalone `uri_query_creds_bare` keep their
-  existing owned behavior and one compiled span on `?api_key=***` (the
-  shared-six `uri_query_creds` selection does not match `api_key`).
+  outer JSON wrapper. Byte-0 `api_key=`, `apikey`, and other query names fall
+  outside the `[?&]api_key=` delegation rule and keep their existing lane
+  behavior; `LOG_RULES_DEFAULT`, standalone `uri_query_creds_extended`, and
+  standalone `uri_query_creds_bare` keep their existing owned behavior and one
+  compiled span on `?api_key=***` (the shared-six `uri_query_creds` selection
+  does not match `api_key`).
 
   A bare value also masks across RFC 9110 comma-OWS list separators until a
   terminator, so bare list elements of a multi-value header mask together:
@@ -2444,8 +2454,18 @@ other fixed points such as `?password=***` keep theirs under
 `LOG_RULES_ALL`. The URI-query boundary walk and the narrow
 whitespace-flanked `:: <HTTP status 100..=599>` diagnostic walk are
 forward-only linear scans with bounded stack state; active-owner
-`[?&]api_key=` conninfo delegation is a single monotonic cursor advance, and
-these paths allocate nothing on clean no-edit fixed points. Trailing text
+`[?&]api_key=` conninfo delegation is a single monotonic cursor advance.
+Clean no-edit fixed points that take a rule-free `Cow::Borrowed` path —
+standalone `auth_headers_strict`, `api_key_headers`, clean `[?&]api_key=***`,
+these boundary/status walks, active-owner `[?&]api_key=` cursor advances, and
+unbracketed conninfo scans — allocate nothing. Companion strict+legacy scans
+keep their strict frames inline through eight frames and spill linearly above
+that, while plain bracketed conninfo lines allocate linearly through the
+line-scoped bracket index (including equal-splice fixed points such as
+`{"url":"https://x?password=***"}`), and multi-opener/nested conninfo lines
+additionally retain per-arity line container views (`O(N)` per cached escape
+arity) with `O(log K)` active-container lookups and line-scoped sibling-
+sequence memoization. Trailing text
 preserved after a
 bare scheme-collapsed correlation token is a lexical boundary, not a
 certification that the trailing content is benign.
@@ -2466,13 +2486,19 @@ is capped (32 whole chains); a value still changing at the cap fails closed
 to `"***"` rather than returning an unstable, partly redacted string.
 Callers never reapply the scrub. Cost is linear in input size for a fixed
 round count on non-memo paths (O(N log N) where the per-lane anchor-handoff
-memo populates its `BTreeMap`s): a clean input keeps the one-round zero-copy
+memo populates its `BTreeMap`s, conninfo's line-scoped sibling-sequence memo
+populates its `BTreeMap`, or deferred `api_key` owner/fallback suppression
+partitions its candidates, and O(N) per distinct conninfo escape arity viewed
+plus `O(log K)` active lookup): a clean input keeps the one-round zero-copy
 path, while a firing input can cost several complete chains. Punctuation,
 container-bracket, and empty-quote handling in the strict lanes is linear in
 the input, with container-frame work on an active line built lazily when an
 initial frame-punctuation run meets a bracket closer and bounded by the
 furthest queried offset on that line; cold multi-anchor handoff chains remain
-O(N log N).
+O(N log N), deferred `api_key` owner/fallback suppression adds its
+sort/partition factor, conninfo's line-scoped sibling-sequence memo adds its
+`BTreeMap` log factor, and conninfo's per-arity line container views add
+`O(N)` per distinct cached escape arity plus `O(log K)` active lookup.
 
 ```python
 tors.scrub_log_text(
@@ -5161,10 +5187,14 @@ class CompiledRedactor:
 ```
 
 A declarative redaction spec compiled once, scanned with input-linear
-automaton walks; the O(N log N) log factor appears only on the builtin log
-rules' memoized multi-anchor and nested legacy empty-header chains, and on
-compiled strict-auth candidate-frame canonicalization and suppression in
-same-stage strict/companion compositions or allowlisted fused strict presets.
+automaton walks; the `BTreeMap` log factor appears only on the builtin log
+rules' memoized multi-anchor and nested legacy empty-header chains, on
+conninfo's line-scoped sibling-sequence memo, on deferred `api_key` owner/fallback
+suppression's sort/partition path, and on compiled strict-auth candidate-frame
+canonicalization and suppression in same-stage strict/companion compositions or
+allowlisted fused strict presets; conninfo's
+per-arity line container views add `O(N)` per cached escape arity plus
+`O(log K)` active-container lookup (stack-inline for a single opener).
 This is the surface for the redaction *a consumer writes
 themselves*: an application-specific token format, a path allowlist, a
 structured field with a checksum, a metadata key path, where the built-in
@@ -5177,12 +5207,16 @@ The engine is a **closed declarative vocabulary, not a pattern
 language**: seven rule kinds backed by linear-time `aho-corasick` + `memchr`
 walkers and a dedicated `memmem("://")` URL scanner, with no user regex, no
 callbacks, and no backtracking. Every compiled spec scans in linear time in
-the input on its non-memo paths: O(N log N) appears only where the builtin log
-rules' anchor-handoff memo populates its `BTreeMap`s (multi-anchor and nested
-legacy empty-header chains) and where a compiled same-stage strict-auth
-composition or allowlisted fused strict preset canonicalizes and suppresses
-strict candidate frames, so an adversarial near-miss
-flood cannot make a rule quadratic.
+the input on its non-memo paths: the `BTreeMap` log factor appears only where
+the builtin log rules' anchor-handoff memo populates its `BTreeMap`s
+(multi-anchor and nested legacy empty-header chains), in conninfo's line-scoped
+sibling-sequence memo's `BTreeMap`, in deferred `api_key` owner/fallback
+suppression's sort/partition path, and where a compiled same-stage strict-auth
+composition or allowlisted fused strict preset
+canonicalizes and suppresses strict candidate frames; conninfo's per-arity line
+container views add `O(N)` per cached escape arity plus `O(log K)`
+active-container lookup, so an adversarial near-miss flood cannot make a rule
+quadratic.
 Nine closed pure-Rust validators replace predicate callbacks; a shape
 the vocabulary cannot express is a new rule kind with its own pinned
 contract, not a new syntax (see [Design and scope](design.md)). Why a

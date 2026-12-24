@@ -1283,9 +1283,9 @@ class TestApiKeyHeaderListScaling:
 
     @pytest.mark.timing
     def test_a_long_query_value_flood_stays_linear(self) -> None:
-        """A growing URI-query value (N -> 2N -> 4N) scans its quoted and
-        bare boundaries once per byte rather than rescanning the remaining
-        value at every escape or boundary byte."""
+        """A growing bare all-`'a'` URI-query value (N -> 2N -> 4N) scans its
+        value to the terminating boundary once per byte rather than
+        rescanning the remaining value at every byte."""
         _assert_exact_then_linear_steps(
             lambda count: "https://x/v1?api_key=" + "a" * count,
             lambda _count: "https://x/v1?api_key=***",
@@ -1304,6 +1304,111 @@ class TestApiKeyHeaderListScaling:
             _API_KEY_LIST_RULES,
             small=2_000,
             label="the repeated query parameter flood pin",
+        )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("unit", "suffix"),
+        [
+            ('","a":"b', '"'),
+            (r'\",\"a\":\"b', r'\"'),
+        ],
+        ids=["unescaped-quote-comma", "escaped-quote-comma"],
+    )
+    def test_conninfo_quote_comma_flood_stays_linear(
+        self, unit: str, suffix: str
+    ) -> None:
+        """Repeated quote/comma JSON-like content inside an unquoted conninfo
+        value under `uri_query_creds_extended` stays linear in both
+        `scrub_log_text` and `CompiledRedactor`."""
+        small = 400
+        large = 1_600
+        small_text = '{"u":"?password=x' + unit * small + suffix
+        large_text = '{"u":"?password=x' + unit * large + suffix
+        rules = ["uri_query_creds_extended"]
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("q", "log:uri_query_creds_extended")]
+        )
+
+        for text in (small_text, large_text):
+            direct = tors.scrub_log_text(text, rules)
+            compiled = redactor.scrub(text)
+            assert direct == '{"u":"?password=***'
+            assert compiled == direct
+            assert tors.scrub_log_text(direct, rules) == direct
+
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the conninfo quote/comma flood pin (direct)",
+        )
+        _assert_linear_pair(
+            lambda: redactor.scrub(small_text),
+            lambda: redactor.scrub(large_text),
+            factor=4,
+            label="the conninfo quote/comma flood pin (compiled)",
+        )
+
+    @pytest.mark.timing
+    def test_conninfo_flat_fields_after_deep_nesting_stay_linear(self) -> None:
+        """Closed deep siblings must not make every later lookup walk their ancestry."""
+
+        def build(count: int) -> str:
+            nested = '{"a":' * count + "0" + "}" * count
+            fields = ",".join(f'"u{index}":"?password=x"' for index in range(count))
+            return f'{{"nested":{nested},{fields}}}'
+
+        small_text = build(100)
+        large_text = build(400)
+        rules = ["uri_query_creds_extended"]
+        for text in (small_text, large_text):
+            out = tors.scrub_log_text(text, rules)
+            assert "password=x" not in out
+            assert json.loads(out) == json.loads(text.replace("password=x", "password=***"))
+            assert tors.scrub_log_text(out, rules) == out
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the conninfo flat fields after deep nesting pin",
+        )
+
+    @pytest.mark.timing
+    def test_alternating_serialized_conninfo_arities_stay_linear(self) -> None:
+        """Alternating serializer depths must not rebuild the whole line per value."""
+
+        def build(count: int) -> str:
+            members = []
+            for index in range(count):
+                value = (
+                    json.dumps(json.dumps({"v": "?password=x"}, separators=(",", ":")))
+                    if index % 2
+                    else '"?password=x"'
+                )
+                members.append(f'"u{index}":{value}')
+            return "{" + ",".join(members) + "}"
+
+        small_text = build(50)
+        large_text = build(200)
+        rules = ["uri_query_creds_extended"]
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("q", "log:uri_query_creds_extended")]
+        )
+        for text in (small_text, large_text):
+            expected = text.replace("password=x", "password=***")
+            direct = tors.scrub_log_text(text, rules)
+            assert direct == expected
+            assert json.loads(direct) == json.loads(expected)
+            assert redactor.scrub(text) == direct
+            assert tors.scrub_log_text(direct, rules) == direct
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the alternating serialized conninfo arity pin",
         )
 
 

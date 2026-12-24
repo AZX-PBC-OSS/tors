@@ -12379,6 +12379,60 @@ def test_api_key_query_conninfo_ownership_holds_across_stage_orders(
             assert "secret" not in out
 
 
+def test_lone_allowlisted_api_key_owner_keeps_owner_spans_without_fallback() -> None:
+    allowlisted = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys", "log:api_key_headers", allow_prefixes=["sk-"]
+            )
+        ],
+        max_spans=1,
+    )
+    allowed = "GET https://x?api_key=sk-REALSECRET"
+    assert allowlisted.scrub(allowed) == allowed
+    assert allowlisted.find_spans(allowed) == []
+
+    masked = "GET https://x?api_key=other_secret"
+    masked_out = allowlisted.scrub(masked)
+    assert masked_out == "GET https://x?api_key=***"
+    assert "other_secret" not in masked_out
+    secret_start = masked.index("other_secret")
+    assert allowlisted.find_spans(masked) == [
+        {
+            "start": secret_start,
+            "end": secret_start + len("other_secret"),
+            "rule": "keys",
+            "label": "keys",
+        }
+    ]
+
+    canonical = "GET https://x?api_key=***"
+    assert allowlisted.scrub(canonical) == canonical
+    assert allowlisted.find_spans(canonical) == []
+    with pytest.raises(ValueError, match="max_spans"):
+        allowlisted.scrub("GET https://x?api_key=one&api_key=two")
+
+    unfiltered = tors.CompiledRedactor(
+        [tors.Rule.builtin("all", "log:all")], max_spans=1
+    )
+    assert unfiltered.scrub(canonical) == canonical
+    assert unfiltered.find_spans(canonical) == []
+    with pytest.raises(ValueError, match="max_spans"):
+        unfiltered.scrub("GET https://x?api_key=one&api_key=two")
+
+    composed = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys", "log:api_key_headers", allow_prefixes=["sk-"]
+            ),
+            tors.Rule.builtin("query", "log:uri_query_creds_extended"),
+        ]
+    )
+    assert composed.scrub(allowed) == "GET https://x?api_key=***"
+    assert composed.find_spans(canonical) == []
+    assert composed.scrub(canonical) == canonical
+
+
 def test_allowlisted_api_key_owner_does_not_hide_extended_query_match() -> None:
     allowlisted = tors.CompiledRedactor(
         [

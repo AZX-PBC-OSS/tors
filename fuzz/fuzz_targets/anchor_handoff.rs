@@ -2051,7 +2051,9 @@ pub fn check_scheme_correlation_case(case: &SchemeCorrelationCase) {
             built.text
         );
         if let Some(clean_payload) = &built.clean_payload {
-            if built.wrapper == WrapperShape::Plain {
+            // Exact tokens are already-redacted values in any frame; diagnostic
+            // tails are preserved only by the bare-frame correlation grammar.
+            if built.wrapper == WrapperShape::Plain || built.tail == SchemeCorrelationTail::Eof {
                 assert_eq!(
                     &decoded.hdr, clean_payload,
                     "the clean correlation diagnostic did not survive: {label} text={:?} out={out:?}",
@@ -2059,12 +2061,9 @@ pub fn check_scheme_correlation_case(case: &SchemeCorrelationCase) {
                 );
             } else {
                 assert!(
-                    decoded.hdr == *clean_payload
-                        || (decoded.hdr.contains("***")
-                            && !decoded.hdr.contains(CORRELATION_DIGEST)),
-                    "the wrapper-quoted correlation frame was partially rewritten: {label} text={:?} out={:?}",
-                    built.text,
-                    decoded.hdr
+                    decoded.hdr.contains("***") && !decoded.hdr.contains(CORRELATION_DIGEST),
+                    "the wrapped correlation diagnostic did not fail closed: {label} text={:?} out={out:?}",
+                    built.text
                 );
             }
         } else if built.marker_planted {

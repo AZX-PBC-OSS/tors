@@ -88,9 +88,13 @@ Trailing text is a lexical boundary, not a certification that the remainder is
 benign: glued material (`Authorization: Bearer~2cfeea2142b1&hunter2secret`
 becomes `Authorization: Bearer~2cfeea2142b1&***`), a nested known scheme, a
 following emitted correlation token, a trailing `***` prefix, and an inactive
-reserved anchor fail closed. All auth-header lanes preserve a narrow
-whitespace-flanked `::` diagnostic tail whose status is a three-digit HTTP
-status `100..=599` followed by an existing clean boundary:
+reserved anchor fail closed. Known-scheme single-token credentials across the
+auth-header lanes and bare scheme-collapsed correlation tokens under
+`auth_headers_strict` / `LOG_RULES_ALL` preserve a narrow whitespace-flanked
+`::` diagnostic tail whose status is a three-digit HTTP status `100..=599`
+followed by an existing clean boundary, while scheme-less and unknown-scheme
+values still mask whole (`Authorization: opaque_tok :: 401` becomes
+`Authorization: ***`):
 `Authorization: Bearer super_secret_token_987654321 :: 401` becomes
 `Authorization: Bearer *** :: 401`. `auth_headers`, `auth_headers_strict`, and
 `LOG_RULES_ALL` fail closed on every other colon form each lane recognizes
@@ -168,8 +172,16 @@ becomes `{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}`, and
 zero spans on `?api_key=***` under `log:api_key_headers` and `log:all`, while
 `log:default`, `log:uri_query_creds_extended`, and `log:uri_query_creds_bare`
 keep their existing one-span behavior. The query-boundary walks and
-active-owner cursor advance are linear
-with bounded stack state and allocate nothing on clean no-edit fixed points.
+active-owner cursor advance are linear with bounded stack state. Clean no-edit
+fixed points that take a rule-free `Cow::Borrowed` path — standalone
+`auth_headers_strict`, `api_key_headers`, clean `[?&]api_key=***`, these walks,
+active-owner `[?&]api_key=` cursor advances, and unbracketed conninfo scans —
+allocate nothing. Companion strict+legacy scans keep strict frames inline
+through eight frames and spill linearly above that, while plain bracketed
+conninfo lines allocate linearly through the line-scoped bracket index and
+multi-opener/nested lines additionally retain per-arity line container views
+(`O(N)` per cached escape arity) with `O(log K)` active-container lookups and
+line-scoped sibling-sequence memoization.
 
 A bare `Bearer` credential ends where the log line puts its own delimiter: end
 of text, whitespace, a structural closer (`,`, `;`, `'`, `"`, `)`, `]`, `}`,
@@ -270,11 +282,23 @@ glues credential content masks through the bare grammar
 matched frame (`(Authorization: ) "" status=200`) stay unchanged. Punctuation,
 container-bracket, and empty-quote handling is linear in the input, with
 container-frame work on an active line bounded by the furthest queried offset
-on that line; cold multi-anchor handoff chains remain O(N log N). URI-query
+on that line; cold multi-anchor handoff chains remain O(N log N), deferred
+`api_key` owner/fallback suppression adds its sort/partition factor,
+conninfo's line-scoped sibling-sequence memo adds its `BTreeMap` log factor,
+and conninfo's per-arity line container views add `O(N)` per distinct cached
+escape arity plus `O(log K)` active lookup. URI-query
 header boundary and narrow `:: <HTTP status 100..=599>` diagnostic scans are
 forward-only linear walks with bounded stack state, and active-owner
 `[?&]api_key=` conninfo delegation advances one monotonic cursor with one
-bounded owner-extent scan and no allocation on clean no-edit paths.
+bounded owner-extent scan. Clean no-edit fixed points that take a rule-free
+`Cow::Borrowed` path — standalone `auth_headers_strict`, `api_key_headers`,
+clean `[?&]api_key=***`, these walks, active-owner `[?&]api_key=` cursor
+advances, and unbracketed conninfo scans — allocate nothing; companion
+strict+legacy scans keep strict frames inline through eight frames and spill
+linearly above that, while plain bracketed conninfo lines allocate linearly
+through the line-scoped bracket index and multi-opener/nested lines
+additionally retain per-arity line container views with `O(log K)`
+active-container lookups.
 The `;&<k>=<v>` shape (`Authorization: ;&mac=TOPSECRET123` returns
 `Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
 (`Authorization: Bearer Token &mac=TOPSECRET123` returns
@@ -372,8 +396,9 @@ anchor (such as a newline or invisible scalar before `Cookie:` or
 masks its own value and a folded candidate cannot overwrite another anchor.
 
 Non-query `&` ends a colon-framed value only before a complete active handoff,
-a non-anchor logfmt field, or an empty record tail, while `&` in an
-`=`-delimited query field ends the field unconditionally:
+a non-anchor logfmt field, or an empty record tail, while a clean `&` in an
+`=`-delimited query field ends the field and a tail rejected by the active
+strict guard fails closed across the separator:
 `x-api-key: access_token=tok&secret2` becomes `x-api-key: ***`, while
 `x_api_key=access_token=tok&secret2` becomes
 `x_api_key=access_token=***&secret2` and

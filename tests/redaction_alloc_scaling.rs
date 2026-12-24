@@ -642,6 +642,114 @@ fn flood_shapes_keep_bounded_linear_allocation_growth() {
 }
 
 #[test]
+fn strict_frame_buffer_stays_inline_through_eight_frames_then_spills_linearly() {
+    let rules = RuleSet::AUTH_HEADERS | RuleSet::AUTH_HEADERS_STRICT;
+    for count in 1..=8 {
+        let text = "Authorization: Bearer ***\n".repeat(count);
+        let _ = measure_allocations(|| scrub_log_text(&text, rules));
+        let (out, stats) = measure_allocations(|| scrub_log_text(&text, rules));
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(out.as_ref(), text);
+        assert_eq!(
+            stats.calls, 0,
+            "{count} inline strict frames allocated {} bytes across {} calls",
+            stats.bytes, stats.calls
+        );
+    }
+    let small = "Authorization: Bearer ***\n".repeat(9);
+    let large = "Authorization: Bearer ***\n".repeat(36);
+    let (small_out, small_stats) = measure_allocations(|| scrub_log_text(&small, rules));
+    let (large_out, large_stats) = measure_allocations(|| scrub_log_text(&large, rules));
+    assert!(matches!(small_out, Cow::Borrowed(_)));
+    assert!(matches!(large_out, Cow::Borrowed(_)));
+    assert_eq!(small_out.as_ref(), small);
+    assert_eq!(large_out.as_ref(), large);
+    assert!(small_stats.calls > 0, "9 strict frames should spill once");
+    assert!(
+        large_stats.bytes <= 192 * large.len() + 64 * 1024,
+        "strict frame spill grew superlinearly: {} bytes for {} input bytes",
+        large_stats.bytes,
+        large.len()
+    );
+}
+
+#[test]
+fn unbracketed_clean_conninfo_no_edit_paths_allocate_nothing() {
+    let rules = RuleSet::URI_QUERY_CREDS_EXTENDED | RuleSet::LIBPQ_CONNINFO_CREDS;
+    for text in [
+        "host=db user=app",
+        "host=db password_extra=app",
+        "?host=db&user=app",
+    ] {
+        let _ = measure_allocations(|| scrub_log_text(text, rules));
+        let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
+        assert_eq!(out.as_ref(), text, "no-edit path changed {text:?}");
+        assert!(matches!(out, Cow::Borrowed(_)), "{text:?} was copied");
+        assert_eq!(stats.calls, 0, "{text:?} allocated on a no-edit path");
+        assert_eq!(stats.bytes, 0, "{text:?} allocated bytes on a no-edit path");
+    }
+}
+
+#[test]
+fn conninfo_quote_comma_and_nested_container_floods_allocate_linearly() {
+    let rules = RuleSet::URI_QUERY_CREDS_EXTENDED;
+    assert_linear_allocation_growth(
+        "unescaped conninfo quote/comma flood",
+        |count| {
+            let mut text = String::from("{\"u\":\"?password=x");
+            text.push_str(&"\",\"a\":\"b".repeat(count));
+            text.push('"');
+            text
+        },
+        |_| "{\"u\":\"?password=***".to_owned(),
+        rules,
+    );
+    assert_linear_allocation_growth(
+        "escaped conninfo quote/comma flood",
+        |count| {
+            let mut text = String::from("{\"u\":\"?password=x");
+            text.push_str(&r#"\",\"a\":\"b"#.repeat(count));
+            text.push_str(r#"\""#);
+            text
+        },
+        |_| "{\"u\":\"?password=***".to_owned(),
+        rules,
+    );
+    assert_linear_allocation_growth(
+        "single-opener multi-parameter conninfo flood",
+        |count| {
+            let mut text = String::from("{\"u\":\"?password=x\"");
+            text.push_str(&",\"a\":\"?password=y\"".repeat(count));
+            text.push('}');
+            text
+        },
+        |count| {
+            let mut text = String::from("{\"u\":\"?password=***\"");
+            text.push_str(&",\"a\":\"?password=***\"".repeat(count));
+            text.push('}');
+            text
+        },
+        rules,
+    );
+    assert_linear_allocation_growth(
+        "nested multi-opener conninfo container flood",
+        |count| {
+            let mut text = "{\"a\":".repeat(count);
+            text.push_str("\"https://x?password=secret\"");
+            text.push_str(&"}".repeat(count));
+            text
+        },
+        |count| {
+            let mut text = "{\"a\":".repeat(count);
+            text.push_str("\"https://x?password=***\"");
+            text.push_str(&"}".repeat(count));
+            text
+        },
+        rules,
+    );
+}
+
+#[test]
 fn multiline_leading_closers_reuse_line_index_buffers() {
     let text = "(Authorization: ) status=200\n".repeat(20_000);
 
