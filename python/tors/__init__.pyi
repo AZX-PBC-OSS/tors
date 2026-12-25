@@ -487,6 +487,35 @@ def scrub_secrets_report(
 # masks class-wide, and ' and & never join an unknown scheme name; a valid PEM
 # private-key header `-----BEGIN PRIVATE KEY-----` or
 # `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----` is preserved unconditionally.
+# URL query parameters are bounded as URI-query fields across all three auth
+# header names when immediately preceded by `?` or `&` with `=` (the bare value
+# stops at ASCII or Python Unicode whitespace, literal \t, `&`, and record
+# `,`/`;` boundaries while compact `,`/`;` stay value content; GET
+# https://x/v1?authorization=tok_secret rejected -> GET
+# https://x/v1?authorization=*** rejected). Under auth_headers_strict and
+# LOG_RULES_ALL, a bare unquoted-key frame holding a scheme-collapsed
+# scrub_secrets correlation token whose head is in
+# AUTH_HEADER_SCHEMES (Authorization: Bearer~<12 lowercase hex>) keeps clean
+# trailing diagnostics, while quoted, escaped-quoted, double-escaped-quoted,
+# wrapper-quoted, and quoted-key frames stay excluded; trailing text is a
+# lexical boundary, not a certification that the remainder is benign, and
+# glued material, a nested known scheme, a following emitted correlation
+# token, a trailing *** prefix, and an inactive reserved anchor fail closed.
+# Known-scheme single-token credentials across the auth-header lanes and bare
+# scheme-collapsed correlation tokens under auth_headers_strict / LOG_RULES_ALL
+# preserve a narrow whitespace-flanked `::` diagnostic tail whose status is a
+# three-digit HTTP status 100..=599 followed by an existing clean boundary
+# (Authorization: Bearer super_secret_token_987654321 :: 401 -> Authorization:
+# Bearer *** :: 401). Under auth_headers_strict and LOG_RULES_ALL only,
+# scheme-less and unknown-scheme values still mask whole (Authorization:
+# opaque_tok :: 401 -> Authorization: ***); auth_headers and
+# auth_headers_extended leave opaque_tok :: 401 unchanged, while
+# auth_headers_extended masks a credential-shaped scheme-less token
+# (opaque_tok_with_digit_123456 :: 401 -> *** :: 401). auth_headers,
+# auth_headers_strict, and LOG_RULES_ALL fail closed on every other colon form
+# each lane recognizes, with all colon and container-bracket protections
+# intact, while auth_headers_extended keeps its existing single-token
+# trailing-prose behavior for those other forms.
 # Frame punctuation is read syntactically: an initial colon-glued or repeated
 # `&` run masks (`Authorization: &mac=TOPSECRET123` -> `Authorization: ***`),
 # while `=`-delimited query fields and spaced `& <field>` stay unchanged
@@ -595,8 +624,22 @@ def scrub_secrets_report(
 # paired, clean anchors delegate (`x-api-key: access_token=secret123` ->
 # `x-api-key: access_token=***`, `x-api-key: Cookie: "sid=tok1"` ->
 # `x-api-key: Cookie: "***"`), while partial tails fail closed
-# (`x-api-key: access_token=prefix secret123` -> `x-api-key: ***`).
-# The opt-in
+# (`x-api-key: access_token=prefix secret123` -> `x-api-key: ***`). URL query
+# parameters are bounded across all six api_key_headers names when immediately
+# preceded by `?` or `&` with `=` (value stops at ASCII or Python Unicode
+# whitespace, literal \t, `&`, and record `,`/`;` boundaries while compact
+# `,`/`;` stay value content; GET https://x/v1?api_key=tok_secret rejected ->
+# GET https://x/v1?api_key=*** rejected). Leading literal \t/\n/\r
+# whitespace stays outside the owner/auth mask (?api_key=\t***,
+# ?authorization=\tBearer ***), while standalone conninfo and LOG_RULES_DEFAULT
+# mask the whole token (?api_key=***). When api_key_headers is active,
+# standalone, composed, or under LOG_RULES_ALL, it owns `[?&]api_key=` in the
+# conninfo pass and advances past the exact owned value extent, so JSON and
+# shell wrappers stay valid and compact JSON siblings still mask, while
+# `?api_key=***` stays borrowed (out is s) with zero CompiledRedactor spans and
+# LOG_RULES_DEFAULT, standalone uri_query_creds_extended, or standalone
+# uri_query_creds_bare keep their existing owned one-span behavior (the
+# shared-six uri_query_creds selection does not match api_key). The opt-in
 # uri_query_creds_bare rule widens the same conninfo pass's query anchor to
 # byte 0, so an index-0 key=/token=/auth=/pw=/secret= masks too. "all" and
 # LOG_RULES_ALL add the nine opt-in lanes: pem_key_truncated,
@@ -631,18 +674,35 @@ def scrub_secrets_report(
 # keeps one stack-allocated per-lane memo with two interval slots (one per
 # query-field context) restricted to
 # stateless unquoted OAuth spans, an exact last-candidate cache keyed by anchor
-# context, and cold-path BTreeMaps for multi-anchor chain verdicts and nested
-# legacy empty-header chains, keeping scans strictly linear or O(N log N) with
-# no heap allocation on ordinary single-anchor paths; punctuation,
+# context, cold-path BTreeMaps for multi-anchor chain verdicts and nested
+# legacy empty-header chains, and conninfo's line-scoped sibling-sequence
+# verdict memo, keeping ordinary anchor paths linear and cold
+# multi-anchor chains O(N log N), with no heap allocation on ordinary
+# single-anchor paths; punctuation,
 # container-bracket, and empty-quote handling is linear in the input, with
 # container-frame work on an active line bounded by the furthest queried offset
-# on that line, while cold multi-anchor handoff chains remain O(N log N).
+# on that line, while cold multi-anchor handoff chains remain O(N log N) and
+# conninfo's line-scoped sibling-sequence memo adds its BTreeMap log factor. The
+# URI-query header boundary and narrow spaced status-tail walks are forward-only
+# linear scans with bounded stack state, and active-owner `[?&]api_key=`
+# conninfo delegation advances one monotonic cursor with one bounded
+# owner-extent scan. Clean no-edit fixed points allocate nothing on a
+# rule-free Cow::Borrowed path: standalone auth_headers_strict, api_key_headers,
+# clean ?api_key=***, these walks, active-owner [?&]api_key= cursor advances,
+# and unbracketed conninfo scans. Companion strict+legacy scans
+# keep strict frames inline through eight frames and spill linearly above that,
+# while plain bracketed conninfo lines allocate linearly through the
+# line-scoped bracket index and multi-opener/nested lines additionally retain
+# bounded line container views for escape arities 0..=8 (at most 9 O(N) builds
+# per line, total O(N) work and retained memory) with O(log K) active-container
+# lookups and line-scoped sibling-sequence memoization; arity above 8 fails closed.
 # The bare_bearer and bare_bearer_strict reserved key guards stay
 # unconditional rather than active-owner gated, a documented deferred
 # boundary outside the active-owner anchor contract. In a colon-framed value
 # `&` ends the value only before a complete active
 # handoff, a non-anchor logfmt field, or an empty record tail; in an
-# `=`-delimited query field it ends the field unconditionally.
+# `=`-delimited query field a clean `&` ends the field, with a tail rejected
+# by the active strict guard failing closed across the separator.
 #
 # Serialized multi-value header arrays (a quoted header key followed by `:`
 # and `[`) are masked per string element in place across all eleven HTTP
@@ -683,8 +743,12 @@ def scrub_secrets_report(
 # token AND other material is still masked. A scheme-less or API-key header
 # value keeps a leading redacted token and its clean boundary while masking
 # the remaining value; a known-scheme credential ends at its own RFC 9110
-# single-credential boundary, so a correlation token there is the whole
-# credential and whatever follows it is trailing log prose.
+# single-credential boundary; a bare unquoted-key frame holding a
+# scheme-collapsed correlation token keeps clean trailing diagnostics, while
+# quoted and wrapper frames stay excluded. Trailing text is a lexical
+# boundary, not a certification that the remainder is benign, and glued
+# material, a nested known scheme, a following emitted correlation token, a
+# trailing *** prefix, or an inactive reserved anchor fails closed.
 # A lone surrogate in text is neutralized 1:1 to U+FFFD (a match AROUND
 # it still scrubs; the output is valid UTF-8); a surrogate in rules= is
 # refused.
@@ -1365,11 +1429,16 @@ class CompiledRegex:
 
 class CompiledRedactor:
     """A declarative redaction spec compiled once: zero regex, input-linear
-    automaton walks (the ``O(N log N)`` log factor appears only on the builtin
-    log rules' memoized multi-anchor and nested legacy empty-header chains and
-    on compiled strict-auth candidate-frame canonicalization and suppression in
-    same-stage strict/companion compositions or allowlisted fused strict
-    presets), immutable and shareable across threads. The rules are
+    automaton walks (the ``BTreeMap`` log factor appears only on the builtin
+    log rules' memoized multi-anchor and nested legacy empty-header chains, on
+    conninfo's line-scoped sibling-sequence memo, on deferred ``api_key``
+    owner/fallback suppression's sort/partition path, and on compiled strict-auth
+    candidate-frame canonicalization and suppression in same-stage
+    strict/companion compositions or allowlisted fused strict presets; per-arity
+    conninfo line container views cover escape arities ``0..=8`` (at most 9
+    ``O(N)`` builds per line, total ``O(N)`` work and retained memory) plus
+    ``O(log K)`` active-container lookup, failing closed above arity 8), immutable and
+    shareable across threads. The rules are
     the direct mapping schema (``Rule``/``Seg``/``Replace`` are typed
     builders for it), and every scan method releases the GIL.
 

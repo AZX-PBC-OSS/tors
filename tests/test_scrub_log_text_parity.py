@@ -112,9 +112,9 @@ hex>``) is preserved verbatim by every value-masking lane, because that value
 is already the redacted form; a value holding a token AND other material
 (userinfo with a username, a multi-pair cookie) is never exempt. Both sides
 implement the one rule: the Python side filters the lane span lists
-(``_except_correlation_tokens``) and gives the regex-driven lanes a
-replacement function (``_mask_cred_value``, ``_mask_presigned_value``)
-because a substitution cannot leave a value unwritten.
+(``_except_correlation_tokens``) and gives the presigned lane a
+replacement function (``_mask_presigned_value``) because a substitution
+cannot leave a value unwritten.
 
 Why the failure mode needs this file: silent under-redaction. A port bug
 that leaves a row value or a password in the output crashes nothing and
@@ -134,6 +134,7 @@ presented as the per-PR gate: per-PR is the default selection
 from __future__ import annotations
 
 import ast
+import collections.abc
 import functools
 import itertools
 import json
@@ -4841,3 +4842,583 @@ def test_reference_strict_array_candidate_frames_match_emitted_any() -> None:
     )
     assert spans
     assert strict_frames and candidates
+
+
+def test_reference_strict_candidate_frames_skip_clean_correlation_frames() -> None:
+    anchors = reference._PreservedAnchors(auth_strict=True)
+    strict_frames: list[tuple[int, int]] = []
+    candidates: list[tuple[int, int]] = []
+    spans = reference._auth_headers_strict_spans(
+        "Authorization: Bearer~2cfeea2142b1 :: 401",
+        strict_frames,
+        anchors,
+        candidates,
+    )
+    assert spans == []
+    assert strict_frames == [(0, 34)]
+    assert candidates == []
+
+    guarded = "Authorization: Bearer~2cfeea2142b1 Bearer secret_token_123456"
+    strict_frames = []
+    candidates = []
+    spans = reference._auth_headers_strict_spans(
+        guarded, strict_frames, anchors, candidates
+    )
+    assert spans == [(35, 61)]
+    assert strict_frames == [(0, 61)]
+    assert candidates == [(0, 61)]
+
+
+_CONNINFO_SAFE_SCALARS = st.one_of(
+    st.text(alphabet="abcXYZ019 {}[]():,'\\", max_size=12),
+    st.integers(-10, 10),
+    st.booleans(),
+    st.none(),
+)
+_CONNINFO_SAFE_VALUES = st.recursive(
+    _CONNINFO_SAFE_SCALARS,
+    lambda children: st.one_of(
+        st.lists(children, max_size=3),
+        st.dictionaries(
+            st.sampled_from(("msg", "level", "token", "next")),
+            children,
+            max_size=3,
+        ),
+    ),
+    max_leaves=8,
+)
+
+
+@given(
+    payload=_CONNINFO_SAFE_VALUES,
+    depth=st.integers(0, 2),
+    method=st.sampled_from(("POST", "")),
+    spaced=st.booleans(),
+)
+@settings(max_examples=200, deadline=None)
+def test_conninfo_nested_safe_siblings_survive_serializer_arities(
+    payload: object, depth: int, method: str, spaced: bool
+) -> None:
+    value = {
+        "request": {
+            "url": "https://x?password=SECRETMARK42",
+            "payload": payload,
+            "method": method,
+        },
+        "status": 200,
+    }
+    separators = (", ", ": ") if spaced else (",", ":")
+    text = json.dumps(value, separators=separators)
+    for _ in range(depth):
+        text = json.dumps(text, separators=separators)
+    expected = text.replace("SECRETMARK42", "***")
+    rules = ["uri_query_creds_extended"]
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("query", "log:uri_query_creds_extended")]
+    )
+
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == expected
+    assert redactor.scrub(text) == expected
+    assert reference_scrub_log_text_once(text, rules) == expected
+    assert "SECRETMARK42" not in out
+    assert tors.scrub_log_text(out, rules) == out
+    assert redactor.scrub(out) == out
+    assert reference_scrub_log_text_once(out, rules) == out
+    for _ in range(depth + 1):
+        out_obj = json.loads(out)
+        expected_obj = json.loads(expected)
+        assert out_obj == expected_obj
+        out, expected = out_obj, expected_obj
+        if not isinstance(out, str):
+            assert out["request"]["method"] == method
+            assert out["status"] == 200
+    out = tors.scrub_log_text(text, rules)
+    assert reference_scrub_log_text(text, rules) == out
+
+
+@pytest.mark.parametrize(
+    ("text", "rules", "expected"),
+    [
+        (
+            '{"url": "https://x?password=secret", "token": "SECRETMARK42"}',
+            LOG_RULES_ALL,
+            '{"url": "https://x?password=***"}',
+        ),
+        (
+            '{"url":"https://x?password=secret", "next":"SECRETMARK42',
+            LOG_RULES_ALL,
+            '{"url":"https://x?password=***',
+        ),
+        (
+            '{"request":{"url":"https://x?password=secret","method":"POST"},"status":200}',
+            LOG_RULES_ALL,
+            '{"request":{"url":"https://x?password=***","method":"POST"},"status":200}',
+        ),
+        (
+            r'GET https://x?api_key=\tSECRETMARK42',
+            LOG_RULES_ALL,
+            r'GET https://x?api_key=\t***',
+        ),
+        (
+            "Authorization: Bearer abcdef123456 ApiKey SECRETMARK42",
+            ["auth_headers_strict"],
+            "Authorization: Bearer ***",
+        ),
+        (
+            'Authorization: Bearer abcdef123456 :: 401 "ApiKey SECRETMARK42"',
+            ["auth_headers_strict"],
+            "Authorization: Bearer ***",
+        ),
+    ],
+    ids=[
+        "spaced-credential-sibling",
+        "malformed-spaced-tail",
+        "nested-string-sibling",
+        "leading-escaped-whitespace",
+        "nested-known-scheme",
+        "quoted-status-credential",
+    ],
+)
+def test_conninfo_and_tail_hardening_parity(
+    text: str, rules: collections.abc.Sequence[str], expected: str
+) -> None:
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == expected
+    assert reference_scrub_log_text(text, rules) == expected
+    assert "SECRETMARK42" not in out
+    assert tors.scrub_log_text(out, rules) == out
+
+
+_URI_QUERY_HEADER_NAMES = (
+    "x-goog-api-key",
+    "x_goog_api_key",
+    "x-api-key",
+    "x_api_key",
+    "api-key",
+    "api_key",
+    "proxy-authorization",
+    "proxy_authorization",
+    "authorization",
+)
+_URI_QUERY_RULE_SETS = (
+    ("api_key_headers",),
+    ("auth_headers_strict",),
+    ("api_key_headers", "uri_query_creds_extended"),
+    ("auth_headers_strict", "api_key_headers"),
+    LOG_RULES_ALL,
+)
+_URI_QUERY_PARITY_CASES = tuple(
+    (name, prefix, rules)
+    for name in _URI_QUERY_HEADER_NAMES
+    for prefix in ("?", "&")
+    for rules in _URI_QUERY_RULE_SETS
+    if (
+        ("authorization" in name and "auth_headers_strict" in rules)
+        or ("authorization" not in name and "api_key_headers" in rules)
+    )
+)
+
+
+@pytest.mark.parametrize(("name", "prefix", "rules"), _URI_QUERY_PARITY_CASES)
+def test_uri_query_header_boundaries_match_the_cache_free_oracle(
+    name: str, prefix: str, rules: tuple[str, ...]
+) -> None:
+    text = f"GET https://x/v1{prefix}{name}=tok_secret rejected"
+    expected = f"GET https://x/v1{prefix}{name}=*** rejected"
+
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == expected, (text, rules)
+    assert reference.reference_scrub_log_text(text, rules) == expected
+    assert reference.reference_scrub_log_text_once(text, rules) == expected
+    assert tors.scrub_log_text(out, rules) == out
+    assert reference.reference_scrub_log_text(out, rules) == out
+
+
+@given(
+    name=st.sampled_from(_URI_QUERY_HEADER_NAMES),
+    prefix=st.sampled_from(["?", "&"]),
+    key_quoted=st.booleans(),
+    value=st.sampled_from(
+        [
+            "tok_secret",
+            '"tok_secret"',
+            '"a&token=secret"',
+            'abc"def123',
+            "abc)def123",
+            "tok1,tok2",
+            "tok1;tok2",
+            "***",
+            "***,secret",
+            ";secret",
+            ",secret",
+            ")secret",
+            "S\\trejected",
+            "S\\\\trejected",
+            "S\u00a0rejected",
+        ]
+    ),
+    suffix=st.sampled_from(
+        ["", " rejected", ", retrying", "; retrying", ') rejected', '" rejected']
+    ),
+    rules=st.sampled_from(_URI_QUERY_RULE_SETS),
+)
+@settings(max_examples=250, deadline=None)
+def test_uri_query_header_boundary_hypothesis_parity_and_fixed_point(
+    name: str,
+    prefix: str,
+    key_quoted: bool,
+    value: str,
+    suffix: str,
+    rules: tuple[str, ...],
+) -> None:
+    key = f'"{name}"' if key_quoted else name
+    text = f"GET https://x/v1{prefix}{key}={value}{suffix}"
+
+    out = tors.scrub_log_text(text, rules)
+
+    owner = "auth_headers_strict" if "authorization" in name else "api_key_headers"
+    owner_active = owner in rules
+    if owner_active and value != "***":
+        for marker in ("tok_secret", "secret", "def123", "tok1", "tok2"):
+            assert marker not in out, (name, value, suffix, rules, out)
+    if not owner_active and "token=secret" not in value:
+        assert out == text, (name, value, suffix, rules, out)
+    if (
+        owner_active
+        and not key_quoted
+        and value == "tok_secret"
+        and suffix in (" rejected", ", retrying", "; retrying")
+    ):
+        assert suffix.strip(",; ") in out, (name, suffix, rules, out)
+
+    assert out == reference.reference_scrub_log_text(text, rules), (text, rules)
+    assert tors.scrub_log_text(out, rules) == out, (text, rules, out)
+    assert reference.reference_scrub_log_text(out, rules) == out, (text, rules, out)
+
+
+_SCHEME_CORRELATION_RULE_SETS = (
+    ("legacy", ("auth_headers",)),
+    ("extended", ("auth_headers_extended",)),
+    ("strict", ("auth_headers_strict",)),
+    ("all", LOG_RULES_ALL),
+)
+_SCHEME_CORRELATION_TOKEN = "Bearer~2cfeea2142b1"
+_SCHEME_CORRELATION_UNCHANGED_TAILS = (
+    "",
+    " :: 401",
+    " :: 401 Unauthorized",
+    " :: 401, retrying",
+    " :: 401; retrying",
+    " :: 401 (Unauthorized)",
+    ' :: 401 "Unauthorized"',
+    " :: 401 :: 502",
+    " rejected",
+    " status=401",
+    " (401)",
+    ", retrying",
+    "; retrying",
+    " :: status=401",
+    "\trejected",
+    "&next=1",
+)
+_SCHEME_CORRELATION_GLUED_TAILS = (
+    ("&hunter2secret", "&***"),
+    (",hunter2secret", ",***"),
+    (";hunter2secret", ";***"),
+    (")hunter2secret", ")***"),
+)
+_SCHEME_CORRELATION_MALFORMED_TAILS = (
+    " ::401",
+    " : 401",
+    " ::: 401",
+    " :: 099",
+    " :: 999",
+    " :: 401SECRET",
+    " :: 4010",
+    " :: SECRETMARK42",
+    ' :: "SECRETMARK42"',
+    " : ) )SECRETMARK42",
+    " :&&SECRETMARK42",
+    " :: 401 : ) )SECRETMARK42",
+    " :: 401)SECRETMARK42",
+    ' :: 401"SECRETMARK42',
+    " Bearer secret_token_123456",
+    " github~0123456789ab&hunter2secret",
+    " ***secret",
+    " :: 401 Bearer secret_token_123456",
+    " :: 401 github~0123456789ab&hunter2secret",
+    " :: 401 ***secret",
+    " :: 401, Bearer secret_token_123456",
+    " :: 401; github~0123456789ab&hunter2secret",
+    " :: 401, ***secret",
+)
+_SCHEME_CORRELATION_TAILS = (
+    _SCHEME_CORRELATION_UNCHANGED_TAILS
+    + tuple(tail for tail, _ in _SCHEME_CORRELATION_GLUED_TAILS)
+    + (
+        "::401",
+        "secret",
+        "github~0123456789ab&hunter2secret",
+        "\\trejected",
+    )
+    + _SCHEME_CORRELATION_MALFORMED_TAILS
+    + (
+        " Cookie: sid=secret123",
+        " :: 401 Cookie: sid=secret123",
+        " :: 401, Cookie: sid=secret123",
+    )
+)
+_SCHEME_CORRELATION_EXPLICIT_CASES: list[tuple[str, str, tuple[str, ...], str]] = []
+for _rules_name, _rules in _SCHEME_CORRELATION_RULE_SETS:
+    _SCHEME_CORRELATION_EXPLICIT_CASES.append(
+        (
+            f"{_rules_name}-literal-control",
+            "Authorization: Bearer super_secret_token_987654321 :: 401",
+            _rules,
+            "Authorization: Bearer *** :: 401",
+        )
+    )
+    _SCHEME_CORRELATION_EXPLICIT_CASES.append(
+        (
+            f"{_rules_name}-already-masked-status",
+            "Authorization: Bearer *** :: 401",
+            _rules,
+            "Authorization: Bearer *** :: 401",
+        )
+    )
+for _rules_name, _rules in (
+    ("strict", ("auth_headers_strict",)),
+    ("all", LOG_RULES_ALL),
+):
+    for _tail in _SCHEME_CORRELATION_UNCHANGED_TAILS:
+        _text = f"Authorization: {_SCHEME_CORRELATION_TOKEN}{_tail}"
+        _SCHEME_CORRELATION_EXPLICIT_CASES.append(
+            (f"{_rules_name}-clean-{len(_SCHEME_CORRELATION_EXPLICIT_CASES)}", _text, _rules, _text)
+        )
+    for _tail, _masked in _SCHEME_CORRELATION_GLUED_TAILS:
+        _text = f"Authorization: {_SCHEME_CORRELATION_TOKEN}{_tail}"
+        _SCHEME_CORRELATION_EXPLICIT_CASES.append(
+            (
+                f"{_rules_name}-glued-{len(_SCHEME_CORRELATION_EXPLICIT_CASES)}",
+                _text,
+                _rules,
+                f"Authorization: {_SCHEME_CORRELATION_TOKEN}{_masked}",
+            )
+        )
+    for _tail in (
+        "::401",
+        "secret",
+        "github~0123456789ab&hunter2secret",
+        "\\trejected",
+    ):
+        _SCHEME_CORRELATION_EXPLICIT_CASES.append(
+            (
+                f"{_rules_name}-whole-{len(_SCHEME_CORRELATION_EXPLICIT_CASES)}",
+                f"Authorization: {_SCHEME_CORRELATION_TOKEN}{_tail}",
+                _rules,
+                "Authorization: ***",
+            )
+        )
+    for _tail in _SCHEME_CORRELATION_MALFORMED_TAILS:
+        _SCHEME_CORRELATION_EXPLICIT_CASES.append(
+            (
+                f"{_rules_name}-malformed-{len(_SCHEME_CORRELATION_EXPLICIT_CASES)}",
+                f"Authorization: {_SCHEME_CORRELATION_TOKEN}{_tail}",
+                _rules,
+                f"Authorization: {_SCHEME_CORRELATION_TOKEN} ***",
+            )
+        )
+    _cookie_expected = (
+        f"Authorization: {_SCHEME_CORRELATION_TOKEN} ***"
+        if _rules_name == "strict"
+        else f"Authorization: {_SCHEME_CORRELATION_TOKEN} Cookie: ***"
+    )
+    _SCHEME_CORRELATION_EXPLICIT_CASES.extend(
+        [
+            (
+                f"{_rules_name}-status-cookie-anchor",
+                f"Authorization: {_SCHEME_CORRELATION_TOKEN} :: 401 Cookie: sid=secret123",
+                _rules,
+                (
+                    f"Authorization: {_SCHEME_CORRELATION_TOKEN} :: 401 Cookie: ***"
+                    if _rules_name == "all"
+                    else f"Authorization: {_SCHEME_CORRELATION_TOKEN} ***"
+                ),
+            ),
+            (
+                f"{_rules_name}-status-comma-cookie-anchor",
+                f"Authorization: {_SCHEME_CORRELATION_TOKEN} :: 401, Cookie: sid=secret123",
+                _rules,
+                (
+                    f"Authorization: {_SCHEME_CORRELATION_TOKEN} :: 401, Cookie: ***"
+                    if _rules_name == "all"
+                    else f"Authorization: {_SCHEME_CORRELATION_TOKEN} ***"
+                ),
+            ),
+            (
+                f"{_rules_name}-inactive-cookie-anchor",
+                f"Authorization: {_SCHEME_CORRELATION_TOKEN} Cookie: sid=secret123",
+                _rules,
+                _cookie_expected,
+            ),
+            (
+                f"{_rules_name}-non-scheme-aws",
+                "Authorization: AKIA~0123456789ab aws_secret",
+                _rules,
+                "Authorization: AKIA~0123456789ab ***",
+            ),
+            (
+                f"{_rules_name}-non-scheme-github",
+                "Authorization: github~0123456789ab trailing",
+                _rules,
+                "Authorization: github~0123456789ab ***",
+            ),
+            (
+                f"{_rules_name}-unemitted-basic",
+                "Authorization: Basic~0123456789ab :: 401",
+                _rules,
+                "Authorization: ***",
+            ),
+            (
+                f"{_rules_name}-unemitted-token",
+                "Authorization: Token~0123456789ab :: 401",
+                _rules,
+                "Authorization: ***",
+            ),
+            (
+                f"{_rules_name}-quoted-key",
+                f'{{"Authorization": "{_SCHEME_CORRELATION_TOKEN} :: 401"}}',
+                _rules,
+                '{"Authorization": "***"}',
+            ),
+            (
+                f"{_rules_name}-wrapper",
+                f"curl -H 'Authorization: {_SCHEME_CORRELATION_TOKEN} :: 401' https://x",
+                _rules,
+                "curl -H 'Authorization: ***' https://x",
+            ),
+            (
+                f"{_rules_name}-query-field",
+                f"?authorization={_SCHEME_CORRELATION_TOKEN}&hunter2secret",
+                _rules,
+                f"?authorization={_SCHEME_CORRELATION_TOKEN}&hunter2secret",
+            ),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "rules", "expected"),
+    [
+        (text, rules, expected)
+        for _, text, rules, expected in _SCHEME_CORRELATION_EXPLICIT_CASES
+    ],
+    ids=[label for label, _, _, _ in _SCHEME_CORRELATION_EXPLICIT_CASES],
+)
+def test_scheme_collapsed_correlation_tails_match_the_cache_free_oracle(
+    text: str, rules: tuple[str, ...], expected: str
+) -> None:
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == expected, (text, rules)
+    assert reference.reference_scrub_log_text(text, rules) == expected, (text, rules)
+    assert reference.reference_scrub_log_text_once(text, rules) == expected, (
+        text,
+        rules,
+    )
+    assert tors.scrub_log_text(out, rules) == out, (text, rules, out)
+    assert reference.reference_scrub_log_text_once(out, rules) == out, (
+        text,
+        rules,
+        out,
+    )
+
+
+@given(
+    rules=st.sampled_from([rules for _, rules in _SCHEME_CORRELATION_RULE_SETS]),
+    header=st.sampled_from(
+        ("Authorization", "authorization", "Proxy-Authorization", "proxy_authorization")
+    ),
+    token_head=st.sampled_from(
+        ("Bearer", "bearer", "BEARER", "Basic", "Token", "AKIA", "github", "sk_live_")
+    ),
+    tail=st.sampled_from(_SCHEME_CORRELATION_TAILS),
+    shape=st.sampled_from(("plain", "equals", "query", "json", "repr", "quoted-key", "wrapper")),
+)
+@settings(max_examples=400, deadline=None)
+def test_scheme_collapsed_correlation_hypothesis_parity_and_fixed_point(
+    rules: tuple[str, ...],
+    header: str,
+    token_head: str,
+    tail: str,
+    shape: str,
+) -> None:
+    token = f"{token_head}~0123456789ab"
+    if shape == "plain":
+        text = f"{header}: {token}{tail}"
+    elif shape == "equals":
+        text = f"{header}={token}{tail}"
+    elif shape == "query":
+        text = f"GET https://x/v1?{header}={token}{tail}"
+    elif shape == "json":
+        text = f'{{"msg": "failed {header}: {token}{tail}", "ok": 1}}'
+    elif shape == "repr":
+        text = f"Error('failed {header}: {token}{tail}')"
+    elif shape == "quoted-key":
+        text = f'{{"{header}": "{token}{tail}"}}'
+    else:
+        text = f"curl -H '{header}: {token}{tail}' https://x"
+
+    out = tors.scrub_log_text(text, rules)
+
+    if "auth_headers_strict" in rules:
+        preserved_head = token_head in (
+            "Bearer",
+            "bearer",
+            "BEARER",
+            "AKIA",
+            "github",
+            "sk_live_",
+        )
+        if shape == "query" and not preserved_head:
+            # A non-preserved URI-query head masks its value to the terminating
+            # whitespace; trailing prose past that boundary is outside it.
+            scrubbed = out.split(" ", 1)[0]
+        elif shape in ("equals", "query"):
+            scrubbed = out
+        else:
+            scrubbed = out
+        if tail in ("&next=1", "&hunter2secret") and shape in ("equals", "query"):
+            assert tail in out, (text, rules, out)
+        # `&` terminates only the URI-query or flattened query-frame value,
+        # so a following non-credential `&hunter2secret` sibling legitimately
+        # survives there. In every other frame the same bytes remain credential
+        # tail material and must stay covered by the marker-absence assertion.
+        if shape in ("equals", "query"):
+            scrubbed = scrubbed.replace("&hunter2secret", "")
+        for marker in (
+            "SECRETMARK42",
+            "secret_token_123456",
+            "hunter2secret",
+            "secret123",
+            "***secret",
+        ):
+            assert marker not in scrubbed, (text, rules, out)
+        if (
+            (shape in ("quoted-key", "wrapper") and tail != "")
+            or token_head in ("Basic", "Token")
+        ):
+            assert token not in out, (text, rules, out)
+    if rules == ("auth_headers",) and not any(
+        marker in tail for marker in ("Bearer ", "secret", "github~", "***")
+    ):
+        assert token in out, (text, rules, out)
+
+    assert out == reference.reference_scrub_log_text(text, rules), (text, rules)
+    assert reference.reference_scrub_log_text_once(text, rules) == out, (text, rules)
+    assert tors.scrub_log_text(out, rules) == out, (text, rules, out)
+    assert reference.reference_scrub_log_text(out, rules) == out, (text, rules, out)

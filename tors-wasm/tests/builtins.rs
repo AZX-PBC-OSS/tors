@@ -4029,6 +4029,790 @@ fn log_scrub_rule_errors_are_coded() {
     }
 }
 
+#[test]
+fn log_uri_query_header_params_stop_at_whitespace_and_record_boundaries() {
+    for name in [
+        "x-goog-api-key",
+        "x_goog_api_key",
+        "x-api-key",
+        "x_api_key",
+        "api-key",
+        "api_key",
+    ] {
+        let text = format!("GET https://x/v1?{name}=tok_secret rejected");
+        let expected = format!("GET https://x/v1?{name}=*** rejected");
+        for rules in [Some(r#"["api_key_headers"]"#), Some("all")] {
+            let out = core::scrub_log_text(&text, rules).expect("the scrub runs");
+            assert_eq!(out, expected, "{name} in {rules:?}");
+            assert_eq!(
+                core::scrub_log_text(&out, rules).expect("the fixed-point scrub runs"),
+                out,
+                "{name} in {rules:?} is a fixed point"
+            );
+        }
+    }
+    for name in [
+        "proxy-authorization",
+        "proxy_authorization",
+        "authorization",
+    ] {
+        let text = format!("GET https://x/v1?{name}=tok_secret rejected");
+        let expected = format!("GET https://x/v1?{name}=*** rejected");
+        for rules in [Some(r#"["auth_headers_strict"]"#), Some("all")] {
+            let out = core::scrub_log_text(&text, rules).expect("the scrub runs");
+            assert_eq!(out, expected, "{name} in {rules:?}");
+            assert_eq!(
+                core::scrub_log_text(&out, rules).expect("the fixed-point scrub runs"),
+                out,
+                "{name} in {rules:?} is a fixed point"
+            );
+        }
+    }
+    for (text, rules, expected) in [
+        (
+            "GET https://x/v1?x-api-key=tok_secret (401 Unauthorized)",
+            Some("all"),
+            "GET https://x/v1?x-api-key=*** (401 Unauthorized)",
+        ),
+        (
+            "GET https://x/v1?api_key=S \"401 Unauthorized\"",
+            Some(r#"["api_key_headers"]"#),
+            "GET https://x/v1?api_key=*** \"401 Unauthorized\"",
+        ),
+        (
+            "GET https://x/v1?authorization=Bearer%20tok_secret rejected",
+            Some(r#"["auth_headers_strict"]"#),
+            "GET https://x/v1?authorization=*** rejected",
+        ),
+        (
+            "GET https://x/v1?authorization=Bearer tok123 rejected",
+            Some(r#"["auth_headers_strict"]"#),
+            "GET https://x/v1?authorization=Bearer *** rejected",
+        ),
+        (
+            "GET https://x/v1?authorization=Bearer tok123\\trejected",
+            Some(r#"["auth_headers_strict"]"#),
+            "GET https://x/v1?authorization=Bearer ***\\trejected",
+        ),
+        (
+            "GET https://x/v1?authorization=Bearer tok123\trejected",
+            Some(r#"["auth_headers_strict"]"#),
+            "GET https://x/v1?authorization=Bearer ***\trejected",
+        ),
+        (
+            "GET https://x/v1?api_key=tok, retrying",
+            Some(r#"["api_key_headers"]"#),
+            "GET https://x/v1?api_key=***, retrying",
+        ),
+        (
+            "GET https://x/v1?api_key=tok; retrying",
+            Some(r#"["api_key_headers"]"#),
+            "GET https://x/v1?api_key=***; retrying",
+        ),
+        (
+            "GET https://x/v1?api_key=tok1,tok2 rejected",
+            Some(r#"["api_key_headers"]"#),
+            "GET https://x/v1?api_key=*** rejected",
+        ),
+        (
+            "GET https://x/v1?api_key=tok1;tok2 rejected",
+            Some(r#"["api_key_headers"]"#),
+            "GET https://x/v1?api_key=*** rejected",
+        ),
+        (
+            "(...?api_key=tok) rejected",
+            Some(r#"["api_key_headers"]"#),
+            "(...?api_key=***) rejected",
+        ),
+        (
+            "GET https://x?api_key=S\\trejected",
+            Some(r#"["api_key_headers"]"#),
+            "GET https://x?api_key=***\\trejected",
+        ),
+        (
+            "GET https://x?api_key=S\\\\trejected",
+            Some(r#"["api_key_headers"]"#),
+            "GET https://x?api_key=***",
+        ),
+        (
+            "GET https://x?api_key=S\u{00a0}rejected",
+            Some(r#"["api_key_headers"]"#),
+            "GET https://x?api_key=***\u{00a0}rejected",
+        ),
+        (
+            "?api_key=\u{00a0}secret trailing",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key=\u{00a0}*** trailing",
+        ),
+        (
+            "?authorization=\u{00a0}Bearer tok123 rejected",
+            Some(r#"["auth_headers_strict"]"#),
+            "?authorization=\u{00a0}Bearer *** rejected",
+        ),
+        (
+            "GET https://x?api_key=\u{00a0}\"secret\" rejected",
+            Some(r#"["api_key_headers"]"#),
+            "GET https://x?api_key=\u{00a0}\"***\" rejected",
+        ),
+        (
+            "curl -H 'GET https://x?api_key=\u{00a0}secret' https://y",
+            Some("all"),
+            "curl -H 'GET https://x?api_key=\u{00a0}***' https://y",
+        ),
+        (
+            "GET https://x?api_key= rejected",
+            Some(r#"["api_key_headers"]"#),
+            "GET https://x?api_key= ***",
+        ),
+        (
+            "?api_key= secret trailing",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key= *** trailing",
+        ),
+        (
+            "?api_key=&next=1",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key=&next=1",
+        ),
+        (
+            "?api_key=) rejected",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key=) rejected",
+        ),
+        (
+            "?api_key=; rejected",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key=; rejected",
+        ),
+        (
+            "?api_key=, rejected",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key=, rejected",
+        ),
+        (
+            "?api_key=)secret rejected",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key=*** rejected",
+        ),
+        (
+            "?api_key=;secret rejected",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key=*** rejected",
+        ),
+        (
+            "?api_key=*** rejected",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key=*** rejected",
+        ),
+        (
+            "?api_key=***,secret rejected",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key=***,*** rejected",
+        ),
+        (
+            "?api_key=***;secret rejected",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key=***;*** rejected",
+        ),
+        (
+            "?api_key=***)secret rejected",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key=***)*** rejected",
+        ),
+        (
+            "?api_key=***\"secret\" rejected",
+            Some(r#"["api_key_headers"]"#),
+            "?api_key=*** rejected",
+        ),
+        (
+            "GET https://x?api_key=abc\"def123 rejected",
+            Some(r#"["api_key_headers"]"#),
+            "GET https://x?api_key=*** rejected",
+        ),
+        (
+            "GET https://x?api_key=abc)def123 rejected",
+            Some(r#"["api_key_headers"]"#),
+            "GET https://x?api_key=*** rejected",
+        ),
+        (
+            "GET https://x?api_key=\"a&token=secret\" rejected",
+            Some("all"),
+            "GET https://x?api_key=\"***\" rejected",
+        ),
+        (
+            "GET https://x?api_key=\"tok_secret\"SECRETMARK rejected",
+            Some("all"),
+            "GET https://x?api_key=*** rejected",
+        ),
+        (
+            "GET https://x?api_key=\"a\"SECRETMARK;password=secret\", \"status\": 401",
+            Some("all"),
+            "GET https://x?api_key=***\", \"status\": 401",
+        ),
+        (
+            "Authorization: &api_key=secret1 secret2",
+            Some("all"),
+            "Authorization: ***",
+        ),
+        (
+            "x-api-key: k1&api_key=secret1 status=200",
+            Some("all"),
+            "x-api-key: ***&api_key=*** status=200",
+        ),
+    ] {
+        let out = core::scrub_log_text(text, rules).expect("the scrub runs");
+        assert_eq!(out, expected, "{text:?}");
+        assert_eq!(
+            core::scrub_log_text(&out, rules).expect("the fixed-point scrub runs"),
+            out,
+            "{text:?} is a fixed point"
+        );
+    }
+    for (text, expected) in [
+        (
+            "{\"url\": \"https://x?api_key=tok\", \"status\": 401}",
+            "{\"url\": \"https://x?api_key=***\", \"status\": 401}",
+        ),
+        (
+            "{\"url\":\"https://x?api_key=abc;password=secret\", \"status\": 401}",
+            "{\"url\":\"https://x?api_key=***\", \"status\": 401}",
+        ),
+    ] {
+        for rules in [Some(r#"["api_key_headers"]"#), Some("all")] {
+            let out = core::scrub_log_text(text, rules).expect("the scrub runs");
+            assert_eq!(out, expected, "{text:?} in {rules:?}");
+            assert_eq!(json(&out), json(expected), "{text:?} is valid JSON");
+            assert!(!out.contains("secret"), "{text:?}");
+            assert_eq!(
+                core::scrub_log_text(&out, rules).expect("the fixed-point scrub runs"),
+                out,
+                "{text:?} is a fixed point"
+            );
+        }
+    }
+    let compact = "{\"url\":\"https://x?api_key=tok\",\"next\":\"https://y?token=secret&ok=1\"}";
+    let compact_expected =
+        "{\"url\":\"https://x?api_key=***\",\"next\":\"https://y?token=***&ok=1\"}";
+    let compact_out = core::scrub_log_text(compact, Some("all")).expect("the scrub runs");
+    assert_eq!(compact_out, compact_expected);
+    assert_eq!(json(&compact_out), json(compact_expected));
+    assert!(!compact_out.contains("secret"), "{compact_out:?}");
+    let mut serialized = compact.to_owned();
+    let mut serialized_expected = compact_expected.to_owned();
+    for _ in 0..2 {
+        serialized = serde_json::to_string(&serialized).expect("serialize the JSON string");
+        serialized_expected =
+            serde_json::to_string(&serialized_expected).expect("serialize the expected string");
+    }
+    let serialized_out =
+        core::scrub_log_text(&serialized, Some("all")).expect("the serialized scrub runs");
+    assert_eq!(serialized_out, serialized_expected);
+    assert_eq!(
+        core::scrub_log_text(&serialized_out, Some("all")).expect("the fixed-point scrub runs"),
+        serialized_out
+    );
+    let compact_leak = "{\"url\":\"https://x?api_key=tok\",\"next\":\"https://y?token=secret\"}";
+    let out = core::scrub_log_text(compact_leak, Some("all")).expect("the scrub runs");
+    assert!(!out.contains("secret"), "{out:?}");
+    assert!(out.contains("?api_key=***"), "{out:?}");
+    let shell = "curl -H 'GET https://x/v1?api_key=tok_secret' https://y";
+    assert_eq!(
+        core::scrub_log_text(shell, Some("all")).expect("the scrub runs"),
+        "curl -H 'GET https://x/v1?api_key=***' https://y"
+    );
+}
+
+#[test]
+fn log_correlation_tokens_and_spaced_http_status_tails_keep_clean_boundaries() {
+    let jwt = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghij";
+    let token = core::scrub_secrets(jwt, None, None).expect("the token scrub runs");
+    assert_eq!(token, "Bearer~2cfeea2142b1");
+    let correlation = format!("Authorization: {token} :: 401");
+    for rules in [Some(r#"["auth_headers_strict"]"#), Some("all")] {
+        let out = core::scrub_log_text(&correlation, rules).expect("the scrub runs");
+        assert_eq!(out, correlation, "{rules:?}");
+        assert_eq!(
+            core::scrub_log_text(&out, rules).expect("the fixed-point scrub runs"),
+            out,
+            "{rules:?}"
+        );
+        let depth_one = serde_json::to_string(&json!({
+            "error": format!("failed Authorization: {token} :: 599")
+        }))
+        .expect("serialize the bare correlation header");
+        let depth_two =
+            serde_json::to_string(&json!({"msg": depth_one})).expect("serialize the first wrapper");
+        let serialized = serde_json::to_string(&json!({"msg": depth_two}))
+            .expect("serialize the second wrapper");
+        assert_eq!(
+            core::scrub_log_text(&serialized, rules).expect("the serialized scrub runs"),
+            serialized,
+            "{rules:?}"
+        );
+    }
+    for suffix in [
+        " :: 401 Unauthorized",
+        " :: 401, retrying",
+        " :: 401; retrying",
+        " :: 401 (Unauthorized)",
+        " :: 401 \"Unauthorized\"",
+        " :: 401 :: 502",
+        " rejected",
+        " status=401",
+        " (401)",
+        ", retrying",
+        "; retrying",
+        " :: status=401",
+        "\trejected",
+    ] {
+        let text = format!("Authorization: {token}{suffix}");
+        let out = core::scrub_log_text(&text, Some("all")).expect("the scrub runs");
+        assert_eq!(out, text, "{suffix:?}");
+        assert_eq!(
+            core::scrub_log_text(&out, Some("all")).expect("the fixed-point scrub runs"),
+            out,
+            "{suffix:?}"
+        );
+    }
+    for glued in [
+        "&hunter2secret",
+        ",hunter2secret",
+        ";hunter2secret",
+        ")hunter2secret",
+    ] {
+        let text = format!("Authorization: {token}{glued}");
+        let expected = format!("Authorization: {token}{}***", &glued[..1]);
+        assert_eq!(
+            core::scrub_log_text(&text, Some("all")).expect("the scrub runs"),
+            expected,
+            "{text:?}"
+        );
+    }
+    assert_eq!(
+        core::scrub_log_text(&format!("Authorization: {token}&next=1"), Some("all"))
+            .expect("the scrub runs"),
+        format!("Authorization: {token}&next=1")
+    );
+    assert_eq!(
+        core::scrub_log_text(
+            &format!("?authorization={token}&hunter2secret"),
+            Some("all")
+        )
+        .expect("the scrub runs"),
+        format!("?authorization={token}&hunter2secret")
+    );
+    for (text, expected) in [
+        (format!("Authorization: {token}::401"), "Authorization: ***"),
+        (
+            format!("Authorization: {token}secret"),
+            "Authorization: ***",
+        ),
+        (
+            format!("Authorization: {token}github~0123456789ab&hunter2secret"),
+            "Authorization: ***",
+        ),
+        (
+            format!("Authorization: {token}\\trejected"),
+            "Authorization: ***",
+        ),
+        (
+            format!("Authorization: {token} ::401"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} : 401"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} ::: 401"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} :: 099"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} :: 999"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} :: 401SECRET"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} :: 4010"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} :: SECRETMARK42"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} :: \"SECRETMARK42\""),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} : ) )SECRETMARK42"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} :&&SECRETMARK42"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} :: 401 : ) )SECRETMARK42"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} :: 401)SECRETMARK42"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} :: 401\"SECRETMARK42"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} Bearer secret_token_123456"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} github~0123456789ab&hunter2secret"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            format!("Authorization: {token} ***secret"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            "Authorization: AKIA~0123456789ab aws_secret".to_owned(),
+            "Authorization: AKIA~0123456789ab ***",
+        ),
+        (
+            "Authorization: github~0123456789ab trailing".to_owned(),
+            "Authorization: github~0123456789ab ***",
+        ),
+        (
+            "Authorization: Basic~0123456789ab :: 401".to_owned(),
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: Token~0123456789ab :: 401".to_owned(),
+            "Authorization: ***",
+        ),
+        (
+            format!("Authorization: {token} Cookie: sid=secret123"),
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+    ] {
+        let out = core::scrub_log_text(&text, Some(r#"["auth_headers_strict"]"#))
+            .expect("the scrub runs");
+        assert_eq!(out, expected, "{text:?}");
+        assert_eq!(
+            core::scrub_log_text(&out, Some(r#"["auth_headers_strict"]"#))
+                .expect("the fixed-point scrub runs"),
+            out,
+            "{text:?}"
+        );
+    }
+    assert_eq!(
+        core::scrub_log_text(
+            &format!("Authorization: {token} Cookie: sid=secret123"),
+            Some("all")
+        )
+        .expect("the scrub runs"),
+        "Authorization: Bearer~2cfeea2142b1 Cookie: ***"
+    );
+    for rules in [
+        Some(r#"["auth_headers"]"#),
+        Some(r#"["auth_headers_extended"]"#),
+        Some(r#"["auth_headers_strict"]"#),
+        Some("all"),
+    ] {
+        let literal = "Authorization: Bearer super_secret_token_987654321 :: 401";
+        assert_eq!(
+            core::scrub_log_text(literal, rules).expect("the scrub runs"),
+            "Authorization: Bearer *** :: 401",
+            "{rules:?}"
+        );
+        let masked = "Authorization: Bearer *** :: 401";
+        assert_eq!(
+            core::scrub_log_text(masked, rules).expect("the scrub runs"),
+            masked,
+            "{rules:?}"
+        );
+    }
+    for text in [
+        "Authorization: Bearer tok : SECRETMARK42",
+        "Authorization: Bearer tok :: SECRETMARK42",
+    ] {
+        for rules in [Some(r#"["auth_headers"]"#), Some("all")] {
+            assert_eq!(
+                core::scrub_log_text(text, rules).expect("the scrub runs"),
+                "Authorization: Bearer ***",
+                "{text:?} in {rules:?}"
+            );
+        }
+    }
+    assert_eq!(
+        core::scrub_log_text(
+            "Authorization: Bearer access_token : secret123",
+            Some(r#"["auth_headers"]"#)
+        )
+        .expect("the scrub runs"),
+        "Authorization: Bearer ***"
+    );
+    assert_eq!(
+        core::scrub_log_text(
+            "Authorization: Bearer access_token : secret123",
+            Some("all")
+        )
+        .expect("the scrub runs"),
+        "Authorization: Bearer access_token : ***"
+    );
+    let quoted = format!("{{\"Authorization\": \"{token} :: 401\"}}");
+    let quoted_out = core::scrub_log_text(&quoted, Some("all")).expect("the scrub runs");
+    assert_eq!(quoted_out, "{\"Authorization\": \"***\"}");
+    assert_eq!(json(&quoted_out), json("{\"Authorization\": \"***\"}"));
+    let wrapped = format!("curl -H 'Authorization: {token} :: 401' https://x");
+    assert_eq!(
+        core::scrub_log_text(&wrapped, Some("all")).expect("the scrub runs"),
+        "curl -H 'Authorization: ***' https://x"
+    );
+    for (text, rules, expected) in [
+        (
+            "Authorization: Bearer~2cfeea2142b1 :: 401",
+            Some(r#"["auth_headers_strict"]"#),
+            "Authorization: Bearer~2cfeea2142b1 :: 401",
+        ),
+        (
+            "bearer~2cfeea2142b1 :: 401",
+            Some(r#"["auth_headers_strict"]"#),
+            "bearer~2cfeea2142b1 :: 401",
+        ),
+        (
+            "BEARER~2cfeea2142b1 :: 401",
+            Some("all"),
+            "BEARER~2cfeea2142b1 :: 401",
+        ),
+        (
+            "Proxy-Authorization: Bearer~2cfeea2142b1 :: 401",
+            Some("all"),
+            "Proxy-Authorization: Bearer~2cfeea2142b1 :: 401",
+        ),
+        (
+            "proxy_authorization=Bearer~2cfeea2142b1 :: 401",
+            Some("all"),
+            "proxy_authorization=Bearer~2cfeea2142b1 :: 401",
+        ),
+        (
+            "Authorization: Bearer : ) )SECRETMARK42",
+            Some("all"),
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Bearer :&&SECRETMARK42",
+            Some("all"),
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Bearer : ]SECRETMARK42",
+            Some("all"),
+            "Authorization: Bearer ***",
+        ),
+        (
+            "x-api-key: : ) )SECRETMARK42",
+            Some(r#"["api_key_headers"]"#),
+            "x-api-key: ***",
+        ),
+    ] {
+        let out = core::scrub_log_text(text, rules).expect("the scrub runs");
+        assert_eq!(out, expected, "{text:?}");
+        assert_eq!(
+            core::scrub_log_text(&out, rules).expect("the fixed-point scrub runs"),
+            out,
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn log_scrub_masks_leading_escaped_whitespace_and_status_tail_credentials() {
+    // Leading literal escaped whitespace belongs outside an owner/auth mask,
+    // while standalone conninfo still masks the whole token. Nested and quoted
+    // credentials after whitespace or status tails fail closed, preserving only
+    // clean redacted-scheme diagnostics.
+    let rows: &[(&str, &str, &str)] = &[
+        (
+            r#"["api_key_headers"]"#,
+            r"GET https://x/v1?api_key=\tSECRETMARK42 rejected",
+            r"GET https://x/v1?api_key=\t*** rejected",
+        ),
+        (
+            "all",
+            r"GET https://x/v1?api_key=\tSECRETMARK42 rejected",
+            r"GET https://x/v1?api_key=\t*** rejected",
+        ),
+        (
+            "default",
+            r"GET https://x/v1?api_key=\tSECRETMARK42 rejected",
+            "GET https://x/v1?api_key=*** rejected",
+        ),
+        (
+            r#"["api_key_headers","uri_query_creds_extended"]"#,
+            r"GET https://x/v1?api_key=\t,",
+            "GET https://x/v1?api_key=***",
+        ),
+        (
+            r#"["api_key_headers","uri_query_creds_extended"]"#,
+            "?api_key=,",
+            "?api_key=,",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r"GET https://x/v1?authorization=\tBearer SECRETMARK42 rejected",
+            r"GET https://x/v1?authorization=\tBearer *** rejected",
+        ),
+        (
+            r#"["auth_headers"]"#,
+            r"GET https://x/v1?authorization=\tBearer SECRETMARK42 rejected",
+            r"GET https://x/v1?authorization=\tBearer *** rejected",
+        ),
+        (
+            "all",
+            "Authorization: Bearer abcdef123456 ApiKey SECRETMARK42",
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Bearer abcdef123456 :: 401 ApiKey SECRETMARK42",
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Bearer~2cfeea2142b1 prose Token SECRETMARK42",
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "GET https://x?authorization=Bearer abcdef123456 prose Bearer SECRETMARK42",
+            "GET https://x?authorization=Bearer ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Bearer abcdef123456 :: 401 \"ApiKey SECRETMARK42\"",
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Bearer~2cfeea2142b1 :: 401, \"ApiKey SECRETMARK42\"",
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Bearer abcdef123456 :: 401 \"Bearer ***\"",
+            "Authorization: Bearer *** :: 401 \"Bearer ***\"",
+        ),
+        (
+            "all",
+            r#"{"url": "https://x?password=secret", "token": "SECRETMARK42"}"#,
+            r#"{"url": "https://x?password=***"}"#,
+        ),
+        (
+            "all",
+            r#"{"url":"https://x?password=secret" , "token":"SECRETMARK42"}"#,
+            r#"{"url":"https://x?password=***"}"#,
+        ),
+        (
+            "all",
+            r#"{"url":"https://x?password=secret", "next":"SECRETMARK42"#,
+            r#"{"url":"https://x?password=***"#,
+        ),
+        (
+            "all",
+            r#"{"request":{"url":"https://x?password=secret","method":"POST"},"status":200}"#,
+            r#"{"request":{"url":"https://x?password=***","method":"POST"},"status":200}"#,
+        ),
+        (
+            "all",
+            r#"{"request":{"url":"https://x?password=secret","method":""},"status":200}"#,
+            r#"{"request":{"url":"https://x?password=***","method":""},"status":200}"#,
+        ),
+        (
+            "all",
+            r#"{"url": "https://x?password=secret", "next":"safe"}"#,
+            r#"{"url": "https://x?password=***", "next":"safe"}"#,
+        ),
+        (
+            r#"["auth_headers"]"#,
+            "Authorization: opaque_tok :: 401",
+            "Authorization: opaque_tok :: 401",
+        ),
+        (
+            r#"["auth_headers_extended"]"#,
+            "Authorization: opaque_tok_with_digit_123456 :: 401",
+            "Authorization: *** :: 401",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: opaque_tok :: 401",
+            "Authorization: ***",
+        ),
+    ];
+    for &(rules, text, expected) in rows {
+        let out = core::scrub_log_text(text, Some(rules)).expect("the scrub runs");
+        assert_eq!(out, expected, "{text:?} under {rules}");
+        assert!(
+            !out.contains("SECRETMARK42"),
+            "the planted credential survived: {text:?} under {rules}"
+        );
+        assert_eq!(
+            core::scrub_log_text(&out, Some(rules)).expect("the fixed-point scrub runs"),
+            out,
+            "{text:?} under {rules} is not a fixed point"
+        );
+        if expected.ends_with('}') {
+            let _: Value = serde_json::from_str(&out)
+                .unwrap_or_else(|error| panic!("{text:?} masked to invalid JSON: {error}"));
+        }
+    }
+
+    let supported_bs = "\\".repeat(7);
+    let supported = format!(
+        "{{\"outer\":\"{{{{{supported_bs}\"u{supported_bs}\":{supported_bs}\"?password=secret{supported_bs}\"}}}}\"}}"
+    );
+    let supported_expected = supported.replace("password=secret", "password=***");
+    let rules = Some(r#"["uri_query_creds_extended"]"#);
+    assert_eq!(
+        core::scrub_log_text(&supported, rules).expect("the supported arity scrub runs"),
+        supported_expected
+    );
+
+    let over_cap_bs = "\\".repeat(9);
+    let over_cap_bare = format!(
+        "\"{{{{{over_cap_bs}\"u{over_cap_bs}\":{over_cap_bs}\"?password=secret{over_cap_bs}\"}}}}\""
+    );
+    let over_cap_bare_expected =
+        format!("\"{{{{{over_cap_bs}\"u{over_cap_bs}\":{over_cap_bs}\"?password=***");
+    assert_eq!(
+        core::scrub_log_text(&over_cap_bare, rules).expect("the over-cap bare scrub runs"),
+        over_cap_bare_expected
+    );
+
+    let over_cap_wrapped = format!(
+        "{{\"outer\":\"{{{{{over_cap_bs}\"u{over_cap_bs}\":{over_cap_bs}\"?password=secret{over_cap_bs}\"}}}}\"}}"
+    );
+    let over_cap_wrapped_expected = format!(
+        "{{\"outer\":\"{{{{{over_cap_bs}\"u{over_cap_bs}\":{over_cap_bs}\"?password=***\"}}"
+    );
+    let out = core::scrub_log_text(&over_cap_wrapped, rules).expect("the over-cap scrub runs");
+    assert_eq!(out, over_cap_wrapped_expected);
+    let _: Value = serde_json::from_str(&out).expect("the over-cap wrapped output stays JSON");
+    assert_eq!(
+        core::scrub_log_text(&out, rules).expect("the fixed-point scrub runs"),
+        out
+    );
+}
+
 // --- fold / unfold ------------------------------------------------------
 
 #[test]

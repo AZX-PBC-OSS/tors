@@ -38,7 +38,11 @@
 //! cookies, and serialized multi-value header arrays across their lanes and
 //! JSON/repr serializer shapes, checking secret absence, frame and sibling
 //! preservation, fixed points, UTF-8 span boundaries, and `CompiledRedactor`
-//! agreement.
+//! agreement. It also generates URI-query header boundaries across the six
+//! api-key and three auth header names with `?`/`&` anchors, quoted and
+//! masked values, query siblings, and wrapper shapes, plus scheme-collapsed
+//! correlation tokens across header names, delimiters, casing, clean status
+//! diagnostics, and fail-closed tails.
 
 #![no_main]
 
@@ -142,6 +146,15 @@ fuzz_target!(|s: &str| {
         anchor_handoff::SerializedArrayCase::arbitrary(&mut Unstructured::new(s.as_bytes()))
     {
         anchor_handoff::check_serialized_array_case(&case);
+    }
+    if let Ok(case) = anchor_handoff::UriQueryCase::arbitrary(&mut Unstructured::new(s.as_bytes()))
+    {
+        anchor_handoff::check_uri_query_case(&case);
+    }
+    if let Ok(case) =
+        anchor_handoff::SchemeCorrelationCase::arbitrary(&mut Unstructured::new(s.as_bytes()))
+    {
+        anchor_handoff::check_scheme_correlation_case(&case);
     }
 
     // Input limits, over the raw fuzzer string: the cap counts scalars, is

@@ -14,9 +14,11 @@
 //! * the bracket-prefix x role x ampersand-count x empty-quote x separator x
 //!   wrapper matrix over punctuation-led strict and API-key values, with the
 //!   documented semicolon-ampersand residual characterized separately;
-//! * quoted and mixed strict header lists, comma-joined quoted cookies, and
+//! * quoted and mixed strict header lists, comma-joined quoted cookies,
 //!   serialized multi-value header arrays across the owning lanes and their
-//!   JSON/repr serializer shapes.
+//!   JSON/repr serializer shapes, URI-query header boundaries across the
+//!   api-key and auth header names, and scheme-collapsed correlation tails with
+//!   clean diagnostics and fail-closed guards.
 //!
 //! Every generated case checks the observable contract without consulting a
 //! reference model: planted credential markers are absent, non-credential
@@ -28,7 +30,10 @@ use std::sync::OnceLock;
 
 use arbitrary::Arbitrary;
 use serde_json::Value;
-use tors::redactor_impl::{BuiltinRule, CompiledRedactor, RuleSpec, RuleSpecKind, SpanInfo};
+use tors::redactor_impl::{
+    BuiltinRule, CompiledRedactor, CompiledRedactorOptions, Replace, RuleSpec, RuleSpecKind,
+    SpanInfo,
+};
 use tors::scrub_impl::{RuleSet, scrub_log_text};
 
 pub const CREDENTIAL_MARKER: &str = "SECRETMARK42";
@@ -1093,6 +1098,323 @@ impl SerializedArrayCase {
     }
 }
 
+// --- structured URI-query and scheme-collapsed correlation-tail cases ---
+
+const CORRELATION_DIGEST: &str = "2cfeea2142b1";
+const URI_QUERY_SIBLING_TEXT: &str = "&next=secret2";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum UriQueryLane {
+    ApiKey,
+    Auth,
+}
+
+impl UriQueryLane {
+    fn name(self, seed: u8) -> &'static str {
+        match self {
+            Self::ApiKey => API_KEY_NAMES[usize::from(seed) % API_KEY_NAMES.len()],
+            Self::Auth => AUTH_NAMES[usize::from(seed) % AUTH_NAMES.len()],
+        }
+    }
+
+    fn rules(self) -> RuleSet {
+        match self {
+            Self::ApiKey => RuleSet::API_KEY_HEADERS,
+            Self::Auth => RuleSet::AUTH_HEADERS_STRICT,
+        }
+    }
+
+    fn builtin(self) -> &'static str {
+        match self {
+            Self::ApiKey => "log:api_key_headers",
+            Self::Auth => "log:auth_headers_strict",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum UriQueryAnchor {
+    Question,
+    Ampersand,
+}
+
+impl UriQueryAnchor {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Question => "https://x/v1?",
+            Self::Ampersand => "https://x/v1?first=1&",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum UriQueryValue {
+    PlainMarker,
+    QuotedMarker,
+    EscapedMarker,
+    LeadingEscapedWhitespaceMarker,
+    Masked,
+}
+
+impl UriQueryValue {
+    fn text(self) -> String {
+        match self {
+            Self::PlainMarker => CREDENTIAL_MARKER.to_owned(),
+            Self::QuotedMarker => format!("\"{CREDENTIAL_MARKER}\""),
+            Self::EscapedMarker => format!("\\\"{CREDENTIAL_MARKER}\\\""),
+            Self::LeadingEscapedWhitespaceMarker => format!("\\t{CREDENTIAL_MARKER}"),
+            Self::Masked => "***".to_owned(),
+        }
+    }
+
+    fn plants_marker(self) -> bool {
+        !matches!(self, Self::Masked)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum UriQuerySuffix {
+    Eof,
+    Rejected,
+    ParenthesizedStatus,
+    CommaRetry,
+    SemicolonRetry,
+    QuerySibling,
+    UnicodeSpace,
+    Tab,
+}
+
+impl UriQuerySuffix {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Eof => "",
+            Self::Rejected => " rejected",
+            Self::ParenthesizedStatus => " (401 Unauthorized)",
+            Self::CommaRetry => ", retrying",
+            Self::SemicolonRetry => "; retrying",
+            Self::QuerySibling => URI_QUERY_SIBLING_TEXT,
+            Self::UnicodeSpace => "\u{00a0}rejected",
+            Self::Tab => "\trejected",
+        }
+    }
+}
+
+/// One structured URI-query header case drawn from the fuzzer bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub struct UriQueryCase {
+    pub lane: UriQueryLane,
+    pub anchor: UriQueryAnchor,
+    pub value: UriQueryValue,
+    pub suffix: UriQuerySuffix,
+    pub wrapper: WrapperShape,
+    pub seed: u8,
+}
+
+struct BuiltUriQueryCase {
+    text: String,
+    rules: RuleSet,
+    builtin: &'static str,
+    wrapper: WrapperShape,
+    sibling_selector: u8,
+    marker_planted: bool,
+    suffix: UriQuerySuffix,
+}
+
+impl UriQueryCase {
+    fn build(self) -> BuiltUriQueryCase {
+        let name = self.lane.name(self.seed);
+        let payload = format!(
+            "{}{}={}{}",
+            self.anchor.prefix(),
+            name,
+            self.value.text(),
+            self.suffix.text()
+        );
+        BuiltUriQueryCase {
+            text: encode_wrapper(&payload, self.wrapper, self.seed),
+            rules: self.lane.rules(),
+            builtin: self.lane.builtin(),
+            wrapper: self.wrapper,
+            sibling_selector: self.seed,
+            marker_planted: self.value.plants_marker(),
+            suffix: self.suffix,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum SchemeCorrelationHeader {
+    Authorization,
+    ProxyAuthorization,
+    ProxyAuthorizationUnderscore,
+}
+
+impl SchemeCorrelationHeader {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Authorization => AUTH_NAMES[0],
+            Self::ProxyAuthorization => AUTH_NAMES[1],
+            Self::ProxyAuthorizationUnderscore => AUTH_NAMES[2],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum SchemeCorrelationDelimiter {
+    Colon,
+    Equals,
+}
+
+impl SchemeCorrelationDelimiter {
+    fn separator(self) -> &'static str {
+        match self {
+            Self::Colon => ": ",
+            Self::Equals => "=",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum SchemeCasing {
+    Lower,
+    Upper,
+    Mixed,
+}
+
+impl SchemeCasing {
+    fn scheme(self) -> &'static str {
+        match self {
+            Self::Lower => "bearer",
+            Self::Upper => "BEARER",
+            Self::Mixed => "bEaReR",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum SchemeCorrelationTail {
+    Eof,
+    Status401,
+    StatusUnauthorized,
+    StatusChain,
+    Rejected,
+    LogfmtStatus,
+    CommaRetry,
+    SemicolonRetry,
+    QuerySibling,
+    UnicodeSpace,
+    Tab,
+    GluedAmpersand,
+    GluedComma,
+    GluedSemicolon,
+    GluedCloser,
+    ColonGluedStatus,
+    MalformedStatus,
+    StatusGluedSuffix,
+    NestedScheme,
+    ProseTokenNested,
+    StatusNestedScheme,
+    StatusQuotedNested,
+    FollowingCorrelation,
+    TrailingStars,
+}
+
+impl SchemeCorrelationTail {
+    fn text(self) -> String {
+        match self {
+            Self::Eof => String::new(),
+            Self::Status401 => " :: 401".to_owned(),
+            Self::StatusUnauthorized => " :: 401 Unauthorized".to_owned(),
+            Self::StatusChain => " :: 401 :: 502".to_owned(),
+            Self::Rejected => " rejected".to_owned(),
+            Self::LogfmtStatus => " status=401".to_owned(),
+            Self::CommaRetry => ", retrying".to_owned(),
+            Self::SemicolonRetry => "; retrying".to_owned(),
+            Self::QuerySibling => URI_QUERY_SIBLING_TEXT.to_owned(),
+            Self::UnicodeSpace => "\u{00a0}rejected".to_owned(),
+            Self::Tab => "\trejected".to_owned(),
+            Self::GluedAmpersand => format!("&{CREDENTIAL_MARKER}"),
+            Self::GluedComma => format!(",{CREDENTIAL_MARKER}"),
+            Self::GluedSemicolon => format!(";{CREDENTIAL_MARKER}"),
+            Self::GluedCloser => format!("){CREDENTIAL_MARKER}"),
+            Self::ColonGluedStatus => " ::401".to_owned(),
+            Self::MalformedStatus => " :: 999".to_owned(),
+            Self::StatusGluedSuffix => " :: 401SECRET".to_owned(),
+            Self::NestedScheme => format!(" Bearer {CREDENTIAL_MARKER}"),
+            Self::ProseTokenNested => format!(" prose Token {CREDENTIAL_MARKER}"),
+            Self::StatusNestedScheme => format!(" :: 401 ApiKey {CREDENTIAL_MARKER}"),
+            Self::StatusQuotedNested => {
+                format!(" :: 401 \"ApiKey {CREDENTIAL_MARKER}\"")
+            }
+            Self::FollowingCorrelation => {
+                format!(" github~0123456789ab&{CREDENTIAL_MARKER}")
+            }
+            Self::TrailingStars => format!(" ***{CREDENTIAL_MARKER}"),
+        }
+    }
+
+    fn is_clean(self) -> bool {
+        matches!(
+            self,
+            Self::Eof
+                | Self::Status401
+                | Self::StatusUnauthorized
+                | Self::StatusChain
+                | Self::Rejected
+                | Self::LogfmtStatus
+                | Self::CommaRetry
+                | Self::SemicolonRetry
+                | Self::QuerySibling
+                | Self::UnicodeSpace
+                | Self::Tab
+        )
+    }
+
+    fn plants_marker(self) -> bool {
+        !self.is_clean()
+    }
+}
+
+/// One structured scheme-collapsed correlation-tail case drawn from fuzzer bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub struct SchemeCorrelationCase {
+    pub header: SchemeCorrelationHeader,
+    pub delimiter: SchemeCorrelationDelimiter,
+    pub casing: SchemeCasing,
+    pub tail: SchemeCorrelationTail,
+    pub wrapper: WrapperShape,
+}
+
+struct BuiltSchemeCorrelationCase {
+    text: String,
+    wrapper: WrapperShape,
+    marker_planted: bool,
+    clean_payload: Option<String>,
+    tail: SchemeCorrelationTail,
+}
+
+impl SchemeCorrelationCase {
+    fn build(self) -> BuiltSchemeCorrelationCase {
+        let token = format!("{}~{CORRELATION_DIGEST}", self.casing.scheme());
+        let payload = format!(
+            "{}{}{}{}",
+            self.header.name(),
+            self.delimiter.separator(),
+            token,
+            self.tail.text()
+        );
+        let query_boundary = self.delimiter == SchemeCorrelationDelimiter::Equals
+            && self.tail == SchemeCorrelationTail::GluedAmpersand;
+        BuiltSchemeCorrelationCase {
+            text: encode_wrapper(&payload, self.wrapper, 0),
+            wrapper: self.wrapper,
+            marker_planted: self.tail.plants_marker() && !query_boundary,
+            clean_payload: self.tail.is_clean().then_some(payload),
+            tail: self.tail,
+        }
+    }
+}
+
 fn serializer_header_text(family: SerializerFamily, shape: WrapperShape, inner: &str) -> String {
     encode_wrapper(&family.header(inner, ""), shape, 0)
 }
@@ -1245,23 +1567,27 @@ fn decode_wrapper(
     }
 }
 
+fn builtin_spec(name: &str, builtin: &str) -> RuleSpec {
+    RuleSpec {
+        name: name.to_owned(),
+        label: None,
+        priority: 0,
+        stage: 0,
+        validator: None,
+        allow_prefixes: Vec::new(),
+        allow_exact: Vec::new(),
+        allow_case_insensitive: false,
+        replace: None,
+        kind: RuleSpecKind::Builtin {
+            builtin: BuiltinRule::parse(builtin).expect("the generated case names a builtin"),
+        },
+    }
+}
+
 fn compile_builtins(builtins: &[&str]) -> CompiledRedactor {
     let specs: Vec<RuleSpec> = builtins
         .iter()
-        .map(|spec| RuleSpec {
-            name: (*spec).to_owned(),
-            label: None,
-            priority: 0,
-            stage: 0,
-            validator: None,
-            allow_prefixes: Vec::new(),
-            allow_exact: Vec::new(),
-            allow_case_insensitive: false,
-            replace: None,
-            kind: RuleSpecKind::Builtin {
-                builtin: BuiltinRule::parse(spec).expect("the generated case names a builtin"),
-            },
-        })
+        .map(|spec| builtin_spec(spec, spec))
         .collect();
     CompiledRedactor::compile(specs, None, None).expect("the generated builtins compile")
 }
@@ -1659,6 +1985,126 @@ pub fn check_serialized_array_case(case: &SerializedArrayCase) {
     }
 }
 
+/// Check one generated URI-query header case.
+pub fn check_uri_query_case(case: &UriQueryCase) {
+    let built = case.build();
+    let label = format!("{case:?}");
+    let lane_redactor = compile_builtins(&[built.builtin]);
+    let checks: [(RuleSet, &CompiledRedactor); 2] = [
+        (built.rules, &lane_redactor),
+        (RuleSet::ALL, compiled_log_all()),
+    ];
+    for (rules, redactor) in checks {
+        let out = scrub_log(&built.text, rules);
+        if built.marker_planted {
+            assert_marker_absent(&out, &label, &built.text);
+        }
+        let decoded =
+            decode_wrapper(&out, built.wrapper, built.sibling_selector).unwrap_or_else(|error| {
+                panic!("the outer container frame did not survive: {label} {error}")
+            });
+        assert!(
+            decoded.sibling_ok,
+            "the sibling field did not survive: {label} text={:?} out={out:?}",
+            built.text
+        );
+        assert!(
+            decoded.hdr.contains("***"),
+            "the URI-query value was not masked: {label} text={:?} out={:?}",
+            built.text,
+            decoded.hdr
+        );
+        // Repr escaping turns JSON's `\t` into an even backslash run, which
+        // remains credential content instead of opening a clean diagnostic.
+        let repr_escaped_tab = built.suffix == UriQuerySuffix::Tab
+            && matches!(
+                built.wrapper,
+                WrapperShape::ReprPayload | WrapperShape::ReprSolo
+            );
+        if !repr_escaped_tab {
+            let tail = built.suffix.text();
+            if !tail.is_empty() {
+                assert!(
+                    decoded.hdr.ends_with(tail),
+                    "the clean URI-query tail did not survive: {label} text={:?} out={:?}",
+                    built.text,
+                    decoded.hdr
+                );
+            }
+        }
+        if built.suffix == UriQuerySuffix::QuerySibling {
+            assert!(
+                decoded.hdr.contains(URI_QUERY_SIBLING_TEXT),
+                "the non-credential query sibling was consumed: {label} text={:?} out={:?}",
+                built.text,
+                decoded.hdr
+            );
+        }
+        assert_fixed_point(&built.text, rules, &out, &label);
+        check_compiled(redactor, &built.text, &out, &label);
+    }
+}
+
+/// Check one generated scheme-collapsed correlation-tail case.
+pub fn check_scheme_correlation_case(case: &SchemeCorrelationCase) {
+    let built = case.build();
+    let label = format!("{case:?}");
+    let lane_redactor = compile_builtins(&["log:auth_headers_strict"]);
+    let checks: [(RuleSet, &CompiledRedactor); 2] = [
+        (RuleSet::AUTH_HEADERS_STRICT, &lane_redactor),
+        (RuleSet::ALL, compiled_log_all()),
+    ];
+    for (rules, redactor) in checks {
+        let out = scrub_log(&built.text, rules);
+        if built.marker_planted {
+            assert_marker_absent(&out, &label, &built.text);
+        }
+        let decoded = decode_wrapper(&out, built.wrapper, 0).unwrap_or_else(|error| {
+            panic!("the outer container frame did not survive: {label} {error}")
+        });
+        assert!(
+            decoded.sibling_ok,
+            "the sibling field did not survive: {label} text={:?} out={out:?}",
+            built.text
+        );
+        if let Some(clean_payload) = &built.clean_payload {
+            // Exact tokens are already-redacted values in any frame; diagnostic
+            // tails are preserved only by the bare-frame correlation grammar.
+            if built.wrapper == WrapperShape::Plain || built.tail == SchemeCorrelationTail::Eof {
+                assert_eq!(
+                    &decoded.hdr, clean_payload,
+                    "the clean correlation diagnostic did not survive: {label} text={:?} out={out:?}",
+                    built.text
+                );
+            } else {
+                assert!(
+                    decoded.hdr.contains("***") && !decoded.hdr.contains(CORRELATION_DIGEST),
+                    "the wrapped correlation diagnostic did not fail closed: {label} text={:?} out={out:?}",
+                    built.text
+                );
+            }
+        } else if built.marker_planted {
+            assert!(
+                decoded.hdr.contains("***"),
+                "the fail-closed correlation tail was not masked: {label} text={:?} out={:?}",
+                built.text,
+                decoded.hdr
+            );
+        }
+        if built.wrapper == WrapperShape::Plain && built.tail == SchemeCorrelationTail::QuerySibling
+        {
+            assert!(
+                decoded.hdr.contains(URI_QUERY_SIBLING_TEXT),
+                "the non-credential query sibling was consumed: {label} text={:?} out={:?}",
+                built.text,
+                decoded.hdr
+            );
+        }
+        assert_fixed_point(&built.text, rules, &out, &label);
+        check_compiled(redactor, &built.text, &out, &label);
+    }
+}
+
 fn assert_exact(rules: RuleSet, text: &str, expected: &str, label: &str) {
     let out = scrub_log(text, rules);
     assert_eq!(
@@ -1684,10 +2130,901 @@ fn assert_compiled_exact(
     check_compiled(&redactor, text, expected, label);
 }
 
+fn check_uri_query_fixed_cases() {
+    check_uri_query_case(&UriQueryCase {
+        lane: UriQueryLane::ApiKey,
+        anchor: UriQueryAnchor::Question,
+        value: UriQueryValue::PlainMarker,
+        suffix: UriQuerySuffix::Rejected,
+        wrapper: WrapperShape::Plain,
+        seed: 0,
+    });
+    for name in API_KEY_NAMES {
+        let text = format!("GET https://x/v1?{name}=tok_secret rejected");
+        let expected = format!("GET https://x/v1?{name}=*** rejected");
+        assert_exact(
+            RuleSet::API_KEY_HEADERS,
+            &text,
+            &expected,
+            "URI-query api-key header diagnostic tail",
+        );
+        assert_exact(
+            RuleSet::ALL,
+            &text,
+            &expected,
+            "URI-query api-key header diagnostic tail in the full chain",
+        );
+        let ampersand_text = format!("GET https://x/v1?a=1&{name}=tok_secret (401 Unauthorized)");
+        let ampersand_expected = format!("GET https://x/v1?a=1&{name}=*** (401 Unauthorized)");
+        assert_exact(
+            RuleSet::API_KEY_HEADERS,
+            &ampersand_text,
+            &ampersand_expected,
+            "URI-query ampersand api-key diagnostic tail",
+        );
+    }
+    for name in AUTH_NAMES {
+        let bearer_text = format!("GET https://x/v1?{name}=Bearer tok123 rejected");
+        let bearer_expected = format!("GET https://x/v1?{name}=Bearer *** rejected");
+        assert_exact(
+            RuleSet::AUTH_HEADERS_STRICT,
+            &bearer_text,
+            &bearer_expected,
+            "URI-query auth header bearer diagnostic tail",
+        );
+        assert_exact(
+            RuleSet::ALL,
+            &bearer_text,
+            &bearer_expected,
+            "URI-query auth header bearer diagnostic tail in the full chain",
+        );
+        let text = format!("GET https://x/v1?{name}=tok_secret rejected");
+        let expected = format!("GET https://x/v1?{name}=*** rejected");
+        assert_exact(
+            RuleSet::AUTH_HEADERS_STRICT,
+            &text,
+            &expected,
+            "URI-query auth header diagnostic tail",
+        );
+        assert_exact(
+            RuleSet::ALL,
+            &text,
+            &expected,
+            "URI-query auth header diagnostic tail in the full chain",
+        );
+    }
+    for (rules, text, expected, label) in [
+        (
+            RuleSet::ALL,
+            r#"{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}"#,
+            r#"{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}"#,
+            "compact JSON query siblings",
+        ),
+        (
+            RuleSet::ALL,
+            r#"{"url":"https://x?api_key=abc;password=secret", "status": 401}"#,
+            r#"{"url":"https://x?api_key=***", "status": 401}"#,
+            "compact JSON nested conninfo secret",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "curl -H 'GET https://x/v1?api_key=tok_secret' https://y",
+            "curl -H 'GET https://x/v1?api_key=***' https://y",
+            "shell-wrapped URI-query header",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            r#"GET https://x?api_key="tok_secret" rejected"#,
+            r#"GET https://x?api_key="***" rejected"#,
+            "quoted URI-query value",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            r#"GET https://x?api_key="a&token=secret" rejected"#,
+            r#"GET https://x?api_key="***" rejected"#,
+            "quoted URI-query value with ampersand secret",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            r#"GET https://x?api_key="tok_secret"SECRETMARK42 rejected"#,
+            "GET https://x?api_key=*** rejected",
+            "quoted URI-query value with glued tail",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            r#"GET https://x?api_key=abc"def123 rejected"#,
+            "GET https://x?api_key=*** rejected",
+            "mid-value quote in URI-query value",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "GET https://x?api_key=abc)def123 rejected",
+            "GET https://x?api_key=*** rejected",
+            "mid-value closer in URI-query value",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "GET https://x?api_key=tok, retrying",
+            "GET https://x?api_key=***, retrying",
+            "URI-query comma retry tail",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "GET https://x?api_key=tok; retrying",
+            "GET https://x?api_key=***; retrying",
+            "URI-query semicolon retry tail",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "GET https://x?api_key=tok1,tok2 rejected",
+            "GET https://x?api_key=*** rejected",
+            "URI-query compact comma list",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "GET https://x?api_key=tok1;tok2 rejected",
+            "GET https://x?api_key=*** rejected",
+            "URI-query compact semicolon list",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "(...?api_key=tok) rejected",
+            "(...?api_key=***) rejected",
+            "parenthesized URI-query value",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "GET https://x?api_key=S\trejected",
+            "GET https://x?api_key=***\trejected",
+            "URI-query real-tab tail",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "GET https://x?api_key=S\u{00a0}rejected",
+            "GET https://x?api_key=***\u{00a0}rejected",
+            "URI-query Unicode-space tail",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "GET https://x?api_key= rejected",
+            "GET https://x?api_key= ***",
+            "URI-query empty value with trailing prose",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "?api_key= secret trailing",
+            "?api_key= *** trailing",
+            "leading query empty value with trailing prose",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "?api_key=*** rejected",
+            "?api_key=*** rejected",
+            "masked URI-query value owner identity",
+        ),
+        (
+            RuleSet::ALL,
+            "?api_key=*** rejected",
+            "?api_key=*** rejected",
+            "masked URI-query value full-chain identity",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "?api_key=&next=1",
+            "?api_key=&next=1",
+            "empty URI-query value with sibling",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "?api_key= &next=1",
+            "?api_key= &next=1",
+            "spaced empty URI-query value with sibling",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "?api_key=) rejected",
+            "?api_key=) rejected",
+            "empty URI-query value before closer",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "?api_key=; rejected",
+            "?api_key=; rejected",
+            "empty URI-query value before semicolon",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "?api_key=, rejected",
+            "?api_key=, rejected",
+            "empty URI-query value before comma",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "?apikey=tok rejected",
+            "?apikey=tok rejected",
+            "non-owner query parameter",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "?x-apikey=tok",
+            "?x-apikey=tok",
+            "hyphenated non-owner query parameter",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "api_key=tok rejected",
+            "api_key=***",
+            "byte-zero api-key assignment",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: &api_key=secret1 secret2",
+            "Authorization: ***",
+            "header-owned URI-query ampersand",
+        ),
+        (
+            RuleSet::ALL,
+            "x-api-key: k1&api_key=secret1 status=200",
+            "x-api-key: ***&api_key=*** status=200",
+            "header-owned URI-query ampersand with sibling",
+        ),
+    ] {
+        assert_exact(rules, text, expected, label);
+    }
+    assert_compiled_exact(
+        &["log:api_key_headers"],
+        RuleSet::API_KEY_HEADERS,
+        "GET https://x/v1?api_key=tok_secret rejected",
+        "GET https://x/v1?api_key=*** rejected",
+        "compiled URI-query api-key diagnostic tail",
+    );
+    assert_compiled_exact(
+        &["log:api_key_headers"],
+        RuleSet::API_KEY_HEADERS,
+        "?api_key=*** rejected",
+        "?api_key=*** rejected",
+        "compiled URI-query masked identity",
+    );
+    assert_compiled_exact(
+        &["log:api_key_headers"],
+        RuleSet::API_KEY_HEADERS,
+        r#"{"hdr": "https://x/v1?api_key=\"SECRETMARK42\"\trejected", "next": "safe"}"#,
+        r#"{"hdr": "https://x/v1?api_key=\"***\"\trejected", "next": "safe"}"#,
+        "compiled serialized quoted URI-query tab diagnostic",
+    );
+    assert_compiled_exact(
+        &["log:auth_headers_strict"],
+        RuleSet::AUTH_HEADERS_STRICT,
+        r#"{"hdr": "https://x/v1?authorization=Bearer \"SECRETMARK42\"\trejected", "next": "safe"}"#,
+        r#"{"hdr": "https://x/v1?authorization=Bearer ***\trejected", "next": "safe"}"#,
+        "compiled serialized known-scheme URI-query tab diagnostic",
+    );
+    assert_compiled_exact(
+        &["log:all"],
+        RuleSet::ALL,
+        r#"{"url":"https://x?api_key=abc;password=secret", "status": 401}"#,
+        r#"{"url":"https://x?api_key=***", "status": 401}"#,
+        "compiled compact JSON nested conninfo secret",
+    );
+    for name in API_KEY_NAMES {
+        let text = format!(r"GET https://x/v1?{name}=\t{CREDENTIAL_MARKER} rejected");
+        let expected = format!(r"GET https://x/v1?{name}=\t*** rejected");
+        assert_exact(
+            RuleSet::API_KEY_HEADERS,
+            &text,
+            &expected,
+            "leading escaped-whitespace API-key owner geometry",
+        );
+        assert_exact(
+            RuleSet::ALL,
+            &text,
+            &expected,
+            "leading escaped-whitespace API-key full-chain geometry",
+        );
+    }
+    assert_exact(
+        RuleSet::DEFAULT,
+        r"GET https://x/v1?api_key=\tSECRETMARK42 rejected",
+        "GET https://x/v1?api_key=*** rejected",
+        "leading escaped-whitespace default conninfo geometry",
+    );
+    for name in AUTH_NAMES {
+        let text = format!(r"GET https://x/v1?{name}=\tBearer {CREDENTIAL_MARKER} rejected");
+        let expected = format!(r"GET https://x/v1?{name}=\tBearer *** rejected");
+        for rules in [
+            RuleSet::AUTH_HEADERS_STRICT,
+            RuleSet::AUTH_HEADERS,
+            RuleSet::ALL,
+        ] {
+            assert_exact(
+                rules,
+                &text,
+                &expected,
+                "leading escaped-whitespace bearer credential",
+            );
+        }
+    }
+    for (rules, text, expected, label) in [
+        (
+            RuleSet::API_KEY_HEADERS | RuleSet::URI_QUERY_CREDS_EXTENDED,
+            r"GET https://x/v1?api_key=\t,",
+            "GET https://x/v1?api_key=***",
+            "leading escaped-whitespace empty fallback",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS | RuleSet::URI_QUERY_CREDS_EXTENDED,
+            "?api_key=,",
+            "?api_key=,",
+            "empty URI-query owner geometry preserved",
+        ),
+        (
+            RuleSet::ALL,
+            r#"{"url": "https://x?password=secret", "token": "SECRETMARK42"}"#,
+            r#"{"url": "https://x?password=***"}"#,
+            "spaced conninfo JSON sibling fails closed",
+        ),
+        (
+            RuleSet::ALL,
+            r#"{"url":"https://x?password=secret" , "token":"SECRETMARK42"}"#,
+            r#"{"url":"https://x?password=***"}"#,
+            "spaced conninfo JSON sibling before comma fails closed",
+        ),
+        (
+            RuleSet::ALL,
+            r#"{"url":"https://x?password=secret", "next":"SECRETMARK42"#,
+            r#"{"url":"https://x?password=***"#,
+            "malformed spaced conninfo JSON tail fails closed",
+        ),
+        (
+            RuleSet::ALL,
+            r#"{"request":{"url":"https://x?password=secret","method":"POST"},"status":200}"#,
+            r#"{"request":{"url":"https://x?password=***","method":"POST"},"status":200}"#,
+            "conninfo nested string sibling survives outer sibling",
+        ),
+        (
+            RuleSet::ALL,
+            r#"{"request":{"url":"https://x?password=secret","method":""},"status":200}"#,
+            r#"{"request":{"url":"https://x?password=***","method":""},"status":200}"#,
+            "conninfo empty nested string sibling survives outer sibling",
+        ),
+    ] {
+        assert_exact(rules, text, expected, label);
+        if text.starts_with('{') && expected.ends_with('}') {
+            serde_json::from_str::<Value>(expected)
+                .unwrap_or_else(|error| panic!("{label}: expected JSON is invalid: {error}"));
+        }
+    }
+    let supported_bs = "\\".repeat(7);
+    let supported = format!(
+        "{{\"outer\":\"{{{{{supported_bs}\"u{supported_bs}\":{supported_bs}\"?password=secret{supported_bs}\"}}}}\"}}"
+    );
+    let supported_expected = supported.replace("password=secret", "password=***");
+    assert_exact(
+        RuleSet::URI_QUERY_CREDS_EXTENDED,
+        &supported,
+        &supported_expected,
+        "conninfo escape arity at the supported boundary",
+    );
+    let over_cap_bs = "\\".repeat(9);
+    let over_cap_wrapped = format!(
+        "{{\"outer\":\"{{{{{over_cap_bs}\"u{over_cap_bs}\":{over_cap_bs}\"?password=secret{over_cap_bs}\"}}}}\"}}"
+    );
+    let over_cap_wrapped_expected = format!(
+        "{{\"outer\":\"{{{{{over_cap_bs}\"u{over_cap_bs}\":{over_cap_bs}\"?password=***\"}}"
+    );
+    assert_exact(
+        RuleSet::URI_QUERY_CREDS_EXTENDED,
+        &over_cap_wrapped,
+        &over_cap_wrapped_expected,
+        "conninfo escape arity above the cap fails closed",
+    );
+    serde_json::from_str::<Value>(&over_cap_wrapped_expected)
+        .expect("the over-cap wrapped conninfo output stays valid JSON");
+}
+
+fn check_scheme_correlation_fixed_cases() {
+    check_scheme_correlation_case(&SchemeCorrelationCase {
+        header: SchemeCorrelationHeader::Authorization,
+        delimiter: SchemeCorrelationDelimiter::Colon,
+        casing: SchemeCasing::Lower,
+        tail: SchemeCorrelationTail::Status401,
+        wrapper: WrapperShape::Plain,
+    });
+    let token = format!("Bearer~{CORRELATION_DIGEST}");
+    let strict = RuleSet::AUTH_HEADERS_STRICT;
+    let clean_tails = [
+        "",
+        " :: 401",
+        " :: 401 Unauthorized",
+        " :: 401, retrying",
+        " :: 401; retrying",
+        " :: 401 (Unauthorized)",
+        " :: 401 \"Unauthorized\"",
+        " :: 401 :: 502",
+        " rejected",
+        " status=401",
+        " (401)",
+        ", retrying",
+        "; retrying",
+        " :: status=401",
+        "\trejected",
+    ];
+    for rules in [strict, RuleSet::ALL] {
+        for tail in clean_tails {
+            let text = format!("Authorization: {token}{tail}");
+            assert_exact(rules, &text, &text, "clean correlation diagnostic tail");
+        }
+        for text in [
+            format!("Authorization: bearer~{CORRELATION_DIGEST} :: 401"),
+            format!("Authorization: BEARER~{CORRELATION_DIGEST} :: 401"),
+            format!("Proxy-Authorization: {token} :: 401"),
+            format!("proxy_authorization={token} :: 401"),
+            format!("{{\"msg\": \"failed Authorization: {token} :: 401\", \"ok\": 1}}"),
+            format!("{{\"msg\": \"failed Authorization: {token} :: 401\"}}"),
+            format!("Error('failed Authorization: {token} :: 401')"),
+        ] {
+            assert_exact(rules, &text, &text, "clean embedded correlation diagnostic");
+        }
+    }
+    for rules in [
+        RuleSet::AUTH_HEADERS,
+        RuleSet::AUTH_HEADERS_EXTENDED,
+        RuleSet::AUTH_HEADERS_STRICT,
+        RuleSet::ALL,
+    ] {
+        assert_exact(
+            rules,
+            "Authorization: Bearer super_secret_token_987654321 :: 401",
+            "Authorization: Bearer *** :: 401",
+            "literal Bearer control diagnostic tail",
+        );
+        assert_exact(
+            rules,
+            "Authorization: Bearer *** :: 401",
+            "Authorization: Bearer *** :: 401",
+            "masked Bearer control diagnostic tail",
+        );
+    }
+    for separator in ["&", ",", ";", ")"] {
+        for rules in [strict, RuleSet::ALL] {
+            let text = format!("Authorization: {token}{separator}hunter2secret");
+            let expected = format!("Authorization: {token}{separator}***");
+            assert_exact(
+                rules,
+                &text,
+                &expected,
+                "glued correlation credential suffix",
+            );
+        }
+    }
+    for rules in [strict, RuleSet::ALL] {
+        for text in [
+            format!("Authorization: {token}&next=1"),
+            format!("?authorization={token}&hunter2secret"),
+        ] {
+            assert_exact(rules, &text, &text, "correlation query sibling");
+        }
+    }
+    for rules in [strict, RuleSet::ALL] {
+        for suffix in ["::401", "secret", "\\trejected"] {
+            let text = format!("Authorization: {token}{suffix}");
+            assert_exact(
+                rules,
+                &text,
+                "Authorization: ***",
+                "glued malformed correlation token",
+            );
+        }
+        for tail in [
+            " ::401",
+            " : 401",
+            " ::: 401",
+            " :: 099",
+            " :: 999",
+            " :: 401SECRET",
+            " :: 4010",
+            " :: SECRETMARK42",
+            " :: \"SECRETMARK42\"",
+            " : ) )SECRETMARK42",
+            " :&&SECRETMARK42",
+            " :: 401 : ) )SECRETMARK42",
+            " :: 401)SECRETMARK42",
+            " :: 401\"SECRETMARK42",
+            " Bearer secret_token_123456",
+            " github~0123456789ab&hunter2secret",
+            " ***secret",
+        ] {
+            let text = format!("Authorization: {token}{tail}");
+            let expected = format!("Authorization: {token} ***");
+            assert_exact(rules, &text, &expected, "fail-closed correlation tail");
+        }
+    }
+    assert_exact(
+        strict,
+        &format!("Authorization: {token} Cookie: sid=secret123"),
+        &format!("Authorization: {token} ***"),
+        "strict-only correlation cookie guard",
+    );
+    assert_exact(
+        RuleSet::ALL,
+        &format!("Authorization: {token} Cookie: sid=secret123"),
+        &format!("Authorization: {token} Cookie: ***"),
+        "full-chain correlation cookie guard",
+    );
+    for (rules, text, expected, label) in [
+        (
+            strict,
+            "Authorization: AKIA~0123456789ab aws_secret",
+            "Authorization: AKIA~0123456789ab ***",
+            "non-scheme AWS correlation head",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: AKIA~0123456789ab aws_secret",
+            "Authorization: AKIA~0123456789ab ***",
+            "non-scheme AWS correlation head in the full chain",
+        ),
+        (
+            strict,
+            "Authorization: github~0123456789ab trailing",
+            "Authorization: github~0123456789ab ***",
+            "non-scheme GitHub correlation head",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: github~0123456789ab trailing",
+            "Authorization: github~0123456789ab ***",
+            "non-scheme GitHub correlation head in the full chain",
+        ),
+        (
+            strict,
+            "Authorization: Basic~0123456789ab :: 401",
+            "Authorization: ***",
+            "unemitted basic correlation head",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Basic~0123456789ab :: 401",
+            "Authorization: ***",
+            "unemitted basic correlation head in the full chain",
+        ),
+        (
+            strict,
+            "Authorization: Token~0123456789ab :: 401",
+            "Authorization: ***",
+            "unemitted token correlation head",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Token~0123456789ab :: 401",
+            "Authorization: ***",
+            "unemitted token correlation head in the full chain",
+        ),
+    ] {
+        assert_exact(rules, text, expected, label);
+    }
+    for rules in [strict, RuleSet::ALL] {
+        assert_exact(
+            rules,
+            &format!("{{\"Authorization\": \"{token} :: 401\"}}"),
+            "{\"Authorization\": \"***\"}",
+            "quoted-key correlation frame fails closed",
+        );
+        assert_exact(
+            rules,
+            &format!("curl -H 'Authorization: {token} :: 401' https://x"),
+            "curl -H 'Authorization: ***' https://x",
+            "wrapper-quoted correlation frame fails closed",
+        );
+    }
+    for (rules, text, expected, label) in [
+        (
+            strict,
+            "Authorization: Bearer : ) )SECRETMARK42",
+            "Authorization: Bearer ***",
+            "strict closer-led colon control",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer : ) )SECRETMARK42",
+            "Authorization: Bearer ***",
+            "full-chain closer-led colon control",
+        ),
+        (
+            strict,
+            "Authorization: Bearer :&&SECRETMARK42",
+            "Authorization: Bearer ***",
+            "strict colon double-ampersand control",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer :&&SECRETMARK42",
+            "Authorization: Bearer ***",
+            "full-chain colon double-ampersand control",
+        ),
+        (
+            strict,
+            "Authorization: Bearer : ]SECRETMARK42",
+            "Authorization: Bearer ***",
+            "strict colon bracket control",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer : ]SECRETMARK42",
+            "Authorization: Bearer ***",
+            "full-chain colon bracket control",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS,
+            "x-api-key: : ) )SECRETMARK42",
+            "x-api-key: ***",
+            "api-key closer-led colon control",
+        ),
+        (
+            RuleSet::ALL,
+            "x-api-key: : ) )SECRETMARK42",
+            "x-api-key: ***",
+            "full-chain api-key closer-led colon control",
+        ),
+    ] {
+        assert_exact(rules, text, expected, label);
+    }
+    for (rules, text, expected, label) in [
+        (
+            RuleSet::AUTH_HEADERS,
+            "Authorization: Bearer tok : SECRETMARK42",
+            "Authorization: Bearer ***",
+            "legacy colon diagnostic control",
+        ),
+        (
+            RuleSet::DEFAULT,
+            "Authorization: Bearer tok : SECRETMARK42",
+            "Authorization: Bearer ***",
+            "default colon diagnostic control",
+        ),
+        (
+            strict,
+            "Authorization: Bearer tok : SECRETMARK42",
+            "Authorization: Bearer ***",
+            "strict colon diagnostic control",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer tok : SECRETMARK42",
+            "Authorization: Bearer ***",
+            "full-chain colon diagnostic control",
+        ),
+        (
+            RuleSet::AUTH_HEADERS,
+            "Authorization: Bearer tok :: SECRETMARK42",
+            "Authorization: Bearer ***",
+            "legacy spaced-colon diagnostic control",
+        ),
+        (
+            RuleSet::DEFAULT,
+            "Authorization: Bearer tok :: SECRETMARK42",
+            "Authorization: Bearer ***",
+            "default spaced-colon diagnostic control",
+        ),
+        (
+            strict,
+            "Authorization: Bearer tok :: SECRETMARK42",
+            "Authorization: Bearer ***",
+            "strict spaced-colon diagnostic control",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer tok :: SECRETMARK42",
+            "Authorization: Bearer ***",
+            "full-chain spaced-colon diagnostic control",
+        ),
+        (
+            RuleSet::AUTH_HEADERS,
+            "Authorization: Bearer access_token : secret123",
+            "Authorization: Bearer ***",
+            "legacy parameter colon control",
+        ),
+        (
+            RuleSet::DEFAULT,
+            "Authorization: Bearer access_token : secret123",
+            "Authorization: Bearer access_token : ***",
+            "default parameter colon control",
+        ),
+        (
+            strict,
+            "Authorization: Bearer access_token : secret123",
+            "Authorization: Bearer ***",
+            "strict parameter colon control",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer access_token : secret123",
+            "Authorization: Bearer access_token : ***",
+            "full-chain parameter colon control",
+        ),
+    ] {
+        assert_exact(rules, text, expected, label);
+    }
+    assert_compiled_exact(
+        &["log:auth_headers_strict"],
+        strict,
+        &format!("Authorization: {token} :: 401"),
+        &format!("Authorization: {token} :: 401"),
+        "compiled clean correlation diagnostic tail",
+    );
+    assert_compiled_exact(
+        &["log:auth_headers_strict"],
+        strict,
+        "Authorization: Bearer super_secret_token_987654321 :: 401",
+        "Authorization: Bearer *** :: 401",
+        "compiled literal Bearer diagnostic tail",
+    );
+    assert_compiled_exact(
+        &["log:all"],
+        RuleSet::ALL,
+        &format!("Authorization: {token} Cookie: sid=secret123"),
+        &format!("Authorization: {token} Cookie: ***"),
+        "compiled correlation cookie guard",
+    );
+    assert_compiled_exact(
+        &["log:auth_headers_strict"],
+        strict,
+        &format!("Authorization={token} github~0123456789ab&SECRETMARK42"),
+        &format!("Authorization={token} ***"),
+        "compiled flattened correlation-token guard",
+    );
+    assert_compiled_exact(
+        &["log:auth_headers_strict"],
+        strict,
+        &format!("?authorization={token} github~0123456789ab&SECRETMARK42"),
+        &format!("?authorization={token} ***"),
+        "compiled URI-query correlation-token guard",
+    );
+    assert_compiled_exact(
+        &["log:auth_headers_strict"],
+        strict,
+        &format!("x-api-key: k1&authorization={token} github~0123456789ab&SECRETMARK42"),
+        &format!("x-api-key: k1&authorization={token} ***"),
+        "compiled nested flattened correlation-token guard",
+    );
+    for (rules, text, expected, label) in [
+        (
+            strict,
+            "Authorization: Bearer abcdef123456 ApiKey SECRETMARK42",
+            "Authorization: Bearer ***",
+            "nested ApiKey after whitespace tail",
+        ),
+        (
+            strict,
+            "Authorization: Bearer abcdef123456 :: 401 ApiKey SECRETMARK42",
+            "Authorization: Bearer ***",
+            "nested ApiKey after HTTP status tail",
+        ),
+        (
+            strict,
+            "Authorization: Bearer~2cfeea2142b1 prose Token SECRETMARK42",
+            "Authorization: Bearer~2cfeea2142b1 ***",
+            "nested Token after correlation prose tail",
+        ),
+        (
+            strict,
+            "GET https://x?authorization=Bearer abcdef123456 prose Bearer SECRETMARK42",
+            "GET https://x?authorization=Bearer ***",
+            "nested query Bearer after prose tail",
+        ),
+        (
+            strict,
+            "Authorization: Bearer abcdef123456 :: 401 \"ApiKey SECRETMARK42\"",
+            "Authorization: Bearer ***",
+            "quoted credential after HTTP status tail",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer abcdef123456 :: 401 \"ApiKey SECRETMARK42\"",
+            "Authorization: Bearer ***",
+            "quoted credential after HTTP status tail in full chain",
+        ),
+        (
+            strict,
+            "Authorization: Bearer~2cfeea2142b1 :: 401, \"ApiKey SECRETMARK42\"",
+            "Authorization: Bearer~2cfeea2142b1 ***",
+            "quoted credential after correlation status tail",
+        ),
+        (
+            strict,
+            "Authorization: Bearer abcdef123456 :: 401 \"Bearer ***\"",
+            "Authorization: Bearer *** :: 401 \"Bearer ***\"",
+            "clean redacted-scheme quote after HTTP status",
+        ),
+    ] {
+        assert_exact(rules, text, expected, label);
+    }
+}
+
+fn check_owner_provenance_fixed_cases() {
+    let mut owner_only = builtin_spec("keys", "log:api_key_headers");
+    owner_only.stage = 0;
+    let owner_only = CompiledRedactor::compile(vec![owner_only], None, None)
+        .expect("the owner-only redactor compiles");
+    let extent_text = "?api_key=abc&Authorization: Bearer;password=secret";
+    let expected_extent = "?api_key=***";
+    assert_eq!(
+        owner_only.scrub(extent_text).expect("a scan"),
+        expected_extent,
+        "the API-key owner extent covers the tail-guarded span"
+    );
+    let spans = owner_only.find_spans(extent_text, true).expect("a scan");
+    assert_eq!(spans.len(), 1, "the owner extent is one span: {spans:?}");
+    assert_eq!(spans[0].rule, "keys");
+    assert_eq!(spans[0].start, 9);
+    assert_eq!(
+        spans[0].end,
+        extent_text.chars().count(),
+        "the owner extent reaches the end of the guarded tail"
+    );
+
+    let keys = builtin_spec("keys", "log:api_key_headers");
+    let mut libpq = builtin_spec("lp", "log:libpq_conninfo_creds");
+    libpq.priority = 10;
+    libpq.replace = Some(Replace::Literal("[LIB]".to_owned()));
+    let composed = CompiledRedactor::compile(vec![keys, libpq], None, None)
+        .expect("the composed redactor compiles");
+    assert_eq!(
+        composed.scrub(extent_text).expect("a scan"),
+        expected_extent,
+        "a later conninfo rule does not re-enter the owner extent"
+    );
+    let spans = composed.find_spans(extent_text, true).expect("a scan");
+    assert_eq!(spans.len(), 1, "one owner span survives: {spans:?}");
+    assert_eq!(spans[0].rule, "keys");
+    assert_eq!(
+        composed.matched_labels(extent_text).expect("labels"),
+        vec!["keys"]
+    );
+
+    for replacement in ["REDACTED", "[REDACTED]"] {
+        let mut keys = builtin_spec("keys", "log:api_key_headers");
+        keys.stage = 0;
+        keys.allow_prefixes = vec!["sk-".to_owned()];
+        keys.replace = Some(Replace::Literal(replacement.to_owned()));
+        let mut query = builtin_spec("query", "log:uri_query_creds_extended");
+        query.stage = 1;
+        let mut options = CompiledRedactorOptions::default();
+        options.max_rounds = 2;
+        let redactor = CompiledRedactor::compile_with_options(vec![keys, query], options)
+            .expect("the staged redactor compiles");
+        let text = "GET https://x?api_key=other";
+        let expected = format!("GET https://x?api_key={replacement}");
+        assert_eq!(
+            redactor.scrub(text).expect("a scan"),
+            expected,
+            "a later query fallback preserves the earlier owner replacement"
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(text, tors::fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("a folded scan"),
+            expected,
+            "the folded scan preserves the earlier owner replacement"
+        );
+        let report = redactor.scrub_report(text).expect("a report");
+        assert_eq!(report.text, expected);
+        assert_eq!(report.counts, vec![("keys".to_owned(), 1)]);
+        let spans = redactor.find_spans(text, true).expect("a scan");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].rule, "keys");
+        assert_eq!(redactor.matched_labels(text).expect("labels"), vec!["keys"]);
+    }
+}
+
 /// Deterministic cells: every owner mask and anchor family, every nested
 /// `Authorization` subset, known-scheme OAuth, the query/non-query `&`
-/// contract, and fixed serializer-wrapped escape shapes.
+/// contract, fixed URI-query and correlation-tail regressions, and fixed
+/// serializer-wrapped escape shapes.
 pub fn check_fixed_matrix() {
+    check_uri_query_fixed_cases();
+    check_scheme_correlation_fixed_cases();
+    check_owner_provenance_fixed_cases();
     for outer in [OuterLane::ApiKey, OuterLane::AuthStrict] {
         let pem = AnchorCase::fixed(outer, AnchorFamily::Pem, 0);
         let pem_built = pem.build();

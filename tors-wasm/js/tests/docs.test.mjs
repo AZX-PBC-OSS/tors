@@ -267,6 +267,147 @@ test("docs api-key comma-OWS list examples match runtime behavior", () => {
   );
 });
 
+test("docs URI-query header boundaries, correlation tails, and status diagnostics match runtime behavior", () => {
+  for (const name of [
+    "x-goog-api-key",
+    "x_goog_api_key",
+    "x-api-key",
+    "x_api_key",
+    "api-key",
+    "api_key",
+  ]) {
+    const text = `GET https://x/v1?${name}=tok_secret rejected`;
+    const expected = `GET https://x/v1?${name}=*** rejected`;
+    for (const rules of [["api_key_headers"], "all"]) {
+      assert.equal(scrubLogText(text, rules), expected, `${name} in ${JSON.stringify(rules)}`);
+      assert.equal(scrubLogText(expected, rules), expected, `${name} fixed point`);
+    }
+  }
+  for (const name of ["proxy-authorization", "proxy_authorization", "authorization"]) {
+    const text = `GET https://x/v1?${name}=tok_secret rejected`;
+    const expected = `GET https://x/v1?${name}=*** rejected`;
+    for (const rules of [["auth_headers_strict"], "all"]) {
+      assert.equal(scrubLogText(text, rules), expected, `${name} in ${JSON.stringify(rules)}`);
+      assert.equal(scrubLogText(expected, rules), expected, `${name} fixed point`);
+    }
+  }
+  for (const [text, rules, expected] of [
+    [
+      "GET https://x/v1?x-api-key=tok_secret (401 Unauthorized)",
+      "all",
+      "GET https://x/v1?x-api-key=*** (401 Unauthorized)",
+    ],
+    [
+      'GET https://x/v1?api_key=S "401 Unauthorized"',
+      ["api_key_headers"],
+      'GET https://x/v1?api_key=*** "401 Unauthorized"',
+    ],
+    [
+      "GET https://x/v1?authorization=Bearer tok123\trejected",
+      ["auth_headers_strict"],
+      "GET https://x/v1?authorization=Bearer ***\trejected",
+    ],
+    ["GET https://x/v1?api_key=tok, retrying", ["api_key_headers"], "GET https://x/v1?api_key=***, retrying"],
+    ['GET https://x?api_key="a&token=secret" rejected', "all", 'GET https://x?api_key="***" rejected'],
+    ['GET https://x?api_key="tok_secret"SECRETMARK rejected', "all", "GET https://x?api_key=*** rejected"],
+    [
+      'GET https://x?api_key="a"SECRETMARK;password=secret", "status": 401',
+      "all",
+      'GET https://x?api_key=***", "status": 401',
+    ],
+  ]) {
+    assert.equal(scrubLogText(text, rules), expected, text);
+    assert.equal(scrubLogText(expected, rules), expected, `${text} fixed point`);
+  }
+  for (const [text, expected] of [
+    ['{"url": "https://x?api_key=tok", "status": 401}', '{"url": "https://x?api_key=***", "status": 401}'],
+    [
+      '{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}',
+      '{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}',
+    ],
+    [
+      '{"url":"https://x?api_key=abc;password=secret", "status": 401}',
+      '{"url":"https://x?api_key=***", "status": 401}',
+    ],
+  ]) {
+    const out = scrubLogText(text, "all");
+    assert.equal(out, expected, text);
+    assert.deepEqual(JSON.parse(out), JSON.parse(expected), text);
+    assert.equal(out.includes("secret"), false, text);
+  }
+  for (const spec of ["log:api_key_headers", "log:all"]) {
+    withHandle(CompiledRedactor.fromRules([Rule.builtin("cred", spec)]), (redactor) => {
+      for (const text of ["?api_key=***", "?api_key=*** rejected"]) {
+        assert.equal(redactor.scrub(text), text, `${spec}: ${text}`);
+        assert.deepEqual(redactor.findSpans(text), [], `${spec}: ${text}`);
+        assert.deepEqual(redactor.scrubReport(text).spans, [], `${spec}: ${text}`);
+        assert.equal(redactor.contains(text), false, `${spec}: ${text}`);
+      }
+    });
+  }
+  for (const spec of [
+    "log:default",
+    "log:uri_query_creds_extended",
+    "log:uri_query_creds_bare",
+  ]) {
+    withHandle(CompiledRedactor.fromRules([Rule.builtin("cred", spec)]), (redactor) => {
+      const spans = redactor.findSpans("?api_key=***");
+      assert.equal(spans.length, 1, spec);
+      assert.equal("?api_key=***".slice(spans[0].start, spans[0].end), "***", spec);
+      assert.equal(redactor.contains("?api_key=***"), true, spec);
+    });
+  }
+
+  const token = scrubSecrets("Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghij");
+  assert.equal(token, "Bearer~2cfeea2142b1");
+  const correlation = `Authorization: ${token} :: 401`;
+  for (const rules of [["auth_headers_strict"], "all"]) {
+    assert.equal(scrubLogText(correlation, rules), correlation, JSON.stringify(rules));
+  }
+  assert.equal(
+    scrubLogText(`Authorization: ${token}&hunter2secret`, "all"),
+    `Authorization: ${token}&***`,
+  );
+  assert.equal(
+    scrubLogText(`Authorization: ${token} :: 401 : ) )SECRETMARK42`, "all"),
+    `Authorization: ${token} ***`,
+  );
+  for (const rules of [["auth_headers"], ["auth_headers_extended"], ["auth_headers_strict"], "all"]) {
+    assert.equal(
+      scrubLogText("Authorization: Bearer super_secret_token_987654321 :: 401", rules),
+      "Authorization: Bearer *** :: 401",
+      JSON.stringify(rules),
+    );
+  }
+  assert.equal(
+    scrubLogText("Authorization: Bearer super_secret_token_987654321 :: 600", [
+      "auth_headers_extended",
+    ]),
+    "Authorization: Bearer *** :: 600",
+  );
+  const extendedQuoted = '{"Authorization": "Bearer~2cfeea2142b1 :: 401"}';
+  assert.equal(scrubLogText(extendedQuoted, ["auth_headers_extended"]), extendedQuoted);
+});
+
+test("docs escaped-whitespace owner and status-tail lane examples match runtime behavior", () => {
+  for (const [text, rules, expected] of [
+    ["GET https://x/v1?api_key=\\tSECRETMARK42 rejected", ["api_key_headers"], "GET https://x/v1?api_key=\\t*** rejected"],
+    ["GET https://x/v1?api_key=\\tSECRETMARK42 rejected", "all", "GET https://x/v1?api_key=\\t*** rejected"],
+    ["GET https://x/v1?api_key=\\t,", ["api_key_headers", "uri_query_creds_extended"], "GET https://x/v1?api_key=***"],
+    ["GET https://x/v1?api_key=\\tSECRETMARK42 rejected", "default", "GET https://x/v1?api_key=*** rejected"],
+    ["Authorization: opaque_tok :: 401", ["auth_headers_strict"], "Authorization: ***"],
+    ["Authorization: opaque_tok :: 401", "all", "Authorization: ***"],
+    ["Authorization: opaque_tok :: 401", ["auth_headers"], "Authorization: opaque_tok :: 401"],
+    [
+      "Authorization: opaque_tok_with_digit_123456 :: 401",
+      ["auth_headers_extended"],
+      "Authorization: *** :: 401",
+    ],
+  ]) {
+    assert.equal(scrubLogText(text, rules), expected, `${text} under ${JSON.stringify(rules)}`);
+  }
+});
+
 test("docs quoted and mixed strict header list examples match runtime behavior", () => {
   const keys = ["api_key_headers"];
   const strict = ["auth_headers_strict"];

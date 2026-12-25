@@ -88,7 +88,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import first_clean
+from loop_harness import first_clean, min_thread_cpu_ms
 
 # ---- helpers ----------------------------------------------------------------
 
@@ -1824,19 +1824,19 @@ class TestDocsExample:
 class TestScaling:
     @pytest.mark.timing
     def test_offsets_packing_stays_linear_in_the_text_size(self) -> None:
-        def wall(text: str) -> float:
+        # Thread CPU time (loop_harness.min_thread_cpu_ms): the packing runs
+        # single-threaded under one py.detach, so co-tenant descheduling
+        # cannot inflate the ratio the way a separately measured wall pair can.
+        def cpu_ms(text: str) -> float:
             spans = word_offsets(text)
-            best = float("inf")
-            for _ in range(5):
-                started = time.monotonic()
-                tors.chunk_to_offsets(text, spans, max_tokens=200)
-                best = min(best, time.monotonic() - started)
-            return best * 1000
+            return min_thread_cpu_ms(
+                lambda: tors.chunk_to_offsets(text, spans, max_tokens=200), samples=5
+            )
 
         small = "one two three. " * 20_000  # ~300k chars
         large = "one two three. " * 80_000  # ~1.2M chars
-        ratio = wall(large) / wall(small)
-        # 4x the text, linear packing ~4x the wall (the pin pattern's
+        ratio = cpu_ms(large) / cpu_ms(small)
+        # 4x the text, linear packing ~4x the cost (the pin pattern's
         # two-size core); a quadratic pass would measure ~16x. The gate
         # is 10.0: ~2.5x above the linear band, far below quadratic.
         assert ratio < 10.0, f"growth ratio {ratio:.2f} per 4x is superlinear"

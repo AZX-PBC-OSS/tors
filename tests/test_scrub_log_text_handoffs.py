@@ -2006,6 +2006,135 @@ class TestActiveOwnerAnchorHandoffs:
             outer = ast.literal_eval(got)
             assert json.loads(outer["payload"])["next"] == "safe"
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: &api_key=secret1 secret2",
+                "Authorization: ***",
+            ),
+            (
+                "x-api-key: k1&api_key=secret1 secret2",
+                "x-api-key: ***",
+            ),
+            (
+                "Authorization: Bearer tok&api_key=secret1 secret2",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "x-api-key: k1&authorization=secret1 secret2",
+                "x-api-key: ***",
+            ),
+            (
+                "x-api-key: k1&api_key=secret1 status=200",
+                "x-api-key: ***&api_key=*** status=200",
+            ),
+            (
+                "x-api-key: k1, api_key=secret1 secret2",
+                "x-api-key: ***, api_key=***",
+            ),
+        ],
+        ids=[
+            "authorization-nested-api-key",
+            "api-key-nested-api-key-rejects",
+            "bearer-nested-api-key",
+            "api-key-nested-authorization",
+            "api-key-query-sibling-status",
+            "api-key-flattened-comma",
+        ],
+    )
+    def test_uri_query_header_handoffs_match_the_cache_free_oracle(
+        self, text: str, expected: str
+    ) -> None:
+        self._assert_fixed_point(text, list(LOG_RULES_ALL), expected)
+        assert "secret1" not in scrub_log_text(text, LOG_RULES_ALL)
+        assert "secret2" not in scrub_log_text(text, LOG_RULES_ALL)
+
+    def test_scheme_collapsed_correlation_anchor_handoffs_match_oracle(self) -> None:
+        token = "Bearer~2cfeea2142b1"
+        cases = [
+            (
+                f"Authorization: {token} Cookie: sid=secret123",
+                AUTH_STRICT,
+                f"Authorization: {token} ***",
+            ),
+            (
+                f"Authorization: {token} Cookie: sid=secret123",
+                list(LOG_RULES_ALL),
+                f"Authorization: {token} Cookie: ***",
+            ),
+            (
+                f"Authorization: {token} Cookie: sid=secret123",
+                AUTH_STRICT + COOKIE,
+                f"Authorization: {token} Cookie: ***",
+            ),
+            (
+                f"Authorization: {token} x-api-key: secret123",
+                AUTH_STRICT,
+                f"Authorization: {token} ***",
+            ),
+            (
+                f"Authorization: {token} x-api-key: secret123",
+                list(LOG_RULES_ALL),
+                f"Authorization: {token} x-api-key: ***",
+            ),
+            (
+                f"Authorization: {token} x-api-key: secret123",
+                AUTH_STRICT + API_KEY,
+                f"Authorization: {token} x-api-key: ***",
+            ),
+        ]
+        for text, rules, expected in cases:
+            self._assert_fixed_point(text, rules, expected)
+            assert "secret123" not in scrub_log_text(text, rules)
+        for text, rules, expected in cases:
+            self._assert_compiled_fixed_point(text, rules, expected)
+
+    @pytest.mark.parametrize("shape", ["raw", "repr", "repr_solo", "raw_array"])
+    @pytest.mark.parametrize(
+        ("rules", "spec"),
+        [(AUTH_STRICT, "log:auth_headers_strict"), (list(LOG_RULES_ALL), "log:all")],
+        ids=["strict", "all"],
+    )
+    def test_scheme_collapsed_correlation_clean_payload_survives_wrapped_containers(
+        self, shape: str, rules: list[str], spec: str
+    ) -> None:
+        value = "Authorization: Bearer~2cfeea2142b1"
+        text = serialize_container(value, shape)
+
+        out = scrub_log_text(text, rules)
+
+        assert out is text
+        assert reference_scrub_log_text(text, rules) == text
+        redactor = CompiledRedactor([Rule.builtin("auth", spec)])
+        assert redactor.scrub(text) == text
+        assert_serializer_sibling(out, shape, require_mask=False)
+
+    @pytest.mark.parametrize("shape", ["raw", "repr", "repr_solo", "raw_array"])
+    @pytest.mark.parametrize(
+        ("rules", "spec"),
+        [(AUTH_STRICT, "log:auth_headers_strict"), (list(LOG_RULES_ALL), "log:all")],
+        ids=["strict", "all"],
+    )
+    def test_scheme_collapsed_correlation_wrapped_diagnostics_fail_closed(
+        self, shape: str, rules: list[str], spec: str
+    ) -> None:
+        value = "Proxy-Authorization: BEARER~2cfeea2142b1 :: 401 Unauthorized"
+        expected = serialize_container("Proxy-Authorization: ***", shape)
+        text = serialize_container(value, shape)
+
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert "2cfeea2142b1" not in out
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+        redactor = CompiledRedactor([Rule.builtin("auth", spec)])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(out) == out
+        assert_serializer_sibling(out, shape)
+
 
 class TestCloserAndQuoteLedStrictFrames:
     """Independent literal and secret-absence vectors for closer-led and

@@ -3526,6 +3526,58 @@
       "scrub": "Authorization: Bearer ***"
     },
     {
+      "name": "log-default-literal-bearer-http-status-diagnostic-preserved",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "Authorization: Bearer super_secret_token_987654321 :: 401",
+      "scrub": "Authorization: Bearer *** :: 401",
+      "contains": true
+    },
+    {
+      "name": "log-all-scheme-collapsed-correlation-status-tail-preserved",
+      "labels": [],
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer~2cfeea2142b1 :: 401",
+      "scrub": "Authorization: Bearer~2cfeea2142b1 :: 401",
+      "spans": [],
+      "report_counts": {},
+      "contains": false,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "Authorization: Bearer~2cfeea2142b1 :: 401",
+      "spans_folded": [],
+      "contains_folded": false
+    },
+    {
+      "name": "log-all-scheme-collapsed-correlation-glued-suffix-masks-tail",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer~2cfeea2142b1&hunter2secret",
+      "scrub": "Authorization: Bearer~2cfeea2142b1&***",
+      "contains": true
+    },
+    {
+      "name": "log-all-scheme-collapsed-correlation-nested-scheme-fails-closed",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: Bearer~2cfeea2142b1 Bearer secret_token_123456",
+      "scrub": "Authorization: Bearer~2cfeea2142b1 ***",
+      "contains": true
+    },
+    {
+      "name": "log-all-non-scheme-correlation-head-preserves-prefix",
+      "rules": [
+        { "kind": "builtin", "name": "all", "builtin": "log:all" }
+      ],
+      "text": "Authorization: github~0123456789ab trailing",
+      "scrub": "Authorization: github~0123456789ab ***",
+      "contains": true
+    },
+    {
       "name": "auth-strict-record-comma-ampersand-closer-fails-closed",
       "rules": [
         { "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict" }
@@ -4516,6 +4568,448 @@
       "text": "{\"x-api-key\": [\"SECRETALPHA\", \"SECRETBETA\"], \"user\": \"ada\"}",
       "scrub": "{\"x-api-key\": [\"tok~c1cadf74533d\", \"tok~6d86c3fb4e39\"], \"user\": \"ada\"}",
       "contains": true
+    },
+    {
+      "name": "api-key-query-fixed-point-emits-zero-spans-under-log-all",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "?api_key=*** rejected",
+      "scrub": "?api_key=*** rejected",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "api-key-query-exact-allowlist-not-remasked-by-conninfo",
+      "labels": [
+        "all"
+      ],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all",
+          "allow_exact": [
+            "public-tok"
+          ]
+        }
+      ],
+      "text": "?api_key=public-tok&password=secret",
+      "scrub": "?api_key=public-tok&password=***",
+      "contains": true
+    },
+    {
+      "name": "api-key-query-nested-conninfo-preserves-json",
+      "labels": [
+        "all"
+      ],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "{\"url\":\"https://x?api_key=abc;password=secret\", \"status\": 401}",
+      "scrub": "{\"url\":\"https://x?api_key=***\", \"status\": 401}",
+      "contains": true
+    },
+    {
+      "name": "api-key-query-compact-json-sibling-is-masked",
+      "labels": [
+        "all"
+      ],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "{\"url\":\"https://x?api_key=tok\",\"next\":\"https://y?token=secret&ok=1\"}",
+      "scrub": "{\"url\":\"https://x?api_key=***\",\"next\":\"https://y?token=***&ok=1\"}",
+      "contains": true
+    },
+    {
+      "name": "api-key-query-folded-raw-shadow-monotonic",
+      "fold_mode": "nfkc_default_ignorable",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "?api_key=secret\u200b rejected",
+      "scrub": "?api_key=*** rejected",
+      "scrub_folded": "?api_key=*** rejected",
+      "spans_folded": [
+        { "start": 9, "end": 16, "rule": "all", "label": "all" }
+      ],
+      "contains_folded": true,
+      "labels_folded": ["all"],
+      "contains": true
+    },
+    {
+      "name": "leading-escaped-whitespace-api-key-owner",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers"
+        }
+      ],
+      "text": "GET https://x?api_key=\\tSECRETMARK42",
+      "scrub": "GET https://x?api_key=\\t***",
+      "spans": [
+        {
+          "start": 24,
+          "end": 36,
+          "rule": "keys",
+          "label": "keys"
+        }
+      ],
+      "report_counts": {
+        "keys": 1
+      },
+      "contains": true,
+      "labels": [
+        "keys"
+      ]
+    },
+    {
+      "name": "status-tail-nested-scheme-strict",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "text": "Authorization: Bearer abcdef123456 ApiKey SECRETMARK42",
+      "scrub": "Authorization: Bearer ***",
+      "spans": [
+        {
+          "start": 22,
+          "end": 54,
+          "rule": "strict",
+          "label": "strict"
+        }
+      ],
+      "report_counts": {
+        "strict": 1
+      },
+      "contains": true,
+      "labels": [
+        "strict"
+      ]
+    },
+    {
+      "name": "status-tail-nested-scheme-after-status-strict",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "text": "Authorization: Bearer abcdef123456 :: 401 ApiKey SECRETMARK42",
+      "scrub": "Authorization: Bearer ***",
+      "spans": [
+        {
+          "start": 22,
+          "end": 61,
+          "rule": "strict",
+          "label": "strict"
+        }
+      ],
+      "report_counts": {
+        "strict": 1
+      },
+      "contains": true,
+      "labels": [
+        "strict"
+      ]
+    },
+    {
+      "name": "status-tail-quoted-credential-strict",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "text": "Authorization: Bearer abcdef123456 :: 401 \"ApiKey SECRETMARK42\"",
+      "scrub": "Authorization: Bearer ***",
+      "spans": [
+        {
+          "start": 22,
+          "end": 63,
+          "rule": "strict",
+          "label": "strict"
+        }
+      ],
+      "report_counts": {
+        "strict": 1
+      },
+      "contains": true,
+      "labels": [
+        "strict"
+      ]
+    },
+    {
+      "name": "status-tail-redacted-scheme-quote-stays-clean",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "text": "Authorization: Bearer abcdef123456 :: 401 \"Bearer ***\"",
+      "scrub": "Authorization: Bearer *** :: 401 \"Bearer ***\"",
+      "spans": [
+        {
+          "start": 22,
+          "end": 34,
+          "rule": "strict",
+          "label": "strict"
+        }
+      ],
+      "report_counts": {
+        "strict": 1
+      },
+      "contains": true,
+      "labels": [
+        "strict"
+      ]
+    },
+    {
+      "name": "conninfo-spaced-json-sibling-fails-closed",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "{\"url\": \"https://x?password=secret\", \"token\": \"SECRETMARK42\"}",
+      "scrub": "{\"url\": \"https://x?password=***\"}",
+      "spans": [
+        {
+          "start": 28,
+          "end": 59,
+          "rule": "all",
+          "label": "all"
+        }
+      ],
+      "report_counts": {
+        "all": 1
+      },
+      "contains": true,
+      "labels": [
+        "all"
+      ]
+    },
+    {
+      "name": "conninfo-nested-string-sibling-keeps-outer",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "{\"request\":{\"url\":\"https://x?password=secret\",\"method\":\"POST\"},\"status\":200}",
+      "scrub": "{\"request\":{\"url\":\"https://x?password=***\",\"method\":\"POST\"},\"status\":200}",
+      "spans": [
+        {
+          "start": 38,
+          "end": 44,
+          "rule": "all",
+          "label": "all"
+        }
+      ],
+      "report_counts": {
+        "all": 1
+      },
+      "contains": true,
+      "labels": [
+        "all"
+      ]
+    },
+    {
+      "name": "api-key-owner-extent-with-libpq-priority",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers"
+        },
+        {
+          "kind": "builtin",
+          "name": "lp",
+          "builtin": "log:libpq_conninfo_creds",
+          "priority": 10,
+          "replace": "[LIB]"
+        }
+      ],
+      "text": "?api_key=abc&Authorization: Bearer;password=secret",
+      "scrub": "?api_key=***",
+      "spans": [
+        {
+          "start": 9,
+          "end": 50,
+          "rule": "keys",
+          "label": "keys"
+        }
+      ],
+      "report_counts": {
+        "keys": 1
+      },
+      "contains": true,
+      "labels": [
+        "keys"
+      ]
+    },
+    {
+      "name": "cross-stage-filtered-api-key-owner-replacement",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_prefixes": [
+            "sk-"
+          ],
+          "replace": "REDACTED",
+          "stage": 0
+        },
+        {
+          "kind": "builtin",
+          "name": "query",
+          "builtin": "log:uri_query_creds_extended",
+          "stage": 1
+        }
+      ],
+      "text": "GET https://x?api_key=other",
+      "scrub": "GET https://x?api_key=REDACTED",
+      "max_rounds": 2,
+      "spans": [
+        {
+          "start": 22,
+          "end": 27,
+          "rule": "keys",
+          "label": "keys"
+        }
+      ],
+      "report_counts": {
+        "keys": 1
+      },
+      "contains": true,
+      "labels": [
+        "keys"
+      ]
+    },
+    {
+      "name": "cross-stage-filtered-api-key-owner-bracket-replacement",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_prefixes": [
+            "sk-"
+          ],
+          "replace": "[REDACTED]",
+          "stage": 0
+        },
+        {
+          "kind": "builtin",
+          "name": "query",
+          "builtin": "log:uri_query_creds_extended",
+          "stage": 1
+        }
+      ],
+      "text": "GET https://x?api_key=other",
+      "scrub": "GET https://x?api_key=[REDACTED]",
+      "max_rounds": 2,
+      "spans": [
+        {
+          "start": 22,
+          "end": 27,
+          "rule": "keys",
+          "label": "keys"
+        }
+      ],
+      "report_counts": {
+        "keys": 1
+      },
+      "contains": true,
+      "labels": [
+        "keys"
+      ]
+    },
+    {
+      "name": "conninfo-arity-supported-boundary",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "q",
+          "builtin": "log:uri_query_creds_extended"
+        }
+      ],
+      "text": "{\"outer\":\"{\\\\\\\\\\\\\\\"u\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"?password=secret\\\\\\\\\\\\\\\"}\"}",
+      "scrub": "{\"outer\":\"{\\\\\\\\\\\\\\\"u\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"?password=***\\\\\\\\\\\\\\\"}\"}",
+      "spans": [
+        {
+          "start": 47,
+          "end": 53,
+          "rule": "q",
+          "label": "q"
+        }
+      ],
+      "report_counts": {
+        "q": 1
+      },
+      "contains": true,
+      "labels": [
+        "q"
+      ]
+    },
+    {
+      "name": "conninfo-arity-over-cap-fails-closed",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "q",
+          "builtin": "log:uri_query_creds_extended"
+        }
+      ],
+      "text": "{\"outer\":\"{\\\\\\\\\\\\\\\\\\\"u\\\\\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\\\\\"?password=secret\\\\\\\\\\\\\\\\\\\"}\"}",
+      "scrub": "{\"outer\":\"{\\\\\\\\\\\\\\\\\\\"u\\\\\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\\\\\"?password=***\"}",
+      "spans": [
+        {
+          "start": 53,
+          "end": 70,
+          "rule": "q",
+          "label": "q"
+        }
+      ],
+      "report_counts": {
+        "q": 1
+      },
+      "contains": true,
+      "labels": [
+        "q"
+      ]
     }
   ],
   "refusals": [

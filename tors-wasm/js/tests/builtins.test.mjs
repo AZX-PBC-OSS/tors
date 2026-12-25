@@ -3317,6 +3317,333 @@ test("foldWithOffsets refuses a limit it cannot represent, keeping char_limit_ex
   refused("char_limit_exceeded", () => foldWithOffsets("abc", undefined, 2));
 });
 
+test("scrubLogText bounds URI-query header parameters at whitespace and record boundaries", () => {
+  for (const name of [
+    "x-goog-api-key",
+    "x_goog_api_key",
+    "x-api-key",
+    "x_api_key",
+    "api-key",
+    "api_key",
+  ]) {
+    const text = `GET https://x/v1?${name}=tok_secret rejected`;
+    const expected = `GET https://x/v1?${name}=*** rejected`;
+    for (const rules of [["api_key_headers"], "all"]) {
+      assert.equal(scrubLogText(text, rules), expected, `${name} in ${JSON.stringify(rules)}`);
+      assert.equal(
+        scrubLogText(expected, rules),
+        expected,
+        `${name} in ${JSON.stringify(rules)} is a fixed point`,
+      );
+    }
+  }
+  for (const name of ["proxy-authorization", "proxy_authorization", "authorization"]) {
+    const text = `GET https://x/v1?${name}=tok_secret rejected`;
+    const expected = `GET https://x/v1?${name}=*** rejected`;
+    for (const rules of [["auth_headers_strict"], "all"]) {
+      assert.equal(scrubLogText(text, rules), expected, `${name} in ${JSON.stringify(rules)}`);
+      assert.equal(
+        scrubLogText(expected, rules),
+        expected,
+        `${name} in ${JSON.stringify(rules)} is a fixed point`,
+      );
+    }
+  }
+  const cases = [
+    [
+      "GET https://x/v1?x-api-key=tok_secret (401 Unauthorized)",
+      "all",
+      "GET https://x/v1?x-api-key=*** (401 Unauthorized)",
+    ],
+    [
+      'GET https://x/v1?api_key=S "401 Unauthorized"',
+      ["api_key_headers"],
+      'GET https://x/v1?api_key=*** "401 Unauthorized"',
+    ],
+    [
+      "GET https://x/v1?authorization=Bearer%20tok_secret rejected",
+      ["auth_headers_strict"],
+      "GET https://x/v1?authorization=*** rejected",
+    ],
+    [
+      "GET https://x/v1?authorization=Bearer tok123 rejected",
+      ["auth_headers_strict"],
+      "GET https://x/v1?authorization=Bearer *** rejected",
+    ],
+    [
+      String.raw`GET https://x/v1?authorization=Bearer tok123\trejected`,
+      ["auth_headers_strict"],
+      String.raw`GET https://x/v1?authorization=Bearer ***\trejected`,
+    ],
+    [
+      "GET https://x/v1?authorization=Bearer tok123\trejected",
+      ["auth_headers_strict"],
+      "GET https://x/v1?authorization=Bearer ***\trejected",
+    ],
+    ["GET https://x/v1?api_key=tok, retrying", ["api_key_headers"], "GET https://x/v1?api_key=***, retrying"],
+    ["GET https://x/v1?api_key=tok; retrying", ["api_key_headers"], "GET https://x/v1?api_key=***; retrying"],
+    ["GET https://x/v1?api_key=tok1,tok2 rejected", ["api_key_headers"], "GET https://x/v1?api_key=*** rejected"],
+    ["GET https://x/v1?api_key=tok1;tok2 rejected", ["api_key_headers"], "GET https://x/v1?api_key=*** rejected"],
+    ["(...?api_key=tok) rejected", ["api_key_headers"], "(...?api_key=***) rejected"],
+    [String.raw`GET https://x?api_key=S\trejected`, ["api_key_headers"], String.raw`GET https://x?api_key=***\trejected`],
+    [String.raw`GET https://x?api_key=S\\trejected`, ["api_key_headers"], "GET https://x?api_key=***"],
+    ["GET https://x?api_key=S\u00a0rejected", ["api_key_headers"], "GET https://x?api_key=***\u00a0rejected"],
+    ["?api_key=\u00a0secret trailing", ["api_key_headers"], "?api_key=\u00a0*** trailing"],
+    ["?authorization=\u00a0Bearer tok123 rejected", ["auth_headers_strict"], "?authorization=\u00a0Bearer *** rejected"],
+    ['GET https://x?api_key=\u00a0"secret" rejected', ["api_key_headers"], 'GET https://x?api_key=\u00a0"***" rejected'],
+    ["curl -H 'GET https://x?api_key=\u00a0secret' https://y", "all", "curl -H 'GET https://x?api_key=\u00a0***' https://y"],
+    ["GET https://x?api_key= rejected", ["api_key_headers"], "GET https://x?api_key= ***"],
+    ["?api_key= secret trailing", ["api_key_headers"], "?api_key= *** trailing"],
+    ["?api_key=&next=1", ["api_key_headers"], "?api_key=&next=1"],
+    ["?api_key=) rejected", ["api_key_headers"], "?api_key=) rejected"],
+    ["?api_key=; rejected", ["api_key_headers"], "?api_key=; rejected"],
+    ["?api_key=, rejected", ["api_key_headers"], "?api_key=, rejected"],
+    ["?api_key=)secret rejected", ["api_key_headers"], "?api_key=*** rejected"],
+    ["?api_key=;secret rejected", ["api_key_headers"], "?api_key=*** rejected"],
+    ["?api_key=*** rejected", ["api_key_headers"], "?api_key=*** rejected"],
+    ["?api_key=***,secret rejected", ["api_key_headers"], "?api_key=***,*** rejected"],
+    ["?api_key=***;secret rejected", ["api_key_headers"], "?api_key=***;*** rejected"],
+    ["?api_key=***)secret rejected", ["api_key_headers"], "?api_key=***)*** rejected"],
+    ['?api_key=***"secret" rejected', ["api_key_headers"], "?api_key=*** rejected"],
+    ['GET https://x?api_key=abc"def123 rejected', ["api_key_headers"], "GET https://x?api_key=*** rejected"],
+    ["GET https://x?api_key=abc)def123 rejected", ["api_key_headers"], "GET https://x?api_key=*** rejected"],
+    ['GET https://x?api_key="a&token=secret" rejected', "all", 'GET https://x?api_key="***" rejected'],
+    ['GET https://x?api_key="tok_secret"SECRETMARK rejected', "all", "GET https://x?api_key=*** rejected"],
+    [
+      'GET https://x?api_key="a"SECRETMARK;password=secret", "status": 401',
+      "all",
+      'GET https://x?api_key=***", "status": 401',
+    ],
+    ["Authorization: &api_key=secret1 secret2", "all", "Authorization: ***"],
+    ["x-api-key: k1&api_key=secret1 status=200", "all", "x-api-key: ***&api_key=*** status=200"],
+  ];
+  for (const [text, rules, expected] of cases) {
+    assert.equal(scrubLogText(text, rules), expected, text);
+    assert.equal(scrubLogText(expected, rules), expected, `${text} is a fixed point`);
+  }
+  for (const [text, expected] of [
+    ['{"url": "https://x?api_key=tok", "status": 401}', '{"url": "https://x?api_key=***", "status": 401}'],
+    [
+      '{"url":"https://x?api_key=abc;password=secret", "status": 401}',
+      '{"url":"https://x?api_key=***", "status": 401}',
+    ],
+  ]) {
+    for (const rules of [["api_key_headers"], "all"]) {
+      const out = scrubLogText(text, rules);
+      assert.equal(out, expected, `${text} in ${JSON.stringify(rules)}`);
+      assert.deepEqual(JSON.parse(out), JSON.parse(expected), `${text} is valid JSON`);
+      assert.equal(out.includes("secret"), false, text);
+      assert.equal(scrubLogText(out, rules), out, `${text} is a fixed point`);
+    }
+  }
+  const compactJson = '{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}';
+  const compactJsonExpected =
+    '{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}';
+  const compactJsonOut = scrubLogText(compactJson, "all");
+  assert.equal(compactJsonOut, compactJsonExpected);
+  assert.deepEqual(JSON.parse(compactJsonOut), JSON.parse(compactJsonExpected));
+  assert.equal(compactJsonOut.includes("secret"), false, compactJsonOut);
+  let serialized = compactJson;
+  let serializedExpected = compactJsonExpected;
+  for (let depth = 0; depth < 2; depth += 1) {
+    serialized = JSON.stringify(serialized);
+    serializedExpected = JSON.stringify(serializedExpected);
+  }
+  const serializedOut = scrubLogText(serialized, "all");
+  assert.equal(serializedOut, serializedExpected);
+  assert.equal(scrubLogText(serializedOut, "all"), serializedOut);
+  const compact = '{"url":"https://x?api_key=tok","next":"https://y?token=secret"}';
+  const compactOut = scrubLogText(compact, "all");
+  assert.equal(compactOut.includes("secret"), false, compactOut);
+  assert.ok(compactOut.includes("?api_key=***"), compactOut);
+  assert.equal(
+    scrubLogText("curl -H 'GET https://x/v1?api_key=tok_secret' https://y", "all"),
+    "curl -H 'GET https://x/v1?api_key=***' https://y",
+  );
+});
+
+test("scrubLogText preserves narrow HTTP status diagnostics and scheme-collapsed correlation tails", () => {
+  const token = scrubSecrets("Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghij");
+  assert.equal(token, "Bearer~2cfeea2142b1");
+  const correlation = `Authorization: ${token} :: 401`;
+  for (const rules of [["auth_headers_strict"], "all"]) {
+    assert.equal(scrubLogText(correlation, rules), correlation, JSON.stringify(rules));
+    const depthOne = JSON.stringify({ error: `failed Authorization: ${token} :: 599` });
+    const depthTwo = JSON.stringify({ msg: depthOne });
+    const serialized = JSON.stringify({ msg: depthTwo });
+    assert.equal(scrubLogText(serialized, rules), serialized, JSON.stringify(rules));
+  }
+  for (const suffix of [
+    " :: 401 Unauthorized",
+    " :: 401, retrying",
+    " :: 401; retrying",
+    " :: 401 (Unauthorized)",
+    ' :: 401 "Unauthorized"',
+    " :: 401 :: 502",
+    " rejected",
+    " status=401",
+    " (401)",
+    ", retrying",
+    "; retrying",
+    " :: status=401",
+    "\trejected",
+  ]) {
+    const text = `Authorization: ${token}${suffix}`;
+    assert.equal(scrubLogText(text, "all"), text, suffix);
+  }
+  for (const glued of ["&hunter2secret", ",hunter2secret", ";hunter2secret", ")hunter2secret"]) {
+    const text = `Authorization: ${token}${glued}`;
+    const expected = `Authorization: ${token}${glued[0]}***`;
+    assert.equal(scrubLogText(text, "all"), expected, text);
+  }
+  assert.equal(
+    scrubLogText(`Authorization: ${token}&next=1`, "all"),
+    `Authorization: ${token}&next=1`,
+  );
+  assert.equal(
+    scrubLogText(`?authorization=${token}&hunter2secret`, "all"),
+    `?authorization=${token}&hunter2secret`,
+  );
+  for (const [text, expected] of [
+    [`Authorization: ${token}::401`, "Authorization: ***"],
+    [`Authorization: ${token}secret`, "Authorization: ***"],
+    [`Authorization: ${token}github~0123456789ab&hunter2secret`, "Authorization: ***"],
+    [`Authorization: ${token}\\trejected`, "Authorization: ***"],
+    [`Authorization: ${token} ::401`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} : 401`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} ::: 401`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} :: 099`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} :: 999`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} :: 401SECRET`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} :: 4010`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} :: SECRETMARK42`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} :: "SECRETMARK42"`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} : ) )SECRETMARK42`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} :&&SECRETMARK42`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} :: 401 : ) )SECRETMARK42`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} :: 401)SECRETMARK42`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} :: 401"SECRETMARK42`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} Bearer secret_token_123456`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} github~0123456789ab&hunter2secret`, `Authorization: ${token} ***`],
+    [`Authorization: ${token} ***secret`, `Authorization: ${token} ***`],
+    ["Authorization: AKIA~0123456789ab aws_secret", "Authorization: AKIA~0123456789ab ***"],
+    ["Authorization: github~0123456789ab trailing", "Authorization: github~0123456789ab ***"],
+    ["Authorization: Basic~0123456789ab :: 401", "Authorization: ***"],
+    ["Authorization: Token~0123456789ab :: 401", "Authorization: ***"],
+    [`Authorization: ${token} Cookie: sid=secret123`, `Authorization: ${token} ***`],
+  ]) {
+    assert.equal(scrubLogText(text, ["auth_headers_strict"]), expected, text);
+    assert.equal(
+      scrubLogText(expected, ["auth_headers_strict"]),
+      expected,
+      `${text} is a fixed point`,
+    );
+  }
+  assert.equal(
+    scrubLogText(`Authorization: ${token} Cookie: sid=secret123`, "all"),
+    `Authorization: ${token} Cookie: ***`,
+  );
+  for (const rules of [["auth_headers"], ["auth_headers_extended"], ["auth_headers_strict"], "all"]) {
+    const literal = "Authorization: Bearer super_secret_token_987654321 :: 401";
+    assert.equal(scrubLogText(literal, rules), "Authorization: Bearer *** :: 401", JSON.stringify(rules));
+    assert.equal(
+      scrubLogText("Authorization: Bearer *** :: 401", rules),
+      "Authorization: Bearer *** :: 401",
+      JSON.stringify(rules),
+    );
+  }
+  for (const text of [
+    "Authorization: Bearer tok : SECRETMARK42",
+    "Authorization: Bearer tok :: SECRETMARK42",
+  ]) {
+    for (const rules of [["auth_headers"], "all"]) {
+      assert.equal(scrubLogText(text, rules), "Authorization: Bearer ***", `${text} in ${JSON.stringify(rules)}`);
+    }
+  }
+  assert.equal(
+    scrubLogText("Authorization: Bearer access_token : secret123", ["auth_headers"]),
+    "Authorization: Bearer ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer access_token : secret123", "all"),
+    "Authorization: Bearer access_token : ***",
+  );
+  for (const [text, expected] of [
+    [`{"Authorization": "${token} :: 401"}`, '{"Authorization": "***"}'],
+    [`curl -H 'Authorization: ${token} :: 401' https://x`, "curl -H 'Authorization: ***' https://x"],
+  ]) {
+    const out = scrubLogText(text, "all");
+    assert.equal(out, expected, text);
+    if (text.startsWith("{")) {
+      assert.deepEqual(JSON.parse(out), JSON.parse(expected), text);
+    }
+  }
+  for (const [text, rules, expected] of [
+    [`bearer~2cfeea2142b1 :: 401`, ["auth_headers_strict"], `bearer~2cfeea2142b1 :: 401`],
+    [`BEARER~2cfeea2142b1 :: 401`, "all", `BEARER~2cfeea2142b1 :: 401`],
+    [`Proxy-Authorization: ${token} :: 401`, "all", `Proxy-Authorization: ${token} :: 401`],
+    [`proxy_authorization=${token} :: 401`, "all", `proxy_authorization=${token} :: 401`],
+    ["Authorization: Bearer : ) )SECRETMARK42", "all", "Authorization: Bearer ***"],
+    ["Authorization: Bearer :&&SECRETMARK42", "all", "Authorization: Bearer ***"],
+    ["Authorization: Bearer : ]SECRETMARK42", "all", "Authorization: Bearer ***"],
+    ["x-api-key: : ) )SECRETMARK42", ["api_key_headers"], "x-api-key: ***"],
+  ]) {
+    assert.equal(scrubLogText(text, rules), expected, text);
+    assert.equal(scrubLogText(expected, rules), expected, `${text} is a fixed point`);
+  }
+});
+
+test("scrubLogText masks escaped-whitespace queries, nested status tails, and spaced conninfo siblings", () => {
+  const rows = [
+    ["GET https://x/v1?api_key=\\tSECRETMARK42 rejected", ["api_key_headers"], "GET https://x/v1?api_key=\\t*** rejected"],
+    ["GET https://x/v1?api_key=\\tSECRETMARK42 rejected", "all", "GET https://x/v1?api_key=\\t*** rejected"],
+    ["GET https://x/v1?api_key=\\tSECRETMARK42 rejected", "default", "GET https://x/v1?api_key=*** rejected"],
+    ["GET https://x/v1?api_key=\\t,", ["api_key_headers", "uri_query_creds_extended"], "GET https://x/v1?api_key=***"],
+    ["?api_key=,", ["api_key_headers", "uri_query_creds_extended"], "?api_key=,"],
+    ["GET https://x/v1?authorization=\\tBearer SECRETMARK42 rejected", ["auth_headers_strict"], "GET https://x/v1?authorization=\\tBearer *** rejected"],
+    ["GET https://x/v1?authorization=\\tBearer SECRETMARK42 rejected", ["auth_headers"], "GET https://x/v1?authorization=\\tBearer *** rejected"],
+    ["Authorization: Bearer abcdef123456 ApiKey SECRETMARK42", "all", "Authorization: Bearer ***"],
+    ["Authorization: Bearer abcdef123456 :: 401 ApiKey SECRETMARK42", ["auth_headers_strict"], "Authorization: Bearer ***"],
+    ["Authorization: Bearer~2cfeea2142b1 prose Token SECRETMARK42", ["auth_headers_strict"], "Authorization: Bearer~2cfeea2142b1 ***"],
+    ["GET https://x?authorization=Bearer abcdef123456 prose Bearer SECRETMARK42", ["auth_headers_strict"], "GET https://x?authorization=Bearer ***"],
+    ['Authorization: Bearer abcdef123456 :: 401 "ApiKey SECRETMARK42"', ["auth_headers_strict"], "Authorization: Bearer ***"],
+    ['Authorization: Bearer~2cfeea2142b1 :: 401, "ApiKey SECRETMARK42"', ["auth_headers_strict"], "Authorization: Bearer~2cfeea2142b1 ***"],
+    ['Authorization: Bearer abcdef123456 :: 401 "Bearer ***"', ["auth_headers_strict"], 'Authorization: Bearer *** :: 401 "Bearer ***"'],
+    ['{"url": "https://x?password=secret", "token": "SECRETMARK42"}', "all", '{"url": "https://x?password=***"}'],
+    ['{"url":"https://x?password=secret" , "token":"SECRETMARK42"}', "all", '{"url":"https://x?password=***"}'],
+    ['{"url":"https://x?password=secret", "next":"SECRETMARK42', "all", '{"url":"https://x?password=***'],
+    ['{"request":{"url":"https://x?password=secret","method":"POST"},"status":200}', "all", '{"request":{"url":"https://x?password=***","method":"POST"},"status":200}'],
+    ['{"request":{"url":"https://x?password=secret","method":""},"status":200}', "all", '{"request":{"url":"https://x?password=***","method":""},"status":200}'],
+    ['{"url": "https://x?password=secret", "next":"safe"}', "all", '{"url": "https://x?password=***", "next":"safe"}'],
+    ["Authorization: opaque_tok :: 401", ["auth_headers"], "Authorization: opaque_tok :: 401"],
+    ["Authorization: opaque_tok_with_digit_123456 :: 401", ["auth_headers_extended"], "Authorization: *** :: 401"],
+    ["Authorization: opaque_tok :: 401", ["auth_headers_strict"], "Authorization: ***"],
+  ];
+  for (const [text, rules, expected] of rows) {
+    const out = scrubLogText(text, rules);
+    assert.equal(out, expected, `${text} under ${JSON.stringify(rules)}`);
+    assert.doesNotMatch(out, /SECRETMARK42/, text);
+    assert.equal(scrubLogText(out, rules), out, `${text} is a fixed point`);
+    if (expected.endsWith("}")) {
+      assert.deepEqual(JSON.parse(out), JSON.parse(expected), text);
+    }
+  }
+
+  const supportedBs = "\\".repeat(7);
+  const supported = `{"outer":"{${supportedBs}"u${supportedBs}":${supportedBs}"?password=secret${supportedBs}"}"}`;
+  const supportedExpected = supported.replace("password=secret", "password=***");
+  const rules = ["uri_query_creds_extended"];
+  assert.equal(scrubLogText(supported, rules), supportedExpected);
+
+  const overCapBs = "\\".repeat(9);
+  const overCap = `{"outer":"{${overCapBs}"u${overCapBs}":${overCapBs}"?password=secret${overCapBs}"}"}`;
+  const overCapExpected = `{"outer":"{${overCapBs}"u${overCapBs}":${overCapBs}"?password=***"}`;
+  const out = scrubLogText(overCap, rules);
+  assert.equal(out, overCapExpected);
+  assert.deepEqual(JSON.parse(out), JSON.parse(overCapExpected));
+  assert.equal(scrubLogText(out, rules), out);
+});
+
 // --- lone surrogates ------------------------------------------------------
 
 // A JavaScript string is a sequence of UTF-16 code units and may hold an unpaired

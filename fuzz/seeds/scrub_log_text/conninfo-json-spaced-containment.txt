@@ -1,0 +1,8 @@
+{"url": "https://x?password=secret", "token": "SECRETMARK42"}
+{"url":"https://x?password=secret" , "token":"SECRETMARK42"}
+{"url":"https://x?password=secret", "next":"SECRETMARK42
+{"request":{"url":"https://x?password=secret","method":"POST"},"status":200}
+{"request":{"url":"https://x?password=secret","method":""},"status":200}
+{"url": "https://x?password=secret", "next":"safe"}
+{"outer":{"url":"https://x?password=secret"},"token":"v"}
+{"a":"?password=secret", ("https://x?password=secret2")

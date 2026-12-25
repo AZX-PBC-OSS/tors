@@ -35,32 +35,25 @@ materialize the same number of Python spans, and the ratio isolates the
 overlap path's own per-window add-on (the snap arithmetic plus the O(1)
 trim). The same-size partition at ``max_chars = n // 2`` it used to divide
 by emits TWO spans against the ladder's 100,001 at the pinned size: its
-wall is the ~3 ms segmentation floor, a sub-scheduler-slice measurement,
-while the ladder's ~24 ms spans ~8 slices, so that ratio compared Python
-span materialization against segmentation. Measured 7.25-7.91x across
-repeated runs on a 16-core aarch64 macOS box (CPython 3.14), where the
-earlier measurement's two-span base timed 4.6-7.4 ms against the same
-~24 ms ladder and so read the lower 4.45-5.02x band: the gate had 1-10%
-headroom here, and the ladder side inflating alone (36 ms against a clean
-3 ms base) broke it. On the same-window base both sides are multi-slice
-floors that inflate together: the same box measured 2.05-2.22 across
-repeated runs, 2.13-2.19 under 20 saturating spinner processes.
+cost is the ~3 ms segmentation floor, so that ratio compared Python span
+materialization against segmentation. On the same-window base both sides
+are the same work class: measured ~2.1-2.6x across hosts.
 
 The scaling cell counts WINDOWS, not pairs: it runs the small size's
-ladder four times per sample, so both sides process ~400,000 windows and
-span the same wall (measured ~96 ms against ~112 ms), and the compared
-per-window costs inflate together. A ratio between a 24 ms pair and a
-112 ms pair is duration-asymmetric instead: under the same 24-spinner
-saturation that comparison read 4.4-8.8x growth in all three samples
-while the 200k factor itself held 2.0-2.1x, growth that is not there.
+ladder four times per sample, so both sides process ~400,000 windows, a
+comparable work volume. A ratio between a 24 ms pair and a 112 ms pair is
+duration-asymmetric on a wall clock instead: under 24-spinner saturation
+that comparison read 4.4-8.8x growth in all three samples while the 200k
+factor itself held 2.0-2.1x, growth that is not there.
 
-Both cells are ratio-shaped on purpose (never absolute times): each
-side is divided by a same-process measurement of the same work class, so
-a shared-runner slowdown inflates both together (the load-fair pattern
-test_performance.py's chunking cells and test_grounded_performance.py's
-linear-shape cells use). Both pass on their first clean window over up to
-3 measurements (``loop_harness.first_clean_ratio``), so one scheduler hit
-retries while a real cost regression dirties every window.
+Both cells are ratio-shaped on purpose: each side is divided by a
+same-process measurement of the same work class. The calls are
+single-threaded native CPU work, so both cells measure the calling
+thread's CPU time (``loop_harness.min_thread_cpu_ms``): co-tenant
+descheduling is excluded from both sides and the ratio. Both pass on
+their first clean window over up to 3 measurements
+(``loop_harness.first_clean_ratio``), so one scheduler hit retries while
+a real cost regression dirties every window.
 """
 
 from __future__ import annotations
@@ -68,23 +61,21 @@ from __future__ import annotations
 import pytest
 
 import tors
-from loop_harness import first_clean_ratio, min_wall_ms
+from loop_harness import first_clean_ratio, min_thread_cpu_ms
 
 _PINNED_SIZE = 200_000
 _SCALED_SIZE = 800_000
 # One scaled-size ladder per this many small ones, so both sides process
-# ~400,000 windows and span the same wall, hence the same exposure to
-# co-tenant preemption (header). Derived, not restated: the sizes alone
-# decide it.
+# ~400,000 windows, a comparable work volume per sample (header). Derived,
+# not restated: the sizes alone decide it.
 _SMALL_REPEATS = _SCALED_SIZE // _PINNED_SIZE
 
 # The zero-overlap base's budget: one chunk per two codepoints, so a run of
 # n codepoints yields n // 2 chunks -- the ladder's own window count.
 _SAME_WINDOW_MAX_CHARS = 2
 
-# The bounded-work gate at the pinned size: ~1.8x above the ~2.1x measured
-# band, so a per-window add-on that doubles fails while scheduler
-# granularity on either side does not.
+# The bounded-work gate at the pinned size: ~1.5x above the ~2.1-2.6x
+# measured band, so a per-window add-on that doubles fails.
 _BOUNDED_FACTOR = 4.0
 
 # The per-window growth gate as the text quadruples: a flat per-window cost
@@ -110,21 +101,21 @@ def _same_window_base(n: int) -> list[tuple[int, int]]:
     return tors.chunk_text(text, _SAME_WINDOW_MAX_CHARS)
 
 
-def _overlap_walls_ms(n: int) -> list[float]:
-    """Both sides' walls at ``n`` -- the overlap ladder and the same-window
-    zero-overlap base -- min-of-5 after warmup in this process (the suite's
-    load-fair primitive, ``loop_harness.min_wall_ms``)."""
+def _overlap_cpu_ms(n: int) -> list[float]:
+    """Both sides' thread CPU at ``n`` -- the overlap ladder and the
+    same-window zero-overlap base -- min-of-5 after warmup in this process
+    (``loop_harness.min_thread_cpu_ms``)."""
     text, m = _shape(n)
-    overlap_ms = min_wall_ms(lambda: tors.chunk_text(text, m, overlap=m - 1), samples=5)
-    base_ms = min_wall_ms(lambda: tors.chunk_text(text, _SAME_WINDOW_MAX_CHARS), samples=5)
+    overlap_ms = min_thread_cpu_ms(lambda: tors.chunk_text(text, m, overlap=m - 1), samples=5)
+    base_ms = min_thread_cpu_ms(lambda: tors.chunk_text(text, _SAME_WINDOW_MAX_CHARS), samples=5)
     return [overlap_ms, base_ms]
 
 
 def _per_window_us(n: int, repeats: int) -> float:
-    """The ladder's wall per window at size ``n``, in microseconds, with
-    the call repeated ``repeats`` times per sample (min-of-5 after one
-    warmup, the suite's load-fair primitive). The window count the divisor
-    uses is the ladder's own ``n - n // 2 + 1`` (the contract
+    """The ladder's thread CPU per window at size ``n``, in microseconds,
+    with the call repeated ``repeats`` times per sample (min-of-5 after one
+    warmup, ``loop_harness.min_thread_cpu_ms``). The window count the
+    divisor uses is the ladder's own ``n - n // 2 + 1`` (the contract
     ``_assert_overlap_contract`` pins at every size)."""
     text, m = _shape(n)
 
@@ -132,8 +123,8 @@ def _per_window_us(n: int, repeats: int) -> float:
         for _ in range(repeats):
             tors.chunk_text(text, m, overlap=m - 1)
 
-    wall_ms = min_wall_ms(run, samples=5)
-    return wall_ms * 1e3 / (repeats * (n - m + 1))
+    cpu_ms = min_thread_cpu_ms(run, samples=5)
+    return cpu_ms * 1e3 / (repeats * (n - m + 1))
 
 
 def _assert_overlap_contract(chunks: list[tuple[int, int]], n: int) -> None:
@@ -167,53 +158,51 @@ def _assert_same_window_pair(n: int) -> None:
 @pytest.mark.timing
 def test_high_overlap_stays_within_a_linear_factor_of_no_overlap() -> None:
     """The bounded-work cell: at a fixed size, the overlap-heavy call's
-    wall must stay within a small factor of the same-window zero-overlap
-    partition measured in the same process. Both sides pay the same
-    segmentation walk and materialize the same number of spans; the
+    thread CPU must stay within a small factor of the same-window
+    zero-overlap partition measured in the same process. Both sides pay the
+    same segmentation walk and materialize the same number of spans; the
     overlap path's own add-on is the per-window snap arithmetic, O(1) per
-    window post-fix, so the factor sits ~2.1 (measured 2.05-2.22 across
-    repeated runs, 2.13-2.19 under saturation; header). The pre-fix trim
+    window post-fix, so the factor sits ~2.1-2.6 (header). The pre-fix trim
     walk made the overlap side quadratic (measured 528-594x in all three
     samples against an output-identical walk-back build of this API,
     red-proofed): a superlinear add-on blows through the 4.0x gate, and a
     per-window constant that merely doubles trips it too.
-    Load robustness (tests/loop_harness.py): both sides are multi-slice
-    floors that inflate together, and the cell passes on the first clean
-    window over up to 3 (first_clean_ratio, samples=3), so one scheduler hit
-    neither sets a side's minimum nor fails the cell."""
+    Load robustness (tests/loop_harness.py): thread CPU excludes
+    descheduling, and the cell still passes on the first clean window over
+    up to 3 (first_clean_ratio, samples=3)."""
     _assert_same_window_pair(_PINNED_SIZE)
 
-    def check(walls: list[float]) -> None:
-        factor = walls[0] / walls[1]
+    def check(cpus: list[float]) -> None:
+        factor = cpus[0] / cpus[1]
         assert factor < _BOUNDED_FACTOR, (
-            f"overlap wall {factor:.1f}x the same-window zero-overlap base "
-            f"(flat post-fix band ~2.1x, gate {_BOUNDED_FACTOR:.1f}x): the "
+            f"overlap CPU {factor:.1f}x the same-window zero-overlap base "
+            f"(flat post-fix band ~2.1-2.6x, gate {_BOUNDED_FACTOR:.1f}x): the "
             "overlap path grew a per-window cost that scales with the text"
         )
 
     first_clean_ratio(
-        lambda: _overlap_walls_ms(_PINNED_SIZE),
+        lambda: _overlap_cpu_ms(_PINNED_SIZE),
         check,
         samples=3,
         label="the overlap bounded-work ratio",
+        unit="ms CPU",
     )
 
 
 @pytest.mark.timing
 def test_high_overlap_whitespace_run_stays_linear_across_sizes() -> None:
-    """The scaling curve, load-fair: the ladder's cost PER WINDOW must stay
-    flat as the text quadruples, with the small size's ladder run four
-    times so both sides process ~400,000 windows and span the same wall
-    (header). Post-fix the per-window cost grows ~1.15x from 200k to 800k
-    (the ladder's total wall grows ~4.6x for 4x the windows, its span
-    materialization constant), gate 2.0x. The pre-fix trim walk grew the
-    per-window cost with the text: a walk-back build of this API read
-    62us -> 263us in a single draw of these same quantities (4.25x, far
-    outside the gate), and the former build's overlap-to-partition ratio
-    grew 212x -> 843x over 50k -> 200k, so any per-window cost that scales
-    with the text behind the window trips this. Load robustness
-    (tests/loop_harness.py): equal-span sides plus first_clean_ratio over up to
-    3 samples."""
+    """The scaling curve, load-fair: the ladder's thread CPU PER WINDOW
+    must stay flat as the text quadruples, with the small size's ladder run
+    four times so both sides process ~400,000 windows (header). Post-fix
+    the per-window cost grows ~1.15x from 200k to 800k (the ladder's total
+    cost grows ~4.6x for 4x the windows, its span materialization
+    constant), gate 2.0x. The pre-fix trim walk grew the per-window cost
+    with the text: a walk-back build of this API read 62us -> 263us in a
+    single draw of these same quantities (4.25x, far outside the gate), and
+    the former build's overlap-to-partition ratio grew 212x -> 843x over
+    50k -> 200k, so any per-window cost that scales with the text behind
+    the window trips this. Load robustness (tests/loop_harness.py): thread
+    CPU measurement plus first_clean_ratio over up to 3 samples."""
     _assert_overlap_contract(_run(_PINNED_SIZE), _PINNED_SIZE)
     _assert_overlap_contract(_run(_SCALED_SIZE), _SCALED_SIZE)
 
@@ -231,7 +220,9 @@ def test_high_overlap_whitespace_run_stays_linear_across_sizes() -> None:
             "the overlap path's per-window cost scales with the text"
         )
 
-    first_clean_ratio(measure, check, samples=3, label="the overlap scaling curve", unit="us")
+    first_clean_ratio(
+        measure, check, samples=3, label="the overlap scaling curve", unit="us CPU"
+    )
 
 
 def test_whitespace_run_overlap_windows_are_exact_at_pin_size() -> None:

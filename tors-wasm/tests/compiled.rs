@@ -5,6 +5,7 @@ mod common;
 
 use serde_json::{Value, json};
 use tors_wasm::compiled::{KeyMatcher, Redactor};
+use tors_wasm::core;
 use tors_wasm::error::ErrorCode;
 
 use common::{assert_err, js_slice, json as parse_json};
@@ -35,6 +36,21 @@ fn parity_rules(name: &str) -> Value {
 
 fn compiled(spec: Value) -> Redactor {
     Redactor::from_json(&spec.to_string()).expect("a valid spec")
+}
+
+/// The direct `scrub_log_text` rule selection matching one compiled `log:*`
+/// builtin, so a compiled lane and the direct call can be compared at parity.
+fn direct_log_rules(spec: &str) -> Option<&'static str> {
+    match spec {
+        "log:all" => Some("all"),
+        "log:default" => Some("default"),
+        "log:api_key_headers" => Some(r#"["api_key_headers"]"#),
+        "log:auth_headers" => Some(r#"["auth_headers"]"#),
+        "log:auth_headers_extended" => Some(r#"["auth_headers_extended"]"#),
+        "log:auth_headers_strict" => Some(r#"["auth_headers_strict"]"#),
+        "log:uri_query_creds_extended" => Some(r#"["uri_query_creds_extended"]"#),
+        other => panic!("no direct log rule mapping for {other}"),
+    }
 }
 
 /// A compiled key matcher asked its queries the way every case outside the
@@ -501,6 +517,394 @@ fn a_compiled_log_api_key_lane_masks_a_comma_ows_list() {
         ))
         .is_empty()
     );
+}
+
+#[test]
+fn compiled_log_query_fixed_points_emit_zero_spans_while_conninfo_alone_owns_them() {
+    for spec in ["log:api_key_headers", "log:all"] {
+        let redactor = compiled(json!({"rules": [{
+            "kind": "builtin", "name": "cred", "builtin": spec
+        }]}));
+        for text in [
+            "?api_key=***",
+            "?api_key=*** rejected",
+            "?api_key=\u{00a0}*** trailing",
+        ] {
+            assert_eq!(
+                redactor.scrub(text).expect("a scan"),
+                text,
+                "{spec} {text:?}"
+            );
+            let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+            assert_eq!(report["text"], text, "{spec} {text:?}");
+            assert_eq!(report["counts"], json!({}), "{spec} {text:?}");
+            assert!(spans(&report).is_empty(), "{spec} {text:?}");
+            assert!(
+                spans(&parse_json(
+                    &redactor.find_spans_json(text, true).expect("a scan")
+                ))
+                .is_empty(),
+                "{spec} {text:?}"
+            );
+            assert!(!redactor.contains(text).expect("a scan"), "{spec} {text:?}");
+            assert_eq!(
+                parse_json(&redactor.matched_labels_json(text).expect("a scan")),
+                json!([]),
+                "{spec} {text:?}"
+            );
+        }
+        let text = "GET https://x/v1?api_key=tok_secret rejected";
+        let expected = "GET https://x/v1?api_key=*** rejected";
+        assert_eq!(redactor.scrub(text).expect("a scan"), expected, "{spec}");
+        assert_eq!(
+            core::scrub_log_text(text, direct_log_rules(spec)).expect("the direct scrub runs"),
+            expected,
+            "{spec}"
+        );
+        let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+        assert_eq!(report["counts"], json!({"cred": 1}), "{spec}");
+        let reported = spans(&report);
+        assert_eq!(reported.len(), 1, "{spec}");
+        let (start, end, rule) = &reported[0];
+        assert_eq!(rule, "cred", "{spec}");
+        assert_eq!(js_slice(text, *start, *end), "tok_secret", "{spec}");
+        assert_eq!(
+            spans(&parse_json(
+                &redactor.find_spans_json(text, true).expect("a scan")
+            )),
+            reported,
+            "{spec}"
+        );
+    }
+
+    for spec in [
+        "log:default",
+        "log:uri_query_creds_extended",
+        "log:uri_query_creds_bare",
+    ] {
+        let redactor = compiled(json!({"rules": [{
+            "kind": "builtin", "name": "cred", "builtin": spec
+        }]}));
+        for text in ["?api_key=***", "?api_key=*** rejected"] {
+            assert_eq!(
+                redactor.scrub(text).expect("a scan"),
+                text,
+                "{spec} {text:?}"
+            );
+            let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+            assert_eq!(report["counts"], json!({"cred": 1}), "{spec} {text:?}");
+            let reported = spans(&report);
+            assert_eq!(reported.len(), 1, "{spec} {text:?}");
+            let (start, end, rule) = &reported[0];
+            assert_eq!(rule, "cred", "{spec} {text:?}");
+            assert_eq!(js_slice(text, *start, *end), "***", "{spec} {text:?}");
+            assert!(redactor.contains(text).expect("a scan"), "{spec} {text:?}");
+        }
+    }
+
+    let all =
+        compiled(json!({"rules": [{"kind": "builtin", "name": "all", "builtin": "log:all"}]}));
+    for (text, expected, slices) in [
+        (
+            "{\"url\": \"https://x?api_key=tok\", \"status\": 401}",
+            "{\"url\": \"https://x?api_key=***\", \"status\": 401}",
+            vec!["tok"],
+        ),
+        (
+            "{\"url\":\"https://x?api_key=tok\",\"next\":\"https://y?token=secret&ok=1\"}",
+            "{\"url\":\"https://x?api_key=***\",\"next\":\"https://y?token=***&ok=1\"}",
+            vec!["tok", "secret"],
+        ),
+        (
+            "{\"url\":\"https://x?api_key=abc;password=secret\", \"status\": 401}",
+            "{\"url\":\"https://x?api_key=***\", \"status\": 401}",
+            vec!["abc;password=secret"],
+        ),
+        (
+            "curl -H 'GET https://x/v1?api_key=tok_secret' https://y",
+            "curl -H 'GET https://x/v1?api_key=***' https://y",
+            vec!["tok_secret"],
+        ),
+        (
+            "?api_key=\u{00a0}\u{1f510}secret trailing",
+            "?api_key=\u{00a0}*** trailing",
+            vec!["\u{1f510}secret"],
+        ),
+        (
+            "GET https://x?api_key=\"a&token=secret\" rejected",
+            "GET https://x?api_key=\"***\" rejected",
+            vec!["a&token=secret"],
+        ),
+    ] {
+        let out = all.scrub(text).expect("a scan");
+        assert_eq!(out, expected, "{text:?}");
+        assert_eq!(
+            out,
+            core::scrub_log_text(text, direct_log_rules("log:all")).expect("the direct scrub runs")
+        );
+        if text.starts_with('{') {
+            assert_eq!(
+                parse_json(&out),
+                parse_json(expected),
+                "{text:?} is valid JSON"
+            );
+        }
+        let report = parse_json(&all.scrub_report_json(text).expect("a report"));
+        let reported = spans(&report);
+        let sliced: Vec<String> = reported
+            .iter()
+            .map(|(start, end, _)| js_slice(text, *start, *end))
+            .collect();
+        assert_eq!(sliced, slices, "{text:?}");
+        assert_eq!(
+            spans(&parse_json(
+                &all.find_spans_json(text, true).expect("a scan")
+            )),
+            reported,
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn compiled_log_query_and_correlation_tails_slice_utf16_spans() {
+    let all =
+        compiled(json!({"rules": [{"kind": "builtin", "name": "cred", "builtin": "log:all"}]}));
+    let strict = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "cred", "builtin": "log:auth_headers_strict"
+    }]}));
+    for (text, expected, slices) in [
+        (
+            "\u{1f510} GET https://x/v1?api_key=tok_secret rejected",
+            "\u{1f510} GET https://x/v1?api_key=*** rejected",
+            vec!["tok_secret"],
+        ),
+        (
+            "\u{1f510} Authorization: Bearer~2cfeea2142b1&hunter2secret",
+            "\u{1f510} Authorization: Bearer~2cfeea2142b1&***",
+            vec!["hunter2secret"],
+        ),
+        (
+            "\u{1f510} Authorization: Bearer super_secret_token_987654321 :: 401",
+            "\u{1f510} Authorization: Bearer *** :: 401",
+            vec!["super_secret_token_987654321"],
+        ),
+        (
+            "\u{1f510} ?authorization=Bearer~2cfeea2142b1 :: 401SECRET",
+            "\u{1f510} ?authorization=Bearer~2cfeea2142b1 ***",
+            vec![":: 401SECRET"],
+        ),
+    ] {
+        assert_eq!(all.scrub(text).expect("a scan"), expected, "{text:?}");
+        assert_eq!(
+            all.scrub(text).expect("a scan"),
+            core::scrub_log_text(text, direct_log_rules("log:all")).expect("the direct scrub runs")
+        );
+        let report = parse_json(&all.scrub_report_json(text).expect("a report"));
+        let reported = spans(&report);
+        let sliced: Vec<String> = reported
+            .iter()
+            .map(|(start, end, _)| js_slice(text, *start, *end))
+            .collect();
+        assert_eq!(sliced, slices, "{text:?}");
+        assert_eq!(
+            spans(&parse_json(
+                &all.find_spans_json(text, true).expect("a scan")
+            )),
+            reported,
+            "{text:?}"
+        );
+    }
+    for text in [
+        "\u{1f510} ?api_key=*** rejected",
+        "\u{1f510} Authorization: Bearer~2cfeea2142b1 :: 401",
+        "\u{1f510} ?authorization=Bearer~2cfeea2142b1 rejected",
+    ] {
+        assert_eq!(all.scrub(text).expect("a scan"), text, "{text:?}");
+        let report = parse_json(&all.scrub_report_json(text).expect("a report"));
+        assert!(spans(&report).is_empty(), "{text:?}");
+        assert!(!all.contains(text).expect("a scan"), "{text:?}");
+    }
+    let correlation = "Authorization: Bearer~2cfeea2142b1 :: 401";
+    assert_eq!(strict.scrub(correlation).expect("a scan"), correlation);
+    assert_eq!(
+        strict
+            .scrub("\u{1f510} Authorization: Bearer~2cfeea2142b1 :: 401")
+            .expect("a scan"),
+        "\u{1f510} Authorization: Bearer~2cfeea2142b1 :: 401"
+    );
+    assert_eq!(
+        strict
+            .scrub("\u{1f510} Authorization: Bearer~2cfeea2142b1 :: 401 : ) )SECRETMARK42")
+            .expect("a scan"),
+        "\u{1f510} Authorization: Bearer~2cfeea2142b1 ***"
+    );
+    for spec in [
+        "log:auth_headers",
+        "log:auth_headers_extended",
+        "log:auth_headers_strict",
+        "log:all",
+    ] {
+        let redactor = compiled(json!({"rules": [{
+            "kind": "builtin", "name": "cred", "builtin": spec
+        }]}));
+        let literal = "Authorization: Bearer super_secret_token_987654321 :: 401";
+        assert_eq!(
+            redactor.scrub(literal).expect("a scan"),
+            "Authorization: Bearer *** :: 401",
+            "{spec}"
+        );
+        let report = parse_json(&redactor.scrub_report_json(literal).expect("a report"));
+        let reported = spans(&report);
+        assert_eq!(reported.len(), 1, "{spec}");
+        let (start, end, _) = &reported[0];
+        assert_eq!(
+            js_slice(literal, *start, *end),
+            "super_secret_token_987654321",
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn compiled_log_boundaries_keep_utf16_spans_and_valid_json() {
+    let all =
+        compiled(json!({"rules": [{"kind": "builtin", "name": "all", "builtin": "log:all"}]}));
+    let strict = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict"
+    }]}));
+
+    for (redactor, text, expected, slice) in [
+        (
+            &all,
+            "\u{1f510} GET https://x?api_key=\\tSECRETMARK42 rejected",
+            "\u{1f510} GET https://x?api_key=\\t*** rejected",
+            "SECRETMARK42",
+        ),
+        (
+            &strict,
+            "\u{1f510} Authorization: Bearer abcdef123456 :: 401 \"ApiKey SECRETMARK42\"",
+            "\u{1f510} Authorization: Bearer ***",
+            "abcdef123456 :: 401 \"ApiKey SECRETMARK42\"",
+        ),
+        (
+            &strict,
+            "\u{1f510} Authorization: Bearer abcdef123456 :: 401 \"Bearer ***\"",
+            "\u{1f510} Authorization: Bearer *** :: 401 \"Bearer ***\"",
+            "abcdef123456",
+        ),
+    ] {
+        let out = redactor.scrub(text).expect("a scan");
+        assert_eq!(out, expected, "{text:?}");
+        assert!(!out.contains("SECRETMARK42"), "{text:?}");
+        assert_eq!(redactor.scrub(&out).expect("a scan"), out, "{text:?}");
+        let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+        let reported = spans(&report);
+        assert_eq!(reported.len(), 1, "{text:?}: {reported:?}");
+        assert_eq!(js_slice(text, reported[0].0, reported[0].1), slice);
+    }
+
+    let json_text = "{\"note\":\"\u{1f510}\",\"url\": \"https://x?password=secret\", \"token\": \"SECRETMARK42\"}";
+    let json_expected = "{\"note\":\"\u{1f510}\",\"url\": \"https://x?password=***\"}";
+    let out = all.scrub(json_text).expect("a scan");
+    assert_eq!(out, json_expected);
+    assert_eq!(parse_json(&out), parse_json(json_expected));
+    assert_eq!(all.scrub(&out).expect("a scan"), out);
+    let report = parse_json(&all.scrub_report_json(json_text).expect("a report"));
+    let reported = spans(&report);
+    assert_eq!(reported.len(), 1);
+    assert_eq!(
+        js_slice(json_text, reported[0].0, reported[0].1),
+        "secret\", \"token\": \"SECRETMARK42"
+    );
+
+    let nested_text = "{\"note\":\"\u{1f510}\",\"request\":{\"url\":\"https://x?password=secret\",\"method\":\"POST\"},\"status\":200}";
+    let nested_expected = "{\"note\":\"\u{1f510}\",\"request\":{\"url\":\"https://x?password=***\",\"method\":\"POST\"},\"status\":200}";
+    let out = all.scrub(nested_text).expect("a scan");
+    assert_eq!(out, nested_expected);
+    assert_eq!(parse_json(&out), parse_json(nested_expected));
+    assert_eq!(all.scrub(&out).expect("a scan"), out);
+    let report = parse_json(&all.scrub_report_json(nested_text).expect("a report"));
+    let reported = spans(&report);
+    assert_eq!(reported.len(), 1);
+    assert_eq!(
+        js_slice(nested_text, reported[0].0, reported[0].1),
+        "secret"
+    );
+
+    let owner = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"}
+    ]}));
+    let owner_text = "\u{1f510} ?api_key=abc&Authorization: Bearer;password=secret";
+    assert_eq!(
+        owner.scrub(owner_text).expect("a scan"),
+        "\u{1f510} ?api_key=***"
+    );
+    let reported = spans(&parse_json(
+        &owner.find_spans_json(owner_text, true).expect("a scan"),
+    ));
+    assert_eq!(reported.len(), 1);
+    assert_eq!(
+        js_slice(owner_text, reported[0].0, reported[0].1),
+        "abc&Authorization: Bearer;password=secret"
+    );
+    let composed = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"},
+        {
+            "kind": "builtin", "name": "lp", "builtin": "log:libpq_conninfo_creds",
+            "priority": 10, "replace": "[LIB]"
+        }
+    ]}));
+    assert_eq!(
+        composed.scrub(owner_text).expect("a scan"),
+        "\u{1f510} ?api_key=***"
+    );
+    let reported = spans(&parse_json(
+        &composed.find_spans_json(owner_text, true).expect("a scan"),
+    ));
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].2, "keys");
+    assert_eq!(
+        parse_json(&composed.matched_labels_json(owner_text).expect("labels")),
+        json!(["keys"])
+    );
+
+    for replacement in ["REDACTED", "[REDACTED]"] {
+        let staged = compiled(json!({
+            "rules": [
+                {
+                    "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers",
+                    "allow_prefixes": ["sk-"], "replace": replacement, "stage": 0
+                },
+                {
+                    "kind": "builtin", "name": "query",
+                    "builtin": "log:uri_query_creds_extended", "stage": 1
+                }
+            ],
+            "max_rounds": 2
+        }));
+        let text = "\u{1f510} GET https://x?api_key=other";
+        let expected = format!("\u{1f510} GET https://x?api_key={replacement}");
+        assert_eq!(staged.scrub(text).expect("a scan"), expected);
+        assert_eq!(
+            staged
+                .scrub_folded(text, Some("ascii_printable"), None, None, &[])
+                .expect("a folded scan"),
+            expected
+        );
+        assert_eq!(staged.scrub(&expected).expect("a scan"), expected);
+        let report = parse_json(&staged.scrub_report_json(text).expect("a report"));
+        assert_eq!(report["text"], expected);
+        assert_eq!(report["counts"], json!({"keys": 1}));
+        let reported = spans(&report);
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].2, "keys");
+        assert_eq!(js_slice(text, reported[0].0, reported[0].1), "other");
+        assert_eq!(
+            parse_json(&staged.matched_labels_json(text).expect("labels")),
+            json!(["keys"])
+        );
+    }
 }
 
 #[test]

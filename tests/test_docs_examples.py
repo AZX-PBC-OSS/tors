@@ -436,6 +436,214 @@ class TestApiReferenceExamples:
         )
         assert tors.scrub_log_text("x-api-key: k1, k2") == "x-api-key: k1, k2"
 
+    def test_scrub_log_text_uri_query_headers_and_correlation_status_tails(
+        self,
+    ) -> None:
+        # docs/api.md URI-query header boundaries, active-owner api_key
+        # delegation, narrow HTTP status diagnostics, and correlation tails.
+        for name in (
+            "x-goog-api-key",
+            "x_goog_api_key",
+            "x-api-key",
+            "x_api_key",
+            "api-key",
+            "api_key",
+        ):
+            text = f"GET https://x/v1?{name}=tok_secret rejected"
+            expected = f"GET https://x/v1?{name}=*** rejected"
+            for rules in (["api_key_headers"], "all"):
+                assert tors.scrub_log_text(text, rules) == expected, (name, rules)
+                assert tors.scrub_log_text(expected, rules) == expected, (name, rules)
+        for name in ("proxy-authorization", "proxy_authorization", "authorization"):
+            text = f"GET https://x/v1?{name}=tok_secret rejected"
+            expected = f"GET https://x/v1?{name}=*** rejected"
+            for rules in (["auth_headers_strict"], "all"):
+                assert tors.scrub_log_text(text, rules) == expected, (name, rules)
+                assert tors.scrub_log_text(expected, rules) == expected, (name, rules)
+        for text, rules, expected in (
+            (
+                "GET https://x/v1?x-api-key=tok_secret (401 Unauthorized)",
+                "all",
+                "GET https://x/v1?x-api-key=*** (401 Unauthorized)",
+            ),
+            (
+                'GET https://x/v1?api_key=S "401 Unauthorized"',
+                ["api_key_headers"],
+                'GET https://x/v1?api_key=*** "401 Unauthorized"',
+            ),
+            (
+                "GET https://x/v1?authorization=Bearer%20tok_secret rejected",
+                ["auth_headers_strict"],
+                "GET https://x/v1?authorization=*** rejected",
+            ),
+            (
+                "GET https://x/v1?authorization=Bearer tok123\\trejected",
+                ["auth_headers_strict"],
+                "GET https://x/v1?authorization=Bearer ***\\trejected",
+            ),
+            (
+                "?authorization=tok, retrying",
+                ["auth_headers_strict"],
+                "?authorization=***, retrying",
+            ),
+            (
+                "?authorization=tok1,tok2 rejected",
+                ["auth_headers_strict"],
+                "?authorization=*** rejected",
+            ),
+            (
+                "GET https://x/v1?authorization=Bearer tok123\trejected",
+                ["auth_headers_strict"],
+                "GET https://x/v1?authorization=Bearer ***\trejected",
+            ),
+            (
+                "GET https://x/v1?api_key=tok, retrying",
+                ["api_key_headers"],
+                "GET https://x/v1?api_key=***, retrying",
+            ),
+            (
+                r"GET https://x?api_key=\tSECRETMARK42",
+                ["api_key_headers"],
+                r"GET https://x?api_key=\t***",
+            ),
+            (
+                r"GET https://x?api_key=\tSECRETMARK42",
+                None,
+                "GET https://x?api_key=***",
+            ),
+            (
+                r"GET https://x?authorization=\tBearer SECRETMARK42",
+                ["auth_headers_strict"],
+                r"GET https://x?authorization=\tBearer ***",
+            ),
+            (
+                "?api_key=*** rejected",
+                ["api_key_headers"],
+                "?api_key=*** rejected",
+            ),
+            (
+                "?api_key=*** rejected",
+                "all",
+                "?api_key=*** rejected",
+            ),
+            (
+                'GET https://x?api_key="a&token=secret" rejected',
+                "all",
+                'GET https://x?api_key="***" rejected',
+            ),
+            (
+                'GET https://x?api_key="tok_secret"SECRETMARK rejected',
+                "all",
+                "GET https://x?api_key=*** rejected",
+            ),
+            (
+                'GET https://x?api_key="a"SECRETMARK;password=secret", "status": 401',
+                "all",
+                'GET https://x?api_key=***", "status": 401',
+            ),
+        ):
+            assert tors.scrub_log_text(text, rules) == expected, text
+            assert tors.scrub_log_text(expected, rules) == expected, text
+        fixed = "?api_key=***"
+        for rules in (["api_key_headers"], "all"):
+            assert tors.scrub_log_text(fixed, rules) is fixed, rules
+        for rules in (None, ["uri_query_creds_extended"], ["uri_query_creds_bare"]):
+            assert tors.scrub_log_text(fixed, rules) is not fixed, rules
+        assert tors.scrub_log_text(fixed, ["uri_query_creds"]) is fixed
+        for text, expected in (
+            (
+                '{"url": "https://x?api_key=tok", "status": 401}',
+                '{"url": "https://x?api_key=***", "status": 401}',
+            ),
+            (
+                '{"url":"https://x?api_key=abc;password=secret", "status": 401}',
+                '{"url":"https://x?api_key=***", "status": 401}',
+            ),
+        ):
+            for rules in (["api_key_headers"], "all"):
+                out = tors.scrub_log_text(text, rules)
+                assert out == expected, text
+                assert json.loads(out) == json.loads(expected), text
+                assert "secret" not in out, text
+        compact = '{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}'
+        compact_expected = (
+            '{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}'
+        )
+        out = tors.scrub_log_text(compact, "all")
+        assert out == compact_expected, compact
+        assert json.loads(out) == json.loads(compact_expected), compact
+        assert "secret" not in out, compact
+        assert (
+            tors.scrub_log_text(
+                "curl -H 'GET https://x/v1?api_key=tok_secret' https://y", "all"
+            )
+            == "curl -H 'GET https://x/v1?api_key=***' https://y"
+        )
+        token = "Bearer~2cfeea2142b1"
+        correlation = f"Authorization: {token} :: 401"
+        for rules in (["auth_headers_strict"], "all"):
+            assert tors.scrub_log_text(correlation, rules) == correlation, rules
+        for suffix in (
+            " :: 401 Unauthorized",
+            " :: 401, retrying",
+            " :: 401; retrying",
+            " :: 401 :: 502",
+            " rejected",
+            " :: status=401",
+        ):
+            text = f"Authorization: {token}{suffix}"
+            assert tors.scrub_log_text(text, "all") == text, suffix
+        assert (
+            tors.scrub_log_text(f"Authorization: {token}&hunter2secret", "all")
+            == f"Authorization: {token}&***"
+        )
+        for text, expected in (
+            (f"Authorization: {token} Bearer secret_token_123456", f"Authorization: {token} ***"),
+            (
+                f"Authorization: {token} github~0123456789ab&hunter2secret",
+                f"Authorization: {token} ***",
+            ),
+            (f"Authorization: {token} ***secret", f"Authorization: {token} ***"),
+            (f"Authorization: {token} :: SECRETMARK42", f"Authorization: {token} ***"),
+            (f"Authorization: {token} :: 401 : ) )SECRETMARK42", f"Authorization: {token} ***"),
+        ):
+            assert tors.scrub_log_text(text, "all") == expected, text
+        assert (
+            tors.scrub_log_text(f"Authorization: {token} Cookie: sid=secret123", "all")
+            == f"Authorization: {token} Cookie: ***"
+        )
+        assert (
+            tors.scrub_log_text(
+                f"Authorization: {token} Cookie: sid=secret123", ["auth_headers_strict"]
+            )
+            == f"Authorization: {token} ***"
+        )
+        for rules in (
+            ["auth_headers"],
+            ["auth_headers_extended"],
+            ["auth_headers_strict"],
+            "all",
+        ):
+            literal = "Authorization: Bearer super_secret_token_987654321 :: 401"
+            assert tors.scrub_log_text(literal, rules) == "Authorization: Bearer *** :: 401", rules
+            assert (
+                tors.scrub_log_text("Authorization: Bearer *** :: 401", rules)
+                == "Authorization: Bearer *** :: 401"
+            ), rules
+        for text, rules, expected in (
+            ('{"Authorization": "Bearer~2cfeea2142b1 :: 401"}', "all", '{"Authorization": "***"}'),
+            (
+                "curl -H 'Authorization: Bearer~2cfeea2142b1 :: 401' https://x",
+                "all",
+                "curl -H 'Authorization: ***' https://x",
+            ),
+            ("Authorization: Bearer : ) )SECRETMARK42", "all", "Authorization: Bearer ***"),
+            ("Authorization: Bearer :&&SECRETMARK42", "all", "Authorization: Bearer ***"),
+            ("Authorization: Bearer : ]SECRETMARK42", "all", "Authorization: Bearer ***"),
+            ("x-api-key: : ) )SECRETMARK42", ["api_key_headers"], "x-api-key: ***"),
+        ):
+            assert tors.scrub_log_text(text, rules) == expected, text
+
     def test_scrub_log_text_auth_header_strict_boundary_examples(self) -> None:
         # docs/api.md's auth_headers_strict bullet, pinned byte-exact: a
         # known-scheme credential ends at the RFC 9110 single-credential
@@ -2109,6 +2317,37 @@ class TestCompiledRedactorExamples:
             True,
             False,
         )
+
+    def test_api_key_query_fixed_point_spans_match_active_owner_example(self) -> None:
+        for spec in ("log:api_key_headers", "log:all", "log:uri_query_creds"):
+            redactor = tors.CompiledRedactor([tors.Rule.builtin("cred", spec)])
+            for text in ("?api_key=***", "?api_key=*** rejected"):
+                assert redactor.scrub(text) == text, (spec, text)
+                assert redactor.find_spans(text) == [], (spec, text)
+                assert redactor.scrub_report(text)["spans"] == [], (spec, text)
+                assert redactor.contains(text) is False, (spec, text)
+        for spec in (
+            "log:default",
+            "log:uri_query_creds_extended",
+            "log:uri_query_creds_bare",
+        ):
+            redactor = tors.CompiledRedactor([tors.Rule.builtin("cred", spec)])
+            assert redactor.find_spans("?api_key=***") == [
+                {"start": 9, "end": 12, "rule": "cred", "label": "cred"}
+            ], spec
+            assert redactor.contains("?api_key=***") is True, spec
+        all_rules = tors.CompiledRedactor([tors.Rule.builtin("all", "log:all")])
+        assert all_rules.scrub(
+            '{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}'
+        ) == (
+            '{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}'
+        )
+        assert all_rules.scrub(
+            '{"url":"https://x?api_key=abc;password=secret", "status": 401}'
+        ) == '{"url":"https://x?api_key=***", "status": 401}'
+        assert all_rules.scrub(
+            "Authorization: Bearer super_secret_token_987654321 :: 401"
+        ) == "Authorization: Bearer *** :: 401"
 
     def test_warden_staged_example(self) -> None:
         warden = tors.CompiledRedactor(

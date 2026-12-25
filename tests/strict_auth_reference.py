@@ -758,30 +758,75 @@ def _wrapper_json_array_tail_end_with_stride(
 def _wrapper_json_outer_closer_at(
     text: str, quote_pos: int, quote: str, arity: int
 ) -> bool:
-    if arity < 2:
+    if arity == 0:
         return False
     n = len(text)
     after = quote_pos + 1
+    crossed_closers = False
     while True:
         if after >= n or text[after] in "\r\n":
             return True
         if text[after] == ",":
-            key_start = _skip_hspace(text, after + 1)
-            key_end = _wrapper_json_string_end(text, key_start, quote, arity)
-            if key_end is None:
-                return False
-            colon = _skip_hspace(text, key_end)
-            if not text.startswith(":", colon):
-                return False
-            value_start = _skip_hspace(text, colon + 1)
-            end = _wrapper_json_object_tail_end(text, value_start, quote, arity)
-            if end is None:
-                return False
-            after = _skip_hspace(text, end)
+            next_start = _skip_hspace(text, after + 1)
+            original_arity = arity
+            member_arity: int | None
+            if crossed_closers:
+                key_quote = next_start
+                while key_quote < n and text[key_quote] == "\\":
+                    key_quote += 1
+                if key_quote >= n or text[key_quote] != quote:
+                    member_arity = None
+                else:
+                    key_arity = key_quote - next_start
+                    member_arity = key_arity if key_arity <= arity else None
+            else:
+                member_arity = arity
+            member_end: tuple[int, int] | None = None
+            if member_arity is not None:
+                key_end = _wrapper_json_string_end(
+                    text, next_start, quote, member_arity
+                )
+                if key_end is not None:
+                    colon = _skip_hspace(text, key_end)
+                    if text.startswith(":", colon):
+                        value_start = _skip_hspace(text, colon + 1)
+                        end = _wrapper_json_object_tail_end(
+                            text, value_start, quote, member_arity
+                        )
+                        if end is not None:
+                            member_end = (member_arity, end)
+            if (
+                member_end is not None
+                and member_end[1] > 0
+                and text[member_end[1] - 1] in "])"
+            ):
+                member_end = None
+            if member_end is not None:
+                arity, end = member_end
+                if end > 0 and text[end - 1] == "}":
+                    crossed_closers = True
+                after = _skip_hspace(text, end)
+                continue
+            else:
+                end = _wrapper_json_array_tail_end_with_stride(
+                    text,
+                    next_start,
+                    quote,
+                    original_arity,
+                    original_arity + 1,
+                )
+                if end is None:
+                    return False
+                if end > 0 and text[end - 1] in "}])":
+                    crossed_closers = True
+                after = _skip_hspace(text, end)
+                continue
         elif text[after] in "}])":
+            crossed_closers = True
             while after < n and text[after] in "}])":
                 after += 1
             after = _skip_hspace(text, after)
+            continue
         if after >= n or text[after] in "\r\n":
             return True
         run_end = after
@@ -794,3 +839,4 @@ def _wrapper_json_outer_closer_at(
             return False
         after = run_end + 1
         arity = next_arity
+        crossed_closers = False

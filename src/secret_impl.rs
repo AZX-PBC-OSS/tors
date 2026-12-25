@@ -1029,9 +1029,9 @@ const MAX_CORRELATION_HEAD: usize = 16;
 /// The narrowest head [`scrub_secrets`] can emit: the table's `w-` row.
 const MIN_CORRELATION_HEAD: usize = 2;
 
-/// The end offset of a `scrub_secrets` correlation token opening at `start`,
-/// or `None`: exactly `<head>~<12 lowercase hex>`. O(1) in the input and
-/// allocation-free: the parse reads at most [`MAX_CORRELATION_HEAD`] bytes
+/// The head and end offset of a `scrub_secrets` correlation token opening at
+/// `start`, or `None`: exactly `<head>~<12 lowercase hex>`. O(1) in the input
+/// and allocation-free: the parse reads at most [`MAX_CORRELATION_HEAD`] bytes
 /// plus the digest.
 ///
 /// The head set is the exact bijective image of [`scrub_secrets`]'s emitted
@@ -1040,7 +1040,7 @@ const MIN_CORRELATION_HEAD: usize = 2;
 /// constant labels, the JWT lane's verbatim scheme, and the Slack family
 /// head). A caller can therefore read a match as "already redacted, leave it
 /// alone" and any non-match as ordinary text that still needs masking.
-pub(crate) fn secret_correlation_token_end_at(text: &str, start: usize) -> Option<usize> {
+pub(crate) fn secret_correlation_token_at(text: &str, start: usize) -> Option<(&str, usize)> {
     // `get` rather than indexing: a start offset inside a multi-byte char is
     // not a value start, so it cannot open a token.
     let tail = text.get(start..)?;
@@ -1049,7 +1049,8 @@ pub(crate) fn secret_correlation_token_end_at(text: &str, start: usize) -> Optio
     if !(MIN_CORRELATION_HEAD..=MAX_CORRELATION_HEAD).contains(&tilde) {
         return None;
     }
-    if !is_correlation_head(&tail[..tilde]) {
+    let head = &tail[..tilde];
+    if !is_correlation_head(head) {
         return None;
     }
     let digest_start = start + tilde + 1;
@@ -1059,7 +1060,13 @@ pub(crate) fn secret_correlation_token_end_at(text: &str, start: usize) -> Optio
     digest
         .iter()
         .all(|&b| is_token_hex(b))
-        .then_some(digest_start + TOKEN_HEX)
+        .then_some((head, digest_start + TOKEN_HEX))
+}
+
+/// The end offset of a `scrub_secrets` correlation token opening at `start`,
+/// or `None`.
+pub(crate) fn secret_correlation_token_end_at(text: &str, start: usize) -> Option<usize> {
+    secret_correlation_token_at(text, start).map(|(_, end)| end)
 }
 
 /// Whether `value` is exactly one composed [`scrub_secrets`] correlation
@@ -2474,6 +2481,12 @@ mod tests {
                 "head {head:?} (family {:?})",
                 grammar.family
             );
+            assert_eq!(
+                secret_correlation_token_at(&token, 0),
+                selected.then_some((head, token.len())),
+                "head {head:?} (family {:?})",
+                grammar.family
+            );
             if selected {
                 assert!(
                     matches!(
@@ -2510,6 +2523,11 @@ mod tests {
         ] {
             let token = format!("{head}~0123456789ab");
             assert!(is_secret_correlation_token(&token), "head {head:?}");
+            assert_eq!(
+                secret_correlation_token_at(&token, 0),
+                Some((head, token.len())),
+                "head {head:?}"
+            );
         }
     }
 
@@ -2544,9 +2562,19 @@ mod tests {
             secret_correlation_token_end_at("AKIA~0123456789ab", 1),
             None
         );
+        assert_eq!(
+            secret_correlation_token_at("AKIA~0123456789ab secret", 0),
+            Some(("AKIA", 17))
+        );
+        assert_eq!(secret_correlation_token_at("AKIA~0123456789ab", 1), None);
+        assert_eq!(secret_correlation_token_at("AKIA0123456789ab", 0), None);
         // A start offset inside a multi-byte character is not a value start.
         assert_eq!(
             secret_correlation_token_end_at("\u{17f}xoxb~0123456789ab", 1),
+            None
+        );
+        assert_eq!(
+            secret_correlation_token_at("\u{17f}xoxb~0123456789ab", 1),
             None
         );
     }

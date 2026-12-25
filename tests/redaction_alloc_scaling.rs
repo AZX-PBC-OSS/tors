@@ -122,6 +122,49 @@ fn ordinary_single_anchor_no_edit_paths_allocate_nothing() {
 }
 
 #[test]
+fn uri_query_api_key_no_edit_paths_allocate_nothing() {
+    let composed = RuleSet::API_KEY_HEADERS | RuleSet::URI_QUERY_CREDS_EXTENDED;
+    for rules in [RuleSet::API_KEY_HEADERS, composed, RuleSet::ALL] {
+        for text in [
+            "?api_key=*** rejected",
+            "?api_key=\u{00a0}*** trailing",
+            r#"{"url":"https://x?api_key=***"}"#,
+        ] {
+            let _ = measure_allocations(|| scrub_log_text(text, rules));
+            let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
+            assert_eq!(out.as_ref(), text, "no-edit path changed {text:?}");
+            assert!(matches!(out, Cow::Borrowed(_)), "{text:?} was copied");
+            assert_eq!(stats.calls, 0, "{text:?} allocated on a no-edit path");
+            assert_eq!(stats.bytes, 0, "{text:?} allocated bytes on a no-edit path");
+        }
+    }
+}
+
+#[test]
+fn scheme_correlation_no_edit_paths_allocate_nothing() {
+    for rules in [RuleSet::AUTH_HEADERS_STRICT, RuleSet::ALL] {
+        for text in [
+            "Authorization: Bearer~2cfeea2142b1 :: 401",
+            "Authorization: Bearer *** :: 401",
+        ] {
+            let _ = measure_allocations(|| scrub_log_text(text, rules));
+            let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
+            assert_eq!(out.as_ref(), text, "no-edit path changed {text:?}");
+            assert!(matches!(out, Cow::Borrowed(_)), "{text:?} was copied");
+            assert_eq!(
+                stats.calls, 0,
+                "{text:?} under {rules:?} allocated {} bytes across {} calls on a no-edit path",
+                stats.bytes, stats.calls
+            );
+            assert_eq!(
+                stats.bytes, 0,
+                "{text:?} under {rules:?} allocated bytes on a no-edit path"
+            );
+        }
+    }
+}
+
+#[test]
 fn preserved_quoted_list_and_array_no_edit_paths_allocate_nothing() {
     let cases: [(&str, RuleSet); 8] = [
         (r#"x-api-key: "***", "***""#, RuleSet::API_KEY_HEADERS),
@@ -264,13 +307,81 @@ fn ordinary_single_anchor_edit_paths_allocate_a_constant_count() {
     );
 }
 
+#[test]
+fn uri_query_api_key_edit_paths_allocate_a_constant_count() {
+    for rules in [RuleSet::API_KEY_HEADERS, RuleSet::ALL] {
+        let mut counts = Vec::new();
+        for length in [32usize, 64, 128] {
+            let secret = "a1".repeat(length / 2);
+            let text = format!("?api_key={secret} rejected");
+            let expected = "?api_key=*** rejected";
+            let _ = measure_allocations(|| scrub_log_text(&text, rules));
+            let (out, stats) = measure_allocations(|| scrub_log_text(&text, rules));
+            assert_eq!(out.as_ref(), expected);
+            counts.push(stats.calls);
+        }
+        assert!(
+            counts.iter().all(|&count| count == counts[0]),
+            "URI-query edit allocation count grew with payload length under {rules:?}: {counts:?}"
+        );
+    }
+}
+
+#[test]
+fn correlation_status_tail_edit_paths_allocate_a_constant_count() {
+    let cases: [(&str, RuleSet); 4] = [
+        (
+            "Authorization: Bearer {secret} :: 401",
+            RuleSet::AUTH_HEADERS,
+        ),
+        ("Authorization: Bearer {secret} :: 401", RuleSet::ALL),
+        (
+            "Authorization: Bearer~2cfeea2142b1 :: {secret}",
+            RuleSet::AUTH_HEADERS_STRICT,
+        ),
+        (
+            "Authorization: Bearer~2cfeea2142b1 :: {secret}",
+            RuleSet::ALL,
+        ),
+    ];
+    for (template, rules) in cases {
+        let mut counts = Vec::new();
+        for length in [32usize, 64, 128] {
+            let secret = "a1".repeat(length / 2);
+            let text = template.replace("{secret}", &secret);
+            let expected = if template.contains("Bearer~") {
+                "Authorization: Bearer~2cfeea2142b1 ***".to_owned()
+            } else {
+                "Authorization: Bearer *** :: 401".to_owned()
+            };
+            let _ = measure_allocations(|| scrub_log_text(&text, rules));
+            let (out, stats) = measure_allocations(|| scrub_log_text(&text, rules));
+            assert_eq!(out.as_ref(), expected);
+            counts.push(stats.calls);
+        }
+        assert!(
+            counts.iter().all(|&count| count == counts[0]),
+            "correlation tail edit allocation count grew with payload length for {template:?} under {rules:?}: {counts:?}"
+        );
+    }
+}
+
 fn assert_linear_allocation_growth(
     label: &str,
     build: impl Fn(usize) -> String,
     expected: impl Fn(usize) -> String,
     rules: RuleSet,
 ) {
-    let sizes = [500usize, 1_000, 2_000];
+    assert_linear_allocation_growth_with_sizes(&[500, 1_000, 2_000], label, build, expected, rules);
+}
+
+fn assert_linear_allocation_growth_with_sizes(
+    sizes: &[usize],
+    label: &str,
+    build: impl Fn(usize) -> String,
+    expected: impl Fn(usize) -> String,
+    rules: RuleSet,
+) {
     let texts: Vec<String> = sizes.iter().map(|&size| build(size)).collect();
     let _ = measure_allocations(|| scrub_log_text(&texts[0], rules));
     let mut stats_by_size = Vec::with_capacity(sizes.len());
@@ -506,6 +617,158 @@ fn flood_shapes_keep_bounded_linear_allocation_growth() {
                 + "}"
         },
         RuleSet::API_KEY_HEADERS,
+    );
+    assert_linear_allocation_growth(
+        "nested query-anchor ampersand flood",
+        |count| "x-api-key: ".to_owned() + &"&api_key=a".repeat(count) + " secret",
+        |_| "x-api-key: ***".to_owned(),
+        RuleSet::ALL,
+    );
+    assert_linear_allocation_growth(
+        "nested query-anchor space flood",
+        |count| "x-api-key: ".to_owned() + &"?api_key=a ".repeat(count) + "secret",
+        |_| "x-api-key: ***".to_owned(),
+        RuleSet::ALL,
+    );
+    assert_linear_allocation_growth(
+        "repeated correlation status diagnostics",
+        |count| "Authorization: Bearer~2cfeea2142b1".to_owned() + &" :: 401".repeat(count),
+        |count| "Authorization: Bearer~2cfeea2142b1".to_owned() + &" :: 401".repeat(count),
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
+        "repeated malformed correlation status tails",
+        |count| "Authorization: Bearer~2cfeea2142b1".to_owned() + &" :: SECRET".repeat(count),
+        |_| "Authorization: Bearer~2cfeea2142b1 ***".to_owned(),
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
+        "repeated correlation status headers",
+        |count| "Authorization: Bearer~2cfeea2142b1 :: 401 ".repeat(count),
+        |count| "Authorization: Bearer~2cfeea2142b1 :: 401 ".repeat(count),
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
+}
+
+#[test]
+fn strict_frame_buffer_stays_inline_through_eight_frames_then_spills_linearly() {
+    let rules = RuleSet::AUTH_HEADERS | RuleSet::AUTH_HEADERS_STRICT;
+    for count in 1..=8 {
+        let text = "Authorization: Bearer ***\n".repeat(count);
+        let _ = measure_allocations(|| scrub_log_text(&text, rules));
+        let (out, stats) = measure_allocations(|| scrub_log_text(&text, rules));
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(out.as_ref(), text);
+        assert_eq!(
+            stats.calls, 0,
+            "{count} inline strict frames allocated {} bytes across {} calls",
+            stats.bytes, stats.calls
+        );
+    }
+    let small = "Authorization: Bearer ***\n".repeat(9);
+    let large = "Authorization: Bearer ***\n".repeat(36);
+    let (small_out, small_stats) = measure_allocations(|| scrub_log_text(&small, rules));
+    let (large_out, large_stats) = measure_allocations(|| scrub_log_text(&large, rules));
+    assert!(matches!(small_out, Cow::Borrowed(_)));
+    assert!(matches!(large_out, Cow::Borrowed(_)));
+    assert_eq!(small_out.as_ref(), small);
+    assert_eq!(large_out.as_ref(), large);
+    assert!(small_stats.calls > 0, "9 strict frames should spill once");
+    assert!(
+        large_stats.bytes <= 192 * large.len() + 64 * 1024,
+        "strict frame spill grew superlinearly: {} bytes for {} input bytes",
+        large_stats.bytes,
+        large.len()
+    );
+}
+
+#[test]
+fn unbracketed_clean_conninfo_no_edit_paths_allocate_nothing() {
+    let rules = RuleSet::URI_QUERY_CREDS_EXTENDED | RuleSet::LIBPQ_CONNINFO_CREDS;
+    for text in [
+        "host=db user=app",
+        "host=db password_extra=app",
+        "?host=db&user=app",
+    ] {
+        let _ = measure_allocations(|| scrub_log_text(text, rules));
+        let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
+        assert_eq!(out.as_ref(), text, "no-edit path changed {text:?}");
+        assert!(matches!(out, Cow::Borrowed(_)), "{text:?} was copied");
+        assert_eq!(stats.calls, 0, "{text:?} allocated on a no-edit path");
+        assert_eq!(stats.bytes, 0, "{text:?} allocated bytes on a no-edit path");
+    }
+}
+
+#[test]
+fn conninfo_quote_comma_and_nested_container_floods_allocate_linearly() {
+    let rules = RuleSet::URI_QUERY_CREDS_EXTENDED;
+    assert_linear_allocation_growth(
+        "unescaped conninfo quote/comma flood",
+        |count| {
+            let mut text = String::from("{\"u\":\"?password=x");
+            text.push_str(&"\",\"a\":\"b".repeat(count));
+            text.push('"');
+            text
+        },
+        |_| "{\"u\":\"?password=***".to_owned(),
+        rules,
+    );
+    assert_linear_allocation_growth(
+        "escaped conninfo quote/comma flood",
+        |count| {
+            let mut text = String::from("{\"u\":\"?password=x");
+            text.push_str(&r#"\",\"a\":\"b"#.repeat(count));
+            text.push_str(r#"\""#);
+            text
+        },
+        |_| "{\"u\":\"?password=***".to_owned(),
+        rules,
+    );
+    assert_linear_allocation_growth(
+        "single-opener multi-parameter conninfo flood",
+        |count| {
+            let mut text = String::from("{\"u\":\"?password=x\"");
+            text.push_str(&",\"a\":\"?password=y\"".repeat(count));
+            text.push('}');
+            text
+        },
+        |count| {
+            let mut text = String::from("{\"u\":\"?password=***\"");
+            text.push_str(&",\"a\":\"?password=***\"".repeat(count));
+            text.push('}');
+            text
+        },
+        rules,
+    );
+    assert_linear_allocation_growth_with_sizes(
+        &[500, 750, 1_000],
+        "distinct serialized conninfo arities",
+        |count| {
+            let mut text = String::from("{\"u\":\"?password=x");
+            for arity in (1..=count).step_by(2) {
+                text.push_str(&"\\".repeat(arity));
+                text.push_str("\",");
+            }
+            text
+        },
+        |_| "{\"u\":\"?password=***".to_owned(),
+        rules,
+    );
+    assert_linear_allocation_growth(
+        "nested multi-opener conninfo container flood",
+        |count| {
+            let mut text = "{\"a\":".repeat(count);
+            text.push_str("\"https://x?password=secret\"");
+            text.push_str(&"}".repeat(count));
+            text
+        },
+        |count| {
+            let mut text = "{\"a\":".repeat(count);
+            text.push_str("\"https://x?password=***\"");
+            text.push_str(&"}".repeat(count));
+            text
+        },
+        rules,
     );
 }
 

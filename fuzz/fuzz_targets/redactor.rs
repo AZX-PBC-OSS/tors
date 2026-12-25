@@ -78,9 +78,11 @@
 //! bracket-prefix x role x ampersand-count x empty-quote x seam x wrapper
 //! matrix (with the documented semicolon-ampersand residual characterized
 //! separately), and structured quoted/mixed strict header lists, comma-joined
-//! quoted cookies, and serialized multi-value header arrays across their lanes
-//! and JSON/repr serializer shapes, for secret absence, frame and sibling
-//! survival, one-call fixed points, UTF-8 span boundaries, and
+//! quoted cookies, serialized multi-value header arrays across their lanes and
+//! JSON/repr serializer shapes, URI-query header boundaries across the
+//! api-key and auth header names, and scheme-collapsed correlation tails with
+//! clean diagnostics and fail-closed guards, for secret absence, frame and
+//! sibling survival, one-call fixed points, UTF-8 span boundaries, and
 //! `CompiledRedactor` agreement. The **folded monotonicity** fixed cells
 //! cover the five multi-stage leak mechanisms (deleted-separator overrun,
 //! deletion-gap boundary erasure, fold-only earlier fire, non-separator fold
@@ -3079,6 +3081,13 @@ fuzz_target!(|data: &[u8]| {
     }
     if let Ok(case) = anchor_handoff::SerializedArrayCase::arbitrary(&mut Unstructured::new(data)) {
         anchor_handoff::check_serialized_array_case(&case);
+    }
+    if let Ok(case) = anchor_handoff::UriQueryCase::arbitrary(&mut Unstructured::new(data)) {
+        anchor_handoff::check_uri_query_case(&case);
+    }
+    if let Ok(case) = anchor_handoff::SchemeCorrelationCase::arbitrary(&mut Unstructured::new(data))
+    {
+        anchor_handoff::check_scheme_correlation_case(&case);
     }
     if let Ok(case) = FoldMonotonicCase::arbitrary(&mut Unstructured::new(data)) {
         check_fold_monotonic_case(&case);

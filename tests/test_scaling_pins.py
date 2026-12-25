@@ -846,7 +846,7 @@ class TestScrubLogTextExtendedRulesScaling:
     def test_strict_single_line_floods_stay_linear(self) -> None:
         """Single-line adversarial floods for `auth_headers_strict` and
         `bare_bearer_strict`: accepted-span header floods, unknown-scheme
-        `#auth-param` query floods, and repeated nested `Bearer Bearer` spans
+        `#auth-param` list floods, and repeated nested `Bearer Bearer` spans
         must each visit every byte once without quadratic rescanning."""
         auth_small = "Authorization: tok " * 8_000
         auth_large = "Authorization: tok " * 32_000
@@ -876,11 +876,15 @@ class TestScrubLogTextExtendedRulesScaling:
             label="the strict single-line back-to-back Authorization anchor flood pin",
         )
 
-        param_small = 'Authorization=Signature id="a&b",mac="sec"&' * 4_000
-        param_large = 'Authorization=Signature id="a&b",mac="sec"&' * 16_000
+        # `;` separates the flattened headers so every chunk stays a
+        # non-query `=` frame whose unknown-scheme auth-param list is inside
+        # the mask; after `&` the frame is a URI-query field, whose bare value
+        # intentionally stops at the whitespace after `Signature`.
+        param_small = 'Authorization=Signature id="a&b",mac="sec";' * 4_000
+        param_large = 'Authorization=Signature id="a&b",mac="sec";' * 16_000
         assert (
             tors.scrub_log_text(param_small, ["auth_headers_strict"])
-            == "Authorization=***&" * 4_000
+            == "Authorization=***;" * 4_000
         )
         _assert_linear_pair(
             lambda: tors.scrub_log_text(param_small, ["auth_headers_strict"]),
@@ -1235,6 +1239,31 @@ class TestApiKeyHeaderListScaling:
         )
 
     @pytest.mark.timing
+    def test_an_even_backslash_query_value_flood_stays_linear(self) -> None:
+        """Even escape runs do not rescan their prefix at every pair."""
+        _assert_exact_then_linear(
+            lambda count: "?api_key=tok" + "\\" * count + '"',
+            lambda _count: '?api_key=***"',
+            ["api_key_headers"],
+            small=2_000,
+            large=8_000,
+            label="the URI-query even-backslash flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_malformed_serialized_query_sibling_flood_stays_linear(self) -> None:
+        """Rejected serialized sibling candidates do not rescan the whole tail."""
+        unit = r'\\\",\\\"k\\\":{\\\"x\\\":\\\"v\\\"}'
+        _assert_exact_then_linear(
+            lambda count: "?api_key=tok" + unit * count + r'\\\",oops',
+            lambda _count: "?api_key=***",
+            ["api_key_headers"],
+            small=1_000,
+            large=4_000,
+            label="the malformed serialized query sibling flood pin",
+        )
+
+    @pytest.mark.timing
     def test_a_mixed_quote_escaped_key_flood_stays_linear(self) -> None:
         """16k -> 64k mixed-quote escaped-key units (160k -> 640k chars, 4x).
 
@@ -1250,6 +1279,234 @@ class TestApiKeyHeaderListScaling:
             small=16_000,
             large=64_000,
             label="the api-key mixed-quote escaped-key flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_long_query_value_flood_stays_linear(self) -> None:
+        """A growing bare all-`'a'` URI-query value (N -> 2N -> 4N) scans its
+        value to the terminating boundary once per byte rather than
+        rescanning the remaining value at every byte."""
+        _assert_exact_then_linear_steps(
+            lambda count: "https://x/v1?api_key=" + "a" * count,
+            lambda _count: "https://x/v1?api_key=***",
+            _API_KEY_LIST_RULES,
+            small=10_000,
+            label="the URI-query long value flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_repeated_query_parameters_stay_linear(self) -> None:
+        """A repeated `?api_key=` query parameter chain (N -> 2N -> 4N) keeps
+        each parameter's value scan bounded to its own extent."""
+        _assert_exact_then_linear_steps(
+            lambda count: "?api_key=a" + "&api_key=a" * count,
+            lambda count: "?api_key=***" + "&api_key=***" * count,
+            _API_KEY_LIST_RULES,
+            small=2_000,
+            label="the repeated query parameter flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_cross_stage_owner_claim_mapping_stays_bounded(self) -> None:
+        """Mapping many earlier-stage owner claims through their own edits stays
+        subquadratic, matching the documented O(N log N) sort/partition factor."""
+        small_count = 1_000
+        large_count = 4 * small_count
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "keys",
+                    "log:api_key_headers",
+                    allow_prefixes=["public-"],
+                    stage=0,
+                ),
+                tors.Rule.builtin("query", "log:uri_query_creds_extended", stage=1),
+            ],
+            max_spans=large_count + 1,
+        )
+
+        def build(count: int) -> str:
+            return "?api_key=a" + "&api_key=a" * count
+
+        def expected(count: int) -> str:
+            return "?api_key=***" + "&api_key=***" * count
+
+        small_text = build(small_count)
+        large_text = build(large_count)
+        assert redactor.scrub(small_text) == expected(small_count)
+        assert redactor.scrub(large_text) == expected(large_count)
+        _assert_process_cpu_growth(
+            lambda: redactor.scrub(small_text),
+            lambda: redactor.scrub(large_text),
+            factor=4,
+            gate=2.5,
+            label="the cross-stage owner claim mapping pin",
+        )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("unit", "suffix"),
+        [
+            ('","a":"b', '"'),
+            (r'\",\"a\":\"b', r'\"'),
+        ],
+        ids=["unescaped-quote-comma", "escaped-quote-comma"],
+    )
+    def test_conninfo_quote_comma_flood_stays_linear(
+        self, unit: str, suffix: str
+    ) -> None:
+        """Repeated quote/comma JSON-like content inside an unquoted conninfo
+        value under `uri_query_creds_extended` stays linear in both
+        `scrub_log_text` and `CompiledRedactor`."""
+        small = 400
+        large = 1_600
+        small_text = '{"u":"?password=x' + unit * small + suffix
+        large_text = '{"u":"?password=x' + unit * large + suffix
+        rules = ["uri_query_creds_extended"]
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("q", "log:uri_query_creds_extended")]
+        )
+
+        for text in (small_text, large_text):
+            direct = tors.scrub_log_text(text, rules)
+            compiled = redactor.scrub(text)
+            assert direct == '{"u":"?password=***'
+            assert compiled == direct
+            assert tors.scrub_log_text(direct, rules) == direct
+
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the conninfo quote/comma flood pin (direct)",
+        )
+        _assert_linear_pair(
+            lambda: redactor.scrub(small_text),
+            lambda: redactor.scrub(large_text),
+            factor=4,
+            label="the conninfo quote/comma flood pin (compiled)",
+        )
+
+    @pytest.mark.timing
+    def test_conninfo_flat_fields_after_deep_nesting_stay_linear(self) -> None:
+        """Closed deep siblings must not make every later lookup walk their ancestry."""
+
+        def build(count: int) -> str:
+            nested = '{"a":' * count + "0" + "}" * count
+            fields = ",".join(f'"u{index}":"?password=x"' for index in range(count))
+            return f'{{"nested":{nested},{fields}}}'
+
+        small_text = build(100)
+        large_text = build(400)
+        rules = ["uri_query_creds_extended"]
+        for text in (small_text, large_text):
+            out = tors.scrub_log_text(text, rules)
+            assert "password=x" not in out
+            assert json.loads(out) == json.loads(text.replace("password=x", "password=***"))
+            assert tors.scrub_log_text(out, rules) == out
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the conninfo flat fields after deep nesting pin",
+        )
+
+    @pytest.mark.timing
+    def test_alternating_serialized_conninfo_arities_stay_linear(self) -> None:
+        """Alternating serializer depths must not rebuild the whole line per value."""
+
+        def build(count: int) -> str:
+            members = []
+            for index in range(count):
+                value = (
+                    json.dumps(json.dumps({"v": "?password=x"}, separators=(",", ":")))
+                    if index % 2
+                    else '"?password=x"'
+                )
+                members.append(f'"u{index}":{value}')
+            return "{" + ",".join(members) + "}"
+
+        small_text = build(50)
+        large_text = build(200)
+        rules = ["uri_query_creds_extended"]
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("q", "log:uri_query_creds_extended")]
+        )
+        for text in (small_text, large_text):
+            expected = text.replace("password=x", "password=***")
+            direct = tors.scrub_log_text(text, rules)
+            assert direct == expected
+            assert json.loads(direct) == json.loads(expected)
+            assert redactor.scrub(text) == direct
+            assert tors.scrub_log_text(direct, rules) == direct
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the alternating serialized conninfo arity pin",
+        )
+
+    @pytest.mark.timing
+    def test_distinct_serialized_conninfo_arities_stay_linear(self) -> None:
+        """Two times the distinct arities (4x bytes) build a bounded view set."""
+
+        def build(count: int) -> str:
+            return '{"u":"?password=x' + "".join(
+                "\\" * arity + '",' for arity in range(1, 2 * count, 2)
+            )
+
+        small_text = build(200)
+        large_text = build(400)
+        rules = ["uri_query_creds_extended"]
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("query", "log:uri_query_creds_extended")]
+        )
+        for text in (small_text, large_text):
+            direct = tors.scrub_log_text(text, rules)
+            assert direct == '{"u":"?password=***'
+            assert redactor.scrub(text) == direct
+            assert tors.scrub_log_text(direct, rules) == direct
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=2,
+            gate=4.0,
+            label="the distinct serialized conninfo arity pin",
+        )
+
+    @pytest.mark.timing
+    def test_conninfo_array_of_objects_stays_linear(self) -> None:
+        """Repeated objects in a JSON array must memoize interior closer boundaries."""
+
+        def build(count: int) -> str:
+            return (
+                "["
+                + ",".join('{"url":"https://x?password=x"}' for _ in range(count))
+                + "]"
+            )
+
+        small_text = build(300)
+        large_text = build(1_200)
+        rules = ["uri_query_creds_extended"]
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("q", "log:uri_query_creds_extended")]
+        )
+        for text in (small_text, large_text):
+            expected = text.replace("password=x", "password=***")
+            direct = tors.scrub_log_text(text, rules)
+            assert direct == expected
+            assert json.loads(direct) == json.loads(expected)
+            assert redactor.scrub(text) == direct
+            assert tors.scrub_log_text(direct, rules) == direct
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the conninfo array-of-objects pin",
         )
 
 
@@ -1395,6 +1652,82 @@ class TestAuthHeadersStrictListScaling:
         )
 
     @pytest.mark.timing
+    def test_redacted_scheme_tail_chains_stay_linear(self) -> None:
+        """A chain of redacted schemes is classified once, not once per suffix."""
+        small_count = 100
+        large_count = 4 * small_count
+
+        def build(count: int) -> str:
+            return (
+                "Authorization: Bearer abc, "
+                + "Bearer ***, " * count
+                + "retrying"
+            )
+
+        def expected(count: int) -> str:
+            return (
+                "Authorization: Bearer ***, "
+                + "Bearer ***, " * count
+                + "retrying"
+            )
+
+        small_text = build(small_count)
+        large_text = build(large_count)
+        for text, wanted in (
+            (small_text, expected(small_count)),
+            (large_text, expected(large_count)),
+        ):
+            for rules in (["auth_headers_strict"], "all"):
+                out = tors.scrub_log_text(text, rules)
+                assert out == wanted
+                assert tors.scrub_log_text(out, rules) == out
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(large_text, ["auth_headers_strict"]),
+            factor=4,
+            gate=2.5,
+            label="the redacted scheme tail chain pin",
+        )
+
+    @pytest.mark.timing
+    def test_redacted_scheme_tail_chains_with_prose_stay_linear(self) -> None:
+        """Benign prose between redacted schemes must not nest suffix scans."""
+        small_count = 100
+        large_count = 4 * small_count
+
+        def build(count: int) -> str:
+            return (
+                "Authorization: Bearer abc, "
+                + "Bearer *** retrying " * count
+                + "done"
+            )
+
+        def expected(count: int) -> str:
+            return (
+                "Authorization: Bearer ***, "
+                + "Bearer *** retrying " * count
+                + "done"
+            )
+
+        small_text = build(small_count)
+        large_text = build(large_count)
+        for text, wanted in (
+            (small_text, expected(small_count)),
+            (large_text, expected(large_count)),
+        ):
+            out = tors.scrub_log_text(text, ["auth_headers_strict"])
+            assert out == wanted
+            assert tors.scrub_log_text(out, ["auth_headers_strict"]) == out
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(large_text, ["auth_headers_strict"]),
+            factor=4,
+            gate=2.5,
+            label="the prose-separated redacted scheme tail chain pin",
+        )
+
+    @pytest.mark.timing
     def test_rejected_nested_sibling_lookahead_stays_linear(self) -> None:
         """Plausible numeric siblings before one malformed member must not
         make each nested wrapper quote rescan the entire remaining object."""
@@ -1465,6 +1798,30 @@ class TestAuthHeadersStrictListScaling:
             small=10_000,
             large=40_000,
             label="the strict-auth malformed PEM anchor flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_long_query_value_flood_stays_linear(self) -> None:
+        """A growing URI-query `authorization` value (N -> 2N -> 4N) stays a
+        single forward strict-value walk."""
+        _assert_exact_then_linear_steps(
+            lambda count: "https://x/v1?authorization=" + "a" * count,
+            lambda _count: "https://x/v1?authorization=***",
+            ["auth_headers_strict"],
+            small=10_000,
+            label="the strict-auth URI-query long value flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_repeated_query_parameters_stay_linear(self) -> None:
+        """Repeated `?authorization=` query parameters (N -> 2N -> 4N) each
+        charge only their own value extent."""
+        _assert_exact_then_linear_steps(
+            lambda count: "?authorization=a" + "&authorization=a" * count,
+            lambda count: "?authorization=***" + "&authorization=***" * count,
+            ["auth_headers_strict"],
+            small=2_000,
+            label="the strict-auth repeated query parameter flood pin",
         )
 
 
@@ -1955,6 +2312,41 @@ class TestAuthHeadersStrictFloodScaling:
             label="the compiled-redactor empty-quote tail flood pin",
         )
 
+    @pytest.mark.timing
+    def test_repeated_correlation_status_tails_stay_linear(self) -> None:
+        """Repeated correlation headers, repeated spaced status diagnostics,
+        and repeated bare `::` tails (N -> 2N -> 4N) keep the iterative tail
+        landing and inline correlation filter on single forward walks."""
+        token = "Authorization: Bearer~2cfeea2142b1"
+        _assert_exact_then_linear_steps(
+            lambda count: (token + " :: 401 ") * count,
+            lambda count: (token + " :: 401 ") * count,
+            _STRICT_AUTH_RULES,
+            small=2_000,
+            label="the repeated correlation header flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: token + " :: 401" * count,
+            lambda count: token + " :: 401" * count,
+            _STRICT_AUTH_RULES,
+            small=10_000,
+            label="the repeated correlation status tail flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: token + " ::" * count,
+            lambda count: token + " ::" * count,
+            _STRICT_AUTH_RULES,
+            small=10_000,
+            label="the repeated correlation bare colon tail flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: token + " :: SECRET" * count,
+            lambda _count: token + " ***",
+            _STRICT_AUTH_RULES,
+            small=5_000,
+            label="the repeated malformed correlation status tail flood pin",
+        )
+
 
 # --- scrub_log_text: anchor-handoff and quote-lookahead floods ---------------------
 #
@@ -2220,6 +2612,71 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             ),
             factor=large_fields // small_fields,
             label="the folded dense anchor reconciliation pin",
+        )
+
+    @pytest.mark.timing
+    def test_query_anchor_partial_owner_floods_stay_linear(self) -> None:
+        """Repeated `&api_key=a` and `?api_key=a ` partial-owner anchors inside
+        an API-key header (N -> 2N -> 4N) resolve through the cached handoff
+        chain instead of rescanning the remaining suffix per anchor."""
+        rules = ["api_key_headers", "uri_query_creds_extended"]
+        _assert_exact_then_linear_steps(
+            lambda count: "x-api-key: " + "&api_key=a" * count + " secret",
+            lambda _count: "x-api-key: ***",
+            rules,
+            small=5_000,
+            label="the query-anchor ampersand partial-owner flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: "x-api-key: " + "?api_key=a " * count + "secret",
+            lambda _count: "x-api-key: ***",
+            rules,
+            small=5_000,
+            label="the query-anchor space partial-owner flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_wrapped_owner_provenance_stays_linear(self) -> None:
+        """Serialized wrapper state must not be rebuilt per owner probe."""
+
+        def build(count: int) -> str:
+            return json.dumps(
+                [
+                    {"msg": 'x-api-key: outer x-api-key: "secret"'}
+                    for _ in range(count)
+                ],
+                separators=(",", ":"),
+            )
+
+        def expected(count: int) -> str:
+            return build(count).replace(
+                'x-api-key: outer x-api-key: \\"secret\\"',
+                "x-api-key: ***",
+            )
+
+        _assert_exact_then_linear_steps(
+            build,
+            expected,
+            "all",
+            small=1_000,
+            label="the serialized wrapper owner-provenance flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_repeated_enclosing_wrapper_headers_stay_linear(self) -> None:
+        """Repeated header rows inside an enclosing wrapper must not copy the
+        growing serialized-wrapper arity map into each temporary probe/owner
+        memo. Each row contributes wrapper keyed by its absolute header start;
+        a per-anchor deep clone makes the row scan quadratic in the row count."""
+        line = "'" + 'Authorization: "Bearer secret", ' * 4 + "'"
+        expected_line = "'" + 'Authorization: "Bearer ***", ' * 4 + "'"
+
+        _assert_exact_then_linear_steps(
+            lambda count: "\n".join([line] * count),
+            lambda count: "\n".join([expected_line] * count),
+            ["auth_headers_strict"],
+            small=1_000,
+            label="the repeated enclosing-wrapper header pin",
         )
 
 
@@ -2539,6 +2996,30 @@ class TestSerializedHeaderArrayFloodScaling:
             ['api_key_headers'],
             small=10_000,
             label="the deeply nested serialized array stack pin",
+        )
+
+    @pytest.mark.timing
+    def test_serialized_query_and_correlation_tail_arrays_stay_linear(self) -> None:
+        """Serialized header arrays whose elements are URI-query parameters or
+        correlation status diagnostics (N -> 2N -> 4N) stay on the linear
+        serialized-array driver."""
+        _assert_exact_then_linear_steps(
+            lambda count: '{"x-api-key": ['
+            + '"?api_key=a", ' * count
+            + '"?api_key=a"]}',
+            lambda count: '{"x-api-key": [' + '"***", ' * count + '"***"]}',
+            _API_KEY_LIST_RULES,
+            small=5_000,
+            label="the serialized query-parameter array flood pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: '{"authorization": ['
+            + '"Bearer~2cfeea2142b1 :: 401", ' * count
+            + '"Bearer~2cfeea2142b1 :: 401"]}',
+            lambda count: '{"authorization": [' + '"***", ' * count + '"***"]}',
+            _STRICT_AUTH_RULES,
+            small=5_000,
+            label="the serialized correlation-tail array flood pin",
         )
 
 

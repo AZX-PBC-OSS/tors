@@ -39,11 +39,26 @@ the scan cannot sweep linearly, a `mask_capture` on a rule that has no
 capture — so an invalid spec fails once, at build time, instead of on
 every call. Second, the compiled form is what makes the strict per-stage
 pipeline (candidates, allowlist/validator filter, overlap resolution, one
-splice) a fixed, input-linear operation for declarative rules, with an O(N log N)
-cold path only for the builtin log rules' memoized anchor handoffs and for
-compiled strict-auth candidate-frame canonicalization and suppression in
-same-stage strict/companion compositions or allowlisted fused strict presets:
-each stage knows its automaton and its run bounds up front. A heavily nested literal set adds
+splice) a fixed operation for declarative rules, with bounded cold-path factors
+only for the builtin log rules' memoized anchor handoffs (O(N log N)), deferred
+`api_key` owner/fallback suppression's sort/partition path, compiled strict-auth
+candidate-frame canonicalization and suppression in same-stage strict/companion
+compositions or allowlisted fused strict presets, conninfo's line-scoped
+sibling-sequence memo (`BTreeMap` log factor), and conninfo's line container
+views (escape arities `0..=8`, at most 9 `O(N)` builds per line so total view
+work and retained memory stay `O(N)` with a fixed constant, plus `O(log K)`
+active lookup; deeper escapes fail closed):
+each stage knows its automaton and its run bounds up front. The builtin log
+scrub's URI-query header boundary walk and narrow whitespace-flanked
+`:: <HTTP status 100..=599>` diagnostic walk are forward-only linear scans with
+bounded stack state, and active-owner `[?&]api_key=` conninfo delegation
+advances one monotonic cursor with one bounded owner-extent scan. Clean no-edit
+fixed points that take a rule-free `Cow::Borrowed` path allocate nothing,
+including these walks and unbracketed conninfo scans; companion strict+legacy
+scans keep strict frames inline through eight frames and spill linearly above
+that, while plain bracketed conninfo lines allocate linearly through the
+line-scoped bracket index and multi-opener/nested lines additionally retain the
+bounded `0..=8` line container views. A heavily nested literal set adds
 per-candidate work at one position, but its horizon scanner bounds buffered
 starts. A `url` rule scans in one forward `memmem("://")` walk whose failed
 authority intervals stay disjoint, keeping URL detection linear with no regex

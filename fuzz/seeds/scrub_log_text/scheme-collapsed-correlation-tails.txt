@@ -1,0 +1,5 @@
+Authorization: Bearer~2cfeea2142b1 :: 401
+proxy_authorization=Bearer~2cfeea2142b1 :: 401 Unauthorized
+Authorization: Bearer super_secret_token_987654321 :: 401
+Authorization: Bearer~2cfeea2142b1 Cookie: sid=secret123
+Authorization: Bearer~2cfeea2142b1::401

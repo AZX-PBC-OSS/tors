@@ -1,0 +1,8 @@
+GET https://x/v1?api_key=\tSECRETMARK42 rejected
+GET https://x/v1?api_key=\nSECRETMARK42 rejected
+GET https://x/v1?api_key=\rSECRETMARK42 rejected
+GET https://x/v1?api_key=\t,
+?api_key=,
+GET https://x/v1?authorization=\tBearer SECRETMARK42 rejected
+GET https://x/v1?authorization=\nBearer SECRETMARK42 rejected
+GET https://x/v1?proxy_authorization=\rBearer SECRETMARK42
