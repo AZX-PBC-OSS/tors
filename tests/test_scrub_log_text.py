@@ -6434,6 +6434,520 @@ class TestAuthHeadersStrict:
         assert reference_scrub_log_text(text, AUTH_STRICT) == expected
         assert scrub_log_text(out, AUTH_STRICT) == out
 
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                'Authorization: Bearer abcdef123456) "SECRETMARK42',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer abcdef123456) "Bearer SECRETMARK42',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'X-Api-Key: abcdef123456) "SECRETMARK42',
+                API_KEY,
+                "X-Api-Key: ***",
+            ),
+            (
+                '?authorization=Bearer abcdef123456) "SECRETMARK42',
+                AUTH_STRICT,
+                "?authorization=Bearer ***",
+            ),
+            (
+                'Authorization: Bearer abcdef123456: "SECRETMARK42',
+                AUTH_EXTENDED,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer abcdef123456) "SECRETMARK42',
+                AUTH_EXTENDED,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer abcdef123456: "Bearer SECRETMARK42',
+                AUTH_EXTENDED,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer abcdef123456) "Bearer SECRETMARK42',
+                AUTH_EXTENDED,
+                "Authorization: Bearer ***",
+            ),
+        ],
+        ids=[
+            "strict-unclosed-quote",
+            "strict-nested-bearer-unclosed",
+            "api-key-unclosed",
+            "query-unclosed",
+            "extended-colon-unclosed",
+            "extended-closer-unclosed",
+            "extended-colon-nested-bearer-unclosed",
+            "extended-closer-nested-bearer-unclosed",
+        ],
+    )
+    def test_unclosed_quoted_landing_tails_fail_closed_across_lanes(
+        self, text: str, rules: list[str], expected: str
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+        redactor = CompiledRedactor([Rule.builtin("auth", f"log:{rules[0]}")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(out) == out
+        assert redactor.find_spans(out) == []
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                'Authorization: Bearer abcdef123456) "ok" "Bearer SECRETMARK42',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'X-Api-Key: abcdef123456) "ok" "Bearer SECRETMARK42',
+                API_KEY,
+                "X-Api-Key: ***",
+            ),
+            (
+                '?authorization=Bearer abcdef123456) "ok" "Bearer SECRETMARK42',
+                AUTH_STRICT,
+                "?authorization=Bearer ***",
+            ),
+            (
+                'Authorization: Bearer abcdef123456) "ok" "Bearer SECRETMARK42',
+                AUTH_EXTENDED,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer abcdef123456: "ok" "Bearer SECRETMARK42',
+                AUTH_EXTENDED,
+                "Authorization: Bearer ***",
+            ),
+        ],
+        ids=[
+            "strict-second-unclosed-quote",
+            "api-key-second-unclosed-quote",
+            "query-second-unclosed-quote",
+            "extended-closer-second-unclosed-quote",
+            "extended-colon-second-unclosed-quote",
+        ],
+    )
+    def test_post_closed_quote_continuations_fail_closed_across_lanes(
+        self, text: str, rules: list[str], expected: str
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+        redactor = CompiledRedactor([Rule.builtin("auth", f"log:{rules[0]}")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(out) == out
+        assert redactor.find_spans(out) == []
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                'Authorization: Bearer abcdef123456) "ok"',
+                AUTH_STRICT,
+                'Authorization: Bearer ***) "ok"',
+            ),
+            (
+                'Authorization: Bearer abcdef123456) "ok" more prose',
+                AUTH_STRICT,
+                'Authorization: Bearer ***) "ok" more prose',
+            ),
+            (
+                'Authorization: Bearer abcdef123456) "ok" :: 401',
+                AUTH_STRICT,
+                'Authorization: Bearer ***) "ok" :: 401',
+            ),
+            (
+                'Authorization: Bearer abcdef123456: "ok"',
+                AUTH_STRICT,
+                'Authorization: Bearer *** "ok"',
+            ),
+            (
+                'Authorization: Bearer abcdef123456) "ok"',
+                AUTH_EXTENDED,
+                'Authorization: Bearer ***) "ok"',
+            ),
+            (
+                'Authorization: Bearer abcdef123456) "ok" more prose',
+                AUTH_EXTENDED,
+                'Authorization: Bearer ***) "ok" more prose',
+            ),
+            (
+                'Authorization: Bearer abcdef123456) "ok" :: 401',
+                AUTH_EXTENDED,
+                'Authorization: Bearer ***) "ok" :: 401',
+            ),
+            (
+                'Authorization: Bearer abcdef123456: "ok"',
+                AUTH_EXTENDED,
+                'Authorization: Bearer *** "ok"',
+            ),
+        ],
+        ids=[
+            "strict-closed-quote",
+            "strict-closed-quote-prose",
+            "strict-closed-quote-status",
+            "strict-colon-closed-quote",
+            "extended-closed-quote",
+            "extended-closed-quote-prose",
+            "extended-closed-quote-status",
+            "extended-colon-closed-quote",
+        ],
+    )
+    def test_closed_quote_landing_controls_preserve_prose(
+        self, text: str, rules: list[str], expected: str
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+        redactor = CompiledRedactor([Rule.builtin("auth", f"log:{rules[0]}")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(out) == out
+        assert redactor.find_spans(out) == []
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \nSECRETMARK42",
+                AUTH_EXTENDED,
+                r"Authorization: Bearer *** Bearer \nSECRETMARK42",
+            ),
+            (
+                "Authorization: Bearer abcdef123456, status=200",
+                AUTH_EXTENDED,
+                "Authorization: Bearer ***, status=200",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \n*** :: 401",
+                AUTH_EXTENDED,
+                r"Authorization: Bearer *** Bearer \n*** :: 401",
+            ),
+        ],
+        ids=["plain-space-exclusion", "comma-logfmt-prose", "redacted-separator"],
+    )
+    def test_extended_single_token_trailing_prose_behavior_stays_locked(
+        self, text: str, rules: list[str], expected: str
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \nSECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \rSECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"X-Api-Key: abcdef123456 Bearer \nSECRETMARK42",
+                API_KEY,
+                "X-Api-Key: ***",
+            ),
+            (
+                r"X-Api-Key: abcdef123456 Bearer \rSECRETMARK42",
+                API_KEY,
+                "X-Api-Key: ***",
+            ),
+            (
+                r"?authorization=Bearer abcdef123456 Bearer \nSECRETMARK42",
+                AUTH_STRICT,
+                "?authorization=Bearer ***",
+            ),
+            (
+                r"?authorization=Bearer abcdef123456 Bearer \rSECRETMARK42",
+                AUTH_STRICT,
+                "?authorization=Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456) Bearer \nSECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456) Bearer \rSECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456: Bearer \nSECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456: Bearer \rSECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"?authorization=Bearer abcdef123456) Bearer \nSECRETMARK42",
+                AUTH_STRICT,
+                "?authorization=Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456) Bearer \nSECRETMARK42",
+                AUTH_EXTENDED,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456) Bearer \rSECRETMARK42",
+                AUTH_EXTENDED,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456: Bearer \nSECRETMARK42",
+                AUTH_EXTENDED,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456: Bearer \rSECRETMARK42",
+                AUTH_EXTENDED,
+                "Authorization: Bearer ***",
+            ),
+        ],
+        ids=[
+            "strict-n",
+            "strict-r",
+            "api-key-n",
+            "api-key-r",
+            "query-n",
+            "query-r",
+            "strict-closer-n",
+            "strict-closer-r",
+            "strict-colon-n",
+            "strict-colon-r",
+            "query-closer-n",
+            "extended-closer-n",
+            "extended-closer-r",
+            "extended-colon-n",
+            "extended-colon-r",
+        ],
+    )
+    def test_nested_scheme_literal_newline_separator_fails_closed_across_lanes(
+        self, text: str, rules: list[str], expected: str
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+        redactor = CompiledRedactor([Rule.builtin("auth", f"log:{rules[0]}")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(out) == out
+        assert redactor.find_spans(out) == []
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \nSECRETMARK42",
+                AUTH,
+                r"Authorization: Bearer *** Bearer \nSECRETMARK42",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \nSECRETMARK42",
+                BARE_BEARER,
+                r"Authorization: Bearer *** Bearer \nSECRETMARK42",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \nSECRETMARK42",
+                BARE_BEARER_STRICT,
+                r"Authorization: Bearer *** Bearer \nSECRETMARK42",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \nSECRETMARK42",
+                LOG_RULES_DEFAULT,
+                r"Authorization: Bearer *** Bearer \nSECRETMARK42",
+            ),
+        ],
+        ids=["auth-headers", "bare-bearer", "bare-bearer-strict", "default"],
+    )
+    def test_literal_newline_nested_scheme_legacy_controls_stay_byte_identical(
+        self, text: str, rules: list[str], expected: str
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                r"Authorization: Bearer abcdef123456\nBearer SECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456\rBearer SECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"X-Api-Key: abcdef123456\nBearer SECRETMARK42",
+                API_KEY,
+                "X-Api-Key: ***",
+            ),
+            (
+                r"?authorization=Bearer abcdef123456\nBearer SECRETMARK42",
+                AUTH_STRICT,
+                "?authorization=Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456\nBearer SECRETMARK42",
+                AUTH_EXTENDED,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \n*** :: 401",
+                AUTH_STRICT,
+                r"Authorization: Bearer *** Bearer \n*** :: 401",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \n*** :: 401",
+                AUTH_EXTENDED,
+                r"Authorization: Bearer *** Bearer \n*** :: 401",
+            ),
+        ],
+        ids=[
+            "strict-reverse-n",
+            "strict-reverse-r",
+            "api-key-reverse-n",
+            "query-reverse-n",
+            "extended-reverse-n",
+            "strict-already-redacted-n",
+            "extended-already-redacted-n",
+        ],
+    )
+    def test_reverse_order_and_redacted_literal_newline_controls(
+        self, text: str, rules: list[str], expected: str
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \t*** :: 401",
+                AUTH_STRICT,
+                r"Authorization: Bearer *** Bearer \t*** :: 401",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \t*** :: 401",
+                AUTH,
+                r"Authorization: Bearer *** Bearer \t*** :: 401",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \t*** :: 401",
+                BARE_BEARER,
+                r"Authorization: Bearer *** Bearer \t*** :: 401",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \t*** :: 401",
+                BARE_BEARER_STRICT,
+                r"Authorization: Bearer *** Bearer \t*** :: 401",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer \t*** :: 401",
+                AUTH_EXTENDED,
+                r"Authorization: Bearer *** Bearer \t*** :: 401",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer  *** :: 401",
+                AUTH_STRICT,
+                r"Authorization: Bearer *** Bearer  *** :: 401",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer\t*** :: 401",
+                AUTH_STRICT,
+                r"Authorization: Bearer *** Bearer\t*** :: 401",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456 Bearer\t \n*** :: 401",
+                AUTH_STRICT,
+                r"Authorization: Bearer *** Bearer\t \n*** :: 401",
+            ),
+            (
+                r"Authorization: Bearer\t \n*** :: 401",
+                AUTH_STRICT,
+                r"Authorization: Bearer\t \n*** :: 401",
+            ),
+            (
+                r"?authorization=Bearer\t \n*** :: 401",
+                AUTH_STRICT,
+                r"?authorization=Bearer\t \n*** :: 401",
+            ),
+        ],
+        ids=[
+            "strict-mixed-literal-tab",
+            "auth-headers-mixed-literal-tab",
+            "bare-bearer-mixed-literal-tab",
+            "bare-bearer-strict-mixed-literal-tab",
+            "extended-mixed-literal-tab",
+            "strict-pure-raw",
+            "strict-pure-literal",
+            "strict-mixed-literal-tab-newline",
+            "header-literal-tab-newline-control",
+            "query-literal-tab-newline-control",
+        ],
+    )
+    def test_mixed_raw_and_literal_already_redacted_diagnostics_preserve(
+        self, text: str, rules: list[str], expected: str
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        if "abcdef123456" in text:
+            assert "abcdef123456" not in out
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+        redactor = CompiledRedactor([Rule.builtin("auth", f"log:{rules[0]}")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(out) == out
+        if rules != AUTH:
+            assert redactor.find_spans(out) == []
+
 
 class TestAuthAnchorPreservation:
     @pytest.mark.parametrize(

@@ -1307,8 +1307,9 @@ class TestApiKeyHeaderListScaling:
         )
 
     @pytest.mark.timing
-    def test_cross_stage_owner_claim_mapping_stays_linear(self) -> None:
-        """Mapping many earlier-stage owner claims through their own edits is linear."""
+    def test_cross_stage_owner_claim_mapping_stays_bounded(self) -> None:
+        """Mapping many earlier-stage owner claims through their own edits stays
+        subquadratic, matching the documented O(N log N) sort/partition factor."""
         small_count = 1_000
         large_count = 4 * small_count
         redactor = tors.CompiledRedactor(
@@ -2659,6 +2660,23 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             "all",
             small=1_000,
             label="the serialized wrapper owner-provenance flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_repeated_enclosing_wrapper_headers_stay_linear(self) -> None:
+        """Repeated header rows inside an enclosing wrapper must not copy the
+        growing serialized-wrapper arity map into each temporary probe/owner
+        memo. Each row contributes wrapper keyed by its absolute header start;
+        a per-anchor deep clone makes the row scan quadratic in the row count."""
+        line = "'" + 'Authorization: "Bearer secret", ' * 4 + "'"
+        expected_line = "'" + 'Authorization: "Bearer ***", ' * 4 + "'"
+
+        _assert_exact_then_linear_steps(
+            lambda count: "\n".join([line] * count),
+            lambda count: "\n".join([expected_line] * count),
+            ["auth_headers_strict"],
+            small=1_000,
+            label="the repeated enclosing-wrapper header pin",
         )
 
 

@@ -7495,6 +7495,10 @@ pub(crate) struct AnchorScanMemo {
     /// anchor as a stopping boundary so the iterative multi-anchor chain owns
     /// the verdict instead of the probe scanning past it fail-closed.
     anchor_probe_stop: bool,
+    /// Set when a guarded landing tail rejects an unclosed quote opener; a
+    /// partial-owner scan that relies on that fail-closed extension is not a
+    /// clean handoff anchor even when its span reaches the record end.
+    landing_quote_rejected: bool,
     /// Cached nested legacy empty-header-chain verdicts keyed by chain start.
     legacy_empty_chain: BTreeMap<usize, bool>,
     /// Line-scoped plain wrapper quote intervals and validated encoded frames,
@@ -8384,24 +8388,45 @@ fn skip_auth_whitespace(text: &str, mut i: usize) -> usize {
 /// whitespace escape atoms.
 fn skip_known_scheme_separator(text: &str, mut i: usize) -> usize {
     let bytes = text.as_bytes();
-    let mut skipped_hspace = false;
     loop {
         let next = skip_hspace(bytes, i);
         if next > i {
             i = next;
-            skipped_hspace = true;
             continue;
         }
-        if skipped_hspace {
-            return i;
-        }
         match literal_whitespace_escape_end(bytes, i) {
-            Some(end) => {
-                i = end;
-            }
+            Some(end) => i = end,
             None => return i,
         }
     }
+}
+
+/// Whether a matched known-scheme separator skipped a literal `\n` or `\r`
+/// escape atom, which still marks a record boundary for the nested-scheme
+/// walk.
+fn known_scheme_separator_has_line_break_escape(
+    text: &str,
+    separator: KnownSchemeSeparator,
+) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = separator.scheme_end;
+    while i < separator.credential_start {
+        let next = skip_hspace(bytes, i);
+        if next > i {
+            i = next;
+            continue;
+        }
+        match literal_whitespace_escape_end(bytes, i) {
+            Some(end) => {
+                if matches!(bytes.get(end - 1), Some(b'n' | b'r')) {
+                    return true;
+                }
+                i = end;
+            }
+            None => return false,
+        }
+    }
+    false
 }
 
 /// Skip every raw or literal horizontal-whitespace atom before a credential.
@@ -8868,6 +8893,26 @@ fn stop_punct_nested_scheme_fail_closed_end(
 ) -> Option<usize> {
     let query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
+    let structural_landing = matches!(bytes.get(cursor), Some(b')' | b']' | b'}' | b'>'));
+    let policy = if structural_landing {
+        TailGuardPolicy::StructuralLanding
+    } else {
+        TailGuardPolicy::None
+    };
+    let fail_end = |scan_from: usize, memo: &mut AnchorScanMemo| {
+        strict_known_scheme_bare_fail_closed_end_with_policy(
+            text,
+            scan_from,
+            KnownSchemeTail {
+                bare_kind,
+                frame_start,
+                wrapper: None,
+            },
+            anchors,
+            policy,
+            memo,
+        )
+    };
     let mut at = cursor;
     while matches!(bytes.get(at), Some(&b) if is_auth_token_stop_punct(b)) {
         while matches!(bytes.get(at), Some(&b) if is_auth_token_stop_punct(b))
@@ -8876,6 +8921,23 @@ fn stop_punct_nested_scheme_fail_closed_end(
             at += 1;
         }
         at = skip_auth_whitespace(text, at);
+        if structural_landing
+            && matches!(bytes.get(at), Some(b'"' | b'\''))
+            && matches!(
+                classify_landing_tail(
+                    text,
+                    at,
+                    bare_kind,
+                    anchors,
+                    TailGuardPolicy::StructuralLanding,
+                    TailSuffixMode::CredentialAware,
+                    memo,
+                ),
+                LandingVerdict::Reject
+            )
+        {
+            return Some(fail_end(at, memo));
+        }
         let (_, token_end) = value_end(text, at, is_auth_ext_token_byte)?;
         if query_field && bytes[at..token_end].contains(&b'&') {
             return None;
@@ -8888,15 +8950,7 @@ fn stop_punct_nested_scheme_fail_closed_end(
         if let Some(scheme_start) =
             punctuated_nested_scheme_start(text, start, token_end, query_field)
         {
-            return Some(single_token_known_scheme_bare_fail_closed_end(
-                text,
-                scheme_start,
-                bare_kind,
-                frame_start,
-                None,
-                anchors,
-                memo,
-            ));
+            return Some(fail_end(scheme_start, memo));
         }
         at = token_end;
     }
@@ -9002,6 +9056,9 @@ fn strict_known_scheme_bare_value(
     // tests run at most `MAX_STRICT_ANCHOR_LEN` bytes and one token ahead, so
     // the walk inspects each byte only a bounded number of times.
     while let Some(separator) = known_scheme_separator(text, cur) {
+        if known_scheme_separator_has_line_break_escape(text, separator) {
+            break;
+        }
         let next = skip_python_non_eol_space(text, separator.credential_start);
         if next < bytes.len() && !matches!(bytes[next], b'\r' | b'\n') {
             if let Some(candidate) = classify_anchor_at(text, next) {
@@ -10187,28 +10244,43 @@ fn classify_landing_tail(
     if matches!(bytes.get(pos), Some(b'"' | b'\''))
         && let Some((frame, open_len)) = auth_param_quote_frame(bytes, pos)
     {
+        if is_json_outer_quote_closer(text, pos, &mut memo.quote_closer)
+            || is_strict_outer_quote_closer_with_kind(
+                text,
+                pos + open_len,
+                bare_kind,
+                memo,
+                anchors,
+            )
+        {
+            return LandingVerdict::Clean(pos);
+        }
         let mut scratch_memo = AnchorScanMemo::default();
-        if let Some(closer) = find_auth_quote_closer(
+        let Some(closer) = find_auth_quote_closer(
             text,
             pos + open_len,
             frame,
             query_field,
             &mut scratch_memo.quote_closer,
+        ) else {
+            memo.landing_quote_rejected = true;
+            return LandingVerdict::Reject;
+        };
+        if quote_content_has_guarded_credential(
+            text,
+            pos + open_len,
+            closer,
+            bare_kind,
+            anchors,
+            memo,
         ) {
-            if quote_content_has_guarded_credential(
-                text,
-                pos + open_len,
-                closer,
-                bare_kind,
-                anchors,
-                memo,
-            ) {
-                return LandingVerdict::Reject;
-            }
-            let after = skip_auth_whitespace(text, closer + auth_frame_closer_len(frame));
-            if tail_guard_rejects(text, after, bare_kind, anchors, effective_policy, memo) {
-                return LandingVerdict::Reject;
-            }
+            return LandingVerdict::Reject;
+        }
+        let after = skip_auth_whitespace(text, closer + auth_frame_closer_len(frame));
+        if tail_guard_rejects(text, after, bare_kind, anchors, effective_policy, memo)
+            || prose_tail_clean_end(text, after, bare_kind, anchors, mode, memo).is_none()
+        {
+            return LandingVerdict::Reject;
         }
     }
     LandingVerdict::Clean(pos)
@@ -17541,6 +17613,19 @@ impl StrictValueTailScan<'_> {
                             i = atom_end;
                             continue;
                         }
+                        if matches!(letter, Some(b'n' | b'r'))
+                            && !matches!(scan.tail_guard_policy, TailGuardPolicy::None)
+                            && auth_header_scheme_suffix_start(
+                                text,
+                                start,
+                                skip_hspace_back(bytes, i, start),
+                            )
+                            .is_some()
+                        {
+                            fail_closed_anchor_start = true;
+                            i = atom_end;
+                            continue;
+                        }
                         let clean_boundary = letter != Some(b't')
                             || uri_query
                             || is_anchor_at(
@@ -18881,7 +18966,6 @@ fn evaluate_partial_anchor(
             if empty_wrapper_closer {
                 let mut probe_memo = AnchorScanMemo {
                     anchor_probe_stop: true,
-                    serialized_wrapper_arities: memo.serialized_wrapper_arities.clone(),
                     ..AnchorScanMemo::default()
                 };
                 std::mem::swap(&mut probe_memo.quote_closer, &mut memo.quote_closer);
@@ -18889,6 +18973,10 @@ fn evaluate_partial_anchor(
                 std::mem::swap(
                     &mut probe_memo.cookie_wrapper_index,
                     &mut memo.cookie_wrapper_index,
+                );
+                std::mem::swap(
+                    &mut probe_memo.serialized_wrapper_arities,
+                    &mut memo.serialized_wrapper_arities,
                 );
                 (frame, _, empty_wrapper_closer, reclassified_wrapper) =
                     reclassify_glued_empty_wrapper_frame(
@@ -18908,6 +18996,10 @@ fn evaluate_partial_anchor(
                 std::mem::swap(
                     &mut probe_memo.cookie_wrapper_index,
                     &mut memo.cookie_wrapper_index,
+                );
+                std::mem::swap(
+                    &mut probe_memo.serialized_wrapper_arities,
+                    &mut memo.serialized_wrapper_arities,
                 );
             }
             let wrapper = WrapperProvenance::from_parts(reclassified_wrapper, enclosing_wrapper);
@@ -19028,7 +19120,6 @@ fn evaluate_partial_anchor(
             // never masquerade as real-policy ones.
             let mut owner_memo = AnchorScanMemo {
                 anchor_probe_stop: true,
-                serialized_wrapper_arities: memo.serialized_wrapper_arities.clone(),
                 ..AnchorScanMemo::default()
             };
             std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
@@ -19036,6 +19127,10 @@ fn evaluate_partial_anchor(
             std::mem::swap(
                 &mut owner_memo.cookie_wrapper_index,
                 &mut memo.cookie_wrapper_index,
+            );
+            std::mem::swap(
+                &mut owner_memo.serialized_wrapper_arities,
+                &mut memo.serialized_wrapper_arities,
             );
             let disabled = PreservedAnchors::default();
             let site = HeaderValueSite {
@@ -19057,6 +19152,10 @@ fn evaluate_partial_anchor(
             std::mem::swap(
                 &mut owner_memo.cookie_wrapper_index,
                 &mut memo.cookie_wrapper_index,
+            );
+            std::mem::swap(
+                &mut owner_memo.serialized_wrapper_arities,
+                &mut memo.serialized_wrapper_arities,
             );
             let Some((start, mut end)) = span else {
                 if matches!(frame, AuthValueFrame::Bare { .. })
@@ -19090,6 +19189,12 @@ fn evaluate_partial_anchor(
                 end = auth_bare_query_value_end(text, start, end);
             }
             if end <= start {
+                return PartialStep::Verdict {
+                    delegable: false,
+                    record: None,
+                };
+            }
+            if owner_memo.landing_quote_rejected {
                 return PartialStep::Verdict {
                     delegable: false,
                     record: None,
@@ -19299,7 +19404,6 @@ fn is_following_header_anchor_boundary_at(
     if empty_wrapper_closer {
         let mut probe_memo = AnchorScanMemo {
             anchor_probe_stop: true,
-            serialized_wrapper_arities: memo.serialized_wrapper_arities.clone(),
             ..AnchorScanMemo::default()
         };
         std::mem::swap(&mut probe_memo.quote_closer, &mut memo.quote_closer);
@@ -19307,6 +19411,10 @@ fn is_following_header_anchor_boundary_at(
         std::mem::swap(
             &mut probe_memo.cookie_wrapper_index,
             &mut memo.cookie_wrapper_index,
+        );
+        std::mem::swap(
+            &mut probe_memo.serialized_wrapper_arities,
+            &mut memo.serialized_wrapper_arities,
         );
         (frame, _, empty_wrapper_closer, reclassified_wrapper) =
             reclassify_glued_empty_wrapper_frame(
@@ -19327,6 +19435,10 @@ fn is_following_header_anchor_boundary_at(
             &mut probe_memo.cookie_wrapper_index,
             &mut memo.cookie_wrapper_index,
         );
+        std::mem::swap(
+            &mut probe_memo.serialized_wrapper_arities,
+            &mut memo.serialized_wrapper_arities,
+        );
     }
     let wrapper = WrapperProvenance::from_parts(reclassified_wrapper, enclosing_wrapper);
     if empty_wrapper_closer {
@@ -19335,7 +19447,6 @@ fn is_following_header_anchor_boundary_at(
     let disabled = PreservedAnchors::default();
     let mut owner_memo = AnchorScanMemo {
         anchor_probe_stop: true,
-        serialized_wrapper_arities: memo.serialized_wrapper_arities.clone(),
         ..AnchorScanMemo::default()
     };
     std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
@@ -19343,6 +19454,10 @@ fn is_following_header_anchor_boundary_at(
     std::mem::swap(
         &mut owner_memo.cookie_wrapper_index,
         &mut memo.cookie_wrapper_index,
+    );
+    std::mem::swap(
+        &mut owner_memo.serialized_wrapper_arities,
+        &mut memo.serialized_wrapper_arities,
     );
     let cred_start = if is_api_key || !matches!(frame, AuthValueFrame::Bare { .. }) {
         val_start
@@ -19381,6 +19496,10 @@ fn is_following_header_anchor_boundary_at(
                 &mut owner_memo.cookie_wrapper_index,
                 &mut memo.cookie_wrapper_index,
             );
+            std::mem::swap(
+                &mut owner_memo.serialized_wrapper_arities,
+                &mut memo.serialized_wrapper_arities,
+            );
             return true;
         }
     }
@@ -19403,6 +19522,10 @@ fn is_following_header_anchor_boundary_at(
     std::mem::swap(
         &mut owner_memo.cookie_wrapper_index,
         &mut memo.cookie_wrapper_index,
+    );
+    std::mem::swap(
+        &mut owner_memo.serialized_wrapper_arities,
+        &mut memo.serialized_wrapper_arities,
     );
     let Some((start, mut end)) = span else {
         return false;
@@ -21615,7 +21738,6 @@ fn legacy_extended_auth_anchor_final_end(
     let disabled = PreservedAnchors::default();
     let mut owner_memo = AnchorScanMemo {
         anchor_probe_stop: true,
-        serialized_wrapper_arities: memo.serialized_wrapper_arities.clone(),
         ..AnchorScanMemo::default()
     };
     std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
@@ -21623,6 +21745,10 @@ fn legacy_extended_auth_anchor_final_end(
     std::mem::swap(
         &mut owner_memo.cookie_wrapper_index,
         &mut memo.cookie_wrapper_index,
+    );
+    std::mem::swap(
+        &mut owner_memo.serialized_wrapper_arities,
+        &mut memo.serialized_wrapper_arities,
     );
     let cred_start = known_scheme_separator(text, value_start)
         .map_or(value_start, |separator| separator.credential_start);
@@ -21649,6 +21775,10 @@ fn legacy_extended_auth_anchor_final_end(
             std::mem::swap(
                 &mut owner_memo.cookie_wrapper_index,
                 &mut memo.cookie_wrapper_index,
+            );
+            std::mem::swap(
+                &mut owner_memo.serialized_wrapper_arities,
+                &mut memo.serialized_wrapper_arities,
             );
             return Some(end);
         }
@@ -21702,6 +21832,10 @@ fn legacy_extended_auth_anchor_final_end(
     std::mem::swap(
         &mut owner_memo.cookie_wrapper_index,
         &mut memo.cookie_wrapper_index,
+    );
+    std::mem::swap(
+        &mut owner_memo.serialized_wrapper_arities,
+        &mut memo.serialized_wrapper_arities,
     );
     if let Some((_, end)) = value_span {
         return Some(match frame {

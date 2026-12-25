@@ -3222,14 +3222,17 @@ class _QuoteCloserMemo:
 
 
 class _AnchorScanMemo:
-    """Cache-free counterpart to the Rust `AnchorScanMemo`: the oracle keeps
-    only the quote-closer semantic flags and the owner-probe boundary flag,
-    answering every span query by rescans, so memoized live-scanner bugs
-    cannot pass parity silently."""
+    """Oracle counterpart to the Rust `AnchorScanMemo`. Besides the
+    quote-closer semantic flags and the owner-probe/legacy-companion/landing
+    flags, it intentionally mirrors `serialized_wrapper_arities` (keyed by
+    header frame start) so wrapper arity provenance matches the live scanner.
+    Every other span query is answered by rescans rather than a memoized span
+    cache, so live-scanner cache bugs cannot pass parity silently."""
 
     def __init__(self) -> None:
         self.quote_closer = _QuoteCloserMemo()
         self.anchor_probe_stop = False
+        self.landing_quote_rejected = False
         self.legacy_auth_companion = False
         self.serialized_wrapper_arities: dict[int, int] = {}
 
@@ -3903,7 +3906,7 @@ def _single_token_known_scheme_bare_value(
             )
     if token_end < n and text[token_end] in _AUTH_EXT_TOKEN_STOPS:
         fail_end = _stop_punct_nested_scheme_fail_closed_end(
-            text, start, token_end, query_field, anchors, memo
+            text, start, token_end, bare_kind, query_field, anchors, memo
         )
         if fail_end is not None:
             return _checked_auth_span(text, (start, fail_end))
@@ -3914,13 +3917,17 @@ def _stop_punct_nested_scheme_fail_closed_end(
     text: str,
     start: int,
     cursor: int,
+    bare_kind: str,
     query_field: bool,
     anchors: _PreservedAnchors,
     memo: _AnchorScanMemo,
 ) -> int | None:
-    """Resolve a punctuated nested known scheme behind a stop-punctuation run
-    at `cursor`, or `None` to keep the original single-token span."""
+    """Resolve a punctuated nested known scheme or an unclosed guarded quote
+    behind a stop-punctuation run at `cursor`, or `None` to keep the original
+    single-token span."""
     n = len(text)
+    structural_landing = cursor < n and text[cursor] in ")]}>"
+    policy = "structural_landing" if structural_landing else "none"
     at = cursor
     while at < n and text[at] in _AUTH_EXT_TOKEN_STOPS:
         while (
@@ -3930,6 +3937,20 @@ def _stop_punct_nested_scheme_fail_closed_end(
         ):
             at += 1
         at = _skip_auth_whitespace(text, at)
+        if structural_landing and at < n and text[at] in "\"'":
+            verdict, _ = _classify_landing_tail(
+                text,
+                at,
+                bare_kind,
+                anchors,
+                "structural_landing",
+                "credential_aware",
+                memo,
+            )
+            if verdict == "reject":
+                return _strict_known_scheme_bare_fail_closed_end(
+                    text, at, query_field, anchors, memo, policy=policy
+                )
         token_end = at
         while (
             token_end < n
@@ -3951,7 +3972,7 @@ def _stop_punct_nested_scheme_fail_closed_end(
         )
         if scheme_start is not None:
             return _strict_known_scheme_bare_fail_closed_end(
-                text, scheme_start, query_field, anchors, memo, policy="none"
+                text, scheme_start, query_field, anchors, memo, policy=policy
             )
         if token_end >= n or text[token_end] not in _AUTH_EXT_TOKEN_STOPS:
             return None
@@ -4028,6 +4049,8 @@ def _strict_known_scheme_bare_value(
     while True:
         separator = _known_scheme_separator(text, cur)
         if separator is None:
+            break
+        if _known_scheme_separator_has_line_break_escape(text, separator):
             break
         next_content = _skip_python_non_eol_space(text, separator[1])
         if next_content < n and text[next_content] not in "\r\n":
@@ -4930,17 +4953,28 @@ def _classify_landing_tail(
     qf = _auth_param_quote_frame(text, pos)
     if pos < n and text[pos] in "\"'" and qf is not None:
         (kind, quote), open_len = qf
+        if _is_json_outer_quote_closer(text, pos, memo.quote_closer) or (
+            _is_strict_outer_quote_closer_with_kind(
+                text, pos + open_len, bare_kind, memo, anchors
+            )
+        ):
+            return ("clean", pos)
         closer = _find_auth_quote_closer(
             text, pos + open_len, kind, quote, query_field, memo.quote_closer
         )
-        if closer is not None:
-            if _quote_content_has_guarded_credential(
-                text, pos + open_len, closer, bare_kind, anchors, memo
-            ):
-                return ("reject", 0)
-            after = _skip_auth_whitespace(text, closer + _auth_frame_closer_len(kind))
-            if _tail_guard_rejects(text, after, bare_kind, anchors, effective_policy, memo):
-                return ("reject", 0)
+        if closer is None:
+            memo.landing_quote_rejected = True
+            return ("reject", 0)
+        if _quote_content_has_guarded_credential(
+            text, pos + open_len, closer, bare_kind, anchors, memo
+        ):
+            return ("reject", 0)
+        after = _skip_auth_whitespace(text, closer + _auth_frame_closer_len(kind))
+        if (
+            _tail_guard_rejects(text, after, bare_kind, anchors, effective_policy, memo)
+            or _prose_tail_clean_end(text, after, bare_kind, anchors, mode, memo) is None
+        ):
+            return ("reject", 0)
     return ("clean", pos)
 
 
@@ -7797,20 +7831,38 @@ def _skip_auth_whitespace(text: str, i: int) -> int:
 
 
 def _skip_known_scheme_separator(text: str, i: int) -> int:
-    """Skip the separator after a matched known scheme word."""
-    skipped_hspace = False
+    """Skip the separator after a matched known scheme word, including literal
+    whitespace escape atoms."""
     while True:
         nxt = _skip_hspace(text, i)
         if nxt > i:
             i = nxt
-            skipped_hspace = True
             continue
-        if skipped_hspace:
-            return i
         end = _literal_whitespace_escape_end(text, i)
         if end is None:
             return i
         i = end
+
+
+def _known_scheme_separator_has_line_break_escape(
+    text: str, separator: tuple[int, int]
+) -> bool:
+    """Whether a matched known-scheme separator skipped a literal `\\n` or
+    `\\r` escape atom, which still marks a record boundary for the
+    nested-scheme walk."""
+    i, end = separator
+    while i < end:
+        nxt = _skip_hspace(text, i)
+        if nxt > i:
+            i = nxt
+            continue
+        atom = _literal_whitespace_escape_end(text, i)
+        if atom is None:
+            return False
+        if text[atom - 1] in "nr":
+            return True
+        i = atom
+    return False
 
 
 def _skip_known_scheme_credential_start(text: str, i: int) -> int:
@@ -11076,6 +11128,18 @@ def _strict_value_end_scan(
                     fail_closed_anchor_start = True
                     i = atom_end
                     continue
+                scheme_end = i
+                while scheme_end > start and text[scheme_end - 1] in " \t":
+                    scheme_end -= 1
+                if (
+                    letter in "nr"
+                    and policy != "none"
+                    and _auth_header_scheme_suffix_start(text, start, scheme_end)
+                    is not None
+                ):
+                    fail_closed_anchor_start = True
+                    i = atom_end
+                    continue
                 clean_boundary = (
                     letter != "t"
                     or uri_query
@@ -12236,6 +12300,7 @@ def _evaluate_partial_anchor(
     disabled = _ANCHORS_NONE
     previous_probe = memo.anchor_probe_stop
     memo.anchor_probe_stop = True
+    memo.landing_quote_rejected = False
     try:
         span = (
             _strict_opaque_value(
@@ -12268,6 +12333,8 @@ def _evaluate_partial_anchor(
         )
     finally:
         memo.anchor_probe_stop = previous_probe
+    quote_rejected = memo.landing_quote_rejected
+    memo.landing_quote_rejected = False
     if span is None:
         if (
             frame[0] == "bare"
@@ -12289,6 +12356,8 @@ def _evaluate_partial_anchor(
         end = _auth_bare_query_value_end(text, start, end)
     if end <= start:
         return ("verdict", False, start, None, None)
+    if quote_rejected:
+        return ("verdict", False, end, None, None)
     kind, quote = frame
     final_end = end
     if kind in ("quoted", "wrapper_quoted"):
@@ -13385,8 +13454,10 @@ def _cookie_value_end(
 #
 # The per-element array tokenizer and lane resolvers mirror the Rust
 # `src/scrub_impl/serialized_headers.rs` implementation one-to-one. The
-# watermark is the only memoized structure: `_QuoteCloserMemo` and
-# `_AnchorScanMemo` stay cache-free so cache bugs cannot hide in the oracle.
+# watermark is the only per-scan cache; `_QuoteCloserMemo` and
+# `_AnchorScanMemo` carry no general span caches, apart from `_AnchorScanMemo`
+# intentionally mirroring `serialized_wrapper_arities` wrapper-arity
+# provenance so cache bugs cannot hide in the oracle.
 
 _ARRAY_LANE_COOKIE = "cookie"
 _ARRAY_LANE_API_KEY = "api_key"
