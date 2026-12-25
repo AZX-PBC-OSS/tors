@@ -4635,6 +4635,184 @@ fn log_correlation_tokens_and_spaced_http_status_tails_keep_clean_boundaries() {
     }
 }
 
+#[test]
+fn log_scrub_masks_leading_escaped_whitespace_and_status_tail_credentials() {
+    // Leading literal escaped whitespace belongs outside an owner/auth mask,
+    // while standalone conninfo still masks the whole token. Nested and quoted
+    // credentials after whitespace or status tails fail closed, preserving only
+    // clean redacted-scheme diagnostics.
+    let rows: &[(&str, &str, &str)] = &[
+        (
+            r#"["api_key_headers"]"#,
+            r"GET https://x/v1?api_key=\tSECRETMARK42 rejected",
+            r"GET https://x/v1?api_key=\t*** rejected",
+        ),
+        (
+            "all",
+            r"GET https://x/v1?api_key=\tSECRETMARK42 rejected",
+            r"GET https://x/v1?api_key=\t*** rejected",
+        ),
+        (
+            "default",
+            r"GET https://x/v1?api_key=\tSECRETMARK42 rejected",
+            "GET https://x/v1?api_key=*** rejected",
+        ),
+        (
+            r#"["api_key_headers","uri_query_creds_extended"]"#,
+            r"GET https://x/v1?api_key=\t,",
+            "GET https://x/v1?api_key=***",
+        ),
+        (
+            r#"["api_key_headers","uri_query_creds_extended"]"#,
+            "?api_key=,",
+            "?api_key=,",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            r"GET https://x/v1?authorization=\tBearer SECRETMARK42 rejected",
+            r"GET https://x/v1?authorization=\tBearer *** rejected",
+        ),
+        (
+            r#"["auth_headers"]"#,
+            r"GET https://x/v1?authorization=\tBearer SECRETMARK42 rejected",
+            r"GET https://x/v1?authorization=\tBearer *** rejected",
+        ),
+        (
+            "all",
+            "Authorization: Bearer abcdef123456 ApiKey SECRETMARK42",
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Bearer abcdef123456 :: 401 ApiKey SECRETMARK42",
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Bearer~2cfeea2142b1 prose Token SECRETMARK42",
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "GET https://x?authorization=Bearer abcdef123456 prose Bearer SECRETMARK42",
+            "GET https://x?authorization=Bearer ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Bearer abcdef123456 :: 401 \"ApiKey SECRETMARK42\"",
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Bearer~2cfeea2142b1 :: 401, \"ApiKey SECRETMARK42\"",
+            "Authorization: Bearer~2cfeea2142b1 ***",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: Bearer abcdef123456 :: 401 \"Bearer ***\"",
+            "Authorization: Bearer *** :: 401 \"Bearer ***\"",
+        ),
+        (
+            "all",
+            r#"{"url": "https://x?password=secret", "token": "SECRETMARK42"}"#,
+            r#"{"url": "https://x?password=***"}"#,
+        ),
+        (
+            "all",
+            r#"{"url":"https://x?password=secret" , "token":"SECRETMARK42"}"#,
+            r#"{"url":"https://x?password=***"}"#,
+        ),
+        (
+            "all",
+            r#"{"url":"https://x?password=secret", "next":"SECRETMARK42"#,
+            r#"{"url":"https://x?password=***"#,
+        ),
+        (
+            "all",
+            r#"{"request":{"url":"https://x?password=secret","method":"POST"},"status":200}"#,
+            r#"{"request":{"url":"https://x?password=***","method":"POST"},"status":200}"#,
+        ),
+        (
+            "all",
+            r#"{"request":{"url":"https://x?password=secret","method":""},"status":200}"#,
+            r#"{"request":{"url":"https://x?password=***","method":""},"status":200}"#,
+        ),
+        (
+            "all",
+            r#"{"url": "https://x?password=secret", "next":"safe"}"#,
+            r#"{"url": "https://x?password=***", "next":"safe"}"#,
+        ),
+        (
+            r#"["auth_headers"]"#,
+            "Authorization: opaque_tok :: 401",
+            "Authorization: opaque_tok :: 401",
+        ),
+        (
+            r#"["auth_headers_extended"]"#,
+            "Authorization: opaque_tok_with_digit_123456 :: 401",
+            "Authorization: *** :: 401",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: opaque_tok :: 401",
+            "Authorization: ***",
+        ),
+    ];
+    for &(rules, text, expected) in rows {
+        let out = core::scrub_log_text(text, Some(rules)).expect("the scrub runs");
+        assert_eq!(out, expected, "{text:?} under {rules}");
+        assert!(
+            !out.contains("SECRETMARK42"),
+            "the planted credential survived: {text:?} under {rules}"
+        );
+        assert_eq!(
+            core::scrub_log_text(&out, Some(rules)).expect("the fixed-point scrub runs"),
+            out,
+            "{text:?} under {rules} is not a fixed point"
+        );
+        if expected.ends_with('}') {
+            let _: Value = serde_json::from_str(&out)
+                .unwrap_or_else(|error| panic!("{text:?} masked to invalid JSON: {error}"));
+        }
+    }
+
+    let supported_bs = "\\".repeat(7);
+    let supported = format!(
+        "{{\"outer\":\"{{{{{supported_bs}\"u{supported_bs}\":{supported_bs}\"?password=secret{supported_bs}\"}}}}\"}}"
+    );
+    let supported_expected = supported.replace("password=secret", "password=***");
+    let rules = Some(r#"["uri_query_creds_extended"]"#);
+    assert_eq!(
+        core::scrub_log_text(&supported, rules).expect("the supported arity scrub runs"),
+        supported_expected
+    );
+
+    let over_cap_bs = "\\".repeat(9);
+    let over_cap_bare = format!(
+        "\"{{{{{over_cap_bs}\"u{over_cap_bs}\":{over_cap_bs}\"?password=secret{over_cap_bs}\"}}}}\""
+    );
+    let over_cap_bare_expected =
+        format!("\"{{{{{over_cap_bs}\"u{over_cap_bs}\":{over_cap_bs}\"?password=***");
+    assert_eq!(
+        core::scrub_log_text(&over_cap_bare, rules).expect("the over-cap bare scrub runs"),
+        over_cap_bare_expected
+    );
+
+    let over_cap_wrapped = format!(
+        "{{\"outer\":\"{{{{{over_cap_bs}\"u{over_cap_bs}\":{over_cap_bs}\"?password=secret{over_cap_bs}\"}}}}\"}}"
+    );
+    let over_cap_wrapped_expected = format!(
+        "{{\"outer\":\"{{{{{over_cap_bs}\"u{over_cap_bs}\":{over_cap_bs}\"?password=***\"}}"
+    );
+    let out = core::scrub_log_text(&over_cap_wrapped, rules).expect("the over-cap scrub runs");
+    assert_eq!(out, over_cap_wrapped_expected);
+    let _: Value = serde_json::from_str(&out).expect("the over-cap wrapped output stays JSON");
+    assert_eq!(
+        core::scrub_log_text(&out, rules).expect("the fixed-point scrub runs"),
+        out
+    );
+}
+
 // --- fold / unfold ------------------------------------------------------
 
 #[test]

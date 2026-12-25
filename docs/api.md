@@ -1414,9 +1414,10 @@ Twenty names, one closed set:
   standalone `uri_query_creds_bare` keep the owned one-span behavior (the
   shared-six `uri_query_creds` selection does not match `api_key` and stays
   borrowed). The delegation itself is a single monotonic, allocation-free
-  cursor advance. Conninfo structural handling is linear for one cached escape
-  arity; each additional distinct arity adds another O(N) line-view build,
-  with O(log K) active-container lookups.
+  cursor advance. Conninfo structural handling caches one line view per escape
+  arity in `0..=8` (at most 9 `O(N)` builds per line, so total view work and
+  retained memory stay `O(N)` with a fixed constant) with `O(log K)`
+  active-container lookups; escape arity above 8 fails closed.
 - `uri_query_creds_bare`: the opt-in bare query anchor of the SAME pass.
   It uses the extended key set with byte 0 admitted alongside `?` and `&`, so an
   un-anchored leading parameter of a query-shaped log field masks too
@@ -2031,13 +2032,18 @@ Twenty names, one closed set:
   scheme-collapsed correlation tokens under `auth_headers_strict` /
   `LOG_RULES_ALL` preserve a narrow whitespace-flanked `::` diagnostic tail
   whose status is a three-digit HTTP status `100..=599` followed by an
-  existing clean tail boundary, while scheme-less and unknown-scheme values
-  still mask whole (`Authorization: opaque_tok :: 401` becomes
-  `Authorization: ***`): `Authorization: Bearer
+  existing clean tail boundary: `Authorization: Bearer
   super_secret_token_987654321 :: 401` becomes `Authorization: Bearer *** ::
   401` under `auth_headers`, `auth_headers_extended`, `auth_headers_strict`,
   and `LOG_RULES_ALL`, and `Authorization: Bearer *** :: 401` stays
-  unchanged. Chained `:: 401 :: 502`, `:: 401 Unauthorized`,
+  unchanged. Under `auth_headers_strict` and `LOG_RULES_ALL` only,
+  scheme-less and unknown-scheme values still mask whole
+  (`Authorization: opaque_tok :: 401` becomes `Authorization: ***`);
+  `auth_headers` and `auth_headers_extended` leave
+  `opaque_tok :: 401` unchanged, while `auth_headers_extended` masks a
+  credential-shaped scheme-less token
+  (`opaque_tok_with_digit_123456 :: 401` becomes `*** :: 401`). Chained
+  `:: 401 :: 502`, `:: 401 Unauthorized`,
   `:: 401, retrying`, and `:: 401; retrying` survive. `auth_headers`,
   `auth_headers_strict`, and `LOG_RULES_ALL` fail closed on every other colon
   form each lane recognizes: `:`, `:::`, `::401`, `:: 099`, `:: 999`,
@@ -2146,6 +2152,9 @@ Twenty names, one closed set:
   https://x?api_key=*** rejected`. `?api_key=*** rejected` is an unchanged
   one-round fixed point with borrowed identity (`tors.scrub_log_text(s, rules)
   is s`) and zero `CompiledRedactor` spans when `api_key_headers` is active.
+  Leading literal `\t`/`\n`/`\r` whitespace stays outside the owner/auth
+  mask (`?api_key=\t***`, `?authorization=\tBearer ***`), while standalone
+  conninfo and `LOG_RULES_DEFAULT` mask the whole token (`?api_key=***`).
 
   When `api_key_headers` is active, standalone, composed with
   `uri_query_creds*`, or under `LOG_RULES_ALL`, it owns `[?&]api_key=` in the
@@ -2463,9 +2472,10 @@ keep their strict frames inline through eight frames and spill linearly above
 that, while plain bracketed conninfo lines allocate linearly through the
 line-scoped bracket index (including equal-splice fixed points such as
 `{"url":"https://x?password=***"}`), and multi-opener/nested conninfo lines
-additionally retain per-arity line container views (`O(N)` per cached escape
-arity) with `O(log K)` active-container lookups and line-scoped sibling-
-sequence memoization. Trailing text
+additionally retain bounded line container views for escape arities `0..=8`
+(at most 9 `O(N)` builds per line, keeping total work and memory `O(N)`, and
+failing closed above arity 8) with `O(log K)` active-container lookups and
+line-scoped sibling-sequence memoization. Trailing text
 preserved after a
 bare scheme-collapsed correlation token is a lexical boundary, not a
 certification that the trailing content is benign.
@@ -2488,17 +2498,18 @@ Callers never reapply the scrub. Cost is linear in input size for a fixed
 round count on non-memo paths (O(N log N) where the per-lane anchor-handoff
 memo populates its `BTreeMap`s, conninfo's line-scoped sibling-sequence memo
 populates its `BTreeMap`, or deferred `api_key` owner/fallback suppression
-partitions its candidates, and O(N) per distinct conninfo escape arity viewed
-plus `O(log K)` active lookup): a clean input keeps the one-round zero-copy
-path, while a firing input can cost several complete chains. Punctuation,
-container-bracket, and empty-quote handling in the strict lanes is linear in
-the input, with container-frame work on an active line built lazily when an
-initial frame-punctuation run meets a bracket closer and bounded by the
-furthest queried offset on that line; cold multi-anchor handoff chains remain
-O(N log N), deferred `api_key` owner/fallback suppression adds its
-sort/partition factor, conninfo's line-scoped sibling-sequence memo adds its
-`BTreeMap` log factor, and conninfo's per-arity line container views add
-`O(N)` per distinct cached escape arity plus `O(log K)` active lookup.
+partitions its candidates, and conninfo's bounded line container views cover
+at most arities `0..=8` in `O(N)` work/memory plus `O(log K)` active lookup):
+a clean input keeps the one-round zero-copy path, while a firing input can
+cost several complete chains. Punctuation, container-bracket, and empty-quote
+handling in the strict lanes is linear in the input, with container-frame
+work on an active line built lazily when an initial frame-punctuation run
+meets a bracket closer and bounded by the furthest queried offset on that
+line; cold multi-anchor handoff chains remain O(N log N), deferred `api_key`
+owner/fallback suppression adds its sort/partition factor, conninfo's
+line-scoped sibling-sequence memo adds its `BTreeMap` log factor, and
+conninfo's line container views add at most 9 `O(N)` builds plus `O(log K)`
+active lookup (arity above 8 fails closed).
 
 ```python
 tors.scrub_log_text(
@@ -5192,9 +5203,10 @@ rules' memoized multi-anchor and nested legacy empty-header chains, on
 conninfo's line-scoped sibling-sequence memo, on deferred `api_key` owner/fallback
 suppression's sort/partition path, and on compiled strict-auth candidate-frame
 canonicalization and suppression in same-stage strict/companion compositions or
-allowlisted fused strict presets; conninfo's
-per-arity line container views add `O(N)` per cached escape arity plus
-`O(log K)` active-container lookup (stack-inline for a single opener).
+allowlisted fused strict presets; conninfo's line container views cover
+escape arities `0..=8` (at most 9 `O(N)` builds per line, total `O(N)` work
+and retained memory) with `O(log K)` active-container lookup (stack-inline
+for a single opener), failing closed above arity 8.
 This is the surface for the redaction *a consumer writes
 themselves*: an application-specific token format, a path allowlist, a
 structured field with a checksum, a metadata key path, where the built-in
@@ -5213,10 +5225,11 @@ the builtin log rules' anchor-handoff memo populates its `BTreeMap`s
 sibling-sequence memo's `BTreeMap`, in deferred `api_key` owner/fallback
 suppression's sort/partition path, and where a compiled same-stage strict-auth
 composition or allowlisted fused strict preset
-canonicalizes and suppresses strict candidate frames; conninfo's per-arity line
-container views add `O(N)` per cached escape arity plus `O(log K)`
-active-container lookup, so an adversarial near-miss flood cannot make a rule
-quadratic.
+canonicalizes and suppresses strict candidate frames; conninfo's line container
+views cover escape arities `0..=8` (at most 9 `O(N)` builds per line, total
+`O(N)` work and retained memory) with `O(log K)` active-container lookup and
+fail-closed behavior above arity 8, so an adversarial near-miss flood cannot
+make a rule quadratic.
 Nine closed pure-Rust validators replace predicate callbacks; a shape
 the vocabulary cannot express is a new rule kind with its own pinned
 contract, not a new syntax (see [Design and scope](design.md)). Why a

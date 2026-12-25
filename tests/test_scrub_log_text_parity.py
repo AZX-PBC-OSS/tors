@@ -134,6 +134,7 @@ presented as the per-PR gate: per-PR is the default selection
 from __future__ import annotations
 
 import ast
+import collections.abc
 import functools
 import itertools
 import json
@@ -4888,15 +4889,28 @@ _CONNINFO_SAFE_VALUES = st.recursive(
 )
 
 
-@given(payload=_CONNINFO_SAFE_VALUES, depth=st.integers(0, 2))
+@given(
+    payload=_CONNINFO_SAFE_VALUES,
+    depth=st.integers(0, 2),
+    method=st.sampled_from(("POST", "")),
+    spaced=st.booleans(),
+)
 @settings(max_examples=200, deadline=None)
 def test_conninfo_nested_safe_siblings_survive_serializer_arities(
-    payload: object, depth: int
+    payload: object, depth: int, method: str, spaced: bool
 ) -> None:
-    value = {"url": "https://x?password=SECRETMARK42", "payload": payload}
-    text = json.dumps(value, separators=(",", ":"))
+    value = {
+        "request": {
+            "url": "https://x?password=SECRETMARK42",
+            "payload": payload,
+            "method": method,
+        },
+        "status": 200,
+    }
+    separators = (", ", ": ") if spaced else (",", ":")
+    text = json.dumps(value, separators=separators)
     for _ in range(depth):
-        text = json.dumps(text, separators=(",", ":"))
+        text = json.dumps(text, separators=separators)
     expected = text.replace("SECRETMARK42", "***")
     rules = ["uri_query_creds_extended"]
     redactor = tors.CompiledRedactor(
@@ -4913,9 +4927,69 @@ def test_conninfo_nested_safe_siblings_survive_serializer_arities(
     assert redactor.scrub(out) == out
     assert reference_scrub_log_text_once(out, rules) == out
     for _ in range(depth + 1):
-        out = json.loads(out)
-        expected = json.loads(expected)
+        out_obj = json.loads(out)
+        expected_obj = json.loads(expected)
+        assert out_obj == expected_obj
+        out, expected = out_obj, expected_obj
+        if not isinstance(out, str):
+            assert out["request"]["method"] == method
+            assert out["status"] == 200
+    out = tors.scrub_log_text(text, rules)
+    assert reference_scrub_log_text(text, rules) == out
+
+
+@pytest.mark.parametrize(
+    ("text", "rules", "expected"),
+    [
+        (
+            '{"url": "https://x?password=secret", "token": "SECRETMARK42"}',
+            LOG_RULES_ALL,
+            '{"url": "https://x?password=***"}',
+        ),
+        (
+            '{"url":"https://x?password=secret", "next":"SECRETMARK42',
+            LOG_RULES_ALL,
+            '{"url":"https://x?password=***',
+        ),
+        (
+            '{"request":{"url":"https://x?password=secret","method":"POST"},"status":200}',
+            LOG_RULES_ALL,
+            '{"request":{"url":"https://x?password=***","method":"POST"},"status":200}',
+        ),
+        (
+            r'GET https://x?api_key=\tSECRETMARK42',
+            LOG_RULES_ALL,
+            r'GET https://x?api_key=\t***',
+        ),
+        (
+            "Authorization: Bearer abcdef123456 ApiKey SECRETMARK42",
+            ["auth_headers_strict"],
+            "Authorization: Bearer ***",
+        ),
+        (
+            'Authorization: Bearer abcdef123456 :: 401 "ApiKey SECRETMARK42"',
+            ["auth_headers_strict"],
+            "Authorization: Bearer ***",
+        ),
+    ],
+    ids=[
+        "spaced-credential-sibling",
+        "malformed-spaced-tail",
+        "nested-string-sibling",
+        "leading-escaped-whitespace",
+        "nested-known-scheme",
+        "quoted-status-credential",
+    ],
+)
+def test_conninfo_and_tail_hardening_parity(
+    text: str, rules: collections.abc.Sequence[str], expected: str
+) -> None:
+    out = tors.scrub_log_text(text, rules)
+
     assert out == expected
+    assert reference_scrub_log_text(text, rules) == expected
+    assert "SECRETMARK42" not in out
+    assert tors.scrub_log_text(out, rules) == out
 
 
 _URI_QUERY_HEADER_NAMES = (

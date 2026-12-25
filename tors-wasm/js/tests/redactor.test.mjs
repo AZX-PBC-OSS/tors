@@ -5401,6 +5401,104 @@ test("a compiled log:all redactor slices URI-query and correlation-tail spans in
   }
 });
 
+test("compiled redactors keep remediated boundaries valid in JSON with UTF-16 spans", () => {
+  withHandle(CompiledRedactor.fromRules([Rule.builtin("all", "log:all")]), (redactor) => {
+    const c1 = "\u{1f510} GET https://x?api_key=\\tSECRETMARK42 rejected";
+    assert.equal(redactor.scrub(c1), "\u{1f510} GET https://x?api_key=\\t*** rejected");
+    let report = redactor.scrubReport(c1);
+    assert.equal(report.spans.length, 1);
+    assert.equal(c1.slice(report.spans[0].start, report.spans[0].end), "SECRETMARK42");
+
+    const spaced =
+      '{"note":"\u{1f510}","url": "https://x?password=secret", "token": "SECRETMARK42"}';
+    const spacedExpected = '{"note":"\u{1f510}","url": "https://x?password=***"}';
+    const spacedOut = redactor.scrub(spaced);
+    assert.equal(spacedOut, spacedExpected);
+    assert.deepEqual(JSON.parse(spacedOut), JSON.parse(spacedExpected));
+    assert.equal(redactor.scrub(spacedOut), spacedOut);
+    report = redactor.scrubReport(spaced);
+    assert.equal(report.spans.length, 1);
+    assert.equal(
+      spaced.slice(report.spans[0].start, report.spans[0].end),
+      'secret", "token": "SECRETMARK42',
+    );
+
+    const nested =
+      '{"note":"\u{1f510}","request":{"url":"https://x?password=secret","method":"POST"},"status":200}';
+    const nestedExpected =
+      '{"note":"\u{1f510}","request":{"url":"https://x?password=***","method":"POST"},"status":200}';
+    const nestedOut = redactor.scrub(nested);
+    assert.equal(nestedOut, nestedExpected);
+    assert.deepEqual(JSON.parse(nestedOut), JSON.parse(nestedExpected));
+    assert.equal(redactor.scrub(nestedOut), nestedOut);
+    report = redactor.scrubReport(nested);
+    assert.equal(report.spans.length, 1);
+    assert.equal(nested.slice(report.spans[0].start, report.spans[0].end), "secret");
+  });
+
+  withHandle(CompiledRedactor.fromRules([Rule.builtin("strict", "log:auth_headers_strict")]), (redactor) => {
+    const quoted =
+      '\u{1f510} Authorization: Bearer abcdef123456 :: 401 "ApiKey SECRETMARK42"';
+    assert.equal(redactor.scrub(quoted), "\u{1f510} Authorization: Bearer ***");
+    const report = redactor.scrubReport(quoted);
+    assert.equal(report.spans.length, 1);
+    assert.equal(
+      quoted.slice(report.spans[0].start, report.spans[0].end),
+      'abcdef123456 :: 401 "ApiKey SECRETMARK42"',
+    );
+    const clean = 'Authorization: Bearer abcdef123456 :: 401 "Bearer ***"';
+    assert.equal(redactor.scrub(clean), 'Authorization: Bearer *** :: 401 "Bearer ***"');
+  });
+
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("keys", "log:api_key_headers"),
+      Rule.builtin("lp", "log:libpq_conninfo_creds", { priority: 10, replace: "[LIB]" }),
+    ]),
+    (redactor) => {
+      const text = "\u{1f510} ?api_key=abc&Authorization: Bearer;password=secret";
+      assert.equal(redactor.scrub(text), "\u{1f510} ?api_key=***");
+      assert.deepEqual(redactor.matchedLabels(text), ["keys"]);
+      const report = redactor.scrubReport(text);
+      assert.equal(report.spans.length, 1);
+      assert.equal(report.spans[0].rule, "keys");
+      assert.equal(
+        text.slice(report.spans[0].start, report.spans[0].end),
+        "abc&Authorization: Bearer;password=secret",
+      );
+    },
+  );
+
+  for (const replacement of ["REDACTED", "[REDACTED]"]) {
+    withHandle(
+      CompiledRedactor.fromRules(
+        [
+          Rule.builtin("keys", "log:api_key_headers", {
+            allowPrefixes: ["sk-"],
+            replace: replacement,
+            stage: 0,
+          }),
+          Rule.builtin("query", "log:uri_query_creds_extended", { stage: 1 }),
+        ],
+        { maxRounds: 2 },
+      ),
+      (redactor) => {
+        const text = "\u{1f510} GET https://x?api_key=other";
+        const expected = `\u{1f510} GET https://x?api_key=${replacement}`;
+        assert.equal(redactor.scrub(text), expected);
+        assert.equal(redactor.scrubFolded(text), expected);
+        assert.equal(redactor.scrub(expected), expected);
+        assert.deepEqual(redactor.scrubReport(text).counts, { keys: 1 });
+        assert.deepEqual(redactor.matchedLabels(text), ["keys"]);
+        const report = redactor.scrubReport(text);
+        assert.equal(report.spans.length, 1);
+        assert.equal(report.spans[0].rule, "keys");
+        assert.equal(text.slice(report.spans[0].start, report.spans[0].end), "other");
+      },
+    );
+  }
+});
+
 // --- the handle lifetime --------------------------------------------------
 
 test("a compiled redactor releases its handle once, and every later call refuses", () => {

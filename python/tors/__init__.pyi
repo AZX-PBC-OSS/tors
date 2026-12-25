@@ -506,8 +506,12 @@ def scrub_secrets_report(
 # preserve a narrow whitespace-flanked `::` diagnostic tail whose status is a
 # three-digit HTTP status 100..=599 followed by an existing clean boundary
 # (Authorization: Bearer super_secret_token_987654321 :: 401 -> Authorization:
-# Bearer *** :: 401), while scheme-less and unknown-scheme values still mask
-# whole (Authorization: opaque_tok :: 401 -> Authorization: ***). auth_headers,
+# Bearer *** :: 401). Under auth_headers_strict and LOG_RULES_ALL only,
+# scheme-less and unknown-scheme values still mask whole (Authorization:
+# opaque_tok :: 401 -> Authorization: ***); auth_headers and
+# auth_headers_extended leave opaque_tok :: 401 unchanged, while
+# auth_headers_extended masks a credential-shaped scheme-less token
+# (opaque_tok_with_digit_123456 :: 401 -> *** :: 401). auth_headers,
 # auth_headers_strict, and LOG_RULES_ALL fail closed on every other colon form
 # each lane recognizes, with all colon and container-bracket protections
 # intact, while auth_headers_extended keeps its existing single-token
@@ -625,7 +629,10 @@ def scrub_secrets_report(
 # preceded by `?` or `&` with `=` (value stops at ASCII or Python Unicode
 # whitespace, literal \t, `&`, and record `,`/`;` boundaries while compact
 # `,`/`;` stay value content; GET https://x/v1?api_key=tok_secret rejected ->
-# GET https://x/v1?api_key=*** rejected). When api_key_headers is active,
+# GET https://x/v1?api_key=*** rejected). Leading literal \t/\n/\r
+# whitespace stays outside the owner/auth mask (?api_key=\t***,
+# ?authorization=\tBearer ***), while standalone conninfo and LOG_RULES_DEFAULT
+# mask the whole token (?api_key=***). When api_key_headers is active,
 # standalone, composed, or under LOG_RULES_ALL, it owns `[?&]api_key=` in the
 # conninfo pass and advances past the exact owned value extent, so JSON and
 # shell wrappers stay valid and compact JSON siblings still mask, while
@@ -686,8 +693,9 @@ def scrub_secrets_report(
 # keep strict frames inline through eight frames and spill linearly above that,
 # while plain bracketed conninfo lines allocate linearly through the
 # line-scoped bracket index and multi-opener/nested lines additionally retain
-# per-arity line container views (O(N) per cached escape arity) with O(log K)
-# active-container lookups and line-scoped sibling-sequence memoization.
+# bounded line container views for escape arities 0..=8 (at most 9 O(N) builds
+# per line, total O(N) work and retained memory) with O(log K) active-container
+# lookups and line-scoped sibling-sequence memoization; arity above 8 fails closed.
 # The bare_bearer and bare_bearer_strict reserved key guards stay
 # unconditional rather than active-owner gated, a documented deferred
 # boundary outside the active-owner anchor contract. In a colon-framed value
@@ -1427,8 +1435,9 @@ class CompiledRedactor:
     owner/fallback suppression's sort/partition path, and on compiled strict-auth
     candidate-frame canonicalization and suppression in same-stage
     strict/companion compositions or allowlisted fused strict presets; per-arity
-    conninfo line container views add ``O(N)`` per cached escape arity plus
-    ``O(log K)`` active-container lookup), immutable and
+    conninfo line container views cover escape arities ``0..=8`` (at most 9
+    ``O(N)`` builds per line, total ``O(N)`` work and retained memory) plus
+    ``O(log K)`` active-container lookup, failing closed above arity 8), immutable and
     shareable across threads. The rules are
     the direct mapping schema (``Rule``/``Seg``/``Replace`` are typed
     builders for it), and every scan method releases the GIL.

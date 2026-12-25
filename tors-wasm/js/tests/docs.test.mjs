@@ -389,6 +389,25 @@ test("docs URI-query header boundaries, correlation tails, and status diagnostic
   assert.equal(scrubLogText(extendedQuoted, ["auth_headers_extended"]), extendedQuoted);
 });
 
+test("docs escaped-whitespace owner and status-tail lane examples match runtime behavior", () => {
+  for (const [text, rules, expected] of [
+    ["GET https://x/v1?api_key=\\tSECRETMARK42 rejected", ["api_key_headers"], "GET https://x/v1?api_key=\\t*** rejected"],
+    ["GET https://x/v1?api_key=\\tSECRETMARK42 rejected", "all", "GET https://x/v1?api_key=\\t*** rejected"],
+    ["GET https://x/v1?api_key=\\t,", ["api_key_headers", "uri_query_creds_extended"], "GET https://x/v1?api_key=***"],
+    ["GET https://x/v1?api_key=\\tSECRETMARK42 rejected", "default", "GET https://x/v1?api_key=*** rejected"],
+    ["Authorization: opaque_tok :: 401", ["auth_headers_strict"], "Authorization: ***"],
+    ["Authorization: opaque_tok :: 401", "all", "Authorization: ***"],
+    ["Authorization: opaque_tok :: 401", ["auth_headers"], "Authorization: opaque_tok :: 401"],
+    [
+      "Authorization: opaque_tok_with_digit_123456 :: 401",
+      ["auth_headers_extended"],
+      "Authorization: *** :: 401",
+    ],
+  ]) {
+    assert.equal(scrubLogText(text, rules), expected, `${text} under ${JSON.stringify(rules)}`);
+  }
+});
+
 test("docs quoted and mixed strict header list examples match runtime behavior", () => {
   const keys = ["api_key_headers"];
   const strict = ["auth_headers_strict"];

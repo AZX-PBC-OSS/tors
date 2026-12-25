@@ -8593,6 +8593,141 @@ class TestApiKeyHeaders:
         if expected.endswith("}"):
             json.loads(out)
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                '{"url": "https://x?password=secret", "token": "SECRETMARK42"}',
+                '{"url": "https://x?password=***"}',
+            ),
+            (
+                '{"url":"https://x?password=secret" , "token":"SECRETMARK42"}',
+                '{"url":"https://x?password=***"}',
+            ),
+        ],
+        ids=["space-after-comma", "space-before-comma"],
+    )
+    def test_conninfo_credential_sibling_fails_closed_with_json_whitespace(
+        self, text: str, expected: str
+    ) -> None:
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert "SECRETMARK42" not in out
+        assert json.loads(out) == {"url": "https://x?password=***"}
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    def test_conninfo_malformed_spaced_json_tail_fails_closed(self) -> None:
+        text = '{"url":"https://x?password=secret", "next":"SECRETMARK42'
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert "SECRETMARK42" not in out
+        assert out == '{"url":"https://x?password=***'
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize(
+        "sibling",
+        ['"method":"POST"', '"method":""'],
+    )
+    def test_conninfo_nested_string_sibling_survives_outer_sibling(
+        self, sibling: str
+    ) -> None:
+        text = f'{{"request":{{"url":"https://x?password=secret",{sibling}}},"status":200}}'
+        expected = (
+            f'{{"request":{{"url":"https://x?password=***",{sibling}}},"status":200}}'
+        )
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert json.loads(out) == json.loads(expected)
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    def test_conninfo_escape_arity_above_cap_fails_closed(self) -> None:
+        supported_bs = "\\" * 7
+        supported = (
+            f'{{"outer":"{{{supported_bs}"u{supported_bs}":'
+            f'{supported_bs}"?password=secret{supported_bs}"}}"}}'
+        )
+        supported_expected = supported.replace("password=secret", "password=***")
+        rules = ["uri_query_creds_extended"]
+        assert scrub_log_text(supported, rules) == supported_expected
+
+        over_cap_bs = "\\" * 9
+        over_cap_bare = (
+            f'"{{{over_cap_bs}"u{over_cap_bs}":'
+            f'{over_cap_bs}"?password=secret{over_cap_bs}"}}"'
+        )
+        over_cap_bare_expected = (
+            f'"{{{over_cap_bs}"u{over_cap_bs}":{over_cap_bs}"?password=***'
+        )
+        assert scrub_log_text(over_cap_bare, rules) == over_cap_bare_expected
+
+        over_cap_wrapped = (
+            f'{{"outer":"{{{over_cap_bs}"u{over_cap_bs}":'
+            f'{over_cap_bs}"?password=secret{over_cap_bs}"}}"}}'
+        )
+        over_cap_wrapped_expected = (
+            f'{{"outer":"{{{over_cap_bs}"u{over_cap_bs}":'
+            f'{over_cap_bs}"?password=***"}}'
+        )
+        wrapped_out = scrub_log_text(over_cap_wrapped, rules)
+        assert wrapped_out == over_cap_wrapped_expected
+        assert json.loads(wrapped_out) == json.loads(over_cap_wrapped_expected)
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                r"GET https://x?api_key=\tSECRETMARK42",
+                LOG_RULES_ALL,
+                r"GET https://x?api_key=\t***",
+            ),
+            (
+                r"GET https://x?api_key=\nSECRETMARK42",
+                ["api_key_headers", "uri_query_creds_extended"],
+                r"GET https://x?api_key=\n***",
+            ),
+            (
+                r"GET https://x?api_key=\t,",
+                ["api_key_headers", "uri_query_creds_extended"],
+                "GET https://x?api_key=***",
+            ),
+            (
+                r"GET https://x?authorization=\tBearer SECRETMARK42",
+                AUTH_STRICT,
+                r"GET https://x?authorization=\tBearer ***",
+            ),
+            (
+                r"GET https://x?authorization=\tBearer SECRETMARK42",
+                ["auth_headers"],
+                r"GET https://x?authorization=\tBearer ***",
+            ),
+            (
+                r"GET https://x?authorization=\tBearer SECRETMARK42",
+                LOG_RULES_ALL,
+                r"GET https://x?authorization=\tBearer ***",
+            ),
+        ],
+        ids=[
+            "api-key-tab-all",
+            "api-key-newline-owner-query",
+            "api-key-tab-comma-fallback",
+            "auth-tab-strict",
+            "auth-tab-legacy",
+            "auth-tab-all",
+        ],
+    )
+    def test_leading_escaped_whitespace_uri_query_credentials_are_masked(
+        self, text: str, rules: list[str], expected: str
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert "SECRETMARK42" not in out
+        assert scrub_log_text(out, rules) == out
+
     def test_escaped_quote_api_key_query_value_keeps_valid_json_across_lanes(
         self,
     ) -> None:

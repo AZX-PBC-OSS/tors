@@ -4655,6 +4655,361 @@
       "contains_folded": true,
       "labels_folded": ["all"],
       "contains": true
+    },
+    {
+      "name": "leading-escaped-whitespace-api-key-owner",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers"
+        }
+      ],
+      "text": "GET https://x?api_key=\\tSECRETMARK42",
+      "scrub": "GET https://x?api_key=\\t***",
+      "spans": [
+        {
+          "start": 24,
+          "end": 36,
+          "rule": "keys",
+          "label": "keys"
+        }
+      ],
+      "report_counts": {
+        "keys": 1
+      },
+      "contains": true,
+      "labels": [
+        "keys"
+      ]
+    },
+    {
+      "name": "status-tail-nested-scheme-strict",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "text": "Authorization: Bearer abcdef123456 ApiKey SECRETMARK42",
+      "scrub": "Authorization: Bearer ***",
+      "spans": [
+        {
+          "start": 22,
+          "end": 54,
+          "rule": "strict",
+          "label": "strict"
+        }
+      ],
+      "report_counts": {
+        "strict": 1
+      },
+      "contains": true,
+      "labels": [
+        "strict"
+      ]
+    },
+    {
+      "name": "status-tail-nested-scheme-after-status-strict",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "text": "Authorization: Bearer abcdef123456 :: 401 ApiKey SECRETMARK42",
+      "scrub": "Authorization: Bearer ***",
+      "spans": [
+        {
+          "start": 22,
+          "end": 61,
+          "rule": "strict",
+          "label": "strict"
+        }
+      ],
+      "report_counts": {
+        "strict": 1
+      },
+      "contains": true,
+      "labels": [
+        "strict"
+      ]
+    },
+    {
+      "name": "status-tail-quoted-credential-strict",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "text": "Authorization: Bearer abcdef123456 :: 401 \"ApiKey SECRETMARK42\"",
+      "scrub": "Authorization: Bearer ***",
+      "spans": [
+        {
+          "start": 22,
+          "end": 63,
+          "rule": "strict",
+          "label": "strict"
+        }
+      ],
+      "report_counts": {
+        "strict": 1
+      },
+      "contains": true,
+      "labels": [
+        "strict"
+      ]
+    },
+    {
+      "name": "status-tail-redacted-scheme-quote-stays-clean",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "text": "Authorization: Bearer abcdef123456 :: 401 \"Bearer ***\"",
+      "scrub": "Authorization: Bearer *** :: 401 \"Bearer ***\"",
+      "spans": [
+        {
+          "start": 22,
+          "end": 34,
+          "rule": "strict",
+          "label": "strict"
+        }
+      ],
+      "report_counts": {
+        "strict": 1
+      },
+      "contains": true,
+      "labels": [
+        "strict"
+      ]
+    },
+    {
+      "name": "conninfo-spaced-json-sibling-fails-closed",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "{\"url\": \"https://x?password=secret\", \"token\": \"SECRETMARK42\"}",
+      "scrub": "{\"url\": \"https://x?password=***\"}",
+      "spans": [
+        {
+          "start": 28,
+          "end": 59,
+          "rule": "all",
+          "label": "all"
+        }
+      ],
+      "report_counts": {
+        "all": 1
+      },
+      "contains": true,
+      "labels": [
+        "all"
+      ]
+    },
+    {
+      "name": "conninfo-nested-string-sibling-keeps-outer",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "all",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "{\"request\":{\"url\":\"https://x?password=secret\",\"method\":\"POST\"},\"status\":200}",
+      "scrub": "{\"request\":{\"url\":\"https://x?password=***\",\"method\":\"POST\"},\"status\":200}",
+      "spans": [
+        {
+          "start": 38,
+          "end": 44,
+          "rule": "all",
+          "label": "all"
+        }
+      ],
+      "report_counts": {
+        "all": 1
+      },
+      "contains": true,
+      "labels": [
+        "all"
+      ]
+    },
+    {
+      "name": "api-key-owner-extent-with-libpq-priority",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers"
+        },
+        {
+          "kind": "builtin",
+          "name": "lp",
+          "builtin": "log:libpq_conninfo_creds",
+          "priority": 10,
+          "replace": "[LIB]"
+        }
+      ],
+      "text": "?api_key=abc&Authorization: Bearer;password=secret",
+      "scrub": "?api_key=***",
+      "spans": [
+        {
+          "start": 9,
+          "end": 50,
+          "rule": "keys",
+          "label": "keys"
+        }
+      ],
+      "report_counts": {
+        "keys": 1
+      },
+      "contains": true,
+      "labels": [
+        "keys"
+      ]
+    },
+    {
+      "name": "cross-stage-filtered-api-key-owner-replacement",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_prefixes": [
+            "sk-"
+          ],
+          "replace": "REDACTED",
+          "stage": 0
+        },
+        {
+          "kind": "builtin",
+          "name": "query",
+          "builtin": "log:uri_query_creds_extended",
+          "stage": 1
+        }
+      ],
+      "text": "GET https://x?api_key=other",
+      "scrub": "GET https://x?api_key=REDACTED",
+      "max_rounds": 2,
+      "spans": [
+        {
+          "start": 22,
+          "end": 27,
+          "rule": "keys",
+          "label": "keys"
+        }
+      ],
+      "report_counts": {
+        "keys": 1
+      },
+      "contains": true,
+      "labels": [
+        "keys"
+      ]
+    },
+    {
+      "name": "cross-stage-filtered-api-key-owner-bracket-replacement",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_prefixes": [
+            "sk-"
+          ],
+          "replace": "[REDACTED]",
+          "stage": 0
+        },
+        {
+          "kind": "builtin",
+          "name": "query",
+          "builtin": "log:uri_query_creds_extended",
+          "stage": 1
+        }
+      ],
+      "text": "GET https://x?api_key=other",
+      "scrub": "GET https://x?api_key=[REDACTED]",
+      "max_rounds": 2,
+      "spans": [
+        {
+          "start": 22,
+          "end": 27,
+          "rule": "keys",
+          "label": "keys"
+        }
+      ],
+      "report_counts": {
+        "keys": 1
+      },
+      "contains": true,
+      "labels": [
+        "keys"
+      ]
+    },
+    {
+      "name": "conninfo-arity-supported-boundary",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "q",
+          "builtin": "log:uri_query_creds_extended"
+        }
+      ],
+      "text": "{\"outer\":\"{\\\\\\\\\\\\\\\"u\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"?password=secret\\\\\\\\\\\\\\\"}\"}",
+      "scrub": "{\"outer\":\"{\\\\\\\\\\\\\\\"u\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"?password=***\\\\\\\\\\\\\\\"}\"}",
+      "spans": [
+        {
+          "start": 47,
+          "end": 53,
+          "rule": "q",
+          "label": "q"
+        }
+      ],
+      "report_counts": {
+        "q": 1
+      },
+      "contains": true,
+      "labels": [
+        "q"
+      ]
+    },
+    {
+      "name": "conninfo-arity-over-cap-fails-closed",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "q",
+          "builtin": "log:uri_query_creds_extended"
+        }
+      ],
+      "text": "{\"outer\":\"{\\\\\\\\\\\\\\\\\\\"u\\\\\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\\\\\"?password=secret\\\\\\\\\\\\\\\\\\\"}\"}",
+      "scrub": "{\"outer\":\"{\\\\\\\\\\\\\\\\\\\"u\\\\\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\\\\\"?password=***\"}",
+      "spans": [
+        {
+          "start": 53,
+          "end": 70,
+          "rule": "q",
+          "label": "q"
+        }
+      ],
+      "report_counts": {
+        "q": 1
+      },
+      "contains": true,
+      "labels": [
+        "q"
+      ]
     }
   ],
   "refusals": [

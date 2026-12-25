@@ -372,7 +372,16 @@ fn assert_linear_allocation_growth(
     expected: impl Fn(usize) -> String,
     rules: RuleSet,
 ) {
-    let sizes = [500usize, 1_000, 2_000];
+    assert_linear_allocation_growth_with_sizes(&[500, 1_000, 2_000], label, build, expected, rules);
+}
+
+fn assert_linear_allocation_growth_with_sizes(
+    sizes: &[usize],
+    label: &str,
+    build: impl Fn(usize) -> String,
+    expected: impl Fn(usize) -> String,
+    rules: RuleSet,
+) {
     let texts: Vec<String> = sizes.iter().map(|&size| build(size)).collect();
     let _ = measure_allocations(|| scrub_log_text(&texts[0], rules));
     let mut stats_by_size = Vec::with_capacity(sizes.len());
@@ -729,6 +738,20 @@ fn conninfo_quote_comma_and_nested_container_floods_allocate_linearly() {
             text.push('}');
             text
         },
+        rules,
+    );
+    assert_linear_allocation_growth_with_sizes(
+        &[500, 750, 1_000],
+        "distinct serialized conninfo arities",
+        |count| {
+            let mut text = String::from("{\"u\":\"?password=x");
+            for arity in (1..=count).step_by(2) {
+                text.push_str(&"\\".repeat(arity));
+                text.push_str("\",");
+            }
+            text
+        },
+        |_| "{\"u\":\"?password=***".to_owned(),
         rules,
     );
     assert_linear_allocation_growth(

@@ -1,0 +1,5 @@
+?api_key=abc&Authorization: Bearer;password=secret
+GET https://x?api_key=other
+GET https://x?api_key=sk-REALSECRET
+GET https://x?api_key=github~0123456789ab Bearer 1234567890
+GET https://x?api_key="github~0123456789ab"

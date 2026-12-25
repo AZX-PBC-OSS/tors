@@ -1307,6 +1307,42 @@ class TestApiKeyHeaderListScaling:
         )
 
     @pytest.mark.timing
+    def test_cross_stage_owner_claim_mapping_stays_linear(self) -> None:
+        """Mapping many earlier-stage owner claims through their own edits is linear."""
+        small_count = 1_000
+        large_count = 4 * small_count
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "keys",
+                    "log:api_key_headers",
+                    allow_prefixes=["public-"],
+                    stage=0,
+                ),
+                tors.Rule.builtin("query", "log:uri_query_creds_extended", stage=1),
+            ],
+            max_spans=large_count + 1,
+        )
+
+        def build(count: int) -> str:
+            return "?api_key=a" + "&api_key=a" * count
+
+        def expected(count: int) -> str:
+            return "?api_key=***" + "&api_key=***" * count
+
+        small_text = build(small_count)
+        large_text = build(large_count)
+        assert redactor.scrub(small_text) == expected(small_count)
+        assert redactor.scrub(large_text) == expected(large_count)
+        _assert_process_cpu_growth(
+            lambda: redactor.scrub(small_text),
+            lambda: redactor.scrub(large_text),
+            factor=4,
+            gate=2.5,
+            label="the cross-stage owner claim mapping pin",
+        )
+
+    @pytest.mark.timing
     @pytest.mark.parametrize(
         ("unit", "suffix"),
         [
@@ -1409,6 +1445,35 @@ class TestApiKeyHeaderListScaling:
             lambda: tors.scrub_log_text(large_text, rules),
             factor=4,
             label="the alternating serialized conninfo arity pin",
+        )
+
+    @pytest.mark.timing
+    def test_distinct_serialized_conninfo_arities_stay_linear(self) -> None:
+        """Two times the distinct arities (4x bytes) build a bounded view set."""
+
+        def build(count: int) -> str:
+            return '{"u":"?password=x' + "".join(
+                "\\" * arity + '",' for arity in range(1, 2 * count, 2)
+            )
+
+        small_text = build(200)
+        large_text = build(400)
+        rules = ["uri_query_creds_extended"]
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("query", "log:uri_query_creds_extended")]
+        )
+        for text in (small_text, large_text):
+            direct = tors.scrub_log_text(text, rules)
+            assert direct == '{"u":"?password=***'
+            assert redactor.scrub(text) == direct
+            assert tors.scrub_log_text(direct, rules) == direct
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=2,
+            gate=4.0,
+            label="the distinct serialized conninfo arity pin",
         )
 
 
@@ -1551,6 +1616,82 @@ class TestAuthHeadersStrictListScaling:
             small=16_000,
             large=64_000,
             label="the strict-auth mixed-quote escaped-key flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_redacted_scheme_tail_chains_stay_linear(self) -> None:
+        """A chain of redacted schemes is classified once, not once per suffix."""
+        small_count = 100
+        large_count = 4 * small_count
+
+        def build(count: int) -> str:
+            return (
+                "Authorization: Bearer abc, "
+                + "Bearer ***, " * count
+                + "retrying"
+            )
+
+        def expected(count: int) -> str:
+            return (
+                "Authorization: Bearer ***, "
+                + "Bearer ***, " * count
+                + "retrying"
+            )
+
+        small_text = build(small_count)
+        large_text = build(large_count)
+        for text, wanted in (
+            (small_text, expected(small_count)),
+            (large_text, expected(large_count)),
+        ):
+            for rules in (["auth_headers_strict"], "all"):
+                out = tors.scrub_log_text(text, rules)
+                assert out == wanted
+                assert tors.scrub_log_text(out, rules) == out
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(large_text, ["auth_headers_strict"]),
+            factor=4,
+            gate=2.5,
+            label="the redacted scheme tail chain pin",
+        )
+
+    @pytest.mark.timing
+    def test_redacted_scheme_tail_chains_with_prose_stay_linear(self) -> None:
+        """Benign prose between redacted schemes must not nest suffix scans."""
+        small_count = 100
+        large_count = 4 * small_count
+
+        def build(count: int) -> str:
+            return (
+                "Authorization: Bearer abc, "
+                + "Bearer *** retrying " * count
+                + "done"
+            )
+
+        def expected(count: int) -> str:
+            return (
+                "Authorization: Bearer ***, "
+                + "Bearer *** retrying " * count
+                + "done"
+            )
+
+        small_text = build(small_count)
+        large_text = build(large_count)
+        for text, wanted in (
+            (small_text, expected(small_count)),
+            (large_text, expected(large_count)),
+        ):
+            out = tors.scrub_log_text(text, ["auth_headers_strict"])
+            assert out == wanted
+            assert tors.scrub_log_text(out, ["auth_headers_strict"]) == out
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(large_text, ["auth_headers_strict"]),
+            factor=4,
+            gate=2.5,
+            label="the prose-separated redacted scheme tail chain pin",
         )
 
     @pytest.mark.timing

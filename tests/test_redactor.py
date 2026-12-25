@@ -12379,6 +12379,120 @@ def test_api_key_query_conninfo_ownership_holds_across_stage_orders(
             assert "secret" not in out
 
 
+def test_api_key_owned_extent_mirrors_owner_lane_on_tail_guarded_span() -> None:
+    """The conninfo pass must not re-enter a span the owner lane already covers."""
+    text = "?api_key=abc&Authorization: Bearer;password=secret"
+    owner_only = tors.CompiledRedactor(
+        [tors.Rule.builtin("keys", "log:api_key_headers")]
+    )
+    start = text.index("abc")
+    assert owner_only.find_spans(text) == [
+        {"start": start, "end": len(text), "rule": "keys", "label": "keys"}
+    ]
+
+    composed = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("keys", "log:api_key_headers"),
+            tors.Rule.builtin(
+                "lp", "log:libpq_conninfo_creds", priority=10, replace="[LIB]"
+            ),
+        ]
+    )
+    assert composed.scrub(text) == "?api_key=***"
+    assert [span["rule"] for span in composed.find_spans(text)] == ["keys"]
+    assert composed.matched_labels(text) == ["keys"]
+
+
+@pytest.mark.parametrize("replacement", ["REDACTED", "[REDACTED]"])
+def test_cross_stage_filtered_api_key_owner_replacement_is_not_remasked(
+    replacement: str,
+) -> None:
+    """A later-stage conninfo fallback must not re-mask an earlier owner's replacement."""
+    text = "GET https://x?api_key=other"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys",
+                "log:api_key_headers",
+                allow_prefixes=["sk-"],
+                replace=replacement,
+                stage=0,
+            ),
+            tors.Rule.builtin("query", "log:uri_query_creds_extended", stage=1),
+        ],
+        max_rounds=2,
+    )
+    expected = f"GET https://x?api_key={replacement}"
+    assert redactor.scrub(text) == expected
+    assert redactor.scrub(expected) == expected
+    assert redactor.scrub_folded(text) == expected
+    assert redactor.scrub_folded(expected) == expected
+    assert redactor.scrub_report(text)["counts"] == {"keys": 1}
+
+
+@pytest.mark.parametrize("replacement", [tors.Replace.drop(), tors.Replace.token("tok")])
+def test_cross_stage_filtered_api_key_owner_drop_and_token_are_not_remasked(
+    replacement: dict[str, Any],
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys",
+                "log:api_key_headers",
+                allow_prefixes=["sk-"],
+                replace=replacement,
+                stage=0,
+            ),
+            tors.Rule.builtin("query", "log:uri_query_creds_extended", stage=1),
+        ],
+        max_rounds=1 if replacement == tors.Replace.token("tok") else 2,
+    )
+    text = "GET https://x?api_key=other"
+
+    out = redactor.scrub(text)
+
+    if replacement == tors.Replace.drop():
+        assert out == "GET https://x?api_key="
+        assert redactor.scrub(out) == out
+        assert redactor.scrub_folded(out) == out
+    else:
+        assert out.startswith("GET https://x?api_key=tok~")
+        assert "***" not in out
+        assert redactor.scrub(out).startswith("GET https://x?api_key=tok~")
+    assert redactor.scrub_report(text)["counts"] == {"keys": 1}
+
+
+def test_exempt_api_key_suffix_after_a_preserved_prefix_still_falls_back() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys",
+                "log:api_key_headers",
+                allow_exact=["Bearer 1234567890"],
+                stage=0,
+            ),
+            tors.Rule.builtin("query", "log:uri_query_creds_extended", stage=1),
+        ]
+    )
+    text = "GET https://x?api_key=github~0123456789ab Bearer 1234567890"
+
+    assert redactor.scrub(text) == "GET https://x?api_key=github~0123456789ab ***"
+
+
+def test_allowlisted_api_key_composition_preserves_quoted_correlation_token() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys", "log:api_key_headers", allow_prefixes=["sk-"], stage=0
+            ),
+            tors.Rule.builtin("query", "log:uri_query_creds_extended", stage=1),
+        ]
+    )
+    text = 'GET https://x?api_key="github~0123456789ab"'
+
+    assert redactor.scrub(text) == text
+
+
 def test_lone_allowlisted_api_key_owner_keeps_owner_spans_without_fallback() -> None:
     allowlisted = tors.CompiledRedactor(
         [

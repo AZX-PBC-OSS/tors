@@ -2298,8 +2298,8 @@ struct BuiltinSpans {
     /// The basic/extended auth subset eligible for strict subsumption. This
     /// is span-level provenance because a preset also emits independent lanes.
     auth_companion: Vec<(usize, usize)>,
-    /// All `api_key_headers` spans, used to suppress same-stage conninfo
-    /// fallbacks that overlap a surviving header-lane owner.
+    /// All `api_key_headers` spans, used to suppress conninfo fallbacks that
+    /// overlap a surviving header-lane owner at the same or an earlier stage.
     api_key_owner: Vec<(usize, usize)>,
     /// Conninfo fallback spans for a deferred `[?&]api_key=` value.
     api_key_query_fallback: Vec<(usize, usize)>,
@@ -4095,6 +4095,102 @@ struct WindowEdit {
     rep_len: usize,
 }
 
+/// One earlier-stage `api_key_headers` owner claim in current text coordinates.
+type OwnerClaim = (usize, usize);
+
+/// Sort and merge owner claims into sorted, disjoint ranges.
+fn normalize_owner_claims(mut claims: Vec<OwnerClaim>) -> Vec<OwnerClaim> {
+    claims.retain(|&(start, end)| start < end);
+    if claims.len() <= 1 {
+        return claims;
+    }
+    claims.sort_unstable();
+    let mut merged: Vec<OwnerClaim> = Vec::with_capacity(claims.len());
+    for (start, end) in claims {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+/// Owner claims from surviving candidates that carry the `api_key_owner` flag.
+fn owner_claims_from_candidates(candidates: &[Candidate]) -> Vec<OwnerClaim> {
+    candidates
+        .iter()
+        .filter(|candidate| candidate.api_key_owner)
+        .map(|candidate| (candidate.start, candidate.end))
+        .collect()
+}
+
+/// Whether `(start, end)` overlaps any range in sorted, disjoint `claims`.
+fn claims_overlap(claims: &[OwnerClaim], start: usize, end: usize) -> bool {
+    let partition = claims.partition_point(|&(claim_start, _)| claim_start < end);
+    partition > 0 && claims[partition - 1].1 > start
+}
+
+/// Suppress deferred `api_key` fallback candidates that overlap an owner claim
+/// carried from an earlier stage.
+fn suppress_api_key_fallbacks_over_claims(candidates: &mut Vec<Candidate>, claims: &[OwnerClaim]) {
+    if claims.is_empty() || !candidates.iter().any(|c| c.api_key_query_fallback) {
+        return;
+    }
+    candidates.retain(|candidate| {
+        !candidate.api_key_query_fallback || !claims_overlap(claims, candidate.start, candidate.end)
+    });
+}
+
+/// Carry owner claims across one stage splice in one forward sweep. A claim
+/// boundary inside a replaced window collapses to the replacement's start (for
+/// a claim start) or expands to its end (for a claim end).
+fn map_claims_through_windows(claims: &[OwnerClaim], windows: &[WindowEdit]) -> Vec<OwnerClaim> {
+    let claims = normalize_owner_claims(claims.to_vec());
+    if claims.is_empty() || windows.is_empty() {
+        return claims;
+    }
+    let mut mapped: Vec<OwnerClaim> = Vec::with_capacity(claims.len());
+    let mut window_index = 0usize;
+    let mut delta = 0isize;
+    for (start, end) in claims {
+        while window_index < windows.len() && windows[window_index].end <= start {
+            let window = windows[window_index];
+            delta += window.rep_len as isize - (window.end - window.start) as isize;
+            window_index += 1;
+        }
+        let mapped_start = if window_index < windows.len() && windows[window_index].start < start {
+            (windows[window_index].start as isize + delta) as usize
+        } else {
+            (start as isize + delta) as usize
+        };
+        while window_index < windows.len() && windows[window_index].end <= end {
+            let window = windows[window_index];
+            delta += window.rep_len as isize - (window.end - window.start) as isize;
+            window_index += 1;
+        }
+        let mapped_end = if window_index < windows.len() && windows[window_index].start < end {
+            ((windows[window_index].start as isize + delta) as usize)
+                .saturating_add(windows[window_index].rep_len)
+        } else {
+            (end as isize + delta) as usize
+        };
+        if mapped_start >= mapped_end {
+            continue;
+        }
+        if let Some(last) = mapped.last_mut()
+            && mapped_start <= last.1
+        {
+            last.1 = last.1.max(mapped_end);
+        } else {
+            mapped.push((mapped_start, mapped_end));
+        }
+    }
+    mapped
+}
+
 /// Lazy raw-pipeline shadow state for multi-stage and multi-round folded
 /// scans. A single-stage, single-round redactor never allocates one.
 enum RawShadow {
@@ -4110,6 +4206,7 @@ enum RawShadow {
         raw_map: OriginMap,
         fold_map: OriginMap,
         raw_ceiling: Option<GrowthCeiling>,
+        raw_claims: Vec<OwnerClaim>,
     },
     /// The raw lane reached its fixed point; its buffers are dropped and it is
     /// not scanned again.
@@ -4288,7 +4385,10 @@ pub struct CompiledRedactor {
     strict_auth_stages: u8,
     /// True when `api_key_headers` is active only through allowlist-filtered
     /// rules alongside a separate conninfo builtin, so that conninfo builtin
-    /// must emit a post-filter fallback for live `[?&]api_key=` values.
+    /// must emit a post-filter fallback for live `[?&]api_key=` values. The
+    /// round pipelines carry post-filter owner claims across stages and map
+    /// them through splices so a later-stage fallback cannot re-mask an earlier
+    /// owner's replacement, including equal-byte fixed points.
     has_deferred_api_key_query_composition: bool,
     /// Bit `stage` is set when at least one compiled rule belongs to that
     /// stage. Used to skip divergence tracking after the last populated
@@ -4450,8 +4550,10 @@ impl CompiledRedactor {
 
     /// Does at least one rule fire? Ordinary compositions stop at the first
     /// surviving candidate, so a hit costs one rule's scan. A same-stage
-    /// strict-auth composition may scan additional rules because companion
-    /// labels are known only after post-filter subsumption. This is the fire
+    /// strict-auth composition or a deferred `api_key` owner/fallback
+    /// composition may scan additional rules because companion labels,
+    /// owner claims, and fallback suppression are known only after per-rule
+    /// filters and post-filter resolution. This is the fire
     /// predicate, not a text-difference predicate: a replacement that
     /// happens to reproduce the matched text still answers `true` while
     /// [`Self::scrub`] returns the input unchanged. Under
@@ -4483,11 +4585,13 @@ impl CompiledRedactor {
     /// `find_spans(text, false)`. When the compared calls complete within
     /// their configured budgets, it is non-empty exactly when
     /// [`Self::contains`] is true and equal to that report's label set, sorted.
-    /// Outside same-stage strict-auth compositions, each rule stops at its
-    /// first surviving candidate, a rule whose label already fired is not
-    /// scanned at all, and the scan stops once every distinct label has fired.
-    /// Strict-auth compositions collect candidates before recording labels so
-    /// suppressed companions cannot fire. The outer walk collects no report
+    /// Outside same-stage strict-auth compositions and deferred `api_key`
+    /// owner/fallback compositions, each rule stops at its first surviving
+    /// candidate, a rule whose label already fired is not scanned at all, and
+    /// the scan stops once every distinct label has fired. Those collected
+    /// paths gather candidates before recording labels so suppressed
+    /// companions or later-stage `api_key` fallbacks cannot fire. The outer
+    /// walk collects no report
     /// span list, performs no per-scan label sort, and allocates no Rust label
     /// strings (builtin detectors still run their own scan internally).
     ///
@@ -4736,23 +4840,42 @@ impl CompiledRedactor {
     ) -> Result<Option<(String, bool)>> {
         let mut spliced: Option<String> = None;
         let mut changed = false;
+        let deferred = self.has_deferred_api_key_query_composition;
+        let mut owner_claims: Vec<OwnerClaim> = Vec::new();
         for stage in 0..=3u8 {
             let source = spliced.as_deref().unwrap_or(text);
-            let candidates = self.candidates(stage, source);
+            let mut candidates = self.candidates(stage, source);
             if candidates.is_empty() {
                 continue;
             }
+            if deferred {
+                suppress_api_key_fallbacks_over_claims(&mut candidates, &owner_claims);
+                if candidates.is_empty() {
+                    continue;
+                }
+            }
+            let stage_claims = if deferred {
+                owner_claims_from_candidates(&candidates)
+            } else {
+                Vec::new()
+            };
             let resolved = resolve_raw(&candidates, &self.rules, source, self.preserved_anchors);
-            let Some(splice) = self.splice_stage(
+            let mut windows = Vec::new();
+            let splice_result = self.splice_stage(
                 source,
                 stage,
                 &resolved,
                 &[],
                 caps,
                 Some(&mut *ledger),
-                None,
-            )?
-            else {
+                deferred.then_some(&mut windows),
+            )?;
+            if deferred {
+                let mut combined = owner_claims.clone();
+                combined.extend(stage_claims);
+                owner_claims = map_claims_through_windows(&combined, &windows);
+            }
+            let Some(splice) = splice_result else {
                 continue;
             };
             // A stage can undo an earlier stage's bytes, and disjoint edits
@@ -4775,10 +4898,21 @@ impl CompiledRedactor {
     /// anything, and in a real round every stage before that one splices
     /// nothing, so the text it would have scanned is this same `text`.
     fn confirm_raw(&self, text: &str, rounds: usize, ceiling: &GrowthCeiling) -> Result<()> {
+        let deferred = self.has_deferred_api_key_query_composition;
+        let mut owner_claims: Vec<OwnerClaim> = Vec::new();
         for stage in 0..=3u8 {
-            let candidates = self.candidates(stage, text);
+            let mut candidates = self.candidates(stage, text);
             if candidates.is_empty() {
                 continue;
+            }
+            if deferred {
+                suppress_api_key_fallbacks_over_claims(&mut candidates, &owner_claims);
+                if candidates.is_empty() {
+                    continue;
+                }
+                let mut combined = owner_claims.clone();
+                combined.extend(owner_claims_from_candidates(&candidates));
+                owner_claims = normalize_owner_claims(combined);
             }
             let resolved = resolve_raw(&candidates, &self.rules, text, self.preserved_anchors);
             self.confirm_unchanged(text, &resolved, stage, rounds, ceiling)?;
@@ -5158,6 +5292,12 @@ impl CompiledRedactor {
         let mut raw_changed = false;
         let mut fold_ready = true;
         let mut cache = FoldedCache::default();
+        let deferred = self.has_deferred_api_key_query_composition;
+        let mut folded_claims: Vec<OwnerClaim> = Vec::new();
+        let mut raw_claims: Vec<OwnerClaim> = match shadow {
+            RawShadow::Diverged { raw_claims, .. } => std::mem::take(raw_claims),
+            _ => Vec::new(),
+        };
         for stage in 0..=3u8 {
             if !self.has_stage(stage) {
                 continue;
@@ -5174,8 +5314,22 @@ impl CompiledRedactor {
                 &mut cache,
             );
 
-            let raw_stage_resolved =
-                self.diverged_raw_stage(stage, source, shadow, &cache, &mut surviving)?;
+            let raw_stage_resolved = self.diverged_raw_stage(
+                stage,
+                source,
+                shadow,
+                &cache,
+                &mut surviving,
+                deferred.then_some(&mut raw_claims),
+            )?;
+            if deferred {
+                suppress_api_key_fallbacks_over_claims(&mut surviving, &folded_claims);
+            }
+            let mut current_claims = folded_claims.clone();
+            if deferred {
+                current_claims.extend(owner_claims_from_candidates(&surviving));
+                current_claims = normalize_owner_claims(current_claims);
+            }
 
             let resolved_f = if surviving.is_empty() {
                 Vec::new()
@@ -5191,7 +5345,10 @@ impl CompiledRedactor {
 
             let mut just_diverged = false;
             if divergence_possible && may_diverge {
-                let raw_cands = self.candidates(stage, source);
+                let mut raw_cands = self.candidates(stage, source);
+                if deferred {
+                    suppress_api_key_fallbacks_over_claims(&mut raw_cands, &folded_claims);
+                }
                 let resolved_r = if raw_cands.is_empty() {
                     Vec::new()
                 } else {
@@ -5203,21 +5360,33 @@ impl CompiledRedactor {
                     // round's convergence state too.
                     raw_changed |= fold_changed;
                     let raw_ceiling = caps.ceiling().cloned();
-                    let (raw_text, raw_map, changed) =
-                        self.init_diverged_raw(source, stage, &resolved_r, caps)?;
+                    if deferred {
+                        raw_claims = current_claims.clone();
+                    }
+                    let (raw_text, raw_map, changed) = self.init_diverged_raw(
+                        source,
+                        stage,
+                        &resolved_r,
+                        caps,
+                        deferred.then_some(&mut raw_claims),
+                    )?;
                     raw_changed |= changed;
                     *shadow = RawShadow::Diverged {
                         raw_text,
                         raw_map,
                         fold_map: OriginMap::identity(source.len()),
                         raw_ceiling,
+                        raw_claims: raw_claims.clone(),
                     };
                     just_diverged = true;
                 }
             }
 
+            if deferred {
+                folded_claims = current_claims.clone();
+            }
             if !resolved_f.is_empty() {
-                let need_windows = matches!(shadow, RawShadow::Diverged { .. });
+                let need_windows = deferred || matches!(shadow, RawShadow::Diverged { .. });
                 let mut fold_windows = Vec::new();
                 if let Some(splice) = self.splice_stage(
                     source,
@@ -5228,6 +5397,9 @@ impl CompiledRedactor {
                     Some(&mut *ledger),
                     need_windows.then_some(&mut fold_windows),
                 )? {
+                    if deferred {
+                        folded_claims = map_claims_through_windows(&current_claims, &fold_windows);
+                    }
                     if splice.changed {
                         fold_changed = true;
                     }
@@ -5276,6 +5448,9 @@ impl CompiledRedactor {
                 if let Some(splice) = raw_splice {
                     *raw_text = splice.text;
                     *raw_map = raw_map.splice_windows(&raw_windows);
+                    if deferred {
+                        raw_claims = map_claims_through_windows(&raw_claims, &raw_windows);
+                    }
                     raw_changed |= splice.changed;
                 }
             }
@@ -5283,6 +5458,13 @@ impl CompiledRedactor {
             if !self.has_later_stage(stage) {
                 break;
             }
+        }
+        if deferred
+            && let RawShadow::Diverged {
+                raw_claims: stored, ..
+            } = shadow
+        {
+            *stored = normalize_owner_claims(raw_claims);
         }
         if matches!(shadow, RawShadow::Synchronized) {
             raw_changed = fold_changed;
@@ -5308,10 +5490,11 @@ impl CompiledRedactor {
         stage: u8,
         resolved_r: &[Resolved],
         caps: RoundCaps<'_>,
+        claims: Option<&mut Vec<OwnerClaim>>,
     ) -> Result<(String, OriginMap, bool)> {
         let identity = OriginMap::identity(source.len());
         let mut windows = Vec::new();
-        let Some(splice) = self.splice_stage(
+        let splice = self.splice_stage(
             source,
             stage,
             resolved_r,
@@ -5319,8 +5502,11 @@ impl CompiledRedactor {
             caps,
             None,
             Some(&mut windows),
-        )?
-        else {
+        )?;
+        if let Some(claims) = claims {
+            *claims = map_claims_through_windows(claims, &windows);
+        }
+        let Some(splice) = splice else {
             return Ok((source.to_owned(), identity, false));
         };
         let raw_map = identity.splice_windows(&windows);
@@ -5337,6 +5523,7 @@ impl CompiledRedactor {
         shadow: &RawShadow,
         cache: &FoldedCache,
         surviving: &mut Vec<Candidate>,
+        claims: Option<&mut Vec<OwnerClaim>>,
     ) -> Result<Option<Vec<Resolved>>> {
         let RawShadow::Diverged {
             raw_text,
@@ -5347,9 +5534,18 @@ impl CompiledRedactor {
         else {
             return Ok(None);
         };
-        let raw_cands = self.candidates(stage, raw_text);
+        let mut raw_cands = self.candidates(stage, raw_text);
         if raw_cands.is_empty() {
             return Ok(None);
+        }
+        if let Some(claims) = claims {
+            suppress_api_key_fallbacks_over_claims(&mut raw_cands, claims);
+            if raw_cands.is_empty() {
+                return Ok(None);
+            }
+            let mut combined = claims.clone();
+            combined.extend(owner_claims_from_candidates(&raw_cands));
+            *claims = normalize_owner_claims(combined);
         }
         let resolved_r = resolve_raw(&raw_cands, &self.rules, raw_text, self.preserved_anchors);
         project_raw_obligations(
@@ -5382,15 +5578,23 @@ impl CompiledRedactor {
         shadow: &RawShadow,
     ) -> Result<()> {
         let mut cache = FoldedCache::default();
+        let deferred = self.has_deferred_api_key_query_composition;
+        let mut folded_claims: Vec<OwnerClaim> = Vec::new();
+        let mut raw_claims: Vec<OwnerClaim> = Vec::new();
         for stage in 0..=3u8 {
             if !self.has_stage(stage) {
                 continue;
             }
             let (mut surviving, _) =
                 self.stage_candidates_with_meta(text, stage, fold, false, &mut cache);
-            if let Some(resolved_r) =
-                self.diverged_raw_stage(stage, text, shadow, &cache, &mut surviving)?
-            {
+            if let Some(resolved_r) = self.diverged_raw_stage(
+                stage,
+                text,
+                shadow,
+                &cache,
+                &mut surviving,
+                deferred.then_some(&mut raw_claims),
+            )? {
                 let RawShadow::Diverged {
                     raw_text,
                     raw_ceiling,
@@ -5401,6 +5605,12 @@ impl CompiledRedactor {
                 };
                 let raw_limit = raw_ceiling.as_ref().unwrap_or(ceiling);
                 self.confirm_unchanged(raw_text, &resolved_r, stage, rounds, raw_limit)?;
+            }
+            if deferred {
+                suppress_api_key_fallbacks_over_claims(&mut surviving, &folded_claims);
+                let mut combined = folded_claims.clone();
+                combined.extend(owner_claims_from_candidates(&surviving));
+                folded_claims = normalize_owner_claims(combined);
             }
             if !surviving.is_empty() {
                 let resolved_f =
@@ -5736,11 +5946,12 @@ impl CompiledRedactor {
     }
 
     /// Drop conninfo fallback candidates for a deferred `[?&]api_key=` value
-    /// when a surviving same-stage `api_key_headers` owner overlaps them.
-    /// Because every rule's own allowlist and validator filters have already
-    /// run, an exempt or rejected owner leaves the fallback to mask the
-    /// secret. Owners are indexed with a prefix-max-end table so overlap
-    /// checks stay O(log N) per fallback.
+    /// when a surviving `api_key_headers` owner at the same or an earlier stage
+    /// overlaps them. Because every rule's own allowlist and validator filters
+    /// have already run, an exempt or rejected owner emits no surviving owner
+    /// candidate and leaves the fallback to mask the secret. Owners are indexed
+    /// per stage with a prefix-max-end table so overlap checks stay O(log N)
+    /// per fallback across the four stages.
     fn suppress_subsumed_api_key_query(&self, candidates: &mut Vec<Candidate>) {
         if !self.has_deferred_api_key_query_composition
             || !candidates.iter().any(|c| c.api_key_query_fallback)
@@ -5771,10 +5982,13 @@ impl CompiledRedactor {
                 continue;
             }
             let stage = usize::from(self.rules[candidate.rule].stage);
-            let list = &owners[stage];
-            let partition = list.partition_point(|&(start, _)| start < candidate.end);
-            if partition > 0 && prefix_max_end[stage][partition - 1] > candidate.start {
-                suppressed[index] = true;
+            for owner_stage in 0..=stage {
+                let list = &owners[owner_stage];
+                let partition = list.partition_point(|&(start, _)| start < candidate.end);
+                if partition > 0 && prefix_max_end[owner_stage][partition - 1] > candidate.start {
+                    suppressed[index] = true;
+                    break;
+                }
             }
         }
         let mut index = 0usize;
@@ -6528,10 +6742,11 @@ impl CompiledRedactor {
     /// can stop `contains` / `contains_folded` before later stages run without
     /// repeating stage scans.
     ///
-    /// The collected path covers same-stage strict-auth composition and
-    /// mutated folds with allowlisted builtins: it collects both lanes before
-    /// cross-lane suppression and list-exemption reconciliation; the ordinary
-    /// path keeps the early exits above.
+    /// The collected path covers same-stage strict-auth composition, deferred
+    /// `api_key` owner/fallback composition, and mutated folds with allowlisted
+    /// builtins: it collects both lanes before cross-lane suppression,
+    /// owner-stage fallback suppression, and list-exemption reconciliation;
+    /// the ordinary path keeps the early exits above.
     fn fire_labels(&self, text: &str, folded: Option<&MutatedFold>, fired: &mut FiredLabels) {
         if self.has_strict_subsumed_auth_composition()
             || self.has_deferred_api_key_query_composition
@@ -6562,10 +6777,12 @@ impl CompiledRedactor {
         }
     }
 
-    /// The [`Self::fire_labels`] path for strict-auth compositions and folded
-    /// builtin allowlists: collect every rule's surviving candidates across both
-    /// lanes, reconcile folded anchors and cross-lane list exemptions, apply
-    /// strict subsumption after per-rule filters, then record surviving labels.
+    /// The [`Self::fire_labels`] path for strict-auth compositions, deferred
+    /// `api_key` owner/fallback compositions, and folded builtin allowlists:
+    /// collect every rule's surviving candidates across both lanes, reconcile
+    /// folded anchors and cross-lane list exemptions, apply strict subsumption
+    /// and owner-stage `api_key` fallback suppression after per-rule filters,
+    /// then record surviving labels.
     fn fire_labels_collected(
         &self,
         text: &str,
@@ -9561,6 +9778,46 @@ mod tests {
 
     pub(super) fn scrub(redactor: &CompiledRedactor, text: &str) -> String {
         redactor.scrub(text).expect("scan runs").into_owned()
+    }
+
+    #[test]
+    fn owner_claims_map_through_changed_and_empty_windows() {
+        let growing = [WindowEdit {
+            start: 2,
+            end: 4,
+            rep_len: 3,
+        }];
+        assert_eq!(
+            map_claims_through_windows(&[(3, 5), (0, 1), (6, 7)], &growing),
+            vec![(0, 1), (2, 6), (7, 8)]
+        );
+
+        let empty = [WindowEdit {
+            start: 2,
+            end: 4,
+            rep_len: 0,
+        }];
+        assert_eq!(
+            map_claims_through_windows(&[(3, 4), (5, 6)], &empty),
+            vec![(3, 4)]
+        );
+
+        let multiple = [
+            WindowEdit {
+                start: 2,
+                end: 4,
+                rep_len: 3,
+            },
+            WindowEdit {
+                start: 6,
+                end: 8,
+                rep_len: 0,
+            },
+        ];
+        assert_eq!(
+            map_claims_through_windows(&[(1, 9)], &multiple),
+            vec![(1, 8)]
+        );
     }
 
     pub(super) fn prefix(name: &str, prefixes: &[&str], min_tail: usize) -> RuleSpec {

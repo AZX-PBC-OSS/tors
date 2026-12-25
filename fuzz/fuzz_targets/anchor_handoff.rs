@@ -30,7 +30,10 @@ use std::sync::OnceLock;
 
 use arbitrary::Arbitrary;
 use serde_json::Value;
-use tors::redactor_impl::{BuiltinRule, CompiledRedactor, RuleSpec, RuleSpecKind, SpanInfo};
+use tors::redactor_impl::{
+    BuiltinRule, CompiledRedactor, CompiledRedactorOptions, Replace, RuleSpec, RuleSpecKind,
+    SpanInfo,
+};
 use tors::scrub_impl::{RuleSet, scrub_log_text};
 
 pub const CREDENTIAL_MARKER: &str = "SECRETMARK42";
@@ -1149,6 +1152,7 @@ pub enum UriQueryValue {
     PlainMarker,
     QuotedMarker,
     EscapedMarker,
+    LeadingEscapedWhitespaceMarker,
     Masked,
 }
 
@@ -1158,6 +1162,7 @@ impl UriQueryValue {
             Self::PlainMarker => CREDENTIAL_MARKER.to_owned(),
             Self::QuotedMarker => format!("\"{CREDENTIAL_MARKER}\""),
             Self::EscapedMarker => format!("\\\"{CREDENTIAL_MARKER}\\\""),
+            Self::LeadingEscapedWhitespaceMarker => format!("\\t{CREDENTIAL_MARKER}"),
             Self::Masked => "***".to_owned(),
         }
     }
@@ -1307,6 +1312,9 @@ pub enum SchemeCorrelationTail {
     MalformedStatus,
     StatusGluedSuffix,
     NestedScheme,
+    ProseTokenNested,
+    StatusNestedScheme,
+    StatusQuotedNested,
     FollowingCorrelation,
     TrailingStars,
 }
@@ -1333,6 +1341,11 @@ impl SchemeCorrelationTail {
             Self::MalformedStatus => " :: 999".to_owned(),
             Self::StatusGluedSuffix => " :: 401SECRET".to_owned(),
             Self::NestedScheme => format!(" Bearer {CREDENTIAL_MARKER}"),
+            Self::ProseTokenNested => format!(" prose Token {CREDENTIAL_MARKER}"),
+            Self::StatusNestedScheme => format!(" :: 401 ApiKey {CREDENTIAL_MARKER}"),
+            Self::StatusQuotedNested => {
+                format!(" :: 401 \"ApiKey {CREDENTIAL_MARKER}\"")
+            }
             Self::FollowingCorrelation => {
                 format!(" github~0123456789ab&{CREDENTIAL_MARKER}")
             }
@@ -1554,23 +1567,27 @@ fn decode_wrapper(
     }
 }
 
+fn builtin_spec(name: &str, builtin: &str) -> RuleSpec {
+    RuleSpec {
+        name: name.to_owned(),
+        label: None,
+        priority: 0,
+        stage: 0,
+        validator: None,
+        allow_prefixes: Vec::new(),
+        allow_exact: Vec::new(),
+        allow_case_insensitive: false,
+        replace: None,
+        kind: RuleSpecKind::Builtin {
+            builtin: BuiltinRule::parse(builtin).expect("the generated case names a builtin"),
+        },
+    }
+}
+
 fn compile_builtins(builtins: &[&str]) -> CompiledRedactor {
     let specs: Vec<RuleSpec> = builtins
         .iter()
-        .map(|spec| RuleSpec {
-            name: (*spec).to_owned(),
-            label: None,
-            priority: 0,
-            stage: 0,
-            validator: None,
-            allow_prefixes: Vec::new(),
-            allow_exact: Vec::new(),
-            allow_case_insensitive: false,
-            replace: None,
-            kind: RuleSpecKind::Builtin {
-                builtin: BuiltinRule::parse(spec).expect("the generated case names a builtin"),
-            },
-        })
+        .map(|spec| builtin_spec(spec, spec))
         .collect();
     CompiledRedactor::compile(specs, None, None).expect("the generated builtins compile")
 }
@@ -2389,6 +2406,120 @@ fn check_uri_query_fixed_cases() {
         r#"{"url":"https://x?api_key=***", "status": 401}"#,
         "compiled compact JSON nested conninfo secret",
     );
+    for name in API_KEY_NAMES {
+        let text = format!(r"GET https://x/v1?{name}=\t{CREDENTIAL_MARKER} rejected");
+        let expected = format!(r"GET https://x/v1?{name}=\t*** rejected");
+        assert_exact(
+            RuleSet::API_KEY_HEADERS,
+            &text,
+            &expected,
+            "leading escaped-whitespace API-key owner geometry",
+        );
+        assert_exact(
+            RuleSet::ALL,
+            &text,
+            &expected,
+            "leading escaped-whitespace API-key full-chain geometry",
+        );
+    }
+    assert_exact(
+        RuleSet::DEFAULT,
+        r"GET https://x/v1?api_key=\tSECRETMARK42 rejected",
+        "GET https://x/v1?api_key=*** rejected",
+        "leading escaped-whitespace default conninfo geometry",
+    );
+    for name in AUTH_NAMES {
+        let text = format!(r"GET https://x/v1?{name}=\tBearer {CREDENTIAL_MARKER} rejected");
+        let expected = format!(r"GET https://x/v1?{name}=\tBearer *** rejected");
+        for rules in [
+            RuleSet::AUTH_HEADERS_STRICT,
+            RuleSet::AUTH_HEADERS,
+            RuleSet::ALL,
+        ] {
+            assert_exact(
+                rules,
+                &text,
+                &expected,
+                "leading escaped-whitespace bearer credential",
+            );
+        }
+    }
+    for (rules, text, expected, label) in [
+        (
+            RuleSet::API_KEY_HEADERS | RuleSet::URI_QUERY_CREDS_EXTENDED,
+            r"GET https://x/v1?api_key=\t,",
+            "GET https://x/v1?api_key=***",
+            "leading escaped-whitespace empty fallback",
+        ),
+        (
+            RuleSet::API_KEY_HEADERS | RuleSet::URI_QUERY_CREDS_EXTENDED,
+            "?api_key=,",
+            "?api_key=,",
+            "empty URI-query owner geometry preserved",
+        ),
+        (
+            RuleSet::ALL,
+            r#"{"url": "https://x?password=secret", "token": "SECRETMARK42"}"#,
+            r#"{"url": "https://x?password=***"}"#,
+            "spaced conninfo JSON sibling fails closed",
+        ),
+        (
+            RuleSet::ALL,
+            r#"{"url":"https://x?password=secret" , "token":"SECRETMARK42"}"#,
+            r#"{"url":"https://x?password=***"}"#,
+            "spaced conninfo JSON sibling before comma fails closed",
+        ),
+        (
+            RuleSet::ALL,
+            r#"{"url":"https://x?password=secret", "next":"SECRETMARK42"#,
+            r#"{"url":"https://x?password=***"#,
+            "malformed spaced conninfo JSON tail fails closed",
+        ),
+        (
+            RuleSet::ALL,
+            r#"{"request":{"url":"https://x?password=secret","method":"POST"},"status":200}"#,
+            r#"{"request":{"url":"https://x?password=***","method":"POST"},"status":200}"#,
+            "conninfo nested string sibling survives outer sibling",
+        ),
+        (
+            RuleSet::ALL,
+            r#"{"request":{"url":"https://x?password=secret","method":""},"status":200}"#,
+            r#"{"request":{"url":"https://x?password=***","method":""},"status":200}"#,
+            "conninfo empty nested string sibling survives outer sibling",
+        ),
+    ] {
+        assert_exact(rules, text, expected, label);
+        if text.starts_with('{') && expected.ends_with('}') {
+            serde_json::from_str::<Value>(expected)
+                .unwrap_or_else(|error| panic!("{label}: expected JSON is invalid: {error}"));
+        }
+    }
+    let supported_bs = "\\".repeat(7);
+    let supported = format!(
+        "{{\"outer\":\"{{{{{supported_bs}\"u{supported_bs}\":{supported_bs}\"?password=secret{supported_bs}\"}}}}\"}}"
+    );
+    let supported_expected = supported.replace("password=secret", "password=***");
+    assert_exact(
+        RuleSet::URI_QUERY_CREDS_EXTENDED,
+        &supported,
+        &supported_expected,
+        "conninfo escape arity at the supported boundary",
+    );
+    let over_cap_bs = "\\".repeat(9);
+    let over_cap_wrapped = format!(
+        "{{\"outer\":\"{{{{{over_cap_bs}\"u{over_cap_bs}\":{over_cap_bs}\"?password=secret{over_cap_bs}\"}}}}\"}}"
+    );
+    let over_cap_wrapped_expected = format!(
+        "{{\"outer\":\"{{{{{over_cap_bs}\"u{over_cap_bs}\":{over_cap_bs}\"?password=***\"}}"
+    );
+    assert_exact(
+        RuleSet::URI_QUERY_CREDS_EXTENDED,
+        &over_cap_wrapped,
+        &over_cap_wrapped_expected,
+        "conninfo escape arity above the cap fails closed",
+    );
+    serde_json::from_str::<Value>(&over_cap_wrapped_expected)
+        .expect("the over-cap wrapped conninfo output stays valid JSON");
 }
 
 fn check_scheme_correlation_fixed_cases() {
@@ -2756,6 +2887,134 @@ fn check_scheme_correlation_fixed_cases() {
         &format!("x-api-key: k1&authorization={token} ***"),
         "compiled nested flattened correlation-token guard",
     );
+    for (rules, text, expected, label) in [
+        (
+            strict,
+            "Authorization: Bearer abcdef123456 ApiKey SECRETMARK42",
+            "Authorization: Bearer ***",
+            "nested ApiKey after whitespace tail",
+        ),
+        (
+            strict,
+            "Authorization: Bearer abcdef123456 :: 401 ApiKey SECRETMARK42",
+            "Authorization: Bearer ***",
+            "nested ApiKey after HTTP status tail",
+        ),
+        (
+            strict,
+            "Authorization: Bearer~2cfeea2142b1 prose Token SECRETMARK42",
+            "Authorization: Bearer~2cfeea2142b1 ***",
+            "nested Token after correlation prose tail",
+        ),
+        (
+            strict,
+            "GET https://x?authorization=Bearer abcdef123456 prose Bearer SECRETMARK42",
+            "GET https://x?authorization=Bearer ***",
+            "nested query Bearer after prose tail",
+        ),
+        (
+            strict,
+            "Authorization: Bearer abcdef123456 :: 401 \"ApiKey SECRETMARK42\"",
+            "Authorization: Bearer ***",
+            "quoted credential after HTTP status tail",
+        ),
+        (
+            RuleSet::ALL,
+            "Authorization: Bearer abcdef123456 :: 401 \"ApiKey SECRETMARK42\"",
+            "Authorization: Bearer ***",
+            "quoted credential after HTTP status tail in full chain",
+        ),
+        (
+            strict,
+            "Authorization: Bearer~2cfeea2142b1 :: 401, \"ApiKey SECRETMARK42\"",
+            "Authorization: Bearer~2cfeea2142b1 ***",
+            "quoted credential after correlation status tail",
+        ),
+        (
+            strict,
+            "Authorization: Bearer abcdef123456 :: 401 \"Bearer ***\"",
+            "Authorization: Bearer *** :: 401 \"Bearer ***\"",
+            "clean redacted-scheme quote after HTTP status",
+        ),
+    ] {
+        assert_exact(rules, text, expected, label);
+    }
+}
+
+fn check_owner_provenance_fixed_cases() {
+    let mut owner_only = builtin_spec("keys", "log:api_key_headers");
+    owner_only.stage = 0;
+    let owner_only = CompiledRedactor::compile(vec![owner_only], None, None)
+        .expect("the owner-only redactor compiles");
+    let extent_text = "?api_key=abc&Authorization: Bearer;password=secret";
+    let expected_extent = "?api_key=***";
+    assert_eq!(
+        owner_only.scrub(extent_text).expect("a scan"),
+        expected_extent,
+        "the API-key owner extent covers the tail-guarded span"
+    );
+    let spans = owner_only.find_spans(extent_text, true).expect("a scan");
+    assert_eq!(spans.len(), 1, "the owner extent is one span: {spans:?}");
+    assert_eq!(spans[0].rule, "keys");
+    assert_eq!(spans[0].start, 9);
+    assert_eq!(
+        spans[0].end,
+        extent_text.chars().count(),
+        "the owner extent reaches the end of the guarded tail"
+    );
+
+    let keys = builtin_spec("keys", "log:api_key_headers");
+    let mut libpq = builtin_spec("lp", "log:libpq_conninfo_creds");
+    libpq.priority = 10;
+    libpq.replace = Some(Replace::Literal("[LIB]".to_owned()));
+    let composed = CompiledRedactor::compile(vec![keys, libpq], None, None)
+        .expect("the composed redactor compiles");
+    assert_eq!(
+        composed.scrub(extent_text).expect("a scan"),
+        expected_extent,
+        "a later conninfo rule does not re-enter the owner extent"
+    );
+    let spans = composed.find_spans(extent_text, true).expect("a scan");
+    assert_eq!(spans.len(), 1, "one owner span survives: {spans:?}");
+    assert_eq!(spans[0].rule, "keys");
+    assert_eq!(
+        composed.matched_labels(extent_text).expect("labels"),
+        vec!["keys"]
+    );
+
+    for replacement in ["REDACTED", "[REDACTED]"] {
+        let mut keys = builtin_spec("keys", "log:api_key_headers");
+        keys.stage = 0;
+        keys.allow_prefixes = vec!["sk-".to_owned()];
+        keys.replace = Some(Replace::Literal(replacement.to_owned()));
+        let mut query = builtin_spec("query", "log:uri_query_creds_extended");
+        query.stage = 1;
+        let mut options = CompiledRedactorOptions::default();
+        options.max_rounds = 2;
+        let redactor = CompiledRedactor::compile_with_options(vec![keys, query], options)
+            .expect("the staged redactor compiles");
+        let text = "GET https://x?api_key=other";
+        let expected = format!("GET https://x?api_key={replacement}");
+        assert_eq!(
+            redactor.scrub(text).expect("a scan"),
+            expected,
+            "a later query fallback preserves the earlier owner replacement"
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(text, tors::fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("a folded scan"),
+            expected,
+            "the folded scan preserves the earlier owner replacement"
+        );
+        let report = redactor.scrub_report(text).expect("a report");
+        assert_eq!(report.text, expected);
+        assert_eq!(report.counts, vec![("keys".to_owned(), 1)]);
+        let spans = redactor.find_spans(text, true).expect("a scan");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].rule, "keys");
+        assert_eq!(redactor.matched_labels(text).expect("labels"), vec!["keys"]);
+    }
 }
 
 /// Deterministic cells: every owner mask and anchor family, every nested
@@ -2765,6 +3024,7 @@ fn check_scheme_correlation_fixed_cases() {
 pub fn check_fixed_matrix() {
     check_uri_query_fixed_cases();
     check_scheme_correlation_fixed_cases();
+    check_owner_provenance_fixed_cases();
     for outer in [OuterLane::ApiKey, OuterLane::AuthStrict] {
         let pem = AnchorCase::fixed(outer, AnchorFamily::Pem, 0);
         let pem_built = pem.build();

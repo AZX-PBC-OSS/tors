@@ -3593,6 +3593,57 @@ test("scrubLogText preserves narrow HTTP status diagnostics and scheme-collapsed
   }
 });
 
+test("scrubLogText masks escaped-whitespace queries, nested status tails, and spaced conninfo siblings", () => {
+  const rows = [
+    ["GET https://x/v1?api_key=\\tSECRETMARK42 rejected", ["api_key_headers"], "GET https://x/v1?api_key=\\t*** rejected"],
+    ["GET https://x/v1?api_key=\\tSECRETMARK42 rejected", "all", "GET https://x/v1?api_key=\\t*** rejected"],
+    ["GET https://x/v1?api_key=\\tSECRETMARK42 rejected", "default", "GET https://x/v1?api_key=*** rejected"],
+    ["GET https://x/v1?api_key=\\t,", ["api_key_headers", "uri_query_creds_extended"], "GET https://x/v1?api_key=***"],
+    ["?api_key=,", ["api_key_headers", "uri_query_creds_extended"], "?api_key=,"],
+    ["GET https://x/v1?authorization=\\tBearer SECRETMARK42 rejected", ["auth_headers_strict"], "GET https://x/v1?authorization=\\tBearer *** rejected"],
+    ["GET https://x/v1?authorization=\\tBearer SECRETMARK42 rejected", ["auth_headers"], "GET https://x/v1?authorization=\\tBearer *** rejected"],
+    ["Authorization: Bearer abcdef123456 ApiKey SECRETMARK42", "all", "Authorization: Bearer ***"],
+    ["Authorization: Bearer abcdef123456 :: 401 ApiKey SECRETMARK42", ["auth_headers_strict"], "Authorization: Bearer ***"],
+    ["Authorization: Bearer~2cfeea2142b1 prose Token SECRETMARK42", ["auth_headers_strict"], "Authorization: Bearer~2cfeea2142b1 ***"],
+    ["GET https://x?authorization=Bearer abcdef123456 prose Bearer SECRETMARK42", ["auth_headers_strict"], "GET https://x?authorization=Bearer ***"],
+    ['Authorization: Bearer abcdef123456 :: 401 "ApiKey SECRETMARK42"', ["auth_headers_strict"], "Authorization: Bearer ***"],
+    ['Authorization: Bearer~2cfeea2142b1 :: 401, "ApiKey SECRETMARK42"', ["auth_headers_strict"], "Authorization: Bearer~2cfeea2142b1 ***"],
+    ['Authorization: Bearer abcdef123456 :: 401 "Bearer ***"', ["auth_headers_strict"], 'Authorization: Bearer *** :: 401 "Bearer ***"'],
+    ['{"url": "https://x?password=secret", "token": "SECRETMARK42"}', "all", '{"url": "https://x?password=***"}'],
+    ['{"url":"https://x?password=secret" , "token":"SECRETMARK42"}', "all", '{"url":"https://x?password=***"}'],
+    ['{"url":"https://x?password=secret", "next":"SECRETMARK42', "all", '{"url":"https://x?password=***'],
+    ['{"request":{"url":"https://x?password=secret","method":"POST"},"status":200}', "all", '{"request":{"url":"https://x?password=***","method":"POST"},"status":200}'],
+    ['{"request":{"url":"https://x?password=secret","method":""},"status":200}', "all", '{"request":{"url":"https://x?password=***","method":""},"status":200}'],
+    ['{"url": "https://x?password=secret", "next":"safe"}', "all", '{"url": "https://x?password=***", "next":"safe"}'],
+    ["Authorization: opaque_tok :: 401", ["auth_headers"], "Authorization: opaque_tok :: 401"],
+    ["Authorization: opaque_tok_with_digit_123456 :: 401", ["auth_headers_extended"], "Authorization: *** :: 401"],
+    ["Authorization: opaque_tok :: 401", ["auth_headers_strict"], "Authorization: ***"],
+  ];
+  for (const [text, rules, expected] of rows) {
+    const out = scrubLogText(text, rules);
+    assert.equal(out, expected, `${text} under ${JSON.stringify(rules)}`);
+    assert.doesNotMatch(out, /SECRETMARK42/, text);
+    assert.equal(scrubLogText(out, rules), out, `${text} is a fixed point`);
+    if (expected.endsWith("}")) {
+      assert.deepEqual(JSON.parse(out), JSON.parse(expected), text);
+    }
+  }
+
+  const supportedBs = "\\".repeat(7);
+  const supported = `{"outer":"{${supportedBs}"u${supportedBs}":${supportedBs}"?password=secret${supportedBs}"}"}`;
+  const supportedExpected = supported.replace("password=secret", "password=***");
+  const rules = ["uri_query_creds_extended"];
+  assert.equal(scrubLogText(supported, rules), supportedExpected);
+
+  const overCapBs = "\\".repeat(9);
+  const overCap = `{"outer":"{${overCapBs}"u${overCapBs}":${overCapBs}"?password=secret${overCapBs}"}"}`;
+  const overCapExpected = `{"outer":"{${overCapBs}"u${overCapBs}":${overCapBs}"?password=***"}`;
+  const out = scrubLogText(overCap, rules);
+  assert.equal(out, overCapExpected);
+  assert.deepEqual(JSON.parse(out), JSON.parse(overCapExpected));
+  assert.equal(scrubLogText(out, rules), out);
+});
+
 // --- lone surrogates ------------------------------------------------------
 
 // A JavaScript string is a sequence of UTF-16 code units and may hold an unpaired

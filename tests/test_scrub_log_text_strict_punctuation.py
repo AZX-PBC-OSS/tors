@@ -39,9 +39,10 @@ def _assert_anchor_fixed_point(
     secrets: collections.abc.Sequence[str] = (),
 ) -> str:
     """Assert exact masking, model-free secret absence, anchor preservation,
-    two-call idempotency, and one-round stability of the output."""
+    two-call idempotency, and oracle parity of the input and output."""
     out = scrub_log_text(text, rules)
     assert out == expected, (text, rules)
+    assert reference_scrub_log_text(text, rules) == out, (text, rules)
     assert scrub_log_text(expected, rules) == expected, (text, rules)
     assert reference.reference_scrub_log_text_once(expected, rules) == expected, (
         text,
@@ -2740,6 +2741,110 @@ class TestPunctuationLedStrictValues:
             _assert_anchor_fixed_point(
                 text, rules, expected, secrets=("SECRETMARK42",)
             )
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                "Authorization: Bearer abcdef123456 ApiKey SECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456 ApiKey SECRETMARK42",
+                LOG_RULES_ALL,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456 :: 401 ApiKey SECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer~2cfeea2142b1 prose Token SECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                "GET https://x?authorization=Bearer abcdef123456 prose Bearer SECRETMARK42",
+                AUTH_STRICT,
+                "GET https://x?authorization=Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456 Bearer SECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456 Token SECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456 Basic SECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+        ],
+        ids=[
+            "bare-nested-apikey-strict",
+            "bare-nested-apikey-all",
+            "status-nested-apikey-strict",
+            "correlation-prose-token-strict",
+            "query-prose-bearer-strict",
+            "bare-nested-bearer-strict",
+            "bare-nested-token-strict",
+            "bare-nested-basic-strict",
+        ],
+    )
+    def test_nested_known_scheme_after_whitespace_and_status_tails_fails_closed(
+        self, text: str, rules: collections.abc.Sequence[str], expected: str
+    ) -> None:
+        _assert_anchor_fixed_point(text, rules, expected, secrets=("SECRETMARK42",))
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                'Authorization: Bearer abcdef123456 :: 401 "ApiKey SECRETMARK42"',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer abcdef123456 :: 401 "ApiKey SECRETMARK42"',
+                LOG_RULES_ALL,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer~2cfeea2142b1 :: 401, "ApiKey SECRETMARK42"',
+                AUTH_STRICT,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+            (
+                'Authorization: Bearer~2cfeea2142b1 :: 401, "ApiKey SECRETMARK42"',
+                LOG_RULES_ALL,
+                "Authorization: Bearer~2cfeea2142b1 ***",
+            ),
+        ],
+        ids=[
+            "bare-status-quoted-apikey-strict",
+            "bare-status-quoted-apikey-all",
+            "correlation-status-quoted-apikey-strict",
+            "correlation-status-quoted-apikey-all",
+        ],
+    )
+    def test_quoted_credential_after_http_status_fails_closed(
+        self, text: str, rules: collections.abc.Sequence[str], expected: str
+    ) -> None:
+        _assert_anchor_fixed_point(text, rules, expected, secrets=("SECRETMARK42",))
+
+    def test_redacted_scheme_quote_after_http_status_stays_a_clean_diagnostic(
+        self,
+    ) -> None:
+        text = 'Authorization: Bearer abcdef123456 :: 401 "Bearer ***"'
+        expected = 'Authorization: Bearer *** :: 401 "Bearer ***"'
+
+        _assert_anchor_fixed_point(text, AUTH_STRICT, expected)
 
     def test_nested_object_array_element_with_sibling_survives_depth_two_serialization(
         self,

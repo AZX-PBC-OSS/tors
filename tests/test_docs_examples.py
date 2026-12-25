@@ -502,6 +502,21 @@ class TestApiReferenceExamples:
                 "GET https://x/v1?api_key=***, retrying",
             ),
             (
+                r"GET https://x?api_key=\tSECRETMARK42",
+                ["api_key_headers"],
+                r"GET https://x?api_key=\t***",
+            ),
+            (
+                r"GET https://x?api_key=\tSECRETMARK42",
+                None,
+                "GET https://x?api_key=***",
+            ),
+            (
+                r"GET https://x?authorization=\tBearer SECRETMARK42",
+                ["auth_headers_strict"],
+                r"GET https://x?authorization=\tBearer ***",
+            ),
+            (
                 "?api_key=*** rejected",
                 ["api_key_headers"],
                 "?api_key=*** rejected",

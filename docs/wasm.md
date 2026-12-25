@@ -92,11 +92,15 @@ reserved anchor fail closed. Known-scheme single-token credentials across the
 auth-header lanes and bare scheme-collapsed correlation tokens under
 `auth_headers_strict` / `LOG_RULES_ALL` preserve a narrow whitespace-flanked
 `::` diagnostic tail whose status is a three-digit HTTP status `100..=599`
-followed by an existing clean boundary, while scheme-less and unknown-scheme
-values still mask whole (`Authorization: opaque_tok :: 401` becomes
-`Authorization: ***`):
+followed by an existing clean boundary:
 `Authorization: Bearer super_secret_token_987654321 :: 401` becomes
-`Authorization: Bearer *** :: 401`. `auth_headers`, `auth_headers_strict`, and
+`Authorization: Bearer *** :: 401`. Under `auth_headers_strict` and
+`LOG_RULES_ALL` only, scheme-less and unknown-scheme values still mask whole
+(`Authorization: opaque_tok :: 401` becomes `Authorization: ***`);
+`auth_headers` and `auth_headers_extended` leave `opaque_tok :: 401`
+unchanged, while `auth_headers_extended` masks a credential-shaped scheme-less
+token (`opaque_tok_with_digit_123456 :: 401` becomes `*** :: 401`).
+`auth_headers`, `auth_headers_strict`, and
 `LOG_RULES_ALL` fail closed on every other colon form each lane recognizes
 (`:`, `:::`, `::401`, `:: 099`, `:: 999`, glued status text, or a structural
 run after the status).
@@ -171,17 +175,22 @@ becomes `{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}`, and
 `{"url":"https://x?api_key=***", "status": 401}`. A `CompiledRedactor` reports
 zero spans on `?api_key=***` under `log:api_key_headers` and `log:all`, while
 `log:default`, `log:uri_query_creds_extended`, and `log:uri_query_creds_bare`
-keep their existing one-span behavior. The query-boundary walks and
-active-owner cursor advance are linear with bounded stack state. Clean no-edit
+keep their existing one-span behavior. Leading literal `\t`/`\n`/`\r`
+whitespace stays outside the owner/auth mask (`?api_key=\t***`,
+`?authorization=\tBearer ***`), while standalone conninfo and
+`LOG_RULES_DEFAULT` mask the whole token (`?api_key=***`). The query-boundary
+walks and active-owner cursor advance are linear with bounded stack state. Clean
+no-edit
 fixed points that take a rule-free `Cow::Borrowed` path — standalone
 `auth_headers_strict`, `api_key_headers`, clean `[?&]api_key=***`, these walks,
 active-owner `[?&]api_key=` cursor advances, and unbracketed conninfo scans —
 allocate nothing. Companion strict+legacy scans keep strict frames inline
 through eight frames and spill linearly above that, while plain bracketed
 conninfo lines allocate linearly through the line-scoped bracket index and
-multi-opener/nested lines additionally retain per-arity line container views
-(`O(N)` per cached escape arity) with `O(log K)` active-container lookups and
-line-scoped sibling-sequence memoization.
+multi-opener/nested lines additionally retain bounded line container views for
+escape arities `0..=8` (at most 9 `O(N)` builds per line, total `O(N)` work
+and retained memory) with `O(log K)` active-container lookups and line-scoped
+sibling-sequence memoization; escape arity above 8 fails closed.
 
 A bare `Bearer` credential ends where the log line puts its own delimiter: end
 of text, whitespace, a structural closer (`,`, `;`, `'`, `"`, `)`, `]`, `}`,
@@ -285,8 +294,9 @@ container-frame work on an active line bounded by the furthest queried offset
 on that line; cold multi-anchor handoff chains remain O(N log N), deferred
 `api_key` owner/fallback suppression adds its sort/partition factor,
 conninfo's line-scoped sibling-sequence memo adds its `BTreeMap` log factor,
-and conninfo's per-arity line container views add `O(N)` per distinct cached
-escape arity plus `O(log K)` active lookup. URI-query
+and conninfo's line container views cover escape arities `0..=8` (at most 9
+`O(N)` builds per line, total `O(N)` work and retained memory) with `O(log K)`
+active lookup; deeper arities fail closed. URI-query
 header boundary and narrow `:: <HTTP status 100..=599>` diagnostic scans are
 forward-only linear walks with bounded stack state, and active-owner
 `[?&]api_key=` conninfo delegation advances one monotonic cursor with one
@@ -297,7 +307,7 @@ advances, and unbracketed conninfo scans — allocate nothing; companion
 strict+legacy scans keep strict frames inline through eight frames and spill
 linearly above that, while plain bracketed conninfo lines allocate linearly
 through the line-scoped bracket index and multi-opener/nested lines
-additionally retain per-arity line container views with `O(log K)`
+additionally retain bounded `0..=8` line container views with `O(log K)`
 active-container lookups.
 The `;&<k>=<v>` shape (`Authorization: ;&mac=TOPSECRET123` returns
 `Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape

@@ -115,8 +115,12 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// whose status is a three-digit HTTP status `100..=599` followed by an
 /// existing clean boundary (`Authorization: Bearer
 /// super_secret_token_987654321 :: 401` -> `Authorization: Bearer *** ::
-/// 401`), while scheme-less and unknown-scheme values still mask whole
-/// (`Authorization: opaque_tok :: 401` -> `Authorization: ***`). `auth_headers`, `auth_headers_strict`, and `LOG_RULES_ALL` fail
+/// 401`). Under `auth_headers_strict` and `LOG_RULES_ALL` only, scheme-less
+/// and unknown-scheme values still mask whole (`Authorization: opaque_tok :: 401` -> `Authorization: ***`);
+/// `auth_headers` and `auth_headers_extended` leave `opaque_tok :: 401`
+/// unchanged, while `auth_headers_extended` masks a credential-shaped
+/// scheme-less token (`opaque_tok_with_digit_123456 :: 401` -> `*** :: 401`).
+/// `auth_headers`, `auth_headers_strict`, and `LOG_RULES_ALL` fail
 /// closed on every other colon form each lane recognizes, with all colon and
 /// container-bracket protections intact, while `auth_headers_extended` keeps
 /// its existing single-token trailing-prose behavior for those other forms.
@@ -189,17 +193,18 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// anchor context, cold-path `BTreeMap`s for multi-anchor chains and nested
 /// legacy empty-header chains, and conninfo's line-scoped sibling-sequence
 /// verdict memo), deferred `api_key` owner/fallback
-/// suppression's sort/partition path, and conninfo's per-arity line container
-/// views (`O(N)` build per cached escape arity plus `O(log K)` active-container
-/// lookup), keeping non-memo scans linear with no heap allocation for the memo
+/// suppression's sort/partition path, and conninfo's line container views
+/// (escape arities `0..=8`, at most 9 `O(N)` builds per line with total `O(N)`
+/// work and retained memory, plus `O(log K)` active-container lookup; arity
+/// above 8 fails closed), keeping non-memo scans linear with no heap allocation for the memo
 /// on ordinary single-anchor paths; punctuation,
 /// container-bracket, and empty-quote handling is linear in the input, with
 /// container-frame work on an active line bounded by the furthest queried
 /// offset on that line, while cold multi-anchor handoff chains and deferred
 /// `api_key` owner/fallback suppression remain O(N log N), conninfo's
 /// line-scoped sibling-sequence memo adds its `BTreeMap` log factor, and
-/// per-arity line container views add `O(N)` per cached escape arity plus
-/// `O(log K)` active lookup; the
+/// line container views cover escape arities `0..=8` in bounded `O(N)` work
+/// and retained memory plus `O(log K)` active lookup; the
 /// `bare_bearer` and `bare_bearer_strict` reserved key guards stay
 /// unconditional rather than active-owner gated, a documented deferred
 /// boundary. Valid mid-value PEM
@@ -227,7 +232,11 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// Python Unicode whitespace, literal `\t`, `&`, and record `,`/`;`
 /// boundaries while compact `,`/`;` stay value content; `GET
 /// https://x/v1?api_key=tok_secret rejected` -> `GET
-/// https://x/v1?api_key=*** rejected`), with `api_key_headers` owning
+/// https://x/v1?api_key=*** rejected`). Leading literal `\t`/`\n`/`\r`
+/// whitespace stays outside the owner/auth mask (`?api_key=\t***`,
+/// `?authorization=\tBearer ***`), while standalone conninfo and
+/// `LOG_RULES_DEFAULT` mask the whole token (`?api_key=***`). With
+/// `api_key_headers` owning
 /// `[?&]api_key=` in the conninfo pass when active (standalone, composed, or
 /// under `LOG_RULES_ALL`) and advancing past the exact owned extent so JSON and
 /// shell wrappers stay valid and compact JSON siblings still mask, while
@@ -243,8 +252,9 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// nothing; companion strict+legacy scans keep strict frames inline through
 /// eight frames and spill linearly above that, while plain bracketed conninfo
 /// lines allocate linearly through the line-scoped bracket index and
-/// multi-opener/nested lines additionally retain per-arity line container views
-/// with `O(log K)` active-container lookups. OAuth token parameters, bare JWTs and presigned-URL
+/// multi-opener/nested lines additionally retain bounded line container views
+/// for arities `0..=8` (at most 9 `O(N)` builds per line; deeper escapes fail
+/// closed) with `O(log K)` active-container lookups. OAuth token parameters, bare JWTs and presigned-URL
 /// signatures (quote-aware frames across the auth-header, API-key, cookie,
 /// and OAuth lanes scan maximal backslash runs by escape depth: `1 mod 4` and
 /// `2 mod 8` closer runs preserve repr-escaped JSON outer quotes and sibling
@@ -313,8 +323,8 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// offset on that line, while cold multi-anchor handoff chains and deferred
 /// `api_key` owner/fallback suppression remain O(N log N), conninfo's
 /// line-scoped sibling-sequence memo adds its `BTreeMap` log factor, and
-/// per-arity line container views add `O(N)` per cached escape arity plus
-/// `O(log K)` active lookup. In a
+/// line container views cover escape arities `0..=8` in bounded `O(N)` work
+/// and retained memory plus `O(log K)` active lookup. In a
 /// colon-framed value `&` ends the
 /// value only before a complete active handoff, a non-anchor logfmt field, or
 /// an empty record tail; in an `=`-delimited query field a clean `&` ends

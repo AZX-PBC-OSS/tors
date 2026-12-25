@@ -767,6 +767,147 @@ fn compiled_log_query_and_correlation_tails_slice_utf16_spans() {
 }
 
 #[test]
+fn compiled_log_remediated_boundaries_keep_utf16_spans_and_valid_json() {
+    let all =
+        compiled(json!({"rules": [{"kind": "builtin", "name": "all", "builtin": "log:all"}]}));
+    let strict = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "strict", "builtin": "log:auth_headers_strict"
+    }]}));
+
+    for (redactor, text, expected, slice) in [
+        (
+            &all,
+            "\u{1f510} GET https://x?api_key=\\tSECRETMARK42 rejected",
+            "\u{1f510} GET https://x?api_key=\\t*** rejected",
+            "SECRETMARK42",
+        ),
+        (
+            &strict,
+            "\u{1f510} Authorization: Bearer abcdef123456 :: 401 \"ApiKey SECRETMARK42\"",
+            "\u{1f510} Authorization: Bearer ***",
+            "abcdef123456 :: 401 \"ApiKey SECRETMARK42\"",
+        ),
+        (
+            &strict,
+            "\u{1f510} Authorization: Bearer abcdef123456 :: 401 \"Bearer ***\"",
+            "\u{1f510} Authorization: Bearer *** :: 401 \"Bearer ***\"",
+            "abcdef123456",
+        ),
+    ] {
+        let out = redactor.scrub(text).expect("a scan");
+        assert_eq!(out, expected, "{text:?}");
+        assert!(!out.contains("SECRETMARK42"), "{text:?}");
+        assert_eq!(redactor.scrub(&out).expect("a scan"), out, "{text:?}");
+        let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+        let reported = spans(&report);
+        assert_eq!(reported.len(), 1, "{text:?}: {reported:?}");
+        assert_eq!(js_slice(text, reported[0].0, reported[0].1), slice);
+    }
+
+    let json_text = "{\"note\":\"\u{1f510}\",\"url\": \"https://x?password=secret\", \"token\": \"SECRETMARK42\"}";
+    let json_expected = "{\"note\":\"\u{1f510}\",\"url\": \"https://x?password=***\"}";
+    let out = all.scrub(json_text).expect("a scan");
+    assert_eq!(out, json_expected);
+    assert_eq!(parse_json(&out), parse_json(json_expected));
+    assert_eq!(all.scrub(&out).expect("a scan"), out);
+    let report = parse_json(&all.scrub_report_json(json_text).expect("a report"));
+    let reported = spans(&report);
+    assert_eq!(reported.len(), 1);
+    assert_eq!(
+        js_slice(json_text, reported[0].0, reported[0].1),
+        "secret\", \"token\": \"SECRETMARK42"
+    );
+
+    let nested_text = "{\"note\":\"\u{1f510}\",\"request\":{\"url\":\"https://x?password=secret\",\"method\":\"POST\"},\"status\":200}";
+    let nested_expected = "{\"note\":\"\u{1f510}\",\"request\":{\"url\":\"https://x?password=***\",\"method\":\"POST\"},\"status\":200}";
+    let out = all.scrub(nested_text).expect("a scan");
+    assert_eq!(out, nested_expected);
+    assert_eq!(parse_json(&out), parse_json(nested_expected));
+    assert_eq!(all.scrub(&out).expect("a scan"), out);
+    let report = parse_json(&all.scrub_report_json(nested_text).expect("a report"));
+    let reported = spans(&report);
+    assert_eq!(reported.len(), 1);
+    assert_eq!(
+        js_slice(nested_text, reported[0].0, reported[0].1),
+        "secret"
+    );
+
+    let owner = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"}
+    ]}));
+    let owner_text = "\u{1f510} ?api_key=abc&Authorization: Bearer;password=secret";
+    assert_eq!(
+        owner.scrub(owner_text).expect("a scan"),
+        "\u{1f510} ?api_key=***"
+    );
+    let reported = spans(&parse_json(
+        &owner.find_spans_json(owner_text, true).expect("a scan"),
+    ));
+    assert_eq!(reported.len(), 1);
+    assert_eq!(
+        js_slice(owner_text, reported[0].0, reported[0].1),
+        "abc&Authorization: Bearer;password=secret"
+    );
+    let composed = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "keys", "builtin": "log:api_key_headers"},
+        {
+            "kind": "builtin", "name": "lp", "builtin": "log:libpq_conninfo_creds",
+            "priority": 10, "replace": "[LIB]"
+        }
+    ]}));
+    assert_eq!(
+        composed.scrub(owner_text).expect("a scan"),
+        "\u{1f510} ?api_key=***"
+    );
+    let reported = spans(&parse_json(
+        &composed.find_spans_json(owner_text, true).expect("a scan"),
+    ));
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].2, "keys");
+    assert_eq!(
+        parse_json(&composed.matched_labels_json(owner_text).expect("labels")),
+        json!(["keys"])
+    );
+
+    for replacement in ["REDACTED", "[REDACTED]"] {
+        let staged = compiled(json!({
+            "rules": [
+                {
+                    "kind": "builtin", "name": "keys", "builtin": "log:api_key_headers",
+                    "allow_prefixes": ["sk-"], "replace": replacement, "stage": 0
+                },
+                {
+                    "kind": "builtin", "name": "query",
+                    "builtin": "log:uri_query_creds_extended", "stage": 1
+                }
+            ],
+            "max_rounds": 2
+        }));
+        let text = "\u{1f510} GET https://x?api_key=other";
+        let expected = format!("\u{1f510} GET https://x?api_key={replacement}");
+        assert_eq!(staged.scrub(text).expect("a scan"), expected);
+        assert_eq!(
+            staged
+                .scrub_folded(text, Some("ascii_printable"), None, None, &[])
+                .expect("a folded scan"),
+            expected
+        );
+        assert_eq!(staged.scrub(&expected).expect("a scan"), expected);
+        let report = parse_json(&staged.scrub_report_json(text).expect("a report"));
+        assert_eq!(report["text"], expected);
+        assert_eq!(report["counts"], json!({"keys": 1}));
+        let reported = spans(&report);
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].2, "keys");
+        assert_eq!(js_slice(text, reported[0].0, reported[0].1), "other");
+        assert_eq!(
+            parse_json(&staged.matched_labels_json(text).expect("labels")),
+            json!(["keys"])
+        );
+    }
+}
+
+#[test]
 fn composed_builtins_gate_handoffs_and_preserve_repr_frames() {
     let builtin = |spec: &str| {
         compiled(json!({"rules": [
