@@ -4098,24 +4098,34 @@ struct WindowEdit {
 /// One earlier-stage `api_key_headers` owner claim in current text coordinates.
 type OwnerClaim = (usize, usize);
 
-/// Sort and merge owner claims into sorted, disjoint ranges.
-fn normalize_owner_claims(mut claims: Vec<OwnerClaim>) -> Vec<OwnerClaim> {
+/// Sort and merge owner claims into sorted, disjoint ranges in place.
+fn normalize_owner_claims_in_place(claims: &mut Vec<OwnerClaim>) {
     claims.retain(|&(start, end)| start < end);
     if claims.len() <= 1 {
-        return claims;
+        return;
     }
     claims.sort_unstable();
-    let mut merged: Vec<OwnerClaim> = Vec::with_capacity(claims.len());
-    for (start, end) in claims {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
+    let mut write = 1usize;
+    for read in 1..claims.len() {
+        let (start, end) = claims[read];
+        if start <= claims[write - 1].1 {
+            claims[write - 1].1 = claims[write - 1].1.max(end);
         } else {
-            merged.push((start, end));
+            claims[write] = (start, end);
+            write += 1;
         }
     }
-    merged
+    claims.truncate(write);
+}
+
+/// Extend normalized owner claims with any owner-flagged candidates, keeping
+/// the sorted disjoint invariant. No allocation or work when none are present.
+fn extend_owner_claims(claims: &mut Vec<OwnerClaim>, candidates: &[Candidate]) {
+    if !candidates.iter().any(|candidate| candidate.api_key_owner) {
+        return;
+    }
+    claims.extend(owner_claims_from_candidates(candidates));
+    normalize_owner_claims_in_place(claims);
 }
 
 /// Owner claims from surviving candidates that carry the `api_key_owner` flag.
@@ -4148,14 +4158,17 @@ fn suppress_api_key_fallbacks_over_claims(candidates: &mut Vec<Candidate>, claim
 /// boundary inside a replaced window collapses to the replacement's start (for
 /// a claim start) or expands to its end (for a claim end).
 fn map_claims_through_windows(claims: &[OwnerClaim], windows: &[WindowEdit]) -> Vec<OwnerClaim> {
-    let claims = normalize_owner_claims(claims.to_vec());
+    debug_assert!(
+        claims.windows(2).all(|pair| pair[0].1 < pair[1].0),
+        "owner claims must be sorted and disjoint"
+    );
     if claims.is_empty() || windows.is_empty() {
-        return claims;
+        return claims.to_vec();
     }
     let mut mapped: Vec<OwnerClaim> = Vec::with_capacity(claims.len());
     let mut window_index = 0usize;
     let mut delta = 0isize;
-    for (start, end) in claims {
+    for &(start, end) in claims {
         while window_index < windows.len() && windows[window_index].end <= start {
             let window = windows[window_index];
             delta += window.rep_len as isize - (window.end - window.start) as isize;
@@ -4854,11 +4867,9 @@ impl CompiledRedactor {
                     continue;
                 }
             }
-            let stage_claims = if deferred {
-                owner_claims_from_candidates(&candidates)
-            } else {
-                Vec::new()
-            };
+            if deferred {
+                extend_owner_claims(&mut owner_claims, &candidates);
+            }
             let resolved = resolve_raw(&candidates, &self.rules, source, self.preserved_anchors);
             let mut windows = Vec::new();
             let splice_result = self.splice_stage(
@@ -4870,10 +4881,8 @@ impl CompiledRedactor {
                 Some(&mut *ledger),
                 deferred.then_some(&mut windows),
             )?;
-            if deferred {
-                let mut combined = owner_claims.clone();
-                combined.extend(stage_claims);
-                owner_claims = map_claims_through_windows(&combined, &windows);
+            if deferred && !windows.is_empty() {
+                owner_claims = map_claims_through_windows(&owner_claims, &windows);
             }
             let Some(splice) = splice_result else {
                 continue;
@@ -4910,9 +4919,7 @@ impl CompiledRedactor {
                 if candidates.is_empty() {
                     continue;
                 }
-                let mut combined = owner_claims.clone();
-                combined.extend(owner_claims_from_candidates(&candidates));
-                owner_claims = normalize_owner_claims(combined);
+                extend_owner_claims(&mut owner_claims, &candidates);
             }
             let resolved = resolve_raw(&candidates, &self.rules, text, self.preserved_anchors);
             self.confirm_unchanged(text, &resolved, stage, rounds, ceiling)?;
@@ -5325,12 +5332,13 @@ impl CompiledRedactor {
             if deferred {
                 suppress_api_key_fallbacks_over_claims(&mut surviving, &folded_claims);
             }
-            let mut current_claims = folded_claims.clone();
-            if deferred {
-                current_claims.extend(owner_claims_from_candidates(&surviving));
-                current_claims = normalize_owner_claims(current_claims);
+            let requires_claim_merge =
+                deferred && surviving.iter().any(|candidate| candidate.api_key_owner);
+            let mut current_claims: Vec<OwnerClaim> = Vec::new();
+            if requires_claim_merge {
+                current_claims = folded_claims.clone();
+                extend_owner_claims(&mut current_claims, &surviving);
             }
-
             let resolved_f = if surviving.is_empty() {
                 Vec::new()
             } else {
@@ -5361,7 +5369,11 @@ impl CompiledRedactor {
                     raw_changed |= fold_changed;
                     let raw_ceiling = caps.ceiling().cloned();
                     if deferred {
-                        raw_claims = current_claims.clone();
+                        raw_claims = if requires_claim_merge {
+                            current_claims.clone()
+                        } else {
+                            folded_claims.clone()
+                        };
                     }
                     let (raw_text, raw_map, changed) = self.init_diverged_raw(
                         source,
@@ -5382,7 +5394,7 @@ impl CompiledRedactor {
                 }
             }
 
-            if deferred {
+            if deferred && requires_claim_merge {
                 folded_claims = current_claims.clone();
             }
             if !resolved_f.is_empty() {
@@ -5397,8 +5409,13 @@ impl CompiledRedactor {
                     Some(&mut *ledger),
                     need_windows.then_some(&mut fold_windows),
                 )? {
-                    if deferred {
-                        folded_claims = map_claims_through_windows(&current_claims, &fold_windows);
+                    if deferred && !fold_windows.is_empty() {
+                        let base = if requires_claim_merge {
+                            &current_claims
+                        } else {
+                            &folded_claims
+                        };
+                        folded_claims = map_claims_through_windows(base, &fold_windows);
                     }
                     if splice.changed {
                         fold_changed = true;
@@ -5448,7 +5465,7 @@ impl CompiledRedactor {
                 if let Some(splice) = raw_splice {
                     *raw_text = splice.text;
                     *raw_map = raw_map.splice_windows(&raw_windows);
-                    if deferred {
+                    if deferred && !raw_windows.is_empty() {
                         raw_claims = map_claims_through_windows(&raw_claims, &raw_windows);
                     }
                     raw_changed |= splice.changed;
@@ -5464,7 +5481,7 @@ impl CompiledRedactor {
                 raw_claims: stored, ..
             } = shadow
         {
-            *stored = normalize_owner_claims(raw_claims);
+            *stored = raw_claims;
         }
         if matches!(shadow, RawShadow::Synchronized) {
             raw_changed = fold_changed;
@@ -5503,7 +5520,9 @@ impl CompiledRedactor {
             None,
             Some(&mut windows),
         )?;
-        if let Some(claims) = claims {
+        if let Some(claims) = claims
+            && !windows.is_empty()
+        {
             *claims = map_claims_through_windows(claims, &windows);
         }
         let Some(splice) = splice else {
@@ -5543,9 +5562,7 @@ impl CompiledRedactor {
             if raw_cands.is_empty() {
                 return Ok(None);
             }
-            let mut combined = claims.clone();
-            combined.extend(owner_claims_from_candidates(&raw_cands));
-            *claims = normalize_owner_claims(combined);
+            extend_owner_claims(claims, &raw_cands);
         }
         let resolved_r = resolve_raw(&raw_cands, &self.rules, raw_text, self.preserved_anchors);
         project_raw_obligations(
@@ -5580,7 +5597,10 @@ impl CompiledRedactor {
         let mut cache = FoldedCache::default();
         let deferred = self.has_deferred_api_key_query_composition;
         let mut folded_claims: Vec<OwnerClaim> = Vec::new();
-        let mut raw_claims: Vec<OwnerClaim> = Vec::new();
+        let mut raw_claims: Vec<OwnerClaim> = match shadow {
+            RawShadow::Diverged { raw_claims, .. } => raw_claims.clone(),
+            _ => Vec::new(),
+        };
         for stage in 0..=3u8 {
             if !self.has_stage(stage) {
                 continue;
@@ -5608,9 +5628,7 @@ impl CompiledRedactor {
             }
             if deferred {
                 suppress_api_key_fallbacks_over_claims(&mut surviving, &folded_claims);
-                let mut combined = folded_claims.clone();
-                combined.extend(owner_claims_from_candidates(&surviving));
-                folded_claims = normalize_owner_claims(combined);
+                extend_owner_claims(&mut folded_claims, &surviving);
             }
             if !surviving.is_empty() {
                 let resolved_f =
@@ -9788,9 +9806,12 @@ mod tests {
             rep_len: 3,
         }];
         assert_eq!(
-            map_claims_through_windows(&[(3, 5), (0, 1), (6, 7)], &growing),
+            map_claims_through_windows(&[(0, 1), (3, 5), (6, 7)], &growing),
             vec![(0, 1), (2, 6), (7, 8)]
         );
+        let mut unsorted = vec![(3, 5), (0, 1), (6, 7), (3, 4)];
+        normalize_owner_claims_in_place(&mut unsorted);
+        assert_eq!(unsorted, vec![(0, 1), (3, 5), (6, 7)]);
 
         let empty = [WindowEdit {
             start: 2,

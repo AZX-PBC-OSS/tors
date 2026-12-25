@@ -5401,7 +5401,7 @@ test("a compiled log:all redactor slices URI-query and correlation-tail spans in
   }
 });
 
-test("compiled redactors keep remediated boundaries valid in JSON with UTF-16 spans", () => {
+test("compiled redactors keep boundaries valid in JSON with UTF-16 spans", () => {
   withHandle(CompiledRedactor.fromRules([Rule.builtin("all", "log:all")]), (redactor) => {
     const c1 = "\u{1f510} GET https://x?api_key=\\tSECRETMARK42 rejected";
     assert.equal(redactor.scrub(c1), "\u{1f510} GET https://x?api_key=\\t*** rejected");

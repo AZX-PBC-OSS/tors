@@ -2464,10 +2464,10 @@ other fixed points such as `?password=***` keep theirs under
 whitespace-flanked `:: <HTTP status 100..=599>` diagnostic walk are
 forward-only linear scans with bounded stack state; active-owner
 `[?&]api_key=` conninfo delegation is a single monotonic cursor advance.
-Clean no-edit fixed points that take a rule-free `Cow::Borrowed` path —
-standalone `auth_headers_strict`, `api_key_headers`, clean `[?&]api_key=***`,
-these boundary/status walks, active-owner `[?&]api_key=` cursor advances, and
-unbracketed conninfo scans — allocate nothing. Companion strict+legacy scans
+Clean no-edit fixed points allocate nothing on a rule-free `Cow::Borrowed`
+path: standalone `auth_headers_strict`, `api_key_headers`, clean
+`[?&]api_key=***`, these boundary/status walks, active-owner `[?&]api_key=`
+cursor advances, and unbracketed conninfo scans. Companion strict+legacy scans
 keep their strict frames inline through eight frames and spill linearly above
 that, while plain bracketed conninfo lines allocate linearly through the
 line-scoped bracket index (including equal-splice fixed points such as

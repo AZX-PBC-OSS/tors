@@ -465,7 +465,7 @@ fn array_escape_stride(
 ) -> usize {
     match key_frame {
         AuthValueFrame::Quoted(quote) => {
-            let enclosing = cookie_enclosing_quote_before(text.as_bytes(), bracket_pos, memo);
+            let enclosing = cookie_enclosing_quote_before(text, bracket_pos, memo);
             if matches!(enclosing, Some(wrapper) if wrapper != quote) {
                 2
             } else {
@@ -1948,25 +1948,10 @@ impl SerializedArrayDriver {
         prose: Option<ProseSpan>,
     ) -> Option<usize> {
         if let Some(span) = prose {
-            // Earlier siblings cannot tighten this prose element's own content
-            // bound. Keep full-text forward validation, but look for enclosing
-            // frames only inside the active element so sibling scans stay linear.
-            // The floor stays monotonic within one prose element so many header
-            // records in a single serialized element do not rescan its prefix.
             let bounds = (span.content_start, span.content_end);
             if self.clamp_prose != Some(bounds) {
-                let line_start = cookie_line_start(
-                    text.as_bytes(),
-                    span.content_start,
-                    self.clamp_memo.cookie_frame_floor,
-                );
-                let offset = match self.clamp_memo.cookie_frame_floor {
-                    Some((cached_line, floor)) if cached_line == line_start => {
-                        floor.max(span.content_start)
-                    }
-                    _ => span.content_start,
-                };
-                self.clamp_memo.cookie_frame_floor = Some((line_start, offset));
+                let index = &mut self.clamp_memo.cookie_wrapper_index;
+                index.encoded_floor = index.encoded_floor.max(span.content_start);
                 self.clamp_prose = Some(bounds);
             }
         }

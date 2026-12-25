@@ -245,11 +245,10 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// standalone `uri_query_creds_bare` keep their existing owned one-span
 /// behavior (the shared-six `uri_query_creds` selection does not match
 /// `api_key`). The query walks and active-owner cursor advance are linear with
-/// bounded stack state. Clean no-edit fixed points that take a rule-free
-/// `Cow::Borrowed` path — standalone `auth_headers_strict`,
+/// bounded stack state. Clean no-edit fixed points allocate nothing on a
+/// rule-free `Cow::Borrowed` path: standalone `auth_headers_strict`,
 /// `api_key_headers`, clean `?api_key=***`, these walks, active-owner
-/// `[?&]api_key=` cursor advances, and unbracketed conninfo scans — allocate
-/// nothing; companion strict+legacy scans keep strict frames inline through
+/// `[?&]api_key=` cursor advances, and unbracketed conninfo scans; companion strict+legacy scans keep strict frames inline through
 /// eight frames and spill linearly above that, while plain bracketed conninfo
 /// lines allocate linearly through the line-scoped bracket index and
 /// multi-opener/nested lines additionally retain bounded line container views

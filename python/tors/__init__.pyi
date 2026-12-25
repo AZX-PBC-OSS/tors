@@ -686,10 +686,10 @@ def scrub_secrets_report(
 # URI-query header boundary and narrow spaced status-tail walks are forward-only
 # linear scans with bounded stack state, and active-owner `[?&]api_key=`
 # conninfo delegation advances one monotonic cursor with one bounded
-# owner-extent scan. Clean no-edit fixed points that take a rule-free
-# Cow::Borrowed path — standalone auth_headers_strict, api_key_headers, clean
-# ?api_key=***, these walks, active-owner [?&]api_key= cursor advances, and
-# unbracketed conninfo scans — allocate nothing. Companion strict+legacy scans
+# owner-extent scan. Clean no-edit fixed points allocate nothing on a
+# rule-free Cow::Borrowed path: standalone auth_headers_strict, api_key_headers,
+# clean ?api_key=***, these walks, active-owner [?&]api_key= cursor advances,
+# and unbracketed conninfo scans. Companion strict+legacy scans
 # keep strict frames inline through eight frames and spill linearly above that,
 # while plain bracketed conninfo lines allocate linearly through the
 # line-scoped bracket index and multi-opener/nested lines additionally retain

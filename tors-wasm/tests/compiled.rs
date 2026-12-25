@@ -767,7 +767,7 @@ fn compiled_log_query_and_correlation_tails_slice_utf16_spans() {
 }
 
 #[test]
-fn compiled_log_remediated_boundaries_keep_utf16_spans_and_valid_json() {
+fn compiled_log_boundaries_keep_utf16_spans_and_valid_json() {
     let all =
         compiled(json!({"rules": [{"kind": "builtin", "name": "all", "builtin": "log:all"}]}));
     let strict = compiled(json!({"rules": [{

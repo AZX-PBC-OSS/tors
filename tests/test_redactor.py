@@ -12848,3 +12848,29 @@ def test_folded_api_key_query_preserves_raw_shadow_monotonicity(
     assert folded == expected
     assert "secret" not in folded
     assert redactor.scrub_folded(folded, mode="nfkc_default_ignorable") == expected
+
+
+def test_folded_confirmation_preserves_carried_raw_owner_claims() -> None:
+    text = "?api_key=other&pass\u200bword=secret&T"
+    specs = [
+        tors.Rule.builtin(
+            "keys",
+            "log:api_key_headers",
+            allow_prefixes=["sk-"],
+            replace="sk-REDACTED",
+            stage=0,
+        ),
+        tors.Rule.builtin("q", "log:uri_query_creds_extended", stage=1),
+        tors.Rule.literals("spawn", ["T"], replace="?password=secret", stage=2),
+    ]
+    expected = "?api_key=***&pass\u200bword=***&?password=***"
+
+    converged = tors.CompiledRedactor(specs, max_rounds=3)
+    assert converged.scrub_folded(text, mode="nfkc_default_ignorable") == expected
+
+    budgeted = tors.CompiledRedactor(specs, max_rounds=2)
+    assert budgeted.scrub_folded(text, mode="nfkc_default_ignorable") == expected
+    assert budgeted.scrub_folded(expected, mode="nfkc_default_ignorable") == expected
+
+    one_round = tors.CompiledRedactor(specs, max_rounds=1)
+    assert one_round.scrub_folded(text, mode="nfkc_default_ignorable") != expected

@@ -2693,6 +2693,20 @@ class TestAuthHeadersExtended:
         assert scrub_log_text(text, AUTH_EXTENDED) == expected
         assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
 
+    @pytest.mark.parametrize("landing", [")", ":"], ids=["closer", "colon"])
+    @pytest.mark.parametrize("separator", [" ", r"\t"], ids=["raw", "literal"])
+    def test_structural_landing_guards_nested_scheme_in_single_token_lane(
+        self, landing: str, separator: str
+    ) -> None:
+        text = f"Authorization: Bearer abcdef123456{landing}{separator}Bearer SECRETMARK42"
+
+        out = scrub_log_text(text, AUTH_EXTENDED)
+
+        assert out == "Authorization: Bearer ***"
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, AUTH_EXTENDED) == out
+        assert scrub_log_text(out, AUTH_EXTENDED) == out
+
     @pytest.mark.parametrize(
         "tail",
         [" :: 600", " :: 1000", " :: 401 : ) )SECRETMARK42"],
@@ -6247,6 +6261,179 @@ class TestAuthHeadersStrict:
         assert reference.reference_scrub_log_text_once(text, rules) == expected
         assert scrub_log_text(out, rules) == out
 
+    def test_literal_escaped_whitespace_masks_scheme_and_nested_credentials(
+        self,
+    ) -> None:
+        scheme_text = r"?authorization=Bearer\tSECRETMARK42"
+        scheme_expected = r"?authorization=Bearer\t***"
+        for rules in (AUTH_STRICT, LOG_RULES_ALL):
+            out = scrub_log_text(scheme_text, rules)
+            assert out == scheme_expected, (rules, out)
+            assert reference_scrub_log_text(scheme_text, rules) == scheme_expected
+            assert scrub_log_text(out, rules) == out
+
+        nested_newline = r"Authorization: Bearer abcdef123456\nBearer SECRETMARK42"
+        for rules in (AUTH_STRICT, LOG_RULES_ALL):
+            out = scrub_log_text(nested_newline, rules)
+            assert out == "Authorization: Bearer ***", (rules, out)
+            assert "SECRETMARK42" not in out
+            assert reference_scrub_log_text(nested_newline, rules) == out
+            assert scrub_log_text(out, rules) == out
+
+        api_key_nested = r"?api_key=abc\tBearer SECRETMARK42"
+        out = scrub_log_text(api_key_nested, LOG_RULES_ALL)
+        assert "SECRETMARK42" not in out, out
+        assert reference_scrub_log_text(api_key_nested, LOG_RULES_ALL) == out
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    def test_literal_newline_escape_guards_inactive_anchor(self) -> None:
+        text = r"Authorization: Bearer abcdef123456\nCookie: sid=SECRETMARK42"
+        expected = "Authorization: Bearer ***"
+
+        out = scrub_log_text(text, AUTH_STRICT)
+
+        assert out == expected
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+        assert scrub_log_text(out, AUTH_STRICT) == out
+        redactor = CompiledRedactor([Rule.builtin("auth", "log:auth_headers_strict")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(out) == out
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                r'?authorization=Bearer "tok123"\tBearer SECRETMARK42',
+                r"?authorization=Bearer ***",
+            ),
+            (
+                r'?authorization="Bearer tok123"\tBearer SECRETMARK42',
+                r"?authorization=***",
+            ),
+        ],
+        ids=["scheme-outside-quote", "scheme-inside-quote"],
+    )
+    def test_quoted_uri_query_literal_tab_guards_nested_scheme(
+        self, text: str, expected: str
+    ) -> None:
+        out = scrub_log_text(text, AUTH_STRICT)
+
+        assert out == expected
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+        assert scrub_log_text(out, AUTH_STRICT) == out
+        redactor = CompiledRedactor([Rule.builtin("auth", "log:auth_headers_strict")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(out) == out
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                r"Authorization: Bearer \tSECRETMARK42",
+                r"Authorization: Bearer \t***",
+            ),
+            (
+                r"?authorization=Bearer\t \nSECRETMARK42",
+                r"?authorization=Bearer\t \n***",
+            ),
+        ],
+        ids=["raw-space-before-literal-tab", "literal-tab-before-raw-space"],
+    )
+    def test_mixed_raw_and_literal_scheme_separators_mask_credentials(
+        self, text: str, expected: str
+    ) -> None:
+        for rules in (AUTH_STRICT, LOG_RULES_ALL):
+            out = scrub_log_text(text, rules)
+
+            assert out == expected, (rules, out)
+            assert "SECRETMARK42" not in out
+            assert reference_scrub_log_text(text, rules) == expected
+            assert scrub_log_text(out, rules) == out
+
+    @pytest.mark.parametrize(
+        ("text", "rules"),
+        [
+            (
+                r"Authorization: Bearer abcdef123456\n \tBearer SECRETMARK42",
+                AUTH_STRICT,
+            ),
+            (r"?api_key=abc\n \tBearer SECRETMARK42", LOG_RULES_ALL),
+        ],
+        ids=["strict-nested-scheme", "api-key-nested-scheme"],
+    )
+    def test_escaped_whitespace_tail_guards_after_additional_separators(
+        self, text: str, rules: list[str]
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert "SECRETMARK42" not in out, out
+        assert reference_scrub_log_text(text, rules) == out
+        assert scrub_log_text(out, rules) == out
+
+    @pytest.mark.parametrize(
+        ("text", "rules", "expected"),
+        [
+            (
+                "Authorization: Bearer abcdef123456) Bearer SECRETMARK42",
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "abcdef123456") Bearer SECRETMARK42',
+                AUTH_STRICT,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "X-Api-Key: abcdef123456) Bearer SECRETMARK42",
+                API_KEY,
+                "X-Api-Key: ***",
+            ),
+            (
+                "?authorization=Bearer~2cfeea2142b1: Bearer SECRETMARK42",
+                AUTH_STRICT,
+                "?authorization=***",
+            ),
+        ],
+        ids=[
+            "strict-bare-closer",
+            "strict-quoted-closer",
+            "api-key-closer",
+            "strict-correlation-colon",
+        ],
+    )
+    def test_structural_closer_and_colon_guard_nested_scheme_continuations(
+        self, text: str, rules: list[str], expected: str
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert out == expected
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, rules) == expected
+        assert scrub_log_text(out, rules) == out
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'Authorization=Bearer " }& SECRETMARK42',
+            'Authorization=Bearer " }& x',
+        ],
+        ids=["unclosed-secret-tail", "unclosed-plain-tail"],
+    )
+    def test_unclosed_quoted_equals_header_fails_closed_across_closer_and_amp(
+        self, text: str
+    ) -> None:
+        expected = "Authorization=Bearer ***"
+        out = scrub_log_text(text, AUTH_STRICT)
+
+        assert out == expected
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+        assert scrub_log_text(out, AUTH_STRICT) == out
+
 
 class TestAuthAnchorPreservation:
     @pytest.mark.parametrize(
@@ -8728,6 +8915,33 @@ class TestApiKeyHeaders:
         assert "SECRETMARK42" not in out
         assert scrub_log_text(out, rules) == out
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                r"GET https://x?authorization=\tBearer SECRETMARK42",
+                r"GET https://x?authorization=\tBearer ***",
+            ),
+            (
+                r"GET https://x?authorization=\\tSECRETMARK42",
+                r"GET https://x?authorization=***",
+            ),
+            (
+                r"GET https://x?authorization=\\\tBearer SECRETMARK42",
+                r"GET https://x?authorization=\\\tBearer ***",
+            ),
+        ],
+        ids=["single", "double", "triple"],
+    )
+    def test_leading_uri_query_escape_parity(self, text: str, expected: str) -> None:
+        out = scrub_log_text(text, AUTH_STRICT)
+
+        assert out == expected
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+        assert scrub_log_text(out, AUTH_STRICT) == out
+
     def test_escaped_quote_api_key_query_value_keeps_valid_json_across_lanes(
         self,
     ) -> None:
@@ -8992,6 +9206,24 @@ class TestApiKeyHeaders:
             assert reference_scrub_log_text(wrapped, LOG_RULES_ALL) == out
             assert reference.reference_scrub_log_text_once(wrapped, LOG_RULES_ALL) == out
             assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    def test_empty_uri_query_value_inside_enclosing_wrapper_preserves_wrapper_and_sibling(
+        self,
+    ) -> None:
+        json_text = '{"url": "https://x?api_key=", "next": "ok"}'
+        for rules in (API_KEY, LOG_RULES_ALL, ["uri_query_creds_extended"], None):
+            out = scrub_log_text(json_text, rules)
+            assert out == json_text, (rules, out)
+            assert json.loads(out) == {"url": "https://x?api_key=", "next": "ok"}
+            assert reference_scrub_log_text(json_text, rules) == json_text
+            assert scrub_log_text(out, rules) == out
+
+        shell_text = "curl 'https://x?api_key=' -H foo"
+        for rules in (API_KEY, LOG_RULES_ALL):
+            out = scrub_log_text(shell_text, rules)
+            assert out == shell_text, (rules, out)
+            assert reference_scrub_log_text(shell_text, rules) == shell_text
+            assert scrub_log_text(out, rules) == out
 
 
 class TestCookieHeaders:
@@ -10888,6 +11120,17 @@ class TestConninfoPassEdgeCases:
         # cell in tests/test_scrub_log_text_parity.py.
         text = "xkey=v&pwd2=q&signature=s&" * 25_000
         assert scrub_log_text(text, ["uri_query_creds_extended"]) is text
+
+    def test_truncated_escaped_quote_conninfo_tail_matches_reference(self) -> None:
+        text = '{"url":"https://x?password=secret\\"'
+        expected = '{"url":"https://x?password=***\\"'
+
+        out = scrub_log_text(text)
+
+        assert out == expected
+        assert "secret" not in out
+        assert reference_scrub_log_text(text) == expected
+        assert scrub_log_text(out) == out
 
 
 class TestCanonicalOrder:

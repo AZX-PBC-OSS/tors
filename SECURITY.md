@@ -84,11 +84,11 @@ whitespace stays outside the owner/auth mask (`?api_key=\t***`,
 `LOG_RULES_DEFAULT` mask the whole token (`?api_key=***`). The query walks,
 narrow spaced status-tail walk, and active-owner cursor advance are forward-only
 linear scans with
-bounded stack state. Clean no-edit fixed points that take a rule-free
-`Cow::Borrowed` path — standalone `auth_headers_strict`, `api_key_headers`,
-clean `[?&]api_key=***`, these URI-query boundary walks, `:: <status>` walks,
-active-owner `[?&]api_key=` cursor advances, and unbracketed conninfo scans —
-allocate nothing. Companion strict+legacy scans keep their strict frames inline
+bounded stack state. Clean no-edit fixed points allocate nothing on a
+rule-free `Cow::Borrowed` path: standalone `auth_headers_strict`,
+`api_key_headers`, clean `[?&]api_key=***`, these URI-query boundary walks,
+`:: <status>` walks, active-owner `[?&]api_key=` cursor advances, and
+unbracketed conninfo scans. Companion strict+legacy scans keep their strict frames inline
 through eight frames and spill linearly above that, while plain bracketed
 conninfo lines allocate linearly through the line-scoped bracket index
 (including equal-splice fixed points such as

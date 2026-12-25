@@ -1476,6 +1476,38 @@ class TestApiKeyHeaderListScaling:
             label="the distinct serialized conninfo arity pin",
         )
 
+    @pytest.mark.timing
+    def test_conninfo_array_of_objects_stays_linear(self) -> None:
+        """Repeated objects in a JSON array must memoize interior closer boundaries."""
+
+        def build(count: int) -> str:
+            return (
+                "["
+                + ",".join('{"url":"https://x?password=x"}' for _ in range(count))
+                + "]"
+            )
+
+        small_text = build(300)
+        large_text = build(1_200)
+        rules = ["uri_query_creds_extended"]
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("q", "log:uri_query_creds_extended")]
+        )
+        for text in (small_text, large_text):
+            expected = text.replace("password=x", "password=***")
+            direct = tors.scrub_log_text(text, rules)
+            assert direct == expected
+            assert json.loads(direct) == json.loads(expected)
+            assert redactor.scrub(text) == direct
+            assert tors.scrub_log_text(direct, rules) == direct
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the conninfo array-of-objects pin",
+        )
+
 
 class TestAuthHeadersStrictListScaling:
     @pytest.mark.timing
@@ -2600,6 +2632,33 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             rules,
             small=5_000,
             label="the query-anchor space partial-owner flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_wrapped_owner_provenance_stays_linear(self) -> None:
+        """Serialized wrapper state must not be rebuilt per owner probe."""
+
+        def build(count: int) -> str:
+            return json.dumps(
+                [
+                    {"msg": 'x-api-key: outer x-api-key: "secret"'}
+                    for _ in range(count)
+                ],
+                separators=(",", ":"),
+            )
+
+        def expected(count: int) -> str:
+            return build(count).replace(
+                'x-api-key: outer x-api-key: \\"secret\\"',
+                "x-api-key: ***",
+            )
+
+        _assert_exact_then_linear_steps(
+            build,
+            expected,
+            "all",
+            small=1_000,
+            label="the serialized wrapper owner-provenance flood pin",
         )
 
 
