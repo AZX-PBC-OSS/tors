@@ -461,13 +461,16 @@
 //!   valid anchors so the owning lane masks the following secret, and valid
 //!   mid-value PEM private-key headers are preserved unconditionally across the
 //!   auth and bare-Bearer lanes. Each lane scan hoists one stack-allocated
-//!   `AnchorScanMemo` holding two interval slots (one per query-field
-//!   context) restricted to stateless unquoted OAuth spans, an exact
-//!   last-candidate cache keyed by anchor
-//!   context, cold-path `BTreeMap`s for multi-anchor chain verdicts,
-//!   nested legacy empty-header chains, and conninfo's line-scoped
-//!   sibling-sequence verdict memo (O(N log N)), with zero heap allocation
-//!   on ordinary single-anchor paths. Deferred `api_key` owner/fallback
+//!   `AnchorScanMemo` holding (non-exhaustively) two interval slots (one per
+//!   query-field context) restricted to stateless unquoted OAuth spans, an
+//!   exact last-candidate cache keyed by anchor context, cold-path `BTreeMap`s
+//!   for multi-anchor chain verdicts, nested legacy empty-header chains, a
+//!   line-scoped bare-cookie tail cache that certifies neutral-state ranges
+//!   and splices proven equivalent suffixes, a verified policy-free
+//!   whitespace-tail memo, line-scoped strict quoted-value and list-value tail
+//!   suffix memos with certified loop-top splicing and exact landing-rejection
+//!   replay, and conninfo's line-scoped sibling-sequence verdict memo (O(N log
+//!   N)), with zero heap allocation on ordinary single-anchor paths. Deferred `api_key` owner/fallback
 //!   suppression adds its sort/partition path, and conninfo's line container
 //!   views cover escape arities `0..=8` (at most 9 views per line, each built
 //!   once in `O(N)`, so total view work and retained memory stay `O(N)` per
@@ -7453,16 +7456,137 @@ struct UnquotedOAuthSpanMemo {
     delegable: bool,
 }
 
+const INLINE_TAIL_SPLICE_POINTS: usize = 8;
+
+/// One certified strict-tail loop-top position where a fresh tail walk may
+/// splice into an equivalent cached suffix under the same fail-closed flag.
+#[derive(Clone, Copy, Default)]
+struct TailSplicePoint {
+    pos: usize,
+    fail_closed: bool,
+}
+
+/// Small inline strictly ascending position buffer; ordinary inputs stay
+/// allocation-free and larger sets spill to a retained vector. Invariant: the
+/// positions are strictly ascending (`prev.pos < next.pos`).
+#[derive(Default)]
+struct InlineTailSplicePoints {
+    inline: [TailSplicePoint; INLINE_TAIL_SPLICE_POINTS],
+    len: usize,
+    spill: Vec<TailSplicePoint>,
+}
+
+impl InlineTailSplicePoints {
+    fn push(&mut self, point: TailSplicePoint) {
+        if let Some(last) = self.last() {
+            debug_assert!(last.pos < point.pos);
+            if last.pos >= point.pos {
+                return;
+            }
+        }
+        if self.spill.is_empty() && self.len < INLINE_TAIL_SPLICE_POINTS {
+            self.inline[self.len] = point;
+            self.len += 1;
+            return;
+        }
+        if self.spill.is_empty() {
+            self.spill.extend_from_slice(&self.inline[..self.len]);
+        }
+        self.spill.push(point);
+    }
+
+    fn last(&self) -> Option<TailSplicePoint> {
+        if self.spill.is_empty() {
+            (self.len > 0).then(|| self.inline[self.len - 1])
+        } else {
+            self.spill.last().copied()
+        }
+    }
+
+    fn contains(&self, pos: usize, fail_closed: bool) -> bool {
+        let points: &[TailSplicePoint] = if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        };
+        let index = points.partition_point(|point| point.pos < pos);
+        index < points.len() && points[index].pos == pos && points[index].fail_closed == fail_closed
+    }
+
+    fn is_empty(&self) -> bool {
+        self.spill.is_empty() && self.len == 0
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.spill.clear();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StrictValueTailKey {
+    comma_mode: StrictCommaMode,
+    bare_kind: BareFrameKind,
+    anchors: PreservedAnchors,
+    wrapper: Option<QuoteFrame>,
+    policy: TailGuardPolicy,
+    context_key: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StrictTailSlotKind {
+    RecordQuoted,
+    ListValue,
+}
+
+/// One certified strict-value tail scan suffix: the exact scan key, the
+/// recorded `frame_start` when the walk ever read it, the returned endpoint
+/// and clean-tail watermark, the last loop-top position that raised
+/// `landing_quote_rejected`, and the certified splice points.
+#[derive(Default)]
+struct StrictValueTailSlot {
+    key: Option<StrictValueTailKey>,
+    frame_start: Option<usize>,
+    scan_start: usize,
+    end: usize,
+    final_clean_tail_until: usize,
+    last_rejected_pos: Option<usize>,
+    points: InlineTailSplicePoints,
+}
+
+impl StrictValueTailSlot {
+    fn matches(
+        &self,
+        key: &StrictValueTailKey,
+        scan_frame_start: usize,
+        pos: usize,
+        fail_closed: bool,
+    ) -> Option<(usize, usize, Option<usize>)> {
+        (self.key == Some(*key)
+            && self.frame_start.is_none_or(|fs| fs == scan_frame_start)
+            && self.points.contains(pos, fail_closed))
+        .then_some((
+            self.end,
+            self.final_clean_tail_until,
+            self.last_rejected_pos,
+        ))
+    }
+}
+
 /// Stack-allocated anchor scan memo hoisted once per lane scan. It carries the
 /// per-line quote-closer watermark, two interval slots (one per query-field
 /// context) restricted to stateless unquoted OAuth spans, an exact
 /// last-candidate cache keyed by anchor
 /// context, a cold-path exact-position verdict map for multi-anchor chains,
 /// a line-scoped bare-cookie tail cache (three inline unencoded wrapper-quote
-/// slots plus lazily allocated, expiry-pruned active encoded-frame slots),
-/// a verified policy-free whitespace-tail memo, a nested legacy
-/// empty-header-chain map, and conninfo's line-scoped
-/// sibling-sequence verdict map. It also carries
+/// slots plus lazily allocated, expiry-pruned active encoded-frame slots, each
+/// holding a primary certified neutral-state layer and bounded extra layers
+/// with ascending disjoint neutral ranges and mid-scan state splicing), line-
+/// scoped strict quoted-value and list-value tail suffix memos (stack-inline
+/// certified splice points per anchor-probe context with exact
+/// landing-rejection replay and a conservative frame-start guard), a verified
+/// policy-free whitespace-tail memo, a nested legacy empty-header-chain map,
+/// and conninfo's line-scoped sibling-sequence verdict map. It also carries
 /// `LineBracketTracker`'s line-scoped retained heap buffers, allocated lazily
 /// when an initial frame-punctuation run encounters a bracket closer, plus the
 /// conninfo line container memo: one cached structural view per escape arity
@@ -7539,6 +7663,12 @@ pub(crate) struct AnchorScanMemo {
     /// lazily and pruned to active spans so nested frames coexist with the
     /// unencoded slots.
     bare_cookie_encoded_slots: Vec<BareCookieTailSlot>,
+    /// Line-scoped certified strict `RecordTail` suffix scans from quoted
+    /// credentials, split per anchor-probe context.
+    strict_quoted_tail_slots: [StrictValueTailSlot; 2],
+    /// Line-scoped certified strict list-value suffix scans, split per
+    /// anchor-probe context.
+    strict_value_tail_slots: [StrictValueTailSlot; 2],
 }
 
 /// A verified clean prose tail `[safe_from, clean_end)` for one
@@ -7589,9 +7719,12 @@ const INLINE_WRAPPER_ENTRIES: usize = 8;
 
 const INLINE_BARE_COOKIE_RANGES: usize = 8;
 const MAX_ACTIVE_ENCODED_COOKIE_SLOTS: usize = 16;
+const MAX_EXTRA_BARE_COOKIE_LAYERS: usize = 2;
 
 /// Small inline sorted byte-range set for memoized unsafe starts; ordinary
 /// inputs stay allocation-free and larger sets spill to a retained vector.
+/// Invariant: the ranges are strictly ascending and disjoint half-open
+/// `[lo, hi)` intervals (`lo < hi` and `prev_hi <= next_lo`).
 #[derive(Default)]
 struct InlineByteRanges {
     inline: [(usize, usize); INLINE_BARE_COOKIE_RANGES],
@@ -7604,6 +7737,10 @@ impl InlineByteRanges {
         if lo >= hi {
             return;
         }
+        debug_assert!(lo < hi);
+        if let Some((_, last_hi)) = self.last() {
+            debug_assert!(last_hi <= lo);
+        }
         if self.spill.is_empty() && self.len < INLINE_BARE_COOKIE_RANGES {
             self.inline[self.len] = (lo, hi);
             self.len += 1;
@@ -7613,6 +7750,14 @@ impl InlineByteRanges {
             self.spill.extend_from_slice(&self.inline[..self.len]);
         }
         self.spill.push((lo, hi));
+    }
+
+    fn last(&self) -> Option<(usize, usize)> {
+        if self.spill.is_empty() {
+            (self.len > 0).then(|| self.inline[self.len - 1])
+        } else {
+            self.spill.last().copied()
+        }
     }
 
     fn contains(&self, at: usize) -> bool {
@@ -7626,19 +7771,145 @@ impl InlineByteRanges {
     }
 }
 
-/// One cached line-scoped bare-cookie tail scan plus the positions strictly
-/// inside stateful quote, escape, or backslash states where a fresh scan could
-/// resolve differently.
+/// One half-open `[lo, hi)` interval of contiguous bare-cookie scan loop-top
+/// positions recorded while the scan was neutral (no open plain or escaped
+/// quote) with the same `last_escaped_quote_run` history value.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct NeutralRange {
+    lo: usize,
+    hi: usize,
+    last_run: Option<usize>,
+}
+
+/// Small inline sorted neutral-range buffer; ordinary inputs stay
+/// allocation-free and larger sets spill to a retained vector. Invariant: the
+/// ranges are strictly ascending and disjoint (`lo < hi` and
+/// `prev_hi <= next_lo`).
+#[derive(Default)]
+struct InlineNeutralRanges {
+    inline: [NeutralRange; INLINE_BARE_COOKIE_RANGES],
+    len: usize,
+    spill: Vec<NeutralRange>,
+}
+
+impl InlineNeutralRanges {
+    fn push(&mut self, range: NeutralRange) {
+        if range.lo >= range.hi {
+            return;
+        }
+        debug_assert!(range.lo < range.hi);
+        if let Some(last) = self.last() {
+            debug_assert!(last.hi <= range.lo);
+        }
+        if self.spill.is_empty() && self.len < INLINE_BARE_COOKIE_RANGES {
+            self.inline[self.len] = range;
+            self.len += 1;
+            return;
+        }
+        if self.spill.is_empty() {
+            self.spill.extend_from_slice(&self.inline[..self.len]);
+        }
+        self.spill.push(range);
+    }
+
+    fn last(&self) -> Option<NeutralRange> {
+        if self.spill.is_empty() {
+            (self.len > 0).then(|| self.inline[self.len - 1])
+        } else {
+            self.spill.last().copied()
+        }
+    }
+
+    fn lookup(&self, at: usize) -> Option<Option<usize>> {
+        let ranges: &[NeutralRange] = if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        };
+        let index = ranges.partition_point(|range| range.hi <= at);
+        (index < ranges.len() && ranges[index].lo <= at).then(|| ranges[index].last_run)
+    }
+
+    fn truncate_below(&mut self, limit: usize) {
+        if self.spill.is_empty() {
+            let mut write = 0;
+            for read in 0..self.len {
+                let mut range = self.inline[read];
+                if range.lo >= limit {
+                    break;
+                }
+                if range.hi > limit {
+                    range.hi = limit;
+                }
+                if range.lo < range.hi {
+                    self.inline[write] = range;
+                    write += 1;
+                }
+            }
+            self.len = write;
+            return;
+        }
+        let mut write = 0;
+        for read in 0..self.spill.len() {
+            let mut range = self.spill[read];
+            if range.lo >= limit {
+                break;
+            }
+            if range.hi > limit {
+                range.hi = limit;
+            }
+            if range.lo < range.hi {
+                self.spill[write] = range;
+                write += 1;
+            }
+        }
+        self.spill.truncate(write);
+        if self.spill.is_empty() {
+            self.len = 0;
+        }
+    }
+}
+
+/// One certified neutral-state layer of a bare-cookie tail slot: the scan
+/// start, the context key it depends on (`None` when the scan never used the
+/// quote-closer context), and the neutral loop-top ranges it certifies.
+#[derive(Default)]
+struct BareCookieNeutralLayer {
+    scan_start: usize,
+    context_key: Option<u8>,
+    landing_flag_set: bool,
+    ranges: InlineNeutralRanges,
+}
+
+impl BareCookieNeutralLayer {
+    fn matches_context(&self, context_key: u8) -> bool {
+        self.context_key.is_none_or(|key| key == context_key)
+    }
+
+    fn direct_hit(&self, start: usize, bytes: &[u8]) -> bool {
+        start == self.scan_start
+            || (!bare_cookie_interior_start(bytes, start) && self.ranges.lookup(start).is_some())
+    }
+
+    fn splice_matches(&self, at: usize, last_escaped_quote_run: Option<usize>) -> bool {
+        self.ranges.lookup(at).is_some_and(|cached_last_run| {
+            last_escaped_quote_run.is_none() || last_escaped_quote_run == cached_last_run
+        })
+    }
+}
+
+/// One cached line-scoped bare-cookie tail scan: a primary certified neutral
+/// layer plus a bounded set of extra layers for alternating quote phases,
+/// sharing one endpoint and enclosing frame.
 #[derive(Default)]
 struct BareCookieTailSlot {
     valid: bool,
     enclosing_quote: Option<u8>,
     encoded_frame: Option<CookieEncodedFrame>,
-    context_key: Option<u8>,
     scan_start: usize,
     end: usize,
-    max_safe_start: usize,
-    unsafe_starts: InlineByteRanges,
+    primary: BareCookieNeutralLayer,
+    extra: Vec<BareCookieNeutralLayer>,
 }
 
 impl BareCookieTailSlot {
@@ -7650,25 +7921,46 @@ impl BareCookieTailSlot {
         self.valid && self.enclosing_quote == enclosing_quote && self.encoded_frame == encoded_frame
     }
 
-    fn matches_context(&self, context_key: u8) -> bool {
-        self.context_key.is_none_or(|key| key == context_key)
+    fn layers(&self) -> impl Iterator<Item = &BareCookieNeutralLayer> {
+        std::iter::once(&self.primary).chain(self.extra.iter())
     }
 
-    fn can_reuse_at(&self, start: usize, bytes: &[u8]) -> bool {
-        start >= self.scan_start
-            && start < self.end
-            && start <= self.max_safe_start
-            && (start == self.scan_start || !bare_cookie_interior_start(bytes, start))
-            && !self.unsafe_starts.contains(start)
+    fn can_reuse_at(
+        &self,
+        start: usize,
+        bytes: &[u8],
+        context_key: u8,
+        landing_quote_rejected: bool,
+    ) -> bool {
+        start < self.end
+            && self.layers().any(|layer| {
+                layer.matches_context(context_key)
+                    && (!layer.landing_flag_set || landing_quote_rejected)
+                    && layer.direct_hit(start, bytes)
+            })
+    }
+
+    fn can_splice_at(
+        &self,
+        at: usize,
+        last_escaped_quote_run: Option<usize>,
+        context_key: u8,
+        landing_quote_rejected: bool,
+    ) -> bool {
+        at < self.end
+            && self.layers().any(|layer| {
+                layer.matches_context(context_key)
+                    && (!layer.landing_flag_set || landing_quote_rejected)
+                    && layer.splice_matches(at, last_escaped_quote_run)
+            })
     }
 }
 
-/// Tracks positions in one bare-cookie scan where a fresh scan starting inside
-/// the span could take a different quote, escape, or backslash path.
+/// Tracks the neutral loop-top state segments of one bare-cookie scan.
 #[derive(Default)]
 struct BareCookieScanTracker {
-    unsafe_starts: InlineByteRanges,
-    stateful_start: Option<usize>,
+    ranges: InlineNeutralRanges,
+    current_range: Option<NeutralRange>,
     last_escaped_quote_run: Option<usize>,
     last_run_start: Option<usize>,
     guard_max_safe_start: Option<usize>,
@@ -7676,37 +7968,38 @@ struct BareCookieScanTracker {
 }
 
 impl BareCookieScanTracker {
-    fn note_iteration_start(&mut self, iter_start: usize, neutral: bool) {
-        if neutral && let Some(from) = self.stateful_start.take() {
-            self.unsafe_starts.push(from, iter_start);
+    fn note_iteration_start(&mut self, iter_start: usize, neutral: bool, skip_start_point: bool) {
+        if !neutral || skip_start_point {
+            self.flush_range();
+            return;
+        }
+        let last_run = self.last_escaped_quote_run;
+        if let Some(current) = &mut self.current_range
+            && current.hi == iter_start
+            && current.last_run == last_run
+        {
+            current.hi = iter_start + 1;
+            return;
+        }
+        self.flush_range();
+        self.current_range = Some(NeutralRange {
+            lo: iter_start,
+            hi: iter_start + 1,
+            last_run,
+        });
+    }
+
+    fn flush_range(&mut self) {
+        if let Some(range) = self.current_range.take() {
+            self.ranges.push(range);
         }
     }
 
-    fn note_state_opened(&mut self, iter_start: usize) {
-        if self.stateful_start.is_none() {
-            self.stateful_start = Some(iter_start + 1);
-        }
-    }
-
-    fn note_neutral_backslash_run(&mut self, run_start: usize, run_end: usize, neutral: bool) {
-        if neutral && run_start + 1 < run_end {
-            self.unsafe_starts.push(run_start + 1, run_end);
-        }
-    }
-
-    fn finish(
-        mut self,
-        end: usize,
-        neutral: bool,
-        backslash_run_start: Option<usize>,
-    ) -> (InlineByteRanges, usize, bool) {
-        if let Some(from) = self.stateful_start.take() {
-            self.unsafe_starts.push(from, end);
-        } else if neutral && let Some(run_start) = backslash_run_start {
-            self.unsafe_starts.push(run_start + 1, end);
-        }
-        let max_safe_start = self.guard_max_safe_start.unwrap_or(end);
-        (self.unsafe_starts, max_safe_start, self.used_context)
+    fn finish(mut self, end: usize) -> (InlineNeutralRanges, bool) {
+        self.flush_range();
+        let clip = self.guard_max_safe_start.unwrap_or(end).min(end);
+        self.ranges.truncate_below(clip);
+        (self.ranges, self.used_context)
     }
 }
 
@@ -8005,6 +8298,14 @@ impl AnchorScanMemo {
             &mut self.bare_cookie_encoded_slots,
             &mut other.bare_cookie_encoded_slots,
         );
+        std::mem::swap(
+            &mut self.strict_quoted_tail_slots,
+            &mut other.strict_quoted_tail_slots,
+        );
+        std::mem::swap(
+            &mut self.strict_value_tail_slots,
+            &mut other.strict_value_tail_slots,
+        );
         std::mem::swap(&mut self.whitespace_tail, &mut other.whitespace_tail);
     }
 
@@ -8015,12 +8316,12 @@ impl AnchorScanMemo {
         enclosing_quote: Option<u8>,
         encoded_frame: Option<CookieEncodedFrame>,
         context_key: u8,
+        landing_quote_rejected: bool,
     ) -> Option<usize> {
         if encoded_frame.is_none() {
             let slot = &self.bare_cookie_plain_slots[bare_cookie_plain_slot_index(enclosing_quote)];
             return (slot.matches_key(enclosing_quote, None)
-                && slot.matches_context(context_key)
-                && slot.can_reuse_at(start, bytes))
+                && slot.can_reuse_at(start, bytes, context_key, landing_quote_rejected))
             .then_some(slot.end);
         }
         self.bare_cookie_encoded_slots
@@ -8029,8 +8330,42 @@ impl AnchorScanMemo {
             .iter()
             .find(|slot| {
                 slot.matches_key(enclosing_quote, encoded_frame)
-                    && slot.matches_context(context_key)
-                    && slot.can_reuse_at(start, bytes)
+                    && slot.can_reuse_at(start, bytes, context_key, landing_quote_rejected)
+            })
+            .map(|slot| slot.end)
+    }
+
+    fn bare_cookie_tail_splice(
+        &mut self,
+        at: usize,
+        enclosing_quote: Option<u8>,
+        encoded_frame: Option<CookieEncodedFrame>,
+        context_key: u8,
+        last_escaped_quote_run: Option<usize>,
+        landing_quote_rejected: bool,
+    ) -> Option<usize> {
+        if encoded_frame.is_none() {
+            let slot = &self.bare_cookie_plain_slots[bare_cookie_plain_slot_index(enclosing_quote)];
+            return (slot.matches_key(enclosing_quote, None)
+                && slot.can_splice_at(
+                    at,
+                    last_escaped_quote_run,
+                    context_key,
+                    landing_quote_rejected,
+                ))
+            .then_some(slot.end);
+        }
+        self.bare_cookie_encoded_slots.retain(|slot| slot.end > at);
+        self.bare_cookie_encoded_slots
+            .iter()
+            .find(|slot| {
+                slot.matches_key(enclosing_quote, encoded_frame)
+                    && slot.can_splice_at(
+                        at,
+                        last_escaped_quote_run,
+                        context_key,
+                        landing_quote_rejected,
+                    )
             })
             .map(|slot| slot.end)
     }
@@ -8040,33 +8375,30 @@ impl AnchorScanMemo {
         start: usize,
         enclosing_quote: Option<u8>,
         encoded_frame: Option<CookieEncodedFrame>,
-        context_key: u8,
         new_slot: BareCookieTailSlot,
     ) {
-        let end = new_slot.end;
         if encoded_frame.is_none() {
             let slot =
                 &mut self.bare_cookie_plain_slots[bare_cookie_plain_slot_index(enclosing_quote)];
-            let keep_existing = slot.matches_key(enclosing_quote, None)
-                && slot.scan_start <= start
-                && start < slot.end
-                && slot.matches_context(context_key)
-                && slot.end >= end;
-            if !keep_existing {
+            if !slot.matches_key(enclosing_quote, None) {
                 *slot = new_slot;
+            } else {
+                merge_bare_cookie_tail_slot(slot, start, new_slot);
             }
             return;
         }
         self.bare_cookie_encoded_slots
             .retain(|entry| entry.end > start);
-        if let Some(index) = self.bare_cookie_encoded_slots.iter().position(|entry| {
-            entry.matches_key(enclosing_quote, encoded_frame) && entry.matches_context(context_key)
-        }) {
-            let slot = &mut self.bare_cookie_encoded_slots[index];
-            let keep_existing = slot.scan_start <= start && start < slot.end && slot.end >= end;
-            if !keep_existing {
-                *slot = new_slot;
-            }
+        if let Some(index) = self
+            .bare_cookie_encoded_slots
+            .iter()
+            .position(|entry| entry.matches_key(enclosing_quote, encoded_frame))
+        {
+            merge_bare_cookie_tail_slot(
+                &mut self.bare_cookie_encoded_slots[index],
+                start,
+                new_slot,
+            );
             return;
         }
         if self.bare_cookie_encoded_slots.len() >= MAX_ACTIVE_ENCODED_COOKIE_SLOTS
@@ -8079,6 +8411,85 @@ impl AnchorScanMemo {
             self.bare_cookie_encoded_slots.swap_remove(evict);
         }
         self.bare_cookie_encoded_slots.push(new_slot);
+    }
+
+    fn strict_tail_hit(
+        &self,
+        kind: StrictTailSlotKind,
+        probe_stop: bool,
+        key: &StrictValueTailKey,
+        scan_frame_start: usize,
+        pos: usize,
+        fail_closed: bool,
+    ) -> Option<(usize, usize, Option<usize>)> {
+        let slots = match kind {
+            StrictTailSlotKind::RecordQuoted => &self.strict_quoted_tail_slots,
+            StrictTailSlotKind::ListValue => &self.strict_value_tail_slots,
+        };
+        slots[usize::from(probe_stop)].matches(key, scan_frame_start, pos, fail_closed)
+    }
+
+    fn store_strict_tail(
+        &mut self,
+        kind: StrictTailSlotKind,
+        probe_stop: bool,
+        new_slot: StrictValueTailSlot,
+    ) {
+        let slots = match kind {
+            StrictTailSlotKind::RecordQuoted => &mut self.strict_quoted_tail_slots,
+            StrictTailSlotKind::ListValue => &mut self.strict_value_tail_slots,
+        };
+        let slot = &mut slots[usize::from(probe_stop)];
+        let keep_existing = slot.key == new_slot.key
+            && match (slot.frame_start, new_slot.frame_start) {
+                (None, _) => true,
+                (Some(existing), Some(new)) => existing == new,
+                (Some(_), None) => false,
+            }
+            && slot.scan_start <= new_slot.scan_start
+            && new_slot.scan_start < slot.end
+            && slot.end >= new_slot.end;
+        if !keep_existing {
+            *slot = new_slot;
+        }
+    }
+}
+
+/// Merge a fresh bare-cookie scan slot into the existing slot for the same
+/// enclosing frame. Layers only combine when both slots share one endpoint;
+/// a different endpoint keeps the existing slot when it already covers the
+/// incoming span and otherwise replaces it.
+fn merge_bare_cookie_tail_slot(
+    slot: &mut BareCookieTailSlot,
+    start: usize,
+    new_slot: BareCookieTailSlot,
+) {
+    let end = new_slot.end;
+    if slot.end != end {
+        let keep_existing = slot.scan_start <= start && start < slot.end && slot.end >= end;
+        if !keep_existing {
+            *slot = new_slot;
+        }
+        return;
+    }
+    let new_layer = new_slot.primary;
+    slot.scan_start = slot.scan_start.min(new_layer.scan_start);
+    let same_layer = |layer: &BareCookieNeutralLayer| {
+        layer.scan_start == new_layer.scan_start && layer.context_key == new_layer.context_key
+    };
+    if same_layer(&slot.primary) {
+        slot.primary = new_layer;
+        return;
+    }
+    if let Some(layer) = slot.extra.iter_mut().find(|layer| same_layer(layer)) {
+        *layer = new_layer;
+        return;
+    }
+    if slot.extra.len() < MAX_EXTRA_BARE_COOKIE_LAYERS {
+        slot.extra.push(new_layer);
+    } else {
+        slot.extra.rotate_left(1);
+        *slot.extra.last_mut().expect("extra layers non-empty") = new_layer;
     }
 }
 
@@ -9816,6 +10227,7 @@ fn auth_fail_closed_end(
         initial_frame_start: None,
         scan,
         clean_tail_until: 0,
+        memo_kind: TailMemoKind::None,
     };
     let mut end = tail.run(scan_from, None, memo);
     while let Some(&byte) = bytes.get(end) {
@@ -10022,7 +10434,7 @@ fn record_tail_landing(
 }
 
 /// Which tail guards apply to a resolved bare token or diagnostic tail.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TailGuardPolicy {
     None,
     InactiveReservedAnchor,
@@ -11126,6 +11538,7 @@ fn strict_known_scheme_quoted(
         initial_frame_start: None,
         scan,
         clean_tail_until: 0,
+        memo_kind: TailMemoKind::RecordQuoted,
     };
     let mut end = tail.run(scan_from, None, memo);
     while let Some(&byte) = bytes.get(end) {
@@ -15623,7 +16036,7 @@ fn strict_opaque_value(
 /// whole while a later logfmt field still survives. Quoted, escaped-quoted, and
 /// wrapper-quoted frames keep the strict walk in every mode, because their
 /// closer, not a comma, is the value boundary.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum StrictCommaMode {
     RecordTail,
     CommaOwsList,
@@ -17139,6 +17552,14 @@ struct StrictValueTailScan<'a> {
     initial_frame_start: Option<usize>,
     scan: StrictScanContext,
     clean_tail_until: usize,
+    memo_kind: TailMemoKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TailMemoKind {
+    None,
+    RecordQuoted,
+    ListValue,
 }
 
 /// The first byte of an enclosing JSON quote delimiter at `at`, including
@@ -17178,6 +17599,36 @@ fn is_enclosing_json_quote_after_quoted_element(
         && is_json_outer_quote_closer(text, at + 1, memo)
 }
 
+/// Whether loop-top `i` of a strict value tail walk is certified independent
+/// of the scan's `start` argument: neutral quote state, no skipped clean-tail
+/// watermark, a non-whitespace/non-backslash byte whose ASCII predecessor
+/// cannot be part of a word, header-scheme (including its non-ASCII
+/// case-fold spellings), or backslash scan that reaches back to a different
+/// `start`.
+fn certified_tail_splice_position(
+    bytes: &[u8],
+    i: usize,
+    start: usize,
+    clean_tail_until: usize,
+    open_quote_none: bool,
+    query_field: bool,
+    uri_query: bool,
+) -> bool {
+    if query_field || uri_query || !open_quote_none || clean_tail_until > i || i <= start {
+        return false;
+    }
+    let Some(&byte) = bytes.get(i) else {
+        return false;
+    };
+    if matches!(byte, b' ' | b'\t' | b'\\') {
+        return false;
+    }
+    let prev = bytes[i - 1];
+    prev.is_ascii()
+        && !(prev.is_ascii_alphanumeric()
+            || matches!(prev, b'_' | b'.' | b'-' | b' ' | b'\t' | b'\\'))
+}
+
 impl StrictValueTailScan<'_> {
     fn run(
         &mut self,
@@ -17214,9 +17665,96 @@ impl StrictValueTailScan<'_> {
             return start + 3;
         }
         let limit = bytes.len();
+        let memo_kind = match self.memo_kind {
+            TailMemoKind::RecordQuoted
+                if matches!(comma_mode, StrictCommaMode::RecordTail)
+                    && initial_frame_start.is_none()
+                    && separators.is_none() =>
+            {
+                Some(StrictTailSlotKind::RecordQuoted)
+            }
+            TailMemoKind::ListValue
+                if matches!(
+                    comma_mode,
+                    StrictCommaMode::CommaOwsList | StrictCommaMode::UnknownSchemeOwsList
+                ) && !query_field
+                    && !uri_query
+                    && initial_frame_start.is_none()
+                    && clean_tail_until == 0
+                    && separators.is_none() =>
+            {
+                Some(StrictTailSlotKind::ListValue)
+            }
+            _ => None,
+        };
+        let track_rejections = memo_kind.is_some();
+        let mut memo_active = track_rejections;
+        let entry_context_key = bare_cookie_context_key(memo);
+        // Replay `landing_quote_rejected` for skipped iterations and require an
+        // exact `frame_start` match only when the recorded walk read it.
+        let entry_rejected = memo.landing_quote_rejected;
+        let mut saw_rejected = false;
+        let mut last_rejected_pos: Option<usize> = None;
+        let mut prev_iter_pos = start;
+        let mut used_frame_start = false;
+        let mut splice_points = InlineTailSplicePoints::default();
+        if track_rejections {
+            memo.landing_quote_rejected = false;
+        }
         let mut i = start;
         let mut open_quote: Option<StrictOpenQuote> = None;
         while i < limit {
+            if track_rejections {
+                if memo.landing_quote_rejected {
+                    saw_rejected = true;
+                    last_rejected_pos = Some(prev_iter_pos);
+                    memo.landing_quote_rejected = false;
+                }
+                prev_iter_pos = i;
+            }
+            if memo_active {
+                let context_key = bare_cookie_context_key(memo);
+                if context_key != entry_context_key {
+                    memo_active = false;
+                    splice_points.clear();
+                } else if certified_tail_splice_position(
+                    bytes,
+                    i,
+                    start,
+                    clean_tail_until,
+                    open_quote.is_none(),
+                    query_field,
+                    uri_query,
+                ) {
+                    let key = StrictValueTailKey {
+                        comma_mode,
+                        bare_kind: scan.bare_kind,
+                        anchors,
+                        wrapper: scan.clamp_wrapper(),
+                        policy: scan.tail_guard_policy,
+                        context_key,
+                    };
+                    if let Some((slot_end, slot_clean, slot_rejected)) = memo.strict_tail_hit(
+                        memo_kind.expect("active tail memo kind"),
+                        memo.anchor_probe_stop,
+                        &key,
+                        scan.frame_start,
+                        i,
+                        fail_closed_anchor_start,
+                    ) {
+                        clean_tail_until = clean_tail_until.max(slot_clean);
+                        self.clean_tail_until = clean_tail_until;
+                        memo.landing_quote_rejected = entry_rejected
+                            || saw_rejected
+                            || slot_rejected.is_some_and(|pos| pos >= i);
+                        return slot_end;
+                    }
+                    splice_points.push(TailSplicePoint {
+                        pos: i,
+                        fail_closed: fail_closed_anchor_start,
+                    });
+                }
+            }
             if bytes[i] == b'\\'
                 && is_enclosing_json_quote_after_quoted_element(
                     text,
@@ -17254,37 +17792,41 @@ impl StrictValueTailScan<'_> {
             ) && open_quote.is_none()
                 && is_quoted_element_start(bytes, i, start)
             {
-                if let Some((quote, arity, _)) = serialized_list_quote_frame(bytes, i)
-                    && let Some(encoded_end) =
+                if let Some((quote, arity, _)) = serialized_list_quote_frame(bytes, i) {
+                    used_frame_start = true;
+                    if let Some(encoded_end) =
                         cookie_encoded_frame_content_end(text, i, scan.frame_start, memo)
-                {
-                    let mut element_end = None;
-                    for stride in [arity + 1, arity + 2] {
-                        if let Some(end) =
-                            wrapper_json_string_end_with_stride(bytes, i, quote, arity, stride)
-                        {
-                            element_end = Some(end);
-                            break;
+                    {
+                        let mut element_end = None;
+                        for stride in [arity + 1, arity + 2] {
+                            if let Some(end) =
+                                wrapper_json_string_end_with_stride(bytes, i, quote, arity, stride)
+                            {
+                                element_end = Some(end);
+                                break;
+                            }
                         }
+                        if let Some(end) = element_end {
+                            i = end;
+                            if let Some(delimiter_start) = enclosing_json_quote_delimiter_start(
+                                text,
+                                i,
+                                &mut memo.quote_closer,
+                            ) {
+                                i = delimiter_start;
+                                break;
+                            }
+                            if is_anchor_at(text, i, anchors, query_field, memo) {
+                                break;
+                            }
+                            if is_reserved_anchor_shape_at(text, i) {
+                                fail_closed_anchor_start = true;
+                            }
+                            continue;
+                        }
+                        i = encoded_end;
+                        break;
                     }
-                    if let Some(end) = element_end {
-                        i = end;
-                        if let Some(delimiter_start) =
-                            enclosing_json_quote_delimiter_start(text, i, &mut memo.quote_closer)
-                        {
-                            i = delimiter_start;
-                            break;
-                        }
-                        if is_anchor_at(text, i, anchors, query_field, memo) {
-                            break;
-                        }
-                        if is_reserved_anchor_shape_at(text, i) {
-                            fail_closed_anchor_start = true;
-                        }
-                        continue;
-                    }
-                    i = encoded_end;
-                    break;
                 }
                 if let Some((inner_frame, open_len)) = auth_param_quote_frame(bytes, i) {
                     if is_comma_list_outer_quote_closer(
@@ -17324,6 +17866,7 @@ impl StrictValueTailScan<'_> {
                                 fail_closed_anchor_start = true;
                             }
                             if let Some(separator) = known_scheme_separator(text, i) {
+                                used_frame_start = true;
                                 let cred_start = separator.credential_start;
                                 let known_end = strict_known_scheme_bare_fail_closed_end(
                                     text,
@@ -17508,6 +18051,7 @@ impl StrictValueTailScan<'_> {
                                     fail_closed_anchor_start = true;
                                 }
                                 if let Some(separator) = known_scheme_separator(text, i) {
+                                    used_frame_start = true;
                                     let cred_start = separator.credential_start;
                                     let known_end = strict_known_scheme_bare_fail_closed_end(
                                         text,
@@ -17560,6 +18104,7 @@ impl StrictValueTailScan<'_> {
                                     fail_closed_anchor_start = true;
                                 }
                                 if let Some(separator) = known_scheme_separator(text, i) {
+                                    used_frame_start = true;
                                     let cred_start = separator.credential_start;
                                     let known_end = strict_known_scheme_bare_fail_closed_end(
                                         text,
@@ -17713,6 +18258,12 @@ impl StrictValueTailScan<'_> {
                                                 }
                                                 AuthParamStart::Malformed(pos) => {
                                                     self.clean_tail_until = clean_tail_until;
+                                                    if track_rejections {
+                                                        saw_rejected = saw_rejected
+                                                            || memo.landing_quote_rejected;
+                                                        memo.landing_quote_rejected =
+                                                            entry_rejected || saw_rejected;
+                                                    }
                                                     return auth_bare_fail_closed_end(
                                                         text,
                                                         pos,
@@ -18162,6 +18713,37 @@ impl StrictValueTailScan<'_> {
             }
             i += text[i..].chars().next().map_or(1, char::len_utf8);
         }
+        if track_rejections {
+            if memo.landing_quote_rejected {
+                saw_rejected = true;
+                last_rejected_pos = Some(prev_iter_pos);
+            }
+            memo.landing_quote_rejected = entry_rejected || saw_rejected;
+        }
+        if memo_active
+            && let Some(kind) = memo_kind
+            && i > start
+            && !splice_points.is_empty()
+        {
+            let key = StrictValueTailKey {
+                comma_mode,
+                bare_kind: scan.bare_kind,
+                anchors,
+                wrapper: scan.clamp_wrapper(),
+                policy: scan.tail_guard_policy,
+                context_key: entry_context_key,
+            };
+            let new_slot = StrictValueTailSlot {
+                key: Some(key),
+                frame_start: used_frame_start.then_some(scan.frame_start),
+                scan_start: start,
+                end: i,
+                final_clean_tail_until: clean_tail_until,
+                last_rejected_pos,
+                points: splice_points,
+            };
+            memo.store_strict_tail(kind, memo.anchor_probe_stop, new_slot);
+        }
         self.clean_tail_until = clean_tail_until;
         i
     }
@@ -18182,6 +18764,7 @@ fn strict_value_end_scan(
         initial_frame_start,
         scan,
         clean_tail_until: 0,
+        memo_kind: TailMemoKind::ListValue,
     };
     tail.run(start, separators, memo)
 }
@@ -21374,31 +21957,49 @@ fn cookie_value_end(
                 .map(|(quote, _)| quote);
             let context_key = bare_cookie_context_key(memo);
             let landing_rejected_before = memo.landing_quote_rejected;
-            if let Some(end) =
-                memo.bare_cookie_tail_hit(bytes, start, enclosing_quote, encoded_frame, context_key)
-            {
+            if let Some(end) = memo.bare_cookie_tail_hit(
+                bytes,
+                start,
+                enclosing_quote,
+                encoded_frame,
+                context_key,
+                landing_rejected_before,
+            ) {
                 return end;
             }
+            let interior_start = bare_cookie_interior_start(bytes, start);
             let mut i = start;
             let mut open_quote: Option<u8> = None;
             let mut escaped_open_quote: Option<(u8, usize, usize)> = None;
             let mut tracker = BareCookieScanTracker::default();
-            let mut ended_in_backslash_run: Option<usize> = None;
             let end = 'scan: {
                 while i < limit {
                     let iter_start = i;
+                    let neutral = open_quote.is_none() && escaped_open_quote.is_none();
+                    if iter_start > start
+                        && neutral
+                        && let Some(end) = memo.bare_cookie_tail_splice(
+                            iter_start,
+                            enclosing_quote,
+                            encoded_frame,
+                            context_key,
+                            tracker.last_escaped_quote_run,
+                            memo.landing_quote_rejected,
+                        )
+                    {
+                        return end;
+                    }
                     tracker.note_iteration_start(
                         iter_start,
-                        open_quote.is_none() && escaped_open_quote.is_none(),
+                        neutral,
+                        iter_start == start && interior_start,
                     );
-                    ended_in_backslash_run = None;
                     let b = bytes[i];
                     if b == b'\r' || b == b'\n' {
                         break 'scan i;
                     }
                     if b == b'\\' {
                         let run_start = i;
-                        ended_in_backslash_run = Some(run_start);
                         while i < limit && bytes[i] == b'\\' {
                             i += 1;
                         }
@@ -21411,11 +22012,6 @@ fn cookie_value_end(
                             if slashes % 2 == 1 {
                                 break 'scan i - 1;
                             }
-                            tracker.note_neutral_backslash_run(
-                                run_start,
-                                i,
-                                open_quote.is_none() && escaped_open_quote.is_none(),
-                            );
                             continue;
                         }
                         if matches!(next, b'"' | b'\'') {
@@ -21464,13 +22060,7 @@ fn cookie_value_end(
                                     && let Some(step) = cookie_inner_quote_step(slashes)
                                 {
                                     escaped_open_quote = Some((next, slashes, step));
-                                    tracker.note_state_opened(iter_start);
                                 }
-                                tracker.note_neutral_backslash_run(
-                                    run_start,
-                                    i,
-                                    open_quote.is_none() && escaped_open_quote.is_none(),
-                                );
                                 i += 1;
                                 continue;
                             }
@@ -21488,7 +22078,6 @@ fn cookie_value_end(
                                 && let Some(step) = cookie_inner_quote_step(slashes)
                             {
                                 escaped_open_quote = Some((next, slashes, step));
-                                tracker.note_state_opened(iter_start);
                                 i += 1;
                                 continue;
                             }
@@ -21504,28 +22093,17 @@ fn cookie_value_end(
                             ) {
                                 PlainQuoteDecision::Close => break 'scan i,
                                 PlainQuoteDecision::Content | PlainQuoteDecision::DeferSafe => {
-                                    tracker.note_neutral_backslash_run(
-                                        run_start,
-                                        i,
-                                        open_quote.is_none() && escaped_open_quote.is_none(),
-                                    );
                                     i += 1;
                                     continue;
                                 }
                             }
                         }
-                        let run_end = i;
                         if slashes % 2 == 1 {
                             let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
                             i += ch_len;
                         }
                         tracker.last_escaped_quote_run = Some(slashes);
                         tracker.last_run_start = Some(run_start);
-                        tracker.note_neutral_backslash_run(
-                            run_start,
-                            run_end,
-                            open_quote.is_none() && escaped_open_quote.is_none(),
-                        );
                         continue;
                     }
                     if matches!(b, b'"' | b'\'') {
@@ -21587,7 +22165,6 @@ fn cookie_value_end(
                         }
                         if i == start || matches!(bytes[i - 1], b'=' | b' ' | b'\t' | b',' | b';') {
                             open_quote = Some(b);
-                            tracker.note_state_opened(iter_start);
                         }
                         i += 1;
                         continue;
@@ -21597,28 +22174,22 @@ fn cookie_value_end(
                 i
             };
             if end > start && !(!landing_rejected_before && memo.landing_quote_rejected) {
-                let (unsafe_starts, max_safe_start, used_context) = tracker.finish(
-                    end,
-                    open_quote.is_none() && escaped_open_quote.is_none(),
-                    ended_in_backslash_run,
-                );
+                let (ranges, used_context) = tracker.finish(end);
                 let new_slot = BareCookieTailSlot {
                     valid: true,
                     enclosing_quote,
                     encoded_frame,
-                    context_key: used_context.then_some(context_key),
                     scan_start: start,
                     end,
-                    max_safe_start,
-                    unsafe_starts,
+                    primary: BareCookieNeutralLayer {
+                        scan_start: start,
+                        context_key: used_context.then_some(context_key),
+                        landing_flag_set: memo.landing_quote_rejected,
+                        ranges,
+                    },
+                    extra: Vec::new(),
                 };
-                memo.store_bare_cookie_tail(
-                    start,
-                    enclosing_quote,
-                    encoded_frame,
-                    context_key,
-                    new_slot,
-                );
+                memo.store_bare_cookie_tail(start, enclosing_quote, encoded_frame, new_slot);
             }
             end
         }

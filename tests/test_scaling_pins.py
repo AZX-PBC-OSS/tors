@@ -2785,6 +2785,146 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             label="the compiled redactor bare-cookie anchor pin",
         )
 
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("build", "expected", "small", "label"),
+        [
+            (
+                lambda count: '"req Authorization: Bearer Cookie: sid=s0" ' * count,
+                lambda _count: '"req Authorization: Bearer *** *** ',
+                300,
+                "the outer-quoted bare-cookie anchor pin",
+            ),
+            (
+                lambda count: '"req Authorization: Bearer Cookie: ***" ' * count,
+                lambda count: '"req Authorization: Bearer Cookie: ***" ' * count,
+                300,
+                "the already-masked outer-quoted bare-cookie anchor pin",
+            ),
+            (
+                lambda count: r'Authorization: Bearer Cookie: sid=\"s1 ' * count,
+                lambda _count: "Authorization: Bearer Cookie: ***",
+                1_000,
+                "the unbalanced escaped-quote bare-cookie anchor pin",
+            ),
+            (
+                lambda count: (
+                    r'Authorization: Bearer Cookie: sid=\"s1 '
+                    r'Authorization: Bearer Cookie: sid=s2\" '
+                )
+                * count,
+                lambda _count: "Authorization: Bearer Cookie: ***",
+                1_000,
+                "the cross-header escaped-quote bare-cookie anchor pin",
+            ),
+        ],
+        ids=[
+            "outer-quoted",
+            "already-masked-outer-quoted",
+            "unbalanced-escaped-quote",
+            "cross-header-escaped-quote",
+        ],
+    )
+    def test_repeated_stateful_bare_cookie_headers_stay_linear(
+        self,
+        build: Callable[[int], str],
+        expected: Callable[[int], str],
+        small: int,
+        label: str,
+    ) -> None:
+        """Repeated single-line stateful bare-cookie headers where an outer
+        wrapper quote or escaped quote span crosses later anchor starts
+        (N -> 2N -> 4N) must reuse certified neutral tail state instead of
+        rescanning to EOL per header."""
+        for rules in ("all", ["auth_headers_strict", "cookie_headers"]):
+            _assert_exact_then_linear_steps(
+                build,
+                expected,
+                rules,
+                small=small,
+                label=f"{label} ({rules})",
+            )
+
+    @pytest.mark.timing
+    def test_repeated_masked_escaped_quote_bare_cookie_headers_stay_linear(
+        self,
+    ) -> None:
+        """Repeated bare-cookie headers whose values begin with an escaped
+        quote immediately after `***` (N -> 2N -> 4N) must simulate their
+        interior start and splice into certified line-tail state rather than
+        rescanning to EOL per header."""
+        for rules in ("all", ["auth_headers_strict", "cookie_headers"]):
+            _assert_exact_then_linear_steps(
+                lambda count: (
+                    r'Authorization: Bearer Cookie: ***\"post\" Cookie: sid=s2 '
+                    * count
+                ),
+                lambda _count: r'Authorization: Bearer Cookie: ***\"post\" Cookie: ***',
+                rules,
+                small=300,
+                label=f"the masked escaped-quote bare-cookie anchor pin ({rules})",
+            )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("build", "expected", "rule_sets", "small", "label"),
+        [
+            (
+                lambda count: '"Authorization: Bearer "" " ' * count,
+                lambda _count: '"Authorization: Bearer ***" " ',
+                ("all", ["auth_headers_strict", "cookie_headers"]),
+                200,
+                "the outer-quoted empty-credential header pin",
+            ),
+            (
+                lambda count: '"Authorization: Bearer "":: 401 " ' * count,
+                lambda count: '"' + 'Authorization: Bearer ***"' * count + " ",
+                ("all", ["auth_headers_strict", "cookie_headers"]),
+                150,
+                "the outer-quoted empty-credential status-colon header pin",
+            ),
+            (
+                lambda count: '"Authorization: x ""! " ' * count,
+                lambda count: '"' + 'Authorization: ***"' * count + " ",
+                ("all", ["auth_headers_strict", "cookie_headers"]),
+                150,
+                "the outer-quoted unknown-scheme empty-quote tail header pin",
+            ),
+            (
+                lambda count: '"x-api-key: "":: 401 " ' * count,
+                lambda count: '"' + 'x-api-key: ***"' * count + " ",
+                ("all", ["api_key_headers"]),
+                150,
+                "the outer-quoted api-key empty-credential status-colon header pin",
+            ),
+        ],
+        ids=[
+            "empty-quote-space",
+            "empty-quote-status-colon",
+            "unknown-scheme-empty-quote-tail",
+            "api-key-empty-quote-status-colon",
+        ],
+    )
+    def test_repeated_outer_quoted_empty_credential_headers_stay_linear(
+        self,
+        build: Callable[[int], str],
+        expected: Callable[[int], str],
+        rule_sets: Sequence[str | list[str]],
+        small: int,
+        label: str,
+    ) -> None:
+        """Repeated outer-quoted empty-credential headers (N -> 2N -> 4N) must
+        not run unbounded strict tail scans to EOL before clamping to the
+        enclosing wrapper quote."""
+        for rules in rule_sets:
+            _assert_exact_then_linear_steps(
+                build,
+                expected,
+                rules,
+                small=small,
+                label=f"{label} ({rules})",
+            )
+
 
 # --- scrub_log_text: quoted header lists, quoted cookies, and serialized arrays ---
 #

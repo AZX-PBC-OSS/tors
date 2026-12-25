@@ -1475,10 +1475,17 @@ Twenty names, one closed set:
   keyed by anchor context, cold-path `BTreeMap`s for multi-anchor chain
   verdicts and nested legacy empty-header chains, a line-scoped bare-cookie
   tail cache (three inline unencoded wrapper-quote slots plus lazily allocated
-  active encoded-frame slots), a verified policy-free whitespace-tail memo,
-  and conninfo's line-scoped sibling-sequence verdict memo), so ordinary anchor paths
-  stay linear and cold multi-anchor chains are O(N log N), with no heap
-  allocation for the memo on ordinary single-anchor paths. A valid mid-value PEM
+  active encoded-frame slots, each with certified neutral-state ranges and a
+  bounded set of extra quote-phase layers), a verified policy-free
+  whitespace-tail memo, line-scoped strict quoted-value and list-value tail
+  suffix memos that splice at certified loop-top positions and replay
+  landing-quote rejections exactly, and conninfo's line-scoped
+  sibling-sequence verdict memo), so ordinary anchor paths stay linear and
+  cold multi-anchor chains are O(N log N), with no heap allocation for the
+  memo on ordinary single-anchor paths. Repeated stateful bare-cookie and
+  strict quoted/list value tails reuse certified line-scoped suffix state;
+  strict tail reuse stays conservative when a walk reads the enclosing wrapper
+  frame offset, so only same-frame scans share that suffix. A valid mid-value PEM
   private-key header is
   preserved unconditionally because the header label is never credential
   material; `secret_tokens`/`pem_key_truncated` owns the key block. A
