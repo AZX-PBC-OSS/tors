@@ -2679,6 +2679,112 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             label="the repeated enclosing-wrapper header pin",
         )
 
+    @pytest.mark.timing
+    def test_repeated_nested_auth_cookie_headers_stay_linear(self) -> None:
+        """Repeated single-line `Authorization: Bearer Cookie: sid=s1 ` headers
+        under `LOG_RULES_ALL` (N -> 2N -> 4N): each auth header delegates its
+        bare `Cookie:` anchor to `cookie_headers`, which consumes through EOL.
+        Proving each bare cookie anchor must reuse line-tail scan state rather
+        than rescanning to EOL from every header in O(N^2)."""
+        _assert_exact_then_linear_steps(
+            lambda count: "Authorization: Bearer Cookie: sid=s1 " * count,
+            lambda _count: "Authorization: Bearer Cookie: ***",
+            "all",
+            small=1_000,
+            label="the repeated nested auth-cookie header pin",
+        )
+
+    @pytest.mark.timing
+    def test_stateful_bare_cookie_anchor_floods_stay_linear(self) -> None:
+        """Repeated single-line bare cookie anchors inside inner quotes,
+        escaped inner quotes, and alternating outer quote wrappers (N -> 2N ->
+        4N) reuse line-scoped tail state instead of rescanning to EOL per
+        header."""
+        _assert_exact_then_linear_steps(
+            lambda count: 'Authorization: Bearer Cookie: sid="s1" ' * count,
+            lambda _count: "Authorization: Bearer *** *** ",
+            "all",
+            small=2_000,
+            label="the inner-quoted bare-cookie anchor pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: r'Authorization: Bearer Cookie: sid=\"s1\" ' * count,
+            lambda _count: "Authorization: Bearer Cookie: ***",
+            "all",
+            small=2_000,
+            label="the escaped-quote bare-cookie anchor pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: (
+                '"Authorization: Bearer Cookie: sid=s1 " '
+                "'Authorization: Bearer Cookie: sid=s1 ' "
+            )
+            * count,
+            lambda count: (
+                '"Authorization: Bearer ***" ' "'Authorization: Bearer ***' "
+            )
+            * count,
+            "all",
+            small=1_000,
+            label="the alternating outer-quote bare-cookie anchor pin",
+        )
+
+    @pytest.mark.timing
+    def test_nested_encoded_bare_cookie_anchor_floods_stay_linear(self) -> None:
+        """Repeated bare cookie anchors inside a JSON-in-JSON enclosing
+        encoded frame, and inside an outer bare scan wrapping one (N -> 2N ->
+        4N), coexist through inline plain slots and lazily allocated encoded
+        slots without per-probe rescans."""
+        _assert_exact_then_linear_steps(
+            lambda count: (
+                '{"body": "{\\"log\\": \\"req '
+                + "Authorization: Bearer Cookie: sid=s1 " * count
+                + '\\", \\"ok\\": 1}"}'
+            ),
+            lambda _count: (
+                '{"body": "{\\"log\\": \\"req Authorization: Bearer Cookie: ***\\", \\"ok\\": 1}"}'
+            ),
+            "all",
+            small=2_000,
+            label="the nested encoded bare-cookie anchor pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: (
+                '"req Authorization: Bearer Cookie: sid=s0 {\\"log\\": \\"req '
+                + "Authorization: Bearer Cookie: sid=s1 " * count
+                + '\\", \\"ok\\": 1} tail"'
+            ),
+            lambda _count: '"req Authorization: Bearer Cookie: ***"',
+            "all",
+            small=1_000,
+            label="the outer bare nested encoded bare-cookie anchor pin",
+        )
+
+    @pytest.mark.timing
+    def test_compiled_redactor_bare_cookie_anchor_flood_stays_linear(self) -> None:
+        """Compiled api_key_headers + cookie_headers sharing one line memo
+        resolve repeated nested bare cookie anchors (N -> 2N) without
+        per-header rescans."""
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("api", "log:api_key_headers"),
+                tors.Rule.builtin("cookie", "log:cookie_headers"),
+            ]
+        )
+        sizes = (1_000, 2_000)
+        texts = ["X-API-Key: Cookie: sid=s1 " * count for count in sizes]
+        for text in texts:
+            out = redactor.scrub(text)
+            assert out == "X-API-Key: Cookie: ***"
+            assert redactor.scrub(out) == out
+
+        _assert_linear_pair(
+            lambda: redactor.scrub(texts[0]),
+            lambda: redactor.scrub(texts[1]),
+            factor=2,
+            label="the compiled redactor bare-cookie anchor pin",
+        )
+
 
 # --- scrub_log_text: quoted header lists, quoted cookies, and serialized arrays ---
 #

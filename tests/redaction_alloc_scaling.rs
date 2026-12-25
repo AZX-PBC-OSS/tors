@@ -122,6 +122,25 @@ fn ordinary_single_anchor_no_edit_paths_allocate_nothing() {
 }
 
 #[test]
+fn bare_cookie_anchor_no_edit_paths_allocate_nothing() {
+    let rules_both = RuleSet::AUTH_HEADERS_STRICT | RuleSet::COOKIE_HEADERS;
+    for rules in [RuleSet::ALL, rules_both] {
+        for text in [
+            "Authorization: Bearer Cookie: ***",
+            r#"Authorization: Bearer Cookie: ***\"ok\""#,
+            r#"Authorization: Bearer Cookie: ***\nnext=1"#,
+        ] {
+            let _ = measure_allocations(|| scrub_log_text(text, rules));
+            let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
+            assert_eq!(out.as_ref(), text, "no-edit path changed {text:?}");
+            assert!(matches!(out, Cow::Borrowed(_)), "{text:?} was copied");
+            assert_eq!(stats.calls, 0, "{text:?} allocated on a no-edit path");
+            assert_eq!(stats.bytes, 0, "{text:?} allocated bytes on a no-edit path");
+        }
+    }
+}
+
+#[test]
 fn uri_query_api_key_no_edit_paths_allocate_nothing() {
     let composed = RuleSet::API_KEY_HEADERS | RuleSet::URI_QUERY_CREDS_EXTENDED;
     for rules in [RuleSet::API_KEY_HEADERS, composed, RuleSet::ALL] {

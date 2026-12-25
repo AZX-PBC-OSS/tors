@@ -1473,8 +1473,10 @@ Twenty names, one closed set:
   one per query-field context, restricted to stateless unquoted OAuth spans,
   an exact last-candidate cache
   keyed by anchor context, cold-path `BTreeMap`s for multi-anchor chain
-  verdicts and nested legacy empty-header chains, and conninfo's line-scoped
-  sibling-sequence verdict memo), so ordinary anchor paths
+  verdicts and nested legacy empty-header chains, a line-scoped bare-cookie
+  tail cache (three inline unencoded wrapper-quote slots plus lazily allocated
+  active encoded-frame slots), a verified policy-free whitespace-tail memo,
+  and conninfo's line-scoped sibling-sequence verdict memo), so ordinary anchor paths
   stay linear and cold multi-anchor chains are O(N log N), with no heap
   allocation for the memo on ordinary single-anchor paths. A valid mid-value PEM
   private-key header is

@@ -7458,7 +7458,10 @@ struct UnquotedOAuthSpanMemo {
 /// context) restricted to stateless unquoted OAuth spans, an exact
 /// last-candidate cache keyed by anchor
 /// context, a cold-path exact-position verdict map for multi-anchor chains,
-/// a nested legacy empty-header-chain map, and conninfo's line-scoped
+/// a line-scoped bare-cookie tail cache (three inline unencoded wrapper-quote
+/// slots plus lazily allocated, expiry-pruned active encoded-frame slots),
+/// a verified policy-free whitespace-tail memo, a nested legacy
+/// empty-header-chain map, and conninfo's line-scoped
 /// sibling-sequence verdict map. It also carries
 /// `LineBracketTracker`'s line-scoped retained heap buffers, allocated lazily
 /// when an initial frame-punctuation run encounters a bracket closer, plus the
@@ -7524,6 +7527,18 @@ pub(crate) struct AnchorScanMemo {
     /// Last clean prose tail proven on one line, so repeated landings inside
     /// the same verified prose suffix reuse its endpoint instead of rescanning.
     prose_tail: Option<ProseTailMemo>,
+    /// Last verified policy-free whitespace tail proven on one line, so
+    /// repeated landings inside it reuse its endpoint instead of walking every
+    /// following complete quoted chunk.
+    whitespace_tail: Option<WhitespaceTailMemo>,
+    /// Line-scoped bare-cookie tail scans keyed by enclosing plain wrapper
+    /// quote; three inline unencoded slots keep quote-free and ordinary
+    /// no-edit lines allocation-free.
+    bare_cookie_plain_slots: [BareCookieTailSlot; 3],
+    /// Bare-cookie tail scans inside active enclosing encoded frames, allocated
+    /// lazily and pruned to active spans so nested frames coexist with the
+    /// unencoded slots.
+    bare_cookie_encoded_slots: Vec<BareCookieTailSlot>,
 }
 
 /// A verified clean prose tail `[safe_from, clean_end)` for one
@@ -7544,6 +7559,18 @@ struct ProseTailMemo {
     unsafe_starts: Vec<(usize, usize)>,
 }
 
+/// A verified clean policy-free whitespace tail `[scan_start, clean_end)` for
+/// one `(bare_kind, anchors, memo-context)`; positions inside skipped quoted
+/// chunks or status diagnostics are unsafe for reuse.
+struct WhitespaceTailMemo {
+    bare_kind: BareFrameKind,
+    anchors: PreservedAnchors,
+    context_key: u8,
+    scan_start: usize,
+    clean_end: usize,
+    unsafe_starts: InlineByteRanges,
+}
+
 /// One plain wrapper quote interval on a line. `closer == usize::MAX` marks an
 /// interval still open at the scanned horizon.
 #[derive(Clone, Copy)]
@@ -7559,6 +7586,149 @@ struct PlainQuoteSpan {
 }
 
 const INLINE_WRAPPER_ENTRIES: usize = 8;
+
+const INLINE_BARE_COOKIE_RANGES: usize = 8;
+const MAX_ACTIVE_ENCODED_COOKIE_SLOTS: usize = 16;
+
+/// Small inline sorted byte-range set for memoized unsafe starts; ordinary
+/// inputs stay allocation-free and larger sets spill to a retained vector.
+#[derive(Default)]
+struct InlineByteRanges {
+    inline: [(usize, usize); INLINE_BARE_COOKIE_RANGES],
+    len: usize,
+    spill: Vec<(usize, usize)>,
+}
+
+impl InlineByteRanges {
+    fn push(&mut self, lo: usize, hi: usize) {
+        if lo >= hi {
+            return;
+        }
+        if self.spill.is_empty() && self.len < INLINE_BARE_COOKIE_RANGES {
+            self.inline[self.len] = (lo, hi);
+            self.len += 1;
+            return;
+        }
+        if self.spill.is_empty() {
+            self.spill.extend_from_slice(&self.inline[..self.len]);
+        }
+        self.spill.push((lo, hi));
+    }
+
+    fn contains(&self, at: usize) -> bool {
+        let ranges: &[(usize, usize)] = if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        };
+        let index = ranges.partition_point(|&(_, hi)| hi <= at);
+        index < ranges.len() && ranges[index].0 <= at
+    }
+}
+
+/// One cached line-scoped bare-cookie tail scan plus the positions strictly
+/// inside stateful quote, escape, or backslash states where a fresh scan could
+/// resolve differently.
+#[derive(Default)]
+struct BareCookieTailSlot {
+    valid: bool,
+    enclosing_quote: Option<u8>,
+    encoded_frame: Option<CookieEncodedFrame>,
+    context_key: Option<u8>,
+    scan_start: usize,
+    end: usize,
+    max_safe_start: usize,
+    unsafe_starts: InlineByteRanges,
+}
+
+impl BareCookieTailSlot {
+    fn matches_key(
+        &self,
+        enclosing_quote: Option<u8>,
+        encoded_frame: Option<CookieEncodedFrame>,
+    ) -> bool {
+        self.valid && self.enclosing_quote == enclosing_quote && self.encoded_frame == encoded_frame
+    }
+
+    fn matches_context(&self, context_key: u8) -> bool {
+        self.context_key.is_none_or(|key| key == context_key)
+    }
+
+    fn can_reuse_at(&self, start: usize, bytes: &[u8]) -> bool {
+        start >= self.scan_start
+            && start < self.end
+            && start <= self.max_safe_start
+            && (start == self.scan_start || !bare_cookie_interior_start(bytes, start))
+            && !self.unsafe_starts.contains(start)
+    }
+}
+
+/// Tracks positions in one bare-cookie scan where a fresh scan starting inside
+/// the span could take a different quote, escape, or backslash path.
+#[derive(Default)]
+struct BareCookieScanTracker {
+    unsafe_starts: InlineByteRanges,
+    stateful_start: Option<usize>,
+    last_escaped_quote_run: Option<usize>,
+    last_run_start: Option<usize>,
+    guard_max_safe_start: Option<usize>,
+    used_context: bool,
+}
+
+impl BareCookieScanTracker {
+    fn note_iteration_start(&mut self, iter_start: usize, neutral: bool) {
+        if neutral && let Some(from) = self.stateful_start.take() {
+            self.unsafe_starts.push(from, iter_start);
+        }
+    }
+
+    fn note_state_opened(&mut self, iter_start: usize) {
+        if self.stateful_start.is_none() {
+            self.stateful_start = Some(iter_start + 1);
+        }
+    }
+
+    fn note_neutral_backslash_run(&mut self, run_start: usize, run_end: usize, neutral: bool) {
+        if neutral && run_start + 1 < run_end {
+            self.unsafe_starts.push(run_start + 1, run_end);
+        }
+    }
+
+    fn finish(
+        mut self,
+        end: usize,
+        neutral: bool,
+        backslash_run_start: Option<usize>,
+    ) -> (InlineByteRanges, usize, bool) {
+        if let Some(from) = self.stateful_start.take() {
+            self.unsafe_starts.push(from, end);
+        } else if neutral && let Some(run_start) = backslash_run_start {
+            self.unsafe_starts.push(run_start + 1, end);
+        }
+        let max_safe_start = self.guard_max_safe_start.unwrap_or(end);
+        (self.unsafe_starts, max_safe_start, self.used_context)
+    }
+}
+
+fn bare_cookie_plain_slot_index(enclosing_quote: Option<u8>) -> usize {
+    match enclosing_quote {
+        Some(b'"') => 1,
+        Some(b'\'') => 2,
+        _ => 0,
+    }
+}
+
+fn bare_cookie_context_key(memo: &AnchorScanMemo) -> u8 {
+    memo.quote_closer.scan_context()
+        | (u8::from(memo.anchor_probe_stop) << 2)
+        | (u8::from(memo.anchor_probe_boundary_stop) << 3)
+        | (u8::from(memo.legacy_auth_companion) << 4)
+}
+
+fn bare_cookie_interior_start(bytes: &[u8], start: usize) -> bool {
+    matches!(bytes.get(start), Some(b'"' | b'\'' | b'\\'))
+        && !(start > 0 && matches!(bytes[start - 1], b'=' | b' ' | b'\t' | b',' | b';'))
+}
 
 const EMPTY_PLAIN_SPAN: PlainQuoteSpan = PlainQuoteSpan {
     quote: 0,
@@ -7812,6 +7982,103 @@ impl AnchorScanMemo {
             cookie_wrapper_index,
             ..Self::default()
         };
+    }
+
+    /// Swap the shared per-line caches with a temporary probe or owner memo so
+    /// nested scans reuse the same wrapper index and line caches.
+    fn swap_shared_line_caches(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.quote_closer, &mut other.quote_closer);
+        std::mem::swap(&mut self.brackets, &mut other.brackets);
+        std::mem::swap(
+            &mut self.cookie_wrapper_index,
+            &mut other.cookie_wrapper_index,
+        );
+        std::mem::swap(
+            &mut self.serialized_wrapper_arities,
+            &mut other.serialized_wrapper_arities,
+        );
+        std::mem::swap(
+            &mut self.bare_cookie_plain_slots,
+            &mut other.bare_cookie_plain_slots,
+        );
+        std::mem::swap(
+            &mut self.bare_cookie_encoded_slots,
+            &mut other.bare_cookie_encoded_slots,
+        );
+        std::mem::swap(&mut self.whitespace_tail, &mut other.whitespace_tail);
+    }
+
+    fn bare_cookie_tail_hit(
+        &mut self,
+        bytes: &[u8],
+        start: usize,
+        enclosing_quote: Option<u8>,
+        encoded_frame: Option<CookieEncodedFrame>,
+        context_key: u8,
+    ) -> Option<usize> {
+        if encoded_frame.is_none() {
+            let slot = &self.bare_cookie_plain_slots[bare_cookie_plain_slot_index(enclosing_quote)];
+            return (slot.matches_key(enclosing_quote, None)
+                && slot.matches_context(context_key)
+                && slot.can_reuse_at(start, bytes))
+            .then_some(slot.end);
+        }
+        self.bare_cookie_encoded_slots
+            .retain(|slot| slot.end > start);
+        self.bare_cookie_encoded_slots
+            .iter()
+            .find(|slot| {
+                slot.matches_key(enclosing_quote, encoded_frame)
+                    && slot.matches_context(context_key)
+                    && slot.can_reuse_at(start, bytes)
+            })
+            .map(|slot| slot.end)
+    }
+
+    fn store_bare_cookie_tail(
+        &mut self,
+        start: usize,
+        enclosing_quote: Option<u8>,
+        encoded_frame: Option<CookieEncodedFrame>,
+        context_key: u8,
+        new_slot: BareCookieTailSlot,
+    ) {
+        let end = new_slot.end;
+        if encoded_frame.is_none() {
+            let slot =
+                &mut self.bare_cookie_plain_slots[bare_cookie_plain_slot_index(enclosing_quote)];
+            let keep_existing = slot.matches_key(enclosing_quote, None)
+                && slot.scan_start <= start
+                && start < slot.end
+                && slot.matches_context(context_key)
+                && slot.end >= end;
+            if !keep_existing {
+                *slot = new_slot;
+            }
+            return;
+        }
+        self.bare_cookie_encoded_slots
+            .retain(|entry| entry.end > start);
+        if let Some(index) = self.bare_cookie_encoded_slots.iter().position(|entry| {
+            entry.matches_key(enclosing_quote, encoded_frame) && entry.matches_context(context_key)
+        }) {
+            let slot = &mut self.bare_cookie_encoded_slots[index];
+            let keep_existing = slot.scan_start <= start && start < slot.end && slot.end >= end;
+            if !keep_existing {
+                *slot = new_slot;
+            }
+            return;
+        }
+        if self.bare_cookie_encoded_slots.len() >= MAX_ACTIVE_ENCODED_COOKIE_SLOTS
+            && let Some((evict, _)) = self
+                .bare_cookie_encoded_slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.end)
+        {
+            self.bare_cookie_encoded_slots.swap_remove(evict);
+        }
+        self.bare_cookie_encoded_slots.push(new_slot);
     }
 }
 
@@ -10521,6 +10788,22 @@ fn whitespace_tail_landing(
 ) -> TailLanding {
     let query_field = bare_kind.stops_at_query_amp();
     let bytes = text.as_bytes();
+    let scan_start = i;
+    let policy_none = matches!(policy, TailGuardPolicy::None);
+    if policy_none {
+        let context_key = bare_cookie_context_key(memo);
+        if let Some(cached) = &memo.whitespace_tail
+            && cached.bare_kind == bare_kind
+            && cached.anchors == anchors
+            && cached.context_key == context_key
+            && scan_start >= cached.scan_start
+            && scan_start < cached.clean_end
+            && !cached.unsafe_starts.contains(scan_start)
+        {
+            return TailLanding::Clean(cached.clean_end);
+        }
+    }
+    let mut unsafe_starts = InlineByteRanges::default();
     loop {
         let next = skip_python_non_eol_space(text, i);
         if next > i && tail_guard_rejects(text, next, bare_kind, anchors, policy, memo) {
@@ -10557,6 +10840,9 @@ fn whitespace_tail_landing(
                 {
                     return TailLanding::Reject;
                 }
+                if policy_none {
+                    unsafe_starts.push(next + 1, after_quote);
+                }
                 i = after_quote;
                 continue;
             }
@@ -10581,6 +10867,9 @@ fn whitespace_tail_landing(
                             .next()
                             .is_some_and(is_python_space) =>
                     {
+                        if policy_none {
+                            unsafe_starts.push(next, status_end);
+                        }
                         i = status_end;
                         continue;
                     }
@@ -10609,12 +10898,21 @@ fn whitespace_tail_landing(
                 }
             }
         }
-        if matches!(policy, TailGuardPolicy::None) {
-            return if is_structural_run_start(bytes, next) {
-                TailLanding::ContinuePlain(i)
-            } else {
-                TailLanding::Clean(next)
-            };
+        if policy_none {
+            if is_structural_run_start(bytes, next) {
+                return TailLanding::ContinuePlain(i);
+            }
+            if next > scan_start {
+                memo.whitespace_tail = Some(WhitespaceTailMemo {
+                    bare_kind,
+                    anchors,
+                    context_key: bare_cookie_context_key(memo),
+                    scan_start,
+                    clean_end: next,
+                    unsafe_starts,
+                });
+            }
+            return TailLanding::Clean(next);
         }
         let Some(clean_end) = prose_tail_clean_end(
             text,
@@ -18975,16 +19273,7 @@ fn evaluate_partial_anchor(
                     anchor_probe_stop: true,
                     ..AnchorScanMemo::default()
                 };
-                std::mem::swap(&mut probe_memo.quote_closer, &mut memo.quote_closer);
-                std::mem::swap(&mut probe_memo.brackets, &mut memo.brackets);
-                std::mem::swap(
-                    &mut probe_memo.cookie_wrapper_index,
-                    &mut memo.cookie_wrapper_index,
-                );
-                std::mem::swap(
-                    &mut probe_memo.serialized_wrapper_arities,
-                    &mut memo.serialized_wrapper_arities,
-                );
+                probe_memo.swap_shared_line_caches(memo);
                 (frame, _, empty_wrapper_closer, reclassified_wrapper) =
                     reclassify_glued_empty_wrapper_frame(
                         text,
@@ -18998,16 +19287,7 @@ fn evaluate_partial_anchor(
                         PreservedAnchors::default(),
                         &mut probe_memo,
                     );
-                std::mem::swap(&mut probe_memo.quote_closer, &mut memo.quote_closer);
-                std::mem::swap(&mut probe_memo.brackets, &mut memo.brackets);
-                std::mem::swap(
-                    &mut probe_memo.cookie_wrapper_index,
-                    &mut memo.cookie_wrapper_index,
-                );
-                std::mem::swap(
-                    &mut probe_memo.serialized_wrapper_arities,
-                    &mut memo.serialized_wrapper_arities,
-                );
+                probe_memo.swap_shared_line_caches(memo);
             }
             let wrapper = WrapperProvenance::from_parts(reclassified_wrapper, enclosing_wrapper);
             if empty_wrapper_closer {
@@ -19129,16 +19409,7 @@ fn evaluate_partial_anchor(
                 anchor_probe_stop: true,
                 ..AnchorScanMemo::default()
             };
-            std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
-            std::mem::swap(&mut owner_memo.brackets, &mut memo.brackets);
-            std::mem::swap(
-                &mut owner_memo.cookie_wrapper_index,
-                &mut memo.cookie_wrapper_index,
-            );
-            std::mem::swap(
-                &mut owner_memo.serialized_wrapper_arities,
-                &mut memo.serialized_wrapper_arities,
-            );
+            owner_memo.swap_shared_line_caches(memo);
             let disabled = PreservedAnchors::default();
             let site = HeaderValueSite {
                 value_start: val_start,
@@ -19154,16 +19425,7 @@ fn evaluate_partial_anchor(
             } else {
                 strict_auth_value(text, site, None, disabled, &mut owner_memo)
             };
-            std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
-            std::mem::swap(&mut owner_memo.brackets, &mut memo.brackets);
-            std::mem::swap(
-                &mut owner_memo.cookie_wrapper_index,
-                &mut memo.cookie_wrapper_index,
-            );
-            std::mem::swap(
-                &mut owner_memo.serialized_wrapper_arities,
-                &mut memo.serialized_wrapper_arities,
-            );
+            owner_memo.swap_shared_line_caches(memo);
             let Some((start, mut end)) = span else {
                 if matches!(frame, AuthValueFrame::Bare { .. })
                     && matches!(
@@ -19413,16 +19675,7 @@ fn is_following_header_anchor_boundary_at(
             anchor_probe_stop: true,
             ..AnchorScanMemo::default()
         };
-        std::mem::swap(&mut probe_memo.quote_closer, &mut memo.quote_closer);
-        std::mem::swap(&mut probe_memo.brackets, &mut memo.brackets);
-        std::mem::swap(
-            &mut probe_memo.cookie_wrapper_index,
-            &mut memo.cookie_wrapper_index,
-        );
-        std::mem::swap(
-            &mut probe_memo.serialized_wrapper_arities,
-            &mut memo.serialized_wrapper_arities,
-        );
+        probe_memo.swap_shared_line_caches(memo);
         (frame, _, empty_wrapper_closer, reclassified_wrapper) =
             reclassify_glued_empty_wrapper_frame(
                 text,
@@ -19436,16 +19689,7 @@ fn is_following_header_anchor_boundary_at(
                 PreservedAnchors::default(),
                 &mut probe_memo,
             );
-        std::mem::swap(&mut probe_memo.quote_closer, &mut memo.quote_closer);
-        std::mem::swap(&mut probe_memo.brackets, &mut memo.brackets);
-        std::mem::swap(
-            &mut probe_memo.cookie_wrapper_index,
-            &mut memo.cookie_wrapper_index,
-        );
-        std::mem::swap(
-            &mut probe_memo.serialized_wrapper_arities,
-            &mut memo.serialized_wrapper_arities,
-        );
+        probe_memo.swap_shared_line_caches(memo);
     }
     let wrapper = WrapperProvenance::from_parts(reclassified_wrapper, enclosing_wrapper);
     if empty_wrapper_closer {
@@ -19457,16 +19701,7 @@ fn is_following_header_anchor_boundary_at(
         anchor_probe_boundary_stop: true,
         ..AnchorScanMemo::default()
     };
-    std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
-    std::mem::swap(&mut owner_memo.brackets, &mut memo.brackets);
-    std::mem::swap(
-        &mut owner_memo.cookie_wrapper_index,
-        &mut memo.cookie_wrapper_index,
-    );
-    std::mem::swap(
-        &mut owner_memo.serialized_wrapper_arities,
-        &mut memo.serialized_wrapper_arities,
-    );
+    owner_memo.swap_shared_line_caches(memo);
     let cred_start = if is_api_key || !matches!(frame, AuthValueFrame::Bare { .. }) {
         val_start
     } else {
@@ -19498,16 +19733,7 @@ fn is_following_header_anchor_boundary_at(
             }
         };
         if closed {
-            std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
-            std::mem::swap(&mut owner_memo.brackets, &mut memo.brackets);
-            std::mem::swap(
-                &mut owner_memo.cookie_wrapper_index,
-                &mut memo.cookie_wrapper_index,
-            );
-            std::mem::swap(
-                &mut owner_memo.serialized_wrapper_arities,
-                &mut memo.serialized_wrapper_arities,
-            );
+            owner_memo.swap_shared_line_caches(memo);
             return true;
         }
     }
@@ -19525,16 +19751,7 @@ fn is_following_header_anchor_boundary_at(
     } else {
         strict_auth_value(text, site, None, disabled, &mut owner_memo)
     };
-    std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
-    std::mem::swap(&mut owner_memo.brackets, &mut memo.brackets);
-    std::mem::swap(
-        &mut owner_memo.cookie_wrapper_index,
-        &mut memo.cookie_wrapper_index,
-    );
-    std::mem::swap(
-        &mut owner_memo.serialized_wrapper_arities,
-        &mut memo.serialized_wrapper_arities,
-    );
+    owner_memo.swap_shared_line_caches(memo);
     let Some((start, mut end)) = span else {
         return false;
     };
@@ -20614,7 +20831,7 @@ enum CookieValueFrame {
 
 /// A validated escaped serialized-string frame enclosing a bare cookie
 /// value: its delimiter quote and backslash arity, plus its span for caching.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CookieEncodedFrame {
     opener: usize,
     closer_run_start: usize,
@@ -21151,179 +21368,259 @@ fn cookie_value_end(
         }
         CookieValueFrame::Bare => {
             let encoded_frame = cookie_enclosing_encoded_frame_record(text, start, memo);
+            let enclosing_quote = memo
+                .cookie_wrapper_index
+                .plain_frame_at(start)
+                .map(|(quote, _)| quote);
+            let context_key = bare_cookie_context_key(memo);
+            let landing_rejected_before = memo.landing_quote_rejected;
+            if let Some(end) =
+                memo.bare_cookie_tail_hit(bytes, start, enclosing_quote, encoded_frame, context_key)
+            {
+                return end;
+            }
             let mut i = start;
             let mut open_quote: Option<u8> = None;
             let mut escaped_open_quote: Option<(u8, usize, usize)> = None;
-            let mut last_escaped_quote_run: Option<usize> = None;
-            let mut enclosing_quote: Option<Option<u8>> = None;
-            while i < limit {
-                let b = bytes[i];
-                if b == b'\r' || b == b'\n' {
-                    return i;
-                }
-                if b == b'\\' {
-                    let run_start = i;
-                    while i < limit && bytes[i] == b'\\' {
-                        i += 1;
+            let mut tracker = BareCookieScanTracker::default();
+            let mut ended_in_backslash_run: Option<usize> = None;
+            let end = 'scan: {
+                while i < limit {
+                    let iter_start = i;
+                    tracker.note_iteration_start(
+                        iter_start,
+                        open_quote.is_none() && escaped_open_quote.is_none(),
+                    );
+                    ended_in_backslash_run = None;
+                    let b = bytes[i];
+                    if b == b'\r' || b == b'\n' {
+                        break 'scan i;
                     }
-                    let slashes = i - run_start;
-                    if i >= limit {
-                        return limit;
-                    }
-                    let next = bytes[i];
-                    if matches!(next, b'n' | b'r') {
-                        if slashes % 2 == 1 {
-                            return i - 1;
-                        }
-                        continue;
-                    }
-                    if matches!(next, b'"' | b'\'') {
-                        if let Some(previous_run) = last_escaped_quote_run.replace(slashes)
-                            && slashes < previous_run
-                        {
-                            let after = skip_hspace(bytes, i + 1);
-                            if bytes.get(after) == Some(&b',')
-                                && is_quoted_key_member_sibling(
-                                    text,
-                                    after + 1,
-                                    false,
-                                    false,
-                                    true,
-                                    None,
-                                    &mut memo.quote_closer,
-                                )
-                            {
-                                return i;
-                            }
-                        }
-                        if let Some(frame) = encoded_frame
-                            && next == frame.quote
-                            && run_start == frame.closer_run_start
-                        {
-                            return run_start;
-                        }
-                        if let Some((open_char, baseline, step)) = escaped_open_quote {
-                            if next == open_char
-                                && cookie_inner_quote_closes(slashes, baseline, step)
-                            {
-                                escaped_open_quote = None;
-                            }
+                    if b == b'\\' {
+                        let run_start = i;
+                        ended_in_backslash_run = Some(run_start);
+                        while i < limit && bytes[i] == b'\\' {
                             i += 1;
+                        }
+                        let slashes = i - run_start;
+                        if i >= limit {
+                            break 'scan limit;
+                        }
+                        let next = bytes[i];
+                        if matches!(next, b'n' | b'r') {
+                            if slashes % 2 == 1 {
+                                break 'scan i - 1;
+                            }
+                            tracker.note_neutral_backslash_run(
+                                run_start,
+                                i,
+                                open_quote.is_none() && escaped_open_quote.is_none(),
+                            );
                             continue;
                         }
-                        if slashes % 2 == 1 {
+                        if matches!(next, b'"' | b'\'') {
+                            let previous_run_start = tracker.last_run_start;
+                            let previous_run = tracker.last_escaped_quote_run.replace(slashes);
+                            tracker.last_run_start = Some(run_start);
+                            if let Some(previous_run) = previous_run
+                                && slashes < previous_run
+                            {
+                                let after = skip_hspace(bytes, i + 1);
+                                if bytes.get(after) == Some(&b',') {
+                                    tracker.used_context = true;
+                                    if is_quoted_key_member_sibling(
+                                        text,
+                                        after + 1,
+                                        false,
+                                        false,
+                                        true,
+                                        None,
+                                        &mut memo.quote_closer,
+                                    ) {
+                                        tracker.guard_max_safe_start =
+                                            Some(previous_run_start.unwrap_or(run_start));
+                                        break 'scan i;
+                                    }
+                                }
+                            }
+                            if let Some(frame) = encoded_frame
+                                && next == frame.quote
+                                && run_start == frame.closer_run_start
+                            {
+                                break 'scan run_start;
+                            }
+                            if let Some((open_char, baseline, step)) = escaped_open_quote {
+                                if next == open_char
+                                    && cookie_inner_quote_closes(slashes, baseline, step)
+                                {
+                                    escaped_open_quote = None;
+                                }
+                                i += 1;
+                                continue;
+                            }
+                            if slashes % 2 == 1 {
+                                if open_quote.is_none()
+                                    && cookie_inner_quote_boundary(bytes, run_start, start)
+                                    && let Some(step) = cookie_inner_quote_step(slashes)
+                                {
+                                    escaped_open_quote = Some((next, slashes, step));
+                                    tracker.note_state_opened(iter_start);
+                                }
+                                tracker.note_neutral_backslash_run(
+                                    run_start,
+                                    i,
+                                    open_quote.is_none() && escaped_open_quote.is_none(),
+                                );
+                                i += 1;
+                                continue;
+                            }
+                            if open_quote == Some(next) {
+                                open_quote = None;
+                                i += 1;
+                                tracker.used_context = true;
+                                if cookie_bare_after_inner_quote_stop(text, i, memo) {
+                                    break 'scan i;
+                                }
+                                continue;
+                            }
                             if open_quote.is_none()
                                 && cookie_inner_quote_boundary(bytes, run_start, start)
                                 && let Some(step) = cookie_inner_quote_step(slashes)
                             {
                                 escaped_open_quote = Some((next, slashes, step));
-                            }
-                            i += 1;
-                            continue;
-                        }
-                        if open_quote == Some(next) {
-                            open_quote = None;
-                            i += 1;
-                            if cookie_bare_after_inner_quote_stop(text, i, memo) {
-                                return i;
-                            }
-                            continue;
-                        }
-                        if open_quote.is_none()
-                            && cookie_inner_quote_boundary(bytes, run_start, start)
-                            && let Some(step) = cookie_inner_quote_step(slashes)
-                        {
-                            escaped_open_quote = Some((next, slashes, step));
-                            i += 1;
-                            continue;
-                        }
-                        match classify_even_quote_suffix_impl(
-                            text,
-                            i,
-                            next,
-                            false,
-                            false,
-                            EvenQuoteSuffixMode::CookieBare,
-                            &mut memo.quote_closer,
-                        ) {
-                            PlainQuoteDecision::Close => return i,
-                            PlainQuoteDecision::Content | PlainQuoteDecision::DeferSafe => {
+                                tracker.note_state_opened(iter_start);
                                 i += 1;
                                 continue;
                             }
-                        }
-                    }
-                    if slashes % 2 == 1 {
-                        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-                        i += ch_len;
-                    }
-                    last_escaped_quote_run = Some(slashes);
-                    continue;
-                }
-                if matches!(b, b'"' | b'\'') {
-                    if open_quote == Some(b) {
-                        open_quote = None;
-                        i += 1;
-                        if cookie_bare_after_inner_quote_stop(text, i, memo) {
-                            return i;
-                        }
-                        continue;
-                    }
-                    if open_quote.is_some() {
-                        let enclosing = *enclosing_quote.get_or_insert_with(|| {
-                            cookie_enclosing_quote_before(text, start, memo)
-                        });
-                        if enclosing == Some(b)
-                            && is_json_outer_quote_closer(text, i, &mut memo.quote_closer)
-                        {
-                            return i;
-                        }
-                        i += 1;
-                        continue;
-                    }
-                    let enclosing = *enclosing_quote
-                        .get_or_insert_with(|| cookie_enclosing_quote_before(text, start, memo));
-                    let structural_quote = enclosing == Some(b)
-                        || (b == b'"'
-                            && enclosing.is_some()
-                            && is_json_outer_quote_closer(text, i, &mut memo.quote_closer));
-                    let k = skip_hspace(bytes, i + 1);
-                    if structural_quote
-                        && (matches!(
-                            bytes.get(k),
-                            None | Some(b',' | b'}' | b']' | b'\r' | b'\n')
-                        ) || (matches!(bytes.get(k), Some(b'"' | b'\''))
-                            && is_strict_outer_quote_closer(
+                            tracker.used_context = true;
+                            match classify_even_quote_suffix_impl(
                                 text,
-                                k + 1,
+                                i,
+                                next,
+                                false,
+                                false,
+                                EvenQuoteSuffixMode::CookieBare,
+                                &mut memo.quote_closer,
+                            ) {
+                                PlainQuoteDecision::Close => break 'scan i,
+                                PlainQuoteDecision::Content | PlainQuoteDecision::DeferSafe => {
+                                    tracker.note_neutral_backslash_run(
+                                        run_start,
+                                        i,
+                                        open_quote.is_none() && escaped_open_quote.is_none(),
+                                    );
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        let run_end = i;
+                        if slashes % 2 == 1 {
+                            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+                            i += ch_len;
+                        }
+                        tracker.last_escaped_quote_run = Some(slashes);
+                        tracker.last_run_start = Some(run_start);
+                        tracker.note_neutral_backslash_run(
+                            run_start,
+                            run_end,
+                            open_quote.is_none() && escaped_open_quote.is_none(),
+                        );
+                        continue;
+                    }
+                    if matches!(b, b'"' | b'\'') {
+                        if open_quote == Some(b) {
+                            open_quote = None;
+                            i += 1;
+                            tracker.used_context = true;
+                            if cookie_bare_after_inner_quote_stop(text, i, memo) {
+                                break 'scan i;
+                            }
+                            continue;
+                        }
+                        if open_quote.is_some() {
+                            if enclosing_quote == Some(b) {
+                                tracker.used_context = true;
+                                if is_json_outer_quote_closer(text, i, &mut memo.quote_closer) {
+                                    break 'scan i;
+                                }
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        let structural_quote = enclosing_quote == Some(b)
+                            || (b == b'"' && enclosing_quote.is_some() && {
+                                tracker.used_context = true;
+                                is_json_outer_quote_closer(text, i, &mut memo.quote_closer)
+                            });
+                        let k = skip_hspace(bytes, i + 1);
+                        let closer_tail = structural_quote
+                            && matches!(
+                                bytes.get(k),
+                                None | Some(b',' | b'}' | b']' | b'\r' | b'\n')
+                            );
+                        let sibling_closer =
+                            structural_quote && matches!(bytes.get(k), Some(b'"' | b'\'')) && {
+                                tracker.used_context = true;
+                                is_strict_outer_quote_closer(
+                                    text,
+                                    k + 1,
+                                    false,
+                                    memo,
+                                    PreservedAnchors::default(),
+                                )
+                            };
+                        if closer_tail || sibling_closer {
+                            break 'scan i;
+                        }
+                        if structural_quote && bytes.get(k) == Some(&b')') && {
+                            tracker.used_context = true;
+                            is_strict_outer_quote_closer(
+                                text,
+                                k,
                                 false,
                                 memo,
                                 PreservedAnchors::default(),
-                            )))
-                    {
-                        return i;
+                            )
+                        } {
+                            break 'scan i;
+                        }
+                        if i == start || matches!(bytes[i - 1], b'=' | b' ' | b'\t' | b',' | b';') {
+                            open_quote = Some(b);
+                            tracker.note_state_opened(iter_start);
+                        }
+                        i += 1;
+                        continue;
                     }
-                    if structural_quote
-                        && bytes.get(k) == Some(&b')')
-                        && is_strict_outer_quote_closer(
-                            text,
-                            k,
-                            false,
-                            memo,
-                            PreservedAnchors::default(),
-                        )
-                    {
-                        return i;
-                    }
-                    if i == start || matches!(bytes[i - 1], b'=' | b' ' | b'\t' | b',' | b';') {
-                        open_quote = Some(b);
-                    }
-                    i += 1;
-                    continue;
+                    i += text[i..].chars().next().map_or(1, char::len_utf8);
                 }
-                i += text[i..].chars().next().map_or(1, char::len_utf8);
+                i
+            };
+            if end > start && !(!landing_rejected_before && memo.landing_quote_rejected) {
+                let (unsafe_starts, max_safe_start, used_context) = tracker.finish(
+                    end,
+                    open_quote.is_none() && escaped_open_quote.is_none(),
+                    ended_in_backslash_run,
+                );
+                let new_slot = BareCookieTailSlot {
+                    valid: true,
+                    enclosing_quote,
+                    encoded_frame,
+                    context_key: used_context.then_some(context_key),
+                    scan_start: start,
+                    end,
+                    max_safe_start,
+                    unsafe_starts,
+                };
+                memo.store_bare_cookie_tail(
+                    start,
+                    enclosing_quote,
+                    encoded_frame,
+                    context_key,
+                    new_slot,
+                );
             }
-            i
+            end
         }
         CookieValueFrame::EscapedQuoted(quote) => {
             let mut i = start;
@@ -21748,16 +22045,7 @@ fn legacy_extended_auth_anchor_final_end(
         anchor_probe_stop: true,
         ..AnchorScanMemo::default()
     };
-    std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
-    std::mem::swap(&mut owner_memo.brackets, &mut memo.brackets);
-    std::mem::swap(
-        &mut owner_memo.cookie_wrapper_index,
-        &mut memo.cookie_wrapper_index,
-    );
-    std::mem::swap(
-        &mut owner_memo.serialized_wrapper_arities,
-        &mut memo.serialized_wrapper_arities,
-    );
+    owner_memo.swap_shared_line_caches(memo);
     let cred_start = known_scheme_separator(text, value_start)
         .map_or(value_start, |separator| separator.credential_start);
     if use_redacted_fast_path
@@ -21778,16 +22066,7 @@ fn legacy_extended_auth_anchor_final_end(
             inner_bare_kind,
             &mut owner_memo,
         ) {
-            std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
-            std::mem::swap(&mut owner_memo.brackets, &mut memo.brackets);
-            std::mem::swap(
-                &mut owner_memo.cookie_wrapper_index,
-                &mut memo.cookie_wrapper_index,
-            );
-            std::mem::swap(
-                &mut owner_memo.serialized_wrapper_arities,
-                &mut memo.serialized_wrapper_arities,
-            );
+            owner_memo.swap_shared_line_caches(memo);
             return Some(end);
         }
     }
@@ -21835,16 +22114,7 @@ fn legacy_extended_auth_anchor_final_end(
             value_span = Some((start, end));
         }
     }
-    std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
-    std::mem::swap(&mut owner_memo.brackets, &mut memo.brackets);
-    std::mem::swap(
-        &mut owner_memo.cookie_wrapper_index,
-        &mut memo.cookie_wrapper_index,
-    );
-    std::mem::swap(
-        &mut owner_memo.serialized_wrapper_arities,
-        &mut memo.serialized_wrapper_arities,
-    );
+    owner_memo.swap_shared_line_caches(memo);
     if let Some((_, end)) = value_span {
         return Some(match frame {
             AuthValueFrame::Bare { .. } => end,

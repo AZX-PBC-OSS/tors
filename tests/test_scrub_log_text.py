@@ -10342,6 +10342,71 @@ class TestCookieHeaders:
             assert "extra=leak" not in got
             assert scrub_log_text(got, rules) == got
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'Authorization: Bearer Cookie: sid="s1" Cookie: sid=s2',
+            r'Authorization: Bearer Cookie: sid=\"s1\" Cookie: sid=s2',
+            r'Cookie: sid=a\\\\b\", "k": "v" Cookie: sid=s2',
+            r'Authorization: Bearer Cookie: sid=a\\\\b\", "k": "v" Cookie: sid=s2',
+            r'Authorization: Bearer Cookie: sid=\\\"s1\\" Cookie: sid=s2',
+            'Authorization: Bearer Cookie: ***"post" Cookie: sid=s2',
+            'Authorization: Bearer Cookie:"sid=secret123" Cookie: sid=s2',
+            r'Authorization: Bearer Cookie: ***\"post\" Cookie: sid=s2',
+            (
+                '"req Authorization: Bearer Cookie: sid=s0 {\\"log\\": '
+                '\\"req Authorization: Bearer Cookie: sid=s1\\", \\"ok\\": 1} tail"'
+            ),
+            '{"body": "{\\"log\\": \\"req Cookie: sid=s1 \\", \\"ok\\": 1}"}',
+        ],
+        ids=[
+            "inner-quote",
+            "escaped-inner-quote",
+            "escaped-quote-run-cutoff",
+            "auth-escaped-quote-run-cutoff",
+            "multi-backslash-inner-quote",
+            "non-delimiter-quote-start",
+            "quoted-value-after-colon",
+            "escaped-non-delimiter-quote-start",
+            "outer-bare-nested-encoded-frame",
+            "encoded-frame-nested-cookie",
+        ],
+    )
+    def test_bare_cookie_line_tail_memo_boundaries_match_reference(
+        self, text: str
+    ) -> None:
+        for rules in (COOKIE, LOG_RULES_ALL, ["auth_headers_strict", "cookie_headers"]):
+            got = scrub_log_text(text, rules)
+            assert got == reference_scrub_log_text(text, rules), (text, rules)
+            assert scrub_log_text(got, rules) == got, (text, rules)
+
+    def test_compiled_redactor_cookie_allowlist_preserves_later_auth_redaction(
+        self,
+    ) -> None:
+        redactor = CompiledRedactor(
+            [
+                Rule.builtin("auth", "log:auth_headers_strict"),
+                Rule.builtin(
+                    "cookie", "log:cookie_headers", allow_prefixes=("sid=s1",)
+                ),
+            ]
+        )
+        text = (
+            "Authorization: Bearer Cookie: sid=s1 "
+            "Authorization: Bearer secret123 "
+            "Authorization: Bearer other456"
+        )
+        expected = (
+            "Authorization: Bearer Cookie: sid=s1 "
+            "Authorization: Bearer *** "
+            "Authorization: Bearer ***"
+        )
+
+        out = redactor.scrub(text)
+
+        assert out == expected
+        assert redactor.scrub(out) == out
+
 
 class TestOauthTokens:
     @pytest.mark.parametrize(
