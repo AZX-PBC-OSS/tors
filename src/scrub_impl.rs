@@ -7585,7 +7585,9 @@ impl StrictValueTailSlot {
 /// scoped strict quoted-value and list-value tail suffix memos (stack-inline
 /// certified splice points per anchor-probe context with exact
 /// landing-rejection replay and a conservative frame-start guard), a verified
-/// policy-free whitespace-tail memo, a nested legacy empty-header-chain map,
+/// policy-free whitespace-tail memo keyed by query-field and quote-closer
+/// context that retains an enclosing verified range across interior misses, a
+/// nested legacy empty-header-chain map,
 /// and conninfo's line-scoped sibling-sequence verdict map. It also carries
 /// `LineBracketTracker`'s line-scoped retained heap buffers, allocated lazily
 /// when an initial frame-punctuation run encounters a bracket closer, plus the
@@ -7690,12 +7692,13 @@ struct ProseTailMemo {
 }
 
 /// A verified clean policy-free whitespace tail `[scan_start, clean_end)` for
-/// one `(bare_kind, anchors, memo-context)`; positions inside skipped quoted
-/// chunks or status diagnostics are unsafe for reuse.
+/// one `(query_field, quote_closer_context)`; positions inside skipped quoted
+/// chunks or status diagnostics are unsafe for reuse. An enclosing verified
+/// range is kept across interior misses so the single slot never evicts a
+/// line-wide tail for a shorter interior landing.
 struct WhitespaceTailMemo {
-    bare_kind: BareFrameKind,
-    anchors: PreservedAnchors,
-    context_key: u8,
+    query_field: bool,
+    quote_closer_context: u8,
     scan_start: usize,
     clean_end: usize,
     unsafe_starts: InlineByteRanges,
@@ -11199,21 +11202,19 @@ fn whitespace_tail_landing(
     memo: &mut AnchorScanMemo,
 ) -> TailLanding {
     let query_field = bare_kind.stops_at_query_amp();
+    let quote_closer_context = memo.quote_closer.scan_context();
     let bytes = text.as_bytes();
     let scan_start = i;
     let policy_none = matches!(policy, TailGuardPolicy::None);
-    if policy_none {
-        let context_key = bare_cookie_context_key(memo);
-        if let Some(cached) = &memo.whitespace_tail
-            && cached.bare_kind == bare_kind
-            && cached.anchors == anchors
-            && cached.context_key == context_key
-            && scan_start >= cached.scan_start
-            && scan_start < cached.clean_end
-            && !cached.unsafe_starts.contains(scan_start)
-        {
-            return TailLanding::Clean(cached.clean_end);
-        }
+    if policy_none
+        && let Some(cached) = &memo.whitespace_tail
+        && cached.query_field == query_field
+        && cached.quote_closer_context == quote_closer_context
+        && scan_start >= cached.scan_start
+        && scan_start < cached.clean_end
+        && !cached.unsafe_starts.contains(scan_start)
+    {
+        return TailLanding::Clean(cached.clean_end);
     }
     let mut unsafe_starts = InlineByteRanges::default();
     loop {
@@ -11315,14 +11316,22 @@ fn whitespace_tail_landing(
                 return TailLanding::ContinuePlain(i);
             }
             if next > scan_start {
-                memo.whitespace_tail = Some(WhitespaceTailMemo {
-                    bare_kind,
-                    anchors,
-                    context_key: bare_cookie_context_key(memo),
-                    scan_start,
-                    clean_end: next,
-                    unsafe_starts,
+                let keep_existing = memo.whitespace_tail.as_ref().is_some_and(|cached| {
+                    cached.query_field == query_field
+                        && cached.quote_closer_context == quote_closer_context
+                        && cached.scan_start <= scan_start
+                        && scan_start < cached.clean_end
+                        && cached.clean_end >= next
                 });
+                if !keep_existing {
+                    memo.whitespace_tail = Some(WhitespaceTailMemo {
+                        query_field,
+                        quote_closer_context,
+                        scan_start,
+                        clean_end: next,
+                        unsafe_starts,
+                    });
+                }
             }
             return TailLanding::Clean(next);
         }

@@ -1477,10 +1477,12 @@ Twenty names, one closed set:
   tail cache (three inline unencoded wrapper-quote slots plus lazily allocated
   active encoded-frame slots, each with certified neutral-state ranges and a
   bounded set of extra quote-phase layers), a verified policy-free
-  whitespace-tail memo, line-scoped strict quoted-value and list-value tail
-  suffix memos that splice at certified loop-top positions and replay
-  landing-quote rejections exactly, and conninfo's line-scoped
-  sibling-sequence verdict memo), so ordinary anchor paths stay linear and
+  whitespace-tail memo keyed by query-field and quote-closer context that
+  retains an enclosing verified range across interior misses, line-scoped
+  strict quoted-value and list-value tail suffix memos that splice at
+  certified loop-top positions and replay landing-quote rejections exactly,
+  and conninfo's line-scoped sibling-sequence verdict memo), so ordinary
+  anchor paths stay linear and
   cold multi-anchor chains are O(N log N), with no heap allocation for the
   memo on ordinary single-anchor paths. Repeated stateful bare-cookie and
   strict quoted/list value tails reuse certified line-scoped suffix state;

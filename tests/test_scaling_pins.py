@@ -2734,7 +2734,7 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
         """Repeated bare cookie anchors inside a JSON-in-JSON enclosing
         encoded frame, and inside an outer bare scan wrapping one (N -> 2N ->
         4N), coexist through inline plain slots and lazily allocated encoded
-        slots without per-probe rescans."""
+        slots without repeated suffix rescans."""
         _assert_exact_then_linear_steps(
             lambda count: (
                 '{"body": "{\\"log\\": \\"req '
@@ -2897,12 +2897,36 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
                 150,
                 "the outer-quoted api-key empty-credential status-colon header pin",
             ),
+            (
+                lambda count: '"Authorization: x "" !" ' * count,
+                lambda count: '"Authorization: ***" ' * count,
+                ("all", ["auth_headers_strict"]),
+                200,
+                "the outer-quoted unknown-scheme empty-quote spaced-punctuation tail pin",
+            ),
+            (
+                lambda count: '"Authorization: x "" y" ' * count,
+                lambda count: '"Authorization: ***" ' * count,
+                ("all", ["auth_headers_strict"]),
+                200,
+                "the outer-quoted unknown-scheme empty-quote spaced-word tail pin",
+            ),
+            (
+                lambda count: '"Authorization: x "" ! " ' * count,
+                lambda count: '"Authorization: ***" ' * count,
+                ("all", ["auth_headers_strict"]),
+                200,
+                "the double-spaced outer-quoted unknown-scheme empty-quote tail pin",
+            ),
         ],
         ids=[
             "empty-quote-space",
             "empty-quote-status-colon",
             "unknown-scheme-empty-quote-tail",
             "api-key-empty-quote-status-colon",
+            "unknown-scheme-empty-quote-spaced-punctuation",
+            "unknown-scheme-empty-quote-spaced-word",
+            "unknown-scheme-empty-quote-double-spaced-tail",
         ],
     )
     def test_repeated_outer_quoted_empty_credential_headers_stay_linear(

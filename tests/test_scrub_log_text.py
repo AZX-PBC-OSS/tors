@@ -10443,12 +10443,18 @@ class TestCookieHeaders:
             '"Authorization: Bearer "" " ',
             '"Authorization: Bearer "":: 401 " ',
             '"Authorization: x ""! " ',
+            '"Authorization: x "" !" ',
+            '"Authorization: x "" y" ',
+            '"Authorization: x "" ! " ',
             '"x-api-key: "":: 401 " ',
         ],
         ids=[
             "empty-quote-space",
             "empty-quote-status-colon",
             "unknown-scheme-empty-quote-tail",
+            "unknown-scheme-empty-quote-spaced-punctuation",
+            "unknown-scheme-empty-quote-spaced-word",
+            "unknown-scheme-empty-quote-double-spaced-tail",
             "api-key-empty-quote-status-colon",
         ],
     )
@@ -10507,6 +10513,18 @@ class TestCookieHeaders:
                 got = scrub_log_text(text, rules)
                 assert got == reference_scrub_log_text(text, rules), (text, rules)
                 assert scrub_log_text(got, rules) == got, (text, rules)
+        # Three identical prefixes let a later scan store a rejected landing
+        # that an earlier scan reuses from the cached strict-tail slot,
+        # replaying the rejection at a position ahead of the splice.
+        replay_text = (
+            '"x-api-key: "":: 401 " ' * 3 + '"x-api-key: x: \'unclosed"'
+        )
+        replay_expected = '"x-api-key: ***"x-api-key: ***"'
+        for rules in (LOG_RULES_ALL, ["api_key_headers"]):
+            got = scrub_log_text(replay_text, rules)
+            assert got == replay_expected, rules
+            assert got == reference_scrub_log_text(replay_text, rules), rules
+            assert scrub_log_text(got, rules) == got, rules
 
     @pytest.mark.parametrize(
         "unit",
