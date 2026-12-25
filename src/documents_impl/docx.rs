@@ -577,8 +577,8 @@ pub(super) mod docx_prose {
         let Some(rid) = rid else {
             return;
         };
-        let width_pt = (drawing.width.0 > 0).then(|| drawing.width.0 as f32 / 12700.0);
-        let height_pt = (drawing.height.0 > 0).then(|| drawing.height.0 as f32 / 12700.0);
+        let width_pt = (drawing.width.0 > 0).then_some(drawing.width.0 as f32 / 12700.0);
+        let height_pt = (drawing.height.0 > 0).then_some(drawing.height.0 as f32 / 12700.0);
         out.push(super::DocxImage {
             relationship_id: rid.to_string(),
             file_ext: doc
