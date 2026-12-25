@@ -7495,6 +7495,12 @@ pub(crate) struct AnchorScanMemo {
     /// anchor as a stopping boundary so the iterative multi-anchor chain owns
     /// the verdict instead of the probe scanning past it fail-closed.
     anchor_probe_stop: bool,
+    /// The non-empty-span boundary probe only needs to know that a following
+    /// anchor has some credential, not its full fail-closed tail span; allow
+    /// the whitespace walk to stop at a canonical anchor after a rejected
+    /// landing so repeated anchor probes stay linear. Full owner probes keep
+    /// the oracle's fail-closed scan through the anchor.
+    anchor_probe_boundary_stop: bool,
     /// Set when a guarded landing tail rejects an unclosed quote opener; a
     /// partial-owner scan that relies on that fail-closed extension is not a
     /// clean handoff anchor even when its span reaches the record end.
@@ -7776,7 +7782,7 @@ impl WrapperLineIndex {
             return None;
         }
         let span = self.plain_spans.get_mut(index - 1)?;
-        if span.closer < at {
+        if span.closer < at || !valid_plain_wrapper_opener(bytes, span.opener) {
             return None;
         }
         advance_plain_wrapper_validation(bytes, span);
@@ -17554,8 +17560,9 @@ impl StrictValueTailScan<'_> {
                             AuthParamStart::NotParam => {}
                         }
                     }
-                    let probe_anchor_stop =
-                        memo.anchor_probe_stop && classify_anchor_at(text, name_start).is_some();
+                    let probe_anchor_stop = memo.anchor_probe_stop
+                        && memo.anchor_probe_boundary_stop
+                        && classify_anchor_at(text, name_start).is_some();
                     if !fail_closed_anchor_start || probe_anchor_stop {
                         if is_strict_field_start(text, i, anchors, query_field, memo) {
                             break;
@@ -19447,6 +19454,7 @@ fn is_following_header_anchor_boundary_at(
     let disabled = PreservedAnchors::default();
     let mut owner_memo = AnchorScanMemo {
         anchor_probe_stop: true,
+        anchor_probe_boundary_stop: true,
         ..AnchorScanMemo::default()
     };
     std::mem::swap(&mut owner_memo.quote_closer, &mut memo.quote_closer);
@@ -20891,7 +20899,7 @@ fn ensure_wrapper_index(
                 if last.quote == b {
                     last.closer = i;
                 }
-            } else if valid_plain_wrapper_opener(bytes, i) {
+            } else {
                 index.plain_spans.push(PlainQuoteSpan {
                     quote: b,
                     opener: i,

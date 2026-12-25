@@ -6948,6 +6948,29 @@ class TestAuthHeadersStrict:
         if rules != AUTH:
             assert redactor.find_spans(out) == []
 
+    def test_strict_quoted_value_after_rejected_wrapper_quote_keeps_frame(
+        self,
+    ) -> None:
+        # A word-adjacent quote (``t"``) is not a valid serializer wrapper
+        # opener, so it must not leave the next quote free to pair with an
+        # auth value's opening quote and turn that quote into an empty
+        # wrapper closer; the value frame (including its opening quote) stays.
+        for text, expected in (
+            ('t"" Authorization:"s', 't"" Authorization:"***'),
+            ('t"" Authorization: "secret"', 't"" Authorization: "***"'),
+            ('x"" Authorization:"s" tail', 'x"" Authorization:"***" tail'),
+        ):
+            out = scrub_log_text(text, AUTH_STRICT)
+            assert out == expected
+            assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+            assert (
+                reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+            )
+            assert scrub_log_text(out, AUTH_STRICT) == out
+            assert _STRICT_ONE_SHOT.scrub(text) == expected
+            assert _STRICT_ONE_SHOT.scrub(out) == out
+            assert _STRICT_ONE_SHOT.find_spans(out) == []
+
 
 class TestAuthAnchorPreservation:
     @pytest.mark.parametrize(
@@ -7024,6 +7047,39 @@ class TestAuthAnchorPreservation:
             anchor=anchor,
             secrets=("secret123",),
         )
+
+    @pytest.mark.parametrize(
+        "rules",
+        [
+            ["auth_headers", "api_key_headers"],
+            ["auth_headers_extended", "api_key_headers"],
+        ],
+        ids=["legacy-combined", "extended-combined"],
+    )
+    def test_combined_lanes_preserve_api_key_anchor_before_quoted_tail(
+        self, rules: list[str]
+    ) -> None:
+        # A nested api-key anchor opened after a rejected quote-frame closer
+        # must stay with the API-key pass rather than being swallowed by the
+        # auth lane's owner probe; the API-key pass then fails closed across
+        # the quoted tail.
+        text = 'Authorization:Bearer api-key:a)"&\' Authorization:Bearer "'
+        expected = "Authorization:Bearer api-key:***"
+        _assert_anchor_fixed_point(
+            text,
+            rules,
+            expected,
+            anchor="api-key:***",
+            secrets=('a)"&', 'Authorization:Bearer "'),
+        )
+        assert reference_scrub_log_text(text, rules) == expected
+        assert reference.reference_scrub_log_text_once(text, rules) == expected
+        assert reference_scrub_log_text(expected, rules) == expected
+        redactor = CompiledRedactor(
+            [Rule.builtin(name, f"log:{name}") for name in rules]
+        )
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(expected) == expected
 
     @pytest.mark.parametrize(
         "rules", _AUTH_STRICT_COMBO_RULES, ids=_AUTH_STRICT_COMBO_IDS
