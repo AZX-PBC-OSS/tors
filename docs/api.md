@@ -1476,19 +1476,25 @@ Twenty names, one closed set:
   verdicts and nested legacy empty-header chains, a line-scoped bare-cookie
   tail cache (three inline unencoded wrapper-quote slots plus lazily allocated
   active encoded-frame slots, each with certified neutral-state ranges and a
-  bounded set of extra quote-phase layers), a verified policy-free
-  whitespace-tail memo keyed by query-field and quote-closer context that
-  retains an enclosing verified range across interior misses, line-scoped
-  strict quoted-value and list-value tail suffix memos that splice at
-  certified loop-top positions and replay landing-quote rejections exactly,
-  and conninfo's line-scoped sibling-sequence verdict memo), so ordinary
-  anchor paths stay linear and
+  bounded set of extra quote-phase layers), eight verified policy-free
+  whitespace-tail slots keyed by query-field and quote-closer context that
+  each retain an enclosing verified range across interior misses, bounded
+  four-way per-probe strict quoted-value and list-value tail suffix banks
+  covering up to four concurrent `(comma_mode, bare_kind, anchors, wrapper,
+  policy, context_key)` keys per probe context including colon and equals
+  fields, which splice at certified loop-top positions with exact
+  landing-quote-rejection and query-`&` prefix-delimiter state matching, and
+  conninfo's line-scoped sibling-sequence verdict memo), so ordinary anchor
+  paths stay linear and
   cold multi-anchor chains are O(N log N), with no heap allocation for the
   memo on ordinary single-anchor paths. Repeated stateful bare-cookie and
   strict quoted/list value tails reuse certified line-scoped suffix state;
-  strict tail reuse stays conservative when a walk reads the enclosing wrapper
-  frame offset, so only same-frame scans share that suffix. A valid mid-value PEM
-  private-key header is
+  strict tail reuse stays conservative when a walk reads the candidate header
+  frame start, so only same-frame scans share that suffix, and strictly
+  linear time is not claimed when inline memo point/range storage spills to
+  sorted vectors, or when more than four concurrent strict-tail keys share one
+  probe bank. A valid
+  mid-value PEM private-key header is
   preserved unconditionally because the header label is never credential
   material; `secret_tokens`/`pem_key_truncated` owns the key block. A
   pre-existing `***` immediately before a preserved anchor keeps its exact
@@ -2001,11 +2007,12 @@ Twenty names, one closed set:
   in one round (`Authorization: CustomScheme "" TOPSECRET123` becomes
   `Authorization: ***`), and a bare quoted empty value stays unchanged
   (`Authorization: "" TOPSECRET123`). Punctuation, container-bracket, and
-  empty-quote handling is linear in the input, with container-frame work on an
-  active line bounded by the furthest queried offset on that line; cold
-  multi-anchor handoff chains retain the O(N log N) bound noted under
-  `scrub_log_text`; conninfo's line-scoped sibling-sequence memo adds its
-  `BTreeMap` log factor. A resolved-prefix
+  empty-quote handling is linear in the input outside the certified-tail memo
+  sorted-spill lookup factor and the four-key strict-tail bank fallback noted
+  under `scrub_log_text`, with container-frame work on an active line
+  bounded by the furthest queried offset on that line; cold multi-anchor
+  handoff chains retain the O(N log N) bound noted under `scrub_log_text`;
+  conninfo's line-scoped sibling-sequence memo adds its `BTreeMap` log factor. A resolved-prefix
   `&<k>=<v>` shape is also an explicit syntactic boundary:
   `Authorization: Bearer Token &next=1` becomes `Authorization: Bearer ***
   &next=1`, `Authorization: Bearer Token &mac=TOPSECRET123` becomes
@@ -2508,15 +2515,17 @@ to `"***"` rather than returning an unstable, partly redacted string.
 Callers never reapply the scrub. Cost is linear in input size for a fixed
 round count on non-memo paths (O(N log N) where the per-lane anchor-handoff
 memo populates its `BTreeMap`s, conninfo's line-scoped sibling-sequence memo
-populates its `BTreeMap`, or deferred `api_key` owner/fallback suppression
+populates its `BTreeMap`, inline memo point/range storage spills to sorted
+vectors, or deferred `api_key` owner/fallback suppression
 partitions its candidates, and conninfo's bounded line container views cover
 at most arities `0..=8` in `O(N)` work/memory plus `O(log K)` active lookup):
 a clean input keeps the one-round zero-copy path, while a firing input can
 cost several complete chains. Punctuation, container-bracket, and empty-quote
-handling in the strict lanes is linear in the input, with container-frame
-work on an active line built lazily when an initial frame-punctuation run
-meets a bracket closer and bounded by the furthest queried offset on that
-line; cold multi-anchor handoff chains remain O(N log N), deferred `api_key`
+handling in the strict lanes is linear in the input outside the certified-tail
+memo sorted-spill lookup factor and the four-key strict-tail bank fallback,
+with container-frame work on an active line built lazily
+when an initial frame-punctuation run meets a bracket closer and bounded by the
+furthest queried offset on that line; cold multi-anchor handoff chains remain O(N log N), deferred `api_key`
 owner/fallback suppression adds its sort/partition factor, conninfo's
 line-scoped sibling-sequence memo adds its `BTreeMap` log factor, and
 conninfo's line container views add at most 9 `O(N)` builds plus `O(log K)`

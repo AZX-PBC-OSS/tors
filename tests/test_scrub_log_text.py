@@ -6971,6 +6971,97 @@ class TestAuthHeadersStrict:
             assert _STRICT_ONE_SHOT.scrub(out) == out
             assert _STRICT_ONE_SHOT.find_spans(out) == []
 
+    @pytest.mark.parametrize(
+        "unit",
+        [
+            '"Authorization: x "" y" ' + '"authorization=x "" y" ',
+            '"Authorization: x "" !" ' + '"authorization=x "" !" ',
+            '"Authorization: x "":: 401 " ' + '"authorization=x "":: 401 " ',
+            '"Authorization: Bearer "" " ' + '"authorization=Bearer "" " ',
+            '"authorization=Bearer "" " ',
+            '"authorization=x "":: 401 " ',
+            '"authorization=Bearer "":: 401 " ',
+        ],
+        ids=[
+            "mixed-spaced-word",
+            "mixed-spaced-punct",
+            "mixed-status",
+            "mixed-bearer-empty",
+            "equals-bearer-empty",
+            "equals-status",
+            "equals-bearer-status",
+        ],
+    )
+    @pytest.mark.parametrize("count", [1, 2, 3], ids=["once", "twice", "thrice"])
+    def test_mixed_delimiter_and_equals_credentials_match_reference(
+        self, unit: str, count: int
+    ) -> None:
+        text = unit * count
+        for rules in (LOG_RULES_ALL, AUTH_STRICT, ["auth_headers_strict", "cookie_headers"]):
+            got = scrub_log_text(text, rules)
+            assert got == reference_scrub_log_text(text, rules), (text, rules)
+            assert scrub_log_text(got, rules) == got, (text, rules)
+
+    def test_strict_tail_banks_saturated_across_delimiters_and_quotes_match_reference(
+        self,
+    ) -> None:
+        # Six distinct StrictValueTailKey shapes share one probe-stop bank:
+        # colon/equals delimiters across plain double, plain single, and empty
+        # wrapper-frame spellings. Cycling more than four keys through the
+        # shared lane memo bank exercises the bounded bank's eviction path while
+        # exact output and fixed points hold.
+        lines = [
+            '"Authorization: x "":: 401 " ',
+            '"authorization=x "":: 401 " ',
+            '"Authorization: "":: 401 " ',
+            '"authorization="":: 401 " ',
+            "'Authorization: x '':: 401 ' ",
+            "'authorization=x '':: 401 ' ",
+        ]
+        text = "\n".join(line * 2 for line in lines)
+        expected = (
+            '"Authorization: ***"Authorization: ***" \n'
+            '"authorization=***"authorization=***" \n'
+            '"Authorization: ***"Authorization: ***" \n'
+            '"authorization=***"authorization=***" \n'
+            "'Authorization: ***'Authorization: ***' \n"
+            "'authorization=***'authorization=***' "
+        )
+        for rules in (LOG_RULES_ALL, AUTH_STRICT, ["auth_headers_strict", "cookie_headers"]):
+            got = scrub_log_text(text, rules)
+            assert got == expected, (text, rules)
+            assert got == reference_scrub_log_text(text, rules), (text, rules)
+            assert scrub_log_text(got, rules) == got, (text, rules)
+
+    def test_query_amp_prefix_delimiter_state_survives_suffix_splice(self) -> None:
+        # The first query-field header's scan crosses a space/quote delimiter
+        # before a certified splice point; the later equals-delimited header
+        # starts after that delimiter and must not reuse the earlier scan's
+        # `&`-boundary verdict past `&tail`.
+        text = (
+            '"authorization=Bearer "":: 401 " '
+            'authorization=Bearer ""=b&tail &Bearer SECRETMARK42'
+        )
+        for rules, expected in (
+            (
+                LOG_RULES_ALL,
+                '"authorization=Bearer ***" authorization=Bearer ***&tail &Bearer ***',
+            ),
+            (
+                AUTH_STRICT,
+                '"authorization=Bearer ***" authorization=Bearer ***&tail &Bearer SECRETMARK42',
+            ),
+            (
+                ["auth_headers_strict", "cookie_headers"],
+                '"authorization=Bearer ***" authorization=Bearer ***&tail &Bearer SECRETMARK42',
+            ),
+        ):
+            got = scrub_log_text(text, rules)
+            assert got == expected, (rules, got)
+            assert got == reference_scrub_log_text(text, rules), (rules, got)
+            assert scrub_log_text(got, rules) == got, (rules, got)
+        assert "SECRETMARK42" not in scrub_log_text(text, LOG_RULES_ALL)
+
 
 class TestAuthAnchorPreservation:
     @pytest.mark.parametrize(
@@ -10573,9 +10664,8 @@ class TestCookieHeaders:
         ):
             text = unit * 3 + "Authorization: Bearer secret123"
             out = redactor.scrub(text)
-            assert "secret123" not in out, out
-            assert "Cookie: sid=s1" in out, out
-            assert out.endswith("Authorization: Bearer ***"), out
+            assert out == unit * 3 + "Authorization: Bearer ***", out
+            assert out.count("Cookie: sid=s1") == 3, out
             assert redactor.scrub(out) == out, out
 
 

@@ -288,9 +288,10 @@ glues credential content masks through the bare grammar
 (`Authorization: ) "" status=200` returns `Authorization: ***`) while
 `Authorization: Bearer "" db prose`, a clean empty wrapper frame, and a
 matched frame (`(Authorization: ) "" status=200`) stay unchanged. Punctuation,
-container-bracket, and empty-quote handling is linear in the input, with
-container-frame work on an active line bounded by the furthest queried offset
-on that line; cold multi-anchor handoff chains remain O(N log N), deferred
+container-bracket, and empty-quote handling is linear in the input outside the
+certified-tail memo sorted-spill lookup factor and the four-key strict-tail
+bank fallback, with container-frame work on an active line bounded by the
+furthest queried offset on that line; cold multi-anchor handoff chains remain O(N log N), deferred
 `api_key` owner/fallback suppression adds its sort/partition factor,
 conninfo's line-scoped sibling-sequence memo adds its `BTreeMap` log factor,
 and conninfo's line container views cover escape arities `0..=8` (at most 9

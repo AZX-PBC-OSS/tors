@@ -47,7 +47,6 @@ magnitude is not a reason to expose per-PR legs to scheduler noise.
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Callable, Sequence
 
 import pytest
@@ -195,39 +194,17 @@ def test_linear_sweep_judges_each_pair_within_its_own_measurement(monkeypatch) -
         _assert_linear_sweep(lambda size: size, lambda _text: None)
 
 
-def test_process_cpu_growth_captures_worker_thread_work_and_convicts_quadratic(
-    monkeypatch,
-) -> None:
-    """The process-CPU assert convicts a quadratic growth ratio and captures
-    CPU burned on a spawned worker thread rather than only the calling thread."""
+def test_process_cpu_growth_convicts_a_quadratic_ratio(monkeypatch) -> None:
+    """The process-CPU assert convicts a quadratic growth ratio through
+    ``min_process_cpu_ms`` (whose worker-thread capture is pinned by
+    ``test_the_process_cpu_measurement_captures_worker_thread_cpu_and_ignores_sleep``
+    in the timing lane)."""
     readings = iter([1.0, 16.0] * 3)
     monkeypatch.setattr(f"{__name__}.min_process_cpu_ms", lambda *_a, **_k: next(readings))
 
     with pytest.raises(AssertionError, match=r"cost grew 1\.00ms -> 16\.00ms"):
         _assert_process_cpu_growth(
             lambda: None, lambda: None, factor=4, label="the process-CPU growth pin"
-        )
-
-    monkeypatch.undo()
-
-    def worker_quadratic(count: int) -> None:
-        def work() -> None:
-            total = 0
-            for i in range(count):
-                for j in range(count):
-                    total += (i * 17 + j) & 255
-            assert total >= 0
-
-        thread = threading.Thread(target=work)
-        thread.start()
-        thread.join()
-
-    with pytest.raises(AssertionError, match="grew superlinear"):
-        _assert_process_cpu_growth(
-            lambda: worker_quadratic(200),
-            lambda: worker_quadratic(800),
-            factor=4,
-            label="the worker-thread quadratic conviction",
         )
 
 
@@ -2918,6 +2895,65 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
                 200,
                 "the double-spaced outer-quoted unknown-scheme empty-quote tail pin",
             ),
+            (
+                lambda count: ('"Authorization: x "" y" ' + '"authorization=x "" y" ') * count,
+                lambda count: ('"Authorization: ***" "authorization=***" ') * count,
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "mixed-delimiter-spaced-word",
+            ),
+            (
+                lambda count: ('"Authorization: x "" !" ' + '"authorization=x "" !" ') * count,
+                lambda count: ('"Authorization: ***" "authorization=***" ') * count,
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "mixed-delimiter-spaced-punct",
+            ),
+            (
+                lambda count: (
+                    '"Authorization: x "":: 401 " ' + '"authorization=x "":: 401 " '
+                )
+                * count,
+                lambda count: (
+                    '"Authorization: ***"'
+                    + ('authorization=***"Authorization: ***"') * (count - 1)
+                    + 'authorization=***" '
+                ),
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "mixed-delimiter-status-colon",
+            ),
+            (
+                lambda count: (
+                    '"Authorization: Bearer "" " ' + '"authorization=Bearer "" " '
+                )
+                * count,
+                lambda _count: '"Authorization: Bearer ***" " ',
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "mixed-delimiter-bearer-empty",
+            ),
+            (
+                lambda count: '"authorization=Bearer "" " ' * count,
+                lambda _count: '"authorization=Bearer ***" " ',
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "eq-bearer-empty",
+            ),
+            (
+                lambda count: '"authorization=x "":: 401 " ' * count,
+                lambda count: '"' + 'authorization=***"' * count + " ",
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "eq-status-colon",
+            ),
+            (
+                lambda count: '"authorization=Bearer "":: 401 " ' * count,
+                lambda count: '"' + 'authorization=Bearer ***"' * count + " ",
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "eq-bearer-status",
+            ),
         ],
         ids=[
             "empty-quote-space",
@@ -2927,6 +2963,13 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             "unknown-scheme-empty-quote-spaced-punctuation",
             "unknown-scheme-empty-quote-spaced-word",
             "unknown-scheme-empty-quote-double-spaced-tail",
+            "mixed-delimiter-spaced-word",
+            "mixed-delimiter-spaced-punct",
+            "mixed-delimiter-status-colon",
+            "mixed-delimiter-bearer-empty",
+            "eq-bearer-empty",
+            "eq-status-colon",
+            "eq-bearer-status",
         ],
     )
     def test_repeated_outer_quoted_empty_credential_headers_stay_linear(

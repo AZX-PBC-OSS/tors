@@ -466,19 +466,23 @@
 //!   exact last-candidate cache keyed by anchor context, cold-path `BTreeMap`s
 //!   for multi-anchor chain verdicts, nested legacy empty-header chains, a
 //!   line-scoped bare-cookie tail cache that certifies neutral-state ranges
-//!   and splices proven equivalent suffixes, a verified policy-free
-//!   whitespace-tail memo, line-scoped strict quoted-value and list-value tail
-//!   suffix memos with certified loop-top splicing and exact landing-rejection
-//!   replay, and conninfo's line-scoped sibling-sequence verdict memo (O(N log
-//!   N)), with zero heap allocation on ordinary single-anchor paths. Deferred `api_key` owner/fallback
+//!   and splices proven equivalent suffixes, eight verified policy-free
+//!   whitespace-tail slots keyed by query-field and quote-closer context,
+//!   four-way per-probe strict quoted-value and list-value tail suffix banks
+//!   covering colon and equals fields with certified loop-top splicing, exact
+//!   landing-rejection replay, and query-`&` prefix-delimiter state matching,
+//!   and conninfo's line-scoped sibling-sequence verdict memo (O(N log N)),
+//!   with zero heap allocation on ordinary single-anchor paths. Deferred `api_key` owner/fallback
 //!   suppression adds its sort/partition path, and conninfo's line container
 //!   views cover escape arities `0..=8` (at most 9 views per line, each built
 //!   once in `O(N)`, so total view work and retained memory stay `O(N)` per
 //!   line) with `O(log K)` active-container lookup, a stack-inline slot for a
 //!   single opener, and fail-closed behavior above arity 8. The punctuation,
-//!   container-bracket, and empty-quote grammar work is linear in the input,
-//!   and its line-scoped container index is bounded by the furthest queried
-//!   offset on the active line; cold multi-anchor chains retain the O(N log N)
+//!   container-bracket, and empty-quote grammar work is linear in the input
+//!   outside the certified-tail memo sorted-spill lookup factor and the
+//!   four-key strict-tail bank fallback, and its line-scoped container index
+//!   is bounded by the furthest queried offset on the active line; cold
+//!   multi-anchor chains retain the O(N log N)
 //!   `BTreeMap` bound. In a colon-framed value `&` ends
 //!   the value only before a complete active
 //!   handoff, a non-anchor logfmt field, or an empty record tail; in an
@@ -550,7 +554,8 @@
 //!   `Authorization: ***`. A `=`-padding-shaped `name` never ends a value, so
 //!   `Authorization: ) abc==`, `Authorization: &abc==`,
 //!   `Authorization: *** abc==`, and `Authorization: Bearer abcdef123456)abc==`
-//!   mask the padded token. Strictly O(N). The disclosed tradeoff: an
+//!   mask the padded token. Ordinary paths are linear; certified-tail lookups
+//!   add a sorted-spill log factor. The disclosed tradeoff: an
 //!   unrecognized scheme word is credential material, so
 //!   `authorization: granted` becomes `authorization: ***`.
 //! * `bare_bearer_strict` (opt-in): the same left boundary, ASCII-CI
@@ -940,18 +945,22 @@
 //! `"://"`, `b"\n"`, and `"DETAIL:"` needles), and small class walks. The
 //! source chain's lookahead is the reason this cannot be a literal-pattern
 //! API port; hand-rolled is the point. Every non-memo pass is linear in its
-//! input, and the per-lane anchor-handoff memo adds a `BTreeMap` log factor
-//! (O(N log N), never quadratic) only on multi-anchor chains and nested
-//! legacy empty-header chains and conninfo's line-scoped sibling-sequence
-//! memo; deferred `api_key` owner/fallback suppression's sort/partition path
-//! adds its own factor, conninfo's line container views cover `0..=8` in
+//! input. The per-lane anchor-handoff memo adds a `BTreeMap` log factor
+//! (O(N log N)) on multi-anchor chains and nested legacy
+//! empty-header chains and conninfo's line-scoped sibling-sequence memo;
+//! certified tail memos whose inline point/range storage spills to sorted
+//! vectors add their own lookup log factor; deferred `api_key` owner/fallback
+//! suppression's sort/partition path adds its own factor, conninfo's line
+//! container views cover `0..=8` in
 //! `O(N)` bounded work and memory with `O(log K)` active lookup, and
 //! compiled same-stage strict-auth compositions and allowlisted fused strict
 //! presets add an `O(N log N)` frame
 //! canonicalization/suppression path, and ordinary single-anchor paths
 //! allocate nothing for the memo. The strict lanes' punctuation, container,
-//! and empty-quote grammar work is linear in the input, with container-index
-//! work bounded by the furthest queried offset on the active line, and does not
+//! and empty-quote grammar work is linear in the input outside the
+//! certified-tail memo sorted-spill lookup factor and the four-key strict-tail
+//! bank fallback, with container-index work bounded by the furthest queried
+//! offset on the active line, and does not
 //! change the cold multi-anchor bound. The escaped DETAIL pass upholds its linear contract by
 //! memoizing its per-line scan state across the needle run; that pass's doc
 //! carries the war story of why the naive per-needle recomputation was not.
@@ -7457,13 +7466,16 @@ struct UnquotedOAuthSpanMemo {
 }
 
 const INLINE_TAIL_SPLICE_POINTS: usize = 8;
+const STRICT_TAIL_BANK_WAYS: usize = 4;
 
 /// One certified strict-tail loop-top position where a fresh tail walk may
-/// splice into an equivalent cached suffix under the same fail-closed flag.
+/// splice into an equivalent cached suffix under the same fail-closed flag
+/// and the same query-`&` prefix-delimiter state.
 #[derive(Clone, Copy, Default)]
 struct TailSplicePoint {
     pos: usize,
     fail_closed: bool,
+    saw_query_amp_delim: bool,
 }
 
 /// Small inline strictly ascending position buffer; ordinary inputs stay
@@ -7503,14 +7515,17 @@ impl InlineTailSplicePoints {
         }
     }
 
-    fn contains(&self, pos: usize, fail_closed: bool) -> bool {
+    fn contains(&self, probe: TailSplicePoint) -> bool {
         let points: &[TailSplicePoint] = if self.spill.is_empty() {
             &self.inline[..self.len]
         } else {
             &self.spill
         };
-        let index = points.partition_point(|point| point.pos < pos);
-        index < points.len() && points[index].pos == pos && points[index].fail_closed == fail_closed
+        let index = points.partition_point(|point| point.pos < probe.pos);
+        index < points.len()
+            && points[index].pos == probe.pos
+            && points[index].fail_closed == probe.fail_closed
+            && points[index].saw_query_amp_delim == probe.saw_query_amp_delim
     }
 
     fn is_empty(&self) -> bool {
@@ -7559,12 +7574,11 @@ impl StrictValueTailSlot {
         &self,
         key: &StrictValueTailKey,
         scan_frame_start: usize,
-        pos: usize,
-        fail_closed: bool,
+        probe: TailSplicePoint,
     ) -> Option<(usize, usize, Option<usize>)> {
         (self.key == Some(*key)
             && self.frame_start.is_none_or(|fs| fs == scan_frame_start)
-            && self.points.contains(pos, fail_closed))
+            && self.points.contains(probe))
         .then_some((
             self.end,
             self.final_clean_tail_until,
@@ -7582,12 +7596,14 @@ impl StrictValueTailSlot {
 /// slots plus lazily allocated, expiry-pruned active encoded-frame slots, each
 /// holding a primary certified neutral-state layer and bounded extra layers
 /// with ascending disjoint neutral ranges and mid-scan state splicing), line-
-/// scoped strict quoted-value and list-value tail suffix memos (stack-inline
-/// certified splice points per anchor-probe context with exact
-/// landing-rejection replay and a conservative frame-start guard), a verified
-/// policy-free whitespace-tail memo keyed by query-field and quote-closer
-/// context that retains an enclosing verified range across interior misses, a
-/// nested legacy empty-header-chain map,
+/// scoped strict quoted-value and list-value tail suffix banks (four inline
+/// slots per anchor-probe context covering colon and equals fields, with
+/// stack-inline certified splice points carrying exact landing-rejection and
+/// query-`&` prefix-state matching plus a conservative frame-start guard),
+/// eight verified policy-free whitespace-tail slots keyed by
+/// `(query_field, quote_closer_context)` that each retain an enclosing
+/// verified range across interior misses, a nested legacy empty-header-chain
+/// map,
 /// and conninfo's line-scoped sibling-sequence verdict map. It also carries
 /// `LineBracketTracker`'s line-scoped retained heap buffers, allocated lazily
 /// when an initial frame-punctuation run encounters a bracket closer, plus the
@@ -7653,10 +7669,11 @@ pub(crate) struct AnchorScanMemo {
     /// Last clean prose tail proven on one line, so repeated landings inside
     /// the same verified prose suffix reuse its endpoint instead of rescanning.
     prose_tail: Option<ProseTailMemo>,
-    /// Last verified policy-free whitespace tail proven on one line, so
-    /// repeated landings inside it reuse its endpoint instead of walking every
+    /// Verified policy-free whitespace tails proven on one line, one direct-
+    /// mapped slot per `(query_field, quote_closer_context)`, so repeated
+    /// landings inside any of them reuse its endpoint instead of walking every
     /// following complete quoted chunk.
-    whitespace_tail: Option<WhitespaceTailMemo>,
+    whitespace_tail: [Option<WhitespaceTailMemo>; 8],
     /// Line-scoped bare-cookie tail scans keyed by enclosing plain wrapper
     /// quote; three inline unencoded slots keep quote-free and ordinary
     /// no-edit lines allocation-free.
@@ -7666,11 +7683,11 @@ pub(crate) struct AnchorScanMemo {
     /// unencoded slots.
     bare_cookie_encoded_slots: Vec<BareCookieTailSlot>,
     /// Line-scoped certified strict `RecordTail` suffix scans from quoted
-    /// credentials, split per anchor-probe context.
-    strict_quoted_tail_slots: [StrictValueTailSlot; 2],
-    /// Line-scoped certified strict list-value suffix scans, split per
-    /// anchor-probe context.
-    strict_value_tail_slots: [StrictValueTailSlot; 2],
+    /// credentials, four inline slots per anchor-probe context.
+    strict_quoted_tail_slots: [[StrictValueTailSlot; STRICT_TAIL_BANK_WAYS]; 2],
+    /// Line-scoped certified strict list-value suffix scans, four inline slots
+    /// per anchor-probe context.
+    strict_value_tail_slots: [[StrictValueTailSlot; STRICT_TAIL_BANK_WAYS]; 2],
 }
 
 /// A verified clean prose tail `[safe_from, clean_end)` for one
@@ -7691,14 +7708,12 @@ struct ProseTailMemo {
     unsafe_starts: Vec<(usize, usize)>,
 }
 
-/// A verified clean policy-free whitespace tail `[scan_start, clean_end)` for
-/// one `(query_field, quote_closer_context)`; positions inside skipped quoted
-/// chunks or status diagnostics are unsafe for reuse. An enclosing verified
-/// range is kept across interior misses so the single slot never evicts a
-/// line-wide tail for a shorter interior landing.
+/// A verified clean policy-free whitespace tail `[scan_start, clean_end)` in
+/// one direct-mapped `(query_field, quote_closer_context)` slot; positions
+/// inside skipped quoted chunks or status diagnostics are unsafe for reuse. An
+/// enclosing verified range is kept across interior misses so the slot never
+/// evicts a line-wide tail for a shorter interior landing.
 struct WhitespaceTailMemo {
-    query_field: bool,
-    quote_closer_context: u8,
     scan_start: usize,
     clean_end: usize,
     unsafe_starts: InlineByteRanges,
@@ -8422,14 +8437,15 @@ impl AnchorScanMemo {
         probe_stop: bool,
         key: &StrictValueTailKey,
         scan_frame_start: usize,
-        pos: usize,
-        fail_closed: bool,
+        probe: TailSplicePoint,
     ) -> Option<(usize, usize, Option<usize>)> {
-        let slots = match kind {
+        let banks = match kind {
             StrictTailSlotKind::RecordQuoted => &self.strict_quoted_tail_slots,
             StrictTailSlotKind::ListValue => &self.strict_value_tail_slots,
         };
-        slots[usize::from(probe_stop)].matches(key, scan_frame_start, pos, fail_closed)
+        banks[usize::from(probe_stop)]
+            .iter()
+            .find_map(|slot| slot.matches(key, scan_frame_start, probe))
     }
 
     fn store_strict_tail(
@@ -8438,22 +8454,36 @@ impl AnchorScanMemo {
         probe_stop: bool,
         new_slot: StrictValueTailSlot,
     ) {
-        let slots = match kind {
+        let banks = match kind {
             StrictTailSlotKind::RecordQuoted => &mut self.strict_quoted_tail_slots,
             StrictTailSlotKind::ListValue => &mut self.strict_value_tail_slots,
         };
-        let slot = &mut slots[usize::from(probe_stop)];
-        let keep_existing = slot.key == new_slot.key
-            && match (slot.frame_start, new_slot.frame_start) {
+        let bank = &mut banks[usize::from(probe_stop)];
+        if let Some(slot) = bank.iter_mut().find(|slot| slot.key == new_slot.key) {
+            let keep_existing = match (slot.frame_start, new_slot.frame_start) {
                 (None, _) => true,
                 (Some(existing), Some(new)) => existing == new,
                 (Some(_), None) => false,
+            } && slot.scan_start <= new_slot.scan_start
+                && new_slot.scan_start < slot.end
+                && slot.end >= new_slot.end;
+            if !keep_existing {
+                *slot = new_slot;
             }
-            && slot.scan_start <= new_slot.scan_start
-            && new_slot.scan_start < slot.end
-            && slot.end >= new_slot.end;
-        if !keep_existing {
+            return;
+        }
+        if let Some(slot) = bank.iter_mut().find(|slot| slot.key.is_none()) {
             *slot = new_slot;
+            return;
+        }
+        if let Some(victim) = bank
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, slot)| (slot.end, slot.end.saturating_sub(slot.scan_start)))
+            .map(|(index, _)| index)
+            && new_slot.end >= bank[victim].end
+        {
+            bank[victim] = new_slot;
         }
     }
 }
@@ -11202,14 +11232,12 @@ fn whitespace_tail_landing(
     memo: &mut AnchorScanMemo,
 ) -> TailLanding {
     let query_field = bare_kind.stops_at_query_amp();
-    let quote_closer_context = memo.quote_closer.scan_context();
+    let slot_index = usize::from(query_field) * 4 + usize::from(memo.quote_closer.scan_context());
     let bytes = text.as_bytes();
     let scan_start = i;
     let policy_none = matches!(policy, TailGuardPolicy::None);
     if policy_none
-        && let Some(cached) = &memo.whitespace_tail
-        && cached.query_field == query_field
-        && cached.quote_closer_context == quote_closer_context
+        && let Some(cached) = &memo.whitespace_tail[slot_index]
         && scan_start >= cached.scan_start
         && scan_start < cached.clean_end
         && !cached.unsafe_starts.contains(scan_start)
@@ -11316,17 +11344,16 @@ fn whitespace_tail_landing(
                 return TailLanding::ContinuePlain(i);
             }
             if next > scan_start {
-                let keep_existing = memo.whitespace_tail.as_ref().is_some_and(|cached| {
-                    cached.query_field == query_field
-                        && cached.quote_closer_context == quote_closer_context
-                        && cached.scan_start <= scan_start
-                        && scan_start < cached.clean_end
-                        && cached.clean_end >= next
-                });
+                let keep_existing =
+                    memo.whitespace_tail[slot_index]
+                        .as_ref()
+                        .is_some_and(|cached| {
+                            cached.scan_start <= scan_start
+                                && scan_start < cached.clean_end
+                                && cached.clean_end >= next
+                        });
                 if !keep_existing {
-                    memo.whitespace_tail = Some(WhitespaceTailMemo {
-                        query_field,
-                        quote_closer_context,
+                    memo.whitespace_tail[slot_index] = Some(WhitespaceTailMemo {
                         scan_start,
                         clean_end: next,
                         unsafe_starts,
@@ -14881,10 +14908,12 @@ fn reclassified_empty_wrapper_anchor_span(
 /// at its own frame or terminator boundary without scanning past it, and
 /// every accepted span advances `cursor` past the consumed value, so each
 /// candidate inspects only its own bytes; the per-lane anchor-handoff memo
-/// adds a `BTreeMap` log factor (O(N log N), never quadratic) only on
-/// multi-anchor chains and nested legacy empty-header chains, conninfo's
-/// line-scoped sibling-sequence memo adds its `BTreeMap` log factor, deferred
-/// `api_key` owner/fallback suppression adds its sort/partition path, conninfo's
+/// adds a `BTreeMap` log factor (O(N log N)) on multi-anchor
+/// chains and nested legacy empty-header chains, conninfo's line-scoped
+/// sibling-sequence memo adds its `BTreeMap` log factor, and certified tail
+/// memos add a sorted-lookup log factor when their inline point/range storage
+/// spills; deferred `api_key` owner/fallback suppression adds its
+/// sort/partition path, conninfo's
 /// line container views cover arities `0..=8` in bounded `O(N)` work/memory
 /// with `O(log K)` active lookup, and ordinary single-anchor paths allocate nothing
 /// for the memo.
@@ -17613,17 +17642,18 @@ fn is_enclosing_json_quote_after_quoted_element(
 /// watermark, a non-whitespace/non-backslash byte whose ASCII predecessor
 /// cannot be part of a word, header-scheme (including its non-ASCII
 /// case-fold spellings), or backslash scan that reaches back to a different
-/// `start`.
+/// `start`. Query-field walks additionally match the per-point
+/// `saw_query_amp_delim` prefix state, the only remaining `start`-dependent
+/// predicate in the loop.
 fn certified_tail_splice_position(
     bytes: &[u8],
     i: usize,
     start: usize,
     clean_tail_until: usize,
     open_quote_none: bool,
-    query_field: bool,
     uri_query: bool,
 ) -> bool {
-    if query_field || uri_query || !open_quote_none || clean_tail_until > i || i <= start {
+    if uri_query || !open_quote_none || clean_tail_until > i || i <= start {
         return false;
     }
     let Some(&byte) = bytes.get(i) else {
@@ -17636,6 +17666,14 @@ fn certified_tail_splice_position(
     prev.is_ascii()
         && !(prev.is_ascii_alphanumeric()
             || matches!(prev, b'_' | b'.' | b'-' | b' ' | b'\t' | b'\\'))
+}
+
+fn is_query_amp_prefix_delim(c: char) -> bool {
+    is_python_space(c)
+        || matches!(
+            c,
+            ',' | ';' | ':' | '"' | '\'' | '\\' | ')' | ']' | '}' | '>'
+        )
 }
 
 impl StrictValueTailScan<'_> {
@@ -17686,8 +17724,7 @@ impl StrictValueTailScan<'_> {
                 if matches!(
                     comma_mode,
                     StrictCommaMode::CommaOwsList | StrictCommaMode::UnknownSchemeOwsList
-                ) && !query_field
-                    && !uri_query
+                ) && !uri_query
                     && initial_frame_start.is_none()
                     && clean_tail_until == 0
                     && separators.is_none() =>
@@ -17712,7 +17749,26 @@ impl StrictValueTailScan<'_> {
         }
         let mut i = start;
         let mut open_quote: Option<StrictOpenQuote> = None;
+        let track_query_amp_prefix = query_field
+            && matches!(
+                scan.tail_guard_policy,
+                TailGuardPolicy::SchemeCorrelation | TailGuardPolicy::InactiveReservedAnchor
+            );
+        let mut saw_query_amp_delim = false;
+        let mut checked_until = start;
         while i < limit {
+            if track_query_amp_prefix {
+                if i < checked_until {
+                    checked_until = start;
+                    saw_query_amp_delim = false;
+                }
+                if checked_until < i {
+                    saw_query_amp_delim |= text[checked_until..i]
+                        .chars()
+                        .any(is_query_amp_prefix_delim);
+                    checked_until = i;
+                }
+            }
             if track_rejections {
                 if memo.landing_quote_rejected {
                     saw_rejected = true;
@@ -17732,7 +17788,6 @@ impl StrictValueTailScan<'_> {
                     start,
                     clean_tail_until,
                     open_quote.is_none(),
-                    query_field,
                     uri_query,
                 ) {
                     let key = StrictValueTailKey {
@@ -17743,13 +17798,17 @@ impl StrictValueTailScan<'_> {
                         policy: scan.tail_guard_policy,
                         context_key,
                     };
+                    let splice_probe = TailSplicePoint {
+                        pos: i,
+                        fail_closed: fail_closed_anchor_start,
+                        saw_query_amp_delim,
+                    };
                     if let Some((slot_end, slot_clean, slot_rejected)) = memo.strict_tail_hit(
                         memo_kind.expect("active tail memo kind"),
                         memo.anchor_probe_stop,
                         &key,
                         scan.frame_start,
-                        i,
-                        fail_closed_anchor_start,
+                        splice_probe,
                     ) {
                         clean_tail_until = clean_tail_until.max(slot_clean);
                         self.clean_tail_until = clean_tail_until;
@@ -17758,10 +17817,7 @@ impl StrictValueTailScan<'_> {
                             || slot_rejected.is_some_and(|pos| pos >= i);
                         return slot_end;
                     }
-                    splice_points.push(TailSplicePoint {
-                        pos: i,
-                        fail_closed: fail_closed_anchor_start,
-                    });
+                    splice_points.push(splice_probe);
                 }
             }
             if bytes[i] == b'\\'
@@ -17964,24 +18020,7 @@ impl StrictValueTailScan<'_> {
                         ) {
                             true
                         } else {
-                            !guard_rejected
-                                && (i == start
-                                    || tail_field
-                                    || !text[start..i].chars().any(|c| {
-                                        is_python_space(c)
-                                            || matches!(
-                                                c,
-                                                ',' | ';'
-                                                    | ':'
-                                                    | '"'
-                                                    | '\''
-                                                    | '\\'
-                                                    | ')'
-                                                    | ']'
-                                                    | '}'
-                                                    | '>'
-                                            )
-                                    }))
+                            !guard_rejected && (tail_field || !saw_query_amp_delim)
                         };
                     if query_amp_boundary {
                         break;
@@ -22258,8 +22297,10 @@ fn cookie_value_end(
 }
 
 /// Mask HTTP `Cookie` and `Set-Cookie` header values whole while preserving
-/// the header frame verbatim. Strictly O(N) linear via `memchr_iter(b':')`
-/// with monotonic `cursor`: failed candidates stop at the first non-token byte
+/// the header frame verbatim. The delimiter walk is linear via
+/// `memchr_iter(b':')` with monotonic `cursor`; bare-value memo lookups add an
+/// O(log K) factor when their inline neutral-range storage spills. Failed
+/// candidates stop at the first non-token byte
 /// (never crossing `:`), accepted matches advance `cursor` past the entire
 /// value, and non-overlapping backslash runs keep total backward steps in
 /// `has_odd_preceding_backslashes` bounded by `text.len()`.
