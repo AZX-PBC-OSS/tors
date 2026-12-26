@@ -6971,6 +6971,97 @@ class TestAuthHeadersStrict:
             assert _STRICT_ONE_SHOT.scrub(out) == out
             assert _STRICT_ONE_SHOT.find_spans(out) == []
 
+    @pytest.mark.parametrize(
+        "unit",
+        [
+            '"Authorization: x "" y" ' + '"authorization=x "" y" ',
+            '"Authorization: x "" !" ' + '"authorization=x "" !" ',
+            '"Authorization: x "":: 401 " ' + '"authorization=x "":: 401 " ',
+            '"Authorization: Bearer "" " ' + '"authorization=Bearer "" " ',
+            '"authorization=Bearer "" " ',
+            '"authorization=x "":: 401 " ',
+            '"authorization=Bearer "":: 401 " ',
+        ],
+        ids=[
+            "mixed-spaced-word",
+            "mixed-spaced-punct",
+            "mixed-status",
+            "mixed-bearer-empty",
+            "equals-bearer-empty",
+            "equals-status",
+            "equals-bearer-status",
+        ],
+    )
+    @pytest.mark.parametrize("count", [1, 2, 3], ids=["once", "twice", "thrice"])
+    def test_mixed_delimiter_and_equals_credentials_match_reference(
+        self, unit: str, count: int
+    ) -> None:
+        text = unit * count
+        for rules in (LOG_RULES_ALL, AUTH_STRICT, ["auth_headers_strict", "cookie_headers"]):
+            got = scrub_log_text(text, rules)
+            assert got == reference_scrub_log_text(text, rules), (text, rules)
+            assert scrub_log_text(got, rules) == got, (text, rules)
+
+    def test_strict_tail_banks_saturated_across_delimiters_and_quotes_match_reference(
+        self,
+    ) -> None:
+        # Six distinct StrictValueTailKey shapes share one probe-stop bank:
+        # colon/equals delimiters across plain double, plain single, and empty
+        # wrapper-frame spellings. Cycling more than four keys through the
+        # shared lane memo bank exercises the bounded bank's eviction path while
+        # exact output and fixed points hold.
+        lines = [
+            '"Authorization: x "":: 401 " ',
+            '"authorization=x "":: 401 " ',
+            '"Authorization: "":: 401 " ',
+            '"authorization="":: 401 " ',
+            "'Authorization: x '':: 401 ' ",
+            "'authorization=x '':: 401 ' ",
+        ]
+        text = "\n".join(line * 2 for line in lines)
+        expected = (
+            '"Authorization: ***"Authorization: ***" \n'
+            '"authorization=***"authorization=***" \n'
+            '"Authorization: ***"Authorization: ***" \n'
+            '"authorization=***"authorization=***" \n'
+            "'Authorization: ***'Authorization: ***' \n"
+            "'authorization=***'authorization=***' "
+        )
+        for rules in (LOG_RULES_ALL, AUTH_STRICT, ["auth_headers_strict", "cookie_headers"]):
+            got = scrub_log_text(text, rules)
+            assert got == expected, (text, rules)
+            assert got == reference_scrub_log_text(text, rules), (text, rules)
+            assert scrub_log_text(got, rules) == got, (text, rules)
+
+    def test_query_amp_prefix_delimiter_state_survives_suffix_splice(self) -> None:
+        # The first query-field header's scan crosses a space/quote delimiter
+        # before a certified splice point; the later equals-delimited header
+        # starts after that delimiter and must not reuse the earlier scan's
+        # `&`-boundary verdict past `&tail`.
+        text = (
+            '"authorization=Bearer "":: 401 " '
+            'authorization=Bearer ""=b&tail &Bearer SECRETMARK42'
+        )
+        for rules, expected in (
+            (
+                LOG_RULES_ALL,
+                '"authorization=Bearer ***" authorization=Bearer ***&tail &Bearer ***',
+            ),
+            (
+                AUTH_STRICT,
+                '"authorization=Bearer ***" authorization=Bearer ***&tail &Bearer SECRETMARK42',
+            ),
+            (
+                ["auth_headers_strict", "cookie_headers"],
+                '"authorization=Bearer ***" authorization=Bearer ***&tail &Bearer SECRETMARK42',
+            ),
+        ):
+            got = scrub_log_text(text, rules)
+            assert got == expected, (rules, got)
+            assert got == reference_scrub_log_text(text, rules), (rules, got)
+            assert scrub_log_text(got, rules) == got, (rules, got)
+        assert "SECRETMARK42" not in scrub_log_text(text, LOG_RULES_ALL)
+
 
 class TestAuthAnchorPreservation:
     @pytest.mark.parametrize(
@@ -10341,6 +10432,241 @@ class TestCookieHeaders:
             assert "secret123" not in got
             assert "extra=leak" not in got
             assert scrub_log_text(got, rules) == got
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'Authorization: Bearer Cookie: sid="s1" Cookie: sid=s2',
+            r'Authorization: Bearer Cookie: sid=\"s1\" Cookie: sid=s2',
+            r'Cookie: sid=a\\\\b\", "k": "v" Cookie: sid=s2',
+            r'Authorization: Bearer Cookie: sid=a\\\\b\", "k": "v" Cookie: sid=s2',
+            r'Authorization: Bearer Cookie: sid=\\\"s1\\" Cookie: sid=s2',
+            'Authorization: Bearer Cookie: ***"post" Cookie: sid=s2',
+            'Authorization: Bearer Cookie:"sid=secret123" Cookie: sid=s2',
+            r'Authorization: Bearer Cookie: ***\"post\" Cookie: sid=s2',
+            (
+                '"req Authorization: Bearer Cookie: sid=s0 {\\"log\\": '
+                '\\"req Authorization: Bearer Cookie: sid=s1\\", \\"ok\\": 1} tail"'
+            ),
+            '{"body": "{\\"log\\": \\"req Cookie: sid=s1 \\", \\"ok\\": 1}"}',
+        ],
+        ids=[
+            "inner-quote",
+            "escaped-inner-quote",
+            "escaped-quote-run-cutoff",
+            "auth-escaped-quote-run-cutoff",
+            "multi-backslash-inner-quote",
+            "non-delimiter-quote-start",
+            "quoted-value-after-colon",
+            "escaped-non-delimiter-quote-start",
+            "outer-bare-nested-encoded-frame",
+            "encoded-frame-nested-cookie",
+        ],
+    )
+    def test_bare_cookie_line_tail_memo_boundaries_match_reference(
+        self, text: str
+    ) -> None:
+        for rules in (COOKIE, LOG_RULES_ALL, ["auth_headers_strict", "cookie_headers"]):
+            got = scrub_log_text(text, rules)
+            assert got == reference_scrub_log_text(text, rules), (text, rules)
+            assert scrub_log_text(got, rules) == got, (text, rules)
+
+    def test_compiled_redactor_cookie_allowlist_preserves_later_auth_redaction(
+        self,
+    ) -> None:
+        redactor = CompiledRedactor(
+            [
+                Rule.builtin("auth", "log:auth_headers_strict"),
+                Rule.builtin(
+                    "cookie", "log:cookie_headers", allow_prefixes=("sid=s1",)
+                ),
+            ]
+        )
+        text = (
+            "Authorization: Bearer Cookie: sid=s1 "
+            "Authorization: Bearer secret123 "
+            "Authorization: Bearer other456"
+        )
+        expected = (
+            "Authorization: Bearer Cookie: sid=s1 "
+            "Authorization: Bearer *** "
+            "Authorization: Bearer ***"
+        )
+
+        out = redactor.scrub(text)
+
+        assert out == expected
+        assert redactor.scrub(out) == out
+
+    @pytest.mark.parametrize(
+        "unit",
+        [
+            '"req Authorization: Bearer Cookie: sid=s0" ',
+            '"req Authorization: Bearer Cookie: ***" ',
+            r'Authorization: Bearer Cookie: sid=\"s1 ',
+            (
+                r'Authorization: Bearer Cookie: sid=\"s1 '
+                r'Authorization: Bearer Cookie: sid=s2\" '
+            ),
+            r'Authorization: Bearer Cookie: ***\"post\" Cookie: sid=s2 ',
+        ],
+        ids=[
+            "outer-quoted",
+            "already-masked-outer-quoted",
+            "unbalanced-escaped-quote",
+            "cross-header-escaped-quote",
+            "masked-interior-start",
+        ],
+    )
+    @pytest.mark.parametrize("count", [1, 2, 3], ids=["once", "twice", "thrice"])
+    def test_repeated_stateful_bare_cookie_shapes_match_reference(
+        self, unit: str, count: int
+    ) -> None:
+        text = unit * count
+        for rules in (COOKIE, LOG_RULES_ALL, ["auth_headers_strict", "cookie_headers"]):
+            got = scrub_log_text(text, rules)
+            assert got == reference_scrub_log_text(text, rules), (text, rules)
+            assert scrub_log_text(got, rules) == got, (text, rules)
+
+    @pytest.mark.parametrize(
+        "unit",
+        [
+            '"Authorization: Bearer "" " ',
+            '"Authorization: Bearer "":: 401 " ',
+            '"Authorization: x ""! " ',
+            '"Authorization: x "" !" ',
+            '"Authorization: x "" y" ',
+            '"Authorization: x "" ! " ',
+            '"x-api-key: "":: 401 " ',
+        ],
+        ids=[
+            "empty-quote-space",
+            "empty-quote-status-colon",
+            "unknown-scheme-empty-quote-tail",
+            "unknown-scheme-empty-quote-spaced-punctuation",
+            "unknown-scheme-empty-quote-spaced-word",
+            "unknown-scheme-empty-quote-double-spaced-tail",
+            "api-key-empty-quote-status-colon",
+        ],
+    )
+    @pytest.mark.parametrize("count", [1, 2, 3], ids=["once", "twice", "thrice"])
+    def test_repeated_outer_quoted_empty_credential_shapes_match_reference(
+        self, unit: str, count: int
+    ) -> None:
+        text = unit * count
+        rule_sets: tuple[str | list[str], ...] = (
+            LOG_RULES_ALL,
+            ["auth_headers_strict", "cookie_headers"],
+            ["api_key_headers"],
+        )
+        for rules in rule_sets:
+            got = scrub_log_text(text, rules)
+            assert got == reference_scrub_log_text(text, rules), (text, rules)
+            assert scrub_log_text(got, rules) == got, (text, rules)
+
+    def test_strict_tail_landing_quote_rejection_matches_reference(self) -> None:
+        cases = [
+            (
+                '"Authorization: Bearer "":: 401 " ',
+                '"Authorization: Bearer x: \'unclosed"',
+                LOG_RULES_ALL,
+                '"Authorization: Bearer ***"Authorization: Bearer ***"',
+            ),
+            (
+                '"Authorization: Bearer "":: 401 " ',
+                '"Authorization: Bearer x: \'closed\'"',
+                LOG_RULES_ALL,
+                '"Authorization: Bearer ***"Authorization: Bearer ***'
+                '"Authorization: Bearer ***"',
+            ),
+            (
+                '"x-api-key: "":: 401 " ',
+                '"x-api-key: x: \'unclosed"',
+                ["api_key_headers"],
+                '"x-api-key: ***"x-api-key: ***"',
+            ),
+            (
+                '"x-api-key: "":: 401 " ',
+                '"x-api-key: x: \'closed\'"',
+                ["api_key_headers"],
+                '"x-api-key: ***"x-api-key: ***"x-api-key: ***"',
+            ),
+        ]
+        rule_sets: tuple[str | list[str], ...] = (
+            LOG_RULES_ALL,
+            ["auth_headers_strict", "cookie_headers"],
+            ["api_key_headers"],
+        )
+        for prefix_unit, tail, expected_rules, expected in cases:
+            text = prefix_unit * 2 + tail
+            assert scrub_log_text(text, expected_rules) == expected
+            for rules in rule_sets:
+                got = scrub_log_text(text, rules)
+                assert got == reference_scrub_log_text(text, rules), (text, rules)
+                assert scrub_log_text(got, rules) == got, (text, rules)
+        # Three identical prefixes let a later scan store a rejected landing
+        # that an earlier scan reuses from the cached strict-tail slot,
+        # replaying the rejection at a position ahead of the splice.
+        replay_text = (
+            '"x-api-key: "":: 401 " ' * 3 + '"x-api-key: x: \'unclosed"'
+        )
+        replay_expected = '"x-api-key: ***"x-api-key: ***"'
+        for rules in (LOG_RULES_ALL, ["api_key_headers"]):
+            got = scrub_log_text(replay_text, rules)
+            assert got == replay_expected, rules
+            assert got == reference_scrub_log_text(replay_text, rules), rules
+            assert scrub_log_text(got, rules) == got, rules
+
+    @pytest.mark.parametrize(
+        "unit",
+        [
+            r'Cookie: sid=a\\\\b\", "k": "v" Cookie: sid=s2 ',
+            r'Authorization: Bearer Cookie: sid=a\\\\b\", "k": "v" Cookie: sid=s2 ',
+            r'Authorization: Bearer Cookie: sid=\\\"s1\\" Cookie: sid=s2 ',
+            'Authorization: Bearer Cookie: ***"post" Cookie: sid=s2 ',
+            r'Authorization: Bearer Cookie: ***\"post\" Cookie: sid=s2 ',
+            'Authorization: Bearer Cookie:"sid=secret123" Cookie: sid=s2 ',
+        ],
+        ids=[
+            "escaped-quote-run-cutoff",
+            "auth-escaped-quote-run-cutoff",
+            "multi-backslash-inner-quote",
+            "non-delimiter-quote-start",
+            "escaped-non-delimiter-quote-start",
+            "quoted-value-after-colon",
+        ],
+    )
+    @pytest.mark.parametrize("count", [1, 2, 3], ids=["once", "twice", "thrice"])
+    def test_repeated_bare_cookie_stateful_boundaries_match_reference(
+        self, unit: str, count: int
+    ) -> None:
+        text = unit * count
+        for rules in (COOKIE, LOG_RULES_ALL, ["auth_headers_strict", "cookie_headers"]):
+            got = scrub_log_text(text, rules)
+            assert got == reference_scrub_log_text(text, rules), (text, rules)
+            assert scrub_log_text(got, rules) == got, (text, rules)
+
+    def test_compiled_redactor_repeated_stateful_cookie_allowlist_preserves_later_auth_redaction(
+        self,
+    ) -> None:
+        redactor = CompiledRedactor(
+            [
+                Rule.builtin("auth", "log:auth_headers_strict"),
+                Rule.builtin(
+                    "cookie", "log:cookie_headers", allow_prefixes=("sid=s1",)
+                ),
+            ]
+        )
+        for unit in (
+            "Authorization: Bearer Cookie: sid=s1 ",
+            '"req Authorization: Bearer Cookie: sid=s1" ',
+            r'Authorization: Bearer Cookie: ***\"post\" Cookie: sid=s1 ',
+        ):
+            text = unit * 3 + "Authorization: Bearer secret123"
+            out = redactor.scrub(text)
+            assert out == unit * 3 + "Authorization: Bearer ***", out
+            assert out.count("Cookie: sid=s1") == 3, out
+            assert redactor.scrub(out) == out, out
 
 
 class TestOauthTokens:

@@ -39,16 +39,22 @@ the scan cannot sweep linearly, a `mask_capture` on a rule that has no
 capture — so an invalid spec fails once, at build time, instead of on
 every call. Second, the compiled form is what makes the strict per-stage
 pipeline (candidates, allowlist/validator filter, overlap resolution, one
-splice) a fixed operation for declarative rules, with bounded cold-path factors
-only for the builtin log rules' memoized anchor handoffs (O(N log N)), deferred
-`api_key` owner/fallback suppression's sort/partition path, compiled strict-auth
-candidate-frame canonicalization and suppression in same-stage strict/companion
-compositions or allowlisted fused strict presets, conninfo's line-scoped
-sibling-sequence memo (`BTreeMap` log factor), and conninfo's line container
-views (escape arities `0..=8`, at most 9 `O(N)` builds per line so total view
-work and retained memory stay `O(N)` with a fixed constant, plus `O(log K)`
-active lookup; deeper escapes fail closed):
-each stage knows its automaton and its run bounds up front. The builtin log
+splice) a fixed operation for declarative rules. Bounded cold-path factors
+come only from the builtin log rules' memoized anchor handoffs (O(N log N)),
+certified tail memos' sorted-spill lookup, the cookie wrapper line index's
+sorted-spill lookup (`WrapperLineIndex` spills `plain_spans` to a sorted `Vec`
+and `encoded` to a `BTreeMap`, with logarithmic lookups past inline capacity),
+deferred `api_key` owner/fallback
+suppression's sort/partition path, compiled strict-auth candidate-frame
+canonicalization and suppression in same-stage strict/companion compositions
+or allowlisted fused strict presets, conninfo's line-scoped sibling-sequence
+memo (`BTreeMap` log factor), and conninfo's line container views (escape
+arities `0..=8`, at most 9 `O(N)` builds per line so total view work and
+retained memory stay `O(N)` with a fixed constant, plus `O(log K)` active
+lookup; deeper escapes fail closed). Strict-tail banks retain four keys per
+probe context; beyond that, the original tail walk is the conservative
+fallback, so strictly linear time is not claimed for that saturation case.
+Each stage knows its automaton and its run bounds up front. The builtin log
 scrub's URI-query header boundary walk and narrow whitespace-flanked
 `:: <HTTP status 100..=599>` diagnostic walk are forward-only linear scans with
 bounded stack state, and active-owner `[?&]api_key=` conninfo delegation

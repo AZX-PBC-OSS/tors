@@ -47,7 +47,6 @@ magnitude is not a reason to expose per-PR legs to scheduler noise.
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Callable, Sequence
 
 import pytest
@@ -195,39 +194,17 @@ def test_linear_sweep_judges_each_pair_within_its_own_measurement(monkeypatch) -
         _assert_linear_sweep(lambda size: size, lambda _text: None)
 
 
-def test_process_cpu_growth_captures_worker_thread_work_and_convicts_quadratic(
-    monkeypatch,
-) -> None:
-    """The process-CPU assert convicts a quadratic growth ratio and captures
-    CPU burned on a spawned worker thread rather than only the calling thread."""
+def test_process_cpu_growth_convicts_a_quadratic_ratio(monkeypatch) -> None:
+    """The process-CPU assert convicts a quadratic growth ratio through
+    ``min_process_cpu_ms`` (whose worker-thread capture is pinned by
+    ``test_the_process_cpu_measurement_captures_worker_thread_cpu_and_ignores_sleep``
+    in the timing lane)."""
     readings = iter([1.0, 16.0] * 3)
     monkeypatch.setattr(f"{__name__}.min_process_cpu_ms", lambda *_a, **_k: next(readings))
 
     with pytest.raises(AssertionError, match=r"cost grew 1\.00ms -> 16\.00ms"):
         _assert_process_cpu_growth(
             lambda: None, lambda: None, factor=4, label="the process-CPU growth pin"
-        )
-
-    monkeypatch.undo()
-
-    def worker_quadratic(count: int) -> None:
-        def work() -> None:
-            total = 0
-            for i in range(count):
-                for j in range(count):
-                    total += (i * 17 + j) & 255
-            assert total >= 0
-
-        thread = threading.Thread(target=work)
-        thread.start()
-        thread.join()
-
-    with pytest.raises(AssertionError, match="grew superlinear"):
-        _assert_process_cpu_growth(
-            lambda: worker_quadratic(200),
-            lambda: worker_quadratic(800),
-            factor=4,
-            label="the worker-thread quadratic conviction",
         )
 
 
@@ -2677,6 +2654,375 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             ["auth_headers_strict"],
             small=1_000,
             label="the repeated enclosing-wrapper header pin",
+        )
+
+    @pytest.mark.timing
+    def test_repeated_nested_auth_cookie_headers_stay_linear(self) -> None:
+        """Repeated single-line `Authorization: Bearer Cookie: sid=s1 ` headers
+        under `LOG_RULES_ALL` (N -> 2N -> 4N): each auth header delegates its
+        bare `Cookie:` anchor to `cookie_headers`, which consumes through EOL.
+        Proving each bare cookie anchor must reuse line-tail scan state rather
+        than rescanning to EOL from every header in O(N^2)."""
+        _assert_exact_then_linear_steps(
+            lambda count: "Authorization: Bearer Cookie: sid=s1 " * count,
+            lambda _count: "Authorization: Bearer Cookie: ***",
+            "all",
+            small=1_000,
+            label="the repeated nested auth-cookie header pin",
+        )
+
+    @pytest.mark.timing
+    def test_stateful_bare_cookie_anchor_floods_stay_linear(self) -> None:
+        """Repeated single-line bare cookie anchors inside inner quotes,
+        escaped inner quotes, and alternating outer quote wrappers (N -> 2N ->
+        4N) reuse line-scoped tail state instead of rescanning to EOL per
+        header."""
+        _assert_exact_then_linear_steps(
+            lambda count: 'Authorization: Bearer Cookie: sid="s1" ' * count,
+            lambda _count: "Authorization: Bearer *** *** ",
+            "all",
+            small=2_000,
+            label="the inner-quoted bare-cookie anchor pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: r'Authorization: Bearer Cookie: sid=\"s1\" ' * count,
+            lambda _count: "Authorization: Bearer Cookie: ***",
+            "all",
+            small=2_000,
+            label="the escaped-quote bare-cookie anchor pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: (
+                '"Authorization: Bearer Cookie: sid=s1 " '
+                "'Authorization: Bearer Cookie: sid=s1 ' "
+            )
+            * count,
+            lambda count: (
+                '"Authorization: Bearer ***" ' "'Authorization: Bearer ***' "
+            )
+            * count,
+            "all",
+            small=1_000,
+            label="the alternating outer-quote bare-cookie anchor pin",
+        )
+
+    @pytest.mark.timing
+    def test_nested_encoded_bare_cookie_anchor_floods_stay_linear(self) -> None:
+        """Repeated bare cookie anchors inside a JSON-in-JSON enclosing
+        encoded frame, and inside an outer bare scan wrapping one (N -> 2N ->
+        4N), coexist through inline plain slots and lazily allocated encoded
+        slots without repeated suffix rescans."""
+        _assert_exact_then_linear_steps(
+            lambda count: (
+                '{"body": "{\\"log\\": \\"req '
+                + "Authorization: Bearer Cookie: sid=s1 " * count
+                + '\\", \\"ok\\": 1}"}'
+            ),
+            lambda _count: (
+                '{"body": "{\\"log\\": \\"req Authorization: Bearer Cookie: ***\\", \\"ok\\": 1}"}'
+            ),
+            "all",
+            small=2_000,
+            label="the nested encoded bare-cookie anchor pin",
+        )
+        _assert_exact_then_linear_steps(
+            lambda count: (
+                '"req Authorization: Bearer Cookie: sid=s0 {\\"log\\": \\"req '
+                + "Authorization: Bearer Cookie: sid=s1 " * count
+                + '\\", \\"ok\\": 1} tail"'
+            ),
+            lambda _count: '"req Authorization: Bearer Cookie: ***"',
+            "all",
+            small=1_000,
+            label="the outer bare nested encoded bare-cookie anchor pin",
+        )
+
+    @pytest.mark.timing
+    def test_compiled_redactor_bare_cookie_anchor_flood_stays_linear(self) -> None:
+        """Compiled api_key_headers + cookie_headers sharing one line memo
+        resolve repeated nested bare cookie anchors (N -> 2N) without
+        per-header rescans."""
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("api", "log:api_key_headers"),
+                tors.Rule.builtin("cookie", "log:cookie_headers"),
+            ]
+        )
+        sizes = (1_000, 2_000)
+        texts = ["X-API-Key: Cookie: sid=s1 " * count for count in sizes]
+        for text in texts:
+            out = redactor.scrub(text)
+            assert out == "X-API-Key: Cookie: ***"
+            assert redactor.scrub(out) == out
+
+        _assert_linear_pair(
+            lambda: redactor.scrub(texts[0]),
+            lambda: redactor.scrub(texts[1]),
+            factor=2,
+            label="the compiled redactor bare-cookie anchor pin",
+        )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("build", "expected", "small", "label"),
+        [
+            (
+                lambda count: '"req Authorization: Bearer Cookie: sid=s0" ' * count,
+                lambda _count: '"req Authorization: Bearer *** *** ',
+                300,
+                "the outer-quoted bare-cookie anchor pin",
+            ),
+            (
+                lambda count: '"req Authorization: Bearer Cookie: ***" ' * count,
+                lambda count: '"req Authorization: Bearer Cookie: ***" ' * count,
+                300,
+                "the already-masked outer-quoted bare-cookie anchor pin",
+            ),
+            (
+                lambda count: r'Authorization: Bearer Cookie: sid=\"s1 ' * count,
+                lambda _count: "Authorization: Bearer Cookie: ***",
+                1_000,
+                "the unbalanced escaped-quote bare-cookie anchor pin",
+            ),
+            (
+                lambda count: (
+                    r'Authorization: Bearer Cookie: sid=\"s1 '
+                    r'Authorization: Bearer Cookie: sid=s2\" '
+                )
+                * count,
+                lambda _count: "Authorization: Bearer Cookie: ***",
+                1_000,
+                "the cross-header escaped-quote bare-cookie anchor pin",
+            ),
+        ],
+        ids=[
+            "outer-quoted",
+            "already-masked-outer-quoted",
+            "unbalanced-escaped-quote",
+            "cross-header-escaped-quote",
+        ],
+    )
+    def test_repeated_stateful_bare_cookie_headers_stay_linear(
+        self,
+        build: Callable[[int], str],
+        expected: Callable[[int], str],
+        small: int,
+        label: str,
+    ) -> None:
+        """Repeated single-line stateful bare-cookie headers where an outer
+        wrapper quote or escaped quote span crosses later anchor starts
+        (N -> 2N -> 4N) must reuse certified neutral tail state instead of
+        rescanning to EOL per header."""
+        for rules in ("all", ["auth_headers_strict", "cookie_headers"]):
+            _assert_exact_then_linear_steps(
+                build,
+                expected,
+                rules,
+                small=small,
+                label=f"{label} ({rules})",
+            )
+
+    @pytest.mark.timing
+    def test_repeated_masked_escaped_quote_bare_cookie_headers_stay_linear(
+        self,
+    ) -> None:
+        """Repeated bare-cookie headers whose values begin with an escaped
+        quote immediately after `***` (N -> 2N -> 4N) must simulate their
+        interior start and splice into certified line-tail state rather than
+        rescanning to EOL per header."""
+        for rules in ("all", ["auth_headers_strict", "cookie_headers"]):
+            _assert_exact_then_linear_steps(
+                lambda count: (
+                    r'Authorization: Bearer Cookie: ***\"post\" Cookie: sid=s2 '
+                    * count
+                ),
+                lambda _count: r'Authorization: Bearer Cookie: ***\"post\" Cookie: ***',
+                rules,
+                small=300,
+                label=f"the masked escaped-quote bare-cookie anchor pin ({rules})",
+            )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("build", "expected", "rule_sets", "small", "label"),
+        [
+            (
+                lambda count: '"Authorization: Bearer "" " ' * count,
+                lambda _count: '"Authorization: Bearer ***" " ',
+                ("all", ["auth_headers_strict", "cookie_headers"]),
+                200,
+                "the outer-quoted empty-credential header pin",
+            ),
+            (
+                lambda count: '"Authorization: Bearer "":: 401 " ' * count,
+                lambda count: '"' + 'Authorization: Bearer ***"' * count + " ",
+                ("all", ["auth_headers_strict", "cookie_headers"]),
+                150,
+                "the outer-quoted empty-credential status-colon header pin",
+            ),
+            (
+                lambda count: '"Authorization: x ""! " ' * count,
+                lambda count: '"' + 'Authorization: ***"' * count + " ",
+                ("all", ["auth_headers_strict", "cookie_headers"]),
+                150,
+                "the outer-quoted unknown-scheme empty-quote tail header pin",
+            ),
+            (
+                lambda count: '"x-api-key: "":: 401 " ' * count,
+                lambda count: '"' + 'x-api-key: ***"' * count + " ",
+                ("all", ["api_key_headers"]),
+                150,
+                "the outer-quoted api-key empty-credential status-colon header pin",
+            ),
+            (
+                lambda count: '"Authorization: x "" !" ' * count,
+                lambda count: '"Authorization: ***" ' * count,
+                ("all", ["auth_headers_strict"]),
+                200,
+                "the outer-quoted unknown-scheme empty-quote spaced-punctuation tail pin",
+            ),
+            (
+                lambda count: '"Authorization: x "" y" ' * count,
+                lambda count: '"Authorization: ***" ' * count,
+                ("all", ["auth_headers_strict"]),
+                200,
+                "the outer-quoted unknown-scheme empty-quote spaced-word tail pin",
+            ),
+            (
+                lambda count: '"Authorization: x "" ! " ' * count,
+                lambda count: '"Authorization: ***" ' * count,
+                ("all", ["auth_headers_strict"]),
+                200,
+                "the double-spaced outer-quoted unknown-scheme empty-quote tail pin",
+            ),
+            (
+                lambda count: ('"Authorization: x "" y" ' + '"authorization=x "" y" ') * count,
+                lambda count: ('"Authorization: ***" "authorization=***" ') * count,
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "mixed-delimiter-spaced-word",
+            ),
+            (
+                lambda count: ('"Authorization: x "" !" ' + '"authorization=x "" !" ') * count,
+                lambda count: ('"Authorization: ***" "authorization=***" ') * count,
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "mixed-delimiter-spaced-punct",
+            ),
+            (
+                lambda count: (
+                    '"Authorization: x "":: 401 " ' + '"authorization=x "":: 401 " '
+                )
+                * count,
+                lambda count: (
+                    '"Authorization: ***"'
+                    + ('authorization=***"Authorization: ***"') * (count - 1)
+                    + 'authorization=***" '
+                ),
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "mixed-delimiter-status-colon",
+            ),
+            (
+                lambda count: (
+                    '"Authorization: Bearer "" " ' + '"authorization=Bearer "" " '
+                )
+                * count,
+                lambda _count: '"Authorization: Bearer ***" " ',
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "mixed-delimiter-bearer-empty",
+            ),
+            (
+                lambda count: (
+                    '"Authorization: x "" y" '
+                    + '"authorization=x "" y" '
+                    + "'Authorization: x '' y' "
+                    + "'authorization=x '' y' "
+                )
+                * count,
+                lambda count: (
+                    '"Authorization: ***" '
+                    + '"authorization=***" '
+                    + "'Authorization: ***' "
+                    + "'authorization=***' "
+                )
+                * count,
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "four-key-mixed-delimiter-spaced-word",
+            ),
+            (
+                lambda count: '"authorization=Bearer "" " ' * count,
+                lambda _count: '"authorization=Bearer ***" " ',
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "eq-bearer-empty",
+            ),
+            (
+                lambda count: '"authorization=x "":: 401 " ' * count,
+                lambda count: '"' + 'authorization=***"' * count + " ",
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "eq-status-colon",
+            ),
+            (
+                lambda count: '"authorization=Bearer "":: 401 " ' * count,
+                lambda count: '"' + 'authorization=Bearer ***"' * count + " ",
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "eq-bearer-status",
+            ),
+        ],
+        ids=[
+            "empty-quote-space",
+            "empty-quote-status-colon",
+            "unknown-scheme-empty-quote-tail",
+            "api-key-empty-quote-status-colon",
+            "unknown-scheme-empty-quote-spaced-punctuation",
+            "unknown-scheme-empty-quote-spaced-word",
+            "unknown-scheme-empty-quote-double-spaced-tail",
+            "mixed-delimiter-spaced-word",
+            "mixed-delimiter-spaced-punct",
+            "mixed-delimiter-status-colon",
+            "mixed-delimiter-bearer-empty",
+            "four-key-mixed-delimiter-spaced-word",
+            "eq-bearer-empty",
+            "eq-status-colon",
+            "eq-bearer-status",
+        ],
+    )
+    def test_repeated_outer_quoted_empty_credential_headers_stay_linear(
+        self,
+        build: Callable[[int], str],
+        expected: Callable[[int], str],
+        rule_sets: Sequence[str | list[str]],
+        small: int,
+        label: str,
+    ) -> None:
+        """Repeated outer-quoted empty-credential headers (N -> 2N -> 4N) must
+        not run unbounded strict tail scans to EOL before clamping to the
+        enclosing wrapper quote."""
+        for rules in rule_sets:
+            _assert_exact_then_linear_steps(
+                build,
+                expected,
+                rules,
+                small=small,
+                label=f"{label} ({rules})",
+            )
+
+    @pytest.mark.timing
+    def test_repeated_strict_auth_header_anchors_stay_linear(self) -> None:
+        """Repeated bare `Authorization: Bearer ` anchors under strict auth grow
+        N -> 2N -> 4N: each anchor probes the following owner boundary in place
+        against the shared line caches, so the whole sweep stays linear."""
+        _assert_exact_then_linear_steps(
+            lambda count: "Authorization: Bearer " * count,
+            lambda _count: "Authorization: Bearer ***",
+            ["auth_headers_strict"],
+            small=5_000,
+            label="the repeated strict-auth anchor flood pin",
         )
 
 
