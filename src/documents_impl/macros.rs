@@ -628,8 +628,9 @@ fn matches_any(value: &str, vocabulary: &[&str]) -> bool {
 /// Character references and XML's five predefined entities are ordinary text
 /// and resolve through the library's own unescaping. This is a streaming walk
 /// over a bounded part, not a DOM: nothing proportional to the part's
-/// structure is allocated, and attributes are inspected only on the elements
-/// `visit` cares about.
+/// structure is allocated. `CheckedXml` still classifies every start/empty
+/// element's attribute namespaces eagerly, even for elements `visit` does not
+/// match.
 fn scan_elements(
     xml: &[u8],
     mut visit: impl FnMut(&str, &BytesStart<'_>) -> Result<bool, MacroError>,

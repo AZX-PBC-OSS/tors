@@ -53,7 +53,9 @@ from strict_auth_reference import (
     _quote_frame_before,
     _QuoteFrame,
     _skip_hspace,
+    _skip_json_ws,
     _skip_quote_frame,
+    _skip_serialized_json_ws,
     _starts_with_wrapper_delimiter,
     _StrictFrameContext,
     _wrapper_arity,
@@ -5698,17 +5700,19 @@ def _strict_json_value_end(
     query_field: bool,
     following_key_plain_only: bool,
     memo: _QuoteCloserMemo,
+    *,
+    allow_escaped_ws: bool = False,
 ) -> int | None:
     """End offset of one complete strict JSON value at `pos`, or `None` when
     malformed. Containers use an explicit stack so nested untrusted input
     cannot exhaust Python's call stack; callers validate the following tail."""
     n = len(text)
     stack: list[str] = []
-    i = _skip_hspace(text, pos)
+    i = _skip_json_ws(text, pos, allow_escaped_ws)
     state = "value"
     while True:
         if state == "value":
-            i = _skip_hspace(text, i)
+            i = _skip_json_ws(text, i, allow_escaped_ws)
             if i < n and text[i] in "[{":
                 stack.append(text[i])
                 i += 1
@@ -5739,7 +5743,7 @@ def _strict_json_value_end(
                     return i
                 state = "comma_or_close"
         elif state == "value_or_close":
-            i = _skip_hspace(text, i)
+            i = _skip_json_ws(text, i, allow_escaped_ws)
             if i < n and text[i] == "]":
                 stack.pop()
                 i += 1
@@ -5749,7 +5753,7 @@ def _strict_json_value_end(
             else:
                 state = "value"
         elif state == "key_or_close":
-            i = _skip_hspace(text, i)
+            i = _skip_json_ws(text, i, allow_escaped_ws)
             if i < n and text[i] == "}":
                 stack.pop()
                 i += 1
@@ -5759,7 +5763,7 @@ def _strict_json_value_end(
             else:
                 state = "key"
         elif state == "key":
-            i = _skip_hspace(text, i)
+            i = _skip_json_ws(text, i, allow_escaped_ws)
             frame = _quote_frame_at(text, i)
             if frame is None:
                 return None
@@ -5775,12 +5779,14 @@ def _strict_json_value_end(
                 found = True
                 return True
 
-            _following_quoted_key_value_starts(text, i + length, accept)
+            _following_quoted_key_value_starts(
+                text, i + length, accept, allow_escaped_ws=allow_escaped_ws
+            )
             if not found:
                 return None
             state = "value"
         else:
-            i = _skip_hspace(text, i)
+            i = _skip_json_ws(text, i, allow_escaped_ws)
             opener = stack[-1]
             if i < n and opener == "[" and text[i] == ",":
                 i += 1
@@ -5807,8 +5813,10 @@ def _strict_json_quoted_member_end(
     following_key_plain_only: bool,
     quoted_key_members: str,
     memo: _QuoteCloserMemo,
+    *,
+    allow_escaped_ws: bool = False,
 ) -> int | None:
-    i = _skip_hspace(text, pos)
+    i = _skip_json_ws(text, pos, allow_escaped_ws)
     frame = _quote_frame_at(text, i)
     if frame is None:
         return None
@@ -5825,14 +5833,21 @@ def _strict_json_quoted_member_end(
     def accept(value_start: int) -> bool:
         nonlocal found
         end = _strict_json_value_end(
-            text, value_start, query_field, False, memo
+            text,
+            value_start,
+            query_field,
+            False,
+            memo,
+            allow_escaped_ws=allow_escaped_ws,
         )
         if end is not None:
             found = end
             return True
         return False
 
-    _following_quoted_key_value_starts(text, i + length, accept)
+    _following_quoted_key_value_starts(
+        text, i + length, accept, allow_escaped_ws=allow_escaped_ws
+    )
     return found
 
 
@@ -5843,15 +5858,28 @@ def _strict_json_sibling_item_end(
     following_key_plain_only: bool,
     quoted_key_members: str,
     memo: _QuoteCloserMemo,
+    *,
+    allow_escaped_ws: bool = False,
 ) -> int | None:
-    i = _skip_hspace(text, pos)
+    i = _skip_json_ws(text, pos, allow_escaped_ws)
     found = _strict_json_quoted_member_end(
-        text, i, query_field, following_key_plain_only, quoted_key_members, memo
+        text,
+        i,
+        query_field,
+        following_key_plain_only,
+        quoted_key_members,
+        memo,
+        allow_escaped_ws=allow_escaped_ws,
     )
     if found is not None:
         return found
     return _strict_json_value_end(
-        text, i, query_field, following_key_plain_only, memo
+        text,
+        i,
+        query_field,
+        following_key_plain_only,
+        memo,
+        allow_escaped_ws=allow_escaped_ws,
     )
 
 
@@ -6016,12 +6044,19 @@ def _is_strict_json_sibling_sequence(
     memo: _QuoteCloserMemo,
     *,
     allow_logfmt_tail: bool = True,
+    allow_escaped_ws: bool = False,
 ) -> bool:
     """Whether `pos` opens a complete remaining strict JSON sibling sequence
     and clean record/container tail. Commas and enclosing quotes are consumed
     as structure, never as proof that the remaining bytes are safe."""
     end = _strict_json_sibling_item_end(
-        text, pos, query_field, following_key_plain_only, quoted_key_members, memo
+        text,
+        pos,
+        query_field,
+        following_key_plain_only,
+        quoted_key_members,
+        memo,
+        allow_escaped_ws=allow_escaped_ws,
     )
     if end is None:
         return False
@@ -6033,6 +6068,7 @@ def _is_strict_json_sibling_sequence(
         quoted_key_members,
         memo,
         allow_logfmt_tail=allow_logfmt_tail,
+        allow_escaped_ws=allow_escaped_ws,
     )
 
 
@@ -6045,17 +6081,19 @@ def _is_strict_json_sibling_sequence_tail(
     memo: _QuoteCloserMemo,
     *,
     allow_logfmt_tail: bool = True,
+    allow_escaped_ws: bool = False,
+    independent_tail_end: list[int] | None = None,
 ) -> bool:
     """Validate the sibling sequence after one parsed item ending at `end`."""
     n = len(text)
     while True:
         while True:
-            i = _skip_hspace(text, end)
+            i = _skip_json_ws(text, end, allow_escaped_ws)
             if i >= n or text[i] in "\r\n":
                 return True
             ch = text[i]
             if ch == ",":
-                nxt = _skip_hspace(text, i + 1)
+                nxt = _skip_json_ws(text, i + 1, allow_escaped_ws)
                 if nxt >= n or text[nxt] in "\r\n":
                     return True
                 if allow_logfmt_tail and _is_non_anchor_logfmt_field_at(text, nxt):
@@ -6063,7 +6101,7 @@ def _is_strict_json_sibling_sequence_tail(
                 at = nxt
                 break
             if ch == "&":
-                next_pos = _skip_hspace(text, i + 1)
+                next_pos = _skip_json_ws(text, i + 1, allow_escaped_ws)
                 if next_pos >= n or text[next_pos] in "\r\n":
                     return True
                 if allow_logfmt_tail and _is_non_anchor_logfmt_field_at(text, next_pos):
@@ -6074,7 +6112,7 @@ def _is_strict_json_sibling_sequence_tail(
                     text, i, query_field, _ANCHORS_NONE, _AnchorScanMemo()
                 )
             if ch == ";":
-                nxt = _skip_hspace(text, i + 1)
+                nxt = _skip_json_ws(text, i + 1, allow_escaped_ws)
                 return (
                     nxt >= n
                     or text[nxt] in "\r\n"
@@ -6087,10 +6125,26 @@ def _is_strict_json_sibling_sequence_tail(
                 k = i
                 while k < n and text[k] in ")]}>":
                     k += 1
-                after = _skip_hspace(text, k)
+                after = _skip_json_ws(text, k, allow_escaped_ws)
                 if after >= n or text[after] in "\r\n":
                     return True
                 after_ch = text[after]
+                if independent_tail_end is not None and after_ch not in ",;&":
+                    if after_ch in "\"'":
+                        string_end = _wrapper_json_string_end_with_stride(
+                            text, after, after_ch, 0, 1
+                        )
+                        independent = string_end is not None and (
+                            text[_skip_json_ws(text, string_end, allow_escaped_ws) :][:1]
+                            != ":"
+                        )
+                    elif after_ch == "\\":
+                        independent = False
+                    else:
+                        independent = not _is_strict_nonempty_eq_field_at(text, after)
+                    if independent:
+                        independent_tail_end.append(k)
+                        return True
                 if after_ch in ",;":
                     end = after
                     continue
@@ -6124,7 +6178,13 @@ def _is_strict_json_sibling_sequence_tail(
                 _AnchorScanMemo(),
             )
         end = _strict_json_sibling_item_end(
-            text, at, query_field, following_key_plain_only, quoted_key_members, memo
+            text,
+            at,
+            query_field,
+            following_key_plain_only,
+            quoted_key_members,
+            memo,
+            allow_escaped_ws=allow_escaped_ws,
         )
         if end is None:
             return False
@@ -7221,7 +7281,7 @@ def _wrapper_closer_is_strong(
             crossed_closers = True
             while at < n and text[at] in "}])":
                 at += 1
-            at = _skip_hspace(text, at)
+            at = _skip_serialized_json_ws(text, at, arity)
             continue
         crossed_closers = False
         run_end = at
@@ -13043,9 +13103,9 @@ def _cookie_encoded_closer_is_strong(
     while True:
         if _wrapper_closer_is_strong(text, quote_pos, quote, arity, memo):
             return True
-        i = _skip_hspace(text, quote_pos + 1)
+        i = _skip_serialized_json_ws(text, quote_pos + 1, arity)
         if i < n and text[i] == ",":
-            key_start = _skip_hspace(text, i + 1)
+            key_start = _skip_serialized_json_ws(text, i + 1, arity)
             end = None
             for stride in (arity + 1, arity + 2):
                 end = None
@@ -13053,9 +13113,9 @@ def _cookie_encoded_closer_is_strong(
                     text, key_start, quote, arity, stride
                 )
                 if key_end is not None:
-                    colon = _skip_hspace(text, key_end)
+                    colon = _skip_serialized_json_ws(text, key_end, arity)
                     if colon < n and text[colon] == ":":
-                        value_start = _skip_hspace(text, colon + 1)
+                        value_start = _skip_serialized_json_ws(text, colon + 1, arity)
                         end = _wrapper_json_object_tail_end_with_stride(
                             text, value_start, quote, arity, stride
                         )
@@ -13067,10 +13127,10 @@ def _cookie_encoded_closer_is_strong(
                     break
             if end is None:
                 return False
-            i = _skip_hspace(text, end)
+            i = _skip_serialized_json_ws(text, end, arity)
         while i < n and text[i] in "}])":
             i += 1
-            i = _skip_hspace(text, i)
+            i = _skip_serialized_json_ws(text, i, arity)
         if i >= n or text[i] in "\r\n":
             return True
         run_start = i
@@ -13084,6 +13144,14 @@ def _cookie_encoded_closer_is_strong(
         )
         if marker_arity >= arity and not cross_plain_repr_frame:
             return False
+        if cross_plain_repr_frame and text[i + 1 : i + 2] in (
+            "",
+            "\r",
+            "\n",
+            " ",
+            "\t",
+        ):
+            return True
         quote_pos = i
         quote = text[i]
         arity = marker_arity
@@ -15592,7 +15660,7 @@ def reference_scrub_log_text_once(
             elif kind == "preserve":
                 cursor = max(end, value_start + 1)
             else:
-                cursor = max(match.end(), value_start + 1)
+                cursor = max(value_start, cursor + 1)
         text = _splice_spans(text, edits)
     if "secret_tokens" in selected or "pem_key_truncated" in selected:
         # One unified scan over the selected union.
@@ -16165,13 +16233,24 @@ def _conninfo_line_spans(
                 continue
         if quote_start is not None:
             marker_start, quote = quote_start
-            end = _wrapper_json_string_end_with_stride(
-                text, marker_start, quote, arity, arity + 1
-            )
+            end = None
+            for stride in (
+                (1,)
+                if arity == 0
+                else (
+                    arity + 1 if arity % 2 == 1 else arity + 2,
+                    arity + 2 if arity % 2 == 1 else arity + 1,
+                )
+            ):
+                end = _wrapper_json_string_end_with_stride(
+                    text, marker_start, quote, arity, stride
+                )
+                if end is not None:
+                    break
             if end is None or end > line_end:
                 break
             if top is not None and spans[top][2] == "{":
-                after = _skip_hspace(text, end)
+                after = _skip_serialized_json_ws(text, end, arity)
                 if after < n and text[after] == ":":
                     content_start = marker_start + arity + 1
                     content_end = end - (arity + 1)
@@ -16250,9 +16329,26 @@ def _conninfo_json_sibling_or_closer_starts_at(text: str, pos: int) -> bool:
     return False
 
 
-def _conninfo_quote_tail(
-    text: str, start: int, quote_pos: int, memo: _AnchorScanMemo
-) -> str:
+def _conninfo_json_sibling_starts_at(text: str, pos: int) -> bool:
+    return text[pos : pos + 1] not in ("}", "]") and (
+        _conninfo_json_sibling_or_closer_starts_at(text, pos)
+    )
+
+
+def _conninfo_whitespace_separated_json_sibling(text: str, after_quote: int) -> bool:
+    pos = after_quote
+    skipped = False
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch in "\r\n" or not ch.isspace():
+            break
+        skipped = True
+        pos += 1
+    return skipped and _conninfo_json_sibling_starts_at(text, pos)
+
+
+def _conninfo_quote_tail(text: str, start: int, quote_pos: int) -> str:
     """Classify the tail after a plain conninfo value quote as one of
     ``clean``, ``rejected``, or ``not_json``."""
     span = _conninfo_span_at(text, start, 0)
@@ -16280,28 +16376,352 @@ def _conninfo_quote_tail(
     clean = (
         close_pos != _CONNINFO_NO_POS
         and close_pos >= quote_pos + 1
+        and close_pos < len(text)
         and not (cred_pos != _CONNINFO_NO_POS and cred_pos >= quote_pos + 1)
         and _is_strict_json_sibling_sequence_tail(
-            text,
+            text[: close_pos + 1],
             quote_pos + 1,
             False,
             False,
             "representation",
-            memo.quote_closer,
+            _QuoteCloserMemo(),
             allow_logfmt_tail=True,
         )
     )
     return "clean" if clean else "rejected"
 
 
+def _conninfo_line_bounds(text: str, at: int) -> tuple[int, int]:
+    line_start = max(text.rfind("\n", 0, at), text.rfind("\r", 0, at)) + 1
+    ends = [pos for pos in (text.find("\n", at), text.find("\r", at)) if pos != -1]
+    line_end = min(ends) if ends else len(text)
+    return line_start, line_end
+
+
+def _conninfo_skip_hspace_back(text: str, at: int, floor: int) -> int:
+    i = at
+    while i > floor and text[i - 1] in " \t":
+        i -= 1
+    return i
+
+
+def _conninfo_ends_with_escaped_line_break(
+    text: str, at: int, floor: int
+) -> bool:
+    """Whether the indentation ending at ``at`` immediately follows an escaped
+    line break whose backslash run is odd (an active escape)."""
+    if (
+        at < floor + 2
+        or text[at - 1] not in "nr"
+        or text[at - 2] != "\\"
+    ):
+        return False
+    run_start = at - 2
+    while run_start > floor and text[run_start - 1] == "\\":
+        run_start -= 1
+    return ((at - 1) - run_start) % 2 == 1
+
+
+def _conninfo_record_value_prefix_ok(
+    text: str, line_start: int, opener: int
+) -> bool:
+    before = _conninfo_skip_hspace_back(text, opener, line_start)
+    if before == line_start or _conninfo_ends_with_escaped_line_break(
+        text, before, line_start
+    ):
+        return True
+    if text[before - 1] != ":":
+        return False
+    key_end = _conninfo_skip_hspace_back(text, before - 1, line_start)
+    if key_end <= line_start:
+        return False
+    key_quote = text[key_end - 1]
+    if key_quote not in "\"'":
+        return False
+    if _has_odd_preceding_backslashes_since(text, key_end - 1, line_start):
+        return False
+    j = key_end - 2
+    while True:
+        if j < line_start:
+            return False
+        if text[j] == key_quote and not _has_odd_preceding_backslashes_since(
+            text, j, line_start
+        ):
+            break
+        if ord(text[j]) < 0x20:
+            return False
+        if j == line_start:
+            return False
+        j -= 1
+    key_start = _conninfo_skip_hspace_back(text, j, line_start)
+    return (
+        key_start == line_start
+        or _conninfo_ends_with_escaped_line_break(text, key_start, line_start)
+        or text[key_start - 1] in '{,['
+    )
+
+
+def _conninfo_record_value_prefix_sequence_ok(
+    text: str, line_start: int, line_end: int, opener: int
+) -> bool:
+    """Whether complete strict JSON items precede `opener` on this line."""
+    bounded = text[:line_end]
+    pos = line_start
+    memo = _QuoteCloserMemo()
+    while pos < line_end:
+        end = _strict_json_sibling_item_end(
+            bounded, pos, False, False, "representation", memo
+        )
+        if end is None:
+            return False
+        comma = _skip_hspace(bounded, end)
+        if comma >= line_end or bounded[comma] != ",":
+            return False
+        next_pos = _skip_hspace(bounded, comma + 1)
+        if next_pos <= pos or next_pos >= line_end:
+            return False
+        if next_pos == opener:
+            return True
+        pos = next_pos
+    return False
+
+
+def _conninfo_line_credential_keys(
+    text: str, line_start: int, line_end: int, *, allow_escaped_ws: bool = False
+) -> tuple[dict[int, list[int]], list[tuple[int, int]]]:
+    keys: dict[int, list[int]] = {}
+    events: list[tuple[int, int]] = [(line_start, 0)]
+    depth = 0
+    i = line_start
+    while i < line_end:
+        ch = text[i]
+        if ch in "\"'":
+            back = 0
+            k = i
+            while k > line_start and text[k - 1] == "\\":
+                back += 1
+                k -= 1
+            if back % 2 == 0:
+                end = _wrapper_json_string_end_with_stride(text, i, ch, 0, 1)
+                if end is None or end > line_end:
+                    break
+                after = _skip_json_ws(text, end, allow_escaped_ws)
+                if after < len(text) and text[after] == ":":
+                    content_start = i + 1
+                    content_end = end - 1
+                    if content_start <= content_end:
+                        name = text[content_start:content_end]
+                        if (
+                            "\\" in name
+                            or _ascii_lower(name) in _CRED_PARAM_NAMES_EXTENDED
+                        ):
+                            keys.setdefault(depth, []).append(i)
+                i = end
+                continue
+        if ch in "{([":
+            depth += 1
+            events.append((i, depth))
+            i += 1
+            continue
+        if ch in "})]":
+            depth = max(0, depth - 1)
+            events.append((i, depth))
+            i += 1
+            continue
+        i += 1
+    return keys, events
+
+
+def _conninfo_line_has_credential_key_in(
+    text: str,
+    line_start: int,
+    line_end: int,
+    start: int,
+    stop: int,
+    *,
+    allow_escaped_ws: bool = False,
+) -> bool:
+    keys, events = _conninfo_line_credential_keys(
+        text, line_start, line_end, allow_escaped_ws=allow_escaped_ws
+    )
+    depth = 0
+    for pos, event_depth in events:
+        if pos <= start:
+            depth = event_depth
+        else:
+            break
+    return any(start <= pos <= stop for pos in keys.get(depth, ()))
+
+
+def _conninfo_sibling_tail_end(text: str, start: int, stop: int) -> int | None:
+    """Exclusive clean record endpoint before any independent trailing text."""
+    independent_end: list[int] = []
+    if not _is_strict_json_sibling_sequence_tail(
+        text[: stop + 1],
+        start,
+        False,
+        False,
+        "representation",
+        _QuoteCloserMemo(),
+        allow_logfmt_tail=True,
+        independent_tail_end=independent_end,
+    ):
+        return None
+    return independent_end[0] if independent_end else stop + 1
+
+
+def _conninfo_quote_closes_record_field(
+    text: str, quote_pos: int, enclosing: tuple[object, ...] | None
+) -> str:
+    if enclosing is None:
+        return "no"
+    wrapper, opener_quote, arity, closer_start, _closer_end = enclosing
+    if quote_pos + 1 == closer_start:
+        return "close"
+    if quote_pos < closer_start:
+        if closer_start >= len(text):
+            return "no"
+        tail_start = _skip_json_ws(text, quote_pos + 1, True)
+        if _is_strict_json_sibling_sequence_tail(
+            text[:closer_start],
+            quote_pos + 1,
+            False,
+            False,
+            "representation",
+            _QuoteCloserMemo(),
+            allow_logfmt_tail=True,
+            allow_escaped_ws=True,
+        ):
+            if _conninfo_line_has_credential_key_in(
+                text,
+                opener_quote + 1,
+                closer_start,
+                tail_start,
+                closer_start - 1,
+                allow_escaped_ws=True,
+            ):
+                return "reject"
+            return "close"
+        wrapper_start = _skip_json_ws(text, opener_quote + 1, True)
+        wrapper_starts_container = (
+            wrapper_start < len(text) and text[wrapper_start] in "{["
+        )
+        has_wrapper_credential_key = _conninfo_line_has_credential_key_in(
+            text,
+            opener_quote + 1,
+            closer_start,
+            tail_start,
+            closer_start - 1,
+            allow_escaped_ws=True,
+        )
+        marker_start = quote_pos
+        while marker_start > 0 and text[marker_start - 1] == "\\":
+            marker_start -= 1
+        serialized_arity = quote_pos - marker_start
+        serialized_span = (
+            _conninfo_span_at(text, quote_pos, serialized_arity)
+            if serialized_arity > 0
+            else None
+        )
+        has_serialized_credential_key = (
+            serialized_span is not None
+            and int(serialized_span[3]) != _CONNINFO_NO_POS
+            and int(serialized_span[3]) >= quote_pos + 1
+        )
+        tail_is_json_shaped = _conninfo_json_sibling_or_closer_starts_at(
+            text, tail_start
+        ) or (
+            text[tail_start : tail_start + 1] == ","
+            and (
+                _conninfo_json_sibling_or_closer_starts_at(
+                    text, _skip_json_ws(text, tail_start + 1, True)
+                )
+                or has_wrapper_credential_key
+            )
+        )
+        if tail_is_json_shaped and (
+            wrapper_starts_container
+            or has_wrapper_credential_key
+            or has_serialized_credential_key
+        ):
+            return "reject"
+        return "no"
+    if _conninfo_whitespace_separated_json_sibling(text, quote_pos + 1):
+        if quote_pos != closer_start or arity != 0 or wrapper[0]:
+            return "no"
+        line_start, line_end = _conninfo_line_bounds(text, quote_pos)
+        if not _conninfo_record_value_prefix_ok(
+            text, line_start, opener_quote
+        ) and not _conninfo_record_value_prefix_sequence_ok(
+            text, line_start, line_end, opener_quote
+        ):
+            return "no"
+        return "reject"
+    nxt = text[quote_pos + 1 : quote_pos + 2]
+    if nxt not in (",", ";", "&", ")", "]", "}"):
+        return "no"
+    rest = _skip_hspace(text, quote_pos + 2)
+    if rest >= len(text) or text[rest] in "\r\n":
+        return "close"
+    if (
+        nxt not in (",", "}", "]")
+        or quote_pos != closer_start
+        or arity != 0
+        or wrapper[0]
+    ):
+        return "no"
+    if nxt == ",":
+        after_comma = _skip_hspace(text, quote_pos + 2)
+        if not _conninfo_json_sibling_or_closer_starts_at(text, after_comma):
+            return "no"
+    line_start, line_end = _conninfo_line_bounds(text, quote_pos)
+    if not _conninfo_record_value_prefix_ok(
+        text, line_start, opener_quote
+    ) and not _conninfo_record_value_prefix_sequence_ok(
+        text, line_start, line_end, opener_quote
+    ):
+        return "no"
+    stop = line_end - 1
+    if stop <= quote_pos:
+        return "no"
+    record_end = _conninfo_sibling_tail_end(text, quote_pos + 1, stop)
+    if record_end is None:
+        return "reject"
+    if _conninfo_line_has_credential_key_in(
+        text, line_start, line_end, quote_pos + 1, record_end - 1
+    ):
+        return "reject"
+    return "close"
+
+
+def _conninfo_escaped_quote_needs_container(
+    text: str, after_quote: int, arity: int
+) -> bool:
+    """Whether the bytes after an escaped closing quote make the quote a
+    serialized container value or closer, requiring container containment."""
+    after_ws = _skip_serialized_json_ws(text, after_quote, arity)
+    after_ws_ch = text[after_ws : after_ws + 1]
+    if after_ws_ch in (")", "]", "}"):
+        return True
+    if after_ws_ch != ",":
+        return _conninfo_json_sibling_or_closer_starts_at(text, after_ws)
+    return after_ws == after_quote or _conninfo_json_sibling_or_closer_starts_at(
+        text, _skip_serialized_json_ws(text, after_ws + 1, arity)
+    )
+
+
 def _conninfo_unquoted_tail_end(
     text: str,
     start: int,
     stop_at_start: bool,
+    record_enclosing: tuple[object, ...] | None,
     open_quotes: _ConninfoOpenQuotes,
     memo: _AnchorScanMemo,
 ) -> int:
     double_open, single_open = open_quotes.opens_at(text, start)
+    enclosing_quote = (
+        record_enclosing[0][1] if record_enclosing is not None else None
+    )
     rejected_json_tail = False
     end = start
     n = len(text)
@@ -16325,50 +16745,56 @@ def _conninfo_unquoted_tail_end(
                         end == start and stop_at_start and enclosing_open and not doubled_quote
                     )
                     canonical_redacted_prefix = text[start:end] == "***"
-                    quote_tail = _conninfo_quote_tail(text, start, end, memo)
+                    quote_tail = _conninfo_quote_tail(text, start, end)
                     json_close = quote_tail == "clean"
                     if quote_tail == "rejected":
                         rejected_json_tail = True
+                    record_field = "no"
+                    if (
+                        record_enclosing is not None
+                        and not doubled_quote
+                        and not rejected_json_tail
+                        and end > start
+                    ):
+                        record_field = _conninfo_quote_closes_record_field(
+                            text, end, record_enclosing
+                        )
+                        if record_field == "reject":
+                            rejected_json_tail = True
                     follows_boundary = end + 1 >= n or (
                         text[end + 1] in "\r\n" or text[end + 1].isspace()
                     )
-                    if enclosing_open and not doubled_quote and (
-                        closes_enclosing_at_value_end
-                        or canonical_redacted_prefix
-                        or json_close
-                        or (follows_boundary and not rejected_json_tail)
+                    if (
+                        enclosing_open
+                        and not doubled_quote
+                        and record_field != "reject"
+                        and (
+                            closes_enclosing_at_value_end
+                            or canonical_redacted_prefix
+                            or json_close
+                            or (follows_boundary and not rejected_json_tail)
+                            or record_field == "close"
+                        )
                     ):
                         break
             if ch == "\\" and (end + 1 >= n or text[end + 1] != "\\"):
                 next_quote = text[end + 1 : end + 2]
                 if next_quote == '"':
-                    enclosing_open = double_open
+                    enclosing_open = double_open or enclosing_quote == '"'
                 elif next_quote == "'":
-                    enclosing_open = single_open
+                    enclosing_open = single_open or enclosing_quote == "'"
                 else:
                     enclosing_open = False
                 if enclosing_open:
                     quote_pos = end + 1
-                    after_ws = _skip_hspace(text, quote_pos + 1)
-                    after_ws_ch = text[after_ws : after_ws + 1]
-                    if after_ws_ch in (")", "]", "}"):
-                        needs_container = True
-                    elif after_ws_ch == ",":
-                        needs_container = after_ws == quote_pos + 1 or (
-                            _conninfo_json_sibling_or_closer_starts_at(
-                                text, _skip_hspace(text, after_ws + 1)
-                            )
-                        )
-                    else:
-                        needs_container = False
+                    run_start_pos = end
+                    while run_start_pos > start and text[run_start_pos - 1] == "\\":
+                        run_start_pos -= 1
+                    arity = end - run_start_pos + 1
+                    needs_container = _conninfo_escaped_quote_needs_container(
+                        text, quote_pos + 1, arity
+                    )
                     if needs_container:
-                        run_start_pos = end
-                        while (
-                            run_start_pos > start
-                            and text[run_start_pos - 1] == "\\"
-                        ):
-                            run_start_pos -= 1
-                        arity = end - run_start_pos + 1
                         span = _conninfo_span_at(text, start, arity)
                         active = _conninfo_span_at(text, quote_pos, arity)
                         container_ok = (
@@ -16418,13 +16844,30 @@ def _conninfo_credential_value(
             clamp_enabled = (
                 value_start < len(text)
                 and text[value_start] == "\\"
-                and _conninfo_quote_tail(
-                    text, value_start, enclosing[3], memo
-                )
-                == "clean"
+                and _conninfo_quote_tail(text, value_start, enclosing[3]) == "clean"
             )
+        elif enclosing[2] <= 8:
+            if not _conninfo_escaped_quote_needs_container(
+                text, closer_end, enclosing[2]
+            ):
+                clamp_enabled = True
+            else:
+                closer_last = max(0, closer_end - 1)
+                span = _conninfo_span_at(text, value_start, enclosing[2])
+                active = _conninfo_span_at(text, closer_last, enclosing[2])
+                clamp_enabled = (
+                    span is not None
+                    and int(span[1]) != _CONNINFO_NO_POS
+                    and int(span[1]) > closer_last
+                    and active is not None
+                    and active[0] == span[0]
+                    and not (
+                        int(span[3]) != _CONNINFO_NO_POS
+                        and int(span[3]) >= closer_end
+                    )
+                )
         else:
-            clamp_enabled = enclosing[2] <= 8
+            clamp_enabled = False
 
     def clamp_wrapper(end: int) -> int:
         if not clamp_enabled or closer_start is None or value_start >= closer_start:
@@ -16436,7 +16879,7 @@ def _conninfo_credential_value(
         if quoted_end is not None:
             tail_end = clamp_wrapper(
                 _conninfo_unquoted_tail_end(
-                    text, quoted_end, True, open_quotes, memo
+                    text, quoted_end, True, enclosing, open_quotes, memo
                 )
             )
             if tail_end > quoted_end and not _is_canonical_value_suffix(
@@ -16447,10 +16890,10 @@ def _conninfo_credential_value(
                 text[value_start + 1 : quoted_end - 1]
             ):
                 return ("preserve", quoted_end)
-            return ("mask", quoted_end)
+            return ("mask", clamp_wrapper(quoted_end))
     end = clamp_wrapper(
         _conninfo_unquoted_tail_end(
-            text, value_start, False, open_quotes, memo
+            text, value_start, False, enclosing, open_quotes, memo
         )
     )
     if end == value_start:

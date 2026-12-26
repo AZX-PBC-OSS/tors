@@ -2046,7 +2046,10 @@ pub struct DocumentImagesOptions {
     pub include_bytes: bool,
     /// The input byte ceiling; `None` applies the present lane's default (the
     /// binding layer's pre-read ceiling on a path, no default on caller-held
-    /// data).
+    /// data). Auto-detected path reads inspect at most the bounded 64 KiB
+    /// prefix for non-ZIP capability refusals before an explicit `max_bytes`
+    /// binds; once it binds, it refuses before ZIP directory inspection or
+    /// any authoritative read.
     pub max_bytes: Option<usize>,
     /// The placement count ceiling; `None` uses
     /// [`DEFAULT_MAX_DOCUMENT_IMAGES`], clamped to [`MAX_DOCUMENT_IMAGES`].

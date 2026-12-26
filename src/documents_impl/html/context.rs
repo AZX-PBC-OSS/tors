@@ -10,6 +10,11 @@ use html5ever::tokenizer::{Tag, TagKind, Token, TokenSinkResult};
 
 use crate::html_encoding::is_html_whitespace;
 
+/// Maximum simultaneously open HTML context frames `html_links` and
+/// `document_images` track before failing closed instead of amplifying the
+/// stack.
+pub(crate) const MAX_HTML_OPEN_FRAMES: usize = 4_096;
+
 /// How `<noscript>` is parsed in a given zero-DOM HTML pass.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoscriptMode {

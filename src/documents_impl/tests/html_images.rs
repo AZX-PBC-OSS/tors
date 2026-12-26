@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::images::fixtures::{assert_include_bytes_parity, jpeg, png};
 use super::*;
+use crate::documents_impl::html::MAX_HTML_OPEN_FRAMES;
 
 const WPT_BASE64: &str = include_str!("../../../tests/fixtures/wpt/data-urls/base64.json");
 const WPT_DATA_URLS: &str = include_str!("../../../tests/fixtures/wpt/data-urls/data-urls.json");
@@ -1105,5 +1106,40 @@ fn reader_honors_explicit_and_default_32_mib_html_ceilings() {
         &DocumentImagesOptions::default(),
     )
     .unwrap_err();
+    assert!(err.to_string().contains("ceiling"), "{err}");
+}
+
+#[test]
+fn html_images_rejects_pathological_open_frame_nesting() {
+    let exact = "<template>".repeat(MAX_HTML_OPEN_FRAMES);
+    let result = document_images(
+        exact.as_bytes(),
+        Some("exact.html"),
+        None,
+        &DocumentImagesOptions::default(),
+    )
+    .expect("exactly the open-frame ceiling succeeds");
+    assert_eq!(result.format, "html");
+
+    let over = "<template>".repeat(MAX_HTML_OPEN_FRAMES + 1);
+    let err = document_images(
+        over.as_bytes(),
+        Some("nested.html"),
+        None,
+        &DocumentImagesOptions::default(),
+    )
+    .expect_err("one frame past the ceiling must fail closed, not grow the open-frame stack");
+    assert!(matches!(err, DocumentError::Convert(_)), "{err}");
+    assert!(err.to_string().contains("ceiling"), "{err}");
+
+    let foreign = format!("<svg>{}</svg>", "<g>".repeat(MAX_HTML_OPEN_FRAMES));
+    let err = document_images(
+        foreign.as_bytes(),
+        Some("foreign.html"),
+        None,
+        &DocumentImagesOptions::default(),
+    )
+    .expect_err("foreign nesting past the ceiling must fail closed");
+    assert!(matches!(err, DocumentError::Convert(_)), "{err}");
     assert!(err.to_string().contains("ceiling"), "{err}");
 }

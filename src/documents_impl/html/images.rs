@@ -23,7 +23,8 @@ use super::super::images::{
 };
 use super::super::{DEFAULT_STRUCTURE_FIELD_CHARS, DocumentError, DocumentImagesResult};
 use super::context::{
-    ForeignTagAction, HtmlContextStack, HtmlTextNormalizer, NoscriptMode, classify_rawtext_tag,
+    ForeignTagAction, HtmlContextStack, HtmlTextNormalizer, MAX_HTML_OPEN_FRAMES, NoscriptMode,
+    classify_rawtext_tag,
 };
 use super::stream::run_streamed;
 use crate::html_encoding::html_decoding;
@@ -105,6 +106,16 @@ impl HtmlImageScanState {
         self.stopped = true;
     }
 
+    fn check_context_depth(&mut self) -> bool {
+        if self.context.len() > MAX_HTML_OPEN_FRAMES {
+            self.fail(DocumentError::Convert(format!(
+                "document_images: HTML open element stack exceeded the ceiling (max {MAX_HTML_OPEN_FRAMES} frames)"
+            )));
+            return false;
+        }
+        true
+    }
+
     fn process_token(&mut self, token: Token) -> TokenSinkResult<()> {
         if self.stopped || self.error.is_some() {
             return TokenSinkResult::Continue;
@@ -149,6 +160,9 @@ impl HtmlImageScanState {
             let token_in_svg = self.context.in_svg_foreign_content();
             match self.context.process_foreign_tag_ref(&tag) {
                 ForeignTagAction::Consumed => {
+                    if !self.check_context_depth() {
+                        return TokenSinkResult::Continue;
+                    }
                     if token_in_svg
                         && tag.kind == TagKind::StartTag
                         && &*tag.name == "image"
@@ -158,7 +172,11 @@ impl HtmlImageScanState {
                     }
                     return TokenSinkResult::Continue;
                 }
-                ForeignTagAction::Breakout { .. } | ForeignTagAction::ReprocessInHtml => {}
+                ForeignTagAction::Breakout { .. } | ForeignTagAction::ReprocessInHtml => {
+                    if !self.check_context_depth() {
+                        return TokenSinkResult::Continue;
+                    }
+                }
             }
         }
 
@@ -181,6 +199,9 @@ impl HtmlImageScanState {
             self.observe_html_start_tag(&name, &tag);
         }
         self.context.push_html_start_tag(&name, tag.self_closing);
+        if !self.check_context_depth() {
+            return TokenSinkResult::Continue;
+        }
         TokenSinkResult::Continue
     }
 

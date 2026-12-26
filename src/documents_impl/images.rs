@@ -127,10 +127,10 @@ pub fn document_images_reader<R: std::io::Read + std::io::Seek>(
     )
 }
 
-/// Auto-detected path entry point for bindings: reads the bounded prefix (and,
-/// for a late ZIP, sniffs the outer directory) once, refuses unsupported
-/// formats ahead of `max_bytes`, then reuses the prefix and inspection for
-/// extraction without repeating probe I/O.
+/// Auto-detected path entry point for bindings: reads the bounded prefix and
+/// refuses non-ZIP unsupported formats from it ahead of `max_bytes`; an
+/// explicit `max_bytes` binds before ZIP directory inspection, which runs once
+/// and is reused with the prefix for extraction without repeating probe I/O.
 #[doc(hidden)]
 pub fn document_images_reader_probed<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
@@ -142,6 +142,9 @@ pub fn document_images_reader_probed<R: std::io::Read + std::io::Seek>(
     let prefix = read_prefix(reader, len)?;
     let whole_in_prefix = prefix.len() as u64 == len;
     let zip_prefix = prefix.starts_with(&ZIP_LOCAL_HEADER_SIG);
+    if zip_prefix && let Some(limit) = options.max_bytes {
+        check_reader_ceiling(len, limit)?;
+    }
     let inspection_result = if zip_prefix {
         if whole_in_prefix {
             inspect_seekable_zip(&mut Cursor::new(prefix.as_slice()), len)

@@ -907,6 +907,20 @@ fn pptx_requires_presentation_and_slide_roots_and_resolvable_slides() {
     assert!(matches!(err, DocumentError::Convert(_)));
     assert!(err.to_string().contains("presentation root"), "{err}");
 
+    let mc_root_presentation = format!(
+        r#"<?xml version="1.0"?><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:p="{PPTX_P_NS}" xmlns:r="{PPTX_R_NS}"><mc:Choice Requires="x"><p:sldIdLst><p:sldId id="256" r:id="rIdSlide1"/></p:sldIdLst></mc:Choice></mc:AlternateContent>"#
+    );
+    let mut mc_root = standard_pptx_entries(&mc_root_presentation);
+    mc_root.push((
+        "ppt/_rels/presentation.xml.rels".into(),
+        0,
+        rels_xml(&[]).into_bytes(),
+    ));
+    let deck = package_owned(&mc_root);
+    let err = document_images(&deck, Some("mcroot.pptx"), None, &options).unwrap_err();
+    assert!(matches!(err, DocumentError::Convert(_)));
+    assert!(err.to_string().contains("presentation root"), "{err}");
+
     let presentation = presentation_xml(&["rIdMissing"]);
     let mut missing_slide = standard_pptx_entries(&presentation);
     missing_slide.push((
@@ -947,4 +961,205 @@ fn pptx_requires_presentation_and_slide_roots_and_resolvable_slides() {
     let err = document_images(&deck, Some("root.pptx"), None, &options).unwrap_err();
     assert!(matches!(err, DocumentError::Convert(_)));
     assert!(err.to_string().contains("slide root"), "{err}");
+
+    let mc_root_slide = format!(
+        r#"<?xml version="1.0"?><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:p="{PPTX_P_NS}" xmlns:r="{PPTX_R_NS}"><mc:Choice Requires="x"><p:sld><p:cSld><p:spTree/></p:cSld></p:sld></mc:Choice></mc:AlternateContent>"#
+    );
+    let mut mc_slide_root = standard_pptx_entries(&presentation);
+    mc_slide_root.push((
+        "ppt/_rels/presentation.xml.rels".into(),
+        0,
+        rels_xml(&[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")]).into_bytes(),
+    ));
+    mc_slide_root.push((
+        "ppt/slides/slide1.xml".into(),
+        0,
+        mc_root_slide.into_bytes(),
+    ));
+    let deck = package_owned(&mc_slide_root);
+    let err = document_images(&deck, Some("mcslide.pptx"), None, &options).unwrap_err();
+    assert!(matches!(err, DocumentError::Convert(_)));
+    assert!(err.to_string().contains("slide root"), "{err}");
+}
+
+#[test]
+fn pptx_slide_id_and_metadata_attributes_require_their_namespaces() {
+    let img = png(2, 2);
+    let with_image = slide_xml(Some("WithImage"), &picture_xml("rIdImg", ""));
+    let plain = slide_xml(Some("Plain"), "");
+    let build = |presentation: &str| {
+        pptx_package(
+            presentation,
+            &[
+                ("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml"),
+                ("rIdSlide2", PPTX_SLIDE_REL, "slides/slide2.xml"),
+            ],
+            &[
+                ("ppt/slides/slide1.xml", &with_image),
+                ("ppt/slides/slide2.xml", &plain),
+            ],
+            &[(
+                "ppt/slides/_rels/slide1.xml.rels",
+                &[("rIdImg", PPTX_IMAGE_REL, "../media/pic.png")],
+            )],
+            &[("ppt/media/pic.png", 0, &img)],
+        )
+    };
+    let locations = |deck: &[u8]| -> Result<Vec<String>, DocumentError> {
+        let result = document_images(
+            deck,
+            Some("namespaces.pptx"),
+            None,
+            &DocumentImagesOptions::default(),
+        )?;
+        Ok(result
+            .images
+            .iter()
+            .map(|image| image.location.clone().unwrap_or_default())
+            .collect())
+    };
+    let presentation = |ids: &str| {
+        format!(
+            r#"<?xml version="1.0"?><p:presentation xmlns:p="{PPTX_P_NS}" xmlns:r="{PPTX_R_NS}"><p:sldIdLst>{ids}</p:sldIdLst></p:presentation>"#
+        )
+    };
+
+    assert_eq!(
+        locations(&build(&presentation(
+            r#"<p:sldId id="256" r:id="rIdSlide1" xmlns:foo="urn:decoy" foo:id="rIdSlide2"/>"#
+        )))
+        .expect("namespaced slide id reads"),
+        vec!["ppt/slides/slide1.xml#rIdImg"]
+    );
+    let err = locations(&build(&presentation(
+        r#"<p:sldId id="256" xmlns:foo="urn:decoy" foo:id="rIdSlide1"/>"#,
+    )))
+    .expect_err("a non-relationships slide id must refuse");
+    assert!(err.to_string().contains("relationship id"), "{err}");
+
+    let metadata_slide = |csld_attrs: &str, ph_attrs: &str| {
+        format!(
+            r#"<?xml version="1.0"?><p:sld xmlns:p="{PPTX_P_NS}" xmlns:a="{PPTX_A_NS}" xmlns:r="{PPTX_R_NS}" xmlns:foo="urn:decoy"><p:cSld{csld_attrs}><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph {ph_attrs}/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>ShapeTitle</a:t></a:r></a:p></p:txBody></p:sp>{}</p:spTree></p:cSld></p:sld>"#,
+            picture_xml("rIdImg", "")
+        )
+    };
+    let metadata_locations =
+        |slide_xml: &str| -> Result<(Option<String>, Option<String>), DocumentError> {
+            let deck = pptx_package(
+                &presentation_xml(&["rIdSlide1"]),
+                &[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")],
+                &[("ppt/slides/slide1.xml", slide_xml)],
+                &[(
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    &[("rIdImg", PPTX_IMAGE_REL, "../media/pic.png")],
+                )],
+                &[("ppt/media/pic.png", 0, &img)],
+            );
+            let result = document_images(
+                &deck,
+                Some("metadata.pptx"),
+                None,
+                &DocumentImagesOptions::default(),
+            )?;
+            let image = result.images.first().expect("slide image is admitted");
+            Ok((image.section_label.clone(), image.heading.clone()))
+        };
+
+    assert_eq!(
+        metadata_locations(&metadata_slide(
+            r#" foo:name="Decoy""#,
+            r#"foo:type="title""#
+        ))
+        .expect("decoy slide metadata reads"),
+        (None, None),
+        "wrong-namespace cSld name and ph type must not populate metadata"
+    );
+    assert_eq!(
+        metadata_locations(&metadata_slide(r#" name="Real""#, r#"type="title""#))
+            .expect("qualified slide metadata reads"),
+        (Some("Real".to_string()), Some("ShapeTitle".to_string()))
+    );
+}
+
+#[test]
+fn pptx_slide_lists_honor_alternate_content_suppression() {
+    let img = png(2, 2);
+    let mc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+    let list_wrapped = format!(
+        r#"<?xml version="1.0"?><p:presentation xmlns:p="{PPTX_P_NS}" xmlns:r="{PPTX_R_NS}" xmlns:mc="{mc}"><mc:AlternateContent><mc:Choice Requires="x"><p:sldIdLst><p:sldId id="256" r:id="rIdSlide1"/></p:sldIdLst></mc:Choice><mc:Fallback><p:sldIdLst><p:sldId id="257" r:id="rIdSlide2"/></p:sldIdLst></mc:Fallback></mc:AlternateContent></p:presentation>"#
+    );
+    let entry_wrapped = format!(
+        r#"<?xml version="1.0"?><p:presentation xmlns:p="{PPTX_P_NS}" xmlns:r="{PPTX_R_NS}" xmlns:mc="{mc}"><p:sldIdLst><p:sldId id="256" r:id="rIdSlide1"/><mc:AlternateContent><mc:Choice Requires="x"><p:sldId id="257" r:id="rIdSlide2"/></mc:Choice><mc:Fallback><mc:Choice/><p:sldId id="258" r:id="rIdSlide3"/></mc:Fallback></mc:AlternateContent></p:sldIdLst></p:presentation>"#
+    );
+    let nested_wrapped = format!(
+        r#"<?xml version="1.0"?><p:presentation xmlns:p="{PPTX_P_NS}" xmlns:r="{PPTX_R_NS}" xmlns:mc="{mc}"><mc:AlternateContent><mc:Choice Requires="x"><p:sldIdLst><p:sldId id="256" r:id="rIdSlide1"/><mc:AlternateContent><mc:Choice Requires="x"><p:sldId id="257" r:id="rIdSlide2"/></mc:Choice><mc:Fallback><p:sldId id="258" r:id="rIdSlide3"/></mc:Fallback></mc:AlternateContent></p:sldIdLst></mc:Choice><mc:Fallback><p:sldIdLst><p:sldId id="258" r:id="rIdSlide3"/></p:sldIdLst></mc:Fallback></mc:AlternateContent></p:presentation>"#
+    );
+    let build = |presentation: &str| {
+        let one = slide_xml(Some("One"), &picture_xml("rIdImg", ""));
+        let two = slide_xml(Some("Two"), &picture_xml("rIdImg", ""));
+        let three = slide_xml(Some("Three"), &picture_xml("rIdImg", ""));
+        pptx_package(
+            presentation,
+            &[
+                ("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml"),
+                ("rIdSlide2", PPTX_SLIDE_REL, "slides/slide2.xml"),
+                ("rIdSlide3", PPTX_SLIDE_REL, "slides/slide3.xml"),
+            ],
+            &[
+                ("ppt/slides/slide1.xml", &one),
+                ("ppt/slides/slide2.xml", &two),
+                ("ppt/slides/slide3.xml", &three),
+            ],
+            &[
+                (
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    &[("rIdImg", PPTX_IMAGE_REL, "../media/pic.png")],
+                ),
+                (
+                    "ppt/slides/_rels/slide2.xml.rels",
+                    &[("rIdImg", PPTX_IMAGE_REL, "../media/pic.png")],
+                ),
+                (
+                    "ppt/slides/_rels/slide3.xml.rels",
+                    &[("rIdImg", PPTX_IMAGE_REL, "../media/pic.png")],
+                ),
+            ],
+            &[("ppt/media/pic.png", 0, &img)],
+        )
+    };
+    let locations = |deck: &[u8]| -> Vec<String> {
+        document_images(
+            deck,
+            Some("slides.pptx"),
+            None,
+            &DocumentImagesOptions::default(),
+        )
+        .expect("alternate-content presentation reads")
+        .images
+        .iter()
+        .map(|image| image.location.clone().unwrap_or_default())
+        .collect()
+    };
+
+    assert_eq!(
+        locations(&build(&list_wrapped)),
+        vec!["ppt/slides/slide1.xml#rIdImg"],
+        "a suppressed Fallback sldIdLst must not contribute slides"
+    );
+    assert_eq!(
+        locations(&build(&entry_wrapped)),
+        vec![
+            "ppt/slides/slide1.xml#rIdImg",
+            "ppt/slides/slide2.xml#rIdImg"
+        ],
+        "entry-level AlternateContent keeps the Choice and suppresses a Fallback even after a nested empty Choice"
+    );
+    assert_eq!(
+        locations(&build(&nested_wrapped)),
+        vec![
+            "ppt/slides/slide1.xml#rIdImg",
+            "ppt/slides/slide2.xml#rIdImg"
+        ],
+        "a nested AlternateContent wrapper keeps entries at relative depth above the list wrapper depth"
+    );
 }

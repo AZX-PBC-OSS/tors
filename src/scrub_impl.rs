@@ -3205,6 +3205,50 @@ fn skip_hspace(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// Horizontal whitespace plus, when `allow_escaped_ws` is set, the two-byte
+/// repr whitespace escapes (`\n`, `\r`, `\t`) that flattened pretty JSON uses
+/// between tokens inside a repr-wrapped record.
+fn skip_json_ws(bytes: &[u8], mut i: usize, allow_escaped_ws: bool) -> usize {
+    loop {
+        match bytes.get(i) {
+            Some(b' ' | b'\t') => i += 1,
+            Some(b'\\')
+                if allow_escaped_ws && matches!(bytes.get(i + 1), Some(b'n' | b'r' | b't')) =>
+            {
+                i += 2;
+            }
+            _ => return i,
+        }
+    }
+}
+
+/// JSON whitespace inside a serialized string. Outer serializer levels can
+/// spell one decoded newline with different backslash-run lengths; a run at
+/// or below the structural quote's own arity is an outer escape. Mixed
+/// JSON/repr wrappers can double whitespace beyond that quote arity, so their
+/// power-of-two runs are outer escapes too.
+fn skip_serialized_json_ws(bytes: &[u8], mut i: usize, arity: usize) -> usize {
+    loop {
+        match bytes.get(i) {
+            Some(b' ' | b'\t') => i += 1,
+            Some(b'\\') => {
+                let run_start = i;
+                while bytes.get(i) == Some(&b'\\') {
+                    i += 1;
+                }
+                let slashes = i - run_start;
+                let outer_escape = slashes <= arity || (arity > 0 && slashes.is_power_of_two());
+                if outer_escape && matches!(bytes.get(i), Some(b'n' | b'r' | b't')) {
+                    i += 1;
+                } else {
+                    return run_start;
+                }
+            }
+            _ => return i,
+        }
+    }
+}
+
 /// The quote class at a key or value boundary: a plain `"`/`'` or a singly
 /// escaped `\"`/`\'` (the JSON/repr spellings).
 ///
@@ -5238,6 +5282,36 @@ fn strict_json_value_end(
     pos: usize,
     query_field: bool,
     following_key_plain_only: bool,
+    allow_escaped_ws: bool,
+    memo: &mut QuoteCloserMemo,
+    mut recorder: Option<&mut StrictSiblingRecorder<'_>>,
+) -> Option<usize> {
+    let base = recorder
+        .as_deref()
+        .map_or(0, |recorder| recorder.frame_mark());
+    let result = strict_json_value_end_inner(
+        text,
+        pos,
+        query_field,
+        following_key_plain_only,
+        allow_escaped_ws,
+        memo,
+        recorder.as_deref_mut(),
+    );
+    if result.is_none()
+        && let Some(recorder) = recorder
+    {
+        recorder.truncate_frames(base);
+    }
+    result
+}
+
+fn strict_json_value_end_inner(
+    text: &str,
+    pos: usize,
+    query_field: bool,
+    following_key_plain_only: bool,
+    allow_escaped_ws: bool,
     memo: &mut QuoteCloserMemo,
     mut recorder: Option<&mut StrictSiblingRecorder<'_>>,
 ) -> Option<usize> {
@@ -5248,11 +5322,11 @@ fn strict_json_value_end(
     const COMMA_OR_CLOSE: u8 = 5;
 
     let bytes = text.as_bytes();
-    let mut stack: Vec<u8> = Vec::new();
+    let mut stack: Vec<(u8, usize)> = Vec::new();
     if let Some(recorder) = recorder.as_deref_mut() {
         recorder.record(pos);
     }
-    let mut i = skip_hspace(bytes, pos);
+    let mut i = skip_json_ws(bytes, pos, allow_escaped_ws);
     let mut state = VALUE;
     loop {
         if let Some(recorder) = recorder.as_deref_mut() {
@@ -5260,15 +5334,21 @@ fn strict_json_value_end(
         }
         match state {
             VALUE => {
-                i = skip_hspace(bytes, i);
+                i = skip_json_ws(bytes, i, allow_escaped_ws);
                 match bytes.get(i) {
                     Some(b'{') => {
-                        stack.push(b'{');
+                        let mark = recorder
+                            .as_deref()
+                            .map_or(0, |recorder| recorder.frame_mark());
+                        stack.push((b'{', mark));
                         i += 1;
                         state = KEY_OR_CLOSE;
                     }
                     Some(b'[') => {
-                        stack.push(b'[');
+                        let mark = recorder
+                            .as_deref()
+                            .map_or(0, |recorder| recorder.frame_mark());
+                        stack.push((b'[', mark));
                         i += 1;
                         state = VALUE_OR_CLOSE;
                     }
@@ -5300,10 +5380,15 @@ fn strict_json_value_end(
                 }
             }
             VALUE_OR_CLOSE => {
-                i = skip_hspace(bytes, i);
+                i = skip_json_ws(bytes, i, allow_escaped_ws);
                 if bytes.get(i) == Some(&b']') {
+                    let mark = stack.last().map(|&(_, mark)| mark);
                     if let Some(recorder) = recorder.as_deref_mut() {
                         recorder.record(i);
+                        recorder.record_frame_start(i);
+                        if let Some(mark) = mark {
+                            recorder.close_container(mark, i);
+                        }
                     }
                     stack.pop();
                     i += 1;
@@ -5319,10 +5404,15 @@ fn strict_json_value_end(
                 }
             }
             KEY_OR_CLOSE => {
-                i = skip_hspace(bytes, i);
+                i = skip_json_ws(bytes, i, allow_escaped_ws);
                 if bytes.get(i) == Some(&b'}') {
+                    let mark = stack.last().map(|&(_, mark)| mark);
                     if let Some(recorder) = recorder.as_deref_mut() {
                         recorder.record(i);
+                        recorder.record_frame_start(i);
+                        if let Some(mark) = mark {
+                            recorder.close_container(mark, i);
+                        }
                     }
                     stack.pop();
                     i += 1;
@@ -5338,29 +5428,39 @@ fn strict_json_value_end(
                 }
             }
             KEY => {
-                i = skip_hspace(bytes, i);
+                i = skip_json_ws(bytes, i, allow_escaped_ws);
                 let (frame, len) = quote_frame_at(bytes, i)?;
                 let plain_only = following_key_plain_only && stack.len() == 1;
                 if plain_only && !matches!(frame, QuoteFrame::Plain(_)) {
                     return None;
                 }
                 let mut found = false;
-                following_quoted_key_value_starts(bytes, i + len, |value_start| {
-                    i = value_start;
-                    found = true;
-                    true
-                });
+                following_quoted_key_value_starts(
+                    bytes,
+                    i + len,
+                    allow_escaped_ws,
+                    |value_start| {
+                        i = value_start;
+                        found = true;
+                        true
+                    },
+                );
                 if !found {
                     return None;
                 }
                 state = VALUE;
             }
             COMMA_OR_CLOSE => {
-                i = skip_hspace(bytes, i);
+                let raw = i;
+                i = skip_json_ws(bytes, i, allow_escaped_ws);
                 if let Some(recorder) = recorder.as_deref_mut() {
+                    recorder.record_frame_start(raw);
+                    if i != raw {
+                        recorder.record_frame_start(i);
+                    }
                     recorder.record(i);
                 }
-                match (stack.last().copied(), bytes.get(i)) {
+                match (stack.last().map(|&(open, _)| open), bytes.get(i)) {
                     (Some(b'['), Some(b',')) => {
                         if let Some(recorder) = recorder.as_deref_mut() {
                             recorder.record(i);
@@ -5372,8 +5472,12 @@ fn strict_json_value_end(
                         state = VALUE;
                     }
                     (Some(b'['), Some(b']')) | (Some(b'{'), Some(b'}')) => {
+                        let mark = stack.last().map(|&(_, mark)| mark);
                         if let Some(recorder) = recorder.as_deref_mut() {
                             recorder.record(i);
+                            if let Some(mark) = mark {
+                                recorder.close_container(mark, i);
+                            }
                         }
                         stack.pop();
                         i += 1;
@@ -5408,6 +5512,23 @@ enum QuotedKeyMemberMode {
     Representation,
 }
 
+#[derive(Clone, Copy)]
+struct StrictSiblingFlags {
+    quoted_key_members: QuotedKeyMemberMode,
+    allow_escaped_ws: bool,
+}
+
+impl StrictSiblingFlags {
+    const REPRESENTATION: Self = Self {
+        quoted_key_members: QuotedKeyMemberMode::Representation,
+        allow_escaped_ws: false,
+    };
+    const PLAIN_ONLY: Self = Self {
+        quoted_key_members: QuotedKeyMemberMode::PlainOnly,
+        allow_escaped_ws: false,
+    };
+}
+
 /// The end offset of one strict JSON quoted key/value member (`"k": <val>`) at
 /// `pos`, or `None`.
 fn strict_json_quoted_member_end(
@@ -5415,14 +5536,14 @@ fn strict_json_quoted_member_end(
     pos: usize,
     query_field: bool,
     following_key_plain_only: bool,
-    quoted_key_members: QuotedKeyMemberMode,
+    flags: StrictSiblingFlags,
     memo: &mut QuoteCloserMemo,
     mut recorder: Option<&mut StrictSiblingRecorder<'_>>,
 ) -> Option<usize> {
     let bytes = text.as_bytes();
-    let i = skip_hspace(bytes, pos);
+    let i = skip_json_ws(bytes, pos, flags.allow_escaped_ws);
     let (frame, len) = quote_frame_at(bytes, i)?;
-    let allowed = match quoted_key_members {
+    let allowed = match flags.quoted_key_members {
         QuotedKeyMemberMode::PlainOnly => matches!(frame, QuoteFrame::Plain(_)),
         QuotedKeyMemberMode::Representation => {
             !following_key_plain_only || matches!(frame, QuoteFrame::Plain(_))
@@ -5432,12 +5553,13 @@ fn strict_json_quoted_member_end(
         return None;
     }
     let mut found = None;
-    following_quoted_key_value_starts(bytes, i + len, |value_start| {
+    following_quoted_key_value_starts(bytes, i + len, flags.allow_escaped_ws, |value_start| {
         if let Some(end) = strict_json_value_end(
             text,
             value_start,
             query_field,
             false,
+            flags.allow_escaped_ws,
             memo,
             recorder.as_deref_mut(),
         ) {
@@ -5457,18 +5579,18 @@ fn strict_json_sibling_item_end(
     pos: usize,
     query_field: bool,
     following_key_plain_only: bool,
-    quoted_key_members: QuotedKeyMemberMode,
+    flags: StrictSiblingFlags,
     memo: &mut QuoteCloserMemo,
     mut recorder: Option<&mut StrictSiblingRecorder<'_>>,
 ) -> Option<usize> {
     let bytes = text.as_bytes();
-    let i = skip_hspace(bytes, pos);
+    let i = skip_json_ws(bytes, pos, flags.allow_escaped_ws);
     if let Some(end) = strict_json_quoted_member_end(
         text,
         i,
         query_field,
         following_key_plain_only,
-        quoted_key_members,
+        flags,
         memo,
         recorder.as_deref_mut(),
     ) {
@@ -5479,6 +5601,7 @@ fn strict_json_sibling_item_end(
         i,
         query_field,
         following_key_plain_only,
+        flags.allow_escaped_ws,
         memo,
         recorder,
     )
@@ -5509,10 +5632,16 @@ fn is_quoted_key_member_sibling(
         return false;
     }
     let mut member_end = None;
-    following_quoted_key_value_starts(bytes, i + len, |value_start| {
-        if let Some(end) =
-            strict_json_value_end(text, value_start, query_field, plain_only, memo, None)
-        {
+    following_quoted_key_value_starts(bytes, i + len, false, |value_start| {
+        if let Some(end) = strict_json_value_end(
+            text,
+            value_start,
+            query_field,
+            plain_only,
+            false,
+            memo,
+            None,
+        ) {
             member_end = Some(end);
             true
         } else {
@@ -5528,7 +5657,7 @@ fn is_quoted_key_member_sibling(
             member_end,
             query_field,
             plain_only,
-            QuotedKeyMemberMode::Representation,
+            StrictSiblingFlags::REPRESENTATION,
             false,
             memo,
         )
@@ -5578,7 +5707,7 @@ fn is_strict_json_sibling_prefix(
         pos,
         query_field,
         following_key_plain_only,
-        QuotedKeyMemberMode::Representation,
+        StrictSiblingFlags::REPRESENTATION,
         memo,
         None,
     ) else {
@@ -5691,12 +5820,51 @@ fn is_clean_unquoted_logfmt_tail(
 struct StrictSiblingRecorder<'a> {
     allow_logfmt_tail: bool,
     starts: Option<&'a mut Vec<usize>>,
+    /// Permit a completed closer run to end the record before independent
+    /// trailing text, recording that exclusive endpoint for the caller.
+    allow_independent_tail: bool,
+    independent_tail_end: Option<&'a mut Option<usize>>,
+    /// Post-value tail offsets recorded within currently open containers.
+    frame_starts: Option<&'a mut Vec<usize>>,
+    /// Finalized `(start, inner_close)` pairs for containers that closed
+    /// cleanly during this validation.
+    closed_starts: Option<&'a mut Vec<(usize, usize)>>,
 }
 
 impl StrictSiblingRecorder<'_> {
     fn record(&mut self, pos: usize) {
         if let Some(starts) = self.starts.as_deref_mut() {
             starts.push(pos);
+        }
+    }
+
+    fn record_frame_start(&mut self, pos: usize) {
+        if let Some(frame_starts) = self.frame_starts.as_deref_mut() {
+            frame_starts.push(pos);
+        }
+    }
+
+    fn frame_mark(&self) -> usize {
+        self.frame_starts.as_deref().map_or(0, Vec::len)
+    }
+
+    fn close_container(&mut self, mark: usize, closer: usize) {
+        let (frame_slot, closed_slot) = (&mut self.frame_starts, &mut self.closed_starts);
+        if let (Some(frame_starts), Some(closed_starts)) =
+            (frame_slot.as_deref_mut(), closed_slot.as_deref_mut())
+        {
+            for &start in &frame_starts[mark..] {
+                closed_starts.push((start, closer));
+            }
+        }
+        if let Some(frame_starts) = self.frame_starts.as_deref_mut() {
+            frame_starts.truncate(mark);
+        }
+    }
+
+    fn truncate_frames(&mut self, len: usize) {
+        if let Some(frame_starts) = self.frame_starts.as_deref_mut() {
+            frame_starts.truncate(len);
         }
     }
 }
@@ -5706,19 +5874,23 @@ fn is_strict_json_sibling_sequence(
     pos: usize,
     query_field: bool,
     following_key_plain_only: bool,
-    quoted_key_members: QuotedKeyMemberMode,
+    flags: StrictSiblingFlags,
     memo: &mut QuoteCloserMemo,
 ) -> bool {
     let mut recorder = StrictSiblingRecorder {
         allow_logfmt_tail: true,
         starts: None,
+        allow_independent_tail: false,
+        independent_tail_end: None,
+        frame_starts: None,
+        closed_starts: None,
     };
     is_strict_json_sibling_sequence_record(
         text,
         pos,
         query_field,
         following_key_plain_only,
-        quoted_key_members,
+        flags,
         memo,
         &mut recorder,
     )
@@ -5731,7 +5903,7 @@ fn is_strict_json_sibling_sequence_record(
     pos: usize,
     query_field: bool,
     following_key_plain_only: bool,
-    quoted_key_members: QuotedKeyMemberMode,
+    flags: StrictSiblingFlags,
     memo: &mut QuoteCloserMemo,
     recorder: &mut StrictSiblingRecorder,
 ) -> bool {
@@ -5741,7 +5913,7 @@ fn is_strict_json_sibling_sequence_record(
         pos,
         query_field,
         following_key_plain_only,
-        quoted_key_members,
+        flags,
         memo,
         Some(recorder),
     ) else {
@@ -5752,7 +5924,7 @@ fn is_strict_json_sibling_sequence_record(
         end,
         query_field,
         following_key_plain_only,
-        quoted_key_members,
+        flags,
         memo,
         recorder,
     )
@@ -5765,20 +5937,24 @@ fn is_strict_json_sibling_sequence_tail(
     end: usize,
     query_field: bool,
     following_key_plain_only: bool,
-    quoted_key_members: QuotedKeyMemberMode,
+    flags: StrictSiblingFlags,
     allow_logfmt_tail: bool,
     memo: &mut QuoteCloserMemo,
 ) -> bool {
     let mut recorder = StrictSiblingRecorder {
         allow_logfmt_tail,
         starts: None,
+        allow_independent_tail: false,
+        independent_tail_end: None,
+        frame_starts: None,
+        closed_starts: None,
     };
     is_strict_json_sibling_sequence_tail_record(
         text,
         end,
         query_field,
         following_key_plain_only,
-        quoted_key_members,
+        flags,
         memo,
         &mut recorder,
     )
@@ -5789,21 +5965,22 @@ fn is_strict_json_sibling_sequence_tail_record(
     mut end: usize,
     query_field: bool,
     following_key_plain_only: bool,
-    quoted_key_members: QuotedKeyMemberMode,
+    flags: StrictSiblingFlags,
     memo: &mut QuoteCloserMemo,
     recorder: &mut StrictSiblingRecorder,
 ) -> bool {
+    let allow_escaped_ws = flags.allow_escaped_ws;
     let bytes = text.as_bytes();
     let n = bytes.len();
     loop {
         let next_item = loop {
-            let i = skip_hspace(bytes, end);
+            let i = skip_json_ws(bytes, end, allow_escaped_ws);
             if i >= n || matches!(bytes[i], b'\r' | b'\n') {
                 return true;
             }
             match bytes[i] {
                 b',' => {
-                    let nxt = skip_hspace(bytes, i + 1);
+                    let nxt = skip_json_ws(bytes, i + 1, allow_escaped_ws);
                     if nxt >= n || matches!(bytes[nxt], b'\r' | b'\n') {
                         return true;
                     }
@@ -5813,7 +5990,7 @@ fn is_strict_json_sibling_sequence_tail_record(
                     break nxt;
                 }
                 b'&' => {
-                    let next = skip_hspace(bytes, i + 1);
+                    let next = skip_json_ws(bytes, i + 1, allow_escaped_ws);
                     if matches!(bytes.get(next), None | Some(b'\r' | b'\n')) {
                         return true;
                     }
@@ -5830,7 +6007,7 @@ fn is_strict_json_sibling_sequence_tail_record(
                     );
                 }
                 b';' => {
-                    let nxt = skip_hspace(bytes, i + 1);
+                    let nxt = skip_json_ws(bytes, i + 1, allow_escaped_ws);
                     return nxt >= n
                         || matches!(bytes[nxt], b'\r' | b'\n')
                         || (recorder.allow_logfmt_tail
@@ -5841,9 +6018,30 @@ fn is_strict_json_sibling_sequence_tail_record(
                     while matches!(bytes.get(k), Some(b')' | b']' | b'}' | b'>')) {
                         k += 1;
                     }
-                    let after = skip_hspace(bytes, k);
+                    let after = skip_json_ws(bytes, k, allow_escaped_ws);
                     if after >= n || matches!(bytes[after], b'\r' | b'\n') {
                         return true;
+                    }
+                    if recorder.allow_independent_tail
+                        && !matches!(bytes[after], b',' | b';' | b'&')
+                    {
+                        let independent = match bytes[after] {
+                            quote @ (b'"' | b'\'') => {
+                                wrapper_json_string_end_with_stride(bytes, after, quote, 0, 1)
+                                    .is_some_and(|end| {
+                                        bytes.get(skip_json_ws(bytes, end, allow_escaped_ws))
+                                            != Some(&b':')
+                                    })
+                            }
+                            b'\\' => false,
+                            _ => !is_strict_nonempty_eq_field_at(text, after),
+                        };
+                        if independent {
+                            if let Some(end) = recorder.independent_tail_end.as_deref_mut() {
+                                *end = Some(k);
+                            }
+                            return true;
+                        }
                     }
                     match bytes[after] {
                         b',' | b';' => {
@@ -5902,7 +6100,7 @@ fn is_strict_json_sibling_sequence_tail_record(
             next_item,
             query_field,
             following_key_plain_only,
-            quoted_key_members,
+            flags,
             memo,
             Some(&mut *recorder),
         ) else {
@@ -5940,8 +6138,16 @@ fn is_json_value_at_with(
             ) {
                 return true;
             }
-            strict_json_value_end(text, pos, query_field, following_key_plain_only, memo, None)
-                .is_some_and(|end| is_json_element_boundary(text, end))
+            strict_json_value_end(
+                text,
+                pos,
+                query_field,
+                following_key_plain_only,
+                false,
+                memo,
+                None,
+            )
+            .is_some_and(|end| is_json_element_boundary(text, end))
         }
         Some(&b'"' | &b'\'' | &b'\\') => {
             json_quoted_element_end(text, pos, query_field, following_key_plain_only, memo)
@@ -5993,7 +6199,7 @@ fn is_following_json_sibling_with(
             pos,
             query_field,
             following_key_plain_only,
-            QuotedKeyMemberMode::Representation,
+            StrictSiblingFlags::REPRESENTATION,
             memo,
         );
     }
@@ -6075,7 +6281,7 @@ fn is_oauth_json_sibling(
         pos,
         query_field,
         false,
-        QuotedKeyMemberMode::PlainOnly,
+        StrictSiblingFlags::PLAIN_ONLY,
         memo,
     )
 }
@@ -11775,7 +11981,7 @@ fn is_strict_known_scheme_quoted_tail_boundary(
 /// of the value after the colon.
 fn following_quoted_key_value_start(bytes: &[u8], key_start: usize) -> Option<usize> {
     let mut found = None;
-    following_quoted_key_value_starts(bytes, key_start, |value| {
+    following_quoted_key_value_starts(bytes, key_start, false, |value| {
         found = Some(value);
         true
     });
@@ -11794,12 +12000,13 @@ struct FollowingQuotedKeyScan<'a> {
     bytes: &'a [u8],
     frame: QuoteFrame,
     quote: u8,
+    allow_escaped_ws: bool,
     i: usize,
     finished: bool,
 }
 
 impl<'a> FollowingQuotedKeyScan<'a> {
-    fn new(bytes: &'a [u8], key_start: usize) -> Option<Self> {
+    fn new(bytes: &'a [u8], key_start: usize, allow_escaped_ws: bool) -> Option<Self> {
         let (frame, _) = quote_frame_before(bytes, key_start, 0)?;
         let quote = match frame {
             QuoteFrame::Plain(quote) | QuoteFrame::Escaped(quote) => quote,
@@ -11808,6 +12015,7 @@ impl<'a> FollowingQuotedKeyScan<'a> {
             bytes,
             frame,
             quote,
+            allow_escaped_ws,
             i: key_start,
             finished: false,
         })
@@ -11827,9 +12035,9 @@ impl<'a> FollowingQuotedKeyScan<'a> {
             if bytes[i] == self.quote {
                 self.finished = true;
                 if matches!(self.frame, QuoteFrame::Plain(_)) {
-                    let colon = skip_hspace(bytes, i + 1);
+                    let colon = skip_json_ws(bytes, i + 1, self.allow_escaped_ws);
                     if bytes.get(colon) == Some(&b':') {
-                        return Some(skip_hspace(bytes, colon + 1));
+                        return Some(skip_json_ws(bytes, colon + 1, self.allow_escaped_ws));
                     }
                 }
                 return None;
@@ -11870,9 +12078,9 @@ impl<'a> FollowingQuotedKeyScan<'a> {
                 if slashes == 1 && matches!(self.frame, QuoteFrame::Escaped(_)) {
                     self.finished = true;
                 }
-                let colon = skip_hspace(bytes, end + 1);
+                let colon = skip_json_ws(bytes, end + 1, self.allow_escaped_ws);
                 if bytes.get(colon) == Some(&b':') {
-                    return Some(skip_hspace(bytes, colon + 1));
+                    return Some(skip_json_ws(bytes, colon + 1, self.allow_escaped_ws));
                 }
                 if self.finished {
                     return None;
@@ -11890,9 +12098,10 @@ impl<'a> FollowingQuotedKeyScan<'a> {
 fn following_quoted_key_value_starts(
     bytes: &[u8],
     key_start: usize,
+    allow_escaped_ws: bool,
     mut accept: impl FnMut(usize) -> bool,
 ) -> bool {
-    let Some(mut scan) = FollowingQuotedKeyScan::new(bytes, key_start) else {
+    let Some(mut scan) = FollowingQuotedKeyScan::new(bytes, key_start, allow_escaped_ws) else {
         return false;
     };
     while let Some(value) = scan.next_value() {
@@ -12055,7 +12264,7 @@ fn resolve_following_quoted_key(
     let anchors = PreservedAnchors::default();
     let mut awaiting: Vec<FollowingKeyAwaiting<'_>> = Vec::new();
     let mut task = Some(FollowingKeyTask::Key(FollowingQuotedKeyScan::new(
-        bytes, key_start,
+        bytes, key_start, false,
     )));
     let mut resolved: Option<bool> = None;
     let answer = loop {
@@ -12124,7 +12333,7 @@ fn resolve_following_quoted_key(
                     FrameRunProgress::Pending { key_start } => {
                         awaiting.push(FollowingKeyAwaiting::Walker(walker));
                         task = Some(FollowingKeyTask::Key(FollowingQuotedKeyScan::new(
-                            bytes, key_start,
+                            bytes, key_start, false,
                         )));
                     }
                 },
@@ -12299,7 +12508,7 @@ fn resolve_following_quoted_key(
                 FrameRunProgress::Pending { key_start } => {
                     awaiting.push(FollowingKeyAwaiting::Walker(walker));
                     task = Some(FollowingKeyTask::Key(FollowingQuotedKeyScan::new(
-                        bytes, key_start,
+                        bytes, key_start, false,
                     )));
                 }
             },
@@ -14195,6 +14404,57 @@ fn wrapper_marker_at(bytes: &[u8], at: usize, quote: u8, arity: usize) -> Option
     starts_with_wrapper_delimiter(bytes, at, quote, arity).then_some(at + arity)
 }
 
+fn json_unicode_code_unit(bytes: &[u8], pos: usize) -> Option<(u16, usize)> {
+    if bytes.get(pos) != Some(&b'u') {
+        return None;
+    }
+    let mut unit = 0u16;
+    for &byte in bytes.get(pos + 1..pos + 5)? {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => return None,
+        };
+        unit = (unit << 4) | u16::from(digit);
+    }
+    Some((unit, pos + 5))
+}
+
+/// End of an outer serializer's Unicode escape that decodes to inert raw text
+/// inside the nested JSON string. Quotes, backslashes, controls, and unpaired
+/// surrogates stay rejected because they would change the inner string grammar.
+fn wrapper_outer_unicode_escape_end(
+    bytes: &[u8],
+    pos: usize,
+    quote: u8,
+    slashes: usize,
+    arity: usize,
+) -> Option<usize> {
+    if slashes > arity {
+        return None;
+    }
+    let (first, end) = json_unicode_code_unit(bytes, pos)?;
+    if first < 0x20 || first == u16::from(quote) || first == u16::from(b'\\') {
+        return None;
+    }
+    match first {
+        0xD800..=0xDBFF => {
+            let mut next = end;
+            for _ in 0..slashes {
+                if bytes.get(next) != Some(&b'\\') {
+                    return None;
+                }
+                next += 1;
+            }
+            let (second, end) = json_unicode_code_unit(bytes, next)?;
+            (0xDC00..=0xDFFF).contains(&second).then_some(end)
+        }
+        0xDC00..=0xDFFF => None,
+        _ => Some(end),
+    }
+}
+
 /// End of one validated JSON string whose structural quotes use the wrapper's
 /// exact escape arity and whose inner escape levels advance by `stride` bytes.
 /// An odd inner run escapes a content quote; an even inner run closes the
@@ -14240,6 +14500,12 @@ fn wrapper_json_string_end_with_stride(
             i += 1;
             continue;
         }
+        if bytes[i] == b'u'
+            && let Some(end) = wrapper_outer_unicode_escape_end(bytes, i, quote, slashes, arity)
+        {
+            i = end;
+            continue;
+        }
         if stride == arity + 2 && slashes == 1 && quote == b'"' && bytes[i] == b'\'' {
             // Python repr escapes its outer single quote even though JSON
             // leaves apostrophes alone; this is not an inner escape level.
@@ -14282,7 +14548,7 @@ fn wrapper_json_value_end_with_stride(
     let mut i = at;
     let mut state = VALUE;
     loop {
-        i = skip_hspace(bytes, i);
+        i = skip_serialized_json_ws(bytes, i, arity);
         match state {
             VALUE => match bytes.get(i) {
                 Some(b'{') => {
@@ -14342,7 +14608,7 @@ fn wrapper_json_value_end_with_stride(
             }
             KEY => {
                 let key_end = wrapper_json_string_end_with_stride(bytes, i, quote, arity, stride)?;
-                let colon = skip_hspace(bytes, key_end);
+                let colon = skip_serialized_json_ws(bytes, key_end, arity);
                 if bytes.get(colon) != Some(&b':') {
                     return None;
                 }
@@ -14389,22 +14655,22 @@ fn wrapper_json_object_tail_with_stride(
         else {
             return WrapperArrayTail::Failed(value_start);
         };
-        let after = skip_hspace(bytes, value_end);
+        let after = skip_serialized_json_ws(bytes, value_end, arity);
         match bytes.get(after) {
             None | Some(b'\r' | b'\n') => return WrapperArrayTail::Complete(after),
             Some(b'}' | b']' | b')') => return WrapperArrayTail::Complete(after + 1),
             Some(b',') => {
-                let key_start = skip_hspace(bytes, after + 1);
+                let key_start = skip_serialized_json_ws(bytes, after + 1, arity);
                 let Some(key_end) =
                     wrapper_json_string_end_with_stride(bytes, key_start, quote, arity, stride)
                 else {
                     return WrapperArrayTail::Failed(after);
                 };
-                let colon = skip_hspace(bytes, key_end);
+                let colon = skip_serialized_json_ws(bytes, key_end, arity);
                 if bytes.get(colon) != Some(&b':') {
                     return WrapperArrayTail::Failed(after);
                 }
-                value_start = skip_hspace(bytes, colon + 1);
+                value_start = skip_serialized_json_ws(bytes, colon + 1, arity);
             }
             _ => return WrapperArrayTail::Failed(after),
         }
@@ -14447,11 +14713,11 @@ fn wrapper_json_array_tail_with_stride(
         else {
             return WrapperArrayTail::Failed(value_start);
         };
-        let after = skip_hspace(bytes, value_end);
+        let after = skip_serialized_json_ws(bytes, value_end, arity);
         match bytes.get(after) {
             None | Some(b'\r' | b'\n') => return WrapperArrayTail::Complete(after),
             Some(b'}' | b']' | b')') => return WrapperArrayTail::Complete(after + 1),
-            Some(b',') => value_start = skip_hspace(bytes, after + 1),
+            Some(b',') => value_start = skip_serialized_json_ws(bytes, after + 1, arity),
             _ => return WrapperArrayTail::Failed(after),
         }
     }
@@ -14495,7 +14761,7 @@ fn wrapper_json_outer_closer_at(
         match bytes.get(after) {
             None | Some(b'\r' | b'\n') => return true,
             Some(b',') => {
-                let next_start = skip_hspace(bytes, after + 1);
+                let next_start = skip_serialized_json_ws(bytes, after + 1, arity);
                 let original_arity = arity;
                 let member_arity = if crossed_closers {
                     let mut key_quote = next_start;
@@ -14513,11 +14779,11 @@ fn wrapper_json_outer_closer_at(
                 };
                 let mut member_end = member_arity.and_then(|member_arity| {
                     let key_end = wrapper_json_string_end(bytes, next_start, quote, member_arity)?;
-                    let colon = skip_hspace(bytes, key_end);
+                    let colon = skip_serialized_json_ws(bytes, key_end, member_arity);
                     if bytes.get(colon) != Some(&b':') {
                         return None;
                     }
-                    let value_start = skip_hspace(bytes, colon + 1);
+                    let value_start = skip_serialized_json_ws(bytes, colon + 1, member_arity);
                     let end = memo.wrapper_object_tail(bytes, value_start, quote, member_arity)?;
                     Some((member_arity, end))
                 });
@@ -14532,7 +14798,7 @@ fn wrapper_json_outer_closer_at(
                 if let Some((member_arity, end)) = member_end {
                     arity = member_arity;
                     crossed_closers |= end > 0 && bytes.get(end - 1) == Some(&b'}');
-                    after = skip_hspace(bytes, end);
+                    after = skip_serialized_json_ws(bytes, end, arity);
                     continue;
                 } else {
                     let Some(end) =
@@ -14542,7 +14808,7 @@ fn wrapper_json_outer_closer_at(
                     };
                     crossed_closers |=
                         end > 0 && matches!(bytes.get(end - 1), Some(b'}' | b']' | b')'));
-                    after = skip_hspace(bytes, end);
+                    after = skip_serialized_json_ws(bytes, end, arity);
                     continue;
                 }
             }
@@ -14551,7 +14817,7 @@ fn wrapper_json_outer_closer_at(
                 while matches!(bytes.get(after), Some(b'}' | b']' | b')')) {
                     after += 1;
                 }
-                after = skip_hspace(bytes, after);
+                after = skip_serialized_json_ws(bytes, after, arity);
                 continue;
             }
             _ => {}
@@ -14608,7 +14874,7 @@ fn wrapper_closer_is_strong(
             while matches!(bytes.get(at), Some(b'}' | b']' | b')')) {
                 at += 1;
             }
-            at = skip_hspace(bytes, at);
+            at = skip_serialized_json_ws(bytes, at, arity);
             continue;
         }
         crossed_closers = false;
@@ -21557,18 +21823,18 @@ fn cookie_encoded_closer_is_strong(
         if wrapper_closer_is_strong(text, quote_pos, quote, arity, memo) {
             return true;
         }
-        let mut i = skip_hspace(bytes, quote_pos + 1);
+        let mut i = skip_serialized_json_ws(bytes, quote_pos + 1, arity);
         if bytes.get(i) == Some(&b',') {
-            let key_start = skip_hspace(bytes, i + 1);
+            let key_start = skip_serialized_json_ws(bytes, i + 1, arity);
             let mut tail_end = None;
             for stride in [arity + 1, arity + 2] {
                 let mut end = None;
                 if let Some(key_end) =
                     wrapper_json_string_end_with_stride(bytes, key_start, quote, arity, stride)
                 {
-                    let colon = skip_hspace(bytes, key_end);
+                    let colon = skip_serialized_json_ws(bytes, key_end, arity);
                     if bytes.get(colon) == Some(&b':') {
-                        let value_start = skip_hspace(bytes, colon + 1);
+                        let value_start = skip_serialized_json_ws(bytes, colon + 1, arity);
                         end = wrapper_json_object_tail_end_with_stride(
                             bytes,
                             value_start,
@@ -21591,11 +21857,11 @@ fn cookie_encoded_closer_is_strong(
             let Some(end) = tail_end else {
                 return false;
             };
-            i = skip_hspace(bytes, end);
+            i = skip_serialized_json_ws(bytes, end, arity);
         }
         while matches!(bytes.get(i), Some(b'}' | b']' | b')')) {
             i += 1;
-            i = skip_hspace(bytes, i);
+            i = skip_serialized_json_ws(bytes, i, arity);
         }
         if i >= bytes.len() || matches!(bytes[i], b'\r' | b'\n') {
             return true;
@@ -21611,6 +21877,11 @@ fn cookie_encoded_closer_is_strong(
         let cross_plain_repr_frame = arity == 0 && marker_arity == 0 && bytes[i] != quote;
         if marker_arity >= arity && !cross_plain_repr_frame {
             return false;
+        }
+        if cross_plain_repr_frame
+            && matches!(bytes.get(i + 1), None | Some(b'\r' | b'\n' | b' ' | b'\t'))
+        {
+            return true;
         }
         quote_pos = i;
         quote = bytes[i];
@@ -24495,7 +24766,10 @@ fn mask_conninfo_creds_edits(
         let value_start = skip_hspace(bytes, eq + 1);
         let end =
             match conninfo_credential_value(text, value_start, &mut open_quotes, &mut owner_memo) {
-                CredentialValue::Absent => continue,
+                CredentialValue::Absent => {
+                    cursor = cursor.max(value_start);
+                    continue;
+                }
                 CredentialValue::Mask(end) => {
                     edits.push((value_start, end));
                     if deferred_api_key_range.is_some_and(|(lo, hi)| value_start >= lo && end <= hi)
@@ -24658,13 +24932,27 @@ impl ConninfoArityView {
                 None
             };
             if let Some((marker_start, quote)) = quote_start {
-                let Some(end) = wrapper_json_string_end_with_stride(
-                    bytes,
-                    marker_start,
-                    quote,
-                    arity,
-                    arity + 1,
-                ) else {
+                let mut end = None;
+                let strides: &[usize] = if arity == 0 {
+                    &[1]
+                } else if arity % 2 == 1 {
+                    &[arity + 1, arity + 2]
+                } else {
+                    &[arity + 2, arity + 1]
+                };
+                for &stride in strides {
+                    end = wrapper_json_string_end_with_stride(
+                        bytes,
+                        marker_start,
+                        quote,
+                        arity,
+                        stride,
+                    );
+                    if end.is_some() {
+                        break;
+                    }
+                }
+                let Some(end) = end else {
                     break;
                 };
                 if end > line_end {
@@ -24677,7 +24965,7 @@ impl ConninfoArityView {
                         self.inline.open_byte
                     };
                     if open_byte == b'{' {
-                        let after = skip_hspace(bytes, end);
+                        let after = skip_serialized_json_ws(bytes, end, arity);
                         if bytes.get(after) == Some(&b':') {
                             let content_start = marker_start + arity + 1;
                             let content_end = end - (arity + 1);
@@ -24818,6 +25106,97 @@ impl ConninfoArityView {
     }
 }
 
+/// Quoted credential-named key positions and bracket-depth transitions for
+/// one scanned range. Kept in independent instances for the line-wide and
+/// enclosing-wrapper scans so their depth baselines never share or corrupt
+/// each other's cache.
+#[derive(Default)]
+struct CredentialKeyIndex {
+    credential_keys: BTreeMap<usize, Vec<usize>>,
+    depth_events: Vec<(usize, usize)>,
+}
+
+impl CredentialKeyIndex {
+    fn clear(&mut self) {
+        self.credential_keys.clear();
+        self.depth_events.clear();
+    }
+
+    fn populate(
+        &mut self,
+        bytes: &[u8],
+        scan_start: usize,
+        scan_end: usize,
+        allow_escaped_ws: bool,
+    ) {
+        self.clear();
+        let mut depth = 0usize;
+        self.depth_events.push((scan_start, depth));
+        let mut i = scan_start;
+        while i < scan_end {
+            let b = bytes[i];
+            if matches!(b, b'"' | b'\'') {
+                let mut back = 0usize;
+                let mut k = i;
+                while k > scan_start && bytes[k - 1] == b'\\' {
+                    back += 1;
+                    k -= 1;
+                }
+                if back.is_multiple_of(2) {
+                    let Some(end) = wrapper_json_string_end_with_stride(bytes, i, b, 0, 1) else {
+                        break;
+                    };
+                    if end > scan_end {
+                        break;
+                    }
+                    let after = skip_json_ws(bytes, end, allow_escaped_ws);
+                    if bytes.get(after) == Some(&b':') {
+                        let content_start = i + 1;
+                        let content_end = end - 1;
+                        if content_start <= content_end {
+                            let name = &bytes[content_start..content_end];
+                            if name.contains(&b'\\')
+                                || EXTENDED_PARAM_NAMES
+                                    .iter()
+                                    .any(|param| name.eq_ignore_ascii_case(param.as_bytes()))
+                            {
+                                self.credential_keys.entry(depth).or_default().push(i);
+                            }
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            if matches!(b, b'{' | b'[' | b'(') {
+                depth += 1;
+                self.depth_events.push((i, depth));
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'}' | b']' | b')') {
+                depth = depth.saturating_sub(1);
+                self.depth_events.push((i, depth));
+                i += 1;
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    fn has_key_in(&self, start: usize, stop: usize) -> bool {
+        let depth = self
+            .depth_events
+            .partition_point(|&(pos, _)| pos <= start)
+            .checked_sub(1)
+            .map_or(0, |index| self.depth_events[index].1);
+        self.credential_keys.get(&depth).is_some_and(|positions| {
+            let first = positions.partition_point(|&pos| pos < start);
+            positions[first..].first().is_some_and(|&pos| pos <= stop)
+        })
+    }
+}
+
 /// Line-scoped conninfo memo caching one [`ConninfoArityView`] per escape arity
 /// in `0..=MAX_CONNINFO_ARITY` seen on the current line (at most 9 views, each
 /// built once in `O(line length)`). Alternating serializer depths reuse their
@@ -24832,12 +25211,38 @@ struct ConninfoLineMemo {
     primary: ConninfoArityView,
     primary_valid: bool,
     extra: Vec<ConninfoArityView>,
-    /// Memoized strict sibling-sequence verdicts keyed by item start on the
-    /// current line; one validation records every sibling start and parser
-    /// boundary it visited.
-    sibling_sequences: BTreeMap<usize, bool>,
+    /// Memoized strict sibling-sequence verdicts keyed by
+    /// `(start, stop, allow_escaped_ws)` on the current line, where `stop`
+    /// bounds validation to the active container's closer; one validation
+    /// records every sibling start and parser boundary it visited, plus the
+    /// closed inner-container tail pairs it finalized.
+    sibling_sequences: BTreeMap<(usize, usize, bool), bool>,
+    /// Clean record endpoints when independent trailing text is admitted.
+    /// `None` records a rejected tail; a cached endpoint is exclusive.
+    independent_sibling_sequences: BTreeMap<(usize, usize, bool), Option<usize>>,
     /// Reused scratch list of offsets visited by one sibling validation.
     sibling_starts: Vec<usize>,
+    /// Reused scratch stack of post-value offsets inside open containers.
+    frame_starts: Vec<usize>,
+    /// Reused scratch list of `(start, inner_close)` pairs finalized when a
+    /// nested container closed cleanly during one sibling validation.
+    closed_sibling_sequences: Vec<(usize, usize)>,
+    /// Whether the lazy line credential-key scan below has run.
+    credential_keys_valid: bool,
+    /// Quoted credential-named keys on the current line keyed by bracket
+    /// depth, ordered by offset; lets a record-field tail reject a
+    /// credential sibling without rescanning the line per member.
+    line_credential_keys: CredentialKeyIndex,
+    /// Bounds of the active enclosing-wrapper credential-key scan.
+    wrapper_credential_key_bounds: Option<(usize, usize, bool)>,
+    /// Credential-named keys inside the active enclosing wrapper's interior.
+    wrapper_credential_keys: CredentialKeyIndex,
+    /// Whether the lazy record-continuation prefix scan below has run.
+    record_value_prefixes_valid: bool,
+    /// Item positions preceded by a complete strict JSON sequence on this
+    /// line, ordered by offset. This recognizes later same-line array values
+    /// without reparsing the prefix for every credential.
+    record_value_prefixes: Vec<usize>,
 }
 
 impl ConninfoLineMemo {
@@ -24856,9 +25261,104 @@ impl ConninfoLineMemo {
             self.primary_valid = false;
             self.extra.clear();
             self.sibling_sequences.clear();
+            self.independent_sibling_sequences.clear();
             self.sibling_starts.clear();
+            self.frame_starts.clear();
+            self.closed_sibling_sequences.clear();
+            self.credential_keys_valid = false;
+            self.line_credential_keys.clear();
+            self.wrapper_credential_key_bounds = None;
+            self.wrapper_credential_keys.clear();
+            self.record_value_prefixes_valid = false;
+            self.record_value_prefixes.clear();
         }
         (self.line_start, self.line_end)
+    }
+
+    /// Whether a quoted credential-named key sits at the same bracket depth
+    /// as `start` within the inclusive `[start, stop]` range on this line.
+    fn has_credential_key_in(&mut self, text: &str, start: usize, stop: usize) -> bool {
+        let (line_start, line_end) = self.ensure_line(text, start);
+        if !self.credential_keys_valid {
+            self.line_credential_keys
+                .populate(text.as_bytes(), line_start, line_end, false);
+            self.credential_keys_valid = true;
+        }
+        self.line_credential_keys.has_key_in(start, stop)
+    }
+
+    /// Whether a quoted credential-named key inside the active wrapper range
+    /// `[range_start, range_end)` sits at the same bracket depth as `start`
+    /// within the inclusive `[start, stop]` range.
+    fn has_credential_key_in_range(
+        &mut self,
+        text: &str,
+        range_start: usize,
+        range_end: usize,
+        start: usize,
+        stop: usize,
+        allow_escaped_ws: bool,
+    ) -> bool {
+        self.ensure_line(text, start);
+        let range_end = range_end.min(text.len());
+        if range_start > range_end || start > range_end {
+            return false;
+        }
+        let bounds = (range_start, range_end, allow_escaped_ws);
+        if self.wrapper_credential_key_bounds != Some(bounds) {
+            self.wrapper_credential_keys.populate(
+                text.as_bytes(),
+                range_start,
+                range_end,
+                allow_escaped_ws,
+            );
+            self.wrapper_credential_key_bounds = Some(bounds);
+        }
+        self.wrapper_credential_keys.has_key_in(start, stop)
+    }
+
+    /// Whether `opener` follows one or more complete strict JSON items on
+    /// this line. One forward pass caches every later item position so a
+    /// credential-bearing array with many members does not reparse its prefix.
+    fn record_value_prefix_valid(
+        &mut self,
+        text: &str,
+        line_start: usize,
+        line_end: usize,
+        opener: usize,
+    ) -> bool {
+        self.ensure_line(text, opener);
+        if !self.record_value_prefixes_valid {
+            let bounded = &text[..line_end];
+            let bytes = bounded.as_bytes();
+            let mut pos = line_start;
+            let mut quote_closer = QuoteCloserMemo::default();
+            while pos < line_end {
+                let Some(end) = strict_json_sibling_item_end(
+                    bounded,
+                    pos,
+                    false,
+                    false,
+                    StrictSiblingFlags::REPRESENTATION,
+                    &mut quote_closer,
+                    None,
+                ) else {
+                    break;
+                };
+                let comma = skip_hspace(bytes, end);
+                if bytes.get(comma) != Some(&b',') {
+                    break;
+                }
+                let next = skip_hspace(bytes, comma + 1);
+                if next <= pos || next >= line_end {
+                    break;
+                }
+                self.record_value_prefixes.push(next);
+                pos = next;
+            }
+            self.record_value_prefixes_valid = true;
+        }
+        self.record_value_prefixes.binary_search(&opener).is_ok()
     }
 
     fn view_mut(&mut self, text: &str, pos: usize, arity: usize) -> Option<&mut ConninfoArityView> {
@@ -24904,35 +25404,113 @@ impl AnchorScanMemo {
             .active_at(pos)
     }
 
-    /// Whether the strict sibling tail starting at `pos` is valid, reusing
-    /// the line-scoped verdict memo and recording every visited sibling start.
-    fn conninfo_sibling_tail_valid(&mut self, text: &str, pos: usize) -> bool {
+    /// Whether the strict sibling tail starting at `pos` is valid within the
+    /// inclusive `stop_inclusive` container closer, reusing the line-scoped
+    /// verdict memo and recording every visited sibling start. Validation runs
+    /// over the bounded prefix with a fresh quote-closer memo so cached
+    /// closers past `stop_inclusive` cannot leak into the verdict.
+    fn conninfo_sibling_tail_valid(
+        &mut self,
+        text: &str,
+        pos: usize,
+        stop_inclusive: usize,
+        allow_escaped_ws: bool,
+    ) -> bool {
+        self.conninfo_sibling_tail_validation(text, pos, stop_inclusive, false, allow_escaped_ws)
+            .0
+    }
+
+    /// Validate a record tail that may end before independent trailing text,
+    /// returning the exclusive record endpoint. The endpoint bounds the
+    /// credential-sibling check so trailing fields remain independent.
+    fn conninfo_sibling_tail_end(
+        &mut self,
+        text: &str,
+        pos: usize,
+        stop_inclusive: usize,
+    ) -> Option<usize> {
+        self.conninfo_sibling_tail_validation(text, pos, stop_inclusive, true, false)
+            .1
+    }
+
+    fn conninfo_sibling_tail_validation(
+        &mut self,
+        text: &str,
+        pos: usize,
+        stop_inclusive: usize,
+        allow_independent_tail: bool,
+        allow_escaped_ws: bool,
+    ) -> (bool, Option<usize>) {
         self.conninfo_line.ensure_line(text, pos);
-        if let Some(&valid) = self.conninfo_line.sibling_sequences.get(&pos) {
-            return valid;
+        if allow_independent_tail {
+            if let Some(&end) = self.conninfo_line.independent_sibling_sequences.get(&(
+                pos,
+                stop_inclusive,
+                allow_escaped_ws,
+            )) {
+                return (end.is_some(), end);
+            }
+        } else if let Some(&valid) =
+            self.conninfo_line
+                .sibling_sequences
+                .get(&(pos, stop_inclusive, allow_escaped_ws))
+        {
+            return (valid, None);
         }
-        self.conninfo_line.sibling_starts.clear();
-        self.conninfo_line.sibling_starts.push(pos);
+        let Some(bounded) = text.get(..=stop_inclusive) else {
+            return (false, None);
+        };
+        let line_memo = &mut self.conninfo_line;
+        line_memo.sibling_starts.clear();
+        line_memo.frame_starts.clear();
+        line_memo.closed_sibling_sequences.clear();
+        line_memo.sibling_starts.push(pos);
+        let mut independent_end = None;
         let valid = {
-            let starts = &mut self.conninfo_line.sibling_starts;
+            let starts = &mut line_memo.sibling_starts;
+            let frame_starts = &mut line_memo.frame_starts;
+            let closed_starts = &mut line_memo.closed_sibling_sequences;
             let mut recorder = StrictSiblingRecorder {
                 allow_logfmt_tail: true,
                 starts: Some(starts),
+                allow_independent_tail,
+                independent_tail_end: Some(&mut independent_end),
+                frame_starts: Some(frame_starts),
+                closed_starts: Some(closed_starts),
+            };
+            let mut quote_closer = QuoteCloserMemo::default();
+            let flags = StrictSiblingFlags {
+                quoted_key_members: QuotedKeyMemberMode::Representation,
+                allow_escaped_ws,
             };
             is_strict_json_sibling_sequence_tail_record(
-                text,
+                bounded,
                 pos,
                 false,
                 false,
-                QuotedKeyMemberMode::Representation,
-                &mut self.quote_closer,
+                flags,
+                &mut quote_closer,
                 &mut recorder,
             )
         };
-        for &start in &self.conninfo_line.sibling_starts {
-            self.conninfo_line.sibling_sequences.insert(start, valid);
+        let end = valid.then(|| independent_end.unwrap_or(stop_inclusive + 1));
+        for &(start, inner_close) in &line_memo.closed_sibling_sequences {
+            line_memo
+                .sibling_sequences
+                .insert((start, inner_close, allow_escaped_ws), true);
         }
-        valid
+        for &start in &line_memo.sibling_starts {
+            if allow_independent_tail {
+                line_memo
+                    .independent_sibling_sequences
+                    .insert((start, stop_inclusive, allow_escaped_ws), end);
+            } else {
+                line_memo
+                    .sibling_sequences
+                    .insert((start, stop_inclusive, allow_escaped_ws), valid);
+            }
+        }
+        (valid, end)
     }
 }
 
@@ -24967,6 +25545,29 @@ fn conninfo_json_sibling_or_closer_starts_at(bytes: &[u8], pos: usize) -> bool {
             }),
         None => false,
     }
+}
+
+/// Whether `pos` starts a JSON-shaped sibling value rather than an outer
+/// closer.
+fn conninfo_json_sibling_starts_at(bytes: &[u8], pos: usize) -> bool {
+    !matches!(bytes.get(pos), Some(b'}' | b']'))
+        && conninfo_json_sibling_or_closer_starts_at(bytes, pos)
+}
+
+/// Whether same-line whitespace after `after_quote` leads to a JSON-shaped
+/// sibling, so a quoted record value cannot terminate cleanly at the
+/// whitespace boundary.
+fn conninfo_whitespace_separated_json_sibling(text: &str, after_quote: usize) -> bool {
+    let mut pos = after_quote;
+    let mut skipped = false;
+    for c in text[after_quote..].chars() {
+        if matches!(c, '\r' | '\n') || !is_python_space(c) {
+            break;
+        }
+        skipped = true;
+        pos += c.len_utf8();
+    }
+    skipped && conninfo_json_sibling_starts_at(text.as_bytes(), pos)
 }
 
 /// Classify the byte tail after a plain quote at `quote_pos` inside a conninfo
@@ -25007,11 +25608,236 @@ fn conninfo_quote_tail(
     let clean = span.close_pos != CONNINFO_NO_POS
         && span.close_pos > quote_pos
         && !span.has_credential_key_from(quote_pos + 1)
-        && memo.conninfo_sibling_tail_valid(text, quote_pos + 1);
+        && memo.conninfo_sibling_tail_valid(text, quote_pos + 1, span.close_pos, false);
     if clean {
         ConninfoQuoteTail::CleanContainer
     } else {
         ConninfoQuoteTail::RejectedJson
+    }
+}
+
+/// How a quote inside a record relates to its enclosing wrapper and the
+/// record's remaining JSON structure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConninfoRecordField {
+    /// The quote closes a record field cleanly; stop masking before it.
+    Close,
+    /// The quote starts a JSON-shaped record tail that fails strict sibling
+    /// or credential-key containment; fail closed through the line.
+    RejectJson,
+    /// Not a record-field boundary; keep scanning.
+    No,
+}
+
+/// Whether the indentation ending at `at` immediately follows an escaped
+/// line break (`\n` or `\r`) whose backslash run is odd, so the escape is
+/// active rather than an escaped literal backslash.
+fn conninfo_ends_with_escaped_line_break(bytes: &[u8], at: usize, floor: usize) -> bool {
+    if at < floor + 2 || !matches!(bytes[at - 1], b'n' | b'r') || bytes[at - 2] != b'\\' {
+        return false;
+    }
+    let mut run_start = at - 2;
+    while run_start > floor && bytes[run_start - 1] == b'\\' {
+        run_start -= 1;
+    }
+    ((at - 1) - run_start) % 2 == 1
+}
+
+/// Whether `opener` opens a quoted value at a JSON record value position on
+/// its line: a line-start array element (only indentation follows the line
+/// start) or the value of a quoted JSON member key after `{`/`,`/`[`/line
+/// start. An escaped line break before the indented value or key counts as
+/// that record start. A prose/shell prefix such as `curl -H ` or `Error(`
+/// fails this check.
+fn conninfo_record_value_prefix_ok(bytes: &[u8], line_start: usize, opener: usize) -> bool {
+    let before = skip_hspace_back(bytes, opener, line_start);
+    if before == line_start || conninfo_ends_with_escaped_line_break(bytes, before, line_start) {
+        return true;
+    }
+    if bytes[before - 1] != b':' {
+        return false;
+    }
+    let key_end = skip_hspace_back(bytes, before - 1, line_start);
+    let Some((QuoteFrame::Plain(quote), 1)) = quote_frame_before(bytes, key_end, line_start) else {
+        return false;
+    };
+    let mut j = key_end.saturating_sub(2);
+    loop {
+        if j < line_start {
+            return false;
+        }
+        if bytes[j] == quote && !has_odd_preceding_backslashes_since(bytes, j, line_start) {
+            break;
+        }
+        if bytes[j] < 0x20 {
+            return false;
+        }
+        if j == line_start {
+            return false;
+        }
+        j -= 1;
+    }
+    let key_start = skip_hspace_back(bytes, j, line_start);
+    key_start == line_start
+        || conninfo_ends_with_escaped_line_break(bytes, key_start, line_start)
+        || matches!(bytes[key_start - 1], b'{' | b',' | b'[')
+}
+
+/// Classify the plain quote at `quote_pos` inside the enclosing wrapper: an
+/// inner quote followed directly by the wrapper closer (a repr top-level
+/// string), an inner quote whose bounded sibling tail up to the wrapper
+/// closer is a clean JSON continuation (a repr record), or the wrapper's own
+/// closer followed by record framing that ends the line/record or a clean
+/// same-line sibling tail of a multiline JSON record member. A malformed or
+/// unanchored JSON-shaped tail stays fail-closed.
+fn conninfo_quote_closes_record_field(
+    text: &str,
+    quote_pos: usize,
+    enclosing: Option<EnclosingWrapperInfo>,
+    memo: &mut AnchorScanMemo,
+) -> ConninfoRecordField {
+    let bytes = text.as_bytes();
+    let Some(info) = enclosing else {
+        return ConninfoRecordField::No;
+    };
+    let closer_start = info.closer_start;
+    if quote_pos + 1 == closer_start {
+        return ConninfoRecordField::Close;
+    }
+    if quote_pos < closer_start {
+        let tail_start = skip_json_ws(bytes, quote_pos + 1, true);
+        if memo.conninfo_sibling_tail_valid(text, quote_pos + 1, closer_start - 1, true) {
+            if memo.conninfo_line.has_credential_key_in_range(
+                text,
+                info.opener_quote + 1,
+                closer_start,
+                tail_start,
+                closer_start - 1,
+                true,
+            ) {
+                return ConninfoRecordField::RejectJson;
+            }
+            return ConninfoRecordField::Close;
+        }
+        let wrapper_start = skip_json_ws(bytes, info.opener_quote + 1, true);
+        let wrapper_starts_container = matches!(bytes.get(wrapper_start), Some(b'{' | b'['));
+        let has_wrapper_credential_key = memo.conninfo_line.has_credential_key_in_range(
+            text,
+            info.opener_quote + 1,
+            closer_start,
+            tail_start,
+            closer_start - 1,
+            true,
+        );
+        let mut marker_start = quote_pos;
+        while marker_start > 0 && bytes[marker_start - 1] == b'\\' {
+            marker_start -= 1;
+        }
+        let serialized_arity = quote_pos - marker_start;
+        let has_serialized_credential_key = serialized_arity > 0
+            && memo
+                .conninfo_span_at(text, quote_pos, serialized_arity)
+                .is_some_and(|span| span.has_credential_key_from(quote_pos + 1));
+        let tail_is_json_shaped = conninfo_json_sibling_or_closer_starts_at(bytes, tail_start)
+            || (bytes.get(tail_start) == Some(&b',')
+                && (conninfo_json_sibling_or_closer_starts_at(
+                    bytes,
+                    skip_json_ws(bytes, tail_start + 1, true),
+                ) || has_wrapper_credential_key));
+        if tail_is_json_shaped
+            && (wrapper_starts_container
+                || has_wrapper_credential_key
+                || has_serialized_credential_key)
+        {
+            return ConninfoRecordField::RejectJson;
+        }
+        return ConninfoRecordField::No;
+    }
+    if conninfo_whitespace_separated_json_sibling(text, quote_pos + 1) {
+        if quote_pos != closer_start
+            || info.arity != 0
+            || !matches!(info.wrapper, QuoteFrame::Plain(_))
+        {
+            return ConninfoRecordField::No;
+        }
+        let (line_start, line_end) = memo.conninfo_line.ensure_line(text, quote_pos);
+        if !conninfo_record_value_prefix_ok(bytes, line_start, info.opener_quote)
+            && !memo.conninfo_line.record_value_prefix_valid(
+                text,
+                line_start,
+                line_end,
+                info.opener_quote,
+            )
+        {
+            return ConninfoRecordField::No;
+        }
+        return ConninfoRecordField::RejectJson;
+    }
+    if !matches!(
+        bytes.get(quote_pos + 1),
+        Some(b',' | b';' | b'&' | b')' | b']' | b'}')
+    ) {
+        return ConninfoRecordField::No;
+    }
+    let rest = skip_hspace(bytes, quote_pos + 2);
+    if rest >= bytes.len() || matches!(bytes[rest], b'\r' | b'\n') {
+        return ConninfoRecordField::Close;
+    }
+    let delimiter = bytes.get(quote_pos + 1).copied();
+    if quote_pos != closer_start
+        || info.arity != 0
+        || !matches!(info.wrapper, QuoteFrame::Plain(_))
+        || !matches!(delimiter, Some(b',' | b'}' | b']'))
+    {
+        return ConninfoRecordField::No;
+    }
+    if delimiter == Some(b',') {
+        let after_comma = skip_hspace(bytes, quote_pos + 2);
+        if !conninfo_json_sibling_or_closer_starts_at(bytes, after_comma) {
+            return ConninfoRecordField::No;
+        }
+    }
+    let (line_start, line_end) = memo.conninfo_line.ensure_line(text, quote_pos);
+    if !conninfo_record_value_prefix_ok(bytes, line_start, info.opener_quote)
+        && !memo.conninfo_line.record_value_prefix_valid(
+            text,
+            line_start,
+            line_end,
+            info.opener_quote,
+        )
+    {
+        return ConninfoRecordField::No;
+    }
+    let stop = line_end.saturating_sub(1);
+    if stop <= quote_pos {
+        return ConninfoRecordField::No;
+    }
+    let Some(record_end) = memo.conninfo_sibling_tail_end(text, quote_pos + 1, stop) else {
+        return ConninfoRecordField::RejectJson;
+    };
+    if memo
+        .conninfo_line
+        .has_credential_key_in(text, quote_pos + 1, record_end.saturating_sub(1))
+    {
+        return ConninfoRecordField::RejectJson;
+    }
+    ConninfoRecordField::Close
+}
+
+/// Whether the bytes after an escaped closing quote make the quote a
+/// serialized container value or closer, requiring container containment.
+fn conninfo_escaped_quote_needs_container(bytes: &[u8], after_quote: usize, arity: usize) -> bool {
+    let after_ws = skip_serialized_json_ws(bytes, after_quote, arity);
+    match bytes.get(after_ws) {
+        Some(b')' | b']' | b'}') => true,
+        Some(b',') => {
+            after_ws == after_quote
+                || conninfo_json_sibling_or_closer_starts_at(
+                    bytes,
+                    skip_serialized_json_ws(bytes, after_ws + 1, arity),
+                )
+        }
+        _ => conninfo_json_sibling_or_closer_starts_at(bytes, after_ws),
     }
 }
 
@@ -25025,11 +25851,15 @@ fn conninfo_unquoted_tail_end(
     text: &str,
     start: usize,
     stop_at_start: bool,
+    record_enclosing: Option<EnclosingWrapperInfo>,
     open_quotes: &mut ConninfoOpenQuotes,
     memo: &mut AnchorScanMemo,
 ) -> usize {
     let bytes = text.as_bytes();
     let (double_open, single_open) = open_quotes.opens_at(text, start);
+    let enclosing_quote = record_enclosing.map(|info| match info.wrapper {
+        QuoteFrame::Plain(q) | QuoteFrame::Escaped(q) => q,
+    });
     let mut rejected_json_tail = false;
     let mut end = start;
     while let Some(c) = text[end..].chars().next() {
@@ -25066,12 +25896,28 @@ fn conninfo_unquoted_tail_end(
                         None => true,
                         Some(next) => matches!(next, '\r' | '\n') || is_python_space(next),
                     };
+                    let record_field = if record_enclosing.is_some()
+                        && !doubled_quote
+                        && !rejected_json_tail
+                        && end > start
+                    {
+                        let field =
+                            conninfo_quote_closes_record_field(text, end, record_enclosing, memo);
+                        if field == ConninfoRecordField::RejectJson {
+                            rejected_json_tail = true;
+                        }
+                        field
+                    } else {
+                        ConninfoRecordField::No
+                    };
                     if enclosing_open
                         && !doubled_quote
+                        && record_field != ConninfoRecordField::RejectJson
                         && (closes_enclosing_at_value_end
                             || canonical_redacted_prefix
                             || json_close
-                            || (follows_boundary && !rejected_json_tail))
+                            || (follows_boundary && !rejected_json_tail)
+                            || record_field == ConninfoRecordField::Close)
                     {
                         break;
                     }
@@ -25079,30 +25925,20 @@ fn conninfo_unquoted_tail_end(
             }
             if bytes[end] == b'\\' && bytes.get(end + 1) != Some(&b'\\') {
                 let enclosing_open = match bytes.get(end + 1) {
-                    Some(b'"') => double_open,
-                    Some(b'\'') => single_open,
+                    Some(b'"') => double_open || enclosing_quote == Some(b'"'),
+                    Some(b'\'') => single_open || enclosing_quote == Some(b'\''),
                     _ => false,
                 };
                 if enclosing_open {
                     let quote_pos = end + 1;
-                    let after_ws = skip_hspace(bytes, quote_pos + 1);
-                    let needs_container = match bytes.get(after_ws) {
-                        Some(b')' | b']' | b'}') => true,
-                        Some(b',') => {
-                            after_ws == quote_pos + 1
-                                || conninfo_json_sibling_or_closer_starts_at(
-                                    bytes,
-                                    skip_hspace(bytes, after_ws + 1),
-                                )
-                        }
-                        _ => false,
-                    };
+                    let mut run_start = end;
+                    while run_start > start && bytes[run_start - 1] == b'\\' {
+                        run_start -= 1;
+                    }
+                    let arity = end - run_start + 1;
+                    let needs_container =
+                        conninfo_escaped_quote_needs_container(bytes, quote_pos + 1, arity);
                     if needs_container {
-                        let mut run_start = end;
-                        while run_start > start && bytes[run_start - 1] == b'\\' {
-                            run_start -= 1;
-                        }
-                        let arity = end - run_start + 1;
                         let container_ok = match memo.conninfo_span_at(text, start, arity) {
                             Some(span)
                                 if span.close_pos != CONNINFO_NO_POS
@@ -25177,8 +26013,24 @@ fn conninfo_credential_value(
                     ConninfoQuoteTail::CleanContainer
                 )
         }
-        Some(info) => info.arity <= MAX_CONNINFO_ARITY,
-        None => false,
+        Some(info) if info.arity <= MAX_CONNINFO_ARITY => {
+            if !conninfo_escaped_quote_needs_container(bytes, info.closer_end, info.arity) {
+                true
+            } else {
+                let closer_last = info.closer_end.saturating_sub(1);
+                let span = memo.conninfo_span_at(text, value_start, info.arity);
+                let active = memo.conninfo_span_at(text, closer_last, info.arity);
+                matches!(
+                    span,
+                    Some(span)
+                        if span.close_pos != CONNINFO_NO_POS
+                            && span.close_pos > closer_last
+                            && active.map(|active| active.open_pos) == Some(span.open_pos)
+                            && !span.has_credential_key_from(info.closer_end)
+                )
+            }
+        }
+        Some(_) | None => false,
     };
     let clamp_wrapper = |end: usize| {
         if !clamp_enabled {
@@ -25201,6 +26053,7 @@ fn conninfo_credential_value(
             text,
             end,
             true,
+            enclosing,
             open_quotes,
             memo,
         ));
@@ -25218,6 +26071,7 @@ fn conninfo_credential_value(
         text,
         value_start,
         false,
+        enclosing,
         open_quotes,
         memo,
     ));
@@ -25701,8 +26555,26 @@ mod tests {
         memo.conninfo_line.line_start = 17;
         memo.conninfo_line.line_end = 19;
         memo.conninfo_line.primary_valid = true;
-        memo.conninfo_line.sibling_sequences.insert(23, true);
+        memo.conninfo_line
+            .sibling_sequences
+            .insert((23, 40, false), true);
         memo.conninfo_line.sibling_starts.push(29);
+        memo.conninfo_line.frame_starts.push(31);
+        memo.conninfo_line.closed_sibling_sequences.push((31, 35));
+        memo.conninfo_line.credential_keys_valid = true;
+        memo.conninfo_line
+            .line_credential_keys
+            .credential_keys
+            .entry(1)
+            .or_default()
+            .push(27);
+        memo.conninfo_line.wrapper_credential_key_bounds = Some((11, 19, true));
+        memo.conninfo_line
+            .wrapper_credential_keys
+            .credential_keys
+            .entry(0)
+            .or_default()
+            .push(13);
         memo.prose_tail = Some(probe_prose_tail(31, 37));
     }
 
@@ -25732,9 +26604,33 @@ mod tests {
         assert_eq!(memo.conninfo_line.line_start, 17);
         assert_eq!(memo.conninfo_line.line_end, 19);
         assert!(memo.conninfo_line.primary_valid);
-        assert_eq!(memo.conninfo_line.sibling_sequences.get(&23), Some(&true));
+        assert_eq!(
+            memo.conninfo_line.sibling_sequences.get(&(23, 40, false)),
+            Some(&true)
+        );
         assert_eq!(memo.conninfo_line.sibling_sequences.len(), 1);
         assert_eq!(memo.conninfo_line.sibling_starts, vec![29]);
+        assert_eq!(memo.conninfo_line.frame_starts, vec![31]);
+        assert_eq!(memo.conninfo_line.closed_sibling_sequences, vec![(31, 35)]);
+        assert!(memo.conninfo_line.credential_keys_valid);
+        assert_eq!(
+            memo.conninfo_line
+                .line_credential_keys
+                .credential_keys
+                .get(&1),
+            Some(&vec![27])
+        );
+        assert_eq!(
+            memo.conninfo_line.wrapper_credential_key_bounds,
+            Some((11, 19, true))
+        );
+        assert_eq!(
+            memo.conninfo_line
+                .wrapper_credential_keys
+                .credential_keys
+                .get(&0),
+            Some(&vec![13])
+        );
         let prose = memo.prose_tail.as_ref().expect("prose tail restored");
         assert!(matches!(prose.bare_kind, BareFrameKind::UriQuery));
         assert!(prose.anchors.api_key);
@@ -25762,6 +26658,28 @@ mod tests {
         assert!(!memo.conninfo_line.primary_valid);
         assert!(memo.conninfo_line.sibling_sequences.is_empty());
         assert!(memo.conninfo_line.sibling_starts.is_empty());
+        assert!(memo.conninfo_line.frame_starts.is_empty());
+        assert!(memo.conninfo_line.closed_sibling_sequences.is_empty());
+        assert!(!memo.conninfo_line.credential_keys_valid);
+        assert!(
+            memo.conninfo_line
+                .line_credential_keys
+                .credential_keys
+                .is_empty()
+        );
+        assert!(
+            memo.conninfo_line
+                .line_credential_keys
+                .depth_events
+                .is_empty()
+        );
+        assert_eq!(memo.conninfo_line.wrapper_credential_key_bounds, None);
+        assert!(
+            memo.conninfo_line
+                .wrapper_credential_keys
+                .credential_keys
+                .is_empty()
+        );
         assert!(memo.prose_tail.is_none());
     }
 
@@ -25792,7 +26710,10 @@ mod tests {
             probe.cookie_plain_repr = Some((106, true));
             probe.conninfo_line.line_valid = true;
             probe.conninfo_line.line_start = 107;
-            probe.conninfo_line.sibling_sequences.insert(108, true);
+            probe
+                .conninfo_line
+                .sibling_sequences
+                .insert((108, 120, false), true);
             probe.prose_tail = Some(probe_prose_tail(109, 110));
             probe.landing_quote_rejected
         };
@@ -28364,6 +29285,64 @@ mod tests {
         assert_eq!(memo.extra.len(), MAX_CONNINFO_ARITY);
         assert!(memo.view_mut(text, 0, MAX_CONNINFO_ARITY + 1).is_none());
         assert_eq!(memo.extra.len(), MAX_CONNINFO_ARITY);
+    }
+
+    #[test]
+    fn conninfo_sibling_memo_finalizes_inner_container_before_outer_error() {
+        let text = r#"["ok", ["x"], broken]"#;
+        let outer_tail = text.find(',').expect("outer tail comma");
+        let outer_close = text.rfind(']').expect("outer closer");
+        let inner_after_x = text.find("\"x\"").expect("inner value") + 3;
+        assert_eq!(text.as_bytes()[inner_after_x], b']');
+        let mut memo = AnchorScanMemo::default();
+
+        assert!(!memo.conninfo_sibling_tail_valid(text, outer_tail, outer_close, false));
+        assert_eq!(
+            memo.conninfo_line
+                .sibling_sequences
+                .get(&(inner_after_x, inner_after_x, false)),
+            Some(&true)
+        );
+        assert!(memo.conninfo_sibling_tail_valid(text, inner_after_x, inner_after_x, false));
+    }
+
+    #[test]
+    fn conninfo_line_and_wrapper_credential_key_caches_stay_isolated() {
+        let text = "{\"password\": \"outer\", \"nested\": \
+                    '{\"msg\": \"password=secret\", \"password\": \"sibling\"}'}";
+        let wrapper_opener = text.find('\'').expect("wrapper opener");
+        let closer_start = text.rfind('\'').expect("wrapper closer");
+        let child_key = text.find("\"password\": \"sibling\"").expect("child key");
+        let tail_start = text[..child_key].rfind(',').expect("tail comma");
+        let mut memo = ConninfoLineMemo::default();
+
+        assert!(memo.has_credential_key_in_range(
+            text,
+            wrapper_opener + 1,
+            closer_start,
+            tail_start,
+            closer_start - 1,
+            true
+        ));
+        assert!(!memo.has_credential_key_in(text, tail_start, closer_start - 1));
+        assert!(
+            memo.line_credential_keys
+                .credential_keys
+                .values()
+                .all(|positions| positions.iter().all(|&pos| pos < wrapper_opener))
+        );
+        assert!(memo.has_credential_key_in_range(
+            text,
+            wrapper_opener + 1,
+            closer_start,
+            tail_start,
+            closer_start - 1,
+            true
+        ));
+        assert_eq!(
+            memo.wrapper_credential_key_bounds,
+            Some((wrapper_opener + 1, closer_start, true))
+        );
     }
 
     #[test]
@@ -37737,6 +38716,96 @@ mod tests {
             assert_fixed_point(text, rules, want);
             assert!(!want.contains("SECRETALPHA"));
             assert!(!want.contains("SECRETBETA"));
+        }
+    }
+
+    #[test]
+    fn conninfo_preserves_serialized_json_repr_records_and_siblings() {
+        for (text, want) in [
+            (
+                "{\n  \"msg\": \"password=SECRETMARK42\",\n  \"user\": \"ada\"\n}",
+                "{\n  \"msg\": \"password=***\",\n  \"user\": \"ada\"\n}",
+            ),
+            (
+                "{\r\n  \"msg\": \"password=SECRETMARK42\",\r\n  \"user\": \"ada\"\r\n}",
+                "{\r\n  \"msg\": \"password=***\",\r\n  \"user\": \"ada\"\r\n}",
+            ),
+            (
+                "{\n  \"msg\": \"password=SECRETMARK42\", \"user\": \"ada\"\n}",
+                "{\n  \"msg\": \"password=***\", \"user\": \"ada\"\n}",
+            ),
+            (
+                "{\n  \"msg\": \"password=SECRETMARK42\", \"user\": {\"token\": \"ok\"}\n}",
+                "{\n  \"msg\": \"password=***\", \"user\": {\"token\": \"ok\"}\n}",
+            ),
+            (
+                "{\n  \"items\": [\n    \"safe\", \"password=SECRETMARK42\", \"safe2\"\n  ]\n}",
+                "{\n  \"items\": [\n    \"safe\", \"password=***\", \"safe2\"\n  ]\n}",
+            ),
+            (
+                "{\n  \"outer\": {\n    \"msg\": \"password=SECRETMARK42\"}, \"user\": \"ada\"\n}",
+                "{\n  \"outer\": {\n    \"msg\": \"password=***\"}, \"user\": \"ada\"\n}",
+            ),
+            (
+                "{\n  \"items\": [\n    \"password=SECRETMARK42\"], \"user\": \"ada\"\n}",
+                "{\n  \"items\": [\n    \"password=***\"], \"user\": \"ada\"\n}",
+            ),
+            (
+                "{\n  \"msg\": \"password=SECRETMARK42\"} tail",
+                "{\n  \"msg\": \"password=***\"} tail",
+            ),
+            (
+                "{\n  \"msg\": \"password=SECRETMARK42\"} \" extra\"",
+                "{\n  \"msg\": \"password=***\"} \" extra\"",
+            ),
+            (
+                "{\n  \"outer\": {\n    \"msg\": \"password=SECRETMARK42\"}, \"token\": \"SECRETMARK42\"\n}",
+                "{\n  \"outer\": {\n    \"msg\": \"password=***\n}",
+            ),
+            (
+                "{\n  \"outer\": {\n    \"msg\": \"password=SECRETMARK42\"} \"token\": \"SECRETMARK42\"\n}",
+                "{\n  \"outer\": {\n    \"msg\": \"password=***\n}",
+            ),
+            (
+                "{\n  \"msg\": \"password=SECRETMARK42\", \"token\": \"SECRETMARK42\"\n}",
+                "{\n  \"msg\": \"password=***\n}",
+            ),
+            (
+                r#"{"msg": "password=SECRETMARK42"} " extra""#,
+                r#"{"msg": "password=***"} " extra""#,
+            ),
+            (
+                r#"{"msg": "password=SECRETMARK42", "user": "ada"} tail"#,
+                r#"{"msg": "password=***", "user": "ada"} tail"#,
+            ),
+            (
+                r#"'{"msg": "password=SECRETMARK42", "user": "ada"}'"#,
+                r#"'{"msg": "password=***", "user": "ada"}'"#,
+            ),
+            (
+                r#"'["password=SECRETMARK42", "ada"]'"#,
+                r#"'["password=***", "ada"]'"#,
+            ),
+            (r#"'"password=SECRETMARK42"'"#, r#"'"password=***"'"#),
+        ] {
+            assert!(!want.contains("SECRETMARK42"));
+            assert_fixed_point(text, RuleSet::DEFAULT, want);
+        }
+    }
+
+    #[test]
+    fn conninfo_absent_value_resume_masks_nested_credentials() {
+        for (text, want) in [
+            (r#""password="password=S"#, r#""password="password=***"#),
+            (r#""pwd="password=S"#, r#""pwd="password=***"#),
+            (
+                r#"{"url":"https://x?password="password=S"","ok":1}"#,
+                r#"{"url":"https://x?password="password=***"#,
+            ),
+            (r#"\"password="foo\"bar""#, r#"\"password=***"#),
+        ] {
+            assert!(!want.contains("=S"));
+            assert_fixed_point(text, RuleSet::DEFAULT, want);
         }
     }
 }

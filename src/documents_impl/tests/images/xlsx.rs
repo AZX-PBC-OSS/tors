@@ -90,6 +90,48 @@ fn worksheet_placeholder() -> Vec<u8> {
     format!("<worksheet xmlns=\"{XLSX_S_NS}\"><sheetData/></worksheet>").into_bytes()
 }
 
+fn xlsx_with_shared_drawing(workbook: &str, sheets: &[(&str, &str)], img: &[u8]) -> Vec<u8> {
+    let rels: Vec<(String, String, String)> = sheets
+        .iter()
+        .map(|(rid, stem)| {
+            (
+                (*rid).to_string(),
+                XLSX_WORKSHEET_REL.to_string(),
+                format!("worksheets/{stem}.xml"),
+            )
+        })
+        .collect();
+    let rels_refs: Vec<(&str, &str, &str)> = rels
+        .iter()
+        .map(|(rid, rel, target)| (rid.as_str(), rel.as_str(), target.as_str()))
+        .collect();
+    let mut entries = base_xlsx_entries(workbook, &rels_xml(&rels_refs));
+    let drawing = drawing_xml(&one_cell_anchor(
+        (0, 0),
+        &picture_xml("rIdImg", " descr=\"Shared\""),
+    ));
+    for (_, stem) in sheets {
+        entries.push((
+            format!("xl/worksheets/{stem}.xml"),
+            0,
+            worksheet_placeholder(),
+        ));
+        entries.push((
+            format!("xl/worksheets/_rels/{stem}.xml.rels"),
+            0,
+            rels_xml(&[("rIdDraw", XLSX_DRAWING_REL, "../drawings/drawing1.xml")]).into_bytes(),
+        ));
+    }
+    entries.push(("xl/drawings/drawing1.xml".into(), 0, drawing.into_bytes()));
+    entries.push((
+        "xl/drawings/_rels/drawing1.xml.rels".into(),
+        0,
+        rels_xml(&[("rIdImg", XLSX_IMAGE_REL, "../media/pic.png")]).into_bytes(),
+    ));
+    entries.push(("xl/media/pic.png".into(), 0, img.to_vec()));
+    package_owned(&entries)
+}
+
 #[test]
 fn xlsx_follows_workbook_sheet_order_and_anchor_locations() {
     let logo = png(4, 5);
@@ -729,6 +771,14 @@ fn xlsx_requires_workbook_and_drawing_roots_and_resolvable_targets() {
     assert!(matches!(err, DocumentError::Convert(_)));
     assert!(err.to_string().contains("workbook root"), "{err}");
 
+    let mc_root_workbook = format!(
+        r#"<?xml version="1.0"?><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns="{XLSX_S_NS}" xmlns:r="{XLSX_R_NS}"><mc:Choice Requires="x"><sheets><sheet name="Root" sheetId="1" r:id="rIdSheet1"/></sheets></mc:Choice></mc:AlternateContent>"#
+    );
+    let bad_mc_root = package_owned(&base_xlsx_entries(&mc_root_workbook, &rels_xml(&[])));
+    let err = document_images(&bad_mc_root, Some("mcroot.xlsx"), None, &options).unwrap_err();
+    assert!(matches!(err, DocumentError::Convert(_)));
+    assert!(err.to_string().contains("workbook root"), "{err}");
+
     let workbook = workbook_xml(&[("Missing", "rIdSheet1")]);
     let workbook_rels = rels_xml(&[("rIdSheet1", XLSX_WORKSHEET_REL, "worksheets/sheet1.xml")]);
     let missing_sheet = package_owned(&base_xlsx_entries(&workbook, &workbook_rels));
@@ -774,4 +824,91 @@ fn xlsx_requires_workbook_and_drawing_roots_and_resolvable_targets() {
     let err = document_images(&wrong_drawing, Some("wrong.xlsx"), None, &options).unwrap_err();
     assert!(matches!(err, DocumentError::Convert(_)));
     assert!(err.to_string().contains("drawing root"), "{err}");
+}
+
+#[test]
+fn xlsx_sheet_attributes_require_their_namespaces() {
+    let img = png(2, 2);
+    let workbook = |sheet_attrs: &str| {
+        format!(
+            r#"<?xml version="1.0"?><workbook xmlns="{XLSX_S_NS}" xmlns:r="{XLSX_R_NS}" xmlns:foo="urn:decoy"><sheets><sheet {sheet_attrs}/></sheets></workbook>"#
+        )
+    };
+    let labels = |sheet_attrs: &str| -> Result<Vec<Option<String>>, DocumentError> {
+        let book =
+            xlsx_with_shared_drawing(&workbook(sheet_attrs), &[("rIdSheet1", "sheet1")], &img);
+        let result = document_images(
+            &book,
+            Some("namespaces.xlsx"),
+            None,
+            &DocumentImagesOptions::default(),
+        )?;
+        Ok(result
+            .images
+            .iter()
+            .map(|image| image.section_label.clone())
+            .collect())
+    };
+
+    assert_eq!(
+        labels(r#"name="Good" sheetId="1" r:id="rIdSheet1" foo:name="Decoy" foo:id="rIdDecoy""#)
+            .expect("namespaced sheet reads"),
+        vec![Some("Good".to_string())]
+    );
+    let err = labels(r#"foo:name="Decoy" sheetId="1" r:id="rIdSheet1""#)
+        .expect_err("a non-empty-namespace sheet name must refuse");
+    assert!(err.to_string().contains("missing its name"), "{err}");
+    let err = labels(r#"name="Good" sheetId="1" foo:id="rIdSheet1""#)
+        .expect_err("a non-relationships sheet id must refuse");
+    assert!(err.to_string().contains("relationship id"), "{err}");
+}
+
+#[test]
+fn xlsx_sheet_lists_honor_alternate_content_suppression() {
+    let img = png(2, 2);
+    let mc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+    let list_wrapped = format!(
+        r#"<?xml version="1.0"?><workbook xmlns="{XLSX_S_NS}" xmlns:r="{XLSX_R_NS}" xmlns:mc="{mc}"><mc:AlternateContent><mc:Choice Requires="x"><sheets><sheet name="Choice" sheetId="1" r:id="rIdSheet1"/></sheets></mc:Choice><mc:Fallback><sheets><sheet name="Fallback" sheetId="2" r:id="rIdSheet2"/></sheets></mc:Fallback></mc:AlternateContent></workbook>"#
+    );
+    let entry_wrapped = format!(
+        r#"<?xml version="1.0"?><workbook xmlns="{XLSX_S_NS}" xmlns:r="{XLSX_R_NS}" xmlns:mc="{mc}"><sheets><sheet name="First" sheetId="1" r:id="rIdSheet1"/><mc:AlternateContent><mc:Choice Requires="x"><sheet name="Second" sheetId="2" r:id="rIdSheet2"/></mc:Choice><mc:Fallback><mc:Choice/><sheet name="Third" sheetId="3" r:id="rIdSheet3"/></mc:Fallback></mc:AlternateContent></sheets></workbook>"#
+    );
+    let nested_wrapped = format!(
+        r#"<?xml version="1.0"?><workbook xmlns="{XLSX_S_NS}" xmlns:r="{XLSX_R_NS}" xmlns:mc="{mc}"><mc:AlternateContent><mc:Choice Requires="x"><sheets><sheet name="First" sheetId="1" r:id="rIdSheet1"/><mc:AlternateContent><mc:Choice Requires="x"><sheet name="Second" sheetId="2" r:id="rIdSheet2"/></mc:Choice><mc:Fallback><sheet name="Third" sheetId="3" r:id="rIdSheet3"/></mc:Fallback></mc:AlternateContent></sheets></mc:Choice><mc:Fallback><sheets><sheet name="Third" sheetId="3" r:id="rIdSheet3"/></sheets></mc:Fallback></mc:AlternateContent></workbook>"#
+    );
+    let sheets = [
+        ("rIdSheet1", "sheet1"),
+        ("rIdSheet2", "sheet2"),
+        ("rIdSheet3", "sheet3"),
+    ];
+    let labels = |workbook: &str| {
+        let book = xlsx_with_shared_drawing(workbook, &sheets, &img);
+        document_images(
+            &book,
+            Some("sheets.xlsx"),
+            None,
+            &DocumentImagesOptions::default(),
+        )
+        .expect("alternate-content workbook reads")
+        .images
+        .iter()
+        .map(|image| image.section_label.clone().unwrap_or_default())
+        .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        labels(&list_wrapped),
+        vec!["Choice"],
+        "a suppressed Fallback sheets element must not contribute sheets"
+    );
+    assert_eq!(
+        labels(&entry_wrapped),
+        vec!["First", "Second"],
+        "entry-level AlternateContent keeps the Choice and suppresses a Fallback even after a nested empty Choice"
+    );
+    assert_eq!(
+        labels(&nested_wrapped),
+        vec!["First", "Second"],
+        "a nested AlternateContent wrapper keeps entries at relative depth above the list wrapper depth"
+    );
 }

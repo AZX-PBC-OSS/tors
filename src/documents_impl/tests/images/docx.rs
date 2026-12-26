@@ -98,6 +98,25 @@ fn docx_package(
     package_owned(&standard_docx_entries(document_body, rels, media))
 }
 
+fn docx_image_locations(
+    document_body: &str,
+    rels: &[(&str, &str, &str)],
+    media: &[(&str, u16, &[u8])],
+) -> Result<Vec<String>, DocumentError> {
+    let bytes = docx_package(document_body, rels, media);
+    let result = document_images(
+        &bytes,
+        Some("attrs.docx"),
+        None,
+        &DocumentImagesOptions::default(),
+    )?;
+    Ok(result
+        .images
+        .iter()
+        .map(|image| image.location.clone().unwrap_or_default())
+        .collect())
+}
+
 fn find_local_header(bytes: &[u8], name: &str) -> usize {
     for at in 0..bytes.len().saturating_sub(30) {
         if bytes[at..at + 4] == ZIP_LOCAL_HEADER_SIG {
@@ -1791,5 +1810,172 @@ fn docx_tracked_change_paragraph_properties_do_not_shadow_outer_ppr() {
             .collect::<Vec<_>>(),
         vec![None, None, None],
         "a tracked-change Caption revision must not attach a caption to the preceding image"
+    );
+}
+
+#[test]
+fn docx_alternate_content_suppressed_fallback_not_reopened_by_nested_empty_choice() {
+    let img_a = png(2, 2);
+    let img_b = png(3, 3);
+    let rels = [
+        ("rIdA", IMAGE_REL, "media/a.png"),
+        ("rIdB", IMAGE_REL, "media/b.png"),
+    ];
+    let media = [
+        ("word/media/a.png", 0u16, img_a.as_slice()),
+        ("word/media/b.png", 0u16, img_b.as_slice()),
+    ];
+    let nested_cases = [
+        ("nested-empty-choice", "<mc:Choice/>".to_string()),
+        (
+            "nested-nonempty-choice",
+            format!("<mc:Choice>{}</mc:Choice>", drawing_xml("rIdB", "", "")),
+        ),
+        (
+            "nested-alternate-content",
+            format!(
+                "<mc:AlternateContent><mc:Choice>{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>",
+                drawing_xml("rIdB", "", ""),
+                drawing_xml("rIdB", "", ""),
+            ),
+        ),
+    ];
+    for (label, nested) in nested_cases {
+        let body = format!(
+            r#"<w:p><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="x">{}</mc:Choice><mc:Fallback>{nested}{}</mc:Fallback></mc:AlternateContent></w:p>"#,
+            drawing_xml("rIdA", "", ""),
+            drawing_xml("rIdB", "", ""),
+        );
+        assert_eq!(
+            docx_image_locations(&body, &rels, &media).expect("alternate-content docx reads"),
+            vec!["word/document.xml#rIdA"],
+            "{label}: a nested branch inside a suppressed Fallback must not reopen it"
+        );
+    }
+}
+
+#[test]
+fn docx_blip_embed_requires_relationships_namespace() {
+    let img_a = png(2, 2);
+    let img_b = png(3, 3);
+    let drawing_with_attrs = |attrs: &str| {
+        format!(
+            r#"<w:r><w:drawing><wp:inline><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip xmlns:foo="urn:decoy" {attrs}/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+        )
+    };
+    let rels = [
+        ("rIdA", IMAGE_REL, "media/a.png"),
+        ("rIdB", IMAGE_REL, "media/b.png"),
+    ];
+    let media = [
+        ("word/media/a.png", 0u16, img_a.as_slice()),
+        ("word/media/b.png", 0u16, img_b.as_slice()),
+    ];
+    let locations = |attrs: &str| {
+        docx_image_locations(
+            &format!("<w:p>{}</w:p>", drawing_with_attrs(attrs)),
+            &rels,
+            &media,
+        )
+    };
+
+    assert_eq!(
+        locations(r#"r:embed="rIdA" foo:embed="rIdB""#).expect("decoy sibling reads"),
+        vec!["word/document.xml#rIdA"],
+        "only the relationships-namespaced r:embed must select a part"
+    );
+    assert_eq!(
+        locations(
+            r#"xmlns:rel="http://purl.oclc.org/ooxml/officeDocument/relationships" rel:embed="rIdA" a="1" b="2" c="3" d="4" e="5" f="6" g="7" h="8""#
+        )
+        .expect("strict relationships namespace reads"),
+        vec!["word/document.xml#rIdA"],
+        "strict relationships namespace and spilled attribute storage both select the part"
+    );
+    for attrs in [
+        r#"embed="rIdB""#,
+        r#"foo:embed="rIdB""#,
+        r#"nope:embed="rIdB""#,
+    ] {
+        assert!(
+            locations(attrs)
+                .expect("non-qualifying decoys read")
+                .is_empty(),
+            "{attrs}: a non-relationships embed must not select a part"
+        );
+    }
+    let err = locations(
+        r#"xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rIdA" rel:embed="rIdB""#,
+    )
+    .expect_err("two qualifying relationships embed attributes must refuse");
+    assert!(err.to_string().contains("more than one"), "{err}");
+}
+
+#[test]
+fn docx_vml_imagedata_requires_relationships_and_office_namespaces() {
+    let img_a = png(2, 2);
+    let img_b = png(3, 3);
+    let rels = [
+        ("rIdA", IMAGE_REL, "media/a.png"),
+        ("rIdB", IMAGE_REL, "media/b.png"),
+    ];
+    let media = [
+        ("word/media/a.png", 0u16, img_a.as_slice()),
+        ("word/media/b.png", 0u16, img_b.as_slice()),
+    ];
+    let locations = |attrs: &str| {
+        docx_image_locations(
+            &format!(
+                r#"<w:p><w:pict><v:shape><v:imagedata xmlns:foo="urn:decoy" {attrs}/></v:shape></w:pict></w:p>"#
+            ),
+            &rels,
+            &media,
+        )
+    };
+
+    assert_eq!(
+        locations(r#"r:id="rIdA" o:relid="rIdB""#).expect("vml id preference reads"),
+        vec!["word/document.xml#rIdA"]
+    );
+    assert_eq!(
+        locations(r#"foo:id="rIdB" o:relid="rIdA""#).expect("office relid fallback reads"),
+        vec!["word/document.xml#rIdA"]
+    );
+    assert!(
+        locations(r#"foo:relid="rIdB""#)
+            .expect("wrong-namespace relid decoy reads")
+            .is_empty()
+    );
+}
+
+#[test]
+fn docx_heading_attributes_require_word_namespace() {
+    let img = png(2, 2);
+    let rels = [("rIdA", IMAGE_REL, "media/a.png")];
+    let media = [("word/media/a.png", 0u16, img.as_slice())];
+    let drawing = drawing_xml("rIdA", "", "");
+    let body = format!(
+        r#"<w:p><w:pPr><w:pStyle xmlns:foo="urn:decoy" foo:val="Heading1"/></w:pPr><w:r><w:t>DecoyStyle</w:t></w:r>{drawing}</w:p>
+           <w:p><w:pPr><w:outlineLvl val="0"/></w:pPr><w:r><w:t>DecoyOutline</w:t></w:r>{drawing}</w:p>
+           <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>RealStyle</w:t></w:r>{drawing}</w:p>
+           <w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>RealOutline</w:t></w:r>{drawing}</w:p>"#
+    );
+    let bytes = docx_package(&body, &rels, &media);
+    let result = document_images(
+        &bytes,
+        Some("headings.docx"),
+        None,
+        &DocumentImagesOptions::default(),
+    )
+    .expect("heading-style docx reads");
+    let headings: Vec<_> = result
+        .images
+        .iter()
+        .map(|image| image.heading.as_deref())
+        .collect();
+    assert_eq!(
+        headings,
+        vec![None, None, Some("RealStyle"), Some("RealOutline")],
+        "only w:val in the Word namespace selects a heading style"
     );
 }

@@ -5225,16 +5225,21 @@ class CompiledRedactor:
     ) -> list[RedactorSpan]: ...
 ```
 
-A declarative redaction spec compiled once, scanned with input-linear
-automaton walks; the `BTreeMap` log factor appears only on the builtin log
-rules' memoized multi-anchor and nested legacy empty-header chains, on
-conninfo's line-scoped sibling-sequence memo, on deferred `api_key` owner/fallback
-suppression's sort/partition path, and on compiled strict-auth candidate-frame
-canonicalization and suppression in same-stage strict/companion compositions or
-allowlisted fused strict presets; conninfo's line container views cover
-escape arities `0..=8` (at most 9 `O(N)` builds per line, total `O(N)` work
-and retained memory) with `O(log K)` active-container lookup (stack-inline
-for a single opener), failing closed above arity 8.
+A declarative redaction spec compiled once and scanned with automaton walks
+whose ordinary anchor paths are linear with no heap allocation for the
+per-lane memo; cold multi-anchor and nested legacy empty-header chains are
+O(N log N), deferred `api_key` owner/fallback suppression adds its
+sort/partition factor, compiled strict-auth candidate-frame canonicalization
+and suppression in same-stage strict/companion compositions or allowlisted
+fused strict presets add their bounded factor, and conninfo's line container
+views cover escape arities `0..=8` (at most 9 `O(N)` builds per line, total
+`O(N)` work and retained memory) with `O(log K)` active-container lookup
+(stack-inline for a single opener), failing closed above arity 8. Strictly
+linear time is not claimed when inline memo span/range/map storage spills to
+sorted storage (including the cookie wrapper line index, which spills
+`plain_spans` to a sorted `Vec` and `encoded` to a `BTreeMap`, with logarithmic
+lookups past inline capacity), or when more than four concurrent strict-tail
+keys share one probe bank.
 This is the surface for the redaction *a consumer writes
 themselves*: an application-specific token format, a path allowlist, a
 structured field with a checksum, a metadata key path, where the built-in
@@ -5247,17 +5252,21 @@ The engine is a **closed declarative vocabulary, not a pattern
 language**: seven rule kinds backed by linear-time `aho-corasick` + `memchr`
 walkers and a dedicated `memmem("://")` URL scanner, with no user regex, no
 callbacks, and no backtracking. Every compiled spec scans in linear time in
-the input on its non-memo paths: the `BTreeMap` log factor appears only where
-the builtin log rules' anchor-handoff memo populates its `BTreeMap`s
-(multi-anchor and nested legacy empty-header chains), in conninfo's line-scoped
-sibling-sequence memo's `BTreeMap`, in deferred `api_key` owner/fallback
-suppression's sort/partition path, and where a compiled same-stage strict-auth
-composition or allowlisted fused strict preset
+the input on its non-memo paths, with no heap allocation for the per-lane
+memo; cold multi-anchor and nested legacy empty-header chains are O(N log N)
+(builtin log rules' anchor-handoff memo populates its `BTreeMap`s), conninfo's
+line-scoped sibling-sequence memo adds its `BTreeMap` log factor, deferred
+`api_key` owner/fallback suppression adds its sort/partition factor, and a
+compiled same-stage strict-auth composition or allowlisted fused strict preset
 canonicalizes and suppresses strict candidate frames; conninfo's line container
 views cover escape arities `0..=8` (at most 9 `O(N)` builds per line, total
 `O(N)` work and retained memory) with `O(log K)` active-container lookup and
-fail-closed behavior above arity 8, so an adversarial near-miss flood cannot
-make a rule quadratic.
+fail-closed behavior above arity 8. Strictly linear time is not claimed when
+inline memo span/range/map storage spills to sorted storage (including the
+cookie wrapper line index, which spills `plain_spans` to a sorted `Vec` and
+`encoded` to a `BTreeMap`, with logarithmic lookups past inline capacity), or
+when more than four concurrent strict-tail keys share one probe bank, so an
+adversarial near-miss flood cannot make a rule quadratic.
 Nine closed pure-Rust validators replace predicate callbacks; a shape
 the vocabulary cannot express is a new rule kind with its own pinned
 contract, not a new syntax (see [Design and scope](design.md)). Why a
@@ -17500,8 +17509,11 @@ OPC member path (or exact tokenizer-decoded HTML `data:` URL). Repeated
 placements of one logo share one source and charge `max_total_bytes` once, so
 `sum(image.size_bytes)` can exceed `max_total_bytes` while native retained
 payload remains bounded by it. An explicit `max_bytes` binds before the
-authoritative read (OOXML path default 512 MiB, HTML path default 32 MiB;
-caller-held `data=` is scanned as supplied).
+authoritative read: auto-detected path reads inspect at most the bounded
+64 KiB prefix for non-ZIP capability refusals, while explicit `max_bytes`
+binds before ZIP directory inspection as well as any authoritative read
+(OOXML path default 512 MiB, HTML path default 32 MiB; caller-held `data=` is
+scanned as supplied).
 
 Refused formats fail closed with `ValueError` before whole-file reads: PDF
 (use [`page_images`](#torsdocumentspage_images)), XLSB, ODF, legacy
@@ -17513,7 +17525,12 @@ footnotes, endnotes, or comments), PPTX slides (not layouts, masters, or
 notes), and XLSX worksheet drawings (not legacy VML or rich-value cell
 images). External URLs and unreferenced orphan media are never fetched or
 emitted; v1 excludes HTML `<object data>`, CSS `url(...)`, `srcset`,
-`<video poster>`, `<embed>`, and `<link>`.
+`<video poster>`, `<embed>`, and `<link>`. The HTML pass tracks open-context
+frames only for `<template>` and foreign-content nesting (`<svg>`/`<math>`
+roots and non-void HTML elements inside them), and enforces a fail-closed
+ceiling of 4,096 simultaneously open context frames (raising `ValueError`
+past it, while ordinary HTML elements outside those contexts and properly
+closed documents stream cleanly).
 
 Returned bytes are raw, unsanitized document payloads (SVG can carry active
 script/XSS when rendered unsanitized); all text provenance fields are

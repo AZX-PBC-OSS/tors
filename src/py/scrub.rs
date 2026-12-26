@@ -202,8 +202,13 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// container-frame work on an active line bounded by the furthest queried
 /// offset on that line, while cold multi-anchor handoff chains and deferred
 /// `api_key` owner/fallback suppression remain O(N log N), conninfo's
-/// line-scoped sibling-sequence memo adds its `BTreeMap` log factor, and
-/// line container views cover escape arities `0..=8` in bounded `O(N)` work
+/// line-scoped sibling-sequence memo adds its `BTreeMap` log factor, strictly
+/// linear time is not claimed when inline memo span/range/map storage spills
+/// to sorted storage (including the cookie wrapper line index, which spills
+/// `plain_spans` to a sorted `Vec` and `encoded` to a `BTreeMap`, with
+/// logarithmic lookups past inline capacity), or when more than four
+/// concurrent strict-tail keys share one probe bank, and line container views
+/// cover escape arities `0..=8` in bounded `O(N)` work
 /// and retained memory plus `O(log K)` active lookup; the
 /// `bare_bearer` and `bare_bearer_strict` reserved key guards stay
 /// unconditional rather than active-owner gated, a documented deferred
@@ -321,8 +326,13 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// container-frame work on an active line bounded by the furthest queried
 /// offset on that line, while cold multi-anchor handoff chains and deferred
 /// `api_key` owner/fallback suppression remain O(N log N), conninfo's
-/// line-scoped sibling-sequence memo adds its `BTreeMap` log factor, and
-/// line container views cover escape arities `0..=8` in bounded `O(N)` work
+/// line-scoped sibling-sequence memo adds its `BTreeMap` log factor, strictly
+/// linear time is not claimed when inline memo span/range/map storage spills
+/// to sorted storage (including the cookie wrapper line index, which spills
+/// `plain_spans` to a sorted `Vec` and `encoded` to a `BTreeMap`, with
+/// logarithmic lookups past inline capacity), or when more than four
+/// concurrent strict-tail keys share one probe bank, and line container views
+/// cover escape arities `0..=8` in bounded `O(N)` work
 /// and retained memory plus `O(log K)` active lookup. In a
 /// colon-framed value `&` ends the
 /// value only before a complete active handoff, a non-anchor logfmt field, or

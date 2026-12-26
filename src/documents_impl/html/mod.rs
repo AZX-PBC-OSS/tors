@@ -17,6 +17,8 @@ use memchr::memchr;
 
 use crate::html_encoding::{HtmlDecoding, html_decoding, html_text, is_html_whitespace};
 
+#[cfg(test)]
+pub(super) use self::context::MAX_HTML_OPEN_FRAMES;
 pub(super) use self::context::normalize_html_text;
 use self::context::{HtmlContextStack, NoscriptMode, RawTextMode, classify_rawtext_tag};
 pub(super) use self::images::extract_html_images;

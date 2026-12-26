@@ -210,8 +210,12 @@ wrapper frame, and a matched frame (`(Authorization: ) "" status=200`) stay
 unchanged. Punctuation, container-bracket, and empty-quote handling is linear
 in the input, with container-frame work on an active line bounded by the
 furthest queried offset on that line; cold multi-anchor handoff chains remain
-O(N log N), and conninfo's line-scoped sibling-sequence verdict memo adds its
-`BTreeMap` log factor. The `;&<k>=<v>` shape
+O(N log N), conninfo's line-scoped sibling-sequence verdict memo adds its
+`BTreeMap` log factor, and strictly linear time is not claimed when inline
+memo span/range/map storage spills to sorted storage (including the cookie
+wrapper line index, which spills `plain_spans` to a sorted `Vec` and `encoded`
+to a `BTreeMap`, with logarithmic lookups past inline capacity), or when more
+than four concurrent strict-tail keys share one probe bank. The `;&<k>=<v>` shape
 (`Authorization: ;&mac=TOPSECRET123` becomes
 `Authorization: ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
 (`Authorization: Bearer Token &mac=TOPSECRET123` becomes
@@ -281,7 +285,12 @@ views add their own bounded factor: escape arities `0..=8` build at most 9
 `O(log K)` active-container lookup and a stack-inline slot for a single
 opener; escape arity above 8 fails closed.
 The punctuation, container-bracket, and empty-quote grammar work is linear in
-the input and does not change the cold multi-anchor O(N log N) bound. `cookie_headers` masks
+the input and does not change the cold multi-anchor O(N log N) bound.
+Strictly linear time is not claimed when inline memo span/range/map storage
+spills to sorted storage (including the cookie wrapper line index, which
+spills `plain_spans` to a sorted `Vec` and `encoded` to a `BTreeMap`, with
+logarithmic lookups past inline capacity), or when more than four concurrent
+strict-tail keys share one probe bank. `cookie_headers` masks
 comma-joined quoted cookie lists whole (`Cookie: theme="dark",
 session=SECRETVALUE` and `Cookie: a="foo', bar", b=SECRET` become
 `Cookie: ***`), keeps a quoted-key record boundary
@@ -578,11 +587,17 @@ When reporting, include:
   CRC-32, and a 512 MiB cumulative backstop), parses `.rels`/placement XML
   with a checked single-root DTD/entity-refusing driver at depth 100, and
   never fetches `TargetMode="External"` relationships, `http(s)` URLs, or
-  local paths. Its header-only image probing never decodes pixels or allocates
-  from declared dimensions; PNG `pHYs`/JPEG APP0 `JFIF\0` DPI and raster
-  dimensions come from bounded header scans (1 MiB cap) behind the BMP
-  signed-height, VP8 keyframe/chunk-length and 14-bit dimension, and ICO
-  directory-length guards. Returned bytes are raw,
+  local paths. An explicit `max_bytes` binds before ZIP directory inspection
+  and every authoritative read; under the default, `path=` reads cap OOXML at
+  512 MiB and HTML at 32 MiB, while caller-held `data=` is scanned as
+  supplied. Auto-detected path reads inspect at most a bounded 64 KiB prefix
+  for non-ZIP capability refusals. The HTML pass enforces a fail-closed
+  ceiling of 4,096 simultaneously open tracked context frames (`<template>`
+  and foreign-content nesting). Its header-only image probing never decodes
+  pixels or allocates from declared dimensions; PNG `pHYs`/JPEG APP0 `JFIF\0`
+  DPI and raster dimensions come from bounded header scans (1 MiB cap) behind
+  the BMP signed-height, VP8 keyframe/chunk-length and 14-bit dimension, and
+  ICO directory-length guards. Returned bytes are raw,
   unsanitized document payloads: an `image/svg+xml` payload can carry active
   script/XSS vectors if rendered unsanitized in a browser or webview. All text
   metadata (`source_path`, `location`, `section_label`, `heading`, `alt_text`,

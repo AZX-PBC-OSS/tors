@@ -4971,6 +4971,81 @@ def test_conninfo_nested_safe_siblings_survive_serializer_arities(
             ["auth_headers_strict"],
             "Authorization: Bearer ***",
         ),
+        (
+            '{\n  "msg": "password=SECRETMARK42",\n  "user": "ada"\n}',
+            LOG_RULES_ALL,
+            '{\n  "msg": "password=***",\n  "user": "ada"\n}',
+        ),
+        (
+            '{\n  "msg": "password=SECRETMARK42", "user": "ada"\n}',
+            LOG_RULES_ALL,
+            '{\n  "msg": "password=***", "user": "ada"\n}',
+        ),
+        (
+            '{\n  "items": [\n    "safe", "password=SECRETMARK42", "safe2"\n  ]\n}',
+            LOG_RULES_ALL,
+            '{\n  "items": [\n    "safe", "password=***", "safe2"\n  ]\n}',
+        ),
+        (
+            '{\n  "outer": {\n    "msg": "password=SECRETMARK42"}, "user": "ada"\n}',
+            LOG_RULES_ALL,
+            '{\n  "outer": {\n    "msg": "password=***"}, "user": "ada"\n}',
+        ),
+        (
+            '{\n  "items": [\n    "password=SECRETMARK42"], "user": "ada"\n}',
+            LOG_RULES_ALL,
+            '{\n  "items": [\n    "password=***"], "user": "ada"\n}',
+        ),
+        (
+            '{\n  "msg": "password=SECRETMARK42"} tail',
+            LOG_RULES_ALL,
+            '{\n  "msg": "password=***"} tail',
+        ),
+        (
+            '{\n  "msg": "password=SECRETMARK42"} " extra"',
+            LOG_RULES_ALL,
+            '{\n  "msg": "password=***"} " extra"',
+        ),
+        (
+            '{\n  "outer": {\n    "msg": "password=SECRETMARK42"} "token": "SECRETMARK42"\n}',
+            LOG_RULES_ALL,
+            '{\n  "outer": {\n    "msg": "password=***\n}',
+        ),
+        (
+            '{\n  "msg": "password=SECRETMARK42", "token": "SECRETMARK42"\n}',
+            LOG_RULES_ALL,
+            '{\n  "msg": "password=***\n}',
+        ),
+        (
+            '{"outer":{"msg":"password=SECRETMARK41"},"token":"SECRETMARK42"}',
+            LOG_RULES_ALL,
+            '{"outer":{"msg":"password=***',
+        ),
+        (
+            '{"msg":"password=SECRETMARK41" "password":"SECRETMARK42"}',
+            LOG_RULES_ALL,
+            '{"msg":"password=***"}',
+        ),
+        (
+            '{"msg":"password=SECRETMARK41"\t"password":"SECRETMARK42"}',
+            LOG_RULES_ALL,
+            '{"msg":"password=***"}',
+        ),
+        (
+            repr(json.dumps({"msg": "password=SECRETMARK42", "user": "ada"})),
+            LOG_RULES_ALL,
+            repr(json.dumps({"msg": "password=***", "user": "ada"})),
+        ),
+        (
+            '"password="password=S',
+            LOG_RULES_ALL,
+            '"password="password=***',
+        ),
+        (
+            r'\"password="foo\"bar"',
+            LOG_RULES_ALL,
+            r'\"password=***',
+        ),
     ],
     ids=[
         "spaced-credential-sibling",
@@ -4979,6 +5054,21 @@ def test_conninfo_nested_safe_siblings_survive_serializer_arities(
         "leading-escaped-whitespace",
         "nested-known-scheme",
         "quoted-status-credential",
+        "pretty-json-record",
+        "pretty-json-same-line-sibling",
+        "pretty-json-later-array-element",
+        "pretty-json-nested-object-close-sibling",
+        "pretty-json-nested-array-close-sibling",
+        "pretty-json-close-trailing-text",
+        "pretty-json-close-quoted-trailing-text",
+        "pretty-json-close-missing-comma-credential",
+        "pretty-json-credential-sibling",
+        "compact-nested-close-credential-sibling",
+        "compact-whitespace-credential-sibling-space",
+        "compact-whitespace-credential-sibling-tab",
+        "repr-json-record",
+        "absent-value-nested-credential",
+        "quoted-leg-wrapper-clamp",
     ],
 )
 def test_conninfo_and_tail_hardening_parity(

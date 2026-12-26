@@ -52,6 +52,49 @@ def _skip_hspace(text: str, i: int) -> int:
     return i
 
 
+def _skip_json_ws(text: str, i: int, allow_escaped_ws: bool) -> int:
+    """Horizontal whitespace plus, when ``allow_escaped_ws`` is set, the
+    two-byte repr whitespace escapes (``\\n``, ``\\r``, ``\\t``) that flattened
+    pretty JSON uses between tokens inside a repr-wrapped record."""
+    n = len(text)
+    while i < n:
+        if text[i] in " \t":
+            i += 1
+        elif (
+            allow_escaped_ws
+            and text[i] == "\\"
+            and i + 1 < n
+            and text[i + 1] in "nrt"
+        ):
+            i += 2
+        else:
+            break
+    return i
+
+
+def _skip_serialized_json_ws(text: str, i: int, arity: int) -> int:
+    """Skip JSON whitespace whose escapes may belong to outer serializers."""
+    n = len(text)
+    while i < n:
+        if text[i] in " \t":
+            i += 1
+            continue
+        if text[i] != "\\":
+            break
+        run_start = i
+        while i < n and text[i] == "\\":
+            i += 1
+        slashes = i - run_start
+        outer_escape = slashes <= arity or (
+            arity > 0 and slashes > 0 and slashes & (slashes - 1) == 0
+        )
+        if outer_escape and text[i : i + 1] in ("n", "r", "t"):
+            i += 1
+            continue
+        return run_start
+    return i
+
+
 def _has_odd_preceding_backslashes_since(text: str, pos: int, floor: int = 0) -> bool:
     """Whether ``pos`` is preceded (down to ``floor``) by an odd run of
     backslashes."""
@@ -376,8 +419,11 @@ class _FollowingQuotedKeyScan:
     """Iterator over the plausible value offsets after a quoted key's closing
     frame. ``key_start`` sits after the opening quote."""
 
-    def __init__(self, text: str, key_start: int) -> None:
+    def __init__(
+        self, text: str, key_start: int, allow_escaped_ws: bool = False
+    ) -> None:
         self.text = text
+        self.allow_escaped_ws = allow_escaped_ws
         opening = _quote_frame_before(text, key_start)
         if opening is None:
             self.valid = False
@@ -405,10 +451,10 @@ class _FollowingQuotedKeyScan:
             if text[i] == self.quote:
                 self.finished = True
                 if not self.escaped:
-                    colon = _skip_hspace(text, i + 1)
+                    colon = _skip_json_ws(text, i + 1, self.allow_escaped_ws)
                     if text[colon : colon + 1] == ":":
                         self.i = i + 1
-                        return _skip_hspace(text, colon + 1)
+                        return _skip_json_ws(text, colon + 1, self.allow_escaped_ws)
                 self.i = i + 1
                 return None
             if text[i] != "\\":
@@ -440,10 +486,10 @@ class _FollowingQuotedKeyScan:
             if closes:
                 if slashes == 1 and self.escaped:
                     self.finished = True
-                colon = _skip_hspace(text, i)
+                colon = _skip_json_ws(text, i, self.allow_escaped_ws)
                 if text[colon : colon + 1] == ":":
                     self.i = i
-                    return _skip_hspace(text, colon + 1)
+                    return _skip_json_ws(text, colon + 1, self.allow_escaped_ws)
                 if self.finished:
                     self.i = i
                     return None
@@ -453,12 +499,16 @@ class _FollowingQuotedKeyScan:
 
 
 def _following_quoted_key_value_starts(
-    text: str, key_start: int, accept: Callable[[int], bool]
+    text: str,
+    key_start: int,
+    accept: Callable[[int], bool],
+    *,
+    allow_escaped_ws: bool = False,
 ) -> bool:
     """Try each plausible quoted-key closer after ``key_start`` (the offset
     after the opening quote), calling ``accept`` with the value offset after its
     colon and continuing when it declines."""
-    scan = _FollowingQuotedKeyScan(text, key_start)
+    scan = _FollowingQuotedKeyScan(text, key_start, allow_escaped_ws)
     while True:
         value = scan.next_value()
         if value is None:
@@ -535,6 +585,43 @@ def _wrapper_marker_at(text: str, at: int, quote: str, arity: int) -> int | None
     return at + arity
 
 
+def _json_unicode_code_unit(text: str, pos: int) -> tuple[int, int] | None:
+    if pos >= len(text) or text[pos] != "u":
+        return None
+    digits = text[pos + 1 : pos + 5]
+    if len(digits) != 4 or any(
+        char not in "0123456789abcdefABCDEF" for char in digits
+    ):
+        return None
+    return int(digits, 16), pos + 5
+
+
+def _wrapper_outer_unicode_escape_end(
+    text: str, pos: int, quote: str, slashes: int, arity: int
+) -> int | None:
+    """End an outer Unicode escape only when it decodes to inert raw text."""
+    if slashes > arity:
+        return None
+    parsed = _json_unicode_code_unit(text, pos)
+    if parsed is None:
+        return None
+    first, end = parsed
+    if first < 0x20 or first in (ord(quote), ord("\\")):
+        return None
+    if 0xD800 <= first <= 0xDBFF:
+        next_pos = end + slashes
+        if text[end:next_pos] != "\\" * slashes:
+            return None
+        parsed = _json_unicode_code_unit(text, next_pos)
+        if parsed is None:
+            return None
+        second, end = parsed
+        return end if 0xDC00 <= second <= 0xDFFF else None
+    if 0xDC00 <= first <= 0xDFFF:
+        return None
+    return end
+
+
 def _wrapper_json_string_end_with_stride(
     text: str, at: int, quote: str, arity: int, stride: int
 ) -> int | None:
@@ -568,6 +655,13 @@ def _wrapper_json_string_end_with_stride(
                 return i + 1
             i += 1
             continue
+        if text[i] == "u":
+            escape_end = _wrapper_outer_unicode_escape_end(
+                text, i, quote, slashes, arity
+            )
+            if escape_end is not None:
+                i = escape_end
+                continue
         if stride == arity + 2 and slashes == 1 and quote == '"' and text[i] == "'":
             # Python repr escapes its outer single quote even though JSON
             # leaves apostrophes alone; this is not an inner escape level.
@@ -599,7 +693,7 @@ def _wrapper_json_value_end_with_stride(
     state = "value"
     n = len(text)
     while True:
-        i = _skip_hspace(text, i)
+        i = _skip_serialized_json_ws(text, i, arity)
         if state == "value":
             if i >= n:
                 return None
@@ -662,7 +756,7 @@ def _wrapper_json_value_end_with_stride(
             )
             if key_end is None:
                 return None
-            colon = _skip_hspace(text, key_end)
+            colon = _skip_serialized_json_ws(text, key_end, arity)
             if not text.startswith(":", colon):
                 return None
             i = colon + 1
@@ -707,23 +801,23 @@ def _wrapper_json_object_tail_end_with_stride(
         )
         if value_end is None:
             return None
-        after = _skip_hspace(text, value_end)
+        after = _skip_serialized_json_ws(text, value_end, arity)
         if after >= len(text) or text[after] in "\r\n":
             return after
         if text[after] in "}])":
             return after + 1
         if text[after] != ",":
             return None
-        key_start = _skip_hspace(text, after + 1)
+        key_start = _skip_serialized_json_ws(text, after + 1, arity)
         key_end = _wrapper_json_string_end_with_stride(
             text, key_start, quote, arity, stride
         )
         if key_end is None:
             return None
-        colon = _skip_hspace(text, key_end)
+        colon = _skip_serialized_json_ws(text, key_end, arity)
         if not text.startswith(":", colon):
             return None
-        value_start = _skip_hspace(text, colon + 1)
+        value_start = _skip_serialized_json_ws(text, colon + 1, arity)
 
 
 def _wrapper_json_object_tail_end(
@@ -745,14 +839,14 @@ def _wrapper_json_array_tail_end_with_stride(
         )
         if value_end is None:
             return None
-        after = _skip_hspace(text, value_end)
+        after = _skip_serialized_json_ws(text, value_end, arity)
         if after >= len(text) or text[after] in "\r\n":
             return after
         if text[after] in "}])":
             return after + 1
         if text[after] != ",":
             return None
-        value_start = _skip_hspace(text, after + 1)
+        value_start = _skip_serialized_json_ws(text, after + 1, arity)
 
 
 def _wrapper_json_outer_closer_at(
@@ -767,7 +861,7 @@ def _wrapper_json_outer_closer_at(
         if after >= n or text[after] in "\r\n":
             return True
         if text[after] == ",":
-            next_start = _skip_hspace(text, after + 1)
+            next_start = _skip_serialized_json_ws(text, after + 1, arity)
             original_arity = arity
             member_arity: int | None
             if crossed_closers:
@@ -787,9 +881,11 @@ def _wrapper_json_outer_closer_at(
                     text, next_start, quote, member_arity
                 )
                 if key_end is not None:
-                    colon = _skip_hspace(text, key_end)
+                    colon = _skip_serialized_json_ws(text, key_end, member_arity)
                     if text.startswith(":", colon):
-                        value_start = _skip_hspace(text, colon + 1)
+                        value_start = _skip_serialized_json_ws(
+                            text, colon + 1, member_arity
+                        )
                         end = _wrapper_json_object_tail_end(
                             text, value_start, quote, member_arity
                         )
@@ -805,7 +901,7 @@ def _wrapper_json_outer_closer_at(
                 arity, end = member_end
                 if end > 0 and text[end - 1] == "}":
                     crossed_closers = True
-                after = _skip_hspace(text, end)
+                after = _skip_serialized_json_ws(text, end, arity)
                 continue
             else:
                 end = _wrapper_json_array_tail_end_with_stride(
@@ -819,13 +915,13 @@ def _wrapper_json_outer_closer_at(
                     return False
                 if end > 0 and text[end - 1] in "}])":
                     crossed_closers = True
-                after = _skip_hspace(text, end)
+                after = _skip_serialized_json_ws(text, end, arity)
                 continue
         elif text[after] in "}])":
             crossed_closers = True
             while after < n and text[after] in "}])":
                 after += 1
-            after = _skip_hspace(text, after)
+            after = _skip_serialized_json_ws(text, after, arity)
             continue
         if after >= n or text[after] in "\r\n":
             return True

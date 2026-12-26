@@ -46,6 +46,7 @@ magnitude is not a reason to expose per-PR legs to scheduler noise.
 
 from __future__ import annotations
 
+import ast
 import json
 from collections.abc import Callable, Sequence
 
@@ -1484,6 +1485,150 @@ class TestApiKeyHeaderListScaling:
             lambda: tors.scrub_log_text(large_text, rules),
             factor=4,
             label="the conninfo array-of-objects pin",
+        )
+
+    @pytest.mark.timing
+    def test_conninfo_pretty_json_member_records_stay_linear(self) -> None:
+        """Many pretty-printed JSON members must not rescan each member line."""
+
+        def build(count: int) -> str:
+            members = [
+                f'  "u{index}": "https://x?password=x"' for index in range(count)
+            ]
+            return "{\n" + ",\n".join(members) + "\n}"
+
+        small_text = build(200)
+        large_text = build(800)
+        rules = ["uri_query_creds_extended"]
+        for text in (small_text, large_text):
+            out = tors.scrub_log_text(text, rules)
+            assert "password=x" not in out
+            assert json.loads(out) == json.loads(text.replace("password=x", "password=***"))
+            assert tors.scrub_log_text(out, rules) == out
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the conninfo pretty JSON member record pin",
+        )
+
+    @pytest.mark.timing
+    def test_conninfo_multiline_close_siblings_stay_linear(self) -> None:
+        """Nested close-led records must memoize their validated sibling tails."""
+
+        def build(count: int) -> str:
+            siblings = ", ".join(
+                f'"u{index}": "https://x?password=x"' for index in range(count)
+            )
+            return (
+                '{\n  "outer": {\n    "msg": "https://x?password=x"}, '
+                + siblings
+                + "} tail"
+            )
+
+        small_text = build(200)
+        large_text = build(800)
+        rules = ["uri_query_creds_extended"]
+        for text in (small_text, large_text):
+            out = tors.scrub_log_text(text, rules)
+            decoded, end = json.JSONDecoder().raw_decode(out)
+            assert out[end:] == " tail"
+            expected = text.replace("password=x", "password=***").removesuffix(" tail")
+            assert decoded == json.loads(expected)
+            assert "password=x" not in out
+            assert tors.scrub_log_text(out, rules) == out
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the conninfo multiline close sibling pin",
+        )
+
+    @pytest.mark.timing
+    def test_conninfo_repr_record_members_stay_linear(self) -> None:
+        """Credential members in one serialized record must not rescan its tail."""
+
+        def build(count: int) -> str:
+            return repr(
+                json.dumps([f"https://x?password=value{index}" for index in range(count)])
+            )
+
+        small_text = build(100)
+        large_text = build(400)
+        rules = ["uri_query_creds_extended"]
+        for count, text in ((100, small_text), (400, large_text)):
+            out = tors.scrub_log_text(text, rules)
+            decoded = json.loads(ast.literal_eval(out))
+            assert decoded == ["https://x?password=***"] * count
+            assert tors.scrub_log_text(out, rules) == out
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the conninfo repr record member pin",
+        )
+
+    @pytest.mark.timing
+    def test_conninfo_repr_records_on_one_line_stay_linear(self) -> None:
+        """Many small repr records on one line must stay linear."""
+
+        def build(count: int) -> str:
+            return " ".join(repr(json.dumps("https://x?password=x")) for _ in range(count))
+
+        small_text = build(200)
+        large_text = build(800)
+        rules = ["uri_query_creds_extended"]
+        for text in (small_text, large_text):
+            expected = text.replace("password=x", "password=***")
+            out = tors.scrub_log_text(text, rules)
+            assert out == expected
+            assert tors.scrub_log_text(out, rules) == out
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the conninfo repr record one-line pin",
+        )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("shape", ["arrays", "objects"])
+    def test_conninfo_nested_container_credentials_stay_linear(self, shape: str) -> None:
+        """Nested JSON containers carrying a credential at each level must stay linear."""
+
+        def build(levels: int) -> str:
+            text = '"leaf"'
+            for index in range(levels):
+                if shape == "arrays":
+                    text = f'["https://x?password=SECRET{index}", ' + text + "]"
+                else:
+                    text = f'{{"msg": "https://x?password=SECRET{index}", "child": ' + text + "}"
+            return text
+
+        small_text = build(80)
+        large_text = build(320)
+        rules = ["uri_query_creds_extended"]
+        for levels, text in ((80, small_text), (320, large_text)):
+            out = tors.scrub_log_text(text, rules)
+            assert "password=SECRET" not in out
+            expected = '"leaf"'
+            for _ in range(levels):
+                if shape == "arrays":
+                    expected = '["https://x?password=***", ' + expected + "]"
+                else:
+                    expected = '{"msg": "https://x?password=***", "child": ' + expected + "}"
+            assert out == expected
+            assert json.loads(out) == json.loads(expected)
+            assert tors.scrub_log_text(out, rules) == out
+
+        _assert_process_cpu_growth(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label=f"the conninfo nested {shape} credential pin",
         )
 
 

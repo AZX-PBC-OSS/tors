@@ -9414,7 +9414,7 @@ class TestApiKeyHeaders:
             ),
             (
                 '{"outer":{"url":"https://x?password=secret"},"token":"v"}',
-                '{"outer":{"url":"https://x?password=***"},"token":"v"}',
+                '{"outer":{"url":"https://x?password=***',
             ),
             (
                 '{"a":"?password=secret", ("https://x?password=secret2")',
@@ -9672,6 +9672,628 @@ class TestApiKeyHeaders:
 
         assert out == expected
         assert "secret" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize("separator", ["\n", "\r\n"], ids=["lf", "crlf"])
+    def test_conninfo_pretty_json_records_preserve_siblings_and_fixed_point(
+        self, separator: str
+    ) -> None:
+        text = (
+            "{"
+            + separator
+            + '  "msg": "password=SECRETMARK42",'
+            + separator
+            + '  "user": "ada"'
+            + separator
+            + "}"
+        )
+        expected = (
+            "{"
+            + separator
+            + '  "msg": "password=***",'
+            + separator
+            + '  "user": "ada"'
+            + separator
+            + "}"
+        )
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert json.loads(out) == {"msg": "password=***", "user": "ada"}
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize(
+        ("text", "expected", "decoded"),
+        [
+            (
+                '{\n  "msg": "password=SECRETMARK42", "user": "ada"\n}',
+                '{\n  "msg": "password=***", "user": "ada"\n}',
+                {"msg": "password=***", "user": "ada"},
+            ),
+            (
+                '{\n  "msg": "password=SECRETMARK42", "user": {"token": "ok"}\n}',
+                '{\n  "msg": "password=***", "user": {"token": "ok"}\n}',
+                {"msg": "password=***", "user": {"token": "ok"}},
+            ),
+            (
+                '{\n  "items": [\n    "safe", "password=SECRETMARK42", "safe2"\n  ]\n}',
+                '{\n  "items": [\n    "safe", "password=***", "safe2"\n  ]\n}',
+                {"items": ["safe", "password=***", "safe2"]},
+            ),
+            (
+                '{\n  "outer": {\n    "msg": "password=SECRETMARK42"}, "user": "ada"\n}',
+                '{\n  "outer": {\n    "msg": "password=***"}, "user": "ada"\n}',
+                {"outer": {"msg": "password=***"}, "user": "ada"},
+            ),
+            (
+                '{\n  "items": [\n    "password=SECRETMARK42"], "user": "ada"\n}',
+                '{\n  "items": [\n    "password=***"], "user": "ada"\n}',
+                {"items": ["password=***"], "user": "ada"},
+            ),
+            (
+                '{\n  "outer": {\n    "msg": "password=SECRETMARK42"}, "token": "SECRETMARK42"\n}',
+                '{\n  "outer": {\n    "msg": "password=***\n}',
+                None,
+            ),
+            (
+                '{\n  "outer": {\n    "msg": "password=SECRETMARK42"} "token": "SECRETMARK42"\n}',
+                '{\n  "outer": {\n    "msg": "password=***\n}',
+                None,
+            ),
+            (
+                '{\n  "msg": "password=SECRETMARK42", "token": "SECRETMARK42"\n}',
+                '{\n  "msg": "password=***\n}',
+                None,
+            ),
+        ],
+        ids=[
+            "same-line-sibling",
+            "nested-safe-sibling",
+            "later-array-element",
+            "nested-object-close-sibling",
+            "nested-array-close-sibling",
+            "nested-close-credential-sibling",
+            "nested-close-missing-comma-credential",
+            "credential-sibling",
+        ],
+    )
+    def test_conninfo_multiline_json_record_same_line_sibling(
+        self, text: str, expected: str, decoded: dict[str, object] | None
+    ) -> None:
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+        if decoded is not None:
+            assert json.loads(out) == decoded
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                '{"outer":{"msg":"password=SECRETMARK41"},"token":"SECRETMARK42"}',
+                '{"outer":{"msg":"password=***',
+            ),
+            (
+                '{"outer":{"msg":"password=SECRETMARK41"},"password":"SECRETMARK42"}',
+                '{"outer":{"msg":"password=***',
+            ),
+        ],
+        ids=["token-sibling", "password-sibling"],
+    )
+    def test_conninfo_compact_nested_close_credential_sibling_fails_closed(
+        self, text: str, expected: str
+    ) -> None:
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert "SECRETMARK41" not in out
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+        redactor = CompiledRedactor([Rule.builtin("all", "log:all")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(out) == out
+
+    @pytest.mark.parametrize(
+        ("separator", "sibling"),
+        [
+            (" ", '"password":"SECRETMARK42"'),
+            ("\t", '"password":"SECRETMARK42"'),
+            (" ", '"token":"SECRETMARK42"'),
+            ("\t", '"token":"SECRETMARK42"'),
+        ],
+        ids=[
+            "space-password-sibling",
+            "tab-password-sibling",
+            "space-token-sibling",
+            "tab-token-sibling",
+        ],
+    )
+    def test_conninfo_whitespace_separated_credential_sibling_fails_closed(
+        self, separator: str, sibling: str
+    ) -> None:
+        text = f'{{"msg":"password=SECRETMARK41"{separator}{sibling}}}'
+        expected = '{"msg":"password=***"}'
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert "SECRETMARK41" not in out
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+        redactor = CompiledRedactor([Rule.builtin("all", "log:all")])
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(out) == out
+
+    @pytest.mark.parametrize(
+        ("text", "expected", "decoded"),
+        [
+            (
+                '{"msg": "password=SECRETMARK42", "user": "ada"} tail',
+                '{"msg": "password=***", "user": "ada"} tail',
+                {"msg": "password=***", "user": "ada"},
+            ),
+            (
+                '{\n  "msg": "password=SECRETMARK42"} tail',
+                '{\n  "msg": "password=***"} tail',
+                {"msg": "password=***"},
+            ),
+        ],
+        ids=["compact", "multiline-close"],
+    )
+    def test_conninfo_json_record_preserves_trailing_text(
+        self, text: str, expected: str, decoded: dict[str, object]
+    ) -> None:
+        out = scrub_log_text(text, LOG_RULES_ALL)
+        parsed, end = json.JSONDecoder().raw_decode(out)
+
+        assert out == expected
+        assert parsed == decoded
+        assert out[end:] == " tail"
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    def test_conninfo_repr_json_records_preserve_siblings_and_fixed_point(self) -> None:
+        cases = [
+            (
+                {"msg": "password=SECRETMARK42", "user": "ada"},
+                {"msg": "password=***", "user": "ada"},
+            ),
+            (["password=SECRETMARK42", "ada"], ["password=***", "ada"]),
+            ("password=SECRETMARK42", "password=***"),
+        ]
+        for value, expected_value in cases:
+            text = repr(json.dumps(value))
+            expected = repr(json.dumps(expected_value))
+            out = scrub_log_text(text, LOG_RULES_ALL)
+
+            assert out == expected
+            assert json.loads(ast.literal_eval(out)) == expected_value
+            assert "SECRETMARK42" not in out
+            assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+            assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize(
+        ("text", "rules"),
+        [
+            (
+                repr(json.dumps({"msg": "password=SECRETMARK41", "password": "SECRETMARK42"})),
+                LOG_RULES_ALL,
+            ),
+            (
+                repr(json.dumps({"msg": "password=SECRETMARK41", "token": "SECRETMARK42"})),
+                LOG_RULES_ALL,
+            ),
+            (
+                repr(
+                    json.dumps(
+                        {"url": "https://x?password=SECRETMARK41", "token": "SECRETMARK42"}
+                    )
+                ),
+                ["uri_query_creds_extended"],
+            ),
+            (
+                repr(
+                    json.dumps(
+                        {"msg": "password=SECRETMARK41", "password": "SECRETMARK42"},
+                        indent=2,
+                    )
+                ),
+                LOG_RULES_ALL,
+            ),
+            (
+                repr("{'msg': 'password=SECRETMARK41', 'password': 'SECRETMARK42'}"),
+                LOG_RULES_ALL,
+            ),
+            (
+                json.dumps(
+                    json.dumps(
+                        {"msg": "password=SECRETMARK41", "password": "SECRETMARK42"}
+                    )
+                ),
+                LOG_RULES_ALL,
+            ),
+            (
+                json.dumps(
+                    {
+                        "raw": json.dumps(
+                            {"msg": "password=SECRETMARK41", "password": "SECRETMARK42"}
+                        )
+                    }
+                ),
+                LOG_RULES_ALL,
+            ),
+            (
+                '\'{"msg": "password=SECRETMARK41" "password": "SECRETMARK42"}\'',
+                LOG_RULES_ALL,
+            ),
+        ],
+        ids=[
+            "repr-password-sibling",
+            "repr-token-sibling",
+            "repr-uri-query-token-sibling",
+            "repr-pretty-password-sibling",
+            "double-quoted-repr-password-sibling",
+            "double-encoded-password-sibling",
+            "escaped-raw-password-sibling",
+            "repr-missing-comma-password-sibling",
+        ],
+    )
+    def test_conninfo_repr_json_credential_siblings_fail_closed(
+        self, text: str, rules: list[str]
+    ) -> None:
+        out = scrub_log_text(text, rules)
+
+        assert "SECRETMARK41" not in out
+        assert "SECRETMARK42" not in out
+        assert "password=***" in out
+        assert reference_scrub_log_text(text, rules) == out
+        assert scrub_log_text(out, rules) == out
+
+    def test_conninfo_repr_pretty_json_records_preserve_separators_and_fixed_point(
+        self,
+    ) -> None:
+        cases = [
+            (
+                {"msg": "password=SECRETMARK42", "user": "ada"},
+                {"msg": "password=***", "user": "ada"},
+            ),
+            (["password=SECRETMARK42", "ada"], ["password=***", "ada"]),
+            (
+                {"msg": "password=SECRETMARK42", "nested": {"user": "ada"}},
+                {"msg": "password=***", "nested": {"user": "ada"}},
+            ),
+        ]
+        for value, expected_value in cases:
+            text = repr(json.dumps(value, indent=2))
+            expected = repr(json.dumps(expected_value, indent=2))
+            out = scrub_log_text(text, LOG_RULES_ALL)
+
+            assert out == expected
+            assert json.loads(ast.literal_eval(out)) == expected_value
+            assert "SECRETMARK42" not in out
+            assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+            assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    def test_conninfo_repr_pretty_json_variants_and_malformed_tail(self) -> None:
+        value = {"msg": "password=SECRETMARK42", "user": "ada"}
+        expected_value = {"msg": "password=***", "user": "ada"}
+        variants = [
+            repr(json.dumps(value, indent="\t")),
+            repr(json.dumps(value, indent=2)).replace("\\n", "\\r\\n"),
+        ]
+        for text in variants:
+            out = scrub_log_text(text, LOG_RULES_ALL)
+
+            assert "SECRETMARK42" not in out
+            assert json.loads(ast.literal_eval(out)) == expected_value
+            assert reference_scrub_log_text(text, LOG_RULES_ALL) == out
+            assert scrub_log_text(out, LOG_RULES_ALL) == out
+        malformed = repr('{\n  "msg": "password=SECRETMARK42"\n  }, broken}')
+        out = scrub_log_text(malformed, LOG_RULES_ALL)
+
+        assert "SECRETMARK42" not in out
+        assert out == '\'{\\n  "msg": "password=***'
+        assert reference_scrub_log_text(malformed, LOG_RULES_ALL) == out
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize("nested", ["object", "array"])
+    def test_conninfo_repr_nested_credential_siblings_match_plain_json(
+        self, nested: str
+    ) -> None:
+        value = (
+            {"msg": "password=SECRETMARK41", "nested": {"password": "nested-value"}}
+            if nested == "object"
+            else ["password=SECRETMARK41", {"password": "nested-value"}]
+        )
+        plain = json.dumps(value)
+        text = repr(plain)
+
+        assert scrub_log_text(text, LOG_RULES_ALL) == repr(
+            scrub_log_text(plain, LOG_RULES_ALL)
+        )
+        assert "nested-value" in scrub_log_text(text, LOG_RULES_ALL)
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == scrub_log_text(
+            text, LOG_RULES_ALL
+        )
+        assert scrub_log_text(scrub_log_text(text, LOG_RULES_ALL), LOG_RULES_ALL) == (
+            scrub_log_text(text, LOG_RULES_ALL)
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                '{\n\\n  "msg": "password=SECRETMARK41", "user": "ada"}',
+                '{\n\\n  "msg": "password=***", "user": "ada"}',
+            ),
+            (
+                '[\n\\n  "password=SECRETMARK41", "ok"]',
+                '[\n\\n  "password=***", "ok"]',
+            ),
+            (
+                '{\n\\r\\n  "msg": "password=SECRETMARK41", "user": "ada"}',
+                '{\n\\r\\n  "msg": "password=***", "user": "ada"}',
+            ),
+            (
+                '[\n\\r\\n  "password=SECRETMARK41", "ok"]',
+                '[\n\\r\\n  "password=***", "ok"]',
+            ),
+        ],
+        ids=[
+            "object-escaped-lf",
+            "array-escaped-lf",
+            "object-escaped-crlf",
+            "array-escaped-crlf",
+        ],
+    )
+    def test_conninfo_escaped_newline_record_value_prefixes(
+        self, text: str, expected: str
+    ) -> None:
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert "," in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ('"password="password=S', '"password="password=***'),
+            ('"pwd="password=S', '"pwd="password=***'),
+            (
+                '{"url":"https://x?password="password=S"","ok":1}',
+                '{"url":"https://x?password="password=***',
+            ),
+        ],
+        ids=["password-nested", "pwd-nested", "json-nested"],
+    )
+    def test_conninfo_absent_value_resume_masks_nested_credentials(
+        self, text: str, expected: str
+    ) -> None:
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert "=S" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize(
+        "safe",
+        [
+            "plain",
+            "apostrophe ' and \"quote\"",
+            "braces { [ ( ) ] } and comma, colon:",
+            "backslashes \\\\ and escaped newline \\n text",
+        ],
+        ids=["plain", "quotes", "structural-characters", "escapes"],
+    )
+    def test_conninfo_repr_serialized_pretty_record_preserves_safe_siblings(
+        self, safe: str
+    ) -> None:
+        inner = json.dumps(
+            {"msg": "password=SECRETMARK41", "user": safe}, indent=2
+        )
+        expected_inner = inner.replace("password=SECRETMARK41", "password=***")
+        text = repr(json.dumps(inner))
+        expected = repr(json.dumps(expected_inner))
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == expected
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+        trailing = text + " tail"
+        trailing_out = scrub_log_text(trailing, LOG_RULES_ALL)
+
+        assert trailing_out == expected + " tail"
+        assert reference_scrub_log_text(trailing, LOG_RULES_ALL) == expected + " tail"
+        assert scrub_log_text(trailing_out, LOG_RULES_ALL) == trailing_out
+
+    def test_conninfo_nested_mixed_serializer_record_preserves_safe_siblings(self) -> None:
+        text = json.dumps(
+            {"msg": "password=SECRETMARK41", "user": "café 漢字 🚀"},
+            indent=2,
+            ensure_ascii=False,
+        )
+        wanted = text.replace("password=SECRETMARK41", "password=***")
+        text = repr(json.dumps(repr(text)))
+        wanted = repr(json.dumps(repr(wanted)))
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == wanted
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == wanted
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    def test_conninfo_nested_mixed_serializer_credential_siblings_fail_closed(self) -> None:
+        text = json.dumps(
+            {"msg": "password=SECRETMARK41", "token": "SECRETMARK42"}, indent=2
+        )
+        text = repr(json.dumps(repr(text)))
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert "SECRETMARK41" not in out
+        assert "SECRETMARK42" not in out, (text, out)
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == out
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    def test_conninfo_nested_mixed_serializer_malformed_credential_tail_fails_closed(
+        self,
+    ) -> None:
+        inner = (
+            '{\n  "msg": "password=SECRETMARK41"\n'
+            '  "token": "SECRETMARK42"\n}'
+        )
+        text = repr(json.dumps(repr(inner)))
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert "SECRETMARK41" not in out
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == out
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    def test_conninfo_serialized_missing_comma_credential_sibling_fails_closed(self) -> None:
+        text = json.dumps(
+            '{"msg": "password=SECRETMARK41" "token": "SECRETMARK42"}'
+        )
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert "SECRETMARK41" not in out
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == out
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    def test_conninfo_repr_serialized_pretty_credential_siblings_fail_closed(self) -> None:
+        inner = json.dumps(
+            {"msg": "password=SECRETMARK41", "token": "SECRETMARK42"}, indent=2
+        )
+        text = repr(json.dumps(inner))
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert "SECRETMARK41" not in out
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == out
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize("depth", [1, 2, 3], ids=["double", "triple", "quadruple"])
+    def test_conninfo_serialized_pretty_records_preserve_safe_string_contents(
+        self, depth: int
+    ) -> None:
+        safe_values = [
+            "plain",
+            "apostrophe ' and \"quote\"",
+            "braces { [ ( ) ] } and comma, colon:",
+            "backslashes \\\\ and escaped newline \\n text",
+        ]
+        for safe in safe_values:
+            text = json.dumps(
+                {"msg": "password=SECRETMARK41", "user": safe},
+                indent=2,
+                ensure_ascii=False,
+            )
+            wanted = json.dumps(
+                {"msg": "password=***", "user": safe},
+                indent=2,
+                ensure_ascii=False,
+            )
+            for _ in range(depth):
+                text = json.dumps(text)
+                wanted = json.dumps(wanted)
+
+            out = scrub_log_text(text, LOG_RULES_ALL)
+
+            assert out == wanted, (safe, text)
+            assert "SECRETMARK41" not in out
+            assert reference_scrub_log_text(text, LOG_RULES_ALL) == wanted
+            assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize("depth", [1, 2, 3], ids=["double", "triple", "quadruple"])
+    def test_conninfo_serialized_unicode_strings_preserve_safe_siblings(
+        self, depth: int
+    ) -> None:
+        text = json.dumps(
+            {"msg": "password=SECRETMARK41", "user": "unicode café 漢字 🚀"},
+            ensure_ascii=False,
+        )
+        wanted = json.dumps(
+            {"msg": "password=***", "user": "unicode café 漢字 🚀"},
+            ensure_ascii=False,
+        )
+        for _ in range(depth):
+            text = json.dumps(text)
+            wanted = json.dumps(wanted)
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == wanted
+        assert "SECRETMARK41" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == wanted
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize("depth", [1, 2, 3], ids=["double", "triple", "quadruple"])
+    def test_conninfo_serialized_pretty_credential_siblings_fail_closed(
+        self, depth: int
+    ) -> None:
+        text = json.dumps(
+            {"msg": "password=SECRETMARK41", "token": "SECRETMARK42"}, indent=2
+        )
+        for _ in range(depth):
+            text = json.dumps(text)
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert "SECRETMARK41" not in out
+        assert "SECRETMARK42" not in out
+        assert "password=***" in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == out
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize("escape", ["u0022", "u005c", "u000a", "ud800"])
+    def test_conninfo_outer_unicode_escapes_cannot_change_inner_json_grammar(
+        self, escape: str
+    ) -> None:
+        text = (
+            r'"{\"msg\": \"password=SECRETMARK41\", \"user\": \"'
+            + "\\"
+            + escape
+            + r'\", \"token\": \"SECRETMARK42\"}"'
+        )
+
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert "SECRETMARK41" not in out
+        assert "SECRETMARK42" not in out
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == out
+        assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    def test_quoted_conninfo_leg_clamps_wrapper_consistently_with_reference(self) -> None:
+        text = r'\"password="foo\"bar"'
+        expected = r'\"password=***'
+        out = scrub_log_text(text, LOG_RULES_ALL)
+
+        assert out == expected
         assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
         assert scrub_log_text(out, LOG_RULES_ALL) == out
 
