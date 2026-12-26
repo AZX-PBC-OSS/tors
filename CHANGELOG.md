@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.30.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.29.0...v0.30.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* **scrub:** bound URI-query, wrapper, and correlation-tail auth scrubbing ([#565](https://github.com/AZX-PBC-OSS/tors/issues/565))
+* **scrub:** Redaction output tightens across `LOG_RULES_DEFAULT`/`log:default` and `LOG_RULES_ALL`/`log:all`, and across affected individual scrub lanes. Quoted and mixed comma-separated strict header lists, comma-joined quoted cookies, and serialized multi-value header arrays now mask as credential material, and strict auth and cookie lanes fail closed over serialized or already-redacted prefixes and malformed tails instead of preserving a quoted remainder. No public Rust, Python, or JS/WASM API, `LogRule`, or preset membership changes.
+* **scrub:** Strict log scrubbing now masks a wider set of values on purpose: colon-glued initial `&<k>=<v>` tails, unmatched leading closers before `<k>=<v>` (including closer-led `"" <field>`), known-scheme leading `, <bare>` lists, wrapper-quoted glued `""` values, closer-led and preserved-prefix `"" <bare>` shapes, empty initial `;` values with no fabricated fields, and trailing tokens after quoted unknown-scheme comma lists. No public Rust, Python, or WASM/JS API, rule, or preset membership changed.
+
+### Features
+
+* **documents:** add bounded OOXML and HTML data-URI document_images extraction ([#545](https://github.com/AZX-PBC-OSS/tors/issues/545)) ([c39c13f](https://github.com/AZX-PBC-OSS/tors/commit/c39c13fab1ee337529cbfe772df14c89403264ea))
+
+
+### Bug Fixes
+
+* **scrub:** bound strict-tail and whitespace memos for linear scrubbing ([efc9a7f](https://github.com/AZX-PBC-OSS/tors/commit/efc9a7fe4a511ad7a2374e67034919b3bfe91340))
+* **scrub:** bound URI-query, wrapper, and correlation-tail auth scrubbing ([#565](https://github.com/AZX-PBC-OSS/tors/issues/565)) ([f7ffba9](https://github.com/AZX-PBC-OSS/tors/commit/f7ffba9e03c041a944369fb46772aa93f7e1378b))
+* **scrub:** close punctuation-led strict auth and quoted unknown-scheme list leaks ([#561](https://github.com/AZX-PBC-OSS/tors/issues/561)) ([9d62055](https://github.com/AZX-PBC-OSS/tors/commit/9d620553b024f7ecf263cc346c9b5af71423877a))
+* **scrub:** scrub quoted, mixed, and serialized header lists ([#563](https://github.com/AZX-PBC-OSS/tors/issues/563)) ([c1da5bc](https://github.com/AZX-PBC-OSS/tors/commit/c1da5bcb4d2ecc56c673885c94aec3f68c46ae5c))
+
 ## [0.29.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.28.0...v0.29.0) (2026-12-21)
 
 
