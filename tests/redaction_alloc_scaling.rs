@@ -591,6 +591,20 @@ fn flood_shapes_keep_bounded_linear_allocation_growth() {
         RuleSet::AUTH_HEADERS_STRICT,
     );
     assert_linear_allocation_growth(
+        "four-key mixed-delimiter quote-wrapper suffix reuse",
+        |count| {
+            "\"Authorization: x \"\" y\" \"authorization=x \"\" y\" \
+             'Authorization: x '' y' 'authorization=x '' y' "
+                .repeat(count)
+        },
+        |count| {
+            "\"Authorization: ***\" \"authorization=***\" \
+             'Authorization: ***' 'authorization=***' "
+                .repeat(count)
+        },
+        RuleSet::AUTH_HEADERS_STRICT,
+    );
+    assert_linear_allocation_growth(
         "strict empty-quote ampersand tail flood",
         |count| "Authorization: ".to_owned() + &"\"\"&".repeat(count) + "Z",
         |_| "Authorization: ***".to_owned(),

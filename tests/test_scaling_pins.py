@@ -2934,6 +2934,25 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
                 "mixed-delimiter-bearer-empty",
             ),
             (
+                lambda count: (
+                    '"Authorization: x "" y" '
+                    + '"authorization=x "" y" '
+                    + "'Authorization: x '' y' "
+                    + "'authorization=x '' y' "
+                )
+                * count,
+                lambda count: (
+                    '"Authorization: ***" '
+                    + '"authorization=***" '
+                    + "'Authorization: ***' "
+                    + "'authorization=***' "
+                )
+                * count,
+                ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
+                100,
+                "four-key-mixed-delimiter-spaced-word",
+            ),
+            (
                 lambda count: '"authorization=Bearer "" " ' * count,
                 lambda _count: '"authorization=Bearer ***" " ',
                 ("all", ["auth_headers_strict"], ["auth_headers_strict", "cookie_headers"]),
@@ -2967,6 +2986,7 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
             "mixed-delimiter-spaced-punct",
             "mixed-delimiter-status-colon",
             "mixed-delimiter-bearer-empty",
+            "four-key-mixed-delimiter-spaced-word",
             "eq-bearer-empty",
             "eq-status-colon",
             "eq-bearer-status",
