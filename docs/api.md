@@ -1491,9 +1491,11 @@ Twenty names, one closed set:
   strict quoted/list value tails reuse certified line-scoped suffix state;
   strict tail reuse stays conservative when a walk reads the candidate header
   frame start, so only same-frame scans share that suffix, and strictly
-  linear time is not claimed when inline memo point/range storage spills to
-  sorted vectors, or when more than four concurrent strict-tail keys share one
-  probe bank. A valid
+  linear time is not claimed when inline memo span/range/map storage spills to
+  sorted storage (including the cookie wrapper line index, which spills
+  `plain_spans` to a sorted `Vec` and `encoded` to a `BTreeMap`, with
+  logarithmic lookups past inline capacity), or when more than four concurrent
+  strict-tail keys share one probe bank. A valid
   mid-value PEM private-key header is
   preserved unconditionally because the header label is never credential
   material; `secret_tokens`/`pem_key_truncated` owns the key block. A
@@ -2008,7 +2010,10 @@ Twenty names, one closed set:
   `Authorization: ***`), and a bare quoted empty value stays unchanged
   (`Authorization: "" TOPSECRET123`). Punctuation, container-bracket, and
   empty-quote handling is linear in the input outside the certified-tail memo
-  sorted-spill lookup factor and the four-key strict-tail bank fallback noted
+  sorted-spill lookup factor, the cookie wrapper line index sorted-spill lookup
+  factor (`WrapperLineIndex` spills `plain_spans` to a sorted `Vec` and
+  `encoded` to a `BTreeMap`, with logarithmic lookups past inline capacity),
+  and the four-key strict-tail bank fallback noted
   under `scrub_log_text`, with container-frame work on an active line
   bounded by the furthest queried offset on that line; cold multi-anchor
   handoff chains retain the O(N log N) bound noted under `scrub_log_text`;
@@ -2515,14 +2520,17 @@ to `"***"` rather than returning an unstable, partly redacted string.
 Callers never reapply the scrub. Cost is linear in input size for a fixed
 round count on non-memo paths (O(N log N) where the per-lane anchor-handoff
 memo populates its `BTreeMap`s, conninfo's line-scoped sibling-sequence memo
-populates its `BTreeMap`, inline memo point/range storage spills to sorted
-vectors, or deferred `api_key` owner/fallback suppression
+populates its `BTreeMap`, inline memo span/range/map storage spills to sorted
+storage, or deferred `api_key` owner/fallback suppression
 partitions its candidates, and conninfo's bounded line container views cover
 at most arities `0..=8` in `O(N)` work/memory plus `O(log K)` active lookup):
 a clean input keeps the one-round zero-copy path, while a firing input can
 cost several complete chains. Punctuation, container-bracket, and empty-quote
 handling in the strict lanes is linear in the input outside the certified-tail
-memo sorted-spill lookup factor and the four-key strict-tail bank fallback,
+memo sorted-spill lookup factor, the cookie wrapper line index sorted-spill
+lookup factor (`WrapperLineIndex` spills `plain_spans` to a sorted `Vec` and
+`encoded` to a `BTreeMap`, with logarithmic lookups past inline capacity), and
+the four-key strict-tail bank fallback,
 with container-frame work on an active line built lazily
 when an initial frame-punctuation run meets a bracket closer and bounded by the
 furthest queried offset on that line; cold multi-anchor handoff chains remain O(N log N), deferred `api_key`

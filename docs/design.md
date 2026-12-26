@@ -41,7 +41,10 @@ every call. Second, the compiled form is what makes the strict per-stage
 pipeline (candidates, allowlist/validator filter, overlap resolution, one
 splice) a fixed operation for declarative rules. Bounded cold-path factors
 come only from the builtin log rules' memoized anchor handoffs (O(N log N)),
-certified tail memos' sorted-spill lookup, deferred `api_key` owner/fallback
+certified tail memos' sorted-spill lookup, the cookie wrapper line index's
+sorted-spill lookup (`WrapperLineIndex` spills `plain_spans` to a sorted `Vec`
+and `encoded` to a `BTreeMap`, with logarithmic lookups past inline capacity),
+deferred `api_key` owner/fallback
 suppression's sort/partition path, compiled strict-auth candidate-frame
 canonicalization and suppression in same-stage strict/companion compositions
 or allowlisted fused strict presets, conninfo's line-scoped sibling-sequence

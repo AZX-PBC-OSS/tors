@@ -289,8 +289,11 @@ glues credential content masks through the bare grammar
 `Authorization: Bearer "" db prose`, a clean empty wrapper frame, and a
 matched frame (`(Authorization: ) "" status=200`) stay unchanged. Punctuation,
 container-bracket, and empty-quote handling is linear in the input outside the
-certified-tail memo sorted-spill lookup factor and the four-key strict-tail
-bank fallback, with container-frame work on an active line bounded by the
+certified-tail memo sorted-spill lookup factor, the cookie wrapper line index
+sorted-spill lookup factor (`WrapperLineIndex` spills `plain_spans` to a sorted
+`Vec` and `encoded` to a `BTreeMap`, with logarithmic lookups past inline
+capacity), and the four-key strict-tail bank fallback, with container-frame
+work on an active line bounded by the
 furthest queried offset on that line; cold multi-anchor handoff chains remain O(N log N), deferred
 `api_key` owner/fallback suppression adds its sort/partition factor,
 conninfo's line-scoped sibling-sequence memo adds its `BTreeMap` log factor,

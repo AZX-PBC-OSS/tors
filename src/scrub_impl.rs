@@ -479,8 +479,11 @@
 //!   line) with `O(log K)` active-container lookup, a stack-inline slot for a
 //!   single opener, and fail-closed behavior above arity 8. The punctuation,
 //!   container-bracket, and empty-quote grammar work is linear in the input
-//!   outside the certified-tail memo sorted-spill lookup factor and the
-//!   four-key strict-tail bank fallback, and its line-scoped container index
+//!   outside the certified-tail memo sorted-spill lookup factor, the cookie
+//!   wrapper line index sorted-spill lookup factor (`WrapperLineIndex` spills
+//!   `plain_spans` to a sorted `Vec` and `encoded` to a `BTreeMap`, with
+//!   logarithmic lookups past inline capacity), and the four-key strict-tail
+//!   bank fallback, and its line-scoped container index
 //!   is bounded by the furthest queried offset on the active line; cold
 //!   multi-anchor chains retain the O(N log N)
 //!   `BTreeMap` bound. In a colon-framed value `&` ends
@@ -554,8 +557,8 @@
 //!   `Authorization: ***`. A `=`-padding-shaped `name` never ends a value, so
 //!   `Authorization: ) abc==`, `Authorization: &abc==`,
 //!   `Authorization: *** abc==`, and `Authorization: Bearer abcdef123456)abc==`
-//!   mask the padded token. Ordinary paths are linear; certified-tail lookups
-//!   add a sorted-spill log factor. The disclosed tradeoff: an
+//!   mask the padded token. Ordinary paths are linear; sorted-spill lookups
+//!   add a log factor. The disclosed tradeoff: an
 //!   unrecognized scheme word is credential material, so
 //!   `authorization: granted` becomes `authorization: ***`.
 //! * `bare_bearer_strict` (opt-in): the same left boundary, ASCII-CI
@@ -949,7 +952,9 @@
 //! (O(N log N)) on multi-anchor chains and nested legacy
 //! empty-header chains and conninfo's line-scoped sibling-sequence memo;
 //! certified tail memos whose inline point/range storage spills to sorted
-//! vectors add their own lookup log factor; deferred `api_key` owner/fallback
+//! vectors and the cookie wrapper line index, whose `plain_spans` spills to a
+//! sorted `Vec` and `encoded` to a `BTreeMap` with logarithmic lookups past
+//! inline capacity, add their own lookup log factors; deferred `api_key` owner/fallback
 //! suppression's sort/partition path adds its own factor, conninfo's line
 //! container views cover `0..=8` in
 //! `O(N)` bounded work and memory with `O(log K)` active lookup, and
@@ -958,8 +963,11 @@
 //! canonicalization/suppression path, and ordinary single-anchor paths
 //! allocate nothing for the memo. The strict lanes' punctuation, container,
 //! and empty-quote grammar work is linear in the input outside the
-//! certified-tail memo sorted-spill lookup factor and the four-key strict-tail
-//! bank fallback, with container-index work bounded by the furthest queried
+//! certified-tail memo sorted-spill lookup factor, the cookie wrapper line
+//! index sorted-spill lookup factor (`WrapperLineIndex` spills `plain_spans`
+//! to a sorted `Vec` and `encoded` to a `BTreeMap`, with logarithmic lookups
+//! past inline capacity), and the four-key strict-tail bank fallback, with
+//! container-index work bounded by the furthest queried
 //! offset on the active line, and does not
 //! change the cold multi-anchor bound. The escaped DETAIL pass upholds its linear contract by
 //! memoizing its per-line scan state across the needle run; that pass's doc
@@ -22299,7 +22307,9 @@ fn cookie_value_end(
 /// Mask HTTP `Cookie` and `Set-Cookie` header values whole while preserving
 /// the header frame verbatim. The delimiter walk is linear via
 /// `memchr_iter(b':')` with monotonic `cursor`; bare-value memo lookups add an
-/// O(log K) factor when their inline neutral-range storage spills. Failed
+/// O(log K) factor when their inline neutral-range storage spills, and
+/// `WrapperLineIndex` spills `plain_spans` to a sorted `Vec` and `encoded` to
+/// a `BTreeMap`, with logarithmic lookups past inline capacity. Failed
 /// candidates stop at the first non-token byte
 /// (never crossing `:`), accepted matches advance `cursor` past the entire
 /// value, and non-overlapping backslash runs keep total backward steps in
