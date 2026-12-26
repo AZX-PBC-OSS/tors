@@ -3012,6 +3012,19 @@ class TestAnchorHandoffAndQuoteLookaheadScaling:
                 label=f"{label} ({rules})",
             )
 
+    @pytest.mark.timing
+    def test_repeated_strict_auth_header_anchors_stay_linear(self) -> None:
+        """Repeated bare `Authorization: Bearer ` anchors under strict auth grow
+        N -> 2N -> 4N: each anchor probes the following owner boundary in place
+        against the shared line caches, so the whole sweep stays linear."""
+        _assert_exact_then_linear_steps(
+            lambda count: "Authorization: Bearer " * count,
+            lambda _count: "Authorization: Bearer ***",
+            ["auth_headers_strict"],
+            small=5_000,
+            label="the repeated strict-auth anchor flood pin",
+        )
+
 
 # --- scrub_log_text: quoted header lists, quoted cookies, and serialized arrays ---
 #

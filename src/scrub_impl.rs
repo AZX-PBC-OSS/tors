@@ -976,6 +976,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 
 use memchr::{memchr, memchr_iter, memchr2_iter, memmem, memrchr};
 
@@ -8292,6 +8293,64 @@ impl WrapperLineIndex {
     }
 }
 
+/// Probe-local fields saved and replaced by [`AnchorProbeGuard`].
+///
+/// The line-scoped shared caches stay in place on the outer memo so a nested
+/// probe reuses them without moving kilobytes of state per anchor.
+#[derive(Default)]
+struct ProbeLocalState {
+    legacy_auth_companion: bool,
+    unquoted_oauth_spans: [UnquotedOAuthSpanMemo; 2],
+    last_anchor: Option<(usize, u8, bool)>,
+    anchor_verdicts: BTreeMap<(usize, u8), bool>,
+    anchor_probe_stop: bool,
+    anchor_probe_boundary_stop: bool,
+    landing_quote_rejected: bool,
+    legacy_empty_chain: BTreeMap<usize, bool>,
+    cookie_plain_repr: Option<(usize, bool)>,
+    conninfo_line: ConninfoLineMemo,
+    prose_tail: Option<ProseTailMemo>,
+}
+
+/// Flag mode for a nested anchor probe.
+#[derive(Clone, Copy)]
+enum AnchorProbeMode {
+    /// Standard owner probe: treat any canonical anchor as a stopping boundary.
+    Owner,
+    /// Non-empty-span boundary probe: allow the tail walk to stop at a canonical
+    /// anchor after a rejected landing.
+    Boundary,
+}
+
+/// Scoped probe on an [`AnchorScanMemo`] that installs fresh probe-local state,
+/// keeps the shared line-scoped caches in place, and restores the saved local
+/// state on drop, including early returns and nested probes.
+#[must_use]
+struct AnchorProbeGuard<'a> {
+    memo: &'a mut AnchorScanMemo,
+    saved: ProbeLocalState,
+}
+
+impl Deref for AnchorProbeGuard<'_> {
+    type Target = AnchorScanMemo;
+
+    fn deref(&self) -> &Self::Target {
+        self.memo
+    }
+}
+
+impl DerefMut for AnchorProbeGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.memo
+    }
+}
+
+impl Drop for AnchorProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.memo.swap_probe_local_state(&mut self.saved);
+    }
+}
+
 impl AnchorScanMemo {
     /// Reset caches that can depend on an earlier bounded prefix length while
     /// keeping the line wrapper index valid for identical growing prefixes.
@@ -8303,36 +8362,56 @@ impl AnchorScanMemo {
         };
     }
 
-    /// Swap the shared per-line caches with a temporary probe or owner memo so
-    /// nested scans reuse the same wrapper index and line caches.
-    fn swap_shared_line_caches(&mut self, other: &mut Self) {
-        std::mem::swap(&mut self.quote_closer, &mut other.quote_closer);
-        std::mem::swap(&mut self.brackets, &mut other.brackets);
+    /// Enter a nested probe with fresh probe-local state and the requested
+    /// stop flags while continuing to share the line-scoped caches.
+    fn probe_local_state(&mut self, mode: AnchorProbeMode) -> AnchorProbeGuard<'_> {
+        let mut saved = ProbeLocalState::default();
+        self.swap_probe_local_state(&mut saved);
+        self.anchor_probe_stop = true;
+        self.anchor_probe_boundary_stop = matches!(mode, AnchorProbeMode::Boundary);
+        AnchorProbeGuard { memo: self, saved }
+    }
+
+    /// Exchange the probe-local fields with `other`. Destructuring `self`
+    /// without a wildcard classifies every field, so a newly added field fails
+    /// to compile until it is declared shared or probe-local.
+    fn swap_probe_local_state(&mut self, other: &mut ProbeLocalState) {
+        let Self {
+            quote_closer: _,
+            brackets: _,
+            cookie_wrapper_index: _,
+            serialized_wrapper_arities: _,
+            bare_cookie_plain_slots: _,
+            bare_cookie_encoded_slots: _,
+            strict_quoted_tail_slots: _,
+            strict_value_tail_slots: _,
+            whitespace_tail: _,
+            legacy_auth_companion,
+            unquoted_oauth_spans,
+            last_anchor,
+            anchor_verdicts,
+            anchor_probe_stop,
+            anchor_probe_boundary_stop,
+            landing_quote_rejected,
+            legacy_empty_chain,
+            cookie_plain_repr,
+            conninfo_line,
+            prose_tail,
+        } = self;
+        std::mem::swap(legacy_auth_companion, &mut other.legacy_auth_companion);
+        std::mem::swap(unquoted_oauth_spans, &mut other.unquoted_oauth_spans);
+        std::mem::swap(last_anchor, &mut other.last_anchor);
+        std::mem::swap(anchor_verdicts, &mut other.anchor_verdicts);
+        std::mem::swap(anchor_probe_stop, &mut other.anchor_probe_stop);
         std::mem::swap(
-            &mut self.cookie_wrapper_index,
-            &mut other.cookie_wrapper_index,
+            anchor_probe_boundary_stop,
+            &mut other.anchor_probe_boundary_stop,
         );
-        std::mem::swap(
-            &mut self.serialized_wrapper_arities,
-            &mut other.serialized_wrapper_arities,
-        );
-        std::mem::swap(
-            &mut self.bare_cookie_plain_slots,
-            &mut other.bare_cookie_plain_slots,
-        );
-        std::mem::swap(
-            &mut self.bare_cookie_encoded_slots,
-            &mut other.bare_cookie_encoded_slots,
-        );
-        std::mem::swap(
-            &mut self.strict_quoted_tail_slots,
-            &mut other.strict_quoted_tail_slots,
-        );
-        std::mem::swap(
-            &mut self.strict_value_tail_slots,
-            &mut other.strict_value_tail_slots,
-        );
-        std::mem::swap(&mut self.whitespace_tail, &mut other.whitespace_tail);
+        std::mem::swap(landing_quote_rejected, &mut other.landing_quote_rejected);
+        std::mem::swap(legacy_empty_chain, &mut other.legacy_empty_chain);
+        std::mem::swap(cookie_plain_repr, &mut other.cookie_plain_repr);
+        std::mem::swap(conninfo_line, &mut other.conninfo_line);
+        std::mem::swap(prose_tail, &mut other.prose_tail);
     }
 
     fn bare_cookie_tail_hit(
@@ -19908,11 +19987,7 @@ fn evaluate_partial_anchor(
             let mut empty_wrapper_closer = frame_at.empty_wrapper_closer;
             let mut reclassified_wrapper = None;
             if empty_wrapper_closer {
-                let mut probe_memo = AnchorScanMemo {
-                    anchor_probe_stop: true,
-                    ..AnchorScanMemo::default()
-                };
-                probe_memo.swap_shared_line_caches(memo);
+                let mut probe_memo = memo.probe_local_state(AnchorProbeMode::Owner);
                 (frame, _, empty_wrapper_closer, reclassified_wrapper) =
                     reclassify_glued_empty_wrapper_frame(
                         text,
@@ -19926,7 +20001,6 @@ fn evaluate_partial_anchor(
                         PreservedAnchors::default(),
                         &mut probe_memo,
                     );
-                probe_memo.swap_shared_line_caches(memo);
             }
             let wrapper = WrapperProvenance::from_parts(reclassified_wrapper, enclosing_wrapper);
             if empty_wrapper_closer {
@@ -20044,27 +20118,25 @@ fn evaluate_partial_anchor(
             // any following anchor back to the iterative chain. The nested
             // scan gets its own last-anchor cache so default-policy verdicts
             // never masquerade as real-policy ones.
-            let mut owner_memo = AnchorScanMemo {
-                anchor_probe_stop: true,
-                ..AnchorScanMemo::default()
+            let (span, landing_quote_rejected) = {
+                let mut owner_memo = memo.probe_local_state(AnchorProbeMode::Owner);
+                let disabled = PreservedAnchors::default();
+                let site = HeaderValueSite {
+                    value_start: val_start,
+                    raw_value_start: frame_at.raw_value_start,
+                    frame_start: candidate.start,
+                    frame,
+                    key_had_closing_quote: frame_at.key_had_closing_quote,
+                    bare_kind: inner_bare_kind,
+                    wrapper,
+                };
+                let span = if is_api_key {
+                    strict_opaque_value(text, site, None, disabled, &mut owner_memo)
+                } else {
+                    strict_auth_value(text, site, None, disabled, &mut owner_memo)
+                };
+                (span, owner_memo.landing_quote_rejected)
             };
-            owner_memo.swap_shared_line_caches(memo);
-            let disabled = PreservedAnchors::default();
-            let site = HeaderValueSite {
-                value_start: val_start,
-                raw_value_start: frame_at.raw_value_start,
-                frame_start: candidate.start,
-                frame,
-                key_had_closing_quote: frame_at.key_had_closing_quote,
-                bare_kind: inner_bare_kind,
-                wrapper,
-            };
-            let span = if is_api_key {
-                strict_opaque_value(text, site, None, disabled, &mut owner_memo)
-            } else {
-                strict_auth_value(text, site, None, disabled, &mut owner_memo)
-            };
-            owner_memo.swap_shared_line_caches(memo);
             let Some((start, mut end)) = span else {
                 if matches!(frame, AuthValueFrame::Bare { .. })
                     && matches!(
@@ -20102,7 +20174,7 @@ fn evaluate_partial_anchor(
                     record: None,
                 };
             }
-            if owner_memo.landing_quote_rejected {
+            if landing_quote_rejected {
                 return PartialStep::Verdict {
                     delegable: false,
                     record: None,
@@ -20310,11 +20382,7 @@ fn is_following_header_anchor_boundary_at(
     let mut empty_wrapper_closer = frame_at.empty_wrapper_closer;
     let mut reclassified_wrapper = None;
     if empty_wrapper_closer {
-        let mut probe_memo = AnchorScanMemo {
-            anchor_probe_stop: true,
-            ..AnchorScanMemo::default()
-        };
-        probe_memo.swap_shared_line_caches(memo);
+        let mut probe_memo = memo.probe_local_state(AnchorProbeMode::Owner);
         (frame, _, empty_wrapper_closer, reclassified_wrapper) =
             reclassify_glued_empty_wrapper_frame(
                 text,
@@ -20328,19 +20396,13 @@ fn is_following_header_anchor_boundary_at(
                 PreservedAnchors::default(),
                 &mut probe_memo,
             );
-        probe_memo.swap_shared_line_caches(memo);
     }
     let wrapper = WrapperProvenance::from_parts(reclassified_wrapper, enclosing_wrapper);
     if empty_wrapper_closer {
         return false;
     }
     let disabled = PreservedAnchors::default();
-    let mut owner_memo = AnchorScanMemo {
-        anchor_probe_stop: true,
-        anchor_probe_boundary_stop: true,
-        ..AnchorScanMemo::default()
-    };
-    owner_memo.swap_shared_line_caches(memo);
+    let mut owner_memo = memo.probe_local_state(AnchorProbeMode::Boundary);
     let cred_start = if is_api_key || !matches!(frame, AuthValueFrame::Bare { .. }) {
         val_start
     } else {
@@ -20372,7 +20434,6 @@ fn is_following_header_anchor_boundary_at(
             }
         };
         if closed {
-            owner_memo.swap_shared_line_caches(memo);
             return true;
         }
     }
@@ -20390,7 +20451,6 @@ fn is_following_header_anchor_boundary_at(
     } else {
         strict_auth_value(text, site, None, disabled, &mut owner_memo)
     };
-    owner_memo.swap_shared_line_caches(memo);
     let Some((start, mut end)) = span else {
         return false;
     };
@@ -22672,11 +22732,7 @@ fn legacy_extended_auth_anchor_final_end(
     }
     let inner_bare_kind = bare_frame_kind_at(bytes, candidate.start, delim, key_had_closing_quote);
     let disabled = PreservedAnchors::default();
-    let mut owner_memo = AnchorScanMemo {
-        anchor_probe_stop: true,
-        ..AnchorScanMemo::default()
-    };
-    owner_memo.swap_shared_line_caches(memo);
+    let mut owner_memo = memo.probe_local_state(AnchorProbeMode::Owner);
     let cred_start = known_scheme_separator(text, value_start)
         .map_or(value_start, |separator| separator.credential_start);
     if use_redacted_fast_path
@@ -22697,7 +22753,6 @@ fn legacy_extended_auth_anchor_final_end(
             inner_bare_kind,
             &mut owner_memo,
         ) {
-            owner_memo.swap_shared_line_caches(memo);
             return Some(end);
         }
     }
@@ -22745,7 +22800,6 @@ fn legacy_extended_auth_anchor_final_end(
             value_span = Some((start, end));
         }
     }
-    owner_memo.swap_shared_line_caches(memo);
     if let Some((_, end)) = value_span {
         return Some(match frame {
             AuthValueFrame::Bare { .. } => end,
@@ -25611,6 +25665,216 @@ mod tests {
             matches!(once, Cow::Borrowed(_)),
             "{rules:?} on {text:?} must stay borrowed"
         );
+    }
+
+    fn probe_prose_tail(scan_start: usize, clean_end: usize) -> ProseTailMemo {
+        ProseTailMemo {
+            bare_kind: BareFrameKind::UriQuery,
+            anchors: PreservedAnchors {
+                api_key: true,
+                ..PreservedAnchors::default()
+            },
+            mode: TailSuffixMode::CredentialAware,
+            anchor_probe_stop: true,
+            scan_start,
+            clean_end,
+            unsafe_starts: Vec::new(),
+        }
+    }
+
+    fn seed_probe_local_state(memo: &mut AnchorScanMemo) {
+        memo.legacy_auth_companion = true;
+        memo.unquoted_oauth_spans[1] = UnquotedOAuthSpanMemo {
+            start: 11,
+            raw_end: 22,
+            context_key: 3,
+            delegable: true,
+        };
+        memo.last_anchor = Some((7, 4, true));
+        memo.anchor_verdicts.insert((5, 2), true);
+        memo.anchor_probe_stop = true;
+        memo.anchor_probe_boundary_stop = true;
+        memo.landing_quote_rejected = true;
+        memo.legacy_empty_chain.insert(9, true);
+        memo.cookie_plain_repr = Some((13, true));
+        memo.conninfo_line.line_valid = true;
+        memo.conninfo_line.line_start = 17;
+        memo.conninfo_line.line_end = 19;
+        memo.conninfo_line.primary_valid = true;
+        memo.conninfo_line.sibling_sequences.insert(23, true);
+        memo.conninfo_line.sibling_starts.push(29);
+        memo.prose_tail = Some(probe_prose_tail(31, 37));
+    }
+
+    fn assert_seeded_probe_local_state(memo: &AnchorScanMemo, landing_quote_rejected: bool) {
+        assert!(memo.legacy_auth_companion);
+        let saved_span = memo.unquoted_oauth_spans[1];
+        assert_eq!(
+            (
+                saved_span.start,
+                saved_span.raw_end,
+                saved_span.context_key,
+                saved_span.delegable,
+            ),
+            (11, 22, 3, true)
+        );
+        assert_eq!(memo.unquoted_oauth_spans[0].start, 0);
+        assert_eq!(memo.last_anchor, Some((7, 4, true)));
+        assert_eq!(memo.anchor_verdicts.get(&(5, 2)), Some(&true));
+        assert_eq!(memo.anchor_verdicts.len(), 1);
+        assert!(memo.anchor_probe_stop);
+        assert!(memo.anchor_probe_boundary_stop);
+        assert_eq!(memo.landing_quote_rejected, landing_quote_rejected);
+        assert_eq!(memo.legacy_empty_chain.get(&9), Some(&true));
+        assert_eq!(memo.legacy_empty_chain.len(), 1);
+        assert_eq!(memo.cookie_plain_repr, Some((13, true)));
+        assert!(memo.conninfo_line.line_valid);
+        assert_eq!(memo.conninfo_line.line_start, 17);
+        assert_eq!(memo.conninfo_line.line_end, 19);
+        assert!(memo.conninfo_line.primary_valid);
+        assert_eq!(memo.conninfo_line.sibling_sequences.get(&23), Some(&true));
+        assert_eq!(memo.conninfo_line.sibling_sequences.len(), 1);
+        assert_eq!(memo.conninfo_line.sibling_starts, vec![29]);
+        let prose = memo.prose_tail.as_ref().expect("prose tail restored");
+        assert!(matches!(prose.bare_kind, BareFrameKind::UriQuery));
+        assert!(prose.anchors.api_key);
+        assert!(matches!(prose.mode, TailSuffixMode::CredentialAware));
+        assert!(prose.anchor_probe_stop);
+        assert_eq!(prose.scan_start, 31);
+        assert_eq!(prose.clean_end, 37);
+    }
+
+    fn assert_fresh_probe_local_state(memo: &AnchorScanMemo, boundary: bool) {
+        assert!(!memo.legacy_auth_companion);
+        assert!(memo.unquoted_oauth_spans.iter().all(|span| {
+            span.start == 0 && span.raw_end == 0 && span.context_key == 0 && !span.delegable
+        }));
+        assert!(memo.last_anchor.is_none());
+        assert!(memo.anchor_verdicts.is_empty());
+        assert!(memo.anchor_probe_stop);
+        assert_eq!(memo.anchor_probe_boundary_stop, boundary);
+        assert!(!memo.landing_quote_rejected);
+        assert!(memo.legacy_empty_chain.is_empty());
+        assert!(memo.cookie_plain_repr.is_none());
+        assert!(!memo.conninfo_line.line_valid);
+        assert_eq!(memo.conninfo_line.line_start, 0);
+        assert_eq!(memo.conninfo_line.line_end, 0);
+        assert!(!memo.conninfo_line.primary_valid);
+        assert!(memo.conninfo_line.sibling_sequences.is_empty());
+        assert!(memo.conninfo_line.sibling_starts.is_empty());
+        assert!(memo.prose_tail.is_none());
+    }
+
+    fn seed_shared_line_caches(memo: &mut AnchorScanMemo) {
+        memo.cookie_wrapper_index.line_start = 41;
+        memo.serialized_wrapper_arities.insert(7, 9);
+        memo.brackets.line_range = Some((0, 5));
+    }
+
+    #[test]
+    fn nested_anchor_scan_hides_and_restores_local_state() {
+        let mut memo = AnchorScanMemo::default();
+        seed_probe_local_state(&mut memo);
+        memo.landing_quote_rejected = false;
+        let captured_rejection = {
+            let mut probe = memo.probe_local_state(AnchorProbeMode::Owner);
+            assert_fresh_probe_local_state(&probe, false);
+            probe.unquoted_oauth_spans[0] = UnquotedOAuthSpanMemo {
+                start: 101,
+                raw_end: 102,
+                context_key: 5,
+                delegable: true,
+            };
+            probe.last_anchor = Some((103, 6, false));
+            probe.anchor_verdicts.insert((104, 7), true);
+            probe.landing_quote_rejected = true;
+            probe.legacy_empty_chain.insert(105, true);
+            probe.cookie_plain_repr = Some((106, true));
+            probe.conninfo_line.line_valid = true;
+            probe.conninfo_line.line_start = 107;
+            probe.conninfo_line.sibling_sequences.insert(108, true);
+            probe.prose_tail = Some(probe_prose_tail(109, 110));
+            probe.landing_quote_rejected
+        };
+        assert!(captured_rejection);
+        assert_seeded_probe_local_state(&memo, false);
+    }
+
+    #[test]
+    fn nested_anchor_scan_shares_line_caches() {
+        let mut memo = AnchorScanMemo::default();
+        seed_shared_line_caches(&mut memo);
+        {
+            let mut probe = memo.probe_local_state(AnchorProbeMode::Boundary);
+            assert_fresh_probe_local_state(&probe, true);
+            assert_eq!(probe.cookie_wrapper_index.line_start, 41);
+            assert_eq!(probe.serialized_wrapper_arities.get(&7), Some(&9));
+            assert_eq!(probe.brackets.line_range, Some((0, 5)));
+            probe.cookie_wrapper_index.line_start = 43;
+            probe.serialized_wrapper_arities.insert(8, 10);
+            probe.brackets.line_range = Some((2, 8));
+        }
+        assert_eq!(memo.cookie_wrapper_index.line_start, 43);
+        assert_eq!(memo.serialized_wrapper_arities.get(&8), Some(&10));
+        assert_eq!(memo.brackets.line_range, Some((2, 8)));
+    }
+
+    #[test]
+    fn nested_anchor_scans_restore_local_state_in_lifo_order() {
+        let mut memo = AnchorScanMemo::default();
+        seed_probe_local_state(&mut memo);
+        seed_shared_line_caches(&mut memo);
+        {
+            let mut outer = memo.probe_local_state(AnchorProbeMode::Owner);
+            assert_fresh_probe_local_state(&outer, false);
+            outer.last_anchor = Some((201, 3, true));
+            outer.anchor_verdicts.insert((202, 4), true);
+            outer.prose_tail = Some(probe_prose_tail(203, 204));
+            outer.serialized_wrapper_arities.insert(11, 12);
+            {
+                let mut inner = outer.probe_local_state(AnchorProbeMode::Boundary);
+                assert_fresh_probe_local_state(&inner, true);
+                assert_eq!(inner.cookie_wrapper_index.line_start, 41);
+                assert_eq!(inner.serialized_wrapper_arities.get(&11), Some(&12));
+                inner.last_anchor = Some((301, 5, false));
+                inner.landing_quote_rejected = true;
+                inner.serialized_wrapper_arities.insert(13, 14);
+            }
+            assert_eq!(outer.last_anchor, Some((201, 3, true)));
+            assert_eq!(outer.anchor_verdicts.get(&(202, 4)), Some(&true));
+            assert!(outer.anchor_probe_stop);
+            assert!(!outer.anchor_probe_boundary_stop);
+            assert!(outer.prose_tail.is_some());
+            assert!(!outer.landing_quote_rejected);
+            assert_eq!(outer.serialized_wrapper_arities.get(&11), Some(&12));
+            assert_eq!(outer.serialized_wrapper_arities.get(&13), Some(&14));
+        }
+        assert_seeded_probe_local_state(&memo, true);
+        assert_eq!(memo.serialized_wrapper_arities.get(&13), Some(&14));
+    }
+
+    fn mutate_anchor_scan_and_return_early(memo: &mut AnchorScanMemo) -> usize {
+        let mut scan = memo.probe_local_state(AnchorProbeMode::Owner);
+        scan.legacy_auth_companion = true;
+        scan.last_anchor = Some((401, 7, true));
+        scan.landing_quote_rejected = true;
+        scan.conninfo_line.line_valid = true;
+        scan.prose_tail = Some(probe_prose_tail(402, 403));
+        scan.serialized_wrapper_arities.insert(15, 16);
+        if scan.landing_quote_rejected {
+            return 17;
+        }
+        0
+    }
+
+    #[test]
+    fn nested_anchor_scan_restores_local_state_on_early_return() {
+        let mut memo = AnchorScanMemo::default();
+        seed_probe_local_state(&mut memo);
+        seed_shared_line_caches(&mut memo);
+        assert_eq!(mutate_anchor_scan_and_return_early(&mut memo), 17);
+        assert_seeded_probe_local_state(&memo, true);
+        assert_eq!(memo.serialized_wrapper_arities.get(&15), Some(&16));
     }
 
     #[test]
