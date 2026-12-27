@@ -6,7 +6,6 @@
 //! non-image), the request-scoped media cache admission with its stored-ZIP
 //! oversize shortcut, and the recoverable diagnostics for missing targets.
 
-use quick_xml::events::BytesStart;
 use quick_xml::{XmlVersion, events::attributes::Attribute};
 
 use crate::zip_audit::{CheckedPartOutcome, ZipPart};
@@ -17,6 +16,7 @@ use super::opc::{
     OpcContentTypes, OpcIndex, OpcRels, PackageReader, PartSource,
     is_audio_or_video_relationship_type, is_image_relationship_type,
 };
+use super::xml::{XmlAttrNs, XmlElement};
 
 /// Streaming markup-compatibility branch selection. Each AlternateContent
 /// block is one visual shape: the first Choice with a recognized shape wins,
@@ -29,37 +29,52 @@ pub(super) struct AlternateContentTracker {
 
 #[derive(Default)]
 struct AlternateContent {
+    depth: usize,
+    in_branch: bool,
     choice_has_shape: bool,
     branch_suppressed: bool,
 }
 
 impl AlternateContentTracker {
-    pub(super) fn start(&mut self, local: &str, empty: bool) {
+    pub(super) fn start(&mut self, local: &str, element_depth: usize, empty: bool) {
         match local {
             "AlternateContent" => {
                 if !empty {
-                    self.stack.push(AlternateContent::default());
+                    self.stack.push(AlternateContent {
+                        depth: element_depth,
+                        ..AlternateContent::default()
+                    });
                 }
             }
             "Choice" | "Fallback" => {
-                if let Some(current) = self.stack.last_mut() {
+                if !empty
+                    && let Some(current) = self.stack.last_mut()
+                    && element_depth == current.depth + 1
+                {
+                    current.in_branch = true;
                     current.branch_suppressed = current.choice_has_shape;
-                    if empty {
-                        current.branch_suppressed = false;
-                    }
                 }
             }
             _ => {}
         }
     }
 
-    pub(super) fn end(&mut self, local: &str) {
+    pub(super) fn end(&mut self, local: &str, closed_depth: usize) {
         match local {
             "AlternateContent" => {
-                self.stack.pop();
+                if self
+                    .stack
+                    .last()
+                    .is_some_and(|current| current.depth == closed_depth)
+                {
+                    self.stack.pop();
+                }
             }
             "Choice" | "Fallback" => {
-                if let Some(current) = self.stack.last_mut() {
+                if let Some(current) = self.stack.last_mut()
+                    && closed_depth == current.depth + 1
+                {
+                    current.in_branch = false;
                     current.branch_suppressed = false;
                 }
             }
@@ -74,11 +89,24 @@ impl AlternateContentTracker {
     }
 
     pub(super) fn note_shape(&mut self) {
+        if self.skip_content() {
+            return;
+        }
         for alternate in &mut self.stack {
-            if !alternate.branch_suppressed {
+            if alternate.in_branch && !alternate.branch_suppressed {
                 alternate.choice_has_shape = true;
             }
         }
+    }
+
+    /// How many open transparent Markup Compatibility wrapper levels
+    /// (`AlternateContent` plus an open direct-child `Choice`/`Fallback`) sit
+    /// between a metadata list container and its entries.
+    pub(super) fn open_wrapper_depth(&self) -> usize {
+        self.stack
+            .iter()
+            .map(|alternate| 1 + usize::from(alternate.in_branch))
+            .sum()
     }
 }
 
@@ -184,70 +212,64 @@ pub(super) fn admit_ooxml_placement<S: PartSource>(
     Ok(emitted)
 }
 
-/// Read the named attributes (ASCII-case-insensitively by local name),
-/// unescaping only matching values.
+/// Read the named attributes, matching both the resolved namespace and
+/// local name (ASCII-case-insensitively) and unescaping only matching values.
+/// Two attributes qualifying for the same requested slot refuse the part.
 pub(super) fn attributes(
-    element: &BytesStart<'_>,
-    wanted: &[&str],
+    element: &XmlElement<'_>,
+    wanted: &[(XmlAttrNs, &str)],
 ) -> Result<Vec<Option<String>>, DocumentError> {
     let mut values: Vec<Option<String>> = vec![None; wanted.len()];
-    for attribute in element.attributes() {
+    for (index, attribute) in element.start.attributes().enumerate() {
         let attribute = attribute.map_err(attribute_error)?;
+        let Some(namespace) = element.attribute_namespace(index) else {
+            return Err(DocumentError::Convert(
+                "document_images: OOXML part attribute namespace is missing".into(),
+            ));
+        };
         let local = attribute.key.local_name();
         let local = local.as_ref();
-        let Some(index) = wanted
-            .iter()
-            .position(|name| local.eq_ignore_ascii_case(name))
-        else {
+        let Some(slot) = wanted.iter().position(|(expected_ns, name)| {
+            *expected_ns == namespace && local.eq_ignore_ascii_case(name)
+        }) else {
             continue;
         };
-        values[index] = Some(unescape_attribute(&attribute)?);
+        if values[slot].is_some() {
+            return Err(DocumentError::Convert(format!(
+                "document_images: OOXML part carries more than one '{}' attribute",
+                wanted[slot].1
+            )));
+        }
+        values[slot] = Some(unescape_attribute(&attribute)?);
     }
     Ok(values)
 }
 
-/// Read one prefixed attribute by local name, such as the `r:id` identifier
-/// shared by PresentationML and SpreadsheetML references.
-pub(super) fn prefixed_attribute(
-    element: &BytesStart<'_>,
+/// Read one attribute in the expected namespace by local name.
+pub(super) fn attribute(
+    element: &XmlElement<'_>,
+    namespace: XmlAttrNs,
     wanted_local: &str,
 ) -> Result<Option<String>, DocumentError> {
-    for attribute in element.attributes() {
-        let attribute = attribute.map_err(attribute_error)?;
-        if attribute.key.prefix().is_none() {
-            continue;
-        }
-        let local = attribute.key.local_name();
-        if local.as_ref().eq_ignore_ascii_case(wanted_local) {
-            return Ok(Some(unescape_attribute(&attribute)?));
-        }
-    }
-    Ok(None)
+    Ok(attributes(element, &[(namespace, wanted_local)])?
+        .pop()
+        .flatten())
 }
 
-/// Extract the legacy VML `v:imagedata` reference: prefixed `r:id` first,
-/// then `o:relid`.
+/// Extract the legacy VML `v:imagedata` reference: relationships `r:id`
+/// first, then office `o:relid`.
 pub(super) fn imagedata_attributes(
-    element: &BytesStart<'_>,
+    element: &XmlElement<'_>,
 ) -> Result<(Option<String>, Option<String>), DocumentError> {
-    let mut id = None;
-    let mut relid = None;
-    for attribute in element.attributes() {
-        let attribute = attribute.map_err(attribute_error)?;
-        let local = attribute.key.local_name();
-        let local = local.as_ref();
-        let is_prefixed = attribute.key.prefix().is_some();
-        let slot = if is_prefixed && local.eq_ignore_ascii_case("id") {
-            Some(&mut id)
-        } else if local.eq_ignore_ascii_case("relid") {
-            Some(&mut relid)
-        } else {
-            None
-        };
-        if let Some(slot) = slot {
-            *slot = Some(unescape_attribute(&attribute)?);
-        }
-    }
+    let mut values = attributes(
+        element,
+        &[
+            (XmlAttrNs::Relationships, "id"),
+            (XmlAttrNs::Office, "relid"),
+        ],
+    )?;
+    let relid = values.pop().flatten();
+    let id = values.pop().flatten();
     Ok((id, relid))
 }
 

@@ -851,3 +851,37 @@ fn probed_reader_avoids_duplicate_prefix_and_directory_reads_while_preserving_pr
         "explicit max_bytes must refuse an over-budget DOCX: {capped_err}"
     );
 }
+
+#[test]
+fn probed_reader_enforces_explicit_max_bytes_before_zip_directory_inspection() {
+    let entries: Vec<(String, u16, Vec<u8>)> = vec![
+        (
+            "[Content_Types].xml".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>".to_vec(),
+        ),
+        (
+            "_rels/.rels".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>".to_vec(),
+        ),
+        (
+            "word/document.xml".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p/></w:body></w:document>".to_vec(),
+        ),
+        ("word/media/pad.bin".to_string(), 0, vec![b'x'; 100_000]),
+    ];
+    let docx = package_owned(&entries);
+    let len = docx.len() as u64;
+    let mut reader = CountingReader::new(docx);
+    let options = DocumentImagesOptions::default().with_max_bytes(1);
+    let err = document_images_reader_probed(&mut reader, len, Some("large.docx"), &options)
+        .expect_err("an input larger than max_bytes must refuse");
+    assert!(err.to_string().contains("ceiling"), "{err}");
+    assert!(
+        reader.bytes_read() <= SNIFF_PREFIX_BYTES,
+        "explicit max_bytes=1 still read {} bytes from a {len}-byte input before refusing",
+        reader.bytes_read()
+    );
+}

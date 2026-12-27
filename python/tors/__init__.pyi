@@ -681,8 +681,13 @@ def scrub_secrets_report(
 # single-anchor paths; punctuation,
 # container-bracket, and empty-quote handling is linear in the input, with
 # container-frame work on an active line bounded by the furthest queried offset
-# on that line, while cold multi-anchor handoff chains remain O(N log N) and
-# conninfo's line-scoped sibling-sequence memo adds its BTreeMap log factor. The
+# on that line, while cold multi-anchor handoff chains remain O(N log N),
+# conninfo's line-scoped sibling-sequence memo adds its BTreeMap log factor,
+# and strictly linear time is not claimed when inline memo span/range/map
+# storage spills to sorted storage (including the cookie wrapper line index,
+# which spills plain_spans to a sorted Vec and encoded to a BTreeMap, with
+# logarithmic lookups past inline capacity), or when more than four concurrent
+# strict-tail keys share one probe bank. The
 # URI-query header boundary and narrow spaced status-tail walks are forward-only
 # linear scans with bounded stack state, and active-owner `[?&]api_key=`
 # conninfo delegation advances one monotonic cursor with one bounded
@@ -1428,16 +1433,21 @@ class CompiledRegex:
     ) -> str: ...
 
 class CompiledRedactor:
-    """A declarative redaction spec compiled once: zero regex, input-linear
-    automaton walks (the ``BTreeMap`` log factor appears only on the builtin
-    log rules' memoized multi-anchor and nested legacy empty-header chains, on
-    conninfo's line-scoped sibling-sequence memo, on deferred ``api_key``
-    owner/fallback suppression's sort/partition path, and on compiled strict-auth
-    candidate-frame canonicalization and suppression in same-stage
-    strict/companion compositions or allowlisted fused strict presets; per-arity
-    conninfo line container views cover escape arities ``0..=8`` (at most 9
-    ``O(N)`` builds per line, total ``O(N)`` work and retained memory) plus
-    ``O(log K)`` active-container lookup, failing closed above arity 8), immutable and
+    """A declarative redaction spec compiled once: zero regex, automaton walks
+    whose ordinary anchor paths are linear with no heap allocation for the
+    per-lane memo; cold multi-anchor and nested legacy empty-header chains are
+    ``O(N log N)``, deferred ``api_key`` owner/fallback suppression adds its
+    sort/partition factor, compiled strict-auth candidate-frame canonicalization
+    and suppression in same-stage strict/companion compositions or allowlisted
+    fused strict presets add their bounded factor, and per-arity conninfo line
+    container views cover escape arities ``0..=8`` (at most 9 ``O(N)`` builds per
+    line, total ``O(N)`` work and retained memory) plus ``O(log K)``
+    active-container lookup, failing closed above arity 8. Strictly linear time
+    is not claimed when inline memo span/range/map storage spills to sorted
+    storage (including the cookie wrapper line index, which spills ``plain_spans``
+    to a sorted ``Vec`` and ``encoded`` to a ``BTreeMap``, with logarithmic
+    lookups past inline capacity), or when more than four concurrent strict-tail
+    keys share one probe bank. The object is immutable and
     shareable across threads. The rules are
     the direct mapping schema (``Rule``/``Seg``/``Replace`` are typed
     builders for it), and every scan method releases the GIL.

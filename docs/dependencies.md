@@ -106,6 +106,8 @@ rows remain non-optional within the host-only test/bench dependency table.
 | strsim *(dev)* | 0.11.1 | MIT | differential oracle for levenshtein/jaro/jaro_winkler tests |
 | uuid *(dev, `v4` feature)* | 1.29.3 | Apache-2.0 OR MIT | the random bench's `Uuid::new_v4()` comparator (the crate's own getrandom-per-call constructor — verified in its source; the thread-cached engine is the separate opt-in `fast-rng` feature): as a dev-dependency its features unify only into test/bench builds, never the published crate's |
 | zip *(dev)* | 9.9.0 | MIT | host-only differential oracle for the ZIP container audit (`src/documents_impl/tests/zip.rs`), comparing `zip_parts` and `local_header` field-for-field against `zip::ZipArchive`; `default-features = false`, `features = ["deflate-flate2-zlib-rs"]`; already locked at 9.9.0 via `anydoc` and `office_oxide`, so this dev edge adds zero new packages |
+| serde_json *(dev)* | 1.0.157 | MIT OR Apache-2.0 | offline replay of the vendored WPT `base64.json`, `data-urls.json`, and `mime-types.json` fixtures in the HTML `document_images` test lane: lets the `documents`-only test lane parse the fixtures without adding the crate to the `documents` library graph; already locked as the optional `serde_json` dependency, so `--locked` resolves the same existing package |
+| base64 *(dev)* | 0.23.1 | MIT OR Apache-2.0 | the `document_images` bench's data-URL fixture encoder: the documents-only bench compiles without `full`, so this host-only dev edge reuses the already-locked optional `base64` crate instead of hand-rolling an encoder in the bench fixtures; `--locked` resolves the same existing package |
 
 ### Main-content extractor, URL resolver, and the temporary duplicate parser lane
 

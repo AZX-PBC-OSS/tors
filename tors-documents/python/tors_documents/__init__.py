@@ -1387,7 +1387,7 @@ def document_images(
     defaults to 256 (clamped to 10,000), ``max_image_bytes`` to 16 MiB (clamped
     to 128 MiB), and ``max_total_bytes`` to 64 MiB (clamped to 512 MiB); an
     explicit ``max_bytes`` binds before the authoritative read. Refused formats
-    (PDF, XLSB, ODF, legacy OLE2/encrypted CFB, MSG, RTF, EPUB, CSV/TSV,
+    (PDF, XLSB, ODF, legacy OLE2/encrypted CFB, MSG, RTF, EPUB, CSV/TSV, VTT/SRT,
     unknown, interleaved OPC) fail closed with ``ValueError`` before whole-file
     reads: PDF callers want ``page_images`` instead. The call takes no
     ``password=``, fetches no external relationships or URLs, and returns raw,

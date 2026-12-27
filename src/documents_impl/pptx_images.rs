@@ -12,14 +12,14 @@ use crate::zip_audit::ZipPart;
 use super::DocumentError;
 use super::images::{ImageLimits, ImagePlacement, ImagesCollector, normalize_text_value};
 use super::ooxml_images::{
-    AlternateContentTracker, OoxmlPackage, admit_ooxml_placement, attributes, imagedata_attributes,
-    prefixed_attribute,
+    AlternateContentTracker, OoxmlPackage, admit_ooxml_placement, attribute, attributes,
+    imagedata_attributes,
 };
 use super::opc::{
     OpcContentTypes, OpcIndex, OpcRels, PLACEMENT_XML_CAP, PackageReader, PartSource,
     is_slide_relationship_type, load_content_types, load_rels, resolve_office_document,
 };
-use super::xml::{CheckedXml, MAX_PLACEMENT_XML_DEPTH, OoxmlNs, XmlEvent};
+use super::xml::{CheckedXml, MAX_PLACEMENT_XML_DEPTH, OoxmlNs, XmlAttrNs, XmlElement, XmlEvent};
 
 /// Extract all PresentationML placements from one resolved ZIP directory and
 /// package reader.
@@ -94,7 +94,8 @@ pub(super) fn extract_pptx_package<S: PartSource>(
 fn parse_slide_id_list(xml: &[u8]) -> Result<Vec<String>, DocumentError> {
     let mut checked = CheckedXml::new(xml, Some(MAX_PLACEMENT_XML_DEPTH));
     let mut root_seen = false;
-    let mut sld_id_list_depth = None;
+    let mut sld_id_list: Option<(usize, usize)> = None;
+    let mut alternate_content = AlternateContentTracker::default();
     let mut rids = Vec::new();
     while let Some(event) = checked
         .next_event()
@@ -115,16 +116,27 @@ fn parse_slide_id_list(xml: &[u8]) -> Result<Vec<String>, DocumentError> {
                         ));
                     }
                 }
+                if ns == OoxmlNs::MarkupCompatibility {
+                    alternate_content.start(local, element_depth, empty);
+                    continue;
+                }
+                if alternate_content.skip_content() {
+                    continue;
+                }
                 match (ns, local) {
-                    (OoxmlNs::Presentation, "sldIdLst")
-                        if !empty && sld_id_list_depth.is_none() =>
-                    {
-                        sld_id_list_depth = Some(element_depth);
+                    (OoxmlNs::Presentation, "sldIdLst") if !empty && sld_id_list.is_none() => {
+                        sld_id_list = Some((element_depth, alternate_content.open_wrapper_depth()));
                     }
                     (OoxmlNs::Presentation, "sldId")
-                        if sld_id_list_depth == Some(element_depth - 1) =>
+                        if sld_id_list.is_some_and(|(list_depth, list_wrappers)| {
+                            alternate_content
+                                .open_wrapper_depth()
+                                .checked_sub(list_wrappers)
+                                .and_then(|wrappers| list_depth.checked_add(wrappers))
+                                .is_some_and(|parent| element_depth.checked_sub(1) == Some(parent))
+                        }) =>
                     {
-                        let rid = prefixed_attribute(&element.start, "id")?
+                        let rid = attribute(&element, XmlAttrNs::Relationships, "id")?
                             .filter(|value| !value.is_empty())
                             .ok_or_else(|| {
                                 DocumentError::Convert(
@@ -134,16 +146,24 @@ fn parse_slide_id_list(xml: &[u8]) -> Result<Vec<String>, DocumentError> {
                                 )
                             })?;
                         rids.push(rid);
+                        alternate_content.note_shape();
                     }
                     _ => {}
                 }
             }
             XmlEvent::End(element) => {
+                if element.ns == OoxmlNs::MarkupCompatibility {
+                    alternate_content.end(element.local(), depth + 1);
+                    continue;
+                }
+                if alternate_content.skip_content() {
+                    continue;
+                }
                 if element.ns == OoxmlNs::Presentation
                     && element.local() == "sldIdLst"
-                    && sld_id_list_depth == Some(depth + 1)
+                    && sld_id_list.is_some_and(|(list_depth, _)| list_depth == depth + 1)
                 {
-                    sld_id_list_depth = None;
+                    sld_id_list = None;
                 }
             }
             XmlEvent::Text(_) => {}
@@ -179,13 +199,6 @@ fn scan_slide_metadata(xml: &[u8]) -> Result<SlideMetadata, DocumentError> {
                 let element_depth = if empty { depth + 1 } else { depth };
                 let ns = element.ns;
                 let local = element.local();
-                if ns == OoxmlNs::MarkupCompatibility {
-                    alternate_content.start(local, empty);
-                    continue;
-                }
-                if alternate_content.skip_content() {
-                    continue;
-                }
                 if !root_seen {
                     root_seen = true;
                     if ns != OoxmlNs::Presentation || local != "sld" {
@@ -194,12 +207,19 @@ fn scan_slide_metadata(xml: &[u8]) -> Result<SlideMetadata, DocumentError> {
                         ));
                     }
                 }
+                if ns == OoxmlNs::MarkupCompatibility {
+                    alternate_content.start(local, element_depth, empty);
+                    continue;
+                }
+                if alternate_content.skip_content() {
+                    continue;
+                }
                 if matches!((ns, local), (OoxmlNs::Presentation, "sp" | "pic")) {
                     alternate_content.note_shape();
                 }
                 match (ns, local) {
                     (OoxmlNs::Presentation, "cSld") => {
-                        let attrs = attributes(&element.start, &["name"])?;
+                        let attrs = attributes(&element, &[(XmlAttrNs::Empty, "name")])?;
                         if let Some(value) = attrs[0].as_ref().filter(|value| !value.is_empty()) {
                             (name, name_cut) = normalize_text_value(value, false);
                         }
@@ -214,7 +234,7 @@ fn scan_slide_metadata(xml: &[u8]) -> Result<SlideMetadata, DocumentError> {
                     }
                     (OoxmlNs::Presentation, "ph") => {
                         if let Some(shape) = shape.as_mut() {
-                            let attrs = attributes(&element.start, &["type"])?;
+                            let attrs = attributes(&element, &[(XmlAttrNs::Empty, "type")])?;
                             shape.is_title = attrs[0].as_deref().is_some_and(|value| {
                                 value.eq_ignore_ascii_case("title")
                                     || value.eq_ignore_ascii_case("ctrTitle")
@@ -252,7 +272,7 @@ fn scan_slide_metadata(xml: &[u8]) -> Result<SlideMetadata, DocumentError> {
             }
             XmlEvent::End(element) => {
                 if element.ns == OoxmlNs::MarkupCompatibility {
-                    alternate_content.end(element.local());
+                    alternate_content.end(element.local(), depth + 1);
                     continue;
                 }
                 if alternate_content.skip_content() {
@@ -353,23 +373,23 @@ impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
                     let (ns, local) = (element.ns, element.local());
                     self.check_root(ns, local)?;
                     if ns == OoxmlNs::MarkupCompatibility {
-                        self.alternate_content.start(local, false);
+                        self.alternate_content.start(local, depth, false);
                     } else if !self.alternate_content.skip_content() {
-                        self.handle_element(ns, local, &element.start, depth, false)?;
+                        self.handle_element(&element, depth, false)?;
                     }
                 }
                 XmlEvent::Empty(element) => {
                     let (ns, local) = (element.ns, element.local());
                     self.check_root(ns, local)?;
                     if ns == OoxmlNs::MarkupCompatibility {
-                        self.alternate_content.start(local, true);
+                        self.alternate_content.start(local, depth + 1, true);
                     } else if !self.alternate_content.skip_content() {
-                        self.handle_element(ns, local, &element.start, depth + 1, true)?;
+                        self.handle_element(&element, depth + 1, true)?;
                     }
                 }
                 XmlEvent::End(element) => {
                     if element.ns == OoxmlNs::MarkupCompatibility {
-                        self.alternate_content.end(element.local());
+                        self.alternate_content.end(element.local(), depth + 1);
                     } else if !self.alternate_content.skip_content()
                         && element.ns == OoxmlNs::Presentation
                         && matches!(element.local(), "pic" | "sp")
@@ -405,12 +425,12 @@ impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
 
     fn handle_element(
         &mut self,
-        ns: OoxmlNs,
-        local: &str,
-        element: &quick_xml::events::BytesStart<'_>,
+        element: &XmlElement<'_>,
         depth: usize,
         empty: bool,
     ) -> Result<(), DocumentError> {
+        let ns = element.ns;
+        let local = element.local();
         if matches!((ns, local), (OoxmlNs::Presentation, "pic" | "sp")) {
             self.alternate_content.note_shape();
         }
@@ -419,7 +439,7 @@ impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
                 self.alt_scopes.push(AltScope { depth, descr: None });
             }
             (_, "cNvPr") => {
-                let attrs = attributes(element, &["descr"])?;
+                let attrs = attributes(element, &[(XmlAttrNs::Empty, "descr")])?;
                 if let Some(scope) = self.alt_scopes.last_mut()
                     && scope.descr.is_none()
                 {
@@ -427,7 +447,7 @@ impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
                 }
             }
             (OoxmlNs::Drawing, "blip") => {
-                let attrs = attributes(element, &["embed"])?;
+                let attrs = attributes(element, &[(XmlAttrNs::Relationships, "embed")])?;
                 if let Some(rid) = attrs[0].as_deref().filter(|value| !value.is_empty()) {
                     self.submit_image(rid.to_string())?;
                 }

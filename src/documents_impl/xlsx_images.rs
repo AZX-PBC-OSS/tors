@@ -12,14 +12,14 @@ use crate::zip_audit::ZipPart;
 use super::DocumentError;
 use super::images::{ImageLimits, ImagePlacement, ImagesCollector, normalize_text_value};
 use super::ooxml_images::{
-    AlternateContentTracker, OoxmlPackage, admit_ooxml_placement, attributes, prefixed_attribute,
+    AlternateContentTracker, OoxmlPackage, admit_ooxml_placement, attribute, attributes,
 };
 use super::opc::{
     OpcContentTypes, OpcIndex, OpcRels, PLACEMENT_XML_CAP, PackageReader, PartSource,
     is_drawing_relationship_type, is_worksheet_relationship_type, load_content_types, load_rels,
     resolve_office_document,
 };
-use super::xml::{CheckedXml, MAX_PLACEMENT_XML_DEPTH, OoxmlNs, XmlEvent};
+use super::xml::{CheckedXml, MAX_PLACEMENT_XML_DEPTH, OoxmlNs, XmlAttrNs, XmlElement, XmlEvent};
 
 /// Extract all SpreadsheetML placements from one resolved ZIP directory and
 /// package reader.
@@ -115,7 +115,8 @@ struct SheetEntry {
 fn parse_workbook_sheets(xml: &[u8]) -> Result<Vec<SheetEntry>, DocumentError> {
     let mut checked = CheckedXml::new(xml, Some(MAX_PLACEMENT_XML_DEPTH));
     let mut root_seen = false;
-    let mut sheets_depth = None;
+    let mut sheets_list: Option<(usize, usize)> = None;
+    let mut alternate_content = AlternateContentTracker::default();
     let mut sheets = Vec::new();
     while let Some(event) = checked
         .next_event()
@@ -136,12 +137,27 @@ fn parse_workbook_sheets(xml: &[u8]) -> Result<Vec<SheetEntry>, DocumentError> {
                         ));
                     }
                 }
+                if ns == OoxmlNs::MarkupCompatibility {
+                    alternate_content.start(local, element_depth, empty);
+                    continue;
+                }
+                if alternate_content.skip_content() {
+                    continue;
+                }
                 match (ns, local) {
-                    (OoxmlNs::Spreadsheet, "sheets") if !empty && sheets_depth.is_none() => {
-                        sheets_depth = Some(element_depth);
+                    (OoxmlNs::Spreadsheet, "sheets") if !empty && sheets_list.is_none() => {
+                        sheets_list = Some((element_depth, alternate_content.open_wrapper_depth()));
                     }
-                    (OoxmlNs::Spreadsheet, "sheet") if sheets_depth == Some(element_depth - 1) => {
-                        let attrs = attributes(&element.start, &["name"])?;
+                    (OoxmlNs::Spreadsheet, "sheet")
+                        if sheets_list.is_some_and(|(list_depth, list_wrappers)| {
+                            alternate_content
+                                .open_wrapper_depth()
+                                .checked_sub(list_wrappers)
+                                .and_then(|wrappers| list_depth.checked_add(wrappers))
+                                .is_some_and(|parent| element_depth.checked_sub(1) == Some(parent))
+                        }) =>
+                    {
+                        let attrs = attributes(&element, &[(XmlAttrNs::Empty, "name")])?;
                         let name = attrs[0]
                             .as_ref()
                             .filter(|value| !value.is_empty())
@@ -151,7 +167,7 @@ fn parse_workbook_sheets(xml: &[u8]) -> Result<Vec<SheetEntry>, DocumentError> {
                                     "document_images: workbook sheet is missing its name".into(),
                                 )
                             })?;
-                        let rid = prefixed_attribute(&element.start, "id")?
+                        let rid = attribute(&element, XmlAttrNs::Relationships, "id")?
                             .filter(|value| !value.is_empty())
                             .ok_or_else(|| {
                                 DocumentError::Convert(format!(
@@ -166,16 +182,24 @@ fn parse_workbook_sheets(xml: &[u8]) -> Result<Vec<SheetEntry>, DocumentError> {
                             text_cut,
                             rid,
                         });
+                        alternate_content.note_shape();
                     }
                     _ => {}
                 }
             }
             XmlEvent::End(element) => {
+                if element.ns == OoxmlNs::MarkupCompatibility {
+                    alternate_content.end(element.local(), depth + 1);
+                    continue;
+                }
+                if alternate_content.skip_content() {
+                    continue;
+                }
                 if element.ns == OoxmlNs::Spreadsheet
                     && element.local() == "sheets"
-                    && sheets_depth == Some(depth + 1)
+                    && sheets_list.is_some_and(|(list_depth, _)| list_depth == depth + 1)
                 {
-                    sheets_depth = None;
+                    sheets_list = None;
                 }
             }
             XmlEvent::Text(_) => {}
@@ -278,23 +302,23 @@ impl<'a, 'n, S: PartSource> DrawingWalker<'a, 'n, S> {
                     let (ns, local) = (element.ns, element.local());
                     self.check_root(ns, local)?;
                     if ns == OoxmlNs::MarkupCompatibility {
-                        self.alternate_content.start(local, false);
+                        self.alternate_content.start(local, depth, false);
                     } else if !self.alternate_content.skip_content() {
-                        self.handle_element(ns, local, &element.start, depth, false)?;
+                        self.handle_element(&element, depth, false)?;
                     }
                 }
                 XmlEvent::Empty(element) => {
                     let (ns, local) = (element.ns, element.local());
                     self.check_root(ns, local)?;
                     if ns == OoxmlNs::MarkupCompatibility {
-                        self.alternate_content.start(local, true);
+                        self.alternate_content.start(local, depth + 1, true);
                     } else if !self.alternate_content.skip_content() {
-                        self.handle_element(ns, local, &element.start, depth + 1, true)?;
+                        self.handle_element(&element, depth + 1, true)?;
                     }
                 }
                 XmlEvent::End(element) => {
                     if element.ns == OoxmlNs::MarkupCompatibility {
-                        self.alternate_content.end(element.local());
+                        self.alternate_content.end(element.local(), depth + 1);
                     } else if !self.alternate_content.skip_content() {
                         self.handle_end(element.ns, element.local(), depth);
                     }
@@ -330,12 +354,12 @@ impl<'a, 'n, S: PartSource> DrawingWalker<'a, 'n, S> {
 
     fn handle_element(
         &mut self,
-        ns: OoxmlNs,
-        local: &str,
-        element: &quick_xml::events::BytesStart<'_>,
+        element: &XmlElement<'_>,
         depth: usize,
         empty: bool,
     ) -> Result<(), DocumentError> {
+        let ns = element.ns;
+        let local = element.local();
         if matches!((ns, local), (OoxmlNs::SpreadsheetDrawing, "pic" | "sp")) {
             self.alternate_content.note_shape();
         }
@@ -378,7 +402,7 @@ impl<'a, 'n, S: PartSource> DrawingWalker<'a, 'n, S> {
                 self.alt_scopes.push(AltScope { depth, descr: None });
             }
             (_, "cNvPr") => {
-                let attrs = attributes(element, &["descr"])?;
+                let attrs = attributes(element, &[(XmlAttrNs::Empty, "descr")])?;
                 if let Some(scope) = self.alt_scopes.last_mut()
                     && scope.descr.is_none()
                 {
@@ -386,7 +410,7 @@ impl<'a, 'n, S: PartSource> DrawingWalker<'a, 'n, S> {
                 }
             }
             (OoxmlNs::Drawing, "blip") => {
-                let attrs = attributes(element, &["embed"])?;
+                let attrs = attributes(element, &[(XmlAttrNs::Relationships, "embed")])?;
                 if let Some(rid) = attrs[0].as_deref().filter(|value| !value.is_empty()) {
                     self.submit_image(rid.to_string())?;
                 }

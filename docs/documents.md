@@ -1505,7 +1505,12 @@ Exact HTML coverage is limited to `<img src>`, `<input type="image" src>`,
 and SVG `<image href>` / `<image xlink:href>` (`href` wins). Explicit v1
 exclusions: `<object data>`, CSS `url(...)` in `<style>` or `style=""`,
 `<img srcset>`, `<source srcset>`, `<video poster>`, `<embed>`, and `<link>`.
-External URLs and unreferenced orphan media are never fetched or emitted.
+External URLs and unreferenced orphan media are never fetched or emitted. The
+HTML pass tracks open-context frames only for `<template>` and foreign-content
+nesting (`<svg>`/`<math>` roots and non-void HTML elements inside them), and
+enforces a fail-closed ceiling of 4,096 simultaneously open context frames
+(raising `ValueError` past it, while ordinary HTML elements outside those
+contexts and properly closed documents stream cleanly).
 
 Budget accounting is placement-count vs unique-source: `max_images` (default
 256, clamped to 10,000) counts admitted placements; `max_image_bytes` (default
@@ -1514,9 +1519,11 @@ Budget accounting is placement-count vs unique-source: `max_images` (default
 `data:` URL). A logo placed repeatedly emits several placements sharing one
 `Arc<[u8]>` and charges `max_total_bytes` once, so `sum(img.size_bytes)` can
 legitimately exceed `max_total_bytes` while native retained payload stays
-bounded by it. An explicit `max_bytes` binds before the authoritative read
-(OOXML path default 512 MiB; HTML path default 32 MiB; caller-held `data=` is
-scanned as supplied).
+bounded by it. An explicit `max_bytes` binds before the authoritative read:
+auto-detected path reads inspect at most the bounded 64 KiB prefix for non-ZIP
+capability refusals, while explicit `max_bytes` binds before ZIP directory
+inspection as well as any authoritative read (OOXML path default 512 MiB; HTML
+path default 32 MiB; caller-held `data=` is scanned as supplied).
 
 Security notes: returned bytes are raw, unsanitized document payloads (an SVG
 can carry active script/XSS vectors if rendered unsanitized); `source_path`,

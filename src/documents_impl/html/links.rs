@@ -25,9 +25,9 @@ use super::super::{
     MAX_STRUCTURE_TEXT_BYTES,
 };
 use super::context::{
-    ForeignTagAction, HtmlContextStack, HtmlTextNormalizer, ImplicitCloseStack, NoscriptMode,
-    RawTextMode, StartTagOutcome, classify_rawtext_tag, is_foreign_scope_tag,
-    is_html_scope_barrier,
+    ForeignTagAction, HtmlContextStack, HtmlTextNormalizer, ImplicitCloseStack,
+    MAX_HTML_OPEN_FRAMES, NoscriptMode, RawTextMode, StartTagOutcome, classify_rawtext_tag,
+    is_foreign_scope_tag, is_html_scope_barrier,
 };
 use super::stream::run_streamed;
 use crate::html_encoding::{HtmlDecoding, html_decoding};
@@ -38,7 +38,7 @@ use crate::html_encoding::{HtmlDecoding, html_decoding};
 /// of any size stay near constant depth, while pathological unclosed-tag
 /// floods (`<div>` or `<a href=x><object>` chains) refuse in small bounded
 /// memory instead of amplifying the stack into hundreds of MiB.
-pub(crate) const MAX_HTML_LINKS_OPEN_FRAMES: usize = 4_096;
+pub(crate) const MAX_HTML_LINKS_OPEN_FRAMES: usize = MAX_HTML_OPEN_FRAMES;
 
 fn depth_ceiling_error() -> DocumentError {
     DocumentError::Convert(format!(

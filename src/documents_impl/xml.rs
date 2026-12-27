@@ -7,8 +7,8 @@
 
 use std::borrow::Cow;
 
-use quick_xml::events::{BytesEnd, Event};
-use quick_xml::name::ResolveResult;
+use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::name::{NamespaceResolver, QName, ResolveResult};
 use quick_xml::{NsReader, XmlVersion};
 
 /// The nesting ceiling for OOXML package and placement XML parts.
@@ -44,6 +44,10 @@ const SPREADSHEET_DRAWING_NAMESPACES: [&str; 2] = [
 ];
 const VML_NAMESPACE: &str = "urn:schemas-microsoft-com:vml";
 const OFFICE_NAMESPACE: &str = "urn:schemas-microsoft-com:office:office";
+const RELATIONSHIPS_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships",
+];
 const MARKUP_COMPATIBILITY_NAMESPACE: &str =
     "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
@@ -98,17 +102,125 @@ fn classify_namespace(result: ResolveResult<'_>) -> OoxmlNs {
     }
 }
 
-/// One start or empty element with its namespace classification and local
-/// name already separated.
+/// The attribute namespaces the OOXML placement helpers distinguish.
+/// Unprefixed attributes resolve to [`Empty`](Self::Empty); declarations
+/// (`xmlns`, `xmlns:*`), unresolved prefixes, and unrelated namespaces are
+/// [`Other`](Self::Other) so decoys cannot alias a real namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum XmlAttrNs {
+    Empty,
+    Word,
+    Relationships,
+    Office,
+    Vml,
+    Other,
+}
+
+const INLINE_ATTR_NAMESPACES: usize = 8;
+
+/// Resolved attribute namespaces in attribute order, stored inline for the
+/// ordinary small element and spilled only past [`INLINE_ATTR_NAMESPACES`].
+enum XmlAttrNamespaceStore {
+    Inline {
+        tags: [XmlAttrNs; INLINE_ATTR_NAMESPACES],
+        len: usize,
+    },
+    Spill(Vec<XmlAttrNs>),
+}
+
+impl Default for XmlAttrNamespaceStore {
+    fn default() -> Self {
+        Self::Inline {
+            tags: [XmlAttrNs::Other; INLINE_ATTR_NAMESPACES],
+            len: 0,
+        }
+    }
+}
+
+impl XmlAttrNamespaceStore {
+    fn push(&mut self, namespace: XmlAttrNs) {
+        match self {
+            Self::Inline { tags, len } if *len < INLINE_ATTR_NAMESPACES => {
+                tags[*len] = namespace;
+                *len += 1;
+            }
+            Self::Inline { tags, len } => {
+                let count = *len;
+                let mut spill = Vec::with_capacity(INLINE_ATTR_NAMESPACES + 1);
+                spill.extend_from_slice(&tags[..count]);
+                spill.push(namespace);
+                *self = Self::Spill(spill);
+            }
+            Self::Spill(tags) => tags.push(namespace),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<XmlAttrNs> {
+        match self {
+            Self::Inline { tags, len } => (*len > index).then(|| tags[index]),
+            Self::Spill(tags) => tags.get(index).copied(),
+        }
+    }
+}
+
+fn classify_attribute_namespace(resolver: &NamespaceResolver, name: QName<'_>) -> XmlAttrNs {
+    if name.as_namespace_binding().is_some() {
+        return XmlAttrNs::Other;
+    }
+    match resolver.resolve_attribute(name).0 {
+        ResolveResult::Bound(namespace) => {
+            let name = namespace.as_ref();
+            if WORD_NAMESPACES.contains(&name) {
+                XmlAttrNs::Word
+            } else if RELATIONSHIPS_NAMESPACES.contains(&name) {
+                XmlAttrNs::Relationships
+            } else if name == OFFICE_NAMESPACE {
+                XmlAttrNs::Office
+            } else if name == VML_NAMESPACE {
+                XmlAttrNs::Vml
+            } else {
+                XmlAttrNs::Other
+            }
+        }
+        ResolveResult::Unbound => XmlAttrNs::Empty,
+        ResolveResult::Unknown(_) => XmlAttrNs::Other,
+    }
+}
+
+/// One start or empty element with its namespace classification, resolved
+/// attribute namespaces, and local name already separated.
 pub(super) struct XmlElement<'a> {
     pub(super) ns: OoxmlNs,
-    pub(super) start: quick_xml::events::BytesStart<'a>,
+    pub(super) start: BytesStart<'a>,
+    attribute_namespaces: XmlAttrNamespaceStore,
 }
 
 impl XmlElement<'_> {
     pub(super) fn local(&self) -> &str {
         self.start.local_name().into_inner()
     }
+
+    /// The resolved namespace of the `index`-th attribute in iteration order.
+    pub(super) fn attribute_namespace(&self, index: usize) -> Option<XmlAttrNs> {
+        self.attribute_namespaces.get(index)
+    }
+}
+
+fn build_element<'a>(
+    element: BytesStart<'a>,
+    ns: OoxmlNs,
+    resolver: &NamespaceResolver,
+) -> Result<XmlElement<'a>, XmlError> {
+    let mut attribute_namespaces = XmlAttrNamespaceStore::default();
+    for attribute in element.attributes() {
+        let attribute = attribute.map_err(|err| XmlError::Malformed(err.to_string()))?;
+        attribute_namespaces.push(classify_attribute_namespace(resolver, attribute.key));
+    }
+    Ok(XmlElement {
+        ns,
+        start: element,
+        attribute_namespaces,
+    })
 }
 
 pub(super) struct XmlEnd<'a> {
@@ -227,10 +339,8 @@ impl<'a> CheckedXml<'a> {
                         return Err(XmlError::TooDeep { limit });
                     }
                     let namespace = classify_namespace(ns);
-                    return Ok(Some(XmlEvent::Start(XmlElement {
-                        ns: namespace,
-                        start: element,
-                    })));
+                    let element = build_element(element, namespace, self.reader.resolver())?;
+                    return Ok(Some(XmlEvent::Start(element)));
                 }
                 Event::Empty(element) => {
                     if self.depth == 0 {
@@ -245,10 +355,8 @@ impl<'a> CheckedXml<'a> {
                         return Err(XmlError::TooDeep { limit });
                     }
                     let namespace = classify_namespace(ns);
-                    return Ok(Some(XmlEvent::Empty(XmlElement {
-                        ns: namespace,
-                        start: element,
-                    })));
+                    let element = build_element(element, namespace, self.reader.resolver())?;
+                    return Ok(Some(XmlEvent::Empty(element)));
                 }
                 Event::End(element) => {
                     self.depth = self.depth.saturating_sub(1);

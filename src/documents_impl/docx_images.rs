@@ -8,8 +8,6 @@
 
 use std::sync::Arc;
 
-use quick_xml::events::BytesStart;
-
 use crate::zip_audit::ZipPart;
 
 use super::DocumentError;
@@ -21,7 +19,7 @@ use super::opc::{
     OpcContentTypes, OpcIndex, OpcRels, PLACEMENT_XML_CAP, PackageReader, PartSource,
     load_content_types, load_rels, resolve_office_document,
 };
-use super::xml::{CheckedXml, MAX_PLACEMENT_XML_DEPTH, OoxmlNs, XmlEvent};
+use super::xml::{CheckedXml, MAX_PLACEMENT_XML_DEPTH, OoxmlNs, XmlAttrNs, XmlElement, XmlEvent};
 
 /// Extract all DOCX placements from one resolved ZIP directory and package
 /// reader.
@@ -162,7 +160,7 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
                 }
                 XmlEvent::End(end) => {
                     if end.ns == OoxmlNs::MarkupCompatibility {
-                        self.alternate_content.end(end.local());
+                        self.alternate_content.end(end.local(), depth + 1);
                     } else if !self.alternate_content.skip_content() && end.ns == OoxmlNs::Word {
                         match end.local() {
                             "t" => self.text_depth = self.text_depth.saturating_sub(1),
@@ -186,24 +184,12 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
                     }
                 }
                 XmlEvent::Start(element) => {
-                    if self.handle_element(
-                        element.ns,
-                        element.local(),
-                        &element.start,
-                        depth,
-                        false,
-                    )? {
+                    if self.handle_element(&element, depth, false)? {
                         break;
                     }
                 }
                 XmlEvent::Empty(element) => {
-                    if self.handle_element(
-                        element.ns,
-                        element.local(),
-                        &element.start,
-                        depth,
-                        true,
-                    )? {
+                    if self.handle_element(&element, depth, true)? {
                         break;
                     }
                 }
@@ -225,12 +211,13 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
     /// stopped and scanning should end immediately.
     fn handle_element(
         &mut self,
-        ns: OoxmlNs,
-        local: &str,
-        element: &BytesStart<'_>,
+        element: &XmlElement<'_>,
         depth: usize,
         empty: bool,
     ) -> Result<bool, DocumentError> {
+        let ns = element.ns;
+        let local = element.local();
+        let element_depth = depth + usize::from(empty);
         if !self.root_seen {
             self.root_seen = true;
             let expected_depth = usize::from(!empty);
@@ -246,7 +233,7 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
         }
 
         if ns == OoxmlNs::MarkupCompatibility {
-            self.alternate_content.start(local, empty);
+            self.alternate_content.start(local, element_depth, empty);
             return Ok(false);
         }
         if self.alternate_content.skip_content() {
@@ -277,7 +264,7 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
                 .last()
                 .is_some_and(|paragraph| paragraph.ppr_depth == Some(parent_depth));
             if direct_in_ppr && (local == "pStyle" || local == "outlineLvl") {
-                let attrs = attributes(element, &["val"])?;
+                let attrs = attributes(element, &[(XmlAttrNs::Word, "val")])?;
                 if let Some(value) = attrs[0].as_deref()
                     && let Some(paragraph) = self.paragraphs.last_mut()
                 {
@@ -337,7 +324,10 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
 
         match (ns, local) {
             (OoxmlNs::WordDrawing, "docPr") => {
-                let attrs = attributes(element, &["descr", "title"])?;
+                let attrs = attributes(
+                    element,
+                    &[(XmlAttrNs::Empty, "descr"), (XmlAttrNs::Empty, "title")],
+                )?;
                 if let Some(drawing) = self.drawings.last_mut() {
                     if let Some(descr) = attrs[0].clone() {
                         drawing.doc_descr = Some(descr);
@@ -348,7 +338,10 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
                 }
             }
             (_, "cNvPr") => {
-                let attrs = attributes(element, &["descr", "title"])?;
+                let attrs = attributes(
+                    element,
+                    &[(XmlAttrNs::Empty, "descr"), (XmlAttrNs::Empty, "title")],
+                )?;
                 if let Some(drawing) = self.drawings.last_mut() {
                     if drawing.cnv_descr.is_none()
                         && let Some(descr) = attrs[0].clone()
@@ -363,7 +356,7 @@ impl<S: PartSource> DocxExtractor<'_, '_, S> {
                 }
             }
             (OoxmlNs::Drawing, "blip") => {
-                let attrs = attributes(element, &["embed"])?;
+                let attrs = attributes(element, &[(XmlAttrNs::Relationships, "embed")])?;
                 if let Some(rid) = attrs[0].as_deref().filter(|value| !value.is_empty()) {
                     let (alt_text, alt_cut) = self.current_alt();
                     self.submit_image(rid.to_string(), alt_text, alt_cut)?;

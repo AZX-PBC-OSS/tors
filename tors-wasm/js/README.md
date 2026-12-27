@@ -363,7 +363,12 @@ handling is linear in the input, with container-frame work on an active line
 bounded by the furthest queried offset on that line; cold multi-anchor handoff
 chains remain O(N log N), deferred `api_key` owner/fallback suppression adds its
 sort/partition factor, conninfo's line-scoped sibling-sequence memo adds its
-`BTreeMap` log factor, and conninfo's line container views cover escape arities
+`BTreeMap` log factor, strictly linear time is not claimed when inline memo
+span/range/map storage spills to sorted storage (including the cookie wrapper
+line index, which spills `plain_spans` to a sorted `Vec` and `encoded` to a
+`BTreeMap`, with logarithmic lookups past inline capacity), or when more than
+four concurrent strict-tail keys share one probe bank, and conninfo's line
+container views cover escape arities
 `0..=8` (at most 9 `O(N)` builds per line, total `O(N)` work and retained
 memory) with `O(log K)` active lookup; deeper arities fail closed.
 URI-query header boundary and narrow
