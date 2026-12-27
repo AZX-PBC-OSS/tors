@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.30.2](https://github.com/AZX-PBC-OSS/tors/compare/v0.30.1...v0.30.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **documents:** stop duplicating furniture patterns and correct probe docs ([9041006](https://github.com/AZX-PBC-OSS/tors/commit/90410061f08cae77315690223437d27234b85ec5))
+* **scrub:** close strict query-spelled and folded-header scrub regressions ([e734bb4](https://github.com/AZX-PBC-OSS/tors/commit/e734bb44f393aafea6417b5818459bd0597c473a))
+
 ## [0.30.1](https://github.com/AZX-PBC-OSS/tors/compare/v0.30.0...v0.30.1) (2026-12-27)
 
 
