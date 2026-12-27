@@ -728,7 +728,7 @@ fn reader_outer_container_outranks_embedded_package_sniffing() {
 }
 
 #[test]
-fn probed_reader_avoids_duplicate_prefix_and_directory_reads_while_preserving_precedence() {
+fn probed_reader_reuses_prefix_and_parsed_kind_while_preserving_precedence() {
     let options = DocumentImagesOptions::default();
 
     // 1. Large HTML (> 64 KiB): prefix is read once and reused for extraction,
@@ -780,8 +780,10 @@ fn probed_reader_avoids_duplicate_prefix_and_directory_reads_while_preserving_pr
         "small DOCX fits in the single prefix read"
     );
 
-    // 3. Large late-ZIP DOCX (> 64 KiB): the probed path pays zero extra I/O
-    // relative to the core reader and never scans the unreferenced filler blob.
+    // 3. Large late-ZIP DOCX (> 64 KiB): the prefix and the parsed kind and
+    // XLSB-workbook flag are reused; extraction walks the central directory
+    // again rather than reusing the probe's part list, matching the direct
+    // reader's byte count, and never scans the unreferenced filler blob.
     let mut large_entries: Vec<(String, u16, Vec<u8>)> = vec![(
         "word/media/unreferenced.bin".to_string(),
         0,
@@ -808,7 +810,7 @@ fn probed_reader_avoids_duplicate_prefix_and_directory_reads_while_preserving_pr
     assert_eq!(
         probed_reader.bytes_read(),
         direct_reader.bytes_read(),
-        "probed path lane must not repeat prefix or directory probe I/O"
+        "probed path lane must match the direct reader without repeating prefix reads"
     );
     assert!(
         probed_reader.bytes_read() < 3 * 1024 * 1024,

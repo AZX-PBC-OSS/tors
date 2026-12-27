@@ -129,8 +129,11 @@ pub fn document_images_reader<R: std::io::Read + std::io::Seek>(
 
 /// Auto-detected path entry point for bindings: reads the bounded prefix and
 /// refuses non-ZIP unsupported formats from it ahead of `max_bytes`; an
-/// explicit `max_bytes` binds before ZIP directory inspection, which runs once
-/// and is reused with the prefix for extraction without repeating probe I/O.
+/// explicit `max_bytes` binds before ZIP directory inspection or any
+/// authoritative read. For a ZIP prefix the central directory is walked to
+/// resolve the kind and XLSB-workbook flag; the prefix and that parsed result
+/// are reused for extraction, while extraction walks the central directory
+/// again rather than reusing the probe's part list.
 #[doc(hidden)]
 pub fn document_images_reader_probed<R: std::io::Read + std::io::Seek>(
     reader: &mut R,

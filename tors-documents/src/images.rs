@@ -115,11 +115,14 @@ fn extract_images(
 /// image `bytes`; the bounded verification and hashing pass still runs.
 /// `max_images` defaults to 256 (clamped to 10,000), `max_image_bytes` to
 /// 16 MiB (clamped to 128 MiB), and `max_total_bytes` to 64 MiB (clamped to
-/// 512 MiB). An explicit `max_bytes` binds before ZIP directory inspection
-/// and every authoritative read; under the default, `path=` reads cap OOXML at
-/// 512 MiB and HTML at 32 MiB, while caller-held `data=` is scanned as
-/// supplied. Auto-detected path reads inspect at most a bounded 64 KiB prefix
-/// for non-ZIP capability refusals. The HTML pass enforces a fail-closed
+/// 512 MiB). Auto-detected path reads inspect at most a bounded 64 KiB prefix
+/// for non-ZIP capability refusals; for a ZIP prefix they walk the central
+/// directory to resolve the kind and XLSB-workbook flag, then reuse the prefix
+/// and parsed result for extraction while extraction walks the directory
+/// again. An explicit `max_bytes` binds before ZIP directory inspection or any
+/// authoritative read; under the default, `path=` reads cap OOXML at 512 MiB
+/// and HTML at 32 MiB, while caller-held `data=` is scanned as supplied. The
+/// HTML pass enforces a fail-closed
 /// ceiling of 4,096 simultaneously open tracked context frames (`<template>`
 /// and foreign-content nesting), raising `ValueError` past it.
 ///
