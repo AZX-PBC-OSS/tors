@@ -100,7 +100,8 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// tokens the bare value stops at ASCII or Python Unicode whitespace, a
 /// literal `\t`, `&`, and a record `,`/`;` boundary while compact `,`/`;`
 /// stay value content. Unknown schemes and opaque or punctuation-led values
-/// fail closed through `&`, a logfmt field, or end of record, so
+/// fail closed through a closed quote, a structural closer, `&`, a logfmt
+/// field, or end of record, so
 /// `GET https://x/v1?authorization=tok_secret rejected` becomes
 /// `GET https://x/v1?authorization=***`. Under
 /// `auth_headers_strict` and `LOG_RULES_ALL`, a bare unquoted-key frame holding

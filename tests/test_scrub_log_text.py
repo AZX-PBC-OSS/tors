@@ -7169,6 +7169,164 @@ class TestAuthHeadersStrict:
         assert reference_scrub_log_text(text, LOG_RULES_ALL) == want_all
         assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == want_all
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "?authorization=CustomScheme SECRETVALUE rejected&flag",
+                "?authorization=***&flag",
+            ),
+            (
+                "?authorization=CustomScheme SECRETVALUE rejected&tag[]=public",
+                "?authorization=***&tag[]=public",
+            ),
+            (
+                "?authorization=CustomScheme SECRETVALUE VALUE&(x)",
+                "?authorization=***&(x)",
+            ),
+            (
+                "?authorization=CustomScheme SECRETVALUE rejected&Bearer SECRET2",
+                "?authorization=***",
+            ),
+            (
+                "authorization=CustomScheme SECRETVALUE rejected&flag",
+                "authorization=***&flag",
+            ),
+            (
+                "?authorization=;Custom SECRET&flag",
+                "?authorization=***&flag",
+            ),
+            (
+                "?authorization=,Custom SECRET&flag",
+                "?authorization=***&flag",
+            ),
+            (
+                '?authorization=CustomScheme tok"a&b" tail&flag',
+                "?authorization=***&flag",
+            ),
+            (
+                '?authorization=CustomScheme tok"unclosed&flag',
+                "?authorization=***",
+            ),
+            (
+                '?authorization=CustomScheme tok"a&next=1" tail&flag',
+                "?authorization=***&flag",
+            ),
+            (
+                '?authorization=;Custom tok"a&next=1" tail&flag',
+                "?authorization=***&flag",
+            ),
+            (
+                "?authorization=CustomScheme SECRETVALUE rejected&Bearer SECRET2&flag",
+                "?authorization=***",
+            ),
+            (
+                "?authorization=CustomScheme SECRETVALUE rejected&Bearer SECRET2&next=1",
+                "?authorization=***&next=1",
+            ),
+            (
+                "?authorization=;Custom SECRET&Bearer SECRET2",
+                "?authorization=***",
+            ),
+            (
+                "?authorization=;Custom SECRET&Bearer SECRET2&flag",
+                "?authorization=***",
+            ),
+            (
+                "?authorization=;Custom SECRET&Bearer SECRET2&next=1",
+                "?authorization=***&next=1",
+            ),
+            (
+                "?authorization=opaque_tok&Bearer SECRET2",
+                "?authorization=***",
+            ),
+            (
+                "Authorization=opaque_tok&Bearer SECRET2",
+                "Authorization=***",
+            ),
+            (
+                "Authorization=opaque_tok&next=1",
+                "Authorization=***&next=1",
+            ),
+        ],
+        ids=[
+            "valueless-flag-sibling",
+            "bracketed-key-sibling",
+            "parenthesized-sibling",
+            "guarded-scheme-sibling-fails-closed",
+            "flattened-unknown-scheme-sibling",
+            "punctuation-prefix-sibling",
+            "comma-prefix-sibling",
+            "inline-quoted-amp-sibling",
+            "inline-unclosed-quote-fails-closed",
+            "inline-quoted-field-is-not-a-query-boundary",
+            "opaque-inline-quoted-field-is-not-a-query-boundary",
+            "guarded-scheme-sibling-trailing-flag-fails-closed",
+            "guarded-scheme-sibling-explicit-field-survives",
+            "opaque-guarded-sibling-fails-closed",
+            "opaque-guarded-sibling-trailing-flag-fails-closed",
+            "opaque-guarded-sibling-explicit-field-survives",
+            "opaque-query-guarded-sibling-fails-closed",
+            "opaque-header-guarded-sibling-fails-closed",
+            "opaque-header-clean-sibling-survives",
+        ],
+    )
+    def test_strict_auth_query_unknown_scheme_preserves_clean_non_field_amp_siblings(
+        self, text: str, expected: str
+    ) -> None:
+        """Normalized unknown-scheme URI-query values fail closed across spaces
+        and guarded `&` siblings while preserving clean non-field `&` siblings
+        (valueless flags, bracketed keys, and parenthesized siblings)."""
+        for rules, builtin in (
+            (AUTH_STRICT, "log:auth_headers_strict"),
+            (LOG_RULES_ALL, "log:all"),
+        ):
+            redactor = CompiledRedactor([Rule.builtin("lane", builtin)])
+            got = scrub_log_text(text, rules)
+            assert got == expected, (rules, got)
+            assert "SECRETVALUE" not in got
+            assert "SECRET2" not in got
+            assert scrub_log_text(got, rules) == got
+            assert redactor.scrub(text) == expected
+            assert reference_scrub_log_text(text, rules) == expected
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '?authorization=Bearer SECRETVALUE"a&next=1" SECRET2&flag',
+            '?authorization=Bearer "tok"a&next=1" SECRET2&flag',
+            '?authorization=Bearer SECRETVALUE"a&next=1',
+            r'?authorization=Bearer SECRETVALUE\"a&next=1\" SECRET2&flag',
+            r'?authorization=Bearer SECRETVALUE\"a&next=1',
+        ],
+        ids=[
+            "bare-credential",
+            "quoted-credential",
+            "bare-unclosed-quote",
+            "escaped-closed-quote",
+            "escaped-unclosed-quote",
+        ],
+    )
+    def test_strict_auth_known_scheme_query_tail_fails_closed_across_quote_desync(
+        self, text: str
+    ) -> None:
+        expected = "?authorization=Bearer ***"
+
+        for rules, builtin in (
+            (AUTH_STRICT, "log:auth_headers_strict"),
+            (LOG_RULES_ALL, "log:all"),
+        ):
+            redactor = CompiledRedactor([Rule.builtin("lane", builtin)])
+            got = scrub_log_text(text, rules)
+            assert got == expected, (rules, got)
+            assert "SECRETVALUE" not in got
+            assert "SECRET2" not in got
+            assert scrub_log_text(got, rules) == got
+            assert redactor.scrub(text) == expected
+            assert reference_scrub_log_text(text, rules) == expected
+            assert reference.reference_scrub_log_text_once(text, rules) == expected
+
 
 class TestAuthAnchorPreservation:
     @pytest.mark.parametrize(

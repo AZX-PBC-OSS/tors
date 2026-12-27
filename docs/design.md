@@ -61,8 +61,8 @@ fallback, so strictly linear time is not claimed for that saturation case.
 Each stage knows its automaton and its run bounds up front. The builtin log
 scrub's URI-query header boundary walk (recognized schemes and correlation
 tokens stop at URI-query whitespace and record boundaries, while unknown
-schemes and opaque values fail closed through `&`, a logfmt field, or end of
-record) and narrow whitespace-flanked `:: <HTTP status 100..=599>` diagnostic
+schemes and opaque values fail closed through a closed quote, a structural
+closer, `&`, a logfmt field, or end of record) and narrow whitespace-flanked `:: <HTTP status 100..=599>` diagnostic
 walk are forward-only linear scans with bounded stack state, and active-owner `[?&]api_key=` conninfo delegation
 advances one monotonic cursor with one bounded owner-extent scan. Clean no-edit
 fixed points that take a rule-free `Cow::Borrowed` path allocate nothing,

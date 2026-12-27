@@ -2037,7 +2037,8 @@ Twenty names, one closed set:
   boundary while compact `,`/`;` stay value content:
   `GET https://x/v1?authorization=Bearer tok123\trejected` keeps the
   `\trejected` tail. Unknown schemes and opaque or punctuation-led values fail
-  closed through `&`, a logfmt field, or end of record, so
+  closed through a closed quote, a structural closer, `&`, a logfmt field, or
+  end of record, so
   `GET https://x/v1?authorization=tok_secret rejected` becomes
   `GET https://x/v1?authorization=***`, `?authorization=tok1,tok2 rejected`
   masks whole, and `?authorization=tok, retrying` masks whole. A flattened `=`

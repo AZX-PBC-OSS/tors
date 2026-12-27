@@ -74,7 +74,8 @@ content. Across the three `auth_headers_strict` names (`Authorization`,
 `Proxy-Authorization`, and `proxy_authorization`), those URI-query whitespace
 and record boundaries apply to recognized schemes and scheme-collapsed
 correlation tokens, while unknown schemes and opaque or punctuation-led values
-fail closed through `&`, a logfmt field, or end of record. When `api_key_headers` is
+fail closed through a closed quote, a structural closer, `&`, a logfmt field, or
+end of record. When `api_key_headers` is
 active (standalone, composed with `uri_query_creds*`, or under
 `LOG_RULES_ALL`), it owns `[?&]api_key=` in the conninfo pass and advances past
 the exact owned value extent, so JSON and shell wrappers stay valid, compact

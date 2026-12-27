@@ -492,8 +492,9 @@ def scrub_secrets_report(
 # schemes and scheme-collapsed correlation tokens the bare value stops at ASCII
 # or Python Unicode whitespace, literal \t, `&`, and record `,`/`;` boundaries
 # while compact `,`/`;` stay value content. Unknown schemes and opaque or
-# punctuation-led values fail closed through `&`, a logfmt field, or end of
-# record, so GET https://x/v1?authorization=tok_secret rejected -> GET
+# punctuation-led values fail closed through a closed quote, a structural
+# closer, `&`, a logfmt field, or end of record, so GET
+# https://x/v1?authorization=tok_secret rejected -> GET
 # https://x/v1?authorization=***. Under auth_headers_strict and
 # LOG_RULES_ALL, a bare unquoted-key frame holding a scheme-collapsed
 # scrub_secrets correlation token whose head is in

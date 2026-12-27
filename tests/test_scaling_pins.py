@@ -4946,6 +4946,50 @@ class TestCompiledRedactorScaling:
         )
 
     @pytest.mark.timing
+    @pytest.mark.parametrize("rule_name", ["auth_headers", "auth_headers_strict"])
+    @pytest.mark.parametrize(
+        "unit",
+        ["authorization=a key=b\n", "authorization=key=b\n"],
+        ids=["a-key-b", "key-b"],
+    )
+    def test_repeated_folded_equals_only_auth_header_lines_stay_linear(
+        self, rule_name: str, unit: str
+    ) -> None:
+        """Repeated equals-only `authorization=...` lines folded under
+        `nfkc_renderless` glue every header onto the previous line's trailing
+        word byte without a colon frame. Query-boundary trimming in anchor
+        evaluation must stay linear in input length instead of rescanning the
+        remaining line per header."""
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin(rule_name, f"log:{rule_name}")],
+            max_rounds=2,
+        )
+        small_text = unit * 1_000
+        large_text = unit * 4_000
+
+        def measure() -> tuple[float, float]:
+            return (
+                min_thread_cpu_ms(
+                    lambda: redactor.scrub_folded(small_text, mode="nfkc_renderless")
+                ),
+                min_thread_cpu_ms(
+                    lambda: redactor.scrub_folded(large_text, mode="nfkc_renderless")
+                ),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            _assert_linear_per_doubling(cpus[0], cpus[1], 4, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label=(
+                f"the repeated folded equals-only {rule_name} {unit!r} header lines pin"
+            ),
+        )
+
+    @pytest.mark.timing
     @pytest.mark.parametrize(
         ("shape", "rule_name"),
         [
