@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.30.1](https://github.com/AZX-PBC-OSS/tors/compare/v0.30.0...v0.30.1) (2026-12-27)
+
+
+### Performance Improvements
+
+* **documents:** pack page-furniture expectations and share report across bindings ([#573](https://github.com/AZX-PBC-OSS/tors/issues/573)) ([577abf2](https://github.com/AZX-PBC-OSS/tors/commit/577abf21959b40a7c982281943f6efe90c62fd79))
+
 ## [0.30.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.29.0...v0.30.0) (2026-12-27)
 
 
