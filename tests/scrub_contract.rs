@@ -12,6 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde_json::{Map, Value};
+use tors::fold_impl::Mode as FoldMode;
 use tors::pii_impl::{
     self, KEY_FAMILY_MASK_ALL, KEY_FAMILY_NAMES, PiiRules, StructuredRule, StructuredRules,
     rules_from_name,
@@ -352,6 +353,7 @@ fn validate_corpus(
     let case_required = schema_list(&schema["case_fields"]["required"], "schema case_fields")?;
     let case_optional = schema_list(&schema["case_fields"]["optional"], "schema case_fields")?;
     let error_kinds = schema_list(&schema["error_kinds"], "schema error_kinds")?;
+    let fold_modes = schema_list(&schema["fold_modes"], "schema fold_modes")?;
     let span_fields = schema_list(&schema["span_fields"], "schema span_fields")?;
 
     let mut seen_ids = BTreeSet::new();
@@ -455,6 +457,22 @@ fn validate_corpus(
                 if !options.contains_key(required) {
                     return Err(format!(
                         "{case_context} is missing required option {required:?}"
+                    ));
+                }
+            }
+            if let Some(fold_mode) = options.get("fold_mode") {
+                let name = fold_mode
+                    .as_str()
+                    .filter(|entry| !entry.is_empty())
+                    .ok_or_else(|| {
+                        format!("{case_context} fold_mode must be a non-empty string")
+                    })?;
+                if !fold_modes.iter().any(|allowed| allowed == name) {
+                    return Err(format!("{case_context} unknown fold_mode {name:?}"));
+                }
+                if case_object.contains_key("expected_spans") {
+                    return Err(format!(
+                        "{case_context} fold_mode cannot be combined with expected_spans"
                     ));
                 }
             }
@@ -1086,6 +1104,20 @@ fn parse_redactor_rule(value: &Value, default_replace: &Replace) -> Result<RuleS
     })
 }
 
+fn parse_fold_mode(options: &Value) -> Result<Option<FoldMode>, String> {
+    match options.get("fold_mode") {
+        None => Ok(None),
+        Some(entry) => {
+            let name = entry
+                .as_str()
+                .ok_or_else(|| "fold_mode must be a string".to_owned())?;
+            FoldMode::from_name(name)
+                .map(Some)
+                .ok_or_else(|| format!("unknown fold_mode {name:?}"))
+        }
+    }
+}
+
 fn parse_redactor_options(options: &Value) -> Result<(Replace, CompiledRedactorOptions), String> {
     let default_replace = match options.get("default_replace") {
         None | Some(Value::Null) => Replace::Literal("***".to_owned()),
@@ -1298,8 +1330,9 @@ fn run_case(case: &Case) {
             }
         }
         "redactor" => {
-            let parsed = (|| -> Result<(Vec<RuleSpec>, CompiledRedactorOptions), String> {
+            let parsed = (|| -> Result<(Vec<RuleSpec>, CompiledRedactorOptions, Option<FoldMode>), String> {
                 let (default_replace, options) = parse_redactor_options(&case.options)?;
+                let fold_mode = parse_fold_mode(&case.options)?;
                 let specs = case
                     .spec
                     .as_array()
@@ -1307,27 +1340,41 @@ fn run_case(case: &Case) {
                     .iter()
                     .map(|rule| parse_redactor_rule(rule, &default_replace))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok((specs, options))
+                Ok((specs, options, fold_mode))
             })();
-            let Some((specs, options)) = parse_or_expected_refusal(case, parsed) else {
+            let Some((specs, options, fold_mode)) = parse_or_expected_refusal(case, parsed) else {
                 return;
             };
             let compiled = CompiledRedactor::compile_with_options(specs, options);
             if case.expected_error_kind.is_some() {
                 let error = match compiled {
                     Err(error) => error,
-                    Ok(redactor) => redactor
-                        .scrub(&case.input)
-                        .err()
-                        .unwrap_or_else(|| panic!("{}: expected a refusal", case.id)),
+                    Ok(redactor) => {
+                        let result = match fold_mode {
+                            Some(mode) => redactor.scrub_folded(
+                                &case.input,
+                                mode,
+                                mode.folds_fullstop(),
+                                None,
+                            ),
+                            None => redactor.scrub(&case.input),
+                        };
+                        result
+                            .err()
+                            .unwrap_or_else(|| panic!("{}: expected a refusal", case.id))
+                    }
                 };
                 check_error_case(case, &error);
             } else {
                 let redactor =
                     compiled.unwrap_or_else(|err| panic!("{}: {}", case.id, err.message()));
-                let output = redactor
-                    .scrub(&case.input)
-                    .unwrap_or_else(|err| panic!("{}: {}", case.id, err.message()));
+                let output = match fold_mode {
+                    Some(mode) => {
+                        redactor.scrub_folded(&case.input, mode, mode.folds_fullstop(), None)
+                    }
+                    None => redactor.scrub(&case.input),
+                }
+                .unwrap_or_else(|err| panic!("{}: {}", case.id, err.message()));
                 check_text_case(case, &output);
                 if let Some(expected_spans) = &case.expected_spans {
                     let actual: Vec<ExpectedSpan> = redactor
@@ -1393,6 +1440,14 @@ fn run_case(case: &Case) {
     }
 }
 
+#[cfg(not(feature = "fold"))]
+fn fold_mode_available(case: &Case) -> bool {
+    case.options.get("fold_mode").is_none_or(|mode| {
+        mode.as_str()
+            .is_some_and(|name| FoldMode::from_name(name).is_some())
+    })
+}
+
 #[test]
 fn runs_the_shared_redaction_contract_corpus() {
     let schema = schema_json();
@@ -1405,6 +1460,10 @@ fn runs_the_shared_redaction_contract_corpus() {
     }
     let mut executed = 0;
     for case in &cases {
+        #[cfg(not(feature = "fold"))]
+        if !fold_mode_available(case) {
+            continue;
+        }
         if case.surfaces.iter().any(|surface| surface == "rust") {
             run_case(case);
             executed += 1;
@@ -1503,7 +1562,8 @@ fn pii_rule_parse_errors_panic_as_adapter_failures() {
 #[test]
 fn shared_schema_validator_rejects_corpus_drift() {
     let schema = schema_json();
-    let base = corpus_documents(&schema);
+    let mut base = corpus_documents(&schema);
+    base.get_mut("headers").unwrap()["reserved_ids"] = serde_json::json!(["synthetic-reserved-id"]);
 
     let mut documents = base.clone();
     documents.get_mut("headers").unwrap()["extra"] = Value::Bool(true);
@@ -1562,6 +1622,25 @@ fn shared_schema_validator_rejects_corpus_drift() {
     documents.get_mut("headers").unwrap()["cases"][0]["options"]["cap"] = Value::from(1);
     let error = validate_corpus(&schema, &documents).unwrap_err();
     assert!(error.contains("unknown options"), "{error}");
+
+    let mut documents = base.clone();
+    documents.get_mut("redactor").unwrap()["cases"][0]["options"]["fold_mode"] =
+        Value::String("not-a-mode".to_owned());
+    let error = validate_corpus(&schema, &documents).unwrap_err();
+    assert!(error.contains("fold_mode"), "{error}");
+
+    let mut documents = base.clone();
+    let spans_index = {
+        let cases = documents["redactor"]["cases"].as_array().unwrap();
+        cases
+            .iter()
+            .position(|case| case["id"] == "literals-template-with-spans")
+            .expect("a redactor case with expected_spans")
+    };
+    documents.get_mut("redactor").unwrap()["cases"][spans_index]["options"]["fold_mode"] =
+        Value::String("nfkc_renderless".to_owned());
+    let error = validate_corpus(&schema, &documents).unwrap_err();
+    assert!(error.contains("fold_mode"), "{error}");
 
     let mut documents = base.clone();
     documents.get_mut("secrets").unwrap()["cases"][0]["options"]

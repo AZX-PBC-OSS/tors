@@ -1,5 +1,5 @@
 {
-  "comment": "We pin the compiled redactor over the portable rule spec: builtin lanes, custom prefix and kv rules, literal replacements, default replacement, span geometry, and multi-round convergence.",
+  "comment": "We pin the compiled redactor over the portable rule spec: builtin lanes, equality-spelled unknown-scheme query frames in the strict and all lanes, custom prefix and kv rules, literal replacements, default replacement, span geometry, and multi-round convergence.",
   "schema_version": 1,
   "domain": "redactor",
   "cases": [
@@ -145,6 +145,126 @@
       "expected_text": "id *** ok",
       "must_not_contain": ["TOPSECRET123", "sk-"],
       "must_preserve": ["id ", " ok"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-strict-auth-query-anchored-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth_headers_strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "input": "X-Api-Key=k1&Authorization=CustomScheme SECRETVALUE",
+      "options": {},
+      "expected_text": "X-Api-Key=k1&Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["X-Api-Key=k1&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-all-auth-query-anchored-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "builtin", "name": "all", "builtin": "log:all"}],
+      "input": "X-Api-Key=k1&Authorization=CustomScheme SECRETVALUE",
+      "options": {},
+      "expected_text": "X-Api-Key=***&Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["X-Api-Key=", "&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-strict-auth-query-request-line-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth_headers_strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "input": "GET /v1/x?api_key=k1&Authorization=CustomScheme SECRETVALUE HTTP/1.1",
+      "options": {},
+      "expected_text": "GET /v1/x?api_key=k1&Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["GET /v1/x?api_key=k1&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-all-auth-query-request-line-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "builtin", "name": "all", "builtin": "log:all"}],
+      "input": "GET /v1/x?api_key=k1&Authorization=CustomScheme SECRETVALUE HTTP/1.1",
+      "options": {},
+      "expected_text": "GET /v1/x?api_key=***&Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["GET /v1/x?api_key=", "&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-strict-auth-query-semicolon-fragment-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth_headers_strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "input": "upstream 401: X-Api-Key=k1&Authorization=;Custom SECRETVALUE",
+      "options": {},
+      "expected_text": "upstream 401: X-Api-Key=k1&Authorization=***",
+      "must_not_contain": [";Custom", "SECRETVALUE"],
+      "must_preserve": ["upstream 401: X-Api-Key=k1&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-all-auth-query-semicolon-fragment-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "builtin", "name": "all", "builtin": "log:all"}],
+      "input": "upstream 401: X-Api-Key=k1&Authorization=;Custom SECRETVALUE",
+      "options": {},
+      "expected_text": "upstream 401: X-Api-Key=***&Authorization=***",
+      "must_not_contain": [";Custom", "SECRETVALUE"],
+      "must_preserve": ["upstream 401: X-Api-Key=", "&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-strict-auth-query-proxy-authorization-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth_headers_strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "input": "X-Api-Key=k1&Proxy-Authorization=CustomScheme SECRETVALUE",
+      "options": {},
+      "expected_text": "X-Api-Key=k1&Proxy-Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["X-Api-Key=k1&Proxy-Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-all-auth-query-proxy-authorization-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "builtin", "name": "all", "builtin": "log:all"}],
+      "input": "X-Api-Key=k1&Proxy-Authorization=CustomScheme SECRETVALUE",
+      "options": {},
+      "expected_text": "X-Api-Key=***&Proxy-Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["X-Api-Key=", "&Proxy-Authorization="],
       "surfaces": ["rust", "python", "node"]
     }
   ],

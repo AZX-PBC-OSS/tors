@@ -1,5 +1,5 @@
 {
-  "comment": "We pin the authorization and API-key header frames every surface masks while keeping the surrounding header names, known/safe schemes, and diagnostics intact; the strict unknown-scheme case intentionally masks CustomScheme.",
+  "comment": "We pin the authorization and API-key header frames every surface masks while keeping the surrounding header names, known/safe schemes, and diagnostics intact; the strict unknown-scheme cases intentionally mask CustomScheme, including equality-spelled URI-query values in both the strict and all lanes.",
   "schema_version": 1,
   "domain": "headers",
   "cases": [
@@ -62,7 +62,103 @@
       "must_not_contain": ["SECRETVALUE"],
       "must_preserve": ["x-api-key: "],
       "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "strict-auth-query-anchored-unknown-scheme",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers_strict"],
+      "input": "X-Api-Key=k1&Authorization=CustomScheme SECRETVALUE",
+      "options": {},
+      "expected_text": "X-Api-Key=k1&Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["X-Api-Key=k1&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "strict-auth-query-request-line-unknown-scheme",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers_strict"],
+      "input": "GET /v1/x?api_key=k1&Authorization=CustomScheme SECRETVALUE HTTP/1.1",
+      "options": {},
+      "expected_text": "GET /v1/x?api_key=k1&Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["GET /v1/x?api_key=k1&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "strict-auth-query-semicolon-fragment-unknown-scheme",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers_strict"],
+      "input": "upstream 401: X-Api-Key=k1&Authorization=;Custom SECRETVALUE",
+      "options": {},
+      "expected_text": "upstream 401: X-Api-Key=k1&Authorization=***",
+      "must_not_contain": [";Custom", "SECRETVALUE"],
+      "must_preserve": ["upstream 401: X-Api-Key=k1&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "strict-auth-query-proxy-authorization-unknown-scheme",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers_strict"],
+      "input": "X-Api-Key=k1&Proxy-Authorization=CustomScheme SECRETVALUE",
+      "options": {},
+      "expected_text": "X-Api-Key=k1&Proxy-Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["X-Api-Key=k1&Proxy-Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "all-auth-query-anchored-unknown-scheme",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": "all",
+      "input": "X-Api-Key=k1&Authorization=CustomScheme SECRETVALUE",
+      "options": {},
+      "expected_text": "X-Api-Key=***&Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["X-Api-Key=", "&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "all-auth-query-request-line-unknown-scheme",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": "all",
+      "input": "GET /v1/x?api_key=k1&Authorization=CustomScheme SECRETVALUE HTTP/1.1",
+      "options": {},
+      "expected_text": "GET /v1/x?api_key=***&Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["GET /v1/x?api_key=", "&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "all-auth-query-semicolon-fragment-unknown-scheme",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": "all",
+      "input": "upstream 401: X-Api-Key=k1&Authorization=;Custom SECRETVALUE",
+      "options": {},
+      "expected_text": "upstream 401: X-Api-Key=***&Authorization=***",
+      "must_not_contain": [";Custom", "SECRETVALUE"],
+      "must_preserve": ["upstream 401: X-Api-Key=", "&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "all-auth-query-proxy-authorization-unknown-scheme",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": "all",
+      "input": "X-Api-Key=k1&Proxy-Authorization=CustomScheme SECRETVALUE",
+      "options": {},
+      "expected_text": "X-Api-Key=***&Proxy-Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["X-Api-Key=", "&Proxy-Authorization="],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
-  "reserved_ids": ["strict-auth-query-anchored-unknown-scheme"]
+  "reserved_ids": []
 }

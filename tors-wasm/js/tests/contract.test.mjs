@@ -235,6 +235,18 @@ function validateCorpus(schema, documents) {
       if (missingOptions.length > 0) {
         throw new Error(`${context} is missing required options: ${missingOptions.join(", ")}`);
       }
+      if ("fold_mode" in caseValue.options) {
+        const foldMode = caseValue.options.fold_mode;
+        if (typeof foldMode !== "string" || foldMode.length === 0) {
+          throw new Error(`${context} fold_mode must be a non-empty string`);
+        }
+        if (!schema.fold_modes.includes(foldMode)) {
+          throw new Error(`${context} unknown fold_mode ${foldMode}`);
+        }
+        if ("expected_spans" in caseValue) {
+          throw new Error(`${context} fold_mode cannot be combined with expected_spans`);
+        }
+      }
       for (const field of ["must_not_contain", "must_preserve"]) {
         if (
           !Array.isArray(caseValue[field]) ||
@@ -448,11 +460,13 @@ test("the shared schema validator rejects corpus drift", () => {
   assert.throws(() => validateCorpus(SCHEMA, duplicate), /duplicate/);
 
   const duplicateReserved = structuredClone(DOCUMENTS);
-  duplicateReserved.uri.reserved_ids.push(duplicateReserved.headers.reserved_ids[0]);
+  duplicateReserved.headers.reserved_ids.push("synthetic-reserved-id");
+  duplicateReserved.uri.reserved_ids.push("synthetic-reserved-id");
   assert.throws(() => validateCorpus(SCHEMA, duplicateReserved), /duplicate/);
 
   const caseReservedCollision = structuredClone(DOCUMENTS);
-  caseReservedCollision.uri.cases[0].id = caseReservedCollision.headers.reserved_ids[0];
+  caseReservedCollision.headers.reserved_ids.push("synthetic-reserved-id");
+  caseReservedCollision.uri.cases[0].id = "synthetic-reserved-id";
   assert.throws(() => validateCorpus(SCHEMA, caseReservedCollision), /duplicate/);
 
   const unsupported = structuredClone(DOCUMENTS);
@@ -470,6 +484,16 @@ test("the shared schema validator rejects corpus drift", () => {
   const unknownOption = structuredClone(DOCUMENTS);
   unknownOption.headers.cases[0].options.cap = 1;
   assert.throws(() => validateCorpus(SCHEMA, unknownOption), /unknown options/);
+
+  const unknownFoldMode = structuredClone(DOCUMENTS);
+  unknownFoldMode.redactor.cases[0].options.fold_mode = "not-a-mode";
+  assert.throws(() => validateCorpus(SCHEMA, unknownFoldMode), /fold_mode/);
+
+  const foldedSpans = structuredClone(DOCUMENTS);
+  const spansCase = foldedSpans.redactor.cases.find((caseValue) => "expected_spans" in caseValue);
+  assert.ok(spansCase, "a redactor case with expected_spans");
+  spansCase.options.fold_mode = "nfkc_renderless";
+  assert.throws(() => validateCorpus(SCHEMA, foldedSpans), /fold_mode/);
 
   const missingRequiredOption = structuredClone(DOCUMENTS);
   delete missingRequiredOption.secrets.cases[0].options.salt;
@@ -543,17 +567,24 @@ for (const caseValue of CASES) {
     }
     if (operation === "redactor") {
       const redactorOptions = mappedOptions(options, REDACTOR_OPTION_FIELDS);
+      const foldMode = options.fold_mode;
       if ("expected_error_kind" in caseValue) {
         const error = errorFrom(caseValue, () => {
           withHandle(CompiledRedactor.fromRules(caseValue.spec, redactorOptions), (redactor) => {
-            redactor.scrub(input);
+            if (foldMode === undefined) {
+              redactor.scrub(input);
+            } else {
+              redactor.scrubFolded(input, foldMode);
+            }
           });
         });
         assertErrorCase(caseValue, error);
         return;
       }
       withHandle(CompiledRedactor.fromRules(caseValue.spec, redactorOptions), (redactor) => {
-        assertTextCase(caseValue, redactor.scrub(input));
+        const output =
+          foldMode === undefined ? redactor.scrub(input) : redactor.scrubFolded(input, foldMode);
+        assertTextCase(caseValue, output);
         if ("expected_spans" in caseValue) {
           const spans = redactor.findSpans(input).map(({ start, end, rule, label }) => ({
             start,
