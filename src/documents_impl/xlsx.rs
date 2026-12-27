@@ -11,7 +11,7 @@ use crate::xlsx_temporal;
 use super::budget::{Admission, StructureBudget, cap_text};
 use super::{
     DEFAULT_XLSX_CELL_CHARS, XlsxCell, XlsxComment, XlsxDefinedName, XlsxHyperlink, XlsxScalar,
-    XlsxSheet, XlsxStructure,
+    XlsxSheet, XlsxStructure, XlsxTab,
 };
 
 /// Maximum empty columns in an XLSX worksheet left uncompacted on
@@ -84,8 +84,10 @@ pub(super) fn compact_sparse_xlsx_columns(doc: &mut office_oxide::xlsx::XlsxDocu
 /// list filtered by kind (chartsheets/dialogs are kind-tagged entries
 /// INSIDE `worksheets` in the pinned office_oxide — `Worksheet::without_cells` — so the
 /// filter is on `Worksheet.kind`, never a zip against `workbook.sheets`),
-/// the used range computed from the parsed cells, and the cells' values
-/// as the file states them.
+/// the declared tab order classified over the raw layer's declared list
+/// with parsed worksheets and unreadable records joined by name, the used
+/// range computed from the parsed cells, and the cells' values as the file
+/// states them.
 pub(super) fn structure_xlsx(
     raw: &office_oxide::xlsx::XlsxDocument,
     max_cell_chars: Option<usize>,
@@ -175,6 +177,23 @@ pub(super) fn structure_xlsx(
         worksheets.push((ws, sheet));
     }
 
+    // Declared tab order: one linear classification over the declared sheet
+    // list joined by name with parsed worksheets and unreadable records,
+    // emitted after the existing Phase 1 metadata and before Phase 2 cells.
+    let mut plans = XlsxTabPlans::classify(raw);
+    let mut tabs = Vec::new();
+    for sheet in &raw.workbook.sheets {
+        let kind = plans.next_kind(&sheet.name);
+        let (capped_name, cut) = walk.cap_owned(&sheet.name);
+        if !walk.admit_metadata_entry(capped_name.len(), cut) {
+            break;
+        }
+        tabs.push(XlsxTab {
+            name: capped_name,
+            kind,
+        });
+    }
+
     // Phase 2: marshal cells afterward in document order against the
     // remaining entry and cumulative text budgets.
     let mut sheets = Vec::with_capacity(worksheets.len());
@@ -186,6 +205,7 @@ pub(super) fn structure_xlsx(
     XlsxStructure {
         sheets,
         chartsheets,
+        tabs,
         defined_names,
         date1904: raw.workbook.date1904,
         unreadable_sheets,
@@ -193,6 +213,113 @@ pub(super) fn structure_xlsx(
         entries_truncated: walk.budget.entries_truncated(),
         text_truncated: walk.budget.text_truncated(),
         number_format_omitted: walk.styles.number_format_omitted,
+    }
+}
+
+/// The longest sheet name office_oxide keeps on an `unreadable_sheets`
+/// record (its `MAX_REPORT_CHARS`): a declared name past this matches only
+/// its 256-scalar prefix.
+const UNREADABLE_SHEET_NAME_CHARS: usize = 256;
+
+/// One declared name group's emit plan: either the parsed kinds consumed in
+/// `raw.worksheets` order for every occurrence, or one fixed outcome.
+enum XlsxTabPlan {
+    Kinds {
+        kinds: Vec<&'static str>,
+        next: usize,
+    },
+    Fixed(&'static str),
+}
+
+/// Per-declared-name tab resolution over the raw layer's three name-keyed
+/// sources: the declared list (order and names), parsed worksheets (exact
+/// kind, order-preserving subsequence, no relationship id) and unreadable
+/// records (name-only, capped at 100 and cut to 256 scalars, not guaranteed
+/// declared order). Grouping by exact raw name keeps every lookup linear and
+/// lets the emission walk read the declared order straight from
+/// `workbook.sheets`.
+struct XlsxTabPlans<'a> {
+    plans: HashMap<&'a str, XlsxTabPlan>,
+}
+
+impl<'a> XlsxTabPlans<'a> {
+    fn classify(raw: &'a office_oxide::xlsx::XlsxDocument) -> Self {
+        use office_oxide::ir::SheetKind;
+
+        let mut declared_counts: HashMap<&str, usize> = HashMap::new();
+        for sheet in &raw.workbook.sheets {
+            *declared_counts.entry(sheet.name.as_str()).or_insert(0) += 1;
+        }
+
+        let mut parsed_kinds: HashMap<&str, Vec<&'static str>> = HashMap::new();
+        for worksheet in &raw.worksheets {
+            let kind = match worksheet.kind {
+                SheetKind::Worksheet => "worksheet",
+                SheetKind::Macro => "macro",
+                SheetKind::Chart => "chart",
+                SheetKind::Dialog => "dialog",
+            };
+            parsed_kinds
+                .entry(worksheet.name.as_str())
+                .or_default()
+                .push(kind);
+        }
+
+        let mut unreadable_counts: HashMap<&str, usize> = HashMap::new();
+        for (name, _) in &raw.unreadable_sheets {
+            *unreadable_counts.entry(name.as_str()).or_insert(0) += 1;
+        }
+
+        // Distinct declared names sharing the 256-scalar prefix the raw layer
+        // keeps cannot be told apart by an unreadable record; only a parsed
+        // worksheet's exact name resolves them. Leave those groups unknown
+        // rather than mislabel an ordinal.
+        let mut distinct_names_per_prefix: HashMap<&str, usize> = HashMap::new();
+        for name in declared_counts.keys() {
+            let prefix = cap_text(name, UNREADABLE_SHEET_NAME_CHARS).0;
+            *distinct_names_per_prefix.entry(prefix).or_insert(0) += 1;
+        }
+
+        let mut plans = HashMap::new();
+        for (&name, &declared) in &declared_counts {
+            let parsed = parsed_kinds.remove(name).unwrap_or_default();
+            let parsed_count = parsed.len();
+            let prefix = cap_text(name, UNREADABLE_SHEET_NAME_CHARS).0;
+            let unreadable = if distinct_names_per_prefix.get(prefix).copied().unwrap_or(0) == 1 {
+                unreadable_counts.get(prefix).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let plan = if parsed_count == declared && parsed_count > 0 {
+                XlsxTabPlan::Kinds {
+                    kinds: parsed,
+                    next: 0,
+                }
+            } else if parsed_count == 0 && unreadable == declared {
+                XlsxTabPlan::Fixed("unreadable")
+            } else {
+                // Mixed outcomes, neither parsed nor reported, or reports
+                // beyond the raw layer's cap: never guess an ordinal.
+                XlsxTabPlan::Fixed("unknown")
+            };
+            plans.insert(name, plan);
+        }
+        Self { plans }
+    }
+
+    fn next_kind(&mut self, declared_name: &str) -> &'static str {
+        match self
+            .plans
+            .get_mut(declared_name)
+            .expect("every declared tab name has a plan")
+        {
+            XlsxTabPlan::Kinds { kinds, next } => {
+                let kind = kinds[*next];
+                *next += 1;
+                kind
+            }
+            XlsxTabPlan::Fixed(kind) => kind,
+        }
     }
 }
 
@@ -204,7 +331,7 @@ pub(super) fn structure_xlsx(
 /// cells is capped ONCE per SST index and the resulting `Arc<str>` is
 /// cloned into every cell, so the payload holds one allocation per unique
 /// string, never one per cell. All other file-controlled variable-length
-/// text fields (inline/error/formula/comment/defined-name/hyperlink/sheet/
+/// text fields (inline/error/formula/comment/defined-name/hyperlink/sheet/tab/
 /// chartsheet/unreadable-sheet/unreadable-part/merged-cell strings) are
 /// capped per field without interning. Temporal ISO values are bounded by
 /// construction and exempt from `max_cell_chars`, and number-format codes
@@ -215,9 +342,9 @@ struct XlsxTextWalk<'a> {
     max_cell_chars: usize,
     /// The unified entry and emitted-text budget ([`MAX_STRUCTURE_ENTRIES`],
     /// [`super::MAX_STRUCTURE_TEXT_BYTES`]), charged by every admitted
-    /// metadata entry (defined name, chartsheet, unreadable sheet, unreadable
-    /// part, worksheet header, merged cell, hyperlink, comment) and every
-    /// admitted cell.
+    /// metadata entry (defined name, chartsheet, tab, unreadable sheet,
+    /// unreadable part, worksheet header, merged cell, hyperlink, comment) and
+    /// every admitted cell.
     budget: StructureBudget,
     shared: HashMap<u32, (Arc<str>, bool)>,
     /// The workbook style table, compiled at most once per distinct

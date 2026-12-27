@@ -112,7 +112,7 @@ use shared_views::{
     SharedOdfBlock, SharedOdfTable, SharedOdpSlide, SharedOdpStructure, SharedOdsStructure,
     SharedOdtStructure, SharedPageImages, SharedPptxCell, SharedPptxParagraph, SharedPptxShape,
     SharedPptxSlide, SharedPptxStructure, SharedPptxTable, SharedStructurePayload, SharedVttCue,
-    SharedVttStructure, SharedXlsxSheet, SharedXlsxStructure,
+    SharedVttStructure, SharedXlsxSheet, SharedXlsxStructure, SharedXlsxTab,
 };
 
 pyo3::create_exception!(
@@ -4690,9 +4690,12 @@ impl TextChar {
 ///   and `unreadable_parts`.
 /// - **xlsx** (`XlsxStructure`): the worksheets (hidden and macro sheets
 ///   served, each carrying its own name and state), the workbook's
-///   chart/dialog sheet names, the used range COMPUTED from the parsed
-///   cells (styled-empty cells included; the declared `<dimension>` rides
-///   beside it for provenance), the cells with values AS THE FILE STATES
+///   chart/dialog sheet names, the declared workbook tabs in
+///   `xl/workbook.xml` order (each a declared name plus `kind`: `worksheet |
+///   macro | chart | dialog | unreadable | unknown`), the used range
+///   COMPUTED from the parsed cells (styled-empty cells included; the
+///   declared `<dimension>` rides beside it for provenance), the cells with
+///   values AS THE FILE STATES
 ///   THEM (`type`-discriminated bool | float | str | None, shared strings
 ///   dereferenced and bounded at the per-field text cap), numeric temporal
 ///   number formats decoded to strict ISO-8601 with `raw_serial` and format
@@ -4815,8 +4818,9 @@ impl TextChar {
 /// BUDGET that counts every materialized entry object: docx blocks, nested
 /// tables, cells, links, images, section breaks, and reported
 /// footnote/endnote/comment counts; xlsx metadata entries
-/// (worksheets, chartsheets, unreadable sheets, unreadable parts, defined
-/// names, merged cells, hyperlinks, comments) AND cells; pptx slides, shapes,
+/// (worksheets, chartsheets, tabs, unreadable sheets, unreadable parts,
+/// defined names, merged cells, hyperlinks, comments) AND cells; pptx slides,
+/// shapes,
 /// paragraphs, tables, cells, links, images, comments, notes, and unreadable
 /// parts; ODF blocks, tables and their cells, links, images, note/comment
 /// bodies, sheets, slides, and unreadable parts; html nodes AND their grid
@@ -4830,8 +4834,9 @@ impl TextChar {
 /// `max_cell_chars` bounds each emitted file-controlled variable-length
 /// xlsx text field (worksheet names, declared dimensions, worksheet
 /// damage
-/// notices, merged-cell ranges, chartsheet, unreadable-sheet, and
-/// unreadable-part names, defined name/value/sheet names, hyperlink
+/// notices, merged-cell ranges, tab names, chartsheet names,
+/// unreadable-sheet names, and unreadable-part names, defined
+/// name/value/sheet names, hyperlink
 /// cell_ref/href/anchor/tooltips, comment cell_ref/authors/text, cell
 /// string/error values, and cell formulas), in Unicode scalar values: `None`
 /// applies the 32,768 default (one above
@@ -5566,11 +5571,20 @@ fn xlsx_sheet_repr(sheet: &SharedXlsxSheet) -> String {
     )
 }
 
+fn xlsx_tab_repr(tab: &SharedXlsxTab) -> String {
+    format!(
+        "XlsxTab(name={}, kind={:?})",
+        text_preview_repr(&tab.name),
+        tab.kind,
+    )
+}
+
 fn xlsx_structure_repr(xlsx: &SharedXlsxStructure) -> String {
     format!(
-        "XlsxStructure(sheets={}, chartsheets={}, defined_names={}, date1904={}, unreadable_sheets={}, unreadable_parts={}, entries_truncated={}, text_truncated={}, number_format_omitted={})",
+        "XlsxStructure(sheets={}, chartsheets={}, tabs={}, defined_names={}, date1904={}, unreadable_sheets={}, unreadable_parts={}, entries_truncated={}, text_truncated={}, number_format_omitted={})",
         structure_list_repr(&xlsx.sheets, |sheet| xlsx_sheet_repr(sheet)),
         structure_list_repr(&xlsx.chartsheets, |name| text_preview_repr(name)),
+        structure_list_repr(&xlsx.tabs, |tab| xlsx_tab_repr(tab)),
         structure_list_repr(&xlsx.defined_names, |name| xlsx_defined_name_repr(name)),
         xlsx.date1904,
         structure_list_repr(&xlsx.unreadable_sheets, |name| text_preview_repr(name)),
@@ -7482,6 +7496,25 @@ impl XlsxStructure {
         self.inner.chartsheets.iter().map(AsRef::as_ref).collect()
     }
 
+    /// The workbook's declared tabs in `xl/workbook.xml` order: each a
+    /// declared name plus kind (`worksheet | macro | chart | dialog |
+    /// unreadable | unknown`), capped at `max_cell_chars`. `tabs[i]` is the
+    /// declared workbook ordinal for the emitted prefix; the list is a
+    /// prefix when the entry or text budget stops it. Untruncated, `sheets`
+    /// lists parsed worksheets/macros in the same order as their resolved
+    /// tabs, except that an ambiguous duplicate-name group keeps its parsed
+    /// sheets while all its tabs are `unknown`.
+    #[getter]
+    fn tabs(&self) -> Vec<XlsxTab> {
+        self.inner
+            .tabs
+            .iter()
+            .map(|tab| XlsxTab {
+                inner: Arc::clone(tab),
+            })
+            .collect()
+    }
+
     /// The workbook-level defined names.
     #[getter]
     fn defined_names(&self) -> Vec<XlsxDefinedName> {
@@ -7550,13 +7583,47 @@ impl XlsxStructure {
         self.inner.number_format_omitted
     }
 
-    /// Structural equality (all nine fields).
+    /// Structural equality (all ten fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
 
     fn __repr__(&self) -> String {
         xlsx_structure_repr(&self.inner)
+    }
+}
+
+/// One declared workbook tab: its declared name and resolved kind.
+#[pyclass(module = "_tors_documents")]
+pub struct XlsxTab {
+    inner: Arc<SharedXlsxTab>,
+}
+
+#[pymethods]
+impl XlsxTab {
+    /// The tab's declared name, capped at `max_cell_chars`.
+    #[getter]
+    fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    /// `"worksheet" | "macro" | "chart" | "dialog" | "unreadable" |
+    /// "unknown"`: the raw sheet kind; `"unreadable"` when the declared name
+    /// matched `unreadable_sheets`; `"unknown"` when neither resolved
+    /// unambiguously (including mixed duplicate outcomes or reports omitted
+    /// past the upstream cap).
+    #[getter]
+    fn kind(&self) -> &str {
+        self.inner.kind
+    }
+
+    /// Structural equality (both fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        xlsx_tab_repr(&self.inner)
     }
 }
 
@@ -12337,6 +12404,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<OdfLink>()?;
     m.add_class::<OdfImage>()?;
     m.add_class::<XlsxStructure>()?;
+    m.add_class::<XlsxTab>()?;
     m.add_class::<XlsxSheet>()?;
     m.add_class::<XlsxCell>()?;
     m.add_class::<XlsxDefinedName>()?;

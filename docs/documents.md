@@ -1685,7 +1685,7 @@ values, sheet bounds) as their own engines see it.
 | format | structure surface | engine | note |
 |---|---|---|---|
 | docx (incl. `docm`) | `DocxStructure` — blocks, sections, tables, links, images, `has_macros` | office_oxide (raw layer, `as_docx`) | the ladder's convention rung is a markdown superset (below) |
-| xlsx (incl. `xlsm`, ZIP) | `XlsxStructure` — sheets, used ranges, typed cells, formulas, merges, defined names | office_oxide (raw layer, `as_xlsx`) | hidden and macro sheets served; chart/dialog tabs named in `chartsheets` |
+| xlsx (incl. `xlsm`, ZIP) | `XlsxStructure` — sheets, declared tab order, used ranges, typed cells, formulas, merges, defined names | office_oxide (raw layer, `as_xlsx`) | hidden and macro sheets served; declared tab order exposed in `tabs`; chart/dialog tabs named in `chartsheets` |
 | pptx (incl. `ppsx`) | `PptxStructure` — slides, flattened shapes, paragraphs, tables, notes, comments, picture metadata | office_oxide (raw layer, `as_pptx`) | shape geometry is `page_geometry`'s answer; image bytes never cross the surface; `ppsx` resolves as `pptx` and is served identically on both lanes |
 | odt | `OdtStructure` — blocks, footnote/endnote/comment bodies, tables, links, image metadata | this crate's streaming `content.xml` reader | served on `backend="auto"` only (the reader is the crate's own, like `.msg`); extracts `content.xml`, never exposes `styles.xml` or media bytes |
 | ods | `OdsStructure` — sheets, typed cell values, formulas, spans, covered cells, header rows | the same reader | `max_cell_chars` caps typed string values (including `date`/`time` strings) and formulas; trailing empty filler repeats never grow the grid |
@@ -1779,8 +1779,8 @@ The surface-wide laws:
   ONE running budget that counts every materialized entry OBJECT: docx
   blocks, nested tables, table cells, links, images, section breaks, and
   reported footnote/endnote/comment counts; xlsx metadata entries
-  (worksheets, chartsheets, unreadable sheets, unreadable parts, defined
-  names, merged cells, hyperlinks, comments) AND cells; pptx slides,
+  (worksheets, chartsheets, tabs, unreadable sheets, unreadable parts,
+  defined names, merged cells, hyperlinks, comments) AND cells; pptx slides,
   shapes, paragraphs, tables, cells, links, images, comments, notes, and
   unreadable parts; ODF blocks, tables and their cells, links, images,
   note/comment bodies, sheets, slides, and unreadable parts; html nodes AND
@@ -1837,7 +1837,8 @@ The surface-wide laws:
   fields are worksheet names (`XlsxSheet.name`), declared dimensions
   (`XlsxSheet.declared_dimension`), worksheet damage notices
   (`XlsxSheet.damage`), merged-cell range strings
-  (`XlsxSheet.merged_cells`), chartsheet names (`XlsxStructure.chartsheets`),
+  (`XlsxSheet.merged_cells`), tab names (`XlsxTab.name`), chartsheet
+  names (`XlsxStructure.chartsheets`),
   unreadable-sheet names (`XlsxStructure.unreadable_sheets`),
   unreadable-part names (`XlsxStructure.unreadable_parts`), defined
   name/value/local-sheet-name fields (`XlsxDefinedName.text_truncated`),
@@ -1849,7 +1850,8 @@ The surface-wide laws:
   across the payload (including per-cell `number_format` strings)
   additionally stays inside the shared 64 MiB budget in two phases: bounded metadata first (defined names, chartsheet
   names, unreadable-sheet names, unreadable-part names, then worksheet
-  headers, merged ranges, hyperlinks, and comments), followed by cells in
+  headers, merged ranges, hyperlinks, and comments, then the declared tab
+  list), followed by cells in
   document order (charging value + formula + `number_format` bytes
   atomically per cell). Generated
   or static fields whose width is bounded by construction (`XlsxCell.ref`,
@@ -2023,8 +2025,8 @@ Per-format disclosures a consumer should read before relying on the fields:
   `raw_serial=None` and `number_format_id=None`, and `"xl/styles.xml"` is
   recorded in `XlsxStructure.unreadable_parts`. All file-controlled
   variable-length text (sheet names, declared dimensions, worksheet damage
-  notices, merged-cell ranges, chartsheet, unreadable-sheet, and
-  unreadable-part names, defined names, hyperlinks, comments, cell
+  notices, merged-cell ranges, tab names, chartsheet names, unreadable-sheet
+  names, and unreadable-part names, defined names, hyperlinks, comments, cell
   string/error values, and formulas) is bounded at the per-field cap
   (32,768 scalar values by default — one above Excel's documented 32,767-
   character in-cell limit; see `max_cell_chars`), with per-item truncation
@@ -2039,7 +2041,18 @@ Per-format disclosures a consumer should read before relying on the fields:
   `has_cached_value` is `False` while the cached value itself remains on
   the cell. The used range is COMPUTED
   from the parsed cells (styled-empty cells included); the declared
-  `<dimension>` rides beside it for provenance, never as the source.
+  `<dimension>` rides beside it for provenance, never as the source. The
+  workbook's declared tab order is reported in `XlsxStructure.tabs` in
+  `xl/workbook.xml` `<sheets>` order, each entry a declared name and a
+  closed kind (`worksheet`, `macro`, `chart`, `dialog`, `unreadable`,
+  `unknown`; unmatched, mixed-duplicate and ambiguous declarations report
+  `unknown`); `tabs[i]` is the declared workbook ordinal for the emitted
+  prefix. In the untruncated case `sheets` lists parsed worksheets/macros in
+  the same order as their resolved tabs, except that an ambiguous
+  duplicate-name group keeps its parsed sheets while all its tabs are
+  `unknown`. The shared entry or text budget stops `tabs` at a prefix,
+  while `sheets` and other metadata may be complete or partial depending on
+  charge order.
 - **vtt/srt.** One unified `VttStructure` serves both wire formats; the wire
   format is `report.format`, never a payload field. The dialect, sniffing,
   timestamp recovery, speaker, `NOTE`, and budget rules are in

@@ -793,6 +793,18 @@ if isinstance(structure_payload, tors.documents.XlsxStructure):
     assert unreadable_parts == []
     assert structure_payload.text_truncated
     assert not structure_payload.number_format_omitted
+    tabs: list[tors.documents.XlsxTab] = structure_payload.tabs
+    for tab in tabs:
+        tab_name: str = tab.name
+        tab_kind: str = tab.kind
+        assert tab_name and tab_kind in {
+            "worksheet",
+            "macro",
+            "chart",
+            "dialog",
+            "unreadable",
+            "unknown",
+        }
     for defined_name in structure_payload.defined_names:
         assert not defined_name.text_truncated
     for sheet in structure_payload.sheets:

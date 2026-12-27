@@ -4368,6 +4368,12 @@ class TestDocumentStructureExamples:
             ("VeryHidden", "veryHidden", None),
         ]
         assert payload.chartsheets == ["ChartTab"]
+        assert [(tab.name, tab.kind) for tab in payload.tabs] == [
+            ("Visible", "worksheet"),
+            ("Hidden", "worksheet"),
+            ("VeryHidden", "worksheet"),
+            ("ChartTab", "chart"),
+        ]
         cell = payload.sheets[0].cells[0]
         assert (cell.ref, cell.type, cell.value) == ("A1", "string", "unit label")
 

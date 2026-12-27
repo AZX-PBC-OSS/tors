@@ -231,7 +231,7 @@ pub use self::types::{
     OdfLink, OdfScalar, OdfTable, OdpSlide, OdpStructure, OdsStructure, OdtStructure, PageGeometry,
     PptxCell, PptxComment, PptxImage, PptxLink, PptxParagraph, PptxShape, PptxSlide, PptxStructure,
     PptxTable, StructureOptions, StructurePayload, StructureReport, VttCue, VttStructure, XlsxCell,
-    XlsxComment, XlsxDefinedName, XlsxHyperlink, XlsxScalar, XlsxSheet, XlsxStructure,
+    XlsxComment, XlsxDefinedName, XlsxHyperlink, XlsxScalar, XlsxSheet, XlsxStructure, XlsxTab,
     validate_structure_cell_cap,
 };
 pub use self::zip::{sniff_late_zip_bytes, sniff_late_zip_container, zip_prefix_may_be_late};
