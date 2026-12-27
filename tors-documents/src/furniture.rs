@@ -252,15 +252,59 @@ fn furniture_error(error: documents_impl::FurnitureError) -> PyErr {
     PyValueError::new_err(error.to_string())
 }
 
-fn furniture_pattern_repr(pattern: &SharedFurniturePattern) -> String {
+struct FurniturePatternView<'a> {
+    band: documents_impl::FurnitureBand,
+    slot: usize,
+    fingerprint: documents_impl::FurnitureFingerprint,
+    template: &'a str,
+    sample: &'a str,
+    pages: &'a [usize],
+    coverage: f64,
+    parity: documents_impl::FurnitureParity,
+    evidence: documents_impl::FurnitureEvidence,
+}
+
+impl<'a> From<&'a SharedFurniturePattern> for FurniturePatternView<'a> {
+    fn from(pattern: &'a SharedFurniturePattern) -> Self {
+        Self {
+            band: pattern.band,
+            slot: pattern.slot,
+            fingerprint: pattern.fingerprint,
+            template: pattern.template.as_ref(),
+            sample: pattern.sample.as_ref(),
+            pages: pattern.pages.as_ref(),
+            coverage: pattern.coverage,
+            parity: pattern.parity,
+            evidence: pattern.evidence,
+        }
+    }
+}
+
+impl<'a> From<&'a documents_impl::FurniturePattern> for FurniturePatternView<'a> {
+    fn from(pattern: &'a documents_impl::FurniturePattern) -> Self {
+        Self {
+            band: pattern.band,
+            slot: pattern.slot,
+            fingerprint: pattern.fingerprint,
+            template: pattern.template.as_str(),
+            sample: pattern.sample.as_str(),
+            pages: pattern.pages.as_slice(),
+            coverage: pattern.coverage,
+            parity: pattern.parity,
+            evidence: pattern.evidence,
+        }
+    }
+}
+
+fn furniture_pattern_repr(pattern: FurniturePatternView<'_>) -> String {
     format!(
         "FurniturePattern(band={:?}, slot={}, fingerprint={:?}, template={}, sample={}, pages={}, coverage={:?}, parity={:?}, evidence={:?})",
         pattern.band.as_str(),
         pattern.slot,
         pattern.fingerprint.as_str(),
-        text_preview_repr(pattern.template.as_ref()),
-        text_preview_repr(pattern.sample.as_ref()),
-        structure_list_repr(&pattern.pages, |page| page.to_string()),
+        text_preview_repr(pattern.template),
+        text_preview_repr(pattern.sample),
+        structure_list_repr(pattern.pages, |page| page.to_string()),
         pattern.coverage,
         pattern.parity.as_str(),
         pattern.evidence.as_str(),
@@ -339,7 +383,7 @@ impl FurniturePattern {
     }
 
     fn __repr__(&self) -> String {
-        furniture_pattern_repr(&self.inner)
+        furniture_pattern_repr(self.inner.as_ref().into())
     }
 }
 
@@ -394,7 +438,7 @@ impl FurnitureLine {
 }
 
 /// The complete page-furniture report: frozen, structurally comparable, and
-/// backed by the packed core report plus independently shared pattern leaves.
+/// backed by the packed core report; pattern leaves are built on access.
 #[pyclass(frozen, module = "_tors_documents")]
 pub struct PageFurniture {
     pub(crate) inner: Arc<SharedPageFurniture>,
@@ -415,11 +459,9 @@ impl PageFurniture {
     #[getter]
     fn patterns(&self) -> Vec<FurniturePattern> {
         self.inner
-            .patterns
-            .iter()
-            .map(|pattern| FurniturePattern {
-                inner: Arc::clone(pattern),
-            })
+            .patterns()
+            .into_iter()
+            .map(|pattern| FurniturePattern { inner: pattern })
             .collect()
     }
 
@@ -501,8 +543,8 @@ impl PageFurniture {
             "PageFurniture(page_count={}, non_empty_page_count={}, patterns={}, lines={})",
             self.inner.report.page_count(),
             self.inner.report.non_empty_page_count(),
-            structure_list_repr(&self.inner.patterns, |pattern| {
-                furniture_pattern_repr(pattern.as_ref())
+            structure_list_repr(self.inner.report.patterns(), |pattern| {
+                furniture_pattern_repr(pattern.into())
             }),
             structure_list_repr(self.inner.report.lines(), |line| {
                 furniture_line_repr(line)

@@ -16229,7 +16229,10 @@ the matched text bytes and per-pattern records (including page lists) at the
 6.4 million matched-line worst case, or about 100 MB (roughly 93 MiB) plus
 text and pattern records at the default 3 plus 3 slots over 200,000 pages.
 There is no separate line cap or truncation:
-`strip` needs the complete exact match set to fail closed. Attributes:
+`strip` needs the complete exact match set to fail closed. Pattern leaves
+are built from the report on each `patterns` access, so retaining a
+`FurniturePattern` does not keep the report or its sibling patterns alive.
+Attributes:
 
 - `page_count: int`: the number of pages examined.
 - `non_empty_page_count: int`: the number of pages with at least one
@@ -17520,12 +17523,13 @@ placements; `max_image_bytes` defaults to 16 MiB (clamped to 128 MiB) and
 OPC member path (or exact tokenizer-decoded HTML `data:` URL). Repeated
 placements of one logo share one source and charge `max_total_bytes` once, so
 `sum(image.size_bytes)` can exceed `max_total_bytes` while native retained
-payload remains bounded by it. An explicit `max_bytes` binds before the
-authoritative read: auto-detected path reads inspect at most the bounded
-64 KiB prefix for non-ZIP capability refusals, while explicit `max_bytes`
-binds before ZIP directory inspection as well as any authoritative read
-(OOXML path default 512 MiB, HTML path default 32 MiB; caller-held `data=` is
-scanned as supplied).
+payload remains bounded by it. Auto-detected path reads inspect at most the
+bounded 64 KiB prefix for non-ZIP capability refusals; for a ZIP prefix they
+walk the central directory to resolve the kind and XLSB-workbook flag, then
+reuse the prefix and parsed result for extraction while extraction walks the
+directory again. An explicit `max_bytes` binds before ZIP directory
+inspection or any authoritative read (OOXML path default 512 MiB, HTML path
+default 32 MiB; caller-held `data=` is scanned as supplied).
 
 Refused formats fail closed with `ValueError` before whole-file reads: PDF
 (use [`page_images`](#torsdocumentspage_images)), XLSB, ODF, legacy

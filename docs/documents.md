@@ -1519,11 +1519,13 @@ Budget accounting is placement-count vs unique-source: `max_images` (default
 `data:` URL). A logo placed repeatedly emits several placements sharing one
 `Arc<[u8]>` and charges `max_total_bytes` once, so `sum(img.size_bytes)` can
 legitimately exceed `max_total_bytes` while native retained payload stays
-bounded by it. An explicit `max_bytes` binds before the authoritative read:
-auto-detected path reads inspect at most the bounded 64 KiB prefix for non-ZIP
-capability refusals, while explicit `max_bytes` binds before ZIP directory
-inspection as well as any authoritative read (OOXML path default 512 MiB; HTML
-path default 32 MiB; caller-held `data=` is scanned as supplied).
+bounded by it. Auto-detected path reads inspect at most the bounded 64 KiB
+prefix for non-ZIP capability refusals; for a ZIP prefix they walk the central
+directory to resolve the kind and XLSB-workbook flag, then reuse the prefix
+and parsed result for extraction while extraction walks the directory again.
+An explicit `max_bytes` binds before ZIP directory inspection or any
+authoritative read (OOXML path default 512 MiB; HTML path default 32 MiB;
+caller-held `data=` is scanned as supplied).
 
 Security notes: returned bytes are raw, unsanitized document payloads (an SVG
 can carry active script/XSS vectors if rendered unsanitized); `source_path`,
@@ -2315,7 +2317,9 @@ length does not match the report's page count or a selected matched line or
 its terminator was modified. Unselected bands are not revalidated. The
 report keeps matched lines and expected text in packed buffers rather than
 one heap object per line, so its memory is linear in matched lines and
-bounded by the page and slot limits (see Honest limits below).
+bounded by the page and slot limits (see Honest limits below). Pattern leaves
+are built from the report on each `patterns` access, so retaining a
+`FurniturePattern` does not keep the report or its sibling patterns alive.
 
 Each `FurniturePattern` carries its `band` (`"header"` or `"footer"`), its
 `slot` (the zero-based non-empty-line rank from that edge), the
