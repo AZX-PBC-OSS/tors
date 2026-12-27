@@ -4556,7 +4556,12 @@ def test_auth_anchor_preservation_flood_stays_within_wall_ceiling(
 ) -> None:
     """Strict subsumption, the legacy complement, and active-owner anchor
     scans stay linear on repeated near-miss and nested-anchor auth headers
-    (200KB and 400KB inside 60ms)."""
+    (200KB and 400KB inside 150ms). Composed presets exercise several auth
+    lanes over the same repeated-header flood: a release build measures
+    roughly 17ms at 200KB and 34ms at 400KB, and shared CI runners vary by
+    about 2x, measuring ~63ms. The 150ms ceiling leaves headroom for runner
+    variation while still separating the linear pass from the superlinear
+    rescan-per-candidate behavior this cell guards."""
     text = unit * (200_000 // len(unit))
     out = tors.scrub_log_text(text, rules)
     if expected_fragment is not None:
@@ -4564,9 +4569,9 @@ def test_auth_anchor_preservation_flood_stays_within_wall_ceiling(
         assert "secret123" not in out
     else:
         assert out == text
-    assert _min_wall_ms(lambda: tors.scrub_log_text(text, rules)) < 60.0, rules
+    assert _min_wall_ms(lambda: tors.scrub_log_text(text, rules)) < 150.0, rules
     large = text + text
-    assert _min_wall_ms(lambda: tors.scrub_log_text(large, rules)) < 60.0, rules
+    assert _min_wall_ms(lambda: tors.scrub_log_text(large, rules)) < 150.0, rules
 
 
 # The anchor-handoff and quote-lookahead scaling floods live in
