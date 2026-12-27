@@ -2245,11 +2245,13 @@ off the event loop's turn.
 ## Running headers and footers
 
 Long documents repeat themselves at their edges: the running header on every
-page, the "Page N" footer, the folio, the Bates stamp on a filing. Extracted
-per-page text carries all of it, and chunking, embedding, or retrieval then
-pays for every repetition. `detect_page_furniture` scans page texts (text
-only, no rendering) for lines that repeat at the same physical edge across
-pages and returns a frozen report to strip from.
+page, the "Page N" footer, the folio, the Bates stamp on a filing. Page
+furniture is the collective term for these running elements repeated at page
+edges: running headers, footers, page numbers, watermarks, and Bates stamps.
+Extracted per-page text carries all of it, and chunking, embedding, or
+retrieval then pays for every repetition. `detect_page_furniture` scans page
+texts (text only, no rendering) for lines that repeat at the same physical
+edge across pages and returns a frozen report to strip from.
 
 ```python
 import tors.documents
@@ -2310,7 +2312,10 @@ lines to one page (`IndexError` out of range), and
 `strip(pages, *, band="both")` removes the selected matched lines from the
 pages you pass it, failing closed with `ValueError` when the sequence's
 length does not match the report's page count or a selected matched line or
-its terminator was modified. Unselected bands are not revalidated.
+its terminator was modified. Unselected bands are not revalidated. The
+report keeps matched lines and expected text in packed buffers rather than
+one heap object per line, so its memory is linear in matched lines and
+bounded by the page and slot limits (see Honest limits below).
 
 Each `FurniturePattern` carries its `band` (`"header"` or `"footer"`), its
 `slot` (the zero-based non-empty-line rank from that edge), the
@@ -2359,6 +2364,17 @@ full contract.
   band and the edge ranks shift, so detect and strip on the same `layout=`
   you extracted with, and prefer the default `layout="raw"` when the drawn
   order already puts furniture at its edges.
+- **Report memory is linear in matched lines and bounded by the page and
+  slot limits.** Lines and expected text are packed into a few buffers, not
+  one heap object per line, and the report keeps one copy of the matched
+  line text. At most 200,000 pages are accepted, with at most 16 header and
+  16 footer slots each, so the worst case is 6.4 million matched lines: about
+  520 MB (roughly 495 MiB) of line, span, and terminator metadata plus the
+  matched text bytes and per-pattern records (including page lists). The
+  default 3 header and 3 footer slots at 200,000 pages are about 100 MB
+  (roughly 93 MiB) plus text and pattern records. There is no separate line
+  cap or truncation because `strip` needs the complete exact match set to fail
+  closed.
 
 The analysis runs GIL-free over borrowed page text (validation first under
 the GIL), and `await tors.documents.aio.detect_page_furniture(pages)` is

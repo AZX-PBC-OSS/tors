@@ -16129,7 +16129,9 @@ def detect_page_furniture(
 The cross-page running-header/footer detector over page text you already
 hold: a sequence of page strings in (each page split on CRLF, LF, or CR
 without normalizing its text), a frozen
-[`PageFurniture`](#torsdocumentspagefurniture) report out. The detector is
+[`PageFurniture`](#torsdocumentspagefurniture) report out. Page furniture is
+the collective term for the running elements repeated at page edges: running
+headers, footers, page numbers, watermarks, and Bates stamps. The detector is
 text-only and two-track: lines whose normalized text repeats at the same
 physical edge (`fingerprint="exact"`) and lines whose digit runs collapse
 onto one template (`fingerprint="numeric_template"`, so `Page 1`, `Page 2`,
@@ -16196,7 +16198,7 @@ report.strip(pages)
 # ['Body alpha text.\n', 'Body bravo text.\n', 'Body charlie text.\n']
 ```
 
-**Honest limits** (the same two the
+**Honest limits** (the same detection limits the
 [documents guide](documents.md#running-headers-and-footers) states): a
 table or form whose identical line repeats at the exact same edge slot on
 every page is indistinguishable from running furniture to a text-only
@@ -16205,7 +16207,9 @@ corpus you cannot regenerate; and `pdf_page_text(layout="visual"|"paragraphs")`
 reads a page's classified `/Artifact` furniture at the page tail rather
 than its visual edge position, which shifts the band and edge rank that
 marked furniture occupies. Detect and strip on the same `layout=` you
-extracted with.
+extracted with. Report memory is linear in matched lines and bounded by the
+page and slot limits; see [`PageFurniture`](#torsdocumentspagefurniture) for
+the bound.
 
 **Async**: `await tors.documents.aio.detect_page_furniture(pages)` runs
 the analysis under `asyncio.to_thread`; the report's `strip` is a sync
@@ -16217,7 +16221,15 @@ the loop must stay free: `await asyncio.to_thread(report.strip, pages)`.
 The frozen, structurally comparable report
 [`detect_page_furniture`](#torsdocumentsdetect_page_furniture) returns;
 `==` is structural and the `repr` previews the lists (three entries, then a
-`… N more` marker). Attributes:
+`… N more` marker). The report holds its matched lines and expected text
+packed into a few buffers rather than one heap object per line, so memory is
+linear in matched lines and bounded by the 200,000-page and 16-slot limits:
+about 520 MB (roughly 495 MiB) of line, span, and terminator metadata plus
+the matched text bytes and per-pattern records (including page lists) at the
+6.4 million matched-line worst case, or about 100 MB (roughly 93 MiB) plus
+text and pattern records at the default 3 plus 3 slots over 200,000 pages.
+There is no separate line cap or truncation:
+`strip` needs the complete exact match set to fail closed. Attributes:
 
 - `page_count: int`: the number of pages examined.
 - `non_empty_page_count: int`: the number of pages with at least one

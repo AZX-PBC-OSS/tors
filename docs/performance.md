@@ -1,8 +1,9 @@
 # Performance
 
-Every number below is a measured cell; the ledgers are
-`tests/test_gil_release.py`, `tests/test_performance.py`,
-`tests/test_scaling_pins.py`, and the bench
+Every measurement below names its workload, and derived memory envelopes name
+their inputs. The ledgers are `tests/page_furniture_alloc_scaling.rs`,
+`tests/test_documents_page_furniture.py`, `tests/test_gil_release.py`,
+`tests/test_performance.py`, `tests/test_scaling_pins.py`, and the bench
 scripts in `tools/` (corpus construction and methodology included there).
 
 ## GIL release
@@ -38,6 +39,50 @@ Already-normalized 12 MiB text returns the original object after a SIMD
 sentinel scan, skipping the full pipeline: 2.4-7.7 ms where a full pass costs
 100+ ms (16-43x: normalize 123.0 ms → 2.89 ms, finalize 126.3 ms → 7.72 ms,
 min-of-5 build vs build).
+
+## Page furniture
+
+`detect_page_furniture` reports store expected-line text in packed buffers
+instead of one heap object per matched line. The deterministic allocation
+test (`tests/page_furniture_alloc_scaling.rs`) measures the heap allocations
+retained while a report is held, using 16 repeated exact headers plus 16
+page-varying numeric footers per page (`header_lines = footer_lines = 16`,
+32 matched lines per page): the report holds **101 heap allocations** at both
+32,000 and 128,000 matched lines, and **15,740,002 bytes** at 128,000 matched
+lines, while the same-shape all-unique fixture retains 0 lines and 0 bytes.
+The report's buffers are the matched lines (64 bytes each), their text spans
+(16 bytes each), their terminators (1 byte each), the concatenated matched
+text (one copy, bounded by the input page text), and the pattern buffers.
+Before this repack the same fixture retained one heap `String` per matched
+line (at least 128,000 allocations at 128,000 matched lines) plus a
+per-line survivor vector during assembly.
+
+The bound follows from the accepted page and slot limits: at most 200,000
+pages with 16 header and 16 footer slots give at most 6.4 million matched
+lines, or about 520 MB (roughly 495 MiB) of line, span, and terminator
+metadata plus the matched text bytes and per-pattern records (including page
+lists); the default 3 plus 3 slots over 200,000 pages are about 100 MB
+(roughly 93 MiB) plus text and pattern records. There is no separate line cap
+or truncation (`strip` needs the complete exact match set to fail closed).
+
+Peak-RSS ledger on the macOS arm64 dev host (`/usr/bin/time -l` peak RSS and
+peak memory footprint, release build, 20,000-page fixture with 32 matched
+lines per page, 640,000 matched lines, 17.3 MB of page text):
+
+| workload | peak RSS before | peak RSS after | peak memory footprint before | peak memory footprint after |
+|---|---|---|---|---|
+| detection + strip | 342.6 MB (326.8 MiB) | 328.3 MB (313.1 MiB) | 260.4 MB | 229.6 MB |
+| detection only | not separately recorded | 233.9 MB (223.0 MiB) | not separately recorded | 220.4 MB |
+
+Discovery-phase candidate normalisation and `strip`'s selected-line vector
+dominate peak RSS at this size, so the peak delta is smaller than the report
+storage reduction; the retained-allocation count above is the direct
+per-line-allocation evidence. On Linux,
+`tests/test_documents_page_furniture.py::test_peak_rss_for_detection_and_conversion_stays_under_the_ceiling`
+measures a disposable child over a same-shape 20,000-page (640,000 matched
+line) fixture through detection plus Python report conversion and bounds its
+procfs `VmHWM` under 300 MiB; off procfs that bound skips after the
+behavioural assertions run. No wall-clock threshold is asserted.
 
 ## Fuzzy token alignment
 

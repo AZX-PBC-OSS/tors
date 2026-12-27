@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
+use std::ops::Range;
 
 /// The largest trimmed candidate line the detector considers, in Unicode
 /// scalar values. Longer lines are almost always prose rather than a running
@@ -248,10 +249,10 @@ pub struct FurnitureReport {
     patterns: Vec<FurniturePattern>,
     /// Surviving matched lines in ascending `(page_index, line_index)` order.
     lines: Vec<FurnitureLine>,
-    /// Exact content and terminator expected for each entry in `lines`,
+    /// Packed exact content and terminator expected for each entry in `lines`,
     /// retained for fail-closed stripping without exposing it in the public
     /// line shape.
-    expected_lines: Vec<ExpectedLine>,
+    expected_lines: ExpectedLines,
 }
 
 impl FurnitureReport {
@@ -261,7 +262,7 @@ impl FurnitureReport {
             non_empty_page_count,
             patterns: Vec::new(),
             lines: Vec::new(),
-            expected_lines: Vec::new(),
+            expected_lines: ExpectedLines::default(),
         }
     }
 
@@ -292,19 +293,14 @@ impl FurnitureReport {
     pub fn expected_line_text(&self, line_position: usize) -> Option<&str> {
         self.expected_lines
             .get(line_position)
-            .map(|expected| expected.text.as_str())
+            .map(|expected| expected.content)
     }
 
     /// The exact detected line content and original terminator for the line at
     /// `line_position` in [`FurnitureReport::lines`]. Returns `None` when the
     /// position is out of range.
     pub fn expected_line(&self, line_position: usize) -> Option<FurnitureLineExpectation<'_>> {
-        self.expected_lines
-            .get(line_position)
-            .map(|expected| FurnitureLineExpectation {
-                content: expected.text.as_str(),
-                terminator: expected.terminator,
-            })
+        self.expected_lines.get(line_position)
     }
 
     /// Iterate over every matched line paired with its retained content and
@@ -313,17 +309,7 @@ impl FurnitureReport {
         &self,
     ) -> impl ExactSizeIterator<Item = (FurnitureLine, FurnitureLineExpectation<'_>)> {
         debug_assert_eq!(self.lines.len(), self.expected_lines.len());
-        self.lines
-            .iter()
-            .copied()
-            .zip(
-                self.expected_lines
-                    .iter()
-                    .map(|expected| FurnitureLineExpectation {
-                        content: expected.text.as_str(),
-                        terminator: expected.terminator,
-                    }),
-            )
+        self.lines.iter().copied().zip(self.expected_lines.iter())
     }
 
     /// Consume the report and return its qualified patterns in deterministic
@@ -481,10 +467,84 @@ pub struct FurnitureLineExpectation<'a> {
     pub terminator: FurnitureLineTerminator,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ExpectedLine {
+/// Packed retained expectations for a report's matched lines.
+///
+/// `text` holds every exact matched-line content concatenated, `spans` holds
+/// each content's half-open byte range into `text`, and `terminators` holds
+/// each line's original terminator. [`Self::push`] keeps the three buffers
+/// aligned by construction, so retaining a report costs a constant number of
+/// heap allocations regardless of matched-line count while keeping one copy of
+/// the matched text bytes.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct ExpectedLines {
     text: String,
+    spans: Vec<Range<usize>>,
+    terminators: Vec<FurnitureLineTerminator>,
+}
+
+/// Borrowed logical expectation used to keep the report's public `Debug`
+/// output independent of the packed representation.
+struct ExpectedLine<'a> {
+    text: &'a str,
     terminator: FurnitureLineTerminator,
+}
+
+impl fmt::Debug for ExpectedLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExpectedLine")
+            .field("text", &self.text)
+            .field("terminator", &self.terminator)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ExpectedLines {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.iter().map(|expected| ExpectedLine {
+                text: expected.content,
+                terminator: expected.terminator,
+            }))
+            .finish()
+    }
+}
+
+impl ExpectedLines {
+    fn push(&mut self, content: &str, terminator: FurnitureLineTerminator) {
+        let start = self.text.len();
+        self.text.push_str(content);
+        self.spans.push(start..self.text.len());
+        self.terminators.push(terminator);
+    }
+
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn get(&self, position: usize) -> Option<FurnitureLineExpectation<'_>> {
+        let span = self.spans.get(position)?;
+        let terminator = *self.terminators.get(position)?;
+        Some(FurnitureLineExpectation {
+            content: &self.text[span.clone()],
+            terminator,
+        })
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = FurnitureLineExpectation<'_>> {
+        self.spans
+            .iter()
+            .zip(self.terminators.iter())
+            .map(|(span, &terminator)| FurnitureLineExpectation {
+                content: &self.text[span.clone()],
+                terminator,
+            })
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.text.shrink_to_fit();
+        self.spans.shrink_to_fit();
+        self.terminators.shrink_to_fit();
+    }
 }
 
 /// One physical line of a page, with content offsets and its terminator.
@@ -1457,19 +1517,6 @@ struct PageMatch {
     scalar_end: usize,
 }
 
-struct SurvivingMatch {
-    page_index: usize,
-    line_index: usize,
-    band: FurnitureBand,
-    pattern_index: usize,
-    byte_start: usize,
-    byte_end: usize,
-    scalar_start: usize,
-    scalar_end: usize,
-    expected_text: String,
-    terminator: FurnitureLineTerminator,
-}
-
 fn set_page_match(
     matches: &mut [Option<PageMatch>],
     line: &PhysicalLine<'_>,
@@ -1667,7 +1714,9 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
         }
     }
 
-    let mut survivors: Vec<SurvivingMatch> = Vec::new();
+    let mut final_lines: Vec<FurnitureLine> = Vec::new();
+    let mut expected = ExpectedLines::default();
+    let mut pattern_pages: Vec<Vec<usize>> = vec![Vec::new(); patterns.len()];
 
     for (page_index, &page) in pages.iter().enumerate() {
         let lines = split_physical_lines(page);
@@ -1750,27 +1799,22 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
             let Some(page_match) = &matches[line_index] else {
                 continue;
             };
-            survivors.push(SurvivingMatch {
+            final_lines.push(FurnitureLine {
                 page_index,
                 line_index: line.index,
                 band: page_match.band,
-                pattern_index: page_match.pattern_index,
+                start: page_match.scalar_start,
+                end: page_match.scalar_end,
                 byte_start: page_match.byte_start,
                 byte_end: page_match.byte_end,
-                scalar_start: page_match.scalar_start,
-                scalar_end: page_match.scalar_end,
-                expected_text: line.content.to_string(),
-                terminator: line.terminator,
+                pattern_index: page_match.pattern_index,
             });
-        }
-    }
-
-    let mut pattern_pages: Vec<Vec<usize>> = vec![Vec::new(); patterns.len()];
-    for survivor in &survivors {
-        if let Some(pages) = pattern_pages.get_mut(survivor.pattern_index)
-            && pages.last() != Some(&survivor.page_index)
-        {
-            pages.push(survivor.page_index);
+            expected.push(line.content, line.terminator);
+            if let Some(pages) = pattern_pages.get_mut(page_match.pattern_index)
+                && pages.last() != Some(&page_index)
+            {
+                pages.push(page_index);
+            }
         }
     }
 
@@ -1787,34 +1831,24 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
         final_patterns.push(pattern);
     }
 
-    let mut final_lines = Vec::with_capacity(survivors.len());
-    let mut expected_lines = Vec::with_capacity(survivors.len());
-    for survivor in survivors {
-        let Some(pattern_index) = old_to_new[survivor.pattern_index] else {
-            continue;
-        };
-        final_lines.push(FurnitureLine {
-            page_index: survivor.page_index,
-            line_index: survivor.line_index,
-            band: survivor.band,
-            start: survivor.scalar_start,
-            end: survivor.scalar_end,
-            byte_start: survivor.byte_start,
-            byte_end: survivor.byte_end,
-            pattern_index,
-        });
-        expected_lines.push(ExpectedLine {
-            text: survivor.expected_text,
-            terminator: survivor.terminator,
-        });
+    for line in &mut final_lines {
+        debug_assert!(
+            old_to_new[line.pattern_index].is_some(),
+            "every surviving line belongs to a surviving pattern"
+        );
+        line.pattern_index = old_to_new[line.pattern_index]
+            .expect("every surviving line belongs to a surviving pattern");
     }
+
+    final_lines.shrink_to_fit();
+    expected.shrink_to_fit();
 
     FurnitureReport {
         page_count: pages.len(),
         non_empty_page_count,
         patterns: final_patterns,
         lines: final_lines,
-        expected_lines,
+        expected_lines: expected,
     }
 }
 

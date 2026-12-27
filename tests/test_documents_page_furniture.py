@@ -6,18 +6,23 @@ The file exercises the Python boundary end to end: strict argument validation,
 realistic running-header/footer corpora, false-positive rejection pins,
 codepoint offsets, strip parity against an independent Python reverse-slice
 oracle, identity preservation on untouched pages, a real generated PDF
-through ``pdf_page_text``, async parity, and an 8-thread shared-report stress
-run.
+through ``pdf_page_text``, async parity, an 8-thread shared-report stress
+run, and disposable-child peak-RSS measurement over a 640k-matched-line
+fixture covering detection plus report conversion.
 """
 
 from __future__ import annotations
 
 import asyncio
 import inspect
+import re
+import subprocess
+import sys
 import threading
 from collections.abc import Iterator, Sequence
 from fractions import Fraction
 
+import peak_rss
 import pytest
 
 try:
@@ -795,4 +800,68 @@ def test_eight_thread_concurrent_detection_and_stripping() -> None:
         and stripped_header == expected_header
         and page_lines == expected_page_lines
         for fresh, stripped_both, stripped_header, page_lines in results
+    )
+
+
+_FURNITURE_PEAK_RSS_CAP_KB = 300 * 1024
+_FURNITURE_PAGE_COUNT = 20_000
+_FURNITURE_SLOTS = 16
+
+
+def test_peak_rss_for_detection_and_conversion_stays_under_the_ceiling() -> None:
+    """Detection plus Python report conversion over 20,000 pages (640,000
+    matched lines) keeps the disposable child's peak RSS under 300 MiB. The
+    Linux procfs ``VmHWM`` leg gates the ceiling; off procfs the behavioural
+    assertions still run and only the bound skips."""
+    child = peak_rss.CHILD_PEAK_KIB + """\
+import sys
+from tors.documents import detect_page_furniture
+
+page_count = int(sys.argv[1])
+slots = int(sys.argv[2])
+pages = []
+for page_index in range(page_count):
+    lines = [f"Header slot {slot} repeated title" for slot in range(slots)]
+    lines += [f"Footer slot {slot} page {page_index + 1}" for slot in range(slots)]
+    pages.append("\\n".join(lines) + "\\n")
+report = detect_page_furniture(pages, header_lines=slots, footer_lines=slots)
+assert report.page_count == page_count, report.page_count
+assert len(report.patterns) == slots * 2, len(report.patterns)
+assert len(report.page_lines(0)) == slots * 2, len(report.page_lines(0))
+kib, source = _peak_kib()
+print(f"hwm={kib} kB source={source}")
+"""
+    try:
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                child,
+                str(_FURNITURE_PAGE_COUNT),
+                str(_FURNITURE_SLOTS),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(
+            f"page furniture memory measurement exceeded the 120s deadline over "
+            f"{_FURNITURE_PAGE_COUNT} pages; child output lost on kill"
+        )
+    assert done.returncode == 0, (
+        f"page furniture memory measurement failed (rc={done.returncode}):\n"
+        f"{done.stdout}\n{done.stderr}"
+    )
+    found = re.search(r"hwm=(\d+) kB source=(\w+)", done.stdout)
+    assert found, (
+        f"the memory measurement did not report its peak RSS:\n"
+        f"{done.stdout}\n{done.stderr}"
+    )
+    peak_rss.skip_unmeasurable_peak(found.group(2))
+    peak = int(found.group(1))
+    assert peak < _FURNITURE_PEAK_RSS_CAP_KB, (
+        f"page furniture detection and conversion over {_FURNITURE_PAGE_COUNT} "
+        f"pages ({_FURNITURE_PAGE_COUNT * _FURNITURE_SLOTS * 2} matched lines) "
+        f"peaked at {peak} kB, over the {_FURNITURE_PEAK_RSS_CAP_KB} kB ceiling"
     )
