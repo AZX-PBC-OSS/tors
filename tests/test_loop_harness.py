@@ -46,6 +46,7 @@ from loop_harness import (
     gap_and_wall,
     min_process_cpu_ms,
     min_thread_cpu_ms,
+    min_thread_cpu_pair_ms,
     min_wall_pair_ms,
 )
 
@@ -418,6 +419,60 @@ def test_pair_wall_repeats_the_second_side_when_it_is_shorter(monkeypatch) -> No
     assert (small_ms, large_ms) == pytest.approx((8.0, 2.0))
     assert calls["small"] == 5, calls["small"]
     # One warmup draw + two calibration draws, then 2 samples x 4 repeats.
+    assert calls["large"] == 11, calls["large"]
+
+
+def test_thread_cpu_pair_repeats_the_short_side_to_the_long_side_span(
+    monkeypatch,
+) -> None:
+    """The equal-span thread-CPU contract, pinned on a doubled clock: the
+    short side runs ``long/short`` times per sample and the returned small
+    reading is its per-call average, while wall-clock descheduling does not
+    move either reading."""
+    clock = _FakeClock()
+    monkeypatch.setattr(loop_harness, "time", clock)
+    calls = {"small": 0, "large": 0}
+
+    def small() -> None:
+        calls["small"] += 1
+        clock.cpu += 0.002
+        clock.now += 0.05
+
+    def large() -> None:
+        calls["large"] += 1
+        clock.cpu += 0.008
+        clock.now += 0.01
+
+    small_ms, large_ms = min_thread_cpu_pair_ms(small, large, samples=2)
+
+    assert (small_ms, large_ms) == pytest.approx((2.0, 8.0))
+    # One warmup draw + two calibration draws per side, then 2 samples x 4 repeats.
+    assert calls["small"] == 11, calls["small"]
+    assert calls["large"] == 5, calls["large"]
+
+
+def test_thread_cpu_pair_repeats_the_second_side_when_it_is_shorter(
+    monkeypatch,
+) -> None:
+    """Equal-span thread-CPU measurement is argument-order independent: the
+    faster second operation is repeated while both returned values remain
+    per-call costs."""
+    clock = _FakeClock()
+    monkeypatch.setattr(loop_harness, "time", clock)
+    calls = {"small": 0, "large": 0}
+
+    def small() -> None:
+        calls["small"] += 1
+        clock.cpu += 0.008
+
+    def large() -> None:
+        calls["large"] += 1
+        clock.cpu += 0.002
+
+    small_ms, large_ms = min_thread_cpu_pair_ms(small, large, samples=2)
+
+    assert (small_ms, large_ms) == pytest.approx((8.0, 2.0))
+    assert calls["small"] == 5, calls["small"]
     assert calls["large"] == 11, calls["large"]
 
 

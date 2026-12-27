@@ -53,6 +53,10 @@ instead of restating the pattern:
   thread's CPU time, for a single-threaded CPU-bound call: a saturated
   runner stretches the wall several times over without touching the work,
   so a growth pin measured this way is judgeable with no retry verdict.
+- ``min_thread_cpu_pair_ms``: the equal-span pair for thread-CPU growth
+  cells: both sides measured over the calling thread's CPU time, the faster
+  side repeated per sample to match the slower side's CPU span, so shared
+  frequency/jitter effects inflate both sides together.
 - ``min_process_cpu_ms``: the same min-of-N measurement over the process's
   CPU time (``time.process_time()``), summing CPU across the calling thread
   and any scoped worker threads it spawns (such as Rust's
@@ -610,6 +614,17 @@ def min_thread_cpu_ms(
     return _min_thread_cpu_seconds(lambda: fn(*args), samples) * 1000.0
 
 
+def _thread_cpu_seconds(fn: Callable[[], object]) -> float:
+    """One calling thread-CPU measurement of ``fn`` with teardown excluded:
+    the clock stops before the result is dropped, so the caller's ``Py_DECREF``
+    cascade never lands in the measured window."""
+    started = time.thread_time()
+    result = fn()
+    elapsed = time.thread_time() - started
+    del result
+    return elapsed
+
+
 def _min_thread_cpu_seconds(fn: Callable[[], object], samples: int) -> float:
     """Min-of-``samples`` thread CPU time in seconds, no warmup: the shared
     core of ``min_thread_cpu_ms``.
@@ -622,11 +637,46 @@ def _min_thread_cpu_seconds(fn: Callable[[], object], samples: int) -> float:
     a time, so peak RSS stays bounded to a single call's return."""
     best = float("inf")
     for _ in range(samples):
-        started = time.thread_time()
-        result = fn()
-        best = min(best, time.thread_time() - started)
-        del result
+        best = min(best, _thread_cpu_seconds(fn))
     return best
+
+
+def min_thread_cpu_pair_ms(
+    small: Callable[[], object],
+    large: Callable[[], object],
+    *,
+    samples: int = 3,
+) -> tuple[float, float]:
+    """Min-of-``samples`` THREAD CPU milliseconds for two ops of one work
+    class at different sizes, the faster side repeated per sample so both
+    sides span the same thread-CPU duration: ``(small_ms_per_call,
+    large_ms_per_call)``.
+
+    ``min_thread_cpu_ms``'s equal-span twin to ``min_wall_pair_ms``: thread
+    CPU already excludes runner descheduling, and repeating the shorter side
+    to the longer side's CPU span equalises exposure to frequency shifts and
+    per-call overhead so a shared effect inflates both sides together. The
+    repeat counts come from two warm calibration draws per side (minimum),
+    never from the reported samples; each reported side is divided by its
+    repeats and keeps its minimum across samples. Return values are dropped
+    outside each call's clock window."""
+    small()
+    large()
+    small_s = _min_thread_cpu_seconds(small, 2)
+    large_s = _min_thread_cpu_seconds(large, 2)
+    small_repeats = large_repeats = 1
+    if small_s > 0.0 and large_s > 0.0:
+        if small_s <= large_s:
+            small_repeats = max(1, round(large_s / small_s))
+        else:
+            large_repeats = max(1, round(small_s / large_s))
+    small_best = large_best = float("inf")
+    for _ in range(samples):
+        small_total = sum(_thread_cpu_seconds(small) for _ in range(small_repeats))
+        small_best = min(small_best, small_total / small_repeats)
+        large_total = sum(_thread_cpu_seconds(large) for _ in range(large_repeats))
+        large_best = min(large_best, large_total / large_repeats)
+    return small_best * 1000.0, large_best * 1000.0
 
 
 def min_process_cpu_ms(
