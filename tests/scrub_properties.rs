@@ -1111,17 +1111,26 @@ proptest! {
             redactor_options(2, LimitPolicy::Throw),
         )
         .expect("built-in log selection compiles");
-        if let Ok(out) = redactor.scrub(&frame.text) {
-            let again = redactor
-                .scrub(out.as_ref())
-                .map_err(|error| TestCaseError::fail(format!("{error}")))?;
-            prop_assert!(
-                out.as_ref() == again.as_ref(),
-                "converged scrub is not idempotent for {:?}: {:?} then {:?}",
+        match redactor.scrub(&frame.text) {
+            Ok(out) => {
+                let again = redactor
+                    .scrub(out.as_ref())
+                    .map_err(|error| TestCaseError::fail(format!("{error}")))?;
+                prop_assert!(
+                    out.as_ref() == again.as_ref(),
+                    "converged scrub is not idempotent for {:?}: {:?} then {:?}",
+                    frame.text,
+                    out.as_ref(),
+                    again.as_ref()
+                );
+            }
+            Err(error) => prop_assert_eq!(
+                error.kind(),
+                RedactorErrorKind::RoundLimitExceeded,
+                "unexpected scrub error for {:?}: {}",
                 frame.text,
-                out.as_ref(),
-                again.as_ref()
-            );
+                error
+            ),
         }
 
         let literal = CompiledRedactor::compile(
@@ -1167,18 +1176,28 @@ proptest! {
             redactor_options(2, LimitPolicy::Throw),
         )
         .expect("built-in log selection compiles");
-        if let Ok(out) = redactor.scrub_folded(&case.frame.text, case.mode, false, None) {
-            let again = redactor
-                .scrub_folded(out.as_ref(), case.mode, false, None)
-                .map_err(|error| TestCaseError::fail(format!("{error}")))?;
-            prop_assert!(
-                out.as_ref() == again.as_ref(),
-                "converged scrub_folded is not idempotent for {:?}, {:?}: {:?} then {:?}",
+        match redactor.scrub_folded(&case.frame.text, case.mode, false, None) {
+            Ok(out) => {
+                let again = redactor
+                    .scrub_folded(out.as_ref(), case.mode, false, None)
+                    .map_err(|error| TestCaseError::fail(format!("{error}")))?;
+                prop_assert!(
+                    out.as_ref() == again.as_ref(),
+                    "converged scrub_folded is not idempotent for {:?}, {:?}: {:?} then {:?}",
+                    case.frame.text,
+                    case.mode,
+                    out.as_ref(),
+                    again.as_ref()
+                );
+            }
+            Err(error) => prop_assert_eq!(
+                error.kind(),
+                RedactorErrorKind::RoundLimitExceeded,
+                "unexpected folded scrub error for {:?}, {:?}: {}",
                 case.frame.text,
                 case.mode,
-                out.as_ref(),
-                again.as_ref()
-            );
+                error
+            ),
         }
     }
 
@@ -1347,13 +1366,20 @@ proptest! {
         let ceiling = (input_len.saturating_mul(8))
             .max(64 * 1024)
             .max(first_round.len().saturating_mul(2));
-        if let Ok(out) = multi_round.scrub(&frame.text) {
-            prop_assert!(
+        match multi_round.scrub(&frame.text) {
+            Ok(out) => prop_assert!(
                 out.len() <= ceiling,
                 "multi-round output {} bytes exceeds growth ceiling {ceiling} for {:?}",
                 out.len(),
                 frame.text
-            );
+            ),
+            Err(error) => prop_assert_eq!(
+                error.kind(),
+                RedactorErrorKind::RoundLimitExceeded,
+                "unexpected multi-round scrub error for {:?}: {}",
+                frame.text,
+                error
+            ),
         }
         for mode in [
             Mode::Strip(StripMode::Minimal),
@@ -1365,13 +1391,21 @@ proptest! {
             let folded_ceiling = (input_len.saturating_mul(8))
                 .max(64 * 1024)
                 .max(first_folded.len().saturating_mul(2));
-            if let Ok(out) = multi_round.scrub_folded(&frame.text, mode, false, None) {
-                prop_assert!(
+            match multi_round.scrub_folded(&frame.text, mode, false, None) {
+                Ok(out) => prop_assert!(
                     out.len() <= folded_ceiling,
                     "multi-round folded output {} bytes exceeds growth ceiling {folded_ceiling} for {:?}",
                     out.len(),
                     frame.text
-                );
+                ),
+                Err(error) => prop_assert_eq!(
+                    error.kind(),
+                    RedactorErrorKind::RoundLimitExceeded,
+                    "unexpected multi-round folded scrub error for {:?}, {:?}: {}",
+                    frame.text,
+                    mode,
+                    error
+                ),
             }
         }
     }
@@ -1637,6 +1671,9 @@ fn non_converging_rounds_refuse_or_redact_fail_closed() {
             .find_spans("a", true)
             .expect_err("span report refuses"),
         throwing
+            .find_spans_folded("a", Mode::Strip(StripMode::Minimal), false, None, true)
+            .expect_err("folded span report refuses"),
+        throwing
             .scrub_report("a")
             .map(|_| ())
             .expect_err("scrub report refuses"),
@@ -1655,6 +1692,9 @@ fn non_converging_rounds_refuse_or_redact_fail_closed() {
         redacting
             .find_spans("a", true)
             .expect_err("report still refuses"),
+        redacting
+            .find_spans_folded("a", Mode::Strip(StripMode::Minimal), false, None, true)
+            .expect_err("folded report still refuses"),
         redacting
             .scrub_report("a")
             .map(|_| ())
