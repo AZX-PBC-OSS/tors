@@ -4056,16 +4056,29 @@ fn log_uri_query_header_params_stop_at_whitespace_and_record_boundaries() {
         "proxy_authorization",
         "authorization",
     ] {
-        let text = format!("GET https://x/v1?{name}=tok_secret rejected");
-        let expected = format!("GET https://x/v1?{name}=*** rejected");
-        for rules in [Some(r#"["auth_headers_strict"]"#), Some("all")] {
-            let out = core::scrub_log_text(&text, rules).expect("the scrub runs");
-            assert_eq!(out, expected, "{name} in {rules:?}");
-            assert_eq!(
-                core::scrub_log_text(&out, rules).expect("the fixed-point scrub runs"),
-                out,
-                "{name} in {rules:?} is a fixed point"
-            );
+        for (text, expected) in [
+            (
+                format!("GET https://x/v1?{name}=tok_secret rejected"),
+                format!("GET https://x/v1?{name}=***"),
+            ),
+            (
+                format!("GET https://x/v1?{name}=CustomScheme SECRETVALUE"),
+                format!("GET https://x/v1?{name}=***"),
+            ),
+            (
+                format!("GET https://x/v1?{name}=Bearer tok123 rejected"),
+                format!("GET https://x/v1?{name}=Bearer *** rejected"),
+            ),
+        ] {
+            for rules in [Some(r#"["auth_headers_strict"]"#), Some("all")] {
+                let out = core::scrub_log_text(&text, rules).expect("the scrub runs");
+                assert_eq!(out, expected, "{name} in {rules:?}");
+                assert_eq!(
+                    core::scrub_log_text(&out, rules).expect("the fixed-point scrub runs"),
+                    out,
+                    "{name} in {rules:?} is a fixed point"
+                );
+            }
         }
     }
     for (text, rules, expected) in [
@@ -4082,7 +4095,7 @@ fn log_uri_query_header_params_stop_at_whitespace_and_record_boundaries() {
         (
             "GET https://x/v1?authorization=Bearer%20tok_secret rejected",
             Some(r#"["auth_headers_strict"]"#),
-            "GET https://x/v1?authorization=*** rejected",
+            "GET https://x/v1?authorization=***",
         ),
         (
             "GET https://x/v1?authorization=Bearer tok123 rejected",

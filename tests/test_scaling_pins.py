@@ -4907,6 +4907,150 @@ class TestCompiledRedactorScaling:
             label="the diverging multi-stage folded sweep pin",
         )
 
+    @pytest.mark.timing
+    @pytest.mark.parametrize("rule_name", ["auth_headers", "auth_headers_strict"])
+    def test_repeated_folded_auth_header_lines_stay_linear(self, rule_name: str) -> None:
+        """Repeated `authorization: a key=b\\n` lines folded under
+        `nfkc_renderless` drop their newlines and glue every header after the
+        first onto the previous line's trailing word byte. Folded boundary
+        restoration must reuse line-scoped tail memos across anchor probes so
+        4x input stays linear (~4x) instead of rescanning to end of line on
+        every header (~16x). Measured with thread CPU (`min_thread_cpu_ms`)
+        through `first_clean_ratio`."""
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin(rule_name, f"log:{rule_name}")],
+            max_rounds=2,
+        )
+        unit = "authorization: a key=b\n"
+        small_text = unit * 400
+        large_text = unit * 1_600
+
+        def measure() -> tuple[float, float]:
+            return (
+                min_thread_cpu_ms(
+                    lambda: redactor.scrub_folded(small_text, mode="nfkc_renderless")
+                ),
+                min_thread_cpu_ms(
+                    lambda: redactor.scrub_folded(large_text, mode="nfkc_renderless")
+                ),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            _assert_linear_per_doubling(cpus[0], cpus[1], 4, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label=f"the repeated folded {rule_name} header lines pin",
+        )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("rule_name", ["auth_headers", "auth_headers_strict"])
+    @pytest.mark.parametrize(
+        "unit",
+        ["authorization=a key=b\n", "authorization=key=b\n"],
+        ids=["a-key-b", "key-b"],
+    )
+    def test_repeated_folded_equals_only_auth_header_lines_stay_linear(
+        self, rule_name: str, unit: str
+    ) -> None:
+        """Repeated equals-only `authorization=...` lines folded under
+        `nfkc_renderless` glue every header onto the previous line's trailing
+        word byte without a colon frame. Query-boundary trimming in anchor
+        evaluation must stay linear in input length instead of rescanning the
+        remaining line per header."""
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin(rule_name, f"log:{rule_name}")],
+            max_rounds=2,
+        )
+        small_text = unit * 1_000
+        large_text = unit * 4_000
+
+        def measure() -> tuple[float, float]:
+            return (
+                min_thread_cpu_ms(
+                    lambda: redactor.scrub_folded(small_text, mode="nfkc_renderless")
+                ),
+                min_thread_cpu_ms(
+                    lambda: redactor.scrub_folded(large_text, mode="nfkc_renderless")
+                ),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            _assert_linear_per_doubling(cpus[0], cpus[1], 4, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label=(
+                f"the repeated folded equals-only {rule_name} {unit!r} header lines pin"
+            ),
+        )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("shape", "rule_name"),
+        [
+            ("negative-prose-tail", "auth_headers_strict"),
+            ("authorization-unknown-scheme", "auth_headers_strict"),
+            ("api-key-afoo", "api_key_headers"),
+            ("api-key-a-foo", "api_key_headers"),
+            ("api-key-comma-list", "api_key_headers"),
+            ("bearer-x", "auth_headers_strict"),
+            ("key-eq-b", "auth_headers_strict"),
+            ("mixed-delimiters", "auth_headers_strict"),
+        ],
+    )
+    def test_repeated_folded_auth_header_sibling_shapes_stay_linear(
+        self, shape: str, rule_name: str
+    ) -> None:
+        """Folded repeated auth headers on the certified-splice, fail-closed,
+        and multi-step handoff paths must reuse line-scoped tail memos so a 4x
+        input stays linear instead of rescanning the remaining line per
+        header."""
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin(rule_name, f"log:{rule_name}")],
+            max_rounds=2,
+        )
+        units = {
+            "negative-prose-tail": ("authorization: a key=b\n", "Bearer secret"),
+            "authorization-unknown-scheme": ("authorization: a foo\n", ""),
+            "api-key-afoo": ("x-api-key: afoo\n", ""),
+            "api-key-a-foo": ("x-api-key: a foo\n", ""),
+            "api-key-comma-list": ("x-api-key: a, b\n", ""),
+            "bearer-x": ("authorization: Bearer x\n", ""),
+            "key-eq-b": ("authorization: key=b\n", ""),
+            "mixed-delimiters": (
+                "authorization: a key=b\nauthorization=a key=b\n",
+                "",
+            ),
+        }
+        unit, tail = units[shape]
+        small_text = (unit * 400) + tail
+        large_text = (unit * 1_600) + tail
+
+        def measure() -> tuple[float, float]:
+            return (
+                min_thread_cpu_ms(
+                    lambda: redactor.scrub_folded(small_text, mode="nfkc_renderless")
+                ),
+                min_thread_cpu_ms(
+                    lambda: redactor.scrub_folded(large_text, mode="nfkc_renderless")
+                ),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            _assert_linear_per_doubling(cpus[0], cpus[1], 4, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label=f"the repeated folded {shape} pin",
+        )
+
 
 class TestCompiledRedactorUrlScaling:
     """The zero-regex URL rule over the adversarial shapes its scanner's

@@ -96,10 +96,14 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`
 /// is preserved unconditionally. URL query parameters are bounded across all
 /// three auth header names when immediately preceded by `?` or `&` with an
-/// `=` delimiter: the bare value stops at ASCII or Python Unicode whitespace,
-/// a literal `\t`, `&`, and a record `,`/`;` boundary while compact `,`/`;`
-/// stay value content. `GET https://x/v1?authorization=tok_secret rejected`
-/// becomes `GET https://x/v1?authorization=*** rejected`. Under
+/// `=` delimiter. For recognized schemes and scheme-collapsed correlation
+/// tokens the bare value stops at ASCII or Python Unicode whitespace, a
+/// literal `\t`, `&`, and a record `,`/`;` boundary while compact `,`/`;`
+/// stay value content. Unknown schemes and opaque or punctuation-led values
+/// fail closed through a closed quote, a structural closer, `&`, a logfmt
+/// field, or end of record, so
+/// `GET https://x/v1?authorization=tok_secret rejected` becomes
+/// `GET https://x/v1?authorization=***`. Under
 /// `auth_headers_strict` and `LOG_RULES_ALL`, a bare unquoted-key frame holding
 /// a scheme-collapsed `scrub_secrets` correlation
 /// token whose head is in `AUTH_HEADER_SCHEMES`
@@ -190,9 +194,12 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// iterative and memoized per lane scan (two interval slots, one per
 /// query-field context, restricted to
 /// stateless unquoted OAuth spans, an exact last-candidate cache keyed by
-/// anchor context, cold-path `BTreeMap`s for multi-anchor chains and nested
-/// legacy empty-header chains, and conninfo's line-scoped sibling-sequence
-/// verdict memo), deferred `api_key` owner/fallback
+/// anchor context, cold-path `BTreeMap`s for multi-anchor chains, multi-step
+/// handoff chains, and nested legacy empty-header chains, two verified bare
+/// fail-closed record-suffix ranges, a shared two-slot
+/// verified prose-tail bank recording clean endpoints and negative-rejection
+/// ranges, and conninfo's line-scoped sibling-sequence verdict memo), deferred
+/// `api_key` owner/fallback
 /// suppression's sort/partition path, and conninfo's line container views
 /// (escape arities `0..=8`, at most 9 `O(N)` builds per line with total `O(N)`
 /// work and retained memory, plus `O(log K)` active-container lookup; arity
@@ -319,8 +326,11 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// slots (one per query-field context) restricted to stateless unquoted OAuth
 /// spans, an exact last-candidate
 /// cache keyed by anchor context, cold-path `BTreeMap`s for multi-anchor
-/// chain verdicts and nested legacy empty-header chains, and conninfo's
-/// line-scoped sibling-sequence verdict memo, keeping non-memo scans
+/// chain verdicts, multi-step handoff chains, and nested legacy empty-header
+/// chains, two verified bare fail-closed record-suffix ranges, a shared
+/// two-slot verified prose-tail bank recording clean
+/// endpoints and negative-rejection ranges, and conninfo's line-scoped
+/// sibling-sequence verdict memo, keeping non-memo scans
 /// linear with no heap allocation on ordinary single-anchor paths; punctuation,
 /// container-bracket, and empty-quote handling is linear in the input, with
 /// container-frame work on an active line bounded by the furthest queried

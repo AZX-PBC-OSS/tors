@@ -1473,22 +1473,27 @@ Twenty names, one closed set:
   one per query-field context, restricted to stateless unquoted OAuth spans,
   an exact last-candidate cache
   keyed by anchor context, cold-path `BTreeMap`s for multi-anchor chain
-  verdicts and nested legacy empty-header chains, a line-scoped bare-cookie
-  tail cache (three inline unencoded wrapper-quote slots plus lazily allocated
-  active encoded-frame slots, each with certified neutral-state ranges and a
-  bounded set of extra quote-phase layers), eight verified policy-free
-  whitespace-tail slots keyed by query-field and quote-closer context that
-  each retain an enclosing verified range across interior misses, bounded
-  four-way per-probe strict quoted-value and list-value tail suffix banks
-  covering up to four concurrent `(comma_mode, bare_kind, anchors, wrapper,
-  policy, context_key)` keys per probe context including colon and equals
-  fields, which splice at certified loop-top positions with exact
-  landing-quote-rejection and query-`&` prefix-delimiter state matching, and
-  conninfo's line-scoped sibling-sequence verdict memo), so ordinary anchor
+  verdicts, multi-step handoff chains, and nested legacy empty-header chains,
+  two verified bare fail-closed record-suffix ranges, a line-scoped bare-cookie
+  tail cache (three inline unencoded wrapper-quote
+  slots plus lazily allocated active encoded-frame slots, each with certified
+  neutral-state ranges and a bounded set of extra quote-phase layers), a
+  shared two-slot verified prose-tail bank recording clean endpoints and
+  negative-rejection
+  ranges, eight verified policy-free whitespace-tail slots
+  keyed by query-field and quote-closer context that each retain an enclosing
+  verified range across interior misses, bounded four-way per-probe strict
+  record-tail and list-value tail suffix banks covering up to four concurrent
+  `(comma_mode, bare_kind, anchors, wrapper, policy, context_key)` keys per
+  probe context including colon and equals fields, which splice at certified
+  loop-top positions with exact landing-quote-rejection and query-`&`
+  prefix-delimiter state matching, and conninfo's line-scoped sibling-sequence
+  verdict memo), so ordinary anchor
   paths stay linear and
   cold multi-anchor chains are O(N log N), with no heap allocation for the
-  memo on ordinary single-anchor paths. Repeated stateful bare-cookie and
-  strict quoted/list value tails reuse certified line-scoped suffix state;
+  memo on ordinary single-anchor paths. Repeated stateful bare-cookie,
+  prose-tail, and strict record/list value tails reuse certified line-scoped
+  suffix state;
   strict tail reuse stays conservative when a walk reads the candidate header
   frame start, so only same-frame scans share that suffix, and strictly
   linear time is not claimed when inline memo span/range/map storage spills to
@@ -2025,15 +2030,18 @@ Twenty names, one closed set:
   &mac=TOPSECRET123` stays unchanged.
 
   URL query parameters are bounded as URI-query fields across all three names
-  `Authorization`, `Proxy-Authorization`, and `proxy_authorization`: when one
-  is immediately preceded by `?` or `&` with an `=` delimiter, the bare value
-  stops at ASCII or Python Unicode whitespace, a literal `\t`, `&`, and a
-  record `,` or `;` boundary, while compact `,`/`;` stay value content.
-  `GET https://x/v1?authorization=tok_secret rejected` becomes
-  `GET https://x/v1?authorization=*** rejected`,
+  `Authorization`, `Proxy-Authorization`, and `proxy_authorization` when one
+  is immediately preceded by `?` or `&` with an `=` delimiter. For recognized
+  schemes and scheme-collapsed correlation tokens the bare value stops at ASCII
+  or Python Unicode whitespace, a literal `\t`, `&`, and a record `,` or `;`
+  boundary while compact `,`/`;` stay value content:
   `GET https://x/v1?authorization=Bearer tok123\trejected` keeps the
-  `\trejected` tail, `?authorization=tok1,tok2 rejected` masks whole, and
-  `?authorization=tok, retrying` keeps its record comma. A flattened `=`
+  `\trejected` tail. Unknown schemes and opaque or punctuation-led values fail
+  closed through a closed quote, a structural closer, `&`, a logfmt field, or
+  end of record, so
+  `GET https://x/v1?authorization=tok_secret rejected` becomes
+  `GET https://x/v1?authorization=***`, `?authorization=tok1,tok2 rejected`
+  masks whole, and `?authorization=tok, retrying` masks whole. A flattened `=`
   field not preceded by `?` or `&` keeps its RFC 9110 comma-OWS behavior.
 
   Under `auth_headers_strict` and `LOG_RULES_ALL`, a bare unquoted-key frame
@@ -5227,11 +5235,12 @@ class CompiledRedactor:
 
 A declarative redaction spec compiled once and scanned with automaton walks
 whose ordinary anchor paths are linear with no heap allocation for the
-per-lane memo; cold multi-anchor and nested legacy empty-header chains are
-O(N log N), deferred `api_key` owner/fallback suppression adds its
-sort/partition factor, compiled strict-auth candidate-frame canonicalization
-and suppression in same-stage strict/companion compositions or allowlisted
-fused strict presets add their bounded factor, and conninfo's line container
+per-lane memo; cold multi-anchor, multi-step handoff, and nested legacy
+empty-header chains are O(N log N), deferred `api_key` owner/fallback
+suppression adds its sort/partition factor, compiled strict-auth
+candidate-frame canonicalization and suppression in same-stage
+strict/companion compositions or allowlisted fused strict presets add their
+bounded factor, and conninfo's line container
 views cover escape arities `0..=8` (at most 9 `O(N)` builds per line, total
 `O(N)` work and retained memory) with `O(log K)` active-container lookup
 (stack-inline for a single opener), failing closed above arity 8. Strictly
@@ -5253,8 +5262,9 @@ language**: seven rule kinds backed by linear-time `aho-corasick` + `memchr`
 walkers and a dedicated `memmem("://")` URL scanner, with no user regex, no
 callbacks, and no backtracking. Every compiled spec scans in linear time in
 the input on its non-memo paths, with no heap allocation for the per-lane
-memo; cold multi-anchor and nested legacy empty-header chains are O(N log N)
-(builtin log rules' anchor-handoff memo populates its `BTreeMap`s), conninfo's
+memo; cold multi-anchor, multi-step handoff, and nested legacy empty-header
+chains are O(N log N) (builtin log rules' anchor-handoff memo populates its
+`BTreeMap`s), conninfo's
 line-scoped sibling-sequence memo adds its `BTreeMap` log factor, deferred
 `api_key` owner/fallback suppression adds its sort/partition factor, and a
 compiled same-stage strict-auth composition or allowlisted fused strict preset
