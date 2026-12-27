@@ -1073,6 +1073,18 @@ fn is_non_phone_domestic_shape(candidate: &str) -> bool {
 /// identifiers never re-anchor mid-token. Every rewind discards at least
 /// one digit and every attempt scans at most 12 digits before cutting or
 /// overshooting, so the pass stays linear.
+///
+/// A REJECTED ASCII-`1`-led 10-digit group bridged to more digits stays
+/// unspent: the bridged 11th digit can still complete the 11-digit NANP
+/// shape, and spending the rejection would leave a residue pass 2
+/// re-anchors as a fresh leading-`1` run (breaking idempotence). Of the
+/// rejection reasons only the clean start cannot change by growing the
+/// group (it reads the byte left of the group), so the separator and
+/// non-phone-shape checks are simply re-evaluated at the 11th digit;
+/// a rejected 11-digit group spends as before (no wider NANP shape
+/// exists). The stale rewind anchor is cleared, and the bridge space
+/// past digit 10 — strictly after the rejected group — re-records it,
+/// so an overshoot rewinds past that group, never into it.
 fn domestic_group_spans(text: &str, run_start: usize, run: &PhoneRun) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
@@ -1129,6 +1141,12 @@ fn domestic_group_spans(text: &str, run_start: usize, run: &PhoneRun) -> Vec<(us
                         && !is_non_phone_domestic_shape(&text[s..i])
                     {
                         spans.push((s, i));
+                    } else if count == 10 && first == Some('1') && bridged && clean_start {
+                        // Unspent: the bridged 11th digit can still complete
+                        // the 11-digit shape (see the doc). The bridge space
+                        // re-records the rewind anchor past this group.
+                        first_space = None;
+                        continue;
                     }
                     // Spent: the next group starts past the bridge spaces.
                     let mut j = i;
@@ -5843,6 +5861,115 @@ fungai.chetima@example.comread 4096 bytes in 1200 ms";
     }
 
     #[test]
+    fn phone_only_is_idempotent_on_leading_one_bridged_domestic_runs() {
+        for (text, expected) in [
+            (
+                "(1234567889) 0 555-123-4567",
+                format!(
+                    "~{} ~{}",
+                    digest("", "(1234567889) 0"),
+                    digest("", "555-123-4567")
+                ),
+            ),
+            (
+                "1234567889 0 555-123-4567",
+                format!(
+                    "~{} ~{}",
+                    digest("", "1234567889 0"),
+                    digest("", "555-123-4567")
+                ),
+            ),
+            (
+                "order-123azxdev_ (1234567889) 0 555-123-4567 (415)5551234",
+                format!(
+                    "order-123azxdev_ ~{} ~{} ~{}",
+                    digest("", "(1234567889) 0"),
+                    digest("", "555-123-4567"),
+                    digest("", "(415)5551234")
+                ),
+            ),
+        ] {
+            let once = scrub(text, phone_only(), "");
+            assert!(
+                matches!(scrub_pii(&once, phone_only(), ""), Cow::Borrowed(_)),
+                "phone-only is not idempotent on {text:?}: pass1={once:?}, pass2={:?}",
+                scrub(&once, phone_only(), "")
+            );
+            assert_eq!(once, expected, "unexpected pass-1 scrub for {text:?}");
+        }
+    }
+
+    #[test]
+    fn phone_only_is_idempotent_on_leading_one_non_phone_shape_bridged_runs() {
+        for (text, expected) in [
+            (
+                "1999-01-15 12 0 555-123-4567",
+                format!(
+                    "~{} ~{}",
+                    digest("", "1999-01-15 12 0"),
+                    digest("", "555-123-4567")
+                ),
+            ),
+            (
+                "127.0.0.1 8080 0 555-123-4567",
+                format!(
+                    "~{} ~{}",
+                    digest("", "127.0.0.1 8080 0"),
+                    digest("", "555-123-4567")
+                ),
+            ),
+            (
+                "192.168.100.1 - 0 555-123-4567",
+                format!(
+                    "~{} ~{}",
+                    digest("", "192.168.100.1 - 0"),
+                    digest("", "555-123-4567")
+                ),
+            ),
+        ] {
+            let once = scrub(text, phone_only(), "");
+            assert!(
+                matches!(scrub_pii(&once, phone_only(), ""), Cow::Borrowed(_)),
+                "phone-only is not idempotent on {text:?}: pass1={once:?}, pass2={:?}",
+                scrub(&once, phone_only(), "")
+            );
+            assert_eq!(once, expected, "unexpected pass-1 scrub for {text:?}");
+        }
+    }
+
+    #[test]
+    fn phone_only_preserves_the_prefix_a_rejected_leading_one_group_grew_from() {
+        // The growth past a rejected leading-`1` 10-digit group must not
+        // corrupt the non-phone prefix it grew from: an overshoot at the
+        // 12th digit re-anchors past the rejected group (the bridge space
+        // re-records the rewind anchor), never into it, and the count
+        // then never completes.
+        for text in ["1999-01-15 12 4567-8901", "127.0.0.1 8080 456-789"] {
+            assert_eq!(scrub(text, phone_only(), ""), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn phone_only_spends_a_dirty_start_leading_one_group_bridging_a_phone() {
+        // A dirty-start leading-`1` 10-digit group cannot grow into the
+        // 11-digit shape (the clean start cannot change by growing), so
+        // the rejection is spent and the bridged group still scrubs whole.
+        // Without the clean-start guard the dirty group would stay unspent,
+        // grow to eleven rejected digits, and leak `15-555-2671`.
+        let text = "a1234567890 4 15-555-2671";
+        let once = scrub(text, phone_only(), "");
+        assert_eq!(
+            once,
+            format!("a1234567890 ~{}", digest("", "4 15-555-2671"))
+        );
+        assert!(
+            matches!(scrub_pii(&once, phone_only(), ""), Cow::Borrowed(_)),
+            "phone-only is not idempotent on {text:?}: pass1={once:?}, pass2={:?}",
+            scrub(&once, phone_only(), "")
+        );
+    }
+
+    #[test]
     fn the_email_pass_runs_before_the_phone_pass() {
         // One email whose local part is a whole E.164 number: the email
         // rule eats it, and nothing remains for the phone rule.
@@ -8383,6 +8510,18 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         assert_eq!(
             out,
             format!("2024-01-15 12 ~{}", token_digest("", "415-555-2671"))
+        );
+        assert!(matches!(scrub_pii(&out, phone_only, ""), Cow::Borrowed(_)));
+
+        // A leading-`1` ip+port bridged to ONE more digit is still a
+        // non-phone shape at eleven digits (`192.168.100.1 0` remains
+        // ipv4+port): the grown group is spent rejected, the pair
+        // survives, and only the following phone scrubs.
+        let ip_port = "192.168.100.1 0 415-555-2671";
+        let out = scrub(ip_port, phone_only, "");
+        assert_eq!(
+            out,
+            format!("192.168.100.1 0 ~{}", token_digest("", "415-555-2671"))
         );
         assert!(matches!(scrub_pii(&out, phone_only, ""), Cow::Borrowed(_)));
 

@@ -1300,6 +1300,57 @@ class TestDomesticPhoneZoo:
         )
         assert scrub_pii(once, ["contact_phone"], salt="") == once
 
+    def test_a_rejected_leading_one_group_grows_past_its_bridge(self) -> None:
+        # A leading-`1` 10-digit group the group re-scan rejects must not
+        # be spent when a bridged 11th digit can still complete the
+        # 11-digit NANP shape: spending the rejection leaves a residue
+        # pass 2 re-anchors as a fresh match (non-idempotence). Every
+        # rejection reason except the clean start can change by growing
+        # the group, so each candidate scrubs WHOLE on the first pass.
+        for text, matched in (
+            ("(1234567889) 0 555-123-4567", ("(1234567889) 0", "555-123-4567")),
+            ("1234567889 0 555-123-4567", ("1234567889 0", "555-123-4567")),
+            ("1999-01-15 12 0 555-123-4567", ("1999-01-15 12 0", "555-123-4567")),
+            ("127.0.0.1 8080 0 555-123-4567", ("127.0.0.1 8080 0", "555-123-4567")),
+            ("192.168.100.1 - 0 555-123-4567", ("192.168.100.1 - 0", "555-123-4567")),
+        ):
+            once = scrub_pii(text, ["contact_phone"], salt="")
+            expected = text
+            for m in matched:
+                expected = expected.replace(m, _phone_token(m), 1)
+            assert once == expected, text
+            # The residue the old spend left behind re-fired on pass 2.
+            assert scrub_pii(once, ["contact_phone"], salt="") == once, text
+
+    def test_a_rejected_leading_one_group_overshoot_preserves_the_prefix(self) -> None:
+        # The growth past a rejected leading-`1` group must not corrupt
+        # the non-phone prefix it grew from: an overshoot at the 12th
+        # digit re-anchors past the rejected group (the bridge space),
+        # never into it.
+        for text in ("1999-01-15 12 4567-8901", "127.0.0.1 8080 456-789"):
+            assert scrub_pii(text, ["contact_phone"], salt="") == text, text
+
+    def test_an_ip_port_pair_bridged_to_one_digit_stays_a_non_phone(self) -> None:
+        # The growth's upper boundary: at eleven digits the group is
+        # STILL ipv4+port (`192.168.100.1 0`), so it is spent rejected
+        # and the pair survives — only the following phone scrubs, on
+        # pass 1, and the output is a fixed point.
+        text = "192.168.100.1 0 415-555-2671"
+        once = scrub_pii(text, ["contact_phone"], salt="")
+        assert once == f"192.168.100.1 0 {_phone_token('415-555-2671')}"
+        assert scrub_pii(once, ["contact_phone"], salt="") == once
+
+    def test_a_dirty_start_leading_one_group_spends_the_rejection(self) -> None:
+        # A dirty-start leading-`1` 10-digit group cannot grow into the
+        # 11-digit shape (the clean start cannot change by growing), so
+        # the rejection is spent and the bridged group still scrubs whole.
+        # Without the clean-start guard the dirty group would stay unspent,
+        # grow to eleven rejected digits, and leak `15-555-2671`.
+        text = "a1234567890 4 15-555-2671"
+        once = scrub_pii(text, ["contact_phone"], salt="")
+        assert once == f"a1234567890 {_phone_token('4 15-555-2671')}"
+        assert scrub_pii(once, ["contact_phone"], salt="") == once
+
     def test_hex_or_tilde_glued_runs_are_identifier_fragments(self) -> None:
         # H2/H3: the clean-boundary rule pins `~` + lowercase a-f as the
         # exact dirty set (the token-interior alphabet), not "letters".
