@@ -108,6 +108,7 @@ rows remain non-optional within the host-only test/bench dependency table.
 | zip *(dev)* | 9.9.0 | MIT | host-only differential oracle for the ZIP container audit (`src/documents_impl/tests/zip.rs`), comparing `zip_parts` and `local_header` field-for-field against `zip::ZipArchive`; `default-features = false`, `features = ["deflate-flate2-zlib-rs"]`; already locked at 9.9.0 via `anydoc` and `office_oxide`, so this dev edge adds zero new packages |
 | serde_json *(dev)* | 1.0.157 | MIT OR Apache-2.0 | offline replay of the vendored WPT `base64.json`, `data-urls.json`, and `mime-types.json` fixtures in the HTML `document_images` test lane: lets the `documents`-only test lane parse the fixtures without adding the crate to the `documents` library graph; already locked as the optional `serde_json` dependency, so `--locked` resolves the same existing package |
 | base64 *(dev)* | 0.23.1 | MIT OR Apache-2.0 | the `document_images` bench's data-URL fixture encoder: the documents-only bench compiles without `full`, so this host-only dev edge reuses the already-locked optional `base64` crate instead of hand-rolling an encoder in the bench fixtures; `--locked` resolves the same existing package |
+| proptest *(dev)* | 1.12.0 | MIT OR Apache-2.0 | the model-free redaction property suite (`tests/scrub_properties.rs`): host-only under `[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]` with `default-features = false, features = ["std"]`, so this edge does not pull in the optional fork/timeout/bit-set machinery while `std` supplies the test runner and strategies. `rusty-fork` and `tempfile` stay out of both locks; the root lock's existing `bit-set` entry belongs to `fancy-regex`, not this edge. Proptest was already locked at 1.12.0 as `const-hex`'s optional dependency, so the root dev edge adds no new package and never enters the normal `redaction,utf16` or `tors-wasm` graphs |
 
 ### Main-content extractor, URL resolver, and the temporary duplicate parser lane
 
@@ -389,10 +390,15 @@ carry `proptest`, `rand`, and `getrandom`: Cargo records a resolved package's
 optional dependencies whether or not an enabled feature elects them, and
 `const-hex` — a `tors-core` normal dependency — declares `proptest` optional
 behind its own `__fuzzing` feature, which nothing here enables, so no build
-graph elects the three. The gate's SPDX evaluation covers them all the same.)
-The npm package itself is zero-runtime-dependency TypeScript over that one
-compiled module (`@azx-pbc/tors`, documented in
-[Node and Bun (WASM)](wasm.md)).
+graph here elects the three. The gate's SPDX evaluation covers them all the
+same.)
+The root manifest's own `proptest` edge is a host-only
+dev-dependency under `[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]`
+for `tests/scrub_properties.rs`, so it never enters the wasm crate's
+dependency tree or the lean `redaction,utf16` normal graph; `--locked` resolves
+the same already-locked 1.12.0 package. The npm package itself is
+zero-runtime-dependency TypeScript over that one compiled module
+(`@azx-pbc/tors`, documented in [Node and Bun (WASM)](wasm.md)).
 
 Two documents-tree entries the engine tree forced into `deny.toml`:
 `CC0-1.0` is allowlisted (`tiny-keccak` 2.0.2, public-domain-equivalent,
