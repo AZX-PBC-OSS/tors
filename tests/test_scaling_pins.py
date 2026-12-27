@@ -8,7 +8,7 @@ bound with a generous margin — a linear path doubles ~2.0-2.3x per
 doubling on a quiet box, so the 3.0x-per-doubling gate (the parity
 suite's "doubling less than triples" band) sits ~1.3x
 above the measured band while any quadratic (4x per doubling) blows
-straight through it. Ratios use wall-clock or process CPU time,
+straight through it. Ratios use wall-clock, process CPU, or thread CPU time,
 never absolute times. Wall-clock pairs are measured over the SAME wall
 (``_assert_linear_pair``: the short size repeats to the long one's span),
 so a shared-runner slowdown inflates both sides together. Measuring wall-clock sizes
@@ -35,8 +35,9 @@ the backslash and whitespace lookahead floods, deep and wide repair_json schemas
 match-dense replace_many inputs, deeply-nested and backtick-heavy
 documents HTML, the PDF page-analysis shapes (dense two-column pages,
 alternating wrapped table bands, wide schedules, quarter-turned columns, and
-the over-cap grid's bounded decline), and the retrieval trio at their
-documented cost ceilings.
+the over-cap grid's bounded decline), the documents page-furniture,
+nested-anchor link, main-content boilerplate, and transcript-structure
+shapes, and the retrieval trio at their documented cost ceilings.
 
 Every measurement cell below carries the ``timing`` marker: each one is a
 wall-clock or CPU ratio band, a load-sensitive measurement cell by
@@ -5823,6 +5824,350 @@ class TestDocumentsPdfInspectionScaling:
             factor=4,
             label="the shared form appearance scaling pin",
         )
+
+
+# --- documents.detect_page_furniture: repeated headers and numeric folios ---
+class TestDocumentsPageFurnitureScaling:
+    @pytest.mark.timing
+    def test_running_headers_and_numeric_footers_stay_linear(self) -> None:
+        """2,048 -> 4,096 pages (4,096 -> 8,192 matched edge lines, 2x) with a
+        repeated exact header and progressing numeric folio (`Page 1` through
+        `Page N`) through `detect_page_furniture`: candidate extraction,
+        numeric template matching, cluster evidence, and edge peeling each walk
+        the pages once, so the growth stays near 2.0x per doubling against the
+        3.0x gate while any quadratic template or edge scan trips it. Measured
+        with thread CPU (`min_thread_cpu_ms`) through `first_clean_ratio` so
+        ambient host load cannot skew this single-threaded CPU work."""
+        import tors.documents as documents
+
+        small_pages = _furniture_pages(2_048)
+        large_pages = _furniture_pages(4_096)
+        large_report = documents.detect_page_furniture(large_pages)
+        assert large_report.page_count == 4_096
+        bands = [
+            (pattern.band, pattern.fingerprint, pattern.template)
+            for pattern in large_report.patterns
+        ]
+        assert bands == [
+            ("header", "exact", "acme corporation annual report"),
+            ("footer", "numeric_template", "page #"),
+        ]
+        assert len(large_report.lines) == 8_192
+        assert all(len(pattern.pages) == 4_096 for pattern in large_report.patterns)
+        stripped = large_report.strip(large_pages)
+        assert len(stripped) == 4_096
+        assert stripped[0].startswith("Section ")
+        assert "ACME Corporation Annual Report" not in stripped[0]
+        assert "Page 1\n" not in stripped[0]
+        assert "Page 4096" not in stripped[-1]
+
+        def measure() -> tuple[float, float]:
+            return (
+                min_thread_cpu_ms(documents.detect_page_furniture, small_pages),
+                min_thread_cpu_ms(documents.detect_page_furniture, large_pages),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            _assert_linear_per_doubling(cpus[0], cpus[1], 2, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label="the page-furniture detection scaling pin",
+            unit="ms CPU",
+        )
+
+
+# --- documents.html_links: nested anchors with interleaved formatting tags ---
+class TestDocumentsHtmlLinksScaling:
+    @pytest.mark.timing
+    def test_nested_anchor_removal_stays_linear(self) -> None:
+        """5,000 -> 10,000 nested anchor units (10,000 -> 20,000 anchors, 2x)
+        through `html_links`: every unit places a special element and
+        interleaved formatting frames above an open anchor before a nested
+        anchor starts, driving the misnested-anchor middle-frame removal and
+        `remove_open_anchor` on every unit. The frame and anchor bookkeeping
+        stays near 2.0x per doubling against the 3.0x gate while rescanning
+        accumulated document state per removal trips it. Measured with thread
+        CPU (`min_thread_cpu_ms`) through `first_clean_ratio` so ambient host
+        load cannot skew this single-threaded CPU work."""
+        import tors.documents as documents
+
+        small_html = _nested_anchor_html(5_000)
+        large_html = _nested_anchor_html(10_000)
+        result = documents.html_links(data=large_html)
+        assert len(result.links) == 20_000
+        assert (result.links[0].href, result.links[0].text) == ("/outer/0", "lead0")
+        assert (result.links[1].href, result.links[1].text) == ("/inner/0", "inner0")
+        assert (result.links[-1].href, result.links[-1].text) == (
+            "/inner/9999",
+            "inner9999",
+        )
+        assert not result.entries_truncated
+
+        def measure() -> tuple[float, float]:
+            return (
+                min_thread_cpu_ms(lambda: documents.html_links(data=small_html)),
+                min_thread_cpu_ms(lambda: documents.html_links(data=large_html)),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            _assert_linear_per_doubling(cpus[0], cpus[1], 2, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label="the nested-anchor link-scan scaling pin",
+            unit="ms CPU",
+        )
+
+
+# --- documents.html_extract: main-content filter and preflight ---
+class TestDocumentsHtmlMainContentScaling:
+    @pytest.mark.timing
+    def test_main_content_with_boilerplate_exclusions_stays_linear(self) -> None:
+        """4,000 -> 8,000 article paragraphs interleaved with excluded
+        boilerplate blocks (8,000 -> 16,000 blocks, 2x) through
+        `html_extract(..., main_content=True, exclude_tags=HTML_BOILERPLATE_TAGS)`:
+        the exclusion pre-check, subtree filter, preflight over kept tokens,
+        article selection, and Markdown render each scan the document once, so
+        growth stays near 2.0x per doubling against the 3.0x gate while a
+        per-paragraph rescan of the filtered output or preflight state trips
+        it. Measured with thread CPU (`min_thread_cpu_ms`) through
+        `first_clean_ratio` so ambient host load cannot skew this single-threaded
+        CPU work."""
+        import tors.documents as documents
+        from tors.documents import HTML_BOILERPLATE_TAGS
+
+        small_html = _boilerplate_article(4_000)
+        large_html = _boilerplate_article(8_000)
+        result = documents.html_extract(
+            data=large_html, main_content=True, exclude_tags=HTML_BOILERPLATE_TAGS
+        )
+        assert result.title == "Quarterly Engineering Report"
+        markdown = result.markdown
+        assert "Paragraph 0:" in markdown
+        assert "Paragraph 7999:" in markdown
+        assert markdown.count("Paragraph ") == 8_000
+        assert "Excluded sidebar note" not in markdown
+        assert "Copyright 2026 Example Corp" not in markdown
+        assert "window.analytics" not in markdown
+
+        def measure() -> tuple[float, float]:
+            return (
+                min_thread_cpu_ms(
+                    lambda: documents.html_extract(
+                        data=small_html,
+                        main_content=True,
+                        exclude_tags=HTML_BOILERPLATE_TAGS,
+                    )
+                ),
+                min_thread_cpu_ms(
+                    lambda: documents.html_extract(
+                        data=large_html,
+                        main_content=True,
+                        exclude_tags=HTML_BOILERPLATE_TAGS,
+                    )
+                ),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            _assert_linear_per_doubling(cpus[0], cpus[1], 2, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label="the main-content boilerplate filter scaling pin",
+            unit="ms CPU",
+        )
+
+
+# --- documents.document_structure: nested transcript markup ---
+class TestDocumentsTranscriptStructureScaling:
+    @pytest.mark.timing
+    def test_vtt_and_srt_transcript_structure_stay_linear(self) -> None:
+        """32,768 -> 65,536 cues (2x) through `document_structure` in both
+        WebVTT and SRT. Every cue carries nested `<v Speaker><b>...</b></v>`
+        markup, and every SRT cue adds an unterminated `<` line and an
+        unterminated `{\\` override line. The tokenizer, speaker tracking, and
+        payload assembly each walk a cue's bytes once, so both formats stay near
+        2.0x per doubling against the 3.0x gate while any per-cue document
+        rescan trips it. Measured with thread CPU (`min_thread_cpu_ms`) through
+        `first_clean_ratio` so ambient host load cannot skew this single-threaded
+        CPU work."""
+        import tors.documents as documents
+
+        small_vtt = _vtt_transcript(32_768)
+        large_vtt = _vtt_transcript(65_536)
+        small_srt = _srt_transcript(32_768)
+        large_srt = _srt_transcript(65_536)
+
+        vtt_payload = documents.document_structure(data=large_vtt, format="vtt").payload
+        vtt_cues = vtt_payload.cues
+        assert len(vtt_cues) == 65_536
+        vtt_first = vtt_cues[0]
+        assert (vtt_first.start_ms, vtt_first.end_ms) == (0, 1_100)
+        assert vtt_first.speakers == ["Alice"]
+        assert vtt_first.text == "Quarterly rollout plan and field risks 0"
+        assert vtt_payload.unreadable_parts == []
+        assert not vtt_payload.entries_truncated
+        assert not vtt_payload.text_truncated
+
+        srt_payload = documents.document_structure(data=large_srt, format="srt").payload
+        srt_cues = srt_payload.cues
+        assert len(srt_cues) == 65_536
+        srt_first = srt_cues[0]
+        assert (srt_first.start_ms, srt_first.end_ms) == (0, 1_100)
+        assert srt_first.speakers == []
+        assert "Quarterly rollout plan and field risks 0" in srt_first.text
+        assert "Note <unclosed tag 0" in srt_first.text
+        assert "Keep {\\pos(1,2 unclosed 0" in srt_first.text
+        assert srt_payload.unreadable_parts == []
+        assert not srt_payload.entries_truncated
+        assert not srt_payload.text_truncated
+
+        def vtt_measure() -> tuple[float, float]:
+            return (
+                min_thread_cpu_ms(
+                    lambda: documents.document_structure(data=small_vtt, format="vtt")
+                ),
+                min_thread_cpu_ms(
+                    lambda: documents.document_structure(data=large_vtt, format="vtt")
+                ),
+            )
+
+        def srt_measure() -> tuple[float, float]:
+            return (
+                min_thread_cpu_ms(
+                    lambda: documents.document_structure(data=small_srt, format="srt")
+                ),
+                min_thread_cpu_ms(
+                    lambda: documents.document_structure(data=large_srt, format="srt")
+                ),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            _assert_linear_per_doubling(cpus[0], cpus[1], 2, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean_ratio(
+            vtt_measure,
+            check,
+            samples=3,
+            label="the WebVTT transcript structure scaling pin",
+            unit="ms CPU",
+        )
+        first_clean_ratio(
+            srt_measure,
+            check,
+            samples=3,
+            label="the SRT transcript structure scaling pin",
+            unit="ms CPU",
+        )
+
+
+def _furniture_pages(page_count: int) -> list[str]:
+    """`page_count` pages with a repeated exact header, unique body lines,
+    and a numeric folio progressing one page per page."""
+
+    def token(value: int) -> str:
+        letters = []
+        for _ in range(4):
+            letters.append(chr(ord("a") + value % 26))
+            value //= 26
+        return "".join(reversed(letters))
+
+    pages = []
+    for page_index in range(page_count):
+        lines = ["ACME Corporation Annual Report"]
+        for line_index in range(8):
+            entry = token(page_index * 8 + line_index)
+            lines.append(f"Section {entry} reviews operations item {entry} for the quarter.")
+        lines.append(f"Page {page_index + 1}")
+        pages.append("\n".join(lines) + "\n")
+    return pages
+
+
+def _nested_anchor_html(units: int) -> bytes:
+    """`units` blocks each opening an outer anchor around formatting frames
+    and a special element that carries a nested anchor, so the nested-anchor
+    rule tombstones the outer frame and removes its open anchor."""
+    parts = ["<!DOCTYPE html><html><head><title>Nested anchors</title></head><body>"]
+    for index in range(units):
+        parts.append(
+            f'<div><a href="/outer/{index}"><b><i>lead{index}'
+            f'<p><a href="/inner/{index}">inner{index}</a></p></i></b></a></div>'
+        )
+    parts.append("</body></html>")
+    return "".join(parts).encode("ascii")
+
+
+def _boilerplate_article(paragraph_count: int) -> bytes:
+    """`paragraph_count` article paragraphs interleaved with excluded sidebar
+    blocks, wrapped in navigation, footer, and script boilerplate."""
+    parts = [
+        '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">',
+        "<title>Quarterly Engineering Report</title></head><body>",
+        '<header><nav><a href="/home">Home</a><a href="/news">News</a></nav></header>',
+        "<main><article><h1>Quarterly Engineering Report</h1>",
+    ]
+    for index in range(paragraph_count):
+        parts.append(
+            f"<p>Paragraph {index}: the quarterly inspection found no structural "
+            "defects in the east span, and crews scheduled routine bearing service "
+            "for next month while readings stayed within tolerance across every "
+            "monitored sensor.</p>"
+            f"<aside><p>Excluded sidebar note {index}: subscribe to the newsletter "
+            "for more coverage.</p></aside>"
+        )
+    parts.append(
+        "</article></main><footer><p>Copyright 2026 Example Corp</p></footer>"
+        '<script>window.analytics = "excluded script payload";</script></body></html>'
+    )
+    return "".join(parts).encode("ascii")
+
+
+def _transcript_timestamp(milliseconds: int, separator: str) -> str:
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    seconds, millis = divmod(remainder, 1_000)
+    return f"{hours:02}:{minutes:02}:{seconds:02}{separator}{millis:03}"
+
+
+def _vtt_transcript(cue_count: int) -> bytes:
+    """`cue_count` WebVTT cues with nested voice and formatting markup."""
+    parts = ["WEBVTT\n\nNOTE\nQuarterly sync transcript.\n\n"]
+    for index in range(cue_count):
+        start = index * 1_200
+        end = start + 1_100
+        parts.append(
+            f"{_transcript_timestamp(start, '.')} --> "
+            f"{_transcript_timestamp(end, '.')}\n"
+            f"<v Alice><b>Quarterly rollout plan</b> and "
+            f"<i>field risks {index}</i></v>\n\n"
+        )
+    return "".join(parts).encode("ascii")
+
+
+def _srt_transcript(cue_count: int) -> bytes:
+    """`cue_count` SRT cues with nested voice and formatting markup plus
+    unterminated angle-tag and brace-override lines."""
+    parts = []
+    for index in range(cue_count):
+        start = index * 1_200
+        end = start + 1_100
+        parts.append(
+            f"{index + 1}\n"
+            f"{_transcript_timestamp(start, ',')} --> "
+            f"{_transcript_timestamp(end, ',')}\n"
+            f"<v Alice><b>Quarterly rollout plan</b> and "
+            f"<i>field risks {index}</i></v>\n"
+            f"Note <unclosed tag {index}\n"
+            f"Keep {{\\pos(1,2 unclosed {index}\n\n"
+        )
+    return "".join(parts).encode("ascii")
 
 
 # The scaling fixtures below lay their content out on a page of FIXED extent and
