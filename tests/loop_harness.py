@@ -30,7 +30,10 @@ instead of restating the pattern:
   printed record; a window the thread spent futex-blocked on the GIL
   (runqueue wait ~none while the gap grew) is the GIL, and -- on kernels
   without the schedstat account, after the process-CPU fallback and the
-  idle-loop control (tier 3) -- raises. The teeth keep the doctrine's
+  idle-loop control (tier 3) -- raises; on those kernels a window whose
+  process got under ``_SATURATED_CPU_SHARE`` of a core in the contention
+  band (under ``_SATURATED_CONTENTION_RATIO_TOP`` of the wall) is the
+  runner's CPU starvation too. The teeth keep the doctrine's
   shape: a regression that blocks the loop while the machine had CPU to
   give -- and the control stays free -- fails loudly; a saturated box
   cannot judge a wall ratio at all (99-100% "blocked" is the freeze's
@@ -202,6 +205,16 @@ def _gap_was_starved(sample: tuple[float, float, float, float, float]) -> bool:
     produces; ticks missing while NOTHING burned is the loop's own sleep
     or the runner's freeze.
 
+    Without the schedstat account (macOS) the process-CPU burn is the only
+    account left, and it cannot separate a hold from the runner giving the
+    process's share to the worker thread while the loop thread waits to be
+    scheduled: a process the box left under ``_SATURATED_CPU_SHARE`` of a
+    core for a single-threaded CPU-bound pass is CPU-starved by the box,
+    so a window in the contention band (under
+    ``_SATURATED_CONTENTION_RATIO_TOP`` of the wall) is the runner's
+    saturation, not the GIL's; a held-pass shape past that band still
+    convicts.
+
     The rate normalization (both accounts) is what makes the verdict
     box-independent: this is the content-match control the flake doctrine
     calls for, sampled in the same run -- in the very window the ticks
@@ -213,11 +226,21 @@ def _gap_was_starved(sample: tuple[float, float, float, float, float]) -> bool:
     reads starved on the burn half -- the pinned regression class (the
     py.detach marshalling/extract band) is CPU work, which this verdict
     still fails on loudly."""
-    gap, _wall, gap_cpu, cpu_share, gap_wait = sample
+    gap, wall, gap_cpu, cpu_share, gap_wait = sample
     # Primary: the loop thread's own runqueue wait. A window the thread spent
     # runnable-but-unrun (the wait growing with the gap) is the runner's
     # starvation, whatever the worker burned.
     if gap_wait >= 0.0 and gap_wait >= _STARVED_RUNQUEUE_SHARE * gap:
+        return True
+    # No runqueue account on this kernel: a process the box left under the
+    # saturation floor for a single-threaded CPU-bound pass, in the
+    # contention band, is the runner's CPU starvation, which the burn account
+    # alone cannot separate from a hold (see _SATURATED_CPU_SHARE).
+    if (
+        gap_wait < 0.0
+        and cpu_share < _SATURATED_CPU_SHARE
+        and gap < _SATURATED_CONTENTION_RATIO_TOP * wall
+    ):
         return True
     # The thread was never runnable (futex-blocked on the GIL, or the loop's
     # own task slept in place). The GIL is the ONLY shape of that which
@@ -265,6 +288,16 @@ def _cpu_account_starved(gap: float, gap_cpu: float, cpu_share: float) -> bool:
 # The process-CPU fallback's starvation threshold (a share of the process's
 # OWN CPU rate, so it is load-independent).
 _STARVED_CPU_SHARE = 0.5
+
+
+# The no-schedstat fallback's box-saturation floor (test_gil_release.py's
+# ``_SATURATED_CPU_SHARE``): a ratio-budget cell's subject is single-threaded
+# CPU work, so a quiet box leaves it a full core; below this share on a
+# kernel without the per-thread runqueue account the box itself is starving
+# the process and a wall ratio is unjudgeable. The contention ceiling bounds
+# that excuse to the contention band: a held pass past it still convicts.
+_SATURATED_CPU_SHARE = 0.90
+_SATURATED_CONTENTION_RATIO_TOP = 0.65
 
 
 # The absolute floor under which the process-CPU account is read as "no
@@ -415,8 +448,8 @@ def assert_heartbeat_clean(
         print(
             f"{subject} missed the heartbeat budgets in every one of {samples} "
             "samples, but every missed window carries the runner's starvation "
-            "signature -- the loop thread was runnable-but-unrun while the "
-            "ticks went missing ("
+            "signature -- the runner starved the loop thread while the ticks "
+            "went missing ("
             + "; ".join(
                 f"worst {worst * 1000:.1f}ms of a {wall * 1000:.0f}ms operation, "
                 f"the runqueue wait {gap_wait * 1000:.0f}ms, the process burned "

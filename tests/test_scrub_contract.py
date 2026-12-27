@@ -220,9 +220,7 @@ def validate_corpus(
                 if fold_mode not in fold_modes:
                     raise ValueError(f"{context} unknown fold_mode {fold_mode!r}")
                 if "expected_spans" in case:
-                    raise ValueError(
-                        f"{context} fold_mode cannot be combined with expected_spans"
-                    )
+                    raise ValueError(f"{context} fold_mode cannot be combined with expected_spans")
             for field in ("must_not_contain", "must_preserve"):
                 if not isinstance(case[field], list) or not all(
                     isinstance(item, str) and item.replace("%%", "") for item in case[field]
@@ -400,6 +398,16 @@ def _mutated_document(mutate: Any) -> dict[str, dict[str, Any]]:
             "fold_mode",
         ),
         (
+            "empty-fold-mode",
+            lambda docs: docs["redactor"]["cases"][0]["options"].update({"fold_mode": ""}),
+            "fold_mode",
+        ),
+        (
+            "non-string-fold-mode",
+            lambda docs: docs["redactor"]["cases"][0]["options"].update({"fold_mode": 1}),
+            "fold_mode",
+        ),
+        (
             "fold-mode-with-expected-spans",
             lambda docs: next(
                 case for case in docs["redactor"]["cases"] if "expected_spans" in case
@@ -445,6 +453,8 @@ def _mutated_document(mutate: Any) -> dict[str, dict[str, Any]]:
         "unsupported-surface",
         "unknown-option",
         "unknown-fold-mode",
+        "empty-fold-mode",
+        "non-string-fold-mode",
         "fold-mode-with-expected-spans",
         "empty-preservation-needle",
         "spliced-empty-preservation-needle",

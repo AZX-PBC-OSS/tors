@@ -1629,6 +1629,13 @@ fn shared_schema_validator_rejects_corpus_drift() {
     let error = validate_corpus(&schema, &documents).unwrap_err();
     assert!(error.contains("fold_mode"), "{error}");
 
+    for invalid in [Value::String(String::new()), Value::from(1)] {
+        let mut documents = base.clone();
+        documents.get_mut("redactor").unwrap()["cases"][0]["options"]["fold_mode"] = invalid;
+        let error = validate_corpus(&schema, &documents).unwrap_err();
+        assert!(error.contains("fold_mode"), "{error}");
+    }
+
     let mut documents = base.clone();
     let spans_index = {
         let cases = documents["redactor"]["cases"].as_array().unwrap();

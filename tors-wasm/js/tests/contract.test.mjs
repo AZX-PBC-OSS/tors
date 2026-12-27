@@ -489,6 +489,12 @@ test("the shared schema validator rejects corpus drift", () => {
   unknownFoldMode.redactor.cases[0].options.fold_mode = "not-a-mode";
   assert.throws(() => validateCorpus(SCHEMA, unknownFoldMode), /fold_mode/);
 
+  for (const invalid of ["", 1]) {
+    const invalidFoldMode = structuredClone(DOCUMENTS);
+    invalidFoldMode.redactor.cases[0].options.fold_mode = invalid;
+    assert.throws(() => validateCorpus(SCHEMA, invalidFoldMode), /fold_mode/);
+  }
+
   const foldedSpans = structuredClone(DOCUMENTS);
   const spansCase = foldedSpans.redactor.cases.find((caseValue) => "expected_spans" in caseValue);
   assert.ok(spansCase, "a redactor case with expected_spans");

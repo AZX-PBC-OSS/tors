@@ -40,7 +40,13 @@ starvation -- whatever the worker burned, the wakeup tail reaches every
 thread -- and is excused with a printed record (the timing lane's ``-rP``
 surfaces it in CI); a window the thread spent futex-blocked on the GIL
 convicts only when the process-CPU account agrees (the worker burned while
-the loop starved -- the regression, still failed loudly). Tier 3 (the
+the loop starved -- the regression, still failed loudly). On kernels
+without the runqueue account (macOS) the process-CPU account alone cannot
+separate a hold from the runner giving the process's share to the worker
+while the loop thread waits to be scheduled, so a ratio-budget window
+measured while the box left the process under ``_SATURATED_CPU_SHARE`` of a
+core (in the ``_SATURATED_CONTENTION_RATIO_TOP`` contention band) is judged
+the runner's CPU starvation too. Tier 3 (the
 advisory-band cells: no ratio budget, or one at/above the by-design
 GIL-held share, ``_ADVISORY_RATIO_BUDGET``): the surviving GIL-signature
 windows are gated on MAGNITUDE against the cell's own by-design band
@@ -973,6 +979,32 @@ _STARVED_RUNQUEUE_SHARE = 0.25
 _STARVED_CPU_SHARE = 0.5
 
 
+# The no-schedstat fallback's box-saturation floor: a ratio-budget cell's
+# subject is a single-threaded CPU-bound native pass, so a quiet box leaves
+# it a full core (measured cpu_share 0.95-1.0). Kernels without the
+# per-thread runqueue account (macOS) fall back to the process-CPU burn,
+# which cannot separate a GIL hold from the runner handing the process's
+# share to the worker thread while the loop thread waits to be scheduled;
+# below this share of a core the box itself is starving the process, and the
+# doctrine's "a saturated box cannot judge a wall ratio" applies. Observed
+# on this 16-core macOS box at ambient load 40-60: healthy cells read
+# cpu_share 0.39-0.62 with ratio misses at 42-56% (whole-wall lost detaches
+# read ratio ~1.0 at share ~0.9-1.0 in the canned pins), while the same
+# cells read 0.73-0.98 share and ratio 0.17-0.27 at load ~20. Linux keeps
+# the runqueue account as the primary discriminator and never reaches this
+# rule.
+_SATURATED_CPU_SHARE = 0.90
+
+
+# The contention-stretch ceiling that bounds that floor: the excuse restores
+# only the contention class (a gap stretched by the box's scheduling of the
+# yield handoff), not a held pass. Healthy saturated cells measured 0.42-0.56
+# of the wall; the documented regression shapes start at 0.72 (the
+# pre-chunking plain-``Vec`` marshalling band, and whole-wall holds at ~1.0),
+# so a window past this share still convicts on a saturated box.
+_SATURATED_CONTENTION_RATIO_TOP = 0.65
+
+
 # The absolute floor under which the process-CPU account is read as "no
 # burn" regardless of the rate math (asyncio's own overhead per sample is
 # tens of µs; real held-GIL marshalling windows are multi-ms).
@@ -1091,7 +1123,11 @@ def _cpu_account_starved(gap: float, gap_cpu: float, cpu_share: float) -> bool:
     return gap_cpu < _STARVED_CPU_SHARE * expected
 
 
-def _gap_was_starved(sample: tuple[float, float, float, float, float]) -> bool:
+def _gap_was_starved(
+    sample: tuple[float, float, float, float, float],
+    *,
+    allow_saturation_excuse: bool = True,
+) -> bool:
     """Whether a tick-less window (the sample tuple ``_gap_and_wall_during``
     returns) carries the RUNNER's signature (``True``) or the GIL's
     (``False``).
@@ -1109,6 +1145,18 @@ def _gap_was_starved(sample: tuple[float, float, float, float, float]) -> bool:
     produces; ticks missing while NOTHING burned is the loop's own sleep
     or the runner's freeze.
 
+    Without the schedstat account (macOS) the process-CPU burn is the only
+    account left, and it cannot separate a hold from the runner giving the
+    process's share to the worker thread while the loop thread waits to be
+    scheduled: a process the box left under ``_SATURATED_CPU_SHARE`` of a
+    core for a single-threaded CPU-bound pass is CPU-starved by the box
+    (the case the ratio budget was not calibrated on), so a window in the
+    contention band (under ``_SATURATED_CONTENTION_RATIO_TOP`` of the wall)
+    is the runner's saturation, not the GIL's. A window past that band is a
+    held-pass shape and still convicts, saturated box or not. The caller
+    disables this extra excuse for ceiling-only cells: their magnitude gate,
+    rather than a ratio band, is the detach regression check.
+
     The rate normalization (both accounts) is what makes the verdict
     box-independent: this is the content-match control the flake doctrine
     calls for, sampled in the same run -- in the very window the ticks
@@ -1117,8 +1165,15 @@ def _gap_was_starved(sample: tuple[float, float, float, float, float]) -> bool:
     reads starved on the burn half -- the pinned regression class (the
     py.detach marshalling/extract band) is CPU work, which this verdict
     still fails on loudly."""
-    gap, _wall, gap_cpu, cpu_share, gap_wait = sample
+    gap, wall, gap_cpu, cpu_share, gap_wait = sample
     if gap_wait >= 0.0 and gap_wait >= _STARVED_RUNQUEUE_SHARE * gap:
+        return True
+    if (
+        allow_saturation_excuse
+        and gap_wait < 0.0
+        and cpu_share < _SATURATED_CPU_SHARE
+        and gap < _SATURATED_CONTENTION_RATIO_TOP * wall
+    ):
         return True
     return _cpu_account_starved(gap, gap_cpu, cpu_share)
 
@@ -1176,11 +1231,17 @@ async def _excusable_under_control(
 
 def _gil_signature_strikes(
     observed: list[tuple[float, float, float, float, float]],
+    *,
+    allow_saturation_excuse: bool = True,
 ) -> list[tuple[float, float, float, float, float]]:
     """The samples whose tick-less windows carry the GIL signature (the rest, if
     the sample missed its budgets, are runner starvation -- the shared filter
     every all-samples-dirty verdict here judges by)."""
-    return [t for t in observed if not _gap_was_starved(t)]
+    return [
+        t
+        for t in observed
+        if not _gap_was_starved(t, allow_saturation_excuse=allow_saturation_excuse)
+    ]
 
 
 def _excuse_wall_pins(label: str, observed: list[tuple[float, float, float, float, float]]) -> None:
@@ -1217,8 +1278,8 @@ def _excuse_starvation(
     CI log instead of the cell silently passing."""
     print(
         f"{label} missed its budgets in every sample, but every missed window "
-        "carries the runner's starvation signature -- the loop thread was "
-        "runnable-but-unrun while the ticks went missing ("
+        "carries the runner's starvation signature -- the runner starved the "
+        "loop thread while the ticks went missing ("
         + "; ".join(
             f"blocked {gap * 1000:.0f}ms of a {wall * 1000:.0f}ms operation, the "
             f"runqueue wait {gap_wait * 1000:.0f}ms, the process burned "
@@ -1437,8 +1498,12 @@ async def _assert_loop_stays_responsive(
         return
     # Tier 2 (the starvation excuse): the ratio-missed windows are judged by
     # the loop thread's own scheduler account -- the GIL blocks the thread,
-    # the runner's starvation leaves it runnable.
-    strikes = _gil_signature_strikes(ratio_strikes)
+    # the runner's starvation leaves it runnable. Ceiling-only cells keep
+    # their magnitude gate instead of taking the contention-band excuse.
+    strikes = _gil_signature_strikes(
+        ratio_strikes,
+        allow_saturation_excuse=ratio_budget is not None,
+    )
     if not strikes:
         _excuse_starvation("the event loop was blocked", ratio_strikes)
         return
@@ -2003,6 +2068,83 @@ def test_the_control_arbitrates_gil_signature_windows_only_when_it_loses(monkeyp
     monkeypatch.setattr(sys.modules[__name__], "_gap_and_wall_during", fake_during_free_control)
     with pytest.raises(AssertionError, match="blocked in every one"):
         asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=3))
+
+
+def test_the_no_schedstat_saturation_floor_excuses_a_cpu_starved_box_and_keeps_the_teeth(
+    monkeypatch,
+) -> None:
+    """The no-runqueue-account fallback's saturation floor: a GIL-signature
+    window in the contention band (ratio 0.56) measured while the box left
+    the process under ``_SATURATED_CPU_SHARE`` of a core is the runner's
+    CPU starvation and is excused; the same window measured on a box that
+    gave the process a full core still convicts against a free control;
+    and a whole-wall hold (ratio 0.90) still convicts even on a saturated
+    box."""
+
+    def canned(strike: tuple[float, float, float, float, float]):
+        async def fake_during(
+            op: Callable[[], Awaitable[object]],
+        ) -> tuple[float, float, float, float, float]:
+            return strike
+
+        return fake_during
+
+    async def free_control() -> float:
+        return 0.011
+
+    monkeypatch.setattr(sys.modules[__name__], "_idle_loop_control_gap", free_control)
+
+    # green: the box gave the process 40% of a core during a contention-band miss.
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_gap_and_wall_during",
+        canned((0.058, 0.104, 0.020, 0.40, -1.0)),
+    )
+    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+
+    # red: the same window on a box that gave the process its full core.
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_gap_and_wall_during",
+        canned((0.058, 0.104, 0.050, 0.95, -1.0)),
+    )
+    with pytest.raises(AssertionError, match="blocked in every one"):
+        asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+
+    # red: a whole-wall hold on a saturated box is past the contention band.
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_gap_and_wall_during",
+        canned((0.450, 0.500, 0.180, 0.40, -1.0)),
+    )
+    with pytest.raises(AssertionError, match="blocked in every one"):
+        asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+
+
+def test_ceiling_only_cells_keep_their_magnitude_gate_on_saturated_hosts(monkeypatch) -> None:
+    """A ceiling-only cell must not turn a partial GIL hold into runner
+    starvation merely because the host is saturated: its magnitude gate is
+    the detach check, so the contention-band excuse belongs to ratio cells."""
+
+    async def canned(
+        op: Callable[[], Awaitable[object]],
+    ) -> tuple[float, float, float, float, float]:
+        return (0.110, 0.190, 0.050, 0.40, -1.0)
+
+    async def free_control() -> float:
+        return 0.011
+
+    monkeypatch.setattr(sys.modules[__name__], "_gap_and_wall_during", canned)
+    monkeypatch.setattr(sys.modules[__name__], "_idle_loop_control_gap", free_control)
+
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=None,
+                samples=2,
+            )
+        )
 
 
 def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(monkeypatch) -> None:

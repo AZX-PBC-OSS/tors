@@ -113,7 +113,13 @@ from collections.abc import Callable, Sequence
 import pytest
 
 import tors
-from loop_harness import first_clean, first_clean_ratio, min_thread_cpu_ms, min_wall_pair_ms
+from loop_harness import (
+    first_clean,
+    first_clean_ratio,
+    min_thread_cpu_ms,
+    min_thread_cpu_pair_ms,
+    min_wall_pair_ms,
+)
 from reference import (
     contacts,
     content_object,
@@ -1581,9 +1587,9 @@ def test_chunk_hierarchical_default_hierarchy_builds_only_the_levels_the_budget_
 
 
 def test_chunk_hierarchical_duplicate_separator_entries_are_deduped_not_rebuilt() -> None:
-    """The dedup contract at slot construction, load-fair ratios (both
-    sides in equal-span pairs, min-of-3 after warmup): duplicate entries
-    in a custom separator list are collapsed when the slot list is
+    """The dedup contract at slot construction, measured in thread CPU
+    (both sides in equal-span pairs, min-of-3 after warmup): duplicate
+    entries in a custom separator list are collapsed when the slot list is
     built -- a second ``None`` never re-splices the default hierarchy, a
     repeated literal never re-pays its scan -- so ``[None] * 8`` must
     cost one spliced hierarchy and ``[" "] * 8`` one literal level, not
@@ -1593,29 +1599,32 @@ def test_chunk_hierarchical_duplicate_separator_entries_are_deduped_not_rebuilt(
     a duplicate -- the find_map only reaches one after its original
     returned None for that window, so a budget whose every window is
     answered by the first copy can never see the duplicates. Measured
-    (min-of-3 after warmup; 6 MiB prose): ``[None]`` ~350ms vs ``[None] * 8`` ~355ms
-    (ratio ~1.0), ``[" "]`` ~170ms vs ``[" "] * 8`` ~170ms (ratio
-    1.0) with the dedup in the built extension -- the same ``[" "]``
-    pair measures ~1.7x (~150ms vs ~258ms) without the dedup, the
-    seven extra duplicate scans and cut vectors the descent re-paid.
-    The eager spelling measured ~8x here outright (the ``[None]`` pair
-    1347.1ms vs 169.2ms on the pre-dedup build), and the
-    ``[" "] * 100`` spelling was a 1.69 GiB peak OOM shape
-    (``[None] * 100`` its splice twin) without them. The
-    structural teeth wall time cannot see -- that a duplicate after a
+    (min-of-3 after warmup in thread CPU; 6 MiB prose): ``[None]``
+    ~240ms vs ``[None] * 8`` ~240ms (ratio ~1.0), ``[" "]`` ~130ms vs
+    ``[" "] * 8`` ~130ms (ratio 1.0) with the dedup in the built
+    extension -- the same ``[" "]`` pair measured ~1.7x (~150ms vs
+    ~258ms wall) without the dedup, the seven extra duplicate scans and
+    cut vectors the descent re-paid. The eager spelling measured ~8x
+    here outright (the ``[None]`` pair 1347.1ms vs 169.2ms on the
+    pre-dedup build), and the ``[" "] * 100`` spelling was a 1.69 GiB
+    peak OOM shape (``[None] * 100`` its splice twin) without them. The
+    structural teeth thread CPU cannot see -- that a duplicate after a
     consulted level adds no builds at all -- are the Rust seam pins
     (the build_seam LEVELS_BUILT counts in
-    src/chunk_hierarchical_impl.rs). Equal-span pairs plus
-    ``first_clean_ratio`` keep a co-tenant stall on one side from
-    masquerading as a dedup regression."""
+    src/chunk_hierarchical_impl.rs). Thread CPU is the measurement
+    instrument rather than wall because the pair is single-threaded CPU
+    work: a saturated runner stretches the wall and skews the equal-span
+    repeat calibration, while thread CPU excludes descheduling, so the
+    ratio reads the work alone (the dedup-loss red side still lands at
+    ~1.7x CPU as well as wall)."""
     corpus = prose(6 * _MIB)
 
     def measure() -> list[float]:
-        lone_none_ms, eight_none_ms = min_wall_pair_ms(
+        lone_none_ms, eight_none_ms = min_thread_cpu_pair_ms(
             lambda: chunk_hierarchical(corpus, 8, [None]),
             lambda: chunk_hierarchical(corpus, 8, [None] * 8),
         )
-        lone_space_ms, eight_space_ms = min_wall_pair_ms(
+        lone_space_ms, eight_space_ms = min_thread_cpu_pair_ms(
             lambda: chunk_hierarchical(corpus, 8, [" "]),
             lambda: chunk_hierarchical(corpus, 8, [" "] * 8),
         )
@@ -1641,9 +1650,9 @@ def test_chunk_hierarchical_none_splice_duplicates_are_inert_at_documented_budge
     slot, so the 99 duplicate splices are never consulted at all (the
     find_map dominance argument: the first slot supplying a cut wins) and
     the ``*100`` spelling must cost exactly the lone spelling: one spliced
-    hierarchy, one paragraph walk. Measured (min-of-3 after warmup, 6 MiB
-    prose, the box this cell was written on: Linux, 32 logical cores,
-    ambient load ~5): ~0.50 ms for both spellings, ratio 1.00-1.01.
+    hierarchy, one paragraph walk. Measured (min-of-3 after warmup in
+    thread CPU, 6 MiB prose): ~0.75 ms for both spellings, ratio
+    0.94-0.98 (wall-read ~0.84 ms on the same box).
 
     That same dominance argument is the @2000 leg's limit:
     a lost dedup is invisible at this budget, because the duplicate slots
@@ -1656,38 +1665,41 @@ def test_chunk_hierarchical_none_splice_duplicates_are_inert_at_documented_budge
     down to the raw cut, so the find_map walks past every slot and each
     duplicate splice re-pays the three walks; with the dedup disabled,
     that scratch build measured the ``*100`` spelling at ~3.6 s against
-    ~48 ms (ratio ~75x) at this exact leg, where the pristine tree
-    measures ~48 ms for both spellings (ratio ~1.0). The ``*100`` scale
+    ~48 ms wall (ratio ~75x) at this exact leg, where the pristine tree
+    measures ~33-35 ms thread CPU for both spellings (ratio ~1.0). The ``*100`` scale
     (not the sibling's ``*8``) is the docs' own OOM shape: the pre-dedup
     eager spelling measured 17.2 s and +3,120 MiB of peak RSS at 6 MiB.
     The 1 MiB corpus (not the sibling's 6) keeps the leg at ~0.2 s of
     measurement while the disabled-dedup red side still lands at ~75x.
 
     Budgets: the @2000 leg takes the docs-claim ratio (1.3x, ~1.3x above
-    the worst measured ratio) plus an absolute 2.5 ms ceiling (~5x above
-    the measured 0.50 ms, CI-load headroom; the regression this leg is
-    positioned to catch (levels built eagerly again, every duplicate
+    the worst measured ratio) plus an absolute 2.5 ms ceiling (~3.3x above
+    the measured 0.75 ms thread CPU, CI-load headroom; the regression this
+    leg is positioned to catch (levels built eagerly again, every duplicate
     paying its walks up front, the 17.2 s class) blows through it by
     ~7000x). The descending leg takes the sibling cell's 1.5x margin.
-    The @2000 wall is the paragraph walk, so a paragraph-scanner retune
+    The @2000 cost is the paragraph walk, so a paragraph-scanner retune
     moves the ceiling's headroom, not the ratio legs (both sides pay the
     same walk).
 
-    Load robustness (tests/loop_harness.py): each leg uses an equal-span
-    pair, and the cell passes on the first clean window (up to 3); one
-    asymmetrically-preempted window no longer fails the cell on a shared
-    runner, and the dedup-loss red side still fails in every window. The
-    absolute ceiling stays under ``first_clean``, so ratio arbitration cannot
-    excuse it."""
+    Load robustness (tests/loop_harness.py): both legs are single-threaded
+    CPU work measured in thread CPU via ``min_thread_cpu_pair_ms``, with
+    the faster side repeated to equal spans and min-of-3 after warmup, so
+    a saturated runner's descheduling cannot move either side or skew the
+    repeat calibration (the wall-read equal-span pair failed at ambient
+    load 40-60 when the calibration chose asymmetric repeats and the
+    longer window absorbed the preemption). Thread CPU is load-independent
+    and the dedup-loss red side still fails in every window; ``first_clean``
+    remains as the pass-on-first-clean retry discipline."""
     corpus = prose(6 * _MIB)
     small = prose(1 * _MIB)
 
     def measure() -> tuple[float, float, float, float]:
-        lone_ms, hundred_ms = min_wall_pair_ms(
+        lone_ms, hundred_ms = min_thread_cpu_pair_ms(
             lambda: chunk_hierarchical(corpus, 2000, [None]),
             lambda: chunk_hierarchical(corpus, 2000, [None] * 100),
         )
-        lone8_ms, hundred8_ms = min_wall_pair_ms(
+        lone8_ms, hundred8_ms = min_thread_cpu_pair_ms(
             lambda: chunk_hierarchical(small, 8, [None]),
             lambda: chunk_hierarchical(small, 8, [None] * 100),
         )
@@ -1703,7 +1715,7 @@ def test_chunk_hierarchical_none_splice_duplicates_are_inert_at_documented_budge
         )
         assert hundred_ms < 2.5, (
             f"chunk_hierarchical [None]*100 @2000 6MiB took {hundred_ms:.2f}ms, over the "
-            "absolute ceiling (measured ~0.50ms, ceiling 2.5ms with ~5x load headroom); "
+            "absolute ceiling (measured ~0.75ms thread CPU, ceiling 2.5ms); "
             "duplicates are being built eagerly instead of deduped at slot construction"
         )
         assert hundred8_ms < 1.5 * lone8_ms, (

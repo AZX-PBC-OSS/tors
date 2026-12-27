@@ -258,6 +258,40 @@ def test_the_control_arbitrates_gil_signature_windows_only_when_it_loses(monkeyp
         assert_heartbeat_clean(lambda: None, samples=3)
 
 
+def test_the_no_schedstat_saturation_floor_excuses_a_cpu_starved_box_and_keeps_the_teeth(
+    monkeypatch,
+) -> None:
+    """The no-runqueue-account fallback's saturation floor: a GIL-signature
+    window in the contention band (ratio 0.56) measured while the box left
+    the process under ``_SATURATED_CPU_SHARE`` of a core is excused as
+    runner CPU starvation; the same window with a full core still convicts
+    against a free control; and a whole-wall hold (ratio 0.90) still
+    convicts even on a saturated box."""
+    monkeypatch.setattr(
+        loop_harness,
+        "gap_and_wall",
+        lambda op: (0.058, 0.104, 0.020, 0.40, -1.0),
+    )
+    assert_heartbeat_clean(lambda: None, samples=2)
+
+    monkeypatch.setattr(
+        loop_harness,
+        "gap_and_wall",
+        lambda op: (0.058, 0.104, 0.050, 0.95, -1.0),
+    )
+    monkeypatch.setattr(loop_harness, "_idle_loop_control_gap", lambda: 0.011)
+    with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
+        assert_heartbeat_clean(lambda: None, samples=2)
+
+    monkeypatch.setattr(
+        loop_harness,
+        "gap_and_wall",
+        lambda op: (0.450, 0.500, 0.180, 0.40, -1.0),
+    )
+    with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
+        assert_heartbeat_clean(lambda: None, samples=2)
+
+
 def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypatch) -> None:
     """``min_thread_cpu_ms`` reads the thread clock, not the wall clock:
     time descheduled advances only the wall, while four times the on-CPU work
