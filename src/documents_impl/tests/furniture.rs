@@ -998,12 +998,23 @@ fn repeated_mid_page_body_lines_are_peeled() {
     assert_eq!(header.pages, vec![0, 1, 2, 3, 4]);
     let footer = pattern_for(&report, FurnitureBand::Footer, 0, "page #");
     assert_eq!(footer.pages, vec![0, 1, 2, 3, 4]);
+    assert_eq!(report.patterns()[0].template, "running header");
+    assert_eq!(report.patterns()[0].band, FurnitureBand::Header);
+    assert_eq!(report.patterns()[1].template, "page #");
+    assert_eq!(report.patterns()[1].band, FurnitureBand::Footer);
 
     for page_index in 0..5 {
         let page_lines = lines_on_page(&report, page_index);
         assert_eq!(page_lines.len(), 2);
         assert_eq!(page_lines[0].line_index, 0);
+        assert_eq!(page_lines[0].pattern_index, 0);
         assert_eq!(page_lines[1].line_index, 4);
+        assert_eq!(page_lines[1].pattern_index, 1);
+        for (line, template) in page_lines.iter().zip(["running header", "page #"]) {
+            let pattern = &report.patterns()[line.pattern_index];
+            assert_eq!(pattern.band, line.band);
+            assert_eq!(pattern.template, template);
+        }
     }
 }
 
@@ -1341,6 +1352,152 @@ fn strip_fails_closed_on_mismatched_input() {
             line_index: 0,
         })
     );
+}
+
+#[test]
+fn strip_refuses_whitespace_and_case_variants_of_expected_content() {
+    let header = "  Running Header  ";
+    let owned: Vec<String> = (0..3)
+        .map(|index| {
+            format!(
+                "{header}\n{}\nPage {}\n",
+                unique_line("Body", index),
+                index + 1
+            )
+        })
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+    strip(&report, &pages, FurnitureStripBand::Both).expect("the fixture strips cleanly");
+
+    let variants = [
+        ("case", "  RUNNING HEADER  "),
+        ("reflowed whitespace", "Running Header    "),
+        ("internal double space", "  Running  Header "),
+    ];
+    for (label, variant) in variants {
+        let mut changed = owned.clone();
+        changed[0] = format!("{variant}\n{}\nPage 1\n", unique_line("Body", 0));
+        let changed_pages: Vec<&str> = changed.iter().map(String::as_str).collect();
+        assert_eq!(
+            strip(&report, &changed_pages, FurnitureStripBand::Both),
+            Err(FurnitureError::LineContentMismatch {
+                page_index: 0,
+                line_index: 0,
+            }),
+            "case {label:?} must fail closed on the raw header content"
+        );
+    }
+}
+
+#[test]
+fn strip_refuses_every_changed_line_terminator() {
+    let cases = [
+        ("crlf to lf", "\r\n", "\n"),
+        ("lf to cr", "\n", "\r"),
+        ("cr to crlf", "\r", "\r\n"),
+        ("none to lf", "", "\n"),
+    ];
+    for (label, terminator, changed_terminator) in cases {
+        let owned: Vec<String> = (0..3)
+            .map(|index| format!("{}\nPage Footer{terminator}", unique_line("Body", index)))
+            .collect();
+        let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let report = detect_page_furniture(&pages, default_options());
+        assert_eq!(
+            report.lines().len(),
+            3,
+            "case {label:?} should match one footer line per page: {:#?}",
+            report.lines()
+        );
+        strip(&report, &pages, FurnitureStripBand::Both)
+            .unwrap_or_else(|error| panic!("case {label:?} fixture strip failed: {error}"));
+
+        let mut changed = owned.clone();
+        changed[0] = format!(
+            "{}\nPage Footer{changed_terminator}",
+            unique_line("Body", 0)
+        );
+        let changed_pages: Vec<&str> = changed.iter().map(String::as_str).collect();
+        assert_eq!(
+            strip(&report, &changed_pages, FurnitureStripBand::Both),
+            Err(FurnitureError::LineTerminatorMismatch {
+                page_index: 0,
+                line_index: 1,
+            }),
+            "case {label:?} must fail closed on the changed terminator"
+        );
+    }
+}
+
+#[test]
+fn report_debug_retains_logical_per_line_expectations() {
+    let owned: Vec<String> = (0..3)
+        .map(|index| format!("{}\nPage {}\n", unique_line("Body", index), index + 1))
+        .collect();
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&pages, default_options());
+
+    let debug = format!("{report:?}");
+    assert!(
+        debug.ends_with(
+            "expected_lines: [ExpectedLine { text: \"Page 1\", terminator: Lf }, \
+             ExpectedLine { text: \"Page 2\", terminator: Lf }, \
+             ExpectedLine { text: \"Page 3\", terminator: Lf }] }"
+        ),
+        "report Debug exposed packed storage instead of logical expectations: {debug}"
+    );
+}
+
+#[test]
+fn reports_compare_unequal_on_differing_expected_content_and_terminators() {
+    let build = |header: &str, trailing_newline: bool| -> FurnitureReport {
+        let suffix = if trailing_newline { "\n" } else { "" };
+        let owned: Vec<String> = (0..3)
+            .map(|index| {
+                format!(
+                    "{header}\n{}\nPage {}{suffix}",
+                    unique_line("Body", index),
+                    index + 1
+                )
+            })
+            .collect();
+        let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+        detect_page_furniture(&pages, default_options())
+    };
+
+    let baseline = build(" Running Header  ", true);
+    assert_eq!(baseline, build(" Running Header  ", true));
+
+    // Same offsets, patterns, samples, and lines, different raw expected text.
+    let reflowed = build("  Running Header ", true);
+    assert_eq!(baseline.lines(), reflowed.lines());
+    assert_eq!(baseline.patterns(), reflowed.patterns());
+    assert_ne!(baseline.expected_line(0), reflowed.expected_line(0));
+    assert_ne!(baseline, reflowed);
+
+    // Same lines, patterns, and content, different terminator on the footer.
+    let without_newline = build(" Running Header  ", false);
+    assert_eq!(baseline.lines(), without_newline.lines());
+    assert_eq!(baseline.patterns(), without_newline.patterns());
+    let footer_position = baseline
+        .lines()
+        .iter()
+        .rposition(|line| line.band == FurnitureBand::Footer)
+        .expect("fixture has footer lines");
+    assert_eq!(
+        baseline.expected_line_text(footer_position),
+        without_newline.expected_line_text(footer_position)
+    );
+    assert_ne!(
+        baseline
+            .expected_line(footer_position)
+            .map(|line| line.terminator),
+        without_newline
+            .expected_line(footer_position)
+            .map(|line| line.terminator)
+    );
+    assert_ne!(baseline, without_newline);
 }
 
 #[test]

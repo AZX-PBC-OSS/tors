@@ -20,7 +20,7 @@ use pyo3::types::{
 };
 use tors::documents_impl::{self, FurnitureOptions, FurnitureStripBand};
 
-use crate::shared_views::{SharedFurnitureLine, SharedFurniturePattern, SharedPageFurniture};
+use crate::shared_views::{SharedFurniturePattern, SharedPageFurniture};
 use crate::{py_repr, structure_list_repr, text_preview_repr, type_name};
 
 /// The maximum number of pages a boundary call accepts.
@@ -344,55 +344,57 @@ impl FurniturePattern {
 }
 
 /// One matched physical line. `start` and `end` are half-open Python codepoint
-/// offsets into the page string; `repr` is structural and bounded.
+/// offsets into the page string; `repr` is structural and bounded. The core
+/// line is `Copy`, so it is stored by value and retaining a line never keeps
+/// the report alive.
 #[pyclass(frozen, module = "_tors_documents")]
 pub struct FurnitureLine {
-    pub(crate) inner: Arc<SharedFurnitureLine>,
+    pub(crate) line: documents_impl::FurnitureLine,
 }
 
 #[pymethods]
 impl FurnitureLine {
     #[getter]
     fn page_index(&self) -> usize {
-        self.inner.line.page_index
+        self.line.page_index
     }
 
     #[getter]
     fn line_index(&self) -> usize {
-        self.inner.line.line_index
+        self.line.line_index
     }
 
     #[getter]
     fn band(&self) -> &'static str {
-        self.inner.line.band.as_str()
+        self.line.band.as_str()
     }
 
     #[getter]
     fn start(&self) -> usize {
-        self.inner.line.start
+        self.line.start
     }
 
     #[getter]
     fn end(&self) -> usize {
-        self.inner.line.end
+        self.line.end
     }
 
     #[getter]
     fn pattern_index(&self) -> usize {
-        self.inner.line.pattern_index
+        self.line.pattern_index
     }
 
     fn __eq__(&self, other: &Self) -> bool {
-        self.inner == other.inner
+        self.line == other.line
     }
 
     fn __repr__(&self) -> String {
-        furniture_line_repr(&self.inner.line)
+        furniture_line_repr(&self.line)
     }
 }
 
 /// The complete page-furniture report: frozen, structurally comparable, and
-/// backed by independently shared pattern, line, and expected-text leaves.
+/// backed by the packed core report plus independently shared pattern leaves.
 #[pyclass(frozen, module = "_tors_documents")]
 pub struct PageFurniture {
     pub(crate) inner: Arc<SharedPageFurniture>,
@@ -402,12 +404,12 @@ pub struct PageFurniture {
 impl PageFurniture {
     #[getter]
     fn page_count(&self) -> usize {
-        self.inner.page_count
+        self.inner.report.page_count()
     }
 
     #[getter]
     fn non_empty_page_count(&self) -> usize {
-        self.inner.non_empty_page_count
+        self.inner.report.non_empty_page_count()
     }
 
     #[getter]
@@ -424,20 +426,20 @@ impl PageFurniture {
     #[getter]
     fn lines(&self) -> Vec<FurnitureLine> {
         self.inner
-            .lines
+            .report
+            .lines()
             .iter()
-            .map(|line| FurnitureLine {
-                inner: Arc::clone(line),
-            })
+            .copied()
+            .map(|line| FurnitureLine { line })
             .collect()
     }
 
     fn page_lines(&self, page_index: &Bound<'_, PyAny>) -> PyResult<Vec<FurnitureLine>> {
         let index = extract_index(page_index, "page_index")?;
+        let page_count = self.inner.report.page_count();
         let range_error = || {
             PyIndexError::new_err(format!(
-                "page_index must be in 0..{}, got {}",
-                self.inner.page_count,
+                "page_index must be in 0..{page_count}, got {}",
                 py_repr(page_index)
             ))
         };
@@ -445,17 +447,16 @@ impl PageFurniture {
             return Err(range_error());
         }
         let page_index = index.extract::<usize>().map_err(|_| range_error())?;
-        if page_index >= self.inner.page_count {
+        if page_index >= page_count {
             return Err(range_error());
         }
-        let lines = &self.inner.lines;
-        let start = lines.partition_point(|line| line.line.page_index < page_index);
-        let end = lines.partition_point(|line| line.line.page_index <= page_index);
+        let lines = self.inner.report.lines();
+        let start = lines.partition_point(|line| line.page_index < page_index);
+        let end = lines.partition_point(|line| line.page_index <= page_index);
         Ok(lines[start..end]
             .iter()
-            .map(|line| FurnitureLine {
-                inner: Arc::clone(line),
-            })
+            .copied()
+            .map(|line| FurnitureLine { line })
             .collect())
     }
 
@@ -468,10 +469,10 @@ impl PageFurniture {
     ) -> PyResult<Bound<'py, PyList>> {
         let handles = collect_page_handles(pages)?;
         let band = parse_strip_band(band)?;
-        if handles.len() != self.inner.page_count {
+        let page_count = self.inner.report.page_count();
+        if handles.len() != page_count {
             return Err(PyValueError::new_err(format!(
-                "page count mismatch: report has {} pages, received {}",
-                self.inner.page_count,
+                "page count mismatch: report has {page_count} pages, received {}",
                 handles.len()
             )));
         }
@@ -498,13 +499,13 @@ impl PageFurniture {
     fn __repr__(&self) -> String {
         format!(
             "PageFurniture(page_count={}, non_empty_page_count={}, patterns={}, lines={})",
-            self.inner.page_count,
-            self.inner.non_empty_page_count,
+            self.inner.report.page_count(),
+            self.inner.report.non_empty_page_count(),
             structure_list_repr(&self.inner.patterns, |pattern| {
                 furniture_pattern_repr(pattern.as_ref())
             }),
-            structure_list_repr(&self.inner.lines, |line| {
-                furniture_line_repr(&line.line)
+            structure_list_repr(self.inner.report.lines(), |line| {
+                furniture_line_repr(line)
             }),
         )
     }

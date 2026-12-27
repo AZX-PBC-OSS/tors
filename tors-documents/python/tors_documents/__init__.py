@@ -1530,6 +1530,10 @@ def detect_page_furniture(
     """Detect repeated running headers and footers across page texts and
     return a frozen ``PageFurniture`` report.
 
+    Page furniture is the collective term for the running elements repeated at
+    page edges: running headers, footers, page numbers, watermarks, and Bates
+    stamps.
+
     ``pages`` is a sequence of page strings, each page split on CRLF, LF, or CR
     without normalizing its text. ``header_lines`` and ``footer_lines`` bound
     how many non-empty lines are considered from each edge (0 to 16; 0 disables
