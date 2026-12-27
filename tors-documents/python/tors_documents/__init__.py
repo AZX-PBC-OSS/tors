@@ -109,6 +109,7 @@ from tors_documents._tors_documents import (
     XlsxHyperlink,
     XlsxSheet,
     XlsxStructure,
+    XlsxTab,
 )
 from tors_documents._tors_documents import PdfClassification as _NativePdfClassification
 from tors_documents._tors_documents import PdfDocument as _NativePdfDocument
@@ -235,6 +236,7 @@ __all__ = [
     "XlsxHyperlink",
     "XlsxSheet",
     "XlsxStructure",
+    "XlsxTab",
     "__version__",
     "detect_page_furniture",
     "document_images",
@@ -1427,8 +1429,9 @@ def document_structure(
     with gridSpan/vMerge spans and ``tblCaption``, links, real pictures,
     the section partition, note counts, ``unreadable_parts``,
     ``has_macros``); xlsx: the
-    worksheets (hidden/macro served, chart/dialog tabs named), the used
-    range COMPUTED from the parsed cells, values as the file states them
+    worksheets (hidden/macro served, chart/dialog tabs named), the declared
+    workbook tab order in ``tabs``, the used range COMPUTED from the parsed
+    cells, values as the file states them
     (``type``-discriminated, shared strings dereferenced and bounded at
     the per-field text cap, numeric date/datetime/time/duration number
     formats decoded to strict ISO-8601 with ``raw_serial`` and format
@@ -1495,8 +1498,9 @@ def document_structure(
     attachments at 2,048 each and ``unreadable_parts`` at 32. ``max_cell_chars=``
     bounds each emitted file-controlled variable-length xlsx text field
     (worksheet names, declared dimensions, worksheet damage notices,
-    merged-cell ranges, chartsheet, unreadable-sheet, and unreadable-part
-    names, defined names, hyperlinks, comments, cell values, and formulas),
+    merged-cell ranges, tab names, chartsheet names, unreadable-sheet names,
+    and unreadable-part names, defined names, hyperlinks, comments, cell
+    values, and formulas),
     and on ods each typed string cell value and formula, in
     Unicode scalar values (``None`` applies the 32,768 default), and all
     file-controlled variable-length text across docx/xlsx/pptx/odt/ods/odp (including

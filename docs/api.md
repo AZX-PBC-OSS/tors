@@ -16677,7 +16677,8 @@ section](documents.md#document-structure) of
   the section partition (`sections = len(section_breaks) + 1` over the admitted
   break prefix), note counts, `unreadable_parts`.
 - **xlsx**: the worksheets (hidden and macro sheets served, each carrying
-  its own name and state; chart/dialog tabs named in `chartsheets`), the
+  its own name and state; declared tab order in `tabs`; chart/dialog tabs
+  named in `chartsheets`), the
   used range COMPUTED from the parsed cells (styled-empty cells included;
   the declared `<dimension>` rides beside it for provenance), values AS
   THE FILE STATES THEM (`type`-discriminated `bool | float | str | None`,
@@ -16766,7 +16767,7 @@ every served row; the 200,000-entry payload cap is one running budget
 over every materialized entry OBJECT (docx blocks, their nested tables,
 links, images, section breaks, and reported footnote/endnote/comment
 counts; xlsx metadata entries — worksheets,
-chartsheets, unreadable sheets, unreadable parts, defined names, merged
+chartsheets, tabs, unreadable sheets, unreadable parts, defined names, merged
 cells, hyperlinks, comments — and cells; pptx slides, shapes, paragraphs,
 tables, cells, links, images, comments, notes, and unreadable parts; ODF
 blocks, tables and their cells, links, images, note/comment bodies, sheets,
@@ -16782,7 +16783,8 @@ are separate and smaller (2,048 recipients, 2,048 attachments, 32
 instead of truncating.
 `max_cell_chars=` bounds each emitted file-controlled variable-length xlsx
 text field (worksheet names, declared dimensions, worksheet damage notices,
-merged-cell ranges, chartsheet, unreadable-sheet, and unreadable-part names,
+merged-cell ranges, tab names, chartsheet names, unreadable-sheet names,
+and unreadable-part names,
 defined name/value/sheet-name fields, hyperlink cell_ref/href/anchor/tooltip
 fields, comment cell_ref/author/text fields, cell string/error values, and
 cell formulas), and on ods each typed string cell value (including `date` and
@@ -16836,6 +16838,8 @@ isinstance(payload, tors.documents.XlsxStructure)
 # [("Visible", "visible", "A1:D5"), ("Hidden", "hidden", None), ("VeryHidden", "veryHidden", None)]
 payload.chartsheets
 # ["ChartTab"]
+[(tab.name, tab.kind) for tab in payload.tabs]
+# [("Visible", "worksheet"), ("Hidden", "worksheet"), ("VeryHidden", "worksheet"), ("ChartTab", "chart")]
 cell = payload.sheets[0].cells[0]
 (cell.ref, cell.type, cell.value)
 # ("A1", "string", "unit label")
@@ -17207,11 +17211,19 @@ then `svg:desc`).
 
 ## `tors.documents.XlsxStructure`
 
-The xlsx payload; `==` is structural (all nine fields). Attributes:
+The xlsx payload; `==` is structural (all ten fields). Attributes:
 `sheets: list[XlsxSheet]` (kind-filtered from the raw layer's own
 worksheet list — hidden and macro sheets served, never zip'd against
 `workbook.sheets`), `chartsheets: list[str]` (the chart/dialog tab names,
-capped at `max_cell_chars`), `defined_names: list[XlsxDefinedName]`,
+capped at `max_cell_chars`), `tabs: list[XlsxTab]` (the workbook's declared
+tabs in `xl/workbook.xml` `<sheets>` order, capped at `max_cell_chars`;
+`tabs[i]` is the declared workbook ordinal for the emitted prefix, and
+untruncated `sheets` lists parsed worksheets/macros in the same order as
+their resolved tabs, except that an ambiguous duplicate-name group keeps its
+parsed sheets while all its tabs are `unknown`; the shared entry or text
+budget stops `tabs` at a prefix, while `sheets` and other metadata may be
+complete or partial depending on charge order),
+`defined_names: list[XlsxDefinedName]`,
 `date1904: bool`, `unreadable_sheets: list[str]` (capped at
 `max_cell_chars`), `unreadable_parts: list[str]` (non-sheet package parts
 that could not be read or parsed — such as a malformed `xl/styles.xml`,
@@ -17226,6 +17238,17 @@ or the cumulative text budget omitted an entry), and
 `number_format_omitted: bool` (a number format's code exceeded 255 scalar
 values and was omitted; its cells stay non-temporal with
 `number_format=None`).
+
+## `tors.documents.XlsxTab`
+
+One declared workbook tab; `==` is structural (both fields). Attributes:
+`name: str` (the tab's declared name, capped at `max_cell_chars`) and
+`kind: str` (`"worksheet" | "macro" | "chart" | "dialog" | "unreadable" |
+"unknown"`: the raw layer's sheet kind, `"unreadable"` when the declared
+name matched `unreadable_sheets`, or `"unknown"` when the raw layer produced
+neither a parsed worksheet nor an unambiguous unreadable record, including
+a duplicated declared name with mixed outcomes or a report omitted past the
+upstream 100-entry cap).
 
 ## `tors.documents.XlsxSheet`
 

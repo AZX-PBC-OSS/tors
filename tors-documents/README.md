@@ -80,7 +80,7 @@ resolves this wheel; the matching versions install side by side.
   `TextLine`, `ImageBox`, `TextChar`, `ImageBytes`, `PageImageEntry`, `Cell`,
   `Row`, `Table`, `Word`), the per-format payload types
   (`DocxStructure`/`DocxBlock`/`DocxTable`/`DocxCell`/`DocxLink`/`DocxImage`,
-  `XlsxStructure`/`XlsxSheet`/`XlsxCell`/`XlsxDefinedName`/`XlsxHyperlink`/`XlsxComment`,
+  `XlsxStructure`/`XlsxSheet`/`XlsxTab`/`XlsxCell`/`XlsxDefinedName`/`XlsxHyperlink`/`XlsxComment`,
   `PptxStructure`/`PptxSlide`/`PptxShape`/`PptxParagraph`/`PptxTable`/`PptxCell`/`PptxLink`/`PptxImage`/`PptxComment`,
   `OdtStructure`/`OdsStructure`/`OdpStructure`/`OdpSlide`/`OdfBlock`/`OdfTable`/`OdfCell`/`OdfLink`/`OdfImage`,
   `HtmlStructure`/`HtmlNode`/`HtmlGrid`/`HtmlGridCell`/`HtmlAnnotation`,

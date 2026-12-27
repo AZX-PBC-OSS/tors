@@ -382,6 +382,7 @@ impl From<documents_impl::PptxTable> for SharedPptxTable {
 pub(crate) struct SharedXlsxStructure {
     pub(crate) sheets: Arc<[Arc<SharedXlsxSheet>]>,
     pub(crate) chartsheets: Arc<[Arc<str>]>,
+    pub(crate) tabs: Arc<[Arc<SharedXlsxTab>]>,
     pub(crate) defined_names: Arc<[Arc<documents_impl::XlsxDefinedName>]>,
     pub(crate) date1904: bool,
     pub(crate) unreadable_sheets: Arc<[Arc<str>]>,
@@ -396,6 +397,7 @@ impl From<documents_impl::XlsxStructure> for SharedXlsxStructure {
         Self {
             sheets: shared_leaves(xlsx.sheets.into_iter().map(SharedXlsxSheet::from)),
             chartsheets: shared_strs(xlsx.chartsheets),
+            tabs: shared_leaves(xlsx.tabs.into_iter().map(SharedXlsxTab::from)),
             defined_names: shared_leaves(xlsx.defined_names),
             date1904: xlsx.date1904,
             unreadable_sheets: shared_strs(xlsx.unreadable_sheets),
@@ -403,6 +405,23 @@ impl From<documents_impl::XlsxStructure> for SharedXlsxStructure {
             entries_truncated: xlsx.entries_truncated,
             text_truncated: xlsx.text_truncated,
             number_format_omitted: xlsx.number_format_omitted,
+        }
+    }
+}
+
+/// One declared workbook tab: [`documents_impl::XlsxTab`] with its name
+/// independently shared and its static kind copied.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedXlsxTab {
+    pub(crate) name: Arc<str>,
+    pub(crate) kind: &'static str,
+}
+
+impl From<documents_impl::XlsxTab> for SharedXlsxTab {
+    fn from(tab: documents_impl::XlsxTab) -> Self {
+        Self {
+            name: Arc::from(tab.name),
+            kind: tab.kind,
         }
     }
 }
@@ -1711,11 +1730,24 @@ mod tests {
             ],
         );
 
+        let mut tab = documents_impl::XlsxTab::default();
+        tab.name = "Sheet1".to_string();
+        tab.kind = "worksheet";
+        assert_field_mutations_break_equality::<_, SharedXlsxTab>(
+            "XlsxTab",
+            tab.clone(),
+            vec![
+                ("name", |t| t.name = "Sheet2".to_string()),
+                ("kind", |t| t.kind = "chart"),
+            ],
+        );
+
         let mut defined = documents_impl::XlsxDefinedName::default();
         defined.name = "Rate".to_string();
         let mut structure = documents_impl::XlsxStructure::default();
         structure.sheets = vec![sheet];
         structure.chartsheets = vec!["Chart1".to_string()];
+        structure.tabs = vec![tab];
         structure.defined_names = vec![defined];
         structure.date1904 = false;
         structure.unreadable_sheets = vec!["Broken".to_string()];
@@ -1729,6 +1761,7 @@ mod tests {
             vec![
                 ("sheets", |s| s.sheets.clear()),
                 ("chartsheets", |s| s.chartsheets.clear()),
+                ("tabs", |s| s.tabs.clear()),
                 ("defined_names", |s| s.defined_names.clear()),
                 ("date1904", |s| s.date1904 = true),
                 ("unreadable_sheets", |s| s.unreadable_sheets.clear()),

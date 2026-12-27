@@ -1854,6 +1854,115 @@ def generate_html_fragment() -> bytes:
     return HTML_FRAGMENT_DOCUMENT.encode("utf-8")
 
 
+def _xlsx_tabbed_package(declarations: list[tuple[str, str, str]]) -> bytes:
+    """A deterministic workbook whose declared ``<sheets>`` entries take the
+    ``(name, kind, state)`` declarations in order. Kinds: ``worksheet``,
+    ``macro``, ``chart``, ``dialog`` (parsed parts); ``unreadable`` (malformed
+    worksheet part); ``missing`` (worksheet relationship with no part);
+    ``partless`` (no relationship id); ``non_sheet`` (a non-sheet relationship
+    type)."""
+    main = _MAIN_NS
+    r = _DOC_NS
+    xne = "http://schemas.microsoft.com/office/excel/2006/main"
+    sheet_entries: list[str] = []
+    rel_entries: list[str] = []
+    parts: list[tuple[str, bytes]] = []
+    for index, (name, kind, state) in enumerate(declarations, start=1):
+        state_attr = "" if state == "visible" else f' state="{_xml_attr(state)}"'
+        if kind == "partless":
+            sheet_entries.append(
+                f'<sheet name="{_xml_attr(name)}" sheetId="{index}"{state_attr}/>'
+            )
+            continue
+        rid = f"rId{index}"
+        sheet_entries.append(
+            f'<sheet name="{_xml_attr(name)}" sheetId="{index}"{state_attr} r:id="{rid}"/>'
+        )
+        if kind == "worksheet":
+            rel_type = f"{r}/worksheet"
+            target = f"worksheets/sheet{index}.xml"
+            payload: bytes | None = (
+                _XML_DECL
+                + f'<worksheet xmlns="{main}"><sheetData><row r="1">'
+                f'<c r="A1" t="inlineStr"><is><t>cell {index}</t></is></c>'
+                "</row></sheetData></worksheet>"
+            ).encode("utf-8")
+        elif kind == "macro":
+            rel_type = _MACROSHEET_REL_TYPE
+            target = f"macrosheets/sheet{index}.xml"
+            payload = (
+                _XML_DECL
+                + f'<xne:macrosheet xmlns="{main}" xmlns:xne="{xne}"><sheetData>'
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>macro cell</t></is></c></row>'
+                "</sheetData></xne:macrosheet>"
+            ).encode("utf-8")
+        elif kind == "chart":
+            rel_type = f"{r}/chartsheet"
+            target = f"chartsheets/chart{index}.xml"
+            payload = (_XML_DECL + f'<chartsheet xmlns="{main}"/>').encode("utf-8")
+        elif kind == "dialog":
+            rel_type = f"{r}/dialogsheet"
+            target = f"dialogsheets/dialog{index}.xml"
+            payload = (_XML_DECL + f'<dialogsheet xmlns="{main}"/>').encode("utf-8")
+        elif kind == "unreadable":
+            rel_type = f"{r}/worksheet"
+            target = f"worksheets/sheet{index}.xml"
+            payload = b"<worksheet"
+        elif kind == "missing":
+            rel_type = f"{r}/worksheet"
+            target = f"worksheets/sheet{index}.xml"
+            payload = None
+        elif kind == "non_sheet":
+            rel_type = f"{r}/customXml"
+            target = f"customXml/item{index}.xml"
+            payload = None
+        else:
+            raise ValueError(f"unknown tab fixture kind: {kind}")
+        rel_entries.append(
+            f'<Relationship Id="{rid}" Type="{rel_type}" Target="{target}"/>'
+        )
+        if payload is not None:
+            parts.append((f"xl/{target}", payload))
+    workbook = _XML_DECL + (
+        f'<workbook xmlns="{main}" xmlns:r="{r}"><sheets>'
+        f"{''.join(sheet_entries)}</sheets></workbook>"
+    )
+    workbook_rels = _XML_DECL + (
+        f'<Relationships xmlns="{_REL_NS}">{''.join(rel_entries)}</Relationships>'
+    )
+    content_types = (
+        _XML_DECL
+        + f'<Types xmlns="{_CT_NS}">'
+        + _CT_RELS
+        + _CT_XML
+        + _CT_XLSX_MAIN
+        + "</Types>"
+    )
+    return _zip_bytes(
+        [
+            ("[Content_Types].xml", content_types.encode("utf-8")),
+            ("_rels/.rels", _root_rels("xl/workbook.xml").encode("utf-8")),
+            ("xl/workbook.xml", workbook.encode("utf-8")),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.encode("utf-8")),
+            *parts,
+        ]
+    )
+
+
+def generate_xlsx_tab_order() -> bytes:
+    """A workbook whose declared tab order interleaves every tab kind:
+    chart, unreadable, worksheet (hidden), macro (veryHidden), dialog."""
+    return _xlsx_tabbed_package(
+        [
+            ("ChartTab", "chart", "visible"),
+            ("Broken", "unreadable", "visible"),
+            ("Data", "worksheet", "hidden"),
+            ("Macro1", "macro", "veryHidden"),
+            ("DialogTab", "dialog", "visible"),
+        ]
+    )
+
+
 def generate_xlsx_damaged() -> bytes:
     """A workbook whose second sheet's part is binary garbage: the intact
     sheet is served and the loss is on record (``unreadable_sheets``) —

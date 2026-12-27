@@ -239,6 +239,10 @@ fn verify_xlsx_seed() {
         xlsx.defined_names.iter().any(|d| d.name == "SeedRange"),
         "committed XLSX seed must exercise defined-name marshalling"
     );
+    assert!(
+        xlsx.tabs.iter().any(|tab| tab.kind == "worksheet"),
+        "committed XLSX seed must exercise tab marshalling"
+    );
     assert_xlsx_structure_contract(&xlsx);
 }
 
@@ -759,9 +763,10 @@ fn parse_a1_ref(reference: &str) -> Option<(usize, usize)> {
 /// metadata and cells inside `MAX_STRUCTURE_ENTRIES`, every file-controlled
 /// variable-length text field capped at `DEFAULT_XLSX_CELL_CHARS` (and
 /// `number_format` at `MAX_XLSX_NUMBER_FORMAT_CHARS`), cumulative emitted text
-/// across defined names, chartsheet/unreadable-sheet/unreadable-part names,
-/// sheet headers, merged ranges, hyperlinks, comments, cell values, cell
-/// formulas, and per-cell number formats inside `MAX_XLSX_STRUCTURE_TEXT_BYTES`,
+/// across defined names, tab/chartsheet/unreadable-sheet/unreadable-part
+/// names, sheet headers, merged ranges, hyperlinks, comments, cell values,
+/// cell formulas, and per-cell number formats inside
+/// `MAX_XLSX_STRUCTURE_TEXT_BYTES`,
 /// a raw serial only on a numeric temporal cell, every temporal value strict
 /// ISO-8601, and consistent 0-based cell coordinates, A1 references,
 /// `used_range`, `max_row`, and `max_col`.
@@ -772,9 +777,22 @@ fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
         .sheets
         .len()
         .saturating_add(xlsx.chartsheets.len())
+        .saturating_add(xlsx.tabs.len())
         .saturating_add(xlsx.unreadable_sheets.len())
         .saturating_add(xlsx.unreadable_parts.len())
         .saturating_add(xlsx.defined_names.len());
+
+    for tab in &xlsx.tabs {
+        charge_bounded_field(&tab.name, "xlsx.tabs", &mut text_bytes);
+        assert!(
+            matches!(
+                tab.kind,
+                "worksheet" | "macro" | "chart" | "dialog" | "unreadable" | "unknown"
+            ),
+            "xlsx tab kind escaped the vocabulary: {:?}",
+            tab.kind
+        );
+    }
 
     for dn in &xlsx.defined_names {
         charge_bounded_field(&dn.name, "defined_name.name", &mut text_bytes);

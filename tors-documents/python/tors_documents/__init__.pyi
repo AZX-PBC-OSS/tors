@@ -2673,9 +2673,10 @@ class OdfImage:
 
 class XlsxStructure:
     """The xlsx payload: the worksheets (kind-filtered from the raw
-    layer's own list), the chart/dialog sheet names, defined names, the
-    unreadable sheets, and the unreadable package parts. ``==`` is
-    structural (all nine fields)."""
+    layer's own list), the chart/dialog sheet names, the declared workbook
+    tabs in ``xl/workbook.xml`` order (each a declared name plus kind), the
+    defined names, the unreadable sheets, and the unreadable package parts.
+    ``==`` is structural (all ten fields)."""
     @property
     def sheets(self) -> list[XlsxSheet]:
         """The worksheets, sheet order, hidden and macro sheets served —
@@ -2686,6 +2687,18 @@ class XlsxStructure:
     def chartsheets(self) -> list[str]:
         """The workbook's chart/dialog sheet names (kind-tagged entries
         with no cells in the raw layer's list), capped at ``max_cell_chars``."""
+    @property
+    def tabs(self) -> list[XlsxTab]:
+        """The workbook's declared tabs in ``xl/workbook.xml`` order, each
+        a declared name plus kind (``"worksheet" | "macro" | "chart" |
+        "dialog" | "unreadable" | "unknown"``), capped at ``max_cell_chars``.
+        ``tabs[i]`` is the declared workbook ordinal for the emitted prefix.
+        In the untruncated case ``sheets`` lists parsed worksheets/macros in
+        the same order as their resolved tabs, except that an ambiguous
+        duplicate-name group keeps its parsed sheets while all its tabs are
+        ``unknown``. The shared entry or text budget stops ``tabs`` at a
+        prefix, while ``sheets`` and other metadata may be complete or
+        partial depending on charge order."""
     @property
     def defined_names(self) -> list[XlsxDefinedName]:
         """The workbook-level defined names."""
@@ -2720,6 +2733,19 @@ class XlsxStructure:
         """True when a number format's code exceeded 255 scalar values
         and was omitted: the cells that named it stay non-temporal with
         ``number_format=None``."""
+
+class XlsxTab:
+    """One declared workbook tab; ``==`` is structural (both fields)."""
+    @property
+    def name(self) -> str:
+        """The tab's declared name, capped at ``max_cell_chars``."""
+    @property
+    def kind(self) -> str:
+        """``"worksheet" | "macro" | "chart" | "dialog" | "unreadable" |
+        "unknown"``: the declaration's resolved kind (the raw layer's sheet
+        kind, an unreadable report match, or ``unknown`` when neither
+        resolved unambiguously, including mixed duplicate outcomes or a
+        report omitted past the upstream cap)."""
 
 class XlsxSheet:
     """One xlsx worksheet; ``==`` is structural (all thirteen fields)."""
@@ -3256,8 +3282,9 @@ def document_structure(
     effective-property list state, block text, table grids with
     gridSpan/vMerge spans, links, real pictures, the section partition,
     note counts, unreadable_parts, ``has_macros``); xlsx: the worksheets
-    (hidden/macro served, chart/dialog tabs named), the used range COMPUTED
-    from the parsed cells, values as the file states them
+    (hidden/macro served, chart/dialog tabs named), the declared workbook tab
+    order in ``tabs``, the used range COMPUTED from the parsed cells, values as
+    the file states them
     (``type``-discriminated, shared strings dereferenced and bounded at the
     per-field text cap, numeric date/datetime/time/duration number formats
     decoded to strict ISO-8601 with ``raw_serial`` and format provenance),
@@ -3317,9 +3344,10 @@ def document_structure(
     records.
     ``max_cell_chars=`` bounds each emitted file-controlled variable-length
     xlsx text field (worksheet names, declared dimensions, worksheet
-    damage notices, merged-cell ranges, chartsheet, unreadable-sheet, and
-    unreadable-part names, defined names, hyperlinks, comments, cell values,
-    and formulas), and on ods each typed string cell value (including ``date``
+    damage notices, merged-cell ranges, tab names, chartsheet names,
+    unreadable-sheet names, and unreadable-part names, defined names,
+    hyperlinks, comments, cell values, and formulas), and on ods each typed
+    string cell value (including ``date``
     and ``time`` values, which are declared typed strings) and formula,
     in Unicode scalar values (``None`` applies the 32,768
     default; on xlsx, decoded ISO-8601 temporal values are bounded by

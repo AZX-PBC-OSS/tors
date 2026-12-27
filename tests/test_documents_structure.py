@@ -37,6 +37,7 @@ from documents import (
     MsgBuilder,
     _odf_bytes,
     _xlsx_package,
+    _xlsx_tabbed_package,
     _xlsx_temporal_package,
     generate_docx_blocks,
     generate_docx_cells,
@@ -61,6 +62,7 @@ from documents import (
     generate_xlsx_oversized_format,
     generate_xlsx_shared_text,
     generate_xlsx_structure,
+    generate_xlsx_tab_order,
     generate_xlsx_temporal,
     generate_xlsx_temporal_1904,
     generate_xlsx_temporal_formats,
@@ -331,6 +333,12 @@ class TestDocumentStructure:
             "veryHidden",
         ]
         assert xlsx.chartsheets == ["ChartTab"]
+        assert [(tab.name, tab.kind) for tab in xlsx.tabs] == [
+            ("Visible", "worksheet"),
+            ("Hidden", "worksheet"),
+            ("VeryHidden", "worksheet"),
+            ("ChartTab", "chart"),
+        ]
         assert xlsx.date1904 is False
         assert xlsx.unreadable_sheets == []
 
@@ -843,8 +851,8 @@ class TestDocumentStructure:
             sheet_name=over,
             sheet_rels_xml=sheet_rels,
             comments_xml=comments_xml,
-            chartsheets=[f"{over}{i}" for i in range(5)],
-            unreadable_sheets=[f"{over}{i}" for i in range(5)],
+            chartsheets=[f"{over}c{i}" for i in range(5)],
+            unreadable_sheets=[f"{over}u{i}" for i in range(5)],
         )
 
         xlsx = document_structure(data=data, max_cell_chars=cap).payload
@@ -852,6 +860,10 @@ class TestDocumentStructure:
         assert xlsx.entries_truncated is False
         assert xlsx.chartsheets == [expected] * 5
         assert xlsx.unreadable_sheets == [expected] * 5
+        assert [tab.name for tab in xlsx.tabs] == [expected] * 11
+        assert [tab.kind for tab in xlsx.tabs] == (
+            ["worksheet"] + ["chart"] * 5 + ["unreadable"] * 5
+        )
 
         sheet = xlsx.sheets[0]
         assert sheet.name == expected
@@ -1126,6 +1138,7 @@ class TestDocumentStructure:
             data=data, max_bytes=128 * 1024 * 1024, max_cell_chars=2 * 1024 * 1024
         ).payload
         assert len(xlsx.sheets) == 64
+        assert xlsx.tabs == []
         assert xlsx.entries_truncated is True
         assert xlsx.text_truncated is True
         assert all(len(s.name) == 1024 * 1024 and len(s.cells) == 1 for s in xlsx.sheets)
@@ -1480,6 +1493,10 @@ class TestDocumentStructure:
         main fixture's ChartTab)."""
         xlsx = document_structure(data=generate_xlsx_macro()).payload
         assert [sheet.name for sheet in xlsx.sheets] == ["Data", "Macro1"]
+        assert [(tab.name, tab.kind) for tab in xlsx.tabs] == [
+            ("Data", "worksheet"),
+            ("Macro1", "macro"),
+        ]
         assert xlsx.chartsheets == []
         macro = xlsx.sheets[1]
         assert macro.state == "veryHidden"
@@ -1508,22 +1525,145 @@ class TestDocumentStructure:
         assert xlsx.chartsheets == []
         assert len(xlsx.sheets[0].cells) == 5  # the corpus's 3x2 shared-string grid
 
+    def test_xlsx_declared_tab_order_and_kinds(self) -> None:
+        """The interleaved fixture: tabs follow the workbook's declared
+        ``<sheets>`` order with every kind (chart, unreadable, worksheet,
+        macro, dialog), states ride the served sheets, and each served list
+        aligns to its tab's declared ordinal."""
+        xlsx = document_structure(data=generate_xlsx_tab_order()).payload
+        assert [(tab.name, tab.kind) for tab in xlsx.tabs] == [
+            ("ChartTab", "chart"),
+            ("Broken", "unreadable"),
+            ("Data", "worksheet"),
+            ("Macro1", "macro"),
+            ("DialogTab", "dialog"),
+        ]
+        assert [(sheet.name, sheet.state) for sheet in xlsx.sheets] == [
+            ("Data", "hidden"),
+            ("Macro1", "veryHidden"),
+        ]
+        assert xlsx.chartsheets == ["ChartTab", "DialogTab"]
+        assert xlsx.unreadable_sheets == ["Broken"]
+        assert xlsx.tabs[0].name == xlsx.chartsheets[0]
+        assert xlsx.tabs[1].name == xlsx.unreadable_sheets[0]
+        assert xlsx.tabs[2].name == xlsx.sheets[0].name
+        assert xlsx.tabs[3].name == xlsx.sheets[1].name
+        assert xlsx.tabs[4].name == xlsx.chartsheets[1]
+
+    def test_xlsx_tab_views_compare_structurally_and_repr_compactly(self) -> None:
+        """Two reads of the same workbook produce equal payloads and equal
+        ``XlsxTab`` views, and the tab repr carries both fields."""
+        first = document_structure(data=generate_xlsx_tab_order()).payload
+        second = document_structure(data=generate_xlsx_tab_order()).payload
+        assert first == second
+        assert first.tabs == second.tabs
+        assert repr(first.tabs[0]) == 'XlsxTab(name="ChartTab", kind="chart")'
+        assert 'XlsxTab(name="ChartTab", kind="chart")' in repr(first)
+
+    def test_xlsx_tab_edge_kinds_and_reordered_unreadable_reports(self) -> None:
+        """Declarations with no relationship or a non-sheet relationship type
+        become ``unknown``; duplicate declared names keep their exact kinds
+        when all occurrences parse and become ``unknown`` when outcomes mix;
+        unreadable reports recorded out of declared order still resolve by
+        name at the declared ordinal."""
+        unknown = document_structure(
+            data=_xlsx_tabbed_package(
+                [
+                    ("Data", "worksheet", "visible"),
+                    ("NoRel", "partless", "visible"),
+                    ("Foreign", "non_sheet", "visible"),
+                    ("After", "worksheet", "visible"),
+                ]
+            )
+        ).payload
+        assert [(tab.name, tab.kind) for tab in unknown.tabs] == [
+            ("Data", "worksheet"),
+            ("NoRel", "unknown"),
+            ("Foreign", "unknown"),
+            ("After", "worksheet"),
+        ]
+        assert [sheet.name for sheet in unknown.sheets] == ["Data", "After"]
+
+        all_parsed = document_structure(
+            data=_xlsx_tabbed_package(
+                [
+                    ("Dup", "worksheet", "visible"),
+                    ("Unique", "worksheet", "visible"),
+                    ("Dup", "chart", "visible"),
+                    ("Dup", "macro", "visible"),
+                ]
+            )
+        ).payload
+        assert [(tab.name, tab.kind) for tab in all_parsed.tabs] == [
+            ("Dup", "worksheet"),
+            ("Unique", "worksheet"),
+            ("Dup", "chart"),
+            ("Dup", "macro"),
+        ]
+
+        mixed = document_structure(
+            data=_xlsx_tabbed_package(
+                [
+                    ("Dup", "worksheet", "visible"),
+                    ("Dup", "unreadable", "visible"),
+                ]
+            )
+        ).payload
+        assert [(tab.name, tab.kind) for tab in mixed.tabs] == [
+            ("Dup", "unknown"),
+            ("Dup", "unknown"),
+        ]
+        assert [sheet.name for sheet in mixed.sheets] == ["Dup"]
+        assert mixed.unreadable_sheets == ["Dup"]
+
+        reordered = document_structure(
+            data=_xlsx_tabbed_package(
+                [
+                    ("A", "unreadable", "visible"),
+                    ("B", "missing", "visible"),
+                    ("Z", "worksheet", "visible"),
+                ]
+            )
+        ).payload
+        assert reordered.unreadable_sheets == ["B", "A"]
+        assert [(tab.name, tab.kind) for tab in reordered.tabs] == [
+            ("A", "unreadable"),
+            ("B", "unreadable"),
+            ("Z", "worksheet"),
+        ]
+
+    def test_xlsx_tab_entry_cap_emits_a_prefix(self) -> None:
+        """More than 200,000 declared tabs: the emitted list stops at the
+        200,000-entry cap as a prefix with ``entries_truncated=True`` and no
+        text truncation."""
+        declarations = [(f"S{i}", "partless", "visible") for i in range(200_010)]
+        xlsx = document_structure(data=_xlsx_tabbed_package(declarations)).payload
+        assert xlsx.sheets == []
+        assert len(xlsx.tabs) == 200_000
+        assert (xlsx.tabs[0].name, xlsx.tabs[-1].name) == ("S0", "S199999")
+        assert all(tab.kind == "unknown" for tab in xlsx.tabs)
+        assert xlsx.entries_truncated is True
+        assert xlsx.text_truncated is False
+
     def test_the_entry_cap_truncates_with_a_marker(self) -> None:
         """The unified 200,000-entry boundary across metadata and cells,
-        measured through the real reader: 1 sheet + 199_998 cells and
-        1 sheet + 199_999 cells (= 200_000) fit; 1 sheet + 200_000 cells
-        truncates to 199_999 cells with ``entries_truncated=True`` and
-        ``text_truncated=False`` while Phase 1 sheet metadata stays complete
-        — a marshalling bound, never a refusal. The docx blocks' cell pins
-        the same cap on that payload (one w:p is one block)."""
+        measured through the real reader: 1 sheet + 1 tab + 199_998 cells
+        (= 200_000) fits; 199_999 or 200_000 cells truncate to 199_998 with
+        ``entries_truncated=True`` and ``text_truncated=False`` while Phase 1
+        sheet metadata stays complete, a marshalling bound, never a refusal.
+        The docx blocks' cell pins the same cap on that payload (one w:p is one
+        block)."""
         for count, expected, truncated in (
             (199_998, 199_998, False),
-            (199_999, 199_999, False),
-            (200_000, 199_999, True),
+            (199_999, 199_998, True),
+            (200_000, 199_998, True),
         ):
             report = document_structure(data=generate_xlsx_cells(count))
             xlsx = report.payload
             assert len(xlsx.sheets) == 1, count
+            assert [(tab.name, tab.kind) for tab in xlsx.tabs] == [
+                ("Big", "worksheet")
+            ], count
             assert len(xlsx.sheets[0].cells) == expected, count
             assert xlsx.entries_truncated is truncated, count
             # the entry cap is not a text bound: numeric cells carry no text
@@ -1547,7 +1687,8 @@ class TestDocumentStructure:
         cells: a workbook with 200,050 tiny comments stops at 199,999 comments
         (1 sheet + 199,999 comments = 200,000), sets ``entries_truncated=True``
         and ``sheet.comments_truncated=True`` without setting
-        ``text_truncated``, and leaves 0 remaining entries for Phase 2 cells."""
+        ``text_truncated``, and leaves 0 remaining entries for the declared
+        tabs and Phase 2 cells."""
         main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
         doc_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
         rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
@@ -1582,9 +1723,11 @@ class TestDocumentStructure:
         sheet = xlsx.sheets[0]
         assert len(sheet.comments) == 199_999
         assert sheet.cells == []
+        assert xlsx.tabs == []
         total_entries = (
             len(xlsx.sheets)
             + len(xlsx.chartsheets)
+            + len(xlsx.tabs)
             + len(xlsx.unreadable_sheets)
             + len(xlsx.unreadable_parts)
             + len(xlsx.defined_names)
@@ -2584,8 +2727,8 @@ class TestDocumentStructure:
         from test_gil_release import _assert_loop_stays_responsive
 
         path = tmp_path / "structure_cells.xlsx"
-        # 1 sheet header + 199,999 cells == MAX_STRUCTURE_ENTRIES (200,000).
-        path.write_bytes(generate_xlsx_cells(199_999))
+        # 1 sheet header + 1 tab + 199,998 cells == MAX_STRUCTURE_ENTRIES (200,000).
+        path.write_bytes(generate_xlsx_cells(199_998))
 
         reports = []
 

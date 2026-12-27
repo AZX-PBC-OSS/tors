@@ -616,9 +616,9 @@ pub struct ConvertOptions<'a> {
 /// shapes, paragraphs, tables and cells, links, images, notes, comments, and
 /// unreadable parts; HTML nodes and grid cells; ODF blocks, tables and their
 /// cells, links, images, note/comment bodies, sheets, slides, and unreadable
-/// parts; XLSX metadata entries (worksheets, chartsheets, unreadable sheets,
-/// unreadable parts, defined names, merged cells, hyperlinks, comments) plus
-/// cells; and VTT/SRT cues, distinct per-cue speakers, NOTE bodies, a nonempty
+/// parts; XLSX metadata entries (worksheets, chartsheets, tabs, unreadable
+/// sheets, unreadable parts, defined names, merged cells, hyperlinks, comments)
+/// plus cells; and VTT/SRT cues, distinct per-cue speakers, NOTE bodies, a nonempty
 /// header, and diagnostics. XLSX marshals metadata in
 /// Phase 1 before cells in Phase 2, so normal-sized metadata survives cell-count
 /// truncation while hostile metadata counts stay bounded. Truncate-with-marker,
@@ -659,8 +659,9 @@ pub const MAX_STRUCTURE_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 /// The xlsx name for [`MAX_STRUCTURE_TEXT_BYTES`], kept because it is the
 /// spelling the workbook payload's contract was published under: all
-/// file-controlled variable-length XLSX text (workbook defined names,
-/// chartsheet, unreadable-sheet, and unreadable-part names, worksheet names,
+/// file-controlled variable-length XLSX text (workbook defined names, tab
+/// names, chartsheet names, unreadable-sheet names, and unreadable-part
+/// names, worksheet names,
 /// declared dimensions, worksheet damage notices (`XlsxSheet::damage`), merged
 /// cell ranges, hyperlink refs/hrefs/anchors/tooltips, comment
 /// refs/authors/text, cell string/error/temporal values, cell formulas, and
@@ -701,8 +702,8 @@ pub struct StructureOptions {
     /// `None` applies [`DEFAULT_XLSX_CELL_CHARS`]. On XLSX this applies to all
     /// file-controlled variable-length text fields: worksheet names,
     /// declared dimensions, worksheet damage notices (`XlsxSheet::damage`),
-    /// merged-cell range strings, chartsheet,
-    /// unreadable-sheet, and unreadable-part names, defined
+    /// merged-cell range strings, tab names, chartsheet names,
+    /// unreadable-sheet names, and unreadable-part names, defined
     /// name/value/sheet-name fields, hyperlink
     /// cell_ref/href/anchor/tooltip fields, comment cell_ref/author/text
     /// fields, cell string/error values, and cell formulas. On ODS it caps
@@ -1356,6 +1357,26 @@ pub struct PptxComment {
     pub text: String,
 }
 
+/// One declared workbook tab, in `xl/workbook.xml` `<sheets>` order: the
+/// declared name and its resolved kind.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct XlsxTab {
+    /// The tab's declared name, capped at `max_cell_chars`.
+    pub name: String,
+    /// The tab's kind: `"worksheet" | "macro" | "chart" | "dialog" |
+    /// "unreadable" | "unknown"`. The first four are the raw layer's own
+    /// `SheetKind` outcomes for the declaration; `"unreadable"` means the
+    /// declared name matched `unreadable_sheets`; `"unknown"` means the raw
+    /// layer produced neither a parsed worksheet nor an unambiguous
+    /// unreadable record, including a duplicated declared name with mixed
+    /// outcomes or an unreadable report omitted past the upstream cap.
+    pub kind: &'static str,
+}
+
 /// The XLSX structure payload.
 ///
 /// Synced mirrors (keep fields in lockstep on any additive change):
@@ -1375,6 +1396,19 @@ pub struct XlsxStructure {
     /// entries with no cells in the raw layer's own list, named here so
     /// the tab list stays complete, capped at `max_cell_chars`.
     pub chartsheets: Vec<String>,
+    /// The workbook's declared tabs, in `xl/workbook.xml` `<sheets>` order,
+    /// capped at `max_cell_chars`: each entry is the declared name and its
+    /// resolved kind. `tabs[i]` is the declared workbook ordinal for the
+    /// emitted prefix. Tabs are charged as metadata after the other Phase 1
+    /// fields and before cells, so the list is a prefix when the entry or
+    /// text budget stops it. Untruncated, `sheets` lists parsed
+    /// worksheets/macros in the same order as their resolved tabs, except
+    /// that an ambiguous duplicate-name group keeps its parsed sheets while
+    /// all its tabs are `unknown`. The shared entry or text budget stops
+    /// `tabs` at a prefix, while `sheets` and other metadata may be complete
+    /// or partial depending on charge order; the truncation flags report
+    /// any truncation.
+    pub tabs: Vec<XlsxTab>,
     /// The workbook-level defined names, capped at `max_cell_chars`, plus
     /// the sheet name a sheet-scoped `local_sheet_id` resolves to (it
     /// indexes `workbook.sheets`, not `sheets`).
@@ -1396,14 +1430,14 @@ pub struct XlsxStructure {
     /// True when emission stopped at [`MAX_STRUCTURE_ENTRIES`] (shared
     /// across metadata entries and cells), when upstream omitted unreadable
     /// sheets or parts past its own report cap, or when
-    /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] omitted any sheets, chartsheets,
+    /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] omitted any sheets, tabs, chartsheets,
     /// unreadable-sheet or unreadable-part names, merged ranges, cells,
     /// defined names, hyperlinks, or comments. Never set merely because a
     /// field was shortened by `max_cell_chars`.
     pub entries_truncated: bool,
     /// True when any file-controlled variable-length text field (sheet
     /// name, declared dimension, worksheet damage notice, merged-cell range,
-    /// chartsheet, unreadable-sheet, or unreadable-part name, defined
+    /// tab name, chartsheet name, unreadable-sheet name, or unreadable-part name, defined
     /// name/value/sheet name, hyperlink cell_ref/href/anchor/tooltip, comment
     /// cell_ref/author/text, cell value, or cell formula) was capped at
     /// `max_cell_chars`, or when the cumulative text budget omitted an
