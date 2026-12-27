@@ -206,6 +206,15 @@ run by hand: Actions → publish → Run workflow → select the new tag `vX.Y.Z
 That one run publishes everything: the base jobs, the documents jobs, the
 crates.io job, and the npm job run from the same workflow file.
 
+Patch releases on an older line use a `release/X.Y` maintenance branch (for
+example `release/0.30`, branched from its `vX.Y.Z` tag): branch from the tag,
+cherry-pick the `fix` commits onto it, and never merge `main` into it. A push
+to the `release/**` branch runs release-please with that branch as its target,
+so it opens the patch release PR against the maintenance branch. Without the
+App token, run `release-lock-sync` manually against the PR branch
+(`release-please--branches--release/X.Y`) before merging; then merge and publish
+as usual.
+
 ### One-time publishing setup
 
 The base `tors` PyPI project, the `tors-core` crates.io crate, and the `pypi`
