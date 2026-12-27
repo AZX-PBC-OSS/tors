@@ -337,7 +337,18 @@ def _domestic_group_spans(
     unspaced token to the next space (or `run_end`) when none was seen
     so dash-chained identifiers never re-anchor mid-token. Every rewind
     discards at least one digit and every attempt scans at most 12 digits
-    before cutting or overshooting, so the pass stays linear."""
+    before cutting or overshooting, so the pass stays linear.
+    A REJECTED ASCII-`1`-led 10-digit group bridged to more digits stays
+    unspent: the bridged 11th digit can still complete the 11-digit NANP
+    shape, and spending the rejection would leave a residue pass 2
+    re-anchors as a fresh leading-`1` run (breaking idempotence). Of the
+    rejection reasons only the clean start cannot change by growing the
+    group (it reads the char left of the group), so the separator and
+    non-phone-shape checks are simply re-evaluated at the 11th digit;
+    a rejected 11-digit group spends as before (no wider NANP shape
+    exists). The stale rewind anchor is cleared, and the bridge space
+    past digit 10 — strictly after the rejected group — re-records it,
+    so an overshoot rewinds past that group, never into it."""
     spans: list[tuple[int, int]] = []
     # Group 1 starts where the single-run match would (leading spaces
     # are word separation); a later group starts after the previous
@@ -386,6 +397,12 @@ def _domestic_group_spans(
                         and not _is_non_phone_domestic_shape(text[s:i])
                     ):
                         spans.append((s, i))
+                    elif count == 10 and first == "1" and bridged and clean:
+                        # Unspent: the bridged 11th digit can still complete
+                        # the 11-digit shape (see the doc). The bridge space
+                        # re-records the rewind anchor past this group.
+                        first_space = None
+                        continue
                     # Spent: the next group starts past the bridge spaces.
                     j = i
                     while j < run_end and text[j] == " ":
@@ -1302,6 +1319,88 @@ class TestDomesticExtension:
         assert reference_scrub_pii(text, None, salt="") == text
         token = f"~{hashlib.sha256(b'555-123-4567').hexdigest()[:12]}"
         assert tors.scrub_pii(text, salt="") == f"order-1234567890 {token}"
+
+    @pytest.mark.parametrize(
+        ("text", "matched"),
+        [
+            ("(1234567889) 0 555-123-4567", ("(1234567889) 0", "555-123-4567")),
+            ("1234567889 0 555-123-4567", ("1234567889 0", "555-123-4567")),
+            ("(1234567889) 0 1", ("(1234567889) 0",)),
+            ("1234567889 0 1", ("1234567889 0",)),
+            ("1999-01-15 12 0 555-123-4567", ("1999-01-15 12 0", "555-123-4567")),
+            ("127.0.0.1 8080 0 555-123-4567", ("127.0.0.1 8080 0", "555-123-4567")),
+            ("192.168.100.1 - 0 555-123-4567", ("192.168.100.1 - 0", "555-123-4567")),
+        ],
+        ids=[
+            "parens-bridged-one",
+            "bare-bridged-one",
+            "parens-rescued-only",
+            "bare-rescued-only",
+            "iso-date-hour-bridged-one",
+            "ipv4-port-bridged-one",
+            "ipv4-bridged-one",
+        ],
+    )
+    def test_a_rejected_leading_one_group_grows_past_its_bridge(
+        self, text: str, matched: tuple
+    ) -> None:
+        # The group re-scan's leading-`1` rule: a rejected 10-digit group
+        # bridged to one more digit must stay UNSPENT so the 11th digit
+        # can complete the 11-digit NANP shape — spending the rejection
+        # leaves a residue pass 2 re-anchors as a fresh match (breaking
+        # the idempotence contract). Each candidate scrubs WHOLE on pass
+        # 1 and the output is a fixed point.
+        assert has_domestic_shape(text)
+        assert reference_scrub_pii(text, None, salt="") == text
+        expected = text
+        for m in matched:
+            token = f"~{hashlib.sha256(m.encode('utf-8')).hexdigest()[:12]}"
+            expected = expected.replace(m, token, 1)
+        assert tors.scrub_pii(text, salt="") == expected, text
+        once = tors.scrub_pii(text, ["contact_phone"], salt="")
+        assert tors.scrub_pii(once, ["contact_phone"], salt="") == once, text
+
+    @pytest.mark.parametrize(
+        "text",
+        ["1999-01-15 12 4567-8901", "127.0.0.1 8080 456-789"],
+        ids=["iso-date-hour-multi-digit-bridge", "ipv4-port-multi-digit-bridge"],
+    )
+    def test_a_rejected_leading_one_group_overshoot_preserves_the_prefix(
+        self, text: str
+    ) -> None:
+        # The growth past a rejected leading-`1` group must not corrupt
+        # the non-phone prefix it grew from: an overshoot at the 12th
+        # digit re-anchors past the rejected group (the bridge space),
+        # never into it, and the count then never completes.
+        assert not has_domestic_shape(text)
+        assert reference_scrub_pii(text, None, salt="") == text
+        assert tors.scrub_pii(text, salt="") == text
+
+    def test_an_ip_port_pair_bridged_to_one_digit_stays_a_non_phone(self) -> None:
+        # The leading-`1` growth's upper boundary: at eleven digits the
+        # group is STILL ipv4+port (`192.168.100.1 0`), so it is spent
+        # rejected and the pair survives; only the following phone cuts.
+        text = "192.168.100.1 0 415-555-2671"
+        assert has_domestic_shape(text)
+        assert reference_scrub_pii(text, None, salt="") == text
+        token = f"~{hashlib.sha256(b'415-555-2671').hexdigest()[:12]}"
+        assert tors.scrub_pii(text, salt="") == f"192.168.100.1 0 {token}"
+        once = tors.scrub_pii(text, ["contact_phone"], salt="")
+        assert tors.scrub_pii(once, ["contact_phone"], salt="") == once
+
+    def test_a_dirty_start_leading_one_group_spends_the_rejection(self) -> None:
+        # A dirty-start leading-`1` 10-digit group cannot grow into the
+        # 11-digit shape (the clean start cannot change by growing), so
+        # the rejection is spent and the bridged group still scrubs whole.
+        # Without the clean-start guard the dirty group would stay unspent,
+        # grow to eleven rejected digits, and leak `15-555-2671`.
+        text = "a1234567890 4 15-555-2671"
+        assert has_domestic_shape(text)
+        assert reference_scrub_pii(text, None, salt="") == text
+        token = f"~{hashlib.sha256(b'4 15-555-2671').hexdigest()[:12]}"
+        assert tors.scrub_pii(text, salt="") == f"a1234567890 {token}"
+        once = tors.scrub_pii(text, ["contact_phone"], salt="")
+        assert tors.scrub_pii(once, ["contact_phone"], salt="") == once
 
     @pytest.mark.parametrize(
         "text",

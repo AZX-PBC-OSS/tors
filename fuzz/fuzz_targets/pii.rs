@@ -1152,6 +1152,18 @@ fn is_non_phone_domestic_shape_chars(candidate: &[char]) -> bool {
 /// Every rewind discards at least one digit and every attempt scans at
 /// most 12 digits before cutting or overshooting, so the pass stays
 /// linear.
+///
+/// A REJECTED ASCII-`1`-led 10-digit group bridged to more digits stays
+/// unspent: the bridged 11th digit can still complete the 11-digit NANP
+/// shape, and spending the rejection would leave a residue pass 2
+/// re-anchors as a fresh leading-`1` run (breaking idempotence). Of the
+/// rejection reasons only the clean start cannot change by growing the
+/// group (it reads the char left of the group), so the separator and
+/// non-phone-shape checks are simply re-evaluated at the 11th digit;
+/// a rejected 11-digit group spends as before (no wider NANP shape
+/// exists). The stale rewind anchor is cleared, and the bridge space
+/// past digit 10 — strictly after the rejected group — re-records it,
+/// so an overshoot rewinds past that group, never into it.
 fn domestic_group_spans_at(
     chars: &[char],
     run_start: usize,
@@ -1208,6 +1220,12 @@ fn domestic_group_spans_at(
                         && !is_non_phone_domestic_shape_chars(&chars[s..i])
                     {
                         spans.push((s, i));
+                    } else if count == 10 && first == Some('1') && bridged && clean_start {
+                        // Unspent: the bridged 11th digit can still complete
+                        // the 11-digit shape (see the doc). The bridge space
+                        // re-records the rewind anchor past this group.
+                        first_space = None;
+                        continue;
                     }
                     // Spent: the next group starts past the bridge spaces.
                     let mut j = i;
