@@ -13,14 +13,18 @@
 # and pushes any resulting sync into the PR branch, so the tag release-please
 # cuts already carries fresh locks and a fresh pin.
 #
-# Same-repo branch only (release-please--branches--main): pushing to a
-# fork's branch would fail, and release-please never opens forks here.
+# Same-repo release-please PR branches only, named by release-please after their
+# target branch (`release-please--branches--<target branch>`): pushing to a
+# fork's branch would fail, and release-please never opens forks here. Target
+# branches include main and release/** maintenance branches, and slashes are
+# kept in the PR branch name (for example
+# `release-please--branches--release/0.30`).
 
 name: release-lock-sync
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
   # In the App path (release-please.yml mints an App token) a push to the
   # release-please branch fires this workflow: the PR itself was authored
   # by the App, so its events start runs. In the documented no-App path
@@ -28,9 +32,11 @@ on:
   # workflow run from a GITHUB_TOKEN-authored event, and the release PR
   # AND the bot's pushes to its branch are all GITHUB_TOKEN-authored.
   # workflow_dispatch is the no-App fallback: with a release PR open, run
-  # it manually against the release-please branch (Actions ->
+  # it manually against that release-please PR branch (Actions ->
   # release-lock-sync -> Run workflow, branch
-  # release-please--branches--main) to push the lock sync into the PR
+  # release-please--branches--<target branch>, for example
+  # release-please--branches--main or
+  # release-please--branches--release/0.30) to push the lock sync into the PR
   # before merging it; release-please.yml's no-App warning says the same.
   push:
     branches: ["release-please--**"]
@@ -44,8 +50,7 @@ jobs:
     # head_ref covers the pull_request trigger; it is empty on push events,
     # where the branch is ref_name instead.
     if: >-
-      startsWith(github.head_ref, 'release-please--branches--main') ||
-      startsWith(github.ref_name, 'release-please--branches--main')
+      startsWith(github.head_ref || github.ref_name, 'release-please--branches--')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

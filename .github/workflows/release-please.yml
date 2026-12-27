@@ -26,6 +26,15 @@
 # (the lsh perf commit shipped in 0.16.0's changelog). style/refactor/test/build/ci
 # stay hidden on purpose — internal-hygiene commits do not ship.
 #
+# Maintenance (patch) releases: pushes to `release/**` branches also run this
+# workflow, passing the pushed branch as the action's target-branch, so
+# release-please opens its release PR against that maintenance branch rather
+# than main. release-please names that PR's branch after the target branch,
+# `release-please--branches--<target branch>`, keeping slashes (so
+# `release/0.30` gets `release-please--branches--release/0.30`);
+# release-lock-sync.yml accepts any such branch and pushes its sync onto it.
+# A maintenance branch can also be run manually through workflow_dispatch.
+#
 # GitHub does not start workflow runs from events raised with the default GITHUB_TOKEN, so
 # a tag released this way will not auto-trigger publish.yml's `push: tags` step; see that
 # workflow's header. The App path below is optional; without it, run publish.yml manually
@@ -38,7 +47,8 @@ name: release-please
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -70,12 +80,16 @@ jobs:
           # that customization needs manifest mode.
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          # On main pushes this resolves to main; on a release/** maintenance
+          # branch it keeps the release PR against that branch.
+          target-branch: ${{ github.ref_name }}
           token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
 
       - name: Warn that publish.yml cannot auto-trigger
         if: ${{ steps.release.outputs.release_created == 'true' && steps.app-token.outputs.token == '' }}
         env:
           TAG_NAME: ${{ steps.release.outputs.tag_name }}
+          TARGET_BRANCH: ${{ github.ref_name }}
         run: |
           echo "::warning::Release ${TAG_NAME} was published with GITHUB_TOKEN, which cannot start workflow runs. publish.yml's tag-push trigger did NOT fire. Run it manually: Actions -> publish -> Run workflow, using tag ${TAG_NAME}. The release PR's commits were also GITHUB_TOKEN-authored, so release-lock-sync.yml's triggers were suppressed too - check the tag's locks are fresh first (see the step summary)."
           {
@@ -89,8 +103,8 @@ jobs:
             echo "commit, the tag's lockfiles are stale: publish.yml's \`--locked\` wheel builds"
             echo "fail on uv/Cargo drift, and check-version rejects npm lock drift. Fix: run"
             echo "Actions -> release-lock-sync -> Run workflow"
-            echo "against branch \`release-please--branches--main\` (it pushes the sync onto that"
-            echo "branch), merge the sync commit into main, re-point ${TAG_NAME} at the new"
+            echo "against branch \`release-please--branches--${TARGET_BRANCH}\` (it pushes the sync onto that"
+            echo "branch), merge the sync commit into ${TARGET_BRANCH}, re-point ${TAG_NAME} at the new"
             echo "commit, and only then run publish."
             echo
             echo "To make all of this automatic, install a GitHub App with \`contents: write\` and"
