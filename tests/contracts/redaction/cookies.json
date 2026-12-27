@@ -1,0 +1,44 @@
+{
+  "comment": "We pin the cookie header lane masking a complete cookie value while leaving a prose value without a cookie pair untouched.",
+  "schema_version": 1,
+  "domain": "cookies",
+  "cases": [
+    {
+      "id": "cookie-header-masks-whole-value",
+      "domain": "cookies",
+      "operation": "scrub_log_text",
+      "spec": ["cookie_headers"],
+      "input": "Cookie: session=SECRETVALUE; theme=dark",
+      "options": {},
+      "expected_text": "Cookie: ***",
+      "must_not_contain": ["SECRETVALUE", "theme=dark"],
+      "must_preserve": ["Cookie: "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "set-cookie-header-masks-whole-value",
+      "domain": "cookies",
+      "operation": "scrub_log_text",
+      "spec": ["cookie_headers"],
+      "input": "Set-Cookie: sid=SECRETVALUE; Path=/; HttpOnly",
+      "options": {},
+      "expected_text": "Set-Cookie: ***",
+      "must_not_contain": ["SECRETVALUE", "Path=/", "HttpOnly"],
+      "must_preserve": ["Set-Cookie: "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "cookie-prose-without-pair-is-identity",
+      "domain": "cookies",
+      "operation": "scrub_log_text",
+      "spec": ["cookie_headers"],
+      "input": "Cookie: enabled",
+      "options": {},
+      "expected_text": "Cookie: enabled",
+      "must_not_contain": [],
+      "must_preserve": ["Cookie: enabled"],
+      "surfaces": ["rust", "python", "node"]
+    }
+  ],
+  "reserved_ids": []
+}

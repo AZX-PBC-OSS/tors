@@ -1,0 +1,92 @@
+{
+  "comment": "We pin the contact material and structured identifier tokens with an explicit salt, including family narrowing over the key rule and every published structured rule.",
+  "schema_version": 1,
+  "domain": "pii",
+  "cases": [
+    {
+      "id": "contact-email-tokenizes",
+      "domain": "pii",
+      "operation": "scrub_pii",
+      "spec": {"rules": ["contact_email"]},
+      "input": "mail ada@example.com end",
+      "options": {"salt": "contract-salt"},
+      "expected_text": "mail @example.com~c356f70c81fd end",
+      "must_not_contain": ["ada@example.com"],
+      "must_preserve": ["mail ", " end"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "contact-phone-tokenizes",
+      "domain": "pii",
+      "operation": "scrub_pii",
+      "spec": {"rules": ["contact_phone"]},
+      "input": "call +14155552671 end",
+      "options": {"salt": "contract-salt"},
+      "expected_text": "call +14~49b4f042a196 end",
+      "must_not_contain": ["+14155552671"],
+      "must_preserve": ["call ", " end"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "api-keys-families-narrows-selection",
+      "domain": "pii",
+      "operation": "scrub_pii",
+      "spec": {"rules": ["api_keys"], "families": ["aws"]},
+      "input": "aws AKIA%%IOSFODNN7EXAMPLE openai sk-%%abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV",
+      "options": {"salt": "contract-salt"},
+      "expected_text": "aws AKIA~b64b7281b7a6 openai sk-%%abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV",
+      "must_not_contain": ["AKIA%%IOSFODNN7EXAMPLE"],
+      "must_preserve": ["aws ", " openai sk-%%abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "structured-credit-card-tokenizes",
+      "domain": "pii",
+      "operation": "scrub_pii",
+      "spec": {"rules": ["credit_card"]},
+      "input": "card 4111-1111-1111-1111 end",
+      "options": {"salt": "contract-salt"},
+      "expected_text": "card cc~4e5789fec523 end",
+      "must_not_contain": ["4111-1111-1111-1111"],
+      "must_preserve": ["card ", " end"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "structured-us-ssn-tokenizes",
+      "domain": "pii",
+      "operation": "scrub_pii",
+      "spec": {"rules": ["us_ssn"]},
+      "input": "ssn 123-45-6789 end",
+      "options": {"salt": "contract-salt"},
+      "expected_text": "ssn ssn~0acc7ac2881f end",
+      "must_not_contain": ["123-45-6789"],
+      "must_preserve": ["ssn ", " end"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "structured-iban-tokenizes",
+      "domain": "pii",
+      "operation": "scrub_pii",
+      "spec": {"rules": ["iban"]},
+      "input": "iban DE89 3704 0044 0532 0130 00 end",
+      "options": {"salt": "contract-salt"},
+      "expected_text": "iban iban~79f005e41603 end",
+      "must_not_contain": ["DE89 3704 0044 0532 0130 00"],
+      "must_preserve": ["iban ", " end"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "structured-ipv4-tokenizes",
+      "domain": "pii",
+      "operation": "scrub_pii",
+      "spec": {"rules": ["ipv4"]},
+      "input": "ip 192.168.0.1 end",
+      "options": {"salt": "contract-salt"},
+      "expected_text": "ip ipv4~ad11575309c6 end",
+      "must_not_contain": ["192.168.0.1"],
+      "must_preserve": ["ip ", " end"],
+      "surfaces": ["rust", "python", "node"]
+    }
+  ],
+  "reserved_ids": []
+}
