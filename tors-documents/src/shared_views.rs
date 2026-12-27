@@ -5,8 +5,9 @@
 //! field types are public API). A binding that stored them as returned would
 //! deep-clone the payload on every Python attribute access. These mirrors
 //! exist only in this crate: each is built ONCE per call inside `py.detach`
-//! immediately after extraction, and shares owned payloads element-wise where
-//! independent leaf retention requires it —
+//! immediately after extraction (page-furniture pattern leaves are built from
+//! the retained report on access), and shares owned payloads element-wise
+//! where independent leaf retention requires it.
 //!
 //! - `Arc<str>` for an owned string,
 //! - `Arc<[Arc<T>]>` for a list of entries, each element its own `Arc`, so a
@@ -813,24 +814,31 @@ impl From<&documents_impl::FurniturePattern> for SharedFurniturePattern {
 }
 
 /// The page-furniture payload: the core [`documents_impl::FurnitureReport`]
-/// (whose lines and expectations are packed) held outright, plus the few
-/// independently shared pattern leaves. Retaining one pattern leaf never
-/// retains the report or its siblings; a Python line is a copy of the core
-/// `Copy` line value and never retains the report at all.
+/// held outright, with its packed lines, expectations, and pattern records.
+/// Pattern leaves are built from `report.patterns()` on access, so retaining
+/// one never retains the report or its siblings and the report stores no
+/// duplicate pattern copy. A Python line is a copy of the core `Copy` line
+/// value and never retains the report at all.
 #[derive(Debug, PartialEq)]
 pub(crate) struct SharedPageFurniture {
     pub(crate) report: documents_impl::FurnitureReport,
-    pub(crate) patterns: Arc<[Arc<SharedFurniturePattern>]>,
 }
 
 impl From<documents_impl::FurnitureReport> for SharedPageFurniture {
     fn from(report: documents_impl::FurnitureReport) -> Self {
-        let patterns = shared_leaves(report.patterns().iter().map(SharedFurniturePattern::from));
-        Self { report, patterns }
+        Self { report }
     }
 }
 
 impl SharedPageFurniture {
+    pub(crate) fn patterns(&self) -> Vec<Arc<SharedFurniturePattern>> {
+        self.report
+            .patterns()
+            .iter()
+            .map(|pattern| Arc::new(SharedFurniturePattern::from(pattern)))
+            .collect()
+    }
+
     pub(crate) fn strip(
         &self,
         pages: &[&str],
@@ -2283,21 +2291,42 @@ mod tests {
     }
 
     #[test]
+    fn page_furniture_does_not_retain_pattern_leaves() {
+        let shared = Arc::new(SharedPageFurniture::from(furniture_report()));
+        let patterns = shared.patterns();
+        assert_eq!(patterns.len(), 2);
+        let first = Arc::downgrade(&patterns[0]);
+        let sibling = Arc::downgrade(&patterns[1]);
+        drop(patterns);
+
+        assert_dropped("the first unretained pattern leaf", &first);
+        assert_dropped("the sibling unretained pattern leaf", &sibling);
+        assert_eq!(Arc::strong_count(&shared), 1);
+
+        // A later access still builds fresh, value-equal leaves from the report.
+        let again = shared.patterns();
+        assert_eq!(again.len(), 2);
+        assert_eq!(again, shared.patterns());
+    }
+
+    #[test]
     fn furniture_pattern_leaf_releases_parent_and_siblings() {
         let shared = Arc::new(SharedPageFurniture::from(furniture_report()));
-        assert_eq!(shared.patterns.len(), 2);
+        let patterns = shared.patterns();
+        assert_eq!(patterns.len(), 2);
         assert_eq!(shared.report.lines().len(), 8);
         let parent = Arc::downgrade(&shared);
-        let kept_pattern = Arc::downgrade(&shared.patterns[0]);
-        let sibling_pattern = Arc::downgrade(&shared.patterns[1]);
+        let kept_pattern = Arc::downgrade(&patterns[0]);
+        let sibling_pattern = Arc::downgrade(&patterns[1]);
 
         let page = crate::furniture::PageFurniture {
             inner: Arc::clone(&shared),
         };
         drop(shared);
         let pattern = crate::furniture::FurniturePattern {
-            inner: Arc::clone(&page.inner.patterns[0]),
+            inner: Arc::clone(&patterns[0]),
         };
+        drop(patterns);
         drop(page);
 
         assert_dropped("the page furniture report", &parent);
@@ -2311,8 +2340,10 @@ mod tests {
     fn copied_furniture_line_outlives_the_report_and_its_pattern_leaves() {
         let shared = Arc::new(SharedPageFurniture::from(furniture_report()));
         let parent = Arc::downgrade(&shared);
-        let first_pattern = Arc::downgrade(&shared.patterns[0]);
-        let last_pattern = Arc::downgrade(&shared.patterns[1]);
+        let patterns = shared.patterns();
+        let first_pattern = Arc::downgrade(&patterns[0]);
+        let last_pattern = Arc::downgrade(&patterns[1]);
+        drop(patterns);
 
         let page = crate::furniture::PageFurniture {
             inner: Arc::clone(&shared),

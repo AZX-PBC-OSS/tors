@@ -84,8 +84,9 @@ line) fixture through detection plus Python report conversion and bounds its
 procfs `VmHWM` under 300 MiB; off procfs that bound skips after the
 behavioural assertions run. No wall-clock threshold is asserted.
 
-The Python binding holds the packed core report directly and shares only the
-bounded furniture pattern leaves, so converting a report adds no per-line
+The Python binding holds the packed core report directly and builds
+short-lived shared pattern leaves only when `patterns` is accessed, so
+converting a report retains no duplicate pattern storage and adds no per-line
 wrapper allocations. On Linux,
 `tests/test_documents_page_furniture.py::test_retained_report_rss_stays_within_packed_envelope_across_line_counts`
 runs disposable children at 524,288 and 1,048,576 matched lines (16 header and
