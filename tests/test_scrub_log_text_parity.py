@@ -5087,6 +5087,20 @@ def test_conninfo_and_tail_hardening_parity(
     assert tors.scrub_log_text(out, rules) == out
 
 
+def test_mixed_delimiter_glued_headers_match_the_cache_free_oracle() -> None:
+    text = "authorization: a key=bauthorization=a key=b" * 4
+    rules = ("auth_headers_strict",)
+
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == "authorization: ***"
+    assert "key=b" not in out
+    assert "authorization=a" not in out
+    assert out == reference.reference_scrub_log_text_once(text, rules)
+    assert tors.scrub_log_text(out, rules) == out
+    assert reference.reference_scrub_log_text_once(out, rules) == out
+
+
 _URI_QUERY_HEADER_NAMES = (
     "x-goog-api-key",
     "x_goog_api_key",
@@ -5122,7 +5136,11 @@ def test_uri_query_header_boundaries_match_the_cache_free_oracle(
     name: str, prefix: str, rules: tuple[str, ...]
 ) -> None:
     text = f"GET https://x/v1{prefix}{name}=tok_secret rejected"
-    expected = f"GET https://x/v1{prefix}{name}=*** rejected"
+    expected = (
+        f"GET https://x/v1{prefix}{name}=***"
+        if "authorization" in name
+        else f"GET https://x/v1{prefix}{name}=*** rejected"
+    )
 
     out = tors.scrub_log_text(text, rules)
 
@@ -5131,6 +5149,179 @@ def test_uri_query_header_boundaries_match_the_cache_free_oracle(
     assert reference.reference_scrub_log_text_once(text, rules) == expected
     assert tors.scrub_log_text(out, rules) == out
     assert reference.reference_scrub_log_text(out, rules) == out
+
+    if "authorization" in name:
+        known = f"GET https://x/v1{prefix}{name}=Bearer tok123 rejected"
+        known_expected = f"GET https://x/v1{prefix}{name}=Bearer *** rejected"
+        known_out = tors.scrub_log_text(known, rules)
+        assert known_out == known_expected, (known, rules)
+        assert reference.reference_scrub_log_text(known, rules) == known_expected
+        assert reference.reference_scrub_log_text_once(known, rules) == known_expected
+        assert tors.scrub_log_text(known_out, rules) == known_out
+
+
+@pytest.mark.parametrize(
+    ("text", "rules", "expected"),
+    [
+        (
+            "?authorization=CustomScheme SECRETVALUE rejected&flag",
+            ("auth_headers_strict",),
+            "?authorization=***&flag",
+        ),
+        (
+            "?authorization=CustomScheme SECRETVALUE rejected&tag[]=public",
+            ("auth_headers_strict",),
+            "?authorization=***&tag[]=public",
+        ),
+        (
+            "?authorization=CustomScheme SECRETVALUE VALUE&(x)",
+            ("auth_headers_strict",),
+            "?authorization=***&(x)",
+        ),
+        (
+            "?authorization=CustomScheme SECRETVALUE rejected&flag",
+            LOG_RULES_ALL,
+            "?authorization=***&flag",
+        ),
+        (
+            "?authorization=CustomScheme SECRETVALUE rejected&Bearer SECRET2",
+            ("auth_headers_strict",),
+            "?authorization=***",
+        ),
+        (
+            "?authorization=CustomScheme SECRETVALUE rejected&Bearer SECRET2&flag",
+            ("auth_headers_strict",),
+            "?authorization=***",
+        ),
+        (
+            "?authorization=CustomScheme SECRETVALUE rejected&Bearer SECRET2&next=1",
+            ("auth_headers_strict",),
+            "?authorization=***&next=1",
+        ),
+        (
+            "?authorization=CustomScheme SECRETVALUE Cookie: sid=1&flag",
+            ("auth_headers_strict",),
+            "?authorization=***",
+        ),
+        (
+            "?authorization=CustomScheme SECRETVALUE Cookie: sid=1&flag",
+            LOG_RULES_ALL,
+            "?authorization=*** Cookie: ***",
+        ),
+        (
+            "?authorization=;Custom SECRET&Bearer SECRET2",
+            ("auth_headers_strict",),
+            "?authorization=***",
+        ),
+        (
+            "?authorization=;Custom SECRET&Bearer SECRET2&flag",
+            ("auth_headers_strict",),
+            "?authorization=***",
+        ),
+        (
+            "?authorization=;Custom SECRET&Bearer SECRET2&next=1",
+            ("auth_headers_strict",),
+            "?authorization=***&next=1",
+        ),
+        (
+            "?authorization=;Custom SECRET&flag",
+            ("auth_headers_strict",),
+            "?authorization=***&flag",
+        ),
+        (
+            "?authorization=opaque_tok&Bearer SECRET2",
+            ("auth_headers_strict",),
+            "?authorization=***",
+        ),
+        (
+            "Authorization=opaque_tok&Bearer SECRET2",
+            ("auth_headers_strict",),
+            "Authorization=***",
+        ),
+        (
+            "Authorization=opaque_tok&next=1",
+            ("auth_headers_strict",),
+            "Authorization=***&next=1",
+        ),
+        (
+            "authorization=CustomScheme SECRETVALUE rejected&flag",
+            ("auth_headers_strict",),
+            "authorization=***&flag",
+        ),
+        (
+            '?authorization=CustomScheme tok"a&b" tail&flag',
+            ("auth_headers_strict",),
+            "?authorization=***&flag",
+        ),
+        (
+            '?authorization=CustomScheme tok"unclosed&flag',
+            ("auth_headers_strict",),
+            "?authorization=***",
+        ),
+    ],
+)
+def test_uri_query_nested_amp_sibling_boundaries_match_the_cache_free_oracle(
+    text: str, rules: collections.abc.Sequence[str], expected: str
+) -> None:
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == expected, (text, rules)
+    assert reference.reference_scrub_log_text(text, rules) == expected
+    assert reference.reference_scrub_log_text_once(text, rules) == expected
+    assert tors.scrub_log_text(out, rules) == out
+    assert reference.reference_scrub_log_text(out, rules) == out
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            '?authorization=Bearer SECRETVALUE""&next=1',
+            "?authorization=Bearer ***&next=1",
+        ),
+        (
+            '?authorization=Bearer SECRETVALUE"" SECRET2&flag',
+            "?authorization=Bearer ***",
+        ),
+        (
+            '?authorization=Bearer SECRETVALUE"\u00a0" SECRET2&flag',
+            "?authorization=Bearer ***",
+        ),
+    ],
+    ids=[
+        "empty-quote-before-query-sibling",
+        "empty-quote-before-credential-tail",
+        "unicode-whitespace-quote-before-credential-tail",
+    ],
+)
+def test_uri_query_blank_quote_resume_matches_cache_free_oracle(
+    text: str, expected: str
+) -> None:
+    rules = ("auth_headers_strict",)
+
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == expected
+    assert "SECRETVALUE" not in out
+    assert "SECRET2" not in out
+    assert reference.reference_scrub_log_text_once(text, rules) == expected
+    assert reference_scrub_log_text(text, rules) == expected
+    assert tors.scrub_log_text(out, rules) == out
+
+
+@pytest.mark.parametrize("quote", ['""', '" "'], ids=["empty", "whitespace"])
+def test_uri_query_blank_quote_preserves_glued_companion_anchor(quote: str) -> None:
+    text = f"?authorization=Bearer SECRETVALUE{quote}x-api-key:SECRET2"
+    expected = "?authorization=Bearer ***x-api-key:***"
+
+    out = tors.scrub_log_text(text, LOG_RULES_ALL)
+
+    assert out == expected
+    assert "SECRETVALUE" not in out
+    assert "SECRET2" not in out
+    assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == expected
+    assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+    assert tors.scrub_log_text(out, LOG_RULES_ALL) == out
 
 
 @given(
@@ -5154,10 +5345,24 @@ def test_uri_query_header_boundaries_match_the_cache_free_oracle(
             "S\\trejected",
             "S\\\\trejected",
             "S\u00a0rejected",
+            "CustomScheme SECRETVALUE rejected",
+            ";Custom SECRET",
         ]
     ),
     suffix=st.sampled_from(
-        ["", " rejected", ", retrying", "; retrying", ') rejected', '" rejected']
+        [
+            "",
+            " rejected",
+            ", retrying",
+            "; retrying",
+            ') rejected',
+            '" rejected',
+            "&flag",
+            "&tag[]=public",
+            "&(x)",
+            "&Bearer SECRET2",
+            "&Bearer SECRET2&flag",
+        ]
     ),
     rules=st.sampled_from(_URI_QUERY_RULE_SETS),
 )
@@ -5184,11 +5389,15 @@ def test_uri_query_header_boundary_hypothesis_parity_and_fixed_point(
         assert out == text, (name, value, suffix, rules, out)
     if (
         owner_active
-        and not key_quoted
         and value == "tok_secret"
         and suffix in (" rejected", ", retrying", "; retrying")
     ):
-        assert suffix.strip(",; ") in out, (name, suffix, rules, out)
+        marker = suffix.strip(",; ")
+        if owner == "api_key_headers":
+            if not key_quoted:
+                assert marker in out, (name, suffix, rules, out)
+        else:
+            assert marker not in out, (name, suffix, rules, out)
 
     assert out == reference.reference_scrub_log_text(text, rules), (text, rules)
     assert tors.scrub_log_text(out, rules) == out, (text, rules, out)
@@ -5471,22 +5680,7 @@ def test_scheme_collapsed_correlation_hypothesis_parity_and_fixed_point(
     out = tors.scrub_log_text(text, rules)
 
     if "auth_headers_strict" in rules:
-        preserved_head = token_head in (
-            "Bearer",
-            "bearer",
-            "BEARER",
-            "AKIA",
-            "github",
-            "sk_live_",
-        )
-        if shape == "query" and not preserved_head:
-            # A non-preserved URI-query head masks its value to the terminating
-            # whitespace; trailing prose past that boundary is outside it.
-            scrubbed = out.split(" ", 1)[0]
-        elif shape in ("equals", "query"):
-            scrubbed = out
-        else:
-            scrubbed = out
+        scrubbed = out
         if tail in ("&next=1", "&hunter2secret") and shape in ("equals", "query"):
             assert tail in out, (text, rules, out)
         # `&` terminates only the URI-query or flattened query-frame value,

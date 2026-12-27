@@ -147,13 +147,19 @@ custom_key: value` becomes `Bearer ***: value` while `Bearer sessionid: value`
 stays unchanged (under `bare_bearer_strict`, any 6+ byte alphanumeric run
 masks, so both mask).
 
-URL query parameters are bounded as URI-query fields across the six
-`api_key_headers` names and the three `auth_headers_strict` names: when a name
-is immediately preceded by `?` or `&` with an `=` delimiter, its bare value
-stops at ASCII or Python Unicode whitespace, a literal `\t`, `&`, and a record
-`,`/`;` boundary while compact `,`/`;` stay value content. `GET
-https://x/v1?api_key=tok_secret rejected` becomes `GET
-https://x/v1?api_key=*** rejected`. When `api_key_headers` is active, standalone,
+URL query parameters are bounded as URI-query fields when a name is
+immediately preceded by `?` or `&` with an `=` delimiter. Across the six
+`api_key_headers` names the bare value stops at ASCII or Python Unicode
+whitespace, a literal `\t`, `&`, and a record `,`/`;` boundary while compact
+`,`/`;` stay value content: `GET https://x/v1?api_key=tok_secret rejected`
+becomes `GET https://x/v1?api_key=*** rejected`. Across the three
+`auth_headers_strict` names (`Authorization`, `Proxy-Authorization`, and
+`proxy_authorization`), those URI-query whitespace and record boundaries apply
+to recognized schemes and scheme-collapsed correlation tokens, while unknown
+schemes and opaque or punctuation-led values fail closed through a closed
+quote, a structural closer, `&`, a logfmt field, or end of record:
+`GET https://x/v1?authorization=tok_secret rejected` becomes
+`GET https://x/v1?authorization=***`. When `api_key_headers` is active, standalone,
 composed with `uri_query_creds*`, or under `LOG_RULES_ALL`, it owns
 `[?&]api_key=` in the conninfo pass and advances past the exact owned value
 extent, so JSON and shell wrappers stay valid and compact JSON siblings still
@@ -360,8 +366,11 @@ status=200` becomes `Authorization: ***`) while `Authorization: Bearer "" db
 prose`, a clean empty wrapper frame, and a matched frame (`(Authorization: ) ""
 status=200`) stay unchanged. Punctuation, container-bracket, and empty-quote
 handling is linear in the input, with container-frame work on an active line
-bounded by the furthest queried offset on that line; cold multi-anchor handoff
-chains remain O(N log N), deferred `api_key` owner/fallback suppression adds its
+bounded by the furthest queried offset on that line; two verified bare
+fail-closed record-suffix ranges and a shared two-slot verified
+prose-tail bank record clean endpoints and negative-rejection ranges, cold
+multi-anchor and multi-step handoff chains remain O(N log N), deferred
+`api_key` owner/fallback suppression adds its
 sort/partition factor, conninfo's line-scoped sibling-sequence memo adds its
 `BTreeMap` log factor, strictly linear time is not claimed when inline memo
 span/range/map storage spills to sorted storage (including the cookie wrapper

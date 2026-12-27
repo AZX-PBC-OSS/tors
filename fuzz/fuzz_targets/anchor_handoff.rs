@@ -1148,7 +1148,7 @@ impl UriQueryAnchor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
-pub enum UriQueryValue {
+pub enum UriQueryBaseValue {
     PlainMarker,
     QuotedMarker,
     EscapedMarker,
@@ -1156,7 +1156,7 @@ pub enum UriQueryValue {
     Masked,
 }
 
-impl UriQueryValue {
+impl UriQueryBaseValue {
     fn text(self) -> String {
         match self {
             Self::PlainMarker => CREDENTIAL_MARKER.to_owned(),
@@ -1172,6 +1172,44 @@ impl UriQueryValue {
     }
 }
 
+/// A URI-query value. Scheme-prefixed markers are lane-scoped to `Auth` so an
+/// `ApiKey` diagnostic tail can never plant scheme marker text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
+pub enum UriQueryValue {
+    ApiKey(UriQueryBaseValue),
+    Auth(UriQueryBaseValue),
+    AuthKnownSchemeMarker,
+    AuthUnknownSchemeMarker,
+}
+
+impl UriQueryValue {
+    fn lane(self) -> UriQueryLane {
+        match self {
+            Self::ApiKey(_) => UriQueryLane::ApiKey,
+            Self::Auth(_) | Self::AuthKnownSchemeMarker | Self::AuthUnknownSchemeMarker => {
+                UriQueryLane::Auth
+            }
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            Self::ApiKey(base) | Self::Auth(base) => base.text(),
+            Self::AuthKnownSchemeMarker => format!("Bearer {CREDENTIAL_MARKER}"),
+            Self::AuthUnknownSchemeMarker => {
+                format!("CustomScheme {CREDENTIAL_MARKER} rejected")
+            }
+        }
+    }
+
+    fn plants_marker(self) -> bool {
+        match self {
+            Self::ApiKey(base) | Self::Auth(base) => base.plants_marker(),
+            Self::AuthKnownSchemeMarker | Self::AuthUnknownSchemeMarker => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
 pub enum UriQuerySuffix {
     Eof,
@@ -1180,6 +1218,9 @@ pub enum UriQuerySuffix {
     CommaRetry,
     SemicolonRetry,
     QuerySibling,
+    ValuelessQuerySibling,
+    BracketedQuerySibling,
+    ParenthesizedQuerySibling,
     UnicodeSpace,
     Tab,
 }
@@ -1193,6 +1234,9 @@ impl UriQuerySuffix {
             Self::CommaRetry => ", retrying",
             Self::SemicolonRetry => "; retrying",
             Self::QuerySibling => URI_QUERY_SIBLING_TEXT,
+            Self::ValuelessQuerySibling => "&flag",
+            Self::BracketedQuerySibling => "&tag[]=public",
+            Self::ParenthesizedQuerySibling => "&(x)",
             Self::UnicodeSpace => "\u{00a0}rejected",
             Self::Tab => "\trejected",
         }
@@ -1202,7 +1246,6 @@ impl UriQuerySuffix {
 /// One structured URI-query header case drawn from the fuzzer bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
 pub struct UriQueryCase {
-    pub lane: UriQueryLane,
     pub anchor: UriQueryAnchor,
     pub value: UriQueryValue,
     pub suffix: UriQuerySuffix,
@@ -1217,12 +1260,63 @@ struct BuiltUriQueryCase {
     wrapper: WrapperShape,
     sibling_selector: u8,
     marker_planted: bool,
+    tail_preserved: bool,
     suffix: UriQuerySuffix,
+}
+
+fn uri_query_tail_preserved(
+    value: UriQueryValue,
+    suffix: UriQuerySuffix,
+    wrapper: WrapperShape,
+) -> bool {
+    if matches!(suffix, UriQuerySuffix::Eof) {
+        return false;
+    }
+    if matches!(suffix, UriQuerySuffix::QuerySibling) {
+        return true;
+    }
+    let is_repr = matches!(wrapper, WrapperShape::ReprPayload | WrapperShape::ReprSolo);
+    let is_serialized = wrapper != WrapperShape::Plain;
+    let is_non_field_sibling = matches!(
+        suffix,
+        UriQuerySuffix::ValuelessQuerySibling
+            | UriQuerySuffix::BracketedQuerySibling
+            | UriQuerySuffix::ParenthesizedQuerySibling
+    );
+    if is_non_field_sibling {
+        return match value {
+            UriQueryValue::ApiKey(UriQueryBaseValue::EscapedMarker)
+            | UriQueryValue::ApiKey(UriQueryBaseValue::LeadingEscapedWhitespaceMarker) => {
+                !is_serialized
+            }
+            _ => true,
+        };
+    }
+    match value {
+        UriQueryValue::ApiKey(_) => !(suffix == UriQuerySuffix::Tab && is_repr),
+        UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker) => {
+            !(is_repr
+                || suffix == UriQuerySuffix::CommaRetry
+                || (suffix == UriQuerySuffix::Tab
+                    && matches!(wrapper, WrapperShape::JsonObject | WrapperShape::RawArray)))
+        }
+        UriQueryValue::Auth(UriQueryBaseValue::EscapedMarker) => {
+            wrapper == WrapperShape::Plain && suffix != UriQuerySuffix::CommaRetry
+        }
+        UriQueryValue::Auth(UriQueryBaseValue::Masked) => {
+            !(suffix == UriQuerySuffix::Tab && is_serialized)
+        }
+        UriQueryValue::Auth(UriQueryBaseValue::PlainMarker)
+        | UriQueryValue::Auth(UriQueryBaseValue::LeadingEscapedWhitespaceMarker)
+        | UriQueryValue::AuthUnknownSchemeMarker => false,
+        UriQueryValue::AuthKnownSchemeMarker => !(suffix == UriQuerySuffix::Tab && is_repr),
+    }
 }
 
 impl UriQueryCase {
     fn build(self) -> BuiltUriQueryCase {
-        let name = self.lane.name(self.seed);
+        let lane = self.value.lane();
+        let name = lane.name(self.seed);
         let payload = format!(
             "{}{}={}{}",
             self.anchor.prefix(),
@@ -1230,13 +1324,15 @@ impl UriQueryCase {
             self.value.text(),
             self.suffix.text()
         );
+        let tail_preserved = uri_query_tail_preserved(self.value, self.suffix, self.wrapper);
         BuiltUriQueryCase {
             text: encode_wrapper(&payload, self.wrapper, self.seed),
-            rules: self.lane.rules(),
-            builtin: self.lane.builtin(),
+            rules: lane.rules(),
+            builtin: lane.builtin(),
             wrapper: self.wrapper,
             sibling_selector: self.seed,
             marker_planted: self.value.plants_marker(),
+            tail_preserved,
             suffix: self.suffix,
         }
     }
@@ -2014,31 +2110,23 @@ pub fn check_uri_query_case(case: &UriQueryCase) {
             built.text,
             decoded.hdr
         );
-        // Repr escaping turns JSON's `\t` into an even backslash run, which
-        // remains credential content instead of opening a clean diagnostic.
-        let repr_escaped_tab = built.suffix == UriQuerySuffix::Tab
-            && matches!(
-                built.wrapper,
-                WrapperShape::ReprPayload | WrapperShape::ReprSolo
-            );
-        if !repr_escaped_tab {
-            let tail = built.suffix.text();
-            if !tail.is_empty() {
+        let tail = built.suffix.text();
+        if !tail.is_empty() {
+            if built.tail_preserved {
                 assert!(
                     decoded.hdr.ends_with(tail),
                     "the clean URI-query tail did not survive: {label} text={:?} out={:?}",
                     built.text,
                     decoded.hdr
                 );
+            } else {
+                assert!(
+                    !decoded.hdr.contains(tail),
+                    "the URI-query tail did not fail closed: {label} text={:?} out={:?}",
+                    built.text,
+                    decoded.hdr
+                );
             }
-        }
-        if built.suffix == UriQuerySuffix::QuerySibling {
-            assert!(
-                decoded.hdr.contains(URI_QUERY_SIBLING_TEXT),
-                "the non-credential query sibling was consumed: {label} text={:?} out={:?}",
-                built.text,
-                decoded.hdr
-            );
         }
         assert_fixed_point(&built.text, rules, &out, &label);
         check_compiled(redactor, &built.text, &out, &label);
@@ -2132,13 +2220,163 @@ fn assert_compiled_exact(
 
 fn check_uri_query_fixed_cases() {
     check_uri_query_case(&UriQueryCase {
-        lane: UriQueryLane::ApiKey,
         anchor: UriQueryAnchor::Question,
-        value: UriQueryValue::PlainMarker,
+        value: UriQueryValue::ApiKey(UriQueryBaseValue::PlainMarker),
         suffix: UriQuerySuffix::Rejected,
         wrapper: WrapperShape::Plain,
         seed: 0,
     });
+    for (value, suffix, wrapper) in [
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::Rejected,
+            WrapperShape::Plain,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::CommaRetry,
+            WrapperShape::Plain,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::Tab,
+            WrapperShape::Plain,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::Rejected,
+            WrapperShape::JsonObject,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::CommaRetry,
+            WrapperShape::JsonObject,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::Tab,
+            WrapperShape::JsonObject,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::Rejected,
+            WrapperShape::RawArray,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::CommaRetry,
+            WrapperShape::RawArray,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::Tab,
+            WrapperShape::RawArray,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::Rejected,
+            WrapperShape::ReprPayload,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::SemicolonRetry,
+            WrapperShape::ReprPayload,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::Rejected,
+            WrapperShape::ReprSolo,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::QuotedMarker),
+            UriQuerySuffix::UnicodeSpace,
+            WrapperShape::ReprSolo,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::Masked),
+            UriQuerySuffix::Tab,
+            WrapperShape::Plain,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::Masked),
+            UriQuerySuffix::Tab,
+            WrapperShape::JsonObject,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::Masked),
+            UriQuerySuffix::Tab,
+            WrapperShape::RawArray,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::EscapedMarker),
+            UriQuerySuffix::Rejected,
+            WrapperShape::Plain,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::EscapedMarker),
+            UriQuerySuffix::CommaRetry,
+            WrapperShape::Plain,
+        ),
+        (
+            UriQueryValue::Auth(UriQueryBaseValue::EscapedMarker),
+            UriQuerySuffix::Rejected,
+            WrapperShape::JsonObject,
+        ),
+    ] {
+        check_uri_query_case(&UriQueryCase {
+            anchor: UriQueryAnchor::Question,
+            value,
+            suffix,
+            wrapper,
+            seed: 0,
+        });
+    }
+    for suffix in [
+        UriQuerySuffix::ValuelessQuerySibling,
+        UriQuerySuffix::BracketedQuerySibling,
+        UriQuerySuffix::ParenthesizedQuerySibling,
+        UriQuerySuffix::QuerySibling,
+    ] {
+        for wrapper in [
+            WrapperShape::Plain,
+            WrapperShape::JsonObject,
+            WrapperShape::RawArray,
+            WrapperShape::ReprPayload,
+            WrapperShape::ReprSolo,
+        ] {
+            check_uri_query_case(&UriQueryCase {
+                anchor: UriQueryAnchor::Question,
+                value: UriQueryValue::AuthUnknownSchemeMarker,
+                suffix,
+                wrapper,
+                seed: 0,
+            });
+        }
+    }
+    for value in [
+        UriQueryBaseValue::EscapedMarker,
+        UriQueryBaseValue::LeadingEscapedWhitespaceMarker,
+    ] {
+        for suffix in [
+            UriQuerySuffix::ValuelessQuerySibling,
+            UriQuerySuffix::BracketedQuerySibling,
+            UriQuerySuffix::ParenthesizedQuerySibling,
+        ] {
+            for wrapper in [
+                WrapperShape::Plain,
+                WrapperShape::JsonObject,
+                WrapperShape::ReprPayload,
+            ] {
+                check_uri_query_case(&UriQueryCase {
+                    anchor: UriQueryAnchor::Question,
+                    value: UriQueryValue::ApiKey(value),
+                    suffix,
+                    wrapper,
+                    seed: 0,
+                });
+            }
+        }
+    }
     for name in API_KEY_NAMES {
         let text = format!("GET https://x/v1?{name}=tok_secret rejected");
         let expected = format!("GET https://x/v1?{name}=*** rejected");
@@ -2179,18 +2417,32 @@ fn check_uri_query_fixed_cases() {
             "URI-query auth header bearer diagnostic tail in the full chain",
         );
         let text = format!("GET https://x/v1?{name}=tok_secret rejected");
-        let expected = format!("GET https://x/v1?{name}=*** rejected");
+        let expected = format!("GET https://x/v1?{name}=***");
         assert_exact(
             RuleSet::AUTH_HEADERS_STRICT,
             &text,
             &expected,
-            "URI-query auth header diagnostic tail",
+            "URI-query auth header opaque fail-closed tail",
         );
         assert_exact(
             RuleSet::ALL,
             &text,
             &expected,
-            "URI-query auth header diagnostic tail in the full chain",
+            "URI-query auth header opaque fail-closed tail in the full chain",
+        );
+        let unknown = format!("GET https://x/v1?{name}=CustomScheme SECRETMARK42");
+        let unknown_expected = format!("GET https://x/v1?{name}=***");
+        assert_exact(
+            RuleSet::AUTH_HEADERS_STRICT,
+            &unknown,
+            &unknown_expected,
+            "URI-query auth header unknown-scheme fail-closed tail",
+        );
+        assert_exact(
+            RuleSet::ALL,
+            &unknown,
+            &unknown_expected,
+            "URI-query auth header unknown-scheme fail-closed tail in the full chain",
         );
     }
     for (rules, text, expected, label) in [

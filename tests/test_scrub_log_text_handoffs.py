@@ -2023,7 +2023,7 @@ class TestActiveOwnerAnchorHandoffs:
             ),
             (
                 "x-api-key: k1&authorization=secret1 secret2",
-                "x-api-key: ***",
+                "x-api-key: ***&authorization=***",
             ),
             (
                 "x-api-key: k1&api_key=secret1 status=200",
