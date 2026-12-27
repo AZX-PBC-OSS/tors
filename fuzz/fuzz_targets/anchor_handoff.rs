@@ -1153,6 +1153,7 @@ pub enum UriQueryValue {
     QuotedMarker,
     EscapedMarker,
     LeadingEscapedWhitespaceMarker,
+    KnownSchemeMarker,
     Masked,
 }
 
@@ -1163,6 +1164,7 @@ impl UriQueryValue {
             Self::QuotedMarker => format!("\"{CREDENTIAL_MARKER}\""),
             Self::EscapedMarker => format!("\\\"{CREDENTIAL_MARKER}\\\""),
             Self::LeadingEscapedWhitespaceMarker => format!("\\t{CREDENTIAL_MARKER}"),
+            Self::KnownSchemeMarker => format!("Bearer {CREDENTIAL_MARKER}"),
             Self::Masked => "***".to_owned(),
         }
     }
@@ -1217,6 +1219,7 @@ struct BuiltUriQueryCase {
     wrapper: WrapperShape,
     sibling_selector: u8,
     marker_planted: bool,
+    clean_tail_preserved: bool,
     suffix: UriQuerySuffix,
 }
 
@@ -1230,6 +1233,13 @@ impl UriQueryCase {
             self.value.text(),
             self.suffix.text()
         );
+        let clean_tail_preserved = match self.lane {
+            UriQueryLane::ApiKey => true,
+            UriQueryLane::Auth => matches!(
+                self.value,
+                UriQueryValue::KnownSchemeMarker | UriQueryValue::Masked
+            ),
+        };
         BuiltUriQueryCase {
             text: encode_wrapper(&payload, self.wrapper, self.seed),
             rules: self.lane.rules(),
@@ -1237,6 +1247,7 @@ impl UriQueryCase {
             wrapper: self.wrapper,
             sibling_selector: self.seed,
             marker_planted: self.value.plants_marker(),
+            clean_tail_preserved,
             suffix: self.suffix,
         }
     }
@@ -2024,12 +2035,21 @@ pub fn check_uri_query_case(case: &UriQueryCase) {
         if !repr_escaped_tab {
             let tail = built.suffix.text();
             if !tail.is_empty() {
-                assert!(
-                    decoded.hdr.ends_with(tail),
-                    "the clean URI-query tail did not survive: {label} text={:?} out={:?}",
-                    built.text,
-                    decoded.hdr
-                );
+                if built.clean_tail_preserved {
+                    assert!(
+                        decoded.hdr.ends_with(tail),
+                        "the clean URI-query tail did not survive: {label} text={:?} out={:?}",
+                        built.text,
+                        decoded.hdr
+                    );
+                } else if built.suffix != UriQuerySuffix::QuerySibling {
+                    assert!(
+                        !decoded.hdr.contains(tail),
+                        "the URI-query tail did not fail closed: {label} text={:?} out={:?}",
+                        built.text,
+                        decoded.hdr
+                    );
+                }
             }
         }
         if built.suffix == UriQuerySuffix::QuerySibling {
@@ -2179,18 +2199,32 @@ fn check_uri_query_fixed_cases() {
             "URI-query auth header bearer diagnostic tail in the full chain",
         );
         let text = format!("GET https://x/v1?{name}=tok_secret rejected");
-        let expected = format!("GET https://x/v1?{name}=*** rejected");
+        let expected = format!("GET https://x/v1?{name}=***");
         assert_exact(
             RuleSet::AUTH_HEADERS_STRICT,
             &text,
             &expected,
-            "URI-query auth header diagnostic tail",
+            "URI-query auth header opaque fail-closed tail",
         );
         assert_exact(
             RuleSet::ALL,
             &text,
             &expected,
-            "URI-query auth header diagnostic tail in the full chain",
+            "URI-query auth header opaque fail-closed tail in the full chain",
+        );
+        let unknown = format!("GET https://x/v1?{name}=CustomScheme SECRETMARK42");
+        let unknown_expected = format!("GET https://x/v1?{name}=***");
+        assert_exact(
+            RuleSet::AUTH_HEADERS_STRICT,
+            &unknown,
+            &unknown_expected,
+            "URI-query auth header unknown-scheme fail-closed tail",
+        );
+        assert_exact(
+            RuleSet::ALL,
+            &unknown,
+            &unknown_expected,
+            "URI-query auth header unknown-scheme fail-closed tail in the full chain",
         );
     }
     for (rules, text, expected, label) in [

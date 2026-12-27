@@ -7062,6 +7062,113 @@ class TestAuthHeadersStrict:
             assert scrub_log_text(got, rules) == got, (rules, got)
         assert "SECRETMARK42" not in scrub_log_text(text, LOG_RULES_ALL)
 
+    @pytest.mark.parametrize(
+        ("text", "want_strict", "want_all"),
+        [
+            (
+                "X-Api-Key=k1&Authorization=CustomScheme SECRETVALUE",
+                "X-Api-Key=k1&Authorization=***",
+                "X-Api-Key=***&Authorization=***",
+            ),
+            (
+                "GET /v1/x?api_key=k1&Authorization=CustomScheme SECRETVALUE HTTP/1.1",
+                "GET /v1/x?api_key=k1&Authorization=***",
+                "GET /v1/x?api_key=***&Authorization=***",
+            ),
+            (
+                "upstream 401: X-Api-Key=k1&Authorization=;Custom SECRETVALUE",
+                "upstream 401: X-Api-Key=k1&Authorization=***",
+                "upstream 401: X-Api-Key=***&Authorization=***",
+            ),
+            (
+                "X-Api-Key=k1&Proxy-Authorization=CustomScheme SECRETVALUE",
+                "X-Api-Key=k1&Proxy-Authorization=***",
+                "X-Api-Key=***&Proxy-Authorization=***",
+            ),
+            (
+                "X-Api-Key=k1&Authorization=CustomScheme SECRETVALUE&next=safe",
+                "X-Api-Key=k1&Authorization=***&next=safe",
+                "X-Api-Key=***&Authorization=***&next=safe",
+            ),
+            (
+                "X-Api-Key=k1&proxy_authorization=CustomScheme SECRETVALUE",
+                "X-Api-Key=k1&proxy_authorization=***",
+                "X-Api-Key=***&proxy_authorization=***",
+            ),
+            (
+                'X-Api-Key=k1&Authorization=CustomScheme key=SECRETVALUE, realm="x"',
+                "X-Api-Key=k1&Authorization=***",
+                "X-Api-Key=***&Authorization=***",
+            ),
+            (
+                "X-Api-Key=k1&Authorization=(Custom SECRETVALUE",
+                "X-Api-Key=k1&Authorization=***",
+                "X-Api-Key=***&Authorization=***",
+            ),
+            (
+                "X-Api-Key=k1&Authorization=[Custom SECRETVALUE",
+                "X-Api-Key=k1&Authorization=***",
+                "X-Api-Key=***&Authorization=***",
+            ),
+            (
+                "X-Api-Key=k1&Authorization=)Custom SECRETVALUE",
+                "X-Api-Key=k1&Authorization=***",
+                "X-Api-Key=***&Authorization=***",
+            ),
+            (
+                "X-Api-Key=k1&Authorization=,Custom SECRETVALUE",
+                "X-Api-Key=k1&Authorization=***",
+                "X-Api-Key=***&Authorization=***",
+            ),
+            (
+                'X-Api-Key=k1&Authorization="tok1", tok2',
+                "X-Api-Key=k1&Authorization=***",
+                "X-Api-Key=***&Authorization=***",
+            ),
+            (
+                'X-Api-Key=k1&Authorization="tok1"SECRETVALUE MORE',
+                "X-Api-Key=k1&Authorization=***",
+                "X-Api-Key=***&Authorization=***",
+            ),
+        ],
+        ids=[
+            "query-unknown-scheme",
+            "http-request-line-query-unknown-scheme",
+            "query-semicolon-led-value",
+            "query-proxy-authorization-unknown-scheme",
+            "query-unknown-scheme-keeps-next-sibling",
+            "query-proxy-authorization-underscore-unknown-scheme",
+            "query-unknown-scheme-auth-param-list",
+            "query-paren-led-value",
+            "query-bracket-led-value",
+            "query-closer-led-value",
+            "query-comma-led-value",
+            "query-quoted-mixed-list",
+            "query-glued-quoted-tail",
+        ],
+    )
+    def test_strict_auth_query_spelled_unknown_scheme_and_punctuation_fail_closed(
+        self, text: str, want_strict: str, want_all: str
+    ) -> None:
+        strict_redactor = CompiledRedactor([Rule.builtin("strict", "log:auth_headers_strict")])
+        all_redactor = CompiledRedactor([Rule.builtin("all", "log:all")])
+
+        strict_out = scrub_log_text(text, AUTH_STRICT)
+        assert strict_out == want_strict
+        assert "SECRETVALUE" not in strict_out
+        assert scrub_log_text(strict_out, AUTH_STRICT) == strict_out
+        assert strict_redactor.scrub(text) == want_strict
+        assert reference_scrub_log_text(text, AUTH_STRICT) == want_strict
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == want_strict
+
+        all_out = scrub_log_text(text, LOG_RULES_ALL)
+        assert all_out == want_all
+        assert "SECRETVALUE" not in all_out
+        assert scrub_log_text(all_out, LOG_RULES_ALL) == all_out
+        assert all_redactor.scrub(text) == want_all
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == want_all
+        assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == want_all
+
 
 class TestAuthAnchorPreservation:
     @pytest.mark.parametrize(
@@ -8815,12 +8922,23 @@ class TestApiKeyHeaders:
             for display in (name, name.upper(), name.title()):
                 for prefix in ("?", "&"):
                     text = f"GET https://x/v1{prefix}{display}=tok_secret rejected"
-                    expected = f"GET https://x/v1{prefix}{display}=*** rejected"
+                    expected = f"GET https://x/v1{prefix}{display}=***"
                     for rules in auth_rule_sets:
                         out = scrub_log_text(text, rules)
                         assert out == expected, (text, rules)
                         assert reference_scrub_log_text(text, rules) == expected
                         assert reference.reference_scrub_log_text_once(text, rules) == expected
+                        assert scrub_log_text(out, rules) == out
+                    known = f"GET https://x/v1{prefix}{display}=Bearer tok123 rejected"
+                    known_expected = f"GET https://x/v1{prefix}{display}=Bearer *** rejected"
+                    for rules in auth_rule_sets:
+                        out = scrub_log_text(known, rules)
+                        assert out == known_expected, (known, rules)
+                        assert reference_scrub_log_text(known, rules) == known_expected
+                        assert (
+                            reference.reference_scrub_log_text_once(known, rules)
+                            == known_expected
+                        )
                         assert scrub_log_text(out, rules) == out
 
     def test_query_parameter_boundary_table(self) -> None:
@@ -8835,7 +8953,7 @@ class TestApiKeyHeaders:
             ),
             (
                 "GET https://x/v1?authorization=Bearer%20tok_secret rejected",
-                "GET https://x/v1?authorization=*** rejected",
+                "GET https://x/v1?authorization=***",
             ),
             (
                 "GET https://x/v1?authorization=Bearer tok123 rejected",
@@ -8923,7 +9041,7 @@ class TestApiKeyHeaders:
             ),
             (
                 "?authorization=\u00a0secret trailing",
-                "?authorization=\u00a0*** trailing",
+                "?authorization=\u00a0***",
             ),
             (
                 "?authorization=\u00a0Bearer tok123 rejected",
@@ -10318,7 +10436,11 @@ class TestApiKeyHeaders:
     def test_query_parameter_serialized_unicode_whitespace_is_not_escape_decoded(self) -> None:
         for name, owner in (("api_key", API_KEY), ("authorization", AUTH_STRICT)):
             scalar = f"https://x/v1?{name}=tok_secret\u00a0rejected"
-            scalar_expected = f"https://x/v1?{name}=***\u00a0rejected"
+            scalar_expected = (
+                f"https://x/v1?{name}=***\u00a0rejected"
+                if name == "api_key"
+                else f"https://x/v1?{name}=***"
+            )
             escaped = f"https://x/v1?{name}=tok_secret\\u00a0rejected"
             escaped_expected = f"https://x/v1?{name}=***"
             for rules in (owner, LOG_RULES_ALL):
@@ -10342,13 +10464,13 @@ class TestApiKeyHeaders:
 
     def test_query_parameter_serialized_quoted_values_preserve_tab_diagnostics(self) -> None:
         cases = (
-            ("api_key", API_KEY, '"tok_secret"', '"***"'),
-            ("authorization", AUTH_STRICT, '"tok_secret"', '"***"'),
-            ("authorization", AUTH_STRICT, 'Bearer "tok_secret"', "Bearer ***"),
+            ("api_key", API_KEY, '"tok_secret"', '"***"\trejected'),
+            ("authorization", AUTH_STRICT, '"tok_secret"', "***"),
+            ("authorization", AUTH_STRICT, 'Bearer "tok_secret"', "Bearer ***\trejected"),
         )
         for name, owner, value, masked in cases:
             payload = f"https://x/v1?{name}={value}\trejected"
-            expected_payload = f"https://x/v1?{name}={masked}\trejected"
+            expected_payload = f"https://x/v1?{name}={masked}"
             text = json.dumps({"hdr": payload, "next": "safe"})
             expected = json.dumps({"hdr": expected_payload, "next": "safe"})
             for rules in (owner, LOG_RULES_ALL):

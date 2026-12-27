@@ -66,11 +66,15 @@ lists stay a preserved control. `auth_headers_strict` has its own comma rules (i
 single-credential boundary and its breaking unknown-scheme changes are
 disclosed below), and `LOG_RULES_DEFAULT` leaves `api_key_headers` untouched.
 
-The header lanes also bound URI-query parameters: when one of the six
-`api_key_headers` names or one of the three `auth_headers_strict` names is
-immediately preceded by `?` or `&` with an `=` delimiter, its bare value stops
-at ASCII or Python Unicode whitespace, a literal `\t`, `&`, and record `,`/`;`
-boundaries while compact `,`/`;` stay value content. When `api_key_headers` is
+The header lanes also bound URI-query parameters when a name is immediately
+preceded by `?` or `&` with an `=` delimiter. Across the six `api_key_headers`
+names the bare value stops at ASCII or Python Unicode whitespace, a literal
+`\t`, `&`, and record `,`/`;` boundaries while compact `,`/`;` stay value
+content. Across the three `auth_headers_strict` names (`Authorization`,
+`Proxy-Authorization`, and `proxy_authorization`), those URI-query whitespace
+and record boundaries apply to recognized schemes and scheme-collapsed
+correlation tokens, while unknown schemes and opaque or punctuation-led values
+fail closed through `&`, a logfmt field, or end of record. When `api_key_headers` is
 active (standalone, composed with `uri_query_creds*`, or under
 `LOG_RULES_ALL`), it owns `[?&]api_key=` in the conninfo pass and advances past
 the exact owned value extent, so JSON and shell wrappers stay valid, compact
@@ -274,11 +278,13 @@ rejected by the active lane's guard failing closed across the separator;
 keeps one stack-allocated memo per lane scan (two interval slots, one per
 query-field context, restricted to
 stateless unquoted OAuth spans, an exact last-candidate cache keyed by anchor
-context, cold-path `BTreeMap`s for multi-anchor chain verdicts and nested
-legacy empty-header chains, and conninfo's line-scoped sibling-sequence verdict
-memo), so ordinary anchor paths stay linear and cold
-multi-anchor chains are O(N log N), with no heap allocation for the memo on
-ordinary single-anchor paths; deferred `api_key`
+context, cold-path `BTreeMap`s for multi-anchor chain verdicts, multi-step
+handoff chains, and nested legacy empty-header chains, two verified bare
+fail-closed record-suffix ranges, a shared two-slot
+verified prose-tail bank recording clean endpoints and negative-rejection
+ranges, and conninfo's line-scoped sibling-sequence verdict memo), so ordinary
+anchor paths stay linear and cold multi-anchor chains are O(N log N), with no
+heap allocation for the memo on ordinary single-anchor paths; deferred `api_key`
 owner/fallback suppression's sort/partition path and conninfo's line container
 views add their own bounded factor: escape arities `0..=8` build at most 9
 `O(N)` line views per line (total `O(N)` work and retained memory), with

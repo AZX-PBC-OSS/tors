@@ -284,11 +284,18 @@ test("docs URI-query header boundaries, correlation tails, and status diagnostic
     }
   }
   for (const name of ["proxy-authorization", "proxy_authorization", "authorization"]) {
-    const text = `GET https://x/v1?${name}=tok_secret rejected`;
-    const expected = `GET https://x/v1?${name}=*** rejected`;
-    for (const rules of [["auth_headers_strict"], "all"]) {
-      assert.equal(scrubLogText(text, rules), expected, `${name} in ${JSON.stringify(rules)}`);
-      assert.equal(scrubLogText(expected, rules), expected, `${name} fixed point`);
+    for (const [text, expected] of [
+      [`GET https://x/v1?${name}=tok_secret rejected`, `GET https://x/v1?${name}=***`],
+      [`GET https://x/v1?${name}=CustomScheme SECRETVALUE`, `GET https://x/v1?${name}=***`],
+      [
+        `GET https://x/v1?${name}=Bearer tok123 rejected`,
+        `GET https://x/v1?${name}=Bearer *** rejected`,
+      ],
+    ]) {
+      for (const rules of [["auth_headers_strict"], "all"]) {
+        assert.equal(scrubLogText(text, rules), expected, `${name} in ${JSON.stringify(rules)}`);
+        assert.equal(scrubLogText(expected, rules), expected, `${name} fixed point`);
+      }
     }
   }
   for (const [text, rules, expected] of [

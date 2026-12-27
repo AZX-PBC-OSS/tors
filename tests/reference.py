@@ -8894,6 +8894,18 @@ def _strict_auth_value(
     )
     if span is not None:
         return span
+    # URI-query auth headers carry `<scheme> <credential>` values that must
+    # fail closed across whitespace once no recognized scheme or correlation
+    # token claims them, so opaque and punctuation-led values use the
+    # flattened-`=` boundaries instead of stopping at the first space.
+    if (
+        bare_kind == _BARE_KIND_URI_QUERY
+        and _strict_preserved_prefix_end(
+            text, value_start, anchors, delimiter_query_field, memo
+        )
+        is None
+    ):
+        bare_kind = _BARE_KIND_FLATTENED_EQ
     kind, quote = frame
     if (
         kind in ("wrapper_quoted", "escaped_quoted", "double_escaped_quoted")
@@ -8932,8 +8944,7 @@ def _strict_auth_value(
             _unknown_auth_scheme_credential_start(
                 text, scheme_start, anchors, stop_at_amp, memo
             )
-            if bare_kind != _BARE_KIND_URI_QUERY
-            and not _is_reserved_anchor_shape_at(text, value_start)
+            if not _is_reserved_anchor_shape_at(text, value_start)
             else None
         )
         if unknown is not None:
@@ -11170,7 +11181,7 @@ def _strict_value_end_scan(
             i = name_start
             continue
         elif ch == "\\":
-            if uri_query and text[i + 1 : i + 2] != "\\":
+            if query_field and text[i + 1 : i + 2] != "\\":
                 # Check only the run's final backslash so even runs do not
                 # rescan their prefix at every pair.
                 run_start = _serialized_outer_quote_run_start(

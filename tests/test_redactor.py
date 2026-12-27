@@ -1758,6 +1758,26 @@ def test_a_strict_auth_allowlist_leaves_a_quoted_value_and_param_list_whole(
 
 
 @pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
+def test_a_strict_auth_query_allowlist_splits_list_elements(spec: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("auth", spec, allow_prefixes=["safe_"])]
+    )
+    for text, expected in (
+        ("?Authorization=safe_1, SECRETVALUE", "?Authorization=safe_1, ***"),
+        (
+            "X-Api-Key=k1&Authorization=safe_1, SECRETVALUE",
+            (
+                "X-Api-Key=***&Authorization=safe_1, ***"
+                if spec == "log:all"
+                else "X-Api-Key=k1&Authorization=safe_1, ***"
+            ),
+        ),
+    ):
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(expected) == expected
+
+
+@pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
 def test_a_strict_auth_allowlist_judges_and_counts_each_list_element(spec: str) -> None:
     rule = tors.Rule.builtin(
         "auth",

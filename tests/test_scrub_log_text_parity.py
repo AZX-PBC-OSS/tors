@@ -5087,6 +5087,17 @@ def test_conninfo_and_tail_hardening_parity(
     assert tors.scrub_log_text(out, rules) == out
 
 
+def test_mixed_delimiter_glued_headers_match_the_cache_free_oracle() -> None:
+    text = "authorization: a key=bauthorization=a key=b" * 4
+    rules = ("auth_headers_strict",)
+
+    out = tors.scrub_log_text(text, rules)
+
+    assert out == reference.reference_scrub_log_text_once(text, rules)
+    assert tors.scrub_log_text(out, rules) == out
+    assert reference.reference_scrub_log_text_once(out, rules) == out
+
+
 _URI_QUERY_HEADER_NAMES = (
     "x-goog-api-key",
     "x_goog_api_key",
@@ -5122,7 +5133,11 @@ def test_uri_query_header_boundaries_match_the_cache_free_oracle(
     name: str, prefix: str, rules: tuple[str, ...]
 ) -> None:
     text = f"GET https://x/v1{prefix}{name}=tok_secret rejected"
-    expected = f"GET https://x/v1{prefix}{name}=*** rejected"
+    expected = (
+        f"GET https://x/v1{prefix}{name}=***"
+        if "authorization" in name
+        else f"GET https://x/v1{prefix}{name}=*** rejected"
+    )
 
     out = tors.scrub_log_text(text, rules)
 
@@ -5131,6 +5146,15 @@ def test_uri_query_header_boundaries_match_the_cache_free_oracle(
     assert reference.reference_scrub_log_text_once(text, rules) == expected
     assert tors.scrub_log_text(out, rules) == out
     assert reference.reference_scrub_log_text(out, rules) == out
+
+    if "authorization" in name:
+        known = f"GET https://x/v1{prefix}{name}=Bearer tok123 rejected"
+        known_expected = f"GET https://x/v1{prefix}{name}=Bearer *** rejected"
+        known_out = tors.scrub_log_text(known, rules)
+        assert known_out == known_expected, (known, rules)
+        assert reference.reference_scrub_log_text(known, rules) == known_expected
+        assert reference.reference_scrub_log_text_once(known, rules) == known_expected
+        assert tors.scrub_log_text(known_out, rules) == known_out
 
 
 @given(
@@ -5184,11 +5208,15 @@ def test_uri_query_header_boundary_hypothesis_parity_and_fixed_point(
         assert out == text, (name, value, suffix, rules, out)
     if (
         owner_active
-        and not key_quoted
         and value == "tok_secret"
         and suffix in (" rejected", ", retrying", "; retrying")
     ):
-        assert suffix.strip(",; ") in out, (name, suffix, rules, out)
+        marker = suffix.strip(",; ")
+        if owner == "api_key_headers":
+            if not key_quoted:
+                assert marker in out, (name, suffix, rules, out)
+        else:
+            assert marker not in out, (name, suffix, rules, out)
 
     assert out == reference.reference_scrub_log_text(text, rules), (text, rules)
     assert tors.scrub_log_text(out, rules) == out, (text, rules, out)
@@ -5471,22 +5499,7 @@ def test_scheme_collapsed_correlation_hypothesis_parity_and_fixed_point(
     out = tors.scrub_log_text(text, rules)
 
     if "auth_headers_strict" in rules:
-        preserved_head = token_head in (
-            "Bearer",
-            "bearer",
-            "BEARER",
-            "AKIA",
-            "github",
-            "sk_live_",
-        )
-        if shape == "query" and not preserved_head:
-            # A non-preserved URI-query head masks its value to the terminating
-            # whitespace; trailing prose past that boundary is outside it.
-            scrubbed = out.split(" ", 1)[0]
-        elif shape in ("equals", "query"):
-            scrubbed = out
-        else:
-            scrubbed = out
+        scrubbed = out
         if tail in ("&next=1", "&hunter2secret") and shape in ("equals", "query"):
             assert tail in out, (text, rules, out)
         # `&` terminates only the URI-query or flattened query-frame value,

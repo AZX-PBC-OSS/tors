@@ -3338,15 +3338,22 @@ test("scrubLogText bounds URI-query header parameters at whitespace and record b
     }
   }
   for (const name of ["proxy-authorization", "proxy_authorization", "authorization"]) {
-    const text = `GET https://x/v1?${name}=tok_secret rejected`;
-    const expected = `GET https://x/v1?${name}=*** rejected`;
-    for (const rules of [["auth_headers_strict"], "all"]) {
-      assert.equal(scrubLogText(text, rules), expected, `${name} in ${JSON.stringify(rules)}`);
-      assert.equal(
-        scrubLogText(expected, rules),
-        expected,
-        `${name} in ${JSON.stringify(rules)} is a fixed point`,
-      );
+    for (const [text, expected] of [
+      [`GET https://x/v1?${name}=tok_secret rejected`, `GET https://x/v1?${name}=***`],
+      [`GET https://x/v1?${name}=CustomScheme SECRETVALUE`, `GET https://x/v1?${name}=***`],
+      [
+        `GET https://x/v1?${name}=Bearer tok123 rejected`,
+        `GET https://x/v1?${name}=Bearer *** rejected`,
+      ],
+    ]) {
+      for (const rules of [["auth_headers_strict"], "all"]) {
+        assert.equal(scrubLogText(text, rules), expected, `${name} in ${JSON.stringify(rules)}`);
+        assert.equal(
+          scrubLogText(expected, rules),
+          expected,
+          `${name} in ${JSON.stringify(rules)} is a fixed point`,
+        );
+      }
     }
   }
   const cases = [
@@ -3363,7 +3370,7 @@ test("scrubLogText bounds URI-query header parameters at whitespace and record b
     [
       "GET https://x/v1?authorization=Bearer%20tok_secret rejected",
       ["auth_headers_strict"],
-      "GET https://x/v1?authorization=*** rejected",
+      "GET https://x/v1?authorization=***",
     ],
     [
       "GET https://x/v1?authorization=Bearer tok123 rejected",

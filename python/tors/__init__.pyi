@@ -488,11 +488,13 @@ def scrub_secrets_report(
 # private-key header `-----BEGIN PRIVATE KEY-----` or
 # `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----` is preserved unconditionally.
 # URL query parameters are bounded as URI-query fields across all three auth
-# header names when immediately preceded by `?` or `&` with `=` (the bare value
-# stops at ASCII or Python Unicode whitespace, literal \t, `&`, and record
-# `,`/`;` boundaries while compact `,`/`;` stay value content; GET
-# https://x/v1?authorization=tok_secret rejected -> GET
-# https://x/v1?authorization=*** rejected). Under auth_headers_strict and
+# header names when immediately preceded by `?` or `&` with `=`. For recognized
+# schemes and scheme-collapsed correlation tokens the bare value stops at ASCII
+# or Python Unicode whitespace, literal \t, `&`, and record `,`/`;` boundaries
+# while compact `,`/`;` stay value content. Unknown schemes and opaque or
+# punctuation-led values fail closed through `&`, a logfmt field, or end of
+# record, so GET https://x/v1?authorization=tok_secret rejected -> GET
+# https://x/v1?authorization=***. Under auth_headers_strict and
 # LOG_RULES_ALL, a bare unquoted-key frame holding a scheme-collapsed
 # scrub_secrets correlation token whose head is in
 # AUTH_HEADER_SCHEMES (Authorization: Bearer~<12 lowercase hex>) keeps clean
@@ -674,9 +676,12 @@ def scrub_secrets_report(
 # keeps one stack-allocated per-lane memo with two interval slots (one per
 # query-field context) restricted to
 # stateless unquoted OAuth spans, an exact last-candidate cache keyed by anchor
-# context, cold-path BTreeMaps for multi-anchor chain verdicts and nested
-# legacy empty-header chains, and conninfo's line-scoped sibling-sequence
-# verdict memo, keeping ordinary anchor paths linear and cold
+# context, cold-path BTreeMaps for multi-anchor chain verdicts, multi-step
+# handoff chains, and nested legacy empty-header chains, two verified bare
+# fail-closed record-suffix ranges, a shared two-slot
+# verified prose-tail bank recording clean endpoints and negative-rejection
+# ranges, and conninfo's line-scoped sibling-sequence verdict memo, keeping
+# ordinary anchor paths linear and cold
 # multi-anchor chains O(N log N), with no heap allocation on ordinary
 # single-anchor paths; punctuation,
 # container-bracket, and empty-quote handling is linear in the input, with
