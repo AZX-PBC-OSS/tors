@@ -998,12 +998,23 @@ fn repeated_mid_page_body_lines_are_peeled() {
     assert_eq!(header.pages, vec![0, 1, 2, 3, 4]);
     let footer = pattern_for(&report, FurnitureBand::Footer, 0, "page #");
     assert_eq!(footer.pages, vec![0, 1, 2, 3, 4]);
+    assert_eq!(report.patterns()[0].template, "running header");
+    assert_eq!(report.patterns()[0].band, FurnitureBand::Header);
+    assert_eq!(report.patterns()[1].template, "page #");
+    assert_eq!(report.patterns()[1].band, FurnitureBand::Footer);
 
     for page_index in 0..5 {
         let page_lines = lines_on_page(&report, page_index);
         assert_eq!(page_lines.len(), 2);
         assert_eq!(page_lines[0].line_index, 0);
+        assert_eq!(page_lines[0].pattern_index, 0);
         assert_eq!(page_lines[1].line_index, 4);
+        assert_eq!(page_lines[1].pattern_index, 1);
+        for (line, template) in page_lines.iter().zip(["running header", "page #"]) {
+            let pattern = &report.patterns()[line.pattern_index];
+            assert_eq!(pattern.band, line.band);
+            assert_eq!(pattern.template, template);
+        }
     }
 }
 

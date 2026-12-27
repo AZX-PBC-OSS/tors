@@ -7,8 +7,8 @@ realistic running-header/footer corpora, false-positive rejection pins,
 codepoint offsets, strip parity against an independent Python reverse-slice
 oracle, identity preservation on untouched pages, a real generated PDF
 through ``pdf_page_text``, async parity, an 8-thread shared-report stress
-run, and disposable-child peak-RSS measurement over a 640k-matched-line
-fixture covering detection plus report conversion.
+run, and disposable-child peak-RSS and retained-RSS measurements covering
+detection plus report conversion.
 """
 
 from __future__ import annotations
@@ -808,6 +808,32 @@ _FURNITURE_PAGE_COUNT = 20_000
 _FURNITURE_SLOTS = 16
 
 
+def _decode_timeout_stream(stream: bytes | str | None) -> str:
+    if stream is None:
+        return "<unavailable>"
+    if isinstance(stream, bytes):
+        return stream.decode("utf-8", errors="replace")
+    return stream
+
+
+def _run_memory_child(
+    label: str, child: str, *args: str, timeout: float
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            [sys.executable, "-c", child, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(
+            f"{label} exceeded the {timeout:g}s deadline; captured child output:\n"
+            f"stdout: {_decode_timeout_stream(exc.stdout)}\n"
+            f"stderr: {_decode_timeout_stream(exc.stderr)}"
+        )
+
+
 def test_peak_rss_for_detection_and_conversion_stays_under_the_ceiling() -> None:
     """Detection plus Python report conversion over 20,000 pages (640,000
     matched lines) keeps the disposable child's peak RSS under 300 MiB. The
@@ -831,24 +857,13 @@ assert len(report.page_lines(0)) == slots * 2, len(report.page_lines(0))
 kib, source = _peak_kib()
 print(f"hwm={kib} kB source={source}")
 """
-    try:
-        done = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                child,
-                str(_FURNITURE_PAGE_COUNT),
-                str(_FURNITURE_SLOTS),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-    except subprocess.TimeoutExpired:
-        pytest.fail(
-            f"page furniture memory measurement exceeded the 120s deadline over "
-            f"{_FURNITURE_PAGE_COUNT} pages; child output lost on kill"
-        )
+    done = _run_memory_child(
+        f"page furniture memory measurement over {_FURNITURE_PAGE_COUNT} pages",
+        child,
+        str(_FURNITURE_PAGE_COUNT),
+        str(_FURNITURE_SLOTS),
+        timeout=120,
+    )
     assert done.returncode == 0, (
         f"page furniture memory measurement failed (rc={done.returncode}):\n"
         f"{done.stdout}\n{done.stderr}"
@@ -864,4 +879,150 @@ print(f"hwm={kib} kB source={source}")
         f"page furniture detection and conversion over {_FURNITURE_PAGE_COUNT} "
         f"pages ({_FURNITURE_PAGE_COUNT * _FURNITURE_SLOTS * 2} matched lines) "
         f"peaked at {peak} kB, over the {_FURNITURE_PEAK_RSS_CAP_KB} kB ceiling"
+    )
+
+
+_RETAINED_RSS_SLOTS = 16
+_RETAINED_RSS_SMALL_PAGES = 16_384
+_RETAINED_RSS_LARGE_PAGES = 32_768
+_RETAINED_RSS_SMALL_LINES = _RETAINED_RSS_SMALL_PAGES * _RETAINED_RSS_SLOTS * 2
+_RETAINED_RSS_LARGE_LINES = _RETAINED_RSS_LARGE_PAGES * _RETAINED_RSS_SLOTS * 2
+_RETAINED_RSS_ADDED_LINES = _RETAINED_RSS_LARGE_LINES - _RETAINED_RSS_SMALL_LINES
+_RETAINED_RSS_SMALL_CAP_KB = 75 * 1024
+_RETAINED_RSS_LARGE_CAP_KB = 140 * 1024
+_RETAINED_RSS_INCREMENTAL_CAP_KB = 75 * 1024
+_RETAINED_RSS_PEAK_GROWTH_CAP_KB = 200 * 1024
+_RETAINED_RSS_REPORT = re.compile(
+    r"before_rss=(\d+) after_rss=(\d+) retained=(-?\d+) "
+    r"peak_growth=(-?\d+) source=(\w+)"
+)
+
+_RETAINED_RSS_CHILD = peak_rss.CHILD_PEAK_KIB + """\
+import gc
+import sys
+from tors.documents import detect_page_furniture
+
+page_count = int(sys.argv[1])
+slots = int(sys.argv[2])
+
+
+def _current_rss_kib():
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+
+headers = [f"Header A{chr(ord('A') + slot)}" for slot in range(slots)]
+footers = [f"Footer A{chr(ord('A') + slot)}" for slot in range(slots)]
+page = "\\n".join(headers + footers) + "\\n"
+
+warmup = detect_page_furniture([page] * 3, header_lines=slots, footer_lines=slots)
+del warmup
+gc.collect()
+
+pages = [page] * page_count
+before_peak, _ = _peak_kib()
+before_rss = _current_rss_kib()
+report = detect_page_furniture(pages, header_lines=slots, footer_lines=slots)
+assert report.page_count == page_count, report.page_count
+assert report.non_empty_page_count == page_count, report.non_empty_page_count
+assert len(report.patterns) == slots * 2, len(report.patterns)
+assert len(report.page_lines(0)) == slots * 2, len(report.page_lines(0))
+last_lines = report.page_lines(page_count - 1)
+assert len(last_lines) == slots * 2, len(last_lines)
+del pages
+gc.collect()
+after_peak, source = _peak_kib()
+after_rss = _current_rss_kib()
+assert report.page_count == page_count
+print(
+    f"before_rss={before_rss} after_rss={after_rss} "
+    f"retained={after_rss - before_rss} peak_growth={after_peak - before_peak} "
+    f"source={source}"
+)
+"""
+
+
+def test_retained_report_rss_stays_within_packed_envelope_across_line_counts() -> None:
+    """Holding the Python report after dropping the input pages retains only
+    the packed core report and its bounded pattern leaves: the Linux procfs
+    ``VmRSS`` and peak-growth checks separate that storage from per-line
+    wrapper mirrors across two matched-line scales. Off procfs the behavioural
+    assertions still run and only the bounds skip."""
+    measurements: dict[int, tuple[int, int, int, int, str]] = {}
+    for page_count in (_RETAINED_RSS_SMALL_PAGES, _RETAINED_RSS_LARGE_PAGES):
+        label = f"page furniture retained-RSS measurement over {page_count} pages"
+        done = _run_memory_child(
+            label,
+            _RETAINED_RSS_CHILD,
+            str(page_count),
+            str(_RETAINED_RSS_SLOTS),
+            timeout=120,
+        )
+        assert done.returncode == 0, (
+            f"{label} failed (rc={done.returncode}):\n{done.stdout}\n{done.stderr}"
+        )
+        found = _RETAINED_RSS_REPORT.search(done.stdout)
+        assert found, f"{label} did not report its retained RSS:\n{done.stdout}\n{done.stderr}"
+        measurements[page_count] = (
+            int(found.group(1)),
+            int(found.group(2)),
+            int(found.group(3)),
+            int(found.group(4)),
+            found.group(5),
+        )
+
+    for measurement in measurements.values():
+        peak_rss.skip_unmeasurable_peak(measurement[4])
+
+    small_before, small_after, small_retained, _, _ = measurements[
+        _RETAINED_RSS_SMALL_PAGES
+    ]
+    large_before, large_after, large_retained, large_peak_growth, _ = measurements[
+        _RETAINED_RSS_LARGE_PAGES
+    ]
+    assert small_before > 0 and small_after > 0, (
+        f"retained RSS over {_RETAINED_RSS_SMALL_PAGES} pages read "
+        f"before={small_before} kB after={small_after} kB from procfs"
+    )
+    assert large_before > 0 and large_after > 0, (
+        f"retained RSS over {_RETAINED_RSS_LARGE_PAGES} pages read "
+        f"before={large_before} kB after={large_after} kB from procfs"
+    )
+    assert small_retained > 0, (
+        f"holding the report over {_RETAINED_RSS_SMALL_PAGES} pages "
+        f"({_RETAINED_RSS_SMALL_LINES} matched lines) grew retained RSS by "
+        f"{small_retained} kB"
+    )
+    assert large_retained > 0, (
+        f"holding the report over {_RETAINED_RSS_LARGE_PAGES} pages "
+        f"({_RETAINED_RSS_LARGE_LINES} matched lines) grew retained RSS by "
+        f"{large_retained} kB"
+    )
+    assert small_retained < _RETAINED_RSS_SMALL_CAP_KB, (
+        f"page furniture report over {_RETAINED_RSS_SMALL_PAGES} pages "
+        f"({_RETAINED_RSS_SMALL_LINES} matched lines) retained "
+        f"{small_retained} kB, over the {_RETAINED_RSS_SMALL_CAP_KB} kB ceiling"
+    )
+    assert large_retained < _RETAINED_RSS_LARGE_CAP_KB, (
+        f"page furniture report over {_RETAINED_RSS_LARGE_PAGES} pages "
+        f"({_RETAINED_RSS_LARGE_LINES} matched lines) retained "
+        f"{large_retained} kB, over the {_RETAINED_RSS_LARGE_CAP_KB} kB ceiling"
+    )
+    incremental = large_retained - small_retained
+    assert incremental < _RETAINED_RSS_INCREMENTAL_CAP_KB, (
+        f"adding {_RETAINED_RSS_ADDED_LINES} matched lines raised retained RSS "
+        f"by {incremental} kB, over the "
+        f"{_RETAINED_RSS_INCREMENTAL_CAP_KB} kB incremental ceiling"
+    )
+    assert large_peak_growth < _RETAINED_RSS_PEAK_GROWTH_CAP_KB, (
+        f"page furniture detection and conversion over {_RETAINED_RSS_LARGE_PAGES} "
+        f"pages ({_RETAINED_RSS_LARGE_LINES} matched lines) grew peak RSS by "
+        f"{large_peak_growth} kB, over the "
+        f"{_RETAINED_RSS_PEAK_GROWTH_CAP_KB} kB ceiling"
     )

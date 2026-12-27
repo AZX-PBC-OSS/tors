@@ -84,6 +84,19 @@ line) fixture through detection plus Python report conversion and bounds its
 procfs `VmHWM` under 300 MiB; off procfs that bound skips after the
 behavioural assertions run. No wall-clock threshold is asserted.
 
+The Python binding holds the packed core report directly and shares only the
+bounded furniture pattern leaves, so converting a report adds no per-line
+wrapper allocations. On Linux,
+`tests/test_documents_page_furniture.py::test_retained_report_rss_stays_within_packed_envelope_across_line_counts`
+runs disposable children at 524,288 and 1,048,576 matched lines (16 header and
+16 footer slots over 16,384 and 32,768 pages, sharing one digit-free page
+string) and bounds the child's retained `VmRSS` growth while the report is held
+after dropping the input pages: under 75 MiB at the small scale, under 140 MiB
+at the large scale, under 75 MiB incremental growth across the additional
+524,288 lines, and under 200 MiB conversion-inclusive peak growth at the large
+scale. These bounds separate the packed report storage from per-line shared
+wrapper mirrors; off procfs they skip after the behavioural assertions run.
+
 ## Fuzzy token alignment
 
 `fuzzy_align_tokens` maintains structural bounds by construction; these are

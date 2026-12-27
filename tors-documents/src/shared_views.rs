@@ -777,15 +777,15 @@ pub(crate) struct SharedFurniturePattern {
     pub(crate) evidence: documents_impl::FurnitureEvidence,
 }
 
-impl From<documents_impl::FurniturePattern> for SharedFurniturePattern {
-    fn from(pattern: documents_impl::FurniturePattern) -> Self {
+impl From<&documents_impl::FurniturePattern> for SharedFurniturePattern {
+    fn from(pattern: &documents_impl::FurniturePattern) -> Self {
         Self {
             band: pattern.band,
             slot: pattern.slot,
             fingerprint: pattern.fingerprint,
-            template: Arc::from(pattern.template),
-            sample: Arc::from(pattern.sample),
-            pages: pattern.pages.into(),
+            template: Arc::from(pattern.template.as_str()),
+            sample: Arc::from(pattern.sample.as_str()),
+            pages: Arc::from(pattern.pages.as_slice()),
             coverage: pattern.coverage,
             parity: pattern.parity,
             evidence: pattern.evidence,
@@ -806,13 +806,7 @@ pub(crate) struct SharedPageFurniture {
 
 impl From<documents_impl::FurnitureReport> for SharedPageFurniture {
     fn from(report: documents_impl::FurnitureReport) -> Self {
-        let patterns = shared_leaves(
-            report
-                .patterns()
-                .iter()
-                .cloned()
-                .map(SharedFurniturePattern::from),
-        );
+        let patterns = shared_leaves(report.patterns().iter().map(SharedFurniturePattern::from));
         Self { report, patterns }
     }
 }
@@ -1549,6 +1543,32 @@ mod tests {
 
     type FieldMutation<Core> = (&'static str, fn(&mut Core));
 
+    fn assert_mutations_break_equality<Core, View>(
+        label: &str,
+        base: &Core,
+        mutations: Vec<FieldMutation<Core>>,
+        project: impl Fn(&Core) -> View,
+    ) where
+        Core: Clone,
+        View: PartialEq + std::fmt::Debug,
+    {
+        let baseline = project(base);
+        assert_eq!(
+            baseline,
+            project(base),
+            "{label}: identical cores must build value-equal views"
+        );
+        for (field, mutate) in mutations {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert_ne!(
+                baseline,
+                project(&changed),
+                "{label}.{field} was not projected into shared-view equality"
+            );
+        }
+    }
+
     fn assert_field_mutations_break_equality<Core, View>(
         label: &str,
         base: Core,
@@ -1557,21 +1577,7 @@ mod tests {
         Core: Clone,
         View: From<Core> + PartialEq + std::fmt::Debug,
     {
-        let baseline = View::from(base.clone());
-        assert_eq!(
-            baseline,
-            View::from(base.clone()),
-            "{label}: identical cores must build value-equal views"
-        );
-        for (field, mutate) in mutations {
-            let mut changed = base.clone();
-            mutate(&mut changed);
-            assert_ne!(
-                baseline,
-                View::from(changed),
-                "{label}.{field} was not projected into shared-view equality"
-            );
-        }
+        assert_mutations_break_equality(label, &base, mutations, |core| View::from(core.clone()));
     }
 
     #[test]
@@ -2295,9 +2301,9 @@ mod tests {
     #[test]
     fn furniture_views_project_every_field_for_equality() {
         let report = furniture_report();
-        assert_field_mutations_break_equality::<_, SharedFurniturePattern>(
+        assert_mutations_break_equality(
             "FurniturePattern",
-            report.patterns()[0].clone(),
+            &report.patterns()[0],
             vec![
                 ("band", |p| p.band = documents_impl::FurnitureBand::Footer),
                 ("slot", |p| p.slot = 1),
@@ -2315,6 +2321,7 @@ mod tests {
                     p.evidence = documents_impl::FurnitureEvidence::Run
                 }),
             ],
+            |pattern| SharedFurniturePattern::from(pattern),
         );
 
         let baseline = SharedPageFurniture::from(furniture_report());
