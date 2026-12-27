@@ -834,6 +834,58 @@ def _run_memory_child(
         )
 
 
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "expected_stdout", "expected_stderr"),
+    [
+        pytest.param(
+            b"partial stdout\n",
+            b"partial stderr\n",
+            "partial stdout\n",
+            "partial stderr\n",
+            id="bytes",
+        ),
+        pytest.param(
+            "partial stdout\n",
+            "partial stderr\n",
+            "partial stdout\n",
+            "partial stderr\n",
+            id="text",
+        ),
+        pytest.param(
+            b"stdout \xff tail\n",
+            b"\xfe stderr\n",
+            "stdout \ufffd tail\n",
+            "\ufffd stderr\n",
+            id="invalid-utf8",
+        ),
+        pytest.param(None, None, "<unavailable>", "<unavailable>", id="missing"),
+    ],
+)
+def test_memory_child_timeout_diagnostic_preserves_and_decodes_streams(
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: bytes | str | None,
+    stderr: bytes | str | None,
+    expected_stdout: str,
+    expected_stderr: str,
+) -> None:
+    def timeout_run(
+        *_args: object, **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(
+            cmd=["python"], timeout=2.5, output=stdout, stderr=stderr
+        )
+
+    monkeypatch.setattr(subprocess, "run", timeout_run)
+
+    with pytest.raises(pytest.fail.Exception) as exc_info:
+        _run_memory_child("memory measurement", "child", timeout=2.5)
+
+    message = str(exc_info.value)
+    assert "memory measurement exceeded the 2.5s deadline" in message
+    assert f"stdout: {expected_stdout}" in message
+    assert f"stderr: {expected_stderr}" in message
+
+
 def test_peak_rss_for_detection_and_conversion_stays_under_the_ceiling() -> None:
     """Detection plus Python report conversion over 20,000 pages (640,000
     matched lines) keeps the disposable child's peak RSS under 300 MiB. The
