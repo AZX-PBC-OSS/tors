@@ -1,0 +1,68 @@
+{
+  "comment": "We pin the authorization and API-key header frames every surface masks while keeping the surrounding header names, known/safe schemes, and diagnostics intact; the strict unknown-scheme case intentionally masks CustomScheme.",
+  "schema_version": 1,
+  "domain": "headers",
+  "cases": [
+    {
+      "id": "auth-headers-bearer-masks-value",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers"],
+      "input": "Authorization: Bearer SECRETALPHA",
+      "options": {},
+      "expected_text": "Authorization: Bearer ***",
+      "must_not_contain": ["SECRETALPHA"],
+      "must_preserve": ["Authorization: Bearer "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "auth-headers-strict-masks-unknown-scheme",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers_strict"],
+      "input": "Authorization: CustomScheme secret-value",
+      "options": {},
+      "expected_text": "Authorization: ***",
+      "must_not_contain": ["CustomScheme", "secret-value"],
+      "must_preserve": ["Authorization: "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "auth-headers-strict-preserves-trailing-prose",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers_strict"],
+      "input": "Authorization: Bearer super-secret-jwt db connection dropped",
+      "options": {},
+      "expected_text": "Authorization: Bearer *** db connection dropped",
+      "must_not_contain": ["super-secret-jwt"],
+      "must_preserve": ["Authorization: Bearer ", "db connection dropped"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "proxy-authorization-bearer-masks-value",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers"],
+      "input": "Proxy-Authorization: Bearer SECRETALPHA",
+      "options": {},
+      "expected_text": "Proxy-Authorization: Bearer ***",
+      "must_not_contain": ["SECRETALPHA"],
+      "must_preserve": ["Proxy-Authorization: Bearer "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "api-key-header-masks-value",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": ["api_key_headers"],
+      "input": "x-api-key: SECRETVALUE",
+      "options": {},
+      "expected_text": "x-api-key: ***",
+      "must_not_contain": ["SECRETVALUE"],
+      "must_preserve": ["x-api-key: "],
+      "surfaces": ["rust", "python", "node"]
+    }
+  ],
+  "reserved_ids": ["strict-auth-query-anchored-unknown-scheme"]
+}

@@ -1,0 +1,152 @@
+{
+  "comment": "We pin the compiled redactor over the portable rule spec: builtin lanes, custom prefix and kv rules, literal replacements, default replacement, span geometry, and multi-round convergence.",
+  "schema_version": 1,
+  "domain": "redactor",
+  "cases": [
+    {
+      "id": "builtin-log-default-masks-bearer",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "builtin", "name": "log_default", "builtin": "log:default"}],
+      "input": "Authorization: Bearer SECRETALPHA",
+      "options": {},
+      "expected_text": "Authorization: Bearer ***",
+      "must_not_contain": ["SECRETALPHA"],
+      "must_preserve": ["Authorization: Bearer "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "prefix-masks-marker-tail",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}
+      ],
+      "input": "id sk-TOPSECRET123 ok",
+      "options": {},
+      "expected_text": "id *** ok",
+      "must_not_contain": ["TOPSECRET123", "sk-"],
+      "must_preserve": ["id ", " ok"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "kv-preserves-key-and-sibling",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "kv", "name": "password", "keys": ["password"]}],
+      "input": "password=hunter2 status=200",
+      "options": {},
+      "expected_text": "password=*** status=200",
+      "must_not_contain": ["hunter2"],
+      "must_preserve": ["password=", " status=200"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "literals-template-with-spans",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "literals",
+          "name": "marker",
+          "label": "literal-marker",
+          "literals": ["SECRETVALUE"],
+          "replace": {"mode": "literal", "value": "[redacted]"}
+        }
+      ],
+      "input": "prefix SECRETVALUE suffix",
+      "options": {},
+      "expected_text": "prefix [redacted] suffix",
+      "expected_spans": [
+        {"start": 7, "end": 18, "rule": "marker", "label": "literal-marker"}
+      ],
+      "must_not_contain": ["SECRETVALUE"],
+      "must_preserve": ["prefix ", " suffix"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "default-replace-option-applies",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "literals", "name": "marker", "literals": ["SECRETVALUE"]}
+      ],
+      "input": "x SECRETVALUE y",
+      "options": {"default_replace": "[gone]"},
+      "expected_text": "x [gone] y",
+      "must_not_contain": ["SECRETVALUE"],
+      "must_preserve": ["x ", " y"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "multi-round-converges-within-budget",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "literals", "name": "third", "stage": 2, "literals": ["ccc"], "replace": "bbb"},
+        {"kind": "literals", "name": "second", "stage": 1, "literals": ["bbb"], "replace": "aaa"},
+        {"kind": "literals", "name": "first", "stage": 0, "literals": ["aaa"], "replace": "***"}
+      ],
+      "input": "ccc",
+      "options": {"max_rounds": 3},
+      "expected_text": "***",
+      "must_not_contain": ["ccc", "bbb", "aaa"],
+      "must_preserve": ["***"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "unknown-builtin-refuses",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "builtin", "name": "unknown", "builtin": "log:not-a-preset"}],
+      "input": "Authorization: Bearer SECRETALPHA",
+      "options": {},
+      "expected_error_kind": "refused",
+      "refusal_code": "invalid_rule",
+      "must_not_contain": ["SECRETALPHA"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "kv-null-anchors-accept-any-anchor",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "kv",
+          "name": "token",
+          "keys": ["token"],
+          "anchors": null,
+          "quote_modes": ["unquoted"]
+        }
+      ],
+      "input": "/token=abc",
+      "options": {},
+      "expected_text": "/token=***",
+      "must_not_contain": ["abc"],
+      "must_preserve": ["/token="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "prefix-null-maximal-uses-default",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "prefix",
+          "name": "sk",
+          "prefixes": ["sk-"],
+          "min_tail": 4,
+          "maximal": null
+        }
+      ],
+      "input": "id sk-TOPSECRET123 ok",
+      "options": {},
+      "expected_text": "id *** ok",
+      "must_not_contain": ["TOPSECRET123", "sk-"],
+      "must_preserve": ["id ", " ok"],
+      "surfaces": ["rust", "python", "node"]
+    }
+  ],
+  "reserved_ids": []
+}

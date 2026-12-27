@@ -1,0 +1,139 @@
+{
+  "comment": "We describe the shared scrubbing contract corpus in one place so every surface validates the same file shape, domain vocabulary, operations, and supported surfaces. The loaders read this document and reject unknown fields, missing required fields, unknown domains or operations, duplicate ids, and unsupported surfaces before any case executes. Following the repository's corpus convention, any %% marker inside a case input, expected text, expected match, canary list, or preservation list is spliced out by each loader before execution, so committed corpus data never carries a contiguous vendor credential. The optional refusal_code field is asserted only by the Node loader's expectedErrorCode path in tors-wasm/js/tests/contract.test.mjs, while the Rust and Python loaders validate its shape but assert only the canonical expected_error_kind refusal kind.",
+  "schema_version": 1,
+  "surfaces": ["rust", "python", "node"],
+  "domains": {
+    "headers": ["scrub_log_text"],
+    "uri": ["scrub_log_text"],
+    "conninfo": ["scrub_log_text"],
+    "cookies": ["scrub_log_text"],
+    "serialized": ["scrub_log_text"],
+    "secrets": ["scrub_secrets"],
+    "pii": ["scrub_pii"],
+    "redactor": ["redactor"],
+    "key_matcher": ["key_matcher"],
+    "limits": ["scrub_log_text", "scrub_secrets", "scrub_pii", "redactor"]
+  },
+  "file_fields": {
+    "required": ["comment", "schema_version", "domain", "cases", "reserved_ids"],
+    "optional": []
+  },
+  "case_fields": {
+    "required": [
+      "id",
+      "domain",
+      "operation",
+      "spec",
+      "input",
+      "options",
+      "must_not_contain",
+      "must_preserve",
+      "surfaces"
+    ],
+    "optional": [
+      "expected_text",
+      "expected_error_kind",
+      "expected_spans",
+      "refusal_code",
+      "expected_match",
+      "expected_sensitive"
+    ]
+  },
+  "operations": {
+    "scrub_log_text": {
+      "options": ["max_input_chars", "on_limit_exceeded", "overflow_replacement"],
+      "required_options": [],
+      "expectation": "text_or_error"
+    },
+    "scrub_secrets": {
+      "options": ["salt", "max_input_chars", "on_limit_exceeded", "overflow_replacement"],
+      "required_options": ["salt"],
+      "expectation": "text_or_error"
+    },
+    "scrub_pii": {
+      "options": ["salt", "max_input_chars", "on_limit_exceeded", "overflow_replacement"],
+      "required_options": ["salt"],
+      "expectation": "text_or_error"
+    },
+    "redactor": {
+      "options": [
+        "default_replace",
+        "salt",
+        "max_spans",
+        "max_input_chars",
+        "max_rounds",
+        "on_limit_exceeded",
+        "overflow_replacement"
+      ],
+      "required_options": [],
+      "expectation": "text_or_error"
+    },
+    "key_matcher": {
+      "options": [],
+      "required_options": [],
+      "expectation": "match_and_sensitive"
+    }
+  },
+  "error_kinds": [
+    "refused",
+    "span_limit_exceeded",
+    "char_limit_exceeded",
+    "input_limit_exceeded",
+    "round_limit_exceeded"
+  ],
+  "pii_spec_fields": ["rules", "families"],
+  "redactor_rule_fields": [
+    "kind",
+    "name",
+    "label",
+    "priority",
+    "stage",
+    "validator",
+    "allow_prefixes",
+    "allow_exact",
+    "allow_case_insensitive",
+    "replace",
+    "builtin",
+    "prefixes",
+    "min_tail",
+    "max_tail",
+    "maximal",
+    "tail_charset",
+    "case_insensitive",
+    "left_boundary",
+    "right_boundary",
+    "escape_carveouts",
+    "segments",
+    "phrases",
+    "value_segments",
+    "sep_chars",
+    "max_sep_bytes",
+    "redact_target",
+    "keys",
+    "key_match",
+    "separators",
+    "anchors",
+    "allow_spaces",
+    "quote_modes",
+    "split_camel_case",
+    "separator_equivalence",
+    "case_fold",
+    "preserve_key",
+    "literals",
+    "schemes",
+    "allow_hosts"
+  ],
+  "key_matcher_spec_fields": [
+    "keys",
+    "exact_keys",
+    "match_mode",
+    "separators",
+    "case_insensitive",
+    "case_fold",
+    "split_camel_case",
+    "separator_equivalence",
+    "max_input_chars",
+    "on_limit_exceeded"
+  ],
+  "span_fields": ["start", "end", "rule", "label"]
+}
