@@ -140,12 +140,13 @@ jobs:
           name: wheels-${{ matrix.os }}-${{ matrix.target }}
           path: dist
 
-  # The version-lockstep gate, hoisted into its own job that every PyPI and npm
-  # publish job needs: nothing reaches those registries unless every build leg
-  # (base and payload) succeeded AND the base/payload and npm surfaces lock, so
-  # neither wheel can ship alone and leave `pip install tors[documents]`
-  # unsatisfiable for that minor (the v0.6.0 failure mode), and the npm
-  # package cannot ship a version the Python release does not carry.
+  # The version-lockstep gate, hoisted into its own job that every publish job
+  # needs (PyPI base, PyPI documents, npm, and crates.io): nothing reaches any
+  # registry unless every build leg (base and payload) succeeded AND the
+  # base/payload, npm, and crate surfaces lock, so neither wheel can ship alone
+  # and leave `pip install tors[documents]` unsatisfiable for that minor (the
+  # v0.6.0 failure mode), and neither npm nor crates.io can ship a version the
+  # Python release does not carry.
   version-lockstep:
     name: Assert base/payload version lockstep
     needs:
@@ -496,9 +497,13 @@ jobs:
 
   publish-crate:
     name: Publish to crates.io
-    # Independent of the PyPI leg above: the crate (published as `tors-core`, see
-    # Cargo.toml's own comment on the name collision) needs no wheel artifacts, just the
-    # source tree and Cargo.lock, so it runs in parallel rather than behind `needs`.
+    needs: [version-lockstep]
+    # Gated on `version-lockstep` like the PyPI and npm lanes: `cargo publish` to
+    # crates.io is irreversible, so it must not start unless every build leg
+    # succeeded and the tagged tree's versions lock. The crate (published as
+    # `tors-core`, see Cargo.toml's own comment on the name collision) needs no
+    # wheel artifacts, just the source tree and Cargo.lock, so the gate is all it
+    # waits on.
     #
     # First release only: crates.io has no PyPI-style "pending trusted publisher" for a
     # crate that has never been published, so the very first `tors-core` release must be

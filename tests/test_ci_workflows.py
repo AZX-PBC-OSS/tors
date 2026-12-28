@@ -7,12 +7,15 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from workflow_yaml import (
     job_env,
+    job_needs,
     job_steps,
     load_workflow_jobs,
     step_run,
@@ -363,6 +366,143 @@ def test_npm_publish_step_is_idempotent_and_uses_provenance_flags(tmp_path: Path
         f"view {spec} version",
         "publish . --ignore-scripts --provenance --access public",
     ]
+
+
+def _assert_publish_jobs_gated_on_version_lockstep(
+    jobs: Mapping[str, Mapping[str, Any]], *, context: str
+) -> None:
+    """Require every ``publish*`` job to wait on a ``version-lockstep`` gate
+    that can itself fail.
+
+    Publishes are the irreversible steps of the release workflow (PyPI, npm,
+    crates.io all reject a version once shipped), so a publish lane that can
+    start before the lockstep gate fails is a defect the guard must name.
+    A gate job with a condition or ``continue-on-error`` reports success
+    while its check fails, un-gating every lane at once, so it fails closed
+    here too.
+    """
+    publish_job_ids = sorted(job_id for job_id in jobs if job_id.startswith("publish"))
+    assert publish_job_ids, f"{context}: no publish jobs found to gate"
+    assert "version-lockstep" in jobs, (
+        f"{context}: version-lockstep gate job is missing; publish 'needs' would dangle"
+    )
+    gate = jobs["version-lockstep"]
+    assert "if" not in gate and "continue-on-error" not in gate, (
+        f"{context}:version-lockstep must fail closed; a job condition or "
+        "continue-on-error could report success while the lockstep check fails, "
+        "letting every publish lane run past a failed gate"
+    )
+    for job_id in publish_job_ids:
+        needs = job_needs(jobs[job_id], context=f"{context}:{job_id}")
+        assert "version-lockstep" in needs, (
+            f"{context}:{job_id}: publish job is not gated on version-lockstep "
+            f"(needs: {needs!r}); an irreversible publish could start before the gate fails"
+        )
+        assert "if" not in jobs[job_id], (
+            f"{context}:{job_id}: publish job must not declare 'if'; "
+            "a status condition could run it after version-lockstep fails"
+        )
+
+
+def test_every_publish_job_gates_on_version_lockstep() -> None:
+    jobs = load_workflow_jobs(_PUBLISH_WORKFLOW)
+    publish_lanes = {"publish", "publish-documents", "publish-npm", "publish-crate"}
+    missing = publish_lanes - set(jobs)
+    assert not missing, (
+        f"{_PUBLISH_WORKFLOW.name} is missing publish job(s) {sorted(missing)}; "
+        "the gate guard no longer covers every registry lane"
+    )
+    _assert_publish_jobs_gated_on_version_lockstep(jobs, context=_PUBLISH_WORKFLOW.name)
+
+
+def test_publish_workflow_keeps_wheel_builds_parallel_behind_the_lockstep_gate() -> None:
+    jobs = load_workflow_jobs(_PUBLISH_WORKFLOW)
+    for job_id in ("wheels-linux", "sdist", "wheels-linux-documents"):
+        assert job_needs(jobs[job_id], context=f"{_PUBLISH_WORKFLOW.name}:{job_id}") == [], (
+            f"{_PUBLISH_WORKFLOW.name}:{job_id} must start immediately: the wheel "
+            "build legs are meant to run in parallel"
+        )
+    assert job_needs(jobs["wheels-other"], context=f"{_PUBLISH_WORKFLOW.name}:wheels-other") == [
+        "wheels-linux"
+    ]
+    assert job_needs(
+        jobs["wheels-other-documents"], context=f"{_PUBLISH_WORKFLOW.name}:wheels-other-documents"
+    ) == ["wheels-linux-documents"]
+    lockstep_needs = job_needs(
+        jobs["version-lockstep"], context=f"{_PUBLISH_WORKFLOW.name}:version-lockstep"
+    )
+    assert set(lockstep_needs) == {
+        "wheels-linux",
+        "wheels-other",
+        "sdist",
+        "wheels-linux-documents",
+        "wheels-other-documents",
+    }, (
+        f"{_PUBLISH_WORKFLOW.name}:version-lockstep must wait on every wheel build leg "
+        f"so no publish starts until every build succeeded, got {sorted(lockstep_needs)}"
+    )
+
+
+def test_ungated_publish_job_fails_the_version_lockstep_guard(tmp_path: Path) -> None:
+    workflow = tmp_path / "publish.yml"
+    workflow.write_text(
+        "jobs:\n"
+        "  version-lockstep:\n"
+        "    runs-on: ubuntu-latest\n"
+        "  publish:\n"
+        "    needs: version-lockstep\n"
+        "  publish-crate:\n"
+        "    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="publish-crate.*not gated on version-lockstep"):
+        _assert_publish_jobs_gated_on_version_lockstep(
+            load_workflow_jobs(workflow), context=workflow.name
+        )
+
+
+@pytest.mark.parametrize(
+    "gate_override",
+    ["if: always()", "continue-on-error: true"],
+    ids=["if-always", "continue-on-error"],
+)
+def test_weakened_version_lockstep_gate_fails_the_guard(
+    tmp_path: Path, gate_override: str
+) -> None:
+    workflow = tmp_path / "publish.yml"
+    workflow.write_text(
+        "jobs:\n"
+        "  version-lockstep:\n"
+        f"    {gate_override}\n"
+        "    runs-on: ubuntu-latest\n"
+        "  publish-crate:\n"
+        "    needs: [version-lockstep]\n"
+        "    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="version-lockstep.*must fail closed"):
+        _assert_publish_jobs_gated_on_version_lockstep(
+            load_workflow_jobs(workflow), context=workflow.name
+        )
+
+
+def test_conditional_publish_job_cannot_bypass_version_lockstep(tmp_path: Path) -> None:
+    workflow = tmp_path / "publish.yml"
+    workflow.write_text(
+        "jobs:\n"
+        "  version-lockstep:\n"
+        "    runs-on: ubuntu-latest\n"
+        "  publish-crate:\n"
+        "    needs: [version-lockstep]\n"
+        "    if: always()\n"
+        "    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(AssertionError, match="publish-crate.*must not declare 'if'"):
+        _assert_publish_jobs_gated_on_version_lockstep(
+            load_workflow_jobs(workflow), context=workflow.name
+        )
 
 
 def _assert_setup_uv_jobs_pin_uv_python(workflow: Path) -> list[str]:
