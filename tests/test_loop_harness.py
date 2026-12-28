@@ -40,6 +40,8 @@ import tors  # noqa: F401 -- the harness's subjects are tors ops in the real cel
 from loop_harness import (
     _CONTROL_WINDOW_S,
     assert_bounded,
+    assert_grows_within,
+    assert_growth_within,
     assert_heartbeat_clean,
     first_clean,
     first_clean_ratio,
@@ -331,6 +333,62 @@ def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypa
     descheduled_ms = min_thread_cpu_ms(descheduled, samples=1, warmup=0)
 
     assert (alone_ms, quad_ms, descheduled_ms) == pytest.approx((2.0, 8.0, 2.0))
+
+
+def test_growth_gate_fails_a_superlinear_pair_and_passes_a_linear_one(
+    monkeypatch,
+) -> None:
+    """``assert_grows_within`` measures each side with ``min_thread_cpu_ms``
+    for its warmup plus requested samples and judges the ratio with the shared
+    message, while ``assert_growth_within`` judges an already-measured pair:
+    a linear 4x pair passes a 6x gate, and a 10x pair fails with its label."""
+    clock = _FakeClock()
+    monkeypatch.setattr(loop_harness, "time", clock)
+    calls = {"small": 0, "large": 0}
+
+    def small() -> None:
+        calls["small"] += 1
+        clock.cpu += 0.001
+
+    def linear_large() -> None:
+        calls["large"] += 1
+        clock.cpu += 0.004
+
+    assert_grows_within(
+        small,
+        linear_large,
+        allowed=6.0,
+        label="the linear shape",
+        claim="the shape regressed",
+        samples=2,
+    )
+    assert calls == {"small": 3, "large": 3}
+
+    def superlinear_large() -> None:
+        clock.cpu += 0.010
+
+    with pytest.raises(AssertionError) as raised:
+        assert_grows_within(
+            small,
+            superlinear_large,
+            allowed=6.0,
+            label="the superlinear shape",
+            claim="the shape regressed",
+            samples=2,
+        )
+    assert str(raised.value) == (
+        "the superlinear shape: 10.00ms of CPU vs 1.00ms "
+        "(ratio 10.00x, allowed 6.0x): the shape regressed"
+    )
+
+    with pytest.raises(AssertionError):
+        assert_growth_within(
+            2.0,
+            20.0,
+            allowed=6.0,
+            label="the measured pair",
+            claim="the shape regressed",
+        )
 
 
 def test_the_thread_cpu_measurement_stops_the_clock_before_tearing_the_result_down(

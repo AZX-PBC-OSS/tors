@@ -36,7 +36,7 @@ pytest.importorskip("json_repair")  # pin: pyproject.toml's json-repair pin (cur
 
 import json_repair  # noqa: E402
 import tors  # noqa: E402
-from loop_harness import min_thread_cpu_ms  # noqa: E402
+from loop_harness import assert_grows_within  # noqa: E402
 
 _MIB = 1024 * 1024
 _SAMPLES = 5
@@ -113,32 +113,6 @@ def _min_wall_ms(op: Callable[[str], object], arg: str) -> float:
     return best * 1000.0
 
 
-def _assert_grows_within(
-    small: Callable[[], object],
-    large: Callable[[], object],
-    *,
-    allowed: float,
-    label: str,
-    claim: str,
-) -> None:
-    """The growth cells' gate: the large size's cost must stay under
-    ``allowed`` x the small size's, measured in the calling thread's CPU time
-    (``loop_harness.min_thread_cpu_ms``).
-
-    Repair is single-threaded CPU work, so CPU time is the same class the
-    wall measures minus the co-tenants: the two sizes were measured in wall
-    time before, and at load 89 the 100k lookahead shape's ~17ms side read
-    10.1x the ~9ms side against its 3.5x gate with no code change. The CPU
-    readings are the shapes' own work (1.1-2.1x for a linear class; ~4x for
-    the escaped-delimiter and merge ladders' 4x spans) at any load."""
-    small_ms = min_thread_cpu_ms(small, samples=2)
-    large_ms = min_thread_cpu_ms(large, samples=2)
-    assert large_ms < allowed * small_ms, (
-        f"{label}: {large_ms:.2f}ms of CPU vs {small_ms:.2f}ms "
-        f"(ratio {large_ms / small_ms:.2f}x, allowed {allowed:.1f}x): {claim}"
-    )
-
-
 def _assert_cell_beats_the_oracle(name: str, raw: str) -> None:
     """One measurement cell: outputs equal, then tors' best wall under the
     margin times the oracle's best wall on the same bytes."""
@@ -196,13 +170,13 @@ def test_escaped_delimiter_run_scales_linearly_not_quadratically() -> None:
     cost. The whole-accumulator rescan this gate pins out was O(n^2):
     16x per quadrupling, ~1.2s at 16k fragments. Machine-speed-immune by
     construction: a ratio of two measurements on the same box, in the
-    calling thread's CPU time (see ``_assert_grows_within``)."""
+    calling thread's CPU time (see ``assert_grows_within``)."""
     frag = r"{\"k\": 1}"
     small = "{" + frag * 8_000 + "}"
     large = "{" + frag * 32_000 + "}"
     # Linear scaling: 4x the fragments = 4x the cost; 1.5x slack for cache
     # effects. Quadratic would need 16x and fails loudly.
-    _assert_grows_within(
+    assert_grows_within(
         lambda: tors.repair_json(small, skip_json_loads=True),
         lambda: tors.repair_json(large, skip_json_loads=True),
         allowed=6.0,
@@ -221,17 +195,57 @@ def test_sequential_merge_scales_linearly_not_quadratically() -> None:
     was O(M^2): 16x per quadrupling, ~5s at 200k merges from 1.6 MB of
     input. Machine-speed-immune by construction: the assertion is a ratio
     of two measurements on the same box, in the calling thread's CPU time
-    (see ``_assert_grows_within``)."""
+    (see ``assert_grows_within``)."""
     small = _seq_merge_payload(25_000)
     large = _seq_merge_payload(100_000)
     # Linear scaling: 4x the merges = 4x the cost; 1.5x slack for cache
     # effects. Quadratic would need 16x and fails loudly.
-    _assert_grows_within(
+    assert_grows_within(
         lambda: tors.repair_json(small, skip_json_loads=True),
         lambda: tors.repair_json(large, skip_json_loads=True),
         allowed=6.0,
         label="the sequential merge run (100k vs 25k merges)",
         claim="the per-merge row-width rescan is back",
+    )
+
+
+def _minus_run_payload(count: int) -> str:
+    """One object whose value is a punctuation-dense number run: every
+    '-' is a number char that is not an exponent sign, so the run only
+    ends at the closing brace."""
+    return '{"k": 1' + "-1" * count + "}"
+
+
+def test_punctuation_dense_number_run_scales_linearly_not_quadratically() -> None:
+    """parse_number's run loop checks each '+'/'-' against the previously
+    EMITTED char, a constant-time byte peek (the accumulation is ASCII
+    only), so quadrupling the run quadruples the work. The gate pins out
+    any per-sign rescan of the accumulated text: a stateful walk like the
+    streaming lane's ``rev().find`` over underscores is not foldable to
+    O(1) by the optimizer and would read 16x per quadrupling. Machine
+    speed-immune by construction: a ratio of two measurements on the same
+    box, in the calling thread's CPU time (see ``assert_grows_within``),
+    and the exact deterministic outputs are asserted before the timing
+    gate."""
+    small = _minus_run_payload(25_000)
+    large = _minus_run_payload(100_000)
+    # Deterministic exact outputs first: the run ends on a digit (no
+    # trailing rollback), so the whole shape comes back as the fallback
+    # range string.
+    assert tors.repair_json_loads(small, skip_json_loads=True) == {
+        "k": "1" + "-1" * 25_000
+    }
+    assert tors.repair_json_loads(large, skip_json_loads=True) == {
+        "k": "1" + "-1" * 100_000
+    }
+    # Linear scaling: 4x the run = 4x the cost; 1.5x slack for cache
+    # effects. Quadratic would need 16x and fails loudly.
+    assert_grows_within(
+        lambda: tors.repair_json(small, skip_json_loads=True),
+        lambda: tors.repair_json(large, skip_json_loads=True),
+        allowed=6.0,
+        label="the punctuation-dense number run (4x the run)",
+        claim="the per-sign rescan of the accumulated number text is back",
     )
 
 
@@ -298,13 +312,13 @@ def test_adversarial_lookahead_shapes_stay_linear(
     amortized-O(1) per event, so any superlinear creep is a regression of
     the class, not noise (measured in the calling thread's CPU time, so a
     co-tenant stall cannot read as growth; see
-    ``_assert_grows_within``). The in-cell verdict pins are the shapes'
+    ``assert_grows_within``). The in-cell verdict pins are the shapes'
     oracle-pinned outputs, so a fast-but-wrong scan can never pass on the
     growth ratio alone."""
     small, large = build(50_000), build(100_000)
     assert tors.repair_json_loads(small, skip_json_loads=True) == pin(50_000)
     assert tors.repair_json_loads(large, skip_json_loads=True) == pin(100_000)
-    _assert_grows_within(
+    assert_grows_within(
         lambda: tors.repair_json(small, skip_json_loads=True),
         lambda: tors.repair_json(large, skip_json_loads=True),
         allowed=3.5,

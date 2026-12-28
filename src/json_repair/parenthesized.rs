@@ -33,7 +33,7 @@
 //! through `Parser::parse`: what `repair_json(..., skip_json_loads=True,
 //! return_objects=True)` runs), plus the two direct classifier batteries.
 //! The assertions that intentionally live only in the pytest corpus
-//! (`tests/test_json_repair.py`, agent C's): the serialized-string forms of
+//! (`tests/test_json_repair_*.py`): the serialized-string forms of
 //! these inputs and every case whose behavior belongs to
 //! `string.rs`/`parser.rs`/`object.rs`/`array.rs`'s own batteries.
 

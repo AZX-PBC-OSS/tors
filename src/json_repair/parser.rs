@@ -6,15 +6,15 @@
 //! the whitespace scans); the parse methods themselves are split across the
 //! sibling files exactly like upstream split its modules:
 //!
-//! - here (agent A2's section, below the utilities): `parse_json`
+//! - here (below the utilities): `parse_json`
 //!   (the dispatch loop + schema fast-path suffix probe), `parse`
 //!   /`parse_with_schema` (the top-level orchestration incl. the salvage
 //!   fragment loop), `parse_number` (parse_number.py), `parse_comment`
 //!   (parse_comment.py).
-//! - `string.rs` (agent A3): `parse_string` + every parse_string.py helper.
-//! - `object.rs` (agent A4): `parse_object` (parse_object.py).
-//! - `array.rs` (agent A4): `parse_array` (parse_array.py).
-//! - `parenthesized.rs` (agent A4): the tuple/grouping classifiers and
+//! - `string.rs`: `parse_string` + every parse_string.py helper.
+//! - `object.rs`: `parse_object` (parse_object.py).
+//! - `array.rs`: `parse_array` (parse_array.py).
+//! - `parenthesized.rs`: the tuple/grouping classifiers and
 //!   `parse_parenthesized` (parser_parenthesized.py).
 //!
 //! # The pinned cross-file surface
@@ -24,7 +24,7 @@
 //! against them exactly:
 //!
 //! ```rust,ignore
-//! // parser.rs (A2):
+//! // parser.rs:
 //! impl Parser {
 //!     fn parse_json(&mut self, schema: Option<&Value>, path: &str,
 //!                   finalize_schema: bool, record_top_level_value: bool)
@@ -35,17 +35,17 @@
 //!     fn parse_comment(&mut self, record_top_level_value: bool) -> Result<Value, String>;
 //!     fn take_repairer(&mut self) -> Option<SchemaRepairer>;    // back to repair() for the final validate
 //! }
-//! // string.rs (A3):
+//! // string.rs:
 //! impl Parser {
 //!     fn parse_string(&mut self) -> Result<Value, String>;
 //!     fn parse_json_llm_block(&mut self) -> Result<Option<Value>, String>; // Python's `False` -> Ok(None)
 //! }
-//! // object.rs (A4):
+//! // object.rs:
 //! impl Parser { fn parse_object(&mut self, schema: Option<&Value>, path: &str) -> Result<Value, String>; }
-//! // array.rs (A4):
+//! // array.rs:
 //! impl Parser { fn parse_array(&mut self, schema: Option<&Value>, path: &str,
 //!                              closing_delimiter: char) -> Result<Value, String>; }
-//! // parenthesized.rs (A4):
+//! // parenthesized.rs:
 //! impl Parser {
 //!     fn parenthesized_is_explicit_tuple(&self) -> bool;
 //!     fn top_level_parenthesized_can_start_value(&self) -> bool;
@@ -58,7 +58,7 @@
 //! (including on the early-return paths: the Python context manager pops
 //! on every exit, so every `?`/early return inside such a region needs its
 //! pop; the simplest faithful shape is a closure or a guard run to the
-//! region's end, A3/A4's call).
+//! region's end).
 //!
 //! `self.log(...)` sites in the Python sources become rationale comments
 //! here (upstream's log texts are not ported; the diagnostics surface is
@@ -66,9 +66,10 @@
 
 use super::char_buffer::CharBuffer;
 use super::{
-    DEADLINE_FORCE_SCAN_CHARS, DeadlineMeter, MAX_NESTING, NUMBER_CHARS, STRING_DELIMITERS, Value,
+    DEADLINE_FORCE_SCAN_CHARS, DeadlineMeter, MAX_NESTING, STRING_DELIMITERS, Value,
+    is_number_run_char,
 };
-use crate::json_schema_impl::{ResolvedSchema, SchemaRepairer};
+use crate::json_schema_impl::{ResolvedSchema, SchemaRepairer, TRUE_SCHEMA, resolve_schema_at};
 use crate::normalize_impl::is_py_whitespace;
 
 /// json_context.py's `ContextValues`.
@@ -77,6 +78,35 @@ pub(crate) enum Ctx {
     ObjectKey,
     ObjectValue,
     Array,
+}
+
+/// json_parser.py's `_resolve_schema_for_parse`: decide whether this
+/// `parse_json` call is schema-guided, and with which schema. The
+/// repairer engages only when real guidance was passed (None and a
+/// `true` schema mean "no constraints"); `$ref` chains resolve here so
+/// the container parsers see the target schema. Returns
+/// (repairer-active, schema-to-use). The result borrows either the
+/// caller's root reference or the passed schema, never the repairer.
+fn resolve_schema_for_parse<'a>(
+    root: &'a Value,
+    schema: Option<&'a Value>,
+) -> Result<(bool, Option<&'a Value>), String> {
+    let Some(schema_value) = schema else {
+        return Ok((false, None));
+    };
+    if matches!(schema_value, Value::Bool(true)) {
+        return Ok((false, Some(schema_value)));
+    }
+    match resolve_schema_at(root, schema_value)? {
+        // Resolved to `true`: no guidance. Upstream keeps the resolved
+        // schema and drops the repairer; the schema value is dead weight
+        // from here on either way. A `false` resolution has no
+        // ResolvedSchema variant: the repairer maps it to the "Schema does
+        // not allow any values." Err carried by `?` above, which is
+        // exactly upstream's raise for it.
+        ResolvedSchema::True => Ok((false, Some(&TRUE_SCHEMA))),
+        ResolvedSchema::Schema(resolved) => Ok((true, Some(resolved))),
+    }
 }
 
 /// json_parser.py's `JSONParser`: the mutable repair machine. The input is
@@ -563,15 +593,14 @@ impl<'a> Parser<'a> {
             // with a schema attached.
             return Err("parse_with_schema requires a schema".into());
         };
-        let (is_salvage, root) = (repairer.is_salvage(), repairer.root().clone());
+        let is_salvage = repairer.is_salvage();
         if is_salvage {
             return self.parse_top_level_salvage_with_schema();
         }
-        // The root schema has to stay referenced across the whole loop while
-        // the parser is &mut, so clone it once into this frame (schemas are
-        // small; the per-parse clone is the pattern the design doc pins for
-        // exactly this borrow tangle).
-        self.parse_top_level(|p| p.parse_json(Some(&root), "$", true, false))
+        // The shared handle keeps the repairer's own heap-stable root tree
+        // referenced across the whole loop while the parser is &mut.
+        let root = repairer.root_handle();
+        self.parse_top_level(|p| p.parse_json(Some(root.as_ref()), "$", true, false))
     }
 
     /// json_parser.py's `_parse_top_level`: parse one element, and when the
@@ -632,14 +661,14 @@ impl<'a> Parser<'a> {
     /// so the loop always makes progress.
     fn parse_top_level_salvage_with_schema(&mut self) -> Result<Value, String> {
         let root = match self.schema_repairer.as_ref() {
-            Some(repairer) => repairer.root().clone(),
+            Some(repairer) => repairer.root_handle(),
             None => return Err("parse_with_schema requires a schema".into()),
         };
         let mut last_error: Option<String> = None;
         while self.has_more_input() {
             self.ctx_clear();
             self.deferred_contexts.clear();
-            let value = self.parse_json(Some(&root), "$", false, true)?;
+            let value = self.parse_json(Some(root.as_ref()), "$", false, true)?;
             if !self.last_parse_found_value {
                 break;
             }
@@ -647,8 +676,8 @@ impl<'a> Parser<'a> {
                 let Some(repairer) = repairer else {
                     return Err("parse_with_schema requires a schema".into());
                 };
-                let repaired = repairer.repair_value(value, &root, "$")?;
-                repairer.validate(&repaired, &root)?;
+                let repaired = repairer.repair_value(value, root.as_ref(), "$")?;
+                repairer.validate(&repaired, root.as_ref())?;
                 Ok(repaired)
             });
             match attempt {
@@ -666,11 +695,14 @@ impl<'a> Parser<'a> {
                         if let Some(repairer) = repairer {
                             repairer.record(
                                 "skip_fragment",
-                                "$",
-                                "Skipped fragment: it did not match the schema while salvaging",
-                                None,
-                                None,
-                                None,
+                                || "$".into(),
+                                || {
+                                    "Skipped fragment: it did not match the schema while salvaging"
+                                        .into()
+                                },
+                                || None,
+                                || None,
+                                || None,
                             );
                         }
                     });
@@ -847,7 +879,15 @@ impl<'a> Parser<'a> {
             return result;
         }
 
-        let (repairer_active, resolved_schema) = self.resolve_schema_for_parse(schema)?;
+        let root_handle = self
+            .schema_repairer
+            .as_ref()
+            .map(SchemaRepairer::root_handle);
+        let (repairer_active, resolved_schema) =
+            match (self.schema_repairer.as_ref(), root_handle.as_deref()) {
+                (Some(_), Some(root)) => resolve_schema_for_parse(root, schema)?,
+                _ => (false, schema),
+            };
         // json_parser.py's `check_initial_quote`: a top-level quote the
         // dispatch loop is about to discard may be a dropped opening `{`.
         // Only the initial top-level call at index 0 can arm it (recursive
@@ -872,7 +912,7 @@ impl<'a> Parser<'a> {
                 return self.finalize_parsed_value(
                     value,
                     repairer_active,
-                    resolved_schema.as_ref(),
+                    resolved_schema,
                     path,
                     finalize_schema,
                     record_top_level_value,
@@ -883,7 +923,7 @@ impl<'a> Parser<'a> {
                 self.index += 1;
                 self.enter_depth()?;
                 let parsed = if repairer_active {
-                    self.parse_object(resolved_schema.as_ref(), path)
+                    self.parse_object(resolved_schema, path)
                 } else {
                     // Upstream's no-arg call also resets the path to "$".
                     self.parse_object(None, "$")
@@ -892,7 +932,7 @@ impl<'a> Parser<'a> {
                 return self.finalize_parsed_value(
                     parsed?,
                     repairer_active,
-                    resolved_schema.as_ref(),
+                    resolved_schema,
                     path,
                     finalize_schema,
                     record_top_level_value,
@@ -903,7 +943,7 @@ impl<'a> Parser<'a> {
                 self.index += 1;
                 self.enter_depth()?;
                 let parsed = if repairer_active {
-                    self.parse_array(resolved_schema.as_ref(), path, ']')
+                    self.parse_array(resolved_schema, path, ']')
                 } else {
                     self.parse_array(None, "$", ']')
                 };
@@ -911,7 +951,7 @@ impl<'a> Parser<'a> {
                 return self.finalize_parsed_value(
                     parsed?,
                     repairer_active,
-                    resolved_schema.as_ref(),
+                    resolved_schema,
                     path,
                     finalize_schema,
                     record_top_level_value,
@@ -925,7 +965,7 @@ impl<'a> Parser<'a> {
                 if !self.ctx_empty() || self.top_level_parenthesized_can_start_value() {
                     self.enter_depth()?;
                     let parsed = if repairer_active {
-                        self.parse_parenthesized(resolved_schema.as_ref(), path)
+                        self.parse_parenthesized(resolved_schema, path)
                     } else {
                         self.parse_parenthesized(None, "$")
                     };
@@ -933,7 +973,7 @@ impl<'a> Parser<'a> {
                     return self.finalize_parsed_value(
                         parsed?,
                         repairer_active,
-                        resolved_schema.as_ref(),
+                        resolved_schema,
                         path,
                         finalize_schema,
                         record_top_level_value,
@@ -949,7 +989,7 @@ impl<'a> Parser<'a> {
                 return self.finalize_parsed_value(
                     parsed?,
                     repairer_active,
-                    resolved_schema.as_ref(),
+                    resolved_schema,
                     path,
                     finalize_schema,
                     record_top_level_value,
@@ -963,7 +1003,7 @@ impl<'a> Parser<'a> {
                 return self.finalize_parsed_value(
                     parsed?,
                     repairer_active,
-                    resolved_schema.as_ref(),
+                    resolved_schema,
                     path,
                     finalize_schema,
                     record_top_level_value,
@@ -978,7 +1018,7 @@ impl<'a> Parser<'a> {
                 return self.finalize_parsed_value(
                     parsed?,
                     repairer_active,
-                    resolved_schema.as_ref(),
+                    resolved_schema,
                     path,
                     finalize_schema,
                     false,
@@ -993,7 +1033,7 @@ impl<'a> Parser<'a> {
                     return self.finalize_parsed_value(
                         value,
                         repairer_active,
-                        resolved_schema.as_ref(),
+                        resolved_schema,
                         path,
                         finalize_schema,
                         record_top_level_value,
@@ -1086,39 +1126,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// json_parser.py's `_resolve_schema_for_parse`: decide whether this
-    /// `parse_json` call is schema-guided, and with which schema. The
-    /// repairer engages only when real guidance was passed (None and a
-    /// `true` schema mean "no constraints"); `$ref` chains resolve here so
-    /// the container parsers see the target schema. Returns
-    /// (repairer-active, schema-to-use). The resolved schema is cloned out
-    /// of the repairer because a `$ref` target borrows the repairer's root
-    /// while every consumer below needs `&mut self`.
-    fn resolve_schema_for_parse(
-        &self,
-        schema: Option<&Value>,
-    ) -> Result<(bool, Option<Value>), String> {
-        let Some(repairer) = self.schema_repairer.as_ref() else {
-            return Ok((false, schema.cloned()));
-        };
-        let Some(schema_value) = schema else {
-            return Ok((false, schema.cloned()));
-        };
-        if matches!(schema_value, Value::Bool(true)) {
-            return Ok((false, schema.cloned()));
-        }
-        match repairer.resolve_schema(schema_value)? {
-            // Resolved to `true`: no guidance. Upstream keeps the resolved
-            // schema and drops the repairer; the schema value is dead
-            // weight from here on either way. A `false` resolution has no
-            // ResolvedSchema variant: the repairer maps it to the
-            // "Schema does not allow any values." Err carried by `?` above,
-            // which is exactly upstream's raise for it.
-            ResolvedSchema::True => Ok((false, Some(Value::Bool(true)))),
-            ResolvedSchema::Schema(resolved) => Ok((true, Some(resolved.clone()))),
-        }
-    }
-
     /// json_parser.py's `_finalize_parsed_value`: the common tail of every
     /// parse_json branch: record that a value was found (the salvage
     /// loop's flag), and when schema-guided and finalizing, run the schema
@@ -1161,10 +1168,10 @@ impl<'a> Parser<'a> {
     }
 
     /// parse_number.py's `parse_number`: a "number" is whatever run of
-    /// NUMBER_CHARS sits at the cursor: then the fallbacks sort out the
-    /// runs that only look like numbers (currency "1,000", fractions
-    /// "1/2", ranges "10-20", trailing separators), which come back as
-    /// strings.
+    /// number chars (`is_number_run_char`) sits at the cursor: then the
+    /// fallbacks sort out the runs that only look like numbers (currency
+    /// "1,000", fractions "1/2", ranges "10-20", trailing separators),
+    /// which come back as strings.
     fn parse_number(&mut self) -> Result<Value, String> {
         let number_start_index = self.index;
         let mut number_str = String::new();
@@ -1177,13 +1184,17 @@ impl<'a> Parser<'a> {
             // A '+' or '-' is a number char ONLY as an exponent sign: the
             // char directly after 'e'/'E' ('1e+84' is one number; the
             // oracle 0.63.5's own tokenizer fixed the same split bug).
-            // Everywhere else it terminates the run.
+            // Everywhere else it terminates the run. The preceding emitted
+            // char is the last byte: every accumulated char is ASCII
+            // (`is_number_run_char` plus the exponent signs), so the byte
+            // peek is exact and constant time by construction rather than
+            // by std's `Chars::last` override.
             let sign_after_exponent = matches!(ch, '+' | '-')
                 && number_str
-                    .chars()
+                    .as_bytes()
                     .last()
-                    .is_some_and(|p| p == 'e' || p == 'E');
-            if (!NUMBER_CHARS.contains(&ch) && !sign_after_exponent) || (is_array && ch == ',') {
+                    .is_some_and(|p| *p == b'e' || *p == b'E');
+            if (!is_number_run_char(ch) && !sign_after_exponent) || (is_array && ch == ',') {
                 break;
             }
             // Python digit-group underscores are consumed but not kept.
@@ -1210,8 +1221,10 @@ impl<'a> Parser<'a> {
             return self.parse_string();
         }
         if matches!(
-            number_str.chars().last(),
-            Some('-') | Some('e') | Some('E') | Some('/') | Some(',') | Some('+')
+            // ASCII-only accumulation again: the byte peek is the exact
+            // last emitted char.
+            number_str.as_bytes().last(),
+            Some(b'-') | Some(b'e') | Some(b'E') | Some(b'/') | Some(b',') | Some(b'+')
         ) {
             // The number ends with a character that cannot end a number or
             // currency: rolling back one. A trailing '+' or '-' is a
@@ -1515,6 +1528,75 @@ mod tests {
             p.parse_number(),
             Ok(Value::BigInt("-9223372036854775809".into()))
         );
+    }
+
+    #[test]
+    fn parse_number_exponent_signs_and_underscore_interplay() {
+        // The sign family: a '+'/'-' joins the run only when the last
+        // EMITTED char is 'e'/'E', and a consumed-but-unpushed underscore
+        // before the sign reads the same way ('1e_+5' parses exactly
+        // like '1e+5').
+        for (raw, want) in [
+            ("1e+84", Value::Float(1e84)),
+            ("1E-3", Value::Float(0.001)),
+            ("1e_+5", Value::Float(1e5)),
+        ] {
+            let mut p = Parser::new(raw, false, None);
+            p.ctx_push(Ctx::ObjectValue);
+            assert_eq!(p.parse_number(), Ok(want.clone()), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn parse_number_punctuation_dense_minus_run_is_one_fallback_string() {
+        // A minus-dense run: no '-' follows an 'e', so the whole shape
+        // stays one run and comes back as the fallback string (the
+        // BigInt normalizer rejects interleaved signs).
+        let mut p = Parser::new("1-1-1-1", false, None);
+        p.ctx_push(Ctx::ObjectValue);
+        assert_eq!(p.parse_number(), Ok(s("1-1-1-1")));
+        // A trailing '-' cannot end a number: exactly one char rolls
+        // back onto the cursor.
+        let mut p = Parser::new("1-1-1-", false, None);
+        p.ctx_push(Ctx::ObjectValue);
+        assert_eq!(p.parse_number(), Ok(s("1-1-1")));
+        assert_eq!(p.index, 5, "the popped '-' is back under the cursor");
+    }
+
+    #[test]
+    fn parse_number_rolls_back_one_trailing_non_terminator() {
+        // Every char that cannot end a number or currency pops back off:
+        // a dangling exponent sign leaves "1e" (the oracle's own shape),
+        // the rest re-expose the bare digit for structural reprocessing.
+        for (raw, want) in [
+            ("1-", Value::Int(1)),
+            ("1e", Value::Int(1)),
+            ("1E", Value::Int(1)),
+            ("1/", Value::Int(1)),
+            ("1,", Value::Int(1)),
+            ("1+", Value::Int(1)),
+            ("1e+", s("1e")),
+            ("1e-", s("1e")),
+        ] {
+            let mut p = Parser::new(raw, false, None);
+            p.ctx_push(Ctx::ObjectValue);
+            assert_eq!(p.parse_number(), Ok(want.clone()), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn parse_number_array_context_breaks_on_comma_and_rewinds_alphabetics() {
+        // In an array the comma is the item separator, not a number char:
+        // the run ends on it, cursor parked on the comma.
+        let mut p = Parser::new("1,2", false, None);
+        p.ctx_push(Ctx::Array);
+        assert_eq!(p.parse_number(), Ok(Value::Int(1)));
+        assert_eq!(p.index, 1, "the comma is back under the cursor");
+        // An alphabetic tail rewinds to the run's START and reparses as a
+        // string, the consumed-but-unpushed underscores included.
+        let mut p = Parser::new("12_abc", false, None);
+        p.ctx_push(Ctx::ObjectValue);
+        assert_eq!(p.parse_number(), Ok(s("12_abc")));
     }
 
     #[test]

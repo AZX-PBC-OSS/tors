@@ -16,6 +16,7 @@ never ported (design section 9).
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -291,13 +292,12 @@ class TestSchemaStandard:
 
     def test_type_union_maxlength_applies_per_branch(self) -> None:
         # A type-union schema validates each branch with ITS OWN compiled
-        # validator: the branches are synthesized per iteration as stack
-        # locals whose addresses a pointer-keyed cache reused, so the
-        # integer branch here was validated against the string branch's
-        # maxLength validator and a valid ``42`` raised ``42 is not of
-        # type "string"``. maxLength does not apply to integers: the
-        # integer branch passes, and the string branch's own invalid
-        # values still raise the ordinary ValueError.
+        # validator: the branches are cached per type kind and must never
+        # share validators, so the string branch's maxLength validator
+        # cannot reject the integer branch with ``42 is not of type
+        # "string"``. maxLength does not apply to integers: the integer
+        # branch passes, and the string branch's own invalid values still
+        # raise the ordinary ValueError.
         schema = {
             "type": "object",
             "properties": {
@@ -725,6 +725,244 @@ class TestRefEscapesAndUnions:
             repair_json_loads('["no", "x"]', schema=schema, skip_json_loads=True)
 
 
+class TestSchemaDraftDeclarations:
+    """Explicit draft declarations bind root and subschema validation."""
+
+    DRAFT4 = "http://json-schema.org/draft-04/schema#"
+    DRAFT6 = "http://json-schema.org/draft-06/schema#"
+    DRAFT7 = "http://json-schema.org/draft-07/schema#"
+    DRAFT201909 = "https://json-schema.org/draft/2019-09/schema"
+    DRAFT2020 = "https://json-schema.org/draft/2020-12/schema"
+
+    def test_draft07_tuple_items_with_explicit_schema(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT7,
+            "type": "array",
+            "items": [{"type": "integer"}, {"type": "string"}],
+            "additionalItems": False,
+        }
+        assert repair_json_loads('[1, "x"]', schema=schema) == [1, "x"]
+        assert repair_json_loads('[1, "x", true]', schema=schema, skip_json_loads=True) == [
+            1,
+            "x",
+        ]
+        with pytest.raises(ValueError):
+            repair_json_loads('["no", "x"]', schema=schema, skip_json_loads=True)
+
+    def test_draft07_dependencies_with_explicit_schema(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT7,
+            "type": "object",
+            "properties": {
+                "credit_card": {"type": "integer"},
+                "billing_address": {"type": "string"},
+            },
+            "dependencies": {"credit_card": ["billing_address"]},
+        }
+        assert repair_json_loads(
+            '{"credit_card": 1, "billing_address": "x"}', schema=schema
+        ) == {"credit_card": 1, "billing_address": "x"}
+        with pytest.raises(ValueError):
+            repair_json_loads('{"credit_card": 1}', schema=schema, skip_json_loads=True)
+
+    def test_draft07_anyof_branch_keeps_tuple_items(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT7,
+            "anyOf": [
+                {
+                    "type": "array",
+                    "items": [{"type": "integer"}, {"type": "string"}],
+                    "additionalItems": False,
+                }
+            ],
+        }
+        assert repair_json_loads('[1, "x"]', schema=schema, skip_json_loads=True) == [1, "x"]
+        with pytest.raises(ValueError):
+            repair_json_loads('["no", "x"]', schema=schema, skip_json_loads=True)
+
+    def test_draft04_boolean_exclusive_minimum_and_dependencies(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT4,
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "exclusiveMinimum": True,
+                },
+                "credit_card": {"type": "integer"},
+                "billing_address": {"type": "string"},
+            },
+            "dependencies": {"credit_card": ["billing_address"]},
+        }
+        assert repair_json_loads('{"count": 6}', schema=schema) == {"count": 6}
+        with pytest.raises(ValueError):
+            repair_json_loads('{"count": 5}', schema=schema, skip_json_loads=True)
+        assert repair_json_loads(
+            '{"credit_card": 1, "billing_address": "x"}', schema=schema
+        ) == {"credit_card": 1, "billing_address": "x"}
+        with pytest.raises(ValueError):
+            repair_json_loads('{"credit_card": 1}', schema=schema, skip_json_loads=True)
+
+    def test_draft04_anyof_branch_keeps_boolean_exclusive_minimum(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT4,
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "count": {
+                            "type": "integer",
+                            "minimum": 5,
+                            "exclusiveMinimum": True,
+                        }
+                    },
+                    "required": ["count"],
+                }
+            ],
+        }
+        assert repair_json_loads('{"count": 6}', schema=schema, skip_json_loads=True) == {
+            "count": 6
+        }
+        with pytest.raises(ValueError):
+            repair_json_loads('{"count": 5}', schema=schema, skip_json_loads=True)
+
+    def test_draft04_type_union_branches_keep_boolean_exclusive_minimum(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT4,
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": ["integer", "number"],
+                    "minimum": 5,
+                    "exclusiveMinimum": True,
+                }
+            },
+            "required": ["count"],
+        }
+        assert repair_json_loads('{"count": 6}', schema=schema, skip_json_loads=True) == {
+            "count": 6
+        }
+        with pytest.raises(ValueError):
+            repair_json_loads('{"count": 5}', schema=schema, skip_json_loads=True)
+
+    @pytest.mark.parametrize(
+        "draft",
+        [DRAFT6, DRAFT201909],
+        ids=["draft06", "draft2019-09"],
+    )
+    def test_draft06_and_draft2019_tuple_items_with_explicit_schema(
+        self, draft: str
+    ) -> None:
+        schema: dict[str, Any] = {
+            "$schema": draft,
+            "type": "array",
+            "items": [{"type": "integer"}, {"type": "string"}],
+            "additionalItems": False,
+        }
+        assert repair_json_loads('[1, "x"]', schema=schema) == [1, "x"]
+        assert repair_json_loads('[1, "x", true]', schema=schema, skip_json_loads=True) == [
+            1,
+            "x",
+        ]
+        with pytest.raises(ValueError, match=r"Expected string at \$\[1\]\."):
+            repair_json_loads('[1, {}]', schema=schema, skip_json_loads=True)
+
+    @pytest.mark.parametrize(
+        "embedded_draft",
+        [DRAFT6, DRAFT201909],
+        ids=["draft06", "draft2019-09"],
+    )
+    def test_embedded_resource_keeps_tuple_items_for_draft06_and_draft2019(
+        self, embedded_draft: str
+    ) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT2020,
+            "anyOf": [
+                {
+                    "$id": "urn:example:embedded-resource",
+                    "$schema": embedded_draft,
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": [{"type": "integer"}, {"type": "string"}],
+                            "additionalItems": False,
+                        }
+                    ],
+                }
+            ],
+        }
+        assert repair_json_loads('[1, "x"]', schema=schema, skip_json_loads=True) == [1, "x"]
+        assert repair_json_loads('[1, "x", true]', schema=schema, skip_json_loads=True) == [
+            1,
+            "x",
+        ]
+        with pytest.raises(ValueError, match=r"Expected string at \$\[1\]\."):
+            repair_json_loads('[1, {}]', schema=schema, skip_json_loads=True)
+
+    @pytest.mark.parametrize(
+        ("root_draft", "embedded_draft", "exclusive_minimum"),
+        [(DRAFT2020, DRAFT4, True), (DRAFT4, DRAFT2020, 5)],
+        ids=["draft04-embedded", "draft2020-embedded"],
+    )
+    def test_embedded_resource_draft_reaches_nested_type_union_branches(
+        self, root_draft: str, embedded_draft: str, exclusive_minimum: bool | int
+    ) -> None:
+        schema: dict[str, Any] = {
+            "$schema": root_draft,
+            "anyOf": [
+                {
+                    "$id": "urn:example:embedded-object",
+                    "$schema": embedded_draft,
+                    "type": "object",
+                    "properties": {
+                        "count": {
+                            "type": ["integer", "number"],
+                            "minimum": 5,
+                            "exclusiveMinimum": exclusive_minimum,
+                        }
+                    },
+                    "required": ["count"],
+                }
+            ],
+        }
+        assert repair_json_loads('{"count": 6}', schema=schema, skip_json_loads=True) == {
+            "count": 6
+        }
+        with pytest.raises(ValueError):
+            repair_json_loads('{"count": 5}', schema=schema, skip_json_loads=True)
+
+    def test_embedded_resource_draft_preserves_root_ref_scope(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT2020,
+            "$defs": {"PositiveInteger": {"type": "integer", "minimum": 1}},
+            "anyOf": [
+                {
+                    "$id": "urn:example:embedded-draft04-object",
+                    "$schema": self.DRAFT4,
+                    "type": "object",
+                    "properties": {
+                        "payload": {
+                            "type": ["object", "null"],
+                            "properties": {
+                                "count": {"$ref": "#/$defs/PositiveInteger"}
+                            },
+                            "required": ["count"],
+                        }
+                    },
+                    "required": ["payload"],
+                }
+            ],
+        }
+        assert repair_json_loads(
+            '{"payload": {"count": 2}}', schema=schema, skip_json_loads=True
+        ) == {"payload": {"count": 2}}
+        with pytest.raises(ValueError):
+            repair_json_loads(
+                '{"payload": {"count": 0}}', schema=schema, skip_json_loads=True
+            )
+
+
 class TestConstrainedBigintRefusal:
     """A constrained schema position carrying an integer beyond u64 must not
     silently narrow to f64, whose neighbors alias — ``enum: [10**25, 10**25 + 10**10]``
@@ -907,3 +1145,328 @@ class TestWideSchemaFuzzyKeyRemap:
             "additionalProperties": False,
         }
         assert repair_json_loads('{"a": "ok"}', schema=schema) == {"ab": "ok"}
+
+
+class TestNestedObjectSchemaRepair:
+    """Key normalization and repair over nested objects carrying large subtrees."""
+
+    def test_nested_objects_with_large_subtrees_preserve_values_on_valid_fast_path(self) -> None:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "label": {"type": "string"},
+                "entries": {"type": "array", "items": {"type": "integer"}},
+            },
+        }
+        expected: dict[str, Any] = {"label": "leaf", "entries": list(range(128))}
+        for level in range(8):
+            schema = {
+                "type": "object",
+                "properties": {"child": schema, "payload": {"type": "string"}},
+            }
+            expected = {"child": expected, "payload": f"level-{level}-" + "x" * 512}
+
+        repaired, diags = repair_json_diagnostics(json.dumps(expected), schema=schema)
+        assert repaired == expected
+        assert diags == []
+
+    def test_multi_level_fold_remaps_rename_nested_keys_and_record_diagnostics(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "first_name": {"type": "string"},
+                "profile": {
+                    "type": "object",
+                    "properties": {
+                        "display_name": {"type": "string"},
+                        "history": {"type": "array", "items": {"type": "integer"}},
+                    },
+                },
+                "data_blob": {"type": "array", "items": {"type": "integer"}},
+            },
+            "required": ["first_name", "profile"],
+        }
+        raw = json.dumps(
+            {
+                "First Name": "Ada",
+                "Profile": {"Display-Name": "Ada L", "History": list(range(256))},
+                "Data Blob": list(range(512)),
+            }
+        )
+        expected = {
+            "first_name": "Ada",
+            "profile": {"display_name": "Ada L", "history": list(range(256))},
+            "data_blob": list(range(512)),
+        }
+
+        repaired, diags = repair_json_diagnostics(raw, schema=schema)
+
+        assert repaired == expected
+        assert list(repaired) == ["first_name", "profile", "data_blob"]
+        assert list(repaired["profile"]) == ["display_name", "history"]
+        assert [(d["action"], d["path"], d["from"], d["to"]) for d in diags] == [
+            ("remap_key", "$.First Name", "First Name", "first_name"),
+            ("remap_key", "$.Profile", "Profile", "profile"),
+            ("remap_key", "$.Data Blob", "Data Blob", "data_blob"),
+            ("remap_key", "$.profile.Display-Name", "Display-Name", "display_name"),
+            ("remap_key", "$.profile.History", "History", "history"),
+        ]
+
+    def test_multi_level_fuzzy_remaps_repair_nested_typos_and_record_diagnostics(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "account": {
+                    "type": "object",
+                    "properties": {
+                        "display_name": {"type": "string"},
+                        "contact": {
+                            "type": "object",
+                            "properties": {"email_address": {"type": "string"}},
+                            "required": ["email_address"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "required": ["display_name", "contact"],
+                    "additionalProperties": False,
+                }
+            },
+            "required": ["account"],
+            "additionalProperties": False,
+        }
+        raw = json.dumps(
+            {"account": {"display_nam": "Ada", "contact": {"email_adress": "ada@example.com"}}}
+        )
+        expected = {
+            "account": {"display_name": "Ada", "contact": {"email_address": "ada@example.com"}}
+        }
+
+        repaired, diags = repair_json_diagnostics(raw, schema=schema)
+
+        assert repaired == expected
+        assert list(repaired["account"]) == ["display_name", "contact"]
+        assert [d for d in diags if d["action"] == "remap_key"] == [
+            {
+                "action": "remap_key",
+                "path": "$.account.display_nam",
+                "detail": "Remapped unknown key 'display_nam' to schema property 'display_name'",
+                "from": "display_nam",
+                "to": "display_name",
+                "suggestion": None,
+            },
+            {
+                "action": "remap_key",
+                "path": "$.account.contact.email_adress",
+                "detail": "Remapped unknown key 'email_adress' to schema property 'email_address'",
+                "from": "email_adress",
+                "to": "email_address",
+                "suggestion": None,
+            },
+        ]
+
+    @pytest.mark.parametrize(
+        ("raw_input", "expected", "expected_remaps"),
+        [
+            (
+                {"first-name": "Ada", "FIRST NAME": "Bob", "age": 30},
+                {"first_name": "Ada", "FIRST NAME": "Bob", "age": 30},
+                [("$.first-name", "first-name", "first_name")],
+            ),
+            (
+                {"first-name": "Ada", "first_name": "Exact", "age": 30},
+                {"first-name": "Ada", "first_name": "Exact", "age": 30},
+                [],
+            ),
+            (
+                {"first-name": ["Ada"], "age": 30},
+                {"first-name": ["Ada"], "age": 30},
+                [],
+            ),
+            (
+                {"first-name": ["Ada"], "FIRST NAME": "Bob", "age": 30},
+                {"first-name": ["Ada"], "first_name": "Bob", "age": 30},
+                [("$.FIRST NAME", "FIRST NAME", "first_name")],
+            ),
+        ],
+        ids=[
+            "first-spelling-wins",
+            "existing-target-blocks-rename",
+            "incompatible-value-stays",
+            "later-compatible-spelling-wins",
+        ],
+    )
+    def test_colliding_slop_keys_keep_first_eligible_rename(
+        self,
+        raw_input: dict[str, Any],
+        expected: dict[str, Any],
+        expected_remaps: list[tuple[str, str, str]],
+    ) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"first_name": {"type": "string"}, "age": {"type": "integer"}},
+        }
+
+        repaired, diags = repair_json_diagnostics(json.dumps(raw_input), schema=schema)
+
+        assert repaired == expected
+        assert list(repaired) == list(expected)
+        assert [
+            (d["path"], d["from"], d["to"])
+            for d in diags
+            if d["action"] == "remap_key"
+        ] == expected_remaps
+
+    def test_repair_path_colliding_remaps_keep_first_values_past_index_threshold(self) -> None:
+        properties: dict[str, Any] = {
+            "first_name": {"type": "string"},
+            "count_7": {"type": "integer"},
+            **{f"field_{i}": {"type": "integer"} for i in range(40)},
+        }
+        schema = {
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": True,
+        }
+        raw = json.dumps(
+            {
+                "first-name": "Ada",
+                "FIRST NAME": "Bob",
+                "Count-7": "7",
+                "COUNT 7": 99,
+                **{f"field_{i}": i for i in range(40)},
+            }
+        )
+
+        repaired, diags = repair_json_diagnostics(raw, schema=schema, skip_json_loads=True)
+
+        assert repaired == {
+            "first_name": "Ada",
+            "count_7": 7,
+            **{f"field_{i}": i for i in range(40)},
+            "FIRST NAME": "Bob",
+            "COUNT 7": 99,
+        }
+        assert list(repaired) == [*properties, "FIRST NAME", "COUNT 7"]
+        assert [(d["action"], d["path"]) for d in diags] == [
+            ("remap_key", "$.first-name"),
+            ("remap_key", "$.Count-7"),
+            ("coerce", "$.count_7"),
+        ]
+
+    def test_incompatible_nested_fold_keeps_original_key_and_value(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "need": {"type": "integer"},
+                "child": {
+                    "type": "object",
+                    "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+                    "required": ["a", "b"],
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["need"],
+            "additionalProperties": True,
+        }
+        raw = json.dumps({"need": "5", "Child": {"a": "1"}})
+
+        repaired, diags = repair_json_diagnostics(raw, schema=schema)
+
+        assert repaired == {"need": 5, "Child": {"a": "1"}}
+        assert list(repaired) == ["need", "Child"]
+        assert [(d["action"], d["path"]) for d in diags] == [
+            ("suggest", "$.Child"),
+            ("coerce", "$.need"),
+        ]
+
+    def test_pattern_properties_and_additional_drops_preserve_order_and_diagnostics(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"zeta": {"type": "integer"}, "alpha": {"type": "string"}},
+            "patternProperties": {"^num_": {"type": "integer"}},
+            "additionalProperties": False,
+        }
+        raw = json.dumps(
+            {"alpha": "a", "num_b": "2", "unknown": "x", "zeta": "1", "num_a": "3"}
+        )
+
+        repaired, diags = repair_json_diagnostics(raw, schema=schema)
+
+        assert repaired == {"zeta": 1, "alpha": "a", "num_b": 2, "num_a": 3}
+        assert list(repaired) == ["zeta", "alpha", "num_b", "num_a"]
+        assert [(d["action"], d["path"]) for d in diags] == [
+            ("coerce", "$.zeta"),
+            ("coerce", "$.num_b"),
+            ("drop_property", "$.unknown"),
+            ("coerce", "$.num_a"),
+        ]
+
+    def test_unsupported_pattern_regex_suggests_and_drops_with_full_diagnostics(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"n": {"type": "integer"}},
+            "patternProperties": {"^a.c$": {"type": "string"}},
+            "additionalProperties": False,
+        }
+        raw = json.dumps({"abc": "x", "n": "7"})
+
+        repaired, diags = repair_json_diagnostics(raw, schema=schema)
+
+        assert repaired == {"n": 7}
+        assert diags == [
+            {
+                "action": "suggest",
+                "path": "$.abc",
+                "detail": "Skipped unsupported patternProperties regex '^a.c$'",
+                "from": None,
+                "to": None,
+                "suggestion": None,
+            },
+            {
+                "action": "coerce",
+                "path": "$.n",
+                "detail": "Coerced string to integer",
+                "from": "7",
+                "to": 7,
+                "suggestion": None,
+            },
+            {
+                "action": "drop_property",
+                "path": "$.abc",
+                "detail": "Dropped extra property not covered by schema",
+                "from": "x",
+                "to": None,
+                "suggestion": None,
+            },
+        ]
+
+    def test_additional_properties_schema_repairs_keep_input_order_and_diagnostics(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "additionalProperties": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}, "label": {"type": "string"}},
+                "required": ["id"],
+            },
+        }
+        raw = json.dumps(
+            {
+                "x1": {"id": "1", "label": "l" * 256},
+                "name": "Ada",
+                "x2": {"id": "2", "label": "two"},
+            }
+        )
+
+        repaired, diags = repair_json_diagnostics(raw, schema=schema)
+
+        assert repaired == {
+            "name": "Ada",
+            "x1": {"id": 1, "label": "l" * 256},
+            "x2": {"id": 2, "label": "two"},
+        }
+        assert list(repaired) == ["name", "x1", "x2"]
+        assert [(d["action"], d["path"]) for d in diags] == [
+            ("coerce", "$.x1.id"),
+            ("coerce", "$.x2.id"),
+        ]

@@ -66,7 +66,7 @@ mod char_buffer;
 mod dumps;
 mod object;
 mod parenthesized;
-mod parser;
+pub(crate) mod parser;
 mod streaming;
 mod strict;
 mod string;
@@ -96,12 +96,15 @@ use crate::json_schema_impl::SchemaRepairer;
 /// recognizes as string delimiters (ASCII double/single plus the curly pair).
 pub(crate) const STRING_DELIMITERS: [char; 4] = ['"', '\'', '\u{201C}', '\u{201D}'];
 
-/// parse_number.py's `NUMBER_CHARS`: everything a "number" run may contain
-/// before the fallback heuristics (currency commas, fraction slashes,
-/// exponents, Python digit-group underscores) sort it out.
-pub(crate) const NUMBER_CHARS: [char; 17] = [
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', '.', 'e', 'E', '/', ',', '_',
-];
+/// parse_number.py's `NUMBER_CHARS` membership: everything a "number" run
+/// may contain before the fallback heuristics (currency commas, fraction
+/// slashes, exponents, Python digit-group underscores) sort it out. A
+/// match arm is one constant-time byte test; the array-element case where
+/// `,` is the separator instead of a run char is the caller's carve-out.
+#[inline]
+pub(crate) fn is_number_run_char(ch: char) -> bool {
+    matches!(ch, '0'..='9' | '-' | '.' | 'e' | 'E' | '/' | ',' | '_')
+}
 
 /// The container-nesting cap for both parsers (strict and repair): beyond
 /// it the parse fails with json_repair's normalized message instead of a
@@ -671,22 +674,20 @@ pub fn repair(s: &str, cfg: &RepairConfig) -> Result<(Value, Vec<Diagnostic>), S
     };
     // upstream's schema_from_input has already run at the Python boundary
     // (the py layer admits dict/bool schemas only), so the schema Value
-    // passes straight through. The repairer owns its own copy (schemas are
-    // small: the same clone-per-call tradeoff parser_schema makes);
-    // repair() keeps `schema_value` as the "root" reference for
-    // is_valid/repair_value/validate, the role upstream's shared schema_obj
-    // dict plays.
-    let schema_value = cfg.schema.clone();
+    // passes straight through. The repairer owns the one schema tree for
+    // the whole call; fast-path, parser guidance and final validation share
+    // its heap-stable root handle rather than cloning the tree.
     // The constructor is fallible: the fail-closed schema-constraint gate
     // refuses unsupported schemas outright, and the refusal fails the whole
     // call (a catchable ValueError at the py boundary) so invalid schemas
     // never silently accept bad values.
-    let mut repairer = match schema_value
-        .clone()
-        .map(|root| SchemaRepairer::new(root, cfg.salvage, cfg.diagnostics, cfg.locale))
-    {
-        Some(Ok(repairer)) => Some(repairer),
-        Some(Err(message)) => return Err(message),
+    let mut repairer = match &cfg.schema {
+        Some(schema) => Some(SchemaRepairer::new(
+            schema.clone(),
+            cfg.salvage,
+            cfg.diagnostics,
+            cfg.locale,
+        )?),
         None => None,
     };
     // Arm the repairer's copy of the same clock (the parser arms its own
@@ -713,7 +714,8 @@ pub fn repair(s: &str, cfg: &RepairConfig) -> Result<(Value, Vec<Diagnostic>), S
             // diagnostics are schema-layer actions only).
             None => return Ok((loaded, Vec::new())),
             Some(rep) => {
-                let root = schema_value.as_ref().expect("a repairer implies a schema");
+                let root = rep.root_handle();
+                let root = root.as_ref();
                 // The date pre-pass runs before the validity shortcut: the
                 // format keyword is never asserted, so date strings would
                 // otherwise shortcut past normalization as "already valid".
@@ -765,51 +767,53 @@ pub fn repair(s: &str, cfg: &RepairConfig) -> Result<(Value, Vec<Diagnostic>), S
     // ValueErrors and both depth caps propagate as Err(msg) unchanged
     // (upstream translates its RecursionErrors here; tors' parser and
     // repairer raise the normalized messages themselves).
+    let has_schema = repairer.is_some();
     let mut parser = parser::Parser::new(text, cfg.strict, repairer);
     if let Some((started, ms)) = deadline {
         parser.set_deadline(started, ms);
     }
-    let (value, diagnostics) = match schema_value.as_ref() {
-        Some(root_schema) => {
-            let value = parser.parse_with_schema()?;
-            // Upstream validates the parsed value against the root schema
-            // after parse_with_schema returns, with the ValueError
-            // propagating (the salvage loop's per-fragment validate
-            // already ran inside). validate() resolves first and rides the
-            // precompiled root validator via pointer identity.
-            let rep = parser
-                .take_repairer()
-                .expect("the schema path always carries the repairer");
-            if let Err(message) = rep.validate(&value, root_schema) {
-                // The repair parser's Str("") sentinel refusing a top-level
-                // SCALAR: the parser's grammar skips top-level digits (and
-                // unwinds inline-repaired scalars) outside containers, so
-                // `5` under an integer schema that already refused the
-                // fast-path value surfaces as `"" is not of type
-                // "integer"` -- the verdict is the sentinel's (the document
-                // does not validate; the fast path's own is_valid said so),
-                // the operand names nothing. When the strict fast path can
-                // still produce the real scalar, re-validate IT for the
-                // message: the same refusal naming the value (the enum/
-                // const/pattern miss, or the not-JSON-compatible overflow
-                // refusal `1e400` hits). A fast value that PASSES is the
-                // skip_json_loads caller's deliberate stand-down of the
-                // strict lane: the repair parser's answer rules, the
-                // sentinel error stands.
-                let sentinel = matches!(&value, Value::Str(s) if s.is_empty());
-                if sentinel
-                    && let Some(fast) = strict_fast_path(text, deadline)?
-                    && !matches!(fast, Value::Array(_) | Value::Object(_))
-                    && let Err(real) = rep.validate(&fast, root_schema)
-                {
-                    return Err(real);
-                }
-                return Err(message);
+    let (value, diagnostics) = if has_schema {
+        let value = parser.parse_with_schema()?;
+        // Upstream validates the parsed value against the root schema
+        // after parse_with_schema returns, with the ValueError
+        // propagating (the salvage loop's per-fragment validate
+        // already ran inside). validate() resolves first and rides the
+        // precompiled root validator via pointer identity.
+        let rep = parser
+            .take_repairer()
+            .expect("the schema path always carries the repairer");
+        let root = rep.root_handle();
+        let root = root.as_ref();
+        if let Err(message) = rep.validate(&value, root) {
+            // The repair parser's Str("") sentinel refusing a top-level
+            // SCALAR: the parser's grammar skips top-level digits (and
+            // unwinds inline-repaired scalars) outside containers, so
+            // `5` under an integer schema that already refused the
+            // fast-path value surfaces as `"" is not of type
+            // "integer"` -- the verdict is the sentinel's (the document
+            // does not validate; the fast path's own is_valid said so),
+            // the operand names nothing. When the strict fast path can
+            // still produce the real scalar, re-validate IT for the
+            // message: the same refusal naming the value (the enum/
+            // const/pattern miss, or the not-JSON-compatible overflow
+            // refusal `1e400` hits). A fast value that PASSES is the
+            // skip_json_loads caller's deliberate stand-down of the
+            // strict lane: the repair parser's answer rules, the
+            // sentinel error stands.
+            let sentinel = matches!(&value, Value::Str(s) if s.is_empty());
+            if sentinel
+                && let Some(fast) = strict_fast_path(text, deadline)?
+                && !matches!(fast, Value::Array(_) | Value::Object(_))
+                && let Err(real) = rep.validate(&fast, root)
+            {
+                return Err(real);
             }
-            (value, rep.take_diagnostics())
+            return Err(message);
         }
+        (value, rep.take_diagnostics())
+    } else {
         // No schema: no diagnostics in v1 (schema-layer actions only).
-        None => (parser.parse()?, Vec::new()),
+        (parser.parse()?, Vec::new())
     };
     // A Value::Str("") outcome is the "nothing recoverable" sentinel,
     // returned as-is: rendering it bare is the str-out wrapper's job.
@@ -953,7 +957,7 @@ mod tests {
     // repair() smoke tests. The guard cases and the strict fast path are
     // self-contained; the parser-dependent cases (garbage fallback,
     // skip_json_loads) pin the same shapes the full corpus asserts in
-    // tests/test_json_repair.py (the ported upstream suite plus the
+    // tests/test_json_repair_*.py (the ported upstream suite plus the
     // differential oracle), so they stay minimal here.
 
     #[test]
@@ -994,6 +998,127 @@ mod tests {
             v,
             Value::Object(vec![("key".into(), Value::Str("value".into()))])
         );
+    }
+
+    #[test]
+    fn root_consultations_avoid_the_transient_lane_across_repair_paths() {
+        use crate::json_schema_impl::{reset_transient_consult_count, transient_consult_count};
+
+        fn obj(entries: Vec<(&str, Value)>) -> Value {
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key.into(), value))
+                    .collect(),
+            )
+        }
+
+        reset_transient_consult_count();
+        let defs = || {
+            obj(vec![(
+                "Item",
+                obj(vec![
+                    ("type", Value::Str("integer".into())),
+                    ("minimum", Value::Int(1)),
+                ]),
+            )])
+        };
+        let object_branch = || {
+            obj(vec![
+                ("type", Value::Str("object".into())),
+                (
+                    "properties",
+                    obj(vec![
+                        (
+                            "item",
+                            obj(vec![("$ref", Value::Str("#/$defs/Item".into()))]),
+                        ),
+                        (
+                            "label",
+                            obj(vec![
+                                ("type", Value::Str("string".into())),
+                                ("maxLength", Value::Int(4)),
+                            ]),
+                        ),
+                    ]),
+                ),
+                ("required", Value::Array(vec![Value::Str("item".into())])),
+            ])
+        };
+        let schema = obj(vec![
+            ("$defs", defs()),
+            (
+                "anyOf",
+                Value::Array(vec![
+                    object_branch(),
+                    obj(vec![("type", Value::Str("null".into()))]),
+                ]),
+            ),
+        ]);
+
+        // The strict fast path repairs through a direct root anyOf branch,
+        // then rechecks the repaired value against the precompiled root.
+        let (fast, _) = repair(
+            r#"{"item":"2","label":"ok"}"#,
+            &RepairConfig {
+                schema: Some(schema.clone()),
+                ..RepairConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fast,
+            obj(vec![
+                ("item", Value::Int(2)),
+                ("label", Value::Str("ok".into())),
+            ])
+        );
+        assert_eq!(transient_consult_count(), 0);
+
+        // Salvage repeats root repair and validation for each candidate
+        // fragment before the final root validation.
+        let (salvaged, _) = repair(
+            r#"garbage {"item":0,"label":"bad"} more {"item":3,"label":"ok"}"#,
+            &RepairConfig {
+                schema: Some(schema),
+                salvage: true,
+                skip_json_loads: true,
+                ..RepairConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            salvaged,
+            obj(vec![
+                ("item", Value::Int(3)),
+                ("label", Value::Str("ok".into())),
+            ])
+        );
+        assert_eq!(transient_consult_count(), 0);
+
+        // The ordinary parser path returns the repairer for final root
+        // validation without a transient root recompilation.
+        let final_schema = obj(vec![
+            ("type", Value::Str("object".into())),
+            (
+                "properties",
+                obj(vec![(
+                    "item",
+                    obj(vec![("type", Value::Str("integer".into()))]),
+                )]),
+            ),
+        ]);
+        let (parsed, _) = repair(
+            r#"{"item":2}"#,
+            &RepairConfig {
+                schema: Some(final_schema),
+                skip_json_loads: true,
+                ..RepairConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(parsed, obj(vec![("item", Value::Int(2))]));
+        assert_eq!(transient_consult_count(), 0);
     }
 
     #[test]

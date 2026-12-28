@@ -17,10 +17,11 @@
 //!   are wired to §6.4's diagnostic vocabulary ("insert_default" /
 //!   "drop_property") through the take/put-back repairer helper.
 //! - The repairer never stays borrowed across parser mutation: the resolver
-//!   runs once per `parse_object` call to an activity bit plus owned
-//!   config/schema copies, and every later schema-layer access re-acquires
-//!   the repairer through the take/put-back helper ([`with_repairer`], the
-//!   same shape `parser.rs` pins for its own repairer calls).
+//!   runs once per `parse_object` call to an activity bit plus config and
+//!   schema references borrowed from the heap-stable root tree, and every
+//!   later schema-layer access re-acquires the repairer through the
+//!   take/put-back helper ([`with_repairer`], the same shape `parser.rs`
+//!   pins for its own repairer calls).
 //! - Python passes `None` schema slots into `repair_value`; the pinned Rust
 //!   signature takes `&Value`, and upstream's `resolve_schema(None) is True`
 //!   (no constraints) makes `Value::Bool(true)` the None spelling at that
@@ -59,16 +60,16 @@
 //! return_objects=True)` runs) and the object/array strict raises of
 //! `tests/test_strict_mode.py` with the exact catalog strings. The
 //! assertions that intentionally live only in the pytest corpus
-//! (`tests/test_json_repair.py`, agent C's): the serialized-string forms of
+//! (`tests/test_json_repair_*.py`): the serialized-string forms of
 //! these same inputs (`repair_json(...)` without `return_objects`, the
-//! dumps parity `dumps.rs` owns), the `logging=True` log-text assertions,
-//! and every case whose behavior belongs to `string.rs`/`parser.rs`'s own
-//! batteries.
+//! dumps parity `dumps.rs` owns), and every case whose behavior belongs to
+//! `string.rs`/`parser.rs`'s own batteries.
 
 use super::parser::{Ctx, Parser};
 use super::{LINEAR_OBJECT_MAX, ObjectBuilder, STRING_DELIMITERS, Value};
 use crate::json_schema_impl::{
-    ObjectSchemaConfig, SchemaRepairer, match_pattern_properties, resolve_parser_object_schema,
+    ObjectSchemaConfig, SchemaRepairer, TRUE_SCHEMA, match_pattern_properties,
+    resolve_parser_object_schema,
 };
 use crate::normalize_impl::is_py_whitespace;
 
@@ -109,31 +110,31 @@ enum EmptyObjectRepair {
 fn finalize_object(
     mut obj: ObjectBuilder,
     repairer: Option<&SchemaRepairer>,
-    schema_config: Option<&ObjectSchemaConfig>,
+    schema_config: Option<&ObjectSchemaConfig<'_>>,
     path: &str,
 ) -> Result<Value, String> {
     let (repairer, schema_config) = match (repairer, schema_config) {
         (Some(repairer), Some(schema_config)) => (repairer, schema_config),
         _ => return Ok(obj.finish()),
     };
+    let required = schema_config.required();
 
     // A wide `required` list makes the per-property membership scan
     // O(required·properties); the set pays for itself past the same
     // crossover as the builder's own index. The `missing_required` order
     // stays the schema's `required` order either way.
     let required_set: Option<std::collections::HashSet<&str>> =
-        if schema_config.required.len() > LINEAR_OBJECT_MAX {
-            Some(schema_config.required.iter().map(String::as_str).collect())
+        if required.len() > LINEAR_OBJECT_MAX {
+            Some(required.iter().map(String::as_str).collect())
         } else {
             None
         };
     let is_required = |key: &str| match &required_set {
         Some(required) => required.contains(key),
-        None => schema_config.required.iter().any(|r| r == key),
+        None => required.iter().any(|r| r == key),
     };
 
-    let missing_required: Vec<&str> = schema_config
-        .required
+    let missing_required: Vec<&str> = required
         .iter()
         .filter(|key| !obj.contains_key(key))
         .map(|key| key.as_str())
@@ -143,7 +144,7 @@ fn finalize_object(
         return Err(format!("Missing required properties at {path}: {joined}"));
     }
 
-    for (key, prop_schema) in &schema_config.properties {
+    for (key, prop_schema) in schema_config.properties {
         if obj.contains_key(key) || is_required(key) {
             continue;
         }
@@ -156,11 +157,11 @@ fn finalize_object(
             obj.insert(key.to_string(), default.clone());
             repairer.record(
                 "insert_default",
-                &format!("{path}.{key}"),
-                "Inserted default value for missing property",
-                None,
-                Some(default.clone()),
-                None,
+                || format!("{path}.{key}"),
+                || "Inserted default value for missing property".into(),
+                || None,
+                || Some(default.clone()),
+                || None,
             );
         }
     }
@@ -230,19 +231,20 @@ fn strip_comments_for_empty_object_classification(body: &str) -> String {
 /// Python's `schema_value is not None and not isinstance(schema_value,
 /// (dict, bool))` raise shape, over the Value domain: a per-key schema slot
 /// must be null (Python `None`), bool, or dict.
-fn as_schema_slot(value: &Value) -> Result<Option<Value>, String> {
+fn as_schema_slot(value: &Value) -> Result<Option<&Value>, String> {
     match value {
         // JSON null is Python's None spelling for "no schema here".
         Value::Null => Ok(None),
-        Value::Bool(_) | Value::Object(_) => Ok(Some(value.clone())),
+        Value::Bool(_) | Value::Object(_) => Ok(Some(value)),
         _ => Err("Schema must be an object.".into()),
     }
 }
 
 /// parse_object.py's `_resolve_object_property_schema` return: the guiding
 /// schema (None = Python's null slot), the extra patternProperties schemas,
-/// and the additionalProperties:false drop flag.
-type PropertySchemaResolution = (Option<Value>, Vec<Option<Value>>, bool);
+/// and the additionalProperties:false drop flag. Every schema reference
+/// borrows from the repairer's immutable root tree.
+type PropertySchemaResolution<'a> = (Option<&'a Value>, Vec<Option<&'a Value>>, bool);
 
 /// The row-width summary of an array's inner arrays: the incremental
 /// spelling of parse_object.py's whole-array `list_lengths` rescan.
@@ -307,12 +309,20 @@ impl Parser<'_> {
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         let start_index = self.index;
         let parsing_object_value = self.ctx_current() == Some(Ctx::ObjectValue);
-        let (repairer, schema, schema_config) =
-            resolve_parser_object_schema(self.schema_repairer.as_ref(), schema)?;
-        // The resolver's repairer reference borrows self only long enough to
-        // answer "is schema-guided object parsing active"; every later
-        // schema-layer access goes back through with_repairer.
-        let repairer_active = repairer.is_some();
+        // The root handle is a local owned Arc so the borrowed config and
+        // schema references stay valid while the parser is mutated; every
+        // later schema-layer access goes back through with_repairer.
+        let root_handle = self
+            .schema_repairer
+            .as_ref()
+            .map(SchemaRepairer::root_handle);
+        let (repairer_active, schema, schema_config) =
+            match (self.schema_repairer.as_ref(), root_handle.as_deref()) {
+                (Some(repairer), Some(root)) => {
+                    resolve_parser_object_schema(Some(repairer), root, schema)?
+                }
+                _ => (false, schema, None),
+            };
 
         while self.cur().unwrap_or('}') != '}' {
             self.skip_whitespaces()?;
@@ -359,16 +369,14 @@ impl Parser<'_> {
             let (prop_schema, extra_schemas, drop_property) =
                 self.resolve_object_property_schema(repairer_active, schema_config.as_ref(), &key)?;
             let key_path = format!("{path}.{key}");
-            let mut value =
-                self.parse_object_value(repairer_active, prop_schema.as_ref(), &key_path)?;
+            let mut value = self.parse_object_value(repairer_active, prop_schema, &key_path)?;
 
             if repairer_active {
                 // Python passes each extra schema (possibly None) into
                 // repair_value; the pinned &Value signature takes the
                 // no-constraints resolution Bool(true) as None's spelling.
-                let no_constraints = Value::Bool(true);
                 for extra_schema in &extra_schemas {
-                    let schema_arg = extra_schema.as_ref().unwrap_or(&no_constraints);
+                    let schema_arg = (*extra_schema).unwrap_or(&TRUE_SCHEMA);
                     value = with_repairer(self, |repairer| match repairer {
                         Some(repairer) => repairer.repair_value(value, schema_arg, &key_path),
                         // Unreachable from the active gate (the resolver
@@ -401,11 +409,11 @@ impl Parser<'_> {
                     if let Some(repairer) = repairer {
                         repairer.record(
                             "drop_property",
-                            &key_path,
-                            "Dropped extra property not allowed by the schema",
-                            Some(value),
-                            None,
-                            None,
+                            || key_path.clone(),
+                            || "Dropped extra property not allowed by the schema".into(),
+                            || Some(value),
+                            || None,
+                            || None,
                         );
                     }
                 });
@@ -426,26 +434,15 @@ impl Parser<'_> {
 
         self.index += 1;
 
-        let (repaired_empty_object, repaired_value) = self.repair_empty_object_result(
-            &obj,
-            start_index,
-            schema.as_ref(),
-            path,
-            repairer_active,
-        )?;
+        let (repaired_empty_object, repaired_value) =
+            self.repair_empty_object_result(&obj, start_index, schema, path, repairer_active)?;
         if repaired_empty_object {
             // Every repaired branch carries a value; the keep branches
             // never set the flag (the fallback is inert).
             return Ok(repaired_value.unwrap_or(Value::Str(String::new())));
         }
 
-        self.complete_object_parse(
-            obj,
-            schema.as_ref(),
-            path,
-            repairer_active,
-            schema_config.as_ref(),
-        )
+        self.complete_object_parse(obj, schema, path, repairer_active, schema_config.as_ref())
     }
 
     /// parse_object.py's `_parse_object_key`: scan one object key (with the
@@ -672,12 +669,12 @@ impl Parser<'_> {
     /// patternProperties match (extras carried alongside), the
     /// additionalProperties dict, or `true`; plus the drop flag for
     /// `additionalProperties: false`.
-    fn resolve_object_property_schema(
+    fn resolve_object_property_schema<'a>(
         &self,
         repairer_active: bool,
-        schema_config: Option<&ObjectSchemaConfig>,
+        schema_config: Option<&ObjectSchemaConfig<'a>>,
         key: &str,
-    ) -> Result<PropertySchemaResolution, String> {
+    ) -> Result<PropertySchemaResolution<'a>, String> {
         let Some(schema_config) = schema_config else {
             return Ok((None, Vec::new(), false));
         };
@@ -685,36 +682,39 @@ impl Parser<'_> {
             return Ok((None, Vec::new(), false));
         }
 
-        if let Some((_, schema_value)) = schema_config.properties.iter().find(|(k, _)| k == key) {
+        if let Some(schema_value) = schema_config.property(key) {
             let prop_schema = as_schema_slot(schema_value)?;
             return Ok((prop_schema, Vec::new(), false));
         }
 
-        let mut matched: Vec<Value> = Vec::new();
+        let mut matched: Vec<&Value> = Vec::new();
         // The unsupported-regex patterns the matcher reports are logged one
         // by one upstream and skipped; tors keeps the skip (the log site is
         // a comment per the port contract).
-        let mut _unsupported_patterns: Vec<String> = Vec::new();
-        if let Some(pattern_properties) = &schema_config.pattern_properties
+        let mut _unsupported_patterns: Vec<&str> = Vec::new();
+        if let Some(pattern_properties) = schema_config.pattern_properties
             && pattern_properties.is_truthy()
         {
             (matched, _unsupported_patterns) = match_pattern_properties(pattern_properties, key);
         }
         if !matched.is_empty() {
-            let prop_schema = as_schema_slot(&matched[0])?;
-            let mut extra_schemas: Vec<Option<Value>> = Vec::new();
+            let prop_schema = as_schema_slot(matched[0])?;
+            let mut extra_schemas: Vec<Option<&Value>> = Vec::new();
             for extra_schema in &matched[1..] {
                 extra_schemas.push(as_schema_slot(extra_schema)?);
             }
             return Ok((prop_schema, extra_schemas, false));
         }
 
-        match &schema_config.additional_properties {
+        match schema_config.additional_properties {
             // additionalProperties: false: this property is not allowed.
-            Some(Value::Bool(false)) => Ok((None, Vec::new(), true)),
-            Some(dict @ Value::Object(_)) => Ok((Some(dict.clone()), Vec::new(), false)),
-            // Absent (or any non-dict, non-false spelling): anything goes.
-            _ => Ok((Some(Value::Bool(true)), Vec::new(), false)),
+            Some(value) => match value {
+                Value::Bool(false) => Ok((None, Vec::new(), true)),
+                Value::Object(_) => Ok((Some(value), Vec::new(), false)),
+                // Absent (or any non-dict, non-false spelling): anything goes.
+                _ => Ok((Some(&TRUE_SCHEMA), Vec::new(), false)),
+            },
+            None => Ok((Some(&TRUE_SCHEMA), Vec::new(), false)),
         }
     }
 
@@ -739,8 +739,7 @@ impl Parser<'_> {
                 // Python passes prop_schema (possibly None) into
                 // repair_value; the pinned &Value signature takes the
                 // no-constraints resolution Bool(true) as None's spelling.
-                let no_constraints = Value::Bool(true);
-                let schema_arg = prop_schema.unwrap_or(&no_constraints);
+                let schema_arg = prop_schema.unwrap_or(&TRUE_SCHEMA);
                 with_repairer(self, |repairer| match repairer {
                     Some(repairer) => repairer.repair_value(Value::Missing, schema_arg, key_path),
                     // Unreachable from the active gate (see the loop's
@@ -953,7 +952,7 @@ impl Parser<'_> {
         schema: Option<&Value>,
         path: &str,
         repairer_active: bool,
-        schema_config: Option<&ObjectSchemaConfig>,
+        schema_config: Option<&ObjectSchemaConfig<'_>>,
     ) -> Result<Value, String> {
         if !self.ctx_empty() {
             if self.cur() == Some('}')

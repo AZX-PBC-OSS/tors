@@ -65,6 +65,10 @@ instead of restating the pattern:
   and any scoped worker threads it spawns (such as Rust's
   ``with_depth_headroom`` stack-headroom thread) while staying independent
   of other OS processes and wall-clock sleep.
+- ``assert_growth_within`` and ``assert_grows_within``: the shared growth
+  gate: an already-measured calling-thread CPU pair, or the same pair
+  measured with ``min_thread_cpu_ms``, must keep the large side under
+  ``allowed`` times the small side.
 - ``assert_bounded``: the load-robust replacement for the single-shot
   absolute-wall assert (``start = ...; op(); assert elapsed < X``): run
   ``call`` up to ``samples`` times and pass on the first sample whose wall
@@ -716,6 +720,49 @@ def min_thread_cpu_pair_ms(
         large_total = sum(_thread_cpu_seconds(large) for _ in range(large_repeats))
         large_best = min(large_best, large_total / large_repeats)
     return small_best * 1000.0, large_best * 1000.0
+
+
+def assert_growth_within(
+    small_ms: float,
+    large_ms: float,
+    *,
+    allowed: float,
+    label: str,
+    claim: str,
+) -> None:
+    """Assert an already-measured calling-thread CPU pair stays under
+    ``allowed`` times the small side: the single ratio message shared by every
+    growth cell."""
+    assert large_ms < allowed * small_ms, (
+        f"{label}: {large_ms:.2f}ms of CPU vs {small_ms:.2f}ms "
+        f"(ratio {large_ms / small_ms:.2f}x, allowed {allowed:.1f}x): {claim}"
+    )
+
+
+def assert_grows_within(
+    small: Callable[[], object],
+    large: Callable[[], object],
+    *,
+    allowed: float,
+    label: str,
+    claim: str,
+    samples: int = 2,
+) -> None:
+    """The growth cells' gate: measure ``small`` and ``large`` in the calling
+    thread's CPU time with ``min_thread_cpu_ms`` over ``samples`` draws and
+    require the large side under ``allowed`` times the small side.
+
+    Repair and parsing are single-threaded CPU work, so CPU time is the same
+    class the wall measures minus the co-tenants: the two sizes were measured
+    in wall time before, and the 100k lookahead shape's ~17ms side once read
+    10.1x the ~9ms side against its 3.5x gate with no code change. The CPU
+    readings are the shapes' own work (1.1-2.1x for a linear class; ~4x for
+    the escaped-delimiter and merge ladders' 4x spans) at any load."""
+    small_ms = min_thread_cpu_ms(small, samples=samples)
+    large_ms = min_thread_cpu_ms(large, samples=samples)
+    assert_growth_within(
+        small_ms, large_ms, allowed=allowed, label=label, claim=claim
+    )
 
 
 def min_process_cpu_ms(
