@@ -68,7 +68,7 @@ use super::char_buffer::CharBuffer;
 use super::{
     DEADLINE_FORCE_SCAN_CHARS, DeadlineMeter, MAX_NESTING, NUMBER_CHARS, STRING_DELIMITERS, Value,
 };
-use crate::json_schema_impl::{ResolvedSchema, SchemaRepairer};
+use crate::json_schema_impl::{ResolvedSchema, SchemaRepairer, TRUE_SCHEMA, resolve_schema_at};
 use crate::normalize_impl::is_py_whitespace;
 
 /// json_context.py's `ContextValues`.
@@ -77,6 +77,35 @@ pub(crate) enum Ctx {
     ObjectKey,
     ObjectValue,
     Array,
+}
+
+/// json_parser.py's `_resolve_schema_for_parse`: decide whether this
+/// `parse_json` call is schema-guided, and with which schema. The
+/// repairer engages only when real guidance was passed (None and a
+/// `true` schema mean "no constraints"); `$ref` chains resolve here so
+/// the container parsers see the target schema. Returns
+/// (repairer-active, schema-to-use). The result borrows either the
+/// caller's root reference or the passed schema, never the repairer.
+fn resolve_schema_for_parse<'a>(
+    root: &'a Value,
+    schema: Option<&'a Value>,
+) -> Result<(bool, Option<&'a Value>), String> {
+    let Some(schema_value) = schema else {
+        return Ok((false, None));
+    };
+    if matches!(schema_value, Value::Bool(true)) {
+        return Ok((false, Some(schema_value)));
+    }
+    match resolve_schema_at(root, schema_value)? {
+        // Resolved to `true`: no guidance. Upstream keeps the resolved
+        // schema and drops the repairer; the schema value is dead weight
+        // from here on either way. A `false` resolution has no
+        // ResolvedSchema variant: the repairer maps it to the "Schema does
+        // not allow any values." Err carried by `?` above, which is
+        // exactly upstream's raise for it.
+        ResolvedSchema::True => Ok((false, Some(&TRUE_SCHEMA))),
+        ResolvedSchema::Schema(resolved) => Ok((true, Some(resolved))),
+    }
 }
 
 /// json_parser.py's `JSONParser`: the mutable repair machine. The input is
@@ -846,7 +875,15 @@ impl<'a> Parser<'a> {
             return result;
         }
 
-        let (repairer_active, resolved_schema) = self.resolve_schema_for_parse(schema)?;
+        let root_handle = self
+            .schema_repairer
+            .as_ref()
+            .map(SchemaRepairer::root_handle);
+        let (repairer_active, resolved_schema) =
+            match (self.schema_repairer.as_ref(), root_handle.as_deref()) {
+                (Some(_), Some(root)) => resolve_schema_for_parse(root, schema)?,
+                _ => (false, schema),
+            };
         // json_parser.py's `check_initial_quote`: a top-level quote the
         // dispatch loop is about to discard may be a dropped opening `{`.
         // Only the initial top-level call at index 0 can arm it (recursive
@@ -871,7 +908,7 @@ impl<'a> Parser<'a> {
                 return self.finalize_parsed_value(
                     value,
                     repairer_active,
-                    resolved_schema.as_ref(),
+                    resolved_schema,
                     path,
                     finalize_schema,
                     record_top_level_value,
@@ -882,7 +919,7 @@ impl<'a> Parser<'a> {
                 self.index += 1;
                 self.enter_depth()?;
                 let parsed = if repairer_active {
-                    self.parse_object(resolved_schema.as_ref(), path)
+                    self.parse_object(resolved_schema, path)
                 } else {
                     // Upstream's no-arg call also resets the path to "$".
                     self.parse_object(None, "$")
@@ -891,7 +928,7 @@ impl<'a> Parser<'a> {
                 return self.finalize_parsed_value(
                     parsed?,
                     repairer_active,
-                    resolved_schema.as_ref(),
+                    resolved_schema,
                     path,
                     finalize_schema,
                     record_top_level_value,
@@ -902,7 +939,7 @@ impl<'a> Parser<'a> {
                 self.index += 1;
                 self.enter_depth()?;
                 let parsed = if repairer_active {
-                    self.parse_array(resolved_schema.as_ref(), path, ']')
+                    self.parse_array(resolved_schema, path, ']')
                 } else {
                     self.parse_array(None, "$", ']')
                 };
@@ -910,7 +947,7 @@ impl<'a> Parser<'a> {
                 return self.finalize_parsed_value(
                     parsed?,
                     repairer_active,
-                    resolved_schema.as_ref(),
+                    resolved_schema,
                     path,
                     finalize_schema,
                     record_top_level_value,
@@ -924,7 +961,7 @@ impl<'a> Parser<'a> {
                 if !self.ctx_empty() || self.top_level_parenthesized_can_start_value() {
                     self.enter_depth()?;
                     let parsed = if repairer_active {
-                        self.parse_parenthesized(resolved_schema.as_ref(), path)
+                        self.parse_parenthesized(resolved_schema, path)
                     } else {
                         self.parse_parenthesized(None, "$")
                     };
@@ -932,7 +969,7 @@ impl<'a> Parser<'a> {
                     return self.finalize_parsed_value(
                         parsed?,
                         repairer_active,
-                        resolved_schema.as_ref(),
+                        resolved_schema,
                         path,
                         finalize_schema,
                         record_top_level_value,
@@ -948,7 +985,7 @@ impl<'a> Parser<'a> {
                 return self.finalize_parsed_value(
                     parsed?,
                     repairer_active,
-                    resolved_schema.as_ref(),
+                    resolved_schema,
                     path,
                     finalize_schema,
                     record_top_level_value,
@@ -962,7 +999,7 @@ impl<'a> Parser<'a> {
                 return self.finalize_parsed_value(
                     parsed?,
                     repairer_active,
-                    resolved_schema.as_ref(),
+                    resolved_schema,
                     path,
                     finalize_schema,
                     record_top_level_value,
@@ -977,7 +1014,7 @@ impl<'a> Parser<'a> {
                 return self.finalize_parsed_value(
                     parsed?,
                     repairer_active,
-                    resolved_schema.as_ref(),
+                    resolved_schema,
                     path,
                     finalize_schema,
                     false,
@@ -992,7 +1029,7 @@ impl<'a> Parser<'a> {
                     return self.finalize_parsed_value(
                         value,
                         repairer_active,
-                        resolved_schema.as_ref(),
+                        resolved_schema,
                         path,
                         finalize_schema,
                         record_top_level_value,
@@ -1082,39 +1119,6 @@ impl<'a> Parser<'a> {
                 self.note_scan_distance(raw.len());
                 Ok(None)
             }
-        }
-    }
-
-    /// json_parser.py's `_resolve_schema_for_parse`: decide whether this
-    /// `parse_json` call is schema-guided, and with which schema. The
-    /// repairer engages only when real guidance was passed (None and a
-    /// `true` schema mean "no constraints"); `$ref` chains resolve here so
-    /// the container parsers see the target schema. Returns
-    /// (repairer-active, schema-to-use). The resolved schema is cloned out
-    /// of the repairer because a `$ref` target borrows the repairer's root
-    /// while every consumer below needs `&mut self`.
-    fn resolve_schema_for_parse(
-        &self,
-        schema: Option<&Value>,
-    ) -> Result<(bool, Option<Value>), String> {
-        let Some(repairer) = self.schema_repairer.as_ref() else {
-            return Ok((false, schema.cloned()));
-        };
-        let Some(schema_value) = schema else {
-            return Ok((false, schema.cloned()));
-        };
-        if matches!(schema_value, Value::Bool(true)) {
-            return Ok((false, schema.cloned()));
-        }
-        match repairer.resolve_schema(schema_value)? {
-            // Resolved to `true`: no guidance. Upstream keeps the resolved
-            // schema and drops the repairer; the schema value is dead
-            // weight from here on either way. A `false` resolution has no
-            // ResolvedSchema variant: the repairer maps it to the
-            // "Schema does not allow any values." Err carried by `?` above,
-            // which is exactly upstream's raise for it.
-            ResolvedSchema::True => Ok((false, Some(Value::Bool(true)))),
-            ResolvedSchema::Schema(resolved) => Ok((true, Some(resolved.clone()))),
         }
     }
 

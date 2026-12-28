@@ -27,7 +27,9 @@
 //!   root validator and caches allOf-wrapped branch validators by subschema
 //!   address inside the shared root tree (union branches keep `#/...` ref
 //!   scope: the Python side's `evolve` equivalent); synthesized union
-//!   branches outside that tree use a content-keyed transient lane. The
+//!   branches are cached per root schema node and kind, and their
+//!   validators are cached against those owned branch addresses, while
+//!   any other transient node uses a content-keyed lane. The
 //!   prepared-for-validation schema preserves the effective
 //!   draft of each node: explicit `$schema` declarations (including draft-04
 //!   and draft-07) are propagated to subschema wrappers, and tuple-form
@@ -89,7 +91,7 @@ use regex::Regex;
 use serde_json::Map;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use crate::fuzzy_impl::jaro_winkler;
 use crate::json_repair::{
@@ -389,7 +391,7 @@ const UNSUPPORTED_REGEX_TOKENS: [char; 14] = [
 /// resolution. There is no `False` variant on purpose: a `false` schema
 /// raises `"Schema does not allow any values."` at every call site (the
 /// parser's `_resolve_schema_for_parse` behavior), produced inside
-/// [`SchemaRepairer::resolve_schema`].
+/// [`resolve_schema_at`].
 pub(crate) enum ResolvedSchema<'a> {
     True,
     Schema(&'a Value),
@@ -420,26 +422,17 @@ enum Ladder {
     Nothing,
 }
 
-/// parser_schema.py's object config: the per-parse guidance for one
-/// object, with property schemas owned (one compact clone per container
-/// parse keeps the repairer borrows out of the parser's `&mut`).
-///
-/// The two index maps are the schema side of the wide-object shape
-/// ([`crate::json_repair::ObjectBuilder`]'s lazy index, same threshold):
-/// every document key consults `properties` by name (the extras loops in
+/// parser_schema.py's object config: the guidance for one object schema,
+/// borrowing its property schemas from the repairer's immutable root tree.
+/// Every document key consults `properties` by name (the extras loops in
 /// `repair_object`/`normalize_keys`/`suggest_scan`/`prenormalize_dates`)
 /// and every unknown key consults the fold tier, so a wide schema turned
 /// each into an O(properties) scan per document key — the 40k-property
-/// repro measured ~200x at 16x the input. Past the threshold the lookups
-/// go through the maps (built once per config, O(properties), LAZILY on
-/// the first query: an empty or small document never pays for a wide
-/// schema's index); under it the linear scan stays (the small-schema
-/// common case keeps its cheaper constants). Both maps preserve the
-/// scan's exact semantics: the properties Vec keeps schema order (the
-/// emission pass's output order), the key index keeps first occurrence,
-/// the fold index collects every match in schema order. The RefCell is
-/// the build-once latch, not shared state: a config is per container
-/// parse.
+/// repro measured ~200x at 16x the input. The lookup tables live in a
+/// shared [`ObjectSchemaIndex`] cached per root schema node, so an array
+/// of many objects under one wide item schema builds them once rather
+/// than per container.
+///
 /// Short lowercased prefix/suffix/length signature used to shortlist fuzzy key
 /// candidates in O(1) on wide schemas (`properties.len() > FUZZY_LINEAR_MAX`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -664,116 +657,115 @@ fn fuzzy_query_signatures(edges: &KeyEdges) -> [Option<FuzzySig>; 10] {
     [p4, s4, fll_eq, fll_minus, fll_plus, p3, s3, p2, s2, p1]
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ObjectSchemaConfig {
-    pub properties: Vec<(String, Value)>,
-    pub pattern_properties: Option<Value>,
-    pub additional_properties: Option<Value>,
-    pub required: Vec<String>,
-    /// Property-name -> slot in `properties` (first occurrence), built
-    /// lazily past [`LINEAR_OBJECT_MAX`].
-    index: RefCell<Option<HashMap<String, usize>>>,
-    /// fold_key(property) -> property slots (schema order), built lazily
-    /// past [`LINEAR_OBJECT_MAX`]: the fold tier's per-unknown-key sweep.
-    fold_index: RefCell<Option<HashMap<String, Vec<usize>>>>,
-    /// Prefix/suffix candidate index built lazily past [`FUZZY_LINEAR_MAX`]
-    /// so fuzzy key matching stays O(1) per unknown key on wide schemas.
-    fuzzy_index: RefCell<Option<FuzzyKeyIndex>>,
+#[derive(Debug)]
+pub(crate) struct ObjectSchemaConfig<'a> {
+    pub properties: &'a [(String, Value)],
+    pub pattern_properties: Option<&'a Value>,
+    pub additional_properties: Option<&'a Value>,
+    /// Shared derived lookup state (required names and the lazy wide-schema
+    /// indices); absent for a non-object schema.
+    index: Option<Arc<ObjectSchemaIndex>>,
 }
 
-impl ObjectSchemaConfig {
-    fn property(&self, key: &str) -> Option<&Value> {
-        if self.properties.len() <= LINEAR_OBJECT_MAX {
-            return self
-                .properties
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v);
-        }
-        {
-            let mut cache = self.index.borrow_mut();
-            if cache.is_none() {
-                let mut map: HashMap<String, usize> = HashMap::with_capacity(self.properties.len());
-                for (slot, (name, _)) in self.properties.iter().enumerate() {
-                    map.entry(name.clone()).or_insert(slot);
+/// Derived wide-object lookup state for one object schema node. Property
+/// names keep schema order (the emission pass's output order), the key
+/// index keeps first occurrence, and the fold index collects every match
+/// in schema order. The maps build lazily past their thresholds and are
+/// shared across containers parsed under the same root schema node.
+#[derive(Debug)]
+struct ObjectSchemaIndex {
+    required: Vec<String>,
+    /// Property-name -> slot in `properties` (first occurrence), built
+    /// lazily past [`LINEAR_OBJECT_MAX`].
+    index: OnceLock<HashMap<String, usize>>,
+    /// fold_key(property) -> property slots (schema order), built lazily
+    /// past [`LINEAR_OBJECT_MAX`]: the fold tier's per-unknown-key sweep.
+    fold_index: OnceLock<HashMap<String, Vec<usize>>>,
+    /// Prefix/suffix candidate index built lazily past
+    /// [`FUZZY_LINEAR_MAX`] so fuzzy key matching stays O(1) per unknown
+    /// key on wide schemas.
+    fuzzy_index: OnceLock<FuzzyKeyIndex>,
+}
+
+impl ObjectSchemaIndex {
+    fn new(entries: &[(String, Value)]) -> Self {
+        // Upstream stores required as a Python set: duplicates collapse.
+        // The Vec keeps first-occurrence order (stable error messages) with
+        // the same collapse. The `seen` set is the same wide-shape guard as
+        // the property indexes: the Vec `any` scan is O(required^2); a
+        // 40k-name required list spent ~2s right here.
+        let required = match get(entries, "required") {
+            Some(Value::Array(names)) => {
+                let mut seen_set: HashSet<&str> = HashSet::with_capacity(names.len());
+                let mut seen: Vec<String> = Vec::new();
+                for name in names {
+                    if let Value::Str(name) = name
+                        && seen_set.insert(name.as_str())
+                    {
+                        seen.push(name.clone());
+                    }
                 }
-                *cache = Some(map);
+                seen
             }
+            _ => Vec::new(),
+        };
+        ObjectSchemaIndex {
+            required,
+            index: OnceLock::new(),
+            fold_index: OnceLock::new(),
+            fuzzy_index: OnceLock::new(),
         }
-        let index = self.index.borrow();
-        index
-            .as_ref()
-            .and_then(|map| map.get(key))
-            .and_then(|&slot| self.properties.get(slot))
-            .map(|(_, v)| v)
     }
 
-    /// The fold tier's hits, in schema order (the linear scan's exact
-    /// result): every property whose fold equals `folded`.
-    fn fold_hits(&self, folded: &str) -> Vec<&String> {
-        if self.properties.len() <= LINEAR_OBJECT_MAX {
-            return self
-                .properties
-                .iter()
-                .filter(|(prop, _)| fold_key(prop) == folded)
-                .map(|(prop, _)| prop)
-                .collect();
-        }
-        {
-            let mut cache = self.fold_index.borrow_mut();
-            if cache.is_none() {
-                let mut map: HashMap<String, Vec<usize>> =
-                    HashMap::with_capacity(self.properties.len());
-                for (slot, (name, _)) in self.properties.iter().enumerate() {
-                    map.entry(fold_key(name)).or_default().push(slot);
-                }
-                *cache = Some(map);
+    fn property_slot(&self, properties: &[(String, Value)], key: &str) -> Option<usize> {
+        let map = self.index.get_or_init(|| {
+            let mut map: HashMap<String, usize> = HashMap::with_capacity(properties.len());
+            for (slot, (name, _)) in properties.iter().enumerate() {
+                map.entry(name.clone()).or_insert(slot);
             }
-        }
-        let index = self.fold_index.borrow();
-        index
-            .as_ref()
-            .and_then(|map| map.get(folded))
+            map
+        });
+        map.get(key).copied()
+    }
+
+    fn fold_hits<'a>(&self, properties: &'a [(String, Value)], folded: &str) -> Vec<&'a String> {
+        let map = self.fold_index.get_or_init(|| {
+            let mut map: HashMap<String, Vec<usize>> = HashMap::with_capacity(properties.len());
+            for (slot, (name, _)) in properties.iter().enumerate() {
+                map.entry(fold_key(name)).or_default().push(slot);
+            }
+            map
+        });
+        map.get(folded)
             .map(|slots| {
                 slots
                     .iter()
-                    .filter_map(|&slot| self.properties.get(slot))
+                    .filter_map(|&slot| properties.get(slot))
                     .map(|(k, _)| k)
                     .collect()
             })
             .unwrap_or_default()
     }
 
-    /// Shortlist up to [`FUZZY_CANDIDATE_CAP`] property slots sharing a
-    /// discriminating prefix, suffix, first/last+length, or short-key
-    /// signature with `key`. Non-truncated buckets are collected first so
-    /// high-cardinality prefixes never crowd out specific matches.
-    fn fuzzy_candidates(&self, key: &str) -> FuzzyShortlist {
-        {
-            let mut cache = self.fuzzy_index.borrow_mut();
-            if cache.is_none() {
-                let mut buckets: HashMap<FuzzySig, FuzzyBucket> =
-                    HashMap::with_capacity(self.properties.len() * 2);
-                let mut short_keys = FuzzyBucket::default();
-                for (slot, (name, _)) in self.properties.iter().enumerate() {
-                    let edges = extract_key_edges(name);
-                    if edges.char_len >= 1 && edges.char_len <= 2 {
-                        short_keys.push(slot);
-                    }
-                    for sig in fuzzy_index_signatures(&edges).into_iter().flatten() {
-                        buckets.entry(sig).or_default().push(slot);
-                    }
+    fn fuzzy_candidates(&self, properties: &[(String, Value)], key: &str) -> FuzzyShortlist {
+        let index = self.fuzzy_index.get_or_init(|| {
+            let mut buckets: HashMap<FuzzySig, FuzzyBucket> =
+                HashMap::with_capacity(properties.len() * 2);
+            let mut short_keys = FuzzyBucket::default();
+            for (slot, (name, _)) in properties.iter().enumerate() {
+                let edges = extract_key_edges(name);
+                if edges.char_len >= 1 && edges.char_len <= 2 {
+                    short_keys.push(slot);
                 }
-                *cache = Some(FuzzyKeyIndex {
-                    buckets,
-                    short_keys,
-                });
+                for sig in fuzzy_index_signatures(&edges).into_iter().flatten() {
+                    buckets.entry(sig).or_default().push(slot);
+                }
             }
-        }
-        let index = self.fuzzy_index.borrow();
-        let Some(index) = index.as_ref() else {
-            return FuzzyShortlist::default();
-        };
+            FuzzyKeyIndex {
+                buckets,
+                short_keys,
+            }
+        });
         let edges = extract_key_edges(key);
         let sigs = fuzzy_query_signatures(&edges);
         let include_short = edges.char_len >= 1 && edges.char_len <= 2;
@@ -818,24 +810,162 @@ impl ObjectSchemaConfig {
     }
 }
 
-/// parser_schema.py's array config: `items_list` is the draft-07 tuple
-/// form, `items_schema` the single-schema form, `additional_items` the
-/// tuple tail rule.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ArraySchemaConfig {
-    pub items_schema: Option<Value>,
-    pub items_list: Option<Vec<Value>>,
-    pub additional_items: Option<Value>,
+impl<'a> ObjectSchemaConfig<'a> {
+    fn empty() -> Self {
+        ObjectSchemaConfig {
+            properties: &[],
+            pattern_properties: None,
+            additional_properties: None,
+            index: None,
+        }
+    }
+
+    pub(crate) fn property(&self, key: &str) -> Option<&'a Value> {
+        if self.properties.len() <= LINEAR_OBJECT_MAX {
+            return self
+                .properties
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v);
+        }
+        let index = self.index.as_ref()?;
+        let slot = index.property_slot(self.properties, key)?;
+        self.properties.get(slot).map(|(_, v)| v)
+    }
+
+    /// The fold tier's hits, in schema order (the linear scan's exact
+    /// result): every property whose fold equals `folded`.
+    fn fold_hits(&self, folded: &str) -> Vec<&'a String> {
+        if self.properties.len() <= LINEAR_OBJECT_MAX {
+            return self
+                .properties
+                .iter()
+                .filter(|(prop, _)| fold_key(prop) == folded)
+                .map(|(prop, _)| prop)
+                .collect();
+        }
+        let Some(index) = self.index.as_ref() else {
+            return Vec::new();
+        };
+        index.fold_hits(self.properties, folded)
+    }
+
+    /// Shortlist up to [`FUZZY_CANDIDATE_CAP`] property slots sharing a
+    /// discriminating prefix, suffix, first/last+length, or short-key
+    /// signature with `key`. Non-truncated buckets are collected first so
+    /// high-cardinality prefixes never crowd out specific matches.
+    fn fuzzy_candidates(&self, key: &str) -> FuzzyShortlist {
+        let Some(index) = self.index.as_ref() else {
+            return FuzzyShortlist::default();
+        };
+        index.fuzzy_candidates(self.properties, key)
+    }
+
+    pub(crate) fn required(&self) -> &[String] {
+        self.index
+            .as_ref()
+            .map_or(&[], |index| index.required.as_slice())
+    }
 }
 
-/// The internal `$ref`-chain walker step: the public
-/// [`SchemaRepairer::resolve_schema`] maps `False` to the catalog error
-/// and shapes the other two, while the internal object/array-shape probes
-/// treat `False` (and `True`) as "not that shape" without raising.
+/// parser_schema.py's array config: `items_list` is the draft-07 tuple
+/// form, `items_schema` the single-schema form, `additional_items` the
+/// tuple tail rule. All three fields borrow the repairer's root tree.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ArraySchemaConfig<'a> {
+    pub items_schema: Option<&'a Value>,
+    pub items_list: Option<&'a [Value]>,
+    pub additional_items: Option<&'a Value>,
+}
+
+/// The internal `$ref`-chain walker step: [`resolve_schema_at`] maps
+/// `False` to the catalog error and shapes the other two, while the
+/// internal object/array-shape checks treat `False` (and `True`) as "not
+/// that shape" without raising.
 enum Chain<'a> {
     True,
     False,
     Schema(&'a Value),
+}
+
+/// The `$ref` chain walker over an explicit root reference: `"#/..."` JSON
+/// pointers only (`~0`/`~1` unescaping in upstream's order), ref-string
+/// cycle detection, boolean targets terminating the chain. Non-dict
+/// non-bool schemas, non-string `$ref`s, foreign ref spellings, and
+/// unresolvable pointers all raise upstream's catalog messages.
+///
+/// Taking `root` as a parameter keeps the result's lifetime tied to the
+/// caller's root handle rather than to a `&SchemaRepairer` borrow, so
+/// parser subschema references can point into the heap-stable root tree
+/// while the repairer moves through `with_repairer`.
+fn resolve_chain_in<'a>(root: &'a Value, schema: &'a Value) -> Result<Chain<'a>, String> {
+    if let Value::Bool(true) = schema {
+        return Ok(Chain::True);
+    }
+    if let Value::Bool(false) = schema {
+        return Ok(Chain::False);
+    }
+    let Value::Object(_) = schema else {
+        return Err("Schema must be an object.".into());
+    };
+    let mut current = schema;
+    let mut seen: Vec<&str> = Vec::new();
+    loop {
+        let Value::Object(entries) = current else {
+            return Err("Schema must be an object.".into());
+        };
+        let Some(reference) = entries.iter().find(|(k, _)| k == "$ref").map(|(_, v)| v) else {
+            return Ok(Chain::Schema(current));
+        };
+        if seen.len() > MAX_SCHEMA_DEPTH {
+            return Err(
+                "Input schema nesting exceeds the supported schema recursion depth.".into(),
+            );
+        }
+        let Value::Str(reference) = reference else {
+            return Err("$ref must be a string.".into());
+        };
+        if seen.contains(&reference.as_str()) {
+            return Err(format!("Circular $ref detected: {reference}"));
+        }
+        seen.push(reference);
+        let Some(pointer) = reference.strip_prefix("#/") else {
+            return Err(format!("Unsupported $ref: {reference}"));
+        };
+        let mut node: &Value = root;
+        for raw in pointer.split('/') {
+            // Upstream unescapes ~1 before ~0 (the order matters for a
+            // literal "~1" key: it must survive as "~1", not become "/").
+            let part = raw.replace("~1", "/").replace("~0", "~");
+            let Value::Object(members) = node else {
+                return Err(format!("Unresolvable $ref: {reference}"));
+            };
+            node = match members.iter().find(|(k, _)| *k == part) {
+                Some((_, value)) => value,
+                None => return Err(format!("Unresolvable $ref: {reference}")),
+            };
+        }
+        match node {
+            Value::Bool(true) => return Ok(Chain::True),
+            Value::Bool(false) => return Ok(Chain::False),
+            Value::Object(_) => current = node,
+            _ => return Err(format!("Unresolvable $ref: {reference}")),
+        }
+    }
+}
+
+/// The parser-facing resolver over an explicit root reference: `false`
+/// raises, `true` passes unguided, dicts return borrowed from either
+/// `schema` or `root`. The lifetime belongs to the caller's root handle.
+pub(crate) fn resolve_schema_at<'a>(
+    root: &'a Value,
+    schema: &'a Value,
+) -> Result<ResolvedSchema<'a>, String> {
+    match resolve_chain_in(root, schema)? {
+        Chain::True => Ok(ResolvedSchema::True),
+        Chain::False => Err("Schema does not allow any values.".into()),
+        Chain::Schema(resolved) => Ok(ResolvedSchema::Schema(resolved)),
+    }
 }
 
 /// The schema layer: upstream's `SchemaRepairer`, owned by the repair call
@@ -865,21 +995,20 @@ pub(crate) struct SchemaRepairer {
     /// The "points into this call's own schema tree" premise is ENFORCED,
     /// not assumed: `root_addresses` below records every object node of
     /// `self.root`, and only addresses in that set may use this map. A
-    /// transient schema (the type-union repair's synthesized per-type
-    /// branch, `synthesize_branch`, is a per-iteration stack local) can
-    /// be freed and its address REUSED by the next iteration's branch; a
-    /// pointer-keyed hit then validates one branch against another
-    /// branch's compiled validator (a `["string","integer"]` union with
-    /// `maxLength` rejected its integer branch with the string branch's
-    /// validator). Transient schemas are keyed by CONTENT instead
+    /// transient schema whose storage the repairer does not own can be
+    /// freed and its address REUSED, so an address-keyed hit could validate
+    /// one schema against another's compiled validator (a
+    /// `["string","integer"]` union with `maxLength` rejected its integer
+    /// branch with the string branch's validator). Synthesized branches use
+    /// their own owned, stable-address cache (`synthesized_validators`);
+    /// every other transient schema is keyed by CONTENT instead
     /// (`transient_validators`).
     sub_validators: RefCell<HashMap<usize, Arc<jsonschema::Validator>>>,
-    /// Compiled validators for transient subschemas (the type-union
-    /// repair's synthesized per-type branches; anything else an address
-    /// cannot be vouched for): keyed by the schema's serialized CONTENT,
-    /// never its address (a stack local's address is reused across loop
-    /// iterations, so a pointer key aliases one branch's validator onto
-    /// the next. Identical content is identical validation; a schema
+    /// Compiled validators for uncached transient subschemas (schemas whose
+    /// storage the repairer does not own or stabilize): keyed by the
+    /// schema's serialized CONTENT, never its address (a transient's address
+    /// can be reused, so a pointer key could alias one schema's validator
+    /// onto another. Identical content is identical validation; a schema
     /// that cannot compile (a non-finite float literal) is never
     /// inserted, and its rejections recompile exactly as before.
     /// The key is `json_repair::dumps`' own serialization of the
@@ -908,6 +1037,29 @@ pub(crate) struct SchemaRepairer {
     /// and both are integer work a sort and a handful of compares do
     /// without hashing anything.
     root_addresses: Vec<usize>,
+    /// Effective validation draft per root or synthesized schema node. Root
+    /// entries inherit the nearest enclosing `$schema`; synthesized entries
+    /// inherit from their source schema so direct subschema compilation keeps
+    /// the same dialect as whole-root validation.
+    effective_drafts: RefCell<HashMap<usize, jsonschema::Draft>>,
+    /// Derived wide-object lookup state per root schema node, keyed by the
+    /// node's address (the same stable-identity premise as
+    /// `sub_validators`, gated through `root_addresses`). Sharing one entry
+    /// across containers keeps an array of many objects under one wide item
+    /// schema from rebuilding the index per element.
+    object_schema_indexes: RefCell<HashMap<usize, Arc<ObjectSchemaIndex>>>,
+    /// Synthesized type-union branches per `(root schema node, type kind)`,
+    /// reused across values instead of deep-cloning the schema branch every
+    /// iteration. Address-keyed only for nodes inside `root_addresses`; a
+    /// branch from any other schema is rebuilt fresh and kept outside this
+    /// cache.
+    synthesized_branches: RefCell<HashMap<usize, HashMap<String, Arc<Value>>>>,
+    /// Validators for the cached synthesized branches, keyed by the branch
+    /// value's address. Branches are owned by `synthesized_branches` for
+    /// the repairer's lifetime, so these addresses stay unique and stable
+    /// (never reused across kinds); `None` means the branch has not been
+    /// consulted for validation yet.
+    synthesized_validators: RefCell<HashMap<usize, Option<Arc<jsonschema::Validator>>>>,
     /// Whether the schema tree declares any normalizable `format`
     /// (date/date-time/time/uuid, computed once): only then does the fast
     /// path pay for the format pre-pass (formats are never asserted by
@@ -977,14 +1129,20 @@ impl SchemaRepairer {
         // resolve_chain as a Schema, so only they need recording), then
         // sorted once; the consult probes it by binary search.
         let mut root_addresses: Vec<usize> = Vec::new();
-        let mut node_stack: Vec<&Value> = vec![root.as_ref()];
-        while let Some(node) = node_stack.pop() {
+        let mut effective_drafts = HashMap::new();
+        let mut node_stack: Vec<(&Value, jsonschema::Draft)> = vec![(root.as_ref(), draft)];
+        while let Some((node, inherited_draft)) = node_stack.pop() {
             match node {
                 Value::Object(entries) => {
-                    root_addresses.push(std::ptr::from_ref::<Value>(node) as usize);
-                    node_stack.extend(entries.iter().map(|(_, member)| member));
+                    let node_draft = declared_draft(node, inherited_draft);
+                    let key = std::ptr::from_ref::<Value>(node) as usize;
+                    root_addresses.push(key);
+                    effective_drafts.insert(key, node_draft);
+                    node_stack.extend(entries.iter().map(|(_, member)| (member, node_draft)));
                 }
-                Value::Array(items) => node_stack.extend(items.iter()),
+                Value::Array(items) => {
+                    node_stack.extend(items.iter().map(|item| (item, inherited_draft)));
+                }
                 _ => {}
             }
         }
@@ -999,6 +1157,10 @@ impl SchemaRepairer {
             sub_validators: RefCell::new(HashMap::new()),
             transient_validators: RefCell::new(HashMap::new()),
             root_addresses,
+            effective_drafts: RefCell::new(effective_drafts),
+            object_schema_indexes: RefCell::new(HashMap::new()),
+            synthesized_branches: RefCell::new(HashMap::new()),
+            synthesized_validators: RefCell::new(HashMap::new()),
             has_formats,
             deadline: DeadlineMeter::default(),
         })
@@ -1008,6 +1170,78 @@ impl SchemaRepairer {
     /// hold the root across `&mut self` work on the parser or repairer.
     pub(crate) fn root_handle(&self) -> Arc<Value> {
         Arc::clone(&self.root)
+    }
+
+    /// The draft in force at one root or synthesized schema node. Transient
+    /// external schemas inherit the repairer's root draft, as before.
+    fn effective_draft(&self, schema: &Value) -> jsonschema::Draft {
+        let key = std::ptr::from_ref(schema) as usize;
+        self.effective_drafts
+            .borrow()
+            .get(&key)
+            .copied()
+            .unwrap_or(self.draft)
+    }
+
+    /// The object config for one resolved object schema node, borrowing its
+    /// fields from the root tree and sharing the derived wide-object index
+    /// with every other container parsed under the same node.
+    pub(crate) fn object_schema_config<'a>(&self, schema: &'a Value) -> ObjectSchemaConfig<'a> {
+        let Value::Object(entries) = schema else {
+            return ObjectSchemaConfig::empty();
+        };
+        let key = std::ptr::from_ref(schema) as usize;
+        let index = if self.root_addresses.binary_search(&key).is_ok() {
+            let cached = self.object_schema_indexes.borrow().get(&key).cloned();
+            match cached {
+                Some(index) => index,
+                None => {
+                    let index = Arc::new(ObjectSchemaIndex::new(entries));
+                    let mut cache = self.object_schema_indexes.borrow_mut();
+                    Arc::clone(cache.entry(key).or_insert(index))
+                }
+            }
+        } else {
+            Arc::new(ObjectSchemaIndex::new(entries))
+        };
+        object_schema_config_from_entries(entries, index)
+    }
+
+    /// The synthesized type-union branch for `schema` narrowed to `kind`,
+    /// cached per stable root node so repeated values reuse one branch tree.
+    /// Only the seven valid JSON Schema type names are cacheable: caching
+    /// unsupported names would retain a deep clone for every bad list member.
+    /// Nodes outside `root_addresses` cannot be cached by address (their
+    /// storage may be reused), so those rebuild per call as before.
+    fn synthesized_branch(&self, schema: &Value, kind: &str) -> Arc<Value> {
+        let key = std::ptr::from_ref(schema) as usize;
+        if is_supported_schema_type(kind) && self.root_addresses.binary_search(&key).is_ok() {
+            if let Some(branch) = self
+                .synthesized_branches
+                .borrow()
+                .get(&key)
+                .and_then(|branches| branches.get(kind))
+            {
+                return Arc::clone(branch);
+            }
+            let branch = Arc::new(synthesize_branch(schema, kind));
+            let branch_key = std::ptr::from_ref(branch.as_ref()) as usize;
+            let branch_draft = self.effective_draft(schema);
+            self.effective_drafts
+                .borrow_mut()
+                .insert(branch_key, branch_draft);
+            self.synthesized_validators
+                .borrow_mut()
+                .insert(branch_key, None);
+            let mut cache = self.synthesized_branches.borrow_mut();
+            let entry = cache
+                .entry(key)
+                .or_default()
+                .entry(kind.to_string())
+                .or_insert_with(|| Arc::clone(&branch));
+            return Arc::clone(entry);
+        }
+        Arc::new(synthesize_branch(schema, kind))
     }
 
     pub(crate) fn is_salvage(&self) -> bool {
@@ -1163,7 +1397,7 @@ impl SchemaRepairer {
         }
         match value {
             Value::Object(entries) => {
-                let config = object_schema_config(resolved);
+                let config = self.object_schema_config(resolved);
                 // Properties first (present keys only: absent keys have no
                 // value to normalize). The document side goes through the
                 // wide-object index (see EntryIndex): one name lookup per
@@ -1187,14 +1421,14 @@ impl SchemaRepairer {
                         continue;
                     }
                     let key_path = format!("{path}.{}", slot.0);
-                    let (matched, _) = match config.pattern_properties.as_ref() {
+                    let (matched, _) = match config.pattern_properties {
                         Some(patterns) => match_pattern_properties(patterns, &slot.0),
                         None => (Vec::new(), Vec::new()),
                     };
-                    if let Some(first) = matched.first() {
+                    if let Some(first) = matched.first().copied() {
                         self.prenormalize_dates(&mut slot.1, first, &key_path, depth + 1);
-                    } else if let Some(extra @ Value::Object(_)) =
-                        config.additional_properties.as_ref()
+                    } else if let Some(extra) = config.additional_properties
+                        && matches!(extra, Value::Object(_))
                     {
                         self.prenormalize_dates(&mut slot.1, extra, &key_path, depth + 1);
                     }
@@ -1219,7 +1453,7 @@ impl SchemaRepairer {
                         for (idx, item) in items.iter_mut().enumerate() {
                             self.prenormalize_dates(
                                 item,
-                                &item_schema,
+                                item_schema,
                                 &format!("{path}[{idx}]"),
                                 depth + 1,
                             );
@@ -1269,7 +1503,7 @@ impl SchemaRepairer {
         }
         match value {
             Value::Object(entries) => {
-                let config = object_schema_config(resolved);
+                let config = self.object_schema_config(resolved);
                 let doc_index = EntryIndex::new(entries);
                 let indexed = IndexedEntries::new(entries, &doc_index);
                 for (key, raw) in entries {
@@ -1278,11 +1512,11 @@ impl SchemaRepairer {
                         self.suggest_scan(raw, prop, &key_path, depth + 1);
                         continue;
                     }
-                    let (matched, _) = match config.pattern_properties.as_ref() {
+                    let (matched, _) = match config.pattern_properties {
                         Some(patterns) => match_pattern_properties(patterns, key),
                         None => (Vec::new(), Vec::new()),
                     };
-                    if let Some(first) = matched.first() {
+                    if let Some(first) = matched.first().copied() {
                         self.suggest_scan(raw, first, &key_path, depth + 1);
                         continue;
                     }
@@ -1324,7 +1558,7 @@ impl SchemaRepairer {
                         for (idx, item) in items.iter().enumerate() {
                             self.suggest_scan(
                                 item,
-                                &item_schema,
+                                item_schema,
                                 &format!("{path}[{idx}]"),
                                 depth + 1,
                             );
@@ -1380,80 +1614,9 @@ impl SchemaRepairer {
         out
     }
 
-    /// The `$ref` chain walker: `"#/..."` JSON pointers only (`~0`/`~1`
-    /// unescaping in upstream's order), ref-string cycle detection, boolean
-    /// targets terminating the chain. Non-dict non-bool schemas, non-string
-    /// `$ref`s, foreign ref spellings, and unresolvable pointers all raise
-    /// upstream's catalog messages.
+    /// The `$ref` chain walker over this repairer's root tree.
     fn resolve_chain<'a>(&'a self, schema: &'a Value) -> Result<Chain<'a>, String> {
-        if let Value::Bool(true) = schema {
-            return Ok(Chain::True);
-        }
-        if let Value::Bool(false) = schema {
-            return Ok(Chain::False);
-        }
-        let Value::Object(_) = schema else {
-            return Err("Schema must be an object.".into());
-        };
-        let mut current = schema;
-        let mut seen: Vec<&str> = Vec::new();
-        loop {
-            let Value::Object(entries) = current else {
-                return Err("Schema must be an object.".into());
-            };
-            let Some(reference) = entries.iter().find(|(k, _)| k == "$ref").map(|(_, v)| v) else {
-                return Ok(Chain::Schema(current));
-            };
-            if seen.len() > MAX_SCHEMA_DEPTH {
-                return Err(
-                    "Input schema nesting exceeds the supported schema recursion depth.".into(),
-                );
-            }
-            let Value::Str(reference) = reference else {
-                return Err("$ref must be a string.".into());
-            };
-            if seen.contains(&reference.as_str()) {
-                return Err(format!("Circular $ref detected: {reference}"));
-            }
-            seen.push(reference);
-            let Some(pointer) = reference.strip_prefix("#/") else {
-                return Err(format!("Unsupported $ref: {reference}"));
-            };
-            let mut node: &Value = self.root.as_ref();
-            for raw in pointer.split('/') {
-                // Upstream unescapes ~1 before ~0 (the order matters for a
-                // literal "~1" key: it must survive as "~1", not become "/").
-                let part = raw.replace("~1", "/").replace("~0", "~");
-                let Value::Object(members) = node else {
-                    return Err(format!("Unresolvable $ref: {reference}"));
-                };
-                node = match members.iter().find(|(k, _)| *k == part) {
-                    Some((_, value)) => value,
-                    None => return Err(format!("Unresolvable $ref: {reference}")),
-                };
-            }
-            match node {
-                Value::Bool(true) => return Ok(Chain::True),
-                Value::Bool(false) => return Ok(Chain::False),
-                Value::Object(_) => current = node,
-                _ => return Err(format!("Unresolvable $ref: {reference}")),
-            }
-        }
-    }
-
-    /// The parser-facing resolver: `false` raises, `true` passes unguided,
-    /// dicts return borrowed (borrowing `schema` when it has no `$ref`,
-    /// borrowing `self.root` through the chain otherwise: either way the
-    /// lifetime is the caller's).
-    pub(crate) fn resolve_schema<'a>(
-        &'a self,
-        schema: &'a Value,
-    ) -> Result<ResolvedSchema<'a>, String> {
-        match self.resolve_chain(schema)? {
-            Chain::True => Ok(ResolvedSchema::True),
-            Chain::False => Err("Schema does not allow any values.".into()),
-            Chain::Schema(resolved) => Ok(ResolvedSchema::Schema(resolved)),
-        }
+        resolve_chain_in(self.root.as_ref(), schema)
     }
 
     /// Upstream's `is_object_schema`: the `type` keyword (string or list
@@ -1635,12 +1798,19 @@ impl SchemaRepairer {
             // See repair_union: one branch per check, forced.
             self.force_deadline_check();
             self.check_deadline()?;
-            let branch = synthesize_branch(schema, kind);
             // See repair_union: a losing branch leaves no diagnostics.
             let attempt = self.probe(|s| {
                 s.repair_by_type(value.clone(), kind, schema, path, depth)
-                    .and_then(|candidate| s.apply_enum_const(candidate, &branch, path))
-                    .and_then(|candidate| s.validate(&candidate, &branch).map(|()| candidate))
+                    .and_then(|candidate| {
+                        // Coercion rejects unsupported kinds before a schema
+                        // branch needs to exist. Build or reuse the branch
+                        // only for a candidate that can reach validation.
+                        let branch = s.synthesized_branch(schema, kind);
+                        s.apply_enum_const(candidate, branch.as_ref(), path)
+                            .and_then(|candidate| {
+                                s.validate(&candidate, branch.as_ref()).map(|()| candidate)
+                            })
+                    })
             });
             match attempt {
                 Ok(candidate) => return Ok(candidate),
@@ -1837,8 +2007,8 @@ impl SchemaRepairer {
                     }
                 }
                 let tail = &items[tuple.len().min(items.len())..];
-                match config.additional_items.as_ref() {
-                    Some(extra @ Value::Object(_)) => {
+                match config.additional_items {
+                    Some(extra) if matches!(extra, Value::Object(_)) => {
                         for (offset, item) in tail.iter().enumerate() {
                             let item_path = format!("{path}[{}]", tuple.len() + offset);
                             match self.repair_or_drop(item.clone(), extra, &item_path, depth) {
@@ -1876,7 +2046,7 @@ impl SchemaRepairer {
             (None, Some(item_schema)) => {
                 for (idx, item) in items.into_iter().enumerate() {
                     let item_path = format!("{path}[{idx}]");
-                    match self.repair_or_drop(item, &item_schema, &item_path, depth) {
+                    match self.repair_or_drop(item, item_schema, &item_path, depth) {
                         ItemFate::Keep(repaired) => out.push(repaired),
                         ItemFate::Drop => {}
                         ItemFate::Fail(message) => return Err(message),
@@ -1986,7 +2156,8 @@ impl SchemaRepairer {
                 value.type_name()
             ));
         };
-        let config = object_schema_config(schema);
+        let config = self.object_schema_config(schema);
+        let required = config.required();
         // The wide-object document index (see EntryIndex): the salvage
         // fills consult it once per required name. A fill appends (the key
         // is absent by the gate just above) at the last slot, so the index
@@ -1995,7 +2166,7 @@ impl SchemaRepairer {
         // Salvage required-fills for safe sources only (upstream's
         // _fill_missing_required_for_salvage).
         if self.salvage {
-            for key in &config.required {
+            for key in required {
                 if doc_index.slot(object_entries(&value), key).is_some() {
                     continue;
                 }
@@ -2026,18 +2197,16 @@ impl SchemaRepairer {
         // input order so the emission pass below reproduces upstream's
         // value.items() ordering exactly (pattern folds inline with kept
         // extras, at their input positions).
-        let mut extras: Vec<(String, Value, ExtraPlan)> = Vec::new();
+        let mut extras: Vec<(String, Value, ExtraPlan<'_>)> = Vec::new();
         for (key, raw) in entries_of(&value) {
             if config.property(&key).is_some() {
                 continue;
             }
             let key_path = format!("{path}.{key}");
-            let (matched, unsupported) = config
-                .pattern_properties
-                .as_ref()
-                .map_or((Vec::new(), Vec::new()), |pp| {
-                    match_pattern_properties(pp, &key)
-                });
+            let (matched, unsupported) = match config.pattern_properties {
+                Some(pp) => match_pattern_properties(pp, &key),
+                None => (Vec::new(), Vec::new()),
+            };
             for pattern in &unsupported {
                 self.record(
                     "suggest",
@@ -2089,8 +2258,7 @@ impl SchemaRepairer {
         // index instead of one scan per required name.
         doc_index = EntryIndex::new(object_entries(&value));
         let value_entries = object_entries(&value);
-        let missing: Vec<&String> = config
-            .required
+        let missing: Vec<&String> = required
             .iter()
             .filter(|key| doc_index.slot(value_entries, key).is_none())
             .collect();
@@ -2120,7 +2288,7 @@ impl SchemaRepairer {
                     self.repair_value_d(raw, prop, &key_path, depth + 1)?,
                 ));
             } else if let Some(default) = prop_default(prop)
-                && !config.required.iter().any(|r| r == key)
+                && !required.iter().any(|r| r == key)
             {
                 let filled = copy_json_value(default, &key_path, "default")?;
                 self.record(
@@ -2140,16 +2308,17 @@ impl SchemaRepairer {
             let key_path = format!("{path}.{key}");
             match plan {
                 ExtraPlan::Pattern(matched) => {
-                    let mut current =
-                        self.repair_value_d(raw, &matched[0], &key_path, depth + 1)?;
-                    for extra in &matched[1..] {
+                    let mut current = self.repair_value_d(raw, matched[0], &key_path, depth + 1)?;
+                    for extra in matched.iter().skip(1) {
                         current = self.repair_value_d(current, extra, &key_path, depth + 1)?;
                     }
                     repaired.push((key, current));
                 }
                 ExtraPlan::RepairAdditional => {
-                    let Some(extra @ Value::Object(_)) = config.additional_properties.as_ref()
-                    else {
+                    let Some(extra) = config.additional_properties else {
+                        unreachable!("the plan is only built for dict additionalProperties");
+                    };
+                    let Value::Object(_) = extra else {
                         unreachable!("the plan is only built for dict additionalProperties");
                     };
                     repaired.push((key, self.repair_value_d(raw, extra, &key_path, depth + 1)?));
@@ -2282,7 +2451,7 @@ impl SchemaRepairer {
         key: &str,
         raw: &Value,
         entries: IndexedEntries<'_>,
-        config: &ObjectSchemaConfig,
+        config: &ObjectSchemaConfig<'_>,
         path: &str,
         depth: usize,
     ) -> Result<Ladder, String> {
@@ -2307,7 +2476,7 @@ impl SchemaRepairer {
         // Skip the fuzzy tier when it can neither remap any property nor
         // record a diagnostic hint (the result would be discarded).
         let can_remap_any = matches!(config.additional_properties, Some(Value::Bool(false)))
-            || !config.required.is_empty();
+            || !config.required().is_empty();
         if config.properties.is_empty() || (!can_remap_any && !self.recording()) || key.is_empty() {
             return Ok(Ladder::Nothing);
         }
@@ -2413,7 +2582,7 @@ impl SchemaRepairer {
             if winner_complete
                 && !complete_cap_hit
                 && !entries.contains(target)
-                && self.remap_allowed(target, &config.required, config)
+                && self.remap_allowed(target, config.required(), config)
             {
                 return Ok(Ladder::Remap(target.clone()));
             }
@@ -2436,7 +2605,7 @@ impl SchemaRepairer {
         &self,
         target: &str,
         required: &[String],
-        config: &ObjectSchemaConfig,
+        config: &ObjectSchemaConfig<'_>,
     ) -> bool {
         matches!(config.additional_properties, Some(Value::Bool(false)))
             || required.iter().any(|name| name == target)
@@ -2480,7 +2649,7 @@ impl SchemaRepairer {
         }
         match value {
             Value::Object(entries) => {
-                let config = object_schema_config(resolved);
+                let config = self.object_schema_config(resolved);
                 // Collect renames before mutating: the target must be
                 // absent both in the original keys and among earlier
                 // renames (two slop spellings of one property must not
@@ -2511,7 +2680,7 @@ impl SchemaRepairer {
                     if config.property(key).is_some() {
                         continue;
                     }
-                    let (matched, _) = match config.pattern_properties.as_ref() {
+                    let (matched, _) = match config.pattern_properties {
                         Some(patterns) => match_pattern_properties(patterns, key),
                         None => (Vec::new(), Vec::new()),
                     };
@@ -2586,14 +2755,14 @@ impl SchemaRepairer {
                         continue;
                     }
                     let key_path = format!("{path}.{}", slot.0);
-                    let (matched, _) = match config.pattern_properties.as_ref() {
+                    let (matched, _) = match config.pattern_properties {
                         Some(patterns) => match_pattern_properties(patterns, &slot.0),
                         None => (Vec::new(), Vec::new()),
                     };
-                    if let Some(first) = matched.first() {
+                    if let Some(first) = matched.first().copied() {
                         self.normalize_keys(&mut slot.1, first, &key_path, depth + 1);
-                    } else if let Some(extra @ Value::Object(_)) =
-                        config.additional_properties.as_ref()
+                    } else if let Some(extra) = config.additional_properties
+                        && matches!(extra, Value::Object(_))
                     {
                         self.normalize_keys(&mut slot.1, extra, &key_path, depth + 1);
                     }
@@ -2618,7 +2787,7 @@ impl SchemaRepairer {
                         for (idx, item) in items.iter_mut().enumerate() {
                             self.normalize_keys(
                                 item,
-                                &item_schema,
+                                item_schema,
                                 &format!("{path}[{idx}]"),
                                 depth + 1,
                             );
@@ -2689,8 +2858,11 @@ impl SchemaRepairer {
         if let Some(Value::Array(kinds)) = get(entries, "type") {
             for kind in kinds {
                 let Value::Str(kind) = kind else { continue };
-                let branch = synthesize_branch(schema, kind);
-                if let Ok(filled) = self.fill_missing(&branch, path, depth + 1) {
+                if !is_supported_schema_type(kind) {
+                    continue;
+                }
+                let branch = self.synthesized_branch(schema, kind);
+                if let Ok(filled) = self.fill_missing(branch.as_ref(), path, depth + 1) {
                     return Ok(filled);
                 }
             }
@@ -3336,6 +3508,7 @@ impl SchemaRepairer {
 #[cfg(test)]
 thread_local! {
     static TRANSIENT_CONSULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SYNTHESIZED_BRANCH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -3346,6 +3519,16 @@ pub(crate) fn transient_consult_count() -> usize {
 #[cfg(test)]
 pub(crate) fn reset_transient_consult_count() {
     TRANSIENT_CONSULTS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn synthesized_branch_build_count() -> usize {
+    SYNTHESIZED_BRANCH_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_synthesized_branch_build_count() {
+    SYNTHESIZED_BRANCH_BUILDS.with(|count| count.set(0));
 }
 
 impl SchemaRepairer {
@@ -3436,22 +3619,20 @@ impl SchemaRepairer {
     }
 
     /// The compiled validator for one non-root resolved (sub)schema, over
-    /// the two cache lanes. An address INSIDE the root tree is stable and
+    /// three cache lanes. An address INSIDE the root tree is stable and
     /// unique for the repairer's lifetime (the tree is owned, never
     /// mutated after construction), so the address-keyed `sub_validators`
-    /// map applies. An address OUTSIDE it is a TRANSIENT: the type-union
-    /// repair's synthesized per-type branch (`synthesize_branch` at the
-    /// `repair_type_union` loop head) is a per-iteration stack local whose
-    /// address the next iteration's branch reuses, so an address key
-    /// aliases a later branch onto an earlier branch's validator (a
-    /// `["string","integer"]` union with `maxLength` rejected its integer
-    /// branch with the string branch's "not of type string". Transients
-    /// are keyed by serialized CONTENT instead: identical content is
-    /// identical validation, and the reused address can never alias. A
-    /// schema that cannot compile (a non-finite float literal in a
-    /// schema dict) is never inserted under its key, so its rejections
-    /// recompile through the same `compile_sub` every subschema used
-    /// before the caches existed.
+    /// map applies. A cached synthesized type-union branch is owned for the
+    /// repairer's lifetime too, so its distinct address uses
+    /// `synthesized_validators`; branches of different kinds never alias
+    /// each other's validators. Any other address is a TRANSIENT whose
+    /// storage the repairer does not own: a pointer key could alias a later
+    /// schema onto an earlier one's validator, so those are keyed by
+    /// serialized CONTENT instead: identical content is identical
+    /// validation, and a reused address can never alias. A schema that
+    /// cannot compile (a non-finite float literal in a schema dict) is never
+    /// inserted under its key, so its rejections recompile through the same
+    /// `compile_sub` every subschema used before the caches existed.
     fn compiled_validator_for(
         &self,
         resolved: &Value,
@@ -3473,6 +3654,24 @@ impl SchemaRepairer {
                     compiled
                 }
             });
+        }
+        // A cached synthesized union branch owns its value for the
+        // repairer's lifetime, so its address is a stable identity and the
+        // validator is reused across values without re-serializing it.
+        // Branches for different kinds are distinct allocations, so their
+        // validators never alias.
+        let synthesized = self.synthesized_validators.borrow().get(&key).cloned();
+        if let Some(cached) = synthesized {
+            return match cached {
+                Some(validator) => Ok(validator),
+                None => {
+                    let compiled = Arc::new(self.compile_sub(resolved)?);
+                    self.synthesized_validators
+                        .borrow_mut()
+                        .insert(key, Some(Arc::clone(&compiled)));
+                    Ok(compiled)
+                }
+            };
         }
         // The transient lane's key: `dumps`' serialization of the raw
         // schema (see `transient_validators` for why the raw form is a
@@ -3500,10 +3699,11 @@ impl SchemaRepairer {
     }
 
     /// Upstream's `root_validator.evolve(schema=...)` equivalent: compile a
-    /// subschema standalone while inheriting the root's `$schema`, `$defs`
-    /// (and draft-07 `definitions`) so draft-specific keywords and `#/...`
-    /// refs resolve in root scope.
+    /// subschema standalone with its enclosing resource's effective `$schema`
+    /// and the root's `$defs` (and draft-07 `definitions`), so draft-specific
+    /// keywords keep their dialect and `#/...` refs keep root scope.
     fn compile_sub(&self, branch: &Value) -> Result<jsonschema::Validator, String> {
+        let branch_draft = self.effective_draft(branch);
         let mut map = Map::new();
         if let Value::Object(root_entries) = self.root.as_ref() {
             if let Some(declared) = get(root_entries, "$schema") {
@@ -3522,9 +3722,20 @@ impl SchemaRepairer {
                 );
             }
         }
+        let mut prepared_branch = prepare_for_validation(branch, 0, branch_draft)?;
+        if branch_draft != self.draft
+            && let serde_json::Value::Object(branch_map) = &mut prepared_branch
+            && !branch_map.contains_key("$schema")
+            && let Some(uri) = schema_uri_for_draft(branch_draft)
+        {
+            // A nested `$schema` switches the validator's dialect without
+            // changing the base URI, so root-scope `#/...` references keep
+            // resolving against the wrapper's definitions.
+            branch_map.insert("$schema".into(), serde_json::Value::String(uri.into()));
+        }
         map.insert(
             "allOf".into(),
-            serde_json::Value::Array(vec![prepare_for_validation(branch, 0, self.draft)?]),
+            serde_json::Value::Array(vec![prepared_branch]),
         );
         jsonschema::validator_for(&serde_json::Value::Object(map)).map_err(|err| format!("{err}"))
     }
@@ -3672,149 +3883,128 @@ fn copy_json_value(value: &Value, path: &str, label: &str) -> Result<Value, Stri
     }
 }
 
-/// parser_schema.py's object config builder: owned clones keep the repairer
-/// borrows out of the parser's `&mut` (schemas are small; the cost is one
-/// compact clone per container parse: noted, accepted).
-pub(crate) fn object_schema_config(schema: &Value) -> ObjectSchemaConfig {
-    let Value::Object(entries) = schema else {
-        return ObjectSchemaConfig::default();
-    };
+/// The no-constraints schema spelling (Python's `None` slot): shared so
+/// borrowed schema slots can use one static value instead of allocating a
+/// fresh `Bool(true)` per item.
+pub(crate) static TRUE_SCHEMA: Value = Value::Bool(true);
+
+fn object_schema_config_from_entries<'a>(
+    entries: &'a [(String, Value)],
+    index: Arc<ObjectSchemaIndex>,
+) -> ObjectSchemaConfig<'a> {
     let properties = match get(entries, "properties") {
-        Some(Value::Object(props)) => props.clone(),
-        _ => Vec::new(),
+        Some(Value::Object(props)) => props.as_slice(),
+        _ => &[],
     };
     let pattern_properties = match get(entries, "patternProperties") {
-        Some(Value::Object(_)) => get(entries, "patternProperties").cloned(),
+        Some(value @ Value::Object(_)) => Some(value),
         _ => None,
     };
-    let additional_properties = get(entries, "additionalProperties").cloned();
-    // Upstream stores required as a Python set: duplicates collapse.
-    // The Vec keeps first-occurrence order (stable error messages) with
-    // the same collapse. The `seen` set is the same wide-shape guard as
-    // the property indexes: the Vec `any` scan is O(required^2) — a
-    // 40k-name required list spent ~2s right here.
-    let required = match get(entries, "required") {
-        Some(Value::Array(names)) => {
-            let mut seen_set: HashSet<&str> = HashSet::with_capacity(names.len());
-            let mut seen: Vec<String> = Vec::new();
-            for name in names {
-                if let Value::Str(name) = name
-                    && seen_set.insert(name.as_str())
-                {
-                    seen.push(name.clone());
-                }
-            }
-            seen
-        }
-        _ => Vec::new(),
-    };
+    let additional_properties = get(entries, "additionalProperties");
     ObjectSchemaConfig {
         properties,
         pattern_properties,
         additional_properties,
-        required,
-        index: RefCell::new(None),
-        fold_index: RefCell::new(None),
-        fuzzy_index: RefCell::new(None),
+        index: Some(index),
     }
+}
+
+/// parser_schema.py's object config builder, borrowing the schema fields
+/// and building a fresh lookup index for standalone (uncached) callers.
+#[cfg(test)]
+pub(crate) fn object_schema_config<'a>(schema: &'a Value) -> ObjectSchemaConfig<'a> {
+    let Value::Object(entries) = schema else {
+        return ObjectSchemaConfig::empty();
+    };
+    let index = Arc::new(ObjectSchemaIndex::new(entries));
+    object_schema_config_from_entries(entries, index)
 }
 
 /// parser_schema.py's array config builder: the list-form `items` (draft-07
 /// tuple validation) lands in `items_list`; the single-schema form in
 /// `items_schema`; neither is the "no guidance" case the parser treats as
 /// plain repair.
-pub(crate) fn array_schema_config(schema: &Value) -> ArraySchemaConfig {
+pub(crate) fn array_schema_config<'a>(schema: &'a Value) -> ArraySchemaConfig<'a> {
     let Value::Object(entries) = schema else {
         return ArraySchemaConfig::default();
     };
+    let additional_items = get(entries, "additionalItems");
     match get(entries, "items") {
         Some(Value::Array(tuple)) => ArraySchemaConfig {
             items_schema: None,
-            items_list: Some(tuple.clone()),
-            additional_items: get(entries, "additionalItems").cloned(),
+            items_list: Some(tuple.as_slice()),
+            additional_items,
         },
         Some(single) => ArraySchemaConfig {
-            items_schema: Some(single.clone()),
+            items_schema: Some(single),
             items_list: None,
-            additional_items: get(entries, "additionalItems").cloned(),
+            additional_items,
         },
         None => ArraySchemaConfig {
             items_schema: None,
             items_list: None,
-            additional_items: get(entries, "additionalItems").cloned(),
+            additional_items,
         },
     }
 }
 
-type ResolvedObjectSchema<'r> = (
-    Option<&'r SchemaRepairer>,
-    Option<Value>,
-    Option<ObjectSchemaConfig>,
-);
+type ResolvedObjectSchema<'a> = (bool, Option<&'a Value>, Option<ObjectSchemaConfig<'a>>);
 
-pub(crate) fn resolve_parser_object_schema<'r>(
-    repairer: Option<&'r SchemaRepairer>,
-    schema: Option<&Value>,
-) -> Result<ResolvedObjectSchema<'r>, String> {
+pub(crate) fn resolve_parser_object_schema<'a>(
+    repairer: Option<&SchemaRepairer>,
+    root: &'a Value,
+    schema: Option<&'a Value>,
+) -> Result<ResolvedObjectSchema<'a>, String> {
     let (Some(repairer), Some(schema)) = (repairer, schema) else {
-        return Ok((None, schema.cloned(), None));
+        return Ok((false, schema, None));
     };
     if let Value::Bool(true) = schema {
-        return Ok((None, Some(schema.clone()), None));
+        return Ok((false, Some(schema), None));
     }
-    let resolved = match repairer.resolve_schema(schema)? {
-        ResolvedSchema::True => return Ok((None, Some(Value::Bool(true)), None)),
-        ResolvedSchema::Schema(resolved) => resolved.clone(),
+    let resolved = match resolve_schema_at(root, schema)? {
+        ResolvedSchema::True => return Ok((false, Some(&TRUE_SCHEMA), None)),
+        ResolvedSchema::Schema(resolved) => resolved,
     };
-    if !repairer.is_object_schema(&resolved) {
-        return Ok((None, Some(resolved), None));
+    if !repairer.is_object_schema(resolved) {
+        return Ok((false, Some(resolved), None));
     }
-    Ok((
-        Some(repairer),
-        Some(resolved.clone()),
-        Some(object_schema_config(&resolved)),
-    ))
+    let config = repairer.object_schema_config(resolved);
+    Ok((true, Some(resolved), Some(config)))
 }
 
-type ResolvedArraySchema<'r> = (
-    Option<&'r SchemaRepairer>,
-    Option<Value>,
-    Option<ArraySchemaConfig>,
-);
+type ResolvedArraySchema<'a> = (bool, Option<&'a Value>, Option<ArraySchemaConfig<'a>>);
 
-pub(crate) fn resolve_parser_array_schema<'r>(
-    repairer: Option<&'r SchemaRepairer>,
-    schema: Option<&Value>,
-) -> Result<ResolvedArraySchema<'r>, String> {
+pub(crate) fn resolve_parser_array_schema<'a>(
+    repairer: Option<&SchemaRepairer>,
+    root: &'a Value,
+    schema: Option<&'a Value>,
+) -> Result<ResolvedArraySchema<'a>, String> {
     let (Some(repairer), Some(schema)) = (repairer, schema) else {
-        return Ok((None, schema.cloned(), None));
+        return Ok((false, schema, None));
     };
     if let Value::Bool(true) = schema {
-        return Ok((None, Some(schema.clone()), None));
+        return Ok((false, Some(schema), None));
     }
-    let resolved = match repairer.resolve_schema(schema)? {
-        ResolvedSchema::True => return Ok((None, Some(Value::Bool(true)), None)),
-        ResolvedSchema::Schema(resolved) => resolved.clone(),
+    let resolved = match resolve_schema_at(root, schema)? {
+        ResolvedSchema::True => return Ok((false, Some(&TRUE_SCHEMA), None)),
+        ResolvedSchema::Schema(resolved) => resolved,
     };
-    if !repairer.is_array_schema(&resolved) {
-        return Ok((None, Some(resolved), None));
+    if !repairer.is_array_schema(resolved) {
+        return Ok((false, Some(resolved), None));
     }
-    Ok((
-        Some(repairer),
-        Some(resolved.clone()),
-        Some(array_schema_config(&resolved)),
-    ))
+    Ok((true, Some(resolved), Some(array_schema_config(resolved))))
 }
 
 /// pattern_properties.py's port: the safe literal-plus-anchor subset.
 /// Anchored `^token` matches starts, `token$` ends, `^token$` equality, a
 /// bare token matches containment: anything whose literal remainder uses
 /// regex metacharacters is skipped and reported through the unsupported
-/// list for the caller to note.
-pub(crate) fn match_pattern_properties(
-    pattern_properties: &Value,
+/// list for the caller to note. Matches and unsupported patterns borrow
+/// from the schema tree rather than cloning per key.
+pub(crate) fn match_pattern_properties<'a>(
+    pattern_properties: &'a Value,
     key: &str,
-) -> (Vec<Value>, Vec<String>) {
+) -> (Vec<&'a Value>, Vec<&'a str>) {
     let Value::Object(patterns) = pattern_properties else {
         return (Vec::new(), Vec::new());
     };
@@ -3831,7 +4021,7 @@ pub(crate) fn match_pattern_properties(
             .chars()
             .any(|c| UNSUPPORTED_REGEX_TOKENS.contains(&c))
         {
-            unsupported.push(pattern.clone());
+            unsupported.push(pattern.as_str());
             continue;
         }
         let hit = match (anchored_start, anchored_end) {
@@ -3841,7 +4031,7 @@ pub(crate) fn match_pattern_properties(
             (false, false) => key.contains(literal),
         };
         if hit {
-            matched.push(sub.clone());
+            matched.push(sub);
         }
     }
     (matched, unsupported)
@@ -3894,9 +4084,19 @@ fn prop_default(prop: &Value) -> Option<&Value> {
     }
 }
 
+/// Whether `kind` is a JSON Schema type name the repairer can narrow to.
+fn is_supported_schema_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "array" | "boolean" | "integer" | "null" | "number" | "object" | "string"
+    )
+}
+
 /// Upstream's `{**schema, "type": t}` synthesized branch for type-union
 /// member `t`: the same keyword set, narrowed to one type.
 fn synthesize_branch(schema: &Value, kind: &str) -> Value {
+    #[cfg(test)]
+    SYNTHESIZED_BRANCH_BUILDS.with(|count| count.set(count.get() + 1));
     let Value::Object(entries) = schema else {
         return schema.clone();
     };
@@ -4111,10 +4311,10 @@ impl<'a> IndexedEntries<'a> {
 /// the resolution pre-pass (so key-ladder renames land before the
 /// properties pass) and consumed by the emission pass in input order:
 /// upstream's `value.items()` ordering, pattern folds inline.
-enum ExtraPlan {
+enum ExtraPlan<'a> {
     /// patternProperties matched: fold through the first schema, then the
     /// rest in declaration order.
-    Pattern(Vec<Value>),
+    Pattern(Vec<&'a Value>),
     /// `additionalProperties` is a dict: repair the value through it.
     RepairAdditional,
     /// `additionalProperties` true or absent: keep the normalized value.
@@ -4125,8 +4325,8 @@ enum ExtraPlan {
 
 /// Classify one ladder-unresolved extra by the schema's
 /// `additionalProperties` semantics.
-fn extra_plan(config: &ObjectSchemaConfig) -> ExtraPlan {
-    match config.additional_properties.as_ref() {
+fn extra_plan<'a>(config: &ObjectSchemaConfig<'a>) -> ExtraPlan<'a> {
+    match config.additional_properties {
         Some(Value::Object(_)) => ExtraPlan::RepairAdditional,
         Some(Value::Bool(false)) => ExtraPlan::Drop,
         _ => ExtraPlan::KeepNormalized,
@@ -4756,6 +4956,18 @@ fn to_serde(value: &Value, depth: usize) -> Result<serde_json::Value, String> {
             .collect::<Result<serde_json::Map<_, _>, _>>()
             .map(serde_json::Value::Object),
         Value::Missing => Ok(serde_json::Value::String(String::new())),
+    }
+}
+
+/// The canonical declaration for a supported validation draft.
+fn schema_uri_for_draft(draft: jsonschema::Draft) -> Option<&'static str> {
+    match draft {
+        jsonschema::Draft::Draft4 => Some("http://json-schema.org/draft-04/schema#"),
+        jsonschema::Draft::Draft6 => Some("http://json-schema.org/draft-06/schema#"),
+        jsonschema::Draft::Draft7 => Some("http://json-schema.org/draft-07/schema#"),
+        jsonschema::Draft::Draft201909 => Some("https://json-schema.org/draft/2019-09/schema"),
+        jsonschema::Draft::Draft202012 => Some("https://json-schema.org/draft/2020-12/schema"),
+        _ => None,
     }
 }
 
@@ -6105,12 +6317,10 @@ mod tests {
             .unwrap_err(),
             "Expected integer at $.items[0]."
         );
-        let (matched, unsupported) = match_pattern_properties(
-            &obj(vec![("^pre", obj(vec![])), ("a.c", obj(vec![]))]),
-            "prefix",
-        );
+        let patterns = obj(vec![("^pre", obj(vec![])), ("a.c", obj(vec![]))]);
+        let (matched, unsupported) = match_pattern_properties(&patterns, "prefix");
         assert_eq!(matched.len(), 1);
-        assert_eq!(unsupported, vec!["a.c".to_string()]);
+        assert_eq!(unsupported, vec!["a.c"]);
         assert_eq!(
             normalize_missing_values(Value::Missing).unwrap(),
             Value::Str(String::new())
@@ -6391,6 +6601,53 @@ mod tests {
         ])
     }
 
+    fn guided_date_schema() -> Value {
+        let date = || {
+            obj(vec![
+                ("type", Value::Str("string".into())),
+                ("format", Value::Str("date".into())),
+            ])
+        };
+        obj(vec![
+            ("type", Value::Str("object".into())),
+            (
+                "properties",
+                obj(vec![
+                    ("prop_date", date()),
+                    (
+                        "rows",
+                        obj(vec![
+                            ("type", Value::Str("array".into())),
+                            ("items", date()),
+                        ]),
+                    ),
+                ]),
+            ),
+            ("patternProperties", obj(vec![("^p_", date())])),
+            ("additionalProperties", date()),
+        ])
+    }
+
+    fn guided_date_nodes(root: &Value) -> [&Value; 4] {
+        let props = schema_child(root, "properties");
+        [
+            schema_child(props, "prop_date"),
+            schema_child(schema_child(props, "rows"), "items"),
+            schema_child(schema_child(root, "patternProperties"), "^p_"),
+            schema_child(root, "additionalProperties"),
+        ]
+    }
+
+    fn guided_date_value() -> Value {
+        let canonical = Value::Str("2024-03-15".into());
+        obj(vec![
+            ("prop_date", canonical.clone()),
+            ("rows", Value::Array(vec![canonical.clone()])),
+            ("p_a", canonical.clone()),
+            ("extra", canonical),
+        ])
+    }
+
     #[test]
     fn root_and_direct_subschema_validations_use_the_precompiled_caches_across_moves() {
         use crate::json_repair::parser::Parser;
@@ -6474,6 +6731,130 @@ mod tests {
         assert!(r.is_valid(&Value::Int(3), item_def));
         assert!(!r.is_valid(&Value::Int(0), item_def));
         assert!(r.transient_validators.borrow().is_empty());
+    }
+
+    #[test]
+    fn parser_guided_subschema_validations_use_the_root_address_cache() {
+        use crate::json_repair::parser::Parser;
+        use crate::json_schema_impl::{reset_transient_consult_count, transient_consult_count};
+
+        reset_transient_consult_count();
+        let r =
+            SchemaRepairer::new(guided_date_schema(), false, false, NumericLocale::Auto).unwrap();
+        let root_handle = r.root_handle();
+        let raw = r#"{"prop_date": "March 15, 2024", "rows": ["March 15, 2024"], "p_a": "March 15, 2024", "extra": "March 15, 2024"}"#;
+        let mut parser = Parser::new(raw, false, Some(r));
+        let parsed = parser.parse_with_schema().unwrap();
+        let r = parser.take_repairer().unwrap();
+        assert_eq!(parsed, guided_date_value());
+        assert_eq!(transient_consult_count(), 0);
+        assert!(r.transient_validators.borrow().is_empty());
+        for node in guided_date_nodes(root_handle.as_ref()) {
+            let key = std::ptr::from_ref(node) as usize;
+            assert!(
+                r.sub_validators.borrow().contains_key(&key),
+                "guided member, item, pattern, and additional subschemas must validate by root address"
+            );
+        }
+        assert!(Arc::ptr_eq(&root_handle, &r.root_handle()));
+    }
+
+    #[test]
+    fn repair_guided_subschema_validations_use_the_root_address_cache() {
+        use crate::json_repair::{RepairConfig, repair};
+        use crate::json_schema_impl::{reset_transient_consult_count, transient_consult_count};
+
+        let schema = guided_date_schema();
+        let valid = r#"{"prop_date": "March 15, 2024", "rows": ["March 15, 2024"], "p_a": "March 15, 2024", "extra": "March 15, 2024"}"#;
+        let truncated = &valid[..valid.len() - 1];
+        for (raw, skip_json_loads) in [(valid, false), (truncated, true)] {
+            reset_transient_consult_count();
+            let cfg = RepairConfig {
+                schema: Some(schema.clone()),
+                skip_json_loads,
+                ..RepairConfig::default()
+            };
+            let (repaired, _) = repair(raw, &cfg).unwrap();
+            assert_eq!(repaired, guided_date_value());
+            assert_eq!(transient_consult_count(), 0);
+        }
+    }
+
+    #[test]
+    fn synthesized_type_union_branches_are_reused_and_keep_distinct_validators() {
+        use crate::json_schema_impl::{reset_transient_consult_count, transient_consult_count};
+
+        reset_transient_consult_count();
+        let schema = obj(vec![
+            (
+                "type",
+                Value::Array(vec![
+                    Value::Str("string".into()),
+                    Value::Str("integer".into()),
+                ]),
+            ),
+            ("maxLength", Value::Int(1)),
+        ]);
+        let r = SchemaRepairer::new(schema, false, false, NumericLocale::Auto).unwrap();
+        let root = r.root_handle();
+        let string_branch = r.synthesized_branch(root.as_ref(), "string");
+        let string_again = r.synthesized_branch(root.as_ref(), "string");
+        let integer_branch = r.synthesized_branch(root.as_ref(), "integer");
+        assert!(Arc::ptr_eq(&string_branch, &string_again));
+        assert!(!Arc::ptr_eq(&string_branch, &integer_branch));
+        assert!(r.is_valid(&Value::Str("x".into()), string_branch.as_ref()));
+        assert!(!r.is_valid(&Value::Str("toolong".into()), string_branch.as_ref()));
+        assert!(r.is_valid(&Value::Int(42), integer_branch.as_ref()));
+        assert_eq!(
+            r.repair_value(Value::Int(42), root.as_ref(), "$").unwrap(),
+            Value::Int(42)
+        );
+        assert_eq!(
+            r.repair_value(Value::Str("x".into()), root.as_ref(), "$")
+                .unwrap(),
+            Value::Str("x".into())
+        );
+        assert!(
+            r.repair_value(Value::Str("toolong".into()), root.as_ref(), "$")
+                .is_err()
+        );
+        assert_eq!(transient_consult_count(), 0);
+    }
+
+    #[test]
+    fn unsupported_type_union_members_fail_without_synthesizing_branches() {
+        reset_synthesized_branch_build_count();
+        let kinds: Vec<Value> = (0..64)
+            .map(|index| Value::Str(format!("unsupported_{index}")))
+            .collect();
+        let schema = obj(vec![("type", Value::Array(kinds))]);
+        let r = SchemaRepairer::new(schema, false, false, NumericLocale::Auto).unwrap();
+        let root = r.root_handle();
+
+        assert_eq!(
+            r.repair_value(Value::Int(1), root.as_ref(), "$"),
+            Err("Unsupported schema type unsupported_63 at $.".into())
+        );
+        assert!(
+            r.synthesized_branches.borrow().is_empty(),
+            "unsupported type names must not retain deep-cloned branches"
+        );
+        assert_eq!(
+            synthesized_branch_build_count(),
+            0,
+            "unsupported type names must fail coercion without cloning a schema branch"
+        );
+
+        reset_synthesized_branch_build_count();
+        assert_eq!(
+            r.repair_value(Value::Missing, root.as_ref(), "$"),
+            Err("Cannot infer missing value at $.".into())
+        );
+        assert_eq!(
+            synthesized_branch_build_count(),
+            0,
+            "unsupported type names must fail missing-value filling without cloning a schema branch"
+        );
     }
 
     #[test]
@@ -6593,6 +6974,49 @@ mod tests {
             ]),
             implicit_root.as_ref()
         ));
+    }
+
+    #[test]
+    fn embedded_resource_subschemas_inherit_their_resource_draft() {
+        let root = obj(vec![
+            (
+                "$schema",
+                Value::Str("https://json-schema.org/draft/2020-12/schema".into()),
+            ),
+            (
+                "anyOf",
+                Value::Array(vec![obj(vec![
+                    ("$id", Value::Str("urn:example:embedded-draft04".into())),
+                    (
+                        "$schema",
+                        Value::Str("http://json-schema.org/draft-04/schema#".into()),
+                    ),
+                    ("type", Value::Str("object".into())),
+                    (
+                        "properties",
+                        obj(vec![(
+                            "count",
+                            obj(vec![
+                                ("type", Value::Str("integer".into())),
+                                ("minimum", Value::Int(5)),
+                                ("exclusiveMinimum", Value::Bool(true)),
+                            ]),
+                        )]),
+                    ),
+                ])]),
+            ),
+        ]);
+        let r = SchemaRepairer::new(root, false, false, NumericLocale::Auto).unwrap();
+        let root = r.root_handle();
+        let Value::Array(branches) = schema_child(root.as_ref(), "anyOf") else {
+            panic!("expected anyOf branches");
+        };
+        let embedded = &branches[0];
+        let count = schema_child(schema_child(embedded, "properties"), "count");
+
+        assert!(r.is_valid(&Value::Int(6), count));
+        assert!(!r.is_valid(&Value::Int(5), count));
+        assert!(r.transient_validators.borrow().is_empty());
     }
 
     #[test]

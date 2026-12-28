@@ -18,11 +18,9 @@ its own ordinary exception.
 
 A second gate lives here because it walks the same hostile boundary: a
 type-union schema whose string branch carries ``maxLength`` must validate
-each union branch with ITS OWN compiled validator. The per-branch schema
-is synthesized per iteration as a stack local, whose address the next
-iteration's branch reuses; an address-keyed validator cache served the
-first branch's validator to the second (a valid integer rejected with
-``42 is not of type "string"``). The correct behavior: valid data under a
+each union branch with ITS OWN compiled validator. Reusing one branch's
+validator for another would reject a valid integer with
+``42 is not of type "string"``. The correct behavior: valid data under a
 ``["string","integer"]`` union repairs through the integer branch, and
 invalid data still raises the ordinary ``ValueError``.
 
@@ -353,6 +351,120 @@ class TestWideSchemaPropertyLookups:
             f"empty-doc floor grew {small_ms:.1f}ms -> {big_ms:.1f}ms of CPU over "
             f"4x the schema (~{(big_ms / small_ms) ** 0.5:.1f}x/doubling; band "
             "~2.1-2.7x): the schema preparation went quadratic"
+        )
+
+    @staticmethod
+    def _defs_array_payload(n: int) -> tuple[dict[str, Any], str]:
+        nested = {
+            f"p{outer}": {
+                "type": "object",
+                "properties": {
+                    f"n{outer}_{inner}": {"type": "integer"}
+                    for inner in range(n)
+                },
+            }
+            for outer in range(4)
+        }
+        item_schema = {
+            "type": "object",
+            "properties": {"marker": {"type": "integer"}, **nested},
+        }
+        schema = {
+            "type": "array",
+            "$defs": {"Item": item_schema},
+            "items": {"$ref": "#/$defs/Item"},
+        }
+        raw = "[" + ",".join(['{"marker": 1}'] * n) + "]"
+        return schema, raw
+
+    @pytest.mark.timing
+    def test_wide_defs_schema_over_many_array_items_stays_load_fair(self) -> None:
+        """A large ``$defs`` item schema applied to many array items: the
+        per-item work must not clone the item schema subtree.
+
+        Each size's matching-array cost is normalized by the same schema's
+        empty-array cost (the shared schema preparation floor), then the
+        factor must stay flat as the nested property schema and item count
+        quadruple. Exact output is asserted before any timing measurement."""
+        sizes = (500, 2_000)
+        payloads = {n: self._defs_array_payload(n) for n in sizes}
+        for n, (schema, raw) in payloads.items():
+            assert repair_json_loads(raw, schema=schema, skip_json_loads=True) == [
+                {"marker": 1}
+            ] * n
+            assert repair_json_loads("[]", schema=schema, skip_json_loads=True) == []
+
+        def run(schema: dict[str, Any], raw: str) -> None:
+            repair_json_loads(raw, schema=schema, skip_json_loads=True)
+
+        cpu_ms = {
+            empty: {
+                n: min_thread_cpu_ms(
+                    lambda n=n, empty=empty: run(
+                        payloads[n][0], "[]" if empty else payloads[n][1]
+                    )
+                )
+                for n in sizes
+            }
+            for empty in (False, True)
+        }
+        factor_small = cpu_ms[False][500] / cpu_ms[True][500]
+        factor_big = cpu_ms[False][2_000] / cpu_ms[True][2_000]
+        assert factor_big < 3.0, (
+            f"matching-array factor {factor_big:.2f}x at 2k: "
+            "per-item schema work grew with the schema size"
+        )
+        assert factor_big < 1.5 * max(factor_small, 1.0), (
+            f"factor grew {factor_small:.2f}x -> {factor_big:.2f}x from 500 to 2k "
+            "(flat after sharing the schema config): per-item schema cloning is back"
+        )
+
+    @staticmethod
+    def _parse_object_payload(n: int) -> tuple[dict[str, Any], str]:
+        schema = {
+            "type": "object",
+            "properties": {f"k{i}": {"type": "integer"} for i in range(n)},
+        }
+        raw = json.dumps({f"k{i}": i for i in range(n)})[:-1]
+        return schema, raw
+
+    @pytest.mark.timing
+    def test_wide_schema_parse_object_lookups_stay_load_fair(self) -> None:
+        """``parse_object`` over a wide schema and a malformed object with
+        matching keys must use the property index instead of a linear scan
+        per key (which made the pair quadratic). Exact output is asserted
+        before the load-fair growth gate."""
+        sizes = (2_000, 8_000)
+        payloads = {n: self._parse_object_payload(n) for n in sizes}
+        for n, (schema, raw) in payloads.items():
+            assert repair_json_loads(raw, schema=schema, skip_json_loads=True) == {
+                f"k{i}": i for i in range(n)
+            }
+            assert repair_json_loads("{}", schema=schema, skip_json_loads=True) == {}
+
+        def run(schema: dict[str, Any], raw: str) -> None:
+            repair_json_loads(raw, schema=schema, skip_json_loads=True)
+
+        cpu_ms = {
+            empty: {
+                n: min_thread_cpu_ms(
+                    lambda n=n, empty=empty: run(
+                        payloads[n][0], "{}" if empty else payloads[n][1]
+                    )
+                )
+                for n in sizes
+            }
+            for empty in (False, True)
+        }
+        factor_small = cpu_ms[False][2_000] / cpu_ms[True][2_000]
+        factor_big = cpu_ms[False][8_000] / cpu_ms[True][8_000]
+        assert factor_big < 3.0, (
+            f"parse_object factor {factor_big:.2f}x at 8k: "
+            "the per-key property scan is back"
+        )
+        assert factor_big < 1.5 * max(factor_small, 1.0), (
+            f"factor grew {factor_small:.2f}x -> {factor_big:.2f}x from 2k to 8k "
+            "(flat through the property index): the linear property scan is back"
         )
 
     def test_wide_schema_unknown_keys_and_remaps_work_without_deadline(self) -> None:

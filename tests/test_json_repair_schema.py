@@ -291,13 +291,12 @@ class TestSchemaStandard:
 
     def test_type_union_maxlength_applies_per_branch(self) -> None:
         # A type-union schema validates each branch with ITS OWN compiled
-        # validator: the branches are synthesized per iteration as stack
-        # locals whose addresses a pointer-keyed cache reused, so the
-        # integer branch here was validated against the string branch's
-        # maxLength validator and a valid ``42`` raised ``42 is not of
-        # type "string"``. maxLength does not apply to integers: the
-        # integer branch passes, and the string branch's own invalid
-        # values still raise the ordinary ValueError.
+        # validator: the branches are cached per type kind and must never
+        # share validators, so the string branch's maxLength validator
+        # cannot reject the integer branch with ``42 is not of type
+        # "string"``. maxLength does not apply to integers: the integer
+        # branch passes, and the string branch's own invalid values still
+        # raise the ordinary ValueError.
         schema = {
             "type": "object",
             "properties": {
@@ -867,6 +866,68 @@ class TestSchemaDraftDeclarations:
         assert repair_json_loads('[1, "x"]', schema=schema, skip_json_loads=True) == [1, "x"]
         with pytest.raises(ValueError):
             repair_json_loads('[1, {}]', schema=schema, skip_json_loads=True)
+
+    @pytest.mark.parametrize(
+        ("root_draft", "embedded_draft", "exclusive_minimum"),
+        [(DRAFT2020, DRAFT4, True), (DRAFT4, DRAFT2020, 5)],
+        ids=["draft04-embedded", "draft2020-embedded"],
+    )
+    def test_embedded_resource_draft_reaches_nested_type_union_branches(
+        self, root_draft: str, embedded_draft: str, exclusive_minimum: bool | int
+    ) -> None:
+        schema: dict[str, Any] = {
+            "$schema": root_draft,
+            "anyOf": [
+                {
+                    "$id": "urn:example:embedded-object",
+                    "$schema": embedded_draft,
+                    "type": "object",
+                    "properties": {
+                        "count": {
+                            "type": ["integer", "number"],
+                            "minimum": 5,
+                            "exclusiveMinimum": exclusive_minimum,
+                        }
+                    },
+                    "required": ["count"],
+                }
+            ],
+        }
+        assert repair_json_loads('{"count": 6}', schema=schema, skip_json_loads=True) == {
+            "count": 6
+        }
+        with pytest.raises(ValueError):
+            repair_json_loads('{"count": 5}', schema=schema, skip_json_loads=True)
+
+    def test_embedded_resource_draft_preserves_root_ref_scope(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT2020,
+            "$defs": {"PositiveInteger": {"type": "integer", "minimum": 1}},
+            "anyOf": [
+                {
+                    "$id": "urn:example:embedded-draft04-object",
+                    "$schema": self.DRAFT4,
+                    "type": "object",
+                    "properties": {
+                        "payload": {
+                            "type": ["object", "null"],
+                            "properties": {
+                                "count": {"$ref": "#/$defs/PositiveInteger"}
+                            },
+                            "required": ["count"],
+                        }
+                    },
+                    "required": ["payload"],
+                }
+            ],
+        }
+        assert repair_json_loads(
+            '{"payload": {"count": 2}}', schema=schema, skip_json_loads=True
+        ) == {"payload": {"count": 2}}
+        with pytest.raises(ValueError):
+            repair_json_loads(
+                '{"payload": {"count": 0}}', schema=schema, skip_json_loads=True
+            )
 
 
 class TestConstrainedBigintRefusal:
