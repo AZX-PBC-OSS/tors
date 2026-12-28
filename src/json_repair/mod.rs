@@ -957,7 +957,7 @@ mod tests {
     // repair() smoke tests. The guard cases and the strict fast path are
     // self-contained; the parser-dependent cases (garbage fallback,
     // skip_json_loads) pin the same shapes the full corpus asserts in
-    // tests/test_json_repair.py (the ported upstream suite plus the
+    // tests/test_json_repair_*.py (the ported upstream suite plus the
     // differential oracle), so they stay minimal here.
 
     #[test]

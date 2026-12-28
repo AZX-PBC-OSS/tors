@@ -60,7 +60,7 @@
 //! return_objects=True)` runs) and the object/array strict raises of
 //! `tests/test_strict_mode.py` with the exact catalog strings. The
 //! assertions that intentionally live only in the pytest corpus
-//! (`tests/test_json_repair.py`, agent C's): the serialized-string forms of
+//! (`tests/test_json_repair_*.py`): the serialized-string forms of
 //! these same inputs (`repair_json(...)` without `return_objects`, the
 //! dumps parity `dumps.rs` owns), the `logging=True` log-text assertions,
 //! and every case whose behavior belongs to `string.rs`/`parser.rs`'s own

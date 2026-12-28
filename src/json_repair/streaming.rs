@@ -1289,8 +1289,8 @@ impl StreamingRepairer {
         for c in chunk.chars() {
             if let Err(err) = self.process(c) {
                 // Release the deferred mark storage on the error path; the
-                // frame stack stays as-is (further pushes keep failing until
-                // reset, as documented).
+                // frame stack stays as-is, and the caller must reset before
+                // reuse, as documented.
                 self.empty_marks = Vec::new();
                 self.escape_marks = Vec::new();
                 self.empty_pending = None;

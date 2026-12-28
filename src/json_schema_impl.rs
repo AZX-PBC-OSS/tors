@@ -525,17 +525,6 @@ enum Ladder {
     Nothing,
 }
 
-/// parser_schema.py's object config: the guidance for one object schema,
-/// borrowing its property schemas from the repairer's immutable root tree.
-/// Every document key consults `properties` by name (the extras loops in
-/// `repair_object`/`normalize_keys`/`suggest_scan`/`prenormalize_dates`)
-/// and every unknown key consults the fold tier, so a wide schema turned
-/// each into an O(properties) scan per document key — the 40k-property
-/// repro measured ~200x at 16x the input. The lookup tables live in a
-/// shared [`ObjectSchemaIndex`] cached per root schema node, so an array
-/// of many objects under one wide item schema builds them once rather
-/// than per container.
-///
 /// Short lowercased prefix/suffix/length signature used to shortlist fuzzy key
 /// candidates in O(1) on wide schemas (`properties.len() > FUZZY_LINEAR_MAX`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -760,6 +749,16 @@ fn fuzzy_query_signatures(edges: &KeyEdges) -> [Option<FuzzySig>; 10] {
     [p4, s4, fll_eq, fll_minus, fll_plus, p3, s3, p2, s2, p1]
 }
 
+/// parser_schema.py's object config: the guidance for one object schema,
+/// borrowing its property schemas from the repairer's immutable root tree.
+/// Every document key consults `properties` by name (the extras loops in
+/// `repair_object`/`normalize_keys`/`suggest_scan`/`prenormalize_dates`)
+/// and every unknown key consults the fold tier, so a wide schema turned
+/// each into an O(properties) scan per document key; the 40k-property
+/// repro measured ~200x at 16x the input. The lookup tables live in a
+/// shared [`ObjectSchemaIndex`] cached per root schema node, so an array
+/// of many objects under one wide item schema builds them once rather
+/// than per container.
 #[derive(Debug)]
 pub(crate) struct ObjectSchemaConfig<'a> {
     pub properties: &'a [(String, Value)],

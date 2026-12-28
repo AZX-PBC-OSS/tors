@@ -6,15 +6,15 @@
 //! the whitespace scans); the parse methods themselves are split across the
 //! sibling files exactly like upstream split its modules:
 //!
-//! - here (agent A2's section, below the utilities): `parse_json`
+//! - here (below the utilities): `parse_json`
 //!   (the dispatch loop + schema fast-path suffix probe), `parse`
 //!   /`parse_with_schema` (the top-level orchestration incl. the salvage
 //!   fragment loop), `parse_number` (parse_number.py), `parse_comment`
 //!   (parse_comment.py).
-//! - `string.rs` (agent A3): `parse_string` + every parse_string.py helper.
-//! - `object.rs` (agent A4): `parse_object` (parse_object.py).
-//! - `array.rs` (agent A4): `parse_array` (parse_array.py).
-//! - `parenthesized.rs` (agent A4): the tuple/grouping classifiers and
+//! - `string.rs`: `parse_string` + every parse_string.py helper.
+//! - `object.rs`: `parse_object` (parse_object.py).
+//! - `array.rs`: `parse_array` (parse_array.py).
+//! - `parenthesized.rs`: the tuple/grouping classifiers and
 //!   `parse_parenthesized` (parser_parenthesized.py).
 //!
 //! # The pinned cross-file surface
@@ -58,7 +58,7 @@
 //! (including on the early-return paths: the Python context manager pops
 //! on every exit, so every `?`/early return inside such a region needs its
 //! pop; the simplest faithful shape is a closure or a guard run to the
-//! region's end, A3/A4's call).
+//! region's end).
 //!
 //! `self.log(...)` sites in the Python sources become rationale comments
 //! here (upstream's log texts are not ported; the diagnostics surface is
