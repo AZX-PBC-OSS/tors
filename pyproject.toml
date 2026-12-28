@@ -150,8 +150,9 @@ markers = [
     # locally `pytest` (and `make test`) run everything, marker or not.
     "timing: measurement cell (GIL ownership / heartbeat-gap / wall-time band) — the slow, load-sensitive lane; CI runs it once in the test-heavy job",
     # The sweep lane: the exhaustive structural parity battery in
-    # tests/test_json_repair_parity.py (L<=6 over the structural alphabet,
-    # parametrized). It is extension-parity against the json_repair oracle —
+    # tests/test_json_repair_parity.py (L<=6 over the structural alphabet;
+    # one test builds its sweep inputs only when it runs, deferred from
+    # collection). It is extension-parity against the json_repair oracle.
     # Python-version-independent, so CI runs it once in the `test-heavy` job
     # instead of on all three matrix legs; locally `pytest` (and `make test`)
     # run everything, marker or not.

@@ -18,6 +18,9 @@ import itertools
 import json
 import random
 import re
+import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -1004,6 +1007,106 @@ def _sweep_raws() -> list[str]:
     return raws
 
 
+# The exact size of the sweep input set: every string of length 1..=6 over
+# _SWEEP_ALPHABET containing a quote and a closer. Pinned so the loop
+# below cannot silently under-run on a generator or filter regression.
+_SWEEP_RAW_COUNT = 125_880
+_COLLECT_TIMEOUT_SECONDS = 30
+
+
+def _collect_self(*pytest_args: str) -> subprocess.CompletedProcess[str]:
+    """Collect this module in a fresh interpreter under the given selection.
+
+    The child's return code is left to the caller so a failing assertion can
+    attach the captured output. A timeout raises an assertion carrying the
+    decoded partial stdout and stderr so a hung collection stays diagnosable.
+    """
+    try:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--collect-only",
+                "-q",
+                str(Path(__file__)),
+                *pytest_args,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_COLLECT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        stdout = (
+            error.output.decode("utf-8", errors="replace")
+            if isinstance(error.output, bytes)
+            else (error.output or "")
+        )
+        stderr = (
+            error.stderr.decode("utf-8", errors="replace")
+            if isinstance(error.stderr, bytes)
+            else (error.stderr or "")
+        )
+        raise AssertionError(
+            f"collecting {Path(__file__).name} timed out after {_COLLECT_TIMEOUT_SECONDS}s\n"
+            f"stdout:\n{stdout}\nstderr:\n{stderr}"
+        ) from error
+
+
+def _collect_without_sweep_construction() -> subprocess.CompletedProcess[str]:
+    """Collect this module without the sweep lane in a child interpreter that
+    records any call to ``_sweep_raws`` and any module-level container as
+    large as the structural sweep input set."""
+    script = """
+import sys
+from pathlib import Path
+
+import pytest
+
+module_path = Path(sys.argv[1]).resolve()
+sweep_calls = []
+
+
+def record_sweep_calls(frame, event, arg):
+    if event == "call" and frame.f_code.co_name == "_sweep_raws":
+        sweep_calls.append(frame.f_code.co_filename)
+
+
+sys.setprofile(record_sweep_calls)
+try:
+    rc = pytest.main(["--collect-only", "-q", "-m", "not sweep", str(module_path)])
+finally:
+    sys.setprofile(None)
+
+assert rc == 0, rc
+assert not sweep_calls, f"_sweep_raws called during non-sweep collection: {sweep_calls}"
+module = next(
+    (
+        loaded
+        for loaded in sys.modules.values()
+        if getattr(loaded, "__file__", None)
+        and Path(loaded.__file__).resolve() == module_path
+    ),
+    None,
+)
+assert module is not None, "test module was not imported during collection"
+limit = module._SWEEP_RAW_COUNT
+retained = {
+    name: len(value)
+    for name, value in vars(module).items()
+    if isinstance(value, (list, tuple, set, frozenset)) and len(value) >= limit
+}
+assert not retained, f"structural sweep inputs retained during non-sweep collection: {retained}"
+"""
+    return subprocess.run(
+        [sys.executable, "-c", script, str(Path(__file__))],
+        capture_output=True,
+        text=True,
+        timeout=_COLLECT_TIMEOUT_SECONDS,
+        check=False,
+    )
+
+
 @pytest.mark.sweep
 class TestExhaustiveStructuralSweep:
     """Every short string over the structural alphabet, both engines.
@@ -1015,16 +1118,60 @@ class TestExhaustiveStructuralSweep:
     each only exact for anchored scan starts; and the anchored-start
     argument is over exactly these chars. A memo bug that flips one verdict
     diverges tors from the oracle on at least one of these raws.
+
+    One test that builds its sweep inputs only when the sweep lane runs
+    rather than 125,880 parametrized items: the default `-m "not sweep"`
+    lanes never pay to materialize them at collection time.
     """
 
-    @pytest.mark.parametrize("raw", _sweep_raws())
-    def test_engine_lane_parity(self, raw: str) -> None:
-        got = tors.repair_json(raw, skip_json_loads=True)
-        want = json_repair_lib.repair_json(raw, skip_json_loads=True)
-        assert got == want
-        got_loads = tors.repair_json_loads(raw, skip_json_loads=True)
-        want_loads = json_repair_lib.loads(raw, skip_json_loads=True)
-        assert got_loads == want_loads
+    def test_engine_lane_parity(self) -> None:
+        executed = 0
+        for raw in _sweep_raws():
+            got = tors.repair_json(raw, skip_json_loads=True)
+            want = json_repair_lib.repair_json(raw, skip_json_loads=True)
+            assert got == want, repr(raw)
+            got_loads = tors.repair_json_loads(raw, skip_json_loads=True)
+            want_loads = json_repair_lib.loads(raw, skip_json_loads=True)
+            assert got_loads == want_loads, repr(raw)
+            executed += 1
+        assert executed == _SWEEP_RAW_COUNT, (
+            f"expected {_SWEEP_RAW_COUNT} sweep vectors, executed {executed}"
+        )
+
+
+class TestSweepCollectionStaysLazy:
+    """The structural sweep stays a single test item whose inputs are built
+    only when it runs.
+
+    If ``TestExhaustiveStructuralSweep`` ever goes back to eager
+    ``parametrize(_sweep_raws())`` arguments, pytest materializes all
+    125,880 items on every collection, which the non-sweep CI lanes pay
+    even though they deselect the sweep. This guard re-collects this module
+    in a subprocess and pins both sides of that contract cheaply.
+    """
+
+    def test_sweep_cases_are_not_materialized_on_non_sweep_collection(self) -> None:
+        plain = _collect_self("-m", "not sweep")
+        assert plain.returncode == 0, plain.stdout + plain.stderr
+        deselected = re.search(r"([0-9]+) deselected", plain.stdout)
+        assert deselected, plain.stdout
+        # The 224 splice-grid cells and the single structural sweep test are
+        # the only sweep items this module may put on the deselected pile; the
+        # 125,880 structural raws must not be there at all.
+        assert 1 <= int(deselected.group(1)) < 1_000, plain.stdout
+        assert not any(
+            "TestExhaustiveStructuralSweep::" in line for line in plain.stdout.splitlines()
+        ), plain.stdout
+        no_construction = _collect_without_sweep_construction()
+        assert no_construction.returncode == 0, no_construction.stdout + no_construction.stderr
+
+    def test_sweep_lane_collects_exactly_one_structural_sweep_item(self) -> None:
+        sweep = _collect_self("-m", "sweep", "-k", "TestExhaustiveStructuralSweep")
+        assert sweep.returncode == 0, sweep.stdout + sweep.stderr
+        items = [
+            line for line in sweep.stdout.splitlines() if "TestExhaustiveStructuralSweep::" in line
+        ]
+        assert len(items) == 1, sweep.stdout
 
 
 # Escaped-key-splice grid: the three ingredients around the minimal

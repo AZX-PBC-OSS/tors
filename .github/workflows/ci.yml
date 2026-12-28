@@ -553,10 +553,9 @@ jobs:
 
       - name: Pytest (sweep lane)
         # The exhaustive structural parity battery the matrix legs above
-        # deselect: parametrized cells over the structural alphabet. Plain
-        # -q, no -rP; nothing in this lane prints for the record, and -rP on
-        # a lane this size is the captured-output blowup documented on the
-        # fast-lane step.
+        # deselect: one structural test builds its sweep inputs only when it
+        # runs, alongside the parametrized splice grid. Plain -q, no -rP;
+        # nothing in this lane prints for the record.
         run: uv run --no-sync pytest -q -m sweep
 
       - name: Pytest (timing lane)

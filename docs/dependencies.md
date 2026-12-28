@@ -1,7 +1,8 @@
 # Dependencies and licensing
 
-The license gate is `cargo deny check licenses advisories bans sources` (`make deny`;
-the same four checks run in CI's lint job). The allowlist in `deny.toml` is
+The license gate is `cargo deny --all-features --locked check licenses
+advisories bans sources` (`make deny`; the same four checks run in CI's lint
+job and in `make lint`). The allowlist in `deny.toml` is
 permissive-only: MIT, Apache-2.0, BSD-2/3-Clause, ISC, Zlib, plus six
 documented additions, all permissive grants inside the gate's intent:
 
@@ -356,17 +357,17 @@ pdf_oxide/anydoc/office_oxide/html-to-markdown-rs/html5ever/url/legible/data-url
 and their transitive trees, resolution is metadata-only (nothing links), and
 the check passes over all of them.
 
-The payload-manifest invocation (`cargo deny --manifest-path
-tors-documents/Cargo.toml check licenses advisories bans sources`) also passes at the
-current lock state, and it is not a redundant subset check: the payload
+The payload-manifest invocation (`cargo deny --all-features --locked
+--manifest-path tors-documents/Cargo.toml check licenses advisories bans sources`) also
+passes at the current lock state, and it is not a redundant subset check: the payload
 resolves its own independent `tors-documents/Cargo.lock` whose package set
 carries crates and versions the root lock never resolves (measured:
 payload-only names, plus version-skewed pairs), so both lockfiles are gated
 (`deny.toml`'s `[graph]` comment records the same).
 
 The fuzz crate resolves a THIRD independent lock (`fuzz/Cargo.lock`,
-fuzz/Cargo.toml's header), gated by its own pass — `cargo deny
---manifest-path fuzz/Cargo.toml check licenses advisories bans sources` — in the
+fuzz/Cargo.toml's header), gated by its own pass, `cargo deny --all-features --locked
+--manifest-path fuzz/Cargo.toml check licenses advisories bans sources`, in the
 same lint job and in `make deny`: the libFuzzer tree's advisories gate like
 every other lock's (that lock is never version-synced by
 release-lock-sync.yml, which is exactly why it needs its own advisory
