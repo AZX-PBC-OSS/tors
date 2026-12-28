@@ -24,10 +24,15 @@
 //! - **Validation engine**: upstream delegates to the Python `jsonschema`
 //!   package; tors uses the Rust `jsonschema` crate (drafts 4-2020-12,
 //!   auto-detected like upstream's `validator_for`). Each call compiles one
-//!   root validator plus fresh allOf-wrapped branch validators (union
-//!   branches keep `#/...` ref scope: the Python side's `evolve`
-//!   equivalent); the prepared-for-validation schema normalizes draft-07
-//!   `items`-lists to `prefixItems` exactly like upstream's normalization.
+//!   root validator and caches allOf-wrapped branch validators by subschema
+//!   address inside the shared root tree (union branches keep `#/...` ref
+//!   scope: the Python side's `evolve` equivalent); synthesized union
+//!   branches outside that tree use a content-keyed transient lane. The
+//!   prepared-for-validation schema preserves the effective
+//!   draft of each node: explicit `$schema` declarations (including draft-04
+//!   and draft-07) are propagated to subschema wrappers, and tuple-form
+//!   `items` is normalized to `prefixItems` only for 2020-12 validation
+//!   while older drafts keep `items`-lists and `additionalItems`.
 //!   Wording of validation failures follows the Rust crate (not the Python
 //!   package's); instances containing non-finite numbers are rejected under
 //!   schema mode (the Python side tolerates `NaN`, but JSON and serde_json
@@ -837,7 +842,13 @@ enum Chain<'a> {
 /// (constructed by `repair()`, moved into the parser for schema-guided
 /// parsing, taken back for the final validation).
 pub(crate) struct SchemaRepairer {
-    root: Value,
+    /// The owned root schema behind a shared handle so its tree, and every
+    /// subschema address derived from it, stays stable when the repairer is
+    /// moved into the parser and taken back for final validation.
+    root: Arc<Value>,
+    /// The draft in force at the root, detected from its `$schema` (the
+    /// crate default when absent). Propagated into subschema compilation.
+    draft: jsonschema::Draft,
     salvage: bool,
     /// The caller's numeric-locale knowledge (never guessed): resolves the
     /// locale-ambiguous number formats during string coercion.
@@ -911,10 +922,11 @@ pub(crate) struct SchemaRepairer {
 }
 
 impl SchemaRepairer {
-    /// Construct the repairer: the root schema is owned (the caller keeps
-    /// its own handle for the fast-path calls), diagnostics are recorded
-    /// only when asked, and the draft-normalized root validator compiles
-    /// once up front (compile failures surface as validation errors with
+    /// Construct the repairer: the root schema is owned behind a shared
+    /// handle (the caller obtains it with [`Self::root_handle`] for the
+    /// fast-path and parser calls), diagnostics are recorded only when
+    /// asked, and the draft-normalized root validator compiles once up
+    /// front (compile failures surface as validation errors with
     /// the compile message: the upstream "evolve lazily, surface late"
     /// shape, without the lazy machinery). The one hard gate is the
     /// fail-closed schema-constraint refusal ([`schema_bigint_refusal`]):
@@ -941,6 +953,11 @@ impl SchemaRepairer {
         if !too_deep {
             schema_bigint_refusal(&root)?;
         }
+        // Heap-pin the root before collecting any address: addresses are
+        // identity for the address-keyed cache, and moving the repairer
+        // into the parser must not move the tree they point into.
+        let root = Arc::new(root);
+        let draft = declared_draft(root.as_ref(), jsonschema::Draft::default());
         // Upstream's deep-schema failures surface from validation recursion
         // (a 550-deep schema raises RecursionError inside is_valid/validate,
         // never inside repair): gate the schema's own nesting here so the
@@ -948,19 +965,19 @@ impl SchemaRepairer {
         let root_validator = if too_deep {
             Err("Input schema nesting exceeds the supported schema recursion depth.".into())
         } else {
-            match prepare_for_validation(&root, 0) {
+            match prepare_for_validation(root.as_ref(), 0, draft) {
                 Ok(schema) => jsonschema::validator_for(&schema).map_err(|err| format!("{err}")),
                 Err(message) => Err(message),
             }
         };
-        let has_formats = schema_has_formats(&root, 0);
+        let has_formats = schema_has_formats(root.as_ref(), 0);
         // The root-tree address set (the sub_validators soundness gate):
         // every object node's address, collected iteratively (the tree
         // can be arbitrarily wide; only object nodes can resolve out of
         // resolve_chain as a Schema, so only they need recording), then
         // sorted once; the consult probes it by binary search.
         let mut root_addresses: Vec<usize> = Vec::new();
-        let mut node_stack: Vec<&Value> = vec![&root];
+        let mut node_stack: Vec<&Value> = vec![root.as_ref()];
         while let Some(node) = node_stack.pop() {
             match node {
                 Value::Object(entries) => {
@@ -974,6 +991,7 @@ impl SchemaRepairer {
         root_addresses.sort_unstable();
         Ok(SchemaRepairer {
             root,
+            draft,
             salvage,
             locale,
             recorded: RefCell::new(diagnostics.then(Vec::new)),
@@ -986,8 +1004,10 @@ impl SchemaRepairer {
         })
     }
 
-    pub(crate) fn root(&self) -> &Value {
-        &self.root
+    /// A shared handle to the same owned root tree, for callers that must
+    /// hold the root across `&mut self` work on the parser or repairer.
+    pub(crate) fn root_handle(&self) -> Arc<Value> {
+        Arc::clone(&self.root)
     }
 
     pub(crate) fn is_salvage(&self) -> bool {
@@ -1399,7 +1419,7 @@ impl SchemaRepairer {
             let Some(pointer) = reference.strip_prefix("#/") else {
                 return Err(format!("Unsupported $ref: {reference}"));
             };
-            let mut node = &self.root;
+            let mut node: &Value = self.root.as_ref();
             for raw in pointer.split('/') {
                 // Upstream unescapes ~1 before ~0 (the order matters for a
                 // literal "~1" key: it must survive as "~1", not become "/").
@@ -3313,10 +3333,26 @@ impl SchemaRepairer {
 // jsonschema-crate validators (upstream's Python-jsonschema delegation).
 // ============================================================
 
+#[cfg(test)]
+thread_local! {
+    static TRANSIENT_CONSULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn transient_consult_count() -> usize {
+    TRANSIENT_CONSULTS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_transient_consult_count() {
+    TRANSIENT_CONSULTS.with(|count| count.set(0));
+}
+
 impl SchemaRepairer {
     /// Validate one instance against one (sub)schema. The resolved schema
     /// that is the root rides the precompiled root validator; every other
-    /// subschema compiles fresh inside the root's `#/...` scope wrapper.
+    /// subschema rides the cached validator compiled inside the root's
+    /// `#/...` scope wrapper.
     /// Non-finite numbers reject (the boundary cannot represent them);
     /// compile failures surface their message. The final error carries the
     /// instance path: the "why and where" reasoning over upstream's bare
@@ -3343,7 +3379,7 @@ impl SchemaRepairer {
             Ok(Chain::Schema(resolved)) => {
                 let instance = to_serde(value, 0)?;
                 let owned;
-                let validator = if std::ptr::eq(resolved, &self.root) {
+                let validator = if std::ptr::eq(resolved, self.root.as_ref()) {
                     match &self.root_validator {
                         Ok(compiled) => compiled,
                         Err(message) => return Err(message.clone()),
@@ -3381,7 +3417,7 @@ impl SchemaRepairer {
                     return false;
                 };
                 let owned;
-                let validator = if std::ptr::eq(resolved, &self.root) {
+                let validator = if std::ptr::eq(resolved, self.root.as_ref()) {
                     match &self.root_validator {
                         Ok(compiled) => compiled,
                         Err(_) => return false,
@@ -3446,6 +3482,8 @@ impl SchemaRepairer {
         // prepared serialization: a non-finite float literal keys like
         // any other schema, its `compile_sub` still fails, and nothing
         // is ever inserted under a failed compile's key.
+        #[cfg(test)]
+        TRANSIENT_CONSULTS.with(|count| count.set(count.get() + 1));
         let content = dumps(resolved, true);
         // Statement-then-match: see the sub_validators arm above.
         let cached = self.transient_validators.borrow().get(&content).cloned();
@@ -3462,21 +3500,31 @@ impl SchemaRepairer {
     }
 
     /// Upstream's `root_validator.evolve(schema=...)` equivalent: compile a
-    /// subschema standalone while inheriting the root's `$defs` (and
-    /// draft-07 `definitions`) so `#/...` refs resolve in root scope.
+    /// subschema standalone while inheriting the root's `$schema`, `$defs`
+    /// (and draft-07 `definitions`) so draft-specific keywords and `#/...`
+    /// refs resolve in root scope.
     fn compile_sub(&self, branch: &Value) -> Result<jsonschema::Validator, String> {
         let mut map = Map::new();
-        if let Value::Object(root_entries) = &self.root {
+        if let Value::Object(root_entries) = self.root.as_ref() {
+            if let Some(declared) = get(root_entries, "$schema") {
+                map.insert(
+                    "$schema".into(),
+                    prepare_for_validation(declared, 0, self.draft)?,
+                );
+            }
             if let Some(defs) = get(root_entries, "$defs") {
-                map.insert("$defs".into(), prepare_for_validation(defs, 0)?);
+                map.insert("$defs".into(), prepare_for_validation(defs, 0, self.draft)?);
             }
             if let Some(defs) = get(root_entries, "definitions") {
-                map.insert("definitions".into(), prepare_for_validation(defs, 0)?);
+                map.insert(
+                    "definitions".into(),
+                    prepare_for_validation(defs, 0, self.draft)?,
+                );
             }
         }
         map.insert(
             "allOf".into(),
-            serde_json::Value::Array(vec![prepare_for_validation(branch, 0)?]),
+            serde_json::Value::Array(vec![prepare_for_validation(branch, 0, self.draft)?]),
         );
         jsonschema::validator_for(&serde_json::Value::Object(map)).map_err(|err| format!("{err}"))
     }
@@ -4711,24 +4759,50 @@ fn to_serde(value: &Value, depth: usize) -> Result<serde_json::Value, String> {
     }
 }
 
+/// The draft in force for `schema`: its own `$schema` declaration when it
+/// carries one, the inherited draft otherwise.
+fn declared_draft(schema: &Value, inherited: jsonschema::Draft) -> jsonschema::Draft {
+    if let Value::Object(entries) = schema
+        && let Some(Value::Str(uri)) = get(entries, "$schema")
+    {
+        return jsonschema::Draft::from_schema_uri(uri);
+    }
+    inherited
+}
+
 /// Upstream's `_prepare_schema_for_validation_node`, run over the schema
-/// `Value` into the validator's `serde_json` form: draft-07 `items`-lists
-/// become `prefixItems` (with `additionalItems` hoisted into `items`),
-/// everything else converts verbatim. This copy exists only for
-/// validation: the repairer keeps the draft-07 spelling throughout.
-fn prepare_for_validation(schema: &Value, depth: usize) -> Result<serde_json::Value, String> {
+/// `Value` into the validator's `serde_json` form. Tuple-form `items` is
+/// normalized to `prefixItems` (with `additionalItems` hoisted into
+/// `items`) only for 2020-12 validation, where that spelling applies; drafts
+/// 4 through 2019-09 keep their native `items` list and `additionalItems`
+/// keywords. An explicit `$schema` on any node updates the effective draft
+/// for that subtree. This copy exists only for validation: the repairer
+/// keeps the schema's original spelling throughout.
+fn prepare_for_validation(
+    schema: &Value,
+    depth: usize,
+    draft: jsonschema::Draft,
+) -> Result<serde_json::Value, String> {
     if depth > MAX_SCHEMA_DEPTH {
         return Err("Input schema nesting exceeds the supported schema recursion depth.".into());
     }
     if let Value::Object(entries) = schema {
+        let draft = declared_draft(schema, draft);
+        let rewrite_tuple_items = !matches!(
+            draft,
+            jsonschema::Draft::Draft4
+                | jsonschema::Draft::Draft6
+                | jsonschema::Draft::Draft7
+                | jsonschema::Draft::Draft201909
+        ) && matches!(get(entries, "items"), Some(Value::Array(_)));
         let mut map = Map::new();
-        if let Some(Value::Array(tuple)) = get(entries, "items") {
+        if rewrite_tuple_items && let Some(Value::Array(tuple)) = get(entries, "items") {
             map.insert(
                 "prefixItems".into(),
                 serde_json::Value::Array(
                     tuple
                         .iter()
-                        .map(|item| prepare_for_validation(item, depth + 1))
+                        .map(|item| prepare_for_validation(item, depth + 1, draft))
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
             );
@@ -4737,26 +4811,29 @@ fn prepare_for_validation(schema: &Value, depth: usize) -> Result<serde_json::Va
                     map.insert("items".into(), serde_json::Value::Bool(false));
                 }
                 Some(extra @ Value::Object(_)) => {
-                    map.insert("items".into(), prepare_for_validation(extra, depth + 1)?);
+                    map.insert(
+                        "items".into(),
+                        prepare_for_validation(extra, depth + 1, draft)?,
+                    );
                 }
                 _ => {}
             }
         }
         for (key, member) in entries {
-            if key == "additionalItems" {
+            if rewrite_tuple_items && (key == "additionalItems" || key == "items") {
                 continue;
             }
-            if key == "items" && matches!(get(entries, "items"), Some(Value::Array(_))) {
-                continue;
-            }
-            map.insert(key.clone(), prepare_for_validation(member, depth + 1)?);
+            map.insert(
+                key.clone(),
+                prepare_for_validation(member, depth + 1, draft)?,
+            );
         }
         return Ok(serde_json::Value::Object(map));
     }
     if let Value::Array(items) = schema {
         return items
             .iter()
-            .map(|item| prepare_for_validation(item, depth + 1))
+            .map(|item| prepare_for_validation(item, depth + 1, draft))
             .collect::<Result<Vec<_>, _>>()
             .map(serde_json::Value::Array);
     }
@@ -6261,5 +6338,315 @@ mod tests {
             .repair_value(Value::Str(arr_text), &arr_schema, "$")
             .expect("generous deadline must unwrap valid double-serialized array");
         assert!(matches!(unwrapped, Value::Array(items) if items.len() == 1025));
+    }
+
+    fn schema_child<'a>(value: &'a Value, key: &str) -> &'a Value {
+        let Value::Object(entries) = value else {
+            panic!("expected an object while reading {key}");
+        };
+        &entries
+            .iter()
+            .find(|(entry_key, _)| entry_key == key)
+            .unwrap_or_else(|| panic!("missing schema key {key}"))
+            .1
+    }
+
+    fn cached_schema() -> Value {
+        obj(vec![
+            ("type", Value::Str("object".into())),
+            (
+                "properties",
+                obj(vec![
+                    (
+                        "item",
+                        obj(vec![("$ref", Value::Str("#/$defs/Item".into()))]),
+                    ),
+                    (
+                        "label",
+                        obj(vec![
+                            ("type", Value::Str("string".into())),
+                            ("maxLength", Value::Int(4)),
+                        ]),
+                    ),
+                ]),
+            ),
+            ("required", Value::Array(vec![Value::Str("item".into())])),
+            (
+                "$defs",
+                obj(vec![(
+                    "Item",
+                    obj(vec![
+                        ("type", Value::Str("integer".into())),
+                        ("minimum", Value::Int(1)),
+                    ]),
+                )]),
+            ),
+        ])
+    }
+
+    fn valid_cached_value() -> Value {
+        obj(vec![
+            ("item", Value::Int(2)),
+            ("label", Value::Str("ok".into())),
+        ])
+    }
+
+    #[test]
+    fn root_and_direct_subschema_validations_use_the_precompiled_caches_across_moves() {
+        use crate::json_repair::parser::Parser;
+
+        let schema = cached_schema();
+        let r = SchemaRepairer::new(schema.clone(), false, false, NumericLocale::Auto).unwrap();
+        let root = r.root_handle();
+        let value = valid_cached_value();
+
+        assert!(r.is_valid(&value, root.as_ref()));
+        r.validate(&value, root.as_ref()).unwrap();
+        assert!(r.sub_validators.borrow().is_empty());
+        assert!(r.transient_validators.borrow().is_empty());
+
+        let item_def = schema_child(schema_child(root.as_ref(), "$defs"), "Item");
+        let label = schema_child(schema_child(root.as_ref(), "properties"), "label");
+        let item_key = std::ptr::from_ref(item_def) as usize;
+        let label_key = std::ptr::from_ref(label) as usize;
+        for key in [item_key, label_key] {
+            assert!(r.root_addresses.binary_search(&key).is_ok());
+        }
+        assert!(r.is_valid(&Value::Int(2), item_def));
+        assert!(!r.is_valid(&Value::Int(0), item_def));
+        assert!(r.validate(&Value::Int(0), item_def).is_err());
+        assert!(r.is_valid(&Value::Str("ok".into()), label));
+        assert!(!r.is_valid(&Value::Str("too long".into()), label));
+        assert!(r.transient_validators.borrow().is_empty());
+        assert_eq!(r.sub_validators.borrow().len(), 2);
+        for key in [item_key, label_key] {
+            assert!(r.sub_validators.borrow().contains_key(&key));
+        }
+        let item_validator = r.sub_validators.borrow().get(&item_key).cloned().unwrap();
+        let label_validator = r.sub_validators.borrow().get(&label_key).cloned().unwrap();
+
+        // The parser path takes the repairer by value, runs its own moves,
+        // and returns it for final validation. Every address and cache must
+        // survive those moves unchanged.
+        let mut parser = Parser::new("{\"item\": 2, \"label\": \"ok\"}", false, Some(r));
+        let parsed = parser.parse_with_schema().unwrap();
+        let r = parser.take_repairer().unwrap();
+        let root_after = r.root_handle();
+        assert!(Arc::ptr_eq(&root, &root_after));
+        r.validate(&parsed, root_after.as_ref()).unwrap();
+        let item_def_after = schema_child(schema_child(root_after.as_ref(), "$defs"), "Item");
+        let label_after = schema_child(schema_child(root_after.as_ref(), "properties"), "label");
+        assert_eq!(std::ptr::from_ref(item_def_after) as usize, item_key);
+        assert_eq!(std::ptr::from_ref(label_after) as usize, label_key);
+        assert!(r.is_valid(&Value::Int(2), item_def_after));
+        assert!(!r.is_valid(&Value::Int(0), item_def_after));
+        assert!(r.is_valid(&Value::Str("ok".into()), label_after));
+        assert!(!r.is_valid(&Value::Str("too long".into()), label_after));
+        assert!(r.transient_validators.borrow().is_empty());
+        assert_eq!(r.sub_validators.borrow().len(), 2);
+        assert!(Arc::ptr_eq(
+            &item_validator,
+            r.sub_validators.borrow().get(&item_key).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &label_validator,
+            r.sub_validators.borrow().get(&label_key).unwrap()
+        ));
+    }
+
+    #[test]
+    fn salvage_fragments_reuse_the_shared_root_handle_and_caches() {
+        use crate::json_repair::parser::Parser;
+
+        let salvage =
+            SchemaRepairer::new(cached_schema(), true, false, NumericLocale::Auto).unwrap();
+        let salvage_root = salvage.root_handle();
+        let mut parser = Parser::new(
+            "garbage {\"item\": 0} more {\"item\": 3}",
+            false,
+            Some(salvage),
+        );
+        let parsed = parser.parse_with_schema().unwrap();
+        let r = parser.take_repairer().unwrap();
+        assert_eq!(parsed, obj(vec![("item", Value::Int(3))]));
+        assert!(Arc::ptr_eq(&salvage_root, &r.root_handle()));
+        let item_def = schema_child(schema_child(salvage_root.as_ref(), "$defs"), "Item");
+        assert!(r.is_valid(&Value::Int(3), item_def));
+        assert!(!r.is_valid(&Value::Int(0), item_def));
+        assert!(r.transient_validators.borrow().is_empty());
+    }
+
+    #[test]
+    fn draft07_root_and_subschema_keep_tuple_items_and_dependencies() {
+        let draft7 = obj(vec![
+            (
+                "$schema",
+                Value::Str("http://json-schema.org/draft-07/schema#".into()),
+            ),
+            ("type", Value::Str("object".into())),
+            (
+                "properties",
+                obj(vec![
+                    (
+                        "seq",
+                        obj(vec![
+                            ("type", Value::Str("array".into())),
+                            (
+                                "items",
+                                Value::Array(vec![
+                                    obj(vec![("type", Value::Str("integer".into()))]),
+                                    obj(vec![("type", Value::Str("string".into()))]),
+                                ]),
+                            ),
+                            ("additionalItems", Value::Bool(false)),
+                        ]),
+                    ),
+                    (
+                        "credit_card",
+                        obj(vec![("type", Value::Str("integer".into()))]),
+                    ),
+                    (
+                        "billing_address",
+                        obj(vec![("type", Value::Str("string".into()))]),
+                    ),
+                ]),
+            ),
+            (
+                "dependencies",
+                obj(vec![(
+                    "credit_card",
+                    Value::Array(vec![Value::Str("billing_address".into())]),
+                )]),
+            ),
+        ]);
+        let r = SchemaRepairer::new(draft7, false, false, NumericLocale::Auto).unwrap();
+        let root = r.root_handle();
+        let tuple = |items: Vec<Value>| {
+            obj(vec![
+                ("seq", Value::Array(items)),
+                ("credit_card", Value::Int(1)),
+                ("billing_address", Value::Str("x".into())),
+            ])
+        };
+        assert!(r.is_valid(
+            &tuple(vec![Value::Int(1), Value::Str("x".into())]),
+            root.as_ref()
+        ));
+        assert!(!r.is_valid(&tuple(vec![Value::Int(1), Value::Int(2)]), root.as_ref()));
+        assert!(!r.is_valid(
+            &tuple(vec![
+                Value::Int(1),
+                Value::Str("x".into()),
+                Value::Bool(true)
+            ]),
+            root.as_ref()
+        ));
+        assert!(!r.is_valid(&obj(vec![("credit_card", Value::Int(1))]), root.as_ref()));
+        assert!(r.is_valid(
+            &obj(vec![
+                ("credit_card", Value::Int(1)),
+                ("billing_address", Value::Str("x".into())),
+            ]),
+            root.as_ref()
+        ));
+
+        let seq = schema_child(schema_child(root.as_ref(), "properties"), "seq");
+        assert!(r.is_valid(
+            &Value::Array(vec![Value::Int(1), Value::Str("x".into())]),
+            seq
+        ));
+        assert!(!r.is_valid(&Value::Array(vec![Value::Int(1), Value::Int(2)]), seq));
+        assert!(!r.is_valid(
+            &Value::Array(vec![
+                Value::Int(1),
+                Value::Str("x".into()),
+                Value::Bool(true)
+            ]),
+            seq
+        ));
+        assert!(r.transient_validators.borrow().is_empty());
+
+        // Without an explicit declaration the crate default is 2020-12,
+        // where tuple items still normalizes to prefixItems.
+        let implicit = obj(vec![
+            ("type", Value::Str("array".into())),
+            (
+                "items",
+                Value::Array(vec![
+                    obj(vec![("type", Value::Str("integer".into()))]),
+                    obj(vec![("type", Value::Str("string".into()))]),
+                ]),
+            ),
+            ("additionalItems", Value::Bool(false)),
+        ]);
+        let r = SchemaRepairer::new(implicit, false, false, NumericLocale::Auto).unwrap();
+        let implicit_root = r.root_handle();
+        assert!(r.is_valid(
+            &Value::Array(vec![Value::Int(1), Value::Str("x".into())]),
+            implicit_root.as_ref()
+        ));
+        assert!(!r.is_valid(
+            &Value::Array(vec![
+                Value::Int(1),
+                Value::Str("x".into()),
+                Value::Bool(true)
+            ]),
+            implicit_root.as_ref()
+        ));
+    }
+
+    #[test]
+    fn draft04_root_and_subschema_keep_boolean_exclusive_minimum_and_dependencies() {
+        let draft4 = obj(vec![
+            (
+                "$schema",
+                Value::Str("http://json-schema.org/draft-04/schema#".into()),
+            ),
+            ("type", Value::Str("object".into())),
+            (
+                "properties",
+                obj(vec![
+                    (
+                        "count",
+                        obj(vec![
+                            ("type", Value::Str("integer".into())),
+                            ("minimum", Value::Int(5)),
+                            ("exclusiveMinimum", Value::Bool(true)),
+                        ]),
+                    ),
+                    (
+                        "credit_card",
+                        obj(vec![("type", Value::Str("integer".into()))]),
+                    ),
+                    (
+                        "billing_address",
+                        obj(vec![("type", Value::Str("string".into()))]),
+                    ),
+                ]),
+            ),
+            (
+                "dependencies",
+                obj(vec![(
+                    "credit_card",
+                    Value::Array(vec![Value::Str("billing_address".into())]),
+                )]),
+            ),
+        ]);
+        let r = SchemaRepairer::new(draft4, false, false, NumericLocale::Auto).unwrap();
+        let root = r.root_handle();
+        assert!(r.is_valid(&obj(vec![("count", Value::Int(6))]), root.as_ref()));
+        assert!(!r.is_valid(&obj(vec![("count", Value::Int(5))]), root.as_ref()));
+        assert!(!r.is_valid(&obj(vec![("credit_card", Value::Int(1))]), root.as_ref()));
+        assert!(r.is_valid(
+            &obj(vec![
+                ("credit_card", Value::Int(1)),
+                ("billing_address", Value::Str("x".into())),
+            ]),
+            root.as_ref()
+        ));
+        let count = schema_child(schema_child(root.as_ref(), "properties"), "count");
+        assert!(r.is_valid(&Value::Int(6), count));
+        assert!(!r.is_valid(&Value::Int(5), count));
+        assert!(r.transient_validators.borrow().is_empty());
     }
 }

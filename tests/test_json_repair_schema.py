@@ -725,6 +725,150 @@ class TestRefEscapesAndUnions:
             repair_json_loads('["no", "x"]', schema=schema, skip_json_loads=True)
 
 
+class TestSchemaDraftDeclarations:
+    """Explicit draft declarations bind root and subschema validation."""
+
+    DRAFT4 = "http://json-schema.org/draft-04/schema#"
+    DRAFT7 = "http://json-schema.org/draft-07/schema#"
+    DRAFT2020 = "https://json-schema.org/draft/2020-12/schema"
+
+    def test_draft07_tuple_items_with_explicit_schema(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT7,
+            "type": "array",
+            "items": [{"type": "integer"}, {"type": "string"}],
+            "additionalItems": False,
+        }
+        assert repair_json_loads('[1, "x"]', schema=schema) == [1, "x"]
+        assert repair_json_loads('[1, "x", true]', schema=schema, skip_json_loads=True) == [
+            1,
+            "x",
+        ]
+        with pytest.raises(ValueError):
+            repair_json_loads('["no", "x"]', schema=schema, skip_json_loads=True)
+
+    def test_draft07_dependencies_with_explicit_schema(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT7,
+            "type": "object",
+            "properties": {
+                "credit_card": {"type": "integer"},
+                "billing_address": {"type": "string"},
+            },
+            "dependencies": {"credit_card": ["billing_address"]},
+        }
+        assert repair_json_loads(
+            '{"credit_card": 1, "billing_address": "x"}', schema=schema
+        ) == {"credit_card": 1, "billing_address": "x"}
+        with pytest.raises(ValueError):
+            repair_json_loads('{"credit_card": 1}', schema=schema, skip_json_loads=True)
+
+    def test_draft07_anyof_branch_keeps_tuple_items(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT7,
+            "anyOf": [
+                {
+                    "type": "array",
+                    "items": [{"type": "integer"}, {"type": "string"}],
+                    "additionalItems": False,
+                }
+            ],
+        }
+        assert repair_json_loads('[1, "x"]', schema=schema, skip_json_loads=True) == [1, "x"]
+        with pytest.raises(ValueError):
+            repair_json_loads('["no", "x"]', schema=schema, skip_json_loads=True)
+
+    def test_draft04_boolean_exclusive_minimum_and_dependencies(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT4,
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "exclusiveMinimum": True,
+                },
+                "credit_card": {"type": "integer"},
+                "billing_address": {"type": "string"},
+            },
+            "dependencies": {"credit_card": ["billing_address"]},
+        }
+        assert repair_json_loads('{"count": 6}', schema=schema) == {"count": 6}
+        with pytest.raises(ValueError):
+            repair_json_loads('{"count": 5}', schema=schema, skip_json_loads=True)
+        assert repair_json_loads(
+            '{"credit_card": 1, "billing_address": "x"}', schema=schema
+        ) == {"credit_card": 1, "billing_address": "x"}
+        with pytest.raises(ValueError):
+            repair_json_loads('{"credit_card": 1}', schema=schema, skip_json_loads=True)
+
+    def test_draft04_anyof_branch_keeps_boolean_exclusive_minimum(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT4,
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "count": {
+                            "type": "integer",
+                            "minimum": 5,
+                            "exclusiveMinimum": True,
+                        }
+                    },
+                    "required": ["count"],
+                }
+            ],
+        }
+        assert repair_json_loads('{"count": 6}', schema=schema, skip_json_loads=True) == {
+            "count": 6
+        }
+        with pytest.raises(ValueError):
+            repair_json_loads('{"count": 5}', schema=schema, skip_json_loads=True)
+
+    def test_draft04_type_union_branches_keep_boolean_exclusive_minimum(self) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT4,
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": ["integer", "number"],
+                    "minimum": 5,
+                    "exclusiveMinimum": True,
+                }
+            },
+            "required": ["count"],
+        }
+        assert repair_json_loads('{"count": 6}', schema=schema, skip_json_loads=True) == {
+            "count": 6
+        }
+        with pytest.raises(ValueError):
+            repair_json_loads('{"count": 5}', schema=schema, skip_json_loads=True)
+
+    @pytest.mark.parametrize(
+        ("root_draft", "embedded_draft"),
+        [(DRAFT7, DRAFT2020), (DRAFT2020, DRAFT7)],
+        ids=["draft07-root", "draft2020-root"],
+    )
+    def test_embedded_resource_keeps_its_own_tuple_draft(
+        self, root_draft: str, embedded_draft: str
+    ) -> None:
+        schema: dict[str, Any] = {
+            "$schema": root_draft,
+            "anyOf": [
+                {
+                    "$id": "urn:example:embedded-sequence",
+                    "$schema": embedded_draft,
+                    "type": "array",
+                    "items": [{"type": "integer"}, {"type": "string"}],
+                    "additionalItems": False,
+                }
+            ],
+        }
+        assert repair_json_loads('[1, "x"]', schema=schema, skip_json_loads=True) == [1, "x"]
+        with pytest.raises(ValueError):
+            repair_json_loads('[1, {}]', schema=schema, skip_json_loads=True)
+
+
 class TestConstrainedBigintRefusal:
     """A constrained schema position carrying an integer beyond u64 must not
     silently narrow to f64, whose neighbors alias — ``enum: [10**25, 10**25 + 10**10]``

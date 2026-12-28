@@ -563,15 +563,14 @@ impl<'a> Parser<'a> {
             // with a schema attached.
             return Err("parse_with_schema requires a schema".into());
         };
-        let (is_salvage, root) = (repairer.is_salvage(), repairer.root().clone());
+        let is_salvage = repairer.is_salvage();
         if is_salvage {
             return self.parse_top_level_salvage_with_schema();
         }
-        // The root schema has to stay referenced across the whole loop while
-        // the parser is &mut, so clone it once into this frame (schemas are
-        // small; the per-parse clone is the pattern the design doc pins for
-        // exactly this borrow tangle).
-        self.parse_top_level(|p| p.parse_json(Some(&root), "$", true, false))
+        // The shared handle keeps the repairer's own heap-stable root tree
+        // referenced across the whole loop while the parser is &mut.
+        let root = repairer.root_handle();
+        self.parse_top_level(|p| p.parse_json(Some(root.as_ref()), "$", true, false))
     }
 
     /// json_parser.py's `_parse_top_level`: parse one element, and when the
@@ -632,14 +631,14 @@ impl<'a> Parser<'a> {
     /// so the loop always makes progress.
     fn parse_top_level_salvage_with_schema(&mut self) -> Result<Value, String> {
         let root = match self.schema_repairer.as_ref() {
-            Some(repairer) => repairer.root().clone(),
+            Some(repairer) => repairer.root_handle(),
             None => return Err("parse_with_schema requires a schema".into()),
         };
         let mut last_error: Option<String> = None;
         while self.has_more_input() {
             self.ctx_clear();
             self.deferred_contexts.clear();
-            let value = self.parse_json(Some(&root), "$", false, true)?;
+            let value = self.parse_json(Some(root.as_ref()), "$", false, true)?;
             if !self.last_parse_found_value {
                 break;
             }
@@ -647,8 +646,8 @@ impl<'a> Parser<'a> {
                 let Some(repairer) = repairer else {
                     return Err("parse_with_schema requires a schema".into());
                 };
-                let repaired = repairer.repair_value(value, &root, "$")?;
-                repairer.validate(&repaired, &root)?;
+                let repaired = repairer.repair_value(value, root.as_ref(), "$")?;
+                repairer.validate(&repaired, root.as_ref())?;
                 Ok(repaired)
             });
             match attempt {
