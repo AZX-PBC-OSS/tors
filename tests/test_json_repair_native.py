@@ -1237,7 +1237,7 @@ class TestAllOfPrePass:
 
 
 class TestUnionDiagnosticsRollback:
-    """A losing union branch leaves no diagnostics behind."""
+    """Speculative union branches leave no diagnostics behind."""
 
     def test_failed_branch_actions_are_not_reported(self) -> None:
         schema: dict[str, Any] = {
@@ -1263,8 +1263,20 @@ class TestUnionDiagnosticsRollback:
         value, diags = repair_json_diagnostics(raw, schema=schema, skip_json_loads=True)
         # Branch 1 would coerce "5" -> 5 but fails on the required "z";
         # branch 2 wins unchanged, and the losing branch's records are
-        # rolled back: the diagnostics describe the returned value only.
+        # rolled back with the discarded candidate.
         assert value == {"v": {"x": "5", "y": 2}}
+        assert diags == []
+
+    def test_winning_branch_actions_are_not_reported(self) -> None:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {"v": {"anyOf": [{"type": "integer"}, {"type": "boolean"}]}},
+            "required": ["v"],
+        }
+        value, diags = repair_json_diagnostics('{"v": "5"}', schema=schema)
+        # Branch 1 wins by coercing "5" -> 5; branch records are
+        # speculative either way and never reach the returned log.
+        assert value == {"v": 5}
         assert diags == []
 
 

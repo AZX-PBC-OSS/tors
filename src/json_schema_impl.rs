@@ -1712,15 +1712,13 @@ impl SchemaRepairer {
         self.recorded.borrow_mut().take().unwrap_or_default()
     }
 
-    /// Run a speculative repair, rolling its diagnostics back only when it
-    /// fails: a losing union branch leaves no records, while the winning
-    /// branch keeps the actions that produced the returned value.
+    /// Run a speculative union branch, rolling the diagnostics log back
+    /// afterwards: a branch's records describe a candidate, so they are
+    /// discarded whether the branch wins or fails.
     fn probe<T, E>(&self, f: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
         let mark = self.recorded.borrow().as_ref().map_or(0, Vec::len);
         let out = f(self);
-        if out.is_err()
-            && let Some(log) = self.recorded.borrow_mut().as_mut()
-        {
+        if let Some(log) = self.recorded.borrow_mut().as_mut() {
             log.truncate(mark);
         }
         out
@@ -1909,11 +1907,9 @@ impl SchemaRepairer {
             // check).
             self.force_deadline_check();
             self.check_deadline()?;
-            // Each branch's diagnostics live only if the branch wins: a
-            // failed branch's records describe actions whose result was
-            // discarded (upstream's append-only log has the same noise,
-            // but the diagnostics API reports the repairs that produced
-            // the returned value).
+            // Each branch is speculative: its records describe a
+            // candidate that may be discarded, so the probe rolls them
+            // back whether the branch wins or loses.
             let attempt = self.probe(|s| {
                 s.repair_value_d(
                     RepairInput::Borrowed(value.as_value()),
@@ -1946,7 +1942,7 @@ impl SchemaRepairer {
             // See repair_union: one branch per check, forced.
             self.force_deadline_check();
             self.check_deadline()?;
-            // See repair_union: a losing branch leaves no diagnostics.
+            // See repair_union: union branch diagnostics are always rolled back.
             let attempt = self.probe(|s| {
                 s.repair_by_type(
                     RepairInput::Borrowed(value.as_value()),

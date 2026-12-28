@@ -24,7 +24,7 @@
 //! against them exactly:
 //!
 //! ```rust,ignore
-//! // parser.rs (A2):
+//! // parser.rs:
 //! impl Parser {
 //!     fn parse_json(&mut self, schema: Option<&Value>, path: &str,
 //!                   finalize_schema: bool, record_top_level_value: bool)
@@ -35,17 +35,17 @@
 //!     fn parse_comment(&mut self, record_top_level_value: bool) -> Result<Value, String>;
 //!     fn take_repairer(&mut self) -> Option<SchemaRepairer>;    // back to repair() for the final validate
 //! }
-//! // string.rs (A3):
+//! // string.rs:
 //! impl Parser {
 //!     fn parse_string(&mut self) -> Result<Value, String>;
 //!     fn parse_json_llm_block(&mut self) -> Result<Option<Value>, String>; // Python's `False` -> Ok(None)
 //! }
-//! // object.rs (A4):
+//! // object.rs:
 //! impl Parser { fn parse_object(&mut self, schema: Option<&Value>, path: &str) -> Result<Value, String>; }
-//! // array.rs (A4):
+//! // array.rs:
 //! impl Parser { fn parse_array(&mut self, schema: Option<&Value>, path: &str,
 //!                              closing_delimiter: char) -> Result<Value, String>; }
-//! // parenthesized.rs (A4):
+//! // parenthesized.rs:
 //! impl Parser {
 //!     fn parenthesized_is_explicit_tuple(&self) -> bool;
 //!     fn top_level_parenthesized_can_start_value(&self) -> bool;

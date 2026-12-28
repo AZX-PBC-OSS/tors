@@ -606,7 +606,7 @@ class TestAssembledSchemaPipeline:
         assert {d["action"] for d in diagnostics} <= _DIAGNOSTIC_ACTIONS
         assert (
             "coerce",
-            "$.groups[0].metrics[0].amount",
+            "$.groups[0].metrics[0].labels[0]",
         ) in {(d["action"], d["path"]) for d in diagnostics}
         assert (
             "remap_key",
@@ -626,8 +626,9 @@ class TestAssembledSchemaPipeline:
             )
         value, diagnostics = repair_json_diagnostics(raw, schema=self._SCHEMA_2020_12)
         assert value == expected
+        # Type-union branches are speculative, so the winning amount
+        # branch's coercion is rolled back with the candidate's records.
         assert [(d["action"], d["path"]) for d in diagnostics] == [
-            ("coerce", "$.groups[0].metrics[0].amount"),
             ("coerce", "$.groups[0].metrics[0].labels[0]"),
         ]
 
