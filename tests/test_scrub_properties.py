@@ -244,14 +244,20 @@ def canary_strategy() -> st.SearchStrategy[str]:
     )
 
 
-@st.composite
-def header_frame_strategy(draw: st.DrawFn) -> Frame:
-    branch = draw(st.sampled_from(("known", "unknown", "scheme_less", "api_key")))
-    canary = draw(canary_strategy())
-    prefix = draw(pick(LOG_PREFIXES))
+HEADER_BRANCHES = ("known", "unknown", "scheme_less", "api_key")
+
+
+def header_frame_for_branch(
+    branch: str,
+    canary: str,
+    *,
+    prefix: str = "",
+    header: str = "Authorization",
+    separator: str = ": ",
+    scheme: str = "Bearer",
+    horizontal_space: str = " ",
+) -> Frame:
     if branch == "api_key":
-        header = draw(pick(API_KEY_HEADER_NAMES))
-        separator = draw(pick(HEADER_SEPARATORS))
         text = f"{prefix}{header}{separator}{canary}"
         return frame(
             text,
@@ -259,55 +265,85 @@ def header_frame_strategy(draw: st.DrawFn) -> Frame:
             selection("api_key_headers"),
             extra_claiming=API_KEY_CLAIMING,
         )
-    header = draw(pick(AUTH_HEADER_NAMES))
-    separator = draw(pick(HEADER_SEPARATORS))
-    if branch == "known":
-        scheme = draw(pick(KNOWN_SCHEMES))
-        horizontal_space = draw(pick((" ", "  ")))
+    if branch in ("known", "unknown"):
         text = f"{prefix}{header}{separator}{scheme}{horizontal_space}{canary}"
+        selection_name = "auth_headers" if branch == "known" else "auth_headers_strict"
+        claiming = AUTH_CLAIMING if branch == "known" else STRICT_CLAIMING
         return frame(
             text,
             canary,
-            selection("auth_headers"),
-            extra_claiming=AUTH_CLAIMING,
+            selection(selection_name),
+            extra_claiming=claiming,
         )
-    if branch == "unknown":
-        scheme = draw(pick(UNKNOWN_SCHEMES))
-        horizontal_space = draw(pick((" ", "  ")))
-        text = f"{prefix}{header}{separator}{scheme}{horizontal_space}{canary}"
+    if branch == "scheme_less":
+        text = f"{prefix}{header}{separator}{canary}"
         return frame(
             text,
             canary,
             selection("auth_headers_strict"),
             extra_claiming=STRICT_CLAIMING,
         )
-    text = f"{prefix}{header}{separator}{canary}"
-    return frame(
-        text,
-        canary,
-        selection("auth_headers_strict"),
-        extra_claiming=STRICT_CLAIMING,
-    )
+    raise AssertionError(f"unknown header branch {branch!r}")
 
 
 @st.composite
-def wrapped_frame_strategy(draw: st.DrawFn) -> Frame:
-    branch = draw(
-        st.sampled_from(
-            (
-                "known_json",
-                "unknown_json",
-                "api_key_json",
-                "cookie_json",
-                "repr_auth",
-                "repr_cookie",
-                "embedded_header",
-                "embedded_cookie",
-                "escaped_repr",
-            )
-        )
-    )
+def header_frame_strategy(draw: st.DrawFn) -> Frame:
+    branch = draw(st.sampled_from(HEADER_BRANCHES))
     canary = draw(canary_strategy())
+    prefix = draw(pick(LOG_PREFIXES))
+    if branch == "api_key":
+        header = draw(pick(API_KEY_HEADER_NAMES))
+        separator = draw(pick(HEADER_SEPARATORS))
+        return header_frame_for_branch(
+            branch, canary, prefix=prefix, header=header, separator=separator
+        )
+    header = draw(pick(AUTH_HEADER_NAMES))
+    separator = draw(pick(HEADER_SEPARATORS))
+    if branch == "known":
+        return header_frame_for_branch(
+            branch,
+            canary,
+            prefix=prefix,
+            header=header,
+            separator=separator,
+            scheme=draw(pick(KNOWN_SCHEMES)),
+            horizontal_space=draw(pick((" ", "  "))),
+        )
+    if branch == "unknown":
+        return header_frame_for_branch(
+            branch,
+            canary,
+            prefix=prefix,
+            header=header,
+            separator=separator,
+            scheme=draw(pick(UNKNOWN_SCHEMES)),
+            horizontal_space=draw(pick((" ", "  "))),
+        )
+    return header_frame_for_branch(
+        branch, canary, prefix=prefix, header=header, separator=separator
+    )
+
+
+WRAPPED_BRANCHES = (
+    "known_json",
+    "unknown_json",
+    "api_key_json",
+    "cookie_json",
+    "repr_auth",
+    "repr_cookie",
+    "embedded_header",
+    "embedded_cookie",
+    "escaped_repr",
+)
+
+
+def wrapped_frame_for_branch(
+    branch: str,
+    canary: str,
+    *,
+    header: str = "Authorization",
+    scheme: str = "Bearer ",
+) -> Frame:
     if branch == "known_json":
         text = f'{{"authorization": "Bearer {canary}"}}'
         return frame(
@@ -341,7 +377,6 @@ def wrapped_frame_strategy(draw: st.DrawFn) -> Frame:
             extra_claiming=COOKIE_CLAIMING,
         )
     if branch == "repr_auth":
-        header = draw(pick(("Authorization", "authorization")))
         text = f"{{'{header}': 'Bearer {canary}'}}"
         return frame(
             text,
@@ -358,7 +393,6 @@ def wrapped_frame_strategy(draw: st.DrawFn) -> Frame:
             extra_claiming=COOKIE_CLAIMING,
         )
     if branch == "embedded_header":
-        scheme = draw(pick(("Bearer ", "Token ", "Basic ")))
         text = f'{{"msg": "Authorization: {scheme}{canary}", "level": "INFO"}}'
         return frame(
             text,
@@ -374,13 +408,30 @@ def wrapped_frame_strategy(draw: st.DrawFn) -> Frame:
             selection("cookie_headers"),
             extra_claiming=COOKIE_CLAIMING,
         )
-    text = '\'{"authorization": "Bearer ' + canary + "\"}'"
-    return frame(
-        text,
-        canary,
-        selection("auth_headers"),
-        extra_claiming=AUTH_CLAIMING,
-    )
+    if branch == "escaped_repr":
+        text = '\'{"authorization": "Bearer ' + canary + "\"}'"
+        return frame(
+            text,
+            canary,
+            selection("auth_headers"),
+            extra_claiming=AUTH_CLAIMING,
+        )
+    raise AssertionError(f"unknown wrapped branch {branch!r}")
+
+
+@st.composite
+def wrapped_frame_strategy(draw: st.DrawFn) -> Frame:
+    branch = draw(st.sampled_from(WRAPPED_BRANCHES))
+    canary = draw(canary_strategy())
+    if branch == "repr_auth":
+        header = draw(pick(("Authorization", "authorization")))
+    else:
+        header = "Authorization"
+    if branch == "embedded_header":
+        scheme = draw(pick(("Bearer ", "Token ", "Basic ")))
+    else:
+        scheme = "Bearer "
+    return wrapped_frame_for_branch(branch, canary, header=header, scheme=scheme)
 
 
 QUERY_TEMPLATES = (
@@ -396,13 +447,19 @@ AUTH_QUERY_TEMPLATES = (
 )
 
 
-@st.composite
-def query_frame_strategy(draw: st.DrawFn) -> Frame:
-    branch = draw(st.sampled_from(("shared", "extended", "auth_query")))
-    canary = draw(canary_strategy())
+QUERY_BRANCHES = ("shared", "extended", "auth_query")
+
+
+def query_frame_for_branch(
+    branch: str,
+    canary: str,
+    *,
+    name: str = "password",
+    template: str = QUERY_TEMPLATES[0],
+    header: str = "Authorization",
+    auth_template: str = AUTH_QUERY_TEMPLATES[0],
+) -> Frame:
     if branch == "shared":
-        name = draw(pick(SHARED_QUERY_KEYS))
-        template = draw(pick(QUERY_TEMPLATES))
         text = template.replace("{name}", name).replace("{canary}", canary)
         return frame(
             text,
@@ -411,8 +468,6 @@ def query_frame_strategy(draw: st.DrawFn) -> Frame:
             extra_claiming=SHARED_QUERY_CLAIMING,
         )
     if branch == "extended":
-        name = draw(pick(EXTENDED_QUERY_KEYS))
-        template = draw(pick(QUERY_TEMPLATES))
         text = template.replace("{name}", name).replace("{canary}", canary)
         return frame(
             text,
@@ -420,14 +475,40 @@ def query_frame_strategy(draw: st.DrawFn) -> Frame:
             selection("uri_query_creds_extended"),
             extra_claiming=EXTENDED_QUERY_CLAIMING,
         )
-    header = draw(pick(("Authorization", "Proxy-Authorization", "proxy_authorization")))
-    template = draw(pick(AUTH_QUERY_TEMPLATES))
-    text = template.replace("{header}", header).replace("{canary}", canary)
-    return frame(
-        text,
+    if branch == "auth_query":
+        text = auth_template.replace("{header}", header).replace("{canary}", canary)
+        return frame(
+            text,
+            canary,
+            selection("auth_headers_strict"),
+            extra_claiming=STRICT_CLAIMING,
+        )
+    raise AssertionError(f"unknown query branch {branch!r}")
+
+
+@st.composite
+def query_frame_strategy(draw: st.DrawFn) -> Frame:
+    branch = draw(st.sampled_from(QUERY_BRANCHES))
+    canary = draw(canary_strategy())
+    if branch == "shared":
+        return query_frame_for_branch(
+            branch,
+            canary,
+            name=draw(pick(SHARED_QUERY_KEYS)),
+            template=draw(pick(QUERY_TEMPLATES)),
+        )
+    if branch == "extended":
+        return query_frame_for_branch(
+            branch,
+            canary,
+            name=draw(pick(EXTENDED_QUERY_KEYS)),
+            template=draw(pick(QUERY_TEMPLATES)),
+        )
+    return query_frame_for_branch(
+        branch,
         canary,
-        selection("auth_headers_strict"),
-        extra_claiming=STRICT_CLAIMING,
+        header=draw(pick(("Authorization", "Proxy-Authorization", "proxy_authorization"))),
+        auth_template=draw(pick(AUTH_QUERY_TEMPLATES)),
     )
 
 
@@ -507,24 +588,29 @@ def oauth_frame_strategy(draw: st.DrawFn) -> Frame:
     )
 
 
-@st.composite
-def serialized_frame_strategy(draw: st.DrawFn) -> Frame:
-    branch = draw(
-        st.sampled_from(
-            (
-                "api_key_array",
-                "repr_api_key_array",
-                "auth_array_known",
-                "auth_array_mixed",
-                "cookie_array",
-                "pretty_array",
-                "quoted_api_key_list",
-                "quoted_cookie_list",
-                "quoted_auth_list",
-            )
-        )
-    )
-    canary = draw(canary_strategy())
+SERIALIZED_BRANCHES = (
+    "api_key_array",
+    "repr_api_key_array",
+    "auth_array_known",
+    "auth_array_mixed",
+    "cookie_array",
+    "pretty_array",
+    "quoted_api_key_list",
+    "quoted_cookie_list",
+    "quoted_auth_list",
+)
+COOKIE_ARRAY_TEMPLATES = (
+    '{{"set-cookie": ["session={canary}; Path=/"], "user": "ada"}}',
+    '{{"cookie": ["session={canary}"], "user": "ada"}}',
+)
+
+
+def serialized_frame_for_branch(
+    branch: str,
+    canary: str,
+    *,
+    cookie_template: str = COOKIE_ARRAY_TEMPLATES[0],
+) -> Frame:
     if branch == "api_key_array":
         text = f'{{"x-api-key": ["{canary}", "{canary}"], "user": "ada"}}'
         return frame(
@@ -558,15 +644,7 @@ def serialized_frame_strategy(draw: st.DrawFn) -> Frame:
             extra_claiming=STRICT_CLAIMING,
         )
     if branch == "cookie_array":
-        template = draw(
-            pick(
-                (
-                    '{{"set-cookie": ["session={canary}; Path=/"], "user": "ada"}}',
-                    '{{"cookie": ["session={canary}"], "user": "ada"}}',
-                )
-            )
-        )
-        text = template.replace("{canary}", canary)
+        text = cookie_template.replace("{canary}", canary)
         return frame(
             text,
             canary,
@@ -597,13 +675,26 @@ def serialized_frame_strategy(draw: st.DrawFn) -> Frame:
             selection("cookie_headers"),
             extra_claiming=COOKIE_CLAIMING,
         )
-    text = f'Authorization: CustomScheme k1, "{canary}"'
-    return frame(
-        text,
-        canary,
-        selection("auth_headers_strict"),
-        extra_claiming=STRICT_CLAIMING,
-    )
+    if branch == "quoted_auth_list":
+        text = f'Authorization: CustomScheme k1, "{canary}"'
+        return frame(
+            text,
+            canary,
+            selection("auth_headers_strict"),
+            extra_claiming=STRICT_CLAIMING,
+        )
+    raise AssertionError(f"unknown serialized branch {branch!r}")
+
+
+@st.composite
+def serialized_frame_strategy(draw: st.DrawFn) -> Frame:
+    branch = draw(st.sampled_from(SERIALIZED_BRANCHES))
+    canary = draw(canary_strategy())
+    if branch == "cookie_array":
+        return serialized_frame_for_branch(
+            branch, canary, cookie_template=draw(pick(COOKIE_ARRAY_TEMPLATES))
+        )
+    return serialized_frame_for_branch(branch, canary)
 
 
 @dataclass(frozen=True)
@@ -687,11 +778,15 @@ def mode_obfuscation_strategy() -> st.SearchStrategy[tuple[FoldMode, Obfuscation
     )
 
 
-@st.composite
-def fold_obfuscated_frame_strategy(draw: st.DrawFn) -> Frame:
-    branch = draw(st.sampled_from(("auth", "api_key")))
-    canary = draw(canary_strategy())
-    mode, obfuscation = draw(mode_obfuscation_strategy())
+FOLD_FRAME_BRANCHES = ("auth", "api_key")
+
+
+def fold_obfuscated_frame_for_branch(
+    branch: str,
+    canary: str,
+    mode: FoldMode,
+    obfuscation: Obfuscation,
+) -> Frame:
     if branch == "auth":
         header = obfuscate("Authorization", obfuscation)
         scheme = obfuscate("Bearer", obfuscation)
@@ -703,15 +798,25 @@ def fold_obfuscated_frame_strategy(draw: st.DrawFn) -> Frame:
             extra_claiming=AUTH_CLAIMING,
             fold_mode=mode,
         )
-    header = obfuscate("X-Api-Key", obfuscation)
-    text = f"{header}: {canary}"
-    return frame(
-        text,
-        canary,
-        selection("api_key_headers"),
-        extra_claiming=API_KEY_CLAIMING,
-        fold_mode=mode,
-    )
+    if branch == "api_key":
+        header = obfuscate("X-Api-Key", obfuscation)
+        text = f"{header}: {canary}"
+        return frame(
+            text,
+            canary,
+            selection("api_key_headers"),
+            extra_claiming=API_KEY_CLAIMING,
+            fold_mode=mode,
+        )
+    raise AssertionError(f"unknown fold branch {branch!r}")
+
+
+@st.composite
+def fold_obfuscated_frame_strategy(draw: st.DrawFn) -> Frame:
+    branch = draw(st.sampled_from(FOLD_FRAME_BRANCHES))
+    canary = draw(canary_strategy())
+    mode, obfuscation = draw(mode_obfuscation_strategy())
+    return fold_obfuscated_frame_for_branch(branch, canary, mode, obfuscation)
 
 
 def plain_frame_strategy() -> st.SearchStrategy[Frame]:
@@ -832,51 +937,198 @@ def benign_fragment_strategy() -> st.SearchStrategy[str]:
     return st.one_of(st.sampled_from(BENIGN_FRAGMENTS), uuid_strategy)
 
 
-@st.composite
-def single_line_strategy(draw: st.DrawFn) -> str:
-    branch = draw(
-        st.sampled_from(
-            (
-                "known_auth",
-                "unknown_auth",
-                "api_key",
-                "query",
-                "conninfo",
-                "cookie",
-                "oauth",
-                "array",
-                "obfuscated",
-            )
-        )
-    )
-    canary = draw(canary_strategy())
+SINGLE_LINE_BRANCHES = (
+    "known_auth",
+    "unknown_auth",
+    "api_key",
+    "query",
+    "conninfo",
+    "cookie",
+    "oauth",
+    "array",
+    "obfuscated",
+)
+
+
+def single_line_for_branch(
+    branch: str,
+    canary: str,
+    *,
+    header: str = "Authorization",
+    scheme: str = "Bearer ",
+    key: str = "password",
+    cookie_header: str = "Cookie",
+    cookie_name: str = "sid",
+) -> str:
     if branch == "known_auth":
-        header = draw(pick(AUTH_HEADER_NAMES))
-        scheme = draw(pick(("Bearer ", "CustomScheme ")))
         return f"{header}: {scheme}{canary}"
     if branch == "unknown_auth":
-        header = draw(pick(AUTH_HEADER_NAMES))
         return f"{header}: CustomScheme {canary}"
     if branch == "api_key":
-        header = draw(pick(API_KEY_HEADER_NAMES))
         return f"{header}: {canary}"
     if branch == "query":
-        key = draw(pick(EXTENDED_QUERY_KEYS))
         return f"GET /v1/x?{key}={canary}&next=1"
     if branch == "conninfo":
-        key = draw(pick(CONNINFO_KEYS))
         return f"host=db {key}='{canary}' user=app"
     if branch == "cookie":
-        header = draw(pick(COOKIE_HEADERS))
-        name = draw(pick(COOKIE_NAMES))
-        return f"{header}: {name}={canary}; Path=/"
+        return f"{cookie_header}: {cookie_name}={canary}; Path=/"
     if branch == "oauth":
-        key = draw(pick(OAUTH_KEYS))
         return f'{key}="{canary}" next=1'
     if branch == "array":
         return f'{{"x-api-key": ["{canary}"], "user": "ada"}}'
-    header = obfuscate("Authorization", Obfuscation("between", "\u200b"))
-    return f"{header}: Bearer {canary}"
+    if branch == "obfuscated":
+        header = obfuscate("Authorization", Obfuscation("between", "\u200b"))
+        return f"{header}: Bearer {canary}"
+    raise AssertionError(f"unknown single-line branch {branch!r}")
+
+
+@st.composite
+def single_line_strategy(draw: st.DrawFn) -> str:
+    branch = draw(st.sampled_from(SINGLE_LINE_BRANCHES))
+    canary = draw(canary_strategy())
+    if branch == "known_auth":
+        return single_line_for_branch(
+            branch,
+            canary,
+            header=draw(pick(AUTH_HEADER_NAMES)),
+            scheme=draw(pick(("Bearer ", "CustomScheme "))),
+        )
+    if branch == "unknown_auth":
+        return single_line_for_branch(branch, canary, header=draw(pick(AUTH_HEADER_NAMES)))
+    if branch == "api_key":
+        return single_line_for_branch(branch, canary, header=draw(pick(API_KEY_HEADER_NAMES)))
+    if branch == "query":
+        return single_line_for_branch(branch, canary, key=draw(pick(EXTENDED_QUERY_KEYS)))
+    if branch == "conninfo":
+        return single_line_for_branch(branch, canary, key=draw(pick(CONNINFO_KEYS)))
+    if branch == "cookie":
+        return single_line_for_branch(
+            branch,
+            canary,
+            cookie_header=draw(pick(COOKIE_HEADERS)),
+            cookie_name=draw(pick(COOKIE_NAMES)),
+        )
+    if branch == "oauth":
+        return single_line_for_branch(branch, canary, key=draw(pick(OAUTH_KEYS)))
+    return single_line_for_branch(branch, canary)
+
+
+DETERMINISTIC_CANARY = "abcd1234567890abcdef"
+
+
+def deterministic_frame_branch_cases() -> list[tuple[str, Frame]]:
+    cases: list[tuple[str, Frame]] = []
+    for branch in HEADER_BRANCHES:
+        scheme = "CustomScheme" if branch == "unknown" else "Bearer"
+        header = "x-api-key" if branch == "api_key" else "Authorization"
+        cases.append(
+            (
+                f"header:{branch}",
+                header_frame_for_branch(
+                    branch, DETERMINISTIC_CANARY, header=header, scheme=scheme
+                ),
+            )
+        )
+    for branch in WRAPPED_BRANCHES:
+        cases.append(
+            (f"wrapped:{branch}", wrapped_frame_for_branch(branch, DETERMINISTIC_CANARY))
+        )
+    for branch in QUERY_BRANCHES:
+        name = "token" if branch == "extended" else "password"
+        cases.append(
+            (
+                f"query:{branch}",
+                query_frame_for_branch(branch, DETERMINISTIC_CANARY, name=name),
+            )
+        )
+    for branch in SERIALIZED_BRANCHES:
+        cases.append(
+            (f"serialized:{branch}", serialized_frame_for_branch(branch, DETERMINISTIC_CANARY))
+        )
+    for branch in FOLD_FRAME_BRANCHES:
+        cases.append(
+            (
+                f"fold:{branch}",
+                fold_obfuscated_frame_for_branch(
+                    branch,
+                    DETERMINISTIC_CANARY,
+                    "minimal",
+                    Obfuscation("between", "\u200b"),
+                ),
+            )
+        )
+    return cases
+
+
+DETERMINISTIC_FRAME_BRANCH_CASES = deterministic_frame_branch_cases()
+
+
+@pytest.mark.parametrize(
+    ("label", "frame"),
+    DETERMINISTIC_FRAME_BRANCH_CASES,
+    ids=[label for label, _frame in DETERMINISTIC_FRAME_BRANCH_CASES],
+)
+def test_generator_frame_branches_are_non_vacuously_covered(
+    label: str, frame: Frame
+) -> None:
+    assert label
+    assert frame.canary in frame.text, frame
+    for rules in frame.claiming:
+        if frame.fold_mode is not None:
+            assert frame.canary in compiled_redactor(rules).scrub(frame.text), frame
+            output = compiled_redactor(rules).scrub_folded(frame.text, mode=frame.fold_mode)
+            assert frame.canary not in output, (
+                f"{label}: canary survived scrub_folded({frame.fold_mode!r}) under {rules!r}: "
+                f"{output!r}"
+            )
+        else:
+            assert frame.canary not in tors.scrub_log_text(frame.text, rules), (
+                f"{label}: canary survived scrub_log_text under {rules!r}"
+            )
+            assert frame.canary not in compiled_redactor(rules).scrub(frame.text), (
+                f"{label}: canary survived CompiledRedactor.scrub under {rules!r}"
+            )
+
+
+@pytest.mark.parametrize("branch", SINGLE_LINE_BRANCHES)
+def test_single_line_generator_branches_are_non_vacuously_covered(branch: str) -> None:
+    overrides: dict[str, str] = {}
+    if branch == "known_auth":
+        overrides = {"header": "Authorization", "scheme": "Bearer "}
+    elif branch == "unknown_auth":
+        overrides = {"header": "Authorization"}
+    elif branch == "api_key":
+        overrides = {"header": "x-api-key"}
+    elif branch == "query":
+        overrides = {"key": "access_token"}
+    elif branch == "conninfo":
+        overrides = {"key": "password"}
+    elif branch == "cookie":
+        overrides = {"cookie_header": "Set-Cookie", "cookie_name": "session"}
+    elif branch == "oauth":
+        overrides = {"key": "access_token"}
+    line = single_line_for_branch(branch, DETERMINISTIC_CANARY, **overrides)
+    assert DETERMINISTIC_CANARY in line and "\n" not in line, line
+    redactor = compiled_redactor(LINE_INDEPENDENT_RULES)
+    if branch == "obfuscated":
+        for mode in LINE_PRESERVING_FOLD_MODES:
+            assert DETERMINISTIC_CANARY not in redactor.scrub_folded(line, mode=mode), (
+                f"obfuscated single-line branch survived scrub_folded({mode!r})"
+            )
+    else:
+        assert DETERMINISTIC_CANARY not in tors.scrub_log_text(line, LINE_INDEPENDENT_RULES)
+        assert DETERMINISTIC_CANARY not in redactor.scrub(line)
+
+    lines = [line, "status=200"]
+    joined = "\n".join(lines)
+    assert tors.scrub_log_text(joined, LINE_INDEPENDENT_RULES) == "\n".join(
+        tors.scrub_log_text(item, LINE_INDEPENDENT_RULES) for item in lines
+    )
+    assert redactor.scrub(joined) == "\n".join(redactor.scrub(item) for item in lines)
+    for mode in LINE_PRESERVING_FOLD_MODES:
+        assert redactor.scrub_folded(joined, mode=mode) == "\n".join(
+            redactor.scrub_folded(item, mode=mode) for item in lines
+        )
 
 
 MALFORMED_SUFFIX_CHARS = ('"', "'", "\\", "&", ";", ",", ")", "]", "}", ">")
@@ -889,17 +1141,12 @@ def assert_valid_utf8(text: str, context: str) -> None:
         raise AssertionError(f"{context} output is not valid UTF-8: {text!r}") from error
 
 
-def contains_surrogate(text: str) -> bool:
-    return any(0xD800 <= ord(char) <= 0xDFFF for char in text)
-
-
 def validate_spans(
     text: str,
     spans: list[RedactorSpan],
     *,
     require_non_overlap: bool,
 ) -> None:
-    valid_unicode = not contains_surrogate(text)
     previous_start: int | None = None
     previous_end: int | None = None
     for span in spans:
@@ -913,11 +1160,6 @@ def validate_spans(
         assert isinstance(rule, str) and rule, span
         assert isinstance(label, str) and label, span
         assert 0 <= start <= end <= len(text), (span, len(text), text)
-        if valid_unicode:
-            start_units = text[:start].encode("utf-16-le")
-            end_units = text[:end].encode("utf-16-le")
-            assert len(start_units) % 2 == 0, span
-            assert len(end_units) % 2 == 0, span
         if previous_start is not None and previous_end is not None:
             assert previous_start <= start, (spans, text)
             if require_non_overlap:
@@ -1054,15 +1296,11 @@ def test_converged_raw_scrub_and_single_pass_literal_scrub_are_idempotent(
     frame: Frame,
 ) -> None:
     redactor = compiled_redactor(frame.rules, max_rounds=2)
-    try:
-        output = redactor.scrub(frame.text)
-    except ValueError as error:
-        assert getattr(error, "kind", None) == "round_limit_exceeded", error
-    else:
-        again = redactor.scrub(output)
-        assert output == again, (
-            f"converged scrub is not idempotent for {frame.text!r}: {output!r} then {again!r}"
-        )
+    output = redactor.scrub(frame.text)
+    again = redactor.scrub(output)
+    assert output == again, (
+        f"converged scrub is not idempotent for {frame.text!r}: {output!r} then {again!r}"
+    )
 
     literal = tors.CompiledRedactor([Rule.literals("literal_canary", [frame.canary])])
     first = literal.scrub(frame.text)
@@ -1080,18 +1318,21 @@ def test_converged_raw_scrub_and_single_pass_literal_scrub_are_idempotent(
         )
 
 
-@given(
-    frame=plain_frame_strategy(),
-    mode=st.sampled_from(ALL_FOLD_MODES),
-)
+@st.composite
+def folded_case_strategy(draw: st.DrawFn) -> tuple[Frame, FoldMode]:
+    if draw(st.booleans()):
+        frame = draw(fold_obfuscated_frame_strategy())
+        assert frame.fold_mode is not None
+        return frame, frame.fold_mode
+    return draw(plain_frame_strategy()), draw(st.sampled_from(ALL_FOLD_MODES))
+
+
+@given(case=folded_case_strategy())
 @settings(max_examples=25, derandomize=True)
-def test_converged_folded_scrub_is_idempotent(frame: Frame, mode: FoldMode) -> None:
+def test_converged_folded_scrub_is_idempotent(case: tuple[Frame, FoldMode]) -> None:
+    frame, mode = case
     redactor = compiled_redactor(frame.rules, max_rounds=2)
-    try:
-        output = redactor.scrub_folded(frame.text, mode=mode)
-    except ValueError as error:
-        assert getattr(error, "kind", None) == "round_limit_exceeded", error
-        return
+    output = redactor.scrub_folded(frame.text, mode=mode)
     again = redactor.scrub_folded(output, mode=mode)
     assert output == again, (
         f"converged scrub_folded({mode!r}) is not idempotent for {frame.text!r}: "
@@ -1303,27 +1544,19 @@ def test_scrubbed_output_stays_within_replacement_and_growth_bounds(
     )
     multi_round = compiled_redactor(frame.rules, max_rounds=2)
     ceiling = max(input_bytes * 8, 64 * 1024, first_bytes * 2)
-    try:
-        multi_output = multi_round.scrub(frame.text)
-    except ValueError as error:
-        assert getattr(error, "kind", None) == "round_limit_exceeded", error
-    else:
-        assert len(multi_output.encode("utf-8")) <= ceiling, (
-            f"multi-round output {multi_output!r} exceeds growth ceiling "
-            f"{ceiling} for {frame.text!r}"
-        )
+    multi_output = multi_round.scrub(frame.text)
+    assert len(multi_output.encode("utf-8")) <= ceiling, (
+        f"multi-round output {multi_output!r} exceeds growth ceiling "
+        f"{ceiling} for {frame.text!r}"
+    )
     for mode in ("minimal", "nfkc_invisible"):
         first_folded = single_pass.scrub_folded(frame.text, mode=mode)
         folded_ceiling = max(input_bytes * 8, 64 * 1024, len(first_folded.encode("utf-8")) * 2)
-        try:
-            folded_output = multi_round.scrub_folded(frame.text, mode=mode)
-        except ValueError as error:
-            assert getattr(error, "kind", None) == "round_limit_exceeded", error
-        else:
-            assert len(folded_output.encode("utf-8")) <= folded_ceiling, (
-                f"multi-round folded output {folded_output!r} exceeds growth "
-                f"ceiling {folded_ceiling} for {frame.text!r}"
-            )
+        folded_output = multi_round.scrub_folded(frame.text, mode=mode)
+        assert len(folded_output.encode("utf-8")) <= folded_ceiling, (
+            f"multi-round folded output {folded_output!r} exceeds growth "
+            f"ceiling {folded_ceiling} for {frame.text!r}"
+        )
 
 
 @pytest.mark.parametrize(
@@ -1375,6 +1608,16 @@ def test_single_stage_one_round_span_reports_are_ordered_bounded_and_non_overlap
     validate_spans(text, folded, require_non_overlap=True)
     unresolved_folded = redactor.find_spans_folded(text, mode=mode, resolve_overlaps=False)
     validate_spans(text, unresolved_folded, require_non_overlap=False)
+
+
+def test_span_offsets_are_codepoint_indices_for_non_overlapping_spans() -> None:
+    text = "😀é TOKEN and TOKEN"
+    redactor = tors.CompiledRedactor([Rule.literals("marker", ["TOKEN"])])
+    spans = redactor.find_spans(text, resolve_overlaps=True)
+    assert [(span["start"], span["end"]) for span in spans] == [(3, 8), (13, 18)], spans
+    for span in spans:
+        assert text[span["start"] : span["end"]] == "TOKEN", span
+    validate_spans(text, spans, require_non_overlap=True)
 
 
 def test_multi_round_span_reports_keep_equal_start_overlaps() -> None:

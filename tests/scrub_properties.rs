@@ -889,11 +889,19 @@ struct FoldCase {
 }
 
 fn folded_case_strategy() -> impl Strategy<Value = FoldCase> {
-    (plain_frame_strategy(), 0..fold_impl::MODE_NAMES.len()).prop_map(|(frame, index)| FoldCase {
+    let plain =
+        (plain_frame_strategy(), 0..fold_impl::MODE_NAMES.len()).prop_map(|(frame, index)| {
+            FoldCase {
+                frame,
+                mode: Mode::from_name(fold_impl::MODE_NAMES[index])
+                    .expect("published fold mode name parses"),
+            }
+        });
+    let obfuscated = fold_obfuscated_frame_strategy().prop_map(|frame| FoldCase {
+        mode: frame.fold_mode.expect("fold frames carry their mode"),
         frame,
-        mode: Mode::from_name(fold_impl::MODE_NAMES[index])
-            .expect("published fold mode name parses"),
-    })
+    });
+    prop_oneof![plain, obfuscated]
 }
 
 fn benign_fragment_strategy() -> impl Strategy<Value = String> {
@@ -985,7 +993,7 @@ proptest! {
         for rules in &frame.claiming {
             let redactor = compiled(*rules);
             let out = redactor
-                .scrub_folded(&frame.text, mode, false, None)
+                .scrub_folded(&frame.text, mode, mode.folds_fullstop(), None)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             prop_assert!(
                 !out.contains(&frame.canary),
@@ -996,7 +1004,7 @@ proptest! {
                 out
             );
             let rendered =
-                fold_impl::fold_with_offsets(out.as_ref(), mode, false, None, false)
+                fold_impl::fold_with_offsets(out.as_ref(), mode, mode.folds_fullstop(), None, false)
                     .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             prop_assert!(
                 !rendered.text.contains(&frame.canary),
@@ -1022,13 +1030,13 @@ proptest! {
             RuleSet::ALL,
         ] {
             let out = compiled(rules)
-                .scrub_folded(&text, mode, false, None)
+                .scrub_folded(&text, mode, mode.folds_fullstop(), None)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             prop_assert!(
                 !out.contains(&secret),
                 "obfuscated secret survived scrub_folded({mode:?}, {rules:?}): input {text:?}, output {out:?}"
             );
-            let rendered = fold_impl::fold_with_offsets(out.as_ref(), mode, false, None, false)
+            let rendered = fold_impl::fold_with_offsets(out.as_ref(), mode, mode.folds_fullstop(), None, false)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             prop_assert!(
                 !rendered.text.contains(&canary),
@@ -1053,7 +1061,7 @@ proptest! {
             let redactor = compiled(*rules);
             if let Some(mode) = frame.fold_mode {
                 let folded_out = redactor
-                    .scrub_folded(&text, mode, false, None)
+                    .scrub_folded(&text, mode, mode.folds_fullstop(), None)
                     .map_err(|error| TestCaseError::fail(format!("{error}")))?;
                 prop_assert!(
                     !folded_out.contains(&frame.canary),
@@ -1111,27 +1119,19 @@ proptest! {
             redactor_options(2, LimitPolicy::Throw),
         )
         .expect("built-in log selection compiles");
-        match redactor.scrub(&frame.text) {
-            Ok(out) => {
-                let again = redactor
-                    .scrub(out.as_ref())
-                    .map_err(|error| TestCaseError::fail(format!("{error}")))?;
-                prop_assert!(
-                    out.as_ref() == again.as_ref(),
-                    "converged scrub is not idempotent for {:?}: {:?} then {:?}",
-                    frame.text,
-                    out.as_ref(),
-                    again.as_ref()
-                );
-            }
-            Err(error) => prop_assert_eq!(
-                error.kind(),
-                RedactorErrorKind::RoundLimitExceeded,
-                "unexpected scrub error for {:?}: {}",
-                frame.text,
-                error
-            ),
-        }
+        let out = redactor.scrub(&frame.text).map_err(|error| {
+            TestCaseError::fail(format!("built-in scrub did not converge for {:?}: {error}", frame.text))
+        })?;
+        let again = redactor
+            .scrub(out.as_ref())
+            .map_err(|error| TestCaseError::fail(format!("{error}")))?;
+        prop_assert!(
+            out.as_ref() == again.as_ref(),
+            "converged scrub is not idempotent for {:?}: {:?} then {:?}",
+            frame.text,
+            out.as_ref(),
+            again.as_ref()
+        );
 
         let literal = CompiledRedactor::compile(
             vec![literal_rule("literal_canary", 0, &frame.canary, None)],
@@ -1154,10 +1154,10 @@ proptest! {
         );
         for mode in all_modes() {
             let folded = literal
-                .scrub_folded(&frame.text, mode, false, None)
+                .scrub_folded(&frame.text, mode, mode.folds_fullstop(), None)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             let folded_again = literal
-                .scrub_folded(folded.as_ref(), mode, false, None)
+                .scrub_folded(folded.as_ref(), mode, mode.folds_fullstop(), None)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             prop_assert!(
                 folded.as_ref() == folded_again.as_ref(),
@@ -1176,29 +1176,30 @@ proptest! {
             redactor_options(2, LimitPolicy::Throw),
         )
         .expect("built-in log selection compiles");
-        match redactor.scrub_folded(&case.frame.text, case.mode, false, None) {
-            Ok(out) => {
-                let again = redactor
-                    .scrub_folded(out.as_ref(), case.mode, false, None)
-                    .map_err(|error| TestCaseError::fail(format!("{error}")))?;
-                prop_assert!(
-                    out.as_ref() == again.as_ref(),
-                    "converged scrub_folded is not idempotent for {:?}, {:?}: {:?} then {:?}",
-                    case.frame.text,
-                    case.mode,
-                    out.as_ref(),
-                    again.as_ref()
-                );
-            }
-            Err(error) => prop_assert_eq!(
-                error.kind(),
-                RedactorErrorKind::RoundLimitExceeded,
-                "unexpected folded scrub error for {:?}, {:?}: {}",
-                case.frame.text,
+        let out = redactor
+            .scrub_folded(
+                &case.frame.text,
                 case.mode,
-                error
-            ),
-        }
+                case.mode.folds_fullstop(),
+                None,
+            )
+            .map_err(|error| {
+                TestCaseError::fail(format!(
+                    "built-in folded scrub did not converge for {:?}, {:?}: {error}",
+                    case.frame.text, case.mode
+                ))
+            })?;
+        let again = redactor
+            .scrub_folded(out.as_ref(), case.mode, case.mode.folds_fullstop(), None)
+            .map_err(|error| TestCaseError::fail(format!("{error}")))?;
+        prop_assert!(
+            out.as_ref() == again.as_ref(),
+            "converged scrub_folded is not idempotent for {:?}, {:?}: {:?} then {:?}",
+            case.frame.text,
+            case.mode,
+            out.as_ref(),
+            again.as_ref()
+        );
     }
 
     #[test]
@@ -1245,7 +1246,7 @@ proptest! {
         if !raw.contains(&frame.canary) {
             for mode in all_modes() {
                 let folded = redactor
-                    .scrub_folded(&frame.text, mode, false, None)
+                    .scrub_folded(&frame.text, mode, mode.folds_fullstop(), None)
                     .map_err(|error| TestCaseError::fail(format!("{error}")))?;
                 prop_assert!(
                     !folded.contains(&frame.canary),
@@ -1278,15 +1279,15 @@ proptest! {
         }
         for mode in all_modes() {
             let folded = redactor
-                .scrub_folded(&text, mode, false, None)
+                .scrub_folded(&text, mode, mode.folds_fullstop(), None)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             prop_assert!(std::str::from_utf8(folded.as_bytes()).is_ok());
             let resolved = redactor
-                .find_spans_folded(&text, mode, false, None, true)
+                .find_spans_folded(&text, mode, mode.folds_fullstop(), None, true)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             validate_spans(&text, &resolved, false).map_err(TestCaseError::fail)?;
             let unresolved = redactor
-                .find_spans_folded(&text, mode, false, None, false)
+                .find_spans_folded(&text, mode, mode.folds_fullstop(), None, false)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             validate_spans(&text, &unresolved, false).map_err(TestCaseError::fail)?;
         }
@@ -1314,15 +1315,15 @@ proptest! {
         let redactor = compiled(RuleSet::ALL);
         for mode in all_modes() {
             let out = redactor
-                .scrub_folded_masked(&masked_text, mode, false, None, mask_slice)
+                .scrub_folded_masked(&masked_text, mode, mode.folds_fullstop(), None, mask_slice)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             prop_assert!(std::str::from_utf8(out.as_bytes()).is_ok());
             let resolved = redactor
-                .find_spans_folded_masked(&masked_text, mode, false, None, true, mask_slice)
+                .find_spans_folded_masked(&masked_text, mode, mode.folds_fullstop(), None, true, mask_slice)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             validate_spans(&masked_text, &resolved, false).map_err(TestCaseError::fail)?;
             let unresolved = redactor
-                .find_spans_folded_masked(&masked_text, mode, false, None, false, mask_slice)
+                .find_spans_folded_masked(&masked_text, mode, mode.folds_fullstop(), None, false, mask_slice)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             validate_spans(&masked_text, &unresolved, false).map_err(TestCaseError::fail)?;
         }
@@ -1366,47 +1367,43 @@ proptest! {
         let ceiling = (input_len.saturating_mul(8))
             .max(64 * 1024)
             .max(first_round.len().saturating_mul(2));
-        match multi_round.scrub(&frame.text) {
-            Ok(out) => prop_assert!(
-                out.len() <= ceiling,
-                "multi-round output {} bytes exceeds growth ceiling {ceiling} for {:?}",
-                out.len(),
+        let multi_out = multi_round.scrub(&frame.text).map_err(|error| {
+            TestCaseError::fail(format!(
+                "built-in multi-round scrub did not converge for {:?}: {error}",
                 frame.text
-            ),
-            Err(error) => prop_assert_eq!(
-                error.kind(),
-                RedactorErrorKind::RoundLimitExceeded,
-                "unexpected multi-round scrub error for {:?}: {}",
-                frame.text,
-                error
-            ),
-        }
+            ))
+        })?;
+        prop_assert!(
+            multi_out.len() <= ceiling,
+            "multi-round output {} bytes exceeds growth ceiling {ceiling} for {:?}",
+            multi_out.len(),
+            frame.text
+        );
         for mode in [
             Mode::Strip(StripMode::Minimal),
             Mode::NfkcInvisible,
         ] {
             let first_folded = single_pass
-                .scrub_folded(&frame.text, mode, false, None)
+                .scrub_folded(&frame.text, mode, mode.folds_fullstop(), None)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             let folded_ceiling = (input_len.saturating_mul(8))
                 .max(64 * 1024)
                 .max(first_folded.len().saturating_mul(2));
-            match multi_round.scrub_folded(&frame.text, mode, false, None) {
-                Ok(out) => prop_assert!(
-                    out.len() <= folded_ceiling,
-                    "multi-round folded output {} bytes exceeds growth ceiling {folded_ceiling} for {:?}",
-                    out.len(),
-                    frame.text
-                ),
-                Err(error) => prop_assert_eq!(
-                    error.kind(),
-                    RedactorErrorKind::RoundLimitExceeded,
-                    "unexpected multi-round folded scrub error for {:?}, {:?}: {}",
-                    frame.text,
-                    mode,
-                    error
-                ),
-            }
+            let folded_out = multi_round
+                .scrub_folded(&frame.text, mode, mode.folds_fullstop(), None)
+                .map_err(|error| {
+                    TestCaseError::fail(format!(
+                        "built-in multi-round folded scrub did not converge for {:?}, {:?}: {error}",
+                        frame.text, mode
+                    ))
+                })?;
+            prop_assert!(
+                folded_out.len() <= folded_ceiling,
+                "multi-round folded output {} bytes exceeds growth ceiling {folded_ceiling} for {:?}, {:?}",
+                folded_out.len(),
+                frame.text,
+                mode
+            );
         }
     }
 
@@ -1432,11 +1429,11 @@ proptest! {
             .map_err(|error| TestCaseError::fail(format!("{error}")))?;
         validate_spans(&frame.text, &unresolved, false).map_err(TestCaseError::fail)?;
         let folded = redactor
-            .find_spans_folded(&frame.text, mode, false, None, true)
+            .find_spans_folded(&frame.text, mode, mode.folds_fullstop(), None, true)
             .map_err(|error| TestCaseError::fail(format!("{error}")))?;
         validate_spans(&frame.text, &folded, true).map_err(TestCaseError::fail)?;
         let unresolved_folded = redactor
-            .find_spans_folded(&frame.text, mode, false, None, false)
+            .find_spans_folded(&frame.text, mode, mode.folds_fullstop(), None, false)
             .map_err(|error| TestCaseError::fail(format!("{error}")))?;
         validate_spans(&frame.text, &unresolved_folded, false).map_err(TestCaseError::fail)?;
     }
@@ -1502,13 +1499,13 @@ proptest! {
         ] {
             let mode = Mode::from_name(mode_name).expect("published fold mode name parses");
             let whole_folded = redactor
-                .scrub_folded(&joined, mode, false, None)
+                .scrub_folded(&joined, mode, mode.folds_fullstop(), None)
                 .map_err(|error| TestCaseError::fail(format!("{error}")))?;
             let per_line_folded = lines
                 .iter()
                 .map(|line| {
                     redactor
-                        .scrub_folded(line, mode, false, None)
+                        .scrub_folded(line, mode, mode.folds_fullstop(), None)
                         .map(|out| out.into_owned())
                         .map_err(|error| TestCaseError::fail(format!("{error}")))
                 })
@@ -1715,7 +1712,7 @@ fn every_fold_mode_recovers_zero_width_obfuscated_headers() {
     assert!(raw.contains(canary), "raw pass unexpectedly masked {raw:?}");
     for mode in all_modes() {
         let out = redactor
-            .scrub_folded(&text, mode, false, None)
+            .scrub_folded(&text, mode, mode.folds_fullstop(), None)
             .expect("folded scrub runs");
         assert!(!out.contains(canary), "{mode:?} left the canary in {out:?}");
     }
@@ -1734,7 +1731,7 @@ fn nfkc_fullwidth_and_renderless_newline_obfuscations_are_recovered() {
         Mode::NfkcRenderless,
     ] {
         let out = redactor
-            .scrub_folded(&fullwidth_text, mode, false, None)
+            .scrub_folded(&fullwidth_text, mode, mode.folds_fullstop(), None)
             .expect("folded scrub runs");
         assert!(!out.contains(canary), "{mode:?} left {out:?}");
     }
@@ -1743,7 +1740,7 @@ fn nfkc_fullwidth_and_renderless_newline_obfuscations_are_recovered() {
     let newline_text = format!("{newline_header}: {newline_scheme} {canary}");
     for mode in [Mode::Strip(StripMode::Renderless), Mode::NfkcRenderless] {
         let out = redactor
-            .scrub_folded(&newline_text, mode, false, None)
+            .scrub_folded(&newline_text, mode, mode.folds_fullstop(), None)
             .expect("folded scrub runs");
         assert!(!out.contains(canary), "{mode:?} left {out:?}");
     }
@@ -1774,6 +1771,341 @@ fn short_replacements_stay_within_the_replacement_growth_bound() {
         assert!(
             out.contains("***"),
             "{text:?} did not receive a replacement: {out:?}"
+        );
+    }
+}
+
+fn explicit_branch_frames(canary: &str) -> Vec<Frame> {
+    let mut frames = Vec::new();
+    let mut push = |text: String, rules: RuleSet, extra: &[RuleSet], mode: Option<Mode>| {
+        frames.push(frame(text, canary.to_owned(), rules, extra, mode));
+    };
+    push(
+        format!("Authorization: Bearer {canary}"),
+        RuleSet::AUTH_HEADERS,
+        &[
+            RuleSet::AUTH_HEADERS_EXTENDED,
+            RuleSet::AUTH_HEADERS_STRICT,
+            RuleSet::DEFAULT,
+            RuleSet::ALL,
+        ],
+        None,
+    );
+    push(
+        format!("Authorization: CustomScheme {canary}"),
+        RuleSet::AUTH_HEADERS_STRICT,
+        &[RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("Authorization: {canary}"),
+        RuleSet::AUTH_HEADERS_STRICT,
+        &[RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("x-api-key: {canary}"),
+        RuleSet::API_KEY_HEADERS,
+        &[RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("{{\"authorization\": \"Bearer {canary}\"}}"),
+        RuleSet::AUTH_HEADERS,
+        &[
+            RuleSet::AUTH_HEADERS_EXTENDED,
+            RuleSet::AUTH_HEADERS_STRICT,
+            RuleSet::DEFAULT,
+            RuleSet::ALL,
+        ],
+        None,
+    );
+    push(
+        format!("{{\"Authorization\": \"CustomScheme {canary}\"}}"),
+        RuleSet::AUTH_HEADERS_STRICT,
+        &[RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("{{\"x-api-key\": \"{canary}\"}}"),
+        RuleSet::API_KEY_HEADERS,
+        &[RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("{{\"Cookie\": \"sid={canary}; Path=/\"}}"),
+        RuleSet::COOKIE_HEADERS,
+        &[RuleSet::DEFAULT, RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("{{'Authorization': 'Bearer {canary}'}}"),
+        RuleSet::AUTH_HEADERS,
+        &[
+            RuleSet::AUTH_HEADERS_EXTENDED,
+            RuleSet::AUTH_HEADERS_STRICT,
+            RuleSet::DEFAULT,
+            RuleSet::ALL,
+        ],
+        None,
+    );
+    push(
+        format!("{{'Cookie': 'session={canary}'}}"),
+        RuleSet::COOKIE_HEADERS,
+        &[RuleSet::DEFAULT, RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("{{\"msg\": \"Authorization: Bearer {canary}\", \"level\": \"INFO\"}}"),
+        RuleSet::AUTH_HEADERS,
+        &[
+            RuleSet::AUTH_HEADERS_EXTENDED,
+            RuleSet::AUTH_HEADERS_STRICT,
+            RuleSet::DEFAULT,
+            RuleSet::ALL,
+        ],
+        None,
+    );
+    push(
+        format!("{{\"msg\": \"request had Cookie: sid={canary}\", \"level\": \"INFO\"}}"),
+        RuleSet::COOKIE_HEADERS,
+        &[RuleSet::DEFAULT, RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("'{{\\\"authorization\\\": \\\"Bearer {canary}\\\"}}'"),
+        RuleSet::AUTH_HEADERS,
+        &[
+            RuleSet::AUTH_HEADERS_EXTENDED,
+            RuleSet::AUTH_HEADERS_STRICT,
+            RuleSet::DEFAULT,
+            RuleSet::ALL,
+        ],
+        None,
+    );
+    push(
+        format!("GET /v1/x?password={canary}&next=1"),
+        RuleSet::URI_QUERY_CREDS,
+        &[
+            RuleSet::URI_QUERY_CREDS_EXTENDED,
+            RuleSet::DEFAULT,
+            RuleSet::ALL,
+        ],
+        None,
+    );
+    push(
+        format!("GET /v1/x?token={canary}&next=1"),
+        RuleSet::URI_QUERY_CREDS_EXTENDED,
+        &[RuleSet::DEFAULT, RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("GET /v1/x?Authorization=OpaqueScheme {canary}&next=1"),
+        RuleSet::AUTH_HEADERS_STRICT,
+        &[RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("host=db password='{canary}' user=app"),
+        RuleSet::LIBPQ_CONNINFO_CREDS,
+        &[RuleSet::DEFAULT, RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("Cookie: sid={canary}; Path=/"),
+        RuleSet::COOKIE_HEADERS,
+        &[RuleSet::DEFAULT, RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("access_token=\"{canary}\" next=1"),
+        RuleSet::OAUTH_TOKENS,
+        &[RuleSet::DEFAULT, RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("{{\"x-api-key\": [\"{canary}\", \"{canary}\"], \"user\": \"ada\"}}"),
+        RuleSet::API_KEY_HEADERS,
+        &[RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("{{'x-api-key': ['{canary}'], 'user': 'ada'}}"),
+        RuleSet::API_KEY_HEADERS,
+        &[RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("{{\"authorization\": [\"Bearer {canary}\"], \"user\": \"ada\"}}"),
+        RuleSet::AUTH_HEADERS,
+        &[
+            RuleSet::AUTH_HEADERS_EXTENDED,
+            RuleSet::AUTH_HEADERS_STRICT,
+            RuleSet::DEFAULT,
+            RuleSet::ALL,
+        ],
+        None,
+    );
+    push(
+        format!("{{\"authorization\": [\"Bearer {canary}\", \"CustomScheme {canary}\"]}}"),
+        RuleSet::AUTH_HEADERS_STRICT,
+        &[RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("{{\"set-cookie\": [\"session={canary}; Path=/\"], \"user\": \"ada\"}}"),
+        RuleSet::COOKIE_HEADERS,
+        &[RuleSet::DEFAULT, RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("{{\n  \"x-api-key\": [\n    \"{canary}\"\n  ]\n}}"),
+        RuleSet::API_KEY_HEADERS,
+        &[RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("x-api-key: \"k1\", \"{canary}\""),
+        RuleSet::API_KEY_HEADERS,
+        &[RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("Cookie: theme=\"dark\", session={canary}"),
+        RuleSet::COOKIE_HEADERS,
+        &[RuleSet::DEFAULT, RuleSet::ALL],
+        None,
+    );
+    push(
+        format!("Authorization: CustomScheme k1, \"{canary}\""),
+        RuleSet::AUTH_HEADERS_STRICT,
+        &[RuleSet::ALL],
+        None,
+    );
+    let auth_header = obfuscate("Authorization", Obfuscation::Between('\u{200B}'));
+    let auth_scheme = obfuscate("Bearer", Obfuscation::Between('\u{200B}'));
+    push(
+        format!("{auth_header}: {auth_scheme} {canary}"),
+        RuleSet::AUTH_HEADERS,
+        &[
+            RuleSet::AUTH_HEADERS_EXTENDED,
+            RuleSet::AUTH_HEADERS_STRICT,
+            RuleSet::DEFAULT,
+            RuleSet::ALL,
+        ],
+        Some(Mode::Strip(StripMode::Minimal)),
+    );
+    let api_key_header = obfuscate("X-Api-Key", Obfuscation::Between('\u{200B}'));
+    push(
+        format!("{api_key_header}: {canary}"),
+        RuleSet::API_KEY_HEADERS,
+        &[RuleSet::ALL],
+        Some(Mode::Strip(StripMode::Minimal)),
+    );
+    frames
+}
+
+#[test]
+fn explicit_branch_examples_cover_every_generator_family_non_vacuously() {
+    let canary = "abcd1234567890abcdef";
+    for example in explicit_branch_frames(canary) {
+        assert!(example.text.contains(&example.canary), "{example:?}");
+        for rules in &example.claiming {
+            let redactor = compiled(*rules);
+            match example.fold_mode {
+                Some(mode) => {
+                    let raw = redactor
+                        .scrub(&example.text)
+                        .expect("raw example scrub runs");
+                    assert!(
+                        raw.contains(&example.canary),
+                        "folded branch example was already masked raw: {:?}",
+                        example.text
+                    );
+                    let out = redactor
+                        .scrub_folded(&example.text, mode, mode.folds_fullstop(), None)
+                        .expect("folded branch example scrub runs");
+                    assert!(
+                        !out.contains(&example.canary),
+                        "branch example canary survived {mode:?} under {rules:?}: {:?}",
+                        example.text
+                    );
+                    let rendered = fold_impl::fold_with_offsets(
+                        out.as_ref(),
+                        mode,
+                        mode.folds_fullstop(),
+                        None,
+                        false,
+                    )
+                    .expect("folded branch example render runs");
+                    assert!(
+                        !rendered.text.contains(&example.canary),
+                        "branch example canary reappeared after folding {mode:?}: {:?}",
+                        example.text
+                    );
+                }
+                None => {
+                    let log_out = scrub_log_text(&example.text, *rules);
+                    assert!(
+                        !log_out.contains(&example.canary),
+                        "branch example canary survived scrub_log_text under {rules:?}: {:?}",
+                        example.text
+                    );
+                    let out = redactor
+                        .scrub(&example.text)
+                        .expect("branch example scrub runs");
+                    assert!(
+                        !out.contains(&example.canary),
+                        "branch example canary survived CompiledRedactor::scrub under {rules:?}: {:?}",
+                        example.text
+                    );
+                }
+            }
+        }
+    }
+
+    let line_rules = RuleSet::AUTH_HEADERS
+        | RuleSet::AUTH_HEADERS_STRICT
+        | RuleSet::COOKIE_HEADERS
+        | RuleSet::API_KEY_HEADERS
+        | RuleSet::OAUTH_TOKENS
+        | RuleSet::URI_QUERY_CREDS_EXTENDED
+        | RuleSet::LIBPQ_CONNINFO_CREDS;
+    let redactor = compiled(line_rules);
+    for line in [
+        format!("Authorization: Bearer {canary}"),
+        format!("Authorization: CustomScheme {canary}"),
+        format!("x-api-key: {canary}"),
+        format!("GET /v1/x?access_token={canary}&next=1"),
+        format!("host=db password='{canary}' user=app"),
+        format!("Set-Cookie: session={canary}; Path=/"),
+        format!("access_token=\"{canary}\" next=1"),
+        format!("{{\"x-api-key\": [\"{canary}\"], \"user\": \"ada\"}}"),
+    ] {
+        assert!(line.contains(canary) && !line.contains('\n'), "{line:?}");
+        assert!(
+            !scrub_log_text(&line, line_rules).contains(canary),
+            "single-line branch example survived scrub_log_text: {line:?}"
+        );
+        let out = redactor
+            .scrub(&line)
+            .expect("single-line branch example scrub runs");
+        assert!(
+            !out.contains(canary),
+            "single-line branch example survived CompiledRedactor::scrub: {line:?}"
+        );
+    }
+    let obfuscated = format!(
+        "{}: Bearer {canary}",
+        obfuscate("Authorization", Obfuscation::Between('\u{200B}'))
+    );
+    for mode in all_modes() {
+        let out = redactor
+            .scrub_folded(&obfuscated, mode, mode.folds_fullstop(), None)
+            .expect("obfuscated single-line example scrub runs");
+        assert!(
+            !out.contains(canary),
+            "obfuscated single-line branch example survived {mode:?}"
         );
     }
 }

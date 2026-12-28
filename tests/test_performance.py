@@ -1644,9 +1644,10 @@ def test_chunk_hierarchical_duplicate_separator_entries_are_deduped_not_rebuilt(
 
 def test_chunk_hierarchical_none_splice_duplicates_are_inert_at_documented_budgets() -> None:
     """The ``[None] * 100`` dedup contract at the budget the docs disclose
-    (the README's and api.md's "~0.5 ms at a 2000-codepoint budget over
-    6 MiB of prose, the paragraph walk alone" parenthetical): at a
-    paragraph-scale budget every window is answered by the first paragraph
+    (docs/api.md and docs/performance.md's "~0.75 ms of thread CPU at a
+    2000-codepoint budget over 6 MiB of prose, the paragraph walk alone"
+    parenthetical): at a paragraph-scale budget every window is answered by
+    the first paragraph
     slot, so the 99 duplicate splices are never consulted at all (the
     find_map dominance argument: the first slot supplying a cut wins) and
     the ``*100`` spelling must cost exactly the lone spelling: one spliced

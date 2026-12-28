@@ -599,7 +599,7 @@ base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # The model-free redaction property suite (`tests/scrub_properties.rs`):
 # `default-features = false, features = ["std"]` keeps the host-only edge off
 # the default fork/timeout/bit-set machinery: `rusty-fork` and `tempfile` stay
-# out of both locks, while the root lock's existing `bit-set` entry belongs to
+# out of every lock, while the root lock's existing `bit-set` entry belongs to
 # `fancy-regex`, not this edge. Version 1.12.0 is already locked in
 # `Cargo.lock` as `const-hex`'s optional dependency, so the dev edge adds no
 # package to any lock. Being a host-only dev-dependency keeps `proptest` out

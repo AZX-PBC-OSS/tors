@@ -177,17 +177,21 @@ def gap_and_wall(op: Callable[[], object]) -> tuple[float, float, float, float, 
     return asyncio.run(run())
 
 
-# The starvation threshold (test_gil_release.py's ``_STARVED_CPU_SHARE``): a
-# share of the window the loop thread spent RUNNABLE-but-unrun, so it is
-# load-independent and worker-independent. The two signatures are far apart
-# and bimodal, so the threshold is not fine-tuned: a GIL-held window leaves
-# the heartbeat thread futex-blocked (runqueue wait ~none -- it was
-# scheduled and could not run), while a starved window leaves it runnable
-# in the runqueue (the wait IS the gap, minus its own slice of cpu).
+# The starvation threshold: a share of the window the loop thread spent
+# RUNNABLE-but-unrun, so it is load-independent and worker-independent. The
+# two signatures are far apart and bimodal, so the threshold is not
+# fine-tuned: a GIL-held window leaves the heartbeat thread futex-blocked
+# (runqueue wait ~none -- it was scheduled and could not run), while a
+# starved window leaves it runnable in the runqueue (the wait IS the gap,
+# minus its own slice of cpu).
 _STARVED_RUNQUEUE_SHARE = 0.25
 
 
-def _gap_was_starved(sample: tuple[float, float, float, float, float]) -> bool:
+def _gap_was_starved(
+    sample: tuple[float, float, float, float, float],
+    *,
+    allow_saturation_excuse: bool = True,
+) -> bool:
     """Whether a tick-less window (the sample tuple ``gap_and_wall``
     returns) carries the RUNNER's signature (``True``) or the GIL's
     (``False``).
@@ -213,7 +217,9 @@ def _gap_was_starved(sample: tuple[float, float, float, float, float]) -> bool:
     so a window in the contention band (under
     ``_SATURATED_CONTENTION_RATIO_TOP`` of the wall) is the runner's
     saturation, not the GIL's; a held-pass shape past that band still
-    convicts.
+    convicts. Ceiling-only cells disable that extra excuse
+    (``allow_saturation_excuse=False``): their magnitude gate, rather than a
+    ratio band, is the detach regression check.
 
     The rate normalization (both accounts) is what makes the verdict
     box-independent: this is the content-match control the flake doctrine
@@ -237,7 +243,8 @@ def _gap_was_starved(sample: tuple[float, float, float, float, float]) -> bool:
     # contention band, is the runner's CPU starvation, which the burn account
     # alone cannot separate from a hold (see _SATURATED_CPU_SHARE).
     if (
-        gap_wait < 0.0
+        allow_saturation_excuse
+        and gap_wait < 0.0
         and cpu_share < _SATURATED_CPU_SHARE
         and gap < _SATURATED_CONTENTION_RATIO_TOP * wall
     ):
@@ -290,12 +297,12 @@ def _cpu_account_starved(gap: float, gap_cpu: float, cpu_share: float) -> bool:
 _STARVED_CPU_SHARE = 0.5
 
 
-# The no-schedstat fallback's box-saturation floor (test_gil_release.py's
-# ``_SATURATED_CPU_SHARE``): a ratio-budget cell's subject is single-threaded
-# CPU work, so a quiet box leaves it a full core; below this share on a
-# kernel without the per-thread runqueue account the box itself is starving
-# the process and a wall ratio is unjudgeable. The contention ceiling bounds
-# that excuse to the contention band: a held pass past it still convicts.
+# The no-schedstat fallback's box-saturation floor: a ratio-budget cell's
+# subject is single-threaded CPU work, so a quiet box leaves it a full core;
+# below this share on a kernel without the per-thread runqueue account the
+# box itself is starving the process and a wall ratio is unjudgeable. The
+# contention ceiling bounds that excuse to the contention band: a held pass
+# past it still convicts.
 _SATURATED_CPU_SHARE = 0.90
 _SATURATED_CONTENTION_RATIO_TOP = 0.65
 
@@ -306,9 +313,8 @@ _SATURATED_CONTENTION_RATIO_TOP = 0.65
 _CPU_ACCOUNT_FLOOR_S = 0.002
 
 
-# The idle-loop control's exposure (test_gil_release.py's
-# ``_CONTROL_WINDOW_S``): long enough that its worst gap reflects the
-# scheduler's wakeup tail under load, not the 10ms ping cadence itself.
+# The idle-loop control's exposure: long enough that its worst gap reflects
+# the scheduler's wakeup tail under load, not the 10ms ping cadence itself.
 _CONTROL_WINDOW_S = 3.0
 
 

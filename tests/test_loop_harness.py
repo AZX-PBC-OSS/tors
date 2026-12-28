@@ -292,6 +292,23 @@ def test_the_no_schedstat_saturation_floor_excuses_a_cpu_starved_box_and_keeps_t
         assert_heartbeat_clean(lambda: None, samples=2)
 
 
+def test_ceiling_only_opt_out_keeps_runqueue_excuse_without_saturation_excuse() -> None:
+    """The shared starvation arbiter's ceiling-only policy: a no-schedstat
+    window in the processor contention band is excused as runner CPU
+    starvation by default, but ceiling-only cells pass
+    ``allow_saturation_excuse=False`` because their magnitude gate, not a
+    ratio band, is the detach check. The loop thread's own runqueue account
+    still excuses a runnable-but-unrun window under that opt-out."""
+    saturation_window = (0.058, 0.104, 0.020, 0.40, -1.0)
+    assert loop_harness._gap_was_starved(saturation_window)
+    assert not loop_harness._gap_was_starved(
+        saturation_window, allow_saturation_excuse=False
+    )
+
+    runqueue_window = (0.058, 0.104, 0.010, 0.95, 0.040)
+    assert loop_harness._gap_was_starved(runqueue_window, allow_saturation_excuse=False)
+
+
 def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypatch) -> None:
     """``min_thread_cpu_ms`` reads the thread clock, not the wall clock:
     time descheduled advances only the wall, while four times the on-CPU work

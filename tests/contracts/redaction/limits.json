@@ -185,6 +185,18 @@
       "surfaces": ["rust", "python", "node"]
     },
     {
+      "id": "folded-redactor-input-cap-refuses",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [{"kind": "literals", "name": "marker", "literals": ["TOPSECRET123"]}],
+      "input": "TOPSECRET123",
+      "options": {"max_input_chars": 5, "fold_mode": "minimal"},
+      "expected_error_kind": "input_limit_exceeded",
+      "must_not_contain": ["TOPSECRET123"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
       "id": "redactor-zero-round-budget-refuses",
       "domain": "limits",
       "operation": "redactor",

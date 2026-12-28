@@ -383,8 +383,9 @@ bookkeeping or levels it never reaches. Measured on 12 MiB of prose
   one codepoint count and nothing else: no window consults a level, so not
   even the literal's scan runs.
 - Duplicate separators are deduped at slot construction, so `[None] * 100`
-  costs what `[None]` does (~0.5 ms at a 2000-codepoint budget over 6 MiB)
-  and `[" "] * 100` what `[" "]` does (~9 ms). Before that fix the
+  costs what `[None]` does (~0.75 ms of thread CPU at a 2000-codepoint
+  budget over 6 MiB of prose, the paragraph walk alone) and `[" "] * 100`
+  what `[" "]` does (~9 ms wall). Before that fix the
   per-duplicate spelling was an unbounded, caller-controlled cost
   (`[None] * 100` measured 17.2 s and +3,120 MiB peak RSS; `[" "] * 100`
   790 ms and +1,560 MiB), and between the dedup and the lazy levels a

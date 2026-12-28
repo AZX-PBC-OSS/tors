@@ -587,6 +587,7 @@ import pytest
 
 import tors
 import tors.aio
+from loop_harness import _CONTROL_WINDOW_S, _gap_was_starved, _runqueue_wait_s
 from reference import (
     SEARCH_DENSE_PATTERNS,
     SEARCH_SPARSE_PATTERNS,
@@ -945,72 +946,6 @@ async def _gap_and_wall_during(
     return worst_gap, wall, worst_gap_cpu, cpu_share, worst_gap_wait
 
 
-def _runqueue_wait_s() -> float:
-    """The CURRENT thread's cumulative runqueue wait (schedstat field 2, ns,
-    on every kernel this suite runs on), or ``-1.0`` when the kernel does
-    not expose the account (the verdicts then fall back to the process-CPU
-    rule). Read on the heartbeat thread each tick: the per-thread scheduler
-    account that discriminates the two ways a tick-less window happens -- a
-    window the loop thread spent RUNNABLE-but-unrun (the wait grows with
-    the gap) is the runner's starvation; a window it spent futex-blocked on
-    the GIL (the wait stays ~none while the gap grows) is only producible
-    by a GIL hold."""
-    try:
-        with open(f"/proc/self/task/{threading.get_native_id()}/schedstat", "rb") as stat:
-            return int(stat.read().split()[1]) / 1e9
-    except (OSError, IndexError, ValueError):
-        return -1.0
-
-
-# The starvation threshold (a share of the window the loop thread spent
-# runnable-but-unrun, so it is load-independent): a tick-less window is
-# attributed to runner starvation rather than to a GIL hold when the
-# heartbeat thread's runqueue wait covers at least this fraction of the
-# window. The two signatures are far apart and bimodal, so the threshold is
-# not fine-tuned: a GIL-held window leaves the thread futex-blocked
-# (runqueue wait ~none -- it was scheduled and could not run), while a
-# starved window leaves it runnable in the runqueue (the wait IS the gap,
-# minus its own slice of cpu).
-_STARVED_RUNQUEUE_SHARE = 0.25
-
-
-# The process-CPU fallback's starvation threshold (a share of the process's
-# OWN CPU rate, so it is load-independent).
-_STARVED_CPU_SHARE = 0.5
-
-
-# The no-schedstat fallback's box-saturation floor: a ratio-budget cell's
-# subject is a single-threaded CPU-bound native pass, so a quiet box leaves
-# it a full core (measured cpu_share 0.95-1.0). Kernels without the
-# per-thread runqueue account (macOS) fall back to the process-CPU burn,
-# which cannot separate a GIL hold from the runner handing the process's
-# share to the worker thread while the loop thread waits to be scheduled;
-# below this share of a core the box itself is starving the process, and the
-# doctrine's "a saturated box cannot judge a wall ratio" applies. Observed
-# on this 16-core macOS box at ambient load 40-60: healthy cells read
-# cpu_share 0.39-0.62 with ratio misses at 42-56% (whole-wall lost detaches
-# read ratio ~1.0 at share ~0.9-1.0 in the canned pins), while the same
-# cells read 0.73-0.98 share and ratio 0.17-0.27 at load ~20. Linux keeps
-# the runqueue account as the primary discriminator and never reaches this
-# rule.
-_SATURATED_CPU_SHARE = 0.90
-
-
-# The contention-stretch ceiling that bounds that floor: the excuse restores
-# only the contention class (a gap stretched by the box's scheduling of the
-# yield handoff), not a held pass. Healthy saturated cells measured 0.42-0.56
-# of the wall; the documented regression shapes start at 0.72 (the
-# pre-chunking plain-``Vec`` marshalling band, and whole-wall holds at ~1.0),
-# so a window past this share still convicts on a saturated box.
-_SATURATED_CONTENTION_RATIO_TOP = 0.65
-
-
-# The absolute floor under which the process-CPU account is read as "no
-# burn" regardless of the rate math (asyncio's own overhead per sample is
-# tens of µs; real held-GIL marshalling windows are multi-ms).
-_CPU_ACCOUNT_FLOOR_S = 0.002
-
-
 # The advisory-band boundary (the plain-``Vec`` list class): budgets at or
 # above this share sit AT the by-design GIL-held marshalling's share of the wall
 # (the dense-search 0.90, the rank family's 0.80) --
@@ -1088,101 +1023,6 @@ def _strikes_within_band(
         if gap >= bound * wall:
             return False
     return True
-
-
-def _cpu_account_starved(gap: float, gap_cpu: float, cpu_share: float) -> bool:
-    """The process-CPU fallback (and the burn half of the schedstat verdict),
-    rate-normalized so it is box-independent: a GIL-held window runs the
-    worker whenever the process is scheduled (the loop's thread is
-    GIL-blocked and unschedulable, so the worker eats ~all of the share --
-    ratio ~1.0), while a descheduled window freezes the whole process, CPU
-    account included (ratio ~0). This is the content-match control the flake
-    doctrine calls for, sampled in the same run -- in the very window the
-    ticks went missing -- instead of against an absolute wall ratio: the
-    2026-10 CI flakes (the loop-responsiveness cells, diffs with no code
-    change) read 99-100% blocked in every sample exactly when the runner
-    matrix saturated, and re-runs went green.
-
-    Known limitation, recorded and bounded (the suite's findings pattern):
-    a regression whose GIL-held native work SLEEPS (a futex/mutex hold)
-    burns no CPU and carries the same freeze signature as a descheduled
-    runner -- the two are unjudgeable apart on the CPU account alone (the
-    schedstat account is what disarms this: the loop thread's runqueue wait
-    separates runnable-but-unrun from futex-blocked). The pinned regression
-    class (the py.detach marshalling/extract band) is CPU work, which this
-    verdict still fails on loudly."""
-    expected = cpu_share * gap
-    if expected < _CPU_ACCOUNT_FLOOR_S:
-        # Below a couple of ms of predicted burn the rate ratio is noise (an
-        # idle sample's whole CPU account is asyncio overhead): judge the
-        # window's burn against the same absolute floor instead. A real
-        # GIL-held window at this scale does not exist here -- dirty samples
-        # carry multi-ms gaps by construction (the ratio budget over walls
-        # well above the ping floor).
-        return gap_cpu < _CPU_ACCOUNT_FLOOR_S
-    return gap_cpu < _STARVED_CPU_SHARE * expected
-
-
-def _gap_was_starved(
-    sample: tuple[float, float, float, float, float],
-    *,
-    allow_saturation_excuse: bool = True,
-) -> bool:
-    """Whether a tick-less window (the sample tuple ``_gap_and_wall_during``
-    returns) carries the RUNNER's signature (``True``) or the GIL's
-    (``False``).
-
-    Primary (the schedstat account available): the loop thread's OWN
-    runqueue wait across the window. A window the thread spent
-    runnable-but-unrun -- the wait growing with the gap -- is the runner's
-    starvation, WHATEVER the worker burned (the 2026-10 under-load finding:
-    a detached native worker hogging the process's scheduled time starves
-    the heartbeat thread's wakeups while burning CPU, which the process-CPU
-    account alone reads as the GIL signature). A window the thread spent
-    futex-blocked -- the wait ~none while the gap grew -- convicts only
-    when the burn half agrees (``_cpu_account_starved``): ticks missing
-    while the worker burned the CPU is the combination only a GIL hold
-    produces; ticks missing while NOTHING burned is the loop's own sleep
-    or the runner's freeze.
-
-    Without the schedstat account (macOS) the process-CPU burn is the only
-    account left, and it cannot separate a hold from the runner giving the
-    process's share to the worker thread while the loop thread waits to be
-    scheduled: a process the box left under ``_SATURATED_CPU_SHARE`` of a
-    core for a single-threaded CPU-bound pass is CPU-starved by the box
-    (the case the ratio budget was not calibrated on), so a window in the
-    contention band (under ``_SATURATED_CONTENTION_RATIO_TOP`` of the wall)
-    is the runner's saturation, not the GIL's. A window past that band is a
-    held-pass shape and still convicts, saturated box or not. The caller
-    disables this extra excuse for ceiling-only cells: their magnitude gate,
-    rather than a ratio band, is the detach regression check.
-
-    The rate normalization (both accounts) is what makes the verdict
-    box-independent: this is the content-match control the flake doctrine
-    calls for, sampled in the same run -- in the very window the ticks
-    went missing -- instead of against an absolute wall ratio. A regression
-    whose GIL-held native work SLEEPS (a futex/mutex hold) burns no CPU and
-    reads starved on the burn half -- the pinned regression class (the
-    py.detach marshalling/extract band) is CPU work, which this verdict
-    still fails on loudly."""
-    gap, wall, gap_cpu, cpu_share, gap_wait = sample
-    if gap_wait >= 0.0 and gap_wait >= _STARVED_RUNQUEUE_SHARE * gap:
-        return True
-    if (
-        allow_saturation_excuse
-        and gap_wait < 0.0
-        and cpu_share < _SATURATED_CPU_SHARE
-        and gap < _SATURATED_CONTENTION_RATIO_TOP * wall
-    ):
-        return True
-    return _cpu_account_starved(gap, gap_cpu, cpu_share)
-
-
-# The idle-loop control's exposure (the doctrine's option (a), sampled in
-# the same run): long enough that its worst gap reflects the scheduler's
-# wakeup tail under load, not the 10ms ping cadence itself (a quiet box
-# reads ~10-11ms; a saturated box reads the tail under load).
-_CONTROL_WINDOW_S = 3.0
 
 
 async def _idle_loop_control_gap() -> float:
@@ -1287,7 +1127,7 @@ def _excuse_starvation(
             for gap, wall, gap_cpu, _share, gap_wait in observed
         )
         + "): excused as runner starvation, not a detach regression "
-        "(tests/test_gil_release.py, _gap_was_starved)"
+        "(tests/loop_harness.py, _gap_was_starved)"
     )
 
 

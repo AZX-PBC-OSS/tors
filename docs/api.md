@@ -9438,8 +9438,9 @@ fits the budget builds none of the spliced levels. Duplicate entries, `None`
 or a repeated literal, are recognized at slot construction and skipped, inert
 (identical levels can never change the answer; the first occurrence of a level
 always dominates its duplicate), so `[None] * 100` costs what `[None]` does
-(~0.5 ms at a 2000-codepoint budget over 6 MiB of prose, the paragraph walk
-alone) and `[" "] * 100` what `[" "]` does (~9 ms). Two former spellings paid
+(~0.75 ms of thread CPU at a 2000-codepoint budget over 6 MiB of prose, the
+paragraph walk alone) and `[" "] * 100` what `[" "]` does (~9 ms wall). Two
+former spellings paid
 more: before the dedup, every duplicate entry re-paid the walks plus ~45 MiB
 of cut vectors per duplicate on a 6 MiB document, a caller-controlled
 unbounded cost (`[None] * 100` measured 17.2 s and +3,120 MiB of peak RSS,
