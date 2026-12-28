@@ -1,5 +1,5 @@
 {
-  "comment": "We pin the shared input, span, and round limit vocabulary across the standalone scrubbers and the compiled redactor, covering both throw and fail-closed redact policies. The null round-budget case declares Rust and Node because Python's direct mapping raises a TypeError without a kind for that wrong-typed option, while Rust's typed option cannot carry null and reports a refusal at the portable boundary.",
+  "comment": "We pin the shared input, span, and round limit vocabulary across the standalone scrubbers and the compiled redactor, covering both throw and fail-closed redact policies, plus the compiled redactor's folded execution over repeated Authorization records. The null round-budget case declares Rust and Node because Python's direct mapping raises a TypeError without a kind for that wrong-typed option, while Rust's typed option cannot carry null and reports a refusal at the portable boundary.",
   "schema_version": 1,
   "domain": "limits",
   "cases": [
@@ -185,6 +185,18 @@
       "surfaces": ["rust", "python", "node"]
     },
     {
+      "id": "folded-redactor-input-cap-refuses",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [{"kind": "literals", "name": "marker", "literals": ["TOPSECRET123"]}],
+      "input": "TOPSECRET123",
+      "options": {"max_input_chars": 5, "fold_mode": "minimal"},
+      "expected_error_kind": "input_limit_exceeded",
+      "must_not_contain": ["TOPSECRET123"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
       "id": "redactor-zero-round-budget-refuses",
       "domain": "limits",
       "operation": "redactor",
@@ -207,7 +219,39 @@
       "must_not_contain": [],
       "must_preserve": [],
       "surfaces": ["rust", "node"]
+    },
+    {
+      "id": "folded-repeated-authorization-scaling",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "builtin", "name": "auth_headers", "builtin": "log:auth_headers"}
+      ],
+      "input": "authorization: a key=b\nauthorization: a key=b\nauthorization: a key=b\nauthorization: a key=b\nAuthorization: Bearer SECRETVALUE",
+      "options": {"max_rounds": 2, "fold_mode": "nfkc_renderless"},
+      "expected_text": "authorization: a key=b\nauthorization: a key=b\nauthorization: a key=b\nauthorization: a key=b\nAuthorization: Bearer ***",
+      "must_not_contain": ["SECRETVALUE"],
+      "must_preserve": ["authorization: a key=b", "Authorization: Bearer "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "folded-repeated-strict-authorization-masks",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth_headers_strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "input": "authorization: a key=b\nauthorization: a key=b\n",
+      "options": {"max_rounds": 2, "fold_mode": "nfkc_renderless"},
+      "expected_text": "authorization: ***\nauthorization: ***",
+      "must_not_contain": ["a key=b"],
+      "must_preserve": ["authorization: "],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
-  "reserved_ids": ["folded-repeated-authorization-scaling"]
+  "reserved_ids": []
 }

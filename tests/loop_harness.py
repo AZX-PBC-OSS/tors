@@ -30,7 +30,10 @@ instead of restating the pattern:
   printed record; a window the thread spent futex-blocked on the GIL
   (runqueue wait ~none while the gap grew) is the GIL, and -- on kernels
   without the schedstat account, after the process-CPU fallback and the
-  idle-loop control (tier 3) -- raises. The teeth keep the doctrine's
+  idle-loop control (tier 3) -- raises; on those kernels a window whose
+  process got under ``_SATURATED_CPU_SHARE`` of a core in the contention
+  band (under ``_SATURATED_CONTENTION_RATIO_TOP`` of the wall) is the
+  runner's CPU starvation too. The teeth keep the doctrine's
   shape: a regression that blocks the loop while the machine had CPU to
   give -- and the control stays free -- fails loudly; a saturated box
   cannot judge a wall ratio at all (99-100% "blocked" is the freeze's
@@ -53,6 +56,10 @@ instead of restating the pattern:
   thread's CPU time, for a single-threaded CPU-bound call: a saturated
   runner stretches the wall several times over without touching the work,
   so a growth pin measured this way is judgeable with no retry verdict.
+- ``min_thread_cpu_pair_ms``: the equal-span pair for thread-CPU growth
+  cells: both sides measured over the calling thread's CPU time, the faster
+  side repeated per sample to match the slower side's CPU span, so shared
+  frequency/jitter effects inflate both sides together.
 - ``min_process_cpu_ms``: the same min-of-N measurement over the process's
   CPU time (``time.process_time()``), summing CPU across the calling thread
   and any scoped worker threads it spawns (such as Rust's
@@ -170,17 +177,21 @@ def gap_and_wall(op: Callable[[], object]) -> tuple[float, float, float, float, 
     return asyncio.run(run())
 
 
-# The starvation threshold (test_gil_release.py's ``_STARVED_CPU_SHARE``): a
-# share of the window the loop thread spent RUNNABLE-but-unrun, so it is
-# load-independent and worker-independent. The two signatures are far apart
-# and bimodal, so the threshold is not fine-tuned: a GIL-held window leaves
-# the heartbeat thread futex-blocked (runqueue wait ~none -- it was
-# scheduled and could not run), while a starved window leaves it runnable
-# in the runqueue (the wait IS the gap, minus its own slice of cpu).
+# The starvation threshold: a share of the window the loop thread spent
+# RUNNABLE-but-unrun, so it is load-independent and worker-independent. The
+# two signatures are far apart and bimodal, so the threshold is not
+# fine-tuned: a GIL-held window leaves the heartbeat thread futex-blocked
+# (runqueue wait ~none -- it was scheduled and could not run), while a
+# starved window leaves it runnable in the runqueue (the wait IS the gap,
+# minus its own slice of cpu).
 _STARVED_RUNQUEUE_SHARE = 0.25
 
 
-def _gap_was_starved(sample: tuple[float, float, float, float, float]) -> bool:
+def _gap_was_starved(
+    sample: tuple[float, float, float, float, float],
+    *,
+    allow_saturation_excuse: bool = True,
+) -> bool:
     """Whether a tick-less window (the sample tuple ``gap_and_wall``
     returns) carries the RUNNER's signature (``True``) or the GIL's
     (``False``).
@@ -198,6 +209,18 @@ def _gap_was_starved(sample: tuple[float, float, float, float, float]) -> bool:
     produces; ticks missing while NOTHING burned is the loop's own sleep
     or the runner's freeze.
 
+    Without the schedstat account (macOS) the process-CPU burn is the only
+    account left, and it cannot separate a hold from the runner giving the
+    process's share to the worker thread while the loop thread waits to be
+    scheduled: a process the box left under ``_SATURATED_CPU_SHARE`` of a
+    core for a single-threaded CPU-bound pass is CPU-starved by the box,
+    so a window in the contention band (under
+    ``_SATURATED_CONTENTION_RATIO_TOP`` of the wall) is the runner's
+    saturation, not the GIL's; a held-pass shape past that band still
+    convicts. Ceiling-only cells disable that extra excuse
+    (``allow_saturation_excuse=False``): their magnitude gate, rather than a
+    ratio band, is the detach regression check.
+
     The rate normalization (both accounts) is what makes the verdict
     box-independent: this is the content-match control the flake doctrine
     calls for, sampled in the same run -- in the very window the ticks
@@ -209,11 +232,22 @@ def _gap_was_starved(sample: tuple[float, float, float, float, float]) -> bool:
     reads starved on the burn half -- the pinned regression class (the
     py.detach marshalling/extract band) is CPU work, which this verdict
     still fails on loudly."""
-    gap, _wall, gap_cpu, cpu_share, gap_wait = sample
+    gap, wall, gap_cpu, cpu_share, gap_wait = sample
     # Primary: the loop thread's own runqueue wait. A window the thread spent
     # runnable-but-unrun (the wait growing with the gap) is the runner's
     # starvation, whatever the worker burned.
     if gap_wait >= 0.0 and gap_wait >= _STARVED_RUNQUEUE_SHARE * gap:
+        return True
+    # No runqueue account on this kernel: a process the box left under the
+    # saturation floor for a single-threaded CPU-bound pass, in the
+    # contention band, is the runner's CPU starvation, which the burn account
+    # alone cannot separate from a hold (see _SATURATED_CPU_SHARE).
+    if (
+        allow_saturation_excuse
+        and gap_wait < 0.0
+        and cpu_share < _SATURATED_CPU_SHARE
+        and gap < _SATURATED_CONTENTION_RATIO_TOP * wall
+    ):
         return True
     # The thread was never runnable (futex-blocked on the GIL, or the loop's
     # own task slept in place). The GIL is the ONLY shape of that which
@@ -263,15 +297,24 @@ def _cpu_account_starved(gap: float, gap_cpu: float, cpu_share: float) -> bool:
 _STARVED_CPU_SHARE = 0.5
 
 
+# The no-schedstat fallback's box-saturation floor: a ratio-budget cell's
+# subject is single-threaded CPU work, so a quiet box leaves it a full core;
+# below this share on a kernel without the per-thread runqueue account the
+# box itself is starving the process and a wall ratio is unjudgeable. The
+# contention ceiling bounds that excuse to the contention band: a held pass
+# past it still convicts.
+_SATURATED_CPU_SHARE = 0.90
+_SATURATED_CONTENTION_RATIO_TOP = 0.65
+
+
 # The absolute floor under which the process-CPU account is read as "no
 # burn" regardless of the rate math (asyncio's own overhead per sample is
 # tens of µs; real held-GIL marshalling windows are multi-ms).
 _CPU_ACCOUNT_FLOOR_S = 0.002
 
 
-# The idle-loop control's exposure (test_gil_release.py's
-# ``_CONTROL_WINDOW_S``): long enough that its worst gap reflects the
-# scheduler's wakeup tail under load, not the 10ms ping cadence itself.
+# The idle-loop control's exposure: long enough that its worst gap reflects
+# the scheduler's wakeup tail under load, not the 10ms ping cadence itself.
 _CONTROL_WINDOW_S = 3.0
 
 
@@ -411,8 +454,8 @@ def assert_heartbeat_clean(
         print(
             f"{subject} missed the heartbeat budgets in every one of {samples} "
             "samples, but every missed window carries the runner's starvation "
-            "signature -- the loop thread was runnable-but-unrun while the "
-            "ticks went missing ("
+            "signature -- the runner starved the loop thread while the ticks "
+            "went missing ("
             + "; ".join(
                 f"worst {worst * 1000:.1f}ms of a {wall * 1000:.0f}ms operation, "
                 f"the runqueue wait {gap_wait * 1000:.0f}ms, the process burned "
@@ -610,6 +653,17 @@ def min_thread_cpu_ms(
     return _min_thread_cpu_seconds(lambda: fn(*args), samples) * 1000.0
 
 
+def _thread_cpu_seconds(fn: Callable[[], object]) -> float:
+    """One calling thread-CPU measurement of ``fn`` with teardown excluded:
+    the clock stops before the result is dropped, so the caller's ``Py_DECREF``
+    cascade never lands in the measured window."""
+    started = time.thread_time()
+    result = fn()
+    elapsed = time.thread_time() - started
+    del result
+    return elapsed
+
+
 def _min_thread_cpu_seconds(fn: Callable[[], object], samples: int) -> float:
     """Min-of-``samples`` thread CPU time in seconds, no warmup: the shared
     core of ``min_thread_cpu_ms``.
@@ -622,11 +676,46 @@ def _min_thread_cpu_seconds(fn: Callable[[], object], samples: int) -> float:
     a time, so peak RSS stays bounded to a single call's return."""
     best = float("inf")
     for _ in range(samples):
-        started = time.thread_time()
-        result = fn()
-        best = min(best, time.thread_time() - started)
-        del result
+        best = min(best, _thread_cpu_seconds(fn))
     return best
+
+
+def min_thread_cpu_pair_ms(
+    small: Callable[[], object],
+    large: Callable[[], object],
+    *,
+    samples: int = 3,
+) -> tuple[float, float]:
+    """Min-of-``samples`` THREAD CPU milliseconds for two ops of one work
+    class at different sizes, the faster side repeated per sample so both
+    sides span the same thread-CPU duration: ``(small_ms_per_call,
+    large_ms_per_call)``.
+
+    ``min_thread_cpu_ms``'s equal-span twin to ``min_wall_pair_ms``: thread
+    CPU already excludes runner descheduling, and repeating the shorter side
+    to the longer side's CPU span equalises exposure to frequency shifts and
+    per-call overhead so a shared effect inflates both sides together. The
+    repeat counts come from two warm calibration draws per side (minimum),
+    never from the reported samples; each reported side is divided by its
+    repeats and keeps its minimum across samples. Return values are dropped
+    outside each call's clock window."""
+    small()
+    large()
+    small_s = _min_thread_cpu_seconds(small, 2)
+    large_s = _min_thread_cpu_seconds(large, 2)
+    small_repeats = large_repeats = 1
+    if small_s > 0.0 and large_s > 0.0:
+        if small_s <= large_s:
+            small_repeats = max(1, round(large_s / small_s))
+        else:
+            large_repeats = max(1, round(small_s / large_s))
+    small_best = large_best = float("inf")
+    for _ in range(samples):
+        small_total = sum(_thread_cpu_seconds(small) for _ in range(small_repeats))
+        small_best = min(small_best, small_total / small_repeats)
+        large_total = sum(_thread_cpu_seconds(large) for _ in range(large_repeats))
+        large_best = min(large_best, large_total / large_repeats)
+    return small_best * 1000.0, large_best * 1000.0
 
 
 def min_process_cpu_ms(

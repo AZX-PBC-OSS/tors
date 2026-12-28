@@ -2,9 +2,11 @@
 
 Every measurement below names its workload, and derived memory envelopes name
 their inputs. The ledgers are `tests/page_furniture_alloc_scaling.rs`,
+`tests/redaction_alloc_scaling.rs`, `tests/scrub_folded_scaling.rs`,
 `tests/test_documents_page_furniture.py`, `tests/test_gil_release.py`,
-`tests/test_performance.py`, `tests/test_scaling_pins.py`, and the bench
-scripts in `tools/` (corpus construction and methodology included there).
+`tests/test_performance.py`, `tests/test_scaling_pins.py`,
+`tests/test_scrub_folded_scaling.py`, and the bench scripts in `tools/`
+(corpus construction and methodology included there).
 
 ## GIL release
 
@@ -39,6 +41,16 @@ Already-normalized 12 MiB text returns the original object after a SIMD
 sentinel scan, skipping the full pipeline: 2.4-7.7 ms where a full pass costs
 100+ ms (16-43x: normalize 123.0 ms → 2.89 ms, finalize 126.3 ms → 7.72 ms,
 min-of-5 build vs build).
+
+## Redaction folding
+
+`tests/scrub_folded_scaling.rs` bounds folded redaction with thread-local
+allocation accounting: zero-allocation no-edit paths and linear allocation
+growth across a 200 to 3200 repeat ladder for repeated auth headers, the
+cookie/auth wrapper shapes, serialized header arrays, and quoted auth lists.
+`tests/test_scrub_folded_scaling.py` measures the same shapes through
+raw `scrub_log_text` and `CompiledRedactor.scrub`/`scrub_folded` with
+equal-span thread CPU and rejects any doubling above `3.0x` growth.
 
 ## Page furniture
 
@@ -371,8 +383,9 @@ bookkeeping or levels it never reaches. Measured on 12 MiB of prose
   one codepoint count and nothing else: no window consults a level, so not
   even the literal's scan runs.
 - Duplicate separators are deduped at slot construction, so `[None] * 100`
-  costs what `[None]` does (~0.5 ms at a 2000-codepoint budget over 6 MiB)
-  and `[" "] * 100` what `[" "]` does (~9 ms). Before that fix the
+  costs what `[None]` does (~0.75 ms of thread CPU at a 2000-codepoint
+  budget over 6 MiB of prose, the paragraph walk alone) and `[" "] * 100`
+  what `[" "]` does (~9 ms wall). Before that fix the
   per-duplicate spelling was an unbounded, caller-controlled cost
   (`[None] * 100` measured 17.2 s and +3,120 MiB peak RSS; `[" "] * 100`
   790 ms and +1,560 MiB), and between the dedup and the lazy levels a

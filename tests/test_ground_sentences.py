@@ -39,10 +39,10 @@ from grounding_reference import (
 )
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from test_gil_release import _assert_loop_stays_responsive, _gap_and_wall_during, _gap_was_starved
+from test_gil_release import _assert_loop_stays_responsive, _gap_and_wall_during
 
 import tors
-from loop_harness import assert_bounded, first_clean
+from loop_harness import _gap_was_starved, assert_bounded, first_clean
 from tors import ground_sentences, sentence_bounds
 
 # Arbitrary Unicode for the offset round-trip property: the property must

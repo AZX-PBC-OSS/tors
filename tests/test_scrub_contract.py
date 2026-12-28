@@ -156,6 +156,7 @@ def validate_corpus(
     case_required = schema["case_fields"]["required"]
     case_optional = schema["case_fields"]["optional"]
     error_kinds = schema["error_kinds"]
+    fold_modes = schema["fold_modes"]
     span_fields = schema["span_fields"]
     seen_ids: set[str] = set()
     cases: list[dict[str, Any]] = []
@@ -212,6 +213,14 @@ def validate_corpus(
             )
             if missing_options:
                 raise ValueError(f"{context} is missing required options: {missing_options}")
+            if "fold_mode" in case["options"]:
+                fold_mode = case["options"]["fold_mode"]
+                if not isinstance(fold_mode, str) or not fold_mode:
+                    raise ValueError(f"{context} fold_mode must be a non-empty string")
+                if fold_mode not in fold_modes:
+                    raise ValueError(f"{context} unknown fold_mode {fold_mode!r}")
+                if "expected_spans" in case:
+                    raise ValueError(f"{context} fold_mode cannot be combined with expected_spans")
             for field in ("must_not_contain", "must_preserve"):
                 if not isinstance(case[field], list) or not all(
                     isinstance(item, str) and item.replace("%%", "") for item in case[field]
@@ -313,7 +322,9 @@ def test_every_corpus_file_validates_against_the_shared_schema() -> None:
     assert CASES
     all_ids = [case["id"] for case in all_cases]
     assert len(all_ids) == len(set(all_ids))
-    assert any(id_ for domain in DOCUMENTS.values() for id_ in domain["reserved_ids"])
+    reserved_documents = copy.deepcopy(DOCUMENTS)
+    reserved_documents["headers"]["reserved_ids"].append("synthetic-reserved-id")
+    assert validate_corpus(SCHEMA, reserved_documents) == all_cases
     assert CASES == [case for case in all_cases if "python" in case["surfaces"]]
 
 
@@ -355,15 +366,17 @@ def _mutated_document(mutate: Any) -> dict[str, dict[str, Any]]:
         ),
         (
             "duplicate-reserved-id",
-            lambda docs: docs["uri"]["reserved_ids"].append(
-                docs["headers"]["reserved_ids"][0]
+            lambda docs: (
+                docs["headers"]["reserved_ids"].append("synthetic-reserved-id"),
+                docs["uri"]["reserved_ids"].append("synthetic-reserved-id"),
             ),
             "duplicate",
         ),
         (
             "case-id-collides-with-reserved-id",
-            lambda docs: docs["uri"]["cases"][0].update(
-                {"id": docs["headers"]["reserved_ids"][0]}
+            lambda docs: (
+                docs["headers"]["reserved_ids"].append("synthetic-reserved-id"),
+                docs["uri"]["cases"][0].update({"id": "synthetic-reserved-id"}),
             ),
             "duplicate",
         ),
@@ -376,6 +389,30 @@ def _mutated_document(mutate: Any) -> dict[str, dict[str, Any]]:
             "unknown-option",
             lambda docs: docs["headers"]["cases"][0]["options"].update({"cap": 1}),
             "unknown options",
+        ),
+        (
+            "unknown-fold-mode",
+            lambda docs: docs["redactor"]["cases"][0]["options"].update(
+                {"fold_mode": "not-a-mode"}
+            ),
+            "fold_mode",
+        ),
+        (
+            "empty-fold-mode",
+            lambda docs: docs["redactor"]["cases"][0]["options"].update({"fold_mode": ""}),
+            "fold_mode",
+        ),
+        (
+            "non-string-fold-mode",
+            lambda docs: docs["redactor"]["cases"][0]["options"].update({"fold_mode": 1}),
+            "fold_mode",
+        ),
+        (
+            "fold-mode-with-expected-spans",
+            lambda docs: next(
+                case for case in docs["redactor"]["cases"] if "expected_spans" in case
+            )["options"].update({"fold_mode": "nfkc_renderless"}),
+            "fold_mode",
         ),
         (
             "empty-preservation-needle",
@@ -415,6 +452,10 @@ def _mutated_document(mutate: Any) -> dict[str, dict[str, Any]]:
         "case-id-collides-with-reserved-id",
         "unsupported-surface",
         "unknown-option",
+        "unknown-fold-mode",
+        "empty-fold-mode",
+        "non-string-fold-mode",
+        "fold-mode-with-expected-spans",
         "empty-preservation-needle",
         "spliced-empty-preservation-needle",
         "spans-on-standalone-case",
@@ -471,13 +512,23 @@ def test_scrub_contract_case(case: dict[str, Any]) -> None:
         )
         return
     if operation == "redactor":
+        fold_mode = options.pop("fold_mode", None)
         if "expected_error_kind" in case:
             with pytest.raises(ValueError) as raised:
-                tors.CompiledRedactor(case["spec"], **options).scrub(text)
+                redactor = tors.CompiledRedactor(case["spec"], **options)
+                if fold_mode is None:
+                    redactor.scrub(text)
+                else:
+                    redactor.scrub_folded(text, mode=fold_mode)
             _assert_error_case(case, raised.value)
             return
         redactor = tors.CompiledRedactor(case["spec"], **options)
-        _assert_text_case(case, redactor.scrub(text))
+        output = (
+            redactor.scrub(text)
+            if fold_mode is None
+            else redactor.scrub_folded(text, mode=fold_mode)
+        )
+        _assert_text_case(case, output)
         if "expected_spans" in case:
             assert redactor.find_spans(text) == case["expected_spans"], case["id"]
         return

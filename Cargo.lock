@@ -2937,6 +2937,7 @@ dependencies = [
  "memchr",
  "office_oxide",
  "pdf_oxide",
+ "proptest",
  "pyo3",
  "quick-xml 0.42.0",
  "rand",

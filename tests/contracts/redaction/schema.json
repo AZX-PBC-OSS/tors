@@ -1,7 +1,16 @@
 {
-  "comment": "We describe the shared scrubbing contract corpus in one place so every surface validates the same file shape, domain vocabulary, operations, and supported surfaces. The loaders read this document and reject unknown fields, missing required fields, unknown domains or operations, duplicate ids, and unsupported surfaces before any case executes. Following the repository's corpus convention, any %% marker inside a case input, expected text, expected match, canary list, or preservation list is spliced out by each loader before execution, so committed corpus data never carries a contiguous vendor credential. The optional refusal_code field is asserted only by the Node loader's expectedErrorCode path in tors-wasm/js/tests/contract.test.mjs, while the Rust and Python loaders validate its shape but assert only the canonical expected_error_kind refusal kind.",
+  "comment": "We describe the shared scrubbing contract corpus in one place so every surface validates the same file shape, domain vocabulary, operations, and supported surfaces. The loaders read this document and reject unknown fields, missing required fields, unknown domains or operations, unknown fold modes, invalid option combinations, duplicate ids, and unsupported surfaces before any case executes. A redactor case carrying fold_mode runs the compiled redactor's scrub_folded entry point with that mode and may not also declare expected_spans. Following the repository's corpus convention, any %% marker inside a case input, expected text, expected match, canary list, or preservation list is spliced out by each loader before execution, so committed corpus data never carries a contiguous vendor credential. The optional refusal_code field is asserted only by the Node loader's expectedErrorCode path in tors-wasm/js/tests/contract.test.mjs, while the Rust and Python loaders validate its shape but assert only the canonical expected_error_kind refusal kind.",
   "schema_version": 1,
   "surfaces": ["rust", "python", "node"],
+  "fold_modes": [
+    "nfkc_invisible",
+    "nfkc_default_ignorable",
+    "nfkc_renderless",
+    "renderless",
+    "default_ignorable",
+    "minimal",
+    "ascii_printable"
+  ],
   "domains": {
     "headers": ["scrub_log_text"],
     "uri": ["scrub_log_text"],
@@ -63,7 +72,8 @@
         "max_input_chars",
         "max_rounds",
         "on_limit_exceeded",
-        "overflow_replacement"
+        "overflow_replacement",
+        "fold_mode"
       ],
       "required_options": [],
       "expectation": "text_or_error"

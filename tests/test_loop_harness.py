@@ -46,6 +46,7 @@ from loop_harness import (
     gap_and_wall,
     min_process_cpu_ms,
     min_thread_cpu_ms,
+    min_thread_cpu_pair_ms,
     min_wall_pair_ms,
 )
 
@@ -257,6 +258,57 @@ def test_the_control_arbitrates_gil_signature_windows_only_when_it_loses(monkeyp
         assert_heartbeat_clean(lambda: None, samples=3)
 
 
+def test_the_no_schedstat_saturation_floor_excuses_a_cpu_starved_box_and_keeps_the_teeth(
+    monkeypatch,
+) -> None:
+    """The no-runqueue-account fallback's saturation floor: a GIL-signature
+    window in the contention band (ratio 0.56) measured while the box left
+    the process under ``_SATURATED_CPU_SHARE`` of a core is excused as
+    runner CPU starvation; the same window with a full core still convicts
+    against a free control; and a whole-wall hold (ratio 0.90) still
+    convicts even on a saturated box."""
+    monkeypatch.setattr(
+        loop_harness,
+        "gap_and_wall",
+        lambda op: (0.058, 0.104, 0.020, 0.40, -1.0),
+    )
+    assert_heartbeat_clean(lambda: None, samples=2)
+
+    monkeypatch.setattr(
+        loop_harness,
+        "gap_and_wall",
+        lambda op: (0.058, 0.104, 0.050, 0.95, -1.0),
+    )
+    monkeypatch.setattr(loop_harness, "_idle_loop_control_gap", lambda: 0.011)
+    with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
+        assert_heartbeat_clean(lambda: None, samples=2)
+
+    monkeypatch.setattr(
+        loop_harness,
+        "gap_and_wall",
+        lambda op: (0.450, 0.500, 0.180, 0.40, -1.0),
+    )
+    with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
+        assert_heartbeat_clean(lambda: None, samples=2)
+
+
+def test_ceiling_only_opt_out_keeps_runqueue_excuse_without_saturation_excuse() -> None:
+    """The shared starvation arbiter's ceiling-only policy: a no-schedstat
+    window in the processor contention band is excused as runner CPU
+    starvation by default, but ceiling-only cells pass
+    ``allow_saturation_excuse=False`` because their magnitude gate, not a
+    ratio band, is the detach check. The loop thread's own runqueue account
+    still excuses a runnable-but-unrun window under that opt-out."""
+    saturation_window = (0.058, 0.104, 0.020, 0.40, -1.0)
+    assert loop_harness._gap_was_starved(saturation_window)
+    assert not loop_harness._gap_was_starved(
+        saturation_window, allow_saturation_excuse=False
+    )
+
+    runqueue_window = (0.058, 0.104, 0.010, 0.95, 0.040)
+    assert loop_harness._gap_was_starved(runqueue_window, allow_saturation_excuse=False)
+
+
 def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypatch) -> None:
     """``min_thread_cpu_ms`` reads the thread clock, not the wall clock:
     time descheduled advances only the wall, while four times the on-CPU work
@@ -418,6 +470,60 @@ def test_pair_wall_repeats_the_second_side_when_it_is_shorter(monkeypatch) -> No
     assert (small_ms, large_ms) == pytest.approx((8.0, 2.0))
     assert calls["small"] == 5, calls["small"]
     # One warmup draw + two calibration draws, then 2 samples x 4 repeats.
+    assert calls["large"] == 11, calls["large"]
+
+
+def test_thread_cpu_pair_repeats_the_short_side_to_the_long_side_span(
+    monkeypatch,
+) -> None:
+    """The equal-span thread-CPU contract, pinned on a doubled clock: the
+    short side runs ``long/short`` times per sample and the returned small
+    reading is its per-call average, while wall-clock descheduling does not
+    move either reading."""
+    clock = _FakeClock()
+    monkeypatch.setattr(loop_harness, "time", clock)
+    calls = {"small": 0, "large": 0}
+
+    def small() -> None:
+        calls["small"] += 1
+        clock.cpu += 0.002
+        clock.now += 0.05
+
+    def large() -> None:
+        calls["large"] += 1
+        clock.cpu += 0.008
+        clock.now += 0.01
+
+    small_ms, large_ms = min_thread_cpu_pair_ms(small, large, samples=2)
+
+    assert (small_ms, large_ms) == pytest.approx((2.0, 8.0))
+    # One warmup draw + two calibration draws per side, then 2 samples x 4 repeats.
+    assert calls["small"] == 11, calls["small"]
+    assert calls["large"] == 5, calls["large"]
+
+
+def test_thread_cpu_pair_repeats_the_second_side_when_it_is_shorter(
+    monkeypatch,
+) -> None:
+    """Equal-span thread-CPU measurement is argument-order independent: the
+    faster second operation is repeated while both returned values remain
+    per-call costs."""
+    clock = _FakeClock()
+    monkeypatch.setattr(loop_harness, "time", clock)
+    calls = {"small": 0, "large": 0}
+
+    def small() -> None:
+        calls["small"] += 1
+        clock.cpu += 0.008
+
+    def large() -> None:
+        calls["large"] += 1
+        clock.cpu += 0.002
+
+    small_ms, large_ms = min_thread_cpu_pair_ms(small, large, samples=2)
+
+    assert (small_ms, large_ms) == pytest.approx((8.0, 2.0))
+    assert calls["small"] == 5, calls["small"]
     assert calls["large"] == 11, calls["large"]
 
 

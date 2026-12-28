@@ -976,8 +976,8 @@ class TestScoreFuseAioTwins:
                 return
             # The starvation discriminator, the shared harness's own
             # (loop_harness.py's ``_gap_was_starved``, the same verdict
-            # test_gil_release.py's advisory cells run -- kept identical so
-            # the twin cannot diverge from it on the same account tuple):
+            # the shared cells run -- kept identical so the twin cannot
+            # diverge from it on the same account tuple):
             # the loop thread's own runqueue wait (a window it spent
             # runnable-but-unrun is the runner's, whatever the worker
             # burned) and, FALLING THROUGH to it whenever the runqueue
@@ -994,7 +994,7 @@ class TestScoreFuseAioTwins:
                     f"{worst_gap * 1e3:.0f}ms gap, the process burned "
                     f"{gap_cpu * 1e3:.0f}ms of CPU): not a detach regression -- "
                     "excused as runner starvation "
-                    "(tests/test_gil_release.py, _gap_was_starved)"
+                    "(tests/loop_harness.py, _gap_was_starved)"
                 )
                 return
             # The magnitude gate (test_gil_release.py's advisory-band gate,
