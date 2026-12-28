@@ -2374,17 +2374,27 @@ fn check_api_key_list_boundaries() {
     }
 }
 
-/// The compiled strict auth-header lane masks unknown-scheme credentials across
-/// the fail-closed shapes (padded `token68`, a single unquoted parameter, a
+/// The compiled auth-header lanes mask unknown-scheme credentials across the
+/// fail-closed shapes (padded `token68`, a single unquoted parameter, a
 /// comma-OWS list, a direct-comma `#auth-param` transition, quote- and
-/// closer-led values), keeps the logfmt field behind a credential, and reports
-/// spans that agree with its scrubbed text and are fixed after one round, both
-/// alone and in the published `log:all` preset. A prefix-exempt bare list
-/// splits so later elements still mask, while `allow_exact`, `#auth-param`
-/// lists, and quoted values stay atomic.
+/// closer-led values), keep the logfmt field behind a credential, and report
+/// spans that agree with its scrubbed text and are fixed after one round. A
+/// strict prefix-exempt bare list splits so later elements still mask, while
+/// `allow_exact`, `#auth-param` lists, and quoted values follow the compiled
+/// strict/companion fallback contract.
 fn check_auth_header_list_boundaries() {
     let secret = "sk-live-9f8e7d6c5b4a";
-    for builtin in ["log:auth_headers_strict", "log:all"] {
+    for builtin in [
+        "log:auth_headers",
+        "log:auth_headers_extended",
+        "log:default",
+        "log:auth_headers_strict",
+        "log:all",
+    ] {
+        let non_strict = matches!(
+            builtin,
+            "log:auth_headers" | "log:auth_headers_extended" | "log:default"
+        );
         let compile = |allow_prefixes: Vec<String>, allow_exact: Vec<String>| {
             let mut spec = rule(
                 "auth",
@@ -2416,7 +2426,6 @@ fn check_auth_header_list_boundaries() {
             format!("Authorization: CustomScheme \"{secret}\""),
             format!("Authorization: CustomScheme ){secret}"),
             format!("Authorization: CustomScheme \"a\"{secret}"),
-            format!("Authorization: *** {secret}=="),
         ] {
             let out = redactor.scrub(&text).expect("no budget set").into_owned();
             assert!(
@@ -2439,7 +2448,6 @@ fn check_auth_header_list_boundaries() {
             format!("Authorization: CustomScheme \"{secret}\" request_id=abc"),
             format!("Authorization: CustomScheme ){secret} request_id=abc"),
             format!("Authorization: CustomScheme \"a\"{secret} request_id=abc"),
-            format!("Authorization: ***, , {secret} request_id=abc"),
         ] {
             let out = redactor.scrub(&text).expect("no budget set").into_owned();
             assert!(
@@ -2451,6 +2459,55 @@ fn check_auth_header_list_boundaries() {
                 "the compiled scrub consumed the trailing logfmt field: builtin={builtin} text={text:?} out={out:?}"
             );
             assert_masked_reported(&redactor, builtin, &text, &out);
+        }
+
+        // The preserved leading-`***` shapes stay outside the non-strict
+        // unknown-scheme grammar by design. Pin their intended unchanged
+        // output and fixed point in non-strict lanes; the strict lanes still
+        // mask their credential.
+        let preserved_prefix_padded = format!("Authorization: *** {secret}==");
+        let preserved_prefix_list_field = format!("Authorization: ***, , {secret} request_id=abc");
+        for text in [&preserved_prefix_padded, &preserved_prefix_list_field] {
+            let out = redactor.scrub(text).expect("no budget set").into_owned();
+            if non_strict {
+                assert_eq!(
+                    out,
+                    text.as_str(),
+                    "a preserved-prefix shape changed in a non-strict lane: builtin={builtin} text={text:?}"
+                );
+                assert!(
+                    matches!(
+                        redactor.scrub(&out).expect("no budget set"),
+                        Cow::Borrowed(s) if s == text.as_str()
+                    ),
+                    "the unchanged non-strict output was not a fixed point: builtin={builtin} text={text:?}"
+                );
+                assert!(
+                    redactor
+                        .find_spans(text, true)
+                        .expect("no budget set")
+                        .is_empty(),
+                    "a preserved-prefix shape reported spans: builtin={builtin} text={text:?}"
+                );
+            } else {
+                assert!(
+                    !out.contains(secret),
+                    "a strict lane left a preserved-prefix credential: builtin={builtin} text={text:?} out={out:?}"
+                );
+                assert_masked_reported(&redactor, builtin, text, &out);
+                if text == &preserved_prefix_list_field {
+                    assert!(
+                        out.contains("request_id=abc"),
+                        "the strict preserved-prefix scrub consumed the trailing logfmt field: builtin={builtin} text={text:?} out={out:?}"
+                    );
+                }
+            }
+        }
+        if non_strict {
+            // Non-strict auth allowlist composition is covered by the existing
+            // Rust, Python, and JS allowlist suites; the split and atomic-list
+            // assertions below apply to strict-owned spans.
+            continue;
         }
 
         // A prefix allowlist that matches the leading element splits the bare
@@ -2477,19 +2534,23 @@ fn check_auth_header_list_boundaries() {
         let exact_text = format!("Authorization: CustomScheme public-a, {secret}");
         let param_text = "Authorization: CustomScheme public-a=1, private-b=2";
         for (text, atomic) in [(exact_text.as_str(), &exact), (param_text, &prefix)] {
-            assert!(
-                matches!(
-                    atomic.scrub(text).expect("no budget set"),
-                    Cow::Borrowed(kept) if kept == text
-                ),
-                "a structured credential did not stay atomic: builtin={builtin} text={text:?}"
+            let expected = if builtin == "log:all" {
+                "Authorization: CustomScheme ***"
+            } else {
+                text
+            };
+            assert_eq!(
+                atomic.scrub(text).expect("no budget set"),
+                expected,
+                "structured credential output changed: builtin={builtin} text={text:?}"
             );
-            assert!(
+            assert_eq!(
                 atomic
                     .find_spans(text, true)
                     .expect("no budget set")
                     .is_empty(),
-                "an atomic credential reported a span: builtin={builtin} text={text:?}"
+                builtin != "log:all",
+                "structured credential spans disagree with output: builtin={builtin} text={text:?}"
             );
         }
 
@@ -2497,19 +2558,23 @@ fn check_auth_header_list_boundaries() {
         // allowlisted prefix reaches through the opening quote.
         let quoted = compile(vec!["CustomScheme \"public-".to_owned()], Vec::new());
         let quoted_text = "Authorization: CustomScheme \"public-a, private-b\"";
-        assert!(
-            matches!(
-                quoted.scrub(quoted_text).expect("no budget set"),
-                Cow::Borrowed(kept) if kept == quoted_text
-            ),
-            "a quoted value did not stay atomic: builtin={builtin}"
+        let quoted_expected = if builtin == "log:all" {
+            "Authorization: CustomScheme ***"
+        } else {
+            quoted_text
+        };
+        assert_eq!(
+            quoted.scrub(quoted_text).expect("no budget set"),
+            quoted_expected,
+            "quoted credential output changed: builtin={builtin}"
         );
-        assert!(
+        assert_eq!(
             quoted
                 .find_spans(quoted_text, true)
                 .expect("no budget set")
                 .is_empty(),
-            "a quoted value reported a span: builtin={builtin}"
+            builtin != "log:all",
+            "quoted credential spans disagree with output: builtin={builtin}"
         );
     }
 }

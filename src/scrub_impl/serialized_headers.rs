@@ -840,6 +840,82 @@ fn skip_array_hspace_back_bounded(
     at
 }
 
+fn array_credential_is_preserved(text: &str, start: usize, content_end: usize) -> bool {
+    let bytes = text.as_bytes();
+    if start >= content_end {
+        return false;
+    }
+    if bytes[start..content_end].starts_with(b"***") {
+        let end = start + 3;
+        return end <= content_end && (end == content_end || is_strict_value_boundary(text, end));
+    }
+    if let Some(end) = secret_impl::secret_correlation_token_end_at(text, start) {
+        return end <= content_end && (end == content_end || is_strict_value_boundary(text, end));
+    }
+    false
+}
+
+fn array_element_tail_is_preserved_credential(
+    text: &str,
+    from: usize,
+    content_end: usize,
+    escape_stride: usize,
+) -> bool {
+    let tail_start = skip_array_hspace_bounded(text.as_bytes(), from, content_end, escape_stride);
+    tail_start > from
+        && (is_preserved_token_chain(text, tail_start, content_end, Some(escape_stride))
+            || array_credential_is_preserved(text, tail_start, content_end))
+}
+
+fn bounded_unknown_scheme_array_element(
+    text: &str,
+    content_start: usize,
+    trimmed: usize,
+    content_end: usize,
+    escape_stride: usize,
+    anchors: PreservedAnchors,
+    memo: &mut AnchorScanMemo,
+) -> Option<ElementResolution> {
+    let bytes = text.as_bytes();
+    let start = unknown_scheme_start_stateless(text, trimmed, content_end, Some(escape_stride))?;
+    let cred_start = start.credential_start;
+    if cred_start >= content_end {
+        return None;
+    }
+    let cred_end = skip_array_hspace_back_bounded(bytes, content_end, cred_start, escape_stride);
+    let preserved_chain = is_preserved_token_chain(text, cred_start, cred_end, Some(escape_stride));
+    if start.ambiguous_opaque {
+        if preserved_chain {
+            let span = checked_array_auth_span(text, (trimmed, start.scheme_end))?;
+            return Some(ElementResolution::Masked(span));
+        }
+        if !unknown_scheme_credential_proof(
+            text,
+            cred_start,
+            content_end,
+            false,
+            Some(escape_stride),
+        ) {
+            return None;
+        }
+        return match checked_array_auth_span(text, (content_start, content_end)) {
+            Some(span) => Some(ElementResolution::Masked(span)),
+            None => Some(ElementResolution::Preserved),
+        };
+    }
+    if preserved_chain {
+        return Some(ElementResolution::Preserved);
+    }
+    if !unknown_scheme_credential_proof(text, cred_start, content_end, false, Some(escape_stride)) {
+        return None;
+    }
+    let end = anchor_prefix_end(text, cred_start, content_end, anchors, false, memo)?;
+    match checked_array_auth_span(text, (cred_start, end)) {
+        Some(span) => Some(ElementResolution::Masked(span)),
+        None => Some(ElementResolution::Preserved),
+    }
+}
+
 fn checked_array_auth_span(text: &str, span: (usize, usize)) -> Option<(usize, usize)> {
     if span.0 >= span.1 {
         return None;
@@ -929,7 +1005,29 @@ fn resolve_array_string_element(
             let bounded = &text[..content_end];
             let Some(scheme_end) = bounded_legacy_scheme_end(bounded, trimmed, escape_stride)
             else {
-                return ElementResolution::Prose;
+                return match bounded_unknown_scheme_array_element(
+                    text,
+                    content_start,
+                    trimmed,
+                    content_end,
+                    escape_stride,
+                    anchors,
+                    memo,
+                ) {
+                    Some(ElementResolution::Masked((start, end)))
+                        if end < content_end
+                            && !array_element_tail_is_preserved_credential(
+                                text,
+                                end,
+                                content_end,
+                                escape_stride,
+                            ) =>
+                    {
+                        ElementResolution::Masked((start, content_end))
+                    }
+                    Some(resolution) => resolution,
+                    None => ElementResolution::Prose,
+                };
             };
             let cred_start =
                 skip_array_hspace_bounded(bytes, scheme_end, content_end, escape_stride);
@@ -972,6 +1070,17 @@ fn resolve_array_string_element(
                     Some(span) => ElementResolution::Masked(span),
                     None => ElementResolution::Preserved,
                 };
+            }
+            if let Some(resolution) = bounded_unknown_scheme_array_element(
+                text,
+                content_start,
+                trimmed,
+                content_end,
+                escape_stride,
+                anchors,
+                memo,
+            ) {
+                return resolution;
             }
             let trimmed_end =
                 skip_array_hspace_back_bounded(bytes, content_end, trimmed, escape_stride);

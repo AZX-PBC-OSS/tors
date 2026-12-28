@@ -1321,7 +1321,7 @@
     },
     {
       "name": "log-all-auth-headers-strict-quoted-value-stays-atomic-under-a-prefix-allowlist",
-      "labels": [],
+      "labels": ["auth"],
       "rules": [
         {
           "kind": "builtin",
@@ -1331,10 +1331,12 @@
         }
       ],
       "text": "Authorization: CustomScheme \"public-a, secret-b\"",
-      "scrub": "Authorization: CustomScheme \"public-a, secret-b\"",
-      "spans": [],
-      "report_counts": {},
-      "contains": false
+      "scrub": "Authorization: CustomScheme ***",
+      "spans": [
+        { "start": 28, "end": 48, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
     },
     {
       "name": "auth-headers-strict-quote-led-value-stays-atomic-under-a-prefix-allowlist",
@@ -1389,7 +1391,7 @@
     },
     {
       "name": "log-all-auth-headers-strict-param-list-stays-atomic-under-a-prefix-allowlist",
-      "labels": [],
+      "labels": ["auth"],
       "rules": [
         {
           "kind": "builtin",
@@ -1399,10 +1401,12 @@
         }
       ],
       "text": "Authorization: CustomScheme public-a=1, secret-b=2",
-      "scrub": "Authorization: CustomScheme public-a=1, secret-b=2",
-      "spans": [],
-      "report_counts": {},
-      "contains": false
+      "scrub": "Authorization: CustomScheme ***",
+      "spans": [
+        { "start": 28, "end": 50, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
     },
     {
       "name": "auth-headers-strict-exact-allowlist-exempts-the-whole-list-atomically",
@@ -1422,8 +1426,8 @@
       "contains": false
     },
     {
-      "name": "log-all-auth-headers-strict-exact-allowlist-wins-over-prefixes-on-the-whole-list",
-      "labels": [],
+      "name": "log-all-fused-exact-allowlist-falls-back-to-non-strict-credential-span",
+      "labels": ["auth"],
       "rules": [
         {
           "kind": "builtin",
@@ -1434,10 +1438,12 @@
         }
       ],
       "text": "Authorization: CustomScheme public-a, secret-b",
-      "scrub": "Authorization: CustomScheme public-a, secret-b",
-      "spans": [],
-      "report_counts": {},
-      "contains": false
+      "scrub": "Authorization: CustomScheme ***",
+      "spans": [
+        { "start": 28, "end": 46, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
     },
     {
       "name": "log-all-auth-headers-strict-exact-allowlist-still-masks-a-nested-secret-token",
@@ -1451,9 +1457,9 @@
         }
       ],
       "text": "Authorization: CustomScheme public-a, AKIAIOSFODNN7EXAMPLE request_id=abc",
-      "scrub": "Authorization: CustomScheme public-a, *** request_id=abc",
+      "scrub": "Authorization: CustomScheme *** request_id=abc",
       "spans": [
-        { "start": 38, "end": 58, "rule": "auth", "label": "auth" }
+        { "start": 28, "end": 58, "rule": "auth", "label": "auth" }
       ],
       "report_counts": { "auth": 1 },
       "contains": true

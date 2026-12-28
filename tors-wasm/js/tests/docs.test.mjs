@@ -1510,3 +1510,84 @@ test("docs maxRounds examples match runtime behavior", () => {
     },
   );
 });
+
+test("docs unknown-scheme frame and fused allowlist examples match runtime behavior", () => {
+  for (const rules of [undefined, ["auth_headers_extended"], ["auth_headers_strict"], "all"]) {
+    assert.equal(
+      scrubLogText("Authorization: AWS4-HMAC-SHA256 tok123", rules),
+      "Authorization: AWS4-HMAC-SHA256 ***",
+    );
+    assert.equal(scrubLogText("Authorization: ABCD4-HMAC-SHA256 tok123", rules), "Authorization: ***");
+    assert.equal(scrubLogText("Authorization: AbcdefGhijKlmnop status=200", rules), "Authorization: ***");
+    assert.equal(
+      scrubLogText("Authorization: CustomSchemeSignature token=secret status=200", rules),
+      "Authorization: *** status=200",
+    );
+  }
+  for (const rules of [undefined, ["auth_headers_extended"]]) {
+    assert.equal(
+      scrubLogText("Authorization: CustomSchemeSignature tok123 :: 401", rules),
+      "Authorization: *** :: 401",
+    );
+    assert.equal(
+      scrubLogText("Authorization: CustomScheme token=secret status=200", rules),
+      "Authorization: CustomScheme *** status=200",
+    );
+    assert.equal(
+      scrubLogText('"Authorization: "CustomScheme SECRETALPHA123"', rules),
+      '"Authorization: "CustomScheme ***"',
+    );
+    assert.equal(
+      scrubLogText('{"msg": "Authorization: \\"CustomScheme SECRET123\\""}', rules),
+      '{"msg": "Authorization: \\"CustomScheme ***\\""}',
+    );
+  }
+  for (const rules of [["auth_headers_strict"], "all"]) {
+    assert.equal(
+      scrubLogText("Authorization: CustomScheme token=secret status=200", rules),
+      "Authorization: *** status=200",
+    );
+    assert.equal(
+      scrubLogText('"Authorization: "CustomScheme SECRETALPHA123"', rules),
+      '"Authorization: ***"',
+    );
+    assert.equal(
+      scrubLogText('{"msg": "Authorization: \\"CustomScheme SECRET123\\""}', rules),
+      '{"msg": "Authorization: \\"***\\""}',
+    );
+  }
+  for (const rules of [["auth_headers_extended"], ["auth_headers_strict"], "all"]) {
+    assert.equal(
+      scrubLogText('{"msg": "Authorization: \\"Bearer SECRET123\\""}', rules),
+      '{"msg": "Authorization: \\"Bearer ***"}',
+    );
+  }
+
+  const text = "Authorization: CustomScheme public-a=1, secret-b=2";
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("auth", "log:auth_headers_strict", {
+        allowPrefixes: ["CustomScheme public-"],
+      }),
+    ]),
+    (strict) => {
+      assert.equal(strict.scrub(text), text);
+      assert.deepEqual(strict.scrubReport(text), { text, counts: {}, spans: [] });
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("auth", "log:all", {
+        allowPrefixes: ["CustomScheme public-"],
+      }),
+    ]),
+    (fused) => {
+      assert.equal(fused.scrub(text), "Authorization: CustomScheme ***");
+      assert.deepEqual(fused.scrubReport(text), {
+        text: "Authorization: CustomScheme ***",
+        counts: { auth: 1 },
+        spans: [{ start: 28, end: 50, rule: "auth", label: "auth" }],
+      });
+    },
+  );
+});

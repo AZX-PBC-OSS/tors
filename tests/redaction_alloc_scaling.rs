@@ -745,6 +745,111 @@ fn conninfo_quote_comma_and_nested_container_floods_allocate_linearly() {
 }
 
 #[test]
+fn unknown_scheme_no_edit_paths_allocate_nothing_and_bulk_grows_linearly() {
+    for (text, rules) in [
+        ("Authorization: CustomScheme secretword", RuleSet::DEFAULT),
+        ("Authorization: SSWS ***", RuleSet::DEFAULT),
+        ("Authorization: SSWS ***", RuleSet::AUTH_HEADERS_EXTENDED),
+        ("?authorization=unable to&next=1", RuleSet::DEFAULT),
+        (
+            r#"{"Authorization": "Unsupported token expired 401"}"#,
+            RuleSet::DEFAULT,
+        ),
+    ] {
+        let _ = measure_allocations(|| scrub_log_text(text, rules));
+        let (out, stats) = measure_allocations(|| scrub_log_text(text, rules));
+        assert_eq!(out.as_ref(), text, "no-edit path changed {text:?}");
+        assert!(matches!(out, Cow::Borrowed(_)), "{text:?} was copied");
+        assert_eq!(stats.calls, 0, "{text:?} allocated on a no-edit path");
+        assert_eq!(stats.bytes, 0, "{text:?} allocated bytes on a no-edit path");
+    }
+    assert_linear_allocation_growth(
+        "repeated unknown-scheme auth headers",
+        |count| "Authorization: SSWS tok123\n".repeat(count),
+        |count| "Authorization: SSWS ***\n".repeat(count),
+        RuleSet::DEFAULT,
+    );
+    assert_linear_allocation_growth(
+        "repeated ambiguous unknown-scheme auth headers",
+        |count| "Authorization: AbcdefGhijKlmnop token=secret\n".repeat(count),
+        |count| "Authorization: ***\n".repeat(count),
+        RuleSet::DEFAULT,
+    );
+    assert_linear_allocation_growth(
+        "repeated ambiguous unknown-scheme extended headers",
+        |count| "Authorization: CustomSchemeSignature token=secret status=200\n".repeat(count),
+        |count| "Authorization: *** status=200\n".repeat(count),
+        RuleSet::AUTH_HEADERS_EXTENDED,
+    );
+}
+
+#[cfg(feature = "fold")]
+#[test]
+fn folded_ambiguous_unknown_scheme_headers_allocate_linearly() {
+    use tors::fold_impl;
+    use tors::redactor_impl::{BuiltinRule, CompiledRedactor, RuleSpec, RuleSpecKind};
+
+    let redactor = CompiledRedactor::compile(
+        vec![RuleSpec {
+            name: "auth".to_owned(),
+            label: None,
+            priority: 0,
+            stage: 0,
+            validator: None,
+            allow_prefixes: Vec::new(),
+            allow_exact: Vec::new(),
+            allow_case_insensitive: false,
+            replace: None,
+            kind: RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("log:default").expect("a known preset"),
+            },
+        }],
+        None,
+        None,
+    )
+    .expect("the builtin compiles");
+    let mode = fold_impl::Mode::Strip(fold_impl::StripMode::Renderless);
+    let sizes = [500, 1_000, 2_000];
+    let mut stats_by_size = Vec::with_capacity(sizes.len());
+    for count in sizes {
+        let mut text = "Authorization: AbcdefGhijKlmnop token=secret\n".repeat(count);
+        text.pop();
+        let mut expected = "Authorization: ***\n".repeat(count);
+        expected.pop();
+        let (out, stats) = measure_allocations(|| {
+            redactor
+                .scrub_folded(&text, mode, false, None)
+                .expect("the folded scan runs")
+        });
+        assert_eq!(out.as_ref(), expected, "folded ambiguous output changed");
+        assert!(
+            stats.bytes <= 192 * text.len() + 64 * 1024,
+            "folded ambiguous gross allocation {} bytes exceeds bound for {} input bytes",
+            stats.bytes,
+            text.len(),
+        );
+        stats_by_size.push(stats);
+    }
+    for counts in stats_by_size
+        .windows(2)
+        .map(|pair| (pair[0].calls, pair[1].calls))
+    {
+        assert!(
+            counts.1 <= counts.0.saturating_mul(2).saturating_add(8),
+            "folded ambiguous allocations grew faster than linearly: {stats_by_size:?}"
+        );
+    }
+    assert!(
+        stats_by_size[2].bytes
+            <= stats_by_size[0]
+                .bytes
+                .saturating_mul(6)
+                .saturating_add(64 * 1024),
+        "folded ambiguous gross bytes grew faster than linearly: {stats_by_size:?}"
+    );
+}
+
+#[test]
 fn multiline_leading_closers_reuse_line_index_buffers() {
     let text = "(Authorization: ) status=200\n".repeat(20_000);
 

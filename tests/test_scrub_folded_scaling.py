@@ -104,7 +104,11 @@ def auth_lines(count: int) -> str:
 
 
 def expected_auth_lines(count: int) -> str:
-    return "Authorization: a key=b\n" * count
+    return "Authorization: a ***\n" * count
+
+
+def expected_folded_auth_lines(count: int) -> str:
+    return "\n".join(["Authorization: a ***"] * count)
 
 
 def expected_masked_auth_lines(count: int) -> str:
@@ -153,7 +157,11 @@ def quoted_auth_list(count: int) -> str:
 
 
 def expected_quoted_auth_list(count: int) -> str:
-    return quoted_auth_list(count)
+    return "Authorization: CustomScheme ***\n" * count
+
+
+def expected_folded_quoted_auth_list(count: int) -> str:
+    return "\n".join(["Authorization: CustomScheme ***"] * count)
 
 
 def expected_strict_quoted_auth_lines(count: int) -> str:
@@ -169,7 +177,11 @@ def expected_folded_strict_quoted_auth_lines(count: int) -> str:
 def test_repeated_auth_lines_stay_linear(rule_name: str) -> None:
     for surface, call in _surfaces(rule_name):
         if rule_name == "auth_headers":
-            expected = expected_auth_lines
+            expected = (
+                expected_folded_auth_lines
+                if surface == "CompiledRedactor.scrub_folded"
+                else expected_auth_lines
+            )
         elif surface == "CompiledRedactor.scrub_folded":
             expected = expected_folded_masked_auth_lines
         else:
@@ -218,7 +230,11 @@ def test_serialized_arrays_and_quoted_lists_stay_linear(rule_name: str, shape: s
         if shape == "serialized-array":
             expected = expected_serialized_header_array
         elif rule_name == "auth_headers":
-            expected = expected_quoted_auth_list
+            expected = (
+                expected_folded_quoted_auth_list
+                if surface == "CompiledRedactor.scrub_folded"
+                else expected_quoted_auth_list
+            )
         elif surface == "CompiledRedactor.scrub_folded":
             expected = expected_folded_strict_quoted_auth_lines
         else:

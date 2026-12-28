@@ -1310,22 +1310,38 @@ fn strict_auth_allowlists_keep_atomic_credentials_whole() {
             r#"Authorization: CustomScheme "public-a", secret-b"#,
         ] {
             let redactor = exempting(json!([r#"CustomScheme "public-"#]));
+            let expected = if spec == "log:all" {
+                "Authorization: CustomScheme ***"
+            } else {
+                text
+            };
             assert_eq!(
                 redactor.scrub(text).expect("a scan"),
-                text,
+                expected,
                 "{spec} {text:?}"
             );
-            assert!(!redactor.contains(text).expect("a scan"), "{spec} {text:?}");
+            assert_eq!(
+                redactor.contains(text).expect("a scan"),
+                spec == "log:all",
+                "{spec} {text:?}"
+            );
         }
 
         // A `#auth-param` list is one structured credential, so an exemption
         // that matches it covers the whole value and never takes it apart.
+        // Under `log:all`, an exempt strict candidate falls back to the
+        // non-strict credential-only span, whose subject excludes the scheme.
         let params = "Authorization: CustomScheme public-a=1, secret-b=2";
+        let expected_params = if spec == "log:all" {
+            "Authorization: CustomScheme ***"
+        } else {
+            params
+        };
         assert_eq!(
             exempting(json!(["CustomScheme public-"]))
                 .scrub(params)
                 .expect("a scan"),
-            params,
+            expected_params,
             "{spec}"
         );
 
@@ -1338,6 +1354,22 @@ fn strict_auth_allowlists_keep_atomic_credentials_whole() {
                 "allow_exact": ["CustomScheme public-a, secret-b"],
                 "allow_prefixes": prefixes,
             }]}));
+            if spec == "log:all" {
+                assert_eq!(
+                    redactor.scrub(text).expect("a scan"),
+                    "Authorization: CustomScheme ***",
+                    "{spec}"
+                );
+                assert!(redactor.contains(text).expect("a scan"), "{spec}");
+                assert_eq!(
+                    spans(&parse_json(
+                        &redactor.find_spans_json(text, true).expect("a scan")
+                    )),
+                    vec![(28, 46, "auth".to_owned())],
+                    "{spec}"
+                );
+                continue;
+            }
             assert_eq!(redactor.scrub(text).expect("a scan"), text, "{spec}");
             assert!(!redactor.contains(text).expect("a scan"), "{spec}");
             assert!(
@@ -1348,6 +1380,99 @@ fn strict_auth_allowlists_keep_atomic_credentials_whole() {
                 "{spec} reports no span for a whole-value exemption"
             );
         }
+    }
+}
+
+#[test]
+fn compiled_ambiguous_unknown_scheme_spans_are_whole_and_atomic() {
+    let extended = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_extended"
+    }]}));
+    let text = "Authorization: AbcdefGhijKlmnop token=SECRETALPHA";
+    assert_eq!(extended.scrub(text).expect("a scan"), "Authorization: ***");
+    assert_eq!(
+        spans(&parse_json(
+            &extended.find_spans_json(text, true).expect("a scan")
+        )),
+        vec![(15, 49, "auth".to_owned())]
+    );
+    assert_eq!(js_slice(text, 15, 49), "AbcdefGhijKlmnop token=SECRETALPHA");
+    let marker = "Authorization: AbcdefGhijKlmnop ***";
+    assert_eq!(
+        extended.scrub(marker).expect("a scan"),
+        "Authorization: *** ***"
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &extended.find_spans_json(marker, true).expect("a scan")
+        )),
+        vec![(15, 31, "auth".to_owned())]
+    );
+
+    let whole_exact = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_extended",
+        "allow_exact": ["AbcdefGhijKlmnop token=SECRETALPHA"]
+    }]}));
+    assert_eq!(whole_exact.scrub(text).expect("a scan"), text);
+    assert!(
+        spans(&parse_json(
+            &whole_exact.find_spans_json(text, true).expect("a scan")
+        ))
+        .is_empty()
+    );
+    let suffix_exact = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_extended",
+        "allow_exact": ["token=SECRETALPHA"]
+    }]}));
+    assert_eq!(
+        suffix_exact.scrub(text).expect("a scan"),
+        "Authorization: ***"
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &suffix_exact.find_spans_json(text, true).expect("a scan")
+        )),
+        vec![(15, 49, "auth".to_owned())]
+    );
+
+    for (preset, nested_want) in [
+        ("log:default", "Authorization: Bearer X-Authorization: ***"),
+        ("log:all", "Authorization: Bearer ***"),
+    ] {
+        let redactor = compiled(json!({"rules": [{
+            "kind": "builtin", "name": "auth", "builtin": preset
+        }]}));
+        let folded_text =
+            "Authorization: Bearer abc\nX-Authorization: CustomSchemeSignature token=secret";
+        let folded_want = "Authorization: Bearer ***\nX-Authorization: ***";
+        assert_eq!(redactor.scrub(folded_text).expect("a scan"), folded_want);
+        assert_eq!(
+            redactor
+                .scrub_folded(folded_text, Some("renderless"), None, None, &[])
+                .expect("a folded scan"),
+            folded_want,
+            "{preset}"
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(folded_want, Some("renderless"), None, None, &[])
+                .expect("a fixed-point folded scan"),
+            folded_want,
+            "{preset}"
+        );
+        let nested = "Authorization: Bearer X-Authorization: CustomSchemeSignature token=secret";
+        assert_eq!(
+            redactor.scrub(nested).expect("a scan"),
+            nested_want,
+            "{preset}"
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(nested, Some("renderless"), None, None, &[])
+                .expect("a nested folded scan"),
+            nested_want,
+            "{preset}"
+        );
     }
 }
 

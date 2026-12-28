@@ -1476,7 +1476,7 @@ fn every_published_auth_scheme_masks_in_both_header_lanes() {
         &tors_wasm::auth_header_schemes_json().expect("the scheme table export answers"),
     )
     .expect("a JSON string array");
-    assert_eq!(published.len(), 19, "the closed scheme table is 19 entries");
+    assert_eq!(published.len(), 19, "the known scheme table is 19 entries");
     assert_eq!(
         published.last().map(String::as_str),
         Some("Hawk"),
@@ -1496,7 +1496,7 @@ fn every_published_auth_scheme_masks_in_both_header_lanes() {
 }
 
 #[test]
-fn the_hawk_scheme_masks_parameters_and_stays_opt_in() {
+fn the_hawk_scheme_masks_parameters_in_every_auth_lane() {
     for text in [
         r#"Authorization: Hawk id="abc""#,
         r#"Authorization: Hawk id="abc", mac="secret""#,
@@ -1506,19 +1506,210 @@ fn the_hawk_scheme_masks_parameters_and_stays_opt_in() {
     ] {
         let scheme_end = text.find("Hawk").expect("a Hawk spelling") + "Hawk".len();
         let expected = format!("{} ***", &text[..scheme_end]);
-        for lane in [r#"["auth_headers_extended"]"#, r#"["auth_headers_strict"]"#] {
+        for lane in [
+            None,
+            Some(r#"["auth_headers"]"#),
+            Some(r#"["auth_headers_extended"]"#),
+            Some(r#"["auth_headers_strict"]"#),
+        ] {
             assert_eq!(
-                core::scrub_log_text(text, Some(lane)).expect("the binding accepts the name"),
+                core::scrub_log_text(text, lane).expect("the binding accepts the name"),
                 expected,
-                "{text} in {lane}"
+                "{text} in {lane:?}"
             );
         }
-        // The default header lane still recognizes only Bearer, Token, and
-        // Basic, so an operator opts in to Hawk explicitly.
+    }
+    // Scheme-less opaque tokens remain opt-in to the extended lane.
+    assert_eq!(
+        core::scrub_log_text("Authorization: opaque_tok", None).expect("the default rules"),
+        "Authorization: opaque_tok"
+    );
+    assert_eq!(
+        core::scrub_log_text(
+            "Authorization: opaque_tok_with_digit_123456",
+            Some(r#"["auth_headers_extended"]"#)
+        )
+        .expect("extended rules"),
+        "Authorization: ***"
+    );
+}
+
+#[test]
+fn non_strict_unknown_schemes_mask_the_credential_and_keep_the_scheme() {
+    for (text, expected) in [
+        ("Authorization: SSWS tok123", "Authorization: SSWS ***"),
+        (
+            "Proxy-Authorization: CustomScheme k1, k2",
+            "Proxy-Authorization: CustomScheme ***",
+        ),
+        (
+            "Authorization: CustomSchemeSignature tok123",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomSchemeSignature token=secret",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomSchemeSignature token=secret status=200",
+            "Authorization: *** status=200",
+        ),
+        (
+            "Authorization: CustomSchemeSignature tok123 :: 401",
+            "Authorization: *** :: 401",
+        ),
+        (
+            "Authorization: AbcdefGhijKlmnop status=200",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: AbCdEfGhIjKlMnOp status=200",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: F47AC10B-58CC-4372-A567-0E02B2C3D479 status=200",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: SharedAccessSignature sr=ns&sig=SECRET",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: X-Custom-Auth-v2 tok123",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomAuthSchemeV2 token=secret",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: AbcdefGhijKlmnop ***",
+            "Authorization: *** ***",
+        ),
+        (
+            "Authorization: AbcdefGhijKlmnop Bearer~2cfeea2142b1",
+            "Authorization: *** Bearer~2cfeea2142b1",
+        ),
+        (
+            "?authorization=AbcdefGhijKlmnop status=200&next=1",
+            "?authorization=***&next=1",
+        ),
+        (
+            r#"{"Authorization": "AbcdefGhijKlmnop status=200"}"#,
+            r#"{"Authorization": "***"}"#,
+        ),
+        (
+            r#"{"authorization": ["SSWS tok123", "CustomScheme k1, k2"]}"#,
+            r#"{"authorization": ["SSWS ***", "CustomScheme ***"]}"#,
+        ),
+        (
+            r#"{"authorization": ["AbcdefGhijKlmnop status=200"]}"#,
+            r#"{"authorization": ["***"]}"#,
+        ),
+        (
+            r#"{"authorization": ["AbcdefGhijKlmnop ***"]}"#,
+            r#"{"authorization": ["*** ***"]}"#,
+        ),
+        (
+            "Authorization: AWS4-HMAC-SHA256 tok123",
+            "Authorization: AWS4-HMAC-SHA256 ***",
+        ),
+        (
+            "Authorization: aws4-hmac-sha256 Credential=a, Signature=b",
+            "Authorization: aws4-hmac-sha256 ***",
+        ),
+        ("Authorization: OAuth2 tok123", "Authorization: OAuth2 ***"),
+        ("Authorization: oauth2 tok123", "Authorization: oauth2 ***"),
+        (
+            "Authorization: X-Auth2 tok123",
+            "Authorization: X-Auth2 ***",
+        ),
+        (
+            "Authorization: x-auth2 tok123",
+            "Authorization: x-auth2 ***",
+        ),
+        (
+            "Authorization: custom_scheme tok123",
+            "Authorization: custom_scheme ***",
+        ),
+        (
+            "Authorization: custom.scheme tok123",
+            "Authorization: custom.scheme ***",
+        ),
+        (
+            "Authorization: custom+scheme tok123",
+            "Authorization: custom+scheme ***",
+        ),
+        (
+            "Authorization: custom~scheme tok123",
+            "Authorization: custom~scheme ***",
+        ),
+        (
+            "Authorization: opaque_tok_with_digit_123456 tok123",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: TOKEN_ABC_12345678 tok123",
+            "Authorization: ***",
+        ),
+    ] {
+        for lane in [
+            None,
+            Some(r#"["auth_headers"]"#),
+            Some(r#"["auth_headers_extended"]"#),
+        ] {
+            let out = core::scrub_log_text(text, lane).expect("the binding accepts the name");
+            assert_eq!(out, expected, "{text} in {lane:?}");
+            assert_eq!(
+                core::scrub_log_text(&out, lane).expect("the fixed-point call"),
+                out,
+                "{text} in {lane:?} is not a fixed point"
+            );
+        }
+    }
+    for (rules, text, expected) in [
+        (
+            r#"["auth_headers"]"#,
+            "Authorization: opaque_tok_with_digit_123456 :: 401",
+            "Authorization: opaque_tok_with_digit_123456 :: 401",
+        ),
+        (
+            r#"["auth_headers_extended"]"#,
+            "Authorization: opaque_tok_with_digit_123456 :: 401",
+            "Authorization: *** :: 401",
+        ),
+        (
+            r#"["auth_headers_extended"]"#,
+            "Authorization: TOKEN_ABC_12345678 status=200",
+            "Authorization: ***",
+        ),
+        (
+            r#"["auth_headers_extended"]"#,
+            "Authorization: AbcdefGhijKlmnop :: 401",
+            "Authorization: *** :: 401",
+        ),
+        (
+            r#"["auth_headers_strict"]"#,
+            "Authorization: CustomSchemeSignature token=secret",
+            "Authorization: ***",
+        ),
+        (
+            "all",
+            "Authorization: CustomSchemeSignature token=secret",
+            "Authorization: ***",
+        ),
+        (
+            "all",
+            "Authorization: CustomSchemeSignature tok123 :: 401",
+            "Authorization: ***",
+        ),
+    ] {
+        let out = core::scrub_log_text(text, Some(rules)).expect("the binding accepts the name");
+        assert_eq!(out, expected, "{text} under {rules}");
         assert_eq!(
-            core::scrub_log_text(text, None).expect("the default rules"),
-            text,
-            "{text} under the default rules"
+            core::scrub_log_text(&out, Some(rules)).expect("the fixed-point call"),
+            out,
+            "{text} under {rules} is not a fixed point"
         );
     }
 }
