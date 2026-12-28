@@ -9,15 +9,15 @@ Brief description of what this PR does and why.
 
 ## Testing
 
-Describe how you tested these changes.
+Run the full pre-PR gate:
 
-```bash
-uv sync --locked
-uv run --no-sync pytest -q
-cargo test --no-default-features --features full,python
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+```sh
+make check
 ```
+
+`make check` wraps `make lint` and `make test`. If you have not set up yet,
+start with Setup in CONTRIBUTING.md (`uv sync --locked --extra documents
+--group docs`), or the documents tests silently skip.
 
 ## Docs
 

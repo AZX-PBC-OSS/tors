@@ -153,8 +153,11 @@ dev:
 # The ci.yml lint job, verbatim: fmt gate (root workspace AND the three
 # standalone crates (tors-documents, fuzz, tors-wasm) — none is a workspace
 # member, so root cargo fmt never sees them; without those lines the fuzz
-# targets rot silently, truncate_ellipsis.rs had already drifted), clippy in
-# every feature configuration the crate ships
+# targets rot silently, truncate_ellipsis.rs had already drifted), the four
+# cargo deny checks shared verbatim with make deny (the CARGO_DENY_CHECKS
+# block defined beside it below; the parity guard in
+# tests/test_development_gates.py pins the two sides to ci.yml's lint job),
+# clippy in every feature configuration the crate ships
 # (pyo3's cfg flags differ between them, and each feature-gated surface is
 # code the other configs never compile: `full,python` is the base wheel's
 # Rust surface with the binding layer, `full,documents` the payload's, and
@@ -221,6 +224,10 @@ lint: check-version
 		1) ;; \
 		*) echo "wall-clock grep failed with status $$rc" >&2; exit "$$rc" ;; \
 	esac
+	# The licensing gate, shared verbatim with make deny (the
+	# CARGO_DENY_CHECKS block below): ci.yml's lint job runs these same four
+	# passes, so a lockfile that fails them fails the PR here too.
+	$(CARGO_DENY_CHECKS)
 	uv run --no-sync ruff check .
 	# The rustdoc gate: rustdoc's own lints (broken intra-doc links, links
 	# to private items, bare URLs) fail the build like any other lint.
@@ -306,11 +313,27 @@ fmt:
 # ships to npm consumers; no other pass reads either.
 # Requires cargo-deny on PATH
 # (`cargo install cargo-deny --locked`, ~1min).
+#
+# The four invocations live in one CARGO_DENY_CHECKS define block shared
+# verbatim by this target and `make lint` (make expands each line into its
+# own recipe line and shell, so a failing pass stops the target, and a
+# missing cargo-deny binary fails loudly instead of being skipped). The
+# flags spell ci.yml's cargo-deny-action `arguments` input exactly so each
+# local pass resolves the same graph CI resolves and the parity guard in
+# tests/test_development_gates.py can compare the two verbatim: --locked
+# fails on a stale lockfile instead of silently rewriting it, and
+# --all-features carries the all-features resolution on the command line
+# (deny.toml's [graph] all-features = true asks for the same resolution,
+# but spelled here the gate cannot quietly lose it if that default moves).
+define CARGO_DENY_CHECKS
+cargo deny --all-features --locked check licenses advisories bans sources
+cargo deny --all-features --locked --manifest-path tors-documents/Cargo.toml check licenses advisories bans sources
+cargo deny --all-features --locked --manifest-path fuzz/Cargo.toml check licenses advisories bans sources
+cargo deny --all-features --locked --manifest-path tors-wasm/Cargo.toml check licenses advisories bans sources
+endef
+
 deny:
-	cargo deny --locked check licenses advisories bans sources
-	cargo deny --locked --manifest-path tors-documents/Cargo.toml check licenses advisories bans sources
-	cargo deny --locked --manifest-path fuzz/Cargo.toml check licenses advisories bans sources
-	cargo deny --locked --manifest-path tors-wasm/Cargo.toml check licenses advisories bans sources
+	$(CARGO_DENY_CHECKS)
 
 # The WASM lane. `wasm` is the single build command (the release profile and
 # its wasm-opt flags live in tors-wasm/Cargo.toml); requires wasm-pack on PATH

@@ -13,10 +13,11 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
-from workflow_yaml import job_steps, step_run, uncommented_lines, workflow_job
+from workflow_yaml import job_steps, step_run, step_with, uncommented_lines, workflow_job
 
 REPO = Path(__file__).resolve().parents[1]
 VERSION_INPUTS = (
@@ -252,6 +253,219 @@ def test_ci_lint_runs_the_version_gate_used_by_make_lint() -> None:
         if isinstance((run := step.get("run")), str)
     ]
     assert "make check-version" in runs
+
+
+CARGO_DENY_CHECK_CATEGORIES = ("licenses", "advisories", "bans", "sources")
+CARGO_DENY_MANIFEST_PATHS = (
+    "Cargo.toml",
+    "tors-documents/Cargo.toml",
+    "fuzz/Cargo.toml",
+    "tors-wasm/Cargo.toml",
+)
+CARGO_DENY_RESOLVE_FLAGS = ("--all-features", "--locked")
+_CI_WORKFLOW = REPO / ".github/workflows/ci.yml"
+
+
+class CargoDenyCheck(NamedTuple):
+    """One `cargo deny` pass: its resolve flags, the manifest it gates, and the
+    check categories it runs."""
+
+    flags: tuple[str, ...]
+    manifest_path: str
+    categories: tuple[str, ...]
+
+
+def _ci_cargo_deny_checks() -> list[CargoDenyCheck]:
+    """The cargo-deny-action steps of ci.yml's lint job, failing closed when a
+    step omits an input the Makefile parity needs to compare against."""
+    lint_job = workflow_job(_CI_WORKFLOW, "lint")
+    checks = []
+    for step in job_steps(lint_job, context="ci.yml:lint"):
+        uses = step.get("uses")
+        if not (
+            isinstance(uses, str) and uses.split("@", 1)[0] == "EmbarkStudios/cargo-deny-action"
+        ):
+            continue
+        inputs = step_with(step, context="ci.yml:lint")
+        for field in ("arguments", "command-arguments"):
+            assert field in inputs, (
+                f"ci.yml:lint: a cargo-deny-action step omits '{field}', so its "
+                "graph, lockfile, and check set cannot be mirrored by the Makefile"
+            )
+        checks.append(
+            CargoDenyCheck(
+                flags=tuple(inputs["arguments"].split()),
+                manifest_path=inputs.get("manifest-path", "Cargo.toml"),
+                categories=tuple(inputs["command-arguments"].split()),
+            )
+        )
+    assert checks, "ci.yml:lint runs no cargo-deny-action steps"
+    return checks
+
+
+def _parse_cargo_deny_command(words: list[str], *, context: str) -> CargoDenyCheck:
+    """Parse the words after `cargo deny` into one check. Anything unreadable
+    asserts, so a drifted invocation can never quietly leave the parity."""
+    flags: list[str] = []
+    manifest_path = "Cargo.toml"
+    categories: list[str] = []
+    seen_check = False
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == "check":
+            seen_check = True
+        elif seen_check:
+            categories.append(word)
+        elif word == "--manifest-path":
+            index += 1
+            assert index < len(words), f"{context}: --manifest-path has no value"
+            manifest_path = words[index]
+        elif word.startswith("--"):
+            flags.append(word)
+        else:
+            raise AssertionError(f"{context}: unreadable cargo deny argument {word!r}")
+        index += 1
+    assert seen_check, f"{context}: the cargo deny invocation names no check subcommand"
+    assert categories, f"{context}: the cargo deny invocation checks no categories"
+    return CargoDenyCheck(
+        flags=tuple(flags), manifest_path=manifest_path, categories=tuple(categories)
+    )
+
+
+def _make_cargo_deny_checks(target: str) -> list[CargoDenyCheck]:
+    """The cargo deny lines `make <target>` would run, from a dry run (nothing
+    executes, so this stays fast and touches nothing)."""
+    done = subprocess.run(
+        [shutil.which("make") or "make", "--no-print-directory", "-n", target],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    checks = [
+        _parse_cargo_deny_command(words[2:], context=f"make {target}")
+        for line in done.stdout.splitlines()
+        if (words := line.split())[:2] == ["cargo", "deny"]
+    ]
+    assert checks, f"make {target} runs no cargo deny checks"
+    return checks
+
+
+def _canonical_cargo_deny_checks(checks: list[CargoDenyCheck]) -> list[CargoDenyCheck]:
+    """Order-independent view of the passes: reordering the four invocations, a
+    pass's flags, or its categories runs the same gate, so the parity compares
+    multisets (one pass per lockfile, none duplicated), not sequences."""
+    return [
+        CargoDenyCheck(
+            flags=tuple(sorted(check.flags)),
+            manifest_path=check.manifest_path,
+            categories=tuple(sorted(check.categories)),
+        )
+        for check in sorted(checks, key=lambda check: check.manifest_path)
+    ]
+
+
+def _assert_cargo_deny_parity(
+    local: list[CargoDenyCheck], ci: list[CargoDenyCheck], *, context: str
+) -> None:
+    """Both sides must gate the same manifests, one pass each, with the same
+    resolve flags and check categories."""
+    local_checks = _canonical_cargo_deny_checks(local)
+    ci_checks = _canonical_cargo_deny_checks(ci)
+    assert len(local_checks) == len(ci_checks), (
+        f"{context}: {len(local_checks)} cargo deny passes vs {len(ci_checks)} in ci.yml:lint"
+    )
+    for number, (local_check, ci_check) in enumerate(zip(local_checks, ci_checks, strict=True)):
+        assert local_check.manifest_path == ci_check.manifest_path, (
+            f"{context}: pass {number} resolves {local_check.manifest_path}, "
+            f"ci.yml:lint resolves {ci_check.manifest_path}"
+        )
+        assert local_check.flags == ci_check.flags, (
+            f"{context}: pass {number} resolves with {local_check.flags}, "
+            f"ci.yml:lint with {ci_check.flags}"
+        )
+        assert local_check.categories == ci_check.categories, (
+            f"{context}: pass {number} checks {local_check.categories}, "
+            f"ci.yml:lint checks {ci_check.categories}"
+        )
+
+
+def _assert_ci_cargo_deny_contract(ci_checks: list[CargoDenyCheck]) -> None:
+    """Pin the four independent CI passes without coupling them to step order."""
+    assert sorted(check.manifest_path for check in ci_checks) == sorted(
+        CARGO_DENY_MANIFEST_PATHS
+    )
+    for check in ci_checks:
+        assert sorted(check.flags) == sorted(CARGO_DENY_RESOLVE_FLAGS)
+        assert sorted(check.categories) == sorted(CARGO_DENY_CHECK_CATEGORIES)
+
+
+def test_make_lint_and_deny_run_the_ci_lint_job_cargo_deny_checks() -> None:
+    """`make lint` claims to mirror ci.yml's lint job and `make deny` is the
+    documented local licensing gate: both must run exactly the four passes CI
+    runs, one per independent lockfile, with the same flags and categories."""
+    ci_checks = _ci_cargo_deny_checks()
+    _assert_ci_cargo_deny_contract(ci_checks)
+
+    for target in ("lint", "deny"):
+        _assert_cargo_deny_parity(
+            _make_cargo_deny_checks(target), ci_checks, context=f"make {target}"
+        )
+
+
+def test_cargo_deny_contract_allows_pass_flag_and_category_reordering() -> None:
+    """Reordering independent passes or their arguments preserves the gate and
+    must not make the parity guard fail."""
+    ci_checks = _ci_cargo_deny_checks()
+    reordered = [
+        check._replace(
+            flags=tuple(reversed(check.flags)),
+            categories=tuple(reversed(check.categories)),
+        )
+        for check in reversed(ci_checks)
+    ]
+
+    _assert_ci_cargo_deny_contract(reordered)
+    _assert_cargo_deny_parity(ci_checks, reordered, context="reordered CI gate")
+
+
+def test_cargo_deny_parity_fails_when_a_local_pass_loses_a_piece() -> None:
+    """Dropping one manifest, resolve flag, or check category on the local side
+    must fail the parity assertion, not quietly compare a shorter gate as equal."""
+    ci_checks = _ci_cargo_deny_checks()
+
+    with pytest.raises(AssertionError, match="cargo deny passes"):
+        _assert_cargo_deny_parity(ci_checks[:-1], ci_checks, context="drifted make gate")
+
+    lost_flag = [ci_checks[0]._replace(flags=()), *ci_checks[1:]]
+    with pytest.raises(AssertionError, match="resolves with"):
+        _assert_cargo_deny_parity(lost_flag, ci_checks, context="drifted make gate")
+
+    lost_category = [
+        ci_checks[0]._replace(categories=CARGO_DENY_CHECK_CATEGORIES[:3]),
+        *ci_checks[1:],
+    ]
+    with pytest.raises(AssertionError, match=r"pass 0 checks \("):
+        _assert_cargo_deny_parity(lost_category, ci_checks, context="drifted make gate")
+
+
+@pytest.mark.parametrize(
+    ("words", "expected"),
+    [
+        (["--all-features", "--locked"], "names no check subcommand"),
+        (["check"], "checks no categories"),
+        (["--manifest-path"], "has no value"),
+        (["--locked", "pyo3", "check", "licenses"], "unreadable cargo deny argument"),
+    ],
+    ids=("no-check", "no-categories", "valueless-manifest-path", "stray-word"),
+)
+def test_cargo_deny_command_parser_fails_closed(words: list[str], expected: str) -> None:
+    """A cargo deny line the parity cannot read must assert, never drop out."""
+    with pytest.raises(AssertionError, match=expected):
+        _parse_cargo_deny_command(words, context="make deny")
 
 
 def test_make_wasm_test_matches_the_ci_lane() -> None:

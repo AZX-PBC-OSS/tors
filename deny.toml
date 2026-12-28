@@ -5,9 +5,9 @@
 # UNLICENSE") pass when any one branch is allowed — SPDX expression
 # evaluation, not string matching.
 #
-# Run locally with `make deny` (cargo deny check licenses advisories bans
-# sources); CI runs the same four checks in the lint job (see
-# .github/workflows/ci.yml).
+# Run locally with `make deny` (cargo deny --all-features --locked check
+# licenses advisories bans sources), which `make lint` runs too; CI runs the
+# same four checks in the lint job (see .github/workflows/ci.yml).
 # Every dependency's license is also recorded in docs/dependencies.md —
 # this file is the enforcement, that table is the human-readable record.
 
@@ -26,9 +26,9 @@
 # root lock never resolves (measured 2026-09: 6 payload-only names, among
 # them the payload's whole multiversion lane, plus 8 version-skewed
 # pairs). Both lockfiles are therefore gated — the root graph here, and a
-# second run over the payload manifest (`cargo deny --manifest-path
-# tors-documents/Cargo.toml check licenses advisories bans sources`, wired
-# in ci.yml's lint job and `make deny`).
+# second run over the payload manifest (`cargo deny --all-features --locked
+# --manifest-path tors-documents/Cargo.toml check licenses advisories bans
+# sources`, wired in ci.yml's lint job and `make deny`).
 all-features = true
 
 [licenses]
