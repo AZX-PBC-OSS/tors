@@ -1678,10 +1678,9 @@ impl SchemaRepairer {
     /// closure so Rust's eager argument evaluation cannot force the
     /// diagnostic `Value` clones and `format!` strings to be built on the
     /// (default) diagnostics-off path: the closures run only after the
-    /// recording check, so recording off pays nothing beyond the call. The
-    /// closures run while the log is borrowed, so they must not re-enter
-    /// the recorder (no `record` or `recording` call from inside a
-    /// payload).
+    /// recording check, so recording off pays nothing beyond the call. They
+    /// run before the log is borrowed, so a payload may call `record` or
+    /// `recording` without tripping the `RefCell`.
     pub(crate) fn record(
         &self,
         action: &str,
@@ -1691,18 +1690,20 @@ impl SchemaRepairer {
         to: impl FnOnce() -> Option<Value>,
         suggestion: impl FnOnce() -> Option<String>,
     ) {
-        let mut log_cell = self.recorded.borrow_mut();
-        let Some(log) = log_cell.as_mut() else {
+        if !self.recording() {
             return;
-        };
-        log.push(Diagnostic {
+        }
+        let diagnostic = Diagnostic {
             action: action.into(),
             path: path(),
             detail: detail(),
             from: from(),
             to: to(),
             suggestion: suggestion(),
-        });
+        };
+        if let Some(log) = self.recorded.borrow_mut().as_mut() {
+            log.push(diagnostic);
+        }
     }
 
     /// Drain the recorded diagnostics for `repair()`'s return (empty when
@@ -5350,6 +5351,59 @@ mod tests {
         assert_eq!(diags[0].to, Some(Value::Int(1)));
         assert_eq!(diags[0].suggestion.as_deref(), Some("hint"));
         assert!(r.take_diagnostics().is_empty());
+    }
+
+    #[test]
+    fn record_payload_may_reenter_the_recorder_without_a_borrow_panic() {
+        let r = repairer();
+        r.record(
+            "outer",
+            || {
+                assert!(r.recording());
+                r.record(
+                    "inner",
+                    || "$.inner".into(),
+                    || "detail".into(),
+                    || None,
+                    || None,
+                    || None,
+                );
+                "$.outer".into()
+            },
+            || "detail".into(),
+            || None,
+            || None,
+            || None,
+        );
+        let diags = r.take_diagnostics();
+        assert_eq!(
+            diags
+                .iter()
+                .map(|d| (d.action.as_str(), d.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("inner", "$.inner"), ("outer", "$.outer")]
+        );
+
+        let silent = no_log();
+        silent.record(
+            "outer",
+            || {
+                silent.record(
+                    "inner",
+                    || "$.inner".into(),
+                    || "detail".into(),
+                    || None,
+                    || None,
+                    || None,
+                );
+                "$.outer".into()
+            },
+            || "detail".into(),
+            || None,
+            || None,
+            || None,
+        );
+        assert!(silent.take_diagnostics().is_empty());
     }
 
     #[test]

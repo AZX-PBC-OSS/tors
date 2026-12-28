@@ -25,14 +25,18 @@ from __future__ import annotations
 import json
 import math
 import random
-from collections.abc import Callable
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import first_clean_ratio, min_thread_cpu_ms, min_wall_pair_ms
+from loop_harness import (
+    assert_grows_within,
+    first_clean_ratio,
+    min_thread_cpu_ms,
+    min_wall_pair_ms,
+)
 
 json_repair_lib = pytest.importorskip("json_repair")  # pin: pyproject.toml's json-repair pin
 
@@ -1995,22 +1999,6 @@ def _stream_whole(text: str) -> str:
     return repairer.end()
 
 
-def _assert_grows_within(
-    small: Callable[[], object],
-    large: Callable[[], object],
-    *,
-    allowed: float,
-    label: str,
-    claim: str,
-) -> None:
-    small_ms = min_thread_cpu_ms(small, samples=2)
-    large_ms = min_thread_cpu_ms(large, samples=2)
-    assert large_ms < allowed * small_ms, (
-        f"{label}: {large_ms:.2f}ms of CPU vs {small_ms:.2f}ms "
-        f"(ratio {large_ms / small_ms:.2f}x, allowed {allowed:.1f}x): {claim}"
-    )
-
-
 class TestStreamingLinearity:
     """The anti-pattern this surface exists to kill: re-running a
     whole-text pass per chunk. With the chunk SIZE fixed and the total
@@ -2202,7 +2190,7 @@ class TestDeferredMarkAndRawSourceLinearity:
         small, large = self._soup(small_n), self._soup(large_n)
         assert _stream_whole(small) == self._expected_soup(small_n)
         assert _stream_whole(large) == self._expected_soup(large_n)
-        _assert_grows_within(
+        assert_grows_within(
             lambda: _stream_whole(small),
             lambda: _stream_whole(large),
             allowed=self.GATE_PER_QUAD,
@@ -2216,7 +2204,7 @@ class TestDeferredMarkAndRawSourceLinearity:
         small, large = self._grouped_drains(small_n), self._grouped_drains(large_n)
         assert _stream_whole(small) == self._expected_grouped_drains(small_n)
         assert _stream_whole(large) == self._expected_grouped_drains(large_n)
-        _assert_grows_within(
+        assert_grows_within(
             lambda: _stream_whole(small),
             lambda: _stream_whole(large),
             allowed=self.GATE_PER_QUAD,
@@ -2230,7 +2218,7 @@ class TestDeferredMarkAndRawSourceLinearity:
         small, large = self._retractions(small_n), self._retractions(large_n)
         assert _stream_whole(small) == self._expected_retractions(small_n)
         assert _stream_whole(large) == self._expected_retractions(large_n)
-        _assert_grows_within(
+        assert_grows_within(
             lambda: _stream_whole(small),
             lambda: _stream_whole(large),
             allowed=self.GATE_PER_QUAD,
@@ -2244,7 +2232,7 @@ class TestDeferredMarkAndRawSourceLinearity:
         large = '["' + "a" * 800_000 + '"]'
         assert _stream_whole(small) == small
         assert _stream_whole(large) == large
-        _assert_grows_within(
+        assert_grows_within(
             lambda: _stream_whole(small),
             lambda: _stream_whole(large),
             allowed=self.GATE_PER_QUAD,
@@ -2259,7 +2247,7 @@ class TestDeferredMarkAndRawSourceLinearity:
         large = '["' + "\\u0041" * large_escapes + '"]'
         assert _stream_whole(small) == '["' + "A" * small_escapes + '"]'
         assert _stream_whole(large) == '["' + "A" * large_escapes + '"]'
-        _assert_grows_within(
+        assert_grows_within(
             lambda: _stream_whole(small),
             lambda: _stream_whole(large),
             allowed=self.GATE_PER_QUAD,

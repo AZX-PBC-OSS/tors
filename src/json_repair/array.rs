@@ -52,9 +52,8 @@
 //! `tests/test_strict_mode.py`-adjacent behavior (the contextual close in
 //! strict mode, which must not raise). The assertions that intentionally
 //! live only in the pytest corpus (`tests/test_json_repair_*.py`):
-//! the serialized-string forms of these inputs, the `logging=True`
-//! log-text assertions (e.g. the missed-closing-bracket log), and every
-//! case whose behavior belongs to `string.rs`/`parser.rs`'s own batteries.
+//! the serialized-string forms of these inputs and every case whose
+//! behavior belongs to `string.rs`/`parser.rs`'s own batteries.
 
 use super::parser::{Ctx, Parser};
 use super::{STRING_DELIMITERS, Value};

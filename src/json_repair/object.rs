@@ -62,9 +62,8 @@
 //! assertions that intentionally live only in the pytest corpus
 //! (`tests/test_json_repair_*.py`): the serialized-string forms of
 //! these same inputs (`repair_json(...)` without `return_objects`, the
-//! dumps parity `dumps.rs` owns), the `logging=True` log-text assertions,
-//! and every case whose behavior belongs to `string.rs`/`parser.rs`'s own
-//! batteries.
+//! dumps parity `dumps.rs` owns), and every case whose behavior belongs to
+//! `string.rs`/`parser.rs`'s own batteries.
 
 use super::parser::{Ctx, Parser};
 use super::{LINEAR_OBJECT_MAX, ObjectBuilder, STRING_DELIMITERS, Value};

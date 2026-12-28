@@ -729,7 +729,9 @@ class TestSchemaDraftDeclarations:
     """Explicit draft declarations bind root and subschema validation."""
 
     DRAFT4 = "http://json-schema.org/draft-04/schema#"
+    DRAFT6 = "http://json-schema.org/draft-06/schema#"
     DRAFT7 = "http://json-schema.org/draft-07/schema#"
+    DRAFT201909 = "https://json-schema.org/draft/2019-09/schema"
     DRAFT2020 = "https://json-schema.org/draft/2020-12/schema"
 
     def test_draft07_tuple_items_with_explicit_schema(self) -> None:
@@ -845,27 +847,57 @@ class TestSchemaDraftDeclarations:
             repair_json_loads('{"count": 5}', schema=schema, skip_json_loads=True)
 
     @pytest.mark.parametrize(
-        ("root_draft", "embedded_draft"),
-        [(DRAFT7, DRAFT2020), (DRAFT2020, DRAFT7)],
-        ids=["draft07-root", "draft2020-root"],
+        "draft",
+        [DRAFT6, DRAFT201909],
+        ids=["draft06", "draft2019-09"],
     )
-    def test_embedded_resource_keeps_its_own_tuple_draft(
-        self, root_draft: str, embedded_draft: str
+    def test_draft06_and_draft2019_tuple_items_with_explicit_schema(
+        self, draft: str
     ) -> None:
         schema: dict[str, Any] = {
-            "$schema": root_draft,
+            "$schema": draft,
+            "type": "array",
+            "items": [{"type": "integer"}, {"type": "string"}],
+            "additionalItems": False,
+        }
+        assert repair_json_loads('[1, "x"]', schema=schema) == [1, "x"]
+        assert repair_json_loads('[1, "x", true]', schema=schema, skip_json_loads=True) == [
+            1,
+            "x",
+        ]
+        with pytest.raises(ValueError, match=r"Expected string at \$\[1\]\."):
+            repair_json_loads('[1, {}]', schema=schema, skip_json_loads=True)
+
+    @pytest.mark.parametrize(
+        "embedded_draft",
+        [DRAFT6, DRAFT201909],
+        ids=["draft06", "draft2019-09"],
+    )
+    def test_embedded_resource_keeps_tuple_items_for_draft06_and_draft2019(
+        self, embedded_draft: str
+    ) -> None:
+        schema: dict[str, Any] = {
+            "$schema": self.DRAFT2020,
             "anyOf": [
                 {
-                    "$id": "urn:example:embedded-sequence",
+                    "$id": "urn:example:embedded-resource",
                     "$schema": embedded_draft,
-                    "type": "array",
-                    "items": [{"type": "integer"}, {"type": "string"}],
-                    "additionalItems": False,
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": [{"type": "integer"}, {"type": "string"}],
+                            "additionalItems": False,
+                        }
+                    ],
                 }
             ],
         }
         assert repair_json_loads('[1, "x"]', schema=schema, skip_json_loads=True) == [1, "x"]
-        with pytest.raises(ValueError):
+        assert repair_json_loads('[1, "x", true]', schema=schema, skip_json_loads=True) == [
+            1,
+            "x",
+        ]
+        with pytest.raises(ValueError, match=r"Expected string at \$\[1\]\."):
             repair_json_loads('[1, {}]', schema=schema, skip_json_loads=True)
 
     @pytest.mark.parametrize(
