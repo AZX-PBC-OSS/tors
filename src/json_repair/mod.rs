@@ -96,12 +96,15 @@ use crate::json_schema_impl::SchemaRepairer;
 /// recognizes as string delimiters (ASCII double/single plus the curly pair).
 pub(crate) const STRING_DELIMITERS: [char; 4] = ['"', '\'', '\u{201C}', '\u{201D}'];
 
-/// parse_number.py's `NUMBER_CHARS`: everything a "number" run may contain
-/// before the fallback heuristics (currency commas, fraction slashes,
-/// exponents, Python digit-group underscores) sort it out.
-pub(crate) const NUMBER_CHARS: [char; 17] = [
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', '.', 'e', 'E', '/', ',', '_',
-];
+/// parse_number.py's `NUMBER_CHARS` membership: everything a "number" run
+/// may contain before the fallback heuristics (currency commas, fraction
+/// slashes, exponents, Python digit-group underscores) sort it out. A
+/// match arm is one constant-time byte test; the array-element case where
+/// `,` is the separator instead of a run char is the caller's carve-out.
+#[inline]
+pub(crate) fn is_number_run_char(ch: char) -> bool {
+    matches!(ch, '0'..='9' | '-' | '.' | 'e' | 'E' | '/' | ',' | '_')
+}
 
 /// The container-nesting cap for both parsers (strict and repair): beyond
 /// it the parse fails with json_repair's normalized message instead of a

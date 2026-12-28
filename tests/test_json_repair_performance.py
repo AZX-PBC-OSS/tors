@@ -235,6 +235,46 @@ def test_sequential_merge_scales_linearly_not_quadratically() -> None:
     )
 
 
+def _minus_run_payload(count: int) -> str:
+    """One object whose value is a punctuation-dense number run: every
+    '-' is a number char that is not an exponent sign, so the run only
+    ends at the closing brace."""
+    return '{"k": 1' + "-1" * count + "}"
+
+
+def test_punctuation_dense_number_run_scales_linearly_not_quadratically() -> None:
+    """parse_number's run loop checks each '+'/'-' against the previously
+    EMITTED char, a constant-time byte peek (the accumulation is ASCII
+    only), so quadrupling the run quadruples the work. The gate pins out
+    any per-sign rescan of the accumulated text: a stateful walk like the
+    streaming lane's ``rev().find`` over underscores is not foldable to
+    O(1) by the optimizer and would read 16x per quadrupling. Machine
+    speed-immune by construction: a ratio of two measurements on the same
+    box, in the calling thread's CPU time (see ``_assert_grows_within``),
+    and the exact deterministic outputs are asserted before the timing
+    gate."""
+    small = _minus_run_payload(25_000)
+    large = _minus_run_payload(100_000)
+    # Deterministic exact outputs first: the run ends on a digit (no
+    # trailing rollback), so the whole shape comes back as the fallback
+    # range string.
+    assert tors.repair_json_loads(small, skip_json_loads=True) == {
+        "k": "1" + "-1" * 25_000
+    }
+    assert tors.repair_json_loads(large, skip_json_loads=True) == {
+        "k": "1" + "-1" * 100_000
+    }
+    # Linear scaling: 4x the run = 4x the cost; 1.5x slack for cache
+    # effects. Quadratic would need 16x and fails loudly.
+    _assert_grows_within(
+        lambda: tors.repair_json(small, skip_json_loads=True),
+        lambda: tors.repair_json(large, skip_json_loads=True),
+        allowed=6.0,
+        label="the punctuation-dense number run (4x the run)",
+        claim="the per-sign rescan of the accumulated number text is back",
+    )
+
+
 # The lookahead-shape section: the seven adversarial classes the
 # lookahead-memo work fixed (per-shape wall bounds and oracle-pinned
 # outputs live in test_json_repair_native's TestRobustness; these are the

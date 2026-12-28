@@ -1713,14 +1713,15 @@ impl SchemaRepairer {
         self.recorded.borrow_mut().take().unwrap_or_default()
     }
 
-    /// Run `f` with the diagnostics log rolled back afterwards:
-    /// speculative repairs (fold-tier compatibility probes, union branches
-    /// that may fail validation) must not leave records of actions whose
-    /// result was discarded.
-    fn probe<T>(&self, f: impl FnOnce(&Self) -> T) -> T {
+    /// Run a speculative repair, rolling its diagnostics back only when it
+    /// fails: a losing union branch leaves no records, while the winning
+    /// branch keeps the actions that produced the returned value.
+    fn probe<T, E>(&self, f: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
         let mark = self.recorded.borrow().as_ref().map_or(0, Vec::len);
         let out = f(self);
-        if let Some(log) = self.recorded.borrow_mut().as_mut() {
+        if out.is_err()
+            && let Some(log) = self.recorded.borrow_mut().as_mut()
+        {
             log.truncate(mark);
         }
         out

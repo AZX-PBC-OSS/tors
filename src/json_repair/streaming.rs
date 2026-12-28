@@ -166,7 +166,7 @@
 //!   `{"a": -abc}` -> `{"a": "abc"}`). Other words repair to strings
 //!   (`undefined`, `NaN2`).
 //! - **Numbers**: the engine's `parse_number` rules, mirrored: the
-//!   `NUMBER_CHARS` run (`,` joins the run inside objects, breaks it
+//!   number run (`,` joins the run inside objects, breaks it
 //!   inside arrays; `_` is consumed and dropped), the single trailing
 //!   `- e E / , +` rollback, then the same value lanes (int, unbounded
 //!   int, float, currency-comma string).

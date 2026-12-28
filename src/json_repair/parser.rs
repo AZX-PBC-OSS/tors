@@ -66,7 +66,8 @@
 
 use super::char_buffer::CharBuffer;
 use super::{
-    DEADLINE_FORCE_SCAN_CHARS, DeadlineMeter, MAX_NESTING, NUMBER_CHARS, STRING_DELIMITERS, Value,
+    DEADLINE_FORCE_SCAN_CHARS, DeadlineMeter, MAX_NESTING, STRING_DELIMITERS, Value,
+    is_number_run_char,
 };
 use crate::json_schema_impl::{ResolvedSchema, SchemaRepairer, TRUE_SCHEMA, resolve_schema_at};
 use crate::normalize_impl::is_py_whitespace;
@@ -1167,10 +1168,10 @@ impl<'a> Parser<'a> {
     }
 
     /// parse_number.py's `parse_number`: a "number" is whatever run of
-    /// NUMBER_CHARS sits at the cursor: then the fallbacks sort out the
-    /// runs that only look like numbers (currency "1,000", fractions
-    /// "1/2", ranges "10-20", trailing separators), which come back as
-    /// strings.
+    /// number chars (`is_number_run_char`) sits at the cursor: then the
+    /// fallbacks sort out the runs that only look like numbers (currency
+    /// "1,000", fractions "1/2", ranges "10-20", trailing separators),
+    /// which come back as strings.
     fn parse_number(&mut self) -> Result<Value, String> {
         let number_start_index = self.index;
         let mut number_str = String::new();
@@ -1183,13 +1184,17 @@ impl<'a> Parser<'a> {
             // A '+' or '-' is a number char ONLY as an exponent sign: the
             // char directly after 'e'/'E' ('1e+84' is one number; the
             // oracle 0.63.5's own tokenizer fixed the same split bug).
-            // Everywhere else it terminates the run.
+            // Everywhere else it terminates the run. The preceding emitted
+            // char is the last byte: every accumulated char is ASCII
+            // (`is_number_run_char` plus the exponent signs), so the byte
+            // peek is exact and constant time by construction rather than
+            // by std's `Chars::last` override.
             let sign_after_exponent = matches!(ch, '+' | '-')
                 && number_str
-                    .chars()
+                    .as_bytes()
                     .last()
-                    .is_some_and(|p| p == 'e' || p == 'E');
-            if (!NUMBER_CHARS.contains(&ch) && !sign_after_exponent) || (is_array && ch == ',') {
+                    .is_some_and(|p| *p == b'e' || *p == b'E');
+            if (!is_number_run_char(ch) && !sign_after_exponent) || (is_array && ch == ',') {
                 break;
             }
             // Python digit-group underscores are consumed but not kept.
@@ -1216,8 +1221,10 @@ impl<'a> Parser<'a> {
             return self.parse_string();
         }
         if matches!(
-            number_str.chars().last(),
-            Some('-') | Some('e') | Some('E') | Some('/') | Some(',') | Some('+')
+            // ASCII-only accumulation again: the byte peek is the exact
+            // last emitted char.
+            number_str.as_bytes().last(),
+            Some(b'-') | Some(b'e') | Some(b'E') | Some(b'/') | Some(b',') | Some(b'+')
         ) {
             // The number ends with a character that cannot end a number or
             // currency: rolling back one. A trailing '+' or '-' is a
@@ -1521,6 +1528,75 @@ mod tests {
             p.parse_number(),
             Ok(Value::BigInt("-9223372036854775809".into()))
         );
+    }
+
+    #[test]
+    fn parse_number_exponent_signs_and_underscore_interplay() {
+        // The sign family: a '+'/'-' joins the run only when the last
+        // EMITTED char is 'e'/'E', and a consumed-but-unpushed underscore
+        // before the sign reads the same way ('1e_+5' parses exactly
+        // like '1e+5').
+        for (raw, want) in [
+            ("1e+84", Value::Float(1e84)),
+            ("1E-3", Value::Float(0.001)),
+            ("1e_+5", Value::Float(1e5)),
+        ] {
+            let mut p = Parser::new(raw, false, None);
+            p.ctx_push(Ctx::ObjectValue);
+            assert_eq!(p.parse_number(), Ok(want.clone()), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn parse_number_punctuation_dense_minus_run_is_one_fallback_string() {
+        // A minus-dense run: no '-' follows an 'e', so the whole shape
+        // stays one run and comes back as the fallback string (the
+        // BigInt normalizer rejects interleaved signs).
+        let mut p = Parser::new("1-1-1-1", false, None);
+        p.ctx_push(Ctx::ObjectValue);
+        assert_eq!(p.parse_number(), Ok(s("1-1-1-1")));
+        // A trailing '-' cannot end a number: exactly one char rolls
+        // back onto the cursor.
+        let mut p = Parser::new("1-1-1-", false, None);
+        p.ctx_push(Ctx::ObjectValue);
+        assert_eq!(p.parse_number(), Ok(s("1-1-1")));
+        assert_eq!(p.index, 5, "the popped '-' is back under the cursor");
+    }
+
+    #[test]
+    fn parse_number_rolls_back_one_trailing_non_terminator() {
+        // Every char that cannot end a number or currency pops back off:
+        // a dangling exponent sign leaves "1e" (the oracle's own shape),
+        // the rest re-expose the bare digit for structural reprocessing.
+        for (raw, want) in [
+            ("1-", Value::Int(1)),
+            ("1e", Value::Int(1)),
+            ("1E", Value::Int(1)),
+            ("1/", Value::Int(1)),
+            ("1,", Value::Int(1)),
+            ("1+", Value::Int(1)),
+            ("1e+", s("1e")),
+            ("1e-", s("1e")),
+        ] {
+            let mut p = Parser::new(raw, false, None);
+            p.ctx_push(Ctx::ObjectValue);
+            assert_eq!(p.parse_number(), Ok(want.clone()), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn parse_number_array_context_breaks_on_comma_and_rewinds_alphabetics() {
+        // In an array the comma is the item separator, not a number char:
+        // the run ends on it, cursor parked on the comma.
+        let mut p = Parser::new("1,2", false, None);
+        p.ctx_push(Ctx::Array);
+        assert_eq!(p.parse_number(), Ok(Value::Int(1)));
+        assert_eq!(p.index, 1, "the comma is back under the cursor");
+        // An alphabetic tail rewinds to the run's START and reparses as a
+        // string, the consumed-but-unpushed underscores included.
+        let mut p = Parser::new("12_abc", false, None);
+        p.ctx_push(Ctx::ObjectValue);
+        assert_eq!(p.parse_number(), Ok(s("12_abc")));
     }
 
     #[test]

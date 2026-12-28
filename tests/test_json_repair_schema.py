@@ -705,6 +705,44 @@ class TestRefEscapesAndUnions:
         with pytest.raises(ValueError):
             repair_json_loads("5", schema=schema)
 
+    def test_winning_union_branch_keeps_nested_repair_diagnostics(self) -> None:
+        # The first branch remaps and coerces successfully, then fails its
+        # required-property gate. The second branch starts from the original
+        # nested object, and only its winning repairs reach the diagnostics.
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "payload": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "a": {"type": "integer"},
+                                "missing": {"type": "string"},
+                            },
+                            "required": ["a", "missing"],
+                            "additionalProperties": False,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"a": {"type": "string"}},
+                            "required": ["a"],
+                            "additionalProperties": False,
+                        },
+                    ]
+                }
+            },
+            "required": ["payload"],
+        }
+
+        repaired, diags = repair_json_diagnostics('{"payload": {"A": 1}}', schema=schema)
+
+        assert repaired == {"payload": {"a": "1"}}
+        assert [(d["action"], d["path"], d["to"]) for d in diags] == [
+            ("remap_key", "$.payload.A", "a"),
+            ("coerce", "$.payload.a", "1"),
+        ]
+
     def test_draft07_tuple_items_with_additional_items(self) -> None:
         # Draft-07 tuple form: fixed-position schemas plus additionalItems
         # for the tail; validation enforces both (additionalItems: false
