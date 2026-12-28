@@ -13,8 +13,8 @@ use std::io::{Read, Seek};
 use quick_xml::XmlVersion;
 
 use crate::zip_audit::{
-    CheckedPartError, CheckedPartErrorReason, CheckedPartOutcome, CheckedPartRead, ZipPart,
-    read_zip_part_bounded_checked, read_zip_part_from_seekable_checked,
+    CheckedPartError, CheckedPartErrorReason, CheckedPartOutcome, CheckedPartRead, ZipAuditLimits,
+    ZipPart, read_zip_part_bounded_checked, read_zip_part_from_seekable_checked,
 };
 
 use super::DocumentError;
@@ -50,7 +50,7 @@ impl PartSource for MemoryPartSource<'_> {
         part: &ZipPart<'_>,
         cap: usize,
     ) -> Result<CheckedPartRead, CheckedPartError> {
-        read_zip_part_bounded_checked(self.bytes, part, cap)
+        read_zip_part_bounded_checked(self.bytes, part, cap, &ZipAuditLimits::DEFAULT)
     }
 }
 
@@ -65,7 +65,13 @@ impl<R: Read + Seek> PartSource for SeekablePartSource<'_, R> {
         part: &ZipPart<'_>,
         cap: usize,
     ) -> Result<CheckedPartRead, CheckedPartError> {
-        read_zip_part_from_seekable_checked(self.reader, self.len, part, cap)
+        read_zip_part_from_seekable_checked(
+            self.reader,
+            self.len,
+            part,
+            cap,
+            &ZipAuditLimits::DEFAULT,
+        )
     }
 }
 
