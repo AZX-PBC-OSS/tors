@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import NamedTuple
 
@@ -457,6 +458,105 @@ def test_make_lint_and_deny_run_the_ci_lint_job_cargo_deny_checks() -> None:
     for target in ("lint", "deny"):
         _assert_cargo_deny_parity(
             _make_cargo_deny_checks(target), ci_checks, context=f"make {target}"
+        )
+
+
+@pytest.mark.parametrize("target", ["lint", "deny"])
+@pytest.mark.parametrize(
+    "cargo_state", ["failing", "missing"], ids=["failing-cargo", "missing-cargo"]
+)
+def test_make_cargo_deny_failure_stops_the_target(
+    tmp_path: Path, target: str, cargo_state: str
+) -> None:
+    """A failing or missing cargo must fail `make lint` and `make deny` at the
+    first deny pass, not let later passes or later lint commands run."""
+    workspace = _version_workspace(tmp_path / "workspace")
+    for source in (REPO / "src").rglob("*.rs"):
+        destination = workspace / source.relative_to(REPO)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text("", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("sh", "bash", "sed", "grep", "head"):
+        target_tool = shutil.which(name)
+        assert target_tool is not None, f"required tool {name!r} is not on PATH"
+        (bin_dir / name).symlink_to(target_tool)
+    (bin_dir / "python3").symlink_to(sys.executable)
+
+    after_log = tmp_path / "after-deny.log"
+    for name in ("uv", "uvx"):
+        tool = bin_dir / name
+        tool.write_text(
+            "#!/bin/sh\n"
+            'printf \'%s %s\\n\' "${0##*/}" "$*" >> "$TORS_TEST_AFTER_DENY_LOG"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        tool.chmod(0o755)
+
+    cargo_log = tmp_path / "cargo.log"
+    if cargo_state == "failing":
+        cargo = bin_dir / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            "{\n"
+            "  printf 'call'\n"
+            "  for arg in \"$@\"; do printf ' %s' \"$arg\"; done\n"
+            "  printf '\\n'\n"
+            "} >> \"$TORS_TEST_CARGO_LOG\"\n"
+            "case \"$1\" in\n"
+            "  deny)\n"
+            "    exit 1\n"
+            "    ;;\n"
+            "  metadata)\n"
+            "    printf '{\"packages\":[{\"version\":\"%s\"}]}\\n' \"$TORS_TEST_VERSION\"\n"
+            "    ;;\n"
+            "  tree)\n"
+            "    case \"$*\" in\n"
+            "      *tors-wasm/Cargo.toml*) printf 'unicode-normalization v0.1.25\\n' ;;\n"
+            "      *) printf 'memchr v2.8.3\\n' ;;\n"
+            "    esac\n"
+            "    ;;\n"
+            "esac\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        cargo.chmod(0o755)
+
+    env = os.environ.copy()
+    for name in ("RUSTC_WRAPPER", "SCCACHE_CACHE_SIZE", "CARGO_INCREMENTAL"):
+        env.pop(name, None)
+    env["PATH"] = str(bin_dir)
+    env["TORS_TEST_VERSION"] = BASE_VERSION
+    env["TORS_TEST_CARGO_LOG"] = str(cargo_log)
+    env["TORS_TEST_AFTER_DENY_LOG"] = str(after_log)
+
+    done = subprocess.run(
+        [shutil.which("make") or "make", "--no-print-directory", target],
+        cwd=workspace,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert done.returncode != 0, done.stdout + done.stderr
+    no_later_output = after_log.read_text(encoding="utf-8") if after_log.exists() else ""
+    assert not no_later_output, (
+        f"make {target} ran later commands after cargo-deny failed:\n{no_later_output}"
+    )
+    deny_calls = []
+    if cargo_log.exists():
+        deny_calls = [
+            line
+            for line in cargo_log.read_text(encoding="utf-8").splitlines()
+            if line.split()[1] == "deny"
+        ]
+    if cargo_state == "failing":
+        assert len(deny_calls) == 1, (
+            f"make {target} must stop at the first failing cargo deny pass: {deny_calls}"
         )
 
 

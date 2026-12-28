@@ -36,6 +36,9 @@ cargo feature (`pdf-render-tests`) rather than a dev-dependency:
 dev-dependencies resolve for every host test target, and the renderer's own
 graph requires a newer rustc.
 
+`make check`, `make lint`, and `make deny` require `cargo-deny` on PATH:
+install it once with `cargo install cargo-deny --locked` (about a minute).
+
 ## Before you open a PR
 
 One command runs the full pre-PR gate:
@@ -44,17 +47,19 @@ One command runs the full pre-PR gate:
 make check
 ```
 
-`make check` wraps `make lint` and `make test`. `make lint` is the ci.yml lint
-job: fmt and clippy across every shipped feature and manifest config (the lean
-`redaction,utf16` graph and its WASM-clean crate and wall-clock invariants
-included), the four `cargo deny` checks (the root, `tors-documents/`,
-`fuzz/`, and `tors-wasm/` lockfiles, each with `--all-features --locked`),
-the version-lockstep check, a compile check of the
+`make check` wraps `make lint` and `make test`, and it requires `cargo-deny` on
+PATH (`cargo install cargo-deny --locked`, about a minute). `make lint` is the
+ci.yml lint job: fmt and clippy across every shipped feature and manifest config
+(the lean `redaction,utf16` graph and its WASM-clean crate and wall-clock
+invariants included), the four `cargo deny` checks (the root,
+`tors-documents/`, `fuzz/`, and `tors-wasm/` lockfiles, each with
+`--all-features --locked`), the version-lockstep check, a compile check of the
 fuzz crate's binaries (the two pdf_oxide-excluded harnesses are in no run
 list, so this is the only gate that keeps them building), the strict docs
-build, rustdoc, ruff, and pyright. `make test` wraps the pytest and Rust test
-lines (cargo-nextest when it is on PATH, `cargo test` otherwise) plus the
-extension rebuild.
+build, rustdoc, ruff, and pyright. It needs `cargo-deny` on PATH for the four
+licensing passes. `make test` wraps the pytest and Rust test lines
+(cargo-nextest when it is on PATH, `cargo test` otherwise) plus the extension
+rebuild.
 
 The gate presupposes Setup's `--extra documents`: the payload wheel must still
 be installed (`--no-sync` never reinstalls it), or the documents gates skip at
@@ -74,8 +79,7 @@ on every leg.
 `make deny` runs just the licensing gate: the permissive-only dependency
 allowlist and the advisory/ban policy live in `deny.toml`, and it checks the
 same four lockfiles (root, `tors-documents/`, `fuzz/`, `tors-wasm/`) that
-`make lint` gates. It requires `cargo-deny` on PATH:
-`cargo install cargo-deny --locked` (~1 minute).
+`make lint` gates. It uses the `cargo-deny` binary installed during Setup.
 
 `make wasm-test` runs the main local WASM lane from `ci.yml`'s `wasm-node`
 job: the host Rust tests over the pure-Rust cores, the `wasm-pack` release

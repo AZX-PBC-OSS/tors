@@ -156,7 +156,8 @@ dev:
 # targets rot silently, truncate_ellipsis.rs had already drifted), the four
 # cargo deny checks shared verbatim with make deny (the CARGO_DENY_CHECKS
 # block defined beside it below; the parity guard in
-# tests/test_development_gates.py pins the two sides to ci.yml's lint job),
+# tests/test_development_gates.py pins the two sides to ci.yml's lint job;
+# requires cargo-deny on PATH, installed with `cargo install cargo-deny --locked`),
 # clippy in every feature configuration the crate ships
 # (pyo3's cfg flags differ between them, and each feature-gated surface is
 # code the other configs never compile: `full,python` is the base wheel's

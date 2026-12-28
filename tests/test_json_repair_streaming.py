@@ -1944,8 +1944,8 @@ class TestStatefulness:
         # 10ms heartbeat ping floor with margin: at ~50ms the floor is
         # already ~25% of the wall and the shared 30% ratio budget sits on
         # the ping cadence's arithmetic. At this size a lost detach holds
-        # the whole ~150ms wall, failing both the ratio budget and the
-        # 100ms ceiling.
+        # the whole operation's wall, which reliably fails the ratio budget;
+        # it also fails the 100ms ceiling once wall exceeds 100ms.
         payload = '{"a": "%s"}' % ("x" * 12_000_000)
 
         def op() -> None:

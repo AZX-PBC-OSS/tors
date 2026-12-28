@@ -90,6 +90,7 @@ def job_needs(job: Mapping[str, Any], *, context: str = "job") -> list[str]:
     """Return a job's ``needs`` dependencies, accepting scalar or list syntax."""
     raw = job.get("needs", [])
     if isinstance(raw, str):
+        assert raw, f"{context}: 'needs' must not be empty"
         return [raw]
     assert isinstance(raw, list) and all(
         isinstance(item, str) and item for item in raw

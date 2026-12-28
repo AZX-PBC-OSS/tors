@@ -553,9 +553,9 @@ jobs:
 
       - name: Pytest (sweep lane)
         # The exhaustive structural parity battery the matrix legs above
-        # deselect: one structural test iterates the alphabet lazily, alongside
-        # the parametrized splice grid. Plain -q, no -rP; nothing in this lane
-        # prints for the record.
+        # deselect: one structural test builds its sweep inputs only when it
+        # runs, alongside the parametrized splice grid. Plain -q, no -rP;
+        # nothing in this lane prints for the record.
         run: uv run --no-sync pytest -q -m sweep
 
       - name: Pytest (timing lane)
