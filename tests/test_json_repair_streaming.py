@@ -1940,8 +1940,13 @@ class TestStatefulness:
         from loop_harness import assert_heartbeat_clean
 
         # Built once, outside the measured op (the op is the repairer's
-        # own work).
-        payload = '{"a": "%s"}' % ("x" * 4_000_000)
+        # own work). The payload is sized so the op's own wall clears the
+        # 10ms heartbeat ping floor with margin: at ~50ms the floor is
+        # already ~25% of the wall and the shared 30% ratio budget sits on
+        # the ping cadence's arithmetic. At this size a lost detach holds
+        # the whole ~150ms wall, failing both the ratio budget and the
+        # 100ms ceiling.
+        payload = '{"a": "%s"}' % ("x" * 12_000_000)
 
         def op() -> None:
             r = tors.JsonRepairer()

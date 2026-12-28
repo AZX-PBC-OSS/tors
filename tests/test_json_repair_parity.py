@@ -1023,6 +1023,7 @@ def _collect_self(*pytest_args: str) -> subprocess.CompletedProcess[str]:
         [sys.executable, "-m", "pytest", "--collect-only", "-q", str(Path(__file__)), *pytest_args],
         capture_output=True,
         text=True,
+        timeout=30,
     )
 
 
@@ -1073,9 +1074,9 @@ class TestSweepCollectionStaysLazy:
         assert plain.returncode == 0, plain.stdout + plain.stderr
         deselected = re.search(r"([0-9]+) deselected", plain.stdout)
         assert deselected, plain.stdout
-        # The 224 splice-grid cells are the only sweep items this module may
-        # put on the deselected pile; the 125,880 structural raws must not be
-        # there at all.
+        # The 224 splice-grid cells and the single structural sweep test are
+        # the only sweep items this module may put on the deselected pile; the
+        # 125,880 structural raws must not be there at all.
         assert 1 <= int(deselected.group(1)) < 1_000, plain.stdout
         assert not any(
             "TestExhaustiveStructuralSweep::" in line for line in plain.stdout.splitlines()

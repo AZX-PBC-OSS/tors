@@ -279,6 +279,10 @@ def _ci_cargo_deny_checks() -> list[CargoDenyCheck]:
     """The cargo-deny-action steps of ci.yml's lint job, failing closed when a
     step omits an input the Makefile parity needs to compare against."""
     lint_job = workflow_job(_CI_WORKFLOW, "lint")
+    assert "if" not in lint_job and "continue-on-error" not in lint_job, (
+        "ci.yml:lint job must fail closed; a job condition could skip every "
+        "cargo-deny check and continue-on-error could hide their failures"
+    )
     checks = []
     for step in job_steps(lint_job, context="ci.yml:lint"):
         uses = step.get("uses")
@@ -428,6 +432,18 @@ def test_ci_cargo_deny_steps_must_fail_closed(
     monkeypatch.setattr(f"{__name__}._CI_WORKFLOW", workflow)
 
     with pytest.raises(AssertionError, match="cargo-deny.*must fail closed"):
+        _ci_cargo_deny_checks()
+
+
+def test_ci_lint_job_cannot_skip_cargo_deny_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workflow = tmp_path / "ci.yml"
+    shutil.copy2(_CI_WORKFLOW, workflow)
+    _replace_once(workflow, "  lint:\n", "  lint:\n    if: false\n")
+    monkeypatch.setattr(f"{__name__}._CI_WORKFLOW", workflow)
+
+    with pytest.raises(AssertionError, match="lint job must fail closed"):
         _ci_cargo_deny_checks()
 
 
