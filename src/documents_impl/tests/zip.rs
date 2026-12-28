@@ -1270,6 +1270,62 @@ fn bounded_and_checked_readers_refuse_a_past_eof_span_before_cap_checks() {
     }
 }
 
+struct FailingFrom {
+    inner: std::io::Cursor<Vec<u8>>,
+    from: u64,
+    kind: Option<std::io::ErrorKind>,
+}
+impl std::io::Read for FailingFrom {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.inner.position() >= self.from {
+            return match self.kind {
+                Some(kind) => Err(std::io::Error::new(kind, "source read failed")),
+                None => Ok(0),
+            };
+        }
+        self.inner.read(buf)
+    }
+}
+impl std::io::Seek for FailingFrom {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+#[test]
+fn seekable_bounded_stored_oversize_preserves_environmental_io() {
+    let container = assemble(&[Entry::honest(
+        "word/document.xml",
+        b"stored body wider than the cap",
+        0,
+    )]);
+    let parts = zip_parts(&container, usize::MAX).unwrap().unwrap();
+    let cap = 8;
+    assert!(parts[0].compressed_size > cap as u64);
+    assert!(matches!(
+        read_zip_part_from_seekable(
+            &mut std::io::Cursor::new(container.as_slice()),
+            container.len() as u64,
+            &parts[0],
+            cap,
+        ),
+        BoundedPart::ExceedsCap
+    ));
+
+    let data_start = local_header(&container, &parts[0]).unwrap().data_start as u64;
+    let mut shrunk = FailingFrom {
+        inner: std::io::Cursor::new(container.clone()),
+        from: data_start,
+        kind: None,
+    };
+    let BoundedPart::Io(err) =
+        read_zip_part_from_seekable(&mut shrunk, container.len() as u64, &parts[0], cap)
+    else {
+        panic!("an oversize stored part must still report a payload short read as I/O");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
 #[test]
 fn checked_readers_enforce_caller_supplied_inflate_limits_identically() {
     let body = vec![b'a'; 64 * 1024];
@@ -1340,28 +1396,6 @@ fn checked_readers_enforce_caller_supplied_inflate_limits_identically() {
 
 #[test]
 fn seekable_checked_read_keeps_environmental_io_distinct() {
-    struct FailingFrom {
-        inner: std::io::Cursor<Vec<u8>>,
-        from: u64,
-        kind: Option<std::io::ErrorKind>,
-    }
-    impl std::io::Read for FailingFrom {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.inner.position() >= self.from {
-                return match self.kind {
-                    Some(kind) => Err(std::io::Error::new(kind, "source read failed")),
-                    None => Ok(0),
-                };
-            }
-            self.inner.read(buf)
-        }
-    }
-    impl std::io::Seek for FailingFrom {
-        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(pos)
-        }
-    }
-
     let body = b"deflated payload bytes read through the seekable source";
     let stream = deflate(body);
     let deflated = assemble(&[Entry::honest("word/document.xml", body, 8)]);

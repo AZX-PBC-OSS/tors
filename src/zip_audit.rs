@@ -2665,7 +2665,7 @@ pub(crate) enum BoundedPart {
 /// seekable twin.
 pub(crate) fn read_zip_part_bounded(bytes: &[u8], part: &ZipPart<'_>, cap: usize) -> BoundedPart {
     let mut source = SliceSource(bytes);
-    read_bounded_part(&mut source, part, cap)
+    read_bounded_part(&mut source, part, cap, false)
 }
 
 /// [`read_zip_part_bounded`]'s seekable twin: read one stored or deflated part
@@ -2684,7 +2684,7 @@ pub(crate) fn read_zip_part_from_seekable<R: std::io::Read + std::io::Seek>(
     cap: usize,
 ) -> BoundedPart {
     let mut source = SeekableSource { reader, len };
-    read_bounded_part(&mut source, part, cap)
+    read_bounded_part(&mut source, part, cap, true)
 }
 
 /// One bounded sniffing read shared by the in-memory and seekable lanes.
@@ -2692,6 +2692,7 @@ fn read_bounded_part<S: ContainerSource>(
     source: &mut S,
     part: &ZipPart<'_>,
     cap: usize,
+    probe_stored_oversize: bool,
 ) -> BoundedPart {
     use std::io::Read as _;
 
@@ -2703,6 +2704,22 @@ fn read_bounded_part<S: ContainerSource>(
     match part.method {
         0 => {
             if span.len > cap as u64 {
+                if probe_stored_oversize {
+                    // Preserve the seekable lane's cap + 1 read: a file that
+                    // shrank after open is an I/O failure, not a cap result.
+                    let reader = match source.open_span(&span) {
+                        Ok(reader) => reader,
+                        Err(err) => return BoundedPart::Io(err),
+                    };
+                    let probe_len = (cap as u64).saturating_add(1);
+                    let mut out = Vec::new();
+                    if let Err(err) = reader.take(probe_len).read_to_end(&mut out) {
+                        return BoundedPart::Io(err);
+                    }
+                    if out.len() as u64 != probe_len {
+                        return BoundedPart::Io(container_shrank_error());
+                    }
+                }
                 return BoundedPart::ExceedsCap;
             }
             let reader = match source.open_span(&span) {
