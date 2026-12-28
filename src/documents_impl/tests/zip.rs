@@ -950,8 +950,9 @@ fn checked_selected_part_reads_match_zip_archive_and_enforce_integrity() {
             .expect("oracle entry")
             .read_to_end(&mut oracle)
             .expect("oracle read");
-        let memory = read_zip_part_bounded_checked(&bytes, part, oracle.len())
-            .unwrap_or_else(|err| panic!("part {idx}: {err}", err = err.reason));
+        let memory =
+            read_zip_part_bounded_checked(&bytes, part, oracle.len(), &ZipAuditLimits::DEFAULT)
+                .unwrap_or_else(|err| panic!("part {idx}: {err}", err = err.reason));
         assert_eq!(memory.produced as usize, oracle.len());
         let CheckedPartOutcome::Complete(complete) = memory.outcome else {
             panic!("part {idx}: checked memory read should complete at its exact cap");
@@ -964,6 +965,7 @@ fn checked_selected_part_reads_match_zip_archive_and_enforce_integrity() {
             bytes.len() as u64,
             part,
             oracle.len(),
+            &ZipAuditLimits::DEFAULT,
         )
         .unwrap_or_else(|err| panic!("part {idx}: {err}", err = err.reason));
         assert_eq!(seekable.produced as usize, oracle.len());
@@ -973,7 +975,7 @@ fn checked_selected_part_reads_match_zip_archive_and_enforce_integrity() {
         assert_eq!(complete, oracle, "part {idx}: seekable bytes match oracle");
 
         let cap = oracle.len() - 1;
-        let over = read_zip_part_bounded_checked(&bytes, part, cap)
+        let over = read_zip_part_bounded_checked(&bytes, part, cap, &ZipAuditLimits::DEFAULT)
             .unwrap_or_else(|err| panic!("part {idx}: {err}", err = err.reason));
         assert_eq!(over.produced as usize, cap + 1);
         let CheckedPartOutcome::ExceedsCap { stored_span_len } = over.outcome else {
@@ -985,8 +987,14 @@ fn checked_selected_part_reads_match_zip_archive_and_enforce_integrity() {
             "part {idx}: stored spans report their verified length"
         );
         let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let over = read_zip_part_from_seekable_checked(&mut cursor, bytes.len() as u64, part, cap)
-            .unwrap_or_else(|err| panic!("part {idx}: {err}", err = err.reason));
+        let over = read_zip_part_from_seekable_checked(
+            &mut cursor,
+            bytes.len() as u64,
+            part,
+            cap,
+            &ZipAuditLimits::DEFAULT,
+        )
+        .unwrap_or_else(|err| panic!("part {idx}: {err}", err = err.reason));
         assert_eq!(over.produced as usize, cap + 1);
         assert!(matches!(
             over.outcome,
@@ -1004,12 +1012,13 @@ fn checked_selected_part_reads_match_zip_archive_and_enforce_integrity() {
     bad_crc[central + 16] ^= 0xFF;
     let parts = zip_parts(&bad_crc, usize::MAX).unwrap().unwrap();
     for checked in [
-        read_zip_part_bounded_checked(&bad_crc, &parts[0], 1024).err(),
+        read_zip_part_bounded_checked(&bad_crc, &parts[0], 1024, &ZipAuditLimits::DEFAULT).err(),
         read_zip_part_from_seekable_checked(
             &mut std::io::Cursor::new(bad_crc.as_slice()),
             bad_crc.len() as u64,
             &parts[0],
             1024,
+            &ZipAuditLimits::DEFAULT,
         )
         .err(),
     ] {
@@ -1043,14 +1052,16 @@ fn checked_selected_part_reads_match_zip_archive_and_enforce_integrity() {
         ("encrypted part", &encrypted, "encrypted"),
     ] {
         let parts = zip_parts(container, usize::MAX).unwrap().unwrap();
-        let memory = read_zip_part_bounded_checked(container, &parts[0], 1024)
-            .err()
-            .unwrap_or_else(|| panic!("{label}: memory checked read must refuse"));
+        let memory =
+            read_zip_part_bounded_checked(container, &parts[0], 1024, &ZipAuditLimits::DEFAULT)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: memory checked read must refuse"));
         let seekable = read_zip_part_from_seekable_checked(
             &mut std::io::Cursor::new(container.as_slice()),
             container.len() as u64,
             &parts[0],
             1024,
+            &ZipAuditLimits::DEFAULT,
         )
         .err()
         .unwrap_or_else(|| panic!("{label}: seekable checked read must refuse"));
@@ -1074,13 +1085,14 @@ fn checked_selected_part_reads_match_zip_archive_and_enforce_integrity() {
     let bomb = assemble(&[Entry::honest("word/document.xml", &bomb_body, 8)]);
     let parts = zip_parts(&bomb, usize::MAX).unwrap().unwrap();
     for err in [
-        read_zip_part_bounded_checked(&bomb, &parts[0], 64 * 1024 * 1024)
+        read_zip_part_bounded_checked(&bomb, &parts[0], 64 * 1024 * 1024, &ZipAuditLimits::DEFAULT)
             .expect_err("memory ratio guard"),
         read_zip_part_from_seekable_checked(
             &mut std::io::Cursor::new(bomb.as_slice()),
             bomb.len() as u64,
             &parts[0],
             64 * 1024 * 1024,
+            &ZipAuditLimits::DEFAULT,
         )
         .expect_err("seekable ratio guard"),
     ] {
@@ -1096,6 +1108,57 @@ fn checked_selected_part_reads_match_zip_archive_and_enforce_integrity() {
 }
 
 #[test]
+fn deflate_error_accounting_includes_output_before_a_malformed_block() {
+    // A non-final stored block emits `hello`, then a reserved block type makes
+    // the same decoder call fail after producing those bytes.
+    let mut stream = vec![0x00, 5, 0, 0xfa, 0xff];
+    stream.extend_from_slice(b"hello");
+    stream.push(0x07);
+    let mut container = assemble(&[Entry::honest("word/document.xml", &stream, 0)]);
+    container[8..10].copy_from_slice(&8u16.to_le_bytes());
+    let central = container
+        .windows(4)
+        .position(|window| window == ZIP_CENTRAL_SIG)
+        .expect("central directory present");
+    container[central + 10..central + 12].copy_from_slice(&8u16.to_le_bytes());
+    let parts = zip_parts(&container, usize::MAX).unwrap().unwrap();
+    assert_eq!(
+        inflated_of(&container, &parts[0], u64::MAX, &ZipAuditLimits::DEFAULT).unwrap(),
+        5,
+        "the audit must count bytes emitted before the deflate error"
+    );
+    let tight = limits_with(|limits| limits.max_part_bytes = 4);
+    assert!(
+        matches!(
+            inflated_of(&container, &parts[0], u64::MAX, &tight),
+            Err(ZipAuditError::InflatedPart {
+                part_inflated: 5,
+                ..
+            })
+        ),
+        "bytes emitted in the failing read must still meet the per-part guard"
+    );
+
+    for result in [
+        read_zip_part_bounded_checked(&container, &parts[0], 1024, &ZipAuditLimits::DEFAULT),
+        read_zip_part_from_seekable_checked(
+            &mut std::io::Cursor::new(container.as_slice()),
+            container.len() as u64,
+            &parts[0],
+            1024,
+            &ZipAuditLimits::DEFAULT,
+        ),
+    ] {
+        let err = result.expect_err("the reserved deflate block must fail");
+        assert!(
+            matches!(err.reason, CheckedPartErrorReason::MalformedDeflate { .. }),
+            "{err:?}"
+        );
+        assert_eq!(err.produced, 5, "the decoder produced `hello` first");
+    }
+}
+
+#[test]
 fn checked_selected_part_reads_reject_every_truncated_deflate_prefix() {
     let body = b"a complete deflate stream whose final block must be present";
     let stream = deflate(body);
@@ -1105,7 +1168,8 @@ fn checked_selected_part_reads_reject_every_truncated_deflate_prefix() {
             ..Entry::honest("word/document.xml", body, 8)
         }]);
         let parts = zip_parts(&container, usize::MAX).unwrap().unwrap();
-        let memory = read_zip_part_bounded_checked(&container, &parts[0], 1024);
+        let memory =
+            read_zip_part_bounded_checked(&container, &parts[0], 1024, &ZipAuditLimits::DEFAULT);
         assert!(
             matches!(
                 memory,
@@ -1122,6 +1186,7 @@ fn checked_selected_part_reads_reject_every_truncated_deflate_prefix() {
             container.len() as u64,
             &parts[0],
             1024,
+            &ZipAuditLimits::DEFAULT,
         );
         assert!(
             matches!(
@@ -1135,4 +1200,304 @@ fn checked_selected_part_reads_reject_every_truncated_deflate_prefix() {
             stream.len()
         );
     }
+}
+
+#[test]
+fn bounded_and_checked_readers_refuse_a_past_eof_span_before_cap_checks() {
+    let stored_body = b"stored body wider than the cap and past the declared end";
+    let deflated_body = b"deflated body wider than the cap and past the declared end";
+    let past_eof = 1_000_000u64;
+    let cap = 8;
+    for (label, container) in [
+        (
+            "stored",
+            assemble(&[Entry {
+                declare_compressed: Some(past_eof),
+                ..Entry::honest("word/document.xml", stored_body, 0)
+            }]),
+        ),
+        (
+            "deflated",
+            assemble(&[Entry {
+                declare_compressed: Some(past_eof),
+                ..Entry::honest("word/document.xml", deflated_body, 8)
+            }]),
+        ),
+    ] {
+        let parts = zip_parts(&container, usize::MAX).unwrap().unwrap();
+        assert!(
+            parts[0].compressed_size > cap as u64,
+            "{label}: fixture span must exceed the cap"
+        );
+        assert!(
+            matches!(
+                read_zip_part_bounded(&container, &parts[0], cap),
+                BoundedPart::Unreadable
+            ),
+            "{label}: memory bounded reader must refuse a span past EOF"
+        );
+        let mut cursor = std::io::Cursor::new(container.as_slice());
+        assert!(
+            matches!(
+                read_zip_part_from_seekable(&mut cursor, container.len() as u64, &parts[0], cap),
+                BoundedPart::Unreadable
+            ),
+            "{label}: seekable bounded reader must refuse a span past EOF"
+        );
+        let memory =
+            read_zip_part_bounded_checked(&container, &parts[0], cap, &ZipAuditLimits::DEFAULT)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: memory checked reader must refuse"));
+        let seekable = read_zip_part_from_seekable_checked(
+            &mut std::io::Cursor::new(container.as_slice()),
+            container.len() as u64,
+            &parts[0],
+            cap,
+            &ZipAuditLimits::DEFAULT,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{label}: seekable checked reader must refuse"));
+        for err in [memory, seekable] {
+            assert!(
+                matches!(
+                    err.reason,
+                    CheckedPartErrorReason::Zip(ZipAuditError::TruncatedPart { .. })
+                ),
+                "{label}: {err:?}"
+            );
+            assert_eq!(err.produced, 0, "{label}");
+        }
+    }
+}
+
+struct FailingFrom {
+    inner: std::io::Cursor<Vec<u8>>,
+    from: u64,
+    kind: Option<std::io::ErrorKind>,
+}
+impl std::io::Read for FailingFrom {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.inner.position() >= self.from {
+            return match self.kind {
+                Some(kind) => Err(std::io::Error::new(kind, "source read failed")),
+                None => Ok(0),
+            };
+        }
+        self.inner.read(buf)
+    }
+}
+impl std::io::Seek for FailingFrom {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+#[test]
+fn seekable_bounded_stored_oversize_preserves_environmental_io() {
+    let container = assemble(&[Entry::honest(
+        "word/document.xml",
+        b"stored body wider than the cap",
+        0,
+    )]);
+    let parts = zip_parts(&container, usize::MAX).unwrap().unwrap();
+    let cap = 8;
+    assert!(parts[0].compressed_size > cap as u64);
+    assert!(matches!(
+        read_zip_part_from_seekable(
+            &mut std::io::Cursor::new(container.as_slice()),
+            container.len() as u64,
+            &parts[0],
+            cap,
+        ),
+        BoundedPart::ExceedsCap
+    ));
+
+    let data_start = local_header(&container, &parts[0]).unwrap().data_start as u64;
+    let mut shrunk = FailingFrom {
+        inner: std::io::Cursor::new(container.clone()),
+        from: data_start,
+        kind: None,
+    };
+    let BoundedPart::Io(err) =
+        read_zip_part_from_seekable(&mut shrunk, container.len() as u64, &parts[0], cap)
+    else {
+        panic!("an oversize stored part must still report a payload short read as I/O");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn checked_readers_enforce_caller_supplied_inflate_limits_identically() {
+    let body = vec![b'a'; 64 * 1024];
+    let container = assemble(&[Entry::honest("word/document.xml", &body, 8)]);
+    let parts = zip_parts(&container, usize::MAX).unwrap().unwrap();
+    let cap = body.len();
+
+    let read_both = |limits: &ZipAuditLimits, cap: usize| {
+        let memory = read_zip_part_bounded_checked(&container, &parts[0], cap, limits);
+        let mut cursor = std::io::Cursor::new(container.as_slice());
+        let seekable = read_zip_part_from_seekable_checked(
+            &mut cursor,
+            container.len() as u64,
+            &parts[0],
+            cap,
+            limits,
+        );
+        (memory, seekable)
+    };
+
+    for (label, limits) in [
+        ("default", ZipAuditLimits::DEFAULT),
+        (
+            "high floor exempts the part",
+            limits_with(|limits| {
+                limits.max_inflate_ratio = 1;
+                limits.inflate_ratio_floor = u64::MAX;
+            }),
+        ),
+        (
+            "high ratio bound admits the part",
+            limits_with(|limits| {
+                limits.max_inflate_ratio = u64::MAX;
+                limits.inflate_ratio_floor = 64;
+            }),
+        ),
+    ] {
+        let (memory, seekable) = read_both(&limits, cap);
+        for read in [memory, seekable] {
+            let read = read.unwrap_or_else(|err| panic!("{label}: {err:?}"));
+            assert_eq!(read.produced, body.len() as u64, "{label}");
+            let CheckedPartOutcome::Complete(out) = read.outcome else {
+                panic!("{label}: expected a complete read at the exact cap");
+            };
+            assert_eq!(out, body, "{label}");
+        }
+    }
+
+    let tight = limits_with(|limits| {
+        limits.max_inflate_ratio = 1;
+        limits.inflate_ratio_floor = 1024;
+    });
+    let (memory, seekable) = read_both(&tight, cap);
+    let memory = memory.expect_err("tight custom limits must refuse the memory read");
+    let seekable = seekable.expect_err("tight custom limits must refuse the seekable read");
+    let ratio_fields = |err: &CheckedPartError| match &err.reason {
+        CheckedPartErrorReason::Zip(ZipAuditError::InflatedRatio {
+            inflated, consumed, ..
+        }) => (*inflated, *consumed),
+        other => panic!("expected InflatedRatio, got {other:?}"),
+    };
+    let memory_ratio = ratio_fields(&memory);
+    let seekable_ratio = ratio_fields(&seekable);
+    assert!(memory_ratio.0 > 1024, "{memory_ratio:?}");
+    assert_eq!(memory.produced, seekable.produced);
+    assert_eq!(memory_ratio, seekable_ratio);
+}
+
+#[test]
+fn seekable_checked_read_keeps_environmental_io_distinct() {
+    let body = b"deflated payload bytes read through the seekable source";
+    let stream = deflate(body);
+    let deflated = assemble(&[Entry::honest("word/document.xml", body, 8)]);
+    let parts = zip_parts(&deflated, usize::MAX).unwrap().unwrap();
+    let data_start = local_header(&deflated, &parts[0]).unwrap().data_start as u64;
+
+    for (label, from, expected_kind) in [
+        ("header read failure", 0, std::io::ErrorKind::BrokenPipe),
+        (
+            "payload read failure",
+            data_start,
+            std::io::ErrorKind::BrokenPipe,
+        ),
+    ] {
+        let mut source = FailingFrom {
+            inner: std::io::Cursor::new(deflated.clone()),
+            from,
+            kind: Some(expected_kind),
+        };
+        let err = read_zip_part_from_seekable_checked(
+            &mut source,
+            deflated.len() as u64,
+            &parts[0],
+            1024,
+            &ZipAuditLimits::DEFAULT,
+        )
+        .expect_err(label);
+        match err {
+            CheckedPartError {
+                reason: CheckedPartErrorReason::Io(io_err),
+                produced,
+            } => {
+                assert_eq!(io_err.kind(), expected_kind, "{label}");
+                assert_eq!(produced, 0, "{label}");
+            }
+            other => panic!("{label}: expected Io, got {other:?}"),
+        }
+    }
+
+    let stored = assemble(&[Entry::honest("word/document.xml", body, 0)]);
+    let stored_parts = zip_parts(&stored, usize::MAX).unwrap().unwrap();
+    let stored_start = local_header(&stored, &stored_parts[0]).unwrap().data_start as u64;
+    let mut shrunk = FailingFrom {
+        inner: std::io::Cursor::new(stored.clone()),
+        from: stored_start,
+        kind: None,
+    };
+    let err = read_zip_part_from_seekable_checked(
+        &mut shrunk,
+        stored.len() as u64,
+        &stored_parts[0],
+        1024,
+        &ZipAuditLimits::DEFAULT,
+    )
+    .expect_err("a short payload read must fail");
+    match err {
+        CheckedPartError {
+            reason: CheckedPartErrorReason::Io(io_err),
+            produced,
+        } => {
+            assert_eq!(io_err.kind(), std::io::ErrorKind::UnexpectedEof);
+            assert_eq!(produced, 0);
+        }
+        other => panic!("expected Io on a short stored read, got {other:?}"),
+    }
+
+    let malformed = assemble(&[Entry {
+        declare_compressed: Some(stream.len() as u64 - 1),
+        ..Entry::honest("word/document.xml", body, 8)
+    }]);
+    let malformed_parts = zip_parts(&malformed, usize::MAX).unwrap().unwrap();
+    let err = read_zip_part_from_seekable_checked(
+        &mut std::io::Cursor::new(malformed.as_slice()),
+        malformed.len() as u64,
+        &malformed_parts[0],
+        1024,
+        &ZipAuditLimits::DEFAULT,
+    )
+    .expect_err("malformed deflate must refuse");
+    assert!(
+        matches!(err.reason, CheckedPartErrorReason::MalformedDeflate { .. }),
+        "{err:?}"
+    );
+
+    let truncated = assemble(&[Entry {
+        declare_compressed: Some(1_000_000),
+        ..Entry::honest("word/document.xml", body, 8)
+    }]);
+    let truncated_parts = zip_parts(&truncated, usize::MAX).unwrap().unwrap();
+    let err = read_zip_part_from_seekable_checked(
+        &mut std::io::Cursor::new(truncated.as_slice()),
+        truncated.len() as u64,
+        &truncated_parts[0],
+        1024,
+        &ZipAuditLimits::DEFAULT,
+    )
+    .expect_err("a declared span past EOF must refuse");
+    assert!(
+        matches!(
+            err.reason,
+            CheckedPartErrorReason::Zip(ZipAuditError::TruncatedPart { .. })
+        ),
+        "{err:?}"
+    );
 }

@@ -62,6 +62,16 @@ must resolve exactly as they do on a clean archive, so the flood neither
 hides a bomb nor changes the directory the audit and the reader agree
 on. The shapes a real writer can produce must keep converting while the
 hostile ones stay refused.
+
+Two assembled pins complete the file. The varying-delta failure flood now
+dies at the bounded directory-state memo cap instead of growing the memo
+with walked records: refused identically by the conversion and macro
+inspection surfaces on both ``data=`` and ``path=`` entries, answered
+``None`` by sniffing on both entries, and measured bounded in disposable
+children. And a stored part whose declared compressed span runs past the
+end of the container is refused identically by the conversion, macro
+inspection, and image extraction surfaces on both input entries, while
+bounded sniffing still classifies the readable metadata it can see.
 """
 
 from __future__ import annotations
@@ -74,7 +84,7 @@ from functools import cache, lru_cache
 from pathlib import Path
 
 import pytest
-from tors_documents import to_text
+from tors_documents import Format, document_images, has_macros, sniff, to_text
 
 # The RSS ceiling these pins encode, the same number the resource-bounds
 # file carries: ~20x above the ~19-20 MiB refusal/conversion baseline of
@@ -400,14 +410,57 @@ def _zip32_signature_flood(entries: list[_Entry]) -> bytes:
     return bytes(blob)
 
 
+@lru_cache(maxsize=1)
+def _truncated_span_package() -> bytes:
+    """A small docx whose ``[Content_Types].xml`` is stored with a declared
+    ``compressed_size`` far past every part-read cap and past the end of the
+    file: the bytes the reader would inflate are not all there. Built once
+    and shared by the truncation-parity pins; the bytes are read-only."""
+    huge = 0x7FFFFF00
+    ents = _meta_entries()
+    ents[0].csize = huge
+    ents.append(_small_document())
+    return _assemble(ents)
+
+
+@lru_cache(maxsize=1)
+def _failure_flood_package() -> bytes:
+    """An archive trailing 5,000 distinct-delta end records, each declaring
+    60 records against a real directory of 5 (meta parts, one small document,
+    one 1 MiB stored pad): every candidate's record walk dies at the first
+    missing record and leaves one distinct ``(base, delta)`` failure entry in
+    the directory-state memo, so the memo cap is crossed long before the
+    cumulative walked-record budget (which the 1 MiB pad keeps above 45,000
+    records). Built once and shared; the bytes are read-only."""
+    ents = (
+        _meta_entries()
+        + [_small_document()]
+        + [_Entry(b"junk/pad.bin", b"P" * _MIB, method=0)]
+    )
+    base = _assemble(ents)
+    cd_offset = base.find(b"PK\x01\x02")
+    assert cd_offset > _MIB, "the pad must sit before the directory"
+    declared = 60
+    assert declared > len(ents), "every candidate's walk must fail on a missing record"
+    tail = b"".join(
+        b"PK\x05\x06"
+        + struct.pack("<HHHHIIH", 0, 0, declared, declared, 0, cd_offset - delta, 0)
+        for delta in range(5_000, 0, -1)
+    )
+    return base + tail
+
+
 _PROBE_CHILD = r"""
 import resource, sys, time
 from tors_documents import to_text
 
-data = open(sys.argv[1], "rb").read()
+lane, target = sys.argv[1], sys.argv[2]
 t0 = time.perf_counter()
 try:
-    fmt, text = to_text(data=data, format="docx", backend="oxide")
+    if lane == "path":
+        fmt, text = to_text(path=target, format="docx", backend="oxide")
+    else:
+        fmt, text = to_text(data=open(target, "rb").read(), format="docx", backend="oxide")
     outcome = f"CONVERTED outlen={len(text)}"
 except BaseException as exc:
     outcome = f"{type(exc).__name__}: {str(exc)[:400]}"
@@ -424,9 +477,11 @@ print(f"{outcome} elapsed={elapsed:.3f}s hwm={hwm_kb} kB source={source}")
 """
 
 
-def _probe(path: Path, *, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+def _probe(
+    path: Path, *, lane: str = "data", timeout: float = 60.0
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-c", _PROBE_CHILD, str(path)],
+        [sys.executable, "-c", _PROBE_CHILD, lane, str(path)],
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -879,6 +934,163 @@ class TestTheStandingConversions:
             )
         with pytest.raises(ValueError, match="central-directory audit budget"):
             to_text(data=base + tail, format="docx", backend="oxide")
+
+
+class TestTheFailureMemoBound:
+    """The directory-state memo is bounded independently of the walked-record
+    budget: a flood of distinct-delta end records whose walks all fail leaves
+    one memo entry per candidate, so a flood sized past the memo cap but under
+    the budget fails closed without hanging or growing memory with walked
+    records. Typed union and seekable refusals name the memo cap: conversion
+    ``to_text`` on both ``data=`` and ``path=``, and ``has_macros`` on both
+    entries, while ``sniff`` answers ``None`` on both entries. Conversion
+    ``to_text(path=...)`` reads the file into memory and reaches the in-memory
+    ZIP audit, so its assertions pin input-entry parity; seekable-reader
+    coverage comes from the ``path=`` calls on ``has_macros``, ``sniff``, and
+    ``document_images``. Image extraction fails closed on both entries: its
+    ``data=`` auto-detection surfaces the unrecognized-content refusal because
+    the first-resolving sniff collapses the memo refusal to ``None``, while
+    its ``path=`` lane names the memo cap."""
+
+    def test_the_memo_cap_refuses_conversion_and_macro_inspection_on_both_lanes(
+        self, tmp_path: Path
+    ) -> None:
+        """Conversion and macro inspection fail closed naming the memo cap,
+        identically across ``data=`` and ``path=``; sniffing answers ``None``
+        (the documented over-cap answer) on both entries. Conversion
+        ``to_text(path=...)`` reads the file into memory and reaches the
+        in-memory ZIP audit, so its conversion assertions pin input-entry
+        parity; seekable-reader coverage comes from the ``path=`` calls on
+        ``has_macros``, ``sniff``, and ``document_images``. Image extraction
+        fails closed on both entries: its ``data=`` auto-detection reports
+        ``unrecognized content and no name to consult`` (the first-resolving
+        sniff collapses the memo refusal to ``None``), while its ``path=`` lane
+        names the memo cap."""
+        blob = _failure_flood_package()
+        path = tmp_path / "memo_flood.docx"
+        path.write_bytes(blob)
+
+        with pytest.raises(ValueError, match="directory-state memo cap") as from_data:
+            to_text(data=blob, format="docx", backend="oxide")
+        with pytest.raises(ValueError, match="directory-state memo cap") as from_path:
+            to_text(path=str(path), format="docx", backend="oxide")
+        assert str(from_data.value) == str(from_path.value)
+
+        with pytest.raises(ValueError, match="directory-state memo cap") as from_data:
+            has_macros(data=blob)
+        with pytest.raises(ValueError, match="directory-state memo cap") as from_path:
+            has_macros(path=str(path))
+        assert str(from_data.value) == str(from_path.value)
+
+        assert sniff(data=blob) is None
+        assert sniff(path=str(path)) is None
+
+        with pytest.raises(ValueError, match="unrecognized content and no name to consult"):
+            document_images(data=blob)
+        with pytest.raises(ValueError, match="directory-state memo cap"):
+            document_images(path=str(path))
+
+    def test_the_flood_stays_within_the_process_memory_bound_on_both_lanes(
+        self, tmp_path: Path
+    ) -> None:
+        """Each input entry run in a disposable child dies neither by signal nor
+        by hang, refuses naming the memo cap, and peaks under the bomb RSS
+        ceiling where procfs makes that measurement honest. Both entries reach
+        the in-memory ZIP audit: the ``path=`` lane reads the file into memory
+        first."""
+        path = tmp_path / "memo_flood.docx"
+        path.write_bytes(_failure_flood_package())
+        measured = False
+        for lane in ("data", "path"):
+            done = _probe(path, lane=lane)
+            detail = f"the {lane} lane on the memo-cap flood"
+            report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+            assert "directory-state memo cap" in done.stdout, (
+                f"the flood did not refuse at the memo cap on {detail}:\n{report}"
+            )
+            _assert_refused_or_bounded(done, detail)
+            hwm_line = next(line for line in done.stdout.splitlines() if "hwm=" in line)
+            if "source=VmHWM" not in hwm_line:
+                continue
+            measured = True
+            peak = int(hwm_line.split("hwm=")[1].split()[0])
+            assert peak < _BOMB_RSS_CAP_KB, (
+                f"the memo-cap refusal on {detail} peaked at {peak} kB RSS, "
+                f"past the {_BOMB_RSS_CAP_KB} kB ceiling:\n{report}"
+            )
+        if not measured:
+            pytest.skip(
+                "peak RSS requires /proc/self/status; both lane refusal, "
+                "no-signal-death, and no-hang assertions ran"
+            )
+
+
+class TestTheTruncatedStoredSpan:
+    """A stored part whose declared compressed span runs past the end of the
+    container is refused identically by the converting, macro-inspecting, and
+    image-extracting surfaces across both input entries: the declared span is
+    judged before any cap comparison or clamping, so the in-memory and
+    seekable readers cannot disagree about which refusal a truncated part
+    earns. Conversion ``to_text(path=...)`` reads the file into memory and
+    reaches the in-memory ZIP audit, so its assertions pin input-entry
+    parity; seekable-reader coverage comes from the ``path=`` calls on
+    ``has_macros``, ``sniff``, and ``document_images``. Bounded sniffing still
+    classifies from the metadata it can read, the same on both entries."""
+
+    def test_conversion_refuses_identically_across_lanes(self, tmp_path: Path) -> None:
+        """``to_text(path=...)`` reads the file into memory and reaches the
+        in-memory ZIP audit, so this pins input-entry parity; the ``path=``
+        calls on ``has_macros``, ``sniff``, and ``document_images`` below
+        cover the seekable reader."""
+        blob = _truncated_span_package()
+        path = tmp_path / "truncated_span.docx"
+        path.write_bytes(blob)
+        with pytest.raises(ValueError, match="compressed span") as from_data:
+            to_text(data=blob, format="docx", backend="oxide")
+        with pytest.raises(ValueError, match="compressed span") as from_path:
+            to_text(path=str(path), format="docx", backend="oxide")
+        assert str(from_data.value) == str(from_path.value)
+        assert "[Content_Types].xml" in str(from_data.value)
+
+    def test_macro_inspection_refuses_identically_across_lanes(self, tmp_path: Path) -> None:
+        """Fail closed: a metadata part the seekable inspector cannot read is a
+        refusal naming the part, never a clean answer, on either input entry."""
+        blob = _truncated_span_package()
+        path = tmp_path / "truncated_span.docx"
+        path.write_bytes(blob)
+        with pytest.raises(ValueError, match="could not be read") as from_data:
+            has_macros(data=blob)
+        with pytest.raises(ValueError, match="could not be read") as from_path:
+            has_macros(path=str(path))
+        assert str(from_data.value) == str(from_path.value)
+        assert "[Content_Types].xml" in str(from_data.value)
+
+    def test_bounded_sniffing_classifies_the_same_on_both_lanes(self, tmp_path: Path) -> None:
+        """The truncated metadata part contributes nothing it cannot read; the
+        readable ``_rels/.rels`` and the conventional main-part presence still
+        classify the package, the same on both input entries (``data=`` reads
+        in memory, ``path=`` uses the seekable reader)."""
+        blob = _truncated_span_package()
+        path = tmp_path / "truncated_span.docx"
+        path.write_bytes(blob)
+        assert sniff(data=blob) == Format.DOCX
+        assert sniff(path=str(path)) == Format.DOCX
+
+    def test_checked_image_extraction_refuses_identically_across_lanes(
+        self, tmp_path: Path
+    ) -> None:
+        """Image extraction refuses the truncated stored span identically on
+        both input entries: ``data=`` through the in-memory ZIP reader,
+        ``path=`` through the seekable reader."""
+        blob = _truncated_span_package()
+        path = tmp_path / "truncated_span.docx"
+        path.write_bytes(blob)
+        with pytest.raises(ValueError, match="compressed span past the end") as from_data:
+            document_images(data=blob)
+        with pytest.raises(ValueError, match="compressed span past the end") as from_path:
+            document_images(path=str(path))
+        assert str(from_data.value) == str(from_path.value)
+        assert "[Content_Types].xml" in str(from_data.value)
 
 
 class TestTheActualPassDoesNotTrustDeclarations:

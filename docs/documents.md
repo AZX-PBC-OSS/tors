@@ -495,9 +495,19 @@ The rules in brief:
   pass does not trust declared sizes: the parts are re-inflated under a
   hard bound of one byte past what the earlier parts left of the total,
   through one reused 64 KiB buffer, measuring the compressed bytes
-  actually consumed for the ratio. A refusal is a `ValueError` naming the
-  ceiling; on the anydoc lane it keeps that engine's own
-  `resource limit exceeded (max_entry_count | max_entry_bytes |
+  actually consumed for the ratio. The directory walk that resolves the
+  central directory carries request-local bounds independent of
+  `ZipAuditLimits` and `max_bytes=`: at most 4,096 distinct `(base, delta)`
+  directory states, signature-index tables of 262,144 central-directory
+  offsets and 65,536 ZIP64 matches, and a cumulative central-directory
+  record-walk budget. Crossing them fails closed: typed surfaces raise
+  `ValueError`, and `sniff` returns `None` on both the `data=` and `path=`
+  input lanes. An audit refusal is a `ValueError`; the entry-count and
+  byte-ceiling refusals name their numeric ceiling, while the ratio
+  refusals name the inflation-ratio limit above its floor and the
+  directory-walk refusals name the cap, budget, or resolution failure that
+  stopped the walk. On the anydoc lane, resource-limit refusals keep that
+  engine's own `resource limit exceeded (max_entry_count | max_entry_bytes |
   max_total_bytes)` vocabulary. office_oxide's own package-wide account,
   inflate-ratio floor, nesting, and truncate-with-notice text budgets
   stand underneath it, and the structure lane opens the package under the
@@ -765,12 +775,18 @@ engines' output on its own corpus; office_oxide's one measured win is exact
 entity text (no `&`-escaping, which anydoc does and the plain-text strip
 normalizes back). The opt-in lane carries its own bounds: the 32 MiB input
 ceiling (or the caller's `max_bytes=`), and the seam's container audit that
-both office lanes share — 100,000 entries, 128 MiB for one part, 512 MiB
+both office lanes share: 100,000 entries, 128 MiB for one part, 512 MiB
 across all parts, and a 1,000x inflate ratio above a 16 MiB floor, checked
 on the declared sizes first and then on the bytes the parts actually
 produce (re-inflated under a hard remaining-budget bound of one byte past
-what the earlier parts left, so a lying header cannot get past it).
-office_oxide's own package/ratio/nesting bounds stand underneath, and the
+what the earlier parts left, so a lying header cannot get past it). The
+directory walk also carries request-local bounds independent of
+`ZipAuditLimits` and `max_bytes=`: at most 4,096 distinct `(base, delta)`
+directory states, signature-index tables of 262,144 central-directory
+offsets and 65,536 ZIP64 matches, and a cumulative central-directory
+record-walk budget. Crossing them fails closed: typed surfaces raise
+`ValueError`, and `sniff` returns `None` on both the `data=` and `path=`
+input lanes. office_oxide's own package/ratio/nesting bounds stand underneath, and the
 structure lane opens the package under the seam's own entry, per-part, and
 package numbers with lazy pictures.
 
