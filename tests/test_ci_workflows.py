@@ -7,7 +7,9 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Mapping
+import tomllib
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,13 @@ _REPO = Path(__file__).resolve().parent.parent
 _CI_WORKFLOW = _REPO / ".github/workflows/ci.yml"
 _PUBLISH_WORKFLOW = _REPO / ".github/workflows/publish.yml"
 _RELEASE_LOCK_SYNC_WORKFLOW = _REPO / ".github/workflows/release-lock-sync.yml"
+_FUZZ_MANIFEST = _REPO / "fuzz/Cargo.toml"
+_FUZZ_WORKFLOW = _REPO / ".github/workflows/fuzz.yml"
+# The two PDF harnesses stay built and committed as repro cases but never run:
+# both SIGSEGV on the known upstream pdf_oxide 0.3.78 parse recursion (no depth
+# cap) and join the run lists when upstream ships one. Every other '[[bin]]'
+# target in the manifest must run in every fuzz loop.
+_FUZZ_EXCLUDED_TARGETS = frozenset({"documents_inspect", "documents_markdown"})
 
 
 def _run_lean_graph_script(
@@ -239,6 +248,12 @@ def test_fuzz_loops_run_the_same_targets_and_supply_curated_seeds(
 
     target_sequences = [[call[4] for call in calls] for _, calls in all_runs]
     assert target_sequences[0] == target_sequences[1] == target_sequences[2] == target_sequences[3]
+    # The shared executed sequence is also complete against fuzz/Cargo.toml's
+    # '[[bin]]' source of truth, so a target added to the manifest cannot be
+    # omitted from every run list and an unknown name cannot ship in all of them.
+    _assert_fuzz_run_lists_match_manifest(
+        _FUZZ_MANIFEST, {"executed fuzz loops": target_sequences[0]}
+    )
     for target in seeded_targets:
         assert target in target_sequences[0], (
             f"{target} is missing from the shared fuzz target sequence"
@@ -249,6 +264,193 @@ def test_fuzz_loops_run_the_same_targets_and_supply_curated_seeds(
             assert any(arg.endswith(f"seeds/{target}") for arg in call), (
                 f"{label} ran {target} without its curated seeds: {call}"
             )
+
+
+def _fuzz_manifest_bin_targets(manifest_path: Path) -> list[str]:
+    """Return the fuzz manifest's '[[bin]]' target names, failing closed on a
+    manifest that cannot serve as the run lists' source of truth."""
+    try:
+        manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as error:
+        raise AssertionError(f"{manifest_path}: fuzz manifest does not parse: {error}") from error
+    bins = manifest.get("bin")
+    assert isinstance(bins, list) and bins, (
+        f"{manifest_path}: missing or empty '[[bin]]' section; the fuzz run-list guard "
+        "needs the manifest's fuzz binaries as its source of truth"
+    )
+    names: list[str] = []
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for entry in bins:
+        assert isinstance(entry, dict), (
+            f"{manifest_path}: every '[[bin]]' entry must be a table, got {entry!r}"
+        )
+        name = entry.get("name")
+        assert isinstance(name, str) and name, (
+            f"{manifest_path}: every '[[bin]]' entry needs a non-empty name, got {entry!r}"
+        )
+        if name in seen:
+            duplicates.add(name)
+        seen.add(name)
+        names.append(name)
+    assert not duplicates, (
+        f"{manifest_path}: duplicate '[[bin]]' name(s) {sorted(duplicates)}; each fuzz "
+        "binary must be declared exactly once"
+    )
+    return names
+
+
+def _makefile_fuzz_targets() -> list[str]:
+    """Return the Makefile's one-line FUZZ_TARGETS run list."""
+    makefile = (_REPO / "Makefile").read_text(encoding="utf-8")
+    match = re.search(r"^FUZZ_TARGETS\s*:?=\s*(\S.*)$", makefile, re.MULTILINE)
+    assert match is not None, "Makefile no longer defines a one-line FUZZ_TARGETS list"
+    targets = match.group(1).split()
+    assert targets, "Makefile FUZZ_TARGETS is empty"
+    return targets
+
+
+def _workflow_fuzz_targets(workflow_path: Path, job_name: str, step_name: str) -> list[str]:
+    """Return the target list of a workflow step's 'for t in ...; do' fuzz loop."""
+    script = step_run(
+        workflow_job(workflow_path, job_name),
+        step_name,
+        context=f"{workflow_path.name}:{job_name}",
+    )
+    match = re.search(
+        r"^for\s+t\s+in\s+(.+?)\s*;\s*do\s*$", uncommented_lines(script), re.MULTILINE
+    )
+    assert match is not None, (
+        f"{workflow_path.name}:{job_name}: the fuzz loop no longer iterates a literal "
+        "'for t in ...; do' target list"
+    )
+    targets = match.group(1).split()
+    assert targets, (
+        f"{workflow_path.name}:{job_name}: the fuzz loop iterates an empty target list"
+    )
+    return targets
+
+
+def _assert_fuzz_run_lists_match_manifest(
+    manifest_path: Path, run_lists: Mapping[str, Sequence[str]]
+) -> None:
+    """Require each executed fuzz run list to agree bidirectionally with the
+    fuzz manifest's '[[bin]]' source of truth, minus the documented
+    upstream-blocked harnesses. Fails on an omitted manifest target, an
+    unknown listed target, a duplicate entry, a stale exclusion, or an
+    excluded target that also appears in a run list."""
+    manifest_targets = _fuzz_manifest_bin_targets(manifest_path)
+    known = set(manifest_targets)
+    runnable = known - _FUZZ_EXCLUDED_TARGETS
+
+    stale_exclusions = sorted(_FUZZ_EXCLUDED_TARGETS - known)
+    assert not stale_exclusions, (
+        f"{manifest_path}: documented exclusion(s) {stale_exclusions} no longer exist as "
+        "'[[bin]]' entries; drop them from the exclusion set"
+    )
+
+    for label, targets in run_lists.items():
+        counts = Counter(targets)
+        duplicates = sorted(target for target, count in counts.items() if count > 1)
+        assert not duplicates, (
+            f"{label}: duplicate fuzz target(s) {duplicates}; each target must run exactly once"
+        )
+        unknown = sorted(counts.keys() - known)
+        assert not unknown, (
+            f"{label}: fuzz target(s) {unknown} do not exist as '[[bin]]' entries in "
+            f"{manifest_path}; fix the spelling or drop them"
+        )
+        excluded = sorted(counts.keys() & _FUZZ_EXCLUDED_TARGETS)
+        assert not excluded, (
+            f"{label}: fuzz target(s) {excluded} are documented as upstream-blocked "
+            "(pdf_oxide uncapped parse recursion) and must stay out of the run lists"
+        )
+        missing = sorted(runnable - counts.keys())
+        assert not missing, (
+            f"{label}: fuzz target(s) {missing} exist in {manifest_path} but never run; "
+            "add them to this run list or document an exclusion"
+        )
+
+
+def test_fuzz_run_lists_match_the_fuzz_manifest() -> None:
+    """Every fuzz '[[bin]]' target runs in all three run lists except the two
+    harnesses documented as upstream-blocked, and no list runs an unknown or
+    duplicated target."""
+    _assert_fuzz_run_lists_match_manifest(
+        _FUZZ_MANIFEST,
+        {
+            "Makefile FUZZ_TARGETS": _makefile_fuzz_targets(),
+            "ci.yml fuzz-smoke": _workflow_fuzz_targets(
+                _CI_WORKFLOW, "fuzz-smoke", "Fuzz (15s per target)"
+            ),
+            "fuzz.yml fuzz": _workflow_fuzz_targets(
+                _FUZZ_WORKFLOW, "fuzz", "Fuzz (30s per target)"
+            ),
+        },
+    )
+
+
+def test_fuzz_manifest_guard_fails_closed(tmp_path: Path) -> None:
+    """Each way a run list can drift from fuzz/Cargo.toml fails with an
+    actionable error naming the drifted target."""
+
+    def write_manifest(names: list[str]) -> Path:
+        manifest = tmp_path / "Cargo.toml"
+        manifest.write_text(
+            "".join(
+                f'[[bin]]\nname = "{name}"\npath = "fuzz_targets/{name}.rs"\n' for name in names
+            ),
+            encoding="utf-8",
+        )
+        return manifest
+
+    # Baseline: two runnable targets plus the two documented upstream-blocked
+    # harnesses, with the runnable pair in the run list.
+    sound = write_manifest(
+        ["decode_utf8", "chunk_cdc", "documents_inspect", "documents_markdown"]
+    )
+    _assert_fuzz_run_lists_match_manifest(sound, {"run": ["decode_utf8", "chunk_cdc"]})
+
+    omitted = write_manifest(
+        ["decode_utf8", "chunk_cdc", "documents_inspect", "documents_markdown", "new_target"]
+    )
+    with pytest.raises(AssertionError, match=r"run.*'new_target'.*never run"):
+        _assert_fuzz_run_lists_match_manifest(omitted, {"run": ["decode_utf8", "chunk_cdc"]})
+
+    unknown = write_manifest(["decode_utf8", "documents_inspect", "documents_markdown"])
+    with pytest.raises(AssertionError, match=r"'not_a_target'.*do not exist"):
+        _assert_fuzz_run_lists_match_manifest(unknown, {"run": ["decode_utf8", "not_a_target"]})
+
+    with pytest.raises(AssertionError, match="duplicate fuzz target.*'decode_utf8'"):
+        _assert_fuzz_run_lists_match_manifest(
+            sound, {"run": ["decode_utf8", "decode_utf8", "chunk_cdc"]}
+        )
+
+    stale = write_manifest(["decode_utf8", "documents_markdown"])
+    with pytest.raises(AssertionError, match="'documents_inspect'.*no longer exist"):
+        _assert_fuzz_run_lists_match_manifest(stale, {"run": ["decode_utf8"]})
+
+    overlapping = write_manifest(
+        ["decode_utf8", "documents_inspect", "documents_markdown"]
+    )
+    with pytest.raises(AssertionError, match="'documents_inspect'.*upstream-blocked"):
+        _assert_fuzz_run_lists_match_manifest(
+            overlapping, {"run": ["decode_utf8", "documents_inspect"]}
+        )
+
+    empty_manifest = tmp_path / "empty.toml"
+    empty_manifest.write_text("[package]\nname = \"fuzz\"\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="missing or empty.*bin.*section"):
+        _fuzz_manifest_bin_targets(empty_manifest)
+
+    malformed_manifest = tmp_path / "malformed.toml"
+    malformed_manifest.write_text("[[bin]]\nname = ", encoding="utf-8")
+    with pytest.raises(AssertionError, match="does not parse"):
+        _fuzz_manifest_bin_targets(malformed_manifest)
+
+    duplicate_manifest = write_manifest(["decode_utf8", "decode_utf8"])
+    with pytest.raises(AssertionError, match="duplicate.*bin.*name.*'decode_utf8'"):
+        _fuzz_manifest_bin_targets(duplicate_manifest)
 
 
 def test_release_lock_sync_rewrites_both_npm_lockfile_versions(tmp_path: Path) -> None:
@@ -392,6 +594,24 @@ def _assert_publish_jobs_gated_on_version_lockstep(
         "continue-on-error could report success while the lockstep check fails, "
         "letting every publish lane run past a failed gate"
     )
+    verification_steps = [
+        step
+        for step in job_steps(gate, context=f"{context}:version-lockstep")
+        if isinstance(step.get("run"), str)
+        and any(
+            line.strip() == "make check-version"
+            for line in uncommented_lines(step["run"]).splitlines()
+        )
+    ]
+    assert len(verification_steps) == 1, (
+        f"{context}:version-lockstep must run 'make check-version' exactly once; "
+        "without that check the gate succeeds without validating any release version"
+    )
+    verification_step = verification_steps[0]
+    assert "if" not in verification_step and "continue-on-error" not in verification_step, (
+        f"{context}:version-lockstep check must fail closed; a step condition could "
+        "skip it and continue-on-error could hide its failure"
+    )
     for job_id in publish_job_ids:
         needs = job_needs(jobs[job_id], context=f"{context}:{job_id}")
         assert "version-lockstep" in needs, (
@@ -449,6 +669,8 @@ def test_ungated_publish_job_fails_the_version_lockstep_guard(tmp_path: Path) ->
         "jobs:\n"
         "  version-lockstep:\n"
         "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: make check-version\n"
         "  publish:\n"
         "    needs: version-lockstep\n"
         "  publish-crate:\n"
@@ -486,12 +708,45 @@ def test_weakened_version_lockstep_gate_fails_the_guard(
         )
 
 
+@pytest.mark.parametrize(
+    "verification_step",
+    [
+        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n",
+        "      - run: make check-version\n        continue-on-error: true\n",
+        "      - run: make check-version\n        if: false\n",
+    ],
+    ids=["check-missing", "check-continues-on-error", "check-skipped"],
+)
+def test_version_lockstep_gate_executes_a_fail_closed_check(
+    tmp_path: Path, verification_step: str
+) -> None:
+    workflow = tmp_path / "publish.yml"
+    workflow.write_text(
+        "jobs:\n"
+        "  version-lockstep:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        f"{verification_step}"
+        "  publish-crate:\n"
+        "    needs: [version-lockstep]\n"
+        "    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(AssertionError, match="version-lockstep.*check"):
+        _assert_publish_jobs_gated_on_version_lockstep(
+            load_workflow_jobs(workflow), context=workflow.name
+        )
+
+
 def test_conditional_publish_job_cannot_bypass_version_lockstep(tmp_path: Path) -> None:
     workflow = tmp_path / "publish.yml"
     workflow.write_text(
         "jobs:\n"
         "  version-lockstep:\n"
         "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: make check-version\n"
         "  publish-crate:\n"
         "    needs: [version-lockstep]\n"
         "    if: always()\n"

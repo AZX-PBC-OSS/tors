@@ -286,6 +286,10 @@ def _ci_cargo_deny_checks() -> list[CargoDenyCheck]:
             isinstance(uses, str) and uses.split("@", 1)[0] == "EmbarkStudios/cargo-deny-action"
         ):
             continue
+        assert "if" not in step and "continue-on-error" not in step, (
+            "ci.yml:lint: cargo-deny step must fail closed; a condition could skip "
+            "the check and continue-on-error could hide its failure"
+        )
         inputs = step_with(step, context="ci.yml:lint")
         for field in ("arguments", "command-arguments"):
             assert field in inputs, (
@@ -401,6 +405,30 @@ def _assert_ci_cargo_deny_contract(ci_checks: list[CargoDenyCheck]) -> None:
     for check in ci_checks:
         assert sorted(check.flags) == sorted(CARGO_DENY_RESOLVE_FLAGS)
         assert sorted(check.categories) == sorted(CARGO_DENY_CHECK_CATEGORIES)
+
+
+@pytest.mark.parametrize(
+    "step_override", ["if: false", "continue-on-error: true"], ids=["skipped", "ignored-failure"]
+)
+def test_ci_cargo_deny_steps_must_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step_override: str
+) -> None:
+    workflow = tmp_path / "ci.yml"
+    workflow.write_text(
+        "jobs:\n"
+        "  lint:\n"
+        "    steps:\n"
+        "      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa\n"
+        f"        {step_override}\n"
+        "        with:\n"
+        "          arguments: --all-features --locked\n"
+        "          command-arguments: licenses advisories bans sources\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(f"{__name__}._CI_WORKFLOW", workflow)
+
+    with pytest.raises(AssertionError, match="cargo-deny.*must fail closed"):
+        _ci_cargo_deny_checks()
 
 
 def test_make_lint_and_deny_run_the_ci_lint_job_cargo_deny_checks() -> None:
