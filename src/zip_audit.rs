@@ -859,7 +859,7 @@ pub(crate) fn max_audited_cd_records(len: usize) -> u64 {
 /// the same central-directory record twice, while two distinct records in one
 /// directory sharing a single local header keep distinct offsets and are both
 /// audited. Cumulative record walks across non-subsumed candidates are bounded
-/// by [`max_audited_cd_records`], and the per-candidate directory-state memo
+/// by [`max_audited_cd_records`], and the request-local directory-state memo
 /// keeps at most [`MAX_DIRECTORY_MEMO_ENTRIES`] entries with fallible
 /// allocation; either bound fails closed when crossed.
 ///
@@ -1717,7 +1717,7 @@ pub(crate) enum EocdIndexError {
 ///   locator hard-capped at `MAX_ZIP64_INDEX_ENTRIES` (~2 MiB on 64-bit),
 ///   answering every query in O(1) time.
 ///
-/// Both tables are bounded alongside the separate per-candidate
+/// Both tables are bounded alongside the separate request-local
 /// directory-state memo capped by [`MAX_DIRECTORY_MEMO_ENTRIES`].
 pub(crate) struct EocdScanIndex<'a> {
     pub(crate) bytes: &'a [u8],
