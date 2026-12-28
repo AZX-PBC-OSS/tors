@@ -24,47 +24,6 @@ pub fn utf16_len(text: &str) -> usize {
     text.chars().map(char::len_utf16).sum()
 }
 
-/// Measure `text` in UTF-16 code units and collect the UTF-16 offset of the
-/// trailing surrogate for every astral scalar, in ascending order.
-///
-/// ASCII and BMP-only text leave the vector empty without allocating.
-#[must_use]
-pub fn utf16_len_and_astral_mids(text: &str) -> (usize, Vec<usize>) {
-    if text.is_ascii() {
-        return (text.len(), Vec::new());
-    }
-    let mut utf16 = 0usize;
-    let mut mids = Vec::new();
-    for ch in text.chars() {
-        let width = ch.len_utf16();
-        if width == 2 {
-            mids.push(utf16 + 1);
-        }
-        utf16 += width;
-    }
-    (utf16, mids)
-}
-
-/// Widen an in-bounds UTF-16 span so neither endpoint splits an astral scalar
-/// whose trailing surrogate sits in `astral_mids`.
-#[must_use]
-pub fn snap_utf16_span(astral_mids: &[usize], start: usize, end: usize) -> (usize, usize) {
-    if astral_mids.is_empty() {
-        return (start, end);
-    }
-    let start = if astral_mids.binary_search(&start).is_ok() {
-        start - 1
-    } else {
-        start
-    };
-    let end = if astral_mids.binary_search(&end).is_ok() {
-        end + 1
-    } else {
-        end
-    };
-    (start, end)
-}
-
 /// Convert UTF-8 byte offsets in `text` into UTF-16 code-unit offsets, in place.
 ///
 /// `offsets` need not be sorted and may repeat; each value is converted on its
@@ -107,15 +66,27 @@ pub fn remap_codepoint_spans<T>(
 }
 
 /// A folded text's origin map, expanded into UTF-16 code units.
+///
+/// The offsets travel to JavaScript as `Uint32Array`s, so the map is built on
+/// the same 32-bit grid the boundary carries rather than narrowed afterwards.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FoldedOrigins {
     /// Per folded UTF-16 code unit, the first UTF-16 code unit of the source
     /// range that produced it. Non-decreasing.
-    pub starts: Vec<usize>,
+    pub starts: Vec<u32>,
     /// Per folded UTF-16 code unit, one past the last UTF-16 code unit of that
     /// source range; `None` when `starts[k] + 1` is already exact for every
     /// entry (no astral source scalar or collapsed whitespace run).
-    pub ends: Option<Vec<usize>>,
+    pub ends: Option<Vec<u32>>,
+}
+
+/// Narrow one UTF-16 offset to the 32-bit grid the JavaScript boundary carries.
+///
+/// On wasm32 `usize` is already `u32`, so the conversion is the identity on the
+/// shipped target; host-side callers are tests whose strings fit the same grid.
+#[inline]
+fn wire_offset(value: usize) -> u32 {
+    u32::try_from(value).expect("UTF-16 offset fits in the 32-bit wire grid")
 }
 
 /// The UTF-16 offset of every scalar boundary in `text`: entry `i` is where
@@ -152,9 +123,8 @@ fn scalar_utf16_offsets(text: &str) -> Vec<usize> {
 /// Debug builds assert the `fold_impl` invariants `origins.len()` ==
 /// `folded.chars().count()`, that `origins` is non-decreasing, and that
 /// `origin_ends` (when present) has the same length. The production caller
-/// obtains `source`, `folded`, and the maps from the same core result;
-/// caller-supplied wire documents are validated separately by
-/// [`crate::core::unfold_spans_json`].
+/// obtains `source`, `folded`, and the maps from the same core result; the
+/// JavaScript `unfoldSpans` maps caller spans directly from these arrays.
 #[must_use]
 pub fn fold_origins_to_utf16(
     source: &str,
@@ -176,7 +146,7 @@ pub fn fold_origins_to_utf16(
             starts: origins
                 .iter()
                 .take(folded.len())
-                .map(|&origin| origin.min(len))
+                .map(|&origin| wire_offset(origin.min(len)))
                 .collect(),
             ends: None,
         };
@@ -189,7 +159,7 @@ pub fn fold_origins_to_utf16(
     // Built only once an astral source scalar is actually kept: a BMP-only
     // map's ends are `start + 1`, so carrying a second vector would be pure
     // waste on the common fold.
-    let mut ends: Option<Vec<usize>> = None;
+    let mut ends: Option<Vec<u32>> = None;
     let mut source_chars = source.chars().peekable();
     let mut scalar_index = 0usize;
     let mut src_utf16 = 0usize;
@@ -210,10 +180,12 @@ pub fn fold_origins_to_utf16(
             // entries already emitted end at their start plus one.
             ends = Some(starts.iter().map(|&start| start + 1).collect());
         }
+        let start = wire_offset(src_utf16);
+        let end = wire_offset(src_utf16 + width);
         for _ in 0..folded_char.len_utf16() {
-            starts.push(src_utf16);
+            starts.push(start);
             if let Some(ends) = ends.as_mut() {
-                ends.push(src_utf16 + width);
+                ends.push(end);
             }
         }
     }
@@ -245,13 +217,13 @@ fn fold_origins_and_ends_to_utf16(
                 starts: origins
                     .iter()
                     .take(folded.len())
-                    .map(|&origin| origin.min(len))
+                    .map(|&origin| wire_offset(origin.min(len)))
                     .collect(),
                 ends: Some(
                     origin_ends
                         .iter()
                         .take(folded.len())
-                        .map(|&end| end.min(len))
+                        .map(|&end| wire_offset(end.min(len)))
                         .collect(),
                 ),
             };
@@ -260,7 +232,7 @@ fn fold_origins_and_ends_to_utf16(
         let mut starts = Vec::with_capacity(folded_units);
         let mut ends = Vec::with_capacity(folded_units);
         for ((&start, &end), folded_char) in origins.iter().zip(origin_ends).zip(folded.chars()) {
-            let (start, end) = (start.min(len), end.min(len));
+            let (start, end) = (wire_offset(start.min(len)), wire_offset(end.min(len)));
             for _ in 0..folded_char.len_utf16() {
                 starts.push(start);
                 ends.push(end);
@@ -278,7 +250,7 @@ fn fold_origins_and_ends_to_utf16(
     let mut starts = Vec::with_capacity(folded_units);
     let mut ends = Vec::with_capacity(folded_units);
     for ((&start, &end), folded_char) in origins.iter().zip(origin_ends).zip(folded.chars()) {
-        let (start, end) = (unit(start), unit(end));
+        let (start, end) = (wire_offset(unit(start)), wire_offset(unit(end)));
         for _ in 0..folded_char.len_utf16() {
             starts.push(start);
             ends.push(end);
@@ -542,25 +514,5 @@ mod tests {
         let mut cp_spans = vec![(0, 1), (1, 2)];
         remap_codepoint_spans("🔐a", &mut cp_spans, |s| (&mut s.0, &mut s.1));
         assert_eq!(cp_spans, vec![(0, 2), (2, 3)]);
-    }
-
-    #[test]
-    fn astral_mid_offsets_widen_only_mid_surrogate_endpoints() {
-        assert_eq!(utf16_len_and_astral_mids("plain"), (5, vec![]));
-        assert_eq!(utf16_len_and_astral_mids("café日本語"), (7, vec![]));
-
-        // a(0) 😀(1..3) b(3) 🔐(4..6)
-        let (len, mids) = utf16_len_and_astral_mids("a😀b🔐");
-        assert_eq!(len, 6);
-        assert_eq!(mids, vec![2, 5]);
-
-        // Scalar-aligned spans pass through unchanged; split endpoints widen.
-        assert_eq!(snap_utf16_span(&mids, 0, 1), (0, 1));
-        assert_eq!(snap_utf16_span(&mids, 1, 3), (1, 3));
-        assert_eq!(snap_utf16_span(&mids, 1, 2), (1, 3));
-        assert_eq!(snap_utf16_span(&mids, 2, 3), (1, 3));
-        assert_eq!(snap_utf16_span(&mids, 0, 2), (0, 3));
-        assert_eq!(snap_utf16_span(&mids, 2, 4), (1, 4));
-        assert_eq!(snap_utf16_span(&mids, 2, 5), (1, 6));
     }
 }

@@ -869,7 +869,11 @@ the options form `foldWithOffsets(text, options?)` takes a
 unknown key is `invalid_argument`, not a silently applied default). Either form
 returns `{ text, utf16Length, origins, originEnds }`; pass the whole object to
 `unfoldSpans`, because an identity fold has no origin map to derive a folded
-length from.
+length from. The returned object holds the module's typed origin maps
+internally, so `unfoldSpans` indexes only each span's endpoints without
+scanning or copying the full document; a hand-built or copied `FoldedText` is
+validated against the same length, map and coordinate contract before mapping,
+and a malformed one is `invalid_argument`.
 
 `hasVisibleInk` answers the "is this line worth shipping" question, and
 `stripInvisible` deletes under the table modes: it takes `"renderless"` (its
@@ -1023,11 +1027,11 @@ scalar it came from, never onto a fragment or a lone surrogate:
 const astral = foldWithOffsets("𝐀", "nfkc_invisible");
 unfoldSpans(astral, [[0, 1]]); // [[0, 2]] — both source code units, not [0, 1]
 ```
-`originEnds` carries those source ends; the module omits it when every entry's
-end is already `origins[k] + 1`, which is every fold whose kept source scalars
-are one code unit wide and that collapsed no whitespace run. A collapsed
-whitespace run reports its whole source range the same way, so a span over the
-retained space unfolds onto every source scalar it replaced.
+`originEnds` carries those source ends and is `null` when every entry's end is
+already `origins[k] + 1`, which is every fold whose kept source scalars are one
+code unit wide and that collapsed no whitespace run. A collapsed whitespace run
+reports its whole source range the same way, so a span over the retained space
+unfolds onto every source scalar it replaced.
 
 The mirror-image guarantee: a config argument is never scanned as text. A
 string that cannot be spelled in UTF-8 (a lone surrogate) has no place in a
@@ -1937,8 +1941,8 @@ the message. The current release emits the closed set of codes below;
 | code | meaning |
 |---|---|
 | `argument_not_utf8` | a config argument (`mode`, `salt`, a selected rule or family name, `specJson`, `folded.text`) holds a lone surrogate and has no UTF-8 spelling |
-| `invalid_argument` | a string-typed argument (`text`, `mode`, `salt`, `key`, `specJson`, `folded.text`) is not a string; a numeric limit is negative, fractional, non-finite, or above `u32::MAX`; `foldFullstop` is non-boolean or `true` for a table mode; unfold coordinates are empty or out of bounds |
-| `invalid_json` | a JSON argument does not parse: a spec document, a rule-name selection, or a preset word other than `"default"`/`"all"` |
+| `invalid_argument` | a string-typed argument (`text`, `mode`, `salt`, `key`, `specJson`, `folded.text`) is not a string; a numeric limit is negative, fractional, non-finite, or above `u32::MAX`; `foldFullstop` is non-boolean or `true` for a table mode; a folded object's length or origin maps are inconsistent; unfold coordinates are empty or out of bounds |
+| `invalid_json` | a JSON argument does not parse: a spec document, a rule-name selection, or a preset word other than `"default"`/`"all"`; a folded `utf16Length`/`origins`/`originEnds` field is a `BigInt`, or span metadata contains one |
 | `invalid_spec` | a spec document parses but is not a valid spec (unknown field, missing name, …) |
 | `invalid_rule` | an unknown rule or other closed-vocabulary name |
 | `invalid_mode` | an unknown fold, strip or control mode name |

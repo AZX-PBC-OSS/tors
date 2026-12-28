@@ -9,7 +9,7 @@
  */
 
 import { rejection, reason, TorsError, type TorsErrorCode } from "./errors.js";
-import type { CompiledSpan, RedactorSpan, SpanInput } from "./types.js";
+import type { CompiledSpan, RedactorSpan } from "./types.js";
 
 /** A parsed JSON object: the shape every document this package reads has. */
 type JsonObject = Readonly<Record<string, unknown>>;
@@ -233,57 +233,5 @@ export function matchedLabelsOf(source: string, operation: string): string[] {
     operation,
     "a document that is not a label list",
     matchedLabelOf,
-  );
-}
-
-/** The fold-origin map `document` holds at `origins`: one source offset per folded unit. */
-export function originsOf(document: JsonObject, operation: string): readonly number[] | null {
-  const value = document["origins"];
-  if (value === null) {
-    return null;
-  }
-  if (!Array.isArray(value) || !value.every(isSafeInt)) {
-    throw malformed(operation, "an `origins` that is neither null nor a list of offsets");
-  }
-  return value;
-}
-
-/**
- * The fold-end map `document` holds at `origin_ends`, or `null` when the module omitted
- * it because `origins[k] + 1` is exact for every entry. Astral source scalars and
- * collapsed multi-scalar whitespace runs are the two cases that need the end map.
- */
-export function originEndsOf(document: JsonObject, operation: string): readonly number[] | null {
-  const value = document["origin_ends"];
-  if (value === undefined || value === null) {
-    return null;
-  }
-  if (!Array.isArray(value) || !value.every(isSafeInt)) {
-    throw malformed(operation, "an `origin_ends` that is neither null nor a list of offsets");
-  }
-  return value;
-}
-
-/** One unfolded span, preserving either `[start, end]` pair or object shape. */
-function spanInputOf(span: unknown, operation: string): SpanInput {
-  if (Array.isArray(span) && span.length === 2 && isSafeInt(span[0]) && isSafeInt(span[1])) {
-    return [span[0], span[1]];
-  }
-  if (isObject(span)) {
-    const { start, end } = span;
-    if (isSafeInt(start) && isSafeInt(end)) {
-      return { ...span, start, end };
-    }
-  }
-  throw malformed(operation, "a span that is neither an object nor a `[start, end]` pair");
-}
-
-/** The spans `unfoldSpans` mapped, in the order they were passed: objects, or pairs. */
-export function spanListOf(source: string, operation: string): SpanInput[] {
-  return arrayOf(
-    parse(source, operation),
-    operation,
-    "a document that is not a span list",
-    spanInputOf,
   );
 }
