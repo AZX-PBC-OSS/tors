@@ -486,6 +486,37 @@ impl KeyFamily {
         }
     }
 
+    /// The report's span type name for this family: `api_keys:<family>`.
+    /// A `&'static str` so the Python report marshalling never allocates an
+    /// owned name per span.
+    pub const fn report_name(&self) -> &'static str {
+        match self {
+            KeyFamily::OpenAi => "api_keys:openai",
+            KeyFamily::Anthropic => "api_keys:anthropic",
+            KeyFamily::Google => "api_keys:google",
+            KeyFamily::Fireworks => "api_keys:fireworks",
+            KeyFamily::Modal => "api_keys:modal",
+            KeyFamily::GitHub => "api_keys:github",
+            KeyFamily::Minted => "api_keys:minted",
+            KeyFamily::Jwt => "api_keys:jwt",
+            KeyFamily::Aws => "api_keys:aws",
+            KeyFamily::Xai => "api_keys:xai",
+            KeyFamily::GcpOauth => "api_keys:gcp_oauth",
+            KeyFamily::Pem => "api_keys:pem",
+            KeyFamily::Azure => "api_keys:azure",
+            KeyFamily::GitLab => "api_keys:gitlab",
+            KeyFamily::Airtable => "api_keys:airtable",
+            KeyFamily::SendGrid => "api_keys:sendgrid",
+            KeyFamily::WebhookSecret => "api_keys:webhook_secret",
+            KeyFamily::HuggingFace => "api_keys:huggingface",
+            KeyFamily::Groq => "api_keys:groq",
+            KeyFamily::Npm => "api_keys:npm",
+            KeyFamily::Pypi => "api_keys:pypi",
+            KeyFamily::Slack => "api_keys:slack",
+            KeyFamily::Stripe => "api_keys:stripe",
+        }
+    }
+
     /// The selection-mask bit for this family.
     pub(crate) const fn bit(&self) -> u32 {
         1u32 << (*self as u32)
@@ -3448,6 +3479,20 @@ pub enum SpanKind {
     Phone,
     Key(KeyFamily),
     Structured(StructuredRule),
+}
+
+impl SpanKind {
+    /// The report's `type` field: the static rule or family span name.
+    /// A `&'static str` so the Python binding carries names without an owned
+    /// `String` allocation per span.
+    pub const fn report_name(&self) -> &'static str {
+        match self {
+            SpanKind::Email => "contact_email",
+            SpanKind::Phone => "contact_phone",
+            SpanKind::Key(family) => family.report_name(),
+            SpanKind::Structured(rule) => rule.name(),
+        }
+    }
 }
 
 /// One substitution a recorded pass made, in the pass's OWN input
@@ -8814,6 +8859,19 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 matches!(scrub_pii(&non_match, keys_only, ""), Cow::Borrowed(_)),
                 "unexpected JWT match on {non_match:?}"
             );
+        }
+    }
+
+    #[test]
+    fn report_span_names_match_the_static_report_contract() {
+        assert_eq!(SpanKind::Email.report_name(), "contact_email");
+        assert_eq!(SpanKind::Phone.report_name(), "contact_phone");
+        for (family, name) in KeyFamily::ALL.iter().zip(KEY_FAMILY_NAMES) {
+            assert_eq!(family.report_name(), format!("api_keys:{}", family.name()));
+            assert_eq!(family.report_name(), format!("api_keys:{name}"));
+        }
+        for rule in StructuredRule::ALL {
+            assert_eq!(SpanKind::Structured(rule).report_name(), rule.name());
         }
     }
 }

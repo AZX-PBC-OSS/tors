@@ -3433,6 +3433,54 @@ def test_scrub_pii_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     )
 
 
+# Dense PII/secret report cells: one static-named match per fixed-width unit,
+# so an uninterrupted O(spans) dict loop would hold the GIL for the whole
+# report; the shared chunked builder keeps the worst gap in the dict-heavy
+# marshalling band and the static names allocate no per-span String.
+_PII_DENSE_MATCHES = 200_000
+_PII_DENSE_UNIT = "a@b.co "
+_SECRET_DENSE_MATCHES = 200_000
+_SECRET_DENSE_UNIT = "AKIA" "B2C4E6G8H1J3K5M9 "
+
+
+def test_scrub_pii_report_match_dense_keeps_event_loop_responsive() -> None:
+    """``tors.scrub_pii_report`` over 200,000 email matches: the recorded
+    pipeline and byte->char span rendering run under one ``py.detach``, and
+    the O(spans) span dict list is built through the shared chunked
+    marshalling with static ``contact_email`` names."""
+    corpus = _PII_DENSE_UNIT * _PII_DENSE_MATCHES
+    expected_unit = tors.scrub_pii(_PII_DENSE_UNIT, ["contact_email"], salt="")
+    held: list[dict[str, object]] = []
+
+    def call() -> int:
+        report = tors.scrub_pii_report(corpus, ["contact_email"], salt="")
+        spans = report["spans"]
+        assert isinstance(spans, list)
+        assert len(spans) == _PII_DENSE_MATCHES
+        held.append(report)
+        return len(spans)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        report = held[0]
+        assert report["text"] == expected_unit * _PII_DENSE_MATCHES
+        assert report["redacted"] == {"contact_email": _PII_DENSE_MATCHES}
+        assert report["skipped"] == {}
+        spans = report["spans"]
+        assert isinstance(spans, list)
+        assert all(
+            span == {"type": "contact_email", "start": 7 * i, "end": 7 * i + 6}
+            for i, span in enumerate(spans)
+        )
+        held.clear()
+
+
 def _secrets_corpus(size_bytes: int) -> str:
     """Log-shaped text with one credential shape every other line (an
     AWS access key, a Slack token, a Stripe key, a GitHub token, a
@@ -3486,6 +3534,48 @@ def test_scrub_secrets_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
     asyncio.run(
         _assert_loop_stays_responsive(lambda: asyncio.to_thread(tors.scrub_secrets, corpus))
     )
+
+
+def test_scrub_secrets_report_match_dense_keeps_event_loop_responsive() -> None:
+    """``tors.scrub_secrets_report`` over 200,000 AWS-key matches: the
+    single-pass scan runs under ``py.detach``, and the dense span dict list is
+    built through the shared chunked marshalling with static ``aws_access_key``
+    names."""
+    corpus = _SECRET_DENSE_UNIT * _SECRET_DENSE_MATCHES
+    expected_unit = tors.scrub_secrets(
+        _SECRET_DENSE_UNIT, ["aws_access_key"], salt=""
+    )
+    held: list[dict[str, object]] = []
+
+    def call() -> int:
+        report = tors.scrub_secrets_report(
+            corpus, ["aws_access_key"], salt=""
+        )
+        spans = report["spans"]
+        assert isinstance(spans, list)
+        assert len(spans) == _SECRET_DENSE_MATCHES
+        held.append(report)
+        return len(spans)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        report = held[0]
+        assert report["text"] == expected_unit * _SECRET_DENSE_MATCHES
+        assert report["redacted"] == {"aws_access_key": _SECRET_DENSE_MATCHES}
+        spans = report["spans"]
+        assert isinstance(spans, list)
+        assert all(
+            span
+            == {"type": "aws_access_key", "start": 21 * i, "end": 21 * i + 20}
+            for i, span in enumerate(spans)
+        )
+        held.clear()
 
 
 def _fold_corpus(size_bytes: int) -> str:
@@ -3712,8 +3802,9 @@ def test_compiled_redactor_folded_spans_in_a_thread_keeps_the_event_loop_at_hear
     folds the whole text, scans both lanes, maps folded candidates back, and
     resolves the overlaps -- all inside its single ``py.detach``. The corpus
     is the non-identity fold shape with nothing for the consumer rules to
-    match, so the O(spans) dict marshalling that a span report otherwise pays
-    with the GIL held is absent here and the detached pass dominates.
+    match, so the O(spans) dict marshalling is absent here and the detached
+    pass dominates (the match-dense cell below pins that chunked marshalling
+    band directly).
 
     Measured on the dev box (ambient load ~4, 6 samples): worst gaps 12.1ms of
     65-67ms walls (ratio 0.18-0.19), the shared ratio budget holds with ~1.6x
@@ -3726,6 +3817,134 @@ def test_compiled_redactor_folded_spans_in_a_thread_keeps_the_event_loop_at_hear
             lambda: asyncio.to_thread(_folded_span_report, redactor, corpus)
         )
     )
+
+
+# The match-dense report marshalling cells. A deterministic corpus with
+# one match per two-character unit, sized so an uninterrupted O(spans) dict
+# construction would hold the GIL well past the heartbeat budgets, while the
+# shared ``build_list_chunked`` cadence (~7ms, sampled every 4,096 items) keeps
+# the worst gap in the dict-heavy marshalling band the ``chunk_markdown`` cells
+# measure on this suite. Every cell asserts its exact non-empty output and
+# match count alongside the responsiveness check.
+_REPORT_DENSE_MATCHES = 200_000
+_REPORT_DENSE_LITERAL_UNIT = "x "
+_REPORT_DENSE_FOLDED_UNIT = "\uff58 "  # fullwidth x -> ASCII x under NFKC
+_REPORT_MARSHALLING_RATIO_BUDGET = 0.60
+
+
+def _dense_literal_redactor() -> tors.CompiledRedactor:
+    return tors.CompiledRedactor(
+        [tors.Rule.literals("dense_hit", ["x"], label="dense_label")]
+    )
+
+
+def _assert_dense_redactor_spans(
+    spans: list[dict[str, object]], count: int
+) -> None:
+    assert len(spans) == count
+    assert {span["rule"] for span in spans} == {"dense_hit"}
+    assert {span["label"] for span in spans} == {"dense_label"}
+    assert all(
+        span["start"] == 2 * index and span["end"] == 2 * index + 1
+        for index, span in enumerate(spans)
+    )
+    for index in (0, count // 2, count - 1):
+        start = 2 * index
+        assert spans[index] == {
+            "start": start,
+            "end": start + 1,
+            "rule": "dense_hit",
+            "label": "dense_label",
+        }
+
+
+def test_redactor_find_spans_match_dense_keeps_event_loop_responsive() -> None:
+    """``CompiledRedactor.find_spans`` on a match-dense 400k-character corpus
+    (200,000 spans): the document scan runs under ``py.detach`` and the
+    returned span dicts are built through the shared chunked marshalling, so
+    the dense O(spans) list never holds the GIL for one uninterrupted pass."""
+    redactor = _dense_literal_redactor()
+    corpus = _REPORT_DENSE_LITERAL_UNIT * _REPORT_DENSE_MATCHES
+    held: list[list[dict[str, object]]] = []
+
+    def call() -> int:
+        spans = redactor.find_spans(corpus)
+        assert len(spans) == _REPORT_DENSE_MATCHES
+        assert spans
+        held.append(spans)
+        return len(spans)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        _assert_dense_redactor_spans(held[0], _REPORT_DENSE_MATCHES)
+        held.clear()
+
+
+def test_redactor_scrub_report_match_dense_keeps_event_loop_responsive() -> None:
+    """``CompiledRedactor.scrub_report`` on the same dense corpus: the
+    report's span list is the same shared chunked dict list (attached
+    directly, never re-wrapped), and the report's text/counts stay exact."""
+    redactor = _dense_literal_redactor()
+    corpus = _REPORT_DENSE_LITERAL_UNIT * _REPORT_DENSE_MATCHES
+    held: list[dict[str, object]] = []
+
+    def call() -> int:
+        report = redactor.scrub_report(corpus)
+        spans = report["spans"]
+        assert isinstance(spans, list)
+        assert len(spans) == _REPORT_DENSE_MATCHES
+        held.append(report)
+        return len(spans)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        report = held[0]
+        assert report["text"] == "*** " * _REPORT_DENSE_MATCHES
+        assert report["counts"] == {"dense_hit": _REPORT_DENSE_MATCHES}
+        spans = report["spans"]
+        assert isinstance(spans, list)
+        _assert_dense_redactor_spans(spans, _REPORT_DENSE_MATCHES)
+        held.clear()
+
+
+def test_redactor_find_spans_folded_match_dense_keeps_event_loop_responsive() -> None:
+    """``CompiledRedactor.find_spans_folded`` over a non-identity NFKC fold
+    (fullwidth x -> ASCII x): the folded scan maps all 200,000 matches back to
+    the argument and marshals the same shared chunked span dict list."""
+    redactor = _dense_literal_redactor()
+    corpus = _REPORT_DENSE_FOLDED_UNIT * _REPORT_DENSE_MATCHES
+    held: list[list[dict[str, object]]] = []
+
+    def call() -> int:
+        spans = redactor.find_spans_folded(
+            corpus, mode="nfkc_invisible", resolve_overlaps=False
+        )
+        assert len(spans) == _REPORT_DENSE_MATCHES
+        held.append(spans)
+        return len(spans)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        _assert_dense_redactor_spans(held[0], _REPORT_DENSE_MATCHES)
+        held.clear()
 
 
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
@@ -5767,59 +5986,147 @@ def test_ndcg_at_k_on_a_large_ranking_keeps_the_loop_under_the_ceiling() -> None
     )
 
 
-# The ground_sentences cell's advisory-band magnitude gate input (see
-# ``_strikes_within_band``): the by-design 4-key dict marshalling band --
-# measured ~40-50ms worst gaps at 3 MiB (~55k sentences). The gate's
-# bound: 4 x 50ms = 200ms of gap (the cell is ceiling-only, gap axis
-# only); a GIL-signature strike at/above it raises even in this advisory
-# cell (a held whole pass walls ~400ms and convicts; the observed band
-# sits 4x under the bound).
-_GROUND_SENTENCES_BAND_GAP_TOP_S = 0.050
-
-
 def test_ground_sentences_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
-    """The grounding batch's GIL claim, pinned directly (the chunk-family
-    cell's shape): the whole segment/tokenize/score pass (sentence
-    segmentation, the grounding tokenizer, and every sentence's ROUGE-W DP)
-    runs under one ``py.detach``, and the GIL-held residue is the
-    O(sentences) 4-key dict marshalling (the plain-``Vec`` list class;
-    ~222k sentences at 12 MiB of the chatlog corpus, the
-    sentence_bounds cell's segment density).
-
-    Ceiling-only (``ratio_budget=None``, the chunk-family precedent): the
-    sentence dicts' marshalling is the family's documented residue class,
-    and the walls sit where a detach regression (the whole pass held)
-    blows the 100ms ceiling in every sample. The ceiling alone is NOT the
-    pin -- the pin is the magnitude-gated verdict (the chunk-family
-    cell's, ``_GROUND_SENTENCES_BAND_GAP_TOP_S``): the red side is
-    asserted mechanically by the module's shared harness (a GIL-held
-    whole pass holds at ratio ~1.0) and convicts through the gate.
-
-    Corpus size 3 MiB, deliberately under the suite's 12 MiB default:
-    the per-sentence residue is a 4-KEY dict (~0.7-0.8µs each, a hash
-    table, not a 2-tuple), so at 12 MiB of the chatlog corpus (~222k
-    sentences) the marshalling alone is ~170ms, past the 100ms ceiling,
-    a budget the residue can never meet (the sentence_bounds list cell's
-    2-tuples are ~5x cheaper per element). At 3 MiB (~55k sentences,
-    measured ~40-50ms worst gaps of ~400ms walls: the ping floor plus
-    the dict band, ~2x margin) the ceiling-only cell passes as designed
-    and a held pass (~400ms) still misses the ceiling in every sample.
-
-    The advisory verdict's magnitude bound (the lost-detach case): the
-    band-stretch excuse covers only GIL-signature strikes under 4 x 50ms
-    = 200ms of gap (``_GROUND_SENTENCES_BAND_GAP_TOP_S``, the gap axis
-    only -- the cell is ceiling-only); a strike at/above it raises even
-    in this advisory cell, and the held pass's ~400ms sits 2x past it."""
+    """The grounding batch's GIL claim, pinned directly: the whole
+    segment/tokenize/score pass (sentence segmentation, the grounding
+    tokenizer, and every sentence's ROUGE-W DP) runs under one
+    ``py.detach``, and the O(sentences) 4-key dict marshalling is built
+    through the shared chunked builder (the dense ``ground_sentences`` cell
+    below pins the marshalling band on its own; this cell keeps the real
+    query-scoring pass at 3 MiB of the chatlog corpus, ~55k sentences)."""
     corpus = _CORPORA["chatlog"](3 * _MIB)
-    asyncio.run(
-        _assert_loop_stays_responsive(
-            lambda: asyncio.to_thread(
-                tors.ground_sentences, corpus, "torque spec window acknowledged"
-            ),
-            ratio_budget=None,
-            band_top_s=_GROUND_SENTENCES_BAND_GAP_TOP_S,
+    expected_sentences = len(tors.sentence_bounds(corpus))
+    assert expected_sentences > 50_000
+    held: list[dict[str, object]] = []
+
+    def call() -> int:
+        result = tors.ground_sentences(corpus, "torque spec window acknowledged")
+        sentences = result["sentences"]
+        assert isinstance(sentences, list)
+        assert len(sentences) == expected_sentences
+        held.append(result)
+        return len(sentences)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+            )
         )
-    )
+        sentences = held[0]["sentences"]
+        assert isinstance(sentences, list)
+        assert sentences[0]["start"] == 0
+        assert sentences[-1]["end"] == len(corpus)
+        for index in (0, len(sentences) // 2, len(sentences) - 1):
+            entry = sentences[index]
+            assert corpus[entry["start"] : entry["end"]] == entry["text"]
+        held.clear()
+
+
+# Dense grounding report corpora: one short sentence per fixed-width unit, so
+# the O(sentences) dict list is the dominant ``chunked builder`` band while
+# the detached segmentation/extraction pass stays cheap.
+_GROUNDING_DENSE_SENTENCES = 200_000
+_GROUNDING_DENSE_SENTENCE = "A. "
+
+
+def test_ground_sentences_match_dense_keeps_event_loop_responsive() -> None:
+    """``tors.ground_sentences`` over 200,000 sentences (token-free query, so
+    the detached pass is segmentation plus text extraction and the O(sentences)
+    dict marshalling is the exposed band): asserts the exact dense report and
+    heartbeat responsiveness through the shared chunked marshalling."""
+    sentence = _GROUNDING_DENSE_SENTENCE
+    corpus = sentence * _GROUNDING_DENSE_SENTENCES
+    assert tors.sentence_bounds(sentence) == [(0, len(sentence))]
+    held: list[dict[str, object]] = []
+
+    def call() -> int:
+        result = tors.ground_sentences(corpus, "")
+        sentences = result["sentences"]
+        assert isinstance(sentences, list)
+        assert len(sentences) == _GROUNDING_DENSE_SENTENCES
+        held.append(result)
+        return len(sentences)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        result = held[0]
+        assert result["score"] == 0.0
+        entries = result["sentences"]
+        assert isinstance(entries, list)
+        width = len(sentence)
+        assert all(
+            entry
+            == {
+                "text": sentence,
+                "start": width * index,
+                "end": width * (index + 1),
+                "score": 0.0,
+            }
+            for index, entry in enumerate(entries)
+        )
+        held.clear()
+
+
+def test_grounding_report_match_dense_keeps_event_loop_responsive() -> None:
+    """``tors.grounding_report`` over the same 200,000 sentences with no
+    sources: the detached pass segments and extracts every reported sentence,
+    and the 6-key sentence dict list is built through the shared chunked
+    marshalling; the exact report shape and count are asserted alongside the
+    heartbeat budget."""
+    sentence = _GROUNDING_DENSE_SENTENCE
+    corpus = sentence * _GROUNDING_DENSE_SENTENCES
+    held: list[dict[str, object]] = []
+
+    def call() -> int:
+        report = tors.grounding_report(corpus, [])
+        sentences = report["sentences"]
+        assert isinstance(sentences, list)
+        assert len(sentences) == _GROUNDING_DENSE_SENTENCES
+        held.append(report)
+        return len(sentences)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        report = held[0]
+        assert report["aggregate"] == {
+            "grounded_ratio": 0.0,
+            "grounded": 0,
+            "sentences": _GROUNDING_DENSE_SENTENCES,
+            "mean_score": 0.0,
+            "best_score": 0.0,
+            "coverage": 0.0,
+            "query_score": 0.0,
+        }
+        entries = report["sentences"]
+        assert isinstance(entries, list)
+        width = len(sentence)
+        assert all(
+            entry
+            == {
+                "text": sentence,
+                "start": width * index,
+                "end": width * (index + 1),
+                "best_source": None,
+                "score": 0.0,
+                "grounded": False,
+            }
+            for index, entry in enumerate(entries)
+        )
+        held.clear()
 
 
 def test_grounding_coverage_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:

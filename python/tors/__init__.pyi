@@ -325,7 +325,10 @@ AUTH_HEADER_SCHEMES: tuple[str, ...]
 # signal; always {} when families=None), and the redaction spans under
 # "spans" (ordered by start, codepoint indices into the INPUT text,
 # {"type": <rule> | "api_keys:<family>", "start": int, "end": int}).
-# Empty input is the empty accounting. Same single-detach GIL model.
+# Empty input is the empty accounting. Same single-detach GIL model; the
+# span dict list is built through the shared chunked marshalling (GIL-
+# yielding every ~7ms on large reports), and Rust span names stay borrowed
+# static strings with no per-span owned `String` allocation.
 #
 # max_input_chars caps the Unicode scalar values one call accepts. A report
 # always refuses an oversized text with .kind == "input_limit_exceeded": an
@@ -415,7 +418,10 @@ SECRET_RULES_ALL: tuple[SecretRuleName, ...]
 # codepoint indices into the INPUT text, {"type": ..., "start": int,
 # "end": int}). The scan is one pass, so the spans are input coordinates
 # with no offset mapping. Empty input is the empty accounting. Same
-# single-detach GIL model.
+# single-detach GIL model; the span dict list is built through the shared
+# chunked marshalling (GIL-yielding every ~7ms on large reports), and Rust
+# span names stay borrowed static strings with no per-span owned `String`
+# allocation.
 #
 # max_input_chars caps the Unicode scalar values one call accepts, and a
 # report always refuses an oversized text.
@@ -1471,7 +1477,10 @@ class CompiledRedactor:
     keys share one probe bank. The object is immutable and
     shareable across threads. The rules are
     the direct mapping schema (``Rule``/``Seg``/``Replace`` are typed
-    builders for it), and every scan method releases the GIL.
+    builders for it), and every scan method releases the GIL; the span-report
+    dict lists (``find_spans``, ``find_spans_folded``, ``scrub_report``) are
+    built through the shared chunked marshalling, yielding the GIL every ~7ms
+    on large reports.
 
     ``default_replace`` is the replacement used by rules that carry no
     ``replace`` field (``None`` means the ``"***"`` literal). ``salt=None``
@@ -2428,7 +2437,8 @@ def grounding_coverage(source: str, text: str) -> float: ...
 #
 # GIL note: the argument borrows under the GIL, the whole tokenize/score/
 # select pass under one py.detach (the is_grounded shape): the GIL-held
-# residue is only the O(snippets) dict marshalling.
+# residue is only the O(snippets) dict marshalling, built through the shared
+# chunked marshalling (GIL-yielding every ~7ms on large lists).
 def highlight(
     query: str,
     text: str,
@@ -2469,7 +2479,8 @@ def highlight(
 # GIL note: the argument borrows under the GIL, the whole segment/tokenize/
 # score pass (linear in the text at a bounded query width) under one
 # py.detach (the highlight shape): the GIL-held residue is only the
-# O(sentences) dict marshalling.
+# O(sentences) dict marshalling, built through the shared chunked
+# marshalling (GIL-yielding every ~7ms on large reports).
 def ground_sentences(
     text: str,
     query: str,
@@ -2497,7 +2508,8 @@ def ground_sentences(
 # GIL note: ONE detached pass for the WHOLE report (the composition runs
 # server-side, never one detach per sentence: the underlying primitives
 # already detach their own passes when called directly); the residue is
-# only the O(sentences) dict marshalling.
+# only the O(sentences) dict marshalling, built through the shared chunked
+# marshalling (GIL-yielding every ~7ms on large reports).
 def grounding_report(
     text: str,
     sources: list[str],

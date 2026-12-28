@@ -1,6 +1,6 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyDict, PyString};
 use pyo3::{Py, PyAny};
 
 use crate::py::_borrow::{
@@ -11,6 +11,7 @@ use crate::py::_limit::{
     check_scrub_limit_pre_borrow, extract_max_input_chars_index, parse_limit_policy,
     refuse_report_limit_pre_borrow, resolve_max_input_chars, value_error,
 };
+use crate::py::char_span_dicts;
 use crate::secret_impl::{self, SecretKind, SecretRules};
 
 /// The `rules=` parameter's accepted spellings, the same
@@ -162,7 +163,10 @@ pub fn scrub_secrets(
 /// GIL model: the same single detach as `scrub_secrets` — the whole
 /// recorded pass (scan, splice, digests, the byte-to-codepoint span
 /// rendering) under one `py.detach`, then the O(output + spans) dict
-/// marshalling.
+/// marshalling. The span dict list is built through the shared
+/// `build_list_chunked` helper (the same ~7ms / 4,096-item release cadence
+/// as `slice_to_list`), and each span `type` is a static `&'static str`
+/// carried end to end with no per-span owned `String` allocation.
 ///
 /// `max_input_chars` caps the Unicode scalar values one call accepts. A
 /// report always refuses an oversized text with `.kind ==
@@ -196,17 +200,7 @@ pub fn scrub_secrets_report(
             redacted.set_item(SecretKind::ALL[i].name(), c)?;
         }
     }
-    let span_dicts: Vec<Bound<'_, PyDict>> = char_spans
-        .iter()
-        .map(|(kind, start, end)| {
-            let span = PyDict::new(py);
-            span.set_item("type", kind)?;
-            span.set_item("start", start)?;
-            span.set_item("end", end)?;
-            Ok(span)
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    let spans = PyList::new(py, span_dicts)?;
+    let spans = char_span_dicts(py, &char_spans)?;
     let report = PyDict::new(py);
     report.set_item("text", out_text)?;
     report.set_item("redacted", redacted)?;
@@ -217,11 +211,52 @@ pub fn scrub_secrets_report(
 /// Render the report's byte-offset spans as `(type, char_start,
 /// char_end)` — the py layer's one shared renderer (`super::
 /// render_char_spans`), the same one the `scrub_pii_report` binding
-/// runs; this binding's span→name mapping fed in.
-fn render_char_spans(text: &str, spans: &[secret_impl::SecretSpan]) -> Vec<(String, usize, usize)> {
+/// runs; this binding's static span→name lookup fed in. The name stays a
+/// `&'static str` from `SecretKind::name` through the renderer, so no span
+/// allocates an owned name.
+fn render_char_spans(
+    text: &str,
+    spans: &[secret_impl::SecretSpan],
+) -> Vec<(&'static str, usize, usize)> {
     let named = spans
         .iter()
-        .map(|s| (s.start, s.end, s.kind.name().to_string()))
+        .map(|s| (s.start, s.end, s.kind.name()))
         .collect::<Vec<_>>();
     super::render_char_spans(text, &named)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::py::counting_alloc::measure_allocations;
+
+    fn span(start: usize, end: usize) -> secret_impl::SecretSpan {
+        secret_impl::SecretSpan {
+            start,
+            end,
+            kind: SecretKind::AwsAccessKey,
+            head: secret_impl::SpanHead::Verbatim(4),
+        }
+    }
+
+    #[test]
+    fn report_span_names_are_static_and_do_not_allocate_per_span() {
+        let text = "a".repeat(2048);
+        let spans: Vec<secret_impl::SecretSpan> =
+            (0..1024).map(|index| span(index, index + 1)).collect();
+        let (rendered, stats) = measure_allocations(|| render_char_spans(&text, &spans));
+        assert_eq!(rendered.len(), 1024);
+        assert_eq!(rendered[0], ("aws_access_key", 0, 1));
+        assert_eq!(rendered[1023], ("aws_access_key", 1023, 1024));
+        assert!(
+            stats.bytes > 0,
+            "the measured render allocates its result vectors"
+        );
+        assert!(
+            stats.calls <= 64,
+            "scrub_secrets_report span rendering made {} allocations for 1024 spans; \
+             per-span owned String names must stay gone",
+            stats.calls
+        );
+    }
 }

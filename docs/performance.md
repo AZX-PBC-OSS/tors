@@ -24,7 +24,11 @@ the GIL with a periodic detached yield; `chunk_to_offsets` is its GIL-free
 twin).
 `minhash_signature`'s marshalling is bounded by contract (`num_perm` ints,
 ≤ 1024): 11 ms worst gaps over ~460 ms walls at 12 MiB, the ping floor plus
-that bounded list, with no streaming twin warranted.
+that bounded list, with no streaming twin warranted. The report span/sentence
+dict lists (`CompiledRedactor` spans, `scrub_pii_report` / `scrub_secrets_report`
+spans, `ground_sentences` / `grounding_report` sentences) share the chunked
+marshalling too, and PII/secret span names stay static `&'static str` end to
+end, with no per-span owned `String` allocations.
 
 One measured nuance: when the native pass is very fast, the O(output)
 return-marshalling residue is a structurally larger fraction of the wall, and
@@ -520,10 +524,17 @@ sparser list returns' measured stand-in at 170,037 sentences over the same
 exist for the retention that costs: the same sequence, streamed, each
 `__next__` holding the GIL for one tuple without retaining a Python tuple list.
 
-`word_bounds`, `grapheme_bounds`, and `chunk_markdown` share the chunked
-marshalling instead: large lists are built in chunks that periodically release
-the GIL (roughly every 7 ms), keeping a concurrent event loop responsive while
-the list is constructed (pinned in `tests/test_gil_release.py`). The O(spans) tuple
+`word_bounds`, `grapheme_bounds`, `chunk_markdown`, the report span/sentence
+dict lists (`CompiledRedactor.find_spans` / `find_spans_folded` /
+`scrub_report`, `scrub_pii_report`, `scrub_secrets_report`, `highlight`,
+`ground_sentences`, `grounding_report`), and the fold-family marshalling share
+the chunked marshalling instead: large lists are built in chunks that
+periodically release the GIL (roughly every 7 ms), keeping a concurrent event
+loop responsive while the list is constructed (pinned in
+`tests/test_gil_release.py`). PII and secret report span names are static
+`&'static str` values, so those spans pay no owned `String` allocation per
+span.
+The O(spans) tuple
 construction itself does not get cheaper (`word_bounds` on 12 MiB of prose
 still produces 3.67M spans), and one GIL-held cost remains that no chunking
 can spread, belonging to the caller rather than the call: CPython frees a
