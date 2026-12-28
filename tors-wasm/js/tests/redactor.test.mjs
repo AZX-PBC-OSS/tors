@@ -3361,6 +3361,71 @@ test("a log:auth_headers_extended builtin masks extended auth shapes with UTF-16
   );
 });
 
+test("an ambiguous unknown scheme masks its whole value atomically in the compiled redactor", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("auth", "log:auth_headers_extended")]),
+    (redactor) => {
+      const text = "Authorization: AbcdefGhijKlmnop token=SECRETALPHA";
+      assert.equal(redactor.scrub(text), "Authorization: ***");
+      assert.deepEqual(redactor.findSpans(text), [
+        { rule: "auth", label: "auth", start: 15, end: 49 },
+      ]);
+      assert.equal(text.slice(15, 49), "AbcdefGhijKlmnop token=SECRETALPHA");
+      assert.equal(
+        redactor.scrub("Authorization: AbcdefGhijKlmnop ***"),
+        "Authorization: *** ***",
+      );
+      assert.deepEqual(redactor.findSpans("Authorization: AbcdefGhijKlmnop ***"), [
+        { rule: "auth", label: "auth", start: 15, end: 31 },
+      ]);
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("auth", "log:auth_headers_extended", {
+        allowExact: ["AbcdefGhijKlmnop token=SECRETALPHA"],
+      }),
+    ]),
+    (redactor) => {
+      const text = "Authorization: AbcdefGhijKlmnop token=SECRETALPHA";
+      assert.equal(redactor.scrub(text), text);
+      assert.deepEqual(redactor.findSpans(text), []);
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("auth", "log:auth_headers_extended", {
+        allowExact: ["token=SECRETALPHA"],
+      }),
+    ]),
+    (redactor) => {
+      const text = "Authorization: AbcdefGhijKlmnop token=SECRETALPHA";
+      assert.equal(redactor.scrub(text), "Authorization: ***");
+      assert.deepEqual(redactor.findSpans(text), [
+        { rule: "auth", label: "auth", start: 15, end: 49 },
+      ]);
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("auth", "log:default")]),
+    (redactor) => {
+      const text =
+        "Authorization: Bearer abc\nX-Authorization: CustomSchemeSignature token=secret";
+      const want = "Authorization: Bearer ***\nX-Authorization: ***";
+      assert.equal(redactor.scrub(text), want);
+      assert.equal(redactor.scrubFolded(text, "renderless"), want);
+      assert.equal(redactor.scrubFolded(want, "renderless"), want);
+      const nested =
+        "Authorization: Bearer X-Authorization: CustomSchemeSignature token=secret";
+      assert.equal(redactor.scrub(nested), "Authorization: Bearer X-Authorization: ***");
+      assert.equal(
+        redactor.scrubFolded(nested, "renderless"),
+        "Authorization: Bearer X-Authorization: ***",
+      );
+    },
+  );
+});
+
 test("a log:auth_headers_strict builtin resolves one credential and keeps prose", () => {
   withHandle(
     CompiledRedactor.fromRules([Rule.builtin("narrow", "log:auth_headers_strict")]),
@@ -3948,17 +4013,26 @@ test("a strict auth allowlist keeps quoted values, parameter lists, and exact ma
     });
     for (const text of [quoted, 'Authorization: CustomScheme "public-a", secret-b']) {
       withHandle(prefix(['CustomScheme "public-']), (redactor) => {
-        assert.equal(redactor.scrub(text), text, `${spec}: ${text}`);
-        assert.equal(redactor.contains(text), false, `${spec}: ${text}`);
-        assert.deepEqual(redactor.findSpans(text), [], `${spec}: ${text}`);
+        const expected = spec === "log:all" ? "Authorization: CustomScheme ***" : text;
+        assert.equal(redactor.scrub(text), expected, `${spec}: ${text}`);
+        assert.equal(redactor.contains(text), spec === "log:all", `${spec}: ${text}`);
+        if (spec !== "log:all") {
+          assert.deepEqual(redactor.findSpans(text), [], `${spec}: ${text}`);
+        }
       });
     }
 
     // A `#auth-param` list is one structured credential, so an exemption that
-    // matches it covers the whole value and never takes it apart.
+    // matches it covers the whole value and never takes it apart. Under
+    // `log:all`, an exempt strict candidate falls back to the non-strict
+    // credential-only span whose subject excludes the scheme.
     const params = "Authorization: CustomScheme public-a=1, secret-b=2";
     withHandle(prefix(["CustomScheme public-"]), (redactor) => {
-      assert.equal(redactor.scrub(params), params, spec);
+      assert.equal(
+        redactor.scrub(params),
+        spec === "log:all" ? "Authorization: CustomScheme ***" : params,
+        spec,
+      );
     });
 
     // A whole-value exemption is atomic in both spellings, even when a prefix
@@ -3973,9 +4047,14 @@ test("a strict auth allowlist keeps quoted values, parameter lists, and exact ma
           }),
         ]),
         (redactor) => {
-          assert.equal(redactor.scrub(text), text, spec);
-          assert.equal(redactor.contains(text), false, spec);
-          assert.deepEqual(redactor.findSpans(text), [], spec);
+          if (spec === "log:all") {
+            assert.equal(redactor.scrub(text), "Authorization: CustomScheme ***", spec);
+            assert.equal(redactor.contains(text), true, spec);
+          } else {
+            assert.equal(redactor.scrub(text), text, spec);
+            assert.equal(redactor.contains(text), false, spec);
+            assert.deepEqual(redactor.findSpans(text), [], spec);
+          }
         },
       );
     }

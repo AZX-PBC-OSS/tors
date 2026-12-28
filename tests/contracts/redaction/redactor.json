@@ -266,6 +266,112 @@
       "must_not_contain": ["CustomScheme", "SECRETVALUE"],
       "must_preserve": ["X-Api-Key=", "&Proxy-Authorization="],
       "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "builtin-log-default-masks-unknown-scheme-credential",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "builtin", "name": "log_default", "builtin": "log:default"}
+      ],
+      "input": "Authorization: SSWS SECRETALPHA123",
+      "options": {},
+      "expected_text": "Authorization: SSWS ***",
+      "must_not_contain": ["SECRETALPHA123"],
+      "must_preserve": ["Authorization: SSWS "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "builtin-log-default-punctuation-scheme-keeps-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "builtin", "name": "log_default", "builtin": "log:default"}
+      ],
+      "input": "Authorization: custom+scheme SECRETALPHA123",
+      "options": {},
+      "expected_text": "Authorization: custom+scheme ***",
+      "must_not_contain": ["SECRETALPHA123"],
+      "must_preserve": ["Authorization: custom+scheme "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "builtin-log-default-opaque-punctuation-fails-closed-whole",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "builtin", "name": "log_default", "builtin": "log:default"}
+      ],
+      "input": "Authorization: opaque_tok_with_digit_123456 SECRETALPHA123",
+      "options": {},
+      "expected_text": "Authorization: ***",
+      "expected_spans": [
+        {"start": 15, "end": 58, "rule": "log_default", "label": "log_default"}
+      ],
+      "must_not_contain": ["opaque_tok_with_digit_123456", "SECRETALPHA123"],
+      "must_preserve": ["Authorization: "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "builtin-log-default-ambiguous-masks-whole-value",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "builtin", "name": "log_default", "builtin": "log:default"}
+      ],
+      "input": "Authorization: AbcdefGhijKlmnop token=SECRETALPHA",
+      "options": {},
+      "expected_text": "Authorization: ***",
+      "expected_spans": [
+        {"start": 15, "end": 49, "rule": "log_default", "label": "log_default"}
+      ],
+      "must_not_contain": ["AbcdefGhijKlmnop", "SECRETALPHA"],
+      "must_preserve": ["Authorization: "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "builtin-extended-ambiguous-allowlist-subject-is-whole-value",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "label": "auth",
+          "builtin": "log:auth_headers_extended",
+          "allow_exact": ["AbcdefGhijKlmnop token=SECRETALPHA"]
+        }
+      ],
+      "input": "Authorization: AbcdefGhijKlmnop token=SECRETALPHA",
+      "options": {},
+      "expected_text": "Authorization: AbcdefGhijKlmnop token=SECRETALPHA",
+      "expected_spans": [],
+      "must_not_contain": [],
+      "must_preserve": ["AbcdefGhijKlmnop token=SECRETALPHA"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "builtin-extended-ambiguous-credential-suffix-does-not-exempt-whole",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "label": "auth",
+          "builtin": "log:auth_headers_extended",
+          "allow_exact": ["token=SECRETALPHA"]
+        }
+      ],
+      "input": "Authorization: AbcdefGhijKlmnop token=SECRETALPHA",
+      "options": {},
+      "expected_text": "Authorization: ***",
+      "expected_spans": [
+        {"start": 15, "end": 49, "rule": "auth", "label": "auth"}
+      ],
+      "must_not_contain": ["AbcdefGhijKlmnop", "SECRETALPHA"],
+      "must_preserve": ["Authorization: "],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
   "reserved_ids": []

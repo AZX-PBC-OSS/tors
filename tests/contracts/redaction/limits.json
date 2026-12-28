@@ -229,9 +229,9 @@
       ],
       "input": "authorization: a key=b\nauthorization: a key=b\nauthorization: a key=b\nauthorization: a key=b\nAuthorization: Bearer SECRETVALUE",
       "options": {"max_rounds": 2, "fold_mode": "nfkc_renderless"},
-      "expected_text": "authorization: a key=b\nauthorization: a key=b\nauthorization: a key=b\nauthorization: a key=b\nAuthorization: Bearer ***",
-      "must_not_contain": ["SECRETVALUE"],
-      "must_preserve": ["authorization: a key=b", "Authorization: Bearer "],
+      "expected_text": "authorization: a ***\nauthorization: a ***\nauthorization: a ***\nauthorization: a ***\nAuthorization: Bearer ***",
+      "must_not_contain": ["key=b", "SECRETVALUE"],
+      "must_preserve": ["authorization: a ", "Authorization: Bearer "],
       "surfaces": ["rust", "python", "node"]
     },
     {

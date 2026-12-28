@@ -899,7 +899,7 @@ test("scrubLogText masks serialized header arrays with JSON.parse roundtrips", (
 });
 
 test("every published auth scheme masks in both header lanes", () => {
-  assert.equal(AUTH_HEADER_SCHEMES.length, 19, "the closed scheme table is 19 entries");
+  assert.equal(AUTH_HEADER_SCHEMES.length, 19, "the known scheme table is 19 entries");
   assert.equal(AUTH_HEADER_SCHEMES.at(-1), "Hawk", "Hawk is appended after NTLM");
   for (const scheme of AUTH_HEADER_SCHEMES) {
     const text = `Authorization: ${scheme} sekretvalue123`;
@@ -910,7 +910,7 @@ test("every published auth scheme masks in both header lanes", () => {
   }
 });
 
-test("the Hawk scheme masks its parameters and stays opt-in", () => {
+test("the Hawk scheme masks its parameters in every auth lane", () => {
   for (const text of [
     'Authorization: Hawk id="abc"',
     'Authorization: Hawk id="abc", mac="secret"',
@@ -920,12 +920,138 @@ test("the Hawk scheme masks its parameters and stays opt-in", () => {
   ]) {
     const schemeEnd = text.indexOf("Hawk") + "Hawk".length;
     const expected = `${text.slice(0, schemeEnd)} ***`;
-    for (const lane of ["auth_headers_extended", "auth_headers_strict"]) {
-      assert.equal(scrubLogText(text, [lane]), expected, `${text} in ${lane}`);
+    for (const rules of [
+      undefined,
+      ["auth_headers"],
+      ["auth_headers_extended"],
+      ["auth_headers_strict"],
+    ]) {
+      assert.equal(scrubLogText(text, rules), expected, `${text} in ${JSON.stringify(rules)}`);
     }
-    // The default header lane still recognizes only Bearer, Token, and Basic,
-    // so an operator opts in to Hawk explicitly.
-    assert.equal(scrubLogText(text), text, `${text} under the default rules`);
+  }
+  assert.equal(
+    scrubLogText("Authorization: opaque_tok"),
+    "Authorization: opaque_tok",
+    "scheme-less opaque tokens stay opt-in",
+  );
+  assert.equal(
+    scrubLogText("Authorization: opaque_tok_with_digit_123456", ["auth_headers_extended"]),
+    "Authorization: ***",
+  );
+});
+
+test("non-strict unknown schemes mask the credential and keep the scheme", () => {
+  for (const [text, expected] of [
+    ["Authorization: SSWS tok123", "Authorization: SSWS ***"],
+    [
+      "Proxy-Authorization: CustomScheme k1, k2",
+      "Proxy-Authorization: CustomScheme ***",
+    ],
+    ["Authorization: CustomSchemeSignature tok123", "Authorization: ***"],
+    ["Authorization: CustomSchemeSignature token=secret", "Authorization: ***"],
+    [
+      "Authorization: CustomSchemeSignature token=secret status=200",
+      "Authorization: *** status=200",
+    ],
+    ["Authorization: CustomSchemeSignature tok123 :: 401", "Authorization: *** :: 401"],
+    ["Authorization: AbcdefGhijKlmnop status=200", "Authorization: ***"],
+    ["Authorization: AbCdEfGhIjKlMnOp status=200", "Authorization: ***"],
+    [
+      "Authorization: F47AC10B-58CC-4372-A567-0E02B2C3D479 status=200",
+      "Authorization: ***",
+    ],
+    [
+      "Authorization: SharedAccessSignature sr=ns&sig=SECRET",
+      "Authorization: ***",
+    ],
+    ["Authorization: X-Custom-Auth-v2 tok123", "Authorization: ***"],
+    ["Authorization: CustomAuthSchemeV2 token=secret", "Authorization: ***"],
+    ["Authorization: AbcdefGhijKlmnop ***", "Authorization: *** ***"],
+    [
+      "Authorization: AbcdefGhijKlmnop Bearer~2cfeea2142b1",
+      "Authorization: *** Bearer~2cfeea2142b1",
+    ],
+    [
+      "?authorization=AbcdefGhijKlmnop status=200&next=1",
+      "?authorization=***&next=1",
+    ],
+    [
+      '{"Authorization": "AbcdefGhijKlmnop status=200"}',
+      '{"Authorization": "***"}',
+    ],
+    [
+      '{"authorization": ["SSWS tok123", "CustomScheme k1, k2"]}',
+      '{"authorization": ["SSWS ***", "CustomScheme ***"]}',
+    ],
+    [
+      '{"authorization": ["AbcdefGhijKlmnop status=200"]}',
+      '{"authorization": ["***"]}',
+    ],
+    [
+      '{"authorization": ["AbcdefGhijKlmnop ***"]}',
+      '{"authorization": ["*** ***"]}',
+    ],
+    [
+      "Authorization: AWS4-HMAC-SHA256 tok123",
+      "Authorization: AWS4-HMAC-SHA256 ***",
+    ],
+    [
+      "Authorization: aws4-hmac-sha256 Credential=a, Signature=b",
+      "Authorization: aws4-hmac-sha256 ***",
+    ],
+    ["Authorization: OAuth2 tok123", "Authorization: OAuth2 ***"],
+    ["Authorization: oauth2 tok123", "Authorization: oauth2 ***"],
+    ["Authorization: X-Auth2 tok123", "Authorization: X-Auth2 ***"],
+    ["Authorization: x-auth2 tok123", "Authorization: x-auth2 ***"],
+    ["Authorization: custom_scheme tok123", "Authorization: custom_scheme ***"],
+    ["Authorization: custom.scheme tok123", "Authorization: custom.scheme ***"],
+    ["Authorization: custom+scheme tok123", "Authorization: custom+scheme ***"],
+    ["Authorization: custom~scheme tok123", "Authorization: custom~scheme ***"],
+    ["Authorization: opaque_tok_with_digit_123456 tok123", "Authorization: ***"],
+    ["Authorization: TOKEN_ABC_12345678 tok123", "Authorization: ***"],
+  ]) {
+    for (const rules of [
+      undefined,
+      ["auth_headers"],
+      ["auth_headers_extended"],
+    ]) {
+      const out = scrubLogText(text, rules);
+      assert.equal(out, expected, `${text} in ${JSON.stringify(rules)}`);
+      assert.equal(scrubLogText(out, rules), out, `${text} fixed point`);
+    }
+  }
+  for (const [rules, text, expected] of [
+    [
+      ["auth_headers"],
+      "Authorization: opaque_tok_with_digit_123456 :: 401",
+      "Authorization: opaque_tok_with_digit_123456 :: 401",
+    ],
+    [
+      ["auth_headers_extended"],
+      "Authorization: opaque_tok_with_digit_123456 :: 401",
+      "Authorization: *** :: 401",
+    ],
+    [
+      ["auth_headers_extended"],
+      "Authorization: TOKEN_ABC_12345678 status=200",
+      "Authorization: ***",
+    ],
+    [
+      ["auth_headers_extended"],
+      "Authorization: AbcdefGhijKlmnop :: 401",
+      "Authorization: *** :: 401",
+    ],
+    [
+      ["auth_headers_strict"],
+      "Authorization: CustomSchemeSignature token=secret",
+      "Authorization: ***",
+    ],
+    ["all", "Authorization: CustomSchemeSignature token=secret", "Authorization: ***"],
+    ["all", "Authorization: CustomSchemeSignature tok123 :: 401", "Authorization: ***"],
+  ]) {
+    const out = scrubLogText(text, rules);
+    assert.equal(out, expected, `${text} in ${JSON.stringify(rules)}`);
+    assert.equal(scrubLogText(out, rules), out, `${text} fixed point`);
   }
 });
 

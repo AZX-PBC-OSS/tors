@@ -787,12 +787,16 @@ pub mod scan_impl;
 pub mod score_fusion_impl;
 #[cfg(feature = "redaction")]
 pub mod scrub_impl;
-// The closed HTTP authentication scheme table recognized by
-// `auth_headers_extended` and `auth_headers_strict` (default `auth_headers`
-// recognizes only `Bearer`, `Token`, and `Basic`), re-exported at the crate
-// root so a Rust consumer can classify an `Authorization` value exactly the
-// way the scrub does without importing the module that owns it. The module
-// path stays the definition; this is the stable top-level spelling.
+// The known HTTP authentication scheme table consulted by every auth-header
+// lane for membership and prefix recognition, including default `auth_headers`
+// ambiguity decisions, and used by `auth_headers_extended` and
+// `auth_headers_strict` as the known-scheme set that selects their per-scheme
+// value grammar. A scheme in this table keeps its scheme prefix in every
+// non-strict lane; an unknown candidate outside it that the opaque arm also
+// claims fails closed across the whole value. Re-exported at the crate root so
+// a Rust consumer can test known-scheme membership exactly the way the scanner
+// does without importing the module that owns it. The module path stays the
+// definition; this is the stable top-level spelling.
 #[cfg(feature = "redaction")]
 pub use scrub_impl::AUTH_HEADER_SCHEMES;
 #[cfg(feature = "full")]
@@ -1052,12 +1056,15 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "LOG_RULES_ALL",
         pyo3::types::PyTuple::new(m.py(), scrub_impl::LOG_RULES_ALL_NAMES)?,
     )?;
-    // The closed HTTP authentication scheme table recognized by
-    // `auth_headers_extended` and `auth_headers_strict` (default `auth_headers`
-    // recognizes only `Bearer`, `Token`, and `Basic`), in the scanner's own
-    // longest-first order: the single source is
-    // `scrub_impl::AUTH_HEADER_SCHEMES`, so the export can never drift from
-    // the scanner (and the tests pin the literal against the Rust table).
+    // The known HTTP authentication scheme table consulted by every auth-header
+    // lane for membership and prefix recognition, including default `auth_headers`
+    // ambiguity decisions, and used by `auth_headers_extended` and
+    // `auth_headers_strict` as the known-scheme set that selects their per-scheme
+    // value grammar (a scheme in this table keeps its prefix in every non-strict
+    // lane while ambiguous opaque-shaped unknown candidates fail closed), in the
+    // scanner's own longest-first order: the single source is
+    // `scrub_impl::AUTH_HEADER_SCHEMES`, so the export can never drift from the
+    // scanner (and the tests pin the literal against the Rust table).
     m.add(
         "AUTH_HEADER_SCHEMES",
         pyo3::types::PyTuple::new(m.py(), scrub_impl::AUTH_HEADER_SCHEMES)?,

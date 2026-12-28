@@ -1990,6 +1990,96 @@ class TestApiReferenceExamples:
         assert tors.strip_unstorable("a\ud800b") == "ab"
 
 
+    def test_scrub_log_text_unknown_scheme_frame_and_allowlist_examples(self) -> None:
+        # docs/api.md's known-table, ambiguous whole-value, diagnostic-tail,
+        # wrapper/escaped, and fused-allowlist worked examples.
+        for rules in (None, ["auth_headers_extended"], ["auth_headers_strict"], "all"):
+            assert tors.scrub_log_text(
+                "Authorization: AWS4-HMAC-SHA256 tok123", rules
+            ) == "Authorization: AWS4-HMAC-SHA256 ***", rules
+            assert tors.scrub_log_text(
+                "Authorization: ABCD4-HMAC-SHA256 tok123", rules
+            ) == "Authorization: ***", rules
+            assert tors.scrub_log_text(
+                "Authorization: AbcdefGhijKlmnop status=200", rules
+            ) == "Authorization: ***", rules
+            assert tors.scrub_log_text(
+                "Authorization: CustomSchemeSignature token=secret status=200",
+                rules,
+            ) == "Authorization: *** status=200", rules
+        for rules in (None, ["auth_headers_extended"]):
+            assert tors.scrub_log_text(
+                "Authorization: CustomSchemeSignature tok123 :: 401", rules
+            ) == "Authorization: *** :: 401", rules
+            assert tors.scrub_log_text(
+                "Authorization: CustomScheme token=secret status=200", rules
+            ) == "Authorization: CustomScheme *** status=200", rules
+            assert tors.scrub_log_text(
+                '"Authorization: "CustomScheme SECRETALPHA123"', rules
+            ) == '"Authorization: "CustomScheme ***"', rules
+            assert tors.scrub_log_text(
+                '{"msg": "Authorization: \\"CustomScheme SECRET123\\""}',
+                rules,
+            ) == '{"msg": "Authorization: \\"CustomScheme ***\\""}', rules
+        for rules in (["auth_headers_strict"], "all"):
+            assert tors.scrub_log_text(
+                "Authorization: CustomScheme token=secret status=200", rules
+            ) == "Authorization: *** status=200", rules
+            assert tors.scrub_log_text(
+                '"Authorization: "CustomScheme SECRETALPHA123"', rules
+            ) == '"Authorization: ***"', rules
+            assert tors.scrub_log_text(
+                '{"msg": "Authorization: \\"CustomScheme SECRET123\\""}',
+                rules,
+            ) == '{"msg": "Authorization: \\"***\\""}', rules
+        for rules in (
+            ["auth_headers_extended"],
+            ["auth_headers_strict"],
+            "all",
+        ):
+            assert tors.scrub_log_text(
+                '{"msg": "Authorization: \\"Bearer SECRET123\\""}', rules
+            ) == '{"msg": "Authorization: \\"Bearer ***"}', rules
+        assert json.loads(
+            tors.scrub_log_text(
+                '{"msg": "Authorization: \\"CustomScheme SECRET123\\""}',
+                ["auth_headers_strict"],
+            )
+        ) == {"msg": 'Authorization: "***"'}
+
+        text = "Authorization: CustomScheme public-a=1, secret-b=2"
+        strict = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "auth",
+                    "log:auth_headers_strict",
+                    allow_prefixes=["CustomScheme public-"],
+                )
+            ]
+        )
+        assert strict.scrub(text) == text
+        assert strict.scrub_report(text) == {
+            "text": text,
+            "counts": {},
+            "spans": [],
+        }
+        fused = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "auth",
+                    "log:all",
+                    allow_prefixes=["CustomScheme public-"],
+                )
+            ]
+        )
+        assert fused.scrub(text) == "Authorization: CustomScheme ***"
+        assert fused.scrub_report(text) == {
+            "text": "Authorization: CustomScheme ***",
+            "counts": {"auth": 1},
+            "spans": [{"start": 28, "end": 50, "rule": "auth", "label": "auth"}],
+        }
+
+
 class TestHashingExamples:
     """docs/api.md's hashing-section examples, pinned the same way: the
     webhook-signature and ETag-check literals the doc shows are re-derived

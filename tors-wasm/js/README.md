@@ -256,6 +256,33 @@ closing wrapper (`r'x-api-key: k1, \"secret'` becomes `r'x-api-key: ***'`).
 Closer-led lists stay a preserved control (`x-api-key: k1, (k2), k3` becomes
 `x-api-key: ***), k3`).
 
+In non-strict lanes (`auth_headers`, `auth_headers_extended`, and the default
+rules), an eligible ASCII-alpha-led unknown scheme, including `_ . + ~`
+punctuation and excluding `'` and `&`, followed by horizontal whitespace keeps its scheme and masks
+only its proved credential when the candidate is not claimed by the opaque arm
+(`Authorization: SSWS tok123` becomes `Authorization: SSWS ***`,
+`Authorization: custom_scheme tok123` becomes `Authorization: custom_scheme
+***`). A known scheme in `AUTH_HEADER_SCHEMES` keeps its scheme prefix in every
+non-strict lane, including `AWS4-HMAC-SHA256` and `aws4-hmac-sha256`. An
+ambiguous opaque-shaped unknown candidate of at least sixteen bytes carrying
+an opaque tell, including opaque-punctuation shapes the opaque arm claims
+(`opaque_tok_with_digit_123456`, `TOKEN_ABC_12345678`), fails closed across
+the whole value while preserving clean trailing diagnostics, wrapper quotes,
+and query field cuts (`Authorization: AbcdefGhijKlmnop status=200` becomes
+`Authorization: ***`, `Authorization: opaque_tok_with_digit_123456 tok123`
+becomes `Authorization: ***`, `Authorization: CustomSchemeSignature
+token=secret status=200` becomes `Authorization: *** status=200`, and
+`Authorization: CustomSchemeSignature tok123 :: 401` becomes `Authorization:
+*** :: 401`). Exact `***` markers and `scrub_secrets` correlation tokens stay
+intact while only the candidate word masks (`Authorization:
+AbcdefGhijKlmnop ***` becomes `Authorization: *** ***`). A punctuation-bearing
+candidate the opaque arm claims with no proved trailing credential keeps the
+lane's established opaque behavior (`Authorization:
+opaque_tok_with_digit_123456 :: 401` is unchanged in `auth_headers` and the
+default rules and becomes `Authorization: *** :: 401` in
+`auth_headers_extended`). Allowlist subjects are credential-only and atomic
+for unambiguous schemes, and whole-value and atomic for ambiguous candidates.
+
 Under `auth_headers_strict`, a bare known-scheme credential ends at the RFC 9110
 single-credential boundary (a single token, a closed quoted string, or an
 `#auth-param` list) so trailing diagnostic prose survives, while nested known
@@ -274,9 +301,14 @@ the auth-header lanes and bare scheme-collapsed correlation tokens under
 `::` diagnostic tail whose status is a three-digit HTTP status `100..=599`
 followed by an existing clean boundary:
 `Authorization: Bearer super_secret_token_987654321 :: 401` becomes
-`Authorization: Bearer *** :: 401`. Under `auth_headers_strict` and
-`LOG_RULES_ALL` only, scheme-less and unknown-scheme values still mask whole
-(`Authorization: opaque_tok :: 401` becomes `Authorization: ***`);
+`Authorization: Bearer *** :: 401`. Non-strict unknown-scheme credentials
+(single-token, quoted, and comma-list) preserve the same clean diagnostic in
+plain frames, while wrapper-quoted unknown-scheme values fail closed whole
+(`{"Authorization": "CustomScheme tok123 :: 401"}` becomes
+`{"Authorization": "CustomScheme ***"}`), and under `auth_headers_strict` and
+`LOG_RULES_ALL` scheme-less and
+unknown-scheme values still mask whole (`Authorization: opaque_tok :: 401` and
+`Authorization: CustomScheme "tok123" :: 401` become `Authorization: ***`);
 `auth_headers` and `auth_headers_extended` leave `opaque_tok :: 401`
 unchanged, while `auth_headers_extended` masks a credential-shaped scheme-less
 token (`opaque_tok_with_digit_123456 :: 401` becomes `*** :: 401`).
@@ -323,6 +355,12 @@ closed at the outer lane. Strict and API-key lanes gate nested
 on `auth_headers_strict` being active, never on the legacy `auth_headers`
 lane, and never delegate legacy hyphen-prefixed or Unicode-folded auth
 headers (`Authorization: Bearer X-Authorization: Basic secret123` becomes
+`Authorization: Bearer ***`). On legacy-only complement frames such as
+`X-Authorization:` or Unicode-folded names, the legacy complement masks
+unknown-scheme credentials in place under `LOG_RULES_ALL`
+(`X-Authorization: SSWS tok123` becomes `X-Authorization: SSWS ***`), while a
+nested legacy unknown-scheme frame inside a strict/API-key value fails closed
+(`Authorization: Bearer X-Authorization: SSWS tok123` becomes
 `Authorization: Bearer ***`). Running `auth_headers_strict` without a companion
 owning lane fails closed over foreign anchors
 (`Authorization: Cookie: sid=secret123` becomes `Authorization: ***` and
@@ -336,6 +374,26 @@ Payloads that fail the owning lane's grammar (for example
 `Authorization: Cookie: plainsecretvalue`,
 `Authorization: -----BEGIN secret123`, and
 `Authorization: access_token=, secret123`) fail closed to `***`.
+
+The auth-header frame owner is shared by the lanes and the reference oracle.
+A quote immediately after a delimiter that matches an adjacent wrapper quote is
+a genuine empty wrapper only when the post-quote tail is clean or delegates to
+an active anchor; otherwise it is the value's own quote opener. So
+`"Authorization: "CustomScheme SECRETALPHA123"` becomes
+`"Authorization: "CustomScheme ***"` in `auth_headers`, default, and extended
+lanes, and `"Authorization: ***"` in `auth_headers_strict` and `LOG_RULES_ALL`
+(its `X-Authorization` spelling masks through the legacy complement under
+`LOG_RULES_ALL`). A plain wrapper followed by an escaped value quote
+(`{"msg": "Authorization: \"CustomScheme SECRET123\""}`) is an
+escaped-quoted value frame: non-strict lanes preserve the escaped closer and
+outer quotes (`{"msg": "Authorization: \"CustomScheme ***\""}`), while
+strict and `LOG_RULES_ALL` mask the frame body
+(`{"msg": "Authorization: \"***\""}`). Canonical plain and key-quoted frames
+keep their established outputs. Malformed escaped-wrapper known-scheme frames
+are a reconciled frame class: extended now masks them, strict preserves the
+escaped opener and scheme instead of masking the whole wrapper, and a glued
+adjacent-wrapper known-scheme frame in standalone extended masks the
+credential in place.
 
 Frame punctuation is read syntactically. A colon-glued or repeated `&` run at
 an initial value boundary masks (`Authorization: &mac=TOPSECRET123` becomes
@@ -493,10 +551,12 @@ Trailing escaped backslashes before safe logfmt keep that logfmt
 after `\\"` such as `curl -H "Authorization: token=\\" https://x` fails closed
 through the end of the line.
 
-Basic `auth_headers` keeps its single-token value grammar and does not parse
-`#auth-param` lists (`LOG_RULES_DEFAULT` selects basic `auth_headers` alongside
-the other default lanes), but quoted values and malformed closer/quote-led
-tails fail closed: standalone `Authorization: Bearer token="raw-secret"`,
+For `Bearer`, `Token`, and `Basic`, basic `auth_headers` keeps its single-token
+value grammar and does not parse their `#auth-param` lists (`LOG_RULES_DEFAULT` selects basic
+`auth_headers` alongside the other default lanes); its eligible unknown-scheme
+arm uses the shared proof and quoted or separator-chained grammar described above.
+Quoted values and malformed closer/quote-led tails fail closed: standalone
+`Authorization: Bearer token="raw-secret"`,
 `Authorization: Bearer ),secret`, `Authorization: Bearer ) "secret"`, and
 `Authorization: Bearer }"secret` become `Authorization: Bearer ***`, while the
 scheme-less `Authorization: ""secret` becomes `Authorization: ***`; ordinary
@@ -556,9 +616,11 @@ credential that the lane cannot distinguish from diagnostic prose):
 - nested unknown scheme: `Authorization: Bearer CustomScheme secret-value`
   becomes `Authorization: Bearer *** secret-value`
 - legacy hyphen-prefixed or Unicode-folded nested auth header:
-  `Authorization: Bearer X-Authorization: Basic secret123` becomes
+  `Authorization: Bearer X-Authorization: Basic secret123` and
+  `Authorization: Bearer X-Authorization: SSWS tok123` become
   `Authorization: Bearer ***` under `LOG_RULES_ALL`, while standalone
-  `auth_headers` preserves the legacy anchor
+  `auth_headers` preserves the legacy anchor and `X-Authorization: SSWS tok123`
+  becomes `X-Authorization: SSWS ***` under `LOG_RULES_ALL`
 - non-ASCII homoglyph key:
   `Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2` becomes
   `Proxy-Authorization: Digest *** api_\u212aey=hunter2`
@@ -595,14 +657,22 @@ across the five lanes are covered: `cookie_headers` (`set-cookie`, `cookie`),
   headers still mask, and a prose array such as
   `{"cookie": ["analytics", "functional"]}` stays unchanged.
 - `api_key_headers`: each non-preserved string element masks whole.
-- `auth_headers`: a known-scheme credential resolves at its single-credential
+- `auth_headers` (also the default preset's basic auth lane): a known-scheme
+  credential resolves at its single-credential
   boundary (`{"authorization": ["Bearer A", "Bearer B"]}` becomes
-  `{"authorization": ["Bearer ***", "Bearer ***"]}`), while a prose element
-  is re-scanned.
+  `{"authorization": ["Bearer ***", "Bearer ***"]}`), an eligible
+  non-ambiguous unknown-scheme element masks its credential in place
+  (`SSWS tok123` -> `SSWS ***`, listed credential lists atomically), an
+  ambiguous opaque-shaped element fails closed whole
+  (`["AbcdefGhijKlmnop status=200"]` -> `["***"]`), and a prose element is
+  re-scanned.
 - `auth_headers_extended`: a known-scheme or opaque credential element masks
   its credential (`{"authorization": ["DPoP t1", "prose"]}` becomes
-  `{"authorization": ["DPoP ***", "prose"]}`), and prose elements are
-  re-scanned.
+  `{"authorization": ["DPoP ***", "prose"]}`), an eligible non-ambiguous
+  unknown-scheme element masks its credential in place (`SSWS tok123` ->
+  `SSWS ***`, listed credential lists atomically), an ambiguous opaque-shaped
+  element fails closed whole (`["AbcdefGhijKlmnop status=200"]` ->
+  `["***"]`), and prose elements are re-scanned.
 - `auth_headers_strict`: a known scheme keeps its prefix and any element no
   scheme vouches for masks whole (`{"authorization": ["Bearer t1", "Custom
   t2"]}` becomes `{"authorization": ["Bearer ***", "***"]}`).
@@ -623,10 +693,18 @@ JSON/Python scalars stay unchanged; other bare unquoted tokens fail closed to
 
 On `CompiledRedactor`, `allowExact` and `allowPrefixes` judge each emitted
 candidate span rather than each array element, and every emitted mask span is a
-separate edit. A known-scheme auth lane's span covers only the credential after
-its scheme prefix (so `allowExact: ["TRUSTED"]` preserves `"Bearer TRUSTED"`
-while `allowExact: ["Bearer TRUSTED"]` does not), while a whole-element lane's
-span covers the element content. A prose element or bare-led comma list can
+separate edit. Non-strict `auth_headers` and `auth_headers_extended` emit a
+credential-only span after the scheme prefix for a known-scheme or unambiguous
+unknown-scheme candidate (so `allowExact: ["TRUSTED"]` preserves `"Bearer
+TRUSTED"` and `allowExact: ["tok123"]` preserves `Authorization: CustomScheme
+tok123`, while `allowExact: ["Bearer TRUSTED"]` and `allowExact:
+["CustomScheme tok123"]` do not), an ambiguous opaque-shaped unknown-scheme
+candidate emits one atomic whole-value span from the scheme word through the
+credential, and `auth_headers_strict` emits credential-only for a known scheme
+but one whole-element span for an unknown-scheme element (so `allowExact:
+["tok123"]` does not preserve `Authorization: CustomScheme tok123` there
+while `allowExact: ["CustomScheme tok123"]` does). A whole-element lane's span
+covers the element content. A prose element or bare-led comma list can
 emit more than one span. A custom literal, template, or `token` replacement
 applies per emitted span, so a `token` replacement digests each matched
 credential independently, and `maxSpans` charges one edit per emitted span (so
@@ -634,7 +712,8 @@ credential independently, and `maxSpans` charges one edit per emitted span (so
 `{"x-api-key": ["a", "b"]}`). Every offset is a UTF-16 code unit, so
 `text.slice(span.start, span.end)` recovers the exact masked span (the whole
 element content for whole-element lanes, the credential for known-scheme auth
-lanes) even after an astral prefix.
+lanes and unambiguous unknown-scheme non-strict candidates, the whole value for
+ambiguous or strict unknown-scheme candidates) even after an astral prefix.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";
@@ -928,8 +1007,15 @@ Every rule kind, the built-in one included, takes an exemption list:
 not redacted, and `allowCaseInsensitive` compares the list under ASCII case
 folding. On the `log:*` built-in lanes, both allowlists judge each emitted
 candidate span of a serialized multi-value header array (credential-only for
-known-scheme auth lanes, element content for whole-element lanes; a prose
-element or bare-led comma list can emit more than one span).
+known-scheme and unambiguous unknown-scheme non-strict auth lanes, one atomic
+whole-value span for ambiguous opaque-shaped unknown candidates, and
+whole-element content for whole-element lanes; `auth_headers_strict` emits
+credential-only for known schemes and whole-element for unknown schemes; a
+prose element or bare-led comma list can emit more than one span;
+`allowExact: ["tok123"]` preserves `Authorization: CustomScheme tok123` under
+non-strict auth lanes while `allowExact: ["CustomScheme tok123"]` does not,
+and for `Authorization: AbcdefGhijKlmnop token=SECRET` the only subject is
+`AbcdefGhijKlmnop token=SECRET`).
 On the `log:api_key_headers` and `log:auth_headers_strict` built-ins,
 `allowExact` matches the whole candidate atomically, while `allowPrefixes`
 splits bare comma-OWS list elements only when a prefix matches the whole
@@ -946,8 +1032,25 @@ whole when matched (including via a quote-containing prefix such as
 `Authorization: CustomScheme public-a, ***`,
 `Authorization: CustomScheme "public-a, secret-b"` masks whole to
 `Authorization: ***`, and
-`Authorization: CustomScheme public-a=1, secret-b=2` stays unchanged with 0
-spans and empty `counts`. `Rule.kv` also takes the key matcher's
+`Authorization: CustomScheme public-a=1, secret-b=2` matches as one atomic
+`#auth-param` list: under standalone `log:auth_headers_strict` it stays
+unchanged with 0 spans and empty `counts`, while `log:all` falls back to the
+non-strict `auth_headers` credential-only span and returns
+`Authorization: CustomScheme ***` with one span. On the `log:auth_headers`,
+`log:auth_headers_extended`, and `log:auth_headers_strict` built-ins, the
+allowlist subject is the emitted candidate span. `log:auth_headers` and
+`log:auth_headers_extended` emit a credential-only span after the scheme prefix
+for known-scheme and unambiguous unknown-scheme candidates and stay atomic
+(so `allowExact: ["tok123"]` preserves `Authorization: CustomScheme tok123`
+while `allowExact: ["CustomScheme tok123"]` does not), while an ambiguous
+opaque-shaped unknown-scheme candidate emits one atomic whole-value span from
+the scheme word through the credential (for `Authorization:
+AbcdefGhijKlmnop token=SECRET` the only subject is `AbcdefGhijKlmnop
+token=SECRET`). `log:auth_headers_strict` emits a credential-only span for a
+known scheme but one whole-value span for an unknown-scheme candidate (so
+`allowExact: ["tok123"]` does not preserve `Authorization: CustomScheme
+tok123` there while `allowExact: ["CustomScheme tok123"]` does), and
+non-strict list spans are not split into prefix-exempt elements. `Rule.kv` also takes the key matcher's
 three key-matching options: `splitCamelCase`, `separatorEquivalence`, and
 `caseFold`, because a `kv` rule asks the same engine which registered key ends
 at a delimiter.

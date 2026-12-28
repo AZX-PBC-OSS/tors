@@ -848,7 +848,7 @@ class TestPunctuationLedStrictValues:
         out = _assert_anchor_fixed_point(
             text,
             LOG_RULES_ALL,
-            '{"msg": "Authorization: "Authorization: ***"}',
+            '{"msg": "Authorization: ***"}',
             secrets=("secret123", "TOPSECRET456"),
         )
         assert reference.reference_scrub_log_text_once(text, LOG_RULES_ALL) == out
@@ -999,7 +999,15 @@ class TestPunctuationLedStrictValues:
                 ("x-api-key: ", API_KEY, "x-api-key: ***"),
             ):
                 text = serialize_container(f'{header}"Zq9SecretMarker', shape)
-                expected = serialize_container(masked, shape)
+                # A singly escaped quote opens a value frame the strict lane
+                # masks in place, preserving the opening quote; double-escaped
+                # serializer depths keep the established whole-value mask.
+                shaped_mask = (
+                    f'{header}"***'
+                    if shape in ("raw", "raw_array") and "Bearer" not in header
+                    else masked
+                )
+                expected = serialize_container(shaped_mask, shape)
 
                 _assert_anchor_fixed_point(
                     text, rules, expected, secrets=("Zq9SecretMarker",)
@@ -1907,7 +1915,13 @@ class TestPunctuationLedStrictValues:
         for rules, payload, expected_payload in cases:
             for shape in ("raw", "repr", "repr_solo", "raw_array", "nested"):
                 text = serialize_container(payload, shape)
-                expected = serialize_container(expected_payload, shape)
+                shaped_expected = expected_payload
+                if (
+                    payload == 'x-api-key: "***", "KEY_TWO"'
+                    and shape in ("raw", "raw_array")
+                ):
+                    shaped_expected = 'x-api-key: "***", ***'
+                expected = serialize_container(shaped_expected, shape)
                 out = _assert_anchor_fixed_point(
                     text,
                     rules,

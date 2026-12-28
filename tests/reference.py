@@ -2508,11 +2508,14 @@ def _auth_bearer_spans(
     return _except_correlation_tokens(text, spans)
 
 
-#: The closed HTTP authentication scheme table the `auth_headers_extended`
-#: and `auth_headers_strict` lanes recognize: the fourteen IANA HTTP
-#: Authentication Schemes (RFC 9110 §16.4.1) plus five non-IANA de facto
-#: schemes. ASCII case-insensitive and longest-first, with no per-scheme
-#: parser: the value grammar is structural for every entry. Published (not
+#: The known HTTP authentication scheme table consulted by every auth-header
+#: lane for membership and prefix recognition, including default
+#: `auth_headers` ambiguity decisions, and used by `auth_headers_extended`
+#: and `auth_headers_strict` as the known-scheme set that selects their
+#: per-scheme value grammar: the fourteen IANA HTTP Authentication Schemes
+#: (RFC 9110 §16.4.1) plus five non-IANA de facto schemes. ASCII
+#: case-insensitive and longest-first, with no per-scheme parser: the value
+#: grammar is structural for every entry. Published (not
 #: private) because it is the oracle's mirror of the Rust
 #: `AUTH_HEADER_SCHEMES` table, which a parity test compares name for name.
 AUTH_HEADER_SCHEMES: tuple[str, ...] = (
@@ -3433,16 +3436,17 @@ def _auth_param_list_end_detailed(
     stop_at_amp: bool,
     memo: _QuoteCloserMemo,
 ) -> tuple[int, bool]:
-    """The end of the comma-separated `#auth-param` list at `start`, plus
-    whether the list carried a comma, a quoted parameter value, or a
+    """The end of the comma/`&`-chained `#auth-param` list at `start`, plus
+    whether the list carried a separator or quoted parameter value, or a
     fail-closed malformed/colliding parameter value. Any non-parameter or
-    malformed element after `,` fails closed to the bare line/record
+    malformed element after `,` or `&` fails closed to the bare line/record
     boundary."""
     n = len(text)
     i = start
     last_value_end = start
     after_comma = False
     saw_comma_or_quote = False
+    last_value_was_quoted = False
     while True:
         if i >= n or not _is_ascii_alnum(text[i]):
             return (
@@ -3478,6 +3482,7 @@ def _auth_param_list_end_detailed(
         # would mask the parameter name and leave the value.
         quote_frame = _auth_param_quote_frame(text, i)
         if quote_frame is not None:
+            last_value_was_quoted = True
             saw_comma_or_quote = True
             (kind, quote), open_len = quote_frame
             outcome, pos = _scan_auth_quote_closer(
@@ -3501,11 +3506,12 @@ def _auth_param_list_end_detailed(
                     return (end, True)
                 return (pos, True)  # unclosed value: fail closed at the line end
         else:
+            last_value_was_quoted = False
             value_start = i
             while i < n and (
                 not text[i].isspace()
                 and text[i] not in _AUTH_PARAM_VALUE_STOPS
-                and not (stop_at_amp and text[i] == "&")
+                and text[i] != "&"
             ):
                 i += 1
             if i == value_start or (i < n and text[i] == "="):
@@ -3523,6 +3529,18 @@ def _auth_param_list_end_detailed(
                 after_comma = True
                 saw_comma_or_quote = True
                 continue
+        elif not stop_at_amp and after < n and text[after] == "&":
+            separator = after
+            after += 1
+            while after < n and text[after] in " \t":
+                after += 1
+            if after < n and text[after] not in "\r\n":
+                i = after
+                after_comma = True
+                saw_comma_or_quote = True
+                continue
+            if not last_value_was_quoted and i == separator:
+                last_value_end = separator + 1
         break
     return (last_value_end, saw_comma_or_quote)
 
@@ -3530,7 +3548,7 @@ def _auth_param_list_end_detailed(
 def _auth_param_list_end(
     text: str, start: int, stop_at_amp: bool, memo: _QuoteCloserMemo
 ) -> int:
-    """The end of the comma-separated `#auth-param` list at `start`."""
+    """The end of the comma/`&`-chained `#auth-param` list at `start`."""
     return _auth_param_list_end_detailed(text, start, stop_at_amp, memo)[0]
 
 
@@ -5591,7 +5609,30 @@ def _strict_quoted_tail_has_guarded_content(
     return (
         _classify_landing_tail(text, i, bare_kind, anchors, policy, mode, memo)[0]
         == "reject"
-    )
+    ) or _strict_tail_has_later_escaped_quote_sibling(text, i)
+
+
+def _strict_tail_has_later_escaped_quote_sibling(text: str, start: int) -> bool:
+    """Whether the record tail after a closed quoted frame carries a later
+    comma/semicolon-separated escaped quote sequence before a line break or an
+    unescaped outer quote, as in `", status=200, \\"fake\\": \\"tail"`
+    inside an escaped wrapper. Such sibling-shaped content fails closed."""
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "\r\n":
+            return False
+        if ch in "\"'" and not _has_odd_preceding_backslashes_since(text, i):
+            return False
+        if ch in ",;":
+            nxt = _skip_hspace(text, i + 1)
+            if text[nxt : nxt + 1] == "\\":
+                return True
+            i = nxt
+            continue
+        i += 1
+    return False
 
 
 def _is_strict_known_scheme_quoted_tail_boundary(
@@ -7134,7 +7175,10 @@ def _immediate_empty_frame_closer_len(
 
 
 def _is_empty_auth_anchor_value(
-    text: str, candidate: _AnchorCandidate, memo: _AnchorScanMemo | None = None
+    text: str,
+    candidate: _AnchorCandidate,
+    anchors: _PreservedAnchors = _ANCHORS_NONE,
+    memo: _AnchorScanMemo | None = None,
 ) -> bool:
     """Whether an auth/API-key anchor has no credential before its own tail."""
     if candidate.delimiter is None:
@@ -7148,7 +7192,21 @@ def _is_empty_auth_anchor_value(
         _enclosing_wrapper,
     ) = _auth_value_frame_at(text, candidate.start, candidate.delimiter, False, memo)
     if empty_wrapper_closer:
-        return True
+        bare_kind = _bare_frame_kind_at(text, candidate.start, candidate.delimiter, False)
+        outcome, resolved_frame, resolved_start, _wrapper = (
+            _adjacent_wrapper_ownership(
+                text,
+                val_start,
+                frame,
+                candidate.start,
+                _bare_query_field(bare_kind),
+                anchors,
+                memo if memo is not None else _AnchorScanMemo(),
+            )
+        )
+        if outcome == "clean_empty":
+            return True
+        frame, val_start = resolved_frame, resolved_start
     cred_start = val_start
     if candidate.family == "auth_strict":
         separator = _known_scheme_separator(text, val_start)
@@ -7173,6 +7231,30 @@ def _is_empty_auth_anchor_value(
     if kind == "escaped_quoted":
         return text[cred_start : cred_start + 2] == "\\" + quote
     return text[cred_start : cred_start + 3] == "\\\\" + quote
+
+
+def _adjacent_wrapper_ownership(
+    text: str,
+    value_start: int,
+    frame: tuple[str, str],
+    frame_start: int,
+    query_field: bool,
+    anchors: _PreservedAnchors,
+    memo: _AnchorScanMemo,
+) -> tuple[str, tuple[str, str], int, _QuoteFrame | None]:
+    """Classify an immediately-after-delimiter quote matching the adjacent
+    wrapper: `clean_empty` or the `glued` value opener it becomes."""
+    after_close = value_start + _auth_frame_closer_len(frame[0])
+    if _is_clean_wrapper_empty_closer_tail(
+        text, after_close, frame_start, frame, query_field, anchors, memo
+    ):
+        return ("clean_empty", frame, value_start, None)
+    kind, quote = frame
+    if kind == "wrapper_quoted":
+        return ("glued", ("quoted", quote), after_close, (False, quote))
+    if kind == "escaped_quoted":
+        return ("glued", ("escaped_quoted", quote), after_close, (True, quote))
+    return ("glued", frame, after_close, None)
 
 
 def _is_clean_wrapper_empty_closer_tail(
@@ -7207,7 +7289,7 @@ def _is_clean_wrapper_empty_closer_tail(
         if (
             active
             and candidate.family in ("auth_strict", "api_key")
-            and _is_empty_auth_anchor_value(text, candidate, memo)
+            and _is_empty_auth_anchor_value(text, candidate, anchors, memo)
         ):
             return True
         if _is_delegable_anchor_at(text, candidate, anchors, query_field, memo):
@@ -7251,19 +7333,11 @@ def _reclassify_glued_empty_wrapper_frame(
 ) -> tuple[tuple[str, str], int, bool, _QuoteFrame | None]:
     """Reclassify an empty wrapper quote that glues content into a bare value."""
     query_field = _bare_query_field(bare_kind)
-    after_close = value_start + _auth_frame_closer_len(frame[0])
-    if _is_clean_wrapper_empty_closer_tail(
-        text, after_close, frame_start, frame, query_field, anchors, memo
-    ):
-        return frame, value_start, True, None
-    kind, quote = frame
-    wrapper = (
-        (False, quote)
-        if kind == "wrapper_quoted"
-        else (True, quote)
-        if kind == "escaped_quoted"
-        else None
+    outcome, _resolved, _resolved_start, wrapper = _adjacent_wrapper_ownership(
+        text, value_start, frame, frame_start, query_field, anchors, memo
     )
+    if outcome == "clean_empty":
+        return frame, value_start, True, None
     return ("bare", "=" if query_field else ":"), value_start, False, wrapper
 
 
@@ -7978,7 +8052,7 @@ def _skip_known_scheme_credential_start(text: str, i: int) -> int:
 
 
 def _known_scheme_separator(text: str, value_start: int) -> tuple[int, int] | None:
-    """Return `(scheme_end, credential_start)` for a closed-table scheme at
+    """Return `(scheme_end, credential_start)` for a known-table scheme at
     `value_start` followed by horizontal whitespace or a literal whitespace
     escape, or `None`."""
     for scheme in _AUTH_HEADER_SCHEMES_LOWER:
@@ -7994,7 +8068,7 @@ def _known_scheme_separator(text: str, value_start: int) -> tuple[int, int] | No
 
 
 def _leading_known_scheme_end(text: str, value_start: int) -> int | None:
-    """The end of a closed-table auth scheme at `value_start` followed by
+    """The end of a known-table auth scheme at `value_start` followed by
     horizontal whitespace or a literal whitespace escape, or `None`."""
     separator = _known_scheme_separator(text, value_start)
     return None if separator is None else separator[0]
@@ -8013,7 +8087,7 @@ def _auth_extended_value(
     enclosing_wrapper: _QuoteFrame | None = None,
 ) -> tuple[int, int] | None:
     """The credential span of one `Authorization`/`Proxy-Authorization` value,
-    or `None`: a closed-table scheme followed by `[ \\t]+` (then the rest of a
+    or `None`: a known-table scheme followed by `[ \\t]+` (then the rest of a
     quoted frame, or a bare `#auth-param` list / single token), or one
     scheme-less `token68` run at a clean boundary (the whole value inside a
     quoted frame)."""
@@ -8167,6 +8241,78 @@ def _record_strict_frame(
     frames.append((start, end))
 
 
+def _auth_frame_closer_at(
+    text: str, pos: int, frame: tuple[str, str]
+) -> bool:
+    kind, quote = frame
+    if kind in ("quoted", "wrapper_quoted"):
+        return text[pos : pos + 1] == quote
+    if kind == "escaped_quoted":
+        return text[pos : pos + 2] == "\\" + quote
+    if kind == "double_escaped_quoted":
+        return text[pos : pos + 3] == "\\\\" + quote
+    return False
+
+
+def _header_frame_owned_start(
+    text: str,
+    name_start: int,
+    key_had_closing_quote: bool,
+    frame_start: int,
+) -> int:
+    if key_had_closing_quote:
+        return frame_start
+    wrapper = _wrapper_quote_frame(text, name_start, False)
+    if wrapper is not None:
+        return name_start - (2 if wrapper[0] else 1)
+    return name_start
+
+
+def _strict_header_frame_starts_at(text: str, pos: int) -> bool:
+    if not _header_left_boundary_ok(text, pos):
+        return False
+    for name in _AUTH_HEADER_NAMES + _API_KEY_HEADER_NAMES:
+        end = pos + len(name)
+        if end <= len(text) and _ascii_lower(text[pos:end]) == name:
+            after_key = _skip_quote_frame(text, end)
+            delimiter = _skip_hspace(text, after_key)
+            if delimiter < len(text) and text[delimiter] in ":=":
+                return True
+    return False
+
+
+def _header_frame_owned_end(text: str, end: int, frame: tuple[str, str]) -> int:
+    if _auth_frame_closer_at(text, end, frame):
+        extended = end + _auth_frame_closer_len(frame[0])
+        if not _strict_header_frame_starts_at(text, extended):
+            return extended
+    return end
+
+
+def _redacted_auth_frame_end(
+    text: str,
+    value_start: int,
+    frame: tuple[str, str],
+    anchors: _PreservedAnchors,
+    query_field: bool,
+    memo: _AnchorScanMemo,
+) -> int | None:
+    if text.startswith("***", value_start):
+        token_end = value_start + 3
+    else:
+        token_end = _correlation_token_end(text, value_start)
+        if token_end is None:
+            return None
+    if frame[0] == "bare":
+        end = _strict_preserved_prefix_end(
+            text, value_start, anchors, query_field, memo
+        )
+        return end if end == token_end else None
+    if _auth_frame_closer_at(text, token_end, frame):
+        return _header_frame_owned_end(text, token_end, frame)
+    return None
+
+
 def _encoded_prose_token_end(
     text: str, end: int, limit: int, query_field: bool
 ) -> int:
@@ -8250,16 +8396,20 @@ def _header_lane_spans(
             key = _serialized_array_key_before(names, text, delimiter, cursor)
             if key is not None and _header_left_boundary_ok(text, key[0]):
                 array_name_start, key_frame = key
+                owned_start = max(
+                    cursor,
+                    array_name_start - _auth_frame_closer_len(key_frame[0]),
+                )
                 outcome = driver.legacy_array(text, bracket_pos, key_frame)
                 if strict_frames is not None:
                     _record_strict_frame(
-                        strict_frames, text, array_name_start, outcome.scan_end
+                        strict_frames, text, owned_start, outcome.scan_end
                     )
                 if outcome.emitted_any and strict_candidate_frames is not None:
                     _record_strict_frame(
                         strict_candidate_frames,
                         text,
-                        array_name_start,
+                        owned_start,
                         outcome.scan_end,
                     )
                 cursor = driver.next_cursor(outcome, bracket_pos, True)
@@ -8278,16 +8428,17 @@ def _header_lane_spans(
             )
             if deep_key is not None and _header_left_boundary_ok(text, deep_key[0]):
                 array_name_start, encoding = deep_key
+                owned_start = max(cursor, array_name_start - (encoding.arity + 1))
                 outcome = driver.deep_array(text, bracket_pos, encoding)
                 if strict_frames is not None:
                     _record_strict_frame(
-                        strict_frames, text, array_name_start, outcome.scan_end
+                        strict_frames, text, owned_start, outcome.scan_end
                     )
                 if outcome.emitted_any and strict_candidate_frames is not None:
                     _record_strict_frame(
                         strict_candidate_frames,
                         text,
-                        array_name_start,
+                        owned_start,
                         outcome.scan_end,
                     )
                 cursor = driver.next_cursor(
@@ -8316,84 +8467,25 @@ def _header_lane_spans(
         bare_kind = _bare_frame_kind_at(
             text, name_start, delimiter, key_had_closing_quote
         )
-        after = (
-            _skip_uri_query_leading_space(parse_text, delimiter + 1)
-            if bare_kind == _BARE_KIND_URI_QUERY
-            else _skip_hspace(parse_text, delimiter + 1)
-        )
-        raw_value_start = after
-        wrapper_frame = _wrapper_quote_frame(
-            parse_text, name_start, key_had_closing_quote
-        )
-        raw_wrapper_frame = (
-            _raw_string_wrapper_quote_frame(
-                parse_text, name_start, key_had_closing_quote
-            )
-            if wrapper_frame is None
-            else None
-        )
-        enclosing_frame = (
-            wrapper_frame if wrapper_frame is not None else raw_wrapper_frame
-        )
-        serialized_candidate = None
-        if enclosing_frame is None and not key_had_closing_quote:
-            serialized_candidate = _enclosing_wrapper_at(
-                parse_text, name_start, scan_memo
-            )
-        serialized_empty_closer = (
-            serialized_candidate is not None
-            and serialized_candidate[3] <= after < serialized_candidate[4]
-        )
-        serialized_wrapper = None
-        if serialized_candidate is not None and not serialized_empty_closer:
-            if parse_text[after : after + 1] in ("\"", "'", "\\"):
-                scan_memo.serialized_wrapper_arities[name_start] = (
-                    serialized_candidate[2]
-                )
-                serialized_wrapper = serialized_candidate
-        if serialized_wrapper is not None:
-            enclosing_frame = serialized_wrapper[0]
-        value_frame_at = _quote_frame_at(parse_text, after)
-        empty_wrapper_closer = serialized_empty_closer or (
-            value_frame_at is not None and wrapper_frame == value_frame_at[0]
-        )
-        if empty_wrapper_closer:
-            if serialized_empty_closer:
-                escaped, quote = serialized_candidate[0]
-            else:
-                assert wrapper_frame is not None
-                escaped, quote = wrapper_frame
-            frame = ("escaped_quoted" if escaped else "wrapper_quoted", quote)
-            value_start = after
-            enclosing_wrapper: _QuoteFrame | None = None
-        elif (
-            value_frame_at is not None
-            and value_frame_at[0][0]
-            and wrapper_frame is not None
-            and not wrapper_frame[0]
-            and wrapper_frame[1] == value_frame_at[0][1]
-        ):
-            frame = ("wrapper_quoted", wrapper_frame[1])
-            value_start = after
-            enclosing_wrapper = wrapper_frame
-        elif value_frame_at is not None:
-            (escaped, quote), length = value_frame_at
-            frame = ("escaped_quoted" if escaped else "quoted", quote)
-            value_start = after + length
-            enclosing_wrapper = enclosing_frame
-        else:
-            if wrapper_frame is not None:
-                escaped, quote = wrapper_frame
-                frame = ("escaped_quoted" if escaped else "wrapper_quoted", quote)
-            else:
-                frame = ("bare", parse_text[delimiter])
-            value_start = after
-            enclosing_wrapper = enclosing_frame
         frame_start_frame = _quote_frame_before(text, name_start, cursor)
         frame_start = (
             name_start - frame_start_frame[1]
             if key_had_closing_quote and frame_start_frame is not None
             else name_start
+        )
+        (
+            frame,
+            value_start,
+            raw_value_start,
+            _key_q,
+            empty_wrapper_closer,
+            enclosing_wrapper,
+        ) = _auth_value_frame_at(
+            parse_text,
+            name_start,
+            delimiter,
+            key_had_closing_quote,
+            scan_memo,
         )
         query_field = text[delimiter] == "="
         reclassified_wrapper: _QuoteFrame | None = None
@@ -8409,6 +8501,21 @@ def _header_lane_spans(
                     scan_memo,
                 )
             )
+        elif empty_wrapper_closer:
+            outcome, resolved_frame, resolved_start, _wrapper = (
+                _adjacent_wrapper_ownership(
+                    parse_text,
+                    value_start,
+                    frame,
+                    frame_start,
+                    _bare_query_field(bare_kind),
+                    anchors,
+                    scan_memo,
+                )
+            )
+            if outcome == "glued":
+                frame, value_start = resolved_frame, resolved_start
+                empty_wrapper_closer = False
         span = value_at(
             parse_text,
             value_start,
@@ -8478,21 +8585,39 @@ def _header_lane_spans(
             if string_end is not None:
                 clamped = (span[0], min(span[1], string_end))
                 span = clamped if clamped[1] > clamped[0] else None
+        owned_start = _header_frame_owned_start(
+            text, name_start, key_had_closing_quote, frame_start
+        )
         if span is None:
             if not empty_wrapper_closer and strict_frames is not None:
-                frame_end = _leading_known_scheme_end(text, value_start) or value_start
-                _record_strict_frame(strict_frames, text, name_start, frame_end)
+                frame_end = _redacted_auth_frame_end(
+                    text,
+                    value_start,
+                    frame,
+                    anchors,
+                    _bare_query_field(bare_kind),
+                    scan_memo,
+                )
+                if frame_end is None:
+                    frame_end = _leading_known_scheme_end(text, value_start) or value_start
+                _record_strict_frame(strict_frames, text, owned_start, frame_end)
             continue
         if _is_correlation_token(text[span[0] : span[1]]):
             if strict_frames is not None:
-                _record_strict_frame(strict_frames, text, name_start, span[1])
+                _record_strict_frame(
+                    strict_frames,
+                    text,
+                    owned_start,
+                    _header_frame_owned_end(text, span[1], frame),
+                )
             cursor = span[1]
             continue
+        owned_end = _header_frame_owned_end(text, span[1], frame)
         if strict_frames is not None:
-            _record_strict_frame(strict_frames, text, name_start, span[1])
+            _record_strict_frame(strict_frames, text, owned_start, owned_end)
         if strict_candidate_frames is not None:
             _record_strict_frame(
-                strict_candidate_frames, text, name_start, span[1]
+                strict_candidate_frames, text, owned_start, owned_end
             )
         driver.push_scalar(span)
         cursor = span[1]
@@ -8619,7 +8744,7 @@ def _auth_headers_extended_spans(
 ) -> list[tuple[int, int]]:
     """The `auth_headers_extended` pass's edits: `Authorization`,
     `Proxy-Authorization`, and `proxy_authorization` credentials under the
-    closed scheme table and the structural RFC 9110 §11.4 value grammar."""
+    known HTTP authentication scheme table and the structural RFC 9110 §11.4 value grammar."""
 
     def value_at(
         candidate_text: str,
@@ -8831,7 +8956,7 @@ def _auth_headers_strict_complement_spans(
 
 def _known_scheme_correlation_token_end_at(text: str, start: int) -> int | None:
     """The end offset of a scheme-collapsed correlation token whose head is a
-    closed-table auth scheme."""
+    known-table auth scheme."""
     found = _correlation_token_at(text, start)
     if found is None:
         return None
@@ -12165,15 +12290,6 @@ def _auth_value_frame_at(
         if wrapper == (escaped, quote):
             frame = ("escaped_quoted" if escaped else "wrapper_quoted", quote)
             return frame, after, after, key_had_closing_quote, True, None
-        if escaped and wrapper is not None and not wrapper[0] and wrapper[1] == quote:
-            return (
-                ("wrapper_quoted", quote),
-                after,
-                after,
-                key_had_closing_quote,
-                False,
-                wrapper,
-            )
         if escaped:
             return (
                 ("escaped_quoted", quote),
@@ -12749,6 +12865,53 @@ _LEGACY_AUTH_ANCHOR_FRAME_RE = re.compile(
 )
 
 
+def _legacy_redacted_value_boundary(text: str, end: int) -> bool:
+    """Whether a redacted legacy value's `***` ends at a clean value boundary,
+    including a closing quote followed by one, matching the Rust legacy
+    redacted-anchor fallback."""
+    return _is_strict_value_boundary(text, end) or (
+        end < len(text)
+        and text[end] in "\"'"
+        and _is_strict_value_boundary(text, end + 1)
+    )
+
+
+def _legacy_redacted_auth_header_frame_at(
+    text: str, pos: int, *, word_only: bool = False
+) -> bool:
+    """Whether `pos` opens a legacy auth-header frame carrying an already
+    redacted `***` value, which the Rust legacy anchor recognizer owns."""
+    m = _AUTH_HEADER_FRAME_RE.match(text, pos)
+    if m is None:
+        return False
+    if m.group("framed") is not None:
+        if not _auth_word_left_boundary_ok(text, pos):
+            return False
+        delimiter = ":"
+    else:
+        if word_only or not _header_left_boundary_ok(text, pos):
+            return False
+        delimiter = m.group("delimiter")
+        if (
+            delimiter == ":"
+            and _ascii_lower(m.group("named_name")) != "proxy_authorization"
+        ):
+            return False
+    value_quote = m.group("value_quote")
+    raw = m.start("value_quote") if value_quote is not None else m.end()
+    if (
+        delimiter == "="
+        and m.group("named_key_quote") is None
+        and pos > 0
+        and text[pos - 1] in "?&"
+    ):
+        raw = _skip_uri_query_leading_space(text, raw)
+    frame_start = _skip_quote_frame(text, raw)
+    return text.startswith("***", frame_start) and _legacy_redacted_value_boundary(
+        text, frame_start + 3
+    )
+
+
 def _legacy_auth_header_frame_at(
     text: str, pos: int, *, word_only: bool = False
 ) -> bool:
@@ -12756,8 +12919,11 @@ def _legacy_auth_header_frame_at(
     grammar owns: `Authorization:` behind its historical word-byte boundary,
     `proxy_authorization:` behind the shared header-name boundary, or any
     shared auth name behind `=`, each carrying a legacy scheme
-    (`Bearer`/`Token`/`Basic`), horizontal whitespace, and a non-empty value.
+    (`Bearer`/`Token`/`Basic`), horizontal whitespace, and a non-empty value,
+    or an already-redacted `***` value at a legacy redacted boundary.
     """
+    if _legacy_redacted_auth_header_frame_at(text, pos, word_only=word_only):
+        return True
     m = _LEGACY_AUTH_ANCHOR_FRAME_RE.match(text, pos)
     if m is None:
         return False

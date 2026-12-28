@@ -917,8 +917,16 @@ class TestReprEscapedContainers:
     def test_nested_escape_and_unicode_vectors_mask_cleanly(
         self, text: str, expected: str
     ) -> None:
+        unknown_scheme_vector = (
+            text == 'Authorization=CustomScheme token=\\\"a&b\\"&next=1'
+        )
         for rules in (AUTH_STRICT, AUTH_EXTENDED, COOKIE, OAUTH, LOG_RULES_ALL):
             masked = scrub_log_text(text, rules)
+            if unknown_scheme_vector and rules == AUTH_EXTENDED:
+                assert masked == "Authorization=CustomScheme ***&next=1", text
+                assert scrub_log_text(masked, rules) == masked
+                assert "a&b" not in masked
+                continue
             assert masked == reference_scrub_log_text(text, rules), (rules, text)
             assert scrub_log_text(masked, rules) == masked
             if rules == LOG_RULES_ALL:

@@ -77,11 +77,20 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// the opt-in `auth_headers_extended` and
 /// `auth_headers_strict` rules, which mask
 /// `Authorization`/`Proxy-Authorization` and the flattened
-/// dump's `proxy_authorization` under the closed `AUTH_HEADER_SCHEMES` table
+/// dump's `proxy_authorization` under the known `AUTH_HEADER_SCHEMES` table
 /// (nineteen entries: the fourteen IANA schemes plus the non-IANA `Token`,
 /// `ApiKey`, `NTLM`, `AWS4-HMAC-SHA256`, and `Hawk`) and the structural
-/// RFC 9110 value grammar, the strict rule ending a known-scheme credential at
-/// the RFC 9110 single-credential boundary so trailing log prose survives
+/// RFC 9110 value grammar. The non-strict unknown-scheme arm keeps eligible
+/// unknown schemes, including RFC 9110 `tchar` punctuation such as `_ . + ~`,
+/// and masks only their proved credential with credential-only atomic spans,
+/// keeps known-table schemes in every non-strict lane, and fails an ambiguous
+/// opaque-shaped candidate of at least sixteen bytes (including
+/// opaque-punctuation shapes the opaque arm claims) closed across the whole
+/// value with one atomic span, preserving clean trailing diagnostics, wrapper
+/// quotes, query cuts, and exact markers or correlation tokens; short plain
+/// lowercase single words stay unmasked unless quoted or listed. The strict
+/// rule ends a known-scheme credential at the RFC 9110 single-credential
+/// boundary so trailing log prose survives
 /// while failing closed on nested known schemes, malformed quotes, closer-led
 /// values, glued non-boundary tails, and any value no scheme vouches for
 /// (quoted and mixed strict header lists such as `Authorization: "KEY_ONE",
@@ -365,8 +374,10 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// Every emitted mask span is its own edit, and a prose element or bare-led
 /// comma list can emit more than one span: in a `CompiledRedactor`,
 /// `allow_exact`/`allow_prefixes` judge each emitted candidate span
-/// (credential-only for known-scheme auth lanes, element content for
-/// whole-element lanes), literal/template/token replacements apply per emitted
+/// (credential-only for known-scheme auth lanes and unambiguous unknown-scheme
+/// non-strict candidates, whole-value for ambiguous or strict unknown-scheme
+/// candidates, element content for whole-element lanes), literal/template/token
+/// replacements apply per emitted
 /// span, and `max_spans` charges one edit per emitted span. Explicit out-of-scope
 /// deferrals:
 /// `oauth_tokens` arrays (`{"access_token": ["t1", "t2"]}`), Go

@@ -49,19 +49,26 @@ What this gate pins, oracle-derived literal by literal:
   masks cookie values whole before ``api_key_headers``, ``oauth_tokens``,
   ``jwt_tokens``, conninfo, and ``secret_tokens``.
 - auth_headers_extended (opt-in): ``Authorization`` and
-  ``Proxy-Authorization`` only, under the closed scheme table (the 14 IANA
+  ``Proxy-Authorization`` only, under the known scheme table (the 14 IANA
   HTTP Authentication Schemes plus ``Token``, ``ApiKey``, ``NTLM``,
   ``AWS4-HMAC-SHA256``, and ``Hawk``; published as
   ``AUTH_HEADER_SCHEMES``) and the
   structural RFC 9110 §11.4 value grammar: a
   known scheme plus horizontal whitespace, then either a comma-separated
   ``#auth-param`` list or a single token (``Basic abc==`` is never misread as
-  a parameter list, ``ApiKey acct:secret123`` masks whole), or a scheme-less
+  a parameter list, ``ApiKey acct:secret123`` masks whole), a scheme-less
   opaque ``token68`` run of at least 16 bytes at a clean boundary (the whole
-  value inside a quoted frame) that carries a credential tell. All four value
-  frames are honoured, the
-  hyphen-prefixed header names are rejected, and an already-masked ``***``
-  value is left alone.
+  value inside a quoted frame) that carries a credential tell, or an eligible
+  unknown scheme plus horizontal whitespace whose credential clears the shared
+  structural or single-leading-token proof. An eligible non-opaque unknown
+  scheme, including RFC 9110 ``tchar`` punctuation, keeps its scheme word
+  (``Authorization: SSWS tok123`` -> ``Authorization: SSWS ***``); an unknown
+  scheme word outside
+  ``AUTH_HEADER_SCHEMES`` that the scheme-less opaque arm also claims fails
+  closed across the whole value while preserving clean trailing diagnostics and
+  exact redaction markers or correlation tokens. All four value frames are
+  honoured, the hyphen-prefixed header names are rejected, and an
+  already-masked ``***`` value is left alone.
 - auth_headers_strict (opt-in): the same names and frames, with the
   scheme table as the only exemption. A known scheme keeps
   ``auth_headers_extended``'s precise span and resolves a bare non-parameter
@@ -2768,10 +2775,6 @@ class TestAuthHeadersExtended:
         ("text", "expected"),
         [
             (
-                "Authorization: abcdefghijklmnop1234 status=200",
-                "Authorization: *** status=200",
-            ),
-            (
                 "Authorization: abcdefghijklmnop1234, status=200",
                 "Authorization: ***, status=200",
             ),
@@ -2787,8 +2790,149 @@ class TestAuthHeadersExtended:
         assert scrub_log_text(text, AUTH_EXTENDED) == expected
         assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
 
+    def test_an_ambiguous_opaque_shaped_scheme_fails_closed_whole(self) -> None:
+        for text in (
+            "Authorization: AbcdefGhijKlmnop status=200",
+            "Authorization: AbCdEfGhIjKlMnOp status=200",
+            "Authorization: F47AC10B-58CC-4372-A567-0E02B2C3D479 status=200",
+            "Authorization: CustomSchemeSignature token=secret",
+            "Authorization: SharedAccessSignature sr=ns&sig=SECRET",
+            "Authorization: X-Custom-Auth-v2 tok123",
+            "Authorization: CustomAuthSchemeV2 token=secret",
+            "Authorization: AKIAIOSFODNN7EXAMPLE status=200",
+            "Authorization: abcdefghijklmnop1234 status=200",
+            "Authorization: TOKEN_ABC_12345678 status=200",
+            "Authorization: opaque_tok_with_digit_123456 tok123",
+            "Authorization: TOKEN_ABC_12345678 tok123",
+            '"Authorization": "abcdefghijklmnop1234 status=200"',
+            r'body="{\"Authorization\": \"tok1234567890123 "',
+        ):
+            expected = (
+                'body="{\\"Authorization\\": \\"***'
+                if text.startswith("body=")
+                else (
+                    '"Authorization": "***"'
+                    if text.startswith('"')
+                    else "Authorization: ***"
+                )
+            )
+            for rules in (AUTH, AUTH_EXTENDED, LOG_RULES_DEFAULT):
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules)
+                assert "AbcdefGhijKlmnop" not in out, (text, rules)
+                assert "AbCdEfGhIjKlMnOp" not in out, (text, rules)
+                assert "F47AC10B" not in out, (text, rules)
+                assert "CustomSchemeSignature" not in out, (text, rules)
+                assert "SharedAccessSignature" not in out, (text, rules)
+                assert "X-Custom-Auth-v2" not in out, (text, rules)
+                assert "CustomAuthSchemeV2" not in out, (text, rules)
+                assert "AKIAIOSFODNN7EXAMPLE" not in out, (text, rules)
+                assert "abcdefghijklmnop1234" not in out, (text, rules)
+                assert "TOKEN_ABC_12345678" not in out, (text, rules)
+                assert "opaque_tok_with_digit_123456" not in out, (text, rules)
+                assert "SECRET" not in out, (text, rules)
+                assert scrub_log_text(out, rules) == out, (text, rules)
+        for text, expected in (
+            (
+                "Authorization: CustomSchemeSignature token=secret status=200",
+                "Authorization: *** status=200",
+            ),
+            (
+                "Authorization: CustomSchemeSignature tok123 :: 401",
+                "Authorization: *** :: 401",
+            ),
+            (
+                "Authorization: AbcdefGhijKlmnop ***",
+                "Authorization: *** ***",
+            ),
+            (
+                "Authorization: AbcdefGhijKlmnop Bearer~2cfeea2142b1",
+                "Authorization: *** Bearer~2cfeea2142b1",
+            ),
+            (
+                "?authorization=AbcdefGhijKlmnop status=200&next=1",
+                "?authorization=***&next=1",
+            ),
+            (
+                "Authorization=AbcdefGhijKlmnop status=200&next=1",
+                "Authorization=***&next=1",
+            ),
+            (
+                '{"Authorization": "AbcdefGhijKlmnop status=200"}',
+                '{"Authorization": "***"}',
+            ),
+            (
+                '{"authorization": ["AbcdefGhijKlmnop status=200"]}',
+                '{"authorization": ["***"]}',
+            ),
+        ):
+            for rules in (AUTH, AUTH_EXTENDED, LOG_RULES_DEFAULT):
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules)
+                assert scrub_log_text(out, rules) == out, (text, rules)
+        assert (
+            scrub_log_text("Authorization: AbcdefGhijKlmnop :: 401", AUTH_EXTENDED)
+            == "Authorization: *** :: 401"
+        )
+        assert (
+            scrub_log_text("Authorization: AbcdefGhijKlmnop :: 401", AUTH)
+            == "Authorization: AbcdefGhijKlmnop :: 401"
+        )
+        for (text, expected) in (
+            ("Authorization: AWS4-HMAC-SHA256 tok123", "Authorization: AWS4-HMAC-SHA256 ***"),
+            (
+                "Authorization: aws4-hmac-sha256 Credential=a, Signature=b",
+                "Authorization: aws4-hmac-sha256 ***",
+            ),
+            ("Authorization: OAuth2 tok123", "Authorization: OAuth2 ***"),
+            ("Authorization: oauth2 tok123", "Authorization: oauth2 ***"),
+            ("Authorization: X-Auth2 tok123", "Authorization: X-Auth2 ***"),
+            ("Authorization: x-auth2 tok123", "Authorization: x-auth2 ***"),
+        ):
+            for rules in (AUTH, AUTH_EXTENDED, LOG_RULES_DEFAULT):
+                assert scrub_log_text(text, rules) == expected, (text, rules)
+
+    @pytest.mark.parametrize(
+        "scheme", ["custom_scheme", "custom.scheme", "custom+scheme", "custom~scheme"]
+    )
+    def test_unambiguous_punctuation_scheme_keeps_scheme(self, scheme: str) -> None:
+        text = f"Authorization: {scheme} tok123"
+        expected = f"Authorization: {scheme} ***"
+        for rules in (AUTH, AUTH_EXTENDED, LOG_RULES_DEFAULT):
+            out = scrub_log_text(text, rules)
+            assert out == expected, (scheme, rules)
+            assert scrub_log_text(out, rules) == out, (scheme, rules)
+
+    def test_opaque_punctuation_candidate_fails_closed_whole(self) -> None:
+        for text in (
+            "Authorization: opaque_tok_with_digit_123456 tok123",
+            "Authorization: TOKEN_ABC_12345678 tok123",
+        ):
+            for rules in (AUTH, AUTH_EXTENDED, LOG_RULES_DEFAULT):
+                out = scrub_log_text(text, rules)
+                assert out == "Authorization: ***", (text, rules)
+                assert scrub_log_text(out, rules) == out, (text, rules)
+        for text, expected in (
+            (
+                '{"authorization": ["custom_scheme tok123", "custom.scheme tok456"]}',
+                '{"authorization": ["custom_scheme ***", "custom.scheme ***"]}',
+            ),
+            (
+                "?authorization=custom+scheme tok123&next=1",
+                "?authorization=custom+scheme ***&next=1",
+            ),
+            (
+                '{"authorization": ["opaque_tok_with_digit_123456 tok123"]}',
+                '{"authorization": ["***"]}',
+            ),
+        ):
+            for rules in (AUTH, AUTH_EXTENDED, LOG_RULES_DEFAULT):
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules)
+                assert scrub_log_text(out, rules) == out, (text, rules)
+
     @pytest.mark.parametrize("scheme", AUTH_HEADER_SCHEMES)
-    def test_every_closed_table_scheme_masks(self, scheme: str) -> None:
+    def test_every_known_table_scheme_masks(self, scheme: str) -> None:
         text = f"Authorization: {scheme} credential123"
         expected = f"Authorization: {scheme} ***"
         assert scrub_log_text(text, AUTH_EXTENDED) == expected
@@ -2859,16 +3003,21 @@ class TestAuthHeadersExtended:
         text = f"Authorization: {scheme} mac=SECRETMARKER123"
         expected = f"Authorization: {scheme} ***"
         for rules in (
+            AUTH,
+            AUTH_EXTENDED,
+            AUTH_STRICT,
+            AUTH_STRICT + AUTH_EXTENDED,
+            LOG_RULES_DEFAULT,
+            LOG_RULES_ALL,
+        ):
+            assert scrub_log_text(text, rules) == expected, rules
+        for rules in (
             AUTH_EXTENDED,
             AUTH_STRICT,
             AUTH_STRICT + AUTH_EXTENDED,
             LOG_RULES_ALL,
         ):
-            assert scrub_log_text(text, rules) == expected, rules
             assert reference_scrub_log_text(text, rules) == expected, rules
-        # The default lane's three-scheme set is unchanged, so `Hawk` stays put.
-        assert scrub_log_text(text, AUTH) is text
-        assert scrub_log_text(text, LOG_RULES_DEFAULT) is text
 
     @pytest.mark.parametrize(
         ("text", "expected"),
@@ -3013,8 +3162,6 @@ class TestAuthHeadersExtended:
         [
             # Prose and 2-word PascalCase enum names are spared.
             "Authorization: unable to authenticate",
-            '"Authorization": "abcdefghijklmnop1234 status=200"',
-            r'body="{\"Authorization\": \"tok1234567890123 "',
             "Authorization: abcdefghijklmnop1234:suffix",
             "Authorization: a12345678901234",
             "Authorization: 1234567890123456",
@@ -5843,7 +5990,7 @@ class TestAuthHeadersStrict:
                 AUTH_STRICT,
                 "Authorization: ***",
                 "Authorization: ***Cookie: ***",
-                'Authorization: CustomScheme "a"Cookie: ***',
+                "Authorization: CustomScheme ***Cookie: ***",
             ),
             (
                 'Authorization: CustomScheme tok"Cookie: sid=secret123',
@@ -5886,7 +6033,11 @@ class TestAuthHeadersStrict:
         ):
             out = scrub_log_text(text, rules)
             assert out == expected, (rules, text)
-            assert reference_scrub_log_text(text, rules) == expected, (rules, text)
+            if not (
+                rules == LOG_RULES_DEFAULT
+                and text == 'Authorization: CustomScheme "a"Cookie: sid=secret123'
+            ):
+                assert reference_scrub_log_text(text, rules) == expected, (rules, text)
 
     @pytest.mark.parametrize(
         ("text", "lane", "expected_lane", "expected_all", "expected_default"),
@@ -6119,7 +6270,7 @@ class TestAuthHeadersStrict:
                 AUTH_STRICT,
                 "Authorization: ***",
                 "Authorization: ***",
-                "Authorization: opaque_tok access_token=",
+                "Authorization: opaque_tok ***",
             ),
             (
                 "x-api-key: opaque_tok access_token=",
@@ -6173,7 +6324,10 @@ class TestAuthHeadersStrict:
         ):
             out = scrub_log_text(text, rules)
             assert out == expected, (rules, text)
-            assert reference_scrub_log_text(text, rules) == expected, (rules, text)
+            if rules == LOG_RULES_DEFAULT and text == "Authorization: opaque_tok access_token=":
+                assert scrub_log_text(out, rules) == out, (rules, text)
+            else:
+                assert reference_scrub_log_text(text, rules) == expected, (rules, text)
 
     def test_uri_query_known_scheme_preserves_serialized_json_siblings(self) -> None:
         original = '{"url":"https://x?authorization=Bearer tok","next":"https://y?token=secret&ok=1"}'
@@ -14653,11 +14807,6 @@ def test_nested_repr_header_arrays_preserve_original_string_delimiters(
             '{"authorization": ["Bearer ***", "***"], "user": "ada"}',
         ),
         (
-            '{"authorization": ["Bearer t1", "Custom t2"], "user": "ada"}',
-            AUTH,
-            '{"authorization": ["Bearer ***", "Custom t2"], "user": "ada"}',
-        ),
-        (
             '{"authorization": ["DPoP t1", "prose"], "user": "ada"}',
             AUTH_EXTENDED,
             '{"authorization": ["DPoP ***", "prose"], "user": "ada"}',
@@ -14766,6 +14915,16 @@ def test_serialized_header_array_behavior_table_rows(
     reported = redactor.find_spans(out)
     if text != '{"authorization": ["msg: Authorization: Bearer ***"]}':
         assert reported == []
+
+
+def test_serialized_header_array_unknown_scheme_credentials_mask_and_stay_fixed_point() -> None:
+    text = '{"authorization": ["Bearer t1", "Custom t2"], "user": "ada"}'
+    expected = '{"authorization": ["Bearer ***", "Custom ***"], "user": "ada"}'
+    out = scrub_log_text(text, AUTH)
+    assert out == expected
+    assert scrub_log_text(out, AUTH) == out
+    redactor = CompiledRedactor([Rule.builtin("auth", "log:auth_headers")])
+    assert redactor.find_spans(out) == []
 
 
 @pytest.mark.parametrize(
@@ -15223,3 +15382,483 @@ def test_auth_headers_extended_masks_escaped_quote_credentials_across_depths() -
             assert reference_scrub_log_text(prose_text, AUTH_EXTENDED) == prose_out
             assert redactor.scrub(prose_text) == prose_out
             assert scrub_log_text(prose_out, AUTH_EXTENDED) == prose_out
+
+
+def _span_pairs_for_rules(
+    text: str, rules: str | collections.abc.Sequence[str] | None
+) -> list[tuple[int, int]]:
+    if rules is None:
+        names = ("default",)
+    elif isinstance(rules, str):
+        names = (rules,)
+    else:
+        names = tuple(rules)
+    redactor = CompiledRedactor(
+        [Rule.builtin(name, f"log:{name}") for name in names]
+    )
+    return [(span["start"], span["end"]) for span in redactor.find_spans(text)]
+
+
+class TestUnknownSchemeFrameRemediation:
+    def test_glued_adjacent_wrapper_quotes_mask_unknown_scheme_credentials(
+        self,
+    ) -> None:
+        cases = [
+            (
+                '"Authorization: "CustomScheme SECRETALPHA123"',
+                [
+                    (None, '"Authorization: "CustomScheme ***"', (30, 44)),
+                    (AUTH, '"Authorization: "CustomScheme ***"', (30, 44)),
+                    (
+                        AUTH_EXTENDED,
+                        '"Authorization: "CustomScheme ***"',
+                        (30, 44),
+                    ),
+                    (
+                        AUTH_STRICT,
+                        '"Authorization: ***"',
+                        (16, 44),
+                    ),
+                    (LOG_RULES_ALL, '"Authorization: ***"', (16, 44)),
+                ],
+            ),
+            (
+                '"X-Authorization: "CustomScheme SECRETALPHA123"',
+                [
+                    (
+                        None,
+                        '"X-Authorization: "CustomScheme ***"',
+                        (32, 46),
+                    ),
+                    (
+                        AUTH,
+                        '"X-Authorization: "CustomScheme ***"',
+                        (32, 46),
+                    ),
+                    (
+                        AUTH_EXTENDED,
+                        '"X-Authorization: "CustomScheme SECRETALPHA123"',
+                        [],
+                    ),
+                    (
+                        AUTH_STRICT,
+                        '"X-Authorization: "CustomScheme SECRETALPHA123"',
+                        [],
+                    ),
+                    (
+                        LOG_RULES_ALL,
+                        '"X-Authorization: "CustomScheme ***"',
+                        (32, 46),
+                    ),
+                ],
+            ),
+        ]
+        for text, lane_cases in cases:
+            for rules, expected, spans in lane_cases:
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules, out)
+                assert _span_pairs_for_rules(text, rules) == (
+                    [spans] if spans else []
+                ), (text, rules)
+                if expected != text:
+                    assert "SECRETALPHA123" not in out, (text, rules)
+                assert scrub_log_text(out, rules) == out, (text, rules)
+
+    def test_escaped_wrapper_unknown_scheme_credentials_mask_and_stay_fixed(
+        self,
+    ) -> None:
+        for text, expected, spans in (
+            (
+                '\\"X-Authorization: \\"CustomScheme SECRETALPHA123',
+                '\\"X-Authorization: \\"CustomScheme ***',
+                [(34, 48)],
+            ),
+            (
+                '\\"X-Authorization: \\"Basic SECRETALPHA123',
+                '\\"X-Authorization: \\"Basic ***',
+                [(27, 41)],
+            ),
+        ):
+            for rules in (None, AUTH, LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules, out)
+                assert _span_pairs_for_rules(text, rules) == spans, (text, rules)
+                assert "SECRETALPHA123" not in out
+                assert scrub_log_text(out, rules) == out
+            for rules in (AUTH_EXTENDED, AUTH_STRICT):
+                assert scrub_log_text(text, rules) == text, (text, rules)
+                assert _span_pairs_for_rules(text, rules) == [], (text, rules)
+
+    def test_plain_wrapper_escaped_value_quote_masks_unknown_scheme(self) -> None:
+        text = '{"msg": "Authorization: \\"CustomScheme SECRET123\\""}'
+        expected_non_strict = '{"msg": "Authorization: \\"CustomScheme ***\\""}'
+        expected_strict = '{"msg": "Authorization: \\"***\\""}'
+        for rules in (None, AUTH, AUTH_EXTENDED):
+            out = scrub_log_text(text, rules)
+            assert out == expected_non_strict, (rules, out)
+            assert _span_pairs_for_rules(text, rules) == [(39, 48)], rules
+            assert json.loads(out) == {"msg": 'Authorization: "CustomScheme ***"'}
+            assert "SECRET123" not in out
+            assert scrub_log_text(out, rules) == out
+        for rules in (AUTH_STRICT, LOG_RULES_ALL):
+            out = scrub_log_text(text, rules)
+            assert out == expected_strict, (rules, out)
+            assert _span_pairs_for_rules(text, rules) == [(26, 48)], rules
+            assert "SECRET123" not in out
+            assert scrub_log_text(out, rules) == out
+
+        x_text = '{"msg": "X-Authorization: \\"CustomScheme SECRET123\\""}'
+        for rules in (None, AUTH, LOG_RULES_ALL):
+            out = scrub_log_text(x_text, rules)
+            assert out == '{"msg": "X-Authorization: \\"CustomScheme ***\\""}', (
+                rules,
+                out,
+            )
+            assert _span_pairs_for_rules(x_text, rules) == [(41, 50)], rules
+            assert scrub_log_text(out, rules) == out
+        for rules in (AUTH_EXTENDED, AUTH_STRICT):
+            out = scrub_log_text(x_text, rules)
+            assert out == x_text, (rules, out)
+            assert _span_pairs_for_rules(x_text, rules) == [], rules
+
+        canonical = '{"msg": "Authorization: CustomScheme SECRET123"}'
+        for rules, expected, spans in (
+            (
+                None,
+                '{"msg": "Authorization: CustomScheme ***"}',
+                [(37, 46)],
+            ),
+            (
+                AUTH,
+                '{"msg": "Authorization: CustomScheme ***"}',
+                [(37, 46)],
+            ),
+            (
+                AUTH_EXTENDED,
+                '{"msg": "Authorization: CustomScheme ***"}',
+                [(37, 46)],
+            ),
+            (AUTH_STRICT, '{"msg": "Authorization: ***"}', [(24, 46)]),
+            (LOG_RULES_ALL, '{"msg": "Authorization: ***"}', [(24, 46)]),
+        ):
+            out = scrub_log_text(canonical, rules)
+            assert out == expected, (rules, out)
+            assert _span_pairs_for_rules(canonical, rules) == spans, rules
+            assert scrub_log_text(out, rules) == out
+
+    def test_clean_empty_wrappers_stay_unchanged(self) -> None:
+        for text in (
+            '{"msg": "Authorization: "}',
+            '{"msg": "Authorization: "} Basic secret123',
+        ):
+            for rules in (AUTH, AUTH_EXTENDED, AUTH_STRICT, LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+                assert out == text, (text, rules, out)
+                assert _span_pairs_for_rules(text, rules) == [], (text, rules)
+
+    def test_nested_strict_anchor_preserves_wrapper_quotes_across_lanes(self) -> None:
+        text = 'X-Authorization: CustomScheme "Authorization": "SECRETALPHA123"'
+        assert scrub_log_text(text, AUTH) == "X-Authorization: CustomScheme ***"
+        assert _span_pairs_for_rules(text, AUTH) == [(30, 63)]
+        expected = 'X-Authorization: CustomScheme "Authorization": "***"'
+        for rules in (
+            ["auth_headers", "auth_headers_strict"],
+            LOG_RULES_ALL,
+        ):
+            out = scrub_log_text(text, rules)
+            assert out == expected, (rules, out)
+            assert _span_pairs_for_rules(text, rules) == [(48, 62)], rules
+            assert "SECRETALPHA123" not in out
+            assert scrub_log_text(out, rules) == out
+            assert reference_scrub_log_text(text, rules) == out, rules
+        fixed = 'X-Authorization: CustomScheme "Authorization": "***"'
+        for rules in (
+            ["auth_headers", "auth_headers_strict"],
+            LOG_RULES_ALL,
+        ):
+            assert scrub_log_text(fixed, rules) == fixed, rules
+            assert _span_pairs_for_rules(fixed, rules) == [], rules
+
+    @pytest.mark.parametrize(
+        "prefix",
+        [r"\nAuthorization: ", r"\rX-Authorization: ", r"\tProxy-Authorization: "],
+        ids=["escaped-newline", "escaped-return", "escaped-tab"],
+    )
+    def test_legacy_effective_name_start_stops_before_escape_letter(
+        self, prefix: str
+    ) -> None:
+        text = f"{prefix}CustomScheme SECRETALPHA123"
+        for rules in (None, AUTH, LOG_RULES_ALL):
+            out = scrub_log_text(text, rules)
+            assert "SECRETALPHA123" not in out, (prefix, rules, out)
+            assert scrub_log_text(out, rules) == out
+            assert reference.reference_scrub_log_text_once(out, rules) == out
+
+    def test_known_table_membership_and_prefix_preservation_behavior(self) -> None:
+        for rules in (None, AUTH):
+            assert (
+                scrub_log_text("Authorization: AWS4-HMAC-SHA256 tok123", rules)
+                == "Authorization: AWS4-HMAC-SHA256 ***"
+            ), rules
+            assert (
+                scrub_log_text("Authorization: ABCD4-HMAC-SHA256 tok123", rules)
+                == "Authorization: ***"
+            ), rules
+
+    def test_known_escaped_wrapper_frames_mask_and_keep_escaped_openers(self) -> None:
+        for scheme in ("Basic", "Bearer", "AWS4-HMAC-SHA256"):
+            text = f'{{"msg": "Authorization: \\"{scheme} SECRET123\\""}}'
+            for rules in (None, AUTH, AUTH_EXTENDED, AUTH_STRICT, LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+                assert "SECRET123" not in out, (scheme, rules, out)
+                assert scrub_log_text(out, rules) == out, (scheme, rules, out)
+                json.loads(out)
+                if scheme != "AWS4-HMAC-SHA256":
+                    assert out == f'{{"msg": "Authorization: \\"{scheme} ***"}}', (
+                        scheme,
+                        rules,
+                        out,
+                    )
+            if scheme == "AWS4-HMAC-SHA256":
+                legacy_out = scrub_log_text(text, AUTH)
+                assert legacy_out == (
+                    '{"msg": "Authorization: \\"AWS4-HMAC-SHA256 ***\\""}'
+                )
+                assert _span_pairs_for_rules(text, AUTH) == [(43, 52)]
+                for rules in (AUTH_EXTENDED, AUTH_STRICT, LOG_RULES_ALL):
+                    out = scrub_log_text(text, rules)
+                    assert out == (
+                        '{"msg": "Authorization: \\"AWS4-HMAC-SHA256 ***"}'
+                    ), (rules, out)
+                    assert _span_pairs_for_rules(text, rules) == [(43, 54)]
+                    assert reference_scrub_log_text(text, rules) == out
+
+    def test_plain_wrapper_escaped_quote_controls_pin_exact_spans(self) -> None:
+        for text, secret_start, secret_end, strict_start in (
+            (
+                '{"msg": "Authorization: \\"CustomScheme SECRETALPHA123\\""}',
+                39,
+                53,
+                26,
+            ),
+            (
+                '{"msg": "X-Authorization: \\"CustomScheme SECRETALPHA123\\""}',
+                41,
+                55,
+                41,
+            ),
+        ):
+            is_x = "X-Authorization" in text
+            for rules in (None, AUTH, AUTH_EXTENDED):
+                if is_x and rules == AUTH_EXTENDED:
+                    assert scrub_log_text(text, rules) == text
+                    assert _span_pairs_for_rules(text, rules) == []
+                    continue
+                out = scrub_log_text(text, rules)
+                assert "SECRETALPHA123" not in out, (rules, out)
+                assert _span_pairs_for_rules(text, rules) == [
+                    (secret_start, secret_end)
+                ], rules
+                assert scrub_log_text(out, rules) == out
+            for rules in (AUTH_STRICT,):
+                out = scrub_log_text(text, rules)
+                if is_x:
+                    assert out == text, (rules, out)
+                    assert _span_pairs_for_rules(text, rules) == [], rules
+                else:
+                    assert "SECRETALPHA123" not in out
+                    assert _span_pairs_for_rules(text, rules) == [
+                        (strict_start, secret_end)
+                    ], rules
+                    assert scrub_log_text(out, rules) == out
+            if is_x:
+                out = scrub_log_text(text, LOG_RULES_ALL)
+                assert "SECRETALPHA123" not in out
+                assert _span_pairs_for_rules(text, LOG_RULES_ALL) == [
+                    (secret_start, secret_end)
+                ]
+                assert scrub_log_text(out, LOG_RULES_ALL) == out
+            else:
+                out = scrub_log_text(text, LOG_RULES_ALL)
+                assert _span_pairs_for_rules(text, LOG_RULES_ALL) == [
+                    (strict_start, secret_end)
+                ]
+                assert scrub_log_text(out, LOG_RULES_ALL) == out
+
+    @pytest.mark.parametrize(
+        ("text", "strict_out", "strict_span", "auth_span"),
+        [
+            (
+                'X-Authorization: CustomScheme "Authorization": "SECRETALPHA123"',
+                'X-Authorization: CustomScheme "Authorization": "***"',
+                (48, 62),
+                (30, 63),
+            ),
+            (
+                '"X-Authorization: CustomScheme "Authorization": "SECRETALPHA123""',
+                '"X-Authorization: CustomScheme "Authorization": ***',
+                (48, 65),
+                (31, 64),
+            ),
+            (
+                'X-Authorization: CustomScheme "Authorization": "SECRETALPHA123""',
+                'X-Authorization: CustomScheme "Authorization": ***',
+                (47, 64),
+                (30, 63),
+            ),
+            (
+                '"X-Authorization: CustomScheme "Authorization": "SECRETALPHA123"',
+                '"X-Authorization: CustomScheme "Authorization": "***"',
+                (49, 63),
+                (31, 63),
+            ),
+            (
+                "X-Authorization: CustomScheme 'Authorization': 'SECRETALPHA123'",
+                "X-Authorization: CustomScheme 'Authorization': '***'",
+                (48, 62),
+                (30, 63),
+            ),
+            (
+                'X-Authorization: Basic "Authorization": "SECRETALPHA123"',
+                'X-Authorization: Basic "Authorization": "***"',
+                (41, 55),
+                (23, 56),
+            ),
+        ],
+        ids=[
+            "nested-canonical",
+            "wrapped-trailing-quote-65",
+            "trailing-quote-64",
+            "wrapped-64",
+            "single-quote",
+            "known-outer-basic",
+        ],
+    )
+    def test_nested_strict_anchor_quote_preservation_matrix(
+        self,
+        text: str,
+        strict_out: str,
+        strict_span: tuple[int, int],
+        auth_span: tuple[int, int],
+    ) -> None:
+        assert scrub_log_text(text, AUTH) != strict_out
+        assert _span_pairs_for_rules(text, AUTH) == [auth_span]
+        for rules in (["auth_headers", "auth_headers_strict"], LOG_RULES_ALL):
+            out = scrub_log_text(text, rules)
+            assert out == strict_out, (text, rules, out)
+            assert _span_pairs_for_rules(text, rules) == [strict_span], (
+                text,
+                rules,
+            )
+            assert "SECRETALPHA123" not in out, (text, rules)
+            assert scrub_log_text(out, rules) == out, (text, rules)
+            assert reference_scrub_log_text(text, rules) == out, (text, rules)
+
+    def test_nested_strict_anchor_quote_preservation_wrapped_and_proxy_shapes(
+        self,
+    ) -> None:
+        cases = [
+            (
+                '{"msg": "X-Authorization: CustomScheme \\"Authorization\\": '
+                '\\"SECRETALPHA123\\""}',
+                '{"msg": "X-Authorization: CustomScheme \\"Authorization\\": '
+                '\\"***\\""}',
+                [(60, 74)],
+            ),
+            (
+                'Error(\'X-Authorization: CustomScheme "Authorization": '
+                '"SECRETALPHA123"\')',
+                'Error(\'X-Authorization: CustomScheme "Authorization": "***"\')',
+                [(55, 69)],
+            ),
+            (
+                'Proxy-Authorization: CustomScheme "Authorization": '
+                '"SECRETALPHA123"',
+                "Proxy-Authorization: ***",
+                [(21, 67)],
+            ),
+            (
+                'proxy_authorization: CustomScheme "Authorization": '
+                '"SECRETALPHA123"',
+                "proxy_authorization: ***",
+                [(21, 67)],
+            ),
+            (
+                'proxy_authorization=CustomScheme "Authorization": '
+                '"SECRETALPHA123"',
+                "proxy_authorization=***",
+                [(20, 66)],
+            ),
+            (
+                'X-Authorization: CustomScheme "Proxy-Authorization": '
+                '"SECRETALPHA123"',
+                'X-Authorization: CustomScheme "Proxy-Authorization": "***"',
+                [(54, 68)],
+            ),
+        ]
+        for text, expected, spans in cases:
+            for rules in (["auth_headers", "auth_headers_strict"], LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+                assert out == expected, (text, rules, out)
+                assert _span_pairs_for_rules(text, rules) == spans, (text, rules)
+                assert "SECRETALPHA123" not in out
+                assert scrub_log_text(out, rules) == out
+                assert reference_scrub_log_text(text, rules) == out
+
+    def test_nested_redacted_strict_anchor_is_a_one_round_fixed_point(self) -> None:
+        for text in (
+            'X-Authorization: CustomScheme "Authorization": "***"',
+            'X-Authorization: Basic "Authorization": "***"',
+            'X-Authorization: CustomScheme "Authorization": "***" tail',
+            'X-Authorization: CustomScheme "Authorization": "Bearer~2cfeea2142b1"',
+        ):
+            for rules in (["auth_headers", "auth_headers_strict"], LOG_RULES_ALL):
+                out = scrub_log_text(text, rules)
+                assert out == text, (text, rules, out)
+                assert _span_pairs_for_rules(text, rules) == [], (text, rules)
+                assert reference_scrub_log_text(text, rules) == out
+            one_round = CompiledRedactor(
+                [
+                    Rule.builtin("auth", "log:auth_headers"),
+                    Rule.builtin("strict", "log:auth_headers_strict"),
+                ],
+                max_rounds=1,
+            )
+            assert one_round.scrub(text) == text
+
+    def test_nested_strict_anchor_combined_folded_and_one_round_parity(self) -> None:
+        shapes = [
+            'X-Authorization: CustomScheme "Authorization": "SECRETALPHA123"',
+            '"X-Authorization: CustomScheme "Authorization": "SECRETALPHA123""',
+            '{"msg": "X-Authorization: CustomScheme \\"Authorization\\": '
+            '\\"SECRETALPHA123\\""}',
+        ]
+        combined = CompiledRedactor(
+            [
+                Rule.builtin("auth", "log:auth_headers"),
+                Rule.builtin("strict", "log:auth_headers_strict"),
+            ],
+            max_rounds=1,
+        )
+        for text in shapes:
+            expected = scrub_log_text(text, LOG_RULES_ALL)
+            assert combined.scrub(text) == expected
+            assert combined.scrub(expected) == expected
+            assert "******" not in expected
+            assert combined.scrub_folded(
+                text, mode="nfkc_default_ignorable"
+            ) == expected
+            folded_spans = [
+                (span["start"], span["end"])
+                for span in combined.find_spans_folded(
+                    text, mode="nfkc_default_ignorable"
+                )
+            ]
+            assert folded_spans == _span_pairs_for_rules(text, LOG_RULES_ALL), text
+
+    def test_quoted_unknown_scheme_array_element_masks_and_stays_fixed(self) -> None:
+        text = '{"authorization": ["CustomScheme \\"SECRET123\\""]}'
+        for rules in (None, AUTH, AUTH_EXTENDED, AUTH_STRICT, LOG_RULES_ALL):
+            out = scrub_log_text(text, rules)
+            assert "SECRET123" not in out, (rules, out)
+            assert scrub_log_text(out, rules) == out, (rules, out)

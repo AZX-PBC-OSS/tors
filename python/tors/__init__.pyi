@@ -299,16 +299,20 @@ def scrub_pii(
 # families (semver-visible); list names explicitly for stability.
 KEY_FAMILIES: tuple[str, ...]
 
-# The closed HTTP authentication scheme table recognized by
-# auth_headers_extended and auth_headers_strict, in canonical display casing
-# and longest-first scanner order (which is the order this tuple publishes).
-# Its nineteen entries are the fourteen IANA HTTP Authentication Schemes
-# plus the non-IANA Token, ApiKey, NTLM, AWS4-HMAC-SHA256, and Hawk.
-# Default auth_headers recognizes only Bearer, Token, and Basic. It is the
-# single source of the table every surface mirrors, so a caller can classify
-# an Authorization value exactly the way the scrub does instead of re-spelling
-# the list. The set grows on new schemes (semver-visible); compare ASCII
-# case-insensitively, since that is how the scanner matches.
+# The known HTTP authentication scheme table consulted by every auth-header
+# lane for membership and prefix recognition, including default auth_headers
+# ambiguity decisions, and used by auth_headers_extended and
+# auth_headers_strict as the known-scheme set that selects their per-scheme
+# value grammar, in canonical display casing and longest-first scanner order
+# (which is the order this tuple publishes). Its nineteen entries are the
+# fourteen IANA HTTP Authentication Schemes plus the non-IANA Token, ApiKey,
+# NTLM, AWS4-HMAC-SHA256, and Hawk. A scheme in this table keeps its scheme
+# prefix in every non-strict lane; an unknown scheme candidate outside this
+# table that the opaque arm also claims fails closed across the whole value.
+# It is the single source of the table every surface mirrors, so a caller can
+# test known-scheme membership exactly the way the scanner does instead of
+# re-spelling the list. The set grows on new schemes (semver-visible); compare
+# ASCII case-insensitively, since that is how the scanner matches.
 AUTH_HEADER_SCHEMES: tuple[str, ...]
 
 # The report twin of scrub_pii: the same scrub for the same arguments
@@ -463,9 +467,18 @@ def scrub_secrets_report(
 # shape guard) and
 # the opt-in auth_headers_extended rule (Authorization,
 # Proxy-Authorization, and the flattened dump's proxy_authorization under the
-# closed AUTH_HEADER_SCHEMES table and the structural
-# RFC 9110 #auth-param / opaque-token value grammar, all four value
-# frames), the opt-in auth_headers_strict rule (the same names and frames,
+# known AUTH_HEADER_SCHEMES table and the structural
+# RFC 9110 #auth-param / opaque-token value grammar plus the eligible
+# unknown-scheme arm: eligible unknown schemes, including RFC 9110 tchar
+# punctuation such as _ . + ~, keep the scheme and mask the proved credential
+# with credential-only atomic spans; known-table schemes keep the scheme;
+# ambiguous opaque-shaped unknown candidates of at least sixteen bytes,
+# including opaque-punctuation shapes the opaque arm claims, fail closed
+# across the whole value with atomic whole-value spans while preserving clean
+# trailing diagnostics, wrapper quotes, query cuts, and exact markers or
+# correlation tokens; short plain lowercase single words stay unmasked unless
+# quoted or listed, all four value frames, and the opt-in
+# auth_headers_strict rule (the same names and frames,
 # keeping known scheme prefixes and ending a bare known-scheme credential at
 # the RFC 9110 single-credential boundary so trailing log prose survives,
 # while nested known schemes, unclosed or quote-desynchronized strings,
@@ -729,8 +742,10 @@ def scrub_secrets_report(
 # failing closed to ***. Every emitted mask span is its own edit, and a prose
 # element or bare-led comma list can emit more than one span: in a
 # CompiledRedactor, allow_exact/allow_prefixes judge each emitted candidate
-# span (credential-only for known-scheme auth lanes, element content for
-# whole-element lanes), literal/template/token replacements apply per emitted
+# span (credential-only for known-scheme auth lanes and unambiguous
+# unknown-scheme non-strict candidates, whole-value for ambiguous or strict
+# unknown-scheme candidates, element content for whole-element lanes),
+# literal/template/token replacements apply per emitted
 # span, and max_spans charges one edit per emitted span. Explicit out-of-scope
 # deferrals: oauth_tokens arrays ({"access_token": ["t1", "t2"]}), Go
 # fmt.Printf unquoted bracket syntax (map[Set-Cookie:[...]]) and bare unquoted
@@ -1509,9 +1524,11 @@ class CompiledRedactor:
 
     On the ``log:*`` builtin lanes, every emitted mask span of a serialized
     multi-value header array is its own edit: allowlists judge each emitted
-    candidate span (credential-only for known-scheme auth lanes, element
-    content for whole-element lanes; a prose element or bare-led comma list can
-    emit more than one span), literal/template/token replacements apply per
+    candidate span (credential-only for known-scheme auth lanes and
+    unambiguous unknown-scheme non-strict candidates, whole-value for ambiguous
+    or strict unknown-scheme candidates, element content for whole-element
+    lanes; a prose element or bare-led comma list can emit more than one span),
+    literal/template/token replacements apply per
     emitted span, and ``max_spans`` charges one edit per emitted span.
 
     ``max_input_chars`` caps the Unicode scalar values one scan accepts
@@ -1813,9 +1830,11 @@ class Rule:
     # judged separately, while quoted values, frame-led bare values, and
     # leading ``#auth-param`` lists stay atomic. On every ``log:*`` builtin
     # lane, allowlists judge each emitted candidate span of a serialized
-    # multi-value header array (credential-only for known-scheme auth lanes,
-    # element content for whole-element lanes; a prose element or bare-led comma
-    # list can emit more than one span). The engine refuses any
+    # multi-value header array (credential-only for known-scheme auth lanes and
+    # unambiguous unknown-scheme non-strict candidates, whole-value for
+    # ambiguous or strict unknown-scheme candidates, element content for
+    # whole-element lanes; a prose element or bare-led comma list can emit more
+    # than one span). The engine refuses any
     # other spelling with ``ValueError`` naming the accepted set.
     @staticmethod
     def builtin(

@@ -26,6 +26,66 @@
       "must_not_contain": ["SECRETALPHA", "SECRETBETA"],
       "must_preserve": ["\"authorization\": [", "\"user\": \"ada\""],
       "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "json-auth-array-unknown-scheme-masks-credentials",
+      "domain": "serialized",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers"],
+      "input": "{\"authorization\": [\"SSWS SECRETALPHA123\", \"CustomScheme SECRETBETA123\"], \"user\": \"ada\"}",
+      "options": {},
+      "expected_text": "{\"authorization\": [\"SSWS ***\", \"CustomScheme ***\"], \"user\": \"ada\"}",
+      "must_not_contain": ["SECRETALPHA123", "SECRETBETA123"],
+      "must_preserve": ["\"authorization\": [", "\"user\": \"ada\""],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "json-auth-array-punctuation-schemes-mask-credentials",
+      "domain": "serialized",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers"],
+      "input": "{\"authorization\": [\"custom_scheme SECRETALPHA123\", \"custom~scheme SECRETBETA123\", \"opaque_tok_with_digit_123456 SECRETGAMMA123\"], \"user\": \"ada\"}",
+      "options": {},
+      "expected_text": "{\"authorization\": [\"custom_scheme ***\", \"custom~scheme ***\", \"***\"], \"user\": \"ada\"}",
+      "must_not_contain": ["SECRETALPHA123", "SECRETBETA123", "SECRETGAMMA123", "opaque_tok_with_digit_123456"],
+      "must_preserve": ["\"authorization\": [", "custom_scheme ", "custom~scheme ", "\"user\": \"ada\""],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "json-auth-array-ambiguous-masks-whole-element",
+      "domain": "serialized",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers"],
+      "input": "{\"authorization\": [\"AbcdefGhijKlmnop status=200\"]}",
+      "options": {},
+      "expected_text": "{\"authorization\": [\"***\"]}",
+      "must_not_contain": ["AbcdefGhijKlmnop", "status=200"],
+      "must_preserve": ["{\"authorization\": [\"", "\"]}"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "json-auth-array-glued-correlation-prefix-fails-closed",
+      "domain": "serialized",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers"],
+      "input": "{\"authorization\": [\"Bearer~2cfeea2142b1secret tok123\"]}",
+      "options": {},
+      "expected_text": "{\"authorization\": [\"***\"]}",
+      "must_not_contain": ["Bearer~2cfeea2142b1secret", "tok123"],
+      "must_preserve": ["{\"authorization\": [\"", "\"]}"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "json-auth-array-ambiguous-marker-preserved",
+      "domain": "serialized",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers"],
+      "input": "{\"authorization\": [\"AbcdefGhijKlmnop ***\"]}",
+      "options": {},
+      "expected_text": "{\"authorization\": [\"*** ***\"]}",
+      "must_not_contain": ["AbcdefGhijKlmnop"],
+      "must_preserve": [" ***"],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
   "reserved_ids": []

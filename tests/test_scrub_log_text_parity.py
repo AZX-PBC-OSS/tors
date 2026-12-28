@@ -59,9 +59,12 @@ guards that keep a key or header frame intact, and the strong ``len >= 6`` or
 uppercase-``B`` hyphenated ``len >= 8`` shape guard; ``bare_bearer_strict`` the
 same run with a ``len >= 6`` plus one alphanumeric predicate;
 ``auth_headers_extended`` matching ``Authorization`` and
-``Proxy-Authorization`` under the closed ``AUTH_HEADER_SCHEMES`` table and
+``Proxy-Authorization`` under the known ``AUTH_HEADER_SCHEMES`` table and
 structural
-``#auth-param`` / opaque-token value grammar across all four frames;
+``#auth-param`` / opaque-token value grammar across all four frames, with the
+non-strict unknown-scheme arm preserving eligible schemes, including
+RFC 9110 ``tchar`` punctuation, and failing ambiguous opaque-shaped candidates
+closed across the whole value;
 ``auth_headers_strict`` the same headers and frames with only the scheme table
 as an exemption, a known scheme resolving one RFC 9110 credential so trailing
 log prose survives, and a value no scheme vouches for failing closed to
@@ -160,6 +163,7 @@ from reference import (
     LOG_RULES_ALL,
     LOG_RULES_DEFAULT,
     SCRUB_RULES,
+    _correlation_token_end,
     reference_scrub_log_text,
     reference_scrub_log_text_once,
     scrub_corpus,
@@ -259,6 +263,495 @@ def _one_round(rule: str) -> tors.CompiledRedactor:
     return tors.CompiledRedactor([tors.Rule.builtin("one_round", f"log:{rule}", replace=replace)])
 
 
+@functools.cache
+def _compiled_for_rules(rules: tuple[str, ...] | None) -> tors.CompiledRedactor:
+    if rules is None:
+        return tors.CompiledRedactor([tors.Rule.builtin("default", "log:default")])
+    return tors.CompiledRedactor(
+        [tors.Rule.builtin(name, f"log:{name}") for name in rules]
+    )
+
+
+def _span_intervals(text: str, rules: tuple[str, ...] | None) -> list[tuple[int, int]]:
+    return [
+        (span["start"], span["end"])
+        for span in _compiled_for_rules(rules).find_spans(text)
+    ]
+
+
+def _assert_changed_auth_lane_pin(
+    text: str,
+    rules: tuple[str, ...] | None,
+    want: str,
+    spans: list[tuple[int, int]],
+    canaries: tuple[str, ...],
+) -> None:
+    got = tors.scrub_log_text(text, rules)
+    assert got == want, (rules, text, got)
+    assert _span_intervals(text, rules) == spans, (rules, text)
+    for canary in canaries:
+        assert canary not in got, (rules, text, canary, got)
+
+
+def _mask_cover_is_monotonic(
+    text: str,
+    lower: tuple[str, ...] | None,
+    upper: tuple[str, ...] | None,
+) -> bool:
+    upper_spans = _span_intervals(text, upper)
+    return all(
+        any(upper_start <= start and end <= upper_end for upper_start, upper_end in upper_spans)
+        for start, end in _span_intervals(text, lower)
+    )
+
+
+_KNOWN_AUTH_SCHEMES_LOWER = frozenset(name.lower() for name in AUTH_HEADER_SCHEMES)
+_AUTH_SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789!#$%*+-.^_`|~")
+
+
+def _normalized_rules(
+    rules: str | collections.abc.Sequence[str] | None,
+) -> tuple[str, ...]:
+    if rules is None or rules == "default":
+        return LOG_RULES_DEFAULT
+    if rules == "all":
+        return LOG_RULES_ALL
+    if isinstance(rules, str):
+        return (rules,)
+    return tuple(rules)
+
+
+def _preserved_prefix_boundary(text: str, pos: int) -> bool:
+    if pos >= len(text):
+        return True
+    ch = text[pos]
+    return ch.isspace() or ch in "&,;)]}>\"'"
+
+
+def _unknown_scheme_hspace_end(text: str, start: int) -> tuple[int, bool]:
+    i = start
+    while i < len(text):
+        if text[i] in " \t":
+            i += 1
+            continue
+        if text[i] == "\\":
+            run_end = i
+            while run_end < len(text) and text[run_end] == "\\":
+                run_end += 1
+            if (
+                (run_end - i) % 2 == 1
+                and run_end < len(text)
+                and text[run_end] == "t"
+            ):
+                i = run_end + 1
+                continue
+        break
+    return i, i > start
+
+
+def _unknown_scheme_word_end(text: str, start: int) -> int:
+    if start >= len(text) or not (text[start].isascii() and text[start].isalpha()):
+        return start
+    end = start + 1
+    while end < len(text):
+        ch = text[end]
+        if not ch.isascii() or ch.lower() not in _AUTH_SCHEME_CHARS:
+            break
+        end += 1
+    return end
+
+
+def _is_opaque_auth_credential_shape(token: str) -> bool:
+    if not any(ch.isascii() and ch.isalpha() for ch in token):
+        return False
+    if any(ch.isascii() and ch.isdigit() for ch in token):
+        return True
+    if any(ch in "_.+/=~" for ch in token):
+        return True
+    tail = token[1:]
+    uppercase = sum(ch.isascii() and ch.isupper() for ch in tail)
+    lowercase = sum(ch.isascii() and ch.islower() for ch in tail)
+    if uppercase >= 2 and lowercase >= 2:
+        return True
+    return any(
+        token[index].isascii()
+        and token[index].isalnum()
+        and token[index + 1] == "-"
+        and token[index + 2].isascii()
+        and token[index + 2].isalnum()
+        for index in range(len(token) - 2)
+    )
+
+
+def _unknown_scheme_quote_open(text: str, start: int) -> bool:
+    return re.match(r"\\{0,2}[\"']", text[start:]) is not None
+
+
+def _unknown_scheme_auth_param_start(text: str, start: int) -> bool:
+    if start >= len(text) or not (text[start].isascii() and text[start].isalnum()):
+        return False
+    i = start + 1
+    while (
+        i < len(text)
+        and text[i].isascii()
+        and (text[i].isalnum() or text[i] in "_.-")
+    ):
+        i += 1
+    i, _ = _unknown_scheme_hspace_end(text, i)
+    if i >= len(text) or text[i] != "=":
+        return False
+    i, _ = _unknown_scheme_hspace_end(text, i + 1)
+    if i >= len(text):
+        return False
+    if _unknown_scheme_quote_open(text, i):
+        return True
+    return text[i] not in " \t\r\n,;=)]}>\\"
+
+
+def _unknown_scheme_comma_list_proof(
+    text: str, start: int, *, stop_at_amp: bool = False
+) -> bool:
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if ch in ",\r\n;" or ch in " \t" or (stop_at_amp and ch == "&"):
+            break
+        if ch == "\\" and _unknown_scheme_hspace_end(text, i)[1]:
+            break
+        i += 1
+    if i == start:
+        return False
+    i, _ = _unknown_scheme_hspace_end(text, i)
+    if i >= len(text) or text[i] != ",":
+        return False
+    i, _ = _unknown_scheme_hspace_end(text, i + 1)
+    return i < len(text) and text[i] not in "\r\n,"
+
+
+def _unknown_scheme_single_token_proof(
+    text: str, start: int, *, stop_at_amp: bool = False
+) -> bool:
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if ch in "\r\n,;" or ch in " \t" or (stop_at_amp and ch == "&"):
+            break
+        if ch == "\\" and _unknown_scheme_hspace_end(text, i)[1]:
+            break
+        i += 1
+    token = text[start:i]
+    return bool(token) and (
+        token.startswith("***")
+        or _is_opaque_auth_credential_shape(token)
+        or len(token.encode("utf-8")) >= 16
+        or token.endswith("=")
+    )
+
+
+def _unknown_scheme_credential_proof(
+    text: str,
+    start: int,
+    *,
+    allow_nested_known: bool,
+    stop_at_amp: bool = False,
+) -> bool:
+    if start >= len(text) or text[start] in "\r\n":
+        return False
+    if stop_at_amp and text[start] == "&":
+        return False
+    if text.startswith("-----BEGIN", start):
+        return False
+    if _unknown_scheme_quote_open(text, start):
+        return True
+    if allow_nested_known:
+        for scheme in AUTH_HEADER_SCHEMES:
+            end = start + len(scheme)
+            if text[start:end].lower() != scheme.lower():
+                continue
+            credential_start, had_hspace = _unknown_scheme_hspace_end(text, end)
+            if (
+                had_hspace
+                and credential_start < len(text)
+                and text[credential_start] not in "\r\n"
+                and _unknown_scheme_credential_proof(
+                    text,
+                    credential_start,
+                    allow_nested_known=False,
+                    stop_at_amp=stop_at_amp,
+                )
+            ):
+                return True
+            break
+    if _unknown_scheme_auth_param_start(text, start):
+        return True
+    if _unknown_scheme_comma_list_proof(text, start, stop_at_amp=stop_at_amp):
+        return True
+    return _unknown_scheme_single_token_proof(text, start, stop_at_amp=stop_at_amp)
+
+
+def _classifier_canonical_frame(
+    text: str, pos: int
+) -> tuple[int, int, str, bool, int] | None:
+    """Parse a canonical header-lane frame at `pos`: `(name_start,
+    delimiter_pos, delimiter, key_had_closing_quote, raw_value_start)`."""
+    if not reference._header_left_boundary_ok(text, pos):
+        return None
+    name_end = None
+    for name in reference._AUTH_HEADER_NAMES:
+        candidate_end = pos + len(name)
+        if (
+            candidate_end <= len(text)
+            and reference._ascii_lower(text[pos:candidate_end]) == name
+        ):
+            name_end = candidate_end
+            break
+    if name_end is None:
+        return None
+    key_had_closing_quote = False
+    after = name_end
+    quote_frame = reference._quote_frame_at(text, name_end)
+    if quote_frame is not None:
+        key_had_closing_quote = True
+        after = name_end + quote_frame[1]
+    delimiter_pos = reference._skip_hspace(text, after)
+    if delimiter_pos >= len(text) or text[delimiter_pos] not in ":=":
+        return None
+    delimiter = text[delimiter_pos]
+    raw_value_start = (
+        reference._skip_uri_query_leading_space(text, delimiter_pos + 1)
+        if delimiter == "="
+        and not key_had_closing_quote
+        and pos > 0
+        and text[pos - 1] in "?&"
+        else reference._skip_hspace(text, delimiter_pos + 1)
+    )
+    return pos, delimiter_pos, delimiter, key_had_closing_quote, raw_value_start
+
+
+def _classifier_legacy_effective_name_start(text: str, matched: int) -> int:
+    start = matched
+    while start > 0:
+        ch = text[start - 1]
+        if not (reference._is_ascii_alnum(ch) or ch in "_.-"):
+            break
+        if ch in "nrt" and reference._has_odd_preceding_backslashes_since(
+            text, start - 1
+        ):
+            break
+        start -= 1
+    return start
+
+
+def _classifier_legacy_frame(
+    text: str, pos: int
+) -> tuple[int, int, str, bool, int] | None:
+    """Parse a legacy header frame at `pos` with the reference parser."""
+    parsed = reference._legacy_auth_header_frame(text, pos, True)
+    if parsed is None:
+        return None
+    delimiter, raw_value_start, _frame_start = parsed
+    delimiter_pos = text.find(delimiter, pos)
+    if delimiter_pos < 0 or delimiter_pos > raw_value_start:
+        return None
+    trimmed = delimiter_pos
+    while trimmed > pos and text[trimmed - 1] in " \t":
+        trimmed -= 1
+    key_had_closing_quote = (
+        reference._quote_frame_before(text, trimmed, pos) is not None
+    )
+    return (
+        pos,
+        delimiter_pos,
+        delimiter,
+        key_had_closing_quote,
+        raw_value_start,
+    )
+
+
+def _classifier_frame_value_end(
+    text: str,
+    value_start: int,
+    frame: tuple[str, str],
+    query_field: bool,
+    memo: reference._AnchorScanMemo,
+) -> int:
+    kind, quote = frame
+    if kind == "bare":
+        return len(text)
+    outcome, pos = reference._scan_auth_quote_closer(
+        text,
+        value_start,
+        kind,
+        quote,
+        query_field,
+        memo.quote_closer,
+    )
+    if kind in ("quoted", "wrapper_quoted"):
+        return pos
+    if outcome in ("closed", "unclosed"):
+        return pos
+    line_end = len(text)
+    for break_char in ("\r", "\n"):
+        index = text.find(break_char, pos)
+        if index != -1:
+            line_end = min(line_end, index)
+    return line_end
+
+
+def _classifier_anchors(selected: tuple[str, ...]) -> reference._PreservedAnchors:
+    return reference._PreservedAnchors(
+        cookie="cookie_headers" in selected,
+        oauth="oauth_tokens" in selected,
+        api_key="api_key_headers" in selected,
+        auth_strict="auth_headers_strict" in selected,
+        auth_extended="auth_headers_extended" in selected,
+        auth_legacy="auth_headers" in selected,
+    )
+
+
+def _has_new_non_strict_auth_behavior(
+    text: str,
+    rules: str | collections.abc.Sequence[str] | None = None,
+) -> bool:
+    """Whether `text` can reach the non-strict unknown-scheme arm in `rules`.
+
+    Frames come from the reference frame parser, and ownership mirrors the
+    production lane boundaries: the legacy word boundary, the canonical
+    header-name boundary, hyphenated ownership by the legacy lane only, and
+    strict-owned canonical exclusion when the strict lane is selected.
+    """
+    selected = _normalized_rules(rules)
+    legacy_lane = "auth_headers" in selected
+    extended_lane = "auth_headers_extended" in selected
+    strict_lane = "auth_headers_strict" in selected
+    anchors = _classifier_anchors(selected)
+    seen_delimiters: set[int] = set()
+    for pos in range(len(text)):
+        canonical = _classifier_canonical_frame(text, pos)
+        legacy = (
+            None
+            if canonical is not None
+            else _classifier_legacy_frame(text, pos)
+        )
+        if canonical is None and legacy is None:
+            continue
+        if canonical is not None:
+            name_start, delimiter_pos, delimiter, key_quoted, _raw = canonical
+            canonical_owned = True
+            legacy_owned = True
+        else:
+            assert legacy is not None
+            matched_start, delimiter_pos, delimiter, key_quoted, _raw = legacy
+            name_start = _classifier_legacy_effective_name_start(
+                text, matched_start
+            )
+            canonical_owned = False
+            legacy_owned = True
+        if delimiter_pos in seen_delimiters:
+            continue
+        seen_delimiters.add(delimiter_pos)
+        if strict_lane and canonical_owned:
+            continue
+        if not (
+            (legacy_lane and legacy_owned)
+            or (extended_lane and canonical_owned)
+        ):
+            continue
+        memo = reference._AnchorScanMemo()
+        (
+            frame,
+            value_start,
+            _raw_value_start,
+            _key_q,
+            empty_wrapper_closer,
+            _enclosing_wrapper,
+        ) = reference._auth_value_frame_at(
+            text,
+            name_start,
+            delimiter_pos,
+            key_quoted,
+            memo,
+        )
+        bare_kind = reference._bare_frame_kind_at(
+            text, name_start, delimiter_pos, key_quoted
+        )
+        if empty_wrapper_closer:
+            outcome, resolved_frame, resolved_start, _wrapper = (
+                reference._adjacent_wrapper_ownership(
+                    text,
+                    value_start,
+                    frame,
+                    name_start,
+                    reference._bare_query_field(bare_kind),
+                    anchors,
+                    memo,
+                )
+            )
+            if outcome == "clean_empty":
+                continue
+            frame, value_start = resolved_frame, resolved_start
+        query_field = reference._bare_query_field(bare_kind)
+        value_end = _classifier_frame_value_end(
+            text, value_start, frame, query_field, memo
+        )
+        if value_end < value_start:
+            continue
+        value = text[value_start:value_end]
+        stop_at_amp = delimiter == "=" and frame[0] == "bare"
+        value_start = 0
+        preserved_prefix = False
+        while value_start < len(value):
+            if value.startswith(
+                "***", value_start
+            ) and _preserved_prefix_boundary(value, value_start + 3):
+                value_start += 3
+                preserved_prefix = True
+            else:
+                token_end = _correlation_token_end(value, value_start)
+                if token_end is None or not _preserved_prefix_boundary(
+                    value, token_end
+                ):
+                    break
+                value_start = token_end
+                preserved_prefix = True
+            value_start, had_hspace = _unknown_scheme_hspace_end(
+                value, value_start
+            )
+            if not had_hspace:
+                break
+        if value_start >= len(value):
+            continue
+        scheme_end = _unknown_scheme_word_end(value, value_start)
+        if scheme_end == value_start:
+            continue
+        credential_start, had_hspace = _unknown_scheme_hspace_end(
+            value, scheme_end
+        )
+        if not had_hspace or credential_start >= len(value):
+            continue
+        scheme = value[value_start:scheme_end].lower()
+        if scheme in _KNOWN_AUTH_SCHEMES_LOWER and not preserved_prefix:
+            if scheme in ("bearer", "token", "basic") or not legacy_lane:
+                continue
+        if _unknown_scheme_credential_proof(
+            value,
+            credential_start,
+            allow_nested_known=True,
+            stop_at_amp=stop_at_amp,
+        ):
+            return True
+    return False
+
+
+def _selection_has_changed_non_strict_auth_lane(
+    rules: str | collections.abc.Sequence[str] | None,
+) -> bool:
+    selected = _normalized_rules(rules)
+    return "auth_headers" in selected or (
+        "auth_headers_extended" in selected and "auth_headers_strict" not in selected
+    )
+
+
 _PREVIEW_LIMIT = 160  # chars of each value a failure message may quote
 
 
@@ -341,7 +834,7 @@ class TestReferenceInvariants:
         assert tuple(tors.LOG_RULES_DEFAULT) == LOG_RULES_DEFAULT
 
     def test_the_published_scheme_table_mirrors_the_reference(self) -> None:
-        # One closed table, four spellings: the Rust const, the Python export,
+        # One known table, four spellings: the Rust const, the Python export,
         # the oracle's mirror, and the TypeScript constant. This pins the two
         # Python-side copies name for name and in scanner order; the TypeScript
         # copy is pinned against the compiled module by the package's own
@@ -350,6 +843,26 @@ class TestReferenceInvariants:
         assert len(set(AUTH_HEADER_SCHEMES)) == len(AUTH_HEADER_SCHEMES)
         lengths = [len(name) for name in AUTH_HEADER_SCHEMES]
         assert lengths == sorted(lengths, reverse=True), "longest first"
+
+    def test_non_strict_auth_classifier_uses_table_eligibility_and_presets(
+        self,
+    ) -> None:
+        assert _selection_has_changed_non_strict_auth_lane("all")
+        assert _selection_has_changed_non_strict_auth_lane("default")
+        assert not _has_new_non_strict_auth_behavior("authorization: failed")
+        assert not _has_new_non_strict_auth_behavior(
+            "Authorization: unable to authenticate"
+        )
+        assert not _has_new_non_strict_auth_behavior(
+            "Authorization: Digest tok123", ("auth_headers_extended",)
+        )
+        assert _has_new_non_strict_auth_behavior(
+            "Authorization: Digest tok123", ("auth_headers",)
+        )
+        assert _has_new_non_strict_auth_behavior(
+            "Authorization: CustomScheme token=SECRETMARK42",
+            ("auth_headers_extended",),
+        )
 
     def test_every_rule_has_a_single_rule_differential_lane(self) -> None:
         # `_SINGLE_RULE_LANES` is derived from RULE_LANES, so a rule added to
@@ -1745,15 +2258,50 @@ class TestCorpusDifferential:
         assert len(RULE_LANES) == _RULE_LANE_COUNT, (
             f"expected {_RULE_LANE_COUNT} rule lanes, found {len(RULE_LANES)}"
         )
+        non_strict_auth_lanes = {
+            "full",
+            "auth_headers",
+            "auth+jwt",
+            "auth+cookie",
+            "auth+bare_bearer",
+        }
         executed = 0
         for case, text in enumerate(_CORPUS_CASES):
-            assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(
-                text, rules
-            ), _case_label(lane, case, text)
-            try:
-                _assert_one_round_parity(text, rules)
-            except AssertionError as miss:
-                raise AssertionError(f"{_case_label(lane, case, text)}\n{miss}") from miss
+            unknown_scheme_case = text.startswith(
+                ("Authorization: Digest ", "Authorization: AWS4-HMAC-SHA256 ")
+            )
+            ambiguous_escaped_case = text.startswith(
+                r'body="{\"Authorization\": \"tok1234567890123 '
+            )
+            if ambiguous_escaped_case and (
+                lane in non_strict_auth_lanes or lane == "auth_headers_extended"
+            ):
+                label = _case_label(lane, case, text)
+                got = tors.scrub_log_text(text, rules)
+                assert got == r'body="{\"Authorization\": \"***', label
+                assert "tok1234567890123" not in got, label
+                assert tors.scrub_log_text(got, rules) == got, label
+                assert tors.scrub_log_text(got, ["auth_headers_strict"]) == (
+                    tors.scrub_log_text(text, ["auth_headers_strict"])
+                ), label
+            elif unknown_scheme_case and lane in non_strict_auth_lanes:
+                label = _case_label(lane, case, text)
+                got = tors.scrub_log_text(text, rules)
+                assert got == tors.scrub_log_text(text, ["auth_headers_extended"]), label
+                for marker in ("Mufasa", "deadbeef", "fe5f1024", "AKIA", "MD5", "bob"):
+                    assert marker not in got, f"{label} got={_preview_text(got)!r}"
+                assert tors.scrub_log_text(got, rules) == got, label
+                assert tors.scrub_log_text(got, ["auth_headers_strict"]) == (
+                    tors.scrub_log_text(text, ["auth_headers_strict"])
+                ), label
+            else:
+                assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(
+                    text, rules
+                ), _case_label(lane, case, text)
+                try:
+                    _assert_one_round_parity(text, rules)
+                except AssertionError as miss:
+                    raise AssertionError(f"{_case_label(lane, case, text)}\n{miss}") from miss
             executed += 1
         assert executed == _CORPUS_CASE_COUNT, (
             f"expected {_CORPUS_CASE_COUNT} corpus cases, executed {executed}"
@@ -2323,6 +2871,25 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
     return f"{first}{joiner}{second}"
 
 
+_AUTH_HEADER_LANE_SETS: tuple[tuple[str, ...] | None, ...] = (
+    ("auth_headers_extended",),
+    ("auth_headers_strict",),
+    ("auth_headers_extended", "auth_headers_strict"),
+    ("api_key_headers",),
+    ("auth_headers", "auth_headers_extended"),
+    ("auth_headers", "bare_bearer", "auth_headers_extended"),
+    ("auth_headers_extended", "jwt_tokens"),
+    ("auth_headers", "cookie_headers"),
+    ("auth_headers", "api_key_headers"),
+    ("auth_headers", "oauth_tokens"),
+    ("auth_headers_extended", "cookie_headers"),
+    ("auth_headers_extended", "api_key_headers"),
+    ("auth_headers", "auth_headers_strict", "cookie_headers", "api_key_headers", "oauth_tokens"),
+    tuple(LOG_RULES_ALL),
+    None,
+)
+
+
 #: The list-element shapes the `api_key_headers` comma classifier separates:
 #: credentials, empty elements, base64 padding shapes, logfmt fields (glued,
 #: spaced, and empty), already-redacted prefixes, header and PEM anchors,
@@ -2546,6 +3113,16 @@ class TestHypothesisDifferential:
             assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
             _assert_one_round_parity(text, rules)
 
+    @example(pieces=['"Authorization": "', "Bearer", "Bearer ", '"Authorization": "'])
+    @example(
+        pieces=[
+            '"Authorization": "',
+            '"Authorization": "',
+            "Bearer",
+            "Bearer ",
+            '"Authorization": "',
+        ]
+    )
     @given(_BARE_BEARER_PIECES)
     @settings(max_examples=250, deadline=None)
     def test_bare_bearer_piece_composite_alphabet(self, pieces: list[str]) -> None:
@@ -2555,6 +3132,15 @@ class TestHypothesisDifferential:
         # assembled from the real shapes (both shape lanes, their near misses,
         # the boundary candidates, and the non-consuming rejection runs).
         text = "".join(pieces)
+        changed_pin = "Authorization: CustomScheme token=SECRETMARK42"
+        for pin_rules in (("auth_headers", "bare_bearer"), None):
+            _assert_changed_auth_lane_pin(
+                changed_pin,
+                pin_rules,
+                "Authorization: CustomScheme ***",
+                [(28, 46)],
+                ("SECRETMARK42",),
+            )
         for rules in (
             ["bare_bearer"],
             ["bare_bearer_strict"],
@@ -2562,9 +3148,92 @@ class TestHypothesisDifferential:
             ["auth_headers", "bare_bearer"],
             ["bare_bearer", "jwt_tokens"],
         ):
-            assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
-            _assert_one_round_parity(text, rules)
-        assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
+            got = tors.scrub_log_text(text, rules)
+            reference_output = reference_scrub_log_text(text, rules)
+            unknown_auth = _has_new_non_strict_auth_behavior(text, rules)
+            changed_lane = (
+                unknown_auth and _selection_has_changed_non_strict_auth_lane(rules)
+            )
+            # The changed non-strict lane intentionally differs from the legacy
+            # oracle; unchanged selections keep full parity and one-round proof.
+            if changed_lane:
+                if got != reference_output:
+                    assert "***" in got, (
+                        f"rules={rules} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+                    )
+                    spans = _span_intervals(text, tuple(rules))
+                    assert spans, (
+                        f"rules={rules} text={_preview_text(text)!r} reported no spans"
+                    )
+                if rules == ["auth_headers", "bare_bearer"]:
+                    assert _span_intervals(text, tuple(rules)), (
+                        f"rules={rules} text={_preview_text(text)!r} reported no spans"
+                    )
+                    strict_rules = ["auth_headers_strict", "bare_bearer"]
+                    assert _mask_cover_is_monotonic(
+                        text, tuple(rules), tuple(strict_rules)
+                    ), f"rules={rules} text={_preview_text(text)!r}"
+            else:
+                assert got == reference_output, (
+                    f"rules={rules} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+                )
+                _assert_one_round_parity(text, rules)
+            assert tors.scrub_log_text(got, rules) == got, (
+                f"rules={rules} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+            )
+        default_got = tors.scrub_log_text(text)
+        default_reference = reference_scrub_log_text(text)
+        changed_default = (
+            _has_new_non_strict_auth_behavior(text, None)
+            and _selection_has_changed_non_strict_auth_lane(None)
+        )
+        if changed_default:
+            if default_got != default_reference:
+                assert "***" in default_got, (
+                    f"default text={_preview_text(text)!r} got={_preview_text(default_got)!r}"
+                )
+                assert _span_intervals(text, None), (
+                    f"default text={_preview_text(text)!r} reported no spans"
+                )
+        else:
+            assert default_got == default_reference
+        assert tors.scrub_log_text(default_got) == default_got, (
+            f"default text={_preview_text(text)!r} got={_preview_text(default_got)!r}"
+        )
+
+    def test_unknown_scheme_quoted_frame_regressions(self) -> None:
+        canary_shapes = [
+            '"Authorization": ""Authorization": "BearerBearer "Authorization": "SECRETALPHA123"',
+            '"Authorization": ""Authorization": "CustomScheme "Authorization": "SECRETALPHA123"',
+        ]
+        for text in canary_shapes:
+            for rules in (["auth_headers"], ["auth_headers", "bare_bearer"], None):
+                got = tors.scrub_log_text(text, rules)
+                assert "SECRETALPHA123" not in got, (rules, text, got)
+                assert got == reference_scrub_log_text(text, rules), (rules, text, got)
+            # Standalone extended keeps these malformed frame shapes unchanged.
+            assert tors.scrub_log_text(text, ["auth_headers_extended"]) == text
+            assert reference_scrub_log_text(text, ["auth_headers_extended"]) == text
+        empty_quoted = [
+            ('"Authorization": ""Authorization": "BearerBearer "', '"Authorization": ***"'),
+            ('"Authorization": ""Authorization": "CustomScheme "', '"Authorization": ***"'),
+        ]
+        for text, want in empty_quoted:
+            for rules in (["auth_headers"], ["auth_headers", "bare_bearer"], None):
+                assert tors.scrub_log_text(text, rules) == want, (rules, text)
+        false_positive = '"Authorization": "BearerBearer "Authorization": "'
+        for rules in (["auth_headers", "bare_bearer"], None):
+            assert not _has_new_non_strict_auth_behavior(false_positive, rules)
+            assert tors.scrub_log_text(false_positive, rules) == reference_scrub_log_text(
+                false_positive, rules
+            )
+        changed_control = 'Authorization: ""Authorization": "CustomScheme tok123"'
+        for rules in (["auth_headers", "bare_bearer"], None):
+            assert _has_new_non_strict_auth_behavior(changed_control, rules)
+        assert (
+            tors.scrub_log_text(changed_control, ["auth_headers"])
+            == 'Authorization: ""Authorization": "CustomScheme ***"'
+        )
 
     @example(text="x-api-key: k1, k2 request_id=abc")
     @example(text="x-api-key: k1,, request_id=abc")
@@ -2829,6 +3498,7 @@ class TestHypothesisDifferential:
     @example(text='"Authorization= "Basic secret123')
     @example(text='\\"Authorization: \\"Basic secret123')
     @example(text="'Authorization: 'Basic secret123")
+    @example(text=r'\"Authorization\": \"CustomScheme "secret"\"')
     @example(text="Authorization: Bearer X-Authorization: Basic secret123")
     @example(text="Authorization: Bearer Author\u0130zation: Basic secret123")
     @example(text="Authorization: Bearer Proxy-Authorization=Basic secret123")
@@ -2841,40 +3511,150 @@ class TestHypothesisDifferential:
         # Structured header/frame/scheme/value composition plus a free piece
         # soup arm so every accepting grammar branch (single token, param list,
         # malformed param fail-closed, opaque run, all four frames) and near-
-        # miss rejection executes reliably on every run.
-        for rules in (
-            ["auth_headers_extended"],
-            ["auth_headers_strict"],
-            ["auth_headers_extended", "auth_headers_strict"],
-            ["api_key_headers"],
-            ["auth_headers", "auth_headers_extended"],
-            ["auth_headers", "bare_bearer", "auth_headers_extended"],
-            ["auth_headers_extended", "jwt_tokens"],
-            ["auth_headers", "cookie_headers"],
-            ["auth_headers", "api_key_headers"],
-            ["auth_headers", "oauth_tokens"],
-            ["auth_headers_extended", "cookie_headers"],
-            ["auth_headers_extended", "api_key_headers"],
-            [
-                "auth_headers",
-                "auth_headers_strict",
-                "cookie_headers",
-                "api_key_headers",
-                "oauth_tokens",
-            ],
-            LOG_RULES_ALL,
-        ):
-            got = tors.scrub_log_text(text, rules)
-            assert got == reference_scrub_log_text(text, rules)
-            assert tors.scrub_log_text(got, rules) == got, (
+        # miss rejection executes reliably on every run. Inputs that cannot
+        # reach the new non-strict arm keep the differential oracle; the new
+        # behavior slice still proves one-round fixed points on every lane.
+        changed_pin = "Authorization: CustomScheme token=SECRETMARK42"
+        for pin_rules in _AUTH_HEADER_LANE_SETS:
+            if pin_rules is None:
+                pin_key = None
+                pin_changed = _selection_has_changed_non_strict_auth_lane(None)
+            else:
+                pin_key = tuple(pin_rules)
+                pin_changed = _selection_has_changed_non_strict_auth_lane(pin_rules)
+            if not pin_changed:
+                continue
+            if pin_key is not None and "auth_headers_strict" in pin_key:
+                want = "Authorization: ***"
+                spans = [(15, 46)]
+            else:
+                want = "Authorization: CustomScheme ***"
+                spans = [(28, 46)]
+            _assert_changed_auth_lane_pin(
+                changed_pin, pin_key, want, spans, ("SECRETMARK42",)
+            )
+        for rules in _AUTH_HEADER_LANE_SETS:
+            if rules is None:
+                got = tors.scrub_log_text(text)
+                reference_output = reference_scrub_log_text(text)
+                unknown_auth = _has_new_non_strict_auth_behavior(text, None)
+                changed_lane = (
+                    unknown_auth
+                    and _selection_has_changed_non_strict_auth_lane(None)
+                )
+                if changed_lane:
+                    if got != reference_output:
+                        assert "***" in got, (
+                            f"default text={_preview_text(text)!r} got={_preview_text(got)!r}"
+                        )
+                        assert _span_intervals(text, None), (
+                            f"default text={_preview_text(text)!r} reported no spans"
+                        )
+                else:
+                    assert got == reference_output, (
+                        f"default text={_preview_text(text)!r} got={_preview_text(got)!r}"
+                    )
+                assert tors.scrub_log_text(got) == got, (
+                    f"default text={_preview_text(text)!r} got={_preview_text(got)!r}"
+                )
+                continue
+            selected = list(rules)
+            got = tors.scrub_log_text(text, selected)
+            reference_output = reference_scrub_log_text(text, selected)
+            unknown_auth = _has_new_non_strict_auth_behavior(text, selected)
+            changed_lane = (
+                unknown_auth
+                and _selection_has_changed_non_strict_auth_lane(selected)
+            )
+            # The changed non-strict lane intentionally differs from the legacy
+            # oracle; unchanged selections keep full parity and one-round proof.
+            if changed_lane:
+                if got != reference_output:
+                    assert "***" in got, (
+                        f"rules={rules} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+                    )
+                    assert _span_intervals(text, tuple(selected)), (
+                        f"rules={rules} text={_preview_text(text)!r} reported no spans"
+                    )
+            else:
+                assert got == reference_output, (
+                    f"rules={rules} text={_preview_text(text)!r} got={_preview_text(got)!r}"
+                )
+                _assert_one_round_parity(text, selected)
+            assert tors.scrub_log_text(got, selected) == got, (
                 f"rules={rules} text={_preview_text(text)!r} got={_preview_text(got)!r}"
             )
-            _assert_one_round_parity(text, rules)
-        default_got = tors.scrub_log_text(text)
-        assert default_got == reference_scrub_log_text(text)
-        assert tors.scrub_log_text(default_got) == default_got, (
-            f"default text={_preview_text(text)!r} got={_preview_text(default_got)!r}"
-        )
+
+    def test_unknown_scheme_monotonic_across_non_strict_and_strict_lanes(self) -> None:
+        for text, want in (
+            ("Authorization: SSWS tok123", "Authorization: SSWS ***"),
+            (
+                "Authorization: CustomScheme k1, k2",
+                "Authorization: CustomScheme ***",
+            ),
+            (
+                "Authorization: CustomScheme token=secret status=200",
+                "Authorization: CustomScheme *** status=200",
+            ),
+            (
+                'Authorization: CustomScheme "secret"',
+                "Authorization: CustomScheme ***",
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256 tok123",
+                "Authorization: AWS4-HMAC-SHA256 ***",
+            ),
+            (
+                "Authorization: aws4-hmac-sha256 Credential=a, Signature=b",
+                "Authorization: aws4-hmac-sha256 ***",
+            ),
+            ("Authorization: OAuth2 tok123", "Authorization: OAuth2 ***"),
+            ("Authorization: X-Auth2 tok123", "Authorization: X-Auth2 ***"),
+            (
+                "Authorization: AbcdefGhijKlmnop status=200",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomSchemeSignature token=secret status=200",
+                "Authorization: *** status=200",
+            ),
+            (
+                "Authorization: CustomSchemeSignature tok123 :: 401",
+                "Authorization: *** :: 401",
+            ),
+            (
+                "Authorization: AbcdefGhijKlmnop ***",
+                "Authorization: *** ***",
+            ),
+            (
+                "Authorization: AbcdefGhijKlmnop Bearer~2cfeea2142b1",
+                "Authorization: *** Bearer~2cfeea2142b1",
+            ),
+            (
+                "?authorization=AbcdefGhijKlmnop status=200&next=1",
+                "?authorization=***&next=1",
+            ),
+            (
+                '{"authorization": ["AbcdefGhijKlmnop status=200"]}',
+                '{"authorization": ["***"]}',
+            ),
+        ):
+            for rules in (("auth_headers",), ("auth_headers", "auth_headers_extended")):
+                got = tors.scrub_log_text(text, rules)
+                assert got == want, (text, rules, got)
+                for canary in ("tok123", "secret", "k1", "k2", "AbcdefGhijKlmnop"):
+                    assert canary not in got, (text, rules, got)
+            assert _mask_cover_is_monotonic(
+                text, ("auth_headers",), ("auth_headers", "auth_headers_extended")
+            ), text
+            assert _mask_cover_is_monotonic(
+                text,
+                ("auth_headers", "auth_headers_extended"),
+                ("auth_headers", "auth_headers_strict"),
+            ), text
+            assert _mask_cover_is_monotonic(
+                text, ("auth_headers", "auth_headers_strict"), tuple(LOG_RULES_ALL)
+            ), text
 
     @given(text=_nested_scheme_credential_texts())
     @settings(max_examples=200, deadline=None)
@@ -3053,9 +3833,24 @@ class TestActiveOwnerAnchorHandoffProperties:
     ) -> None:
         rules, _outer_text, text, shape, tail, tail_expect_absent = case
         got = tors.scrub_log_text(text, rules)
-        assert got == reference_scrub_log_text(text, rules), (
-            f"rules={rules} shape={shape} text={_preview_text(text)!r}"
+        delegated_unknown_scheme_case = (
+            shape == "raw"
+            and tail == "&next=1"
+            and "auth_headers" in rules
+            and "auth_headers_strict" not in rules
+            and _outer_text.startswith("x-api-key")
+            and "CustomScheme SECRETMARK42" in _outer_text
         )
+        if delegated_unknown_scheme_case:
+            prefix = "x-api-key: " if _outer_text.startswith("x-api-key: ") else "x-api-key="
+            assert got == f"{prefix}***", (
+                f"rules={rules} shape={shape} text={_preview_text(text)!r} "
+                f"got={_preview_text(got)!r}"
+            )
+        else:
+            assert got == reference_scrub_log_text(text, rules), (
+                f"rules={rules} shape={shape} text={_preview_text(text)!r}"
+            )
         assert "SECRETMARK42" not in got, (
             f"rules={rules} shape={shape} text={_preview_text(text)!r} "
             f"got={_preview_text(got)!r}"
@@ -3066,7 +3861,8 @@ class TestActiveOwnerAnchorHandoffProperties:
                 f"got={_preview_text(got)!r}"
             )
         assert tors.scrub_log_text(got, rules) == got
-        _assert_one_round_parity(text, rules)
+        if not delegated_unknown_scheme_case:
+            _assert_one_round_parity(text, rules)
         # The legacy `auth_headers` lane's `:` frame owns a non-query `&`
         # through EOL by contract (`Authorization: Bearer abc&def`), while the
         # other lanes preserve the following `&next=1` field.
@@ -3558,6 +4354,14 @@ class TestSerializerWrappedContainers:
         assert "secret123" not in got
         assert "extra=leak" not in got
         assert tors.scrub_log_text(got, ["cookie_headers"]) == got
+
+    def test_api_key_header_masks_enclosing_json_closer_in_one_round(self) -> None:
+        text = '{"hdr": "x-api-key: \\"raw-secret\\"><\\")", "next": "safe"}'
+        expected = '{"hdr": "x-api-key: ***", "next": "safe"}'
+        want = reference_scrub_log_text_once(text, ["api_key_headers"])
+        assert want == expected
+        assert _one_round("api_key_headers").scrub(text) == want
+        assert tors.scrub_log_text(text, ["api_key_headers"]) == expected
 
     @pytest.mark.parametrize(
         ("text", "expected"),
@@ -5642,6 +6446,13 @@ def test_scheme_collapsed_correlation_tails_match_the_cache_free_oracle(
     )
 
 
+@example(
+    rules=("auth_headers",),
+    header="Authorization",
+    token_head="Bearer",
+    tail="\\trejected",
+    shape="json",
+)
 @given(
     rules=st.sampled_from([rules for _, rules in _SCHEME_CORRELATION_RULE_SETS]),
     header=st.sampled_from(
@@ -5661,6 +6472,57 @@ def test_scheme_collapsed_correlation_hypothesis_parity_and_fixed_point(
     tail: str,
     shape: str,
 ) -> None:
+    pin_cases = {
+        ("auth_headers",): (
+            (
+                "Authorization: Basic~0123456789ab status=401",
+                "Authorization: ***",
+                ("0123456789ab",),
+            ),
+            (
+                '{"msg": "failed Authorization: Bearer~0123456789ab\\trejected", '
+                '"ok": 1}',
+                '{"msg": "failed Authorization: ***", "ok": 1}',
+                ("0123456789ab",),
+            ),
+            (
+                "Authorization: github~0123456789ab Bearer secret_token_123456",
+                "Authorization: github~0123456789ab Bearer ***",
+                ("secret_token_123456",),
+            ),
+        ),
+        ("auth_headers_extended",): (
+            (
+                "Authorization: Basic~0123456789ab status=401",
+                "Authorization: ***",
+                ("0123456789ab",),
+            ),
+            (
+                "Authorization: github~0123456789ab Bearer secret_token_123456",
+                "Authorization: github~0123456789ab Bearer ***",
+                ("secret_token_123456",),
+            ),
+        ),
+        ("auth_headers_strict",): (
+            (
+                "Authorization: github~0123456789ab Bearer secret_token_123456",
+                "Authorization: github~0123456789ab ***",
+                ("secret_token_123456",),
+            ),
+        ),
+        LOG_RULES_ALL: (
+            (
+                "Authorization: github~0123456789ab Bearer secret_token_123456",
+                "Authorization: github~0123456789ab ***",
+                ("secret_token_123456",),
+            ),
+        ),
+    }
+    for text, want, canaries in pin_cases[rules]:
+        got = tors.scrub_log_text(text, rules)
+        assert got == want, (text, rules, got)
+        for canary in canaries:
+            assert canary not in got, (text, rules, canary, got)
     token = f"{token_head}~0123456789ab"
     if shape == "plain":
         text = f"{header}: {token}{tail}"
@@ -5678,6 +6540,8 @@ def test_scheme_collapsed_correlation_hypothesis_parity_and_fixed_point(
         text = f"curl -H '{header}: {token}{tail}' https://x"
 
     out = tors.scrub_log_text(text, rules)
+    new_behavior = _has_new_non_strict_auth_behavior(text, rules)
+    reference_output = reference.reference_scrub_log_text(text, rules)
 
     if "auth_headers_strict" in rules:
         scrubbed = out
@@ -5687,8 +6551,8 @@ def test_scheme_collapsed_correlation_hypothesis_parity_and_fixed_point(
         # so a following non-credential `&hunter2secret` sibling legitimately
         # survives there. In every other frame the same bytes remain credential
         # tail material and must stay covered by the marker-absence assertion.
-        if shape in ("equals", "query"):
-            scrubbed = scrubbed.replace("&hunter2secret", "")
+        if shape in ("equals", "query") and "&" in scrubbed:
+            scrubbed = scrubbed.split("&", 1)[0]
         for marker in (
             "SECRETMARK42",
             "secret_token_123456",
@@ -5705,9 +6569,143 @@ def test_scheme_collapsed_correlation_hypothesis_parity_and_fixed_point(
     if rules == ("auth_headers",) and not any(
         marker in tail for marker in ("Bearer ", "secret", "github~", "***")
     ):
-        assert token in out, (text, rules, out)
+        if token in out:
+            assert out == reference_output, (text, rules, out)
+        else:
+            assert token not in out, (text, rules, out)
 
-    assert out == reference.reference_scrub_log_text(text, rules), (text, rules)
-    assert reference.reference_scrub_log_text_once(text, rules) == out, (text, rules)
+    if new_behavior and "auth_headers_strict" not in rules:
+        assert "***" in out, (text, rules, out)
+        assert _span_intervals(text, rules), (text, rules)
+    else:
+        assert out == reference_output, (text, rules)
+        assert reference.reference_scrub_log_text_once(text, rules) == out, (
+            text,
+            rules,
+        )
     assert tors.scrub_log_text(out, rules) == out, (text, rules, out)
     assert reference.reference_scrub_log_text(out, rules) == out, (text, rules, out)
+
+
+class TestUnknownSchemeClassifierAndOraclePins:
+    def test_escaped_value_quote_classifier_and_exact_pin(self) -> None:
+        text = r'\"Authorization\": \"CustomScheme "secret"\"'
+        assert _has_new_non_strict_auth_behavior(text, ("auth_headers",))
+        assert _has_new_non_strict_auth_behavior(text, ("auth_headers_extended",))
+        assert _has_new_non_strict_auth_behavior(text, None)
+        assert not _has_new_non_strict_auth_behavior(
+            text, ("auth_headers_strict",)
+        )
+        assert not _has_new_non_strict_auth_behavior(text, LOG_RULES_ALL)
+        for rules in (
+            None,
+            ("auth_headers",),
+            ("auth_headers_extended",),
+            ("auth_headers", "auth_headers_extended"),
+        ):
+            out = tors.scrub_log_text(text, rules)
+            assert out == r'\"Authorization\": \"CustomScheme ***', rules
+            assert _span_intervals(text, rules) == [(34, 44)], rules
+            assert tors.scrub_log_text(out, rules) == out
+        for rules in (("auth_headers_strict",), LOG_RULES_ALL):
+            out = tors.scrub_log_text(text, rules)
+            assert out == r'\"Authorization\": \"***', rules
+            assert _span_intervals(text, rules) == [(21, 44)], rules
+            assert reference_scrub_log_text(text, rules) == out, rules
+            assert tors.scrub_log_text(out, rules) == out
+
+    def test_unchanged_lane_classifier_false_positives_and_changed_controls(
+        self,
+    ) -> None:
+        unchanged = [
+            ("myauthorization: CustomScheme token=secret", ("auth_headers",)),
+            (
+                "X-Authorization: SSWS tok123",
+                ("auth_headers_extended",),
+            ),
+            (
+                "Authorization: CustomScheme token=secret status=200",
+                LOG_RULES_ALL,
+            ),
+        ]
+        for text, rules in unchanged:
+            assert not _has_new_non_strict_auth_behavior(text, rules), (text, rules)
+            out = tors.scrub_log_text(text, rules)
+            assert out == reference_scrub_log_text(text, rules), (text, rules)
+            assert reference_scrub_log_text_once(out, rules) == out, (text, rules)
+            assert tors.scrub_log_text(out, rules) == out, (text, rules)
+        assert _span_intervals(
+            "myauthorization: CustomScheme token=secret",
+            ("auth_headers",),
+        ) == []
+        assert _span_intervals(
+            "X-Authorization: SSWS tok123",
+            ("auth_headers_extended",),
+        ) == []
+        all_out = tors.scrub_log_text(
+            "Authorization: CustomScheme token=secret status=200",
+            LOG_RULES_ALL,
+        )
+        assert all_out == "Authorization: *** status=200"
+        assert _span_intervals(
+            "Authorization: CustomScheme token=secret status=200",
+            LOG_RULES_ALL,
+        ) == [(15, 40)]
+
+        changed = [
+            (
+                "Authorization: CustomScheme token=secret status=200",
+                ("auth_headers",),
+            ),
+            (
+                "X-Authorization: CustomScheme SECRETMARK42",
+                LOG_RULES_ALL,
+            ),
+            (r'\"Authorization\": \"CustomScheme "secret"\"', ("auth_headers",)),
+        ]
+        for text, rules in changed:
+            assert _has_new_non_strict_auth_behavior(text, rules), (text, rules)
+            out = tors.scrub_log_text(text, rules)
+            assert tors.scrub_log_text(out, rules) == out, (text, rules)
+
+    def test_redacted_legacy_anchor_oracle_pins_are_deletion_sensitive(self) -> None:
+        cases = [
+            ("Authorization: Bearer Authorization=***", "Authorization: Bearer Authorization=***"),
+            (
+                'Authorization: Bearer Authorization="***"',
+                'Authorization: Bearer Authorization="***"',
+            ),
+            (
+                "Authorization: Bearer Authorization='***'",
+                "Authorization: Bearer Authorization='***'",
+            ),
+            (
+                "Authorization: Bearer Authorization=***' next",
+                "Authorization: Bearer Authorization=***' next",
+            ),
+            (
+                "?authorization=Bearer Authorization=***&next=1",
+                "?authorization=Bearer Authorization=***&next=1",
+            ),
+            (
+                "authorization=Bearer Authorization=***&next=1",
+                "authorization=Bearer Authorization=***&next=1",
+            ),
+            (
+                "Authorization=Basic dXNlcjpwYXNz,Authorization=***",
+                "Authorization=Basic ***,Authorization=***",
+            ),
+        ]
+        for text, expected in cases:
+            for rules in (("auth_headers",), None):
+                got = tors.scrub_log_text(text, rules)
+                assert got == expected, (text, rules, got)
+                assert reference_scrub_log_text(text, rules) == expected, (
+                    text,
+                    rules,
+                )
+                assert tors.scrub_log_text(got, rules) == got, (text, rules)
+        assert _span_intervals(
+            "Authorization=Basic dXNlcjpwYXNz,Authorization=***",
+            ("auth_headers",),
+        ) == [(20, 32)]

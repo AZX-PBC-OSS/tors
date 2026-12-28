@@ -997,9 +997,14 @@ pub(crate) fn json_of<T: Serialize>(value: &T) -> Result<String, CoreError> {
         .map_err(|err| CoreError::internal(format!("serializing the result failed: {err}")))
 }
 
-/// The closed HTTP authentication scheme table recognized by
-/// `auth_headers_extended` and `auth_headers_strict`, as a JSON array in the
-/// scanner's own canonical display casing and longest-first order.
+/// The known HTTP authentication scheme table consulted by every auth-header
+/// lane for membership and prefix recognition, including default
+/// `auth_headers` ambiguity decisions, and used by `auth_headers_extended` and
+/// `auth_headers_strict` as the known-scheme set that selects their per-scheme
+/// value grammar, as a JSON array in the scanner's own canonical display casing
+/// and longest-first order. Known-table schemes keep their scheme prefix in
+/// every non-strict lane; ambiguous opaque-shaped unknown candidates fail closed
+/// across the whole value.
 ///
 /// Internal parity hook rather than package surface: the JavaScript suite
 /// compares the package's `AUTH_HEADER_SCHEMES` constant against this, so the

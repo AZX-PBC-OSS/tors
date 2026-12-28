@@ -10365,10 +10365,139 @@ mod tests {
                 ),
             ] {
                 let redactor = redactor(builtin, exact, prefixes);
-                assert_eq!(scrub(&redactor, text), text, "{builtin}: {text:?}");
-                assert!(!redactor.contains(text).expect("runs"), "{builtin}");
+                let want = if builtin == "log:all" {
+                    "Authorization: CustomScheme ***"
+                } else {
+                    text
+                };
+                assert_eq!(scrub(&redactor, text), want, "{builtin}: {text:?}");
+                assert_eq!(
+                    !redactor.contains(text).expect("runs"),
+                    want == text,
+                    "{builtin}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn compiled_unknown_scheme_allowlist_subjects_are_credential_only_and_atomic() {
+        let redactor = |builtin: &str, exact: &[&str], prefixes: &[&str]| {
+            let mut spec = rule(
+                "auth",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse(builtin).expect("a known builtin"),
+                },
+            );
+            spec.allow_exact = exact.iter().map(|entry| (*entry).to_owned()).collect();
+            spec.allow_prefixes = prefixes.iter().map(|entry| (*entry).to_owned()).collect();
+            compile(vec![spec])
+        };
+        for builtin in ["log:auth_headers", "log:auth_headers_extended"] {
+            let exact = redactor(builtin, &["tok123"], &[]);
+            assert_eq!(
+                scrub(&exact, "Authorization: CustomScheme tok123"),
+                "Authorization: CustomScheme tok123",
+                "{builtin}"
+            );
+            assert!(
+                !exact
+                    .contains("Authorization: CustomScheme tok123")
+                    .expect("runs")
+            );
+            let scheme_subject = redactor(builtin, &["CustomScheme tok123"], &[]);
+            assert_eq!(
+                scrub(&scheme_subject, "Authorization: CustomScheme tok123"),
+                "Authorization: CustomScheme ***",
+                "{builtin}"
+            );
+            let atomic = redactor(builtin, &["public-a, secret-b"], &[]);
+            assert_eq!(
+                scrub(&atomic, "Authorization: CustomScheme public-a, secret-b"),
+                "Authorization: CustomScheme public-a, secret-b",
+                "{builtin}"
+            );
+            let plain = redactor(builtin, &[], &[]);
+            let text = "Authorization: CustomScheme tok123";
+            let start = text.find("tok123").expect("credential offset");
+            let spans: Vec<(usize, usize)> = plain
+                .find_spans(text, true)
+                .expect("runs")
+                .into_iter()
+                .map(|span| (span.start, span.end))
+                .collect();
+            assert_eq!(spans, vec![(start, start + "tok123".len())], "{builtin}");
+
+            let ambiguous = "Authorization: AbcdefGhijKlmnop token=SECRETALPHA";
+            let value_start = ambiguous.find("AbcdefGhijKlmnop").expect("scheme offset");
+            let whole_exact = redactor(builtin, &["AbcdefGhijKlmnop token=SECRETALPHA"], &[]);
+            assert_eq!(scrub(&whole_exact, ambiguous), ambiguous, "{builtin}");
+            assert!(
+                whole_exact
+                    .find_spans(ambiguous, true)
+                    .expect("runs")
+                    .is_empty(),
+                "{builtin}"
+            );
+            let prefix_exact = redactor(builtin, &[], &["AbcdefGhijKlmnop"]);
+            assert_eq!(scrub(&prefix_exact, ambiguous), ambiguous, "{builtin}");
+            let suffix_exact = redactor(builtin, &["token=SECRETALPHA"], &[]);
+            assert_eq!(
+                scrub(&suffix_exact, ambiguous),
+                "Authorization: ***",
+                "{builtin}"
+            );
+            let ambiguous_spans: Vec<(usize, usize)> = suffix_exact
+                .find_spans(ambiguous, true)
+                .expect("runs")
+                .into_iter()
+                .map(|span| (span.start, span.end))
+                .collect();
+            assert_eq!(
+                ambiguous_spans,
+                vec![(value_start, ambiguous.len())],
+                "{builtin}"
+            );
+            assert_eq!(
+                scrub(&plain, "Authorization: AbcdefGhijKlmnop ***"),
+                "Authorization: *** ***",
+                "{builtin}"
+            );
+        }
+    }
+
+    #[test]
+    fn compiled_unknown_scheme_strict_subsumes_companion_and_falls_back_when_exempt() {
+        let mut strict = rule(
+            "strict",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("log:auth_headers_strict").expect("known builtin"),
+            },
+        );
+        strict.allow_exact = vec!["SSWS tok123".to_owned()];
+        let redactor = compile(vec![
+            strict,
+            rule(
+                "legacy",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse("log:auth_headers").expect("known builtin"),
+                },
+            ),
+        ]);
+        assert_eq!(
+            scrub(&redactor, "Authorization: SSWS tok123"),
+            "Authorization: SSWS ***"
+        );
+        let strict_only = compile(vec![rule(
+            "strict",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("log:auth_headers_strict").expect("known builtin"),
+            },
+        )]);
+        assert_eq!(
+            scrub(&strict_only, "Authorization: SSWS tok123"),
+            "Authorization: ***"
+        );
     }
 
     #[test]
@@ -20514,6 +20643,60 @@ mod tests {
             assert_eq!(
                 out_uni, want_nl_uni,
                 "{preset} renderless deleted newline before Unicode Authorization"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn compiled_unknown_scheme_headers_restore_folded_newline_boundaries() {
+        for preset in ["log:default", "log:all", "log:auth_headers"] {
+            let redactor = compile(vec![builtin_spec("auth", preset)]);
+            let mode = fold_impl::Mode::Strip(fold_impl::StripMode::Renderless);
+            for (text, want) in [
+                (
+                    "Authorization: Bearer abc\nX-Authorization: SSWS tok123",
+                    "Authorization: Bearer ***\nX-Authorization: SSWS ***",
+                ),
+                (
+                    "Authorization: Bearer abc\nX-Authorization: CustomSchemeSignature token=secret",
+                    "Authorization: Bearer ***\nX-Authorization: ***",
+                ),
+            ] {
+                assert_eq!(scrub(&redactor, text), want, "{preset} raw");
+                let folded = redactor
+                    .scrub_folded(text, mode, false, None)
+                    .expect("folded scan runs");
+                assert_eq!(folded, want, "{preset} folded");
+                assert!(!folded.contains("tok123"), "{preset}");
+                assert!(!folded.contains("CustomSchemeSignature"), "{preset}");
+                assert!(!folded.contains("token=secret"), "{preset}");
+                assert_eq!(
+                    redactor
+                        .scrub_folded(&folded, mode, false, None)
+                        .expect("fixed-point folded scan runs"),
+                    folded,
+                    "{preset} folded fixed point"
+                );
+            }
+            let nested =
+                "Authorization: Bearer X-Authorization: CustomSchemeSignature token=secret";
+            let nested_want = if preset == "log:all" {
+                "Authorization: Bearer ***"
+            } else {
+                "Authorization: Bearer X-Authorization: ***"
+            };
+            assert_eq!(scrub(&redactor, nested), nested_want, "{preset} nested raw");
+            let nested_folded = redactor
+                .scrub_folded(nested, mode, false, None)
+                .expect("nested folded scan runs");
+            assert_eq!(nested_folded, nested_want, "{preset} nested folded");
+            assert_eq!(
+                redactor
+                    .scrub_folded(&nested_folded, mode, false, None)
+                    .expect("nested fixed-point scan runs"),
+                nested_folded,
+                "{preset} nested folded fixed point"
             );
         }
     }

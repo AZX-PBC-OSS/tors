@@ -1732,11 +1732,20 @@ def test_a_strict_auth_allowlist_leaves_a_quoted_value_and_param_list_whole(
     ]
 
     # A `#auth-param` list is one structured credential, so a prefix exemption
-    # that matches it covers the whole value and never takes it apart.
+    # that matches it covers the whole value and never takes it apart. Under
+    # `log:all`, an exempt strict candidate falls back to the non-strict
+    # credential-only span, whose subject excludes the scheme word.
     params = "Authorization: CustomScheme public-a=1, secret-b=2"
-    assert prefix.scrub(params) == params
-    assert prefix.contains(params) is False
-    assert prefix.find_spans(params) == []
+    if spec == "log:all":
+        assert prefix.scrub(params) == "Authorization: CustomScheme ***"
+        assert prefix.contains(params) is True
+        assert prefix.find_spans(params) == [
+            {"start": 28, "end": 50, "rule": "auth", "label": "auth"}
+        ]
+    else:
+        assert prefix.scrub(params) == params
+        assert prefix.contains(params) is False
+        assert prefix.find_spans(params) == []
 
     # A whole-credential exemption is atomic in both spellings, even when a
     # prefix entry also matches.
@@ -1752,9 +1761,16 @@ def test_a_strict_auth_allowlist_leaves_a_quoted_value_and_param_list_whole(
             ]
         )
         text = "Authorization: CustomScheme public-a, secret-b"
-        assert exact.scrub(text) == text
-        assert exact.contains(text) is False
-        assert exact.find_spans(text) == []
+        if spec == "log:all":
+            assert exact.scrub(text) == "Authorization: CustomScheme ***"
+            assert exact.contains(text) is True
+            assert exact.find_spans(text) == [
+                {"start": 28, "end": 46, "rule": "auth", "label": "auth"}
+            ]
+        else:
+            assert exact.scrub(text) == text
+            assert exact.contains(text) is False
+            assert exact.find_spans(text) == []
 
 
 @pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
@@ -2029,9 +2045,9 @@ def test_log_all_still_masks_a_nested_secret_token_inside_an_exact_exempt_strict
         ]
     )
     text = "Authorization: CustomScheme public-a, AKIAIOSFODNN7EXAMPLE request_id=abc"
-    assert redactor.scrub(text) == "Authorization: CustomScheme public-a, *** request_id=abc"
+    assert redactor.scrub(text) == "Authorization: CustomScheme *** request_id=abc"
     assert redactor.find_spans(text) == [
-        {"start": 38, "end": 58, "rule": "auth", "label": "auth"}
+        {"start": 28, "end": 58, "rule": "auth", "label": "auth"}
     ]
 
 
@@ -2420,6 +2436,69 @@ def test_builtin_auth_headers_extended_masks_the_structural_grammar() -> None:
     ]:
         assert redactor.scrub(untouched) is untouched, untouched
         assert redactor.find_spans(untouched) == [], untouched
+
+
+def test_builtin_ambiguous_unknown_scheme_spans_are_whole_and_atomic() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("auth", "log:auth_headers_extended")]
+    )
+    text = "Authorization: AbcdefGhijKlmnop token=SECRETALPHA"
+    assert redactor.scrub(text) == "Authorization: ***"
+    assert redactor.scrub(text) == tors.scrub_log_text(
+        text, ["auth_headers_extended"]
+    )
+    assert redactor.find_spans(text) == [
+        {"start": 15, "end": 49, "rule": "auth", "label": "auth"}
+    ]
+    assert redactor.scrub_report(text) == {
+        "text": "Authorization: ***",
+        "counts": {"auth": 1},
+        "spans": [{"start": 15, "end": 49, "rule": "auth", "label": "auth"}],
+    }
+    marker = "Authorization: AbcdefGhijKlmnop ***"
+    assert redactor.scrub(marker) == "Authorization: *** ***"
+    assert redactor.find_spans(marker) == [
+        {"start": 15, "end": 31, "rule": "auth", "label": "auth"}
+    ]
+    whole_exact = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "auth",
+                "log:auth_headers_extended",
+                allow_exact=["AbcdefGhijKlmnop token=SECRETALPHA"],
+            )
+        ]
+    )
+    assert whole_exact.scrub(text) == text
+    assert whole_exact.find_spans(text) == []
+    suffix_exact = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "auth",
+                "log:auth_headers_extended",
+                allow_exact=["token=SECRETALPHA"],
+            )
+        ]
+    )
+    assert suffix_exact.scrub(text) == "Authorization: ***"
+    assert suffix_exact.find_spans(text) == [
+        {"start": 15, "end": 49, "rule": "auth", "label": "auth"}
+    ]
+    default = tors.CompiledRedactor([tors.Rule.builtin("auth", "log:default")])
+    folded_text = (
+        "Authorization: Bearer abc\n"
+        "X-Authorization: CustomSchemeSignature token=secret"
+    )
+    folded_want = "Authorization: Bearer ***\nX-Authorization: ***"
+    assert default.scrub(folded_text) == folded_want
+    assert default.scrub_folded(folded_text, mode="renderless") == folded_want
+    assert default.scrub_folded(folded_want, mode="renderless") == folded_want
+    nested = "Authorization: Bearer X-Authorization: CustomSchemeSignature token=secret"
+    assert default.scrub(nested) == "Authorization: Bearer X-Authorization: ***"
+    assert (
+        default.scrub_folded(nested, mode="renderless")
+        == "Authorization: Bearer X-Authorization: ***"
+    )
 
 
 def test_the_hawk_scheme_masks_through_every_compiled_auth_stage() -> None:
@@ -3311,23 +3390,25 @@ def test_composed_auth_builtins_preserve_owner_anchors_across_scan_surfaces(
 
 
 @pytest.mark.parametrize(
-    ("text", "expected", "masked"),
+    ("text", "expected", "masked", "extended_masked"),
     [
         (
             '{"msg": "Authorization: Bearer ""Zq9SecretMarker"}',
             '{"msg": "Authorization: Bearer ***"}',
             '""Zq9SecretMarker',
+            None,
         ),
         (
             'Authorization: CustomScheme "" TOPSECRET123',
             "Authorization: ***",
             'CustomScheme "" TOPSECRET123',
+            '"" TOPSECRET123',
         ),
     ],
     ids=["empty-wrapper-known-scheme", "empty-quote-unknown-scheme"],
 )
 def test_empty_quote_builtins_agree_across_compiled_scan_surfaces(
-    text: str, expected: str, masked: str
+    text: str, expected: str, masked: str, extended_masked: str | None
 ) -> None:
     strict = tors.CompiledRedactor(
         [tors.Rule.builtin("credential", "log:auth_headers_strict")]
@@ -3376,12 +3457,24 @@ def test_empty_quote_builtins_agree_across_compiled_scan_surfaces(
             "label": "strict",
         }
     ]
+    if extended_masked is not None:
+        extended_start = text.index(extended_masked)
+        staged_spans.append(
+            {
+                "start": extended_start,
+                "end": extended_start + len(extended_masked),
+                "rule": "extended",
+                "label": "extended",
+            }
+        )
     assert staged.scrub(text) == expected
     assert staged.scrub(expected) == expected
     assert staged.find_spans(text) == staged_spans
     assert staged.scrub_report(text) == {
         "text": expected,
-        "counts": {"strict": 1},
+        "counts": {
+            span["rule"]: 1 for span in staged_spans
+        },
         "spans": staged_spans,
     }
 

@@ -917,39 +917,81 @@ class TestScrubLogTextExtendedRulesScaling:
         )
 
     @pytest.mark.timing
-    def test_a_rejected_escaped_frame_candidate_stays_linear(self) -> None:
-        """Repeated rejected escaped-frame candidates on one physical line must
-        cost only their own bytes, never a suffix walk to line end. The opaque
-        branch checks the right frame boundary in O(1) instead of scanning the
-        remaining record on every candidate, so 4x input grows linearly (~4x)
-        instead of quadratically (~16x). Measured with thread CPU
-        (`min_thread_cpu_ms`) through `first_clean_ratio` so ambient host load
-        neither flakes a linear run nor excuses a quadratic regression."""
-        unit = 'body="{\\"Authorization\\": \\"tok1234567890123 '
-        small_text = unit * 4_000
-        large_text = unit * 16_000
-
-        for rules, label in (
-            (["auth_headers_extended"], "the rejected escaped-frame lane pin"),
-            ("all", "the rejected escaped-frame all-preset pin"),
+    def test_closed_ambiguous_escaped_frame_candidates_resolve_linear(self) -> None:
+        """Newline-separated and single-line closed ambiguous escaped-frame
+        candidates each resolve independently; 4,000 -> 16,000 candidates must
+        grow linearly (~4x) instead of walking the suffix again per candidate
+        (~16x). The exact per-candidate output is pinned before the timing
+        pair."""
+        newline_unit = 'body="{\\"Authorization\\": \\"tok1234567890123 \\"}"\n'
+        single_line_unit = 'body="{\\"Authorization\\": \\"tok1234567890123 \\"}"'
+        for rules, newline_expected, single_line_expected, label in (
+            (
+                ["auth_headers_extended"],
+                'body="{\\"Authorization\\": \\"*** \\"}"\n',
+                'body="{\\"Authorization\\": \\"*** \\"}"',
+                "the ambiguous escaped-frame extended-lane pin",
+            ),
+            (
+                "all",
+                'body="{\\"Authorization\\": \\"***\\"}"\n',
+                'body="{\\"Authorization\\": \\"***\\"}"',
+                "the ambiguous escaped-frame all-preset pin",
+            ),
         ):
-            def measure(selected: str | list[str] = rules) -> tuple[float, float]:
-                return (
-                    min_thread_cpu_ms(tors.scrub_log_text, small_text, selected),
-                    min_thread_cpu_ms(tors.scrub_log_text, large_text, selected),
-                )
-
-            def check(cpus: tuple[float, float]) -> None:
-                _assert_linear_per_doubling(
-                    cpus[0], cpus[1], 4, LINEAR_GATE_PER_DOUBLING
-                )
-
-            first_clean_ratio(
-                measure,
-                check,
-                samples=3,
+            _assert_exact_then_linear(
+                lambda count, unit=newline_unit: unit * count,
+                lambda count, expected_unit=newline_expected: expected_unit * count,
+                rules,
+                small=4_000,
+                large=16_000,
                 label=label,
-                unit="ms CPU",
+            )
+            _assert_exact_then_linear(
+                lambda count, unit=single_line_unit: unit * count,
+                lambda count, expected_unit=single_line_expected: (
+                    expected_unit * count
+                ),
+                rules,
+                small=4_000,
+                large=16_000,
+                label=f"{label} (single line)",
+            )
+
+    @pytest.mark.timing
+    def test_non_strict_unknown_scheme_status_tail_flood_stays_linear(self) -> None:
+        """Clean and blocked unknown-scheme status diagnostics under the
+        non-strict lanes stay linear. A clean `:: 200` chain preserves every
+        status, while a `:: 200` tail followed by live credential material
+        masks the whole suffix and records its blocked suffix watermark;
+        2,000 -> 8,000 statuses (4x) must not rescan that suffix per status."""
+        for rules in (["auth_headers"], ["auth_headers_extended"]):
+            _assert_exact_then_linear(
+                lambda count: "Authorization: CustomScheme tok123 :: 200"
+                + " :: 200" * count,
+                lambda count: (
+                    "Authorization: CustomScheme *** :: 200" + " :: 200" * count
+                ),
+                rules,
+                small=2_000,
+                large=8_000,
+                label=(
+                    "the non-strict unknown-scheme clean status-tail flood pin "
+                    f"({rules[0]})"
+                ),
+            )
+            _assert_exact_then_linear(
+                lambda count: "Authorization: CustomScheme tok123 :: 200 "
+                "Bearer SECRETMARK42"
+                + " :: 200" * count,
+                lambda _count: "Authorization: CustomScheme ***",
+                rules,
+                small=2_000,
+                large=8_000,
+                label=(
+                    "the non-strict unknown-scheme blocked status-tail flood pin "
+                    f"({rules[0]})"
+                ),
             )
 
 
@@ -1029,7 +1071,7 @@ _API_KEY_LIST_LARGE_ELEMENTS = 4 * _API_KEY_LIST_SMALL_ELEMENTS
 def _assert_exact_then_linear(
     build: Callable[[int], str],
     expected: Callable[[int], str],
-    rules: str | list[str],
+    rules: str | list[str] | None,
     *,
     small: int,
     large: int,
@@ -1755,6 +1797,36 @@ class TestAuthHeadersStrictListScaling:
             lambda: redactor.scrub(large_text),
             factor=4,
             label="the compiled strict-auth prefix-allowlist list flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_log_all_exempt_list_fallback_stays_linear(self) -> None:
+        """Repeated strict-list exemptions must not scan all earlier companion
+        spans or exempt regions again for each fallback."""
+        small_count = 10_000
+        large_count = 4 * small_count
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "auth",
+                    "log:all",
+                    allow_prefixes=["CustomScheme public-"],
+                )
+            ],
+            max_spans=large_count + 2,
+        )
+        small_text = "Authorization: CustomScheme public-a, secret-b\n" * small_count
+        large_text = "Authorization: CustomScheme public-a, secret-b\n" * large_count
+        small_expected = "Authorization: CustomScheme public-a, ***\n" * small_count
+        large_expected = "Authorization: CustomScheme public-a, ***\n" * large_count
+        assert redactor.scrub(small_text) == small_expected
+        assert redactor.scrub(large_text) == large_expected
+
+        _assert_linear_pair(
+            lambda: redactor.scrub(small_text),
+            lambda: redactor.scrub(large_text),
+            factor=4,
+            label="the all-lane exempt-list companion fallback pin",
         )
 
     @pytest.mark.timing
@@ -3256,6 +3328,23 @@ class TestSerializedHeaderArrayFloodScaling:
             ['api_key_headers'],
             small=50_000,
             label="the serialized array backslash-run flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_unknown_scheme_array_backslash_run_stays_linear(self) -> None:
+        """A serialized-array element whose unknown-scheme credential carries a
+        long backslash run (2,000 -> 8,000, 4x) must prove its escaped
+        horizontal whitespace in stride time rather than rescanning the run at
+        every byte inside the single-token and comma-list proof loops."""
+        _assert_exact_then_linear(
+            lambda count: '{"authorization": ["CustomScheme a'
+            + "\\" * count
+            + 'b"]}',
+            lambda _count: '{"authorization": ["CustomScheme ***"]}',
+            None,
+            small=2_000,
+            large=8_000,
+            label="the unknown-scheme serialized-array backslash-run flood pin",
         )
 
     @pytest.mark.timing
