@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import math
 import random
+from collections.abc import Callable
 
 import pytest
 from hypothesis import given, settings
@@ -1908,6 +1909,32 @@ class TestStatefulness:
         assert r.end() == "[1, 2]"
         assert tors.repair_json("[1, 2]") == "[1, 2]"
 
+    def test_reset_releases_deferred_mark_state_between_documents(self) -> None:
+        """reset() clears live deferred empty and escape marks so a reused
+        repairer renders the next document independently."""
+        # The trailing separator keeps the soup's dropped marks alive, and
+        # the repair-divergent escapes arm escape marks before reset().
+        soup = "[" + " , ".join("[]" for _ in range(20)) + ",]"
+        drains = "[" + ", ".join('("\\f")' for _ in range(20)) + "]"
+        retractions = (
+            "[" + ", ".join('{"a": "\\f", "\\f"}' for _ in range(20)) + "]"
+        )
+        escape_heavy = '["' + "\\f" * 20 + '"]'
+        documents = [
+            (soup, '{"k": [1, 2]}'),
+            (drains, "[1, 2, 3]"),
+            (retractions, '{"ok": true}'),
+            (escape_heavy, '{"after": "escape"}'),
+        ]
+        repairer = tors.JsonRepairer()
+        for dirty, clean in documents:
+            repairer.push(dirty)
+            repairer.reset()
+            assert repairer.snapshot() == ""
+            repairer.push(clean)
+            assert repairer.end() == clean
+            repairer.reset()
+
     def test_end_is_idempotent_and_push_refuses_after(self) -> None:
         """end() twice returns the same text; push after end raises
         ValueError naming the reset()."""
@@ -1960,6 +1987,28 @@ class TestStatefulness:
 
 
 # --- the linearity pin ------------------------------------------------------------
+
+
+def _stream_whole(text: str) -> str:
+    repairer = tors.JsonRepairer()
+    repairer.push(text)
+    return repairer.end()
+
+
+def _assert_grows_within(
+    small: Callable[[], object],
+    large: Callable[[], object],
+    *,
+    allowed: float,
+    label: str,
+    claim: str,
+) -> None:
+    small_ms = min_thread_cpu_ms(small, samples=2)
+    large_ms = min_thread_cpu_ms(large, samples=2)
+    assert large_ms < allowed * small_ms, (
+        f"{label}: {large_ms:.2f}ms of CPU vs {small_ms:.2f}ms "
+        f"(ratio {large_ms / small_ms:.2f}x, allowed {allowed:.1f}x): {claim}"
+    )
 
 
 class TestStreamingLinearity:
@@ -2111,6 +2160,112 @@ class TestCloseTimeLinearity:
                 f"{self.GATE_PER_QUAD:.1f}x per 4x of marks): the close-time "
                 "resolution regressed superlinear in the mark count"
             )
+
+
+class TestDeferredMarkAndRawSourceLinearity:
+    """The deferred-mark and raw-source hot paths keep linear growth.
+
+    Each cell asserts the exact repaired output before measuring the
+    calling thread's CPU time, so a faster-but-wrong scan cannot pass on
+    the growth ratio alone. The gate is a 4x input step against a 6x
+    ceiling: linear measures about 4x and any quadratic relapse about 16x."""
+
+    GATE_PER_QUAD = 6.0
+
+    @staticmethod
+    def _soup(n: int) -> str:
+        return "[" + " , ".join("[]" for _ in range(n)) + "]"
+
+    @staticmethod
+    def _expected_soup(n: int) -> str:
+        return "[" + ", ".join("[]" for _ in range(n)) + "]"
+
+    @staticmethod
+    def _grouped_drains(n: int) -> str:
+        return "[" + ", ".join('("\\f")' for _ in range(n)) + "]"
+
+    @staticmethod
+    def _expected_grouped_drains(n: int) -> str:
+        return "[" + ", ".join('"\\\\f"' for _ in range(n)) + "]"
+
+    @staticmethod
+    def _retractions(n: int) -> str:
+        return "[" + ", ".join('{"a": "\\f", "\\f"}' for _ in range(n)) + "]"
+
+    @staticmethod
+    def _expected_retractions(n: int) -> str:
+        return "[" + ", ".join('{"a": "\\\\f"}' for _ in range(n)) + "]"
+
+    @pytest.mark.timing
+    def test_sibling_empty_array_soup_scales_linearly(self) -> None:
+        small_n, large_n = 10_000, 40_000
+        small, large = self._soup(small_n), self._soup(large_n)
+        assert _stream_whole(small) == self._expected_soup(small_n)
+        assert _stream_whole(large) == self._expected_soup(large_n)
+        _assert_grows_within(
+            lambda: _stream_whole(small),
+            lambda: _stream_whole(large),
+            allowed=self.GATE_PER_QUAD,
+            label="the sibling empty-array soup (40k vs 10k elements)",
+            claim="frame pops rescanned the accumulated deferred marks",
+        )
+
+    @pytest.mark.timing
+    def test_grouping_drains_scale_linearly(self) -> None:
+        small_n, large_n = 4_000, 16_000
+        small, large = self._grouped_drains(small_n), self._grouped_drains(large_n)
+        assert _stream_whole(small) == self._expected_grouped_drains(small_n)
+        assert _stream_whole(large) == self._expected_grouped_drains(large_n)
+        _assert_grows_within(
+            lambda: _stream_whole(small),
+            lambda: _stream_whole(large),
+            allowed=self.GATE_PER_QUAD,
+            label="the sibling grouping drains (16k vs 4k groups)",
+            claim="one-character drains rescanned all deferred marks",
+        )
+
+    @pytest.mark.timing
+    def test_sibling_retractions_scale_linearly(self) -> None:
+        small_n, large_n = 4_000, 16_000
+        small, large = self._retractions(small_n), self._retractions(large_n)
+        assert _stream_whole(small) == self._expected_retractions(small_n)
+        assert _stream_whole(large) == self._expected_retractions(large_n)
+        _assert_grows_within(
+            lambda: _stream_whole(small),
+            lambda: _stream_whole(large),
+            allowed=self.GATE_PER_QUAD,
+            label="the sibling dangling-member retractions (16k vs 4k objects)",
+            claim="dangling-member retraction rescanned all escape marks",
+        )
+
+    @pytest.mark.timing
+    def test_long_plain_string_scales_linearly(self) -> None:
+        small = '["' + "a" * 200_000 + '"]'
+        large = '["' + "a" * 800_000 + '"]'
+        assert _stream_whole(small) == small
+        assert _stream_whole(large) == large
+        _assert_grows_within(
+            lambda: _stream_whole(small),
+            lambda: _stream_whole(large),
+            allowed=self.GATE_PER_QUAD,
+            label="the long plain string (800k vs 200k chars)",
+            claim="closed-string validation regressed superlinear on plain content",
+        )
+
+    @pytest.mark.timing
+    def test_long_unicode_escape_string_scales_linearly(self) -> None:
+        small_escapes, large_escapes = 50_000, 200_000
+        small = '["' + "\\u0041" * small_escapes + '"]'
+        large = '["' + "\\u0041" * large_escapes + '"]'
+        assert _stream_whole(small) == '["' + "A" * small_escapes + '"]'
+        assert _stream_whole(large) == '["' + "A" * large_escapes + '"]'
+        _assert_grows_within(
+            lambda: _stream_whole(small),
+            lambda: _stream_whole(large),
+            allowed=self.GATE_PER_QUAD,
+            label="the unicode escape string (200k vs 50k escapes)",
+            claim="closed-string validation regressed on escape-heavy content",
+        )
 
 
 # --- hypothesis: valid documents through random chunkings --------------------------

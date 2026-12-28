@@ -638,7 +638,7 @@ struct EmptyMark {
 /// One deferred-escape string: a CLOSED string whose raw source held a
 /// repair-lane-divergent escape (`\f`, `\/`, an odd backslash run of
 /// three or more, a misescaped non-active delimiter -- see
-/// `raw_source_needs_escape_repair`). The machine's streaming decode
+/// `classify_raw_source`). The machine's streaming decode
 /// committed the canonical rendering at the string's own close, but the
 /// engine's lane that decides is not known until close time: the strict
 /// lanes (the whole-input `json.loads`, the repair parser's suffix
@@ -748,6 +748,10 @@ struct Frame {
     member_start: Option<usize>,
     /// Paren only: the grouping-vs-tuple bookkeeping.
     paren: Option<ParenFrame>,
+    /// Indices into `StreamingRepairer::empty_marks` for the deferred
+    /// strictly-empty elements owned by this frame, resolved in one pass
+    /// when this frame pops instead of rescanning every mark.
+    empty_mark_indices: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1283,7 +1287,18 @@ impl StreamingRepairer {
             return Err("the repairer is finalized: end() already ran; reset() to reuse".into());
         }
         for c in chunk.chars() {
-            self.process(c)?;
+            if let Err(err) = self.process(c) {
+                // Release the deferred mark storage on the error path; the
+                // frame stack stays as-is (further pushes keep failing until
+                // reset, as documented).
+                self.empty_marks = Vec::new();
+                self.escape_marks = Vec::new();
+                self.empty_pending = None;
+                for frame in &mut self.frames {
+                    frame.empty_mark_indices.clear();
+                }
+                return Err(err);
+            }
         }
         let start = self.emitted.min(self.out.len());
         self.emitted = self.out.len();
@@ -1305,6 +1320,7 @@ impl StreamingRepairer {
             self.empty_pending = None;
             self.paren_gate = None;
             self.garbage_run = false;
+            self.empty_marks.clear();
             self.escape_marks.clear();
             self.finished = true;
         }
@@ -1365,6 +1381,7 @@ impl StreamingRepairer {
                     // whole-input `json.loads`, the strict-suffix
                     // probe) keep every element of an array whose own
                     // body is strict-valid.
+                    let mark_index = self.empty_marks.len();
                     self.empty_marks.push(EmptyMark {
                         start: pending.start,
                         end: pending.end,
@@ -1372,6 +1389,9 @@ impl StreamingRepairer {
                         frame: pending.frame,
                         dropped: None,
                     });
+                    if let Some(owner) = self.frames.last_mut() {
+                        owner.empty_mark_indices.push(mark_index);
+                    }
                 }
             } else if pending.never_defers {
                 // The PAREN TAINT: a paren-derived or paren-enclosed
@@ -1469,8 +1489,9 @@ impl StreamingRepairer {
                 // The `(` and its group were consumed at the top level:
                 // a later root container's char sits at `index != 0`.
                 self.top_led = true;
-                // The group's render is gone: any deferred-escape marks
-                // inside it died with the span.
+                // The group's render is gone: any deferred marks inside
+                // it died with the span.
+                self.empty_marks.clear();
                 self.escape_marks.clear();
                 return self.process(c);
             }
@@ -1614,8 +1635,9 @@ impl StreamingRepairer {
                 // delimiter's own char pops off the raw source first
                 // (the plain path consumed it as the delimiter).
                 st.raw.pop();
-                let needs_mark = raw_source_needs_escape_repair(&st.raw, st.delim);
-                let strict_decodable = raw_source_is_strict_decodable(&st.raw);
+                let verdict = classify_raw_source(&st.raw, st.delim);
+                let needs_mark = verdict.needs_escape_repair;
+                let strict_decodable = verdict.strict_decodable;
                 if needs_mark {
                     let start = self.last_string_start.expect("a closed string had a start");
                     self.escape_marks.push(EscapeMark {
@@ -2594,7 +2616,7 @@ impl StreamingRepairer {
             }
             // The rendering from `start` on is gone: deferred-escape
             // marks inside it died with the span.
-            self.escape_marks.retain(|m| m.start < start);
+            self.retract_escape_marks(start);
         }
     }
 
@@ -2623,11 +2645,12 @@ impl StreamingRepairer {
     /// and the deferred-escape strings (`EscapeMark`) live in the same
     /// buffer.
     fn shift_deferred_spans(&mut self, pos: usize, delta: isize) {
-        for m in &mut self.empty_marks {
-            if m.start > pos {
-                m.start = (m.start as isize + delta) as usize;
-                m.end = (m.end as isize + delta) as usize;
-            }
+        let first_empty = self.empty_marks.partition_point(|m| m.start <= pos);
+        for m in &mut self.empty_marks[first_empty..] {
+            #[cfg(test)]
+            work_seam::note_span_shift_step();
+            m.start = (m.start as isize + delta) as usize;
+            m.end = (m.end as isize + delta) as usize;
         }
         if let Some(p) = &mut self.empty_pending
             && p.start > pos
@@ -2635,11 +2658,27 @@ impl StreamingRepairer {
             p.start = (p.start as isize + delta) as usize;
             p.end = (p.end as isize + delta) as usize;
         }
-        for m in &mut self.escape_marks {
-            if m.start > pos {
-                m.start = (m.start as isize + delta) as usize;
-                m.end = (m.end as isize + delta) as usize;
+        let first_escape = self.escape_marks.partition_point(|m| m.start <= pos);
+        for m in &mut self.escape_marks[first_escape..] {
+            #[cfg(test)]
+            work_seam::note_span_shift_step();
+            m.start = (m.start as isize + delta) as usize;
+            m.end = (m.end as isize + delta) as usize;
+        }
+    }
+
+    /// Drop the deferred-escape marks whose spans start at or after `start`:
+    /// retractions only ever remove the tail of the rendered text, and the
+    /// marks sit in ascending `out` order, so the doomed marks are a suffix
+    /// to pop rather than a full-vector scan.
+    fn retract_escape_marks(&mut self, start: usize) {
+        while let Some(mark) = self.escape_marks.last() {
+            if mark.start < start {
+                break;
             }
+            #[cfg(test)]
+            work_seam::note_escape_mark_retract_step();
+            self.escape_marks.pop();
         }
     }
 
@@ -2712,6 +2751,7 @@ impl StreamingRepairer {
             member_count: 0,
             member_start: None,
             paren,
+            empty_mark_indices: Vec::new(),
         });
         Ok(())
     }
@@ -2731,7 +2771,7 @@ impl StreamingRepairer {
             self.pos = Pos::Key;
             // The rendering from `start` on is gone: deferred-escape
             // marks inside it died with the span.
-            self.escape_marks.retain(|m| m.start < start);
+            self.retract_escape_marks(start);
         }
         // The engine's continuation repair lane ran (json.loads never
         // leaves a dangling key).
@@ -2814,10 +2854,12 @@ impl StreamingRepairer {
         if frame.member_count > 0 && self.pos != Pos::AfterValue {
             self.repair_decided = true;
         }
-        let popped = self.frames.len();
-        for m in &mut self.empty_marks {
-            if m.frame == popped && m.dropped.is_none() {
-                m.dropped = Some(closed_trailing);
+        for mark_index in frame.empty_mark_indices.drain(..) {
+            #[cfg(test)]
+            work_seam::note_empty_mark_pop_step();
+            let mark = &mut self.empty_marks[mark_index];
+            if mark.dropped.is_none() {
+                mark.dropped = Some(closed_trailing);
             }
         }
         let mut paren_groupish = false;
@@ -3015,7 +3057,7 @@ impl StreamingRepairer {
             }
             // The rendering from `start` on is gone: deferred-escape
             // marks inside it died with the span.
-            self.escape_marks.retain(|m| m.start < start);
+            self.retract_escape_marks(start);
         }
     }
 
@@ -3355,7 +3397,7 @@ impl StreamingRepairer {
             // through the escape-tail path as before (the streaming
             // decode's own bytes, the rstrip in
             // `strip_trailing_newline_tail`).
-            if raw_source_needs_escape_repair(&st.raw, st.delim) {
+            if classify_raw_source(&st.raw, st.delim).needs_escape_repair {
                 let qs = self.last_string_start.map(shift);
                 if let Some(qs) = qs
                     && qs <= s.len()
@@ -3778,128 +3820,140 @@ fn merge_dropped_spans(
     merged
 }
 
-/// Does this closed string's raw source hold an escape the repair lane's
-/// normalization (`parse_string.py`'s `_normalize_escape_sequence`)
-/// decides differently from the machine's streaming decode? Exactly
-/// three classes:
-///
-/// - a `\f` or `\/` escape (an ODD backslash run followed by `f` or
-///   `/`): the two escapes the repair lane does not accept -- the
-///   backslash stays a literal character in the value and the re-dump
-///   re-escapes it -- where the streaming decode emitted the canonical
-///   form;
-/// - an odd backslash run of three or more: the lib's run scan
-///   collapses it to ONE literal backslash with the char after the run
-///   ordinary, where the streaming decode pairs the run's backslashes
-///   and decodes (or rejects) the escape the tail forms;
-/// - a backslash before a delimiter that is not the string's own (or
-///   the smart-`„`): the lib strips that escape, the streaming decode
-///   keeps both chars literally.
-///
-/// An even backslash run halves identically on both sides and never
-/// triggers (`\\f` is parity in both lanes); every accepted escape
-/// (`t`, `n`, `r`, `b`, the string's own delimiter, `u` with four hex
-/// digits, `x` with two -- the streaming decode's own table) decodes
-/// identically and never triggers. The walk is run-aware, not a
-/// substring scan: `\\f`'s `f` is ordinary content to the lib, not an
-/// escape.
-fn raw_source_needs_escape_repair(raw: &str, delim: char) -> bool {
-    if !raw.contains('\\') {
-        return false;
-    }
-    let chars: Vec<char> = raw.chars().collect();
-    let n = chars.len();
-    let mut i = 0usize;
-    while i < n {
-        if chars[i] != '\\' {
-            i += 1;
-            continue;
-        }
-        let mut run = 0usize;
-        while i + run < n && chars[i + run] == '\\' {
-            run += 1;
-        }
-        // A closed string's raw source cannot end on an unescaped
-        // backslash (the escape state would have consumed the closing
-        // delimiter as content); a dangling run is treated as the
-        // collapse class, defensively.
-        let Some(&e) = chars.get(i + run) else {
-            return true;
-        };
-        if run % 2 == 1
-            && (e == 'f'
-                || e == '/'
-                || e == '\u{201e}'
-                || (STRING_DELIMITERS.contains(&e) && e != delim)
-                || run >= 3)
-        {
-            return true;
-        }
-        // The held partial escape (Class D): a `u`/`x` escape without
-        // its full hex tail -- the shape `["\ud83d\u` holds at the cut.
-        // The streaming decode's tail DROPS the held partial (the
-        // stream rendered `["\ufffd"]` where the engine keeps the
-        // literal `\u` after the flushed U+FFFD); the repair lane's
-        // walk keeps the backslash literal with the escape char
-        // ordinary -- the engine's own observable.
-        if run == 1
-            && (e == 'u' || e == 'x')
-            && !chars
-                .get(i + 2..i + 2 + if e == 'u' { 4 } else { 2 })
-                .is_some_and(|hex| {
-                    hex.len() == if e == 'u' { 4 } else { 2 }
-                        && hex.iter().all(|h| h.is_ascii_hexdigit())
-                })
-        {
-            return true;
-        }
-        i += run + 1;
-    }
-    false
+/// The raw-source verdict for one string body, computed in one
+/// allocation-free pass over the UTF-8 bytes.
+struct RawSourceVerdict {
+    /// Does the body hold an escape the repair lane's normalization
+    /// (`parse_string.py`'s `_normalize_escape_sequence`) decides
+    /// differently from the machine's streaming decode? Four classes:
+    ///
+    /// - a `\f` or `\/` escape (an ODD backslash run followed by `f` or
+    ///   `/`): the two escapes the repair lane does not accept, so the
+    ///   backslash stays a literal character in the value and the re-dump
+    ///   re-escapes it, where the streaming decode emitted the canonical
+    ///   form;
+    /// - an odd backslash run of three or more: the lib's run scan
+    ///   collapses it to ONE literal backslash with the char after the run
+    ///   ordinary, where the streaming decode pairs the run's backslashes
+    ///   and decodes (or rejects) the escape the tail forms;
+    /// - a backslash before a delimiter that is not the string's own (or
+    ///   the smart `„`): the lib strips that escape, the streaming decode
+    ///   keeps both chars literally;
+    /// - a `u`/`x` escape without its full hex tail: the held partial the
+    ///   cut lane keeps literal.
+    ///
+    /// An even backslash run halves identically on both sides and never
+    /// triggers (`\\f` is parity in both lanes); every accepted escape
+    /// (`t`, `n`, `r`, `b`, the string's own delimiter, `u` with four hex
+    /// digits, `x` with two, the streaming decode's own table) decodes
+    /// identically and never triggers. The walk is run-aware, not a
+    /// substring scan: `\\f`'s `f` is ordinary content to the lib, not an
+    /// escape. A dangling run is treated as the collapse class,
+    /// defensively; a closed string's raw source cannot end on an
+    /// unescaped backslash.
+    needs_escape_repair: bool,
+    /// Is the body one strict-JSON-decodable string body (the
+    /// `json.loads` grammar)? Every escape in the strict set (`"`, `\`,
+    /// `/`, `b`, `f`, `n`, `r`, `t`, `u` with exactly four hex digits) and
+    /// no raw control char. Anything else failed the whole-input
+    /// `json.loads` fast path ON THE INPUT TEXT, so the repair lane decided
+    /// the document and re-normalized every string, even where the
+    /// machine's own decode repaired the escape into strict validity
+    /// (`\x41` decodes to `A`, a raw form feed is whitespace to the
+    /// machine's skipper): the machine's rendered text loading tells
+    /// nothing about the input's lane, so the verdict rides the raw
+    /// source. Used for the `repair_decided` taint, not for the mark
+    /// trigger (a strict-decodable `\f` escape can still need the mark).
+    strict_decodable: bool,
 }
 
-/// Is this closed string's raw source one strict-JSON-decodable body
-/// (the `json.loads` string grammar)? Every escape in the strict set
-/// (`"`, `\`, `/`, `b`, `f`, `n`, `r`, `t`, `u` with exactly four hex
-/// digits) and no raw control char. Anything else failed the whole-
-/// input `json.loads` fast path ON THE INPUT TEXT -- the repair lane
-/// decided the document and re-normalized every string -- even where
-/// the machine's own decode repaired the escape into strict validity
-/// (`\x41` decodes to `A`, a raw form feed is whitespace to the
-/// machine's skipper): the machine's rendered text loading tells
-/// nothing about the input's lane, so the verdict rides the raw
-/// source. Used for the `repair_decided` taint, not for the mark
-/// trigger (a strict-decodable `\f` escape can still need the mark).
-fn raw_source_is_strict_decodable(raw: &str) -> bool {
-    let chars: Vec<char> = raw.chars().collect();
+/// Classify one string's raw body in a single pass over its UTF-8 bytes:
+/// no per-string `Vec<char>` copy and no per-escape allocation.
+/// Backslash runs are ASCII single bytes, so the scalar grammar can be
+/// checked on the byte slice directly while the char after each run is
+/// decoded only to compare against the delimiter set.
+fn classify_raw_source(raw: &str, delim: char) -> RawSourceVerdict {
+    let bytes = raw.as_bytes();
+    let mut needs_escape_repair = false;
+    let mut strict_decodable = true;
     let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        // A raw control char: CPython's "Invalid control character".
-        if c < ' ' {
-            return false;
-        }
-        if c != '\\' {
+    while i < bytes.len() {
+        #[cfg(test)]
+        work_seam::note_raw_scan_step();
+        if bytes[i] != b'\\' {
+            // A raw control char fails strict decodability (CPython's
+            // "Invalid control character"); non-ASCII bytes are >= 0x80
+            // and pass as ordinary content.
+            if strict_decodable && bytes[i] < b' ' {
+                strict_decodable = false;
+            }
             i += 1;
+            if needs_escape_repair && !strict_decodable {
+                break;
+            }
             continue;
         }
-        let Some(&e) = chars.get(i + 1) else {
-            return false; // a trailing backslash: never decodable
-        };
-        match e {
-            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => i += 2,
-            'u' => {
-                let hex: Vec<char> = chars.get(i + 2..i + 6).unwrap_or(&[]).to_vec();
-                if hex.len() == 4 && hex.iter().all(|h| h.is_ascii_hexdigit()) {
-                    i += 6;
-                } else {
-                    return false;
-                }
+        let run_start = i;
+        while i < bytes.len() && bytes[i] == b'\\' {
+            i += 1;
+        }
+        let run = i - run_start;
+        let Some(after) = raw[i..].chars().next() else {
+            // A dangling run: the repair lane treats it as the collapse
+            // class; strict decoding accepts even pairs and rejects an
+            // unpaired trailing backslash.
+            needs_escape_repair = true;
+            if run % 2 == 1 {
+                strict_decodable = false;
             }
-            _ => return false,
+            break;
+        };
+        let after_index = i;
+        if strict_decodable && run % 2 == 1 {
+            match after {
+                '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+                'u' => {
+                    let hex_ok = bytes
+                        .get(after_index + 1..after_index + 5)
+                        .is_some_and(|hex| hex.len() == 4 && hex.iter().all(u8::is_ascii_hexdigit));
+                    if !hex_ok {
+                        strict_decodable = false;
+                    }
+                }
+                _ => strict_decodable = false,
+            }
+        } else if strict_decodable && after < ' ' {
+            // An even run leaves the char after it as ordinary content.
+            strict_decodable = false;
+        }
+        if run % 2 == 1
+            && (after == 'f'
+                || after == '/'
+                || after == '\u{201e}'
+                || (STRING_DELIMITERS.contains(&after) && after != delim)
+                || run >= 3)
+        {
+            needs_escape_repair = true;
+        }
+        if run == 1 && (after == 'u' || after == 'x') {
+            let width = if after == 'u' { 4 } else { 2 };
+            let hex_start = after_index + 1;
+            let hex_ok = bytes
+                .get(hex_start..hex_start + width)
+                .is_some_and(|hex| hex.len() == width && hex.iter().all(u8::is_ascii_hexdigit));
+            if !hex_ok {
+                needs_escape_repair = true;
+            }
+        }
+        i = after_index + after.len_utf8();
+        if needs_escape_repair && !strict_decodable {
+            break;
         }
     }
-    true
+    RawSourceVerdict {
+        needs_escape_repair,
+        strict_decodable,
+    }
 }
 
 /// The repair lane's escape normalization over one held string's raw
@@ -4457,7 +4511,11 @@ fn split_comma_key(word: &str) -> Option<(&str, &str)> {
 /// - `ALPHA_RUN_CHARS`: chars the special-float guard classified (one each);
 /// - `CLOSE_COMPACTION_BYTES`: bytes the close-time empty-mark compaction
 ///   copied;
-/// - `CLOSE_SURVIVOR_STEPS`: span inspections while locating promoted members' separators.
+/// - `CLOSE_SURVIVOR_STEPS`: span inspections while locating promoted members' separators;
+/// - `EMPTY_MARK_POP_STEPS`: frame-owned empty marks resolved at pops;
+/// - `SPAN_SHIFT_STEPS`: deferred spans moved by one-character drains;
+/// - `ESCAPE_MARK_RETRACT_STEPS`: trailing escape marks removed by retractions;
+/// - `RAW_SCAN_STEPS`: outer-loop steps in raw-source classification.
 #[cfg(test)]
 mod work_seam {
     use std::cell::Cell;
@@ -4468,6 +4526,10 @@ mod work_seam {
         static ALPHA_RUN_CHARS: Cell<usize> = const { Cell::new(0) };
         static CLOSE_COMPACTION_BYTES: Cell<usize> = const { Cell::new(0) };
         static CLOSE_SURVIVOR_STEPS: Cell<usize> = const { Cell::new(0) };
+        static EMPTY_MARK_POP_STEPS: Cell<usize> = const { Cell::new(0) };
+        static SPAN_SHIFT_STEPS: Cell<usize> = const { Cell::new(0) };
+        static ESCAPE_MARK_RETRACT_STEPS: Cell<usize> = const { Cell::new(0) };
+        static RAW_SCAN_STEPS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub fn reset() {
@@ -4476,6 +4538,10 @@ mod work_seam {
         ALPHA_RUN_CHARS.with(|c| c.set(0));
         CLOSE_COMPACTION_BYTES.with(|c| c.set(0));
         CLOSE_SURVIVOR_STEPS.with(|c| c.set(0));
+        EMPTY_MARK_POP_STEPS.with(|c| c.set(0));
+        SPAN_SHIFT_STEPS.with(|c| c.set(0));
+        ESCAPE_MARK_RETRACT_STEPS.with(|c| c.set(0));
+        RAW_SCAN_STEPS.with(|c| c.set(0));
     }
 
     pub fn literal_bytes() -> usize {
@@ -4498,6 +4564,22 @@ mod work_seam {
         CLOSE_SURVIVOR_STEPS.with(Cell::get)
     }
 
+    pub fn empty_mark_pop_steps() -> usize {
+        EMPTY_MARK_POP_STEPS.with(Cell::get)
+    }
+
+    pub fn span_shift_steps() -> usize {
+        SPAN_SHIFT_STEPS.with(Cell::get)
+    }
+
+    pub fn escape_mark_retract_steps() -> usize {
+        ESCAPE_MARK_RETRACT_STEPS.with(Cell::get)
+    }
+
+    pub fn raw_scan_steps() -> usize {
+        RAW_SCAN_STEPS.with(Cell::get)
+    }
+
     pub fn note_literal_bytes(bytes: usize) {
         LITERAL_BYTES.with(|c| c.set(c.get() + bytes));
     }
@@ -4516,6 +4598,22 @@ mod work_seam {
 
     pub fn note_close_survivor_step() {
         CLOSE_SURVIVOR_STEPS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn note_empty_mark_pop_step() {
+        EMPTY_MARK_POP_STEPS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn note_span_shift_step() {
+        SPAN_SHIFT_STEPS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn note_escape_mark_retract_step() {
+        ESCAPE_MARK_RETRACT_STEPS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn note_raw_scan_step() {
+        RAW_SCAN_STEPS.with(|c| c.set(c.get() + 1));
     }
 }
 
@@ -4704,6 +4802,137 @@ mod tests {
             steps > 0 && steps <= 2 * n,
             "{steps} span inspections for {n} first-member promotions"
         );
+    }
+
+    #[test]
+    fn sibling_empty_array_pops_resolve_only_their_own_marks() {
+        // Each `[]` in the soup is followed by whitespace before its comma,
+        // so every element arms a deferred empty mark in the root array.
+        // Pops must resolve only the popped frame's own marks, not rescan
+        // the growing list on every sibling pop.
+        let n = 400;
+        let mut text = String::from("[");
+        for i in 0..n {
+            if i > 0 {
+                text.push_str(" , ");
+            }
+            text.push_str("[]");
+        }
+        text.push(']');
+        let want = format!("[{}]", vec!["[]"; n].join(", "));
+        work_seam::reset();
+        assert_eq!(streamed(&text, 7), want);
+        let steps = work_seam::empty_mark_pop_steps();
+        assert!(
+            steps > 0 && steps <= 2 * n,
+            "{steps} deferred-mark pop inspections for {n} sibling elements"
+        );
+    }
+
+    #[test]
+    fn sibling_grouping_drains_shift_only_following_marks() {
+        // Each grouping paren unwraps and drains its `[`, shifting the
+        // escape mark of its own string. Earlier siblings' marks sit before
+        // the drained position and must not be walked again.
+        let n = 400;
+        let unit = r#"("\f")"#;
+        let text = format!("[{}]", vec![unit; n].join(", "));
+        work_seam::reset();
+        assert_eq!(streamed(&text, 7), engine(&text));
+        let steps = work_seam::span_shift_steps();
+        assert!(
+            steps > 0 && steps <= 2 * n,
+            "{steps} deferred-span shift steps for {n} grouping drains"
+        );
+    }
+
+    #[test]
+    fn sibling_retractions_drop_only_trailing_escape_marks() {
+        // Each object keeps its first escaped value's mark and then drops a
+        // dangling escaped key whole. Retraction removes the trailing mark
+        // from the end, without rescanning every earlier kept mark.
+        let n = 400;
+        let unit = r#"{"a": "\f", "\f"}"#;
+        let text = format!("[{}]", vec![unit; n].join(", "));
+        work_seam::reset();
+        assert_eq!(streamed(&text, 7), engine(&text));
+        let steps = work_seam::escape_mark_retract_steps();
+        assert!(
+            steps > 0 && steps <= 2 * n,
+            "{steps} escape-mark retraction steps for {n} sibling retractions"
+        );
+    }
+
+    #[test]
+    fn long_plain_string_scans_once_without_collecting() {
+        let n = 4_096;
+        let text = format!("[\"{}\"]", "a".repeat(n));
+        work_seam::reset();
+        assert_eq!(streamed(&text, 7), text);
+        let steps = work_seam::raw_scan_steps();
+        assert!(
+            steps > 0 && steps <= n,
+            "{steps} raw-source scan steps for {n} plain string chars"
+        );
+    }
+
+    #[test]
+    fn long_unicode_escape_string_scans_once_without_collecting() {
+        let escapes = 512;
+        let text = format!("[\"{}\"]", "\\u0041".repeat(escapes));
+        let want = format!("[\"{}\"]", "A".repeat(escapes));
+        work_seam::reset();
+        assert_eq!(streamed(&text, 7), want);
+        let steps = work_seam::raw_scan_steps();
+        assert!(
+            steps > 0 && steps <= 6 * escapes,
+            "{steps} raw-source scan steps for {escapes} unicode escapes"
+        );
+    }
+
+    #[test]
+    fn reset_releases_deferred_mark_state_between_documents() {
+        let mut r = StreamingRepairer::new(true);
+        for (dirty, clean, want, holds_empty, holds_escape) in [
+            (
+                "[[] , [] ,]",
+                r#"{"k": [1, 2]}"#,
+                r#"{"k": [1, 2]}"#,
+                true,
+                false,
+            ),
+            (
+                "[(\"\\f\") , (\"\\f\")]",
+                "[1, 2, 3]",
+                "[1, 2, 3]",
+                false,
+                true,
+            ),
+            (
+                r#"[{"a": "\f", "\f"} , {"a": "\f", "\f"}]"#,
+                r#"{"ok": true}"#,
+                r#"{"ok": true}"#,
+                false,
+                true,
+            ),
+            (
+                r#"["\f\f\f"]"#,
+                r#"{"after": "escape"}"#,
+                r#"{"after": "escape"}"#,
+                false,
+                true,
+            ),
+        ] {
+            r.push(dirty).unwrap();
+            assert_eq!(!r.empty_marks.is_empty(), holds_empty, "{dirty:?}");
+            assert_eq!(!r.escape_marks.is_empty(), holds_escape, "{dirty:?}");
+            r.reset();
+            assert!(r.empty_marks.is_empty() && r.escape_marks.is_empty());
+            assert_eq!(r.snapshot(), "");
+            r.push(clean).unwrap();
+            assert_eq!(r.end().unwrap(), want);
+            r.reset();
+        }
     }
 
     #[test]
