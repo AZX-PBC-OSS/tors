@@ -694,11 +694,14 @@ impl<'a> Parser<'a> {
                         if let Some(repairer) = repairer {
                             repairer.record(
                                 "skip_fragment",
-                                "$",
-                                "Skipped fragment: it did not match the schema while salvaging",
-                                None,
-                                None,
-                                None,
+                                || "$".into(),
+                                || {
+                                    "Skipped fragment: it did not match the schema while salvaging"
+                                        .into()
+                                },
+                                || None,
+                                || None,
+                                || None,
                             );
                         }
                     });

@@ -158,11 +158,11 @@ fn finalize_object(
             obj.insert(key.to_string(), default.clone());
             repairer.record(
                 "insert_default",
-                &format!("{path}.{key}"),
-                "Inserted default value for missing property",
-                None,
-                Some(default.clone()),
-                None,
+                || format!("{path}.{key}"),
+                || "Inserted default value for missing property".into(),
+                || None,
+                || Some(default.clone()),
+                || None,
             );
         }
     }
@@ -410,11 +410,11 @@ impl Parser<'_> {
                     if let Some(repairer) = repairer {
                         repairer.record(
                             "drop_property",
-                            &key_path,
-                            "Dropped extra property not allowed by the schema",
-                            Some(value),
-                            None,
-                            None,
+                            || key_path.clone(),
+                            || "Dropped extra property not allowed by the schema".into(),
+                            || Some(value),
+                            || None,
+                            || None,
                         );
                     }
                 });

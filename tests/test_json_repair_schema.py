@@ -1369,6 +1369,45 @@ class TestNestedObjectSchemaRepair:
             ("coerce", "$.num_a"),
         ]
 
+    def test_unsupported_pattern_regex_suggests_and_drops_with_full_diagnostics(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"n": {"type": "integer"}},
+            "patternProperties": {"^a.c$": {"type": "string"}},
+            "additionalProperties": False,
+        }
+        raw = json.dumps({"abc": "x", "n": "7"})
+
+        repaired, diags = repair_json_diagnostics(raw, schema=schema)
+
+        assert repaired == {"n": 7}
+        assert diags == [
+            {
+                "action": "suggest",
+                "path": "$.abc",
+                "detail": "Skipped unsupported patternProperties regex '^a.c$'",
+                "from": None,
+                "to": None,
+                "suggestion": None,
+            },
+            {
+                "action": "coerce",
+                "path": "$.n",
+                "detail": "Coerced string to integer",
+                "from": "7",
+                "to": 7,
+                "suggestion": None,
+            },
+            {
+                "action": "drop_property",
+                "path": "$.abc",
+                "detail": "Dropped extra property not covered by schema",
+                "from": "x",
+                "to": None,
+                "suggestion": None,
+            },
+        ]
+
     def test_additional_properties_schema_repairs_keep_input_order_and_diagnostics(self) -> None:
         schema = {
             "type": "object",

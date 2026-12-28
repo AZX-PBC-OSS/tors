@@ -1441,11 +1441,11 @@ impl SchemaRepairer {
                     if let Some(lower) = normalize_uuid(text) {
                         self.record(
                             "coerce",
-                            path,
-                            "Normalized uuid to lowercase",
-                            Some(Value::Str(text.clone())),
-                            Some(Value::Str(lower.clone())),
-                            None,
+                            || path.into(),
+                            || "Normalized uuid to lowercase".into(),
+                            || Some(Value::Str(text.clone())),
+                            || Some(Value::Str(lower.clone())),
+                            || None,
                         );
                         *value = Value::Str(lower);
                     }
@@ -1474,22 +1474,22 @@ impl SchemaRepairer {
                             }
                             self.record(
                                 "format_date",
-                                path,
-                                format!("Normalized {format} to canonical form"),
-                                Some(Value::Str(text.clone())),
-                                Some(Value::Str(normalized.clone())),
-                                None,
+                                || path.into(),
+                                || format!("Normalized {format} to canonical form"),
+                                || Some(Value::Str(text.clone())),
+                                || Some(Value::Str(normalized.clone())),
+                                || None,
                             );
                             *value = Value::Str(normalized);
                         }
                         DateOutcome::Ambiguous => {
                             self.record(
                                 "suggest",
-                                path,
-                                "Ambiguous date: month/day order unclear, left unchanged",
-                                None,
-                                None,
-                                Some("use an unambiguous form like 2024-04-13".into()),
+                                || path.into(),
+                                || "Ambiguous date: month/day order unclear, left unchanged".into(),
+                                || None,
+                                || None,
+                                || Some("use an unambiguous form like 2024-04-13".into()),
                             );
                         }
                         DateOutcome::Normalized(_) | DateOutcome::Invalid => {}
@@ -1627,11 +1627,11 @@ impl SchemaRepairer {
                         Ok(Ladder::Remap(target, _) | Ladder::Suggest(target)) => {
                             self.record(
                                 "suggest",
-                                &key_path,
-                                format!("Unknown key '{key}'"),
-                                None,
-                                None,
-                                Some(format!("did you mean '{target}'?")),
+                                || key_path.clone(),
+                                || format!("Unknown key '{key}'"),
+                                || None,
+                                || None,
+                                || Some(format!("did you mean '{target}'?")),
                             );
                         }
                         Ok(Ladder::Nothing) => {}
@@ -1675,26 +1675,35 @@ impl SchemaRepairer {
     }
 
     /// Record one action into the diagnostics log (a no-op when the repair
-    /// was constructed with recording off).
+    /// was constructed with recording off). Every payload argument is a
+    /// closure so Rust's eager argument evaluation cannot force the
+    /// diagnostic `Value` clones and `format!` strings to be built on the
+    /// (default) diagnostics-off path: the closures run only after the
+    /// recording check, so recording off pays nothing beyond the call. The
+    /// closures run while the log is borrowed, so they must not re-enter
+    /// the recorder (no `record` or `recording` call from inside a
+    /// payload).
     pub(crate) fn record(
         &self,
         action: &str,
-        path: &str,
-        detail: impl Into<String>,
-        from: Option<Value>,
-        to: Option<Value>,
-        suggestion: Option<String>,
+        path: impl FnOnce() -> String,
+        detail: impl FnOnce() -> String,
+        from: impl FnOnce() -> Option<Value>,
+        to: impl FnOnce() -> Option<Value>,
+        suggestion: impl FnOnce() -> Option<String>,
     ) {
-        if let Some(log) = self.recorded.borrow_mut().as_mut() {
-            log.push(Diagnostic {
-                action: action.into(),
-                path: path.into(),
-                detail: detail.into(),
-                from,
-                to,
-                suggestion,
-            });
-        }
+        let mut log_cell = self.recorded.borrow_mut();
+        let Some(log) = log_cell.as_mut() else {
+            return;
+        };
+        log.push(Diagnostic {
+            action: action.into(),
+            path: path(),
+            detail: detail(),
+            from: from(),
+            to: to(),
+            suggestion: suggestion(),
+        });
     }
 
     /// Drain the recorded diagnostics for `repair()`'s return (empty when
@@ -2007,16 +2016,14 @@ impl SchemaRepairer {
                     ('[', Value::Array(_)) | ('{', Value::Object(_))
                 ) =>
             {
-                if self.recording() {
-                    self.record(
-                        "unwrap_string",
-                        path,
-                        unwrap_detail,
-                        Some(value.as_value().clone()),
-                        Some(parsed.clone()),
-                        None,
-                    );
-                }
+                self.record(
+                    "unwrap_string",
+                    || path.into(),
+                    || unwrap_detail.into(),
+                    || Some(value.as_value().clone()),
+                    || Some(parsed.clone()),
+                    || None,
+                );
                 return Ok(RepairInput::Owned(parsed));
             }
             Ok(_) | Err(StrictError::Invalid) => {}
@@ -2040,16 +2047,14 @@ impl SchemaRepairer {
                         ('[', Value::Array(_)) | ('{', Value::Object(_))
                     ) =>
                 {
-                    if self.recording() {
-                        self.record(
-                            "unwrap_string",
-                            path,
-                            salvage_detail,
-                            Some(value.as_value().clone()),
-                            Some(repaired.clone()),
-                            None,
-                        );
-                    }
+                    self.record(
+                        "unwrap_string",
+                        || path.into(),
+                        || salvage_detail.into(),
+                        || Some(value.as_value().clone()),
+                        || Some(repaired.clone()),
+                        || None,
+                    );
                     return Ok(RepairInput::Owned(repaired));
                 }
                 Err(message) if message.starts_with(DEADLINE_TAG) => return Err(message),
@@ -2102,34 +2107,31 @@ impl SchemaRepairer {
                     && let Ok(split) = pipeline(items)
                     && wrapped.is_err()
                 {
-                    if self.recording() {
-                        self.record(
-                            "coerce",
-                            path,
-                            "split comma-separated string to array",
-                            Some(other.as_value().clone()),
-                            Some(Value::Array(split.clone())),
-                            None,
-                        );
-                    }
+                    self.record(
+                        "coerce",
+                        || path.into(),
+                        || "split comma-separated string to array".into(),
+                        || Some(other.as_value().clone()),
+                        || Some(Value::Array(split.clone())),
+                        || None,
+                    );
                     return Ok(Value::Array(split));
                 }
                 // Upstream logs the wrap; §6.4's diagnostic vocabulary maps
                 // it to "wrap_array".
-                if self.recording() {
-                    let to = wrapped
-                        .as_ref()
-                        .ok()
-                        .map(|items| Value::Array(items.clone()));
-                    self.record(
-                        "wrap_array",
-                        path,
-                        "Wrapped value in array to match schema",
-                        Some(other.as_value().clone()),
-                        to,
-                        None,
-                    );
-                }
+                self.record(
+                    "wrap_array",
+                    || path.into(),
+                    || "Wrapped value in array to match schema".into(),
+                    || Some(other.as_value().clone()),
+                    || {
+                        wrapped
+                            .as_ref()
+                            .ok()
+                            .map(|items| Value::Array(items.clone()))
+                    },
+                    || None,
+                );
                 wrapped.map(Value::Array)
             }
         }
@@ -2199,11 +2201,11 @@ impl SchemaRepairer {
                         for (offset, _) in tail.iter().enumerate() {
                             self.record(
                                 "drop_item",
-                                &format!("{path}[{}]", tuple.len() + offset),
-                                "Dropped extra array item not covered by schema",
-                                None,
-                                None,
-                                None,
+                                || format!("{path}[{}]", tuple.len() + offset),
+                                || "Dropped extra array item not covered by schema".into(),
+                                || None,
+                                || None,
+                                || None,
                             );
                         }
                     }
@@ -2249,11 +2251,11 @@ impl SchemaRepairer {
             Err(message) if self.salvage && !is_schema_definition_error(&message) => {
                 self.record(
                     "drop_item",
-                    item_path,
-                    "Dropped invalid array item while salvaging",
-                    None,
-                    None,
-                    None,
+                    || item_path.into(),
+                    || "Dropped invalid array item while salvaging".into(),
+                    || None,
+                    || None,
+                    || None,
                 );
                 ItemFate::Drop
             }
@@ -2290,29 +2292,25 @@ impl SchemaRepairer {
             };
             let replacement =
                 if let Some(mapped) = self.map_list_to_object(items, schema, path, depth)? {
-                    if self.recording() {
-                        self.record(
-                            "map_array_to_object",
-                            path,
-                            "Mapped array to object by schema property order",
-                            Some(value.as_value().clone()),
-                            Some(Value::Object(mapped.clone())),
-                            None,
-                        );
-                    }
+                    self.record(
+                        "map_array_to_object",
+                        || path.into(),
+                        || "Mapped array to object by schema property order".into(),
+                        || Some(value.as_value().clone()),
+                        || Some(Value::Object(mapped.clone())),
+                        || None,
+                    );
                     Some(Value::Object(mapped))
                 } else if path == "$" && items.len() == 1 && matches!(items[0], Value::Object(_)) {
                     let unwrapped = items[0].clone();
-                    if self.recording() {
-                        self.record(
-                            "unwrap_root_array",
-                            path,
-                            "Unwrapped single-item root array to object while salvaging",
-                            Some(value.as_value().clone()),
-                            Some(unwrapped.clone()),
-                            None,
-                        );
-                    }
+                    self.record(
+                        "unwrap_root_array",
+                        || path.into(),
+                        || "Unwrapped single-item root array to object while salvaging".into(),
+                        || Some(value.as_value().clone()),
+                        || Some(unwrapped.clone()),
+                        || None,
+                    );
                     Some(unwrapped)
                 } else {
                     None
@@ -2356,16 +2354,14 @@ impl SchemaRepairer {
                 };
                 let key_path = format!("{path}.{key}");
                 if let Some(filled) = self.salvage_fill(prop, &key_path) {
-                    if self.recording() {
-                        self.record(
-                            "fill_required",
-                            &key_path,
-                            "Filled missing required property while salvaging",
-                            None,
-                            Some(filled.clone()),
-                            None,
-                        );
-                    }
+                    self.record(
+                        "fill_required",
+                        || key_path.clone(),
+                        || "Filled missing required property while salvaging".into(),
+                        || None,
+                        || Some(filled.clone()),
+                        || None,
+                    );
                     let slot = entries.len();
                     entries.push((key.clone(), RepairInput::Owned(filled)));
                     doc_index.insert(key, slot);
@@ -2389,7 +2385,6 @@ impl SchemaRepairer {
                 continue;
             }
             let key = entries[idx].0.clone();
-            let key_path = format!("{path}.{key}");
             let (matched, unsupported) = match config.pattern_properties {
                 Some(pp) => match_pattern_properties(pp, &key),
                 None => (Vec::new(), Vec::new()),
@@ -2397,11 +2392,11 @@ impl SchemaRepairer {
             for pattern in &unsupported {
                 self.record(
                     "suggest",
-                    &key_path,
-                    format!("Skipped unsupported patternProperties regex '{pattern}'"),
-                    None,
-                    None,
-                    None,
+                    || format!("{path}.{key}"),
+                    || format!("Skipped unsupported patternProperties regex '{pattern}'"),
+                    || None,
+                    || None,
+                    || None,
                 );
             }
             if !matched.is_empty() {
@@ -2422,11 +2417,11 @@ impl SchemaRepairer {
                     // its records into the schema-ordered property pass.
                     self.record(
                         "remap_key",
-                        &key_path,
-                        format!("Remapped unknown key '{key}' to schema property '{target}'"),
-                        Some(Value::Str(key.clone())),
-                        Some(Value::Str(target.clone())),
-                        None,
+                        || format!("{path}.{key}"),
+                        || format!("Remapped unknown key '{key}' to schema property '{target}'"),
+                        || Some(Value::Str(key.clone())),
+                        || Some(Value::Str(target.clone())),
+                        || None,
                     );
                     remap_repairs[idx] = repaired;
                     rename_entry(&mut entries, &mut doc_index, &key, &target);
@@ -2434,11 +2429,11 @@ impl SchemaRepairer {
                 Ladder::Suggest(candidate) => {
                     self.record(
                         "suggest",
-                        &key_path,
-                        format!("Unknown key '{key}'"),
-                        None,
-                        None,
-                        Some(format!("did you mean '{candidate}'?")),
+                        || format!("{path}.{key}"),
+                        || format!("Unknown key '{key}'"),
+                        || None,
+                        || None,
+                        || Some(format!("did you mean '{candidate}'?")),
                     );
                     let raw =
                         std::mem::replace(&mut entries[idx].1, RepairInput::Owned(Value::Missing));
@@ -2498,25 +2493,25 @@ impl SchemaRepairer {
                 && !required.iter().any(|r| r == key)
             {
                 let filled = copy_json_value(default, &key_path, "default")?;
-                if self.recording() {
-                    self.record(
-                        "insert_default",
-                        &key_path,
-                        "Inserted default value for missing property",
-                        None,
-                        Some(filled.clone()),
-                        None,
-                    );
-                }
+                self.record(
+                    "insert_default",
+                    || key_path.clone(),
+                    || "Inserted default value for missing property".into(),
+                    || None,
+                    || Some(filled.clone()),
+                    || None,
+                );
                 repaired.push((key.clone(), filled));
             }
         }
         // The extras, in input order (upstream's value.items() pass):
         // pattern folds, additionalProperties repairs, keeps, drops.
         for (key, raw, plan) in extras {
-            let key_path = format!("{path}.{key}");
+            // Key paths are formatted inside the branches that need them so
+            // the drop branch stays allocation-free with diagnostics off.
             match plan {
                 ExtraPlan::Pattern(matched) => {
+                    let key_path = format!("{path}.{key}");
                     let mut current = self.repair_value_d(raw, matched[0], &key_path, depth + 1)?;
                     for extra in matched.iter().skip(1) {
                         current = self.repair_value_d(
@@ -2529,6 +2524,7 @@ impl SchemaRepairer {
                     repaired.push((key, current));
                 }
                 ExtraPlan::RepairAdditional => {
+                    let key_path = format!("{path}.{key}");
                     let Some(extra) = config.additional_properties else {
                         unreachable!("the plan is only built for dict additionalProperties");
                     };
@@ -2541,16 +2537,14 @@ impl SchemaRepairer {
                     repaired.push((key, normalize_missing_values_input(raw)?));
                 }
                 ExtraPlan::Drop => {
-                    if self.recording() {
-                        self.record(
-                            "drop_property",
-                            &key_path,
-                            "Dropped extra property not covered by schema",
-                            Some(raw.into_owned()),
-                            None,
-                            None,
-                        );
-                    }
+                    self.record(
+                        "drop_property",
+                        || format!("{path}.{key}"),
+                        || "Dropped extra property not covered by schema".into(),
+                        || Some(raw.into_owned()),
+                        || None,
+                        || None,
+                    );
                 }
             }
         }
@@ -2937,14 +2931,13 @@ impl SchemaRepairer {
                     .map(|(from, _)| taken_index.slot(entries, from))
                     .collect();
                 for ((from, to), slot) in renames.iter().zip(rename_slots) {
-                    let key_path = format!("{path}.{from}");
                     self.record(
                         "remap_key",
-                        &key_path,
-                        format!("Remapped unknown key '{from}' to schema property '{to}'"),
-                        Some(Value::Str(from.clone())),
-                        Some(Value::Str(to.clone())),
-                        None,
+                        || format!("{path}.{from}"),
+                        || format!("Remapped unknown key '{from}' to schema property '{to}'"),
+                        || Some(Value::Str(from.clone())),
+                        || Some(Value::Str(to.clone())),
+                        || None,
                     );
                     if let Some(slot) = slot {
                         entries[slot].0 = to.clone();
@@ -3047,11 +3040,11 @@ impl SchemaRepairer {
         if let Some(value) = get(entries, "const") {
             self.record(
                 "fill",
-                path,
-                "Filled missing value with const",
-                None,
-                Some(value.clone()),
-                None,
+                || path.into(),
+                || "Filled missing value with const".into(),
+                || None,
+                || Some(value.clone()),
+                || None,
             );
             return copy_json_value(value, path, "const");
         }
@@ -3061,22 +3054,22 @@ impl SchemaRepairer {
             }
             self.record(
                 "fill",
-                path,
-                "Filled missing value with first enum value",
-                None,
-                Some(items[0].clone()),
-                None,
+                || path.into(),
+                || "Filled missing value with first enum value".into(),
+                || None,
+                || Some(items[0].clone()),
+                || None,
             );
             return copy_json_value(&items[0], path, "enum");
         }
         if let Some(default) = get(entries, "default") {
             self.record(
                 "fill",
-                path,
-                "Filled missing value with default",
-                None,
-                Some(default.clone()),
-                None,
+                || path.into(),
+                || "Filled missing value with default".into(),
+                || None,
+                || Some(default.clone()),
+                || None,
             );
             return copy_json_value(default, path, "default");
         }
@@ -3103,33 +3096,33 @@ impl SchemaRepairer {
             Some("string") => {
                 self.record(
                     "fill",
-                    path,
-                    "Filled missing value with empty string",
-                    None,
-                    Some(Value::Str(String::new())),
-                    None,
+                    || path.into(),
+                    || "Filled missing value with empty string".into(),
+                    || None,
+                    || Some(Value::Str(String::new())),
+                    || None,
                 );
                 Value::Str(String::new())
             }
             Some("integer") | Some("number") => {
                 self.record(
                     "fill",
-                    path,
-                    "Filled missing value with 0",
-                    None,
-                    Some(Value::Int(0)),
-                    None,
+                    || path.into(),
+                    || "Filled missing value with 0".into(),
+                    || None,
+                    || Some(Value::Int(0)),
+                    || None,
                 );
                 Value::Int(0)
             }
             Some("boolean") => {
                 self.record(
                     "fill",
-                    path,
-                    "Filled missing value with false",
-                    None,
-                    Some(Value::Bool(false)),
-                    None,
+                    || path.into(),
+                    || "Filled missing value with false".into(),
+                    || None,
+                    || Some(Value::Bool(false)),
+                    || None,
                 );
                 Value::Bool(false)
             }
@@ -3141,11 +3134,11 @@ impl SchemaRepairer {
                 }
                 self.record(
                     "fill",
-                    path,
-                    "Filled missing value with empty array",
-                    None,
-                    Some(Value::Array(vec![])),
-                    None,
+                    || path.into(),
+                    || "Filled missing value with empty array".into(),
+                    || None,
+                    || Some(Value::Array(vec![])),
+                    || None,
                 );
                 Value::Array(vec![])
             }
@@ -3159,22 +3152,22 @@ impl SchemaRepairer {
                 }
                 self.record(
                     "fill",
-                    path,
-                    "Filled missing value with empty object",
-                    None,
-                    Some(Value::Object(vec![])),
-                    None,
+                    || path.into(),
+                    || "Filled missing value with empty object".into(),
+                    || None,
+                    || Some(Value::Object(vec![])),
+                    || None,
                 );
                 Value::Object(vec![])
             }
             Some("null") => {
                 self.record(
                     "fill",
-                    path,
-                    "Filled missing value with null",
-                    None,
-                    Some(Value::Null),
-                    None,
+                    || path.into(),
+                    || "Filled missing value with null".into(),
+                    || None,
+                    || Some(Value::Null),
+                    || None,
                 );
                 Value::Null
             }
@@ -3211,11 +3204,11 @@ impl SchemaRepairer {
                                 if let Some(lower) = normalize_uuid(text) {
                                     self.record(
                                         "coerce",
-                                        path,
-                                        "Normalized uuid to lowercase",
-                                        Some(value.clone()),
-                                        Some(Value::Str(lower.clone())),
-                                        None,
+                                        || path.into(),
+                                        || "Normalized uuid to lowercase".into(),
+                                        || Some(value.clone()),
+                                        || Some(Value::Str(lower.clone())),
+                                        || None,
                                     );
                                     return Ok(Value::Str(lower));
                                 }
@@ -3246,26 +3239,31 @@ impl SchemaRepairer {
                                             }
                                             self.record(
                                                 "format_date",
-                                                path,
-                                                format!("Normalized {format} to canonical form"),
-                                                Some(value.clone()),
-                                                Some(Value::Str(normalized.clone())),
-                                                None,
+                                                || path.into(),
+                                                || format!("Normalized {format} to canonical form"),
+                                                || Some(value.clone()),
+                                                || Some(Value::Str(normalized.clone())),
+                                                || None,
                                             );
                                             return Ok(Value::Str(normalized));
                                         }
                                         DateOutcome::Ambiguous => {
                                             self.record(
                                                 "suggest",
-                                                path,
-                                                "Ambiguous date: month/day order unclear, \
-                                                 left unchanged",
-                                                None,
-                                                None,
-                                                Some(
-                                                    "use an unambiguous form like 2024-04-13"
-                                                        .into(),
-                                                ),
+                                                || path.into(),
+                                                || {
+                                                    "Ambiguous date: month/day order unclear, \
+                                                 left unchanged"
+                                                        .into()
+                                                },
+                                                || None,
+                                                || None,
+                                                || {
+                                                    Some(
+                                                        "use an unambiguous form like 2024-04-13"
+                                                            .into(),
+                                                    )
+                                                },
                                             );
                                         }
                                         DateOutcome::Normalized(_) | DateOutcome::Invalid => {}
@@ -3280,11 +3278,11 @@ impl SchemaRepairer {
                     Value::Int(n) => {
                         self.record(
                             "coerce",
-                            path,
-                            "Coerced number to string",
-                            Some(Value::Int(n)),
-                            Some(Value::Str(n.to_string())),
-                            None,
+                            || path.into(),
+                            || "Coerced number to string".into(),
+                            || Some(Value::Int(n)),
+                            || Some(Value::Str(n.to_string())),
+                            || None,
                         );
                         Ok(Value::Str(n.to_string()))
                     }
@@ -3292,22 +3290,22 @@ impl SchemaRepairer {
                         let text = py_float_repr(f);
                         self.record(
                             "coerce",
-                            path,
-                            "Coerced number to string",
-                            Some(Value::Float(f)),
-                            Some(Value::Str(text.clone())),
-                            None,
+                            || path.into(),
+                            || "Coerced number to string".into(),
+                            || Some(Value::Float(f)),
+                            || Some(Value::Str(text.clone())),
+                            || None,
                         );
                         Ok(Value::Str(text))
                     }
                     Value::BigInt(text) => {
                         self.record(
                             "coerce",
-                            path,
-                            "Coerced number to string",
-                            Some(Value::BigInt(text.clone())),
-                            Some(Value::Str(text.clone())),
-                            None,
+                            || path.into(),
+                            || "Coerced number to string".into(),
+                            || Some(Value::BigInt(text.clone())),
+                            || Some(Value::Str(text.clone())),
+                            || None,
                         );
                         Ok(Value::Str(text))
                     }
@@ -3322,11 +3320,11 @@ impl SchemaRepairer {
                     if let Some(exact) = integral_value(f) {
                         self.record(
                             "coerce",
-                            path,
-                            "Coerced number to integer",
-                            Some(Value::Float(f)),
-                            Some(exact.clone()),
-                            None,
+                            || path.into(),
+                            || "Coerced number to integer".into(),
+                            || Some(Value::Float(f)),
+                            || Some(exact.clone()),
+                            || None,
                         );
                         return Ok(exact);
                     }
@@ -3350,22 +3348,22 @@ impl SchemaRepairer {
                     if matches!(lowered.as_str(), "true" | "yes" | "y" | "on" | "1") {
                         self.record(
                             "coerce",
-                            path,
-                            "Coerced string to boolean",
-                            Some(value),
-                            Some(Value::Bool(true)),
-                            None,
+                            || path.into(),
+                            || "Coerced string to boolean".into(),
+                            move || Some(value),
+                            || Some(Value::Bool(true)),
+                            || None,
                         );
                         return Ok(Value::Bool(true));
                     }
                     if matches!(lowered.as_str(), "false" | "no" | "n" | "off" | "0") {
                         self.record(
                             "coerce",
-                            path,
-                            "Coerced string to boolean",
-                            Some(value),
-                            Some(Value::Bool(false)),
-                            None,
+                            || path.into(),
+                            || "Coerced string to boolean".into(),
+                            move || Some(value),
+                            || Some(Value::Bool(false)),
+                            || None,
                         );
                         return Ok(Value::Bool(false));
                     }
@@ -3377,22 +3375,22 @@ impl SchemaRepairer {
                     if number == 0.0 {
                         self.record(
                             "coerce",
-                            path,
-                            "Coerced number to boolean",
-                            Some(value),
-                            Some(Value::Bool(false)),
-                            None,
+                            || path.into(),
+                            || "Coerced number to boolean".into(),
+                            move || Some(value),
+                            || Some(Value::Bool(false)),
+                            || None,
                         );
                         return Ok(Value::Bool(false));
                     }
                     if number == 1.0 {
                         self.record(
                             "coerce",
-                            path,
-                            "Coerced number to boolean",
-                            Some(value),
-                            Some(Value::Bool(true)),
-                            None,
+                            || path.into(),
+                            || "Coerced number to boolean".into(),
+                            move || Some(value),
+                            || Some(Value::Bool(true)),
+                            || None,
                         );
                         return Ok(Value::Bool(true));
                     }
@@ -3439,22 +3437,22 @@ impl SchemaRepairer {
             if let Some(v) = parse_exact_integer(trimmed) {
                 self.record(
                     "coerce",
-                    path,
-                    "Coerced string to integer",
-                    Some(Value::Str(text.into())),
-                    Some(v.clone()),
-                    None,
+                    || path.into(),
+                    || "Coerced string to integer".into(),
+                    || Some(Value::Str(text.into())),
+                    || Some(v.clone()),
+                    || None,
                 );
                 return Ok(v);
             }
         } else if let Ok(number) = trimmed.parse::<f64>() {
             self.record(
                 "coerce",
-                path,
-                "Coerced string to number",
-                Some(Value::Str(text.into())),
-                Some(Value::Float(number)),
-                None,
+                || path.into(),
+                || "Coerced string to number".into(),
+                || Some(Value::Str(text.into())),
+                || Some(Value::Float(number)),
+                || None,
             );
             return Ok(Value::Float(number));
         }
@@ -3464,11 +3462,11 @@ impl SchemaRepairer {
         {
             self.record(
                 "coerce",
-                path,
-                "Coerced number to integer",
-                Some(Value::Str(text.into())),
-                Some(exact.clone()),
-                None,
+                || path.into(),
+                || "Coerced number to integer".into(),
+                || Some(Value::Str(text.into())),
+                || Some(exact.clone()),
+                || None,
             );
             return Ok(exact);
         }
@@ -3483,11 +3481,11 @@ impl SchemaRepairer {
             if integral && let Some(v) = parse_exact_integer(&noiseless) {
                 self.record(
                     "coerce",
-                    path,
-                    "Coerced string to integer (normalized separators and digit groups)",
-                    Some(Value::Str(text.into())),
-                    Some(v.clone()),
-                    None,
+                    || path.into(),
+                    || "Coerced string to integer (normalized separators and digit groups)".into(),
+                    || Some(Value::Str(text.into())),
+                    || Some(v.clone()),
+                    || None,
                 );
                 return Ok(v);
             }
@@ -3495,11 +3493,14 @@ impl SchemaRepairer {
                 if !integral {
                     self.record(
                         "coerce",
-                        path,
-                        "Coerced string to number (normalized separators and digit groups)",
-                        Some(Value::Str(text.into())),
-                        Some(Value::Float(number)),
-                        None,
+                        || path.into(),
+                        || {
+                            "Coerced string to number (normalized separators and digit groups)"
+                                .into()
+                        },
+                        || Some(Value::Str(text.into())),
+                        || Some(Value::Float(number)),
+                        || None,
                     );
                     return Ok(Value::Float(number));
                 }
@@ -3507,11 +3508,11 @@ impl SchemaRepairer {
                     Some(exact) => {
                         self.record(
                             "coerce",
-                            path,
-                            "Coerced number to integer",
-                            Some(Value::Str(text.into())),
-                            Some(exact.clone()),
-                            None,
+                            || path.into(),
+                            || "Coerced number to integer".into(),
+                            || Some(Value::Str(text.into())),
+                            || Some(exact.clone()),
+                            || None,
                         );
                         return Ok(exact);
                     }
@@ -3532,11 +3533,11 @@ impl SchemaRepairer {
             {
                 self.record(
                     "coerce",
-                    path,
-                    "Extracted the single number from a string value",
-                    Some(Value::Str(text.into())),
-                    Some(v.clone()),
-                    None,
+                    || path.into(),
+                    || "Extracted the single number from a string value".into(),
+                    || Some(Value::Str(text.into())),
+                    || Some(v.clone()),
+                    || None,
                 );
                 return Ok(v);
             }
@@ -3559,22 +3560,22 @@ impl SchemaRepairer {
                 if !integral {
                     self.record(
                         "coerce",
-                        path,
-                        detail,
-                        Some(Value::Str(text.into())),
-                        Some(Value::Float(value)),
-                        None,
+                        || path.into(),
+                        || detail.into(),
+                        || Some(Value::Str(text.into())),
+                        || Some(Value::Float(value)),
+                        || None,
                     );
                     return Ok(Value::Float(value));
                 }
                 if let Some(exact) = integral_value(value) {
                     self.record(
                         "coerce",
-                        path,
-                        detail,
-                        Some(Value::Str(text.into())),
-                        Some(exact.clone()),
-                        None,
+                        || path.into(),
+                        || detail.into(),
+                        || Some(Value::Str(text.into())),
+                        || Some(exact.clone()),
+                        || None,
                     );
                     return Ok(exact);
                 }
@@ -3611,11 +3612,11 @@ impl SchemaRepairer {
                     let (value, _) = candidates.pop().expect("len checked");
                     self.record(
                         "coerce",
-                        path,
-                        "Disambiguated an ambiguous numeric format by the declared type",
-                        Some(Value::Str(text.into())),
-                        Some(value.clone()),
-                        None,
+                        || path.into(),
+                        || "Disambiguated an ambiguous numeric format by the declared type".into(),
+                        || Some(Value::Str(text.into())),
+                        || Some(value.clone()),
+                        || None,
                     );
                     return Ok(value);
                 }
@@ -3652,20 +3653,23 @@ impl SchemaRepairer {
                     };
                     self.record(
                         "coerce",
-                        path,
-                        detail,
-                        Some(Value::Str(text.into())),
-                        Some(value.0.clone()),
-                        None,
+                        || path.into(),
+                        || detail.into(),
+                        || Some(Value::Str(text.into())),
+                        || Some(value.0.clone()),
+                        || None,
                     );
                     if winner.is_none() {
                         self.record(
                             "suggest",
-                            path,
-                            "Ambiguous numeric format assumed en-US; pass locale= to override",
-                            None,
-                            None,
-                            Some(format!("locale='{}'", discarded.1)),
+                            || path.into(),
+                            || {
+                                "Ambiguous numeric format assumed en-US; pass locale= to override"
+                                    .into()
+                            },
+                            || None,
+                            || None,
+                            || Some(format!("locale='{}'", discarded.1)),
                         );
                     }
                     return Ok(value.0);
@@ -3709,11 +3713,11 @@ impl SchemaRepairer {
             if let Some(hint) = hint {
                 self.record(
                     "suggest",
-                    path,
-                    format!("Value at {path} does not match enum"),
-                    None,
-                    None,
-                    Some(format!("did you mean '{hint}'?")),
+                    || path.into(),
+                    || format!("Value at {path} does not match enum"),
+                    || None,
+                    || None,
+                    || Some(format!("did you mean '{hint}'?")),
                 );
                 return Err(format!(
                     "Value at {path} does not match enum. Did you mean '{hint}'?"
@@ -5266,6 +5270,7 @@ fn prepare_for_validation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     fn no_log() -> SchemaRepairer {
         SchemaRepairer::new(Value::Bool(true), false, false, NumericLocale::Auto).unwrap()
@@ -5277,6 +5282,78 @@ mod tests {
 
     fn obj(entries: Vec<(&str, Value)>) -> Value {
         Value::Object(entries.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+
+    #[test]
+    fn record_with_recording_off_never_builds_the_diagnostic_payload() {
+        let r = no_log();
+        let payloads_built = Cell::new(0u32);
+        let count = || payloads_built.set(payloads_built.get() + 1);
+        r.record(
+            "fill",
+            || {
+                count();
+                "$.a".into()
+            },
+            || {
+                count();
+                "detail".into()
+            },
+            || {
+                count();
+                Some(Value::Int(1))
+            },
+            || {
+                count();
+                None
+            },
+            || {
+                count();
+                None
+            },
+        );
+        assert_eq!(payloads_built.get(), 0);
+        assert!(r.take_diagnostics().is_empty());
+    }
+
+    #[test]
+    fn record_with_recording_on_builds_each_payload_exactly_once() {
+        let r = repairer();
+        let payloads_built = Cell::new(0u32);
+        let count = || payloads_built.set(payloads_built.get() + 1);
+        r.record(
+            "fill",
+            || {
+                count();
+                "$.a".into()
+            },
+            || {
+                count();
+                "detail".into()
+            },
+            || {
+                count();
+                None
+            },
+            || {
+                count();
+                Some(Value::Int(1))
+            },
+            || {
+                count();
+                Some("hint".into())
+            },
+        );
+        assert_eq!(payloads_built.get(), 5);
+        let diags = r.take_diagnostics();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].action, "fill");
+        assert_eq!(diags[0].path, "$.a");
+        assert_eq!(diags[0].detail, "detail");
+        assert_eq!(diags[0].from, None);
+        assert_eq!(diags[0].to, Some(Value::Int(1)));
+        assert_eq!(diags[0].suggestion.as_deref(), Some("hint"));
+        assert!(r.take_diagnostics().is_empty());
     }
 
     #[test]

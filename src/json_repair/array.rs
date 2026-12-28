@@ -333,11 +333,11 @@ impl Parser<'_> {
                     if let Some(repairer) = repairer {
                         repairer.record(
                             "drop_item",
-                            &item_path,
-                            "Dropped extra array item not allowed by the schema",
-                            Some(value),
-                            None,
-                            None,
+                            || item_path.clone(),
+                            || "Dropped extra array item not allowed by the schema".into(),
+                            || Some(value),
+                            || None,
+                            || None,
                         );
                     }
                 });
