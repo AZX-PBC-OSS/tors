@@ -548,11 +548,10 @@ pub(crate) struct ZipPart<'a> {
     pub(crate) header_start: u64,
 }
 
-/// Per-`(base, delta)` memo for EOCD resolution: remembers the largest record
-/// count already fully parsed (so duplicate/subsumed EOCD records skip in
-/// O(1) without re-walking or amplifying memory) and the earliest 1-based
-/// record index where parsing failed (so identical failing candidates skip in
-/// O(1)).
+/// Per-`(base, delta)` memo entry for EOCD resolution: remembers the largest
+/// record count already fully parsed (so duplicate/subsumed EOCD records skip
+/// in O(1) without re-walking) and the earliest 1-based record index where
+/// parsing failed (so identical failing candidates skip in O(1)).
 #[derive(Default)]
 pub(crate) struct DirState {
     parsed_max: u64,
@@ -562,6 +561,73 @@ pub(crate) struct DirState {
 impl DirState {
     pub(crate) fn record_failure(&mut self, at: u64) {
         self.failed_at = Some(self.failed_at.map_or(at, |prev| prev.min(at)));
+    }
+}
+
+/// The most distinct `(base, delta)` directory states one walk memoizes.
+/// Each entry is a key and a [`DirState`]; at this cap the hash table retains
+/// under half a MiB on 64-bit, independent of input length or the
+/// walked-record budget.
+pub(crate) const MAX_DIRECTORY_MEMO_ENTRIES: usize = 4096;
+
+/// Why a bounded directory-state memo refused a new candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirMemoError {
+    CapReached,
+    OutOfMemory,
+}
+
+impl DirMemoError {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::CapReached => {
+                "end-of-directory candidate states exceed this lane's directory-state memo cap"
+            }
+            Self::OutOfMemory => "insufficient memory to retain this lane's directory-state memo",
+        }
+    }
+}
+
+/// Request-local `(base, delta)` directory-state memo shared by every EOCD
+/// walker. Bounded by [`MAX_DIRECTORY_MEMO_ENTRIES`], with fallible allocation
+/// for each new entry, so a varying-delta signature flood fails closed instead
+/// of retaining memory proportional to the input or walked-record budget.
+#[derive(Default)]
+struct DirMemo {
+    states: HashMap<(u64, u64), DirState>,
+}
+
+impl DirMemo {
+    fn state_mut(&mut self, key: (u64, u64)) -> Result<&mut DirState, DirMemoError> {
+        if !self.states.contains_key(&key) {
+            if self.states.len() >= MAX_DIRECTORY_MEMO_ENTRIES {
+                return Err(DirMemoError::CapReached);
+            }
+            self.states
+                .try_reserve(1)
+                .map_err(|_| DirMemoError::OutOfMemory)?;
+        }
+        Ok(self.states.entry(key).or_default())
+    }
+
+    /// Whether a candidate's walk is already implied by the memo: a record
+    /// count no larger than one this key fully parsed, or one that reaches the
+    /// same key's earliest recorded failure.
+    fn skips(&self, base: u64, delta: u64, records: u64) -> bool {
+        self.states.get(&(base, delta)).is_some_and(|state| {
+            records <= state.parsed_max || state.failed_at.is_some_and(|at| records >= at)
+        })
+    }
+
+    fn record_failure(&mut self, base: u64, delta: u64, at: u64) -> Result<(), DirMemoError> {
+        self.state_mut((base, delta))?.record_failure(at);
+        Ok(())
+    }
+
+    fn record_complete(&mut self, base: u64, delta: u64, records: u64) -> Result<(), DirMemoError> {
+        let state = self.state_mut((base, delta))?;
+        state.parsed_max = state.parsed_max.max(records);
+        Ok(())
     }
 }
 
@@ -611,7 +677,7 @@ fn walk_cd_records<'a>(
 /// 1x `bytes.len() / 46`; 2x with a 1,024-record floor leaves headroom for a
 /// genuine fallback candidate while refusing O(K × R) overlapping or
 /// varying-delta amplification fail-closed.
-fn max_audited_cd_records(len: usize) -> u64 {
+pub(crate) fn max_audited_cd_records(len: usize) -> u64 {
     ((len / 46) as u64).saturating_mul(2).max(1024)
 }
 
@@ -630,7 +696,9 @@ fn max_audited_cd_records(len: usize) -> u64 {
 /// the same central-directory record twice, while two distinct records in one
 /// directory sharing a single local header keep distinct offsets and are both
 /// audited. Cumulative record walks across non-subsumed candidates are bounded
-/// by [`max_audited_cd_records`] and fail closed if exceeded.
+/// by [`max_audited_cd_records`], and the per-candidate directory-state memo
+/// keeps at most [`MAX_DIRECTORY_MEMO_ENTRIES`] entries with fallible
+/// allocation; either bound fails closed when crossed.
 ///
 /// `max_entries` bounds both one candidate's record count (checked before its
 /// walk) and the deduplicated union (checked as it grows), so a directory that
@@ -644,161 +712,10 @@ pub(crate) fn zip_parts(
 }
 
 pub(crate) fn zip_parts_with_index<'a>(
-    mut index: EocdScanIndex<'a>,
+    index: EocdScanIndex<'a>,
     max_entries: usize,
 ) -> Result<Option<Vec<ZipPart<'a>>>, ZipAuditError> {
-    let bytes = index.bytes;
-    let unauditable = ZipAuditError::unparsed;
-    let max_total_records = max_audited_cd_records(bytes.len());
-    let mut walked_records: u64 = 0;
-    let mut saw_signature = false;
-    let mut resolved_any = false;
-    let mut union: Vec<ZipPart<'_>> = Vec::new();
-    let mut seen_dirs: HashMap<(usize, u64), DirState> = HashMap::new();
-    let mut seen_parts: HashSet<(usize, u64)> = HashSet::new();
-    let mut scratch: Vec<(usize, ZipPart<'_>)> = Vec::new();
-    // Candidates by backward scan on the signature's last byte (the rare
-    // one: memchr's search over the reader's own whole-file range);
-    // `probe` shrinks past each hit so earlier signatures surface next.
-    let mut probe = bytes.len();
-    while let Some(hit) = memchr::memrchr(0x06, &bytes[..probe]) {
-        probe = hit;
-        let Some(pos) = hit.checked_sub(3) else { break };
-        if !bytes[pos..=hit].starts_with(&ZIP_EOCD_SIG) {
-            continue;
-        }
-        saw_signature = true;
-        let Some(found) = (match resolve_eocd(&mut index, pos) {
-            Ok(found) => found,
-            Err(EocdIndexError::LimitExceeded) => {
-                return Err(unauditable(
-                    "end-of-directory candidates exceed this lane's signature-index budget",
-                ));
-            }
-            Err(EocdIndexError::OutOfMemory) => {
-                return Err(unauditable(
-                    "insufficient memory to build this lane's end-of-directory signature index",
-                ));
-            }
-        }) else {
-            // The reader rejects this candidate (its disks, its comment,
-            // its zip64 follow-ups) and tries an earlier signature: so
-            // does this scan. Rejection is never silent acceptance of the
-            // remaining bytes; the union below still covers every earlier
-            // candidate that resolves.
-            continue;
-        };
-        let ResolvedEocd {
-            records,
-            base,
-            delta,
-        } = found;
-        if records == 0 {
-            // An empty directory contributes nothing; the reader's own
-            // missing-part error stands for the candidate it picks.
-            resolved_any = true;
-            continue;
-        }
-        let Some(base) = usize::try_from(base).ok() else {
-            continue;
-        };
-        // A record needs at least its 46 fixed bytes: an entry count the
-        // span between the directory's first record and the end of file
-        // cannot physically hold is forged, and walking it is waste (the
-        // reader's own sequential walk would die the same way, rejecting
-        // the candidate).
-        if records.saturating_mul(46) > bytes.len().saturating_sub(base) as u64 {
-            continue;
-        }
-        // The per-candidate entry cap: refused before the walk materializes
-        // anything, so a directory claiming millions of records costs one
-        // comparison rather than one allocation per record.
-        if records > max_entries as u64 {
-            return Err(ZipAuditError::TooManyEntries {
-                entries: records,
-                ceiling: max_entries,
-            });
-        }
-        if let Some(state) = seen_dirs.get(&(base, delta)) {
-            if records <= state.parsed_max {
-                resolved_any = true;
-                continue;
-            }
-            if state.failed_at.is_some_and(|at| records >= at) {
-                continue;
-            }
-        }
-        scratch.clear();
-        // The candidate cap above bounds this reservation. Make allocation
-        // failure a refusal rather than an abort while the untrusted walk
-        // materializes its records.
-        scratch.try_reserve(records as usize).map_err(|_| {
-            unauditable("insufficient memory to retain this lane's central-directory entries")
-        })?;
-        match walk_cd_records(
-            bytes,
-            base,
-            records,
-            delta,
-            max_total_records,
-            &mut walked_records,
-            |record_offset, part| scratch.push((record_offset, part)),
-        ) {
-            CdWalkOutcome::BudgetExhausted => {
-                return Err(unauditable(
-                    "end-of-directory candidates exceed this lane's central-directory audit budget",
-                ));
-            }
-            CdWalkOutcome::FailedAt(at_idx) => {
-                seen_dirs
-                    .entry((base, delta))
-                    .or_default()
-                    .record_failure(at_idx);
-                continue;
-            }
-            CdWalkOutcome::Complete => {}
-        }
-        // Only a candidate whose records fully parse counts as resolved:
-        // one whose walk dies mid-record is a candidate the reader's own
-        // walk rejects the same way, so neither side ever reads a partial
-        // take.
-        let state = seen_dirs.entry((base, delta)).or_default();
-        state.parsed_max = state.parsed_max.max(records);
-        resolved_any = true;
-        for (record_offset, part) in scratch.drain(..) {
-            let key = (record_offset, delta);
-            if seen_parts.contains(&key) {
-                continue;
-            }
-            // Refuse the first new entry past the cap, before retaining it.
-            // Both collections reserve fallibly so an allocation failure is
-            // an unauditable-container error rather than a process abort.
-            if union.len() >= max_entries {
-                return Err(ZipAuditError::TooManyEntries {
-                    entries: (union.len() as u64).saturating_add(1),
-                    ceiling: max_entries,
-                });
-            }
-            union.try_reserve(1).map_err(|_| {
-                unauditable("insufficient memory to retain this lane's central-directory entries")
-            })?;
-            seen_parts.try_reserve(1).map_err(|_| {
-                unauditable("insufficient memory to retain this lane's central-directory entries")
-            })?;
-            seen_parts.insert(key);
-            union.push(part);
-        }
-    }
-    if !saw_signature {
-        return Ok(None);
-    }
-    if resolved_any {
-        Ok(Some(union))
-    } else {
-        Err(unauditable(
-            "no end-of-directory candidate resolved to a central directory",
-        ))
-    }
+    walk_eocd_candidates(index, LadderMode::Union { max_entries })
 }
 
 /// The bytes one ZIP directory walk may read, with the offset those bytes sit
@@ -849,14 +766,54 @@ pub(crate) fn first_eocd_zip_parts_with_index<'a>(
 }
 
 fn first_eocd_zip_parts_with_policy<'a>(
-    mut index: EocdScanIndex<'a>,
+    index: EocdScanIndex<'a>,
     refuse_over_cap: bool,
 ) -> Option<Vec<ZipPart<'a>>> {
+    walk_eocd_candidates(index, LadderMode::First { refuse_over_cap })
+        .ok()
+        .flatten()
+}
+
+/// Which candidate policy the shared in-memory EOCD ladder enforces.
+#[derive(Clone, Copy)]
+enum LadderMode {
+    /// Union every resolving candidate, deduplicated by `(record_offset, delta)`
+    /// and capped by `max_entries`.
+    Union { max_entries: usize },
+    /// Return the first resolving candidate from EOF; an over-cap candidate is
+    /// skipped unless `refuse_over_cap` asks the call to fail instead.
+    First { refuse_over_cap: bool },
+}
+
+/// The shared in-memory EOCD candidate ladder behind [`zip_parts_with_index`]
+/// and [`first_eocd_zip_parts_with_policy`]: scan end-of-directory signatures
+/// backward, resolve each candidate through [`resolve_eocd`], apply the lane's
+/// entry cap and physical-fit checks, skip candidates the bounded [`DirMemo`]
+/// already decides, and walk the central-directory records under
+/// [`max_audited_cd_records`].
+///
+/// Every refusal is returned as a [`ZipAuditError`]; the first-resolving lane
+/// maps any refusal to an absent directory in its thin wrapper.
+fn walk_eocd_candidates<'a>(
+    mut index: EocdScanIndex<'a>,
+    mode: LadderMode,
+) -> Result<Option<Vec<ZipPart<'a>>>, ZipAuditError> {
     let bytes = index.bytes;
+    let union_mode = matches!(mode, LadderMode::Union { .. });
     let max_total_records = max_audited_cd_records(bytes.len());
     let mut walked_records: u64 = 0;
-    let mut seen_dirs: HashMap<(usize, u64), DirState> = HashMap::new();
-    let mut scratch: Vec<ZipPart<'_>> = Vec::new();
+    let mut memo = DirMemo::default();
+    let mut saw_signature = false;
+    let mut resolved_any = false;
+    let mut union: Vec<ZipPart<'a>> = Vec::new();
+    let mut seen_parts: HashSet<(usize, u64)> = HashSet::new();
+    let mut scratch_parts: Vec<ZipPart<'a>> = Vec::new();
+    // Only the union lane records each part's central-directory offset for its
+    // `(record_offset, delta)` deduplication key.
+    let mut scratch_offsets: Vec<usize> = Vec::new();
+    // Candidates by backward scan on the signature's last byte (the rare
+    // one: memchr's search over the reader's own whole-file range);
+    // `probe` shrinks past each hit so earlier signatures surface next.
     let mut probe = bytes.len();
     while let Some(hit) = memchr::memrchr(0x06, &bytes[..probe]) {
         probe = hit;
@@ -864,42 +821,113 @@ fn first_eocd_zip_parts_with_policy<'a>(
         if !bytes[pos..=hit].starts_with(&ZIP_EOCD_SIG) {
             continue;
         }
-        let Some(ResolvedEocd {
+        saw_signature = true;
+        let Some(found) = (match resolve_eocd(&mut index, pos) {
+            Ok(found) => found,
+            Err(EocdIndexError::LimitExceeded) => {
+                return Err(ZipAuditError::unparsed(
+                    "end-of-directory candidates exceed this lane's signature-index budget",
+                ));
+            }
+            Err(EocdIndexError::OutOfMemory) => {
+                return Err(ZipAuditError::unparsed(
+                    "insufficient memory to build this lane's end-of-directory signature index",
+                ));
+            }
+        }) else {
+            // The reader rejects this candidate (its disks, its comment,
+            // its zip64 follow-ups) and tries an earlier signature: so
+            // does this scan. Rejection is never silent acceptance of the
+            // remaining bytes; the union below still covers every earlier
+            // candidate that resolves.
+            continue;
+        };
+        let ResolvedEocd {
             records,
             base,
             delta,
-        }) = (match resolve_eocd(&mut index, pos) {
-            Ok(found) => found,
-            Err(_) => return None,
-        })
-        else {
-            continue;
-        };
+        } = found;
         if records == 0 {
-            return Some(Vec::new());
-        }
-        if records > SNIFF_MAX_ZIP_ENTRIES {
-            if refuse_over_cap {
-                return None;
+            match mode {
+                LadderMode::First { .. } => return Ok(Some(Vec::new())),
+                // An empty directory contributes nothing; the reader's own
+                // missing-part error stands for the candidate it picks.
+                LadderMode::Union { .. } => {
+                    resolved_any = true;
+                    continue;
+                }
             }
-            // Skip an over-cap candidate and keep scanning earlier EOCD
-            // signatures, matching the seekable walker's FirstResolving policy
-            // so a forged trailing ZIP64 decoy cannot hide a real directory.
-            continue;
         }
-        let Some(base) = usize::try_from(base).ok() else {
+        let base = match mode {
+            LadderMode::Union { max_entries } => {
+                let Some(base) = usize::try_from(base).ok() else {
+                    continue;
+                };
+                // A record needs at least its 46 fixed bytes: an entry count
+                // the span between the directory's first record and the end
+                // of file cannot physically hold is forged, and walking it is
+                // waste (the reader's own sequential walk would die the same
+                // way, rejecting the candidate).
+                if records.saturating_mul(46) > bytes.len().saturating_sub(base) as u64 {
+                    continue;
+                }
+                // The per-candidate entry cap: refused before the walk
+                // materializes anything, so a directory claiming millions of
+                // records costs one comparison rather than one allocation per
+                // record.
+                if records > max_entries as u64 {
+                    return Err(ZipAuditError::TooManyEntries {
+                        entries: records,
+                        ceiling: max_entries,
+                    });
+                }
+                base
+            }
+            LadderMode::First { refuse_over_cap } => {
+                // The sniffing cap is checked before the physical-fit test so
+                // an over-cap directory cannot hide behind a fit rejection.
+                if records > SNIFF_MAX_ZIP_ENTRIES {
+                    if refuse_over_cap {
+                        return Ok(None);
+                    }
+                    // Skip an over-cap candidate and keep scanning earlier EOCD
+                    // signatures, matching the seekable walker's FirstResolving
+                    // policy so a forged trailing ZIP64 decoy cannot hide a real
+                    // directory.
+                    continue;
+                }
+                let Some(base) = usize::try_from(base).ok() else {
+                    continue;
+                };
+                if records.saturating_mul(46) > bytes.len().saturating_sub(base) as u64 {
+                    continue;
+                }
+                base
+            }
+        };
+        let Ok(record_slots) = usize::try_from(records) else {
             continue;
         };
-        if records.saturating_mul(46) > bytes.len().saturating_sub(base) as u64 {
+        if memo.skips(base as u64, delta, records) {
             continue;
         }
-        if seen_dirs
-            .get(&(base, delta))
-            .is_some_and(|state| state.failed_at.is_some_and(|at| records >= at))
-        {
-            continue;
+        scratch_parts.clear();
+        // The entry caps above bound these reservations. Make allocation
+        // failure a refusal rather than an abort while the untrusted walk
+        // materializes its records.
+        scratch_parts.try_reserve(record_slots).map_err(|_| {
+            ZipAuditError::unparsed(
+                "insufficient memory to retain this lane's central-directory entries",
+            )
+        })?;
+        if union_mode {
+            scratch_offsets.clear();
+            scratch_offsets.try_reserve(record_slots).map_err(|_| {
+                ZipAuditError::unparsed(
+                    "insufficient memory to retain this lane's central-directory entries",
+                )
+            })?;
         }
-        scratch.clear();
         match walk_cd_records(
             bytes,
             base,
@@ -907,20 +935,81 @@ fn first_eocd_zip_parts_with_policy<'a>(
             delta,
             max_total_records,
             &mut walked_records,
-            |_, part| scratch.push(part),
+            |record_offset, part| {
+                if union_mode {
+                    scratch_offsets.push(record_offset);
+                }
+                scratch_parts.push(part);
+            },
         ) {
-            CdWalkOutcome::BudgetExhausted => return None,
+            CdWalkOutcome::BudgetExhausted => {
+                return Err(ZipAuditError::unparsed(
+                    "end-of-directory candidates exceed this lane's central-directory audit budget",
+                ));
+            }
             CdWalkOutcome::FailedAt(at_idx) => {
-                seen_dirs
-                    .entry((base, delta))
-                    .or_default()
-                    .record_failure(at_idx);
+                memo.record_failure(base as u64, delta, at_idx)
+                    .map_err(|err| ZipAuditError::unparsed(err.reason()))?;
                 continue;
             }
-            CdWalkOutcome::Complete => return Some(scratch),
+            CdWalkOutcome::Complete => {}
+        }
+        match mode {
+            LadderMode::First { .. } => return Ok(Some(scratch_parts)),
+            LadderMode::Union { max_entries } => {
+                // Only a candidate whose records fully parse counts as
+                // resolved: one whose walk dies mid-record is a candidate the
+                // reader's own walk rejects the same way, so neither side ever
+                // reads a partial take.
+                memo.record_complete(base as u64, delta, records)
+                    .map_err(|err| ZipAuditError::unparsed(err.reason()))?;
+                resolved_any = true;
+                for (&record_offset, part) in scratch_offsets.iter().zip(scratch_parts.drain(..)) {
+                    let key = (record_offset, delta);
+                    if seen_parts.contains(&key) {
+                        continue;
+                    }
+                    // Refuse the first new entry past the cap, before retaining
+                    // it. Both collections reserve fallibly so an allocation
+                    // failure is an unauditable-container error rather than a
+                    // process abort.
+                    if union.len() >= max_entries {
+                        return Err(ZipAuditError::TooManyEntries {
+                            entries: (union.len() as u64).saturating_add(1),
+                            ceiling: max_entries,
+                        });
+                    }
+                    union.try_reserve(1).map_err(|_| {
+                        ZipAuditError::unparsed(
+                            "insufficient memory to retain this lane's central-directory entries",
+                        )
+                    })?;
+                    seen_parts.try_reserve(1).map_err(|_| {
+                        ZipAuditError::unparsed(
+                            "insufficient memory to retain this lane's central-directory entries",
+                        )
+                    })?;
+                    seen_parts.insert(key);
+                    union.push(part);
+                }
+            }
         }
     }
-    None
+    match mode {
+        LadderMode::Union { .. } => {
+            if !saw_signature {
+                return Ok(None);
+            }
+            if resolved_any {
+                Ok(Some(union))
+            } else {
+                Err(ZipAuditError::unparsed(
+                    "no end-of-directory candidate resolved to a central directory",
+                ))
+            }
+        }
+        LadderMode::First { .. } => Ok(None),
+    }
 }
 
 /// The bounded tail window a seekable reader materializes first: room for the
@@ -934,10 +1023,11 @@ pub(crate) const SEEK_TAIL_WINDOW_BYTES: usize = 1024 * 1024;
 /// zip64 end-of-directory record outside the tail window.
 pub(crate) const SEEK_ZIP64_RECORD_CAP: usize = 1024 * 1024;
 
-/// The most a seekable reader materializes for a container's central
-/// directory when it does not fit the tail window: 16 MiB of directory
-/// records plus the 1 MiB tail the zip64 record, locator, and end record live
-/// in (17 MiB total).
+/// The most a seekable reader materializes as its central-directory region
+/// buffer when the directory does not fit the tail window: 16 MiB of
+/// directory records plus the 1 MiB tail the zip64 record, locator, and end
+/// record live in (17 MiB total). Request-local signature-index and
+/// directory-memo tables are bounded separately.
 pub(crate) const SEEK_DIRECTORY_REGION_CAP: usize = 17 * 1024 * 1024;
 
 /// Why a seekable container's directory could not be walked. Callers that owe
@@ -1025,7 +1115,11 @@ enum SeekableDispatch<F> {
 /// [`SEEK_DIRECTORY_REGION_CAP`]), the missing prefix is read once and
 /// prepended so that candidate is resolved before any earlier EOCD in the
 /// tail can hijack the result. At most two expansions run per call, bounding
-/// total I/O and memory to [`SEEK_DIRECTORY_REGION_CAP`].
+/// the materialized directory-region buffer and its I/O to
+/// [`SEEK_DIRECTORY_REGION_CAP`]. Beyond that buffer, one call also retains a
+/// bounded request-local signature index ([`EocdScanIndex`]), a [`DirMemo`]
+/// capped at [`MAX_DIRECTORY_MEMO_ENTRIES`] entries, and at most
+/// [`SNIFF_MAX_ZIP_ENTRIES`] returned records.
 ///
 /// `Ok(None)` means the windows carry no end-of-directory signature at all.
 /// `Err(ZipSeekError::Unresolved)` means a ZIP signature was present but no
@@ -1114,7 +1208,7 @@ where
     let max_region_len = len.min(SEEK_DIRECTORY_REGION_CAP as u64) as usize;
     let max_total_records = max_audited_cd_records(max_region_len);
     let mut walked_records: u64 = 0;
-    let mut seen_dirs: HashMap<(u64, u64), DirState> = HashMap::new();
+    let mut seen_dirs = DirMemo::default();
     let mut probe_abs = len;
     let mut saw_signature = false;
     let mut over_cap_reason: Option<&'static str> = None;
@@ -1225,7 +1319,7 @@ fn evaluate_seekable_candidate<'a>(
     min_allowed_start: u64,
     max_total_records: u64,
     walked_records: &mut u64,
-    seen_dirs: &mut HashMap<(u64, u64), DirState>,
+    seen_dirs: &mut DirMemo,
 ) -> SeekableStep<'a> {
     let win_base = index.base;
     let abs_pos = win_base + pos as u64;
@@ -1378,13 +1472,18 @@ fn evaluate_seekable_candidate<'a>(
         return SeekableStep::Rejected;
     }
     let abs_cd_base = win_base + cd_buf_pos as u64;
-    if seen_dirs
-        .get(&(abs_cd_base, delta))
-        .is_some_and(|state| state.failed_at.is_some_and(|at| records >= at))
-    {
+    if seen_dirs.skips(abs_cd_base, delta, records) {
         return SeekableStep::Rejected;
     }
+    let Ok(record_slots) = usize::try_from(records) else {
+        return SeekableStep::Rejected;
+    };
     let mut parts = Vec::new();
+    if parts.try_reserve(record_slots).is_err() {
+        return SeekableStep::BudgetExhausted(
+            "insufficient memory to retain this lane's central-directory entries",
+        );
+    }
     match walk_cd_records(
         bytes,
         cd_buf_pos,
@@ -1398,11 +1497,10 @@ fn evaluate_seekable_candidate<'a>(
             "end-of-directory candidates exceed this lane's central-directory audit budget",
         ),
         CdWalkOutcome::FailedAt(at_idx) => {
-            seen_dirs
-                .entry((abs_cd_base, delta))
-                .or_default()
-                .record_failure(at_idx);
-            SeekableStep::Rejected
+            match seen_dirs.record_failure(abs_cd_base, delta, at_idx) {
+                Ok(()) => SeekableStep::Rejected,
+                Err(err) => SeekableStep::BudgetExhausted(err.reason()),
+            }
         }
         CdWalkOutcome::Complete => SeekableStep::Resolved(parts),
     }
@@ -1455,6 +1553,9 @@ pub(crate) enum EocdIndexError {
 /// - ZIP64 (`zip64_first_match`): first matching record per valid ZIP64
 ///   locator hard-capped at `MAX_ZIP64_INDEX_ENTRIES` (~2 MiB on 64-bit),
 ///   answering every query in O(1) time.
+///
+/// Both tables are bounded alongside the separate per-candidate
+/// directory-state memo capped by [`MAX_DIRECTORY_MEMO_ENTRIES`].
 pub(crate) struct EocdScanIndex<'a> {
     pub(crate) bytes: &'a [u8],
     /// The offset `bytes` sits at in the input (zero for a whole-input walk).

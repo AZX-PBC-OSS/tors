@@ -557,7 +557,8 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
 /// document marker, and the CSV delimiter heuristic; for a ZIP package the
 /// bounded tail window and, past it, the
 /// bounded central-directory region (capped at 17 MiB via
-/// `SEEK_DIRECTORY_REGION_CAP` and 100,000 entries; see
+/// `SEEK_DIRECTORY_REGION_CAP` and 100,000 entries, with a bounded
+/// request-local signature index and directory-state memo; see
 /// [`crate::zip_audit::with_seekable_zip_parts`]) plus the same capped metadata
 /// parts the byte-slice sniffer reads; for a compound file the guarded directory
 /// and its root storage names. A container whose metadata does not resolve
@@ -601,8 +602,9 @@ pub fn sniff_reader<R: std::io::Read + std::io::Seek>(
 /// [`sniff_reader`]'s ZIP lane: the bounded seekable directory walk, classified
 /// by the same metadata rule the byte-slice sniffer uses. An unresolvable or
 /// over-cap directory (including a valid directory larger than the 17 MiB
-/// `SEEK_DIRECTORY_REGION_CAP`, which in-memory [`sniff`] still resolves)
-/// answers `None`. An I/O failure stays an error.
+/// `SEEK_DIRECTORY_REGION_CAP`, which in-memory [`sniff`] still resolves, or a
+/// walk that crosses the request-local signature-index or directory-state memo
+/// caps) answers `None`. An I/O failure stays an error.
 fn sniff_zip_reader<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     len: u64,
