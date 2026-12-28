@@ -9753,15 +9753,24 @@ pub fn html_links(
 /// the bounded central-directory region and the small package metadata parts.
 /// Both lanes answer from content alone, so `sniff(path=...)` and
 /// `sniff(data=...)` agree on the same bytes within the 64 KiB HTML window.
-/// A package whose central directory exceeds the path lane's bounded seek
-/// window answers `None` there, while an in-memory call can still walk it.
+/// A package whose central directory region exceeds the `path=` lane's 17 MiB
+/// bounded seek window answers `None` there, while an in-memory call can still
+/// walk a valid directory that large. In-memory calls are not exempt from the
+/// request-local directory-walk bounds, which are independent of
+/// `ZipAuditLimits` and `max_bytes=`: at most 4,096 distinct `(base, delta)`
+/// directory states, signature-index tables of 262,144 central-directory
+/// offsets and 65,536 ZIP64 matches, and a bounded cumulative
+/// central-directory record walk. Crossing them fails closed: typed surfaces
+/// raise `ValueError`, and `sniff` returns `None` on both the `data=` and
+/// `path=` lanes.
 ///
 /// `None` is not an error: it covers unrecognized content (unstructured
 /// prose, single-column text needing an extension or `format=`, a declined
 /// shape such as JSON-lines, or not a document at all), ZIP packages whose
-/// metadata exceeds the sniff caps, and OLE containers rejected by the
-/// pre-open directory guard. A `path` that cannot be opened raises the same
-/// `OSError` the read surfaces raise.
+/// metadata exceeds the sniff caps or whose directory walk crosses those
+/// request-local bounds, and OLE containers rejected by the pre-open
+/// directory guard. A `path` that cannot be opened raises the same `OSError`
+/// the read surfaces raise.
 ///
 /// Cost: `sniff` inspects ZIP packages via a bounded metadata-only preflight
 /// (reading the central directory and capped package metadata streams
@@ -9770,7 +9779,11 @@ pub fn html_links(
 /// before opening the container (for an OLE container anydoc cannot name,
 /// the `.msg` check then inspects the root `__properties_version1.0`
 /// directory entry under that same guard), and limits the CSV delimiter
-/// heuristic to the first 64 KiB UTF-8 prefix. It is a single short,
+/// heuristic to the first 64 KiB UTF-8 prefix. Its ZIP directory walk is
+/// bounded independently of `ZipAuditLimits` and `max_bytes=` by the 4,096
+/// directory-state memo, the 262,144-entry central-directory offset table,
+/// the 65,536-entry ZIP64 match table, and the cumulative record-walk
+/// budget; crossing any of them answers `None`. It is a single short,
 /// bounded native pass rather than a full document parse. (A `max_bytes`
 /// knob for `sniff` alone is deliberately out of scope: the convert lane's
 /// ceiling is the convert lane's.)
@@ -9840,7 +9853,14 @@ fn sniff_source(source: Source<'_>) -> Result<Option<&'static str>, DocumentErro
 /// The answer fails closed: a corrupt, truncated, over-cap, encrypted-
 /// uninspectable, or otherwise unreadable ZIP or OLE2 container raises
 /// `ValueError`, never `False`, so a damaged package can never be read as a
-/// clean one. Positive evidence is evaluated first and short-circuits, so a
+/// clean one. The ZIP directory walk also carries request-local bounds
+/// independent of `ZipAuditLimits` and `max_bytes=`: at most 4,096 distinct
+/// `(base, delta)` directory states, signature-index tables of 262,144
+/// central-directory offsets and 65,536 ZIP64 matches, and a cumulative
+/// central-directory record-walk budget. Crossing them fails closed: typed
+/// surfaces raise `ValueError` unless positive macro evidence decides the
+/// answer first, and `sniff` returns `None` on both the `data=` and `path=`
+/// lanes. Positive evidence is evaluated first and short-circuits, so a
 /// container that declares its macro part cannot hide it behind damaged or
 /// encrypted auxiliary bytes. Inspection is non-recursive: embedded documents
 /// and attachments (such as an OOXML package inside an `.msg` attachment
@@ -9849,13 +9869,21 @@ fn sniff_source(source: Source<'_>) -> Result<Option<&'static str>, DocumentErro
 /// refused with `ValueError` before `open(2)`.
 ///
 /// Cost: one bounded pass over the container's metadata. A ZIP package's
-/// 1 MiB tail window and, past it, its bounded central-directory region and
-/// small metadata parts are read; an OLE2 container's directory and the
-/// specific streams and records the evidence lives in are accessed by seek.
-/// No large part, slide, worksheet, or presentation stream is materialized,
-/// so a 500 MiB file costs metadata-sized reads. GIL model: the argument
-/// marshal under the GIL, the regular-file gate and whole inspection under
-/// `py.detach`.
+/// 1 MiB tail window and, past it, its bounded central-directory region
+/// (17 MiB total: 16 MiB of directory records plus the 1 MiB tail, and
+/// 100,000 entries) and small metadata parts are read. The request-local
+/// directory-walk bounds (at most 4,096 distinct `(base, delta)` directory
+/// states, signature-index tables of 262,144 central-directory offsets and
+/// 65,536 ZIP64 matches, and a cumulative central-directory record-walk
+/// budget) apply independently of `ZipAuditLimits` and `max_bytes=`;
+/// crossing them fails closed with `ValueError` rather than `False` unless
+/// positive macro evidence decides the answer first, while `sniff` returns
+/// `None` on both input lanes. An OLE2 container's directory
+/// and the specific streams and records the evidence lives in are accessed
+/// by seek. No large part, slide, worksheet, or presentation stream is
+/// materialized, so a 500 MiB file costs metadata-sized reads. GIL model:
+/// the argument marshal under the GIL, the regular-file gate and whole
+/// inspection under `py.detach`.
 #[pyfunction]
 #[pyo3(signature = (path=None, *, data=None))]
 pub fn has_macros(

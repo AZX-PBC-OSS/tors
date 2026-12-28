@@ -13580,7 +13580,7 @@ reads MS-OXMSG). The comparison and its fixtures are documented in the
 | office + text (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv) | anydoc 0.2.5 | renders style-based docx headings and list markers that office_oxide drops entirely; covers rtf/odt/epub/csv, which office_oxide cannot read at all |
 | Outlook `.msg` | the crate's own MS-OXMSG reader | no engine in the tree reads MS-OXMSG, and the format shares the OLE magic with the legacy office containers: the bounded CFB/MAPI reader (codepage/UTF-16LE decoding, bounded LZFu/MELA decompression) is the lane `auto` routes, and the forced third-party backends are capability refusals |
 | WebVTT / SRT (`.vtt`/`.srt`) | the crate's native transcript parser (`src/documents_impl/vtt.rs`) | pure safe Rust, zero DOM, zero regexes, no recursion, one O(N) pass; both wire formats share `VttStructure`, and forced third-party backends are capability refusals |
-| `backend="oxide"` (caller-selectable) | office_oxide 0.1.17 | the alternative reader for the OOXML + legacy office formats: exact entity text (no `&`-escaping), against the heading/list losses above; a documented lane for diffing the two engines on your own corpus, never the default (decompression posture: the seam's container audit, shared with the anydoc lane, refusing more than 100,000 entries, any part past 128 MiB, parts summing past 512 MiB, and a part inflating past 1,000x its consumed compressed bytes above a 16 MiB floor — declared sizes first, then the parts re-inflated under a hard remaining-budget bound; details in the `max_bytes=` paragraph below) |
+| `backend="oxide"` (caller-selectable) | office_oxide 0.1.17 | the alternative reader for the OOXML + legacy office formats: exact entity text (no `&`-escaping), against the heading/list losses above; a documented lane for diffing the two engines on your own corpus, never the default (decompression posture: the seam's container audit, shared with the anydoc lane, refusing more than 100,000 entries, any part past 128 MiB, parts summing past 512 MiB, and a part inflating past 1,000x its consumed compressed bytes above a 16 MiB floor, with declared sizes checked first and then the parts re-inflated under a hard remaining-budget bound; independent request-local directory-walk bounds cap the directory-state memo at 4,096 distinct states and the signature-index tables at 262,144 central-directory offsets and 65,536 ZIP64 matches, failing closed with `ValueError` on typed surfaces and `None` from `sniff` on both input lanes; details in the `max_bytes=` paragraph below) |
 
 **The input is `path` OR `data`**: every path-taking function also accepts the
 document as `data=` bytes, the in-memory caller's entry, so an upload already held
@@ -13823,9 +13823,21 @@ smuggling shapes), refusing a declared span that runs past the end of the
 input. The actual pass does not trust declared sizes: the parts themselves
 are re-inflated under a hard bound of one byte past what the earlier parts
 left of the total, through one reused 64 KiB buffer, measuring the
-compressed bytes actually consumed for the ratio. Every refusal is a
-`ValueError` naming the ceiling. Underneath that seam audit stand
-office_oxide's own caps (a 2 GiB package-wide decompressed-byte account, a
+compressed bytes actually consumed for the ratio. The directory walk that
+resolves the central directory carries request-local bounds independent of
+`ZipAuditLimits` and `max_bytes=`: it memoizes at most 4,096 distinct
+`(base, delta)` directory states, bounds its signature-index tables to
+262,144 central-directory offsets and 65,536 ZIP64 matches, and caps its
+cumulative central-directory record walk. Crossing these bounds fails
+closed: typed surfaces raise `ValueError`, and `sniff` returns `None` on
+both the `data=` and `path=` input lanes. An audit refusal is a
+`ValueError`. The entry-count and byte-ceiling refusals name their numeric
+ceiling, while the ratio refusals name the inflation-ratio limit above its
+floor and the directory-walk refusals name the cap, budget, or resolution
+failure that stopped the walk; on the anydoc lane, resource-limit refusals
+keep that engine's `resource limit exceeded (max_entry_count |
+max_entry_bytes | max_total_bytes)` vocabulary. Underneath that seam audit
+stand office_oxide's own caps (a 2 GiB package-wide decompressed-byte account, a
 1,000× inflate-ratio cap past a 64 MiB floor, embedded-OOXML recursion
 bounds, and an XML nesting cap of 100 on a 16 MiB parse stack); the
 structure lane opens the package under the seam's own numbers on those
@@ -14350,7 +14362,14 @@ lanes answer from content alone, a garbage file named `evil.pdf` answers
 bytes within the 64 KiB HTML marker window. One other boundary is deliberate:
 a package whose central directory region exceeds the path lane's 17 MiB seek
 cap (16 MiB of directory records plus the 1 MiB tail window) answers `None`
-there, where an in-memory call can still walk it. A `path` that cannot be
+on the `path=` lane, where an in-memory call can still walk a valid directory
+that large. The in-memory call is not exempt from the request-local
+directory-walk bounds, which are independent of `ZipAuditLimits` and
+`max_bytes=`: at most 4,096 distinct `(base, delta)` directory states,
+signature-index tables of 262,144 central-directory offsets and 65,536 ZIP64
+matches, and a cumulative central-directory record-walk budget. Crossing
+these bounds fails closed: typed surfaces raise `ValueError`, and `sniff`
+returns `None` on both the `data=` and `path=` lanes. A `path` that cannot be
 opened raises the read lane's `OSError`, and a FIFO, device, or socket is
 refused with `ValueError` before `open(2)`.
 
@@ -14363,7 +14382,11 @@ in tight in-memory loops).
 `None` is not an error: it covers unrecognized content (prose or single-column
 text whose extension or explicit `format=` is needed, a declined shape such
 as JSON-lines, or not a document at all), ZIP packages whose metadata exceeds
-the sniff caps, and OLE containers rejected by the pre-open directory guard.
+the sniff caps or whose directory walk crosses the request-local bounds
+(4,096 distinct `(base, delta)` directory states, signature-index tables of
+262,144 central-directory offsets and 65,536 ZIP64 matches, and the cumulative
+record-walk budget, independent of `ZipAuditLimits` and `max_bytes=`), and OLE
+containers rejected by the pre-open directory guard.
 The routing caller's mislabeled-download answer: the bytes'
 verdict overrides any label the download carried. An Outlook message is a CFB
 container whose MAPI property table makes it one; the legacy `doc`/`xls`/`ppt`
@@ -14474,7 +14497,14 @@ are not opened or scanned.
 or otherwise unreadable ZIP or OLE2 container raises `ValueError`, never
 `False`, so a damaged or over-cap archive can never be read as clean (including
 a truncated ZIP-shaped input or a generic ZIP exceeding the 17 MiB / 100,000-
-entry central-directory cap). An encrypted OOXML package (`EncryptedPackage`),
+entry central-directory cap). The directory walk also carries request-local
+bounds independent of `ZipAuditLimits` and `max_bytes=`: at most 4,096 distinct
+`(base, delta)` directory states, signature-index tables of 262,144
+central-directory offsets and 65,536 ZIP64 matches, and a cumulative
+central-directory record-walk budget. Crossing them fails closed: typed
+surfaces raise `ValueError` (unless positive macro evidence decides the answer
+first), and `sniff` returns `None` on both the `data=` and `path=` input lanes.
+An encrypted OOXML package (`EncryptedPackage`),
 an `fEncrypted` Word document, a `FilePass` Excel workbook, a header-token-
 encrypted PowerPoint deck, and an ODF package with a corrupt, DTD-bearing,
 over-cap, or encrypted `META-INF/manifest.xml` are all refusals unless positive
@@ -14493,10 +14523,16 @@ returns bytes keeps working.
 **Cost**: one bounded metadata pass, GIL-free. A package's 1 MiB tail window
 and, past it, its bounded central-directory region (17 MiB total: 16 MiB of
 directory records plus the 1 MiB tail, and 100,000 entries) plus the small
-metadata parts are read; an OLE2 container's directory and the specific
-streams and records the evidence lives in are accessed by seek. No large part,
-slide, worksheet, or presentation stream is materialized, so a 500 MiB file
-costs metadata-sized reads. It has an awaitable twin in `tors.documents.aio`
+metadata parts are read. The request-local directory-walk bounds (at most
+4,096 distinct `(base, delta)` directory states, signature-index tables of
+262,144 central-directory offsets and 65,536 ZIP64 matches, and a cumulative
+central-directory record-walk budget) apply independently of `ZipAuditLimits`
+and `max_bytes=`; crossing them fails closed with `ValueError` unless positive
+macro evidence decides the answer first, while `sniff` returns `None` on both
+input lanes. An OLE2 container's directory and the
+specific streams and records the evidence lives in are accessed by seek. No
+large part, slide, worksheet, or presentation stream is materialized, so a
+500 MiB file costs metadata-sized reads. It has an awaitable twin in `tors.documents.aio`
 (on `path=` it offloads file I/O and metadata seeks; on `data=` it is wrapped
 for surface symmetry, and on small in-memory payloads the thread hop can
 exceed the native pass).
