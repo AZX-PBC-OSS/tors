@@ -1210,10 +1210,12 @@ def page_tables(
     (exposed directly, structural ``==``). The entry's
     ``tables_refused`` flag: TRUE iff this surface deliberately declined
     a page whose inputs indicate possible table content — the
-    frame-incoherent /Rotate classes (``geometry.rotation != 0`` names
-    them) or the table-primitive edge cap (rotation 0); FALSE for
-    no-tables pages, content failures (unknowable, indistinguishable
-    from no-tables), and office rows (tables are PDF-only in v1: an
+    frame-incoherent /Rotate classes, the table-primitive edge cap, or an
+    unreadable path walk. Rotation 0 excludes frame incoherence; a
+    non-zero rotation does not distinguish incoherence from an unreadable
+    path walk. FALSE for no-tables pages, table-extraction failures after a
+    readable path walk (unknowable, indistinguishable from no-tables), and
+    office rows (tables are PDF-only in v1: an
     office row's ``tables: []`` is the per-format capability statement
     and the entry's ``format`` field is the marker). The table set is
     the public spatial detector's answer — ``to_markdown`` renders a

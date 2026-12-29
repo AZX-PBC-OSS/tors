@@ -5102,8 +5102,9 @@ pub struct PageTablesData {
     /// carry no coordinates), so there `format` marks "unsupported here",
     /// not "no tables" — and `tables_refused` stays false (not a per-page
     /// content judgment). On the pdf lane `tables: []` with
-    /// `tables_refused: false` means "no tables / content unreadable"
-    /// (deliberately indistinguishable by design on this surface), and
+    /// `tables_refused: false` means "no tables / table extraction failed
+    /// after a readable path walk" (deliberately indistinguishable by design
+    /// on this surface), and
     /// `tables_refused: true` means THIS SURFACE declined a
     /// page whose inputs indicate possible table content.
     pub format: String,
@@ -5118,11 +5119,11 @@ pub struct PageTablesData {
     /// a page whose inputs indicate possible table content — the
     /// frame-incoherent `/Rotate` classes, the table-primitive edge cap, or
     /// an UNREADABLE path walk (fail-closed: no decision from an input that
-    /// could not be read). Reading rule: `tables_refused` +
-    /// `geometry.rotation != 0` → frame incoherence; `true` at rotation 0 →
-    /// the edge cap or unreadable path input. FALSE for no-tables pages,
-    /// for content-stream failures (unknowable — stays indistinguishable
-    /// from no-tables by design), and on office rows (their marker is
+    /// could not be read). Reading rule: `true` at rotation 0 → the edge cap
+    /// or unreadable path input; with a non-zero rotation, `true` means frame
+    /// incoherence or an unreadable path walk. FALSE for no-tables pages,
+    /// for table-extraction failures after a readable path walk (unknowable —
+    /// stays indistinguishable from no-tables by design), and on office rows (their marker is
     /// `format`).
     pub tables_refused: bool,
 }
@@ -5239,10 +5240,10 @@ fn table_frame_gate(
 /// whose every span is engine-mapped (text-only tables;
 /// `unmap_engine_box` → [`map_box_forward`], `page_layout`'s span
 /// treatment) — every other combination refuses: `tables: []`,
-/// `tables_refused: true`, geometry intact. Reading rule:
-/// `tables_refused` with `geometry.rotation != 0` is frame incoherence;
-/// `tables_refused` at rotation 0 is the primitive cap — or an unreadable
-/// path walk (fail-closed: a failed `extract_paths` refuses the page
+/// `tables_refused: true`, geometry intact. Reading rule: at rotation 0,
+/// `tables_refused` is the primitive cap or an unreadable path walk; with a
+/// non-zero rotation it is frame incoherence or an unreadable path walk
+/// (fail-closed: a failed `extract_paths` refuses the page
 /// rather than deciding "no rulings" from an input it could not read).
 ///
 /// Markdown divergence: this surface builds on the PUBLIC `extract_tables`

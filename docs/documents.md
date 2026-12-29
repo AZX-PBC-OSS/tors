@@ -1409,18 +1409,21 @@ Three honesty laws ride on the boxes, and one flag:
 
 - **`tables_refused` is the deliberate-decline marker.** TRUE iff the
   surface declined a page whose inputs indicate possible table content:
-  the frame-incoherent `/Rotate` classes or the edge cap. Reading rule:
-  `tables_refused: true` + `geometry.rotation != 0` → **frame
-  incoherence** — on pages where `/Rotate` and the drawn content disagree
-  (notably /Rotate 180 with ruled tables), the detector compares text in
-  one frame against rulings in another: a ruled table vanishes there, a
-  180-symmetric one comes back with every cell's text 180°-swapped — so
-  this surface reports no tables rather than wrong ones. `tables_refused:
-  true` at rotation 0 → **the edge cap** (more table primitives than the
-  markdown lane's own 1500-edge bail-out; detection skipped). FALSE for
-  no-tables pages, for content-stream failures (unknowable — `tables: []`
-  stays indistinguishable from a no-tables page by design), and on office
-  rows (their marker is `format`).
+  the frame-incoherent `/Rotate` classes, the edge cap, or an unreadable
+  path walk. At rotation 0, TRUE means **the edge cap** (more table
+  primitives than the markdown lane's own 1500-edge bail-out; detection
+  skipped) or **an unreadable path walk**; with a non-zero rotation, TRUE
+  means **frame incoherence or an unreadable path walk**. Frame
+  incoherence is the `/Rotate`-versus-content disagreement (notably
+  /Rotate 180 with ruled tables): the detector compares text in one frame
+  against rulings in another, so a ruled table vanishes there and a
+  180-symmetric one comes back with every cell's text 180°-swapped. An
+  unreadable path walk refuses fail-closed rather than deciding "no
+  rulings" from input it could not read. FALSE for no-tables pages, for
+  table-extraction failures after a readable path walk (unknowable —
+  `tables: []` stays indistinguishable from a no-tables page by design), and
+  on office rows
+  (their marker is `format`).
 - **Cell boxes are GEOMETRY, not ownership.** A cell's box is the
   engine's box for that cell; its regime is per-branch and not observable
   from the return value (intersection cells: ruling rectangles, always

@@ -52,6 +52,10 @@
   wrapper handles, not eight copies of the payload, and a leaf retained across
   repeated parse-extract-retain-drop cycles (parent and siblings dropped,
   collected) still answers exactly what it answered while the parent lived.
+- PDF ``page_images`` bytes and caps: exact container and raw bytes, typed
+  filter-chain output parity, over-cap ``size_cap`` refusals with no bytes
+  served, and a 64-image pixels extraction whose incremental VmHWM stays within
+  the documented served-plus-transient decode peak.
 
 Subprocess tests run in disposable child interpreters with explicit
 timeouts so a regression fails loudly with captured output rather than
@@ -102,7 +106,12 @@ from documents import (
     generate_odp_slides,
     generate_ods_sheets,
     generate_odt_blocks,
+    generate_pdf_layout_dct,
+    generate_pdf_layout_filter_chain,
+    generate_pdf_layout_flate_dct,
+    generate_pdf_layout_gradient,
     generate_pdf_layout_gradient_images,
+    generate_pdf_layout_gradient_source,
     generate_pdf_layout_shared_leaves,
     generate_pdf_pages,
     generate_pdf_tables_shared_leaves,
@@ -2599,4 +2608,173 @@ class TestDocumentImagesMemoryBounds:
         assert with_rss > _DOCUMENT_IMAGES_TOTAL_KIB * 0.9, (
             f"include_bytes=True retained only +{with_rss} KiB RSS for "
             f"{_DOCUMENT_IMAGES_TOTAL_BYTES} bytes of image payloads"
+        )
+
+
+# --- PDF page_images exact bytes, caps, filter chains, and memory ------------
+
+_PAGE_IMAGES_MEMORY_SIZE = 512
+_PAGE_IMAGES_MEMORY_COUNT = 64
+_PAGE_IMAGES_MEMORY_TOTAL_BYTES = (
+    _PAGE_IMAGES_MEMORY_COUNT * _PAGE_IMAGES_MEMORY_SIZE * _PAGE_IMAGES_MEMORY_SIZE
+)
+_PAGE_IMAGES_MEMORY_TOTAL_KIB = _PAGE_IMAGES_MEMORY_TOTAL_BYTES // 1024
+# The documented decode peak is the served bytes plus the last image's decoded
+# buffer and its payload copy (total + one image's 256 KiB here). The ceiling
+# leaves 8 MiB of room for the PDF parse, wrappers, and transient Python bytes
+# while still excluding a second full copy of the served payload.
+_PAGE_IMAGES_MEMORY_PEAK_CEILING_KIB = (
+    _PAGE_IMAGES_MEMORY_TOTAL_KIB
+    + _PAGE_IMAGES_MEMORY_SIZE * _PAGE_IMAGES_MEMORY_SIZE // 1024
+    + 8 * 1024
+)
+
+_PAGE_IMAGES_MEMORY_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+
+from tors_documents import page_images
+
+path, count, size = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+expected = bytes(y * 256 // size for y in range(size) for _ in range(size))
+before, _ = _peak_kib()
+page = page_images(path=path, decode="pixels")[0]
+assert len(page.images) == count
+held = 0
+for index, image in enumerate(page.images):
+    assert image.paint_order == index
+    assert image.filters == ["FlateDecode"]
+    assert (image.width_px, image.height_px) == (size, size)
+    assert (image.color_space, image.color_space_declared) == ("DeviceGray", True)
+    data = image.data
+    assert data.kind == "raw"
+    assert (data.width_px, data.height_px) == (size, size)
+    assert (data.components, data.bpc) == (1, 8)
+    assert data.pixel_format == "grayscale"
+    pixels = data.pixels
+    assert pixels == expected
+    held += len(pixels)
+assert held == count * size * size
+after, source = _peak_kib()
+print(f"count={count} held={held} growth={after - before} source={source}")
+"""
+)
+
+
+def _page_images_memory_report(report: str) -> tuple[int, int, int, str]:
+    found = re.search(
+        r"^count=(\d+) held=(\d+) growth=(-?\d+) source=(\w+)$", report, re.M
+    )
+    assert found, f"the page_images memory probe did not report its outcome:\n{report}"
+    return int(found.group(1)), int(found.group(2)), int(found.group(3)), found.group(4)
+
+
+class TestPdfPageImagesBounds:
+    def test_page_images_exact_bytes_caps_and_filter_chains(self) -> None:
+        """`page_images` serves the exact container and raw bytes, refuses
+        over-cap decodes as typed `size_cap` entries without serving any bytes,
+        and preserves the typed filter-chain classification and raw filter
+        spellings."""
+        container = page_images(data=generate_pdf_layout_dct(), decode="container")[0].images[0]
+        assert container.filters == ["DCTDecode"]
+        assert container.data.kind == "container"
+        assert container.data.container == "jpeg"
+        assert len(container.data.bytes) == 301
+        assert container.data.bytes[:4] == b"\xff\xd8\xff\xe0"
+        assert container.data.bytes[-2:] == b"\xff\xd9"
+        assert container.data.pixels is None
+
+        raw = page_images(data=generate_pdf_layout_gradient(), decode="pixels")[0].images[0]
+        assert raw.filters == ["FlateDecode"]
+        assert raw.data.kind == "raw"
+        assert raw.data.pixels == generate_pdf_layout_gradient_source()
+        assert (raw.data.width_px, raw.data.height_px) == (64, 64)
+        assert (raw.data.components, raw.data.bpc) == (1, 8)
+        assert raw.data.pixel_format == "grayscale"
+        assert raw.data.bytes is None
+
+        chain = page_images(
+            data=generate_pdf_layout_filter_chain(), decode="pixels"
+        )[0].images[0]
+        assert chain.filters == ["ASCIIHexDecode"] * 4
+        assert chain.data.kind == "raw"
+        assert chain.data.pixels == b"\x04\x05\x06\x07"
+        assert (chain.data.width_px, chain.data.height_px) == (2, 2)
+        assert (chain.data.components, chain.data.bpc) == (1, 8)
+        assert chain.data.pixel_format == "grayscale"
+
+        unknown = page_images(
+            data=generate_pdf_layout_filter_chain("CustomDecode"), decode="pixels"
+        )[0].images[0]
+        assert unknown.filters == ["CustomDecode"] * 4
+        assert unknown.data.kind == "error"
+        assert unknown.data.error_kind == "unsupported"
+        assert unknown.data.message == "CustomDecode"
+        assert unknown.data.bytes is None and unknown.data.pixels is None
+
+        capped = page_images(
+            data=generate_pdf_layout_gradient(), decode="pixels", max_image_bytes=1024
+        )[0].images[0]
+        assert capped.data.kind == "error"
+        assert capped.data.error_kind == "size_cap"
+        assert (capped.data.scope, capped.data.limit_bytes, capped.data.needed_bytes) == (
+            "image",
+            1024,
+            4096,
+        )
+        assert capped.data.pixels is None and capped.data.bytes is None
+
+        actual = page_images(
+            data=generate_pdf_layout_flate_dct(),
+            decode="container",
+            max_image_bytes=1_000_000,
+        )[0].images[0]
+        assert actual.filters == ["FlateDecode", "DCTDecode"]
+        assert actual.data.kind == "error"
+        assert actual.data.error_kind == "size_cap"
+        assert (actual.data.scope, actual.data.limit_bytes, actual.data.needed_bytes) == (
+            "image",
+            1_000_000,
+            4_000_000,
+        )
+        assert actual.data.bytes is None and actual.data.pixels is None
+        assert "actual" in actual.data.message
+
+    def test_multi_image_pixels_extraction_stays_within_the_documented_peak(
+        self, tmp_path: Path
+    ) -> None:
+        """One 64-image pixels extraction of 512x512 gradient images (16 MiB of
+        served bytes) keeps its incremental VmHWM within the documented
+        transient peak: the served payload plus one decode's buffer and copy,
+        not a second full copy of the served set."""
+        path = tmp_path / "gradient-images.pdf"
+        path.write_bytes(
+            generate_pdf_layout_gradient_images(
+                _PAGE_IMAGES_MEMORY_SIZE, _PAGE_IMAGES_MEMORY_COUNT
+            )
+        )
+        done = _run_subprocess(
+            _PAGE_IMAGES_MEMORY_CHILD,
+            str(path),
+            str(_PAGE_IMAGES_MEMORY_COUNT),
+            str(_PAGE_IMAGES_MEMORY_SIZE),
+            timeout=120.0,
+        )
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, report
+        assert done.returncode == 0, report
+        count, held, growth_kib, source = _page_images_memory_report(done.stdout)
+        assert count == _PAGE_IMAGES_MEMORY_COUNT, report
+        assert held == _PAGE_IMAGES_MEMORY_TOTAL_BYTES, report
+        peak_rss.skip_unmeasurable_peak(source)
+        assert growth_kib >= _PAGE_IMAGES_MEMORY_TOTAL_KIB * 0.8, (
+            f"the probe did not observe the 16 MiB served payload: growth "
+            f"{growth_kib} KiB:\n{report}"
+        )
+        assert growth_kib <= _PAGE_IMAGES_MEMORY_PEAK_CEILING_KIB, (
+            f"64 decoded images grew VmHWM by {growth_kib} KiB (ceiling "
+            f"{_PAGE_IMAGES_MEMORY_PEAK_CEILING_KIB} KiB): the extraction must "
+            "bound its memory to the served payload plus one decode's transient "
+            f"buffer and copy:\n{report}"
         )

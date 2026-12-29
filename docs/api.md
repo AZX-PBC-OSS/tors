@@ -16096,19 +16096,20 @@ their declared geometry with `tables: []` (tables are PDF-only in v1); the
 no-geometry formats answer one `geometry=None` entry.
 
 `tables_refused` is the entry's honesty flag, TRUE iff the surface deliberately
-declined to serve a page whose inputs indicate possible table content. The
-reading rule: `tables_refused: true` with `geometry.rotation != 0` → **frame
-incoherence** — on pages where `/Rotate` and the drawn content disagree
-(notably /Rotate 180 with ruled tables: the detector compares text in one frame
-against rulings in another — a ruled table vanishes there, a 180-symmetric one
-comes back with every cell's text 180°-swapped), this surface reports no tables
-rather than wrong ones; `true` at rotation 0 → **the edge cap** (a page with
-more table primitives than the markdown lane's own 1500-edge bail-out;
-detection skipped) or **the unreadable path walk** (fail-closed: a failed
-`extract_paths` refuses the page rather than deciding "no rulings" from an
-input it couldn't read). FALSE for no-tables pages, for content-stream failures
-(unknowable — `tables: []` stays indistinguishable from a no-tables page by
-design), and on office rows (there `tables: []` is the
+declined to serve a page whose inputs indicate possible table content: frame
+incoherence, the edge cap, or an unreadable path walk. At rotation 0, TRUE
+means **the edge cap** (a page with more table primitives than the markdown
+lane's own 1500-edge bail-out; detection skipped) or **the unreadable path
+walk**; with a non-zero rotation, TRUE means **frame incoherence or an
+unreadable path walk**. Frame incoherence is the `/Rotate`-versus-content
+disagreement (notably /Rotate 180 with ruled tables: the detector compares text
+in one frame against rulings in another — a ruled table vanishes there, a
+180-symmetric one comes back with every cell's text 180°-swapped), so this
+surface reports no tables rather than wrong ones. An unreadable path walk
+refuses fail-closed rather than deciding "no rulings" from input it couldn't
+read. FALSE for no-tables pages, for table-extraction failures after a
+readable path walk (unknowable — `tables: []` stays indistinguishable from a
+no-tables page by design), and on office rows (there `tables: []` is the
 per-format capability statement and the entry's `format` field is the marker).
 
 The three honesty laws a table consumer must read first (full statements in
@@ -16153,8 +16154,8 @@ entry.tables[0].col_count, entry.tables[0].has_header
 [(cell.text, cell.bbox) for cell in entry.tables[0].rows[0].cells]
 # [('A', (100.0, 700.0, 200.0, 100.0)), ('B', (300.0, 700.0, 200.0, 100.0))]
 entry.tables_refused
-# False  — True would mean the surface declined: rotation != 0 names frame
-#          incoherence, rotation 0 names the edge cap
+# False  — True means frame incoherence, the edge cap, or an unreadable path
+#          walk; rotation 0 excludes frame incoherence
 ```
 
 **Async**: `await tors.documents.aio.page_tables(...)` runs this under
@@ -17971,11 +17972,13 @@ Provenance rides on the entry: `format` — not the entry's shape — tells you
 why `tables` may be empty. An office row carries declared geometry with an
 empty `tables` (tables are PDF-only in v1 — the office engines' tables carry
 no coordinates, and "boxes sometimes" is the worst answer), so there `format`
-marks "unsupported here", not "no tables"; a no-tables, scanned, or
-content-unparseable PDF page reports the same empty shape on the pdf lane with
-`tables_refused: false`. `tables_refused: true` is the deliberate-decline
-marker — `geometry.rotation != 0` names the frame-incoherent class, rotation 0
-the edge cap (see [page_tables](#torsdocumentspage_tables)).
+marks "unsupported here", not "no tables"; a no-tables page or a
+table-extraction failure after a readable path walk reports the same empty
+shape on the pdf lane with `tables_refused: false`. `tables_refused: true` is
+the deliberate-decline
+marker for frame incoherence, the edge cap, or an unreadable path walk;
+rotation 0 excludes frame incoherence (see
+[page_tables](#torsdocumentspage_tables)).
 
 ## `tors.documents.Table`
 

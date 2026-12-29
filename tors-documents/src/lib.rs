@@ -3035,16 +3035,17 @@ impl PageLayout {
 /// on the text inside it.
 ///
 /// `tables_refused`: true iff the surface deliberately declined to
-/// serve a page whose inputs indicate possible table content, either for
-/// frame-incoherent `/Rotate` classes or the table-primitive edge cap.
-/// Reading rule: `tables_refused: true` with `geometry.rotation != 0` means
-/// frame incoherence (`/Rotate` and the drawn content disagree, notably
-/// /Rotate 180 with ruled tables, where the detector compares text in one
-/// frame against rulings in another); `true` at rotation 0 means the edge
-/// cap (a page with more table primitives than the markdown lane's own
-/// 1500-edge bail-out; detection skipped). False for no-tables pages,
-/// for content-stream failures (unknowable: `tables: []` stays
-/// indistinguishable from a no-tables page by design), and on office
+/// serve a page whose inputs indicate possible table content: the
+/// frame-incoherent `/Rotate` classes, the table-primitive edge cap, or an
+/// unreadable path walk. At rotation 0, `true` means the edge cap (a page
+/// with more table primitives than the markdown lane's own 1500-edge
+/// bail-out; detection skipped) or an unreadable path walk; with a non-zero
+/// rotation, `true` means frame incoherence (`/Rotate` and the drawn content
+/// disagree, notably /Rotate 180 with ruled tables, where the detector
+/// compares text in one frame against rulings in another) or an unreadable
+/// path walk. False for no-tables pages,
+/// for table-extraction failures after a readable path walk (unknowable:
+/// `tables: []` stays indistinguishable from a no-tables page by design), and on office
 /// rows (there `tables: []` is the per-format capability statement because
 /// tables are PDF-only in v1, and the entry's `format` field is the marker,
 /// with `tables_refused` false rather than a per-page content judgment).
@@ -3392,8 +3393,9 @@ impl Table {
 /// office engines' tables carry no coordinates), so `format` marks
 /// "unsupported here", not "no tables", and `tables_refused` is FALSE
 /// there (not a per-page content judgment). On the pdf lane
-/// `tables: []` with `tables_refused: false` means "no tables / content
-/// unreadable" (deliberately indistinguishable); `tables_refused: true`
+/// `tables: []` with `tables_refused: false` means "no tables / table
+/// extraction failed after a readable path walk" (deliberately
+/// indistinguishable); `tables_refused: true`
 /// means THIS SURFACE declined the page — see the getter.
 ///
 /// Exposed DIRECTLY (the `PageGeometry` deviation note applies); `==` is
@@ -3423,9 +3425,10 @@ impl PageTables {
     /// The page's declared render box (the `page_geometry` entry): `None`
     /// where the page's box cannot be read or declares no positive extent
     /// — then `tables` is empty too (no frame to map into). THE READING
-    /// RULE for refusals: `tables_refused` with `geometry.rotation != 0`
-    /// is frame incoherence (`/Rotate` vs the drawn content); `true` at
-    /// rotation 0 is the edge cap.
+    /// RULE for refusals: `tables_refused` at rotation 0 is the edge cap or
+    /// an unreadable path walk; with a non-zero rotation it is frame
+    /// incoherence (`/Rotate` vs the drawn content) or an unreadable path
+    /// walk.
     #[getter]
     fn geometry(&self) -> Option<PageGeometry> {
         self.inner.geometry.map(|box_| PageGeometry {
@@ -3435,8 +3438,9 @@ impl PageTables {
 
     /// The page's detected tables (PDF pages only; office units carry
     /// empty lists — tables are PDF-only in v1, the entry's `format`
-    /// field is the marker; a no-tables or content-failed PDF page is
-    /// the same empty shape with `tables_refused` false).
+    /// field is the marker; a no-tables page or a table-extraction failure
+    /// after a readable path walk is the same empty shape with
+    /// `tables_refused` false).
     #[getter]
     fn tables(&self) -> Vec<Table> {
         self.inner
@@ -3451,14 +3455,15 @@ impl PageTables {
     /// TRUE iff this surface deliberately declined to serve a page whose
     /// inputs indicate possible table content: the frame-incoherent
     /// `/Rotate` classes (the detector's text and ruling inputs disagree
-    /// about the frame there — notably /Rotate 180 with ruled tables) or
-    /// the table-primitive edge cap (a page with more than the markdown
-    /// lane's own 1500-primitive bail-out). FALSE for no-tables pages,
-    /// for content-stream failures (unknowable — `tables: []` stays
-    /// indistinguishable from a no-tables page by design), and on office
-    /// rows (their marker is `format`). Reading rule: `true` +
-    /// `geometry.rotation != 0` → frame incoherence; `true` at rotation
-    /// 0 → the edge cap.
+    /// about the frame there — notably /Rotate 180 with ruled tables), the
+    /// table-primitive edge cap (a page with more than the markdown lane's
+    /// own 1500-primitive bail-out), or an unreadable path walk. FALSE for
+    /// no-tables pages, for table-extraction failures after a readable path
+    /// walk (unknowable — `tables: []` stays indistinguishable from a no-tables
+    /// page by design), and on office
+    /// rows (their marker is `format`). Reading rule: `true` at rotation 0 →
+    /// the edge cap or an unreadable path walk; with a non-zero rotation →
+    /// frame incoherence or an unreadable path walk.
     #[getter]
     fn tables_refused(&self) -> bool {
         self.inner.tables_refused

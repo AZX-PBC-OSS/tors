@@ -604,7 +604,8 @@ class PageTables:
     per-format capability statement (tables are PDF-only in v1), so
     ``format`` marks "unsupported here", not "no tables"; on the pdf
     lane ``tables: []`` with ``tables_refused`` false means "no tables /
-    content unreadable" (deliberately indistinguishable)."""
+    table extraction failed after a readable path walk" (deliberately
+    indistinguishable)."""
     @property
     def page_index(self) -> int:
         """The 0-based page this entry describes — mandatory on every
@@ -621,28 +622,32 @@ class PageTables:
         """The page's declared render box (the ``page_geometry`` entry):
         ``None`` where the page's box cannot be read or declares no
         positive extent — then ``tables`` is empty too (no frame to map
-        into). THE READING RULE for refusals: ``tables_refused`` with
-        ``geometry.rotation != 0`` is frame incoherence (``/Rotate`` vs
-        the drawn content); ``true`` at rotation 0 is the edge cap."""
+        into). THE READING RULE for refusals: ``tables_refused`` at
+        rotation 0 is the edge cap or an unreadable path walk; with a
+        non-zero rotation it is frame incoherence (``/Rotate`` vs the
+        drawn content) or an unreadable path walk."""
     @property
     def tables(self) -> list[Table]:
         """The page's detected tables (PDF pages only; office units carry
         empty lists — tables are PDF-only in v1, the entry's ``format``
-        field is the marker; a no-tables or content-failed PDF page is
-        the same empty shape with ``tables_refused`` false)."""
+        field is the marker; a no-tables page or a table-extraction failure
+        after a readable path walk is the same empty shape with
+        ``tables_refused`` false)."""
     @property
     def tables_refused(self) -> bool:
         """TRUE iff this surface deliberately declined to serve a page
         whose inputs indicate possible table content: the
         frame-incoherent ``/Rotate`` classes (the detector's text and
         ruling inputs disagree about the frame there — notably /Rotate
-        180 with ruled tables) or the table-primitive edge cap (a page
-        with more than the markdown lane's own 1500-primitive bail-out).
-        FALSE for no-tables pages, for content-stream failures
-        (unknowable — ``tables: []`` stays indistinguishable from a
-        no-tables page by design), and on office rows (their marker is
-        ``format``). Reading rule: ``true`` + ``geometry.rotation != 0``
-        → frame incoherence; ``true`` at rotation 0 → the edge cap."""
+        180 with ruled tables), the table-primitive edge cap (a page
+        with more than the markdown lane's own 1500-primitive bail-out),
+        or an unreadable path walk. FALSE for no-tables pages, for
+        table-extraction failures after a readable path walk (unknowable —
+        ``tables: []`` stays indistinguishable from a no-tables page by design),
+        and on office
+        rows (their marker is ``format``). Reading rule: ``true`` at
+        rotation 0 → the edge cap or an unreadable path walk; with a
+        non-zero rotation → frame incoherence or an unreadable path walk."""
 
 class Table:
     """One detected table (``PageTables.tables[]``): the engine's grid;
@@ -1725,9 +1730,11 @@ def page_tables(
     ownership — do not subtract cell boxes from other surfaces' text.
     The entry's ``tables_refused`` flag: TRUE iff the surface
     deliberately declined a page whose inputs indicate possible table
-    content — the frame-incoherent ``/Rotate`` classes
-    (``geometry.rotation != 0`` names them) or the table-primitive edge
-    cap (rotation 0); FALSE for no-tables pages, content failures
+    content — the frame-incoherent ``/Rotate`` classes, the
+    table-primitive edge cap, or an unreadable path walk. Rotation 0
+    excludes frame incoherence; a non-zero rotation does not distinguish
+    incoherence from an unreadable path walk. FALSE for no-tables pages,
+    table-extraction failures after a readable path walk
     (unknowable, indistinguishable from no-tables), and office rows
     (tables are PDF-only in v1: an office row's ``tables: []`` is the
     per-format capability statement, the entry's ``format`` field the
