@@ -1370,119 +1370,234 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
     (0x3D000, 0x3FC3F),
 ];
 
+/// Define one log rule in the canonical rule table. Every public spelling of
+/// a log rule — its `RuleSet` bit constant, its `LogRule` variant, its name,
+/// its default/opt-in membership, and the preset/name lookups — derives from
+/// this single table.
+macro_rules! define_log_rules {
+    (
+        default_count = $default_count:literal,
+        default: [
+            $( ( $(#[$dmeta:meta])* $dv:ident => ($dc:ident, $db:expr, $dname:literal) ) ),* $(,)?
+        ],
+        opt_in: [
+            $( ( $(#[$ometa:meta])* $ov:ident => ($oc:ident, $ob:expr, $oname:literal) ) ),* $(,)?
+        ],
+    ) => {
+        impl RuleSet {
+            $( $(#[$dmeta])* pub const $dc: Self = Self($db); )*
+            $( $(#[$ometa])* pub const $oc: Self = Self($ob); )*
+            /// `rules=None` / `LOG_RULES_DEFAULT`: the eleven high-precision rules.
+            pub const DEFAULT: Self = Self($(Self::$dc.0)|*);
+            /// `LOG_RULES_ALL`: the default plus the nine opt-in lanes (truncated
+            /// PEM, full and passwordless userinfo, bare and strict bare bearer, bare
+            /// query credentials, and the extended, strict, and api-key header
+            /// grammars).
+            pub const ALL: Self = Self($(Self::$dc.0)|* $(| Self::$oc.0)*);
+
+            /// The single-rule selection one [`LogRule`] names: the per-rule view of
+            /// the bit set the bindings' `rules=` parsers read.
+            pub(crate) fn from_rule(rule: LogRule) -> Self {
+                match rule {
+                    $( LogRule::$dv => Self::$dc, )*
+                    $( LogRule::$ov => Self::$oc, )*
+                }
+            }
+        }
+
+        /// One log rule by identity: the per-rule view of [`RuleSet`]. The chain
+        /// folds a selection of these into one ordered pass sequence, and a
+        /// `CompiledRedactor` `builtin` rule names one of them to get the byte
+        /// spans it would redact. [`ALL`](Self::ALL) is index-aligned with
+        /// [`LOG_RULES_ALL_NAMES`], so a name parse and the error message's
+        /// accepted set cannot drift.
+        #[non_exhaustive]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum LogRule {
+            $( $dv, )*
+            $( $ov, )*
+        }
+
+        impl LogRule {
+            /// Every rule, in name order: the index-aligned twin of
+            /// [`LOG_RULES_ALL_NAMES`], so a name parse cannot drift from the
+            /// published tuple. Exposed as `&[LogRule]` rather than a fixed-size array
+            /// so extending the rule set is not a breaking Rust change.
+            pub const ALL: &[LogRule] = &[
+                $( LogRule::$dv, )*
+                $( LogRule::$ov, )*
+            ];
+
+            /// The rule one of [`LOG_RULES_ALL_NAMES`] names.
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $( $dname => Some(Self::$dv), )*
+                    $( $oname => Some(Self::$ov), )*
+                    _ => None,
+                }
+            }
+        }
+
+        /// The `LOG_RULES_DEFAULT` tuple: the eleven high-precision rules, in
+        /// canonical pass order (the extended query key set rides in the single
+        /// conninfo pass after the protocol rules). The `rules=` error message
+        /// prints [`LOG_RULES_ALL_NAMES`], which is this tuple plus the opt-in
+        /// lanes, so the accepted set a caller sees is the same order the docs use.
+        pub const LOG_RULES_DEFAULT_NAMES: [&str; $default_count] = [
+            $( $dname, )*
+        ];
+
+        /// The `LOG_RULES_ALL` tuple: the default rules plus the nine opt-in lanes,
+        /// appended after them so
+        /// `LOG_RULES_ALL_NAMES[..LOG_RULES_DEFAULT_NAMES.len()]` stays the default
+        /// tuple. Exposed as `&[&str]` rather than a fixed-size array so extending the
+        /// rule set is not a breaking Rust change.
+        pub const LOG_RULES_ALL_NAMES: &[&str] = &[
+            $( $dname, )*
+            $( $oname, )*
+        ];
+    };
+}
+
 /// The selected rules, as a bit set. Construction is the py layer's
 /// (name parsing and validation happen under the GIL); the core only
 /// consults membership.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleSet(u32);
 
+define_log_rules! {
+    default_count = 11,
+    default: [
+        (
+            /// Mask `scheme://user:password@host` userinfo passwords.
+            UriUserinfo => (URI_USERINFO, 1 << 1, "uri_userinfo")
+        ),
+        (
+            /// Drop PostgreSQL DETAIL lines (both spellings of the separator).
+            PgDetailLines => (PG_DETAIL_LINES, 1, "pg_detail_lines")
+        ),
+        (
+            /// Mask `Authorization:` credentials (raw, JSON/repr quoted, or
+            /// escaped) and guarded standalone `Bearer`/`Token`/`Basic`
+            /// credentials.
+            AuthHeaders => (AUTH_HEADERS, 1 << 6, "auth_headers")
+        ),
+        (
+            /// Mask HTTP `Cookie` and `Set-Cookie` header values whole (raw,
+            /// JSON/repr quoted, escaped, or wrapper-quoted), guarded on a leading
+            /// RFC 6265 `<cookie-name>=` token.
+            CookieHeaders => (COOKIE_HEADERS, 1 << 11, "cookie_headers")
+        ),
+        (
+            /// Mask the OAuth credential parameters (`access_token`,
+            /// `refresh_token`, `id_token`, `client_secret`, `client_assertion` and
+            /// their camelCase spellings), backslash escapes included.
+            OauthTokens => (OAUTH_TOKENS, 1 << 7, "oauth_tokens")
+        ),
+        (
+            /// Mask bare JWS compact tokens (two `eyJ`-led base64url segments
+            /// plus a signature segment, dot-separated).
+            JwtTokens => (JWT_TOKENS, 1 << 8, "jwt_tokens")
+        ),
+        (
+            /// Mask presigned-URL signature parameters (`X-Amz-Signature`,
+            /// `X-Amz-Security-Token`, `X-Goog-Signature`, `signature`, `sig`).
+            PresignedUrlSigs => (PRESIGNED_URL_SIGS, 1 << 9, "presigned_url_sigs")
+        ),
+        (
+            /// Mask shared credential query parameters (`[?&]`-anchored, the six
+            /// shared credential names).
+            UriQueryCreds => (URI_QUERY_CREDS, 1 << 2, "uri_query_creds")
+        ),
+        (
+            /// Mask the EXTENDED credential-key set under the same `[?&]` anchor
+            /// (the shared six plus the ops-standard query-parameter names; see
+            /// the module docs for the set's sources and the new-name-not-
+            /// parameter decision).
+            UriQueryCredsExtended => (
+                URI_QUERY_CREDS_EXTENDED,
+                1 << 5,
+                "uri_query_creds_extended"
+            )
+        ),
+        (
+            /// Mask shared credential conninfo keywords (libpq lookbehind-anchored;
+            /// see the module docs — the two conninfo names select the two anchor
+            /// grammars of ONE pass).
+            LibpqConninfoCreds => (LIBPQ_CONNINFO_CREDS, 1 << 3, "libpq_conninfo_creds")
+        ),
+        (
+            /// Mask secret-token material (the `secret_impl` high-precision
+            /// grammars: AWS access keys, Slack tokens, Stripe keys, prefixed
+            /// GitHub tokens and PATs, PEM private-key blocks and the
+            /// major-service vendor grammars), each span spliced to `***`.
+            SecretTokens => (SECRET_TOKENS, 1 << 4, "secret_tokens")
+        ),
+    ],
+    opt_in: [
+        (
+            /// Mask a PEM BEGIN header whose matching END never arrives (opt-in:
+            /// through end of text, the fail-closed direction).
+            PemKeyTruncated => (PEM_KEY_TRUNCATED, 1 << 10, "pem_key_truncated")
+        ),
+        (
+            /// Mask the whole userinfo segment of `scheme://userinfo@host`
+            /// (`uri_userinfo`'s widest mode, covering passwordless authorities
+            /// too).
+            UriUserinfoFull => (URI_USERINFO_FULL, 1 << 12, "uri_userinfo_full")
+        ),
+        (
+            /// Mask token-shaped bare `Bearer <token>` spans (opt-in: the wider
+            /// shape `auth_headers`' bare-scheme guard deliberately spares).
+            BareBearer => (BARE_BEARER, 1 << 13, "bare_bearer")
+        ),
+        (
+            /// Mask the EXTENDED credential-key set at a byte-0, `?`, or `&` anchor
+            /// (opt-in: `uri_query_creds_extended`'s wider anchor, so an index-0
+            /// `key=`, `token=`, `auth=`, `pw=`, or `secret=` masks too).
+            UriQueryCredsBare => (URI_QUERY_CREDS_BARE, 1 << 14, "uri_query_creds_bare")
+        ),
+        (
+            /// Mask `Authorization`/`Proxy-Authorization` credentials under the known
+            /// [`AUTH_HEADER_SCHEMES`] table, eligible unknown schemes, and the
+            /// structural RFC 9110 §11.4 value grammar, including scheme-less opaque
+            /// tokens (opt-in: `auth_headers`' wider header, scheme, and value set).
+            AuthHeadersExtended => (AUTH_HEADERS_EXTENDED, 1 << 15, "auth_headers_extended")
+        ),
+        (
+            /// Mask the userinfo of a passwordless `scheme://token@host` authority
+            /// (opt-in: `uri_userinfo` masks only the password of a `user:password`
+            /// authority).
+            UriUserinfoPasswordless => (
+                URI_USERINFO_PASSWORDLESS,
+                1 << 16,
+                "uri_userinfo_passwordless"
+            )
+        ),
+        (
+            /// Mask every non-empty `Authorization`/`Proxy-Authorization` value that
+            /// the known scheme table does not vouch for, failing closed to the
+            /// whole value (opt-in: `auth_headers_extended` spares a scheme-less
+            /// value it cannot classify).
+            AuthHeadersStrict => (AUTH_HEADERS_STRICT, 1 << 17, "auth_headers_strict")
+        ),
+        (
+            /// Mask token-shaped bare `Bearer` runs whose only credential tell is
+            /// their length and a single alphanumeric byte (opt-in: `bare_bearer`
+            /// additionally requires one of its two shape guards).
+            BareBearerStrict => (BARE_BEARER_STRICT, 1 << 18, "bare_bearer_strict")
+        ),
+        (
+            /// Mask the values of the six `*api-key`/`api_key` header names (opt-in:
+            /// no default rule frames those names).
+            ApiKeyHeaders => (API_KEY_HEADERS, 1 << 19, "api_key_headers")
+        ),
+    ],
+}
+
 impl RuleSet {
     /// The empty selection: `rules=[]`, the identity.
     pub const EMPTY: Self = Self(0);
-    /// Drop PostgreSQL DETAIL lines (both spellings of the separator).
-    pub const PG_DETAIL_LINES: Self = Self(1);
-    /// Mask `scheme://user:password@host` userinfo passwords.
-    pub const URI_USERINFO: Self = Self(2);
-    /// Mask the whole userinfo segment of `scheme://userinfo@host`
-    /// (`uri_userinfo`'s widest mode, covering passwordless authorities
-    /// too).
-    pub const URI_USERINFO_FULL: Self = Self(4096);
-    /// Mask shared credential query parameters (`[?&]`-anchored, the six
-    /// shared credential names).
-    pub const URI_QUERY_CREDS: Self = Self(4);
-    /// Mask shared credential conninfo keywords (libpq lookbehind-anchored;
-    /// see the module docs — the two conninfo names select the two anchor
-    /// grammars of ONE pass).
-    pub const LIBPQ_CONNINFO_CREDS: Self = Self(8);
-    /// Mask secret-token material (the `secret_impl` high-precision
-    /// grammars: AWS access keys, Slack tokens, Stripe keys, prefixed
-    /// GitHub tokens and PATs, PEM private-key blocks and the
-    /// major-service vendor grammars), each span spliced to `***`.
-    pub const SECRET_TOKENS: Self = Self(16);
-    /// Mask the EXTENDED credential-key set under the same `[?&]` anchor
-    /// (the shared six plus the ops-standard query-parameter names; see
-    /// the module docs for the set's sources and the new-name-not-
-    /// parameter decision).
-    pub const URI_QUERY_CREDS_EXTENDED: Self = Self(32);
-    /// Mask `Authorization:` credentials (raw, JSON/repr quoted, or
-    /// escaped) and guarded standalone `Bearer`/`Token`/`Basic`
-    /// credentials.
-    pub const AUTH_HEADERS: Self = Self(64);
-    /// Mask token-shaped bare `Bearer <token>` spans (opt-in: the wider
-    /// shape `auth_headers`' bare-scheme guard deliberately spares).
-    pub const BARE_BEARER: Self = Self(8192);
-    /// Mask the OAuth credential parameters (`access_token`,
-    /// `refresh_token`, `id_token`, `client_secret`, `client_assertion` and
-    /// their camelCase spellings), backslash escapes included.
-    pub const OAUTH_TOKENS: Self = Self(128);
-    /// Mask bare JWS compact tokens (two `eyJ`-led base64url segments
-    /// plus a signature segment, dot-separated).
-    pub const JWT_TOKENS: Self = Self(256);
-    /// Mask presigned-URL signature parameters (`X-Amz-Signature`,
-    /// `X-Amz-Security-Token`, `X-Goog-Signature`, `signature`, `sig`).
-    pub const PRESIGNED_URL_SIGS: Self = Self(512);
-    /// Mask a PEM BEGIN header whose matching END never arrives (opt-in:
-    /// through end of text, the fail-closed direction).
-    pub const PEM_KEY_TRUNCATED: Self = Self(1024);
-    /// Mask HTTP `Cookie` and `Set-Cookie` header values whole (raw,
-    /// JSON/repr quoted, escaped, or wrapper-quoted), guarded on a leading
-    /// RFC 6265 `<cookie-name>=` token.
-    pub const COOKIE_HEADERS: Self = Self(2048);
-    /// Mask the EXTENDED credential-key set at a byte-0, `?`, or `&` anchor
-    /// (opt-in: `uri_query_creds_extended`'s wider anchor, so an index-0
-    /// `key=`, `token=`, `auth=`, `pw=`, or `secret=` masks too).
-    pub const URI_QUERY_CREDS_BARE: Self = Self(1 << 14);
-    /// Mask `Authorization`/`Proxy-Authorization` credentials under the known
-    /// [`AUTH_HEADER_SCHEMES`] table, eligible unknown schemes, and the
-    /// structural RFC 9110 §11.4 value grammar, including scheme-less opaque
-    /// tokens (opt-in: `auth_headers`' wider header, scheme, and value set).
-    pub const AUTH_HEADERS_EXTENDED: Self = Self(1 << 15);
-    /// Mask the userinfo of a passwordless `scheme://token@host` authority
-    /// (opt-in: `uri_userinfo` masks only the password of a `user:password`
-    /// authority).
-    pub const URI_USERINFO_PASSWORDLESS: Self = Self(1 << 16);
-    /// Mask every non-empty `Authorization`/`Proxy-Authorization` value that
-    /// the known scheme table does not vouch for, failing closed to the
-    /// whole value (opt-in: `auth_headers_extended` spares a scheme-less
-    /// value it cannot classify).
-    pub const AUTH_HEADERS_STRICT: Self = Self(1 << 17);
-    /// Mask token-shaped bare `Bearer` runs whose only credential tell is
-    /// their length and a single alphanumeric byte (opt-in: `bare_bearer`
-    /// additionally requires one of its two shape guards).
-    pub const BARE_BEARER_STRICT: Self = Self(1 << 18);
-    /// Mask the values of the six `*api-key`/`api_key` header names (opt-in:
-    /// no default rule frames those names).
-    pub const API_KEY_HEADERS: Self = Self(1 << 19);
-    /// `rules=None` / `LOG_RULES_DEFAULT`: the eleven high-precision rules.
-    pub const DEFAULT: Self = Self(
-        Self::PG_DETAIL_LINES.0
-            | Self::URI_USERINFO.0
-            | Self::URI_QUERY_CREDS.0
-            | Self::LIBPQ_CONNINFO_CREDS.0
-            | Self::SECRET_TOKENS.0
-            | Self::URI_QUERY_CREDS_EXTENDED.0
-            | Self::AUTH_HEADERS.0
-            | Self::COOKIE_HEADERS.0
-            | Self::OAUTH_TOKENS.0
-            | Self::JWT_TOKENS.0
-            | Self::PRESIGNED_URL_SIGS.0,
-    );
-    /// `LOG_RULES_ALL`: the default plus the nine opt-in lanes (truncated
-    /// PEM, full and passwordless userinfo, bare and strict bare bearer, bare
-    /// query credentials, and the extended, strict, and api-key header
-    /// grammars).
-    pub const ALL: Self = Self(
-        Self::DEFAULT.0
-            | Self::PEM_KEY_TRUNCATED.0
-            | Self::URI_USERINFO_FULL.0
-            | Self::BARE_BEARER.0
-            | Self::URI_QUERY_CREDS_BARE.0
-            | Self::AUTH_HEADERS_EXTENDED.0
-            | Self::URI_USERINFO_PASSWORDLESS.0
-            | Self::AUTH_HEADERS_STRICT.0
-            | Self::BARE_BEARER_STRICT.0
-            | Self::API_KEY_HEADERS.0,
-    );
 
     fn pg_detail_lines(self) -> bool {
         self.0 & Self::PG_DETAIL_LINES.0 != 0
@@ -1571,33 +1686,6 @@ impl RuleSet {
     /// there.
     pub fn from_name(name: &str) -> Option<Self> {
         LogRule::from_name(name).map(Self::from_rule)
-    }
-
-    /// The single-rule selection one [`LogRule`] names: the per-rule view of
-    /// the bit set the bindings' `rules=` parsers read.
-    pub(crate) fn from_rule(rule: LogRule) -> Self {
-        match rule {
-            LogRule::UriUserinfo => Self::URI_USERINFO,
-            LogRule::UriUserinfoFull => Self::URI_USERINFO_FULL,
-            LogRule::PgDetailLines => Self::PG_DETAIL_LINES,
-            LogRule::AuthHeaders => Self::AUTH_HEADERS,
-            LogRule::CookieHeaders => Self::COOKIE_HEADERS,
-            LogRule::OauthTokens => Self::OAUTH_TOKENS,
-            LogRule::JwtTokens => Self::JWT_TOKENS,
-            LogRule::PresignedUrlSigs => Self::PRESIGNED_URL_SIGS,
-            LogRule::UriQueryCreds => Self::URI_QUERY_CREDS,
-            LogRule::UriQueryCredsExtended => Self::URI_QUERY_CREDS_EXTENDED,
-            LogRule::LibpqConninfoCreds => Self::LIBPQ_CONNINFO_CREDS,
-            LogRule::SecretTokens => Self::SECRET_TOKENS,
-            LogRule::PemKeyTruncated => Self::PEM_KEY_TRUNCATED,
-            LogRule::BareBearer => Self::BARE_BEARER,
-            LogRule::UriQueryCredsBare => Self::URI_QUERY_CREDS_BARE,
-            LogRule::AuthHeadersExtended => Self::AUTH_HEADERS_EXTENDED,
-            LogRule::UriUserinfoPasswordless => Self::URI_USERINFO_PASSWORDLESS,
-            LogRule::AuthHeadersStrict => Self::AUTH_HEADERS_STRICT,
-            LogRule::BareBearerStrict => Self::BARE_BEARER_STRICT,
-            LogRule::ApiKeyHeaders => Self::API_KEY_HEADERS,
-        }
     }
 
     /// The preset one of the namespace-preset names (`"default"`, `"all"`)
@@ -1825,7 +1913,12 @@ impl RuleSet {
             libpq_conninfo_creds,
             secret_rules,
         } = self.fused_lanes();
+        let anchor_aware_all = self.single_anchor_aware_rule();
         let mut lanes: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut strict_auth_indices = LaneIndices::new();
+        let mut anchor_aware_indices = LaneIndices::new();
+        let mut companion_indices = LaneIndices::new();
+        let mut api_key_owner_indices = LaneIndices::new();
         // The full mask contains the password span, so ordinary resolution
         // suppresses the narrower duplicate. Retain that duplicate only under
         // an exempt full span. The passwordless lane shares the full span and
@@ -1876,48 +1969,43 @@ impl RuleSet {
             lanes.push(drop_detail_escaped_edits(text));
         }
         let anchors = auth.anchors | extra_anchors;
-        let auth_scan =
-            scan_auth_lanes(text, auth, extra_anchors, strict_companion, allow.is_some());
-        let mut strict_auth_lanes = Vec::new();
-        if let Some(index) = auth_scan.strict_list
-            && !auth_scan.lists[index].is_empty()
-        {
-            strict_auth_lanes.push(auth_scan.lists[index].clone());
-        }
+        let AuthLaneScan {
+            lists: auth_lists,
+            count: auth_list_count,
+            strict_candidate_frames,
+            companion_list_count,
+            strict_bare_lists,
+            strict_list,
+        } = scan_auth_lanes(text, auth, extra_anchors, strict_companion, allow.is_some());
         let legacy_free_anchors = anchors.without_legacy();
-        let anchor_aware_all = self.single_anchor_aware_rule();
-        let mut anchor_aware_lanes: Vec<Vec<(usize, usize)>> = Vec::new();
         let mut container_lanes: Vec<Vec<(usize, usize)>> = Vec::new();
         let mut exempt_regions: Vec<(usize, usize)> = Vec::new();
-        if let Some(bare_lists) = &auth_scan.strict_bare_lists
+        if let Some(bare_lists) = &strict_bare_lists
             && let Some(allow_fn) = allow.as_deref_mut()
         {
             let split = split_list_exempt_elements(text, bare_lists, allow_fn, legacy_free_anchors);
             exempt_regions.extend_from_slice(&split.exempt);
             if !split.masked.is_empty() {
-                strict_auth_lanes.push(split.masked.clone());
-            }
-            if !split.masked.is_empty() && !anchor_aware_all {
-                anchor_aware_lanes.push(split.masked.clone());
-            }
-            lanes.push(split.masked);
-        }
-        // Provenance uses the same k-way merge and span order as the emitted
-        // lanes, so exemption filtering can use binary search without sorting
-        // or rescanning all earlier companion spans per candidate.
-        let mut strict_auth_spans = merge_lane_spans(strict_auth_lanes);
-        let companion_lists = &auth_scan.lists[..auth_scan.companion_list_count];
-        let mut auth_companion_spans = if companion_lists.iter().all(Vec::is_empty) {
-            Vec::new()
-        } else {
-            merge_lane_spans(companion_lists.to_vec())
-        };
-        for list in auth_scan.lists.into_iter().take(auth_scan.count) {
-            if !list.is_empty() {
+                let idx = push_lane(&mut lanes, split.masked);
+                strict_auth_indices.push(idx);
                 if !anchor_aware_all {
-                    anchor_aware_lanes.push(list.clone());
+                    anchor_aware_indices.push(idx);
                 }
-                lanes.push(list);
+            }
+        }
+        for (list_index, list) in auth_lists.into_iter().enumerate().take(auth_list_count) {
+            if list.is_empty() {
+                continue;
+            }
+            let idx = push_lane(&mut lanes, list);
+            if strict_list == Some(list_index) {
+                strict_auth_indices.push(idx);
+            }
+            if list_index < companion_list_count {
+                companion_indices.push(idx);
+            }
+            if !anchor_aware_all {
+                anchor_aware_indices.push(idx);
             }
         }
         if cookie_headers {
@@ -1927,10 +2015,8 @@ impl RuleSet {
                 container_lanes.push(containers);
             }
         }
-        let mut api_key_owner_spans: Vec<(usize, usize)> = Vec::new();
         let mut api_key_query_fallback_spans: Vec<(usize, usize)> = Vec::new();
         if api_key_headers {
-            let mut owner_lanes: Vec<Vec<(usize, usize)>> = Vec::new();
             if let Some(allow_fn) = allow.as_deref_mut() {
                 let mut bare_lists = BareListSpans::default();
                 let spans =
@@ -1938,27 +2024,30 @@ impl RuleSet {
                 let split =
                     split_list_exempt_elements(text, &bare_lists, allow_fn, legacy_free_anchors);
                 exempt_regions.extend_from_slice(&split.exempt);
-                if !anchor_aware_all {
-                    if !split.masked.is_empty() {
-                        anchor_aware_lanes.push(split.masked.clone());
-                    }
-                    if !spans.is_empty() {
-                        anchor_aware_lanes.push(spans.clone());
+                if !split.masked.is_empty() {
+                    let idx = push_lane(&mut lanes, split.masked);
+                    api_key_owner_indices.push(idx);
+                    if !anchor_aware_all {
+                        anchor_aware_indices.push(idx);
                     }
                 }
-                owner_lanes.push(split.masked.clone());
-                owner_lanes.push(spans.clone());
-                lanes.push(split.masked);
-                lanes.push(spans);
+                if !spans.is_empty() {
+                    let idx = push_lane(&mut lanes, spans);
+                    api_key_owner_indices.push(idx);
+                    if !anchor_aware_all {
+                        anchor_aware_indices.push(idx);
+                    }
+                }
             } else {
                 let spans = mask_api_key_headers_edits(text, anchors);
-                if !anchor_aware_all && !spans.is_empty() {
-                    anchor_aware_lanes.push(spans.clone());
+                if !spans.is_empty() {
+                    let idx = push_lane(&mut lanes, spans);
+                    api_key_owner_indices.push(idx);
+                    if !anchor_aware_all {
+                        anchor_aware_indices.push(idx);
+                    }
                 }
-                owner_lanes.push(spans.clone());
-                lanes.push(spans);
             }
-            api_key_owner_spans = merge_lane_spans(owner_lanes);
         }
         if oauth_tokens {
             let mut containers: Vec<(usize, usize)> = Vec::new();
@@ -2009,67 +2098,56 @@ impl RuleSet {
         } else {
             merge_exempt_regions(exempt_regions)
         };
-        if !merged_exempt_regions.is_empty() {
-            // Auth companion fallbacks may be credential-only spans that overlap
-            // a preserved strict list element. Subtract the exempt regions from
-            // those fallback spans so the preserved element stays untouched
-            // while any non-exempt credential outside it still masks. Every
-            // provenance list follows the same rewrite so it stays an ordered
-            // subset of the emitted spans.
-            let companion_before = auth_companion_spans.clone();
-            rewrite_allowlist_spans(
-                text,
-                &mut auth_companion_spans,
-                &companion_before,
-                &merged_exempt_regions,
-            );
-            canonicalize_provenance_spans(&mut auth_companion_spans);
+        // Auth companion fallbacks may be credential-only spans that overlap
+        // a preserved strict list element. Subtract the exempt regions from
+        // those fallback spans so the preserved element stays untouched
+        // while any non-exempt credential outside it still masks. Every
+        // provenance list is derived from the same lane buffers after that
+        // rewrite, so it stays an ordered subset of the emitted spans.
+        let companion_before = if merged_exempt_regions.is_empty() {
+            None
+        } else {
+            Some(merge_indexed_lanes(&lanes, &companion_indices))
+        };
+        if let Some(companion_before) = companion_before.as_ref() {
             for lane in &mut lanes {
-                rewrite_allowlist_spans(text, lane, &companion_before, &merged_exempt_regions);
-            }
-            for lane in &mut anchor_aware_lanes {
-                rewrite_allowlist_spans(text, lane, &companion_before, &merged_exempt_regions);
+                rewrite_allowlist_spans(text, lane, companion_before, &merged_exempt_regions);
             }
             for lane in &mut container_lanes {
-                rewrite_allowlist_spans(text, lane, &companion_before, &merged_exempt_regions);
+                rewrite_allowlist_spans(text, lane, companion_before, &merged_exempt_regions);
                 canonicalize_provenance_spans(lane);
             }
             rewrite_allowlist_spans(
                 text,
-                &mut strict_auth_spans,
-                &companion_before,
-                &merged_exempt_regions,
-            );
-            canonicalize_provenance_spans(&mut strict_auth_spans);
-            rewrite_allowlist_spans(
-                text,
-                &mut api_key_owner_spans,
-                &companion_before,
-                &merged_exempt_regions,
-            );
-            canonicalize_provenance_spans(&mut api_key_owner_spans);
-            rewrite_allowlist_spans(
-                text,
                 &mut api_key_query_fallback_spans,
-                &companion_before,
+                companion_before,
                 &merged_exempt_regions,
             );
             canonicalize_provenance_spans(&mut api_key_query_fallback_spans);
         }
+        let mut strict_auth_spans = merge_indexed_lanes(&lanes, &strict_auth_indices);
+        let mut auth_companion_spans = merge_indexed_lanes(&lanes, &companion_indices);
+        let mut api_key_owner_spans = merge_indexed_lanes(&lanes, &api_key_owner_indices);
+        if !merged_exempt_regions.is_empty() {
+            canonicalize_provenance_spans(&mut strict_auth_spans);
+            canonicalize_provenance_spans(&mut auth_companion_spans);
+            canonicalize_provenance_spans(&mut api_key_owner_spans);
+        }
+        let anchor_aware = if anchor_aware_all {
+            Vec::new()
+        } else {
+            merge_indexed_lanes(&lanes, &anchor_aware_indices)
+        };
         RuleSpans {
-            spans: merge_lane_spans(lanes),
+            spans: merge_owned_lane_spans(lanes),
             strict_auth: strict_auth_spans,
-            strict_candidate_frames: auth_scan.strict_candidate_frames,
+            strict_candidate_frames,
             auth_companion: auth_companion_spans,
             api_key_owner: api_key_owner_spans,
             api_key_query_fallback: api_key_query_fallback_spans,
             anchor_aware_all,
-            anchor_aware: if anchor_aware_all {
-                Vec::new()
-            } else {
-                merge_lane_spans(anchor_aware_lanes)
-            },
-            quoted_containers: merge_lane_spans(container_lanes),
+            anchor_aware,
+            quoted_containers: merge_owned_lane_spans(container_lanes),
             exempt_regions: merged_exempt_regions,
         }
     }
@@ -2321,53 +2399,6 @@ impl AuthLanes {
 /// complement, basic and extended strict-frame fallbacks, `bare_bearer`, and
 /// `bare_bearer_strict`.
 const AUTH_LANE_CAPACITY: usize = 6;
-
-/// The `LOG_RULES_DEFAULT` tuple: the eleven high-precision rules, in
-/// canonical pass order (the extended query key set rides in the single
-/// conninfo pass after the protocol rules). The `rules=` error message
-/// prints [`LOG_RULES_ALL_NAMES`], which is this tuple plus the opt-in
-/// lanes, so the accepted set a caller sees is the same order the docs use.
-pub const LOG_RULES_DEFAULT_NAMES: [&str; 11] = [
-    "uri_userinfo",
-    "pg_detail_lines",
-    "auth_headers",
-    "cookie_headers",
-    "oauth_tokens",
-    "jwt_tokens",
-    "presigned_url_sigs",
-    "uri_query_creds",
-    "uri_query_creds_extended",
-    "libpq_conninfo_creds",
-    "secret_tokens",
-];
-
-/// The `LOG_RULES_ALL` tuple: the default rules plus the nine opt-in lanes,
-/// appended after them so
-/// `LOG_RULES_ALL_NAMES[..LOG_RULES_DEFAULT_NAMES.len()]` stays the default
-/// tuple. Exposed as `&[&str]` rather than a fixed-size array so extending the
-/// rule set is not a breaking Rust change.
-pub const LOG_RULES_ALL_NAMES: &[&str] = &[
-    "uri_userinfo",
-    "pg_detail_lines",
-    "auth_headers",
-    "cookie_headers",
-    "oauth_tokens",
-    "jwt_tokens",
-    "presigned_url_sigs",
-    "uri_query_creds",
-    "uri_query_creds_extended",
-    "libpq_conninfo_creds",
-    "secret_tokens",
-    "pem_key_truncated",
-    "uri_userinfo_full",
-    "bare_bearer",
-    "uri_query_creds_bare",
-    "auth_headers_extended",
-    "uri_userinfo_passwordless",
-    "auth_headers_strict",
-    "bare_bearer_strict",
-    "api_key_headers",
-];
 
 impl std::ops::BitOrAssign for RuleSet {
     fn bitor_assign(&mut self, rhs: Self) {
@@ -4588,9 +4619,36 @@ fn value_spans(
     spans
 }
 
+/// One serialized `AUTH_HEADER_NAMES` array opener found at a candidate key.
+#[derive(Clone, Copy)]
+enum SerializedAuthArray {
+    /// The bounded legacy frame (quote arity 0..=2).
+    Bounded {
+        key_frame: AuthValueFrame,
+        bracket_pos: usize,
+    },
+    /// The arbitrary-arity frame (quote arity 3 or deeper).
+    Deep {
+        encoding: ArrayEncoding,
+        bracket_pos: usize,
+    },
+}
+
+/// Cheap first-byte gate for the auth-header scalar and serialized-array
+/// probes. The closed ASCII starts are `a`/`p` for the header names and the
+/// array key names, and `b`/`t` for the standalone `Bearer`/`Basic`/`Token`
+/// schemes. Every non-ASCII byte falls through because Python's IGNORECASE
+/// folding can map a multi-byte scalar to an ASCII literal.
+#[inline]
+fn is_auth_candidate_start(b: u8) -> bool {
+    b >= 0x80 || matches!(b, b'a' | b'A' | b'p' | b'P' | b'b' | b'B' | b't' | b'T')
+}
+
 /// The colon and bracket offsets of a colon-delimited quoted `AUTH_HEADER_NAMES`
 /// array key whose name starts at `pos`, when the key opens a serialized array.
-fn serialized_auth_array_at(text: &str, pos: usize) -> Option<(usize, AuthValueFrame, usize)> {
+/// One name-prefix probe serves both the bounded legacy frame (arity 0..=2) and
+/// the arbitrary-arity deep frame (arity 3+).
+fn serialized_auth_array_at(text: &str, pos: usize) -> Option<SerializedAuthArray> {
     let bytes = text.as_bytes();
     if !bytes.get(pos).is_some_and(u8::is_ascii_alphabetic) {
         return None;
@@ -4600,23 +4658,15 @@ fn serialized_auth_array_at(text: &str, pos: usize) -> Option<(usize, AuthValueF
         if name_end > bytes.len() || !bytes[pos..name_end].eq_ignore_ascii_case(name.as_bytes()) {
             continue;
         }
-        let close_len = match bytes.get(name_end) {
-            Some(b'"' | b'\'') => 1,
-            Some(b'\\') => {
-                if matches!(bytes.get(name_end + 1), Some(b'"' | b'\'')) {
-                    2
-                } else if bytes.get(name_end + 1) == Some(&b'\\')
-                    && matches!(bytes.get(name_end + 2), Some(b'"' | b'\''))
-                {
-                    3
-                } else {
-                    continue;
-                }
-            }
-            _ => continue,
-        };
-        let after_name = name_end + close_len;
-        let colon = skip_hspace(bytes, after_name);
+        let mut quote_pos = name_end;
+        while quote_pos < bytes.len() && bytes[quote_pos] == b'\\' {
+            quote_pos += 1;
+        }
+        let arity = quote_pos.checked_sub(name_end)?;
+        if !matches!(bytes.get(quote_pos), Some(b'"' | b'\'')) {
+            continue;
+        }
+        let colon = skip_hspace(bytes, quote_pos + 1);
         if bytes.get(colon) != Some(&b':') {
             continue;
         }
@@ -4624,14 +4674,33 @@ fn serialized_auth_array_at(text: &str, pos: usize) -> Option<(usize, AuthValueF
         if bytes.get(bracket_pos) != Some(&b'[') {
             continue;
         }
-        if let Some((name_start, key_frame)) = serialized_array_key_before(
+        if arity < 3 {
+            let close_len = arity + 1;
+            if let Some((name_start, key_frame)) = serialized_array_key_before(
+                &AUTH_HEADER_NAMES,
+                bytes,
+                colon,
+                pos.saturating_sub(close_len),
+            ) && name_start == pos
+            {
+                return Some(SerializedAuthArray::Bounded {
+                    key_frame,
+                    bracket_pos,
+                });
+            }
+        } else if let Some((name_start, encoding)) = serialized_array_key_with_arity_before(
             &AUTH_HEADER_NAMES,
             bytes,
             colon,
-            pos.saturating_sub(close_len),
+            pos.saturating_sub(arity + 1),
+            arity,
+            ArrayEncoding::stride_for_arity(arity),
         ) && name_start == pos
         {
-            return Some((colon, key_frame, bracket_pos));
+            return Some(SerializedAuthArray::Deep {
+                encoding,
+                bracket_pos,
+            });
         }
     }
     None
@@ -4647,53 +4716,6 @@ fn encoded_deep_array_shape(
     let (_, arity) = cookie_enclosing_encoded_frame(text, at, memo)?;
     let stride = ArrayEncoding::stride_for_arity(arity);
     (arity > 0).then_some((arity + stride, stride * 2))
-}
-
-/// Match a colon-delimited quoted `AUTH_HEADER_NAMES` array key whose name
-/// starts at `pos` at whatever raw backslash arity its closing quote uses,
-/// without scanning backward past the candidate key's own quote run.
-fn serialized_auth_array_at_any_arity(
-    text: &str,
-    pos: usize,
-) -> Option<(usize, ArrayEncoding, usize)> {
-    let bytes = text.as_bytes();
-    if !bytes.get(pos).is_some_and(u8::is_ascii_alphabetic) {
-        return None;
-    }
-    for name in AUTH_HEADER_NAMES {
-        let name_end = pos.checked_add(name.len())?;
-        if name_end > bytes.len() || !bytes[pos..name_end].eq_ignore_ascii_case(name.as_bytes()) {
-            continue;
-        }
-        let mut quote_pos = name_end;
-        while quote_pos < bytes.len() && bytes[quote_pos] == b'\\' {
-            quote_pos += 1;
-        }
-        let arity = quote_pos.checked_sub(name_end)?;
-        if arity < 3 || !matches!(bytes.get(quote_pos), Some(b'"' | b'\'')) {
-            continue;
-        }
-        let colon = skip_hspace(bytes, quote_pos + 1);
-        if bytes.get(colon) != Some(&b':') {
-            continue;
-        }
-        let bracket_pos = skip_hspace(bytes, colon + 1);
-        if bytes.get(bracket_pos) != Some(&b'[') {
-            continue;
-        }
-        if let Some((name_start, encoding)) = serialized_array_key_with_arity_before(
-            &AUTH_HEADER_NAMES,
-            bytes,
-            colon,
-            pos.saturating_sub(arity + 1),
-            arity,
-            ArrayEncoding::stride_for_arity(arity),
-        ) && name_start == pos
-        {
-            return Some((colon, encoding, bracket_pos));
-        }
-    }
-    None
 }
 
 /// Mask `Authorization` header credentials and standalone
@@ -4715,10 +4737,16 @@ fn mask_auth_headers_edits(text: &str, anchors: PreservedAnchors) -> Vec<(usize,
             }
             ProsePosition::Unbounded | ProsePosition::OutsideUnclosedNested => None,
         };
-        let bounded_array = serialized_auth_array_at(text, pos);
-        if bounded_array.is_none()
-            && let Some((_colon, mut encoding, bracket_pos)) =
-                serialized_auth_array_at_any_arity(text, pos)
+        let candidate = is_auth_candidate_start(text.as_bytes()[pos]);
+        let array_match = if candidate {
+            serialized_auth_array_at(text, pos)
+        } else {
+            None
+        };
+        if let Some(SerializedAuthArray::Deep {
+            mut encoding,
+            bracket_pos,
+        }) = array_match
             && let Some((active_arity, active_stride)) = prose_bounds
                 .map(|span| (span.embedded_arity, span.embedded_stride))
                 .filter(|&(arity, _)| arity >= 3)
@@ -4731,7 +4759,11 @@ fn mask_auth_headers_edits(text: &str, anchors: PreservedAnchors) -> Vec<(usize,
             pos = driver.next_cursor(&outcome, bracket_pos, outcome.emitted_any);
             continue;
         }
-        if let Some((_colon, key_frame, bracket_pos)) = bounded_array {
+        if let Some(SerializedAuthArray::Bounded {
+            key_frame,
+            bracket_pos,
+        }) = array_match
+        {
             let outcome = driver.legacy_array(text, bracket_pos, key_frame);
             debug_assert!(!outcome.has_prose_element || ArrayLane::AuthBasic.is_reentry());
             pos = driver.next_cursor(&outcome, bracket_pos, true);
@@ -4742,8 +4774,12 @@ fn mask_auth_headers_edits(text: &str, anchors: PreservedAnchors) -> Vec<(usize,
             continue;
         }
         let (scan_text, scan_memo) = driver.scalar_input(text, prose_bounds);
-        let scalar_span = auth_header_value(scan_text, pos, anchors, scan_memo)
-            .or_else(|| bare_scheme_value(scan_text, pos, anchors, scan_memo));
+        let scalar_span = if candidate {
+            auth_header_value(scan_text, pos, anchors, scan_memo)
+                .or_else(|| bare_scheme_value(scan_text, pos, anchors, scan_memo))
+        } else {
+            None
+        };
         if let Some((mut start, mut end)) = scalar_span {
             if let Some(span) = prose_bounds {
                 let bytes = text.as_bytes();
@@ -23652,6 +23688,49 @@ fn merge_span_cmp(a: (usize, usize), b: (usize, usize)) -> std::cmp::Ordering {
     a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1))
 }
 
+/// Upper bound on lane streams passed to one k-way merge: the canonical
+/// chain can emit at most one lane per log-rule family plus its split
+/// provenance lanes. Keeping the cursor and reference scratch on the stack
+/// avoids heap allocations on the merge hot path.
+const MAX_MERGE_LANES: usize = 32;
+
+/// A bounded set of lane indices into one owned lane buffer, used for the
+/// provenance groups of [`RuleSet::spans_with_allowlist`].
+#[derive(Clone, Copy)]
+struct LaneIndices {
+    indices: [usize; MAX_MERGE_LANES],
+    len: usize,
+}
+
+impl LaneIndices {
+    const fn new() -> Self {
+        Self {
+            indices: [0; MAX_MERGE_LANES],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, index: usize) {
+        debug_assert!(
+            self.len < MAX_MERGE_LANES,
+            "lane provenance exceeds merge bound"
+        );
+        self.indices[self.len] = index;
+        self.len += 1;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.indices[..self.len].iter().copied()
+    }
+}
+
+#[inline]
+fn push_lane(lanes: &mut Vec<Vec<(usize, usize)>>, lane: Vec<(usize, usize)>) -> usize {
+    let index = lanes.len();
+    lanes.push(lane);
+    index
+}
+
 /// Merge start-ordered lane span streams for [`RuleSet::spans`]: each output
 /// position is the lane head with the smallest `(start asc, end desc, lane
 /// asc)` key, so the result is start-ordered, longest-first at a shared
@@ -23662,28 +23741,39 @@ fn merge_span_cmp(a: (usize, usize), b: (usize, usize)) -> std::cmp::Ordering {
 ///
 /// Each lane is start-ordered; the linear scan for the smallest head is
 /// O(active lanes) per emitted span and the lane count is bounded by the
-/// twenty log rules, so the merge is linear in the buffered spans. A
-/// selection that leaves at most one non-empty lane returns that lane's own
-/// buffer (an empty buffer for none), so the common single-rule builtin path
-/// pays no merge copy.
-fn merge_lane_spans(mut lanes: Vec<Vec<(usize, usize)>>) -> Vec<(usize, usize)> {
-    for lane in &lanes {
+/// twenty log rules, so the merge is linear in the buffered spans.
+fn merge_lane_spans(lanes: &[&[(usize, usize)]]) -> Vec<(usize, usize)> {
+    for lane in lanes {
         debug_assert!(
             lane.iter().all(|&(start, end)| start <= end)
                 && lane.windows(2).all(|pair| pair[0].0 <= pair[1].0),
             "lane spans must be valid and start-ordered"
         );
     }
-    lanes.retain(|lane| !lane.is_empty());
-    if lanes.len() <= 1 {
-        return lanes.pop().unwrap_or_default();
+    let mut non_empty: [&[(usize, usize)]; MAX_MERGE_LANES] = [&[]; MAX_MERGE_LANES];
+    let mut lane_count = 0usize;
+    for lane in lanes {
+        if !lane.is_empty() {
+            debug_assert!(
+                lane_count < MAX_MERGE_LANES,
+                "lane count exceeds merge bound"
+            );
+            non_empty[lane_count] = lane;
+            lane_count += 1;
+        }
     }
-    let total: usize = lanes.iter().map(Vec::len).sum();
+    if lane_count == 0 {
+        return Vec::new();
+    }
+    if lane_count == 1 {
+        return non_empty[0].to_vec();
+    }
+    let total: usize = non_empty[..lane_count].iter().map(|lane| lane.len()).sum();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(total);
-    let mut cursors = vec![0usize; lanes.len()];
+    let mut cursors = [0usize; MAX_MERGE_LANES];
     loop {
         let mut next: Option<(usize, (usize, usize))> = None;
-        for (lane, spans) in lanes.iter().enumerate() {
+        for (lane, spans) in non_empty[..lane_count].iter().enumerate() {
             let Some(&span) = spans.get(cursors[lane]) else {
                 continue;
             };
@@ -23699,6 +23789,47 @@ fn merge_lane_spans(mut lanes: Vec<Vec<(usize, usize)>>) -> Vec<(usize, usize)> 
         }
     }
     merged
+}
+
+/// Merge owned lane buffers, moving a single non-empty lane out without a
+/// copy (the common single-rule builtin path).
+fn merge_owned_lane_spans(mut lanes: Vec<Vec<(usize, usize)>>) -> Vec<(usize, usize)> {
+    lanes.retain(|lane| !lane.is_empty());
+    if lanes.len() <= 1 {
+        return lanes.pop().unwrap_or_default();
+    }
+    let mut refs: [&[(usize, usize)]; MAX_MERGE_LANES] = [&[]; MAX_MERGE_LANES];
+    debug_assert!(
+        lanes.len() <= MAX_MERGE_LANES,
+        "lane count exceeds merge bound"
+    );
+    for (index, lane) in lanes.iter().enumerate() {
+        refs[index] = lane.as_slice();
+    }
+    merge_lane_spans(&refs[..lanes.len()])
+}
+
+/// Merge a selected subset of owned lane buffers by index without cloning the
+/// lane buffers themselves.
+fn merge_indexed_lanes(
+    lanes: &[Vec<(usize, usize)>],
+    indices: &LaneIndices,
+) -> Vec<(usize, usize)> {
+    let mut refs: [&[(usize, usize)]; MAX_MERGE_LANES] = [&[]; MAX_MERGE_LANES];
+    let mut count = 0usize;
+    for index in indices.iter() {
+        let lane = lanes[index].as_slice();
+        if !lane.is_empty() {
+            debug_assert!(count < MAX_MERGE_LANES, "lane count exceeds merge bound");
+            refs[count] = lane;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        Vec::new()
+    } else {
+        merge_lane_spans(&refs[..count])
+    }
 }
 
 /// Merge start-sorted, non-overlapping span lists in O(total spans), unioning
@@ -24049,8 +24180,9 @@ fn mask_auth_headers_strict_complement_edits(
                         break;
                     }
                 }
-                if auth_header_value(text, at, anchors, &mut memo).is_some()
-                    || bare_scheme_value(text, at, anchors, &mut memo).is_some()
+                if is_auth_candidate_start(bytes[at])
+                    && (auth_header_value(text, at, anchors, &mut memo).is_some()
+                        || bare_scheme_value(text, at, anchors, &mut memo).is_some())
                 {
                     if at > chunk_start
                         && let Some((s, e)) = checked_uncovered_auth_span(text, chunk_start, at)
@@ -24086,8 +24218,9 @@ fn mask_auth_headers_strict_complement_edits(
             pos = end;
             continue;
         }
-        if let Some((start, end)) = auth_header_value(text, pos, anchors, &mut memo)
-            .or_else(|| bare_scheme_value(text, pos, anchors, &mut memo))
+        if is_auth_candidate_start(bytes[pos])
+            && let Some((start, end)) = auth_header_value(text, pos, anchors, &mut memo)
+                .or_else(|| bare_scheme_value(text, pos, anchors, &mut memo))
         {
             if let Some(&(frame_start, frame_end)) = strict_frames.get(frame_idx)
                 && end > frame_start
@@ -25194,6 +25327,49 @@ const OAUTH_KEY_NAMES: [&str; 10] = [
     "id_token",
     "idToken",
 ];
+
+/// The `OAUTH_KEY_NAMES` entries whose final literal byte folds to `n`,
+/// preserving the table's longest-first order.
+const OAUTH_KEY_NAMES_BY_FINAL_N: [&str; 8] = [
+    "client_assertion",
+    "clientAssertion",
+    "refresh_token",
+    "refreshToken",
+    "access_token",
+    "accessToken",
+    "id_token",
+    "idToken",
+];
+
+/// The `OAUTH_KEY_NAMES` entries whose final literal byte folds to `t`,
+/// preserving the table's longest-first order.
+const OAUTH_KEY_NAMES_BY_FINAL_T: [&str; 2] = ["client_secret", "clientSecret"];
+
+/// The OAuth names worth testing at a delimiter whose candidate key ends at
+/// `name_end`. ASCII final bytes select a pre-bucketed slice; non-ASCII final
+/// bytes fall back to the full table because Unicode case folding can map them
+/// to an ASCII literal (for example `K` or `ſ`).
+#[inline]
+fn oauth_key_names_ending_at(
+    bytes: &[u8],
+    name_end: usize,
+    cursor: usize,
+) -> &'static [&'static str] {
+    if name_end <= cursor {
+        return &[];
+    }
+    let Some(&last) = bytes.get(name_end - 1) else {
+        return &[];
+    };
+    if last >= 0x80 {
+        return &OAUTH_KEY_NAMES;
+    }
+    match last.to_ascii_lowercase() {
+        b'n' => &OAUTH_KEY_NAMES_BY_FINAL_N,
+        b't' => &OAUTH_KEY_NAMES_BY_FINAL_T,
+        _ => &[],
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OAuthChainMode {
@@ -26498,10 +26674,13 @@ fn mask_oauth_tokens_edits_into(
         let mut name_end = skip_hspace_back(bytes, delim, cursor);
         name_end = skip_quote_frame_back(bytes, name_end, cursor);
         name_end = skip_hspace_back(bytes, name_end, cursor);
-        let Some(name_start) = OAUTH_KEY_NAMES.iter().find_map(|name| {
-            let start = ends_with_re_ci(text, name_end, name.as_bytes())?;
-            (start >= cursor).then_some(start)
-        }) else {
+        let Some(name_start) = oauth_key_names_ending_at(bytes, name_end, cursor)
+            .iter()
+            .find_map(|name| {
+                let start = ends_with_re_ci(text, name_end, name.as_bytes())?;
+                (start >= cursor).then_some(start)
+            })
+        else {
             continue;
         };
         if !HeaderBoundary::WordByte.admits(bytes, name_start) {
@@ -26864,6 +27043,106 @@ const EXTENDED_PARAM_NAMES: [&str; 33] = [
     "pw",
 ];
 
+/// Final-byte buckets for `PARAM_NAMES`, each preserving the table's
+/// longest-first order.
+const PARAM_NAMES_BY_FINAL_D: [&str; 4] = ["sslpassword", "password", "passwd", "pwd"];
+const PARAM_NAMES_BY_FINAL_E: [&str; 1] = ["passphrase"];
+const PARAM_NAMES_BY_FINAL_Y: [&str; 1] = ["aws_secret_access_key"];
+
+/// Final-byte buckets for `EXTENDED_PARAM_NAMES`, each preserving the
+/// table's longest-first order.
+const EXTENDED_PARAM_NAMES_BY_FINAL_D: [&str; 4] = ["sslpassword", "password", "passwd", "pwd"];
+const EXTENDED_PARAM_NAMES_BY_FINAL_E: [&str; 1] = ["passphrase"];
+const EXTENDED_PARAM_NAMES_BY_FINAL_G: [&str; 1] = ["sig"];
+const EXTENDED_PARAM_NAMES_BY_FINAL_H: [&str; 1] = ["auth"];
+const EXTENDED_PARAM_NAMES_BY_FINAL_N: [&str; 10] = [
+    "aws_session_token",
+    "client_assertion",
+    "session_token",
+    "refresh_token",
+    "access_token",
+    "bearer_token",
+    "oauth_token",
+    "auth_token",
+    "sas_token",
+    "token",
+];
+const EXTENDED_PARAM_NAMES_BY_FINAL_T: [&str; 4] = [
+    "signing_secret",
+    "webhook_secret",
+    "client_secret",
+    "secret",
+];
+const EXTENDED_PARAM_NAMES_BY_FINAL_W: [&str; 1] = ["pw"];
+const EXTENDED_PARAM_NAMES_BY_FINAL_Y: [&str; 11] = [
+    "aws_secret_access_key",
+    "secret_access_key",
+    "private_key",
+    "account_key",
+    "access_key",
+    "secret_key",
+    "shared_key",
+    "api_key",
+    "passkey",
+    "apikey",
+    "key",
+];
+
+/// Shared credential names bucketed by the candidate key's final ASCII byte;
+/// non-ASCII final bytes fall back to the full table for Unicode case folds.
+#[inline]
+fn shared_param_names_ending_at(
+    bytes: &[u8],
+    name_end: usize,
+    cursor: usize,
+) -> &'static [&'static str] {
+    if name_end <= cursor {
+        return &[];
+    }
+    let Some(&last) = bytes.get(name_end - 1) else {
+        return &[];
+    };
+    if last >= 0x80 {
+        return &PARAM_NAMES;
+    }
+    match last.to_ascii_lowercase() {
+        b'd' => &PARAM_NAMES_BY_FINAL_D,
+        b'e' => &PARAM_NAMES_BY_FINAL_E,
+        b'y' => &PARAM_NAMES_BY_FINAL_Y,
+        _ => &[],
+    }
+}
+
+/// Extended credential names bucketed by the candidate key's final ASCII byte;
+/// non-ASCII final bytes fall back to the full table for Unicode case folds.
+#[inline]
+fn extended_param_names_ending_at(
+    bytes: &[u8],
+    name_end: usize,
+    cursor: usize,
+) -> &'static [&'static str] {
+    if name_end <= cursor {
+        return &[];
+    }
+    let Some(&last) = bytes.get(name_end - 1) else {
+        return &[];
+    };
+    if last >= 0x80 {
+        return &EXTENDED_PARAM_NAMES;
+    }
+    match last.to_ascii_lowercase() {
+        b'd' => &EXTENDED_PARAM_NAMES_BY_FINAL_D,
+        b'e' => &EXTENDED_PARAM_NAMES_BY_FINAL_E,
+        b'g' => &EXTENDED_PARAM_NAMES_BY_FINAL_G,
+        b'h' => &EXTENDED_PARAM_NAMES_BY_FINAL_H,
+        b'n' => &EXTENDED_PARAM_NAMES_BY_FINAL_N,
+        b't' => &EXTENDED_PARAM_NAMES_BY_FINAL_T,
+        b'w' => &EXTENDED_PARAM_NAMES_BY_FINAL_W,
+        b'y' => &EXTENDED_PARAM_NAMES_BY_FINAL_Y,
+        _ => &[],
+    }
+}
+
 /// Is `c` in the lookbehind class `[A-Za-z0-9_]` — explicitly ASCII (the
 /// live chain spells the class; a Unicode letter such as `é` is NOT in
 /// it, so `épassword=x` masks, where the `\b`-style Unicode word check
@@ -27159,9 +27438,13 @@ fn mask_conninfo_creds_edits(
         }
         let mut name_start = None;
         if query != QueryNames::None {
-            let names: &[&str] = match query {
-                QueryNames::Extended | QueryNames::BareExtended => &EXTENDED_PARAM_NAMES,
-                QueryNames::Shared | QueryNames::None => &PARAM_NAMES,
+            let names = match query {
+                QueryNames::Extended | QueryNames::BareExtended => {
+                    extended_param_names_ending_at(bytes, name_end, cursor)
+                }
+                QueryNames::Shared | QueryNames::None => {
+                    shared_param_names_ending_at(bytes, name_end, cursor)
+                }
             };
             name_start = match_name(names, bytes, name_end, cursor);
             if let Some(start) = name_start {
@@ -27173,7 +27456,12 @@ fn mask_conninfo_creds_edits(
             }
         }
         if name_start.is_none() && lookbehind {
-            name_start = match_name(&PARAM_NAMES, bytes, name_end, cursor);
+            name_start = match_name(
+                shared_param_names_ending_at(bytes, name_end, cursor),
+                bytes,
+                name_end,
+                cursor,
+            );
             if let Some(start) = name_start {
                 let anchored = if start == 0 {
                     true // no preceding char: the lookbehind succeeds
@@ -28884,73 +29172,7 @@ fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
     owned.map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
-/// One log rule by identity: the per-rule view of [`RuleSet`]. The chain
-/// folds a selection of these into one ordered pass sequence, and a
-/// `CompiledRedactor` `builtin` rule names one of them to get the byte
-/// spans it would redact. [`ALL`](Self::ALL) is index-aligned with
-/// [`LOG_RULES_ALL_NAMES`], so a name parse and the error message's
-/// accepted set cannot drift.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogRule {
-    UriUserinfo,
-    PgDetailLines,
-    AuthHeaders,
-    CookieHeaders,
-    OauthTokens,
-    JwtTokens,
-    PresignedUrlSigs,
-    UriQueryCreds,
-    UriQueryCredsExtended,
-    LibpqConninfoCreds,
-    SecretTokens,
-    PemKeyTruncated,
-    UriUserinfoFull,
-    BareBearer,
-    UriQueryCredsBare,
-    AuthHeadersExtended,
-    UriUserinfoPasswordless,
-    AuthHeadersStrict,
-    BareBearerStrict,
-    ApiKeyHeaders,
-}
-
 impl LogRule {
-    /// Every rule, in name order: the index-aligned twin of
-    /// [`LOG_RULES_ALL_NAMES`], so a name parse cannot drift from the
-    /// published tuple. Exposed as `&[LogRule]` rather than a fixed-size array
-    /// so extending the rule set is not a breaking Rust change.
-    pub const ALL: &[LogRule] = &[
-        LogRule::UriUserinfo,
-        LogRule::PgDetailLines,
-        LogRule::AuthHeaders,
-        LogRule::CookieHeaders,
-        LogRule::OauthTokens,
-        LogRule::JwtTokens,
-        LogRule::PresignedUrlSigs,
-        LogRule::UriQueryCreds,
-        LogRule::UriQueryCredsExtended,
-        LogRule::LibpqConninfoCreds,
-        LogRule::SecretTokens,
-        LogRule::PemKeyTruncated,
-        LogRule::UriUserinfoFull,
-        LogRule::BareBearer,
-        LogRule::UriQueryCredsBare,
-        LogRule::AuthHeadersExtended,
-        LogRule::UriUserinfoPasswordless,
-        LogRule::AuthHeadersStrict,
-        LogRule::BareBearerStrict,
-        LogRule::ApiKeyHeaders,
-    ];
-
-    /// The rule one of [`LOG_RULES_ALL_NAMES`] names.
-    pub fn from_name(name: &str) -> Option<Self> {
-        LOG_RULES_ALL_NAMES
-            .iter()
-            .position(|known| *known == name)
-            .map(|index| Self::ALL[index])
-    }
-
     /// The input byte spans this rule alone redacts, ordered by start. One
     /// rule's selection is one [`RuleSet`], so the single-rule and preset
     /// span paths share the fused scanner in `RuleSet::spans`.
@@ -30058,22 +30280,18 @@ mod tests {
 
     #[test]
     fn lane_spans_merge_start_end_lane_order_and_drop_exact_duplicates() {
+        let first: &[(usize, usize)] = &[(0, 3), (4, 6)];
+        let second: &[(usize, usize)] = &[(0, 5), (4, 6)];
+        let third: &[(usize, usize)] = &[(1, 2)];
         assert_eq!(
-            merge_lane_spans(vec![
-                vec![(0, 3), (4, 6)],
-                vec![(0, 5), (4, 6)],
-                vec![(1, 2)]
-            ]),
+            merge_lane_spans(&[first, second, third]),
             vec![(0, 5), (0, 3), (1, 2), (4, 6)]
         );
-        assert_eq!(
-            merge_lane_spans(Vec::<Vec<(usize, usize)>>::new()),
-            Vec::<(usize, usize)>::new()
-        );
-        // A single non-empty lane is returned from its own buffer.
+        assert_eq!(merge_lane_spans(&[]), Vec::<(usize, usize)>::new());
+        // A single non-empty owned lane is returned from its own buffer.
         let single = vec![(1, 3), (5, 8)];
         let expected = single.clone();
-        assert_eq!(merge_lane_spans(vec![Vec::new(), single]), expected);
+        assert_eq!(merge_owned_lane_spans(vec![Vec::new(), single]), expected);
     }
 
     #[test]
@@ -31516,6 +31734,30 @@ mod tests {
                 "PARAM_NAMES entry {name:?} missing from EXTENDED_PARAM_NAMES"
             );
         }
+    }
+
+    #[test]
+    fn credential_name_buckets_partition_each_table_in_longest_first_order() {
+        fn check(table: &[&str], lookup: impl Fn(&[u8], usize, usize) -> &'static [&'static str]) {
+            for last in 0u8..=u8::MAX {
+                let bytes = [b'x', last];
+                let got = lookup(&bytes, bytes.len(), 0);
+                if last >= 0x80 {
+                    assert_eq!(got, table, "non-ASCII final byte must use the full table");
+                } else {
+                    let expected: Vec<&str> = table
+                        .iter()
+                        .copied()
+                        .filter(|name| name.as_bytes()[name.len() - 1].eq_ignore_ascii_case(&last))
+                        .collect();
+                    assert_eq!(got, expected.as_slice(), "final byte {last:#x}");
+                }
+            }
+            assert!(lookup(b"x", 1, 1).is_empty());
+        }
+        check(&OAUTH_KEY_NAMES, oauth_key_names_ending_at);
+        check(&PARAM_NAMES, shared_param_names_ending_at);
+        check(&EXTENDED_PARAM_NAMES, extended_param_names_ending_at);
     }
 
     #[test]
@@ -40263,6 +40505,24 @@ mod tests {
             ),
         ] {
             assert_fixed_point(text, RuleSet::ALL, want);
+        }
+    }
+
+    #[test]
+    fn legacy_auth_prefilter_admits_unicode_folded_scheme_starts() {
+        for (text, want) in [
+            (
+                "Authorization: Ba\u{17f}ic dXNlcjpwYXNz",
+                "Authorization: Ba\u{17f}ic ***",
+            ),
+            (
+                "Authorization: To\u{212a}en dXNlcjpwYXNz",
+                "Authorization: To\u{212a}en ***",
+            ),
+            ("Ba\u{17f}ic abcdef1234567890", "Ba\u{17f}ic ***"),
+            ("To\u{212a}en abcdef1234567890", "To\u{212a}en ***"),
+        ] {
+            assert_fixed_point(text, RuleSet::AUTH_HEADERS, want);
         }
     }
 

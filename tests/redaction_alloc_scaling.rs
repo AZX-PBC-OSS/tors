@@ -1144,3 +1144,103 @@ fn composed_firing_scrub_reuses_unchanged_trailing_lane_work() {
         control_stats.bytes
     );
 }
+
+#[test]
+fn multi_lane_compiled_builtin_allowlist_allocations_stay_bounded() {
+    use tors::redactor_impl::{BuiltinRule, CompiledRedactor, RuleSpec, RuleSpecKind};
+    fn redactor(allow_exact: Vec<String>) -> CompiledRedactor {
+        CompiledRedactor::compile(
+            vec![RuleSpec {
+                name: "log".to_owned(),
+                label: None,
+                priority: 0,
+                stage: 0,
+                validator: None,
+                allow_prefixes: Vec::new(),
+                allow_exact,
+                allow_case_insensitive: false,
+                replace: None,
+                kind: RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse("log:all").expect("log:all parses"),
+                },
+            }],
+            None,
+            None,
+        )
+        .expect("the builtin compiles")
+    }
+    let mixed_unit = "Authorization: Bearer abcdef123456\naccess_token=secret\n?password=leak\nCookie: sid=abc\nAKIAABCDEFGHIJKLMNOP\n";
+    let mixed_expected =
+        "Authorization: Bearer ***\naccess_token=***\n?password=***\nCookie: ***\n***\n";
+    let mixed_preserved =
+        "Authorization: Bearer abcdef123456\naccess_token=***\n?password=***\nCookie: ***\n***\n";
+    let auth_unit = "Authorization: Bearer abcdef123456\n";
+    let auth_expected = "Authorization: Bearer ***\n";
+    for (fixture, unit, expected, preserved, byte_slope, fixed_headroom) in [
+        (
+            "mixed lanes",
+            mixed_unit,
+            mixed_expected,
+            mixed_preserved,
+            30usize,
+            32 * 1024,
+        ),
+        // The dense provenance case separates borrowed lanes from the old
+        // strict/companion/anchor/owner clones by several KiB at 256 units.
+        (
+            "dense auth provenance",
+            auth_unit,
+            auth_expected,
+            auth_unit,
+            18,
+            4 * 1024,
+        ),
+    ] {
+        for (label, redactor, expected_unit) in [
+            ("no allowlist", redactor(Vec::new()), expected),
+            (
+                "exact allowlist",
+                redactor(vec!["abcdef123456".to_owned()]),
+                preserved,
+            ),
+        ] {
+            let mut stats_by_size = Vec::new();
+            for count in [16usize, 64, 256] {
+                let text = unit.repeat(count);
+                let expected = expected_unit.repeat(count);
+                let _ = measure_allocations(|| redactor.scrub(&text));
+                let (out, stats) = measure_allocations(|| redactor.scrub(&text));
+                let out = out.expect("the scrub succeeds");
+                assert_eq!(
+                    out.as_ref(),
+                    expected.as_str(),
+                    "{fixture}/{label} at {count}"
+                );
+                // Span lanes are merged by borrow: source lane vectors are never
+                // cloned into provenance buffers, so allocation stays bounded by
+                // the scan output plus small fixed bookkeeping, not extra lane
+                // copies proportional to span count.
+                assert!(
+                    stats.bytes <= byte_slope * text.len() + fixed_headroom,
+                    "{fixture}/{label} allocated {} bytes at {count}, exceeding the no-lane-copy bound",
+                    stats.bytes
+                );
+                assert!(
+                    stats.calls <= 192,
+                    "{fixture}/{label} allocated {} calls at {count}",
+                    stats.calls
+                );
+                stats_by_size.push(stats);
+            }
+            for (previous, next) in stats_by_size
+                .windows(2)
+                .map(|pair| (pair[0].bytes, pair[1].bytes))
+            {
+                assert!(
+                    next <= previous.saturating_mul(6).saturating_add(32 * 1024),
+                    "{fixture}/{label} gross bytes grew faster than linearly: {stats_by_size:?}"
+                );
+            }
+        }
+    }
+}
