@@ -17,6 +17,7 @@ import {
   kindOf,
   reason,
   rejection,
+  TorsError,
 } from "./errors.js";
 import { loneSurrogateScalarIndices } from "./surrogates.js";
 import type { FoldedText, SpanInput } from "./types.js";
@@ -185,7 +186,12 @@ function trustedFoldOf(folded: FoldedText): TrustedFold | undefined {
   if (trusted === undefined) {
     return undefined;
   }
-  if (folded.text !== trusted.text || folded.utf16Length !== trusted.utf16Length) {
+  const text = folded.text;
+  const utf16Length = withJsonErrorBoundary(
+    "the folded result",
+    () => folded.utf16Length,
+  );
+  if (text !== trusted.text || utf16Length !== trusted.utf16Length) {
     return undefined;
   }
   if (!mapPropertyIntact(folded, "origins", trusted.origins)) {
@@ -223,16 +229,32 @@ function snapshotFolded(folded: FoldedText): FoldSnapshot {
   return { utf16Length, origins, originEnds };
 }
 
-/** Snapshot each span once and refuse metadata that has no JSON spelling. */
+/** Run a caller-data read with the legacy JSON boundary's error normalization. */
+function withJsonErrorBoundary<T>(argument: string, read: () => T): T {
+  try {
+    return read();
+  } catch (cause) {
+    if (cause instanceof TorsError) {
+      throw cause;
+    }
+    throw rejection("invalid_json", `${argument} has no JSON spelling: ${reason(cause)}`, cause);
+  }
+}
+
+/** Snapshot spans with the legacy JSON boundary's error normalization. */
 function snapshotSpans(spans: unknown): readonly unknown[] {
+  return withJsonErrorBoundary("the spans", () => snapshotSpansUnchecked(spans));
+}
+
+/** Snapshot each span once and refuse metadata that has no JSON spelling. */
+function snapshotSpansUnchecked(spans: unknown): readonly unknown[] {
   if (typeof spans === "bigint") {
     refuseUnspellable("the spans");
   }
   if (!Array.isArray(spans)) {
-    throw rejection("invalid_argument", `spans must be an array, not ${kindOf(spans)}`);
+    throw rejection("invalid_json", `spans must be an array, not ${kindOf(spans)}`);
   }
   const snapshots: unknown[] = [];
-  const pending: { value: unknown; exiting: boolean }[] = [];
   for (const span of spans) {
     // Reading an accessor twice can validate one coordinate and map another.
     // One shallow snapshot per span gives validation and mapping the same values.
@@ -243,8 +265,14 @@ function snapshotSpans(spans: unknown): readonly unknown[] {
           ? { ...span }
           : span;
     snapshots.push(snapshot);
-    pending.push({ value: snapshot, exiting: false });
   }
+  assertJsonSpellings(snapshots, "the spans");
+  return snapshots;
+}
+
+/** Refuse BigInts and cycles anywhere in caller data the old JSON boundary read. */
+function assertJsonSpellings(values: readonly unknown[], argument: string): void {
+  const pending = values.map((value) => ({ value, exiting: false }));
   const visiting = new Set<object>();
   const visited = new Set<object>();
   while (pending.length > 0) {
@@ -254,7 +282,7 @@ function snapshotSpans(spans: unknown): readonly unknown[] {
     }
     const { value, exiting } = next;
     if (typeof value === "bigint") {
-      refuseUnspellable("the spans");
+      refuseUnspellable(argument);
     }
     if (typeof value !== "object" || value === null) {
       continue;
@@ -265,7 +293,7 @@ function snapshotSpans(spans: unknown): readonly unknown[] {
       continue;
     }
     if (visiting.has(value)) {
-      refuseUnspellable("the spans", "Converting circular structure to JSON");
+      refuseUnspellable(argument, "Converting circular structure to JSON");
     }
     if (visited.has(value)) {
       continue;
@@ -282,11 +310,16 @@ function snapshotSpans(spans: unknown): readonly unknown[] {
       }
     }
   }
-  return snapshots;
 }
 
 /** One map entry as a valid non-negative 32-bit offset. */
 function mapEntryOf(value: unknown, field: string): number {
+  if (typeof value === "object" && value !== null) {
+    assertJsonSpellings([value], "the folded result");
+  }
+  if (typeof value === "bigint") {
+    refuseUnspellable("the folded result");
+  }
   if (
     typeof value !== "number" ||
     !Number.isSafeInteger(value) ||
@@ -298,12 +331,16 @@ function mapEntryOf(value: unknown, field: string): number {
       `the folded result: ${field} must hold non-negative integers up to ${MAX_WIRE_OFFSET}`,
     );
   }
-  return value;
+  // JSON normalized negative zero to positive zero; keep mapped offsets canonical.
+  return value === 0 ? 0 : value;
 }
 
 /** Validate a caller-built `FoldedText` and return its maps for mapping. */
 function validatedFoldMaps(text: string, snapshot: FoldSnapshot): FoldMaps {
   const { utf16Length, origins, originEnds } = snapshot;
+  if (typeof utf16Length === "object" && utf16Length !== null) {
+    assertJsonSpellings([utf16Length], "the folded result");
+  }
   if (
     typeof utf16Length !== "number" ||
     !Number.isSafeInteger(utf16Length) ||
@@ -334,6 +371,9 @@ function validatedFoldMaps(text: string, snapshot: FoldSnapshot): FoldMaps {
     return { text, utf16Length, origins: null, originEnds: null };
   }
   if (!Array.isArray(origins)) {
+    if (typeof origins === "object" && origins !== null) {
+      assertJsonSpellings([origins], "the folded result");
+    }
     throw rejection("invalid_argument", "the folded result: origins must be null or an array");
   }
   if (origins.length !== utf16Length) {
@@ -356,6 +396,9 @@ function validatedFoldMaps(text: string, snapshot: FoldSnapshot): FoldMaps {
     return { text, utf16Length, origins: starts, originEnds: null };
   }
   if (!Array.isArray(originEnds)) {
+    if (typeof originEnds === "object" && originEnds !== null) {
+      assertJsonSpellings([originEnds], "the folded result");
+    }
     throw rejection(
       "invalid_argument",
       "the folded result: originEnds must be null or an array",
@@ -400,7 +443,8 @@ function coordinateOf(value: unknown, field: string): number {
   ) {
     throw rejection("invalid_argument", `unfoldSpans: ${field} must be a non-negative integer`);
   }
-  return value;
+  // JSON normalized negative zero to positive zero; keep mapped offsets canonical.
+  return value === 0 ? 0 : value;
 }
 
 /** A trailing surrogate code unit. */
@@ -655,9 +699,11 @@ export function unfoldSpans<T extends SpanInput>(
     };
   } else {
     assertValidUtf16(folded.text, "folded.text");
-    const snapshot = snapshotFolded(folded);
+    const snapshot = withJsonErrorBoundary("the folded result", () => snapshotFolded(folded));
     spanSnapshots = snapshotSpans(spans);
-    maps = validatedFoldMaps(folded.text, snapshot);
+    maps = withJsonErrorBoundary("the folded result", () =>
+      validatedFoldMaps(folded.text, snapshot),
+    );
   }
   // Mapping preserves the input element shape; the validation above restored
   // the concrete span type the runtime widening erased.

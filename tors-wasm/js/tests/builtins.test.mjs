@@ -3434,6 +3434,100 @@ test("caller-controlled JSON serialization failures are invalid_json, not runtim
   assert.ok(rulesError.cause instanceof TypeError, "the rule selection keeps its cause");
 });
 
+test("unfoldSpans translates span accessor failures with their original cause", () => {
+  const folded = foldWithOffsets("plain text");
+  const cause = new Error("span metadata read failed");
+  const span = {
+    start: 0,
+    end: 1,
+    get metadata() {
+      throw cause;
+    },
+  };
+
+  const error = refused("invalid_json", () => unfoldSpans(folded, [span]));
+  assert.equal(error.cause, cause);
+});
+
+test("unfoldSpans translates folded-field accessor failures with their original cause", () => {
+  for (const [field, trusted] of [
+    ["utf16Length", false],
+    ["origins", false],
+    ["utf16Length", true],
+  ]) {
+    const cause = new Error(`${field} read failed`);
+    const folded = trusted
+      ? foldWithOffsets("a\u200Bb", "minimal")
+      : { text: "ab", origins: null };
+    Object.defineProperty(folded, field, {
+      get() {
+        throw cause;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+
+    const error = refused("invalid_json", () => unfoldSpans(folded, [[0, 1]]));
+    assert.equal(error.cause, cause);
+  }
+});
+
+test("unfoldSpans translates origin-map accessor failures with their original cause", () => {
+  const cause = new Error("origin entry read failed");
+  const origins = [0, 2];
+  Object.defineProperty(origins, "1", {
+    get() {
+      throw cause;
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  const folded = { text: "ab", utf16Length: 2, origins };
+
+  const error = refused("invalid_json", () => unfoldSpans(folded, [[0, 1]]));
+  assert.equal(error.cause, cause);
+});
+
+test("unfoldSpans translates BigInt origin-map entries with their original cause", () => {
+  for (const folded of [
+    { text: "ab", utf16Length: 2, origins: [0, 1n] },
+    { text: "ab", utf16Length: 2, origins: [0, 2], originEnds: [1, 3n] },
+  ]) {
+    const error = refused("invalid_json", () => unfoldSpans(folded, [[0, 1]]));
+    assert.ok(error.cause instanceof TypeError, "the origin entry keeps its serialization cause");
+  }
+});
+
+test("unfoldSpans translates cyclic folded data with its original cause", () => {
+  const origins = [0];
+  origins.push(origins);
+  const cyclicEntry = { text: "ab", utf16Length: 2, origins };
+  const cyclicMap = { text: "ab", utf16Length: 2 };
+  cyclicMap.origins = cyclicMap;
+  const cyclicLength = { text: "ab", origins: null };
+  cyclicLength.utf16Length = cyclicLength;
+
+  for (const folded of [cyclicEntry, cyclicMap, cyclicLength]) {
+    const error = refused("invalid_json", () => unfoldSpans(folded, [[0, 1]]));
+    assert.ok(error.cause instanceof TypeError, "the origin cycle keeps its serialization cause");
+  }
+});
+
+test("unfoldSpans keeps invalid_json for a non-array span collection", () => {
+  const folded = foldWithOffsets("plain text");
+  for (const spans of [undefined, null, {}, "not spans"]) {
+    refused("invalid_json", () => unfoldSpans(folded, spans));
+  }
+});
+
+test("unfoldSpans canonicalizes negative zero coordinates", () => {
+  const identity = foldWithOffsets("ab");
+  assert.deepEqual(unfoldSpans(identity, [[-0, 1]]), [[0, 1]]);
+
+  const mapped = { text: "ab", utf16Length: 2, origins: [-0, 2] };
+  assert.deepEqual(unfoldSpans(mapped, [[0, 1]]), [[0, 1]]);
+});
+
 test("unfoldSpans refuses malformed numeric spans on both fold kinds", () => {
   const identity = foldWithOffsets("plain text");
   const folded = foldWithOffsets(`🔐\u200Bkey ${AWS_KEY}`, "renderless");
