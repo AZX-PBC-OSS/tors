@@ -115,6 +115,9 @@ pub(super) fn detect_band_flow(
             BandVerdict::Invalid => BandFlow::Decline,
         };
     }
+    if plain_single_column_bands(&bands, frame) {
+        return BandFlow::WholePage;
+    }
     let mut verified: Vec<VerifiedBand> = Vec::with_capacity(bands.len());
     let mut table = false;
     let mut invalid = false;
@@ -147,6 +150,33 @@ pub(super) fn detect_band_flow(
         Some(flow) => BandFlow::Bands(flow),
         None => BandFlow::Decline,
     }
+}
+
+/// Whether every band is a plain single-column or crossing-title block, so
+/// per-band verification can add neither a table, a two-flow gutter family,
+/// nor an invalid band before the whole-page rules run.
+///
+/// A non-title single-column band can only verify as invalid through a fused
+/// column corridor hidden inside a merged multi-run segment. Requiring every
+/// non-title band's segments to hold at most one non-separator run makes that
+/// impossible: the fused-corridor sweep then sees the same covered intervals
+/// as the band's own corridor scan, so a corridor-free band cannot be
+/// invalid.
+fn plain_single_column_bands(bands: &[Band], frame: &OrientationFrame) -> bool {
+    bands.iter().all(|band| {
+        band.columns.len() < 2
+            && (band.title
+                || frame.rows[band.start..band.end].iter().all(|row| {
+                    row.segments.iter().all(|segment| {
+                        segment
+                            .members
+                            .iter()
+                            .filter(|&&member| !frame.placed[member].is_separator())
+                            .count()
+                            <= 1
+                    })
+                }))
+    })
 }
 
 /// One vertical band: consecutive rows of the frame that share one column
@@ -1426,30 +1456,34 @@ fn emit_records(
         }
         let first_wrapped = (0..columns).find(|&column| cell_lines[column].len() >= 2);
         let Some(first_wrapped) = first_wrapped else {
-            let members: Vec<usize> = cell_lines.iter().flatten().flatten().copied().collect();
+            let members: Vec<usize> = cell_lines.into_iter().flatten().flatten().collect();
             if !members.is_empty() {
                 lines.push(VisualLine::unmeasured(members, true, LineFlow::Table));
             }
             continue;
         };
+        let mut cell_lines = cell_lines.into_iter();
+        let mut prefix: Vec<usize> = Vec::new();
+        for column_lines in cell_lines.by_ref().take(first_wrapped) {
+            prefix.extend(column_lines.into_iter().flatten());
+        }
         let mut record_lines: Vec<Vec<usize>> = Vec::new();
-        let mut prefix: Vec<usize> = (0..first_wrapped)
-            .flat_map(|column| cell_lines[column].iter().flatten().copied())
-            .collect();
-        for column in first_wrapped..columns {
-            let cell_lines = &cell_lines[column];
-            let Some(first) = cell_lines.first() else {
+        for column_lines in cell_lines {
+            let wrapped = column_lines.len() > 1;
+            let mut column_lines = column_lines.into_iter();
+            let Some(first) = column_lines.next() else {
                 continue;
             };
             if record_lines.is_empty() {
                 let mut members = std::mem::take(&mut prefix);
-                members.extend(first.iter().copied());
+                members.extend(first);
                 record_lines.push(members);
-                record_lines.extend(cell_lines[1..].iter().cloned());
-            } else if cell_lines.len() > 1 {
-                record_lines.extend(cell_lines.iter().cloned());
+                record_lines.extend(column_lines);
+            } else if wrapped {
+                record_lines.push(first);
+                record_lines.extend(column_lines);
             } else if let Some(last) = record_lines.last_mut() {
-                last.extend(first.iter().copied());
+                last.extend(first);
             }
         }
         for (position, members) in record_lines.into_iter().enumerate() {

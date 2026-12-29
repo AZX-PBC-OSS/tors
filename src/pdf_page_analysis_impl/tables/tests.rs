@@ -639,6 +639,76 @@ fn a_blank_serial_cell_in_the_first_row_keeps_the_table_readable() {
 }
 
 #[test]
+fn crossing_headers_above_single_column_prose_read_as_one_whole_page_flow() {
+    let prose = "quarterly engineering report";
+    let mut spans = vec![run(
+        "section one across the full text measure",
+        50.0,
+        740.0,
+        400.0,
+    )];
+    for row in 0..5 {
+        spans.push(run(prose, 50.0, 720.0 - 12.0 * row as f32, 300.0));
+    }
+    spans.push(run(
+        "section two across the full text measure",
+        50.0,
+        648.0,
+        400.0,
+    ));
+    for row in 0..5 {
+        spans.push(run(prose, 50.0, 628.0 - 12.0 * row as f32, 300.0));
+    }
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("the headed prose page reads");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_eq!(analysis.columns.gutter, None);
+    assert_eq!(analysis.columns.left_line_count, 12);
+    assert_eq!(
+        analysis.visual_order,
+        (0..spans.len()).collect::<Vec<usize>>(),
+        "whole-page single-column order reads both headed prose blocks top to bottom"
+    );
+    let body = [prose; 5].join("\n");
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            format!(
+                "section one across the full text measure\n\n{body}\n\n\
+                 section two across the full text measure\n\n{body}"
+            )
+            .as_str()
+        ),
+        "crossing headers and prose keep their whole-page block order"
+    );
+}
+
+#[test]
+fn conflicting_two_column_band_gutters_decline_without_a_table() {
+    let mut first_band = Vec::new();
+    let mut second_band = Vec::new();
+    for row in 0..6 {
+        let y = 760.0 - 12.0 * row as f32;
+        first_band.push(run("quarterly engineering report", 50.0, y, 200.0));
+        first_band.push(run("quarterly engineering report", 320.0, y, 200.0));
+        second_band.push(run("quarterly engineering report", 130.0, y - 100.0, 200.0));
+        second_band.push(run("quarterly engineering report", 420.0, y - 100.0, 150.0));
+    }
+    let control = analyze_page_spans(&LETTER, &first_band).expect("first gutter family reads");
+    assert_eq!(control.columns.column_count, 2);
+    assert_eq!(control.columns.gutter, Some((250.0, 320.0)));
+
+    let mut spans = first_band;
+    spans.extend(second_band);
+    assert_eq!(
+        analyze_page_spans(&LETTER, &spans),
+        None,
+        "two verified band gutters with no overlap cannot share one layout"
+    );
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
 fn a_two_row_banner_inside_a_two_column_article_keeps_the_article() {
     // A short two-column block above a two-row section banner: the block is a
     // fragment of the article, not a block of its own, so the page is read by

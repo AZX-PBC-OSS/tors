@@ -203,9 +203,10 @@ pub use crate::pdf_outlines_impl::PdfOutlineItem;
 pub use crate::pdf_forms_impl::{FormFieldType, FormFieldValue, PdfFormField, PdfFormWidget};
 use crate::pdf_page_analysis_impl::{
     PageAnalysis, PdfPageFrame, SpanInput, TextQualityEvidence, UpstreamWordSignals,
-    analyze_page_spans, drawn_raster_recovers_empty_page, has_invisible_text_sidecar_ratio,
-    invisible_text_masks_scanned_page, render_paragraph_page_text, render_visual_page_text,
-    rotate_box_forward, ungated_fragmentation_falsely_scanned,
+    analyze_page_columns, analyze_page_spans, drawn_raster_recovers_empty_page,
+    has_invisible_text_sidecar_ratio, invisible_text_masks_scanned_page,
+    render_paragraph_page_text, render_visual_page_text, rotate_box_forward,
+    ungated_fragmentation_falsely_scanned,
 };
 
 /// One `pdf_extract` result: the per-page plain text and the whole-document
@@ -3792,7 +3793,7 @@ fn upstream_quality_gate_clean(word_texts: &[&str]) -> bool {
 fn page_column_layout(doc: &PdfDocument, page: usize) -> Option<ColumnLayout> {
     let frame = RenderFrame::read(doc, page).ok().flatten()?;
     let spans = doc.extract_spans(page).ok()?;
-    analyze_spans(&frame, &spans).map(|analysis| analysis.columns)
+    analyze_span_columns(&frame, &spans)
 }
 
 /// One decoded `/P` permission flag set ([`security`]): the engine's
@@ -4554,6 +4555,15 @@ fn analyze_spans(
     spans: &[pdf_oxide::layout::TextSpan],
 ) -> Option<PageAnalysis> {
     analyze_page_spans(&detector_frame(frame), &span_inputs(frame, spans))
+}
+
+/// The page's column verdict over its engine span parse, without building the
+/// visual-order permutation.
+fn analyze_span_columns(
+    frame: &RenderFrame,
+    spans: &[pdf_oxide::layout::TextSpan],
+) -> Option<ColumnLayout> {
+    analyze_page_columns(&detector_frame(frame), &span_inputs(frame, spans))
 }
 
 /// The layout probe: one open, and per requested page the page's geometry
