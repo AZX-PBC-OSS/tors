@@ -111,18 +111,69 @@ impl TraversalBudget {
 
     /// Refuse a traversal depth past [`MAX_GRAPH_DEPTH`].
     pub(crate) fn check_depth(depth: usize) -> Result<(), PdfError> {
+        TraversalContext::OBJECT_GRAPH.check_depth(depth)
+    }
+}
+
+/// Surface-specific refusal wording shared by object-graph traversals.
+///
+/// Depth and duplicate-reference guards live once here and in the reference
+/// resolvers; each surface supplies its established wording so consolidating
+/// the guards never changes an observable refusal message.
+#[derive(Clone, Copy)]
+pub(crate) struct TraversalContext {
+    depth_surface: &'static str,
+    duplicate_ref_prefix: &'static str,
+}
+
+impl TraversalContext {
+    /// Generic object-graph traversal wording.
+    pub(crate) const OBJECT_GRAPH: Self = Self {
+        depth_surface: "malformed PDF object graph",
+        duplicate_ref_prefix: "malformed PDF: circular or duplicate indirect reference",
+    };
+
+    /// Outline item tree wording.
+    pub(crate) const OUTLINE_ITEMS: Self = Self {
+        depth_surface: "malformed PDF outline tree",
+        duplicate_ref_prefix: "malformed PDF outline tree: cyclic or duplicate item reference",
+    };
+
+    /// Named-destination name-tree wording. Depth refusals keep the generic
+    /// object-graph wording the name-tree walker has always emitted.
+    pub(crate) const NAME_TREE: Self = Self {
+        depth_surface: "malformed PDF object graph",
+        duplicate_ref_prefix: "malformed PDF name tree: cyclic or duplicate node reference",
+    };
+
+    /// Refuse a traversal depth past [`MAX_GRAPH_DEPTH`].
+    pub(crate) fn check_depth(self, depth: usize) -> Result<(), PdfError> {
         if depth > MAX_GRAPH_DEPTH {
             return Err(PdfError::InvalidPdf(format!(
-                "malformed PDF object graph: nesting depth exceeds {MAX_GRAPH_DEPTH} levels"
+                "{}: nesting depth exceeds {MAX_GRAPH_DEPTH} levels",
+                self.depth_surface
             )));
         }
         Ok(())
+    }
+
+    fn duplicate_reference(self, reference: ObjectRef) -> PdfError {
+        PdfError::InvalidPdf(format!(
+            "{} {} {} R",
+            self.duplicate_ref_prefix, reference.id, reference.r#gen
+        ))
     }
 }
 
 fn graph_node_budget_refusal() -> PdfError {
     PdfError::InvalidPdf(format!(
         "malformed PDF object graph: work exceeds the {MAX_GRAPH_NODES}-node traversal budget"
+    ))
+}
+
+fn chain_depth_refusal() -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "malformed PDF object graph: indirect reference chain exceeds {MAX_GRAPH_DEPTH} hops"
     ))
 }
 
@@ -164,11 +215,13 @@ enum CachedObject {
 /// inspection call, keeping repeated lookups of large shared dictionaries,
 /// arrays, or strings O(1) instead of multiplying work by target size.
 ///
-/// Both maps are request-scoped (dropped when the call returns) and bounded by
+/// Every map is request-scoped (dropped when the call returns) and bounded by
 /// [`MAX_GRAPH_NODES`].
 pub(crate) struct GraphCache {
     objects: HashMap<ObjectRef, CachedObject>,
     chains: HashMap<ObjectRef, Option<Vec<ObjectRef>>>,
+    terminal_refs: HashMap<ObjectRef, Option<ObjectRef>>,
+    terminal_seen: Vec<ObjectRef>,
 }
 
 impl GraphCache {
@@ -176,6 +229,8 @@ impl GraphCache {
         Self {
             objects: HashMap::new(),
             chains: HashMap::new(),
+            terminal_refs: HashMap::new(),
+            terminal_seen: Vec::new(),
         }
     }
 
@@ -225,12 +280,18 @@ impl GraphCache {
     ) -> Result<Option<&[ObjectRef]>, PdfError> {
         if !self.chains.contains_key(&reference) {
             let mut seen = HashSet::new();
-            let chain =
-                match resolve_ref_with_visited_and_chain(doc, reference, budget, self, &mut seen) {
-                    Ok(Some((_, chain))) => Some(chain),
-                    Ok(None) | Err(PdfError::ObjectNotFound(_, _)) => None,
-                    Err(error) => return Err(error),
-                };
+            let chain = match resolve_ref_with_visited_and_chain(
+                doc,
+                reference,
+                budget,
+                self,
+                &mut seen,
+                TraversalContext::OBJECT_GRAPH,
+            ) {
+                Ok(Some((_, chain))) => Some(chain),
+                Ok(None) | Err(PdfError::ObjectNotFound(_, _)) => None,
+                Err(error) => return Err(error),
+            };
             if self.chains.len() >= MAX_GRAPH_NODES {
                 return Err(graph_node_budget_refusal());
             }
@@ -245,15 +306,194 @@ impl GraphCache {
     /// Resolve a reference to its terminal `(id, gen)` identity once per
     /// request, returning `Ok(None)` for missing or `null` targets and failing
     /// closed on cycles, depth overflows, or budget breaches.
+    ///
+    /// Terminal-only lookup reuses the bounded scratch chain rather than
+    /// materializing a per-reference `Vec<ObjectRef>`.
     pub(crate) fn resolve_terminal_ref(
         &mut self,
         doc: &PdfDocument,
         reference: ObjectRef,
         budget: &mut TraversalBudget,
     ) -> Result<Option<ObjectRef>, PdfError> {
+        if let Some(chain) = self.chains.get(&reference) {
+            return Ok(chain.as_ref().and_then(|chain| chain.last().copied()));
+        }
+        if let Some(cached) = self.terminal_refs.get(&reference) {
+            return Ok(*cached);
+        }
+        let terminal = self.with_terminal_scratch(|cache, scratch| {
+            let mut membership = ScratchChain { seen: scratch };
+            match resolve_ref_terminal_with(
+                reference,
+                budget,
+                TraversalContext::OBJECT_GRAPH,
+                &mut membership,
+                |current| {
+                    let loaded = cache.load_object(doc, current)?;
+                    Ok(match &*loaded {
+                        Object::Reference(next) => ChainStep::Reference(*next),
+                        Object::Null => ChainStep::Null,
+                        _ => ChainStep::Terminal(()),
+                    })
+                },
+            ) {
+                Ok(Some(((), terminal))) => Ok(Some(terminal)),
+                Ok(None) | Err(PdfError::ObjectNotFound(_, _)) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })?;
+        if self.terminal_refs.len() >= MAX_GRAPH_NODES {
+            return Err(graph_node_budget_refusal());
+        }
+        self.terminal_refs.insert(reference, terminal);
+        Ok(terminal)
+    }
+
+    /// Run a terminal-only reference resolution against the request-scoped
+    /// bounded scratch storage, restoring its retained capacity afterwards.
+    fn with_terminal_scratch<R>(
+        &mut self,
+        resolve: impl FnOnce(&mut GraphCache, &mut Vec<ObjectRef>) -> Result<R, PdfError>,
+    ) -> Result<R, PdfError> {
+        let mut scratch = std::mem::take(&mut self.terminal_seen);
+        scratch.clear();
+        if scratch.capacity() < MAX_GRAPH_DEPTH {
+            scratch.reserve_exact(MAX_GRAPH_DEPTH);
+        }
+        let result = resolve(self, &mut scratch);
+        scratch.clear();
+        self.terminal_seen = scratch;
+        result
+    }
+
+    fn resolve_shared_terminal_with_ref(
+        &mut self,
+        doc: &PdfDocument,
+        reference: ObjectRef,
+        budget: &mut TraversalBudget,
+        context: TraversalContext,
+    ) -> Result<Option<(Arc<Object>, ObjectRef)>, PdfError> {
+        self.with_terminal_scratch(|cache, scratch| {
+            let mut membership = ScratchChain { seen: scratch };
+            resolve_ref_terminal_with(reference, budget, context, &mut membership, |current| {
+                let loaded = cache.load_object(doc, current)?;
+                Ok(match &*loaded {
+                    Object::Reference(next) => ChainStep::Reference(*next),
+                    Object::Null => ChainStep::Null,
+                    _ => ChainStep::Terminal(loaded),
+                })
+            })
+        })
+    }
+
+    fn resolve_unique_shared_terminal_with_ref(
+        &mut self,
+        doc: &PdfDocument,
+        reference: ObjectRef,
+        budget: &mut TraversalBudget,
+        visited: &mut HashSet<ObjectRef>,
+        context: TraversalContext,
+    ) -> Result<Option<(Arc<Object>, ObjectRef)>, PdfError> {
+        self.with_terminal_scratch(|cache, scratch| {
+            let mut membership = VisitedChain {
+                visited,
+                added: scratch,
+            };
+            resolve_ref_terminal_with(reference, budget, context, &mut membership, |current| {
+                let loaded = cache.load_object(doc, current)?;
+                Ok(match &*loaded {
+                    Object::Reference(next) => ChainStep::Reference(*next),
+                    Object::Null => ChainStep::Null,
+                    _ => ChainStep::Terminal(loaded),
+                })
+            })
+        })
+    }
+
+    fn resolve_shared_terminal(
+        &mut self,
+        doc: &PdfDocument,
+        reference: ObjectRef,
+        budget: &mut TraversalBudget,
+        context: TraversalContext,
+    ) -> Result<Option<Arc<Object>>, PdfError> {
         Ok(self
-            .resolve_reference_chain(doc, reference, budget)?
-            .and_then(|chain| chain.last().copied()))
+            .resolve_shared_terminal_with_ref(doc, reference, budget, context)?
+            .map(|(object, _)| object))
+    }
+
+    fn resolve_owned_terminal(
+        &mut self,
+        doc: &PdfDocument,
+        reference: ObjectRef,
+        budget: &mut TraversalBudget,
+        context: TraversalContext,
+    ) -> Result<Option<Object>, PdfError> {
+        self.with_terminal_scratch(|cache, scratch| {
+            let mut membership = ScratchChain { seen: scratch };
+            Ok(
+                resolve_ref_terminal_with(
+                    reference,
+                    budget,
+                    context,
+                    &mut membership,
+                    |current| {
+                        let loaded = match cache.objects.get(&current) {
+                            Some(CachedObject::Missing) => {
+                                return Err(PdfError::ObjectNotFound(current.id, current.r#gen));
+                            }
+                            Some(CachedObject::Present(shared)) => Cow::Borrowed(&**shared),
+                            None => Cow::Owned(doc.load_object(current)?),
+                        };
+                        Ok(match &*loaded {
+                            Object::Reference(next) => ChainStep::Reference(*next),
+                            Object::Null => ChainStep::Null,
+                            _ => ChainStep::Terminal(loaded.into_owned()),
+                        })
+                    },
+                )?
+                .map(|(object, _)| object),
+            )
+        })
+    }
+
+    fn resolve_unique_owned_terminal(
+        &mut self,
+        doc: &PdfDocument,
+        reference: ObjectRef,
+        budget: &mut TraversalBudget,
+        visited: &mut HashSet<ObjectRef>,
+        context: TraversalContext,
+    ) -> Result<Option<Object>, PdfError> {
+        self.with_terminal_scratch(|cache, scratch| {
+            let mut membership = VisitedChain {
+                visited,
+                added: scratch,
+            };
+            Ok(
+                resolve_ref_terminal_with(
+                    reference,
+                    budget,
+                    context,
+                    &mut membership,
+                    |current| {
+                        let loaded = match cache.objects.get(&current) {
+                            Some(CachedObject::Missing) => {
+                                return Err(PdfError::ObjectNotFound(current.id, current.r#gen));
+                            }
+                            Some(CachedObject::Present(shared)) => Cow::Borrowed(&**shared),
+                            None => Cow::Owned(doc.load_object(current)?),
+                        };
+                        Ok(match &*loaded {
+                            Object::Reference(next) => ChainStep::Reference(*next),
+                            Object::Null => ChainStep::Null,
+                            _ => ChainStep::Terminal(loaded.into_owned()),
+                        })
+                    },
+                )?
+                .map(|(object, _)| object),
+            )
+        })
     }
 }
 
@@ -273,15 +513,44 @@ pub(crate) fn resolve_indirect<'a>(
     cache: &mut GraphCache,
 ) -> Result<Option<ResolvedObject<'a>>, PdfError> {
     match object {
-        Object::Reference(reference) => {
-            let mut seen = HashSet::new();
-            Ok(
-                resolve_ref_with_visited_and_chain(doc, *reference, budget, cache, &mut seen)?
-                    .map(|(resolved, _)| ResolvedObject::Shared(resolved)),
-            )
-        }
+        Object::Reference(reference) => Ok(cache
+            .resolve_shared_terminal(doc, *reference, budget, TraversalContext::OBJECT_GRAPH)?
+            .map(ResolvedObject::Shared)),
         Object::Null => Ok(None),
         other => Ok(Some(ResolvedObject::Borrowed(other))),
+    }
+}
+
+/// Resolve a shared indirect reference through the terminal-only scratch path,
+/// mapping `null` to `None`.
+pub(crate) fn resolve_shared_reference(
+    doc: &PdfDocument,
+    reference: ObjectRef,
+    budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
+) -> Result<Option<Arc<Object>>, PdfError> {
+    cache.resolve_shared_terminal(doc, reference, budget, TraversalContext::OBJECT_GRAPH)
+}
+
+/// Resolve an indirect reference while keeping its terminal `ObjectRef` for
+/// memo keys, without materializing the alias chain.
+pub(crate) fn resolve_indirect_with_terminal_ref<'a>(
+    doc: &PdfDocument,
+    object: &'a Object,
+    budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
+) -> Result<Option<(ResolvedObject<'a>, Option<ObjectRef>)>, PdfError> {
+    match object {
+        Object::Reference(reference) => Ok(cache
+            .resolve_shared_terminal_with_ref(
+                doc,
+                *reference,
+                budget,
+                TraversalContext::OBJECT_GRAPH,
+            )?
+            .map(|(object, terminal)| (ResolvedObject::Shared(object), Some(terminal)))),
+        Object::Null => Ok(None),
+        other => Ok(Some((ResolvedObject::Borrowed(other), None))),
     }
 }
 
@@ -299,6 +568,7 @@ fn resolve_ref_chain_with<T>(
     reference: ObjectRef,
     budget: &mut TraversalBudget,
     seen: &mut HashSet<ObjectRef>,
+    context: TraversalContext,
     mut load_step: impl FnMut(ObjectRef) -> Result<ChainStep<T>, PdfError>,
 ) -> Result<Option<(T, Vec<ObjectRef>)>, PdfError> {
     let mut current = reference;
@@ -306,16 +576,10 @@ fn resolve_ref_chain_with<T>(
     let mut chain = Vec::new();
     loop {
         if !seen.insert(current) {
-            return Err(PdfError::InvalidPdf(format!(
-                "malformed PDF: circular or duplicate indirect reference {} {} R",
-                current.id, current.r#gen
-            )));
+            return Err(context.duplicate_reference(current));
         }
         if depth >= MAX_GRAPH_DEPTH {
-            return Err(PdfError::InvalidPdf(format!(
-                "malformed PDF object graph: indirect reference chain exceeds \
-                 {MAX_GRAPH_DEPTH} hops"
-            )));
+            return Err(chain_depth_refusal());
         }
         chain.push(current);
         budget.charge_node()?;
@@ -337,6 +601,97 @@ fn resolve_ref_chain_with<T>(
     }
 }
 
+/// Hops already entered by one terminal-only reference walk.
+trait ChainMembership {
+    /// Record a hop, refusing a cycle or duplicate in `context` wording.
+    fn enter(&mut self, reference: ObjectRef, context: TraversalContext) -> Result<(), PdfError>;
+    /// Undo every hop recorded by the walk that just ended in `null`.
+    fn rollback(&mut self);
+}
+
+/// Fresh per-walk cycle membership held in the reused scratch storage.
+struct ScratchChain<'a> {
+    seen: &'a mut Vec<ObjectRef>,
+}
+
+impl ChainMembership for ScratchChain<'_> {
+    fn enter(&mut self, reference: ObjectRef, context: TraversalContext) -> Result<(), PdfError> {
+        // Cycle membership stays bounded by `MAX_GRAPH_DEPTH`; the linear scan
+        // avoids a per-reference `HashSet` allocation.
+        if self.seen.contains(&reference) {
+            return Err(context.duplicate_reference(reference));
+        }
+        self.seen.push(reference);
+        Ok(())
+    }
+
+    fn rollback(&mut self) {
+        self.seen.clear();
+    }
+}
+
+/// Caller-owned `visited` set plus the scratch hops needed to roll back a
+/// null chain so shared indirect nulls remain reusable across siblings.
+struct VisitedChain<'a> {
+    visited: &'a mut HashSet<ObjectRef>,
+    added: &'a mut Vec<ObjectRef>,
+}
+
+impl ChainMembership for VisitedChain<'_> {
+    fn enter(&mut self, reference: ObjectRef, context: TraversalContext) -> Result<(), PdfError> {
+        if !self.visited.insert(reference) {
+            // Tree-entry duplicates use the surface's established wording;
+            // duplicates discovered inside an alias chain retain the generic
+            // resolver wording used before the guards were consolidated.
+            let duplicate_context = if self.added.is_empty() {
+                context
+            } else {
+                TraversalContext::OBJECT_GRAPH
+            };
+            return Err(duplicate_context.duplicate_reference(reference));
+        }
+        self.added.push(reference);
+        Ok(())
+    }
+
+    fn rollback(&mut self) {
+        for reference in self.added.drain(..) {
+            self.visited.remove(&reference);
+        }
+    }
+}
+
+fn resolve_ref_terminal_with<T>(
+    reference: ObjectRef,
+    budget: &mut TraversalBudget,
+    context: TraversalContext,
+    membership: &mut impl ChainMembership,
+    mut load_step: impl FnMut(ObjectRef) -> Result<ChainStep<T>, PdfError>,
+) -> Result<Option<(T, ObjectRef)>, PdfError> {
+    let mut current = reference;
+    let mut depth = 0usize;
+    loop {
+        membership.enter(current, context)?;
+        if depth >= MAX_GRAPH_DEPTH {
+            return Err(chain_depth_refusal());
+        }
+        budget.charge_node()?;
+        match load_step(current)? {
+            ChainStep::Reference(next) => {
+                current = next;
+                depth += 1;
+            }
+            ChainStep::Null => {
+                // Null is an absent link, not a graph node. A shared
+                // indirect null may terminate any number of siblings.
+                membership.rollback();
+                return Ok(None);
+            }
+            ChainStep::Terminal(value) => return Ok(Some((value, current))),
+        }
+    }
+}
+
 /// Resolve an indirect reference through `cache` with caller-owned reference
 /// identity tracking, returning the shared `Arc<Object>` and every reference
 /// in source-to-terminal order.
@@ -346,8 +701,9 @@ pub(crate) fn resolve_ref_with_visited_and_chain(
     budget: &mut TraversalBudget,
     cache: &mut GraphCache,
     seen: &mut HashSet<ObjectRef>,
+    context: TraversalContext,
 ) -> Result<Option<SharedObjectWithChain>, PdfError> {
-    resolve_ref_chain_with(reference, budget, seen, |current| {
+    resolve_ref_chain_with(reference, budget, seen, context, |current| {
         let loaded = cache.load_object(doc, current)?;
         Ok(match &*loaded {
             Object::Reference(next) => ChainStep::Reference(*next),
@@ -368,29 +724,41 @@ pub(crate) fn resolve_indirect_owned(
 ) -> Result<Option<Object>, PdfError> {
     match object {
         Object::Reference(reference) => {
-            let mut seen = HashSet::new();
-            Ok(
-                resolve_unique_ref_owned_and_chain(doc, reference, budget, cache, &mut seen)?
-                    .map(|(resolved, _)| resolved),
-            )
+            cache.resolve_owned_terminal(doc, reference, budget, TraversalContext::OBJECT_GRAPH)
         }
         Object::Null => Ok(None),
         other => Ok(Some(other)),
     }
 }
 
+/// Resolve a unique `visited`-guarded tree node to its owned terminal object
+/// without materializing a discarded reference chain. `seen` enforces that
+/// each `ObjectRef` is visited at most once across the walk.
+pub(crate) fn resolve_unique_ref_owned(
+    doc: &PdfDocument,
+    reference: ObjectRef,
+    budget: &mut TraversalBudget,
+    cache: &mut GraphCache,
+    seen: &mut HashSet<ObjectRef>,
+    context: TraversalContext,
+) -> Result<Option<Object>, PdfError> {
+    cache.resolve_unique_owned_terminal(doc, reference, budget, seen, context)
+}
+
 /// Resolve a unique `visited`-guarded tree node taking ownership of the loaded
 /// object so inline child forests can be moved without duplication or retained
 /// cache copies. `seen` enforces that each `ObjectRef` is visited at most once
-/// across the walk.
+/// across the walk, and the chain is returned for callers that need alias
+/// identities.
 pub(crate) fn resolve_unique_ref_owned_and_chain(
     doc: &PdfDocument,
     reference: ObjectRef,
     budget: &mut TraversalBudget,
     cache: &mut GraphCache,
     seen: &mut HashSet<ObjectRef>,
+    context: TraversalContext,
 ) -> Result<Option<(Object, Vec<ObjectRef>)>, PdfError> {
-    resolve_ref_chain_with(reference, budget, seen, |current| {
+    resolve_ref_chain_with(reference, budget, seen, context, |current| {
         let loaded = match cache.objects.get(&current) {
             Some(CachedObject::Missing) => {
                 return Err(PdfError::ObjectNotFound(current.id, current.r#gen));
@@ -450,15 +818,19 @@ impl PageIndex {
 
         while let Some((node_ref, depth)) = stack.pop() {
             TraversalBudget::check_depth(depth)?;
-            let Some((node, chain)) =
-                resolve_ref_with_visited_and_chain(doc, node_ref, budget, cache, &mut visited)?
+            let Some((node, terminal_ref)) = cache.resolve_unique_shared_terminal_with_ref(
+                doc,
+                node_ref,
+                budget,
+                &mut visited,
+                TraversalContext::OBJECT_GRAPH,
+            )?
             else {
                 return Err(PdfError::InvalidPdf(format!(
                     "malformed PDF page tree: node {} {} R is not a dictionary",
                     node_ref.id, node_ref.r#gen
                 )));
             };
-            let terminal_ref = chain.last().copied().unwrap_or(node_ref);
             let node_dict = node.as_dict().ok_or_else(|| {
                 PdfError::InvalidPdf(format!(
                     "malformed PDF page tree: node {} {} R is not a dictionary",
@@ -975,6 +1347,58 @@ mod tests {
     }
 
     #[test]
+    fn terminal_resolution_handles_multi_hop_chains_and_repeated_shared_null_chains() {
+        let pdf = test_objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"5 0 R",
+            b"6 0 R",
+            b"(terminal)",
+            b"8 0 R",
+            b"null",
+        ]);
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let mut budget = TraversalBudget::new();
+        let mut cache = GraphCache::new();
+
+        let start = Object::Reference(ObjectRef::new(4, 0));
+        let first = resolve_indirect(&doc, &start, &mut budget, &mut cache)
+            .unwrap()
+            .expect("multi-hop alias resolves");
+        assert_eq!(first.as_string(), Some(&b"terminal"[..]));
+        assert_eq!(
+            cache
+                .resolve_terminal_ref(&doc, ObjectRef::new(4, 0), &mut budget)
+                .unwrap(),
+            Some(ObjectRef::new(6, 0))
+        );
+        assert_eq!(
+            cache
+                .resolve_terminal_ref(&doc, ObjectRef::new(5, 0), &mut budget)
+                .unwrap(),
+            Some(ObjectRef::new(6, 0))
+        );
+
+        // A shared indirect null chain can terminate repeated resolutions,
+        // including a second lookup cached after the first.
+        let null_chain = Object::Reference(ObjectRef::new(7, 0));
+        for _ in 0..2 {
+            assert!(
+                resolve_indirect(&doc, &null_chain, &mut budget, &mut cache)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                cache
+                    .resolve_terminal_ref(&doc, ObjectRef::new(7, 0), &mut budget)
+                    .unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn resolve_indirect_enforces_the_exact_depth_cap_and_cap_plus_one() {
         let at_cap = chain_pdf(MAX_GRAPH_DEPTH);
         let doc = PdfDocument::from_bytes(at_cap).unwrap();
@@ -1082,6 +1506,7 @@ mod tests {
             &mut budget,
             &mut cache,
             &mut seen,
+            TraversalContext::OBJECT_GRAPH,
         )
         .unwrap()
         .expect("warm cached alias resolves to owned terminal");
@@ -1101,6 +1526,7 @@ mod tests {
             &mut budget,
             &mut cache,
             &mut seen,
+            TraversalContext::OBJECT_GRAPH,
         )
         .unwrap_err();
         assert!(matches!(dup_err, PdfError::InvalidPdf(_)), "{dup_err}");
@@ -1118,6 +1544,7 @@ mod tests {
                 &mut budget,
                 &mut cache,
                 &mut seen,
+                TraversalContext::OBJECT_GRAPH,
             )
             .unwrap()
             .is_none()
@@ -1129,6 +1556,7 @@ mod tests {
                 &mut budget,
                 &mut cache,
                 &mut seen,
+                TraversalContext::OBJECT_GRAPH,
             )
             .unwrap()
             .is_none()
@@ -1141,12 +1569,80 @@ mod tests {
             &mut budget,
             &mut cache,
             &mut seen,
+            TraversalContext::OBJECT_GRAPH,
         )
         .unwrap_err();
         assert!(
             matches!(missing_err, PdfError::ObjectNotFound(99, 0)),
             "{missing_err}"
         );
+    }
+
+    #[test]
+    fn unique_terminal_resolution_keeps_visited_guards_and_rolls_back_null_chains() {
+        let pdf = test_objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"5 0 R",
+            b"<< /K (terminal) >>",
+            b"7 0 R",
+            b"null",
+        ]);
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let mut budget = TraversalBudget::new();
+        let mut cache = GraphCache::new();
+        let mut visited = HashSet::new();
+
+        let owned = resolve_unique_ref_owned(
+            &doc,
+            ObjectRef::new(4, 0),
+            &mut budget,
+            &mut cache,
+            &mut visited,
+            TraversalContext::OBJECT_GRAPH,
+        )
+        .unwrap()
+        .expect("multi-hop alias resolves to its owned terminal");
+        assert_eq!(
+            owned
+                .as_dict()
+                .and_then(|dict| dict.get("K"))
+                .and_then(Object::as_string),
+            Some(&b"terminal"[..])
+        );
+
+        let duplicate = resolve_unique_ref_owned(
+            &doc,
+            ObjectRef::new(4, 0),
+            &mut budget,
+            &mut cache,
+            &mut visited,
+            TraversalContext::OBJECT_GRAPH,
+        )
+        .unwrap_err();
+        assert!(matches!(duplicate, PdfError::InvalidPdf(_)), "{duplicate}");
+        assert!(
+            duplicate
+                .to_string()
+                .contains("malformed PDF: circular or duplicate indirect reference 4 0 R"),
+            "{duplicate}"
+        );
+
+        for _ in 0..2 {
+            assert!(
+                resolve_unique_ref_owned(
+                    &doc,
+                    ObjectRef::new(6, 0),
+                    &mut budget,
+                    &mut cache,
+                    &mut visited,
+                    TraversalContext::OBJECT_GRAPH,
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
     }
 
     #[test]
