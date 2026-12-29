@@ -6,6 +6,45 @@ use crate::py::_borrow::{
     EmptyPolicy, UsizeFloor, borrow_str_list, extract_optional_usize, extract_usize,
     validate_unit_interval,
 };
+use crate::py::build_list_chunked;
+
+fn snippet_dict<'py>(
+    py: Python<'py>,
+    snippet: &grounding_impl::Snippet,
+) -> PyResult<Bound<'py, PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("text", snippet.text.as_str())?;
+    dict.set_item("start", snippet.start)?;
+    dict.set_item("end", snippet.end)?;
+    dict.set_item("score", snippet.score)?;
+    Ok(dict.into_any())
+}
+
+fn sentence_dict<'py>(
+    py: Python<'py>,
+    sentence: &grounding_impl::SentenceScore,
+) -> PyResult<Bound<'py, PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("text", sentence.text.as_str())?;
+    dict.set_item("start", sentence.start)?;
+    dict.set_item("end", sentence.end)?;
+    dict.set_item("score", sentence.score)?;
+    Ok(dict.into_any())
+}
+
+fn report_sentence_dict<'py>(
+    py: Python<'py>,
+    sentence: &grounding_impl::ReportSentence,
+) -> PyResult<Bound<'py, PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("text", sentence.text.as_str())?;
+    dict.set_item("start", sentence.start)?;
+    dict.set_item("end", sentence.end)?;
+    dict.set_item("best_source", sentence.best_source)?;
+    dict.set_item("score", sentence.score)?;
+    dict.set_item("grounded", sentence.grounded)?;
+    Ok(dict.into_any())
+}
 
 fn extract_max_snippets(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
     extract_usize(obj, "max_snippets", UsizeFloor::NonNegative)
@@ -45,7 +84,9 @@ fn extract_max_chars(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
 /// GIL model: the argument borrows and the parameter validation under the
 /// GIL, the whole tokenize/score/select pass (the O(n·|Q|) scan) under one
 /// `py.detach` — the result is plain data, so the residue is only the
-/// O(snippets) dict marshalling.
+/// O(snippets) dict marshalling, built through the shared
+/// `build_list_chunked` helper so a large snippet list yields the GIL at the
+/// shared cadence.
 #[pyfunction(signature = (query, text, *, max_snippets = 3, max_chars = 400))]
 pub fn highlight(
     py: Python<'_>,
@@ -57,15 +98,9 @@ pub fn highlight(
     let t = text.to_str()?;
     let result = py.detach(|| grounding_impl::highlight(query, t, max_snippets, max_chars));
     let out = PyDict::new(py);
-    let snippets = pyo3::types::PyList::empty(py);
-    for s in &result.snippets {
-        let d = PyDict::new(py);
-        d.set_item("text", &s.text)?;
-        d.set_item("start", s.start)?;
-        d.set_item("end", s.end)?;
-        d.set_item("score", s.score)?;
-        snippets.append(d)?;
-    }
+    let snippets = build_list_chunked(py, result.snippets.len(), |py, index| {
+        snippet_dict(py, &result.snippets[index])
+    })?;
     out.set_item("snippets", snippets)?;
     out.set_item("score", result.score)?;
     Ok(out.into_pyobject(py)?.into_any().unbind())
@@ -100,7 +135,9 @@ pub fn highlight(
 /// GIL model: the argument borrows and the parameter validation under the
 /// GIL, the whole segment/tokenize/score pass (linear in the text at a
 /// bounded query width) under one `py.detach`, the result is plain data,
-/// so the residue is only the O(sentences) dict marshalling.
+/// so the residue is only the O(sentences) dict marshalling, built through
+/// the shared `build_list_chunked` helper so a dense sentence report yields
+/// the GIL at the shared cadence.
 #[pyfunction(signature = (text, query, *, max_chars = None))]
 pub fn ground_sentences(
     py: Python<'_>,
@@ -111,15 +148,9 @@ pub fn ground_sentences(
     let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::Positive)?;
     let result = py.detach(|| grounding_impl::ground_sentences(query, text, max_chars));
     let out = PyDict::new(py);
-    let sentences = pyo3::types::PyList::empty(py);
-    for s in &result.sentences {
-        let d = PyDict::new(py);
-        d.set_item("text", &s.text)?;
-        d.set_item("start", s.start)?;
-        d.set_item("end", s.end)?;
-        d.set_item("score", s.score)?;
-        sentences.append(d)?;
-    }
+    let sentences = build_list_chunked(py, result.sentences.len(), |py, index| {
+        sentence_dict(py, &result.sentences[index])
+    })?;
     out.set_item("sentences", sentences)?;
     out.set_item("score", result.score)?;
     Ok(out.into_pyobject(py)?.into_any().unbind())
@@ -170,7 +201,9 @@ pub fn ground_sentences(
 /// underlying primitives already detach their own passes when called
 /// directly, and composing them here must not multiply that into one
 /// detach per sentence, so the composition runs server-side, detached
-/// once; the residue is the O(sentences) dict marshalling.
+/// once; the residue is the O(sentences) dict marshalling, built through the
+/// shared `build_list_chunked` helper so a dense report yields the GIL at the
+/// shared cadence.
 #[pyfunction(signature = (text, sources, query = None, *, threshold = 0.85))]
 pub fn grounding_report(
     py: Python<'_>,
@@ -189,17 +222,9 @@ pub fn grounding_report(
         let result =
             py.detach(|| grounding_impl::grounding_report(text, borrowed, query, threshold));
         let n = result.sentences.len();
-        let sentences = PyList::empty(py);
-        for s in &result.sentences {
-            let d = PyDict::new(py);
-            d.set_item("text", &s.text)?;
-            d.set_item("start", s.start)?;
-            d.set_item("end", s.end)?;
-            d.set_item("best_source", s.best_source)?;
-            d.set_item("score", s.score)?;
-            d.set_item("grounded", s.grounded)?;
-            sentences.append(d)?;
-        }
+        let sentences = build_list_chunked(py, n, |py, index| {
+            report_sentence_dict(py, &result.sentences[index])
+        })?;
         let aggregate = PyDict::new(py);
         aggregate.set_item("grounded_ratio", result.grounded_ratio)?;
         aggregate.set_item("grounded", result.grounded_count)?;

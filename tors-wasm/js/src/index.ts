@@ -26,6 +26,12 @@ export {
 } from "./constants.js";
 export {
   foldWithOffsets,
+  unfoldSpans,
+  type FoldMode,
+  type FoldWithOffsetsMode,
+  type FoldWithOffsetsOptions,
+} from "./fold.js";
+export {
   hasVisibleInk,
   scrubLogText,
   scrubPii,
@@ -35,12 +41,8 @@ export {
   stripControls,
   stripInvisible,
   stripUnstorable,
-  unfoldSpans,
   version,
   type ControlMode,
-  type FoldMode,
-  type FoldWithOffsetsMode,
-  type FoldWithOffsetsOptions,
   type LogRules,
   type ScrubLimitOptions,
   type ScrubReportLimitOptions,

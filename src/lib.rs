@@ -287,6 +287,18 @@
 //! ~12ms of 36-40ms walls at 12 MiB of contact-dense text: the
 //! marshalling of a fast wall, the b64/QC-Yes budget shape).
 //!
+//! The report surfaces (`scrub_pii_report`, `scrub_secrets_report`,
+//! `CompiledRedactor.find_spans` / `find_spans_folded` / `scrub_report`,
+//! `highlight`, `ground_sentences`, `grounding_report`) add no new residue
+//! class: after each detached scan/score pass, their O(spans) / O(sentences)
+//! dict lists are marshalled through the shared GIL-yielding
+//! `build_list_chunked` helper (the same ~7ms / 4,096-item cadence as
+//! `slice_to_list`), so a match-dense report leaves a co-resident event loop
+//! schedulable instead of holding the GIL for the whole list build. PII and
+//! secret span names travel end to end as static `&'static str` values (no
+//! owned `String` allocation per span). `tests/test_gil_release.py` pins the
+//! match-dense report cells.
+//!
 //! The random-generation surface (`random_string`/`random_hex`/
 //! `random_b62`/`random_b64url`/`uuid4`/`uuid7` and the uuids' bytes
 //! spellings `uuid4_bytes`/`uuid7_bytes`, `random_impl`) adds a new

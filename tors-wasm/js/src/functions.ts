@@ -1,5 +1,5 @@
 /**
- * The built-in scrub, fold and unfold functions, typed for Node and Bun.
+ * The built-in scrub and strip functions, typed for Node and Bun.
  *
  * Each function validates the string arguments this boundary owns — a wrong-typed value
  * is refused rather than coerced by the module — then delegates to the compiled module.
@@ -7,16 +7,14 @@
  * single `U+FFFD`, so every UTF-16 offset stays the caller's, and the
  * printability-sensitive functions also receive the surrogate positions so a lone
  * surrogate keeps the non-printable classification a literal `U+FFFD` never has. Config
- * arguments (`mode`, `salt`, `rules`, `families`, `folded.text`) stay strict and refuse a
- * lone surrogate with `argument_not_utf8`. Every other refusal is the crate's: the preset
- * and mode names it does not know, a numeric limit it cannot accept, a span outside the
- * folded text.
+ * arguments (`mode`, `salt`, `rules`, `families`) stay strict and refuse a lone surrogate
+ * with `argument_not_utf8`. Every other refusal is the crate's: the preset and mode names
+ * it does not know, or a numeric limit it cannot accept.
  */
 
 import {
   assertBoolean,
   assertKnownOptionKeys,
-  assertObject,
   assertString,
   assertValidOptionalUtf16,
   assertValidUtf16,
@@ -28,22 +26,12 @@ import type { LogRuleName, PiiRuleName, SecretRuleName } from "./constants.js";
 import {
   countsOf,
   documentOf,
-  integerOf,
   jsonText,
-  originEndsOf,
-  originsOf,
-  spanListOf,
   spansOf,
   textOf,
 } from "./json.js";
 import { exceedsScalarCap, loneSurrogateScalarIndices } from "./surrogates.js";
-import type {
-  FoldedText,
-  LimitExceededAction,
-  PiiReport,
-  SecretReport,
-  SpanInput,
-} from "./types.js";
+import type { LimitExceededAction, PiiReport, SecretReport } from "./types.js";
 import { translated, wasmModule } from "./wasm.js";
 
 /** Load the compiled module on the first WASM-backed call and return its version. */
@@ -193,74 +181,6 @@ function reportWithLimit<T>(
   }
   return run(text, max ?? null);
 }
-
-/**
- * A mode `foldWithOffsets` folds under.
- *
- * `nfkc_invisible`, `nfkc_default_ignorable`, and `nfkc_renderless` normalize each scalar
- * to NFKC: `nfkc_invisible` drops the `minimal` set, `nfkc_default_ignorable` drops the
- * Unicode `Default_Ignorable_Code_Point` ranges while preserving ASCII whitespace and
- * controls, and `nfkc_renderless` drops everything that renders nothing plus literal
- * `U+FFFD` and folds the Turkish dotted/dotless I to `i`. The four table modes only delete
- * scalars.
- */
-export type FoldMode =
-  | "nfkc_invisible"
-  | "nfkc_default_ignorable"
-  | "nfkc_renderless"
-  | "ascii_printable"
-  | "default_ignorable"
-  | "minimal"
-  | "renderless";
-
-/**
- * The modes {@link foldWithOffsets} accepts: {@link FoldMode} plus `compact_alnum`.
- *
- * `compact_alnum` is a separate non-normalizing search mode that keeps only Unicode
- * letters and decimal digits, dropping punctuation, whitespace, marks, and other numbers.
- * It performs no NFKC normalization (fullwidth `ＡＢＣ` stays fullwidth and `Nl` Roman
- * numerals like `Ⅰ` are dropped rather than normalized). Because deleting punctuation has
- * no meaning for the redactor's folded lanes, it is not part of {@link FoldMode}. Every
- * `FoldMode` value is a valid `FoldWithOffsetsMode`.
- */
-export type FoldWithOffsetsMode = FoldMode | "compact_alnum";
-
-/**
- * The options form of {@link foldWithOffsets}.
- *
- * `maxChars` and `foldFullstop` mean what they mean in the positional form. On the seven
- * base {@link FoldMode}s, the three optional stage flags run after the mode's own
- * filtering and (for the NFKC modes) normalization, in this fixed order:
- * `foldTypographic` maps the 15 unambiguous typographic dashes and quotes to ASCII;
- * `casefold` applies Unicode default full case folding (`ß` to `ss`, `İ` to `i` plus a
- * combining dot); and `collapseWhitespace` collapses each maximal run of whitespace to
- * one ASCII space without trimming leading or trailing whitespace.
- *
- * `compact_alnum` is a separate non-normalizing search mode rather than a composable
- * stage: it performs no NFKC normalization (fullwidth `ＡＢＣ` stays fullwidth and Roman
- * numerals like `Ⅰ` are dropped), allows `casefold` (running its letter/digit filter
- * after `casefold` so `İ`'s combining dot is dropped), and refuses `foldFullstop`,
- * `foldTypographic`, and `collapseWhitespace`. An option the mode cannot carry is
- * `invalid_argument`.
- */
-export interface FoldWithOffsetsOptions {
-  readonly mode?: FoldWithOffsetsMode;
-  readonly maxChars?: number;
-  readonly foldFullstop?: boolean;
-  readonly casefold?: boolean;
-  readonly collapseWhitespace?: boolean;
-  readonly foldTypographic?: boolean;
-}
-
-/** Closed set of option keys accepted by the {@link FoldWithOffsetsOptions} overload. */
-const FOLD_WITH_OFFSETS_OPTION_KEYS: Readonly<Record<keyof FoldWithOffsetsOptions, true>> = {
-  mode: true,
-  maxChars: true,
-  foldFullstop: true,
-  casefold: true,
-  collapseWhitespace: true,
-  foldTypographic: true,
-};
 
 /** A table mode `stripInvisible` deletes under. */
 export type StripMode = "default_ignorable" | "minimal" | "renderless";
@@ -515,149 +435,6 @@ export function stripUnstorable(text: string): string {
   assertString(text, "text");
   const mask = loneSurrogateScalarIndices(text);
   return translated(() => wasmModule().strip_unstorable(text, mask));
-}
-
-/**
- * Fold the text under a mode — absent means `"ascii_printable"` — and report how to
- * map a span back to the source.
- *
- * Folding is what defeats an attacker's evasion via invisible characters: detection
- * runs over the folded text, and {@link unfoldSpans} maps what fired back onto the
- * original. `maxChars` bounds the folded output; a limit that is negative, fractional,
- * non-finite or above `u32::MAX` is `invalid_argument`, while exceeding a *valid* limit
- * is `char_limit_exceeded`. `foldFullstop` turns the ideographic full stop `U+3002` into
- * `.`; absent means `true` for the NFKC modes and `false` for the table modes, and
- * `true` with a table mode is `invalid_argument` rather than a silently ignored argument.
- *
- * Two disjoint forms, never mixed: the positional form takes `(text, mode?, maxChars?,
- * foldFullstop?)`, and the options form takes a {@link FoldWithOffsetsOptions} object as
- * the second argument, whose closed key set adds `casefold`, `collapseWhitespace`, and
- * `foldTypographic`. An unknown key is `invalid_argument` rather than a silently applied
- * default.
- *
- * The origin map keeps exact source UTF-16 offsets even when the text holds a lone
- * surrogate: `renderless`, `nfkc_renderless`, and `ascii_printable` drop it like any other
- * non-printable, while `minimal`, `default_ignorable`, `nfkc_invisible`, and
- * `nfkc_default_ignorable` keep the `U+FFFD` the boundary substituted; either way a fold
- * that reshapes a scalar still unfolds onto that scalar's whole range. A whitespace run
- * collapsed across several source scalars reports its whole range through `originEnds`.
- */
-export function foldWithOffsets(
-  text: string,
-  mode?: FoldWithOffsetsMode,
-  maxChars?: number,
-  foldFullstop?: boolean,
-): FoldedText;
-export function foldWithOffsets(text: string, options?: FoldWithOffsetsOptions | null): FoldedText;
-export function foldWithOffsets(
-  text: string,
-  modeOrOptions?: FoldWithOffsetsMode | FoldWithOffsetsOptions | null,
-  maxChars?: number,
-  foldFullstop?: boolean,
-): FoldedText {
-  assertString(text, "text");
-  const optionsForm = typeof modeOrOptions === "object" && modeOrOptions !== null;
-  if (optionsForm && (maxChars !== undefined || foldFullstop !== undefined)) {
-    throw rejection(
-      "invalid_argument",
-      "foldWithOffsets options cannot be combined with positional maxChars or foldFullstop",
-    );
-  }
-  const options = optionsForm
-    ? resolveFoldWithOffsetsOptions(modeOrOptions)
-    : {
-          mode: modeOrOptions ?? undefined,
-          maxChars,
-          foldFullstop,
-          casefold: false,
-          collapseWhitespace: false,
-          foldTypographic: false,
-        };
-  assertValidOptionalUtf16(options.mode, "mode");
-  const mask = loneSurrogateScalarIndices(text);
-  const answer = translated(() =>
-    wasmModule().fold_with_offsets_json(
-      text,
-      options.mode ?? null,
-      options.maxChars ?? null,
-      options.foldFullstop,
-      options.casefold,
-      options.collapseWhitespace,
-      options.foldTypographic,
-      mask,
-    ),
-  );
-  const operation = "foldWithOffsets";
-  const folded = documentOf(answer, operation);
-  return {
-    text: textOf(folded, "text", operation),
-    utf16Length: integerOf(folded, "utf16_length", operation),
-    origins: originsOf(folded, operation),
-    originEnds: originEndsOf(folded, operation),
-  };
-}
-
-/** The options overload's normalised, validated argument set. */
-function resolveFoldWithOffsetsOptions(options: FoldWithOffsetsOptions): {
-  mode: FoldWithOffsetsMode | undefined;
-  maxChars: number | undefined;
-  foldFullstop: boolean | undefined;
-  casefold: boolean;
-  collapseWhitespace: boolean;
-  foldTypographic: boolean;
-} {
-  assertObject(options, "options");
-  assertKnownOptionKeys(options, FOLD_WITH_OFFSETS_OPTION_KEYS, "foldWithOffsets", "invalid_argument");
-  if (options.mode !== undefined && typeof options.mode !== "string") {
-    throw rejection("invalid_argument", `mode must be a string, not ${kindOf(options.mode)}`);
-  }
-  for (const [field, value] of [
-    ["foldFullstop", options.foldFullstop],
-    ["casefold", options.casefold],
-    ["collapseWhitespace", options.collapseWhitespace],
-    ["foldTypographic", options.foldTypographic],
-  ] as const) {
-    if (value !== undefined) {
-      assertBoolean(value, field);
-    }
-  }
-  return {
-    mode: options.mode,
-    maxChars: options.maxChars,
-    foldFullstop: options.foldFullstop,
-    casefold: options.casefold ?? false,
-    collapseWhitespace: options.collapseWhitespace ?? false,
-    foldTypographic: options.foldTypographic ?? false,
-  };
-}
-
-/**
- * Map spans found in a {@link foldWithOffsets} result back to the source text.
- *
- * Pass the object `foldWithOffsets` returned, unmodified: it carries the folded
- * length an identity fold has no origin map to derive. Every span must be non-empty
- * and inside the folded text, or the call is `invalid_argument`.
- */
-export function unfoldSpans<T extends SpanInput>(
-  folded: FoldedText,
-  spans: readonly T[],
-): T[] {
-  assertObject(folded, "folded");
-  assertValidUtf16(folded.text, "folded.text");
-  const document = jsonText(
-    {
-      text: folded.text,
-      utf16_length: folded.utf16Length,
-      origins: folded.origins,
-      origin_ends: folded.originEnds ?? null,
-    },
-    "the folded result",
-  );
-  const spansJson = jsonText(spans, "the spans");
-  const answer = translated(() => wasmModule().unfold_spans_json(document, spansJson));
-  // The mapper preserves pair/object shape and every extra object field; the parser
-  // validated the mapped coordinates. Restore the input element type JSON erases.
-  return spanListOf(answer, "unfoldSpans") as T[];
 }
 
 /**

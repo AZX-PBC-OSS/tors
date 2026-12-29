@@ -189,6 +189,13 @@ class TestValidation:
         with pytest.raises(ValueError, match="max_tokens must be >= 1"):
             tors.chunk_to_offsets(self.TEXT, word_offsets(self.TEXT), max_tokens=max_tokens)
 
+    def test_lone_surrogate_error_precedes_max_tokens_conversion(self) -> None:
+        # Argument extraction is left to right: text's UTF-8 conversion
+        # precedes max_tokens' i64 conversion, before either body's validation.
+        with pytest.raises(UnicodeEncodeError) as excinfo:
+            tors.chunk_to_offsets("bad \udcff text", [], max_tokens=2**70)
+        assert type(excinfo.value) is UnicodeEncodeError
+
     @pytest.mark.parametrize("overlap", [-1, -7, 2, 5])
     def test_int_overlap_outside_range_is_refused(self, overlap: int) -> None:
         # overlap must be in [0, max_tokens): 2 and 5 with max_tokens=2
@@ -272,6 +279,20 @@ class TestValidation:
             tors.chunk_to_offsets(text, ["ab"], max_tokens=2)  # not a pair
         with pytest.raises(TypeError, match="token_offsets must be a sequence"):
             tors.chunk_to_offsets(text, 42, max_tokens=2)  # type: ignore[arg-type]
+
+    def test_offset_bounds_are_codepoint_counts_never_byte_lengths(self) -> None:
+        # Mixed-script text where the byte length diverges from the
+        # codepoint count (2-byte ö, 3-byte CJK, 4-byte astral emoji plus
+        # its variation selector): the bound the span walk validates
+        # against is the CODEPOINT count, read O(1) from the str's own
+        # cached count, so the full-text span packs and a byte-length
+        # span overruns and refuses.
+        text = "Öl 午後 🛠️"
+        codepoints = len(text)
+        assert len(text.encode("utf-8")) > codepoints, "pin lost its byte/codepoint divergence"
+        assert tors.chunk_to_offsets(text, [(0, codepoints)], max_tokens=1) == [(0, codepoints)]
+        with pytest.raises(ValueError, match="out of bounds"):
+            tors.chunk_to_offsets(text, [(0, len(text.encode("utf-8")))], max_tokens=1)
 
     def test_the_callers_iterator_error_rides_the_canned_message(self) -> None:
         # The canned refusals normalize the TYPE (the existing arms') but

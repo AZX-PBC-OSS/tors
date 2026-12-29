@@ -31,6 +31,23 @@ export function refused(code, call, ErrorClass = TorsError) {
   return assert.fail(`the call was accepted; expected a ${code} refusal`);
 }
 
+/** Convert a Unicode-scalar offset in `text` into its UTF-16 code-unit offset. */
+export function utf16OffsetOfCodePoint(text, codePointIndex) {
+  let codePoint = 0;
+  let utf16 = 0;
+  for (const scalar of text) {
+    if (codePoint === codePointIndex) {
+      return utf16;
+    }
+    utf16 += scalar.length;
+    codePoint += 1;
+  }
+  if (codePoint === codePointIndex) {
+    return utf16;
+  }
+  throw new Error(`code-point offset ${codePointIndex} is past ${codePoint} scalars`);
+}
+
 /** Runs `fn` with a compiled WASM handle and releases it unconditionally. */
 export function withHandle(handle, fn) {
   try {

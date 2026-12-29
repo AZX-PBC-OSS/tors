@@ -1,9 +1,9 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyDict, PyString};
 use pyo3::{Py, PyAny};
 
-use crate::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
+use crate::pii_impl::{self, KeyFamily, PiiRules, StructuredRule};
 use crate::py::_borrow::{
     borrow_str_surrogate_safe, bounded_str_list, detached_try_transform_surrogate_safe,
 };
@@ -11,6 +11,7 @@ use crate::py::_limit::{
     check_scrub_limit_pre_borrow, extract_max_input_chars_index, parse_limit_policy,
     refuse_report_limit_pre_borrow, resolve_max_input_chars, value_error,
 };
+use crate::py::char_span_dicts;
 
 /// The `rules=`/`families=` extraction: the two list parameters are
 /// walked BY HAND through the py layer's shared bounded walk
@@ -274,7 +275,11 @@ pub fn scrub_pii(
 /// and the rule/salt/family validation under the GIL, the whole
 /// recorded pipeline (every scan, every splice, every digest, the
 /// offset-map folds, the byte-to-codepoint span rendering) under one
-/// `py.detach`, then the O(output + spans) dict marshalling.
+/// `py.detach`, then the O(output + spans) dict marshalling. The span
+/// dict list is built through the shared `build_list_chunked` helper (the
+/// same ~7ms / 4,096-item release cadence as `slice_to_list`), and each
+/// span `type` is a static `&'static str` carried end to end with no
+/// per-span owned `String` allocation.
 ///
 /// `max_input_chars` caps the Unicode scalar values one call accepts. A
 /// report always refuses an oversized text with `.kind ==
@@ -360,17 +365,7 @@ pub fn scrub_pii_report(
             skipped.set_item(KeyFamily::ALL[i].name(), c)?;
         }
     }
-    let span_dicts: Vec<Bound<'_, PyDict>> = char_spans
-        .iter()
-        .map(|(kind, start, end)| {
-            let span = PyDict::new(py);
-            span.set_item("type", kind)?;
-            span.set_item("start", start)?;
-            span.set_item("end", end)?;
-            Ok(span)
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    let spans = PyList::new(py, span_dicts)?;
+    let spans = char_span_dicts(py, &char_spans)?;
     let report = PyDict::new(py);
     report.set_item("text", out_text)?;
     report.set_item("redacted", redacted)?;
@@ -381,19 +376,48 @@ pub fn scrub_pii_report(
 
 /// Render the report's byte-offset spans as `(type, char_start,
 /// char_end)` — the py layer's one shared renderer (`super::
-/// render_char_spans`), this binding's span→name mapping fed in.
-fn render_char_spans(text: &str, spans: &[pii_impl::ReportSpan]) -> Vec<(String, usize, usize)> {
+/// render_char_spans`), this binding's static span→name lookup fed in. The
+/// name stays a `&'static str` from `SpanKind::report_name` through the
+/// renderer, so no span allocates an owned name.
+fn render_char_spans(
+    text: &str,
+    spans: &[pii_impl::ReportSpan],
+) -> Vec<(&'static str, usize, usize)> {
     let named = spans
         .iter()
-        .map(|s| {
-            let kind = match s.kind {
-                SpanKind::Email => "contact_email".to_string(),
-                SpanKind::Phone => "contact_phone".to_string(),
-                SpanKind::Key(f) => format!("api_keys:{}", f.name()),
-                SpanKind::Structured(r) => r.name().to_string(),
-            };
-            (s.start, s.end, kind)
-        })
+        .map(|s| (s.start, s.end, s.kind.report_name()))
         .collect::<Vec<_>>();
     super::render_char_spans(text, &named)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::py::counting_alloc::measure_allocations;
+
+    #[test]
+    fn report_span_names_are_static_and_do_not_allocate_per_span() {
+        let text = "a".repeat(2048);
+        let spans: Vec<pii_impl::ReportSpan> = (0..1024)
+            .map(|index| pii_impl::ReportSpan {
+                kind: pii_impl::SpanKind::Key(KeyFamily::OpenAi),
+                start: index,
+                end: index + 1,
+            })
+            .collect();
+        let (rendered, stats) = measure_allocations(|| render_char_spans(&text, &spans));
+        assert_eq!(rendered.len(), 1024);
+        assert_eq!(rendered[0], ("api_keys:openai", 0, 1));
+        assert_eq!(rendered[1023], ("api_keys:openai", 1023, 1024));
+        assert!(
+            stats.bytes > 0,
+            "the measured render allocates its result vectors"
+        );
+        assert!(
+            stats.calls <= 64,
+            "scrub_pii_report span rendering made {} allocations for 1024 spans; \
+             per-span owned String names must stay gone",
+            stats.calls
+        );
+    }
 }

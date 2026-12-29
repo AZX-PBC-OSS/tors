@@ -10,9 +10,11 @@
 //! argument borrow plus the O(output) marshalling (and the original
 //! `PyString` back on the identity lane), `contains`'s is a single `bool`,
 //! `find_spans`/`find_spans_folded`/`scrub_report` marshal O(spans) small
-//! dicts, `matched_labels`/`matched_labels_folded` marshal O(labels) strings,
-//! and `scrub_folded` marshals one string (the fold itself runs
-//! detached, `fold_impl`) while `contains_folded`'s answer is a single
+//! dicts through the shared `build_list_chunked` helper (releasing the GIL
+//! at the ~7ms / 4,096-item cadence on large reports), and
+//! `matched_labels`/`matched_labels_folded` marshal O(labels) strings,
+//! while `scrub_folded` marshals one string (the fold itself runs
+//! detached, `fold_impl`) and `contains_folded`'s answer is a single
 //! `bool`.
 //!
 //! Every scan method answers an input past the compiled `max_input_chars`
@@ -52,6 +54,7 @@ use crate::py::_limit::{
     extract_max_input_chars, over_input_cap, parse_key_limit_policy, parse_limit_policy,
     refuse_input_limit, refuse_report_limit_pre_borrow, value_error, with_refused_kind,
 };
+use crate::py::build_list_chunked;
 use crate::redactor_impl::{
     self, Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher as CoreKeyMatcher,
     CompiledRedactor as CoreRedactor, CompiledRedactorOptions, KeyCaseFold, KeyMatch,
@@ -848,7 +851,7 @@ impl CompiledRedactor {
         py: Python<'_>,
         text: Bound<'_, PyString>,
         resolve_overlaps: bool,
-    ) -> PyResult<Vec<Py<PyAny>>> {
+    ) -> PyResult<Py<PyList>> {
         self.refuse_overflow(py, &text)?;
         let view = borrow_str_surrogate_safe(&text)?;
         let spans = py
@@ -872,7 +875,7 @@ impl CompiledRedactor {
             counts.set_item(name, count)?;
         }
         out.set_item("counts", counts)?;
-        out.set_item("spans", PyList::new(py, render_spans(py, report.spans)?)?)?;
+        out.set_item("spans", render_spans(py, report.spans)?)?;
         Ok(out.into_any().unbind())
     }
 
@@ -1019,7 +1022,7 @@ impl CompiledRedactor {
         fold_fullstop: Option<bool>,
         max_chars: Option<Bound<'_, PyAny>>,
         resolve_overlaps: bool,
-    ) -> PyResult<Vec<Py<PyAny>>> {
+    ) -> PyResult<Py<PyList>> {
         let (mode, fold_fullstop) =
             fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
         let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
@@ -1117,23 +1120,25 @@ fn fold_options(mode: &str, fold_fullstop: Option<bool>) -> PyResult<(fold_impl:
     Ok((parsed, fold_fullstop))
 }
 
-fn render_spans(
-    py: Python<'_>,
-    spans: impl IntoIterator<Item = redactor_impl::SpanInfo>,
-) -> PyResult<Vec<Py<PyAny>>> {
-    spans
-        .into_iter()
-        .map(|span| render_span(py, span))
-        .collect()
-}
-
-fn render_span(py: Python<'_>, span: redactor_impl::SpanInfo) -> PyResult<Py<PyAny>> {
-    let dict = PyDict::new(py);
-    dict.set_item("start", span.start)?;
-    dict.set_item("end", span.end)?;
-    dict.set_item("rule", span.rule)?;
-    dict.set_item("label", span.label)?;
-    Ok(dict.into_any().unbind())
+/// Marshal redactor spans as the report's `{"start", "end", "rule",
+/// "label"}` dict list through the shared [`build_list_chunked`] helper, so
+/// match-dense reports release the GIL at the shared cadence instead of
+/// holding it across every dict. Consuming the vector also drops each owned
+/// rule/label pair as its dict is built instead of retaining all of them.
+fn render_spans(py: Python<'_>, spans: Vec<redactor_impl::SpanInfo>) -> PyResult<Py<PyList>> {
+    let mut spans = spans.into_iter();
+    let len = spans.len();
+    build_list_chunked(py, len, |py, _| {
+        let span = spans
+            .next()
+            .expect("the iterator length matches the list length");
+        let dict = PyDict::new(py);
+        dict.set_item("start", span.start)?;
+        dict.set_item("end", span.end)?;
+        dict.set_item("rule", span.rule)?;
+        dict.set_item("label", span.label)?;
+        Ok(dict.into_any())
+    })
 }
 
 /// A compiled sensitive-key matcher over metadata key paths.

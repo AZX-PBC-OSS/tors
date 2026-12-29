@@ -1,7 +1,8 @@
-//! Pure-Rust built-in scrub, fold, and unfold entry points over `tors-core`.
+//! Pure-Rust built-in scrub and fold entry points over `tors-core`.
 //!
 //! Nothing here touches `wasm_bindgen`: the shell in [`crate`] only marshals
-//! strings and numbers, so host `cargo test` exercises this module directly.
+//! strings, numbers, and folded origin maps, so host `cargo test` exercises
+//! this module directly.
 //! Spans are reported in UTF-16 code units (see [`crate::offsets`]) and
 //! failures return [`CoreError`] (see [`crate::error`]).
 //!
@@ -19,7 +20,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 use tors::controls_impl::{self, ControlMode, ControlReplacement, ControlScrubOptions};
@@ -634,38 +635,25 @@ fn span_kind_name(kind: SpanKind) -> String {
     }
 }
 
-// --- fold / unfold ------------------------------------------------------
+// --- fold ---------------------------------------------------------------
 
-/// Wire document written by [`fold_with_offsets_json`] and consumed by
-/// [`unfold_spans_json`].
+/// A folded text and the UTF-16 origin maps that unfold its spans.
 ///
 /// `origins` carries one source UTF-16 code-unit index per folded code unit, or
-/// an explicit `null` for an identity fold (required on the wire so dropping a
-/// map cannot silently turn into an identity mapping). `origin_ends` carries
-/// one past the source scalar's last code unit for the same units, and is
-/// present only when an entry's source end is not already `origins[k] + 1`:
-/// a kept astral source scalar (two code units), or a whitespace run collapsed
-/// across several source scalars. Extra fields are refused.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct FoldedWire {
+/// `None` for an identity fold. `origin_ends` carries one past the source
+/// scalar's last code unit for the same units, and is present only when an
+/// entry's source end is not already `origins[k] + 1`: a kept astral source
+/// scalar (two code units), or a whitespace run collapsed across several source
+/// scalars.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FoldedText {
     pub text: String,
-    pub utf16_length: usize,
-    #[serde(deserialize_with = "deserialize_origins")]
-    pub origins: Option<Vec<usize>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin_ends: Option<Vec<usize>>,
+    pub utf16_length: u32,
+    pub origins: Option<Vec<u32>>,
+    pub origin_ends: Option<Vec<u32>>,
 }
 
-/// Deserialize the required `origins` field, whose value may still be null.
-fn deserialize_origins<'de, D>(deserializer: D) -> Result<Option<Vec<usize>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::deserialize(deserializer)
-}
-
-/// Fold `text` under `mode` and return a [`FoldedWire`] document.
+/// Fold `text` under `mode`, returning the folded text and its origin maps.
 ///
 /// `fold_fullstop` turns `U+3002` into `.`; absent means the mode's default
 /// (`true` for the NFKC modes, `false` for the table modes). The three optional
@@ -685,7 +673,7 @@ where
     clippy::too_many_arguments,
     reason = "it mirrors the position-only wasm-bindgen entry it serves"
 )]
-pub fn fold_with_offsets_json(
+pub fn fold_with_offsets(
     text: &str,
     mode: Option<&str>,
     fold_fullstop: Option<bool>,
@@ -694,7 +682,7 @@ pub fn fold_with_offsets_json(
     collapse_whitespace: bool,
     fold_typographic: bool,
     mask: fold_impl::PrintabilityMask<'_>,
-) -> Result<String, CoreError> {
+) -> Result<FoldedText, CoreError> {
     let mode = parse_fold_with_offsets_mode(mode)?;
     let mut options = FoldOptions::new()
         .with_casefold(casefold)
@@ -707,7 +695,8 @@ pub fn fold_with_offsets_json(
     }
     let folded = fold_impl::fold_with_options_masked(text, mode, &options, mask)
         .map_err(fold_options_error)?;
-    let utf16_length = offsets::utf16_len(&folded.text);
+    let utf16_length = u32::try_from(offsets::utf16_len(&folded.text))
+        .map_err(|_| CoreError::internal("folded text exceeds the 32-bit UTF-16 offset grid"))?;
     let (origins, origin_ends) = match folded.origins.as_deref() {
         None => (None, None),
         Some(per_scalar) => {
@@ -720,7 +709,7 @@ pub fn fold_with_offsets_json(
             (Some(map.starts), map.ends)
         }
     };
-    json_of(&FoldedWire {
+    Ok(FoldedText {
         text: folded.text.into_owned(),
         utf16_length,
         origins,
@@ -735,8 +724,8 @@ fn fold_options_error(error: FoldOptionsError) -> CoreError {
             CoreError::char_limit_exceeded(format!("folded output exceeds max_chars ({max})"))
         }
         // Every other refusal is an option or mode the fold will not carry, and
-        // `fold_with_offsets_json` has no caller-side pre-check for it, so this
-        // arm is reachable and reports itself as `invalid_argument`.
+        // `fold_with_offsets` has no caller-side pre-check for it, so this arm
+        // is reachable and reports itself as `invalid_argument`.
         FoldOptionsError::Legacy(error) => CoreError::invalid_argument(error.to_string()),
         FoldOptionsError::IncompatibleOption { .. } => {
             CoreError::invalid_argument(error.to_string())
@@ -797,169 +786,6 @@ pub fn strip_unstorable(text: &str, mask: fold_impl::PrintabilityMask<'_>) -> St
 #[must_use]
 pub fn has_visible_ink(text: &str, mask: fold_impl::PrintabilityMask<'_>) -> bool {
     fold_impl::has_visible_ink_masked(text, mask)
-}
-
-/// Map non-empty in-bounds spans (`{"start","end",...}` or `[start, end]`)
-/// from a [`FoldedWire`] text back to original UTF-16 coordinates.
-pub fn unfold_spans_json(folded_json: &str, spans_json: &str) -> Result<String, CoreError> {
-    let folded: FoldedWire = parse_json("folded_json", folded_json)?;
-    let astral_mids = validate_folded(&folded)?;
-    let items = parse_json::<Vec<Value>>("spans_json", spans_json)?;
-    let mut mapped = Vec::with_capacity(items.len());
-    for item in items {
-        mapped.push(map_span(&folded, &astral_mids, item)?);
-    }
-    json_of(&mapped)
-}
-
-/// Verify [`FoldedWire`] invariants before indexing the origin maps.
-///
-/// For an identity fold (`origins` absent), returns the sorted UTF-16 offsets
-/// of trailing surrogates in `folded.text` so [`fold_span`] widens any span
-/// that lands mid-pair without rescanning the text.
-fn validate_folded(folded: &FoldedWire) -> Result<Vec<usize>, CoreError> {
-    let (length, astral_mids) = if folded.origins.is_none() {
-        offsets::utf16_len_and_astral_mids(&folded.text)
-    } else {
-        (offsets::utf16_len(&folded.text), Vec::new())
-    };
-    if length != folded.utf16_length {
-        return Err(CoreError::invalid_argument(format!(
-            "folded_json: utf16_length is {} but text is {length} UTF-16 code units",
-            folded.utf16_length
-        )));
-    }
-    let Some(origins) = &folded.origins else {
-        if folded.origin_ends.is_some() {
-            return Err(CoreError::invalid_argument(
-                "folded_json: origin_ends needs an origins map",
-            ));
-        }
-        return Ok(astral_mids);
-    };
-    if origins.len() != folded.utf16_length {
-        return Err(CoreError::invalid_argument(format!(
-            "folded_json: origins has {} entries for {} UTF-16 code units",
-            origins.len(),
-            folded.utf16_length
-        )));
-    }
-    if !origins.is_sorted() {
-        return Err(CoreError::invalid_argument(
-            "folded_json: origins must be non-decreasing",
-        ));
-    }
-    let Some(ends) = &folded.origin_ends else {
-        return Ok(Vec::new());
-    };
-    if ends.len() != folded.utf16_length {
-        return Err(CoreError::invalid_argument(format!(
-            "folded_json: origin_ends has {} entries for {} UTF-16 code units",
-            ends.len(),
-            folded.utf16_length
-        )));
-    }
-    if !ends.is_sorted() {
-        return Err(CoreError::invalid_argument(
-            "folded_json: origin_ends must be non-decreasing",
-        ));
-    }
-    if origins.iter().zip(ends).any(|(&start, &end)| end <= start) {
-        return Err(CoreError::invalid_argument(
-            "folded_json: origin_ends must end after the matching origins entry",
-        ));
-    }
-    Ok(Vec::new())
-}
-
-/// Map one span entry, preserving an object's extra keys.
-fn map_span(folded: &FoldedWire, astral_mids: &[usize], span: Value) -> Result<Value, CoreError> {
-    match span {
-        Value::Object(mut object) => {
-            let start = offset_of("start", object.get("start"))?;
-            let end = offset_of("end", object.get("end"))?;
-            let (start, end) = fold_span(folded, astral_mids, start, end)?;
-            object.insert("start".to_owned(), Value::from(start));
-            object.insert("end".to_owned(), Value::from(end));
-            Ok(Value::Object(object))
-        }
-        Value::Array(items) => {
-            if items.len() != 2 {
-                return Err(CoreError::invalid_argument(
-                    "spans_json: a span array must be exactly [start, end]",
-                ));
-            }
-            let start = offset_of("start", items.first())?;
-            let end = offset_of("end", items.get(1))?;
-            let (start, end) = fold_span(folded, astral_mids, start, end)?;
-            Ok(Value::Array(vec![Value::from(start), Value::from(end)]))
-        }
-        other => Err(CoreError::invalid_argument(format!(
-            "spans_json: each span must be an object or a [start, end] array, found {}",
-            describe(&other)
-        ))),
-    }
-}
-
-/// Read one span coordinate: a non-negative integer.
-fn offset_of(field: &str, value: Option<&Value>) -> Result<usize, CoreError> {
-    let value = value.ok_or_else(|| {
-        CoreError::invalid_argument(format!("spans_json: a span must carry {field:?}"))
-    })?;
-    value
-        .as_u64()
-        .and_then(|number| usize::try_from(number).ok())
-        .ok_or_else(|| {
-            CoreError::invalid_argument(format!(
-                "spans_json: {field:?} must be a non-negative integer, found {}",
-                describe(value)
-            ))
-        })
-}
-
-/// Validate one folded span and map it to the original text's coordinates.
-fn fold_span(
-    folded: &FoldedWire,
-    astral_mids: &[usize],
-    start: usize,
-    end: usize,
-) -> Result<(usize, usize), CoreError> {
-    if start >= end {
-        return Err(CoreError::invalid_argument(format!(
-            "spans_json: a span must be non-empty (start < end), got ({start}, {end})"
-        )));
-    }
-    if end > folded.utf16_length {
-        return Err(CoreError::invalid_argument(format!(
-            "spans_json: span ({start}, {end}) is out of bounds for folded text of {} UTF-16 code units",
-            folded.utf16_length
-        )));
-    }
-    match &folded.origins {
-        // An identity fold: coordinates are the source's, widened to whole
-        // scalars so a span never slices an astral surrogate pair in half.
-        None => Ok(offsets::snap_utf16_span(astral_mids, start, end)),
-        Some(origins) => {
-            // The span starts at its first folded unit's source scalar and ends
-            // at its last unit's source scalar: a fold that re-shaped a scalar
-            // must never unfold to a fragment of it.
-            let source_start = origins[start];
-            let source_end = match &folded.origin_ends {
-                Some(ends) => ends[end - 1],
-                None => origins[end - 1].checked_add(1).ok_or_else(|| {
-                    CoreError::invalid_argument(
-                        "spans_json: folded_json origins hold an unrepresentable source offset",
-                    )
-                })?,
-            };
-            if source_end <= source_start {
-                return Err(CoreError::invalid_argument(
-                    "spans_json: the fold's origin maps do not span the requested output",
-                ));
-            }
-            Ok((source_start, source_end))
-        }
-    }
 }
 
 // --- wire documents -----------------------------------------------------

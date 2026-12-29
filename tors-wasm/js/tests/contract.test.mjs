@@ -16,10 +16,12 @@ import {
   CompiledRedactor,
   scrubLogText,
   scrubPii,
+  scrubPiiReport,
   scrubSecrets,
+  scrubSecretsReport,
 } from "@azx-pbc/tors";
 
-import { refused, test, withHandle } from "./support.mjs";
+import { refused, test, utf16OffsetOfCodePoint, withHandle } from "./support.mjs";
 
 const CORPUS_BASE = new URL("../../../tests/contracts/redaction/", import.meta.url);
 
@@ -59,6 +61,49 @@ function validateSpans(value, spanFields, context) {
       if (typeof span[key] !== "string" || span[key].length === 0) {
         throw new Error(`${context} span ${index} ${key} must be a non-empty string`);
       }
+    }
+  });
+}
+
+function validateReportCounts(value, context) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${context} must be an object`);
+  }
+  for (const [name, count] of Object.entries(value)) {
+    if (name.length === 0) {
+      throw new Error(`${context} keys must be non-empty strings`);
+    }
+    if (!Number.isInteger(count) || count < 0) {
+      throw new Error(`${context} ${name} must be a non-negative integer`);
+    }
+  }
+}
+
+function validateReportSpans(value, spanFields, redactor, context) {
+  if (!Array.isArray(value)) {
+    throw new Error(`${context} must be a list`);
+  }
+  value.forEach((span, index) => {
+    if (span === null || typeof span !== "object" || Array.isArray(span)) {
+      throw new Error(`${context} span ${index} must be an object`);
+    }
+    expectFields(span, spanFields, [], `${context} span ${index}`);
+    for (const key of ["start", "end"]) {
+      if (!Number.isInteger(span[key]) || span[key] < 0) {
+        throw new Error(`${context} span ${index} ${key} must be a non-negative integer`);
+      }
+    }
+    if (redactor) {
+      for (const key of ["rule", "label"]) {
+        if (typeof span[key] !== "string" || span[key].length === 0) {
+          throw new Error(`${context} span ${index} ${key} must be a non-empty string`);
+        }
+      }
+    } else if (typeof span.type !== "string" || span.type.length === 0) {
+      throw new Error(`${context} span ${index} type must be a non-empty string`);
+    }
+    if (typeof span.slice !== "string" || span.slice.replaceAll("%%", "").length === 0) {
+      throw new Error(`${context} span ${index} slice must be a non-empty string`);
     }
   });
 }
@@ -322,6 +367,7 @@ function validateCorpus(schema, documents) {
           "expected_text",
           "expected_error_kind",
           "expected_spans",
+          "expected_report",
           "refusal_code",
         ]) {
           if (field in caseValue) {
@@ -330,6 +376,42 @@ function validateCorpus(schema, documents) {
         }
       } else {
         throw new Error(`${context} has unknown expectation mode ${String(operationSchema.expectation)}`);
+      }
+      if ("expected_report" in caseValue) {
+        if (!("expected_text" in caseValue)) {
+          throw new Error(`${context} expected_report needs an expected_text`);
+        }
+        const allowedReportFields = schema.report_fields[operation];
+        if (allowedReportFields === undefined) {
+          throw new Error(`${context} expected_report is not valid for ${String(operation)}`);
+        }
+        const report = caseValue.expected_report;
+        if (report === null || typeof report !== "object" || Array.isArray(report)) {
+          throw new Error(`${context} expected_report must be an object`);
+        }
+        if (Object.keys(report).length === 0) {
+          throw new Error(`${context} expected_report must not be empty`);
+        }
+        expectFields(report, [], allowedReportFields, `${context} expected_report`);
+        for (const field of ["redacted", "skipped", "counts"]) {
+          if (field in report) {
+            validateReportCounts(report[field], `${context} expected_report ${field}`);
+          }
+        }
+        const redactorReport = operation === "redactor";
+        const reportSpanFields = redactorReport
+          ? schema.report_redactor_span_fields
+          : schema.report_typed_span_fields;
+        for (const field of ["spans", "folded_spans"]) {
+          if (field in report) {
+            validateReportSpans(
+              report[field],
+              reportSpanFields,
+              redactorReport,
+              `${context} expected_report ${field}`,
+            );
+          }
+        }
       }
       cases.push(caseValue);
     }
@@ -404,6 +486,24 @@ function mappedOptions(options, fields) {
 
 function splice(value) {
   return value.replaceAll("%%", "");
+}
+
+function assertReportSpans(actual, expected, input, context) {
+  assert.equal(actual.length, expected.length, `${context}: span count`);
+  expected.forEach((want, index) => {
+    const got = actual[index];
+    const expectedShape = {
+      start: utf16OffsetOfCodePoint(input, want.start),
+      end: utf16OffsetOfCodePoint(input, want.end),
+    };
+    for (const [key, value] of Object.entries(want)) {
+      if (key !== "start" && key !== "end" && key !== "slice") {
+        expectedShape[key] = value;
+      }
+    }
+    assert.deepEqual(got, expectedShape, `${context}[${index}]`);
+    assert.equal(input.slice(got.start, got.end), splice(want.slice), `${context}[${index}] slice`);
+  });
 }
 
 function assertTextCase(caseValue, output) {
@@ -552,6 +652,27 @@ for (const caseValue of CASES) {
         return;
       }
       assertTextCase(caseValue, scrubSecrets(input, caseValue.spec, salt, limits));
+      if ("expected_report" in caseValue) {
+        const report = scrubSecretsReport(
+          input,
+          caseValue.spec,
+          salt,
+          mappedOptions(options, { max_input_chars: "maxInputChars" }),
+        );
+        assert.equal(report.text, splice(caseValue.expected_text), caseValue.id);
+        const expectedReport = caseValue.expected_report;
+        if ("redacted" in expectedReport) {
+          assert.deepEqual(report.redacted, expectedReport.redacted, caseValue.id);
+        }
+        if ("spans" in expectedReport) {
+          assertReportSpans(
+            report.spans,
+            expectedReport.spans,
+            input,
+            `${caseValue.id}: report spans`,
+          );
+        }
+      }
       return;
     }
     if (operation === "scrub_pii") {
@@ -569,6 +690,31 @@ for (const caseValue of CASES) {
         caseValue,
         scrubPii(input, caseValue.spec.rules, salt, families, limits),
       );
+      if ("expected_report" in caseValue) {
+        const report = scrubPiiReport(
+          input,
+          caseValue.spec.rules,
+          salt,
+          families,
+          mappedOptions(options, { max_input_chars: "maxInputChars" }),
+        );
+        assert.equal(report.text, splice(caseValue.expected_text), caseValue.id);
+        const expectedReport = caseValue.expected_report;
+        if ("redacted" in expectedReport) {
+          assert.deepEqual(report.redacted, expectedReport.redacted, caseValue.id);
+        }
+        if ("skipped" in expectedReport) {
+          assert.deepEqual(report.skipped, expectedReport.skipped, caseValue.id);
+        }
+        if ("spans" in expectedReport) {
+          assertReportSpans(
+            report.spans,
+            expectedReport.spans,
+            input,
+            `${caseValue.id}: report spans`,
+          );
+        }
+      }
       return;
     }
     if (operation === "redactor") {
@@ -599,6 +745,41 @@ for (const caseValue of CASES) {
             label,
           }));
           assert.deepEqual(spans, caseValue.expected_spans, caseValue.id);
+        }
+        if ("expected_report" in caseValue) {
+          const expectedReport = caseValue.expected_report;
+          if ("counts" in expectedReport || "spans" in expectedReport) {
+            const report = redactor.scrubReport(input);
+            if (foldMode === undefined) {
+              assert.equal(report.text, splice(caseValue.expected_text), caseValue.id);
+            }
+            if ("counts" in expectedReport) {
+              assert.deepEqual(report.counts, expectedReport.counts, caseValue.id);
+            }
+            if ("spans" in expectedReport) {
+              assertReportSpans(
+                report.spans,
+                expectedReport.spans,
+                input,
+                `${caseValue.id}: report spans`,
+              );
+              assertReportSpans(
+                redactor.findSpans(input),
+                expectedReport.spans,
+                input,
+                `${caseValue.id}: findSpans`,
+              );
+            }
+          }
+          if ("folded_spans" in expectedReport) {
+            assert.notEqual(foldMode, undefined, caseValue.id);
+            assertReportSpans(
+              redactor.findSpansFolded(input, { mode: foldMode }),
+              expectedReport.folded_spans,
+              input,
+              `${caseValue.id}: findSpansFolded`,
+            );
+          }
         }
       });
       return;

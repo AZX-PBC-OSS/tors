@@ -86,6 +86,34 @@
       "must_not_contain": ["192.168.0.1"],
       "must_preserve": ["ip ", " end"],
       "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "match-dense-contact-email-report-spans",
+      "domain": "pii",
+      "operation": "scrub_pii",
+      "spec": {"rules": ["contact_email"]},
+      "input": "🔐 ada@example.com é ada@example.com 𝐀 ada@example.com 日本 ada@example.com🔐 ada@example.com é ada@example.com 𝐀 ada@example.com 日本 ada@example.com🔐 ada@example.com é ada@example.com end",
+      "options": {"salt": "contract-salt"},
+      "expected_text": "🔐 @example.com~c356f70c81fd é @example.com~c356f70c81fd 𝐀 @example.com~c356f70c81fd 日本 @example.com~c356f70c81fd🔐 @example.com~c356f70c81fd é @example.com~c356f70c81fd 𝐀 @example.com~c356f70c81fd 日本 @example.com~c356f70c81fd🔐 @example.com~c356f70c81fd é @example.com~c356f70c81fd end",
+      "expected_report": {
+        "redacted": {"contact_email": 10},
+        "skipped": {},
+        "spans": [
+          {"start": 2, "end": 17, "type": "contact_email", "slice": "ada@example.com"},
+          {"start": 20, "end": 35, "type": "contact_email", "slice": "ada@example.com"},
+          {"start": 38, "end": 53, "type": "contact_email", "slice": "ada@example.com"},
+          {"start": 57, "end": 72, "type": "contact_email", "slice": "ada@example.com"},
+          {"start": 74, "end": 89, "type": "contact_email", "slice": "ada@example.com"},
+          {"start": 92, "end": 107, "type": "contact_email", "slice": "ada@example.com"},
+          {"start": 110, "end": 125, "type": "contact_email", "slice": "ada@example.com"},
+          {"start": 129, "end": 144, "type": "contact_email", "slice": "ada@example.com"},
+          {"start": 146, "end": 161, "type": "contact_email", "slice": "ada@example.com"},
+          {"start": 164, "end": 179, "type": "contact_email", "slice": "ada@example.com"}
+        ]
+      },
+      "must_not_contain": ["ada@example.com"],
+      "must_preserve": ["🔐 ", " é ", " 𝐀 ", " 日本 ", " end"],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
   "reserved_ids": []

@@ -35,7 +35,7 @@ import {
 } from "@azx-pbc/tors";
 import { Replace, Rule, Seg } from "@azx-pbc/tors/builders";
 
-import { refused, test, withHandle } from "./support.mjs";
+import { refused, test, utf16OffsetOfCodePoint, withHandle } from "./support.mjs";
 
 /**
  * The shared cross-surface parity matrix: one canonical JSON document of
@@ -2841,6 +2841,22 @@ function parityCompile(entry) {
     : CompiledRedactor.fromRules(entry.rules, options);
 }
 
+/** The fixture's canonical scalar-coordinate spans in this package's UTF-16 space. */
+function expectedUtf16Spans(spans, text) {
+  return spans.map((span) => ({
+    ...span,
+    start: utf16OffsetOfCodePoint(text, span.start),
+    end: utf16OffsetOfCodePoint(text, span.end),
+  }));
+}
+
+function assertSpanSlices(spans, slices, text, name) {
+  assert.equal(slices.length, spans.length, `${name}: slice count`);
+  spans.forEach((span, index) => {
+    assert.equal(text.slice(span.start, span.end), slices[index], `${name}[${index}]`);
+  });
+}
+
 test("the redactor agrees with the cross-surface rule parity matrix", () => {
   for (const entry of RULE_PARITY_MATRIX.cases) {
     const { name, text, scrub } = entry;
@@ -2878,7 +2894,11 @@ test("the redactor agrees with the cross-surface rule parity matrix", () => {
         assert.equal(redactor.contains(text), entry.contains, name);
       }
       if ("spans" in entry) {
-        assert.deepEqual(redactor.findSpans(text), entry.spans, name);
+        const spans = redactor.findSpans(text);
+        assert.deepEqual(spans, expectedUtf16Spans(entry.spans, text), name);
+        if ("span_slices" in entry) {
+          assertSpanSlices(spans, entry.span_slices, text, `${name}: span slices`);
+        }
       }
       if ("labels" in entry) {
         assert.deepEqual(redactor.matchedLabels(text), entry.labels, name);
@@ -2887,16 +2907,24 @@ test("the redactor agrees with the cross-surface rule parity matrix", () => {
         const report = redactor.scrubReport(text);
         assert.equal(report.text, scrub, name);
         assert.deepEqual(report.counts, entry.report_counts, name);
-        assert.deepEqual(report.spans, entry.spans, name);
+        assert.deepEqual(report.spans, expectedUtf16Spans(entry.spans, text), name);
+        if ("span_slices" in entry) {
+          assertSpanSlices(report.spans, entry.span_slices, text, `${name}: report span slices`);
+        }
       }
       if ("scrub_folded" in entry) {
         assert.equal(redactor.scrubFolded(text, mode), entry.scrub_folded, name);
         assert.equal(redactor.containsFolded(text, mode), entry.contains_folded, name);
-        assert.deepEqual(
-          redactor.findSpansFolded(text, { mode }),
-          entry.spans_folded,
-          name,
-        );
+        const foldedSpans = redactor.findSpansFolded(text, { mode });
+        assert.deepEqual(foldedSpans, expectedUtf16Spans(entry.spans_folded, text), name);
+        if ("spans_folded_slices" in entry) {
+          assertSpanSlices(
+            foldedSpans,
+            entry.spans_folded_slices,
+            text,
+            `${name}: folded span slices`,
+          );
+        }
         if ("labels_folded" in entry) {
           assert.deepEqual(
             redactor.matchedLabelsFolded(text, { mode }),

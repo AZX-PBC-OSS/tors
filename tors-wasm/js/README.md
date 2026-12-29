@@ -861,8 +861,11 @@ scalar, and literal `U+FFFD` so replacement characters cannot split tokens).
 The fold surface adds one more, the search-only `"compact_alnum"`, which keeps
 only letters and decimal digits; it is part of `FoldWithOffsetsMode` and not of
 the redactor's `FoldMode`.
-A fold re-shapes scalars in both directions, so `unfoldSpans` maps a span onto
-the whole source scalar and never onto a lone surrogate:
+The object `foldWithOffsets` returns carries its UTF-16 origin maps internally, so
+`unfoldSpans` maps each span from its two endpoints without scanning or copying the
+folded document; a hand-built or copied `FoldedText` is validated against the same
+contract first. A fold re-shapes scalars in both directions, so `unfoldSpans` maps a
+span onto the whole source scalar and never onto a lone surrogate:
 
 ```ts
 import { foldWithOffsets, hasVisibleInk, stripInvisible, unfoldSpans } from "@azx-pbc/tors";

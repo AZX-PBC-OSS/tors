@@ -43,7 +43,12 @@ from collections.abc import Callable
 import pytest
 
 import tors
-from loop_harness import first_clean_ratio, min_thread_cpu_ms, min_wall_pair_ms
+from loop_harness import (
+    first_clean_ratio,
+    min_thread_cpu_ms,
+    min_thread_cpu_pair_ms,
+    min_wall_pair_ms,
+)
 
 pytestmark = pytest.mark.timing
 
@@ -192,8 +197,8 @@ def test_the_floor_is_one_contains_pass() -> None:
     first_clean_ratio(measure, check, samples=3, label="the exact-containment floor ratio")
 
 
-class TestGroundingCoverageWall:
-    """The recall twin's wall lane: grounding_coverage's documented cost is
+class TestGroundingCoverageGrowth:
+    """The recall twin's growth lane: grounding_coverage's documented cost is
     the classic weighted-LCS DP over the two token streams: O(|S| x |T|)
     TIME (the product both operands own, the same class levenshtein
     documents) with O(max(|S|, |T|)) DP scratch MEMORY (four reused row
@@ -201,46 +206,64 @@ class TestGroundingCoverageWall:
     matrix), each operand capped at its first 16384
     tokens (src/grounded_impl.rs). The one-sided axis (doubling ONE
     operand) is linear; the two-sided axis is the documented product,
-    pinned at its 4x-per-doubling band so an accidental cubic formulation
-    (per-cell reallocation, an n*m matrix) blows through the gate."""
+    pinned so an accidental cubic formulation (per-cell reallocation, an n*m
+    matrix) blows through the gate. The call is single-threaded CPU work
+    detached on the calling thread, so the cells time calling-thread CPU:
+    runner descheduling cannot skew the ratio, while the wider 16x spans and
+    per-doubling allowances absorb the loaded lane's dilation of the long
+    draw."""
 
     def test_one_sided_doubling_stays_linear(self) -> None:
-        # Match the scaling pin's wider span: the old one-doubling shape
-        # reaches 4.6x from sub-shape skew, inside any gate that clears it.
+        # Match the scaling pin's wider 16x span and 3.0 per-doubling band:
+        # linear reads 16x (up to ~5x loaded dilation), quadratic 256x, gate
+        # 81x.
         source = "word " * 8_000
 
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(
-                lambda: tors.grounding_coverage(source, "word " * 2_000),
+            return min_thread_cpu_pair_ms(
+                lambda: tors.grounding_coverage(source, "word " * 500),
                 lambda: tors.grounding_coverage(source, "word " * 8_000),
-                samples=_SAMPLES,
+                samples=3,
             )
 
-        def check(walls: tuple[float, float]) -> None:
-            small, large = walls
-            assert large / max(small, 1e-9) < 2.6**2, (
-                f"one-sided quadrupling grew {large / small:.2f}x (allowed < 6.76x)"
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
+            assert large / max(small, 1e-9) < 3.0**4, (
+                f"one-sided 16x growth grew {large / small:.2f}x (allowed < 81x)"
             )
 
-        first_clean_ratio(measure, check, samples=3, label="the one-sided coverage wall")
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label="the one-sided coverage growth",
+            unit="ms CPU",
+        )
 
     def test_two_sided_doubling_stays_at_the_product(self) -> None:
-        # Sixteen times the DP cells over a 4x span: the documented product
-        # class; a cubic's 64x growth exceeds the 36x allowance.
+        # 256x the DP cells over a 16x span (both operand axes at 16x): the
+        # documented product class; a cubic's 4096x growth exceeds the 1296x
+        # allowance (quadratic reads ~590x under the lane's ~2.3x dilation).
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(
-                lambda: tors.grounding_coverage("word " * 4_000, "word " * 4_000),
-                lambda: tors.grounding_coverage("word " * 16_000, "word " * 16_000),
-                samples=_SAMPLES,
+            return min_thread_cpu_pair_ms(
+                lambda: tors.grounding_coverage("word " * 500, "word " * 500),
+                lambda: tors.grounding_coverage("word " * 8_000, "word " * 8_000),
+                samples=3,
             )
 
-        def check(walls: tuple[float, float]) -> None:
-            small, large = walls
-            assert large / max(small, 1e-9) < 6.0**2, (
-                f"two-sided quadrupling grew {large / small:.2f}x (allowed < 36x)"
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
+            assert large / max(small, 1e-9) < 6.0**4, (
+                f"two-sided 16x growth grew {large / small:.2f}x (allowed < 1296x)"
             )
 
-        first_clean_ratio(measure, check, samples=3, label="the two-sided coverage wall")
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label="the two-sided coverage growth",
+            unit="ms CPU",
+        )
 
     def test_the_realistic_rag_shape_completes_inside_the_thread_hop_budget(self) -> None:
         # The utilization lane's real shape: a 4k-token retrieved context

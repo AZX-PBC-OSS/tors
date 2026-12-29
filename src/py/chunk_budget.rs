@@ -63,9 +63,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyString};
 
 use crate::chunk_budget_impl::{self, BudgetError};
+use crate::py::_borrow::convert_str_arg;
 use crate::py::yield_gil;
 use crate::segmentation_impl;
-use crate::truncate_impl::char_count;
 
 /// The `overlap=` argument's two accepted spellings, validated: an int
 /// token count in `[0, max_tokens)` or a float ratio in `[0, 1)`
@@ -385,8 +385,9 @@ pub fn chunk_to_budget<'py>(
 /// A span's token count is the number of token pairs fully contained in
 /// it, so the packing is additive and exact, with no callback anywhere:
 /// the argument walk runs under the GIL (the standard extraction class,
-/// O(tokens)), then the whole pack runs under one `py.detach` end to
-/// end.
+/// O(tokens)), the text's codepoint length read O(1) from the `str`'s
+/// own cached count (no per-call pre-detach text scan), then the whole
+/// pack runs under one `py.detach` end to end.
 ///
 /// Same contract, same validation, same return shape as
 /// [`chunk_to_budget`] for every argument the two share (`max_tokens`,
@@ -401,11 +402,21 @@ pub fn chunk_to_budget<'py>(
 #[pyo3(text_signature = "(text, token_offsets, *, max_tokens, overlap=0)")]
 pub fn chunk_to_offsets(
     py: Python<'_>,
-    text: &str,
+    #[pyo3(from_py_with = convert_str_arg)] text: Bound<'_, PyString>,
     token_offsets: Bound<'_, PyAny>,
     max_tokens: i64,
     overlap: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Vec<(usize, usize)>> {
+    // The spans are codepoint offsets (the chunk family's units), so the
+    // range bound is the codepoint count, read O(1) from the `str`
+    // object's own cached length (`PyString::code_point_len`): never a
+    // per-call text walk under the GIL. Read before the UTF-8 borrow
+    // below shadows the bound.
+    let total = text.code_point_len()?;
+    // The wrapper performed the same UTF-8 conversion as the former `&str`
+    // parameter in this argument slot, before max_tokens' conversion.
+    // Re-borrow the validated buffer and hold it across the detached pack.
+    let text = text.to_str()?;
     let max_tokens = max_tokens_valid(max_tokens)?;
     let overlap_tokens = match &overlap {
         None => 0,
@@ -423,7 +434,6 @@ pub fn chunk_to_offsets(
             u32::MAX
         )));
     }
-    let total = char_count(text);
     // The bounded manual walk (never size a Vec from a lying
     // `__len__`, never loop an unbounded iterator):
     // entries are pushed one at a time, so memory tracks the real

@@ -4481,6 +4481,47 @@ fn parity_error_code(name: &str) -> ErrorCode {
     }
 }
 
+/// Convert a Unicode-scalar offset into the UTF-16 code-unit offset JS uses.
+fn utf16_offset(text: &str, codepoint: usize) -> usize {
+    text.chars().take(codepoint).map(char::len_utf16).sum()
+}
+
+/// Translate a parity case's canonical scalar-coordinate spans into the
+/// UTF-16 span shape the WASM/JS surfaces answer with.
+fn expected_utf16_spans(value: &Value, text: &str) -> Value {
+    Value::Array(
+        value
+            .as_array()
+            .expect("a span list")
+            .iter()
+            .map(|span| {
+                let start = span["start"].as_u64().expect("a span start") as usize;
+                let end = span["end"].as_u64().expect("a span end") as usize;
+                let mut span = span.clone();
+                let object = span.as_object_mut().expect("a span object");
+                object.insert("start".to_owned(), json!(utf16_offset(text, start)));
+                object.insert("end".to_owned(), json!(utf16_offset(text, end)));
+                span
+            })
+            .collect(),
+    )
+}
+
+fn assert_utf16_span_slices(text: &str, spans: &Value, slices: &Value, context: &str) {
+    let spans = spans.as_array().expect("a span list");
+    let slices = slices.as_array().expect("a slice list");
+    assert_eq!(spans.len(), slices.len(), "{context}: slice count");
+    for (index, (span, slice)) in spans.iter().zip(slices).enumerate() {
+        let start = span["start"].as_u64().expect("a span start") as usize;
+        let end = span["end"].as_u64().expect("a span end") as usize;
+        assert_eq!(
+            js_slice(text, start, end),
+            slice.as_str().expect("a slice string"),
+            "{context} span {index}"
+        );
+    }
+}
+
 /// The shared cross-surface rule matrix: one portable rule sequence per case
 /// plus the text it must scrub, the redactor-level options the case carries,
 /// and, for a combined pipeline, the wider scan expectations (`spans`,
@@ -4584,11 +4625,20 @@ fn rules_match_the_cross_surface_parity_matrix() {
             );
         }
         if let Some(expected) = case.get("spans") {
+            let found = parse_json(&redactor.find_spans_json(text, true).expect("the scan runs"));
             assert_eq!(
-                &parse_json(&redactor.find_spans_json(text, true).expect("the scan runs")),
-                expected,
+                &found,
+                &expected_utf16_spans(expected, text),
                 "parity case {name}: find_spans"
             );
+            if let Some(slices) = case.get("span_slices") {
+                assert_utf16_span_slices(
+                    text,
+                    &found,
+                    slices,
+                    &format!("parity case {name}: span slices"),
+                );
+            }
         }
         if let Some(expected) = case.get("labels") {
             assert_eq!(
@@ -4604,13 +4654,22 @@ fn rules_match_the_cross_surface_parity_matrix() {
                 "parity case {name}: report text"
             );
             assert_eq!(
-                report["spans"], case["spans"],
+                report["spans"],
+                expected_utf16_spans(&case["spans"], text),
                 "parity case {name}: report spans"
             );
             assert_eq!(
                 &report["counts"], counts,
                 "parity case {name}: report counts"
             );
+            if let Some(slices) = case.get("span_slices") {
+                assert_utf16_span_slices(
+                    text,
+                    &report["spans"],
+                    slices,
+                    &format!("parity case {name}: report span slices"),
+                );
+            }
         }
         if let Some(expected) = case.get("scrub_folded") {
             assert_eq!(
@@ -4629,15 +4688,24 @@ fn rules_match_the_cross_surface_parity_matrix() {
                     .expect("a contains_folded flag"),
                 "parity case {name}: contains_folded"
             );
+            let folded_spans = parse_json(
+                &redactor
+                    .find_spans_folded_json(text, Some(mode), None, None, true, &[])
+                    .expect("the scan runs"),
+            );
             assert_eq!(
-                &parse_json(
-                    &redactor
-                        .find_spans_folded_json(text, Some(mode), None, None, true, &[])
-                        .expect("the scan runs")
-                ),
-                &case["spans_folded"],
+                &folded_spans,
+                &expected_utf16_spans(&case["spans_folded"], text),
                 "parity case {name}: find_spans_folded"
             );
+            if let Some(slices) = case.get("spans_folded_slices") {
+                assert_utf16_span_slices(
+                    text,
+                    &folded_spans,
+                    slices,
+                    &format!("parity case {name}: find_spans_folded slices"),
+                );
+            }
             if let Some(expected) = case.get("labels_folded") {
                 assert_eq!(
                     &parse_json(

@@ -9058,11 +9058,13 @@ _REDACTOR_PARITY_CASE_KEYS = frozenset(
         "scrub",
         "contains",
         "spans",
+        "span_slices",
         "labels",
         "report_counts",
         "scrub_folded",
         "contains_folded",
         "spans_folded",
+        "spans_folded_slices",
         "labels_folded",
         "runtime_error",
         "report_error",
@@ -9097,6 +9099,21 @@ def _validate_redactor_parity_matrix(matrix: dict[str, Any]) -> None:
         if "report_counts" in case:
             assert "spans" in case, (
                 f"parity case {name!r} has orphaned key 'report_counts' without 'spans'"
+            )
+        if "span_slices" in case:
+            assert "spans" in case, (
+                f"parity case {name!r} has orphaned key 'span_slices' without 'spans'"
+            )
+            assert len(case["span_slices"]) == len(case["spans"]), (
+                f"parity case {name!r} span_slices length differs from spans"
+            )
+        if "spans_folded_slices" in case:
+            assert "spans_folded" in case, (
+                f"parity case {name!r} has orphaned key 'spans_folded_slices' without "
+                "'spans_folded'"
+            )
+            assert len(case["spans_folded_slices"]) == len(case["spans_folded"]), (
+                f"parity case {name!r} spans_folded_slices length differs from spans_folded"
             )
 
     for refusal in matrix["refusals"]:
@@ -9251,7 +9268,12 @@ def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
     if "contains" in case:
         assert redactor.contains(text) is case["contains"], case["name"]
     if "spans" in case:
-        assert redactor.find_spans(text) == case["spans"], case["name"]
+        spans = redactor.find_spans(text)
+        assert spans == case["spans"], case["name"]
+        if "span_slices" in case:
+            assert [text[span["start"] : span["end"]] for span in spans] == case[
+                "span_slices"
+            ], case["name"]
     if "labels" in case:
         assert redactor.matched_labels(text) == case["labels"], case["name"]
     if "report_counts" in case:
@@ -9265,6 +9287,10 @@ def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
         assert redactor.contains_folded(text, mode=mode) is case["contains_folded"], case["name"]
         folded_spans = redactor.find_spans_folded(text, mode=mode)
         assert folded_spans == case["spans_folded"], case["name"]
+        if "spans_folded_slices" in case:
+            assert [
+                text[span["start"] : span["end"]] for span in folded_spans
+            ] == case["spans_folded_slices"], case["name"]
         if "labels_folded" in case:
             assert (
                 redactor.matched_labels_folded(text, mode=mode) == case["labels_folded"]

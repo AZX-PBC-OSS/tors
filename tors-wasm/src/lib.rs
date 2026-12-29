@@ -321,7 +321,41 @@ pub fn strip_unstorable(text: &str, mask: Option<Vec<u32>>) -> String {
     core::strip_unstorable(text, &printability_mask(mask))
 }
 
-/// Forward to [`core::fold_with_offsets_json`], validating `max_chars` as a raw
+/// An owned folded result crossing the boundary as text plus typed origin maps.
+///
+/// The maps leave the handle as `Uint32Array`s through the `take_*` methods, so
+/// each allocation transfers once instead of being cloned by a getter. The
+/// TypeScript wrapper releases the handle with `free()` from a `finally`, on
+/// both the success and error paths.
+#[wasm_bindgen]
+pub struct WasmFoldedText {
+    inner: core::FoldedText,
+}
+
+#[wasm_bindgen]
+impl WasmFoldedText {
+    /// Take the folded text, leaving the handle empty.
+    pub fn take_text(&mut self) -> String {
+        std::mem::take(&mut self.inner.text)
+    }
+
+    /// The folded text's length in UTF-16 code units.
+    pub fn utf16_length(&self) -> u32 {
+        self.inner.utf16_length
+    }
+
+    /// Take the per-folded-unit origin map, or `undefined` for an identity fold.
+    pub fn take_origins(&mut self) -> Option<Vec<u32>> {
+        self.inner.origins.take()
+    }
+
+    /// Take the optional per-folded-unit origin-end map.
+    pub fn take_origin_ends(&mut self) -> Option<Vec<u32>> {
+        self.inner.origin_ends.take()
+    }
+}
+
+/// Forward to [`core::fold_with_offsets`], validating `max_chars` as a raw
 /// JS number, `fold_fullstop` as a raw JS boolean, and the three optional
 /// stages as raw JS booleans (`wasm-bindgen` would coerce a non-boolean).
 // wasm-bindgen exposes only positional parameters, so the package's named
@@ -331,7 +365,7 @@ pub fn strip_unstorable(text: &str, mask: Option<Vec<u32>>) -> String {
     reason = "wasm-bindgen exposes only positional parameters"
 )]
 #[wasm_bindgen]
-pub fn fold_with_offsets_json(
+pub fn fold_with_offsets(
     text: &str,
     mode: Option<String>,
     max_chars: Option<JsValue>,
@@ -340,13 +374,13 @@ pub fn fold_with_offsets_json(
     collapse_whitespace: JsValue,
     fold_typographic: JsValue,
     mask: Option<Vec<u32>>,
-) -> Result<String, String> {
+) -> Result<WasmFoldedText, String> {
     let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
     let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
     let casefold = js(parse_flag(&casefold, "casefold"))?;
     let collapse_whitespace = js(parse_flag(&collapse_whitespace, "collapseWhitespace"))?;
     let fold_typographic = js(parse_flag(&fold_typographic, "foldTypographic"))?;
-    js(core::fold_with_offsets_json(
+    js(core::fold_with_offsets(
         text,
         mode.as_deref(),
         fold_fullstop,
@@ -355,17 +389,12 @@ pub fn fold_with_offsets_json(
         collapse_whitespace,
         fold_typographic,
         &printability_mask(mask),
-    ))
-}
-
-/// Forward to [`core::unfold_spans_json`].
-#[wasm_bindgen]
-pub fn unfold_spans_json(folded_json: &str, spans_json: &str) -> Result<String, String> {
-    js(core::unfold_spans_json(folded_json, spans_json))
+    )
+    .map(|inner| WasmFoldedText { inner }))
 }
 
 /// Validate a folded scan's options without scanning text, in
-/// [`core::fold_with_offsets_json`]'s exact order: `max_chars`, then
+/// [`core::fold_with_offsets`]'s exact order: `max_chars`, then
 /// `fold_fullstop`, then the mode name and the fullstop/mode combination.
 ///
 /// The TypeScript boundary calls this when it refuses an oversized input

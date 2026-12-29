@@ -13,9 +13,14 @@ a 2,000,000-span ceiling (`ValueError` past the cap), runs the span mapping
 detached under `py.detach`, and releases the GIL once per ~7ms (sampled at
 4,096-item boundaries) on large input and output batches (and
 `FoldedText.origins` / `FoldedText.origin_ends` build their fresh Python lists
-with the same ~7ms / 4,096-item release cadence on large maps). The heartbeat
+with the same ~7ms / 4,096-item release cadence on large maps). The report
+span and sentence dict lists (`CompiledRedactor.find_spans`,
+`CompiledRedactor.find_spans_folded`, `CompiledRedactor.scrub_report`,
+`scrub_pii_report`, `scrub_secrets_report`, `highlight`, `ground_sentences`,
+and `grounding_report`) use the same shared chunked marshalling, releasing
+the GIL every ~7ms while a large report is built. The heartbeat
 cells in `tests/test_gil_release.py` cover the fold-family functions' native
-passes and `unfold_spans` behaviorally.
+passes, `unfold_spans`, and match-dense report marshalling behaviorally.
 Signatures below are the typed surface of
 `python/tors/__init__.pyi` (with public type aliases and `TypedDict`s
 defined in `python/tors/_types.py` and re-exported by both `tors` and
@@ -984,7 +989,8 @@ order is irrelevant; each name restricts the scrub to that rule.
 ### The report twin: `tors.scrub_pii_report`
 
 The same scrub under the
-same single GIL-released pass, plus the accounting:
+same single GIL-released pass, plus the accounting (the span dict list is
+marshalled through the shared GIL-yielding chunk builder on large reports):
 
 ```python
 def scrub_pii_report(
@@ -3132,7 +3138,9 @@ omitted) and `spans` (ordered by start, codepoint indices into the
 INPUT text, each `{"type": ..., "start": ..., "end": ...}`). The scan
 is one pass, so the spans are input coordinates with no offset mapping:
 `text[span["start"]:span["end"]]` re-derives the matched credential
-shape from the input directly. Empty input is the empty accounting. When
+shape from the input directly. Empty input is the empty accounting; the
+span dict list is marshalled through the shared GIL-yielding chunk builder
+on large reports. When
 `max_input_chars` is set and the text holds more Unicode scalar values than
 the cap, `scrub_secrets_report` always refuses with `ValueError` carrying
 `.kind == "input_limit_exceeded"` (see
@@ -5422,7 +5430,10 @@ bad `max_chars` still refuses first).
 
 Handles are immutable, `Send + Sync`, and hold no data from the text
 they have seen, so one compiled spec is shared across threads and calls;
-every scan method releases the GIL for its whole native pass.
+every scan method releases the GIL for its whole native pass, and the
+span-report dict lists (`find_spans`, `find_spans_folded`, `scrub_report`)
+are built through the shared GIL-yielding chunked marshalling (releasing
+the GIL roughly every 7 ms on large reports).
 `scrub` keeps the family's identity contract:
 `redactor.scrub(s) is s` when nothing fired, and also when the fired replacements happened to reproduce the input exactly; `contains(s)` still answers `True` in the latter case.
 
@@ -8506,6 +8517,9 @@ tors.ground_sentences(
 # highlight's example computes; the aggregate is the max of the three)
 ```
 
+The sentence dict list is marshalled through the shared GIL-yielding chunk
+builder, releasing the GIL roughly every 7 ms on large reports.
+
 Against the installed alternative: the batch call prices the same job
 `rouge_score`'s per-pair `RougeScorer.score` loop does (this document's
 1,251 sentences against one query) at ~4-5x under its wall, ~5.7-6.1 ms
@@ -8691,6 +8705,9 @@ tors.grounding_report(text, ["Service log: the bushing torque spec was 42 Nm."],
 #                'best_score': 0.8750000000000003,
 #                'coverage': 0.6363636363636365, 'query_score': 0.25}}
 ```
+
+The sentence dict list is marshalled through the shared GIL-yielding chunk
+builder, releasing the GIL roughly every 7 ms on large reports.
 
 **Async**: `await tors.aio.grounding_report(...)` runs this under
 `asyncio.to_thread` (see [Async use](async.md)). The report's cost is

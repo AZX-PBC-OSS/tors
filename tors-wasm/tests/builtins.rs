@@ -1,5 +1,5 @@
-//! Behavioural tests for `tors_wasm::core` over the wire documents the
-//! TypeScript layer consumes, slicing spans in UTF-16 code units.
+//! Behavioural tests for `tors_wasm::core`'s report documents and fold origin
+//! maps that the TypeScript layer consumes, slicing spans in UTF-16 code units.
 
 mod common;
 
@@ -5017,65 +5017,48 @@ fn log_scrub_masks_leading_escaped_whitespace_and_status_tail_credentials() {
     );
 }
 
-// --- fold / unfold ------------------------------------------------------
+// --- fold ---------------------------------------------------------------
 
 #[test]
 fn a_non_identity_fold_carries_utf16_length_and_origins() {
     let original = "🔐\u{200B}AKIAIOSFODNN7EXAMPLE";
-    let folded = json(
-        &core::fold_with_offsets_json(
-            original,
-            Some("minimal"),
-            None,
-            None,
-            false,
-            false,
-            false,
-            &[],
-        )
-        .expect("a valid mode"),
-    );
-    let folded_text = folded["text"].as_str().expect("the folded text");
-    assert_eq!(folded_text, "🔐AKIAIOSFODNN7EXAMPLE");
-    assert_eq!(folded["utf16_length"], 22);
+    let folded = core::fold_with_offsets(
+        original,
+        Some("minimal"),
+        None,
+        None,
+        false,
+        false,
+        false,
+        &[],
+    )
+    .expect("a valid mode");
+    assert_eq!(folded.text, "🔐AKIAIOSFODNN7EXAMPLE");
+    assert_eq!(folded.utf16_length, 22);
     // 🔐 is astral: both of its folded units start the source scalar at 0 and
     // end it at 2; the key starts at source unit 3 (the dropped space is 2).
-    let mut expected = vec![0, 0];
-    expected.extend(3..=22);
-    assert_eq!(folded["origins"], serde_json::json!(expected));
-    let mut expected_ends = vec![2, 2];
+    let mut expected_origins = vec![0u32, 0];
+    expected_origins.extend(3..=22);
+    assert_eq!(folded.origins.as_deref(), Some(expected_origins.as_slice()));
+    let mut expected_ends = vec![2u32, 2];
     expected_ends.extend(4..=23);
-    assert_eq!(folded["origin_ends"], serde_json::json!(expected_ends));
+    assert_eq!(
+        folded.origin_ends.as_deref(),
+        Some(expected_ends.as_slice())
+    );
 
     let report = json(
-        &core::scrub_secrets_report_json(folded_text, Some(r#"["aws_access_key"]"#), None)
+        &core::scrub_secrets_report_json(&folded.text, Some(r#"["aws_access_key"]"#), None)
             .expect("the same grammar over the folded text"),
     );
     let (start, end) = span(&report, 0);
-    assert_eq!(js_slice(folded_text, start, end), "AKIAIOSFODNN7EXAMPLE");
-    let mapped = json(
-        &core::unfold_spans_json(&folded.to_string(), &report["spans"].to_string())
-            .expect("in-bounds folded spans"),
-    );
-    assert_eq!(mapped[0]["type"], "aws_access_key", "extra keys survive");
-    let mapped_start = mapped[0]["start"].as_u64().expect("an integer") as usize;
-    let mapped_end = mapped[0]["end"].as_u64().expect("an integer") as usize;
-    assert_eq!(
-        js_slice(original, mapped_start, mapped_end),
-        "AKIAIOSFODNN7EXAMPLE"
-    );
-
-    let whole = json(
-        &core::unfold_spans_json(&folded.to_string(), r#"[[0, 22]]"#).expect("the whole-text span"),
-    );
-    assert_eq!(whole, serde_json::json!([[0, 23]]));
+    assert_eq!(js_slice(&folded.text, start, end), "AKIAIOSFODNN7EXAMPLE");
 }
 
 #[test]
-fn identity_and_non_identity_folds_validate_span_bounds() {
-    let identity_input = "🔐secret";
-    let identity_raw = core::fold_with_offsets_json(
-        identity_input,
+fn an_identity_fold_carries_no_origin_maps() {
+    let identity = core::fold_with_offsets(
+        "🔐secret",
         Some("minimal"),
         None,
         None,
@@ -5085,88 +5068,16 @@ fn identity_and_non_identity_folds_validate_span_bounds() {
         &[],
     )
     .expect("a valid mode");
-    let identity = json(&identity_raw);
-    assert_eq!(identity["text"], identity_input);
-    assert_eq!(identity["utf16_length"], 8);
-    assert_eq!(identity["origins"], Value::Null);
-    assert_eq!(identity["origin_ends"], Value::Null);
-
-    // Identity coordinates pass through, astral code units included.
-    let mapped = json(
-        &core::unfold_spans_json(&identity_raw, r#"[[0, 2],{"start":2,"end":8}]"#)
-            .expect("in-bounds identity spans"),
-    );
-    assert_eq!(mapped, serde_json::json!([[0, 2], {"start": 2, "end": 8}]));
-    assert_eq!(js_slice(identity_input, 0, 2), "🔐");
-
-    let non_identity_raw = core::fold_with_offsets_json(
-        "🔐\u{200B}secret",
-        Some("minimal"),
-        None,
-        None,
-        false,
-        false,
-        false,
-        &[],
-    )
-    .expect("a valid mode");
-
-    for doc in [&identity_raw, &non_identity_raw] {
-        for bad in [
-            r#"[[0, 9]]"#,
-            r#"[[0, 0]]"#,
-            r#"[[4, 4]]"#,
-            r#"[[8, 8]]"#,
-            r#"[[3, 2]]"#,
-            r#"[[8, 7]]"#,
-            r#"[[-1, 2]]"#,
-            r#"[[0, -1]]"#,
-        ] {
-            assert_err(
-                core::unfold_spans_json(doc, bad),
-                ErrorCode::InvalidArgument,
-            );
-        }
-    }
+    assert_eq!(identity.text, "🔐secret");
+    assert_eq!(identity.utf16_length, 8);
+    assert_eq!(identity.origins, None);
+    assert_eq!(identity.origin_ends, None);
 }
 
 #[test]
 fn a_fold_span_covers_the_whole_source_scalar_it_touches() {
-    let original = "x\u{200B}🔐y";
-    let folded = json(
-        &core::fold_with_offsets_json(
-            original,
-            Some("minimal"),
-            None,
-            None,
-            false,
-            false,
-            false,
-            &[],
-        )
-        .expect("a valid fold"),
-    );
-    assert_eq!(folded["text"], "x🔐y");
-    // 🔐 is astral, so both of its folded code units name the source scalar's
-    // whole 2..4 range instead of a synthesized position inside it.
-    assert_eq!(folded["origins"], serde_json::json!([0, 2, 2, 4]));
-    assert_eq!(folded["origin_ends"], serde_json::json!([1, 4, 4, 5]));
-
-    // Spans between the folded astral scalar's surrogate halves unfold to the
-    // whole source scalar: a mapped span never slices a lone surrogate.
-    let mapped = json(
-        &core::unfold_spans_json(&folded.to_string(), r#"[[1,2],[2,3],[1,3]]"#)
-            .expect("JavaScript permits spans between surrogate halves"),
-    );
-    assert_eq!(mapped, serde_json::json!([[2, 4], [2, 4], [2, 4]]));
-    assert_eq!(js_slice(original, 2, 4), "🔐");
-}
-
-#[test]
-fn identity_fold_widens_split_astral_spans_to_scalar_boundaries() {
-    let source = "a😀b🔐";
-    let folded_raw = core::fold_with_offsets_json(
-        source,
+    let folded = core::fold_with_offsets(
+        "x\u{200B}🔐y",
         Some("minimal"),
         None,
         None,
@@ -5175,39 +5086,23 @@ fn identity_fold_widens_split_astral_spans_to_scalar_boundaries() {
         false,
         &[],
     )
-    .expect("a valid identity fold");
-    let folded = json(&folded_raw);
-    assert_eq!(folded["origins"], Value::Null);
-    assert_eq!(folded["utf16_length"], 6);
-
-    let mapped = json(
-        &core::unfold_spans_json(
-            &folded_raw,
-            r#"[[1,2],[2,3],[0,2],[2,4],[2,5],{"tag":"mid","start":4,"end":5}]"#,
-        )
-        .expect("in-bounds identity spans"),
-    );
+    .expect("a valid fold");
+    assert_eq!(folded.text, "x🔐y");
+    // 🔐 is astral, so both of its folded code units name the source scalar's
+    // whole 2..4 range instead of a synthesized position inside it.
+    assert_eq!(folded.origins.as_deref(), Some([0u32, 2, 2, 4].as_slice()));
     assert_eq!(
-        mapped,
-        serde_json::json!([
-            [1, 3],
-            [1, 3],
-            [0, 3],
-            [1, 4],
-            [1, 6],
-            {"tag": "mid", "start": 4, "end": 6}
-        ])
+        folded.origin_ends.as_deref(),
+        Some([1u32, 4, 4, 5].as_slice())
     );
-    assert_eq!(js_slice(source, 1, 3), "😀");
-    assert_eq!(js_slice(source, 4, 6), "🔐");
 }
 
 #[test]
-fn nfkc_folds_unfold_to_exact_source_utf16_bounds() {
+fn nfkc_folds_map_back_to_exact_source_utf16_bounds() {
     // NFKC re-shapes scalars in both directions: a 2-unit astral scalar can
     // fold to one BMP unit, and a 1-unit scalar can expand to several. The
-    // folded span must still slice exactly the source scalar the match came
-    // from — never a lone surrogate.
+    // origin maps must place the whole source span on its whole range, never
+    // on a fragment or a lone surrogate.
     let cases: &[(&str, &str, &str)] = &[
         // astral mathematical bold A -> ASCII A
         ("𝐀", "nfkc_invisible", "A"),
@@ -5246,78 +5141,60 @@ fn nfkc_folds_unfold_to_exact_source_utf16_bounds() {
         ),
     ];
     for &(source, mode, expected) in cases {
-        let folded = json(
-            &core::fold_with_offsets_json(source, Some(mode), None, None, false, false, false, &[])
-                .unwrap_or_else(|error| panic!("{source:?} in {mode}: {}", error.to_json())),
-        );
-        assert_eq!(folded["text"], expected, "{source:?} in {mode}");
-        let length: usize = folded["utf16_length"]
-            .as_u64()
-            .expect("a length")
-            .try_into()
-            .expect("a usize");
-        let mapped = json(
-            &core::unfold_spans_json(&folded.to_string(), &format!("[[0, {length}]]"))
-                .expect("the whole-folded-text span"),
-        );
-        let start = mapped[0][0].as_u64().expect("a start") as usize;
-        let end = mapped[0][1].as_u64().expect("an end") as usize;
+        let folded =
+            core::fold_with_offsets(source, Some(mode), None, None, false, false, false, &[])
+                .unwrap_or_else(|error| panic!("{source:?} in {mode}: {}", error.to_json()));
+        assert_eq!(folded.text, expected, "{source:?} in {mode}");
+        let origins = folded.origins.as_ref().expect("the origin map");
+        assert_eq!(origins.len(), folded.utf16_length as usize);
         assert_eq!(
-            js_slice(source, start, end),
-            source,
-            "the whole-span unfold of {source:?} in {mode} must cover exactly the source"
+            origins[0], 0,
+            "{source:?} in {mode} starts at source unit 0"
+        );
+        let source_end = folded.origin_ends.as_ref().map_or_else(
+            || origins[origins.len() - 1] + 1,
+            |ends| ends[ends.len() - 1],
+        );
+        assert_eq!(
+            source_end as usize,
+            source.encode_utf16().count(),
+            "the whole-span map of {source:?} in {mode} must cover exactly the source"
         );
     }
 
     // The astral-to-BMP case carries the end map; without it the span would end
-    // at the lone high surrogate, so this pins the wire shape too.
-    let astral = json(
-        &core::fold_with_offsets_json(
-            "𝐀",
-            Some("nfkc_invisible"),
-            None,
-            None,
-            false,
-            false,
-            false,
-            &[],
-        )
-        .expect("a valid fold"),
-    );
-    assert_eq!(astral["origins"], serde_json::json!([0]));
-    assert_eq!(astral["origin_ends"], serde_json::json!([2]));
-    let mapped = json(
-        &core::unfold_spans_json(&astral.to_string(), r#"[[0,1]]"#)
-            .expect("the folded scalar's own unit"),
-    );
-    assert_eq!(mapped, serde_json::json!([[0, 2]]));
-    assert_eq!(js_slice("𝐀", 0, 2), "𝐀");
+    // at the lone high surrogate.
+    let astral = core::fold_with_offsets(
+        "𝐀",
+        Some("nfkc_invisible"),
+        None,
+        None,
+        false,
+        false,
+        false,
+        &[],
+    )
+    .expect("a valid fold");
+    assert_eq!(astral.origins.as_deref(), Some([0u32].as_slice()));
+    assert_eq!(astral.origin_ends.as_deref(), Some([2u32].as_slice()));
 
     // A BMP-only fold's map stays lean: `origins[k] + 1` is already the end.
-    let bmp = json(
-        &core::fold_with_offsets_json(
-            "ﬁ",
-            Some("nfkc_invisible"),
-            None,
-            None,
-            false,
-            false,
-            false,
-            &[],
-        )
-        .expect("a valid fold"),
-    );
-    assert_eq!(bmp["origins"], serde_json::json!([0, 0]));
+    let bmp = core::fold_with_offsets(
+        "ﬁ",
+        Some("nfkc_invisible"),
+        None,
+        None,
+        false,
+        false,
+        false,
+        &[],
+    )
+    .expect("a valid fold");
+    assert_eq!(bmp.origins.as_deref(), Some([0u32, 0].as_slice()));
     assert_eq!(
-        bmp["origin_ends"],
-        Value::Null,
+        bmp.origin_ends, None,
         "one-code-unit source scalars need no end map"
     );
-    let mapped = json(
-        &core::unfold_spans_json(&bmp.to_string(), r#"[[0,1],[1,2]]"#)
-            .expect("half-expansion spans"),
-    );
-    assert_eq!(mapped, serde_json::json!([[0, 1], [0, 1]]));
 }
 
 #[test]
@@ -5326,50 +5203,41 @@ fn nfkc_folds_keep_multiline_mostly_ascii_text_intact() {
     // non-ASCII scalar) defeats the whole-text fast path, so every surviving
     // ASCII scalar must still fold to itself with exact offsets.
     let source = "first line\nsecond ｓｋ－ﬁ line\tend";
-    let folded = json(
-        &core::fold_with_offsets_json(
-            source,
-            Some("nfkc_invisible"),
-            None,
-            None,
-            false,
-            false,
-            false,
-            &[],
-        )
-        .expect("a valid fold"),
-    );
-    assert_eq!(folded["text"], "first line\nsecond sk-fi line\tend");
-    let mapped = json(
-        &core::unfold_spans_json(&folded.to_string(), r#"[[18, 23]]"#)
-            .expect("the folded word's span"),
-    );
+    let folded = core::fold_with_offsets(
+        source,
+        Some("nfkc_invisible"),
+        None,
+        None,
+        false,
+        false,
+        false,
+        &[],
+    )
+    .expect("a valid fold");
+    assert_eq!(folded.text, "first line\nsecond sk-fi line\tend");
+    // The folded `ｓｋ－ﬁ` word sits at source units 18..23.
+    let origins = folded.origins.as_ref().expect("the origin map");
     assert_eq!(
-        js_slice(
-            source,
-            mapped[0][0].as_u64().expect("a start") as usize,
-            mapped[0][1].as_u64().expect("an end") as usize
-        ),
-        "ｓｋ－ﬁ"
+        origins.get(18..23).expect("five folded units"),
+        &[18, 19, 20, 21, 21]
     );
 
     // `ascii_printable` keeps only 0x20..=0x7E: it drops the newline, tab and
     // the non-ASCII word rather than folding it. The per-char path only changes
     // cost, never the table modes' answer.
     assert_eq!(
-        json(
-            &core::fold_with_offsets_json(
-                source,
-                Some("ascii_printable"),
-                None,
-                None,
-                false,
-                false,
-                false,
-                &[]
-            )
-            .expect("a valid fold")
-        )["text"],
+        core::fold_with_offsets(
+            source,
+            Some("ascii_printable"),
+            None,
+            None,
+            false,
+            false,
+            false,
+            &[]
+        )
+        .expect("a valid fold")
+        .text,
         "first linesecond  lineend"
     );
 }
@@ -5382,77 +5250,64 @@ fn fold_fullstop_defaults_per_mode_and_is_refused_where_it_cannot_apply() {
         "nfkc_default_ignorable",
         "nfkc_renderless",
     ] {
-        let defaulted = json(
-            &core::fold_with_offsets_json(
-                "end\u{3002}",
-                Some(mode),
-                None,
-                None,
-                false,
-                false,
-                false,
-                &[],
-            )
-            .expect("the mode's default"),
-        );
+        let defaulted = core::fold_with_offsets(
+            "end\u{3002}",
+            Some(mode),
+            None,
+            None,
+            false,
+            false,
+            false,
+            &[],
+        )
+        .expect("the mode's default");
         assert_eq!(
-            defaulted["text"], "end.",
+            defaulted.text, "end.",
             "{mode} folds the ideographic full stop by default"
         );
-        assert_eq!(
-            json(
-                &core::fold_with_offsets_json(
-                    "end\u{3002}",
-                    Some(mode),
-                    Some(true),
-                    None,
-                    false,
-                    false,
-                    false,
-                    &[]
-                )
-                .expect("an explicit opt-in")
-            ),
-            defaulted,
-            "{mode} accepts an explicit true"
-        );
-        assert_eq!(
-            json(
-                &core::fold_with_offsets_json(
-                    "end\u{3002}",
-                    Some(mode),
-                    Some(false),
-                    None,
-                    false,
-                    false,
-                    false,
-                    &[]
-                )
-                .expect("an explicit opt-out")
-            )["text"],
+        let explicit_true = core::fold_with_offsets(
             "end\u{3002}",
+            Some(mode),
+            Some(true),
+            None,
+            false,
+            false,
+            false,
+            &[],
+        )
+        .expect("an explicit opt-in");
+        assert_eq!(explicit_true, defaulted, "{mode} accepts an explicit true");
+        let opt_out = core::fold_with_offsets(
+            "end\u{3002}",
+            Some(mode),
+            Some(false),
+            None,
+            false,
+            false,
+            false,
+            &[],
+        )
+        .expect("an explicit opt-out");
+        assert_eq!(
+            opt_out.text, "end\u{3002}",
             "{mode} leaves the ideographic full stop when told to"
         );
     }
     // A table mode never folds it, and asking for that fold is refused rather
     // than silently ignored.
     for fold_fullstop in [None, Some(false)] {
-        assert_eq!(
-            json(
-                &core::fold_with_offsets_json(
-                    "end\u{3002}",
-                    Some("minimal"),
-                    fold_fullstop,
-                    None,
-                    false,
-                    false,
-                    false,
-                    &[],
-                )
-                .expect("the table default or an explicit false")
-            )["text"],
-            "end\u{3002}"
-        );
+        let folded = core::fold_with_offsets(
+            "end\u{3002}",
+            Some("minimal"),
+            fold_fullstop,
+            None,
+            false,
+            false,
+            false,
+            &[],
+        )
+        .expect("the table default or an explicit false");
+        assert_eq!(folded.text, "end\u{3002}");
     }
     for mode in [
         "minimal",
@@ -5461,7 +5316,7 @@ fn fold_fullstop_defaults_per_mode_and_is_refused_where_it_cannot_apply() {
         "ascii_printable",
     ] {
         assert_err(
-            core::fold_with_offsets_json(
+            core::fold_with_offsets(
                 "end",
                 Some(mode),
                 Some(true),
@@ -5495,138 +5350,19 @@ fn fold_option_validation_agrees_with_the_fold_that_follows_it() {
         let checked = core::validate_fold_options(mode, fold_fullstop)
             .err()
             .map(|error| error.code());
-        let folded = core::fold_with_offsets_json(
-            "text",
-            mode,
-            fold_fullstop,
-            None,
-            false,
-            false,
-            false,
-            &[],
-        )
-        .err()
-        .map(|error| error.code());
+        let folded =
+            core::fold_with_offsets("text", mode, fold_fullstop, None, false, false, false, &[])
+                .err()
+                .map(|error| error.code());
         assert_eq!(checked, folded, "{mode:?} with {fold_fullstop:?}");
     }
 }
 
 #[test]
-fn unfold_rejects_malformed_and_inconsistent_documents() {
-    let folded = core::fold_with_offsets_json(
-        "a\u{200B}b",
-        Some("minimal"),
-        None,
-        None,
-        false,
-        false,
-        false,
-        &[],
-    )
-    .expect("a valid mode");
-    let good = json(&folded);
-    assert_eq!(good["text"], "ab");
-    assert_eq!(good["origins"], serde_json::json!([0, 2]));
-
-    // Not JSON, not an array, not span-shaped.
-    assert_err(
-        core::unfold_spans_json("nope", "[]"),
-        ErrorCode::InvalidJson,
-    );
-    assert_err(
-        core::unfold_spans_json(&folded, r#"{"start":0,"end":1}"#),
-        ErrorCode::InvalidJson,
-    );
-    for bad_spans in [
-        r#"["x"]"#,
-        r#"[{"start":0}]"#,
-        r#"[{"start":0,"end":1.5}]"#,
-        r#"[[0,1,2]]"#,
-    ] {
-        assert_err(
-            core::unfold_spans_json(&folded, bad_spans),
-            ErrorCode::InvalidArgument,
-        );
-    }
-
-    // Tampered length, origins length/order, unknown field, missing origins.
-    let mut tampered = good.clone();
-    tampered["utf16_length"] = 3.into();
-    assert_err(
-        core::unfold_spans_json(&tampered.to_string(), "[[0,1]]"),
-        ErrorCode::InvalidArgument,
-    );
-    let mut tampered = good.clone();
-    tampered["origins"] = serde_json::json!([0]);
-    assert_err(
-        core::unfold_spans_json(&tampered.to_string(), "[[0,1]]"),
-        ErrorCode::InvalidArgument,
-    );
-    let mut tampered = good.clone();
-    tampered["origins"] = serde_json::json!([2, 0]);
-    assert_err(
-        core::unfold_spans_json(&tampered.to_string(), "[[0,1]]"),
-        ErrorCode::InvalidArgument,
-    );
-    let mut tampered = good.clone();
-    tampered["extra"] = true.into();
-    assert_err(
-        core::unfold_spans_json(&tampered.to_string(), "[[0,1]]"),
-        ErrorCode::InvalidJson,
-    );
-    let mut tampered = good.clone();
-    tampered
-        .as_object_mut()
-        .expect("an object")
-        .remove("origins");
-    assert_err(
-        core::unfold_spans_json(&tampered.to_string(), "[[0,1]]"),
-        ErrorCode::InvalidJson,
-    );
-
-    // The end map is validated where it is present: it must match the length,
-    // stay ordered, and end after its origin.
-    for bad_ends in [
-        serde_json::json!([1]),
-        serde_json::json!([2, 0]),
-        serde_json::json!([0, 3]),
-    ] {
-        let mut tampered = good.clone();
-        tampered["origin_ends"] = bad_ends;
-        assert_err(
-            core::unfold_spans_json(&tampered.to_string(), "[[0,1]]"),
-            ErrorCode::InvalidArgument,
-        );
-    }
-    let mut tampered = good.clone();
-    tampered["origins"] = Value::Null;
-    tampered["origin_ends"] = serde_json::json!([1, 3]);
-    assert_err(
-        core::unfold_spans_json(&tampered.to_string(), "[[0,1]]"),
-        ErrorCode::InvalidArgument,
-    );
-    // A hand-built BMP map without the end map still unfolds: `origin + 1` is
-    // the exact source end when every kept scalar is one code unit.
-    let mut hand_built = good.clone();
-    hand_built["origin_ends"] = Value::Null;
-    assert_eq!(
-        json(
-            &core::unfold_spans_json(&hand_built.to_string(), "[[0,2]]")
-                .expect("a BMP coordinate map")
-        ),
-        serde_json::json!([[0, 3]])
-    );
-}
-
-#[test]
 fn fold_modes_are_the_closed_set() {
-    assert_eq!(
-        json(
-            &core::fold_with_offsets_json("a🔐b\tc", None, None, None, false, false, false, &[])
-                .expect("the default mode")
-        )["text"],
-        "abc"
-    );
+    let defaulted = core::fold_with_offsets("a🔐b\tc", None, None, None, false, false, false, &[])
+        .expect("the default mode");
+    assert_eq!(defaulted.text, "abc");
     let modes = [
         "nfkc_invisible",
         "nfkc_default_ignorable",
@@ -5639,7 +5375,7 @@ fn fold_modes_are_the_closed_set() {
     ];
     assert_eq!(modes.len(), tors::fold_impl::FOLD_MODE_NAMES.len());
     for mode in modes {
-        core::fold_with_offsets_json(
+        core::fold_with_offsets(
             "a\u{200B}b",
             Some(mode),
             None,
@@ -5653,7 +5389,7 @@ fn fold_modes_are_the_closed_set() {
     }
     for mode in ["fold", "MINIMAL", "NFKC_invisible"] {
         assert_err(
-            core::fold_with_offsets_json("x", Some(mode), None, None, false, false, false, &[]),
+            core::fold_with_offsets("x", Some(mode), None, None, false, false, false, &[]),
             ErrorCode::InvalidMode,
         );
     }
@@ -5662,23 +5398,21 @@ fn fold_modes_are_the_closed_set() {
 #[test]
 fn a_valid_cap_is_enforced_as_a_character_limit() {
     let text = "a\u{200B}b";
-    let folded = json(
-        &core::fold_with_offsets_json(
-            text,
-            Some("minimal"),
-            None,
-            Some(2),
-            false,
-            false,
-            false,
-            &[],
-        )
-        .expect("at the cap"),
-    );
-    assert_eq!(folded["text"], "ab");
-    assert_eq!(folded["utf16_length"], 2);
+    let folded = core::fold_with_offsets(
+        text,
+        Some("minimal"),
+        None,
+        Some(2),
+        false,
+        false,
+        false,
+        &[],
+    )
+    .expect("at the cap");
+    assert_eq!(folded.text, "ab");
+    assert_eq!(folded.utf16_length, 2);
     assert_err(
-        core::fold_with_offsets_json(
+        core::fold_with_offsets(
             text,
             Some("minimal"),
             None,
@@ -5691,23 +5425,21 @@ fn a_valid_cap_is_enforced_as_a_character_limit() {
         ErrorCode::CharLimitExceeded,
     );
     // The cap counts folded scalars: an astral scalar is 1 char (2 UTF-16 code units).
-    let astral = json(
-        &core::fold_with_offsets_json(
-            "🔐",
-            Some("minimal"),
-            None,
-            Some(1),
-            false,
-            false,
-            false,
-            &[],
-        )
-        .expect("one scalar"),
-    );
-    assert_eq!(astral["text"], "🔐");
-    assert_eq!(astral["utf16_length"], 2);
+    let astral = core::fold_with_offsets(
+        "🔐",
+        Some("minimal"),
+        None,
+        Some(1),
+        false,
+        false,
+        false,
+        &[],
+    )
+    .expect("one scalar");
+    assert_eq!(astral.text, "🔐");
+    assert_eq!(astral.utf16_length, 2);
     assert_err(
-        core::fold_with_offsets_json(
+        core::fold_with_offsets(
             "🔐a",
             Some("minimal"),
             None,
@@ -5721,7 +5453,7 @@ fn a_valid_cap_is_enforced_as_a_character_limit() {
     );
     // NFKC expansion is bounded the same way: U+FDFA folds to 18 scalars.
     assert_err(
-        core::fold_with_offsets_json(
+        core::fold_with_offsets(
             "\u{FDFA}",
             Some("nfkc_invisible"),
             None,
@@ -5734,77 +5466,70 @@ fn a_valid_cap_is_enforced_as_a_character_limit() {
         ErrorCode::CharLimitExceeded,
     );
     assert_eq!(
-        json(
-            &core::fold_with_offsets_json(
-                "\u{FDFA}",
-                Some("nfkc_renderless"),
-                None,
-                Some(18),
-                false,
-                false,
-                false,
-                &[],
-            )
-            .expect("exactly at the cap")
-        )["utf16_length"],
+        core::fold_with_offsets(
+            "\u{FDFA}",
+            Some("nfkc_renderless"),
+            None,
+            Some(18),
+            false,
+            false,
+            false,
+            &[],
+        )
+        .expect("exactly at the cap")
+        .utf16_length,
         18
     );
 }
 
 #[test]
-fn fold_stages_and_collapsed_runs_ride_the_wire() {
+fn fold_stages_and_collapsed_runs_carry_exact_origin_maps() {
     // `compact_alnum` keeps letters and digits; the origin map still points at
     // each kept source scalar.
-    let compact = json(
-        &core::fold_with_offsets_json(
-            "a-b",
-            Some("compact_alnum"),
-            None,
-            None,
-            false,
-            false,
-            false,
-            &[],
-        )
-        .expect("a valid fold"),
-    );
-    assert_eq!(compact["text"], "ab");
-    assert_eq!(compact["origins"], json!([0, 2]));
-    assert_eq!(compact["origin_ends"], Value::Null);
+    let compact = core::fold_with_offsets(
+        "a-b",
+        Some("compact_alnum"),
+        None,
+        None,
+        false,
+        false,
+        false,
+        &[],
+    )
+    .expect("a valid fold");
+    assert_eq!(compact.text, "ab");
+    assert_eq!(compact.origins.as_deref(), Some([0u32, 2].as_slice()));
+    assert_eq!(compact.origin_ends, None);
 
     // Typographic folding and full case folding compose.
-    let canonical = json(
-        &core::fold_with_offsets_json(
-            "Straße‐1234",
-            Some("minimal"),
-            None,
-            None,
-            true,
-            false,
-            true,
-            &[],
-        )
-        .expect("a valid fold"),
-    );
-    assert_eq!(canonical["text"], "strasse-1234");
+    let canonical = core::fold_with_offsets(
+        "Straße‐1234",
+        Some("minimal"),
+        None,
+        None,
+        true,
+        false,
+        true,
+        &[],
+    )
+    .expect("a valid fold");
+    assert_eq!(canonical.text, "strasse-1234");
 
     // A collapsed whitespace run reports its whole source range through
-    // `origin_ends`, and `unfold_spans` maps the retained space onto it.
-    let raw =
-        core::fold_with_offsets_json("a  b", Some("minimal"), None, None, false, true, false, &[])
+    // `origin_ends`.
+    let collapsed =
+        core::fold_with_offsets("a  b", Some("minimal"), None, None, false, true, false, &[])
             .expect("a valid fold");
-    let collapsed = json(&raw);
-    assert_eq!(collapsed["text"], "a b");
-    assert_eq!(collapsed["origins"], json!([0, 1, 3]));
-    assert_eq!(collapsed["origin_ends"], json!([1, 3, 4]));
+    assert_eq!(collapsed.text, "a b");
+    assert_eq!(collapsed.origins.as_deref(), Some([0u32, 1, 3].as_slice()));
     assert_eq!(
-        json(&core::unfold_spans_json(&raw, "[[1, 2]]").expect("unfold")),
-        json!([[1, 3]])
+        collapsed.origin_ends.as_deref(),
+        Some([1u32, 3, 4].as_slice())
     );
 
     // An option the mode cannot carry is a caller-side argument error.
     assert_err(
-        core::fold_with_offsets_json(
+        core::fold_with_offsets(
             "a",
             Some("compact_alnum"),
             None,
@@ -5840,7 +5565,7 @@ fn max_chars_is_validated_before_it_reaches_the_fold() {
         Some(u32::MAX as usize)
     );
     assert_err(
-        core::fold_with_offsets_json(
+        core::fold_with_offsets(
             "abc",
             Some("minimal"),
             None,
@@ -6037,38 +5762,34 @@ fn a_masked_position_is_non_printable_in_every_printability_surface() {
         "a surrogate is not a C0 control"
     );
 
-    let folded = json(
-        &core::fold_with_offsets_json(
-            text,
-            Some("renderless"),
-            None,
-            None,
-            false,
-            false,
-            false,
-            &mask,
-        )
-        .expect("a valid fold"),
-    );
-    assert_eq!(folded["text"], "ab");
-    assert_eq!(folded["origins"], json!([0, 2]));
-    assert_eq!(folded["utf16_length"], 2);
+    let folded = core::fold_with_offsets(
+        text,
+        Some("renderless"),
+        None,
+        None,
+        false,
+        false,
+        false,
+        &mask,
+    )
+    .expect("a valid fold");
+    assert_eq!(folded.text, "ab");
+    assert_eq!(folded.origins.as_deref(), Some([0u32, 2].as_slice()));
+    assert_eq!(folded.utf16_length, 2);
 
-    let kept = json(
-        &core::fold_with_offsets_json(
-            text,
-            Some("minimal"),
-            None,
-            None,
-            false,
-            false,
-            false,
-            &mask,
-        )
-        .expect("a valid fold"),
-    );
-    assert_eq!(kept["text"], text);
-    assert_eq!(kept["origins"], Value::Null, "the identity fold has no map");
+    let kept = core::fold_with_offsets(
+        text,
+        Some("minimal"),
+        None,
+        None,
+        false,
+        false,
+        false,
+        &mask,
+    )
+    .expect("a valid fold");
+    assert_eq!(kept.text, text);
+    assert_eq!(kept.origins, None, "the identity fold has no map");
 }
 
 #[test]
@@ -6077,7 +5798,7 @@ fn a_mask_index_counts_scalars_not_utf16_code_units() {
     // follows it is mask entry 1, not entry 2: an off-by-one here would classify the
     // astral scalar as the surrogate and leave the `U+FFFD` printable.
     let text = "🔐\u{FFFD}b";
-    let raw = core::fold_with_offsets_json(
+    let folded = core::fold_with_offsets(
         text,
         Some("renderless"),
         None,
@@ -6088,26 +5809,13 @@ fn a_mask_index_counts_scalars_not_utf16_code_units() {
         &[1],
     )
     .expect("a valid fold");
-    let folded = json(&raw);
-    assert_eq!(folded["text"], "🔐b");
-    assert_eq!(folded["utf16_length"], 3);
+    assert_eq!(folded.text, "🔐b");
+    assert_eq!(folded.utf16_length, 3);
     // Both folded emoji units map onto the astral scalar's own range, and `b` maps
     // onto its code unit after it: never a fragment, never a lone surrogate.
-    assert_eq!(folded["origins"], json!([0, 0, 3]));
-    assert_eq!(folded["origin_ends"], json!([2, 2, 4]));
-
-    let mapped =
-        json(&core::unfold_spans_json(&raw, "[[0, 3]]").expect("the whole folded text is a span"));
-    assert_eq!(
-        mapped,
-        json!([[0, 4]]),
-        "the source's four UTF-16 code units"
-    );
-    assert_eq!(
-        js_slice("🔐\u{FFFD}b", 3, 4),
-        "b",
-        "the kept scalar after the astral scalar is still sliceable"
-    );
+    assert_eq!(folded.origins.as_deref(), Some([0u32, 0, 3].as_slice()));
+    assert_eq!(folded.origin_ends.as_deref(), Some([2u32, 2, 4].as_slice()));
+    assert_eq!(js_slice("🔐\u{FFFD}b", 3, 4), "b");
 }
 
 #[test]
@@ -6125,27 +5833,25 @@ fn an_empty_mask_leaves_a_literal_replacement_printable_under_table_modes() {
         strip_controls(literal, Some("nonprintable"), &[]).expect("the maximal mode"),
         literal
     );
-    let folded = json(
-        &core::fold_with_offsets_json(
-            literal,
-            Some("renderless"),
-            None,
-            None,
-            false,
-            false,
-            false,
-            &[],
-        )
-        .expect("a valid fold"),
-    );
-    assert_eq!(folded["text"], literal);
+    let folded = core::fold_with_offsets(
+        literal,
+        Some("renderless"),
+        None,
+        None,
+        false,
+        false,
+        false,
+        &[],
+    )
+    .expect("a valid fold");
+    assert_eq!(folded.text, literal);
 }
 
 #[test]
 fn nfkc_default_ignorable_preserves_whitespace_and_tracks_astral_utf16_origins() {
     // Astral kept scalar + BMP dropped DI + fullwidth letter.
     let kept_astral = "🔐\u{2063}\u{FF21}";
-    let raw = core::fold_with_offsets_json(
+    let folded = core::fold_with_offsets(
         kept_astral,
         Some("nfkc_default_ignorable"),
         None,
@@ -6156,21 +5862,16 @@ fn nfkc_default_ignorable_preserves_whitespace_and_tracks_astral_utf16_origins()
         &[],
     )
     .expect("a valid fold");
-    let folded = json(&raw);
-    assert_eq!(folded["text"], "🔐A");
-    assert_eq!(folded["utf16_length"], 3);
-    assert_eq!(folded["origins"], json!([0, 0, 3]));
-    assert_eq!(folded["origin_ends"], json!([2, 2, 4]));
-    assert_eq!(
-        json(&core::unfold_spans_json(&raw, "[[0, 2], [2, 3]]").expect("unfold")),
-        json!([[0, 2], [3, 4]])
-    );
+    assert_eq!(folded.text, "🔐A");
+    assert_eq!(folded.utf16_length, 3);
+    assert_eq!(folded.origins.as_deref(), Some([0u32, 0, 3].as_slice()));
+    assert_eq!(folded.origin_ends.as_deref(), Some([2u32, 2, 4].as_slice()));
 
     // Astral dropped Unicode tag + fullwidth letter: every kept scalar is 1
     // UTF-16 code unit, so origin_ends stays null while origins skips the
     // 2-unit astral tag.
     let dropped_astral = "x\u{E0041}\u{FF21}";
-    let raw_tag = core::fold_with_offsets_json(
+    let folded_tag = core::fold_with_offsets(
         dropped_astral,
         Some("nfkc_default_ignorable"),
         None,
@@ -6181,56 +5882,47 @@ fn nfkc_default_ignorable_preserves_whitespace_and_tracks_astral_utf16_origins()
         &[],
     )
     .expect("a valid fold");
-    let folded_tag = json(&raw_tag);
-    assert_eq!(folded_tag["text"], "xA");
-    assert_eq!(folded_tag["utf16_length"], 2);
-    assert_eq!(folded_tag["origins"], json!([0, 3]));
-    assert_eq!(folded_tag["origin_ends"], Value::Null);
-    assert_eq!(
-        json(&core::unfold_spans_json(&raw_tag, "[[0, 1], [1, 2]]").expect("unfold")),
-        json!([[0, 1], [3, 4]])
-    );
+    assert_eq!(folded_tag.text, "xA");
+    assert_eq!(folded_tag.utf16_length, 2);
+    assert_eq!(folded_tag.origins.as_deref(), Some([0u32, 3].as_slice()));
+    assert_eq!(folded_tag.origin_ends, None);
     assert_eq!(js_slice(dropped_astral, 3, 4), "\u{FF21}");
 
     // Literal U+FFFD and ASCII newlines/controls stay intact (identity).
     let multiline = "line1\n\t\x00line2";
-    let ascii = json(
-        &core::fold_with_offsets_json(
-            multiline,
-            Some("nfkc_default_ignorable"),
-            None,
-            None,
-            false,
-            false,
-            false,
-            &[],
-        )
-        .expect("a valid fold"),
-    );
-    assert_eq!(ascii["text"], multiline);
-    assert_eq!(ascii["origins"], Value::Null);
-    let replacement = json(
-        &core::fold_with_offsets_json(
-            "a\u{FFFD}b",
-            Some("nfkc_default_ignorable"),
-            None,
-            None,
-            false,
-            false,
-            false,
-            &[],
-        )
-        .expect("a valid fold"),
-    );
-    assert_eq!(replacement["text"], "a\u{FFFD}b");
-    assert_eq!(replacement["origins"], Value::Null);
+    let ascii = core::fold_with_offsets(
+        multiline,
+        Some("nfkc_default_ignorable"),
+        None,
+        None,
+        false,
+        false,
+        false,
+        &[],
+    )
+    .expect("a valid fold");
+    assert_eq!(ascii.text, multiline);
+    assert_eq!(ascii.origins, None);
+    let replacement = core::fold_with_offsets(
+        "a\u{FFFD}b",
+        Some("nfkc_default_ignorable"),
+        None,
+        None,
+        false,
+        false,
+        false,
+        &[],
+    )
+    .expect("a valid fold");
+    assert_eq!(replacement.text, "a\u{FFFD}b");
+    assert_eq!(replacement.origins, None);
 }
 
 #[test]
 fn nfkc_renderless_drops_a_literal_replacement_with_exact_utf16_offsets() {
     // `nfkc_renderless` intentionally drops literal `U+FFFD` as an evasion-fold
     // character while preserving exact UTF-16 origin coordinates.
-    let raw = core::fold_with_offsets_json(
+    let evasion = core::fold_with_offsets(
         "pass\u{FFFD}word_hash",
         Some("nfkc_renderless"),
         None,
@@ -6241,15 +5933,11 @@ fn nfkc_renderless_drops_a_literal_replacement_with_exact_utf16_offsets() {
         &[],
     )
     .expect("a valid fold");
-    let evasion = json(&raw);
-    assert_eq!(evasion["text"], "password_hash");
+    assert_eq!(evasion.text, "password_hash");
     assert_eq!(
-        evasion["origins"],
-        json!([0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+        evasion.origins.as_deref(),
+        Some([0u32, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13].as_slice())
     );
-    let mapped =
-        json(&core::unfold_spans_json(&raw, "[[0, 13], [0, 8], [4, 13]]").expect("unfold"));
-    assert_eq!(mapped, json!([[0, 14], [0, 9], [5, 14]]));
 }
 
 // --- input limits -------------------------------------------------------
@@ -6522,5 +6210,114 @@ fn log_scrub_anchor_handoffs_and_repr_containers_fail_closed() {
         assert!(!out.contains("foo"));
         assert!(!out.contains("SECRET2"));
         assert!(!out.contains("raw-secret"));
+    }
+}
+
+#[test]
+fn fold_origin_parity_fixture_holds_across_host_core() {
+    let matrix: Value = serde_json::from_str(include_str!("../../tests/fold_parity.json"))
+        .expect("fold parity parses");
+    let cases = matrix["cases"].as_array().expect("fold parity cases");
+    assert!(!cases.is_empty(), "the fold parity fixture has cases");
+
+    fn expected_offsets(value: &Value, context: &str) -> Option<Vec<u32>> {
+        match value {
+            Value::Null => None,
+            Value::Array(items) => Some(
+                items
+                    .iter()
+                    .map(|item| {
+                        u32::try_from(item.as_u64().unwrap_or_else(|| panic!("{context} offset")))
+                            .unwrap_or_else(|_| panic!("{context} fits u32"))
+                    })
+                    .collect(),
+            ),
+            _ => panic!("{context} must be null or a list"),
+        }
+    }
+
+    fn pair(value: &Value, context: &str) -> (usize, usize) {
+        let items = value.as_array().expect("a span pair");
+        assert_eq!(items.len(), 2, "{context} has two endpoints");
+        (
+            items[0].as_u64().expect("a start") as usize,
+            items[1].as_u64().expect("an end") as usize,
+        )
+    }
+
+    for case in cases {
+        let name = case["name"].as_str().expect("a case name");
+        let text = case["text"].as_str().expect("a source text");
+        let mode = case["mode"].as_str().expect("a mode");
+        let folded = core::fold_with_offsets(
+            text,
+            Some(mode),
+            None,
+            None,
+            case["casefold"].as_bool().unwrap_or(false),
+            case["collapse_whitespace"].as_bool().unwrap_or(false),
+            case["fold_typographic"].as_bool().unwrap_or(false),
+            &[],
+        )
+        .unwrap_or_else(|error| panic!("case {name}: {}", error.to_json()));
+        assert_eq!(
+            folded.text,
+            case["folded"].as_str().expect("a folded text"),
+            "case {name}: folded text"
+        );
+        assert_eq!(
+            folded.utf16_length as usize,
+            case["utf16_length"].as_u64().expect("a UTF-16 length") as usize,
+            "case {name}: UTF-16 length"
+        );
+        assert_eq!(
+            folded.origins,
+            expected_offsets(
+                &case["utf16_origins"],
+                &format!("case {name} utf16_origins")
+            ),
+            "case {name}: UTF-16 origins"
+        );
+        assert_eq!(
+            folded.origin_ends,
+            expected_offsets(
+                &case["utf16_origin_ends"],
+                &format!("case {name} utf16_origin_ends")
+            ),
+            "case {name}: UTF-16 origin ends"
+        );
+
+        for (index, span) in case["unfold"]
+            .as_array()
+            .expect("a span list")
+            .iter()
+            .enumerate()
+        {
+            let context = format!("case {name} span {index}");
+            let expected_source = pair(&span["source_utf16"], &context);
+            assert_eq!(
+                js_slice(text, expected_source.0, expected_source.1),
+                span["slice"].as_str().expect("a slice"),
+                "{context}: fixture source slice"
+            );
+            if let Some(origins) = folded.origins.as_deref() {
+                let (start, end) = pair(&span["folded_utf16"], &context);
+                let source_start = origins[start] as usize;
+                let source_end = folded
+                    .origin_ends
+                    .as_deref()
+                    .map_or(origins[end - 1] as usize + 1, |ends| ends[end - 1] as usize);
+                assert_eq!(
+                    (source_start, source_end),
+                    expected_source,
+                    "{context}: mapped source"
+                );
+                assert_eq!(
+                    js_slice(text, source_start, source_end),
+                    span["slice"].as_str().expect("a slice"),
+                    "{context}: mapped source slice"
+                );
+            }
+        }
     }
 }

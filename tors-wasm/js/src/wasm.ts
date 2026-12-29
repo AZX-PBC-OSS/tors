@@ -72,6 +72,18 @@ export interface WasmKeyMatcherHandle {
   free(): void;
 }
 
+/**
+ * The module's folded result handle: the folded text and its UTF-16 origin
+ * maps as typed arrays, released with `free()` once the wrapper has taken them.
+ */
+export interface WasmFoldedTextHandle {
+  take_text(): string;
+  utf16_length(): number;
+  take_origins(): Uint32Array | undefined;
+  take_origin_ends(): Uint32Array | undefined;
+  free(): void;
+}
+
 /** The crate exports this package calls. */
 interface WasmModule {
   // The two handles: a `wasm-bindgen` class is a constructor plus a `from_json`
@@ -135,7 +147,7 @@ interface WasmModule {
   strip_invisible(text: string, mode?: string | null, mask?: Uint32Array): string;
   strip_controls(text: string, mode?: string | null, stripAnsi?: boolean, replacement?: string | null, mask?: Uint32Array): string;
   strip_unstorable(text: string, mask?: Uint32Array): string;
-  fold_with_offsets_json(
+  fold_with_offsets(
     text: string,
     mode: string | null | undefined,
     maxChars: number | null | undefined,
@@ -144,8 +156,7 @@ interface WasmModule {
     collapseWhitespace: boolean,
     foldTypographic: boolean,
     mask?: Uint32Array,
-  ): string;
-  unfold_spans_json(foldedJson: string, spansJson: string): string;
+  ): WasmFoldedTextHandle;
   validate_fold_options(
     mode: string | null,
     maxChars: number | null,
@@ -172,8 +183,7 @@ const EXPORTS = [
   "strip_invisible",
   "strip_controls",
   "strip_unstorable",
-  "fold_with_offsets_json",
-  "unfold_spans_json",
+  "fold_with_offsets",
   "validate_fold_options",
 ] as const satisfies readonly (keyof WasmModule)[];
 

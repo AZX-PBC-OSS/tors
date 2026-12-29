@@ -16,7 +16,10 @@
 //! `build_list_chunked` and `unfold_spans`; `chunk_budget.rs` intentionally
 //! keeps its own switch-interval cadence for Python callbacks),
 //! `build_list_chunked` (the shared untracked-allocate, chunked-fill, re-track
-//! list builder behind `slice_to_list` and `chunk_markdown`), `slice_to_list`
+//! list builder behind `slice_to_list`, `chunk_markdown`, and every report
+//! span/sentence dict list: `CompiledRedactor` spans, `scrub_pii_report` /
+//! `scrub_secrets_report` span dicts, `char_span_dicts`, and the grounding
+//! snippet/sentence reports), `slice_to_list`
 //! (the typed slice wrapper over `build_list_chunked` behind
 //! `FoldedText.origins`, `FoldedText.origin_ends`, tuple-only `unfold_spans`,
 //! `CompiledRegex.find_spans`, `grapheme_bounds`, `word_bounds`, and
@@ -30,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
-use pyo3::types::{PyInt, PyList};
+use pyo3::types::{PyDict, PyInt, PyList};
 
 mod _borrow;
 mod _limit;
@@ -38,7 +41,10 @@ mod object_walk;
 
 /// Chunk size for GIL-yielding list marshalling on large result batches (the
 /// fold family's origin maps and span batches, `CompiledRegex.find_spans`,
-/// `tors.grapheme_bounds`, and `tors.word_bounds`).
+/// `tors.grapheme_bounds`, `tors.word_bounds`, and the report span/sentence
+/// dict lists of `CompiledRedactor`, `scrub_pii_report`,
+/// `scrub_secrets_report`, `highlight`, `ground_sentences`, and
+/// `grounding_report`).
 /// Small inputs complete in one shot; large inputs check elapsed time at this
 /// cadence and release the GIL once `GIL_YIELD_INTERVAL` has passed.
 pub(crate) const GIL_YIELD_CHUNK: usize = 4_096;
@@ -302,7 +308,9 @@ fn track_filled_list(list: &Bound<'_, PyList>) {
 /// yield can observe NULL slots, and `track_filled_list` runs only after every
 /// slot `0..len` holds a real object. If `make_item` or `set_item` returns an
 /// error, the list drops while still untracked (whose dealloc handles NULL
-/// slots safely).
+/// slots safely). Report span/sentence dict lists and `chunk_markdown` call
+/// this directly, so their item builders share the same yield cadence and GC
+/// protocol as `slice_to_list`.
 pub(crate) fn build_list_chunked<'py, F>(
     py: Python<'py>,
     len: usize,
@@ -441,12 +449,13 @@ pub(crate) use eager_iter_class;
 /// ASCII-adjacent positions); a mid-char offset would map to the
 /// following char, defensively. The one canonical spelling both
 /// `scrub_pii_report` and `scrub_secrets_report` run (the callers map
-/// their own span types to `(start, end, name)` triples), so the
-/// renderer cannot drift between the two reports.
+/// their own span types to `(start, end, &'static str)` triples), so the
+/// renderer cannot drift between the two reports. Names stay borrowed
+/// static strings end to end: the renderer never clones an owned name.
 pub(crate) fn render_char_spans(
     text: &str,
-    spans: &[(usize, usize, String)],
-) -> Vec<(String, usize, usize)> {
+    spans: &[(usize, usize, &'static str)],
+) -> Vec<(&'static str, usize, usize)> {
     let mut offsets: Vec<usize> = spans.iter().flat_map(|(s, e, _)| [*s, *e]).collect();
     offsets.sort_unstable();
     offsets.dedup();
@@ -471,12 +480,85 @@ pub(crate) fn render_char_spans(
     };
     spans
         .iter()
-        .map(|(s, e, name)| (name.clone(), index_of(*s), index_of(*e)))
+        .map(|&(s, e, name)| (name, index_of(s), index_of(e)))
         .collect()
+}
+
+/// Marshal rendered report spans as the `{"type", "start", "end"}` dict
+/// list shared by `scrub_pii_report` and `scrub_secrets_report`, through
+/// [`build_list_chunked`] so a large match-dense report releases the GIL at
+/// the shared cadence instead of holding it across every dict.
+pub(crate) fn char_span_dicts<'py>(
+    py: Python<'py>,
+    spans: &[(&'static str, usize, usize)],
+) -> PyResult<Py<PyList>> {
+    build_list_chunked(py, spans.len(), |py, index| {
+        let (name, start, end) = spans[index];
+        let dict = PyDict::new(py);
+        dict.set_item("type", name)?;
+        dict.set_item("start", start)?;
+        dict.set_item("end", end)?;
+        Ok(dict.into_any())
+    })
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/counting_alloc.rs"]
+mod counting_alloc;
+
+#[cfg(test)]
+pub(crate) fn assert_gil_handoff<T>(operation: impl FnOnce(Python<'_>) -> PyResult<T>) {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    Python::initialize();
+    Python::attach(|py| {
+        let sys = py.import("sys").expect("sys imports");
+        let previous = sys
+            .call_method0("getswitchinterval")
+            .expect("getswitchinterval succeeds")
+            .extract::<f64>()
+            .expect("switch interval is a float");
+        sys.call_method1("setswitchinterval", (60.0,))
+            .expect("automatic GIL switching can be disabled");
+        let stop = Arc::new(AtomicBool::new(false));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let heartbeat = {
+            let stop = Arc::clone(&stop);
+            let ticks = Arc::clone(&ticks);
+            std::thread::spawn(move || {
+                Python::attach(|py| {
+                    while !stop.load(Ordering::Relaxed) {
+                        ticks.fetch_add(1, Ordering::Relaxed);
+                        py.detach(|| std::thread::sleep(Duration::from_millis(1)));
+                    }
+                });
+            })
+        };
+        let baseline = ticks.load(Ordering::Relaxed);
+        let outcome = catch_unwind(AssertUnwindSafe(|| operation(py)));
+        let observed = ticks.load(Ordering::Relaxed);
+        sys.call_method1("setswitchinterval", (previous,))
+            .expect("automatic GIL switching can be restored");
+        stop.store(true, Ordering::Relaxed);
+        py.detach(|| heartbeat.join().expect("heartbeat thread does not panic"));
+        match outcome {
+            Ok(result) => {
+                result.expect("marshalling succeeds");
+                assert!(
+                    observed > baseline,
+                    "the heartbeat advanced during marshalling only if it explicitly released the GIL"
+                );
+            }
+            Err(payload) => resume_unwind(payload),
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
+    use super::counting_alloc::measure_allocations;
     use super::*;
 
     #[test]
@@ -536,6 +618,82 @@ mod tests {
             cadence.at(py, GIL_YIELD_CHUNK * 3);
             assert_eq!(cadence.last, Some(future));
         });
+    }
+
+    #[test]
+    fn build_list_chunked_releases_gil_during_dense_dict_marshalling() {
+        assert_gil_handoff(|py| {
+            build_list_chunked(py, 200_000, |py, index| {
+                let dict = PyDict::new(py);
+                dict.set_item("index", index)?;
+                Ok(dict.into_any())
+            })
+        });
+    }
+
+    #[test]
+    fn build_list_chunked_fills_dict_items_in_order_and_never_calls_an_empty_builder() {
+        Python::initialize();
+        Python::attach(|py| {
+            let list = build_list_chunked(py, 5, |py, index| {
+                let dict = PyDict::new(py);
+                dict.set_item("index", index)?;
+                Ok(dict.into_any())
+            })
+            .expect("building a five-item dict list succeeds");
+            let list = list.bind(py);
+            assert_eq!(list.len(), 5);
+            for index in 0..5 {
+                let item = list.get_item(index).expect("slot exists");
+                let dict = item.cast::<PyDict>().expect("item is a dict");
+                let value = dict
+                    .get_item("index")
+                    .expect("dict lookup succeeds")
+                    .expect("index key exists");
+                assert_eq!(value.extract::<usize>().expect("index is an int"), index);
+            }
+
+            let called = std::cell::Cell::new(false);
+            let empty = build_list_chunked(py, 0, |py, _| {
+                called.set(true);
+                Ok(PyDict::new(py).into_any())
+            })
+            .expect("an empty build succeeds");
+            assert_eq!(empty.bind(py).len(), 0);
+            assert!(!called.get(), "an empty build must never call make_item");
+        });
+    }
+
+    #[test]
+    fn render_char_spans_maps_byte_offsets_to_character_indices() {
+        let text = "a\u{e9}\u{1f600}b";
+        let spans = [(1, 3, "contact_phone"), (3, 7, "api_keys:openai")];
+        assert_eq!(
+            render_char_spans(text, &spans),
+            vec![("contact_phone", 1, 2), ("api_keys:openai", 2, 3)]
+        );
+    }
+
+    #[test]
+    fn render_char_spans_carries_static_names_without_per_span_string_allocation() {
+        let text = "a".repeat(4096);
+        let spans: Vec<(usize, usize, &'static str)> = (0..1024)
+            .map(|index| (index, index + 1, "contact_email"))
+            .collect();
+        let (out, stats) = measure_allocations(|| render_char_spans(&text, &spans));
+        assert_eq!(out.len(), 1024);
+        assert_eq!(out[0], ("contact_email", 0, 1));
+        assert_eq!(out[1023], ("contact_email", 1023, 1024));
+        assert!(
+            stats.bytes > 0,
+            "the measured render allocates its result vectors"
+        );
+        assert!(
+            stats.calls <= 64,
+            "render_char_spans made {} allocations for 1024 static-named spans; \
+             per-span owned String clones must stay gone",
+            stats.calls
+        );
     }
 
     #[test]
