@@ -22,7 +22,6 @@ use std::borrow::Cow;
 
 use quick_xml::Reader;
 use quick_xml::XmlVersion;
-use quick_xml::escape::unescape;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::zip_audit::{
@@ -36,7 +35,7 @@ use super::budget::{
 };
 use super::macros::ODF_MANIFEST_CAP;
 use super::types::DEFAULT_XLSX_CELL_CHARS;
-use super::xml::resolves_without_a_dtd;
+use super::xml::resolve_without_a_dtd;
 use super::zip::audit_odf_container;
 use super::{
     DocumentError, Kind, OdfBlock, OdfCell, OdfImage, OdfLink, OdfScalar, OdfTable, OdpSlide,
@@ -157,18 +156,10 @@ fn read_package(bytes: &[u8]) -> Result<(Vec<u8>, Option<String>), DocumentError
 /// when plaintext `content.xml` parses cleanly.
 fn inspect_manifest(xml: &[u8]) -> Result<Option<String>, DocumentError> {
     let xml = strip_bom(xml);
-    if let Ok(text) = std::str::from_utf8(xml)
-        && let Some(scalar) = illegal_xml_scalar(text)
-    {
-        return Ok(Some(format!(
-            "its XML carries illegal XML scalar U+{:04X}",
-            scalar as u32
-        )));
-    }
     let mut src = XmlSource::new(xml);
     loop {
         match src.step(|element| {
-            if local_name_is(element, b"encryption-data") {
+            if element.local_name().into_inner().as_bytes() == b"encryption-data" {
                 return Err(encryption_refusal());
             }
             Ok(())
@@ -196,9 +187,8 @@ fn build_payload(
     manifest_loss: Option<String>,
     budget: StructureBudget,
 ) -> Result<StructurePayload, DocumentError> {
-    let text = std::str::from_utf8(content)
+    std::str::from_utf8(content)
         .map_err(|err| odf_refusal(format!("the content.xml is not UTF-8: {err}")))?;
-    ensure_xml_scalars(text)?;
     let mut reader = OdfReader::new(content, kind, cell_cap, budget);
     let body = reader.walk_document(kind)?;
     reader.src.skip_to_eof()?;
@@ -432,7 +422,7 @@ impl<'a> OdfReader<'a> {
         loop {
             match self.src.next()? {
                 XmlToken::Start(element) => {
-                    let found = match element_name(&element)? {
+                    let found = match element_name(&element) {
                         "text" => Some("text"),
                         "spreadsheet" => Some("spreadsheet"),
                         "presentation" => Some("presentation"),
@@ -463,7 +453,7 @@ impl<'a> OdfReader<'a> {
                     }
                 }
                 XmlToken::Empty(element) => {
-                    let found = match element_name(&element)? {
+                    let found = match element_name(&element) {
                         "text" => Some("text"),
                         "spreadsheet" => Some("spreadsheet"),
                         "presentation" => Some("presentation"),
@@ -529,7 +519,7 @@ impl<'a> OdfReader<'a> {
                     ));
                 }
                 XmlToken::Start(element) => {
-                    let name = element_name(&element)?;
+                    let name = element_name(&element);
                     match name {
                         "h" => self.parse_text_block(element, "heading", None, &mut flow)?,
                         "p" => self.parse_text_block(element, "paragraph", None, &mut flow)?,
@@ -557,7 +547,7 @@ impl<'a> OdfReader<'a> {
                     }
                 }
                 XmlToken::Empty(element) => {
-                    let name = element_name(&element)?;
+                    let name = element_name(&element);
                     match name {
                         "h" => self.emit_empty_text_block(&element, "heading", &mut flow)?,
                         "p" => self.emit_empty_text_block(&element, "paragraph", &mut flow)?,
@@ -583,17 +573,17 @@ impl<'a> OdfReader<'a> {
     /// preorder before descending into inline content and nested frames.
     fn parse_text_block(
         &mut self,
-        start: BytesStart<'a>,
+        start: OdfElement<'a>,
         kind: &'static str,
         fixed_level: Option<u32>,
         flow: &mut FlowBlocks,
     ) -> Result<(), DocumentError> {
         let level = match fixed_level {
             Some(level) => Some(level),
-            None if kind == "heading" => attribute_u32(&start, b"outline-level")?,
+            None if kind == "heading" => attribute_u32(&start, OdfAttribute::OutlineLevel),
             None => None,
         };
-        let (style_name, style_capped) = optional_field(&attribute(&start, b"style-name")?);
+        let (style_name, style_capped) = optional_field(attribute(&start, OdfAttribute::StyleName));
         let saved = flow.snapshot();
         if !self.admit(style_name.as_ref().map_or(0, String::len), style_capped) {
             self.src.skip_current()?;
@@ -615,12 +605,12 @@ impl<'a> OdfReader<'a> {
 
     fn emit_empty_text_block(
         &mut self,
-        element: &BytesStart<'a>,
+        element: &OdfElement<'a>,
         kind: &'static str,
         flow: &mut FlowBlocks,
     ) -> Result<(), DocumentError> {
         let level = if kind == "heading" {
-            attribute_u32(element, b"outline-level")?
+            attribute_u32(element, OdfAttribute::OutlineLevel)
         } else {
             None
         };
@@ -676,7 +666,7 @@ impl<'a> OdfReader<'a> {
         kind: &'static str,
         sink: TextSink,
         level: Option<u32>,
-        element: &BytesStart<'a>,
+        element: &OdfElement<'a>,
         leaves: PendingLeaves,
     ) -> Result<(), DocumentError> {
         let (text, overflow) = sink.finish();
@@ -684,7 +674,8 @@ impl<'a> OdfReader<'a> {
             self.refuse_text_overflow();
             return Ok(());
         }
-        let (style_name, style_capped) = optional_field(&attribute(element, b"style-name")?);
+        let (style_name, style_capped) =
+            optional_field(attribute(element, OdfAttribute::StyleName));
         let metadata_bytes = style_name.as_ref().map_or(0, String::len);
         if !self.admit(text.len() + metadata_bytes, style_capped) {
             return Ok(());
@@ -708,10 +699,10 @@ impl<'a> OdfReader<'a> {
     /// document preorder.
     fn parse_table_block(
         &mut self,
-        start: BytesStart<'a>,
+        start: OdfElement<'a>,
         flow: &mut FlowBlocks,
     ) -> Result<(), DocumentError> {
-        let (style_name, style_capped) = optional_field(&attribute(&start, b"style-name")?);
+        let (style_name, style_capped) = optional_field(attribute(&start, OdfAttribute::StyleName));
         if !self.admit(style_name.as_ref().map_or(0, String::len), style_capped) {
             self.src.skip_current()?;
             return Ok(());
@@ -740,10 +731,11 @@ impl<'a> OdfReader<'a> {
 
     fn parse_empty_table_block(
         &mut self,
-        element: &BytesStart<'a>,
+        element: &OdfElement<'a>,
         flow: &mut FlowBlocks,
     ) -> Result<(), DocumentError> {
-        let (style_name, style_capped) = optional_field(&attribute(element, b"style-name")?);
+        let (style_name, style_capped) =
+            optional_field(attribute(element, OdfAttribute::StyleName));
         if !self.admit(style_name.as_ref().map_or(0, String::len), style_capped) {
             return Ok(());
         }
@@ -763,10 +755,10 @@ impl<'a> OdfReader<'a> {
     /// before descending into its text box, image metadata, and nested tables.
     fn parse_frame_block(
         &mut self,
-        start: BytesStart<'a>,
+        start: OdfElement<'a>,
         flow: &mut FlowBlocks,
     ) -> Result<(), DocumentError> {
-        let (style_name, style_capped) = optional_field(&attribute(&start, b"style-name")?);
+        let (style_name, style_capped) = optional_field(attribute(&start, OdfAttribute::StyleName));
         let saved = flow.snapshot();
         if !self.admit(style_name.as_ref().map_or(0, String::len), style_capped) {
             self.src.skip_current()?;
@@ -785,7 +777,7 @@ impl<'a> OdfReader<'a> {
 
     fn emit_empty_frame_block(
         &mut self,
-        element: &BytesStart<'a>,
+        element: &OdfElement<'a>,
         flow: &mut FlowBlocks,
     ) -> Result<(), DocumentError> {
         self.emit_block(
@@ -804,12 +796,12 @@ impl<'a> OdfReader<'a> {
     /// text did not fit the text budget is omitted whole by the caller.
     fn parse_frame_contents(
         &mut self,
-        frame: &BytesStart<'a>,
+        frame: &OdfElement<'a>,
         flow: &mut FlowBlocks,
     ) -> Result<(TextSink, PendingLeaves), DocumentError> {
         let mut sink = TextSink::new(self.text_limit());
         let mut leaves = PendingLeaves::new(self.budget.remaining_entries(), self.text_limit());
-        let frame_name = attribute(frame, b"name")?;
+        let frame_name = attribute(frame, OdfAttribute::Name);
         let mut image_href: Option<String> = None;
         let mut alt_title: Option<String> = None;
         let mut alt_description: Option<String> = None;
@@ -825,7 +817,7 @@ impl<'a> OdfReader<'a> {
                         "the content.xml ended with an unclosed element",
                     ));
                 }
-                XmlToken::Start(element) => match element_name(&element)? {
+                XmlToken::Start(element) => match element_name(&element) {
                     "text-box" => {
                         if !first_box {
                             sink.push_char('\n');
@@ -836,13 +828,14 @@ impl<'a> OdfReader<'a> {
                             &mut sink,
                             &mut leaves,
                             flow,
-                            frame_name.as_deref(),
+                            frame_name,
                             &mut first_paragraph,
                         )?;
                     }
                     "image" => {
                         if image_href.is_none() && !leaves.is_overflowed() {
-                            image_href = attribute(&element, b"href")?;
+                            image_href =
+                                attribute(&element, OdfAttribute::Href).map(str::to_string);
                             let (title, desc) = self.read_image_alt_text()?;
                             image_alt_title = title;
                             image_alt_description = desc;
@@ -859,10 +852,11 @@ impl<'a> OdfReader<'a> {
                     }
                     _ => self.src.skip_current()?,
                 },
-                XmlToken::Empty(element) => match element_name(&element)? {
+                XmlToken::Empty(element) => match element_name(&element) {
                     "image" => {
                         if image_href.is_none() && !leaves.is_overflowed() {
-                            image_href = attribute(&element, b"href")?;
+                            image_href =
+                                attribute(&element, OdfAttribute::Href).map(str::to_string);
                         }
                     }
                     "table" => self.parse_empty_table_block(&element, flow)?,
@@ -882,7 +876,7 @@ impl<'a> OdfReader<'a> {
                 .or_else(|| alt_description.filter(|desc| !desc.is_empty()))
                 .or_else(|| image_alt_title.filter(|title| !title.is_empty()))
                 .or_else(|| image_alt_description.filter(|desc| !desc.is_empty()));
-            leaves.push_image(Some(href), frame_name, alt);
+            leaves.push_image(Some(href), frame_name.map(str::to_string), alt);
         }
         Ok((sink, leaves))
     }
@@ -906,7 +900,7 @@ impl<'a> OdfReader<'a> {
                         "the content.xml ended with an unclosed element",
                     ));
                 }
-                XmlToken::Start(element) => match element_name(&element)? {
+                XmlToken::Start(element) => match element_name(&element) {
                     "p" | "h" => {
                         if !*first {
                             sink.push_char('\n');
@@ -920,7 +914,7 @@ impl<'a> OdfReader<'a> {
                     _ => self.src.skip_current()?,
                 },
                 XmlToken::Empty(element) => {
-                    if matches!(element_name(&element)?, "p" | "h") {
+                    if matches!(element_name(&element), "p" | "h") {
                         if !*first {
                             sink.push_char('\n');
                         }
@@ -934,10 +928,10 @@ impl<'a> OdfReader<'a> {
     /// One `draw:g`: a group marker followed by its children at the same level.
     fn parse_group(
         &mut self,
-        start: BytesStart<'a>,
+        start: OdfElement<'a>,
         flow: &mut FlowBlocks,
     ) -> Result<(), DocumentError> {
-        let (style_name, style_capped) = optional_field(&attribute(&start, b"style-name")?);
+        let (style_name, style_capped) = optional_field(attribute(&start, OdfAttribute::StyleName));
         if !self.admit(style_name.as_ref().map_or(0, String::len), style_capped) {
             self.src.skip_current()?;
             return Ok(());
@@ -954,10 +948,11 @@ impl<'a> OdfReader<'a> {
 
     fn emit_empty_group_block(
         &mut self,
-        element: &BytesStart<'a>,
+        element: &OdfElement<'a>,
         flow: &mut FlowBlocks,
     ) -> Result<(), DocumentError> {
-        let (style_name, style_capped) = optional_field(&attribute(element, b"style-name")?);
+        let (style_name, style_capped) =
+            optional_field(attribute(element, OdfAttribute::StyleName));
         if !self.admit(style_name.as_ref().map_or(0, String::len), style_capped) {
             return Ok(());
         }
@@ -973,11 +968,11 @@ impl<'a> OdfReader<'a> {
     /// `depth` and nested lists at `depth + 1`, in document order.
     fn parse_list(
         &mut self,
-        start: BytesStart<'a>,
+        start: OdfElement<'a>,
         flow: &mut FlowBlocks,
         depth: u32,
     ) -> Result<(), DocumentError> {
-        let (style_name, style_capped) = optional_field(&attribute(&start, b"style-name")?);
+        let (style_name, style_capped) = optional_field(attribute(&start, OdfAttribute::StyleName));
         if !self.admit(style_name.as_ref().map_or(0, String::len), style_capped) {
             self.src.skip_current()?;
             return Ok(());
@@ -1001,13 +996,13 @@ impl<'a> OdfReader<'a> {
                         "the content.xml ended with an unclosed element",
                     ));
                 }
-                XmlToken::Start(element) => match element_name(&element)? {
+                XmlToken::Start(element) => match element_name(&element) {
                     "list-item" | "list-header" => self.parse_list_item(element, flow, depth)?,
                     "list" => self.parse_list(element, flow, depth + 1)?,
                     _ => self.src.skip_current()?,
                 },
                 XmlToken::Empty(element) => {
-                    if element_name(&element)? == "list" {
+                    if element_name(&element) == "list" {
                         self.emit_block(
                             flow,
                             "list",
@@ -1026,7 +1021,7 @@ impl<'a> OdfReader<'a> {
     /// list's 0-based `depth`, and nested lists recurse at `depth + 1`.
     fn parse_list_item(
         &mut self,
-        start: BytesStart<'a>,
+        start: OdfElement<'a>,
         flow: &mut FlowBlocks,
         depth: u32,
     ) -> Result<(), DocumentError> {
@@ -1050,7 +1045,7 @@ impl<'a> OdfReader<'a> {
                         "the content.xml ended with an unclosed element",
                     ));
                 }
-                XmlToken::Start(element) => match element_name(&element)? {
+                XmlToken::Start(element) => match element_name(&element) {
                     "p" => self.parse_text_block(element, "list_item", Some(depth), flow)?,
                     "h" => self.parse_text_block(element, "heading", None, flow)?,
                     "list" => self.parse_list(element, flow, depth + 1)?,
@@ -1064,7 +1059,7 @@ impl<'a> OdfReader<'a> {
                     }
                 },
                 XmlToken::Empty(element) => {
-                    if element_name(&element)? == "list" {
+                    if element_name(&element) == "list" {
                         self.emit_block(
                             flow,
                             "list",
@@ -1103,7 +1098,7 @@ impl<'a> OdfReader<'a> {
                         "the content.xml ended with an unclosed element",
                     ));
                 }
-                XmlToken::Start(element) => match element_name(&element)? {
+                XmlToken::Start(element) => match element_name(&element) {
                     "note" => {
                         if let Some(flow) = flow.as_deref_mut() {
                             self.parse_note(element, flow, Some(sink))?;
@@ -1122,8 +1117,8 @@ impl<'a> OdfReader<'a> {
                         let collect = leaves.as_deref().is_some_and(|l| !l.is_overflowed());
                         let (href, title, start) = if collect {
                             (
-                                attribute(&element, b"href")?,
-                                attribute(&element, b"title")?,
+                                attribute(&element, OdfAttribute::Href).map(str::to_string),
+                                attribute(&element, OdfAttribute::Title).map(str::to_string),
                                 sink.len(),
                             )
                         } else {
@@ -1143,7 +1138,9 @@ impl<'a> OdfReader<'a> {
                             leaves.push_link(text, href, title);
                         }
                     }
-                    "s" => sink.push_spaces(attribute_usize(&element, b"c")?.unwrap_or(1)),
+                    "s" => {
+                        sink.push_spaces(attribute_usize(&element, OdfAttribute::C).unwrap_or(1))
+                    }
                     "tab" => sink.push_char('\t'),
                     "line-break" => sink.push_char('\n'),
                     "frame" => {
@@ -1157,7 +1154,7 @@ impl<'a> OdfReader<'a> {
                         if let Some(leaves) = leaves.as_deref_mut()
                             && !leaves.is_overflowed()
                         {
-                            let href = attribute(&element, b"href")?;
+                            let href = attribute(&element, OdfAttribute::Href).map(str::to_string);
                             let (title, desc) = self.read_image_alt_text()?;
                             let alt = title
                                 .filter(|title| !title.is_empty())
@@ -1174,8 +1171,10 @@ impl<'a> OdfReader<'a> {
                         frame_name,
                     )?,
                 },
-                XmlToken::Empty(element) => match element_name(&element)? {
-                    "s" => sink.push_spaces(attribute_usize(&element, b"c")?.unwrap_or(1)),
+                XmlToken::Empty(element) => match element_name(&element) {
+                    "s" => {
+                        sink.push_spaces(attribute_usize(&element, OdfAttribute::C).unwrap_or(1))
+                    }
                     "tab" => sink.push_char('\t'),
                     "line-break" => sink.push_char('\n'),
                     "frame" => {
@@ -1187,7 +1186,7 @@ impl<'a> OdfReader<'a> {
                         if let Some(leaves) = leaves.as_deref_mut()
                             && !leaves.is_overflowed()
                         {
-                            let href = attribute(&element, b"href")?;
+                            let href = attribute(&element, OdfAttribute::Href).map(str::to_string);
                             leaves.push_image(href, frame_name.map(str::to_owned), None);
                         }
                     }
@@ -1202,11 +1201,11 @@ impl<'a> OdfReader<'a> {
     /// carries no footnote/endnote lists).
     fn parse_note(
         &mut self,
-        start: BytesStart<'a>,
+        start: OdfElement<'a>,
         flow: &mut FlowBlocks,
         mut outer: Option<&mut TextSink>,
     ) -> Result<(), DocumentError> {
-        let endnote = attribute(&start, b"note-class")?.as_deref() == Some("endnote");
+        let endnote = attribute(&start, OdfAttribute::NoteClass) == Some("endnote");
         loop {
             match self.src.next()? {
                 XmlToken::End => return Ok(()),
@@ -1216,7 +1215,7 @@ impl<'a> OdfReader<'a> {
                         "the content.xml ended with an unclosed element",
                     ));
                 }
-                XmlToken::Start(element) => match element_name(&element)? {
+                XmlToken::Start(element) => match element_name(&element) {
                     "note-citation" => {
                         if let Some(sink) = outer.as_deref_mut() {
                             let (text, overflow) = self.read_text_content(self.text_limit())?;
@@ -1264,7 +1263,7 @@ impl<'a> OdfReader<'a> {
                         "the content.xml ended with an unclosed element",
                     ));
                 }
-                XmlToken::Start(element) => match element_name(&element)? {
+                XmlToken::Start(element) => match element_name(&element) {
                     "title" => {
                         title = Some(self.read_text_content(FIELD_TEXT_READ_LIMIT)?.0);
                     }
@@ -1273,7 +1272,7 @@ impl<'a> OdfReader<'a> {
                     }
                     _ => self.src.skip_current()?,
                 },
-                XmlToken::Empty(element) => match element_name(&element)? {
+                XmlToken::Empty(element) => match element_name(&element) {
                     "title" => title = Some(String::new()),
                     "desc" => desc = Some(String::new()),
                     _ => {}
@@ -1285,7 +1284,7 @@ impl<'a> OdfReader<'a> {
     /// One `office:annotation`: its body blocks become comments.
     fn parse_annotation(
         &mut self,
-        start: BytesStart<'a>,
+        start: OdfElement<'a>,
         flow: &mut FlowBlocks,
     ) -> Result<(), DocumentError> {
         let _ = start;
@@ -1306,15 +1305,15 @@ impl<'a> OdfReader<'a> {
                 XmlToken::End => return Ok(sink.finish()),
                 XmlToken::Text(text) => sink.push_str(&text),
                 XmlToken::Start(element) => {
-                    if element_name(&element)? == "s" {
-                        sink.push_spaces(attribute_usize(&element, b"c")?.unwrap_or(1));
+                    if element_name(&element) == "s" {
+                        sink.push_spaces(attribute_usize(&element, OdfAttribute::C).unwrap_or(1));
                     } else {
                         self.src.skip_current()?;
                     }
                 }
                 XmlToken::Empty(element) => {
-                    if element_name(&element)? == "s" {
-                        sink.push_spaces(attribute_usize(&element, b"c")?.unwrap_or(1));
+                    if element_name(&element) == "s" {
+                        sink.push_spaces(attribute_usize(&element, OdfAttribute::C).unwrap_or(1));
                     }
                 }
                 XmlToken::Eof => {
@@ -1343,7 +1342,7 @@ impl<'a> OdfReader<'a> {
                     ));
                 }
                 XmlToken::Start(element) => {
-                    if element_name(&element)? == "table" {
+                    if element_name(&element) == "table" {
                         if let Some(table) = self.parse_table(&element, None, None)? {
                             sheets.push(table);
                         }
@@ -1352,7 +1351,7 @@ impl<'a> OdfReader<'a> {
                     }
                 }
                 XmlToken::Empty(element) => {
-                    if element_name(&element)? == "table"
+                    if element_name(&element) == "table"
                         && let Some(table) = self.empty_table(&element)?
                     {
                         sheets.push(table);
@@ -1379,15 +1378,16 @@ impl<'a> OdfReader<'a> {
                     ));
                 }
                 XmlToken::Start(element) => {
-                    if element_name(&element)? == "page" {
+                    if element_name(&element) == "page" {
                         self.parse_slide(&element, &mut slides)?;
                     } else {
                         self.src.skip_current()?;
                     }
                 }
                 XmlToken::Empty(element) => {
-                    if element_name(&element)? == "page" {
-                        let (name, name_capped) = optional_field(&attribute(&element, b"name")?);
+                    if element_name(&element) == "page" {
+                        let (name, name_capped) =
+                            optional_field(attribute(&element, OdfAttribute::Name));
                         if self.admit(name.as_ref().map_or(0, String::len), name_capped) {
                             let index = slides.len();
                             slides.push(OdpSlide {
@@ -1405,10 +1405,10 @@ impl<'a> OdfReader<'a> {
     /// One `draw:page`: its blocks, notes, and comments.
     fn parse_slide(
         &mut self,
-        start: &BytesStart<'a>,
+        start: &OdfElement<'a>,
         slides: &mut Vec<OdpSlide>,
     ) -> Result<(), DocumentError> {
-        let (name, name_capped) = optional_field(&attribute(start, b"name")?);
+        let (name, name_capped) = optional_field(attribute(start, OdfAttribute::Name));
         if !self.admit(name.as_ref().map_or(0, String::len), name_capped) {
             self.src.skip_current()?;
             return Ok(());
@@ -1432,7 +1432,7 @@ impl<'a> OdfReader<'a> {
                         "the content.xml ended with an unclosed element",
                     ));
                 }
-                XmlToken::Start(element) => match element_name(&element)? {
+                XmlToken::Start(element) => match element_name(&element) {
                     "frame" => {
                         let mut flow = FlowBlocks::default();
                         self.parse_frame_block(element, &mut flow)?;
@@ -1477,7 +1477,7 @@ impl<'a> OdfReader<'a> {
                 XmlToken::Empty(element) => {
                     // An empty slide child (including an empty notes container)
                     // contributes nothing.
-                    let _ = element_name(&element)?;
+                    let _ = element_name(&element);
                 }
             }
         }
@@ -1489,11 +1489,11 @@ impl<'a> OdfReader<'a> {
     /// `None` so non-payload containers skip without spending budget.
     fn parse_table(
         &mut self,
-        start: &BytesStart<'a>,
+        start: &OdfElement<'a>,
         mut flow: Option<&mut FlowBlocks>,
         mut table_leaves: Option<&mut TableLeaves<'_>>,
     ) -> Result<Option<OdfTable>, DocumentError> {
-        let (name, name_capped) = optional_field(&attribute(start, b"name")?);
+        let (name, name_capped) = optional_field(attribute(start, OdfAttribute::Name));
         if !self.admit(name.as_ref().map_or(0, String::len), name_capped) {
             self.src.skip_current()?;
             return Ok(None);
@@ -1517,7 +1517,7 @@ impl<'a> OdfReader<'a> {
                         "the content.xml ended with an unclosed element",
                     ));
                 }
-                XmlToken::Start(element) => match element_name(&element)? {
+                XmlToken::Start(element) => match element_name(&element) {
                     "table-row" => {
                         self.parse_row(
                             &element,
@@ -1551,7 +1551,7 @@ impl<'a> OdfReader<'a> {
                     }
                     _ => self.src.skip_current()?,
                 },
-                XmlToken::Empty(element) => match element_name(&element)? {
+                XmlToken::Empty(element) => match element_name(&element) {
                     "table-row" => {
                         self.parse_empty_row(&element, false, &mut row_cursor, &mut header_rows)?
                     }
@@ -1564,8 +1564,8 @@ impl<'a> OdfReader<'a> {
         Ok(Some(table))
     }
 
-    fn empty_table(&mut self, element: &BytesStart<'a>) -> Result<Option<OdfTable>, DocumentError> {
-        let (name, name_capped) = optional_field(&attribute(element, b"name")?);
+    fn empty_table(&mut self, element: &OdfElement<'a>) -> Result<Option<OdfTable>, DocumentError> {
+        let (name, name_capped) = optional_field(attribute(element, OdfAttribute::Name));
         if !self.admit(name.as_ref().map_or(0, String::len), name_capped) {
             return Ok(None);
         }
@@ -1599,7 +1599,7 @@ impl<'a> OdfReader<'a> {
                         "the content.xml ended with an unclosed element",
                     ));
                 }
-                XmlToken::Start(element) => match element_name(&element)? {
+                XmlToken::Start(element) => match element_name(&element) {
                     "table-row" => {
                         self.parse_row(
                             &element,
@@ -1634,7 +1634,7 @@ impl<'a> OdfReader<'a> {
                     _ => self.src.skip_current()?,
                 },
                 XmlToken::Empty(element) => {
-                    if element_name(&element)? == "table-row" {
+                    if element_name(&element) == "table-row" {
                         self.parse_empty_row(&element, in_header, row_cursor, header_rows)?;
                     }
                 }
@@ -1651,7 +1651,7 @@ impl<'a> OdfReader<'a> {
     )]
     fn parse_row(
         &mut self,
-        start: &BytesStart<'a>,
+        start: &OdfElement<'a>,
         in_header: bool,
         row_cursor: &mut usize,
         header_rows: &mut usize,
@@ -1659,7 +1659,7 @@ impl<'a> OdfReader<'a> {
         mut flow: Option<&mut FlowBlocks>,
         table_leaves: Option<&mut TableLeaves<'_>>,
     ) -> Result<(), DocumentError> {
-        let repeat = attribute_usize(start, b"number-rows-repeated")?.unwrap_or(1);
+        let repeat = attribute_usize(start, OdfAttribute::NumberRowsRepeated).unwrap_or(1);
         let row_past_grid = *row_cursor >= MAX_TABLE_EXTENT;
         let collect_leaves = table_leaves.is_some();
         let mut stage = RowStageState::default();
@@ -1677,7 +1677,7 @@ impl<'a> OdfReader<'a> {
                     ));
                 }
                 XmlToken::Start(element) => {
-                    let name = element_name(&element)?;
+                    let name = element_name(&element);
                     if name == "table-cell" || name == "covered-table-cell" {
                         let parsed = self.parse_cell(
                             &element,
@@ -1696,7 +1696,7 @@ impl<'a> OdfReader<'a> {
                     }
                 }
                 XmlToken::Empty(element) => {
-                    let name = element_name(&element)?;
+                    let name = element_name(&element);
                     if name == "table-cell" || name == "covered-table-cell" {
                         let parsed = self.empty_cell(&element, name == "covered-table-cell")?;
                         if self.stage_row_cell(parsed, row_past_grid, &mut stage) {
@@ -1825,12 +1825,12 @@ impl<'a> OdfReader<'a> {
 
     fn parse_empty_row(
         &mut self,
-        element: &BytesStart<'a>,
+        element: &OdfElement<'a>,
         in_header: bool,
         row_cursor: &mut usize,
         header_rows: &mut usize,
     ) -> Result<(), DocumentError> {
-        let repeat = attribute_usize(element, b"number-rows-repeated")?.unwrap_or(1);
+        let repeat = attribute_usize(element, OdfAttribute::NumberRowsRepeated).unwrap_or(1);
         if in_header {
             *header_rows = header_rows.saturating_add(repeat).min(MAX_TABLE_EXTENT);
         }
@@ -2025,18 +2025,18 @@ impl<'a> OdfReader<'a> {
     /// optional ODT/ODP inline leaves.
     fn parse_cell(
         &mut self,
-        start: &BytesStart<'a>,
+        start: &OdfElement<'a>,
         covered: bool,
         staged_emissions: usize,
         pending_text_bytes: usize,
         collect_leaves: bool,
         mut flow: Option<&mut FlowBlocks>,
     ) -> Result<CellParse, DocumentError> {
-        let repeat = attribute_usize(start, b"number-columns-repeated")?.unwrap_or(1);
-        let row_span = attribute_usize(start, b"number-rows-spanned")?
+        let repeat = attribute_usize(start, OdfAttribute::NumberColumnsRepeated).unwrap_or(1);
+        let row_span = attribute_usize(start, OdfAttribute::NumberRowsSpanned)
             .unwrap_or(1)
             .max(1);
-        let col_span = attribute_usize(start, b"number-columns-spanned")?
+        let col_span = attribute_usize(start, OdfAttribute::NumberColumnsSpanned)
             .unwrap_or(1)
             .max(1);
         let remaining_text = self.text_limit().saturating_sub(pending_text_bytes);
@@ -2071,7 +2071,7 @@ impl<'a> OdfReader<'a> {
                     ));
                 }
                 XmlToken::Start(element) => {
-                    if element_name(&element)? == "p" {
+                    if element_name(&element) == "p" {
                         if !first_paragraph {
                             sink.push_char('\n');
                         }
@@ -2082,7 +2082,7 @@ impl<'a> OdfReader<'a> {
                     }
                 }
                 XmlToken::Empty(element) => {
-                    if element_name(&element)? == "p" {
+                    if element_name(&element) == "p" {
                         if !first_paragraph {
                             sink.push_char('\n');
                         }
@@ -2104,14 +2104,14 @@ impl<'a> OdfReader<'a> {
 
     fn empty_cell(
         &mut self,
-        element: &BytesStart<'a>,
+        element: &OdfElement<'a>,
         covered: bool,
     ) -> Result<CellParse, DocumentError> {
-        let repeat = attribute_usize(element, b"number-columns-repeated")?.unwrap_or(1);
-        let row_span = attribute_usize(element, b"number-rows-spanned")?
+        let repeat = attribute_usize(element, OdfAttribute::NumberColumnsRepeated).unwrap_or(1);
+        let row_span = attribute_usize(element, OdfAttribute::NumberRowsSpanned)
             .unwrap_or(1)
             .max(1);
-        let col_span = attribute_usize(element, b"number-columns-spanned")?
+        let col_span = attribute_usize(element, OdfAttribute::NumberColumnsSpanned)
             .unwrap_or(1)
             .max(1);
         self.cell_template(
@@ -2130,7 +2130,7 @@ impl<'a> OdfReader<'a> {
     /// ODT/ODP the shared field cap bounds them.
     fn cell_template(
         &mut self,
-        start: &BytesStart<'a>,
+        start: &OdfElement<'a>,
         covered: bool,
         text: String,
         text_overflow: bool,
@@ -2142,31 +2142,27 @@ impl<'a> OdfReader<'a> {
         let row_span = row_span.min(MAX_TABLE_EXTENT);
         let col_span = col_span.min(MAX_TABLE_EXTENT);
         let field_cap = self.cell_cap.chars();
-        let value_type = attribute(start, b"value-type")?;
-        let raw_value = attribute(start, b"value")?;
-        let boolean_value = attribute(start, b"boolean-value")?;
-        let date_value = attribute(start, b"date-value")?;
-        let time_value = attribute(start, b"time-value")?;
-        let string_value = attribute(start, b"string-value")?;
-        let (mut value, mut value_truncated) = match value_type.as_deref() {
+        let value_type = attribute(start, OdfAttribute::ValueType);
+        let raw_value = attribute(start, OdfAttribute::Value);
+        let boolean_value = attribute(start, OdfAttribute::BooleanValue);
+        let date_value = attribute(start, OdfAttribute::DateValue);
+        let time_value = attribute(start, OdfAttribute::TimeValue);
+        let string_value = attribute(start, OdfAttribute::StringValue);
+        let (mut value, mut value_truncated) = match value_type {
             Some("boolean") => {
-                let flag = boolean_value
-                    .as_deref()
-                    .or(raw_value.as_deref())
-                    .and_then(|raw| match raw {
-                        "true" => Some(true),
-                        "false" => Some(false),
-                        _ => None,
-                    });
+                let flag = boolean_value.or(raw_value).and_then(|raw| match raw {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                });
                 (flag.map_or(OdfScalar::Empty, OdfScalar::Bool), false)
             }
-            Some("float" | "currency" | "percentage") => match raw_value
-                .as_deref()
-                .and_then(|raw| raw.trim().parse::<f64>().ok())
-            {
-                Some(number) => (OdfScalar::Number(number), false),
-                None => (OdfScalar::Empty, false),
-            },
+            Some("float" | "currency" | "percentage") => {
+                match raw_value.and_then(|raw| raw.trim().parse::<f64>().ok()) {
+                    Some(number) => (OdfScalar::Number(number), false),
+                    None => (OdfScalar::Empty, false),
+                }
+            }
             Some("date") => (
                 odf_text_scalar(date_value, &text).unwrap_or(OdfScalar::Empty),
                 false,
@@ -2190,9 +2186,9 @@ impl<'a> OdfReader<'a> {
                 value_truncated = true;
             }
         }
-        let (formula, formula_truncated) = match attribute(start, b"formula")? {
+        let (formula, formula_truncated) = match attribute(start, OdfAttribute::Formula) {
             Some(formula) => {
-                let (capped, cut) = cap_text(&formula, field_cap);
+                let (capped, cut) = cap_text(formula, field_cap);
                 (Some(capped.to_string()), cut)
             }
             None => (None, false),
@@ -2371,8 +2367,8 @@ impl PendingLeaves {
             self.clear_on_overflow();
             return;
         }
-        let (href, href_capped) = optional_field(&href);
-        let (title, title_capped) = optional_field(&title);
+        let (href, href_capped) = optional_field(href.as_deref());
+        let (title, title_capped) = optional_field(title.as_deref());
         let bytes = text
             .len()
             .saturating_add(href.as_ref().map_or(0, String::len))
@@ -2397,9 +2393,9 @@ impl PendingLeaves {
             self.clear_on_overflow();
             return;
         }
-        let (href, href_capped) = optional_field(&href);
-        let (name, name_capped) = optional_field(&name);
-        let (alt_text, alt_capped) = optional_field(&alt_text);
+        let (href, href_capped) = optional_field(href.as_deref());
+        let (name, name_capped) = optional_field(name.as_deref());
+        let (alt_text, alt_capped) = optional_field(alt_text.as_deref());
         let bytes = href
             .as_ref()
             .map_or(0, String::len)
@@ -2556,9 +2552,160 @@ fn floor_char_boundary(text: &str, limit: usize) -> usize {
     cut
 }
 
+/// The ODF attribute local names the reader looks up. Namespace prefixes vary
+/// between writers (`office:value-type`, `table:formula`, `xlink:href`), so
+/// the local name is the stable identity; this closed vocabulary gives each
+/// prepared lookup a dense ordinal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum OdfAttribute {
+    OutlineLevel,
+    StyleName,
+    Name,
+    Href,
+    Title,
+    C,
+    NoteClass,
+    ValueType,
+    Value,
+    BooleanValue,
+    DateValue,
+    TimeValue,
+    StringValue,
+    Formula,
+    NumberColumnsRepeated,
+    NumberRowsSpanned,
+    NumberColumnsSpanned,
+    NumberRowsRepeated,
+}
+
+impl OdfAttribute {
+    fn from_local_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"outline-level" => Some(Self::OutlineLevel),
+            b"style-name" => Some(Self::StyleName),
+            b"name" => Some(Self::Name),
+            b"href" => Some(Self::Href),
+            b"title" => Some(Self::Title),
+            b"c" => Some(Self::C),
+            b"note-class" => Some(Self::NoteClass),
+            b"value-type" => Some(Self::ValueType),
+            b"value" => Some(Self::Value),
+            b"boolean-value" => Some(Self::BooleanValue),
+            b"date-value" => Some(Self::DateValue),
+            b"time-value" => Some(Self::TimeValue),
+            b"string-value" => Some(Self::StringValue),
+            b"formula" => Some(Self::Formula),
+            b"number-columns-repeated" => Some(Self::NumberColumnsRepeated),
+            b"number-rows-spanned" => Some(Self::NumberRowsSpanned),
+            b"number-columns-spanned" => Some(Self::NumberColumnsSpanned),
+            b"number-rows-repeated" => Some(Self::NumberRowsRepeated),
+            _ => None,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn bit(self) -> u32 {
+        1u32 << self.index()
+    }
+}
+
+/// One start/empty element's attributes decoded and scalar-checked once at
+/// the token boundary. Values are ordered by attribute ordinal so a lookup is
+/// a presence-bit test plus a popcount index; the first occurrence of a local
+/// name wins, matching the previous attribute-order scan.
+struct PreparedAttributes {
+    present: u32,
+    entries: Vec<(OdfAttribute, String)>,
+}
+
+impl PreparedAttributes {
+    fn prepare(element: &BytesStart<'_>) -> Result<Self, XmlStepError> {
+        ensure_xml_content_scalars(element.name().into_inner())?;
+        let mut present = 0u32;
+        let mut entries: Vec<(OdfAttribute, String)> = Vec::new();
+        for attribute in element.attributes() {
+            let attribute = attribute.map_err(|err| invalid_attribute(element, err))?;
+            ensure_xml_content_scalars(attribute.key.as_ref())?;
+            let value = attribute
+                .normalized_value(XmlVersion::Explicit1_0)
+                .map_err(|err| invalid_attribute(element, err))?;
+            if let Some(scalar) = illegal_xml_scalar(&value) {
+                ensure_xml_content_scalars(attribute.value.as_ref())?;
+                return Err(invalid_attribute(
+                    element,
+                    format!("illegal XML scalar U+{:04X}", scalar as u32),
+                ));
+            }
+            #[cfg(test)]
+            note_xml_attribute_decode();
+            let Some(name) =
+                OdfAttribute::from_local_name(attribute.key.local_name().into_inner().as_bytes())
+            else {
+                continue;
+            };
+            let bit = name.bit();
+            if present & bit != 0 {
+                continue;
+            }
+            present |= bit;
+            entries.push((name, value.into_owned()));
+        }
+        entries.sort_unstable_by_key(|(name, _)| *name);
+        Ok(Self { present, entries })
+    }
+
+    fn get(&self, name: OdfAttribute) -> Option<&str> {
+        let bit = name.bit();
+        if self.present & bit == 0 {
+            return None;
+        }
+        let index = (self.present & (bit - 1)).count_ones() as usize;
+        self.entries.get(index).map(|(_, value)| value.as_str())
+    }
+}
+
+/// One start/empty element with its local name still in the raw event and its
+/// attributes in the prepared view every `parse_*` lookup reads.
+struct OdfElement<'a> {
+    start: BytesStart<'a>,
+    attributes: PreparedAttributes,
+}
+
+impl OdfElement<'_> {
+    fn local_name(&self) -> &str {
+        self.start.local_name().into_inner()
+    }
+
+    fn attribute(&self, name: OdfAttribute) -> Option<&str> {
+        self.attributes.get(name)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static XML_ATTRIBUTE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_xml_attribute_decode() {
+    XML_ATTRIBUTE_DECODES.with(|count| count.set(count.get() + 1));
+}
+
+/// Number of raw XML attribute values this thread has decoded while walking
+/// ODF parts. Used to pin that each attribute is decoded once per element.
+#[cfg(test)]
+pub(super) fn xml_attribute_decodes() -> usize {
+    XML_ATTRIBUTE_DECODES.with(std::cell::Cell::get)
+}
+
 /// The bounded XML token stream: one wrapper enforces the DTD/entity, depth,
 /// and event caps for both the content and the manifest walk.
 struct XmlSource<'a> {
+    xml: &'a [u8],
     reader: Reader<&'a [u8]>,
     events: usize,
     depth: usize,
@@ -2568,8 +2715,8 @@ struct XmlSource<'a> {
 /// One accepted event: comments, processing instructions, and declarations are
 /// consumed by [`XmlSource::step`] rather than surfaced.
 enum XmlToken<'a> {
-    Start(BytesStart<'a>),
-    Empty(BytesStart<'a>),
+    Start(OdfElement<'a>),
+    Empty(OdfElement<'a>),
     End,
     Text(Cow<'a, str>),
     Eof,
@@ -2588,6 +2735,7 @@ impl<'a> XmlSource<'a> {
         let mut reader = Reader::from_reader(xml);
         reader.config_mut().enable_all_checks(true);
         Self {
+            xml,
             reader,
             events: 0,
             depth: 0,
@@ -2602,10 +2750,11 @@ impl<'a> XmlSource<'a> {
         })
     }
 
-    /// Advance to the next accepted token, running `on_start` on every
-    /// `Event::Start` and `Event::Empty` before validating attributes so
-    /// fail-closed element checks (such as `manifest:encryption-data`) cannot
-    /// be downgraded by a malformed attribute on the same element.
+    /// Advance to the next accepted token. `on_start` runs on every
+    /// `Event::Start` and `Event::Empty` before raw markup and attributes are
+    /// validated, so fail-closed element checks (such as
+    /// `manifest:encryption-data`) cannot be downgraded by malformed markup on
+    /// the same element.
     fn step(
         &mut self,
         mut on_start: impl FnMut(&BytesStart<'a>) -> Result<(), DocumentError>,
@@ -2620,11 +2769,7 @@ impl<'a> XmlSource<'a> {
             match self.reader.read_event() {
                 Ok(Event::Start(element)) => {
                     on_start(&element).map_err(XmlStepError::Hook)?;
-                    if let Err(err) = validate_attributes(&element) {
-                        return Err(XmlStepError::Xml(format!(
-                            "carries an invalid attribute: {err}"
-                        )));
-                    }
+                    let element = prepare_element(element)?;
                     if self.depth == 0 {
                         if self.root_seen {
                             return Err(XmlStepError::Xml(
@@ -2643,11 +2788,7 @@ impl<'a> XmlSource<'a> {
                 }
                 Ok(Event::Empty(element)) => {
                     on_start(&element).map_err(XmlStepError::Hook)?;
-                    if let Err(err) = validate_attributes(&element) {
-                        return Err(XmlStepError::Xml(format!(
-                            "carries an invalid attribute: {err}"
-                        )));
-                    }
+                    let element = prepare_element(element)?;
                     if self.depth == 0 {
                         if self.root_seen {
                             return Err(XmlStepError::Xml(
@@ -2658,11 +2799,14 @@ impl<'a> XmlSource<'a> {
                     }
                     return Ok(XmlToken::Empty(element));
                 }
-                Ok(Event::End(_)) => {
+                Ok(Event::End(end)) => {
+                    ensure_xml_content_scalars(&end)?;
                     self.depth = self.depth.saturating_sub(1);
                     return Ok(XmlToken::End);
                 }
                 Ok(Event::Text(text)) => {
+                    let text = text.xml_content(XmlVersion::Explicit1_0);
+                    ensure_xml_content_scalars(&text)?;
                     if self.depth == 0 {
                         if text.trim().is_empty() {
                             continue;
@@ -2671,47 +2815,47 @@ impl<'a> XmlSource<'a> {
                             "carries text outside the document root".to_string(),
                         ));
                     }
-                    return Ok(XmlToken::Text(text.xml_content(XmlVersion::Explicit1_0)));
+                    return Ok(XmlToken::Text(text));
                 }
                 Ok(Event::CData(data)) => {
+                    let data = data.into_inner();
+                    ensure_xml_content_scalars(&data)?;
                     if self.depth == 0 {
                         return Err(XmlStepError::Xml(
                             "carries CDATA outside the document root".to_string(),
                         ));
                     }
-                    return Ok(XmlToken::Text(data.into_inner()));
+                    return Ok(XmlToken::Text(data));
                 }
                 Ok(Event::GeneralRef(reference)) => {
                     let raw = reference.as_ref();
-                    if !resolves_without_a_dtd(raw) {
-                        return Err(XmlStepError::Xml(
+                    ensure_xml_content_scalars(raw)?;
+                    let resolved = resolve_without_a_dtd(raw).ok_or_else(|| {
+                        XmlStepError::Xml(
                             "references an entity that only a DTD could resolve".to_string(),
-                        ));
-                    }
-                    let resolved = {
-                        let raw_ref = format!("&{raw};");
-                        unescape(&raw_ref)
-                            .map_err(|err| {
-                                XmlStepError::Xml(format!(
-                                    "carries an entity reference that did not resolve: {err}"
-                                ))
-                            })?
-                            .into_owned()
-                    };
-                    if let Some(scalar) = illegal_xml_scalar(&resolved) {
-                        return Err(XmlStepError::Xml(format!(
-                            "carries illegal XML scalar U+{:04X}",
-                            scalar as u32
-                        )));
-                    }
-                    return Ok(XmlToken::Text(Cow::Owned(resolved)));
+                        )
+                    })?;
+                    ensure_xml_content_scalars(&resolved)?;
+                    return Ok(XmlToken::Text(resolved));
                 }
-                Ok(Event::DocType(_)) => {
+                Ok(Event::DocType(declaration)) => {
+                    ensure_xml_content_scalars(&declaration)?;
                     return Err(XmlStepError::Xml(
                         "declares a document type definition".to_string(),
                     ));
                 }
-                Ok(Event::Comment(_)) | Ok(Event::PI(_)) | Ok(Event::Decl(_)) => continue,
+                Ok(Event::Comment(comment)) => {
+                    ensure_xml_content_scalars(&comment)?;
+                    continue;
+                }
+                Ok(Event::PI(instruction)) => {
+                    ensure_xml_content_scalars(&instruction)?;
+                    continue;
+                }
+                Ok(Event::Decl(declaration)) => {
+                    ensure_xml_content_scalars(&declaration)?;
+                    continue;
+                }
                 Ok(Event::Eof) => {
                     if self.depth != 0 {
                         return Err(XmlStepError::Xml(
@@ -2724,6 +2868,16 @@ impl<'a> XmlSource<'a> {
                     return Ok(XmlToken::Eof);
                 }
                 Err(err) => {
+                    // quick-xml can reject a malformed token before emitting
+                    // it (for example, a closing name with an illegal scalar).
+                    // Check that raw token before surfacing the parser error.
+                    let start = self.reader.error_position() as usize;
+                    let end = self.reader.buffer_position() as usize;
+                    if let Some(raw) = self.xml.get(start..end)
+                        && let Ok(raw) = std::str::from_utf8(raw)
+                    {
+                        ensure_xml_content_scalars(raw)?;
+                    }
                     return Err(XmlStepError::Xml(format!("did not parse: {err}")));
                 }
             }
@@ -2778,79 +2932,67 @@ fn illegal_xml_scalar(text: &str) -> Option<char> {
     })
 }
 
-fn ensure_xml_scalars(text: &str) -> Result<(), DocumentError> {
+/// Refuse an illegal XML scalar found in decoded text, CDATA, comments,
+/// instructions, declarations, names, or entity references. Streaming catches
+/// what the old whole-file pre-scan did, with identical refusal wording.
+fn ensure_xml_content_scalars(text: &str) -> Result<(), XmlStepError> {
     if let Some(scalar) = illegal_xml_scalar(text) {
-        return Err(odf_refusal(format!(
-            "the content.xml carries illegal XML scalar U+{:04X}",
+        return Err(XmlStepError::Xml(format!(
+            "carries illegal XML scalar U+{:04X}",
             scalar as u32
         )));
     }
     Ok(())
 }
 
-fn local_name_is(element: &BytesStart<'_>, name: &[u8]) -> bool {
-    element.local_name().into_inner().as_bytes() == name
-}
-
-fn element_name<'b>(element: &'b BytesStart<'_>) -> Result<&'b str, DocumentError> {
-    Ok(element.local_name().into_inner())
-}
-
-/// Validate every attribute at the token boundary. quick-xml decodes attribute
-/// values on demand, so reading only attributes the payload consumes would let
-/// illegal scalar references and malformed attributes pass on other elements.
-fn validate_attributes(element: &BytesStart<'_>) -> Result<(), String> {
-    for attribute in element.attributes() {
-        let attribute = attribute.map_err(|err| err.to_string())?;
-        let value = attribute
-            .normalized_value(XmlVersion::Explicit1_0)
-            .map_err(|err| err.to_string())?;
-        if let Some(scalar) = illegal_xml_scalar(&value) {
-            return Err(format!("illegal XML scalar U+{:04X}", scalar as u32));
-        }
+/// Preserve the raw illegal-scalar refusal when malformed or undecodable
+/// attributes would otherwise hide it. The raw span is rescanned only on an
+/// attribute error; valid tags check raw names during preparation and validate
+/// raw values through their decoded representation.
+fn invalid_attribute(element: &BytesStart<'_>, error: impl std::fmt::Display) -> XmlStepError {
+    if let Err(err) = ensure_xml_content_scalars(element.attributes_raw()) {
+        return err;
     }
-    Ok(())
+    XmlStepError::Xml(format!("carries an invalid attribute: {error}"))
 }
 
-/// One attribute by local name, unescaped. Attribute namespace prefixes vary
-/// between writers (`office:value-type`, `table:formula`, `xlink:href`), so the
-/// local name is the stable identity.
-fn attribute(element: &BytesStart<'_>, name: &[u8]) -> Result<Option<String>, DocumentError> {
-    for attribute in element.attributes() {
-        let attribute = attribute.map_err(|err| {
-            odf_refusal(format!(
-                "the content.xml carries an invalid attribute: {err}"
-            ))
-        })?;
-        if attribute.key.local_name().into_inner().as_bytes() == name {
-            let value = attribute
-                .normalized_value(XmlVersion::Explicit1_0)
-                .map_err(|err| {
-                    odf_refusal(format!(
-                        "the content.xml carries an attribute value that did not decode: {err}"
-                    ))
-                })?;
-            ensure_xml_scalars(&value)?;
-            return Ok(Some(value.into_owned()));
-        }
-    }
-    Ok(None)
+/// Decode and validate a start/empty element's attributes once into its
+/// prepared lookup view. quick-xml decodes attribute values on demand, so the
+/// token boundary must still validate every attribute, not only those the
+/// payload consumes.
+fn prepare_element<'a>(element: BytesStart<'a>) -> Result<OdfElement<'a>, XmlStepError> {
+    let attributes = PreparedAttributes::prepare(&element)?;
+    Ok(OdfElement {
+        start: element,
+        attributes,
+    })
 }
 
-fn attribute_usize(element: &BytesStart<'_>, name: &[u8]) -> Result<Option<usize>, DocumentError> {
-    Ok(attribute(element, name)?.and_then(|value| value.trim().parse::<usize>().ok()))
+fn local_name_is(element: &OdfElement<'_>, name: &[u8]) -> bool {
+    element.local_name().as_bytes() == name
 }
 
-fn attribute_u32(element: &BytesStart<'_>, name: &[u8]) -> Result<Option<u32>, DocumentError> {
-    Ok(attribute(element, name)?.and_then(|value| value.trim().parse::<u32>().ok()))
+fn element_name<'b>(element: &'b OdfElement<'_>) -> &'b str {
+    element.local_name()
+}
+
+fn attribute<'b>(element: &'b OdfElement<'_>, name: OdfAttribute) -> Option<&'b str> {
+    element.attribute(name)
+}
+
+fn attribute_usize(element: &OdfElement<'_>, name: OdfAttribute) -> Option<usize> {
+    attribute(element, name).and_then(|value| value.trim().parse::<usize>().ok())
+}
+
+fn attribute_u32(element: &OdfElement<'_>, name: OdfAttribute) -> Option<u32> {
+    attribute(element, name).and_then(|value| value.trim().parse::<u32>().ok())
 }
 
 /// Cap an optional metadata field; empty becomes `None` (ODF writes an empty
 /// attribute for "declared but unnamed", which the payload reports as absent).
-fn optional_field(value: &Option<String>) -> (Option<String>, bool) {
+fn optional_field(value: Option<&str>) -> (Option<String>, bool) {
     match value {
-        None => (None, false),
-        Some(value) if value.is_empty() => (None, false),
+        None | Some("") => (None, false),
         Some(value) => {
             let (capped, cut) = cap_field(value);
             (Some(capped.to_string()), cut)
@@ -2860,8 +3002,9 @@ fn optional_field(value: &Option<String>) -> (Option<String>, bool) {
 
 /// The typed text value a string/date/time cell carries: the declared
 /// attribute when it has one, otherwise the visible text, otherwise nothing.
-fn odf_text_scalar(declared: Option<String>, text: &str) -> Option<OdfScalar> {
+fn odf_text_scalar(declared: Option<&str>, text: &str) -> Option<OdfScalar> {
     declared
+        .map(str::to_string)
         .or_else(|| (!text.is_empty()).then(|| text.to_string()))
         .map(OdfScalar::Text)
 }
