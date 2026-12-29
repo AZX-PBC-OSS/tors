@@ -13,9 +13,24 @@ use std::cell::Cell;
 
 use tors::documents_impl::{FurnitureOptions, detect_page_furniture};
 
+struct CounterState {
+    live_allocations: Cell<usize>,
+    live_bytes: Cell<usize>,
+    peak_live_bytes: Cell<usize>,
+    total_allocations: Cell<usize>,
+    allocated_bytes: Cell<usize>,
+}
+
 thread_local! {
-    static LIVE_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    static LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
+    static COUNTERS: CounterState = const {
+        CounterState {
+            live_allocations: Cell::new(0),
+            live_bytes: Cell::new(0),
+            peak_live_bytes: Cell::new(0),
+            total_allocations: Cell::new(0),
+            allocated_bytes: Cell::new(0),
+        }
+    };
     static TRACKING: Cell<bool> = const { Cell::new(false) };
     static IN_ALLOCATION: Cell<bool> = const { Cell::new(false) };
 }
@@ -55,47 +70,69 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
 
-fn with_counters(update: impl FnOnce(&Cell<usize>, &Cell<usize>)) {
+fn with_counters(update: impl FnOnce(&CounterState)) {
     let _ = TRACKING.try_with(|tracking| {
         if !tracking.get() {
             return;
         }
-        let _ = LIVE_ALLOCATIONS.try_with(|count| {
-            let _ = LIVE_BYTES.try_with(|total_bytes| {
-                let _ = IN_ALLOCATION.try_with(|active| {
-                    if !active.get() {
-                        active.set(true);
-                        update(count, total_bytes);
-                        active.set(false);
-                    }
-                });
-            });
+        let _ = IN_ALLOCATION.try_with(|active| {
+            if active.get() {
+                return;
+            }
+            active.set(true);
+            let _ = COUNTERS.try_with(update);
+            active.set(false);
         });
     });
 }
 
 fn note_alloc(bytes: usize) {
-    with_counters(|count, total_bytes| {
-        count.set(count.get().saturating_add(1));
-        total_bytes.set(total_bytes.get().saturating_add(bytes));
+    with_counters(|counters| {
+        counters
+            .live_allocations
+            .set(counters.live_allocations.get().saturating_add(1));
+        counters
+            .total_allocations
+            .set(counters.total_allocations.get().saturating_add(1));
+        counters
+            .allocated_bytes
+            .set(counters.allocated_bytes.get().saturating_add(bytes));
+        let live = counters.live_bytes.get().saturating_add(bytes);
+        counters.live_bytes.set(live);
+        if live > counters.peak_live_bytes.get() {
+            counters.peak_live_bytes.set(live);
+        }
     });
 }
 
 fn note_realloc(old_size: usize, new_size: usize) {
-    with_counters(|_, total_bytes| {
-        total_bytes.set(
-            total_bytes
-                .get()
-                .saturating_sub(old_size)
-                .saturating_add(new_size),
-        );
+    with_counters(|counters| {
+        counters
+            .total_allocations
+            .set(counters.total_allocations.get().saturating_add(1));
+        counters
+            .allocated_bytes
+            .set(counters.allocated_bytes.get().saturating_add(new_size));
+        let live = counters
+            .live_bytes
+            .get()
+            .saturating_sub(old_size)
+            .saturating_add(new_size);
+        counters.live_bytes.set(live);
+        if live > counters.peak_live_bytes.get() {
+            counters.peak_live_bytes.set(live);
+        }
     });
 }
 
 fn note_dealloc(bytes: usize) {
-    with_counters(|count, total_bytes| {
-        count.set(count.get().saturating_sub(1));
-        total_bytes.set(total_bytes.get().saturating_sub(bytes));
+    with_counters(|counters| {
+        counters
+            .live_allocations
+            .set(counters.live_allocations.get().saturating_sub(1));
+        counters
+            .live_bytes
+            .set(counters.live_bytes.get().saturating_sub(bytes));
     });
 }
 
@@ -103,18 +140,29 @@ fn note_dealloc(bytes: usize) {
 struct RetainedStats {
     allocations: usize,
     bytes: usize,
+    allocation_calls: usize,
+    allocated_bytes: usize,
+    peak_bytes: usize,
 }
 
 fn measure_retained<R>(f: impl FnOnce() -> R) -> (R, RetainedStats) {
-    LIVE_ALLOCATIONS.with(|count| count.set(0));
-    LIVE_BYTES.with(|bytes| bytes.set(0));
+    COUNTERS.with(|counters| {
+        counters.live_allocations.set(0);
+        counters.live_bytes.set(0);
+        counters.peak_live_bytes.set(0);
+        counters.total_allocations.set(0);
+        counters.allocated_bytes.set(0);
+    });
     TRACKING.with(|tracking| tracking.set(true));
     let result = f();
     TRACKING.with(|tracking| tracking.set(false));
-    let stats = RetainedStats {
-        allocations: LIVE_ALLOCATIONS.with(Cell::get),
-        bytes: LIVE_BYTES.with(Cell::get),
-    };
+    let stats = COUNTERS.with(|counters| RetainedStats {
+        allocations: counters.live_allocations.get(),
+        bytes: counters.live_bytes.get(),
+        allocation_calls: counters.total_allocations.get(),
+        allocated_bytes: counters.allocated_bytes.get(),
+        peak_bytes: counters.peak_live_bytes.get(),
+    });
     (result, stats)
 }
 
@@ -196,9 +244,12 @@ struct MeasuredDetection {
     matched_text_bytes: usize,
 }
 
-fn measure_detection(owned: &[String]) -> MeasuredDetection {
+fn measure_detection_with_options(
+    owned: &[String],
+    options: FurnitureOptions,
+) -> MeasuredDetection {
     let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
-    let (report, stats) = measure_retained(|| detect_page_furniture(&pages, options()));
+    let (report, stats) = measure_retained(|| detect_page_furniture(&pages, options));
     let matched_text_bytes = report
         .line_expectations()
         .map(|(_, expected)| expected.content.len())
@@ -209,6 +260,32 @@ fn measure_detection(owned: &[String]) -> MeasuredDetection {
         patterns: report.patterns().len(),
         matched_text_bytes,
     }
+}
+
+fn measure_detection(owned: &[String]) -> MeasuredDetection {
+    measure_detection_with_options(owned, options())
+}
+
+fn edge_options() -> FurnitureOptions {
+    FurnitureOptions::default()
+        .with_header_lines(1)
+        .with_footer_lines(1)
+}
+
+fn interior_body_fixture(page_count: usize, body_lines: usize) -> Vec<String> {
+    (0..page_count)
+        .map(|page_index| {
+            let mut page = String::from("ACME Running Header\n");
+            for line_index in 0..body_lines {
+                page.push_str(&format!(
+                    "Body paragraph {line_index} mark {}\n",
+                    token(page_index * body_lines + line_index)
+                ));
+            }
+            page.push_str(&format!("Page {}\n", page_index + 1));
+            page
+        })
+        .collect()
 }
 
 #[test]
@@ -268,4 +345,86 @@ fn report_storage_allocations_stay_constant_in_matched_lines() {
             measured.matched_text_bytes,
         );
     }
+}
+
+#[test]
+fn interior_body_lines_do_not_drive_detection_work_or_memory() {
+    const PAGE_COUNT: usize = 6;
+    const SMALL_BODY_LINES: usize = 16;
+    const LARGE_BODY_LINES: usize = 512;
+
+    let small_owned = interior_body_fixture(PAGE_COUNT, SMALL_BODY_LINES);
+    let large_owned = interior_body_fixture(PAGE_COUNT, LARGE_BODY_LINES);
+    let large_pages: Vec<&str> = large_owned.iter().map(String::as_str).collect();
+    let report = detect_page_furniture(&large_pages, edge_options());
+    assert_eq!(report.patterns().len(), 2);
+    let header = report
+        .patterns()
+        .iter()
+        .find(|pattern| pattern.template == "acme running header")
+        .expect("the repeated header pattern is detected");
+    let footer = report
+        .patterns()
+        .iter()
+        .find(|pattern| pattern.template == "page #")
+        .expect("the numeric footer pattern is detected");
+    assert_eq!(header.pages, (0..PAGE_COUNT).collect::<Vec<_>>());
+    assert_eq!(footer.pages, (0..PAGE_COUNT).collect::<Vec<_>>());
+    assert_eq!(report.lines().len(), PAGE_COUNT * 2);
+    for page_index in 0..PAGE_COUNT {
+        let page_lines: Vec<_> = report
+            .lines()
+            .iter()
+            .filter(|line| line.page_index == page_index)
+            .collect();
+        assert_eq!(page_lines.len(), 2);
+        assert_eq!(page_lines[0].line_index, 0);
+        assert_eq!(
+            page_lines[0].band,
+            tors::documents_impl::FurnitureBand::Header
+        );
+        assert_eq!(page_lines[1].line_index, LARGE_BODY_LINES + 1);
+        assert_eq!(
+            page_lines[1].band,
+            tors::documents_impl::FurnitureBand::Footer
+        );
+    }
+
+    let small = measure_detection_with_options(&small_owned, edge_options());
+    let large = measure_detection_with_options(&large_owned, edge_options());
+    assert_eq!(small.lines, PAGE_COUNT * 2);
+    assert_eq!(large.lines, PAGE_COUNT * 2);
+    assert_eq!(small.patterns, 2);
+    assert_eq!(large.patterns, 2);
+
+    // Interior body lines are streamed and discarded, so neither transient
+    // allocation work nor retained report storage grows with them. A single
+    // full-page line `Vec` plus `matches` in the old two-pass splitter scales
+    // by hundreds of kilobytes across this gap.
+    const SLACK_BYTES: usize = 4096;
+    const SLACK_CALLS: usize = 64;
+    assert!(
+        large.stats.allocation_calls <= small.stats.allocation_calls + SLACK_CALLS,
+        "interior body lines increased allocation calls: {} -> {}",
+        small.stats.allocation_calls,
+        large.stats.allocation_calls,
+    );
+    assert!(
+        large.stats.allocated_bytes <= small.stats.allocated_bytes + SLACK_BYTES,
+        "interior body lines increased gross allocated bytes: {} -> {}",
+        small.stats.allocated_bytes,
+        large.stats.allocated_bytes,
+    );
+    assert!(
+        large.stats.peak_bytes <= small.stats.peak_bytes + SLACK_BYTES,
+        "interior body lines increased peak live bytes: {} -> {}",
+        small.stats.peak_bytes,
+        large.stats.peak_bytes,
+    );
+    assert!(
+        large.stats.bytes <= small.stats.bytes + SLACK_BYTES,
+        "interior body lines increased retained report bytes: {} -> {}",
+        small.stats.bytes,
+        large.stats.bytes,
+    );
 }
