@@ -1523,8 +1523,8 @@ return `true`, while every span report and matched-label classification still
 throws, because neither can be fabricated from a text the engine did not scan.
 `overflowReplacement`
 defaults to `"***"`, is never taken from a rule's `replace`, and setting it
-under `"throw"` is `invalid_spec`. A replacement longer than 64 KiB — the same
-`MAX_SPEC_BYTES` budget a compiled spec enforces — is refused (`invalid_spec`
+under `"throw"` is `invalid_spec`. A replacement longer than 64 KiB (the same
+`MAX_SPEC_BYTES` budget a compiled spec enforces) is refused (`invalid_spec`
 in a compiled spec, `invalid_argument` on a standalone scrubber), and a
 compiled redactor charges its bytes against that spec budget beside the rules.
 Because `"***"` is also the default rule

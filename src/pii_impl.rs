@@ -1572,7 +1572,7 @@ fn canonical_uuid_containing(text: &str, off: usize, min_start: usize) -> Option
     }
     // A UUID opening exactly at `off`. Tried first because `off` sitting
     // on the UUID's own first digit is the one covering case that does
-    // not need the backward walk — and because `phone_pass` must
+    // not need the backward walk, and because `phone_pass` must
     // step over such a UUID BEFORE `scan_phone_run` cuts the run at its
     // first digit, which would otherwise return an empty run and spin.
     if cur.is_ascii_hexdigit()
@@ -3672,7 +3672,7 @@ pub struct PassEdit {
 }
 
 /// A recorded pass's substitutions (in pass-input coordinates) with their
-/// kinds, plus — keys pass only — the per-family SKIPPED counts
+/// kinds, plus (keys pass only) the per-family SKIPPED counts
 /// (detected-but-unselected matches, in `ALL` order; zeros elsewhere).
 /// Exported for Rust API compatibility; the internal pipeline uses
 /// `PassRecord`.
@@ -4703,7 +4703,7 @@ fn run_pass<'a>(
 }
 
 /// One pipeline stage's `Cow` fold: an active stage over a `Borrowed` input
-/// runs on the borrow, and over an `Owned` intermediate folds back into it —
+/// runs on the borrow, and over an `Owned` intermediate folds back into it:
 /// fired, its own output; unfired, the intermediate itself. Neither branch
 /// copies.
 fn fold_stage<'a, P>(mid: Cow<'a, str>, mut pass: P) -> Cow<'a, str>
@@ -4788,7 +4788,7 @@ pub fn scrub_pii_with_limit<'a>(
 /// The offset-map cursor: a monotone sweep over one pass's edits for a stream
 /// of spans with NON-DECREASING start positions. Each pass emits its spans
 /// left-to-right, and every map is monotone, so every mapping stream in the
-/// report or the span-only scan qualifies — one sweep per pass, O(edits +
+/// report or the span-only scan qualifies: one sweep per pass, O(edits +
 /// spans) total instead of O(edits × spans). [`Self::map_span`] advances the
 /// cursor only to `start` and maps `end` through a `Copy`, so same-start
 /// multi-end probes (such as credit-card length checks) remain exact even

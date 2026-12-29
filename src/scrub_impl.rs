@@ -1371,8 +1371,8 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
 ];
 
 /// Define one log rule in the canonical rule table. Every public spelling of
-/// a log rule — its `RuleSet` bit constant, its `LogRule` variant, its name,
-/// its default/opt-in membership, and the preset/name lookups — derives from
+/// a log rule (its `RuleSet` bit constant, its `LogRule` variant, its name,
+/// its default/opt-in membership, and the preset/name lookups) derives from
 /// this single table.
 macro_rules! define_log_rules {
     (
@@ -1522,7 +1522,7 @@ define_log_rules! {
         ),
         (
             /// Mask shared credential conninfo keywords (libpq lookbehind-anchored;
-            /// see the module docs — the two conninfo names select the two anchor
+            /// see the module docs: the two conninfo names select the two anchor
             /// grammars of ONE pass).
             LibpqConninfoCreds => (LIBPQ_CONNINFO_CREDS, 1 << 3, "libpq_conninfo_creds")
         ),

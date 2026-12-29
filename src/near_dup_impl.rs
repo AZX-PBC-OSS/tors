@@ -46,7 +46,7 @@
 //! approximate LSH band, and never persisted. The documented candidate-set
 //! shape has an explicit calling-thread CPU budget in
 //! `tests/test_scaling_pins.py`, and the methods are benchmarked at
-//! n=100/1k/10k in `benches/near_dup.rs` — documented cost, not a hidden
+//! n=100/1k/10k in `benches/near_dup.rs`, documented cost, not a hidden
 //! one.
 //!
 //! # Tokenization and normalization (the house policy)

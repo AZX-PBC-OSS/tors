@@ -354,8 +354,8 @@ overflow_replacement: str | None = None
   already exactly one `scrub_secrets` correlation token alone, so the two
   surfaces compose; configure a distinct marker
   (such as `"[too long]"`) if callers need to tell an overflow from a normal
-  redaction. A replacement longer than 64 KiB — the same `MAX_SPEC_BYTES`
-  ceiling a compiled spec uses — or one configured under `"throw"`, raises
+  redaction. A replacement longer than 64 KiB (the same `MAX_SPEC_BYTES`
+  ceiling a compiled spec uses), or one configured under `"throw"`, raises
   `ValueError` with `.kind == "refused"`.
 - The report twins (`tors.scrub_pii_report`, `tors.scrub_secrets_report`) take
   `max_input_chars` only, and always refuse an oversized text: a report that
