@@ -276,7 +276,13 @@ fn engine_name(engine: Engine) -> &'static str {
 /// One size for the ceiling refusal, legible at every scale: MiB where
 /// that rounding stays honest, raw bytes below it (a 52 KiB refusal used
 /// to round to "0.0 MiB … 0.0 MiB": two sizes, neither readable).
-fn render_size(size: usize) -> String {
+///
+/// `tors-documents` is the binding's production caller: its pre-read
+/// refusal and the core's post-read refusal must render identically, so
+/// the spelling lives here once, shared through the hidden seam (the
+/// [`to_markdown_with_cow`] convention).
+#[doc(hidden)]
+pub fn render_size(size: usize) -> String {
     let mib = size as f64 / (1024.0 * 1024.0);
     if mib < 0.1 {
         format!("{size} bytes")
