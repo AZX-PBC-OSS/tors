@@ -292,6 +292,25 @@ pub(super) fn resolves_without_a_dtd(reference: &str) -> bool {
     quick_xml::escape::unescape(&format!("&{reference};")).is_ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    static SLIDE_XML_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_slide_xml_pass(namespace: OoxmlNs, element: &BytesStart<'_>) {
+    if namespace == OoxmlNs::Presentation && element.local_name().into_inner() == "sld" {
+        SLIDE_XML_PASSES.with(|count| count.set(count.get() + 1));
+    }
+}
+
+/// Number of `p:sld` document roots this thread has streamed through the
+/// checked XML driver. Used to pin that each slide is parsed once.
+#[cfg(test)]
+pub(super) fn slide_xml_passes() -> usize {
+    SLIDE_XML_PASSES.with(std::cell::Cell::get)
+}
+
 /// The checked streaming XML reader.
 pub(super) struct CheckedXml<'a> {
     reader: NsReader<&'a [u8]>,
@@ -339,6 +358,10 @@ impl<'a> CheckedXml<'a> {
                         return Err(XmlError::TooDeep { limit });
                     }
                     let namespace = classify_namespace(ns);
+                    #[cfg(test)]
+                    if self.depth == 1 {
+                        note_slide_xml_pass(namespace, &element);
+                    }
                     let element = build_element(element, namespace, self.reader.resolver())?;
                     return Ok(Some(XmlEvent::Start(element)));
                 }
@@ -355,6 +378,10 @@ impl<'a> CheckedXml<'a> {
                         return Err(XmlError::TooDeep { limit });
                     }
                     let namespace = classify_namespace(ns);
+                    #[cfg(test)]
+                    if self.depth == 0 {
+                        note_slide_xml_pass(namespace, &element);
+                    }
                     let element = build_element(element, namespace, self.reader.resolver())?;
                     return Ok(Some(XmlEvent::Empty(element)));
                 }

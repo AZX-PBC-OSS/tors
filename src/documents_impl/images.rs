@@ -1804,6 +1804,19 @@ impl ImagesCollector {
         true
     }
 
+    /// Replace an already-emitted image's section label once its slide or
+    /// container metadata resolves.
+    pub(super) fn assign_section_label(
+        &mut self,
+        index: usize,
+        section_label: Option<String>,
+        cut: bool,
+    ) {
+        let (section_label, field_cut) = normalize_text_field(section_label, false);
+        self.text_truncated |= cut || field_cut;
+        self.images[index].section_label = section_label;
+    }
+
     /// Replace an already-emitted image's heading once its paragraph resolves.
     pub(super) fn assign_heading(&mut self, index: usize, heading: Option<String>, cut: bool) {
         let (heading, field_cut) = normalize_text_field(heading, false);
