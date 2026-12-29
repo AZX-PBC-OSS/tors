@@ -6154,6 +6154,93 @@ def test_grounding_coverage_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
     )
 
 
+# ---- chunk_quality (the LREC 2026 integrity/cohesion metrics) ---------------
+#
+# The quality pass's GIL model (src/py/chunk.rs's docstring): the text's
+# codepoint length read O(1) from the str's own cached count, the O(spans)
+# `chunks` walk and the tau validation under the GIL, then the whole
+# segment/shingle/score pass under one py.detach. The corpus is
+# deliberately NON-ASCII (accented Latin + CJK + astral emoji, mixed
+# script): this entry point used to walk the whole text under the GIL
+# before its detach — `text.chars().count()` decoded every scalar to
+# bound the span walk — and the bound is now the str object's cached
+# codepoint count, so the walk is the only pre-detach residue beyond
+# the standard str-in argument borrow (the one-time UTF-8
+# materialization, cached on the object; src/lib.rs's str-in class).
+# Measured with the scan present (red side, the corpus at 12 MiB): worst
+# heartbeat gap 40ms of a 1.2-1.5s wall (ratio 0.03); with the O(1)
+# bound (green), the gap sits at the 10ms ping floor (20-50ms under
+# ambient load), and a lost detach holds the whole wall (ratio ~1.0),
+# which the ratio budget convicts. The 10ms ping granularity cannot
+# isolate a ~10ms scan-class hold from ambient jitter at any corpus the
+# lane can afford (the red and green worst gaps overlap under load).
+# The exact scores below protect numerical output, and the codepoint-bound
+# pins in tests/test_chunk_quality.py and tests/test_chunk_to_budget.py
+# protect offset units; neither detects a behavior-identical per-call
+# recount. This cell pins the detach and non-ASCII exactness, while the
+# binding's O(1) codepoint read is the scan-removal mechanism. The cell
+# runs the corpus at 2 MiB so the wall (~0.5s) stays one the ceiling can
+# bound sanely (the grounding_coverage precedent); the megabyte-scale
+# cost shape is the perf lane's and the bench's job.
+
+# The mixed-script non-ASCII unit shared by the chunk_quality cell and the
+# chunk_to_offsets cell's non-ASCII leg: accented Latin (2-byte), CJK
+# ideographs (3-byte), and an astral emoji + variation selector (4+3
+# bytes, two codepoints) per sentence, so the byte and codepoint lengths
+# diverge on every sentence and neither an ASCII fast path nor a
+# byte-length bound could pass for the codepoint arithmetic. Sentence-
+# terminated prose, so the UAX #29 sentence segmentation integrity scores
+# over real blocks. The local-corpus precedent (chatlog above): only this
+# module's cells consume it.
+_NON_ASCII_PROSE_UNIT = (
+    "Der öl-Probe 午後の油サンプル検査 was reviewed at 14:30 and signed off by Herr Müller. "
+    "Die Montage 🛠️ verlief ohne Zwischenfälle und der Bericht wurde um 15:00 gespeichert. "
+)
+
+
+def non_ascii_prose(target_bytes: int) -> str:
+    """The mixed-script non-ASCII corpus, unit-quantized to ``target_bytes``
+    (UTF-8, like every corpus builder's sizing)."""
+    return _NON_ASCII_PROSE_UNIT * max(
+        1, target_bytes // len(_NON_ASCII_PROSE_UNIT.encode("utf-8"))
+    )
+
+
+# The exact scores the mixed-script corpus pins: the corpus and
+# span set are fully deterministic (the UAX #29 segmenters, the width-3
+# shingle hashes, and the float summation order are all fixed), so the
+# mean-Dice cohesion and the sentence-crossing integrity are constants,
+# the same known-answer-pin shape tests/test_chunk_quality.py uses for
+# its hand vectors. Re-derive and re-pin these on a segmenter version
+# bump (the sentence_bounds cell's re-sizing precedent).
+_NON_ASCII_QUALITY_PIN: dict[str, float] = {
+    "integrity": 0.9591948264869296,
+    "cohesion": 0.6140979689365091,
+}
+
+
+def test_chunk_quality_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
+    """The quality pass's GIL claim over a 2 MiB mixed-script document:
+    the O(1) codepoint bound, the O(spans) `chunks` walk (~900 spans at
+    ``max_chars=2000``) and the tau validation are the whole GIL-held
+    residue, and the segment/shingle/score pass — the wall — is one
+    ``py.detach``. The corpus is non-ASCII end to end so the old
+    pre-detach ``chars().count()`` scan's path is genuinely exercised
+    (an ASCII corpus would hide it behind the byte==codepoint identity),
+    and the threaded call asserts the corpus's exact pinned scores, not
+    just its timing (a cell that fired without scoring would pass
+    vacuously)."""
+    corpus = non_ascii_prose(2 * _MIB)
+    chunks = tors.chunk_text(corpus, 2000)
+    assert len(chunks) > 500, f"repro scale lost: {len(chunks)} spans"
+
+    def call() -> None:
+        quality = tors.chunk_quality(chunks, corpus)
+        assert quality == _NON_ASCII_QUALITY_PIN, quality
+
+    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(call)))
+
+
 # ---- token-budget chunking (chunk_to_budget / chunk_to_offsets) -------------
 #
 # The two budget-chunking spellings sit at the family's two GIL extremes,
@@ -6200,6 +6287,14 @@ def test_grounding_coverage_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
 #   never by the call.
 
 
+def _ascii_offsets_corpus(target_bytes: int) -> str:
+    """The plain-ASCII chatlog-line unit the ASCII leg's measured band was
+    taken on, unit-quantized to ``target_bytes`` (the original inline
+    spelling, parametrized so the non-ASCII leg could join it)."""
+    unit = "speaker: message with a few words and a number 42.\n"
+    return unit * (target_bytes // len(unit))
+
+
 def _budget_token_spans(corpus: str) -> list[tuple[int, int]]:
     """Word-aligned token spans (the HuggingFace ``Encoding.offsets``
     shape: one (start, end) pair per token, whitespace untokenized),
@@ -6232,21 +6327,44 @@ def _busy_token_counter(text: str) -> int:
     return count(text)
 
 
-def test_chunk_to_offsets_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
-    """The GIL-free spelling's claim, at 2 MiB with 493,440 token spans:
-    the argument walk's contiguous GIL hold (the extraction class) and
-    the end-of-call marshalling stay inside the bespoke 0.60 ratio
-    budget and the 100ms ceiling; the pack itself is one py.detach. See
-    the section note above for the band and the budget."""
-    unit = "speaker: message with a few words and a number 42.\n"
-    corpus = unit * (2 * 1024 * 1024 // len(unit))
+@pytest.mark.parametrize(
+    "corpus_builder", [_ascii_offsets_corpus, non_ascii_prose], ids=["2MiB-ascii", "2MiB-non-ascii"]
+)
+def test_chunk_to_offsets_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    corpus_builder: Callable[[int], str],
+) -> None:
+    """The GIL-free spelling's claim, at 2 MiB with ~0.4-0.5M token
+    spans: the argument walk's contiguous GIL hold (the extraction
+    class) and the end-of-call marshalling stay inside the bespoke 0.60
+    ratio budget and the 100ms ceiling; the pack itself is one
+    py.detach. See the section note above for the band and the budget.
+    The ASCII leg carries the measured band the budget was derived from
+    (0.25-0.29: 493,440 token spans, extraction ~19ms of 65-73ms walls,
+    ambient load 1-2; 0.60 sits ~2x above the band and ~40% below the
+    ~1.0 a detach regression shows). The non-ASCII leg runs the
+    mixed-script corpus so the pre-detach codepoint bound genuinely
+    exercises the non-ASCII path — the binding replaced `char_count`'s
+    per-call text walk with the str object's O(1) cached count — and
+    asserts the threaded pack's offsets exactly against the synchronous
+    call's."""
+    corpus = corpus_builder(2 * _MIB)
     spans = _budget_token_spans(corpus)
+    assert len(spans) > 400_000, f"repro scale lost: {len(spans)} token spans"
+    expected = tors.chunk_to_offsets(corpus, spans, max_tokens=200)
+    held: list[list[tuple[int, int]]] = []
+
+    def call() -> int:
+        offsets = tors.chunk_to_offsets(corpus, spans, max_tokens=200)
+        held.append(offsets)
+        return len(offsets)
+
     asyncio.run(
         _assert_loop_stays_responsive(
-            lambda: asyncio.to_thread(tors.chunk_to_offsets, corpus, spans, max_tokens=200),
+            lambda: asyncio.to_thread(call),
             ratio_budget=0.60,
         )
     )
+    assert held[0] == expected
 
 
 def test_chunk_to_budget_fast_counter_keeps_the_loop_at_heartbeat_granularity() -> None:

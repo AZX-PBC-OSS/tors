@@ -841,16 +841,22 @@ pub fn chunk_overlap_cost(_py: Python<'_>, overlap: f64) -> PyResult<f64> {
 /// config-list ceiling (the 100,000-item config-list cap is sized for
 /// caller-typed rule/separator lists, not document-scale chunk output).
 ///
-/// GIL model: the `chunks` walk and the `tau` validation under the GIL,
-/// the whole segment/shingle/score pass under one `py.detach`, the
-/// residue a two-key dict.
+/// GIL model: the `chunks` walk and the `tau` validation under the GIL
+/// (the text's codepoint length read O(1) from the `str`'s own cached
+/// count — no per-call full-text scan held on the GIL), the whole
+/// segment/shingle/score pass under one `py.detach`, the residue a
+/// two-key dict.
 #[pyfunction(signature = (chunks, text, *, tau = 0))]
 pub fn chunk_quality(
     py: Python<'_>,
     chunks: Bound<'_, PyAny>,
-    text: &str,
+    #[pyo3(from_py_with = convert_str_arg)] text: Bound<'_, PyString>,
     tau: i64,
 ) -> PyResult<Py<PyAny>> {
+    // The wrapper performed the same UTF-8 conversion as the former `&str`
+    // parameter in this argument slot, before tau's conversion. Re-borrow
+    // the validated buffer and hold it across the detached pass below.
+    let text_str = text.to_str()?;
     if tau < 0 {
         return Err(PyValueError::new_err(format!(
             "tau must be >= 0, got {tau}"
@@ -867,8 +873,10 @@ pub fn chunk_quality(
     // data walk, only the runaway-iterator backstop does.
     let mut spans: Vec<(usize, usize)> = Vec::new();
     // The spans are codepoint offsets (the chunk family's units), so the
-    // range bound is the char count, never the byte length.
-    let text_len = text.chars().count();
+    // range bound is the codepoint count, read O(1) from the `str`
+    // object's own cached length (`PyString::code_point_len`): never an
+    // O(text) scalar decode under the GIL.
+    let text_len = text.code_point_len()?;
     bounded_str_list_capped(
         "chunk_quality",
         "chunks",
@@ -886,7 +894,7 @@ pub fn chunk_quality(
             Ok(())
         },
     )?;
-    let quality = py.detach(|| chunk_quality_impl::chunk_quality(&spans, text, tau as usize));
+    let quality = py.detach(|| chunk_quality_impl::chunk_quality(&spans, text_str, tau as usize));
     let out = PyDict::new(py);
     out.set_item("integrity", quality.integrity)?;
     out.set_item("cohesion", quality.cohesion)?;

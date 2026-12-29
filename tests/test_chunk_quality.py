@@ -131,6 +131,28 @@ class TestDegeneratePins:
         with pytest.raises(ValueError, match="tau"):
             tors.chunk_quality([(0, 5)], "One two three.", tau=-1)
 
+    def test_lone_surrogate_error_precedes_tau_conversion(self) -> None:
+        # Argument extraction is left to right: text's UTF-8 conversion
+        # precedes tau's i64 conversion, before either body's validation.
+        with pytest.raises(UnicodeEncodeError) as excinfo:
+            tors.chunk_quality([], "bad \udcff text", tau=2**70)
+        assert type(excinfo.value) is UnicodeEncodeError
+
+    def test_span_bounds_are_codepoint_counts_never_byte_lengths(self) -> None:
+        # Mixed-script text where the byte length diverges from the
+        # codepoint count (2-byte ö, 3-byte CJK, 4-byte astral emoji plus
+        # its variation selector): the range bound is the CODEPOINT count
+        # (the chunk family's offset unit, read O(1) from the str's own
+        # cached count), so the full-text span is valid and a byte-length
+        # span overruns and refuses.
+        text = "Öl 午後 🛠️"
+        codepoints = len(text)
+        assert len(text.encode("utf-8")) > codepoints, "pin lost its byte/codepoint divergence"
+        out = tors.chunk_quality([(0, codepoints)], text)
+        assert set(out) == {"integrity", "cohesion"}
+        with pytest.raises(ValueError, match="0 <= start <= end"):
+            tors.chunk_quality([(0, len(text.encode("utf-8")))], text)
+
     def test_a_bare_str_chunks_argument_is_refused(self) -> None:
         # The bounded walk's refusal of the char-split footgun.
         with pytest.raises(TypeError):
