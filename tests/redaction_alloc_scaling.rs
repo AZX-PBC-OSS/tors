@@ -1089,3 +1089,58 @@ fn npi_and_calendar_validators_allocate_nothing_per_candidate() {
         );
     }
 }
+
+#[test]
+fn proven_one_round_selection_allocates_a_single_scan() {
+    let rules = RuleSet::URI_USERINFO_PASSWORDLESS;
+    let text = "https://token@host\n".repeat(200);
+    let expected = "https://***@host\n".repeat(200);
+    let _ = measure_allocations(|| scrub_log_text(&expected, rules));
+    let (fixed, fixed_stats) = measure_allocations(|| scrub_log_text(&expected, rules));
+    assert_eq!(fixed.as_ref(), expected);
+    let _ = measure_allocations(|| scrub_log_text(&text, rules));
+    let (out, stats) = measure_allocations(|| scrub_log_text(&text, rules));
+    assert_eq!(out.as_ref(), expected);
+    assert!(matches!(out, Cow::Owned(_)), "firing call must stay owned");
+    assert!(
+        stats.bytes <= fixed_stats.bytes + text.len() + 1024,
+        "single-scan fast path allocated {} bytes; one fixed-point scan plus the output is {} bytes",
+        stats.bytes,
+        fixed_stats.bytes + text.len() + 1024
+    );
+    assert!(
+        stats.calls <= fixed_stats.calls + 4,
+        "single-scan fast path allocated {} calls vs {} for one fixed-point scan",
+        stats.calls,
+        fixed_stats.calls
+    );
+}
+
+#[test]
+fn composed_firing_scrub_reuses_unchanged_trailing_lane_work() {
+    let conn_line = "{\"url\":\"https://x?password=***\"}\n";
+    let conns = conn_line.repeat(500);
+    let firing_text = format!("a\nDETAIL: v\n{conns}");
+    let control_text = format!("a\nplain\n{conns}");
+    let expected_firing = format!("a\n\n{conns}");
+    let _ = measure_allocations(|| scrub_log_text(&control_text, RuleSet::DEFAULT));
+    let (control_out, control_stats) =
+        measure_allocations(|| scrub_log_text(&control_text, RuleSet::DEFAULT));
+    assert_eq!(control_out.as_ref(), control_text);
+    let _ = measure_allocations(|| scrub_log_text(&firing_text, RuleSet::DEFAULT));
+    let (out, stats) = measure_allocations(|| scrub_log_text(&firing_text, RuleSet::DEFAULT));
+    assert_eq!(out.as_ref(), expected_firing);
+    assert!(matches!(out, Cow::Owned(_)), "firing call must stay owned");
+    // The trailing conninfo lane already scanned the final text during the
+    // firing round; rescanning it on the confirmation round rebuilds its
+    // line-scoped bracket index a second time (~one control scan's worth).
+    // Unchanged-lane reuse pays only the DETAIL deletion's output buffer.
+    let bound = control_stats.bytes + firing_text.len() + 16 * 1024;
+    assert!(
+        stats.bytes <= bound,
+        "firing composed scrub allocated {} bytes, exceeding single-scan bound {} (control {} + output + 16 KiB); trailing unchanged lanes were rescanned",
+        stats.bytes,
+        bound,
+        control_stats.bytes
+    );
+}

@@ -1613,6 +1613,33 @@ impl RuleSet {
         }
     }
 
+    /// Whether the whole canonical chain for this selection is proven to reach
+    /// a value fixed point in one round, so [`scrub_log_text`] may answer with
+    /// one [`scrub_log_text_once`] call instead of entering the bounded
+    /// fixed-point loop.
+    ///
+    /// The identity selection and any selection whose only enabled pass is
+    /// structurally value-idempotent qualify ([`ChainPass::is_value_idempotent`]).
+    /// `PG_DETAIL_LINES` also qualifies: its two line-scoped deletions leave
+    /// their own newlines behind, so neither deletion can synthesize a
+    /// surviving `DETAIL:` line or escaped marker for the other to consume.
+    fn is_one_round_fixed_point(self) -> bool {
+        let lanes = self.fused_lanes();
+        let mut enabled = 0usize;
+        let mut only = None;
+        for pass in CHAIN_PASSES {
+            if pass.enabled(&lanes) {
+                enabled += 1;
+                only = Some(pass);
+            }
+        }
+        match enabled {
+            0 => true,
+            1 => only.is_some_and(|pass| pass.is_value_idempotent(&lanes)),
+            _ => self == Self::PG_DETAIL_LINES,
+        }
+    }
+
     /// The input byte spans this selection redacts, as ONE fused single-pass
     /// scan: every active lane scans `text` once, and the start-ordered lane
     /// streams are merged by `(start asc, end desc, lane asc)` with exact
@@ -28577,14 +28604,6 @@ fn splice_edits<'a>(text: &'a str, edits: &[(usize, usize)], replacement: &str) 
     Cow::Owned(out)
 }
 
-/// Run one pass over the chain's current text, keeping the owned result.
-fn run_pass(owned: &mut Option<String>, text: &str, pass: fn(&str) -> Cow<'_, str>) {
-    let src: &str = owned.as_deref().unwrap_or(text);
-    if let Cow::Owned(out) = pass(src) {
-        *owned = Some(out);
-    }
-}
-
 /// The most whole-chain rounds one [`scrub_log_text`] call may run. Each
 /// round is one complete chain over the current text, so a firing input is
 /// bounded to this many chains' worth of work; the deepest documented
@@ -28597,6 +28616,122 @@ const MAX_SCRUB_ROUNDS: usize = 32;
 /// value is still changing: an unstable, partly redacted string never
 /// leaves the call, and `***` is itself a fixed point under every rule.
 const FAIL_CLOSED_SCRUB: &str = "***";
+
+/// One pass of a canonical whole-chain round, in canonical order.
+///
+/// Both [`scrub_log_text_once`] and [`scrub_log_text_bounded`] drive the chain
+/// through this one dispatch, so a round's pass order and splice behavior
+/// cannot drift between the single-round and fixed-point paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum ChainPass {
+    Userinfo = 0,
+    PgDetailLines = 1,
+    PgDetailEscaped = 2,
+    Auth = 3,
+    CookieHeaders = 4,
+    ApiKeyHeaders = 5,
+    OauthTokens = 6,
+    JwtTokens = 7,
+    PresignedUrlSigs = 8,
+    Conninfo = 9,
+    SecretTokens = 10,
+}
+
+const CHAIN_PASS_COUNT: usize = 11;
+const CHAIN_PASSES: [ChainPass; CHAIN_PASS_COUNT] = [
+    ChainPass::Userinfo,
+    ChainPass::PgDetailLines,
+    ChainPass::PgDetailEscaped,
+    ChainPass::Auth,
+    ChainPass::CookieHeaders,
+    ChainPass::ApiKeyHeaders,
+    ChainPass::OauthTokens,
+    ChainPass::JwtTokens,
+    ChainPass::PresignedUrlSigs,
+    ChainPass::Conninfo,
+    ChainPass::SecretTokens,
+];
+
+impl ChainPass {
+    /// Whether this pass runs for the resolved lane plan.
+    fn enabled(self, lanes: &FusedLanes) -> bool {
+        match self {
+            Self::Userinfo => lanes.userinfo != UserinfoLane::None,
+            Self::PgDetailLines | Self::PgDetailEscaped => lanes.pg_detail_lines,
+            Self::Auth => lanes.auth.any(),
+            Self::CookieHeaders => lanes.cookie_headers,
+            Self::ApiKeyHeaders => lanes.api_key_headers,
+            Self::OauthTokens => lanes.oauth_tokens,
+            Self::JwtTokens => lanes.jwt_tokens,
+            Self::PresignedUrlSigs => lanes.presigned_url_sigs,
+            Self::Conninfo => lanes.query != QueryNames::None || lanes.libpq_conninfo_creds,
+            Self::SecretTokens => lanes.secret_rules != crate::secret_impl::SecretRules::EMPTY,
+        }
+    }
+
+    /// Run this pass over `text`, borrowing when nothing fired.
+    fn run<'t>(self, lanes: &FusedLanes, text: &'t str) -> Cow<'t, str> {
+        match self {
+            Self::Userinfo => match lanes.userinfo {
+                UserinfoLane::None => Cow::Borrowed(text),
+                UserinfoLane::Full { .. } => mask_uri_userinfo_full(text),
+                UserinfoLane::PasswordAndPasswordless => mask_uri_userinfo_with_passwordless(text),
+                UserinfoLane::PasswordOnly => mask_uri_userinfo(text),
+                UserinfoLane::PasswordlessOnly => mask_uri_userinfo_passwordless(text),
+            },
+            Self::PgDetailLines => drop_detail_lines(text),
+            Self::PgDetailEscaped => drop_detail_escaped(text),
+            Self::Auth => mask_auth_lanes(text, lanes.auth),
+            Self::CookieHeaders => mask_cookie_headers(text),
+            Self::ApiKeyHeaders => mask_api_key_headers(text, lanes.auth.anchors),
+            Self::OauthTokens => mask_oauth_tokens(text, lanes.auth.anchors),
+            Self::JwtTokens => mask_jwt_tokens(text),
+            Self::PresignedUrlSigs => mask_presigned_url_sigs(text),
+            Self::Conninfo => mask_conninfo_creds(
+                text,
+                lanes.query,
+                lanes.libpq_conninfo_creds,
+                lanes.auth.anchors,
+            ),
+            Self::SecretTokens => crate::secret_impl::mask_secret_tokens(text, lanes.secret_rules),
+        }
+    }
+
+    /// Whether running this pass on its own output is a value fixed point.
+    ///
+    /// Only passes with a structural reason are marked: the userinfo masks
+    /// re-match their own `***` userinfo/password to itself while preserving
+    /// the `://` and `@` anchors; the DETAIL deletions are line-scoped and
+    /// leave their own newlines, so no deletion can synthesize a surviving
+    /// marker; the cookie, OAuth, JWT, and presigned masks splice `***` over
+    /// each value's full grammar extent and reject `***` as a fresh value; the
+    /// truncated-PEM scan consumes every matched marker through its end (or
+    /// EOF) and leaves no marker to re-match. The auth-header family, the
+    /// conninfo/query pass, the api-key lane, the fused password+passwordless
+    /// pass, and the unified secret-token pass are deliberately NOT marked:
+    /// a masked value can change the boundary for another glued match (for
+    /// example a `***` replacing a word-final token frees a following
+    /// boundary-gated token), so they must rerun on their own output.
+    fn is_value_idempotent(self, lanes: &FusedLanes) -> bool {
+        match self {
+            Self::Userinfo => matches!(
+                lanes.userinfo,
+                UserinfoLane::Full { .. }
+                    | UserinfoLane::PasswordOnly
+                    | UserinfoLane::PasswordlessOnly
+            ),
+            Self::PgDetailLines | Self::PgDetailEscaped => true,
+            Self::CookieHeaders | Self::OauthTokens | Self::JwtTokens | Self::PresignedUrlSigs => {
+                true
+            }
+            Self::SecretTokens => {
+                lanes.secret_rules == crate::secret_impl::SecretRules::PEM_KEY_TRUNCATED
+            }
+            Self::Auth | Self::ApiKeyHeaders | Self::Conninfo => false,
+        }
+    }
+}
 
 /// Scrub `text` under `rules` to its bounded fixed point: one call returns
 /// the stable value, so callers never reapply the scrub and never see an
@@ -28614,22 +28749,7 @@ const FAIL_CLOSED_SCRUB: &str = "***";
 /// its replacement is value-equal, so a `***` fixed point returns a fresh,
 /// equal string.
 pub fn scrub_log_text(text: &str, rules: RuleSet) -> Cow<'_, str> {
-    // `URI_USERINFO` and `URI_USERINFO_FULL` alone (or together, since the
-    // widest mode subsumes the password-only mode) are proven one-round value
-    // fixed points: the password mask re-matches its own `***` password to
-    // itself, and the full-userinfo mask re-matches the `***` userinfo it
-    // splices (its `scheme_start`/authority scan removes no `://` anchor and
-    // arms no new one, and the `***` carries no `@`, `:`, or escaped `DETAIL:`
-    // marker to change the scan's verdict). The fast path is intentionally
-    // limited to those two modes; `URI_USERINFO_PASSWORDLESS` and every other
-    // single rule stay on the bounded loop (for example, a conninfo mask can
-    // delete a `/` that capped a userinfo password run, arming it next round).
-    const URI_USERINFO_BOTH: RuleSet =
-        RuleSet(RuleSet::URI_USERINFO.0 | RuleSet::URI_USERINFO_FULL.0);
-    if matches!(
-        rules,
-        RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL | URI_USERINFO_BOTH
-    ) {
+    if rules.is_one_round_fixed_point() {
         return scrub_log_text_once(text, rules);
     }
     scrub_log_text_bounded(text, rules, MAX_SCRUB_ROUNDS)
@@ -28664,21 +28784,61 @@ pub fn scrub_log_text_with_limit<'a>(
 /// value is still changing when the budget runs out. The limit is a
 /// parameter — [`scrub_log_text`] passes [`MAX_SCRUB_ROUNDS`] — so the
 /// fail-closed path is directly testable without a pathological fixture.
+///
+/// Each pass remembers the text value it last scanned: a value-equal edit
+/// keeps the version, so a pass that already saw the current value and made no
+/// value change is not rescanned, and a proven value-idempotent pass whose own
+/// edit produced the current value is not rescanned either. Rounds, changed
+/// values, `Cow` identity, and the fail-closed budget are byte-identical to
+/// applying the whole [`scrub_log_text_once`] chain round by round: a skipped
+/// pass is one that could not have changed the value.
 fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize) -> Cow<'a, str> {
+    let lanes = rules.fused_lanes();
     let mut current: Cow<'a, str> = Cow::Borrowed(text);
+    // A value-equal splice does not advance the version: the text every pass
+    // scans is the same value, so prior "made no value change" observations
+    // stay valid.
+    let mut version = 0usize;
+    let mut scanned = [usize::MAX; CHAIN_PASS_COUNT];
     for _ in 0..round_limit {
-        match scrub_log_text_once(current.as_ref(), rules) {
-            // The round left the text alone: the current value is the fixed
-            // point, borrowed on round one and owned after a firing round.
-            Cow::Borrowed(_) => return current,
-            Cow::Owned(next) => {
-                // Compare by value, never by `Cow` variant: an equal `***`
-                // replacement is a fixed point, and a same-length edit is not.
-                if next == current.as_ref() {
-                    return Cow::Owned(next);
-                }
-                current = Cow::Owned(next);
+        let mut changed = false;
+        for pass in CHAIN_PASSES {
+            if !pass.enabled(&lanes) {
+                continue;
             }
+            let index = pass as usize;
+            if scanned[index] == version {
+                continue;
+            }
+            let src: &str = current.as_ref();
+            match pass.run(&lanes, src) {
+                Cow::Borrowed(_) => {
+                    scanned[index] = version;
+                }
+                Cow::Owned(out) => {
+                    // Compare by value, never by `Cow` variant: an equal `***`
+                    // replacement is a fixed point, and a same-length edit is
+                    // not. An equal edit still makes the result owned, exactly
+                    // as `scrub_log_text_once` does.
+                    if out == src {
+                        current = Cow::Owned(out);
+                        scanned[index] = version;
+                    } else {
+                        let previous_version = version;
+                        version += 1;
+                        current = Cow::Owned(out);
+                        changed = true;
+                        scanned[index] = if pass.is_value_idempotent(&lanes) {
+                            version
+                        } else {
+                            previous_version
+                        };
+                    }
+                }
+            }
+        }
+        if !changed {
+            return current;
         }
     }
     Cow::Owned(FAIL_CLOSED_SCRUB.to_owned())
@@ -28710,88 +28870,14 @@ fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize)
 /// later round's anchor, which is why the public [`scrub_log_text`] runs
 /// bounded rounds over this function.
 fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
-    let FusedLanes {
-        userinfo,
-        pg_detail_lines,
-        auth,
-        cookie_headers,
-        api_key_headers,
-        oauth_tokens,
-        jwt_tokens,
-        presigned_url_sigs,
-        query,
-        libpq_conninfo_creds,
-        secret_rules,
-    } = rules.fused_lanes();
+    let lanes = rules.fused_lanes();
     let mut owned: Option<String> = None;
-    // One userinfo pass, widest mode winning: the full mask subsumes both
-    // sibling modes, so selecting it cannot mask the same authority twice and
-    // the modes cannot disagree about which text is userinfo. Without it, the
-    // password and passwordless scanners share one fused pass when both are
-    // selected (independent scans, overlap union, one splice).
-    match userinfo {
-        UserinfoLane::Full { .. } => run_pass(&mut owned, text, mask_uri_userinfo_full),
-        UserinfoLane::PasswordAndPasswordless => {
-            run_pass(&mut owned, text, mask_uri_userinfo_with_passwordless);
+    for pass in CHAIN_PASSES {
+        if !pass.enabled(&lanes) {
+            continue;
         }
-        UserinfoLane::PasswordOnly => run_pass(&mut owned, text, mask_uri_userinfo),
-        UserinfoLane::PasswordlessOnly => {
-            run_pass(&mut owned, text, mask_uri_userinfo_passwordless);
-        }
-        UserinfoLane::None => {}
-    }
-    if pg_detail_lines {
-        run_pass(&mut owned, text, drop_detail_lines);
-        run_pass(&mut owned, text, drop_detail_escaped);
-    }
-    // One auth-header pass: the resolved header lane (strict subsuming
-    // extended, with the legacy complement when paired with `auth_headers`)
-    // and the independent bare-Bearer lanes union their value spans before the
-    // single splice.
-    if auth.any() {
         let src: &str = owned.as_deref().unwrap_or(text);
-        if let Cow::Owned(out) = mask_auth_lanes(src, auth) {
-            owned = Some(out);
-        }
-    }
-    if cookie_headers {
-        run_pass(&mut owned, text, mask_cookie_headers);
-    }
-    // `api_key_headers` is its own pass at this slot, never an auth-family
-    // lane: a cookie value masks whole first, and a `Cookie: sid=1;
-    // x-api-key=secret` line therefore never gets rescanned inside the family
-    // union.
-    if api_key_headers {
-        let src: &str = owned.as_deref().unwrap_or(text);
-        let api_key_anchors = auth.anchors;
-        if let Cow::Owned(out) = mask_api_key_headers(src, api_key_anchors) {
-            owned = Some(out);
-        }
-    }
-    if oauth_tokens {
-        let src: &str = owned.as_deref().unwrap_or(text);
-        if let Cow::Owned(out) = mask_oauth_tokens(src, auth.anchors) {
-            owned = Some(out);
-        }
-    }
-    if jwt_tokens {
-        run_pass(&mut owned, text, mask_jwt_tokens);
-    }
-    if presigned_url_sigs {
-        run_pass(&mut owned, text, mask_presigned_url_sigs);
-    }
-    if query != QueryNames::None || libpq_conninfo_creds {
-        let src: &str = owned.as_deref().unwrap_or(text);
-        if let Cow::Owned(out) = mask_conninfo_creds(src, query, libpq_conninfo_creds, auth.anchors)
-        {
-            owned = Some(out);
-        }
-    }
-    if secret_rules != crate::secret_impl::SecretRules::EMPTY {
-        // ONE scan over the union, so a `secret_tokens` + `pem_key_truncated`
-        // selection cannot re-walk the text twice.
-        let src: &str = owned.as_deref().unwrap_or(text);
-        if let Cow::Owned(out) = crate::secret_impl::mask_secret_tokens(src, secret_rules) {
+        if let Cow::Owned(out) = pass.run(&lanes, src) {
             owned = Some(out);
         }
     }
@@ -32337,33 +32423,369 @@ mod tests {
         assert_eq!(scrub_log_text(out.as_ref(), RuleSet::DEFAULT), out);
     }
 
-    #[test]
-    fn only_userinfo_takes_the_one_round_fast_path() {
-        // The conninfo value masks its glued quote suffix in one round, so the
-        // public call converges in one call; the fast path still stays
-        // limited to the two proven one-round userinfo modes below.
-        let text = "?pwd='a b'c&x=1";
+    fn reference_scrub_log_text_bounded<'a>(
+        text: &'a str,
+        rules: RuleSet,
+        round_limit: usize,
+    ) -> Cow<'a, str> {
+        let mut current: Cow<'a, str> = Cow::Borrowed(text);
+        for _ in 0..round_limit {
+            match scrub_log_text_once(current.as_ref(), rules) {
+                Cow::Borrowed(_) => return current,
+                Cow::Owned(next) => {
+                    if next == current.as_ref() {
+                        return Cow::Owned(next);
+                    }
+                    current = Cow::Owned(next);
+                }
+            }
+        }
+        Cow::Owned(FAIL_CLOSED_SCRUB.to_owned())
+    }
+
+    #[expect(
+        clippy::ptr_arg,
+        reason = "the helper asserts the Cow identity variant as well as the value"
+    )]
+    fn assert_same_cow(got: &Cow<'_, str>, want: &Cow<'_, str>, context: &str) {
+        assert_eq!(got.as_ref(), want.as_ref(), "{context}");
         assert_eq!(
-            scrub_log_text_once(text, RuleSet::URI_QUERY_CREDS),
-            "?pwd=***&x=1"
+            matches!(got, Cow::Owned(_)),
+            matches!(want, Cow::Owned(_)),
+            "Cow identity variant differs for {context}"
         );
-        assert_eq!(scrub(text, RuleSet::URI_QUERY_CREDS), "?pwd=***&x=1");
-        // Both userinfo modes (and their combination) are one-round fixed
-        // points: one round IS the public value, so the fast path cannot hide
-        // a second-round change.
-        let both = RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL;
-        for (rules, text) in [
-            (RuleSet::URI_USERINFO, "pg://u:p\\nDETAIL:x@h'"),
+    }
+
+    fn bounded_parity_texts() -> Vec<String> {
+        [
+            "",
+            "plain log line status=200",
+            "?pwd='a b'c&x=1",
+            "x://u:p&pwd='a'/b&x@h",
+            "x://u:p&pwd=***&x@h",
+            "a\nDETAIL: v\npg://u:pw@h/db?password=x",
+            "E('x\\nDETAIL: K=(v)')",
+            "x://u:p\\nDETAIL:x@h'",
+            "https://token@h postgres://u:p@db",
+            "https://***@host",
+            "AKIAABCDEFGHIJKLMNOPxoxb-1234-abcd,-----BEGIN RSA PRIVATE KEY-----",
+            "AKIAABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789access_token=secret123",
+            "AKIAABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789x-api-key: secret123",
+            "Proxy-Authorization: 1234567890'Proxy-Authorization: ",
+            "Authorization: Bearer \"secret\"&status=200",
+            "\"authorization=Bearer \"\":: 401 \" authorization=Bearer \"\"=b&tail &Bearer SECRETMARK42",
+            "access_token=\"***\"} status=200",
+            r#"{"a":"?password=secret", ("https://x?password=secret2")"#,
+            r"\\password/x-api-key: pwdToken \'",
+            "Authorization: SSWS tok123",
+            "Authorization: SSWS ***",
+            "Authorization: CustomScheme secretword",
+            "?authorization=unable to&next=1",
+            "{\"Authorization\": \"Unsupported token expired 401\"}",
+            "Cookie: sid=secret123; theme=dark",
+            "access_token=secret123&refresh_token=second",
+            "X-Amz-Signature=abc123",
+            "-----BEGIN RSA PRIVATE KEY-----\nabc",
+            "https://token@host",
+            "https://u:pass@host",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    fn bounded_parity_rulesets() -> Vec<RuleSet> {
+        let mut rulesets: Vec<RuleSet> = LogRule::ALL
+            .iter()
+            .copied()
+            .map(RuleSet::from_rule)
+            .collect();
+        rulesets.extend([
+            RuleSet::EMPTY,
+            RuleSet::DEFAULT,
+            RuleSet::ALL,
+            RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL,
+            RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_PASSWORDLESS,
+            RuleSet::URI_USERINFO_FULL | RuleSet::URI_USERINFO_PASSWORDLESS,
+            RuleSet::URI_QUERY_CREDS_EXTENDED | RuleSet::LIBPQ_CONNINFO_CREDS,
+            RuleSet::AUTH_HEADERS | RuleSet::AUTH_HEADERS_STRICT,
+            RuleSet::COOKIE_HEADERS | RuleSet::OAUTH_TOKENS,
+            RuleSet::API_KEY_HEADERS | RuleSet::URI_QUERY_CREDS_EXTENDED,
+            RuleSet::SECRET_TOKENS | RuleSet::PEM_KEY_TRUNCATED,
+        ]);
+        rulesets
+    }
+
+    #[test]
+    fn proven_one_round_selections_match_a_single_chain_round() {
+        let both_userinfo = RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL;
+        let full_passwordless = RuleSet::URI_USERINFO_FULL | RuleSet::URI_USERINFO_PASSWORDLESS;
+        let cases: &[(RuleSet, &[&str])] = &[
+            (RuleSet::EMPTY, &["plain", "?password=secret"]),
+            (
+                RuleSet::URI_USERINFO,
+                &["pg://u:p\\nDETAIL:x@h'", "https://u:p@host"],
+            ),
             (
                 RuleSet::URI_USERINFO_FULL,
-                "https://token@h postgres://u:p@db",
+                &[
+                    "https://token@h postgres://u:p@db",
+                    "https://u:p@ss\\nDETAIL:x",
+                ],
             ),
-            (RuleSet::URI_USERINFO_FULL, "https://u:p@ss\\nDETAIL:x"),
-            (both, "https://token@h postgres://u:p@db"),
-            (both, "https://u:p@ss\\nDETAIL:x"),
+            (
+                both_userinfo,
+                &[
+                    "https://token@h postgres://u:p@db",
+                    "https://u:p@ss\\nDETAIL:x",
+                ],
+            ),
+            (
+                RuleSet::URI_USERINFO_PASSWORDLESS,
+                &["https://token@host", "https://***@host"],
+            ),
+            (
+                full_passwordless,
+                &["https://token@host", "https://u:p@host"],
+            ),
+            (
+                RuleSet::PG_DETAIL_LINES,
+                &[
+                    "a\nDETAIL: v\nb",
+                    "a\n    +   | DETAIL: v\nb",
+                    "E('x\\nDETAIL: K=(v)')",
+                ],
+            ),
+            (
+                RuleSet::COOKIE_HEADERS,
+                &["Cookie: sid=secret123; theme=dark"],
+            ),
+            (
+                RuleSet::OAUTH_TOKENS,
+                &[
+                    "access_token=secret123&next=1",
+                    "{\"access_token\": \"secret\"}",
+                ],
+            ),
+            (
+                RuleSet::JWT_TOKENS,
+                &["Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"],
+            ),
+            (
+                RuleSet::PRESIGNED_URL_SIGS,
+                &["?X-Amz-Signature=abc123&x=1", "?sig=abc123"],
+            ),
+            (
+                RuleSet::PEM_KEY_TRUNCATED,
+                &["-----BEGIN RSA PRIVATE KEY-----\nabc"],
+            ),
+        ];
+        for &(rules, texts) in cases {
+            assert!(
+                rules.is_one_round_fixed_point(),
+                "{rules:?} should take the one-round path"
+            );
+            for text in texts {
+                let once = scrub_log_text_once(text, rules);
+                assert_eq!(
+                    scrub_log_text_once(once.as_ref(), rules).as_ref(),
+                    once.as_ref(),
+                    "not a one-round value fixed point: {rules:?} on {text:?}"
+                );
+                assert_same_cow(
+                    &scrub_log_text(text, rules),
+                    &once,
+                    &format!("single-round fast path: {rules:?} on {text:?}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_idempotent_selections_stay_on_the_bounded_loop() {
+        let cases: &[(RuleSet, &str)] = &[
+            (
+                RuleSet::SECRET_TOKENS,
+                "AKIAABCDEFGHIJKLMNOPxoxb-1234-abcd,-----BEGIN RSA PRIVATE KEY-----",
+            ),
+            (
+                RuleSet::AUTH_HEADERS,
+                "\"authorization=Bearer \"\":: 401 \" authorization=Bearer \"\"=b&tail &Bearer SECRETMARK42",
+            ),
+            (
+                RuleSet::AUTH_HEADERS_EXTENDED,
+                "Authorization: Bearer \"secret\"&status=200",
+            ),
+            (
+                RuleSet::AUTH_HEADERS_STRICT,
+                "Proxy-Authorization: 1234567890'Proxy-Authorization: ",
+            ),
+            (
+                RuleSet::API_KEY_HEADERS,
+                r"\\password/x-api-key: pwdToken \'",
+            ),
+            (
+                RuleSet::URI_QUERY_CREDS,
+                r#"{"a":"?password=secret", ("https://x?password=secret2")"#,
+            ),
+            (
+                RuleSet::URI_QUERY_CREDS_EXTENDED,
+                r#"{"a":"?password=secret", ("https://x?password=secret2")"#,
+            ),
+            (
+                RuleSet::LIBPQ_CONNINFO_CREDS,
+                r#"{"a":"?password=secret", ("https://x?password=secret2")"#,
+            ),
+            (
+                RuleSet::URI_QUERY_CREDS_BARE,
+                r#"{"a":"?password=secret", ("https://x?password=secret2")"#,
+            ),
+        ];
+        for &(rules, text) in cases {
+            assert!(
+                !rules.is_one_round_fixed_point(),
+                "{rules:?} must not take the one-round path"
+            );
+            let once = scrub_log_text_once(text, rules).into_owned();
+            let twice = scrub_log_text_once(&once, rules).into_owned();
+            assert_ne!(
+                once, twice,
+                "{rules:?} fixture must exercise a second round on {text:?}"
+            );
+            let want = reference_scrub_log_text_bounded(text, rules, MAX_SCRUB_ROUNDS);
+            assert_same_cow(
+                &scrub_log_text(text, rules),
+                &want,
+                &format!("bounded convergence: {rules:?} on {text:?}"),
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_fixed_point_matches_full_chain_round_reference() {
+        let texts = bounded_parity_texts();
+        let rulesets = bounded_parity_rulesets();
+        for text in &texts {
+            for &rules in &rulesets {
+                let public = scrub_log_text(text, rules);
+                let want = reference_scrub_log_text_bounded(text, rules, MAX_SCRUB_ROUNDS);
+                assert_same_cow(
+                    &public,
+                    &want,
+                    &format!("public fixed point: {rules:?} on {text:?}"),
+                );
+                for limit in 0..=4 {
+                    let got = scrub_log_text_bounded(text, rules, limit);
+                    let want = reference_scrub_log_text_bounded(text, rules, limit);
+                    assert_same_cow(
+                        &got,
+                        &want,
+                        &format!("bounded fixed point: {rules:?} limit {limit} on {text:?}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_fixed_point_matches_full_chain_reference_on_glued_frames() {
+        const FRAGMENTS: &[&str] = &[
+            "Authorization: ",
+            "Proxy-Authorization: ",
+            "CustomScheme ",
+            "SSWS ",
+            "Bearer ",
+            "Basic ",
+            "Cookie: ",
+            "Set-Cookie: ",
+            "x-api-key: ",
+            "?password=",
+            "&password=",
+            "password=",
+            "access_token=",
+            "sig=",
+            "DETAIL:",
+            "\\n",
+            "\\r",
+            "://",
+            "https://",
+            "user",
+            ":pass",
+            "@host",
+            "/",
+            "'",
+            "\"",
+            "\\",
+            "***",
+            "(",
+            ")",
+            "{",
+            "}",
+            "[",
+            "]",
+            "\n",
+            " ",
+            ";",
+            ",",
+            "AKIAABCDEFGHIJKLMNOP",
+            "xoxb-1234-abcd",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+            "-----BEGIN RSA PRIVATE KEY-----",
+        ];
+        let rulesets = bounded_parity_rulesets();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        for _ in 0..128 {
+            let count = (next() % 6 + 1) as usize;
+            let mut text = String::new();
+            for _ in 0..count {
+                let fragment = FRAGMENTS[(next() as usize) % FRAGMENTS.len()];
+                text.push_str(fragment);
+            }
+            for &rules in &rulesets {
+                for limit in [1usize, 2, 3, 4] {
+                    let got = scrub_log_text_bounded(&text, rules, limit);
+                    let want = reference_scrub_log_text_bounded(&text, rules, limit);
+                    assert_same_cow(
+                        &got,
+                        &want,
+                        &format!(
+                            "bounded parity on glued frame: {rules:?} limit {limit} on {text:?}"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_path_and_bounded_paths_keep_the_owned_equal_mask_identity() {
+        for (rules, text) in [
+            (RuleSet::URI_USERINFO_PASSWORDLESS, "https://***@host"),
+            (RuleSet::URI_USERINFO, "https://u:***@host"),
+            (RuleSet::URI_USERINFO_FULL, "https://***@host"),
         ] {
             let once = scrub_log_text_once(text, rules);
-            assert_eq!(scrub_log_text(text, rules), once, "{text:?}");
+            assert!(
+                matches!(once, Cow::Owned(_)),
+                "an equal mask edit still fires: {rules:?} on {text:?}"
+            );
+            assert_eq!(once.as_ref(), text);
+            assert!(
+                rules.is_one_round_fixed_point(),
+                "{rules:?} should use the one-round path"
+            );
+            let public = scrub_log_text(text, rules);
+            assert_eq!(public.as_ref(), text);
+            assert!(
+                matches!(public, Cow::Owned(_)),
+                "the fast path must preserve Owned on an equal edit: {rules:?}"
+            );
         }
     }
 
@@ -32401,6 +32823,18 @@ mod tests {
         assert_eq!(
             scrub_log_text_bounded(text, RuleSet::DEFAULT, MAX_SCRUB_ROUNDS),
             "x://u:***@h"
+        );
+        // A single-rule non-idempotent selection has the same budget: two
+        // value-changing secret-token rounds exhaust a two-round cap.
+        let adjacency = "AKIAABCDEFGHIJKLMNOPxoxb-1234-abcd,-----BEGIN RSA PRIVATE KEY-----";
+        assert_eq!(
+            scrub_log_text_bounded(adjacency, RuleSet::SECRET_TOKENS, 2),
+            FAIL_CLOSED_SCRUB
+        );
+        let settled = scrub_log_text_bounded(adjacency, RuleSet::SECRET_TOKENS, 3);
+        assert_eq!(
+            scrub_log_text(adjacency, RuleSet::SECRET_TOKENS).as_ref(),
+            settled.as_ref()
         );
     }
 

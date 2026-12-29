@@ -16,6 +16,8 @@
 //! Fixed seed, bounded cases, and disabled failure persistence keep the target
 //! deterministic and free of untracked regression files in the PR lane.
 
+use std::borrow::Cow;
+
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, RngSeed, TestCaseError};
 use tors::fold_impl::{self, Mode, PrintabilityMask, StripMode};
@@ -1108,6 +1110,30 @@ proptest! {
             once.as_ref(),
             twice.as_ref()
         );
+    }
+
+    #[test]
+    fn scrub_log_text_keeps_cow_identity_for_changed_outputs_and_empty_selection(
+        text in prop_oneof![any_frame_strategy().prop_map(|frame| frame.text), arbitrary_unicode_strategy()],
+        rules in prop::sample::select(all_rule_selections()),
+    ) {
+        let out = scrub_log_text(&text, rules);
+        if out.as_ref() != text.as_str() {
+            prop_assert!(
+                matches!(out, Cow::Owned(_)),
+                "changed output must be owned for rules {:?}: input {:?} output {:?}",
+                rules,
+                text,
+                out.as_ref()
+            );
+        }
+        let identity = scrub_log_text(&text, RuleSet::EMPTY);
+        prop_assert!(
+            matches!(identity, Cow::Borrowed(_)),
+            "empty selection must borrow the input for {:?}",
+            text
+        );
+        prop_assert_eq!(identity.as_ref(), text.as_str());
     }
 
     #[test]
