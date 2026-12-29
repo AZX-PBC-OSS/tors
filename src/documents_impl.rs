@@ -184,7 +184,7 @@ use crate::zip_audit::{ZIP_LOCAL_HEADER_SIG, is_ole_container};
 use self::html::{html_markdown, html_markdown_from_str};
 use self::types::DocumentError::{Convert, Io};
 use self::vtt::{TranscriptDialect, looks_like_srt, looks_like_vtt};
-use self::xlsx::{compact_sparse_xlsx_columns, xlsx_has_sparse_empty_columns};
+use self::xlsx::xlsx_markdown;
 use self::zip::{
     audit_anydoc_container, audit_oxide_container, sniff_zip_bounded, sniff_zip_parts,
 };
@@ -1509,12 +1509,8 @@ fn office_markdown(bytes: Cow<'_, [u8]>, kind: Kind) -> Result<String, DocumentE
     };
     let doc = office_oxide::Document::from_reader(Cursor::new(bytes.into_owned()), format)
         .map_err(|e| Convert(format!("office_oxide: {e}")))?;
-    if let Some(xlsx) = doc.as_xlsx()
-        && xlsx_has_sparse_empty_columns(xlsx)
-    {
-        let mut compacted = xlsx.clone();
-        compact_sparse_xlsx_columns(&mut compacted);
-        return Ok(compacted.to_markdown());
+    if let Some(xlsx) = doc.as_xlsx() {
+        return Ok(xlsx_markdown(xlsx));
     }
     Ok(doc.to_markdown())
 }

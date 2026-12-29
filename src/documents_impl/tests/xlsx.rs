@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use super::super::xlsx::{xlsx_profile_passes, xlsx_workbook_clones};
 use super::*;
 
 #[test]
@@ -1893,41 +1894,92 @@ fn xlsx_truncated_worksheet_salvaged_rows_surface_damage_and_respect_cap() {
     assert!(!capped.entries_truncated);
 }
 
+/// A minimal oxide-lane workbook: one worksheet part per `sheets` entry, its
+/// `<sheetData>` rows the given XML verbatim.
+fn oxide_xlsx_workbook(sheets: &[(&str, &str)]) -> Vec<u8> {
+    let main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let overrides: String = sheets
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format!(
+            "<Override PartName=\"/xl/worksheets/sheet{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>",
+            i + 1
+        ))
+        .collect();
+    let ct = format!(
+        "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>{overrides}</Types>"
+    );
+    let root_rels = format!(
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{rel_ns}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+    );
+    let declared: String = sheets
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| {
+            format!(
+                "<sheet name=\"{name}\" sheetId=\"{}\" r:id=\"rId{}\"/>",
+                i + 1,
+                i + 1
+            )
+        })
+        .collect();
+    let wb = format!(
+        "<?xml version=\"1.0\"?><workbook xmlns=\"{main_ns}\" xmlns:r=\"{rel_ns}\"><sheets>{declared}</sheets></workbook>"
+    );
+    let sheet_rels: String = sheets
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format!(
+            "<Relationship Id=\"rId{}\" Type=\"{rel_ns}/worksheet\" Target=\"worksheets/sheet{}.xml\"/>",
+            i + 1,
+            i + 1
+        ))
+        .collect();
+    let mut parts: Vec<(String, Vec<u8>)> = vec![
+        ("[Content_Types].xml".into(), ct.into_bytes()),
+        ("_rels/.rels".into(), root_rels.into_bytes()),
+        ("xl/workbook.xml".into(), wb.into_bytes()),
+        (
+            "xl/_rels/workbook.xml.rels".into(),
+            format!(
+                "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{sheet_rels}</Relationships>"
+            )
+            .into_bytes(),
+        ),
+    ];
+    for (i, (_, rows)) in sheets.iter().enumerate() {
+        parts.push((
+            format!("xl/worksheets/sheet{}.xml", i + 1),
+            format!(
+                "<?xml version=\"1.0\"?><worksheet xmlns=\"{main_ns}\"><sheetData>{rows}</sheetData></worksheet>"
+            )
+            .into_bytes(),
+        ));
+    }
+    let refs: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    zip_of(&refs)
+}
+
+/// One inline-string cell at `column`/`row`.
+fn inline_str_cell(column: &str, row: u32, text: &str) -> String {
+    format!("<c r=\"{column}{row}\" t=\"inlineStr\"><is><t>{text}</t></is></c>")
+}
+
 #[test]
 fn oxide_xlsx_compacts_sparse_empty_columns_without_altering_dense_sheets() {
-    let build_xlsx = |sheet_rows: &str| -> Vec<u8> {
-        let main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-        let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-        let ct = "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>";
-        let root_rels = format!(
-            "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{rel_ns}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
-        );
-        let wb = format!(
-            "<?xml version=\"1.0\"?><workbook xmlns=\"{main_ns}\" xmlns:r=\"{rel_ns}\"><sheets><sheet name=\"Sparse\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
-        );
-        let wb_rels = format!(
-            "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{rel_ns}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
-        );
-        let sheet = format!(
-            "<?xml version=\"1.0\"?><worksheet xmlns=\"{main_ns}\"><sheetData>{sheet_rows}</sheetData></worksheet>"
-        );
-        zip_of(&[
-            ("[Content_Types].xml", ct.as_bytes()),
-            ("_rels/.rels", root_rels.as_bytes()),
-            ("xl/workbook.xml", wb.as_bytes()),
-            ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
-            ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
-        ])
-    };
-
     // 800 rows whose only populated cell sits in column XFD (column 16,384).
     let mut xfd_only_rows = String::new();
     for r in 1..=800 {
         xfd_only_rows.push_str(&format!(
-            "<row r=\"{r}\"><c r=\"XFD{r}\" t=\"inlineStr\"><is><t>v{r}</t></is></c></row>"
+            "<row r=\"{r}\">{}</row>",
+            inline_str_cell("XFD", r, &format!("v{r}"))
         ));
     }
-    let xfd_only = build_xlsx(&xfd_only_rows);
+    let xfd_only = oxide_xlsx_workbook(&[("Sparse", &xfd_only_rows)]);
     let md = to_markdown(xfd_only, None, Some("xlsx"), Backend::Oxide, None)
         .unwrap()
         .output;
@@ -1942,11 +1994,14 @@ fn oxide_xlsx_compacts_sparse_empty_columns_without_altering_dense_sheets() {
     // Sparse interior gap: column A and column XFD populated across 800 rows.
     let mut gap_rows = String::new();
     for r in 1..=800 {
-        gap_rows.push_str(&format!(
-                "<row r=\"{r}\"><c r=\"A{r}\" t=\"inlineStr\"><is><t>left{r}</t></is></c><c r=\"XFD{r}\" t=\"inlineStr\"><is><t>right{r}</t></is></c></row>"
-            ));
+        let cells = format!(
+            "{}{}",
+            inline_str_cell("A", r, &format!("left{r}")),
+            inline_str_cell("XFD", r, &format!("right{r}"))
+        );
+        gap_rows.push_str(&format!("<row r=\"{r}\">{cells}</row>"));
     }
-    let gap_xlsx = build_xlsx(&gap_rows);
+    let gap_xlsx = oxide_xlsx_workbook(&[("Sparse", &gap_rows)]);
     let gap_md = to_markdown(gap_xlsx, None, Some("xlsx"), Backend::Oxide, None)
         .unwrap()
         .output;
@@ -1959,15 +2014,135 @@ fn oxide_xlsx_compacts_sparse_empty_columns_without_altering_dense_sheets() {
     assert!(gap_md.contains("| left800 | right800 |"));
 
     // Normal dense sheet with a single empty spacer column B stays intact.
-    let dense_xlsx = build_xlsx(
+    let dense_xlsx = oxide_xlsx_workbook(&[(
+        "Sparse",
         "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H1</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>H3</t></is></c></row>\
              <row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>a</t></is></c><c r=\"C2\" t=\"inlineStr\"><is><t>c</t></is></c></row>",
-    );
+    )]);
     let dense_md = to_markdown(dense_xlsx, None, Some("xlsx"), Backend::Oxide, None)
         .unwrap()
         .output;
     assert!(dense_md.contains("| H1 |  | H3 |"), "{dense_md:?}");
     assert!(dense_md.contains("| a |  | c |"), "{dense_md:?}");
+}
+
+#[test]
+fn sparse_xlsx_compacts_to_exact_dense_markdown_with_one_profile_and_one_clone() {
+    // Two rows whose only populated cells sit in column XFD: the span is
+    // 16,384 columns wide with one populated column, so compaction pays.
+    let rows = format!(
+        "<row r=\"1\">{}</row><row r=\"2\">{}</row>",
+        inline_str_cell("XFD", 1, "v1"),
+        inline_str_cell("XFD", 2, "v2")
+    );
+    let xlsx = oxide_xlsx_workbook(&[("Sparse", &rows)]);
+
+    let (passes, clones) = (xlsx_profile_passes(), xlsx_workbook_clones());
+    let md = to_markdown(xlsx, None, Some("xlsx"), Backend::Oxide, None)
+        .unwrap()
+        .output;
+    assert_eq!(
+        md, "## Sparse\n\n| v1 |\n| --- |\n| v2 |",
+        "the compacted table must be dense: {md:?}"
+    );
+    assert_eq!(
+        xlsx_profile_passes() - passes,
+        1,
+        "one worksheet must be profiled exactly once"
+    );
+    assert_eq!(
+        xlsx_workbook_clones() - clones,
+        1,
+        "the sparse workbook pays exactly one compaction clone"
+    );
+}
+
+#[test]
+fn dense_xlsx_renders_exactly_with_one_profile_and_no_clone() {
+    // Columns A and C populated around one empty spacer column B: within
+    // the compaction threshold, so the layout is rendered untouched.
+    let rows = "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H1</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>H3</t></is></c></row>\
+        <row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>a</t></is></c><c r=\"C2\" t=\"inlineStr\"><is><t>c</t></is></c></row>";
+    let xlsx = oxide_xlsx_workbook(&[("Dense", rows)]);
+
+    let (passes, clones) = (xlsx_profile_passes(), xlsx_workbook_clones());
+    let md = to_markdown(xlsx, None, Some("xlsx"), Backend::Oxide, None)
+        .unwrap()
+        .output;
+    assert_eq!(
+        md, "## Dense\n\n| H1 |  | H3 |\n| --- | --- | --- |\n| a |  | c |",
+        "the dense layout must keep its spacer column: {md:?}"
+    );
+    assert_eq!(
+        xlsx_profile_passes() - passes,
+        1,
+        "one worksheet must be profiled exactly once"
+    );
+    assert_eq!(
+        xlsx_workbook_clones() - clones,
+        0,
+        "a dense workbook must not pay the compaction clone"
+    );
+}
+
+#[test]
+fn all_empty_sparse_xlsx_drops_the_sheet() {
+    // The only cell is styled-empty at column XFD: nothing is populated, so
+    // compaction clears the rows and the sheet renders as nothing at all.
+    let xlsx = oxide_xlsx_workbook(&[("Blank", "<row r=\"1\"><c r=\"XFD1\"/></row>")]);
+
+    let (passes, clones) = (xlsx_profile_passes(), xlsx_workbook_clones());
+    let md = to_markdown(xlsx, None, Some("xlsx"), Backend::Oxide, None)
+        .unwrap()
+        .output;
+    assert_eq!(md, "", "an all-empty sheet must render nothing: {md:?}");
+    assert_eq!(
+        xlsx_profile_passes() - passes,
+        1,
+        "one worksheet must be profiled exactly once"
+    );
+    assert_eq!(
+        xlsx_workbook_clones() - clones,
+        1,
+        "the all-empty sparse workbook pays exactly one compaction clone"
+    );
+}
+
+#[test]
+fn mixed_sparse_and_dense_sheets_compact_only_the_sparse_ones() {
+    // Three sheets in one workbook: a dense sheet with a spacer column, a
+    // sparse XFD-only sheet, and a sheet whose only cell is styled-empty at
+    // XFD. The sparse sheet compacts, the dense sheet keeps its layout, and
+    // the all-empty sheet renders nothing; the workbook pays one clone and
+    // profiles each sheet once.
+    let dense = "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H1</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>H3</t></is></c></row>";
+    let sparse = format!(
+        "<row r=\"1\">{}</row><row r=\"2\">{}</row>",
+        inline_str_cell("XFD", 1, "v1"),
+        inline_str_cell("XFD", 2, "v2")
+    );
+    let blank = "<row r=\"1\"><c r=\"XFD1\"/></row>";
+    let xlsx = oxide_xlsx_workbook(&[("Dense", dense), ("Sparse", &sparse), ("Blank", blank)]);
+
+    let (passes, clones) = (xlsx_profile_passes(), xlsx_workbook_clones());
+    let md = to_markdown(xlsx, None, Some("xlsx"), Backend::Oxide, None)
+        .unwrap()
+        .output;
+    assert_eq!(
+        md,
+        "## Dense\n\n| H1 |  | H3 |\n| --- | --- | --- |\n\n## Sparse\n\n| v1 |\n| --- |\n| v2 |",
+        "each sheet must keep its own layout: {md:?}"
+    );
+    assert_eq!(
+        xlsx_profile_passes() - passes,
+        3,
+        "three worksheets must be profiled exactly once each"
+    );
+    assert_eq!(
+        xlsx_workbook_clones() - clones,
+        1,
+        "the workbook pays exactly one compaction clone for its sparse sheet"
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
