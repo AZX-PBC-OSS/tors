@@ -7940,6 +7940,62 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     }
 
     #[test]
+    fn span_only_scan_matches_report_on_a_seeded_mixed_corpus() {
+        let fragments = [
+            "AKIAABCDEFGHIJKLMNOP",
+            "sk-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+            "a@b.co",
+            "user5@example.com",
+            "keep@example.com",
+            "@example.com",
+            "123-45-6789",
+            "192.168.0.1",
+            "4111111111111111",
+            "4111 1111 1111 1111",
+            "GB82WEST12345698765432",
+            "415-555-2671",
+            "+1 415-555-2671",
+            "deadbeef-cafe-babe-4111-111111111111",
+            "0123456789abcdef",
+            "0",
+            "1",
+            "-",
+            ".",
+            " ",
+            "  ",
+            "~",
+            "@",
+            "_",
+            "plain",
+            "\u{200b}",
+        ];
+        let mut state = 0x4d59_5df4_d0f3_3173u64;
+        for case in 0..2_000usize {
+            let mut text = String::new();
+            for _ in 0..=case % 7 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                text.push_str(fragments[(state % fragments.len() as u64) as usize]);
+            }
+            for rules in [PiiRules::ALL, PiiRules::BOTH, PiiRules::STRUCTURED] {
+                for salt in ["", "custom-salt"] {
+                    let expected: Vec<(usize, usize)> = scrub_pii_report(&text, rules, salt)
+                        .spans
+                        .into_iter()
+                        .map(|span| (span.start, span.end))
+                        .collect();
+                    assert_eq!(
+                        scrub_pii_spans(&text, rules, salt, None),
+                        expected,
+                        "case {case}, salt {salt:?}, text {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_report_sweeps_two_edits_for_a_late_email() {
         // The delta accumulates over every edit, not just the first: an
         // email after TWO keys maps through both tokens' deltas to its
